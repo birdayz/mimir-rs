@@ -1,0 +1,258 @@
+mimir-rs
+Copyright (c) 2026 The mimir-rs Authors
+
+mimir-rs is licensed under the GNU Affero General Public License v3.0 only (AGPL-3.0-only); see
+LICENSE. Files that carry their own SPDX-License-Identifier are licensed as that identifier
+states (see "Mozilla Public License 2.0" below).
+
+mimir-rs is an independent project. It is not affiliated with, endorsed by, or sponsored by
+Grafana Labs or its affiliates. Grafana(R) and Mimir(TM) are trademarks of Grafana Labs and are
+used only to identify the upstream project.
+
+
+MODIFIED WORK
+=============
+
+mimir-rs is a modified version of Grafana Mimir: a translation from Go to Rust of Mimir's
+ingester and memberlist-kv targets, and of the parts of Mimir's Go dependencies that those
+targets use. Work started in November 2026; the Git history records the author and date of every
+change. The upstream revision is pinned in UPSTREAM_MIMIR, and each Rust source file names the
+upstream files it was translated from in its leading "Ported from" comment. Test fixtures under
+crates/*/tests/testdata/ are copied from the corresponding upstream projects.
+
+The projects below are the sources of that translation. Their copyright notices are reproduced
+here. The license texts are in LICENSE (AGPL-3.0) and in LICENSES/.
+
+
+GNU AFFERO GENERAL PUBLIC LICENSE 3.0  (LICENSE)
+================================================
+
+Grafana Mimir
+  https://github.com/grafana/mimir
+  Copyright: Grafana Labs
+  License:   AGPL-3.0-only
+  Translated throughout crates/. Copied unmodified: crates/mimir-cmd/static/mimir-icon.png,
+  crates/mimir-cmd/static/mimir-styles.css and crates/mimir-config/src/help/.
+
+  Parts of Mimir are derived from the following projects and remain available under their
+  original license, as recorded in the "Provenance-includes-*" headers of the upstream files:
+
+    Cortex      https://github.com/cortexproject/cortex    The Cortex Authors.      Apache-2.0
+    Thanos      https://github.com/thanos-io/thanos        The Thanos Authors.      Apache-2.0
+    Prometheus  https://github.com/prometheus/prometheus   The Prometheus Authors.  Apache-2.0
+
+
+APACHE LICENSE 2.0  (LICENSES/Apache-2.0.txt)
+=============================================
+
+Grafana dskit
+  https://github.com/grafana/dskit
+  Copyright 2021 Grafana Labs
+  Portions derived from github.com/weaveworks/common, Copyright Weaveworks Ltd., and from Thanos,
+  Copyright The Thanos Authors.
+
+Prometheus  (as vendored by Mimir from the https://github.com/grafana/mimir-prometheus fork)
+  https://github.com/prometheus/prometheus
+  NOTICE:
+    The Prometheus systems and service monitoring server
+    Copyright 2012-2015 The Prometheus Authors
+
+    This product includes software developed at
+    SoundCloud Ltd. (https://soundcloud.com/).
+
+Prometheus client_golang
+  https://github.com/prometheus/client_golang
+  NOTICE:
+    Prometheus instrumentation library for Go applications
+    Copyright 2012-2015 The Prometheus Authors
+
+    This product includes software developed at
+    SoundCloud Ltd. (http://soundcloud.com/).
+
+Prometheus common
+  https://github.com/prometheus/common
+  NOTICE:
+    Common libraries shared by Prometheus Go components.
+    Copyright 2015 The Prometheus Authors
+
+    This product includes software developed at
+    SoundCloud Ltd. (http://soundcloud.com/).
+
+Prometheus exporter-toolkit
+  https://github.com/prometheus/exporter-toolkit
+  Copyright The Prometheus Authors
+  web/cache.go and web/handler.go: Copyright 2015 Matthew Holt and The Caddy Authors
+
+Thanos objstore
+  https://github.com/thanos-io/objstore
+  Copyright (c) The Thanos Authors.
+
+go-proxyproto
+  https://github.com/pires/go-proxyproto
+  Copyright 2016 Paulo Pires
+
+MinIO Go client
+  https://github.com/minio/minio-go
+  NOTICE:
+    MinIO Cloud Storage, (C) 2014-2020 MinIO, Inc.
+
+    This product includes software developed at MinIO, Inc.
+    (https://min.io/).
+
+    The MinIO project contains unmodified/modified subcomponents too with
+    separate copyright notices and license terms. Your use of the source
+    code for these subcomponents is subject to the terms and conditions
+    of Apache License Version 2.0
+
+gRPC-Go
+  https://github.com/grpc/grpc-go
+  Copyright 2014 gRPC authors.
+
+etcd client
+  https://github.com/etcd-io/etcd
+  Copyright The etcd Authors
+
+Google Cloud Storage client for Go
+  https://github.com/googleapis/google-cloud-go
+  Copyright Google LLC
+
+AWS SDK for Go v2
+  https://github.com/aws/aws-sdk-go-v2
+  NOTICE:
+    AWS SDK for Go
+    Copyright 2015 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+    Copyright 2014-2015 Stripe, Inc.
+
+OpenTelemetry Go Contrib (Jaeger propagator)
+  https://github.com/open-telemetry/opentelemetry-go-contrib
+  Copyright The OpenTelemetry Authors
+
+BoomFilters (count-min sketch)
+  https://github.com/tylertreat/BoomFilters
+  Copyright: Tyler Treat
+
+go-yaml v3  (all files except those listed under "MIT License" below)
+  https://github.com/yaml/go-yaml
+  Copyright (c) 2011-2019 Canonical Ltd
+
+
+MOZILLA PUBLIC LICENSE 2.0  (LICENSES/MPL-2.0.txt)
+==================================================
+
+The files listed here contain code translated from MPL-2.0 sources. They are marked
+"SPDX-License-Identifier: MPL-2.0 OR AGPL-3.0-only": each such file is available under the
+MPL-2.0, and, as part of mimir-rs, alternatively under the AGPL-3.0-only (MPL-2.0 section 3.3).
+
+memberlist  (as vendored by Mimir from the https://github.com/grafana/memberlist fork)
+  https://github.com/hashicorp/memberlist
+  Copyright (c) HashiCorp, Inc.
+    crates/mimir-ring/src/kv/memberlist/client.rs
+    crates/mimir-ring/src/kv/memberlist/lzw.rs
+    crates/mimir-ring/src/kv/memberlist/queue.rs
+    crates/mimir-ring/src/kv/memberlist/security.rs
+    crates/mimir-ring/src/kv/memberlist/state.rs
+    crates/mimir-ring/src/kv/memberlist/stream.rs
+    crates/mimir-ring/src/kv/memberlist/suspicion.rs
+    crates/mimir-ring/src/kv/memberlist/upstream_client_tests.rs
+    crates/mimir-ring/src/kv/memberlist/wire.rs
+    crates/mimir-ring/src/kv/memberlist/zone_aware.rs
+    crates/mimir-ring/tests/upstream_hashicorp_memberlist_net_security_tests.rs
+    crates/mimir-ring/tests/upstream_hashicorp_memberlist_protocol_tests.rs
+    crates/mimir-ring/tests/upstream_hashicorp_memberlist_queue_config_tests.rs
+    crates/mimir-ring/tests/upstream_hashicorp_memberlist_state_tests.rs
+
+go-sockaddr
+  https://github.com/hashicorp/go-sockaddr
+  Copyright (c) 2016 HashiCorp, Inc.
+    crates/mimir-common/src/sockaddr.rs
+
+Consul API client
+  https://github.com/hashicorp/consul
+  Copyright (c) HashiCorp, Inc.
+go-rootcerts
+  https://github.com/hashicorp/go-rootcerts
+  Copyright IBM Corp. 2016, 2025
+    crates/mimir-ring/src/kv/consul.rs
+
+
+BSD 3-CLAUSE LICENSE  (LICENSES/BSD-3-Clause.txt)
+=================================================
+
+The Go standard library, golang.org/x/crypto, golang.org/x/oauth2, golang.org/x/time and
+github.com/grafana/regexp
+  https://go.dev/
+  Copyright 2009 The Go Authors.
+
+Snappy for Go
+  https://github.com/golang/snappy
+  Copyright (c) 2011 The Snappy-Go Authors. All rights reserved.
+
+klauspost/compress (s2)
+  https://github.com/klauspost/compress
+  Copyright (c) 2011 The Snappy-Go Authors. All rights reserved.
+  Copyright (c) 2019 Klaus Post. All rights reserved.
+
+franz-go
+  https://github.com/twmb/franz-go
+  Copyright 2020, Travis Bischel.
+  All rights reserved.
+
+goautoneg
+  https://github.com/munnerz/goautoneg
+  Copyright (c) 2011, Open Knowledge Foundation Ltd.
+  All rights reserved.
+
+
+MIT LICENSE  (LICENSES/MIT.txt)
+===============================
+
+failsafe-go
+  https://github.com/failsafe-go/failsafe-go
+  Copyright (c) 2023-present Jonathan Halterman and contributors
+
+go-msgpack
+  https://github.com/hashicorp/go-msgpack
+  Copyright (c) 2012-2015 Ugorji Nwoke.
+  All rights reserved.
+
+go-metrics
+  https://github.com/hashicorp/go-metrics
+  Copyright IBM Corp. 2013, 2026
+
+Go kit log
+  https://github.com/go-kit/log
+  Copyright (c) 2021 Go kit
+
+logfmt
+  https://github.com/go-logfmt/logfmt
+  Copyright (c) 2015 go-logfmt
+
+Azure SDK for Go and Microsoft Authentication Library for Go
+  https://github.com/Azure/azure-sdk-for-go
+  https://github.com/AzureAD/microsoft-authentication-library-for-go
+  Copyright (c) Microsoft Corporation.
+
+units
+  https://github.com/alecthomas/units
+  Copyright (C) 2014 Alec Thomas
+
+go-yaml v3  (emitterc.go and yamlprivateh.go, ported to Go from libyaml)
+  https://github.com/yaml/go-yaml
+  Copyright (c) 2006-2010 Kirill Simonov
+  Copyright (c) 2006-2011 Kirill Simonov
+
+Bootstrap v5.1.3  (copied unmodified to crates/mimir-cmd/static/)
+  https://getbootstrap.com/
+  Copyright 2011-2021 The Bootstrap Authors
+  Copyright 2011-2021 Twitter, Inc.
+
+Bootstrap Icons v1.8.1  (copied unmodified to crates/mimir-cmd/static/)
+  https://icons.getbootstrap.com/
+  Copyright: The Bootstrap Authors
+
+
+RUST DEPENDENCIES
+=================
+
+The mimir-rs binary also links third-party Rust crates. They are not part of this source tree:
+Cargo.lock pins them, and each crate's own manifest declares its license.

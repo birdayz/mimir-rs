@@ -4,6 +4,8 @@
 
 A `mimir-rs` ingester runs inside a live Go Mimir cluster without changes to distributors, queriers, query-frontends, store-gateways, compactors, or Helm manifests. It supports both classic gRPC `Push` and Kafka `ingest_storage` ingestion, preserves Go CLI flags, strict YAML parsing, `memberlist`/`etcd`/`consul` ring gossip, WAL/WBL/TSDB/ULID disk layouts, S3/GCS/Azure object layouts, HTTP and gRPC status codes, and Prometheus metrics.
 
+> `mimir-rs` is an independent, unofficial project. It is not affiliated with, endorsed by, or sponsored by Grafana Labs or its affiliates. Grafana® and Mimir™ are trademarks of Grafana Labs, used here only to identify the upstream project that `mimir-rs` is derived from.
+
 ## Design
 
 Go Mimir spends a large share of its CPU and resident memory in runtime overhead and per-series object graphs:
@@ -196,3 +198,5 @@ just docker-build-repro   # builds reproducible OCI tarball (target/mimir-rs-oci
 ## License
 
 Licensed under [AGPL-3.0-only](LICENSE), matching upstream Grafana Mimir.
+
+`mimir-rs` is a modified work: a Go-to-Rust translation of Grafana Mimir and of parts of its Go dependencies. [`NOTICE`](NOTICE) lists those upstream projects with their copyright notices, and [`LICENSES/`](LICENSES) holds their license texts. Files translated from MPL-2.0 sources (HashiCorp `memberlist`, `go-sockaddr`, `consul/api` and `go-rootcerts`) are marked `SPDX-License-Identifier: MPL-2.0 OR AGPL-3.0-only`.
