@@ -20310,7 +20310,7 @@ mod tests {
     }
 
     fn chunks_on_disk(dir: &std::path::Path) -> usize {
-        let reader = crate::head_chunks::HeadChunksReader::open(&dir.join("chunks_head")).unwrap();
+        let reader = crate::head_chunks::HeadChunksReader::open(dir.join("chunks_head")).unwrap();
         let mut n = 0usize;
         reader.iterate_all_chunks(|_| { n += 1; Ok(()) }).unwrap();
         n
