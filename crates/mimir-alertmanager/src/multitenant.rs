@@ -1062,6 +1062,16 @@ impl MultitenantAlertmanager {
                 state: None,
             };
         };
+        // An unsettled replica would hand out empty state: on an all-replica
+        // restart every replica would then bootstrap empty from the others
+        // instead of falling back to storage.
+        if am.replicated_state().is_some_and(|s| !s.ready()) {
+            return ReadStateResponse {
+                status: crate::alertmanagerpb::ReadStateStatus::ReadError as i32,
+                error: "alertmanager state for this user has not settled yet".into(),
+                state: None,
+            };
+        }
         match am.get_full_state() {
             Ok(state) => ReadStateResponse {
                 status: crate::alertmanagerpb::ReadStateStatus::ReadOk as i32,
@@ -1352,9 +1362,19 @@ impl Replicator for MultitenantReplicator {
         }
     }
 
+    fn confirmed_position_for_user(&self, user_id: &str) -> Option<usize> {
+        let Some(ring) = self.ring.read().clone() else {
+            return Some(0);
+        };
+        let instances = ring.get(shard_by_user(user_id)).ok()?;
+        let addr = ring.instance_addr();
+        instances.iter().position(|i| i.addr == addr)
+    }
+
     async fn read_full_state_for_user(
         &self,
         user_id: &str,
+        deadline: tokio::time::Instant,
     ) -> Result<Vec<FullState>, ReplicateError> {
         let (instances, self_addr) = self.replicas(user_id)?;
         let addrs: Vec<String> = instances
@@ -1367,20 +1387,31 @@ impl Replicator for MultitenantReplicator {
         } else {
             Some(self.pool()?)
         };
-        let reads = addrs.iter().map(|addr| {
-            let pool = pool.clone();
-            async move {
-                let pool = pool?;
-                let client = pool.get_client_for(addr).await.ok()?;
-                client
-                    .read_state(user_id, &crate::alertmanagerpb::ReadStateRequest {})
-                    .await
-                    .ok()
-            }
-        });
+        let mut reads: futures::stream::FuturesUnordered<_> = addrs
+            .iter()
+            .map(|addr| {
+                let pool = pool.clone();
+                async move {
+                    let pool = pool?;
+                    let client = pool.get_client_for(addr).await.ok()?;
+                    client
+                        .read_state(user_id, &crate::alertmanagerpb::ReadStateRequest {})
+                        .await
+                        .ok()
+                }
+            })
+            .collect();
+        let mut responses = Vec::with_capacity(addrs.len());
+        // Replicas still pending at the deadline count as failed reads; the
+        // ones that already answered are kept.
+        while let Ok(Some(resp)) =
+            tokio::time::timeout_at(deadline, futures::StreamExt::next(&mut reads)).await
+        {
+            responses.extend(resp);
+        }
         let mut results = Vec::new();
         let mut not_found = 0usize;
-        for resp in futures::future::join_all(reads).await.into_iter().flatten() {
+        for resp in responses {
             if resp.status == crate::alertmanagerpb::ReadStateStatus::ReadOk as i32 {
                 results.extend(resp.state);
             } else if resp.status == crate::alertmanagerpb::ReadStateStatus::ReadUserNotFound as i32
@@ -1414,11 +1445,18 @@ impl Replicator for MultitenantAlertmanager {
         self.get_position_for_user(user_id)
     }
 
+    fn confirmed_position_for_user(&self, user_id: &str) -> Option<usize> {
+        self.replicator().confirmed_position_for_user(user_id)
+    }
+
     async fn read_full_state_for_user(
         &self,
         user_id: &str,
+        deadline: tokio::time::Instant,
     ) -> Result<Vec<FullState>, ReplicateError> {
-        self.replicator().read_full_state_for_user(user_id).await
+        self.replicator()
+            .read_full_state_for_user(user_id, deadline)
+            .await
     }
 }
 

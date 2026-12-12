@@ -48,6 +48,8 @@ struct FakeReplicator {
     sent: Mutex<Vec<Part>>,
     read: Mutex<ReadStateResult>,
     block_replication: Mutex<bool>,
+    fail_replication: Mutex<bool>,
+    delivered: Mutex<Vec<Part>>,
 }
 
 #[async_trait]
@@ -64,6 +66,10 @@ impl Replicator for FakeReplicator {
         if *self.block_replication.lock() {
             std::future::pending::<()>().await;
         }
+        if *self.fail_replication.lock() {
+            return Err(ReplicateError::Message("context deadline exceeded".into()));
+        }
+        self.delivered.lock().push(part.clone());
         Ok(())
     }
     fn position_for_user(&self, _user_id: &str) -> usize {
@@ -72,6 +78,7 @@ impl Replicator for FakeReplicator {
     async fn read_full_state_for_user(
         &self,
         user_id: &str,
+        _deadline: tokio::time::Instant,
     ) -> Result<Vec<FullState>, ReplicateError> {
         if user_id != TEST_USER {
             return Err(ReplicateError::Message("unexpected userID".into()));
@@ -93,6 +100,7 @@ impl Replicator for FakeReplicator {
 #[derive(Default)]
 struct FakeAlertStore {
     states: Mutex<BTreeMap<String, FullStateDesc>>,
+    hang_get: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -125,6 +133,9 @@ impl AlertStore for FakeAlertStore {
         Ok(self.states.lock().keys().cloned().collect())
     }
     async fn get_full_state(&self, user: &str) -> Result<FullStateDesc, AlertStoreError> {
+        if self.hang_get.load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         self.states
             .lock()
             .get(user)
@@ -719,5 +730,159 @@ async fn test_state_replication_outbound_queue_is_bounded_and_overflow_resends_f
         .flat_map(|family| family.get_metric().iter().map(|m| m.get_counter().get_value()))
         .sum();
     assert!(failed >= 1.0, "stalled send must time out");
+    stop(&state).await.unwrap();
+}
+
+fn test_silence(alertname: &str) -> crate::silence::Silence {
+    let now = chrono::Utc::now();
+    crate::silence::Silence {
+        matchers: vec![crate::silence::Matcher {
+            r#type: crate::silence::MatcherType::Equal as i32,
+            name: "alertname".into(),
+            pattern: alertname.into(),
+        }],
+        starts_at: Some(prost_types::Timestamp {
+            seconds: now.timestamp() - 60,
+            nanos: 0,
+        }),
+        ends_at: Some(prost_types::Timestamp {
+            seconds: now.timestamp() + 3600,
+            nanos: 0,
+        }),
+        created_by: "test".into(),
+        comment: alertname.into(),
+        ..Default::default()
+    }
+}
+
+fn silences_in(data: &[u8]) -> crate::silence::Silences {
+    let view = crate::silence::Silences::new(Duration::from_secs(3600));
+    view.merge(data).unwrap();
+    view
+}
+
+#[tokio::test]
+async fn test_state_replication_dirty_key_is_kept_until_peers_accept_full_state() {
+    use crate::silence::{Silences, SilenceState};
+    let registry = prometheus::Registry::new();
+    let fake_replicator = replicator();
+    *fake_replicator.block_replication.lock() = true;
+    let state = new_state(TEST_USER, 3, fake_replicator.clone(), store(), &registry);
+    let silences = Arc::new(Silences::new(Duration::from_secs(3600)));
+    let channel = state.add_state("sil:user-1".into(), silences.clone());
+    silences.set_broadcast(Arc::new(move |b: &[u8]| channel.broadcast(b.to_vec())));
+    state.set_peer_send_timeout(Duration::from_millis(20));
+    start(&state).await.unwrap();
+
+    let id = silences.set(test_silence("Paging")).unwrap();
+    wait_for("the loop to be stuck on a timing-out peer", || {
+        !fake_replicator.sent.lock().is_empty()
+    })
+    .await;
+    for _ in 0..=OUTBOUND_QUEUE_CAPACITY {
+        state.broadcast("sil:user-1".into(), b"filler".to_vec());
+    }
+    silences.expire(&id).unwrap();
+    assert!(state.outbound.is_dirty("sil:user-1"), "the deletion must overflow the queue");
+    let full = part("sil:user-1", &silences.marshal_binary().unwrap());
+    assert_eq!(
+        silences_in(&full.data).count_state(SilenceState::Expired),
+        1,
+        "the snapshot carries the deletion"
+    );
+
+    *fake_replicator.fail_replication.lock() = true;
+    *fake_replicator.block_replication.lock() = false;
+    wait_for("the full-state resend to the timing-out peer", || {
+        fake_replicator.sent.lock().contains(&full)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        state.outbound.is_dirty("sil:user-1"),
+        "a snapshot the peers did not accept must keep the key dirty"
+    );
+    assert!(!fake_replicator.delivered.lock().contains(&full));
+
+    *fake_replicator.fail_replication.lock() = false;
+    wait_for("the deletion to reach the recovered peer", || {
+        fake_replicator.delivered.lock().contains(&full)
+    })
+    .await;
+    wait_for("the key to be clean", || !state.outbound.is_dirty("sil:user-1")).await;
+    let peer = Silences::new(Duration::from_secs(3600));
+    for delivered in fake_replicator.delivered.lock().iter() {
+        if delivered.data != b"filler" {
+            peer.merge(&delivered.data).unwrap();
+        }
+    }
+    assert_eq!(peer.count_state(SilenceState::Active), 0, "peer must be unmuted");
+    assert_eq!(peer.count_state(SilenceState::Expired), 1);
+    stop(&state).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_persist_after_failed_initial_restore_merges_stored_snapshot_first() {
+    use crate::silence::Silences;
+    use crate::state_persister::{PersisterConfig, StatePersister};
+    let registry = prometheus::Registry::new();
+    let fake_store = store();
+    let durable = Silences::new(Duration::from_secs(3600));
+    let stored_id = durable.set(test_silence("Stored")).unwrap();
+    fake_store.states.lock().insert(
+        TEST_USER.to_string(),
+        FullStateDesc {
+            state: Some(full_state(vec![part(
+                "sil:user-1",
+                &durable.marshal_binary().unwrap(),
+            )])),
+        },
+    );
+    fake_store
+        .hang_get
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let state = ReplicatedState::new(
+        TEST_USER.to_string(),
+        1,
+        replicator(),
+        fake_store.clone(),
+        Duration::from_millis(100),
+        Some(&registry),
+    );
+    let silences = Arc::new(Silences::new(Duration::from_secs(3600)));
+    state.add_state("sil:user-1".into(), silences.clone());
+    start(&state).await.unwrap();
+    assert!(state.ready());
+    assert!(!state.restore_succeeded(), "the initial GET timed out");
+    assert_eq!(outcome(&registry, SYNC_FAILED), 1.0);
+    let local_id = silences.set(test_silence("Local")).unwrap();
+
+    let persister = StatePersister::new(
+        PersisterConfig {
+            interval: Duration::from_secs(3600),
+        },
+        TEST_USER.into(),
+        state.clone(),
+        fake_store.clone(),
+        None,
+    );
+    let stored = |store: &FakeAlertStore| {
+        let desc = store.states.lock().get(TEST_USER).cloned().unwrap();
+        silences_in(&desc.state.unwrap().parts[0].data)
+    };
+    assert!(persister.persist().await.is_err(), "bucket still down");
+    let view = stored(&fake_store);
+    assert!(view.get(&stored_id).is_some() && view.get(&local_id).is_none(), "backup was overwritten");
+    assert!(!state.restore_succeeded());
+
+    fake_store
+        .hang_get
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    persister.persist().await.unwrap();
+    assert!(state.restore_succeeded());
+    assert!(silences.get(&stored_id).is_some(), "stored snapshot merged locally");
+    let view = stored(&fake_store);
+    assert!(view.get(&stored_id).is_some(), "stored silence must be preserved");
+    assert!(view.get(&local_id).is_some(), "local silence must be persisted");
     stop(&state).await.unwrap();
 }

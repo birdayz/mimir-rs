@@ -74,9 +74,6 @@ pub struct Alertmanager {
     stopped: AtomicBool,
 }
 
-/// Upper bound on joining the state persister when a tenant stops.
-const PERSISTER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
-
 impl Alertmanager {
     pub fn new(config: Config) -> Self {
         Self::with_retention(config, Duration::ZERO)
@@ -371,7 +368,8 @@ impl Alertmanager {
     }
 
     /// Stop and join the dispatch worker, including in-flight group flushes,
-    /// and the state persister.
+    /// and the state persister. Stopping aborts an in-flight persist, so once
+    /// this returns no PUT of this tenant's state is still running.
     pub fn stop_and_wait(&self) {
         self.stop();
         if let Some(worker) = self.dispatch_worker.read().clone() {
@@ -384,7 +382,7 @@ impl Alertmanager {
                 let _ = service.await_terminated().await;
                 let _ = done_tx.send(());
             });
-            let _ = done_rx.recv_timeout(PERSISTER_STOP_TIMEOUT);
+            let _ = done_rx.recv();
         }
     }
 
@@ -838,6 +836,86 @@ mod runtime_tests {
         let other: std::collections::BTreeMap<String, String> =
             [("alertname".to_string(), "Other".to_string())].into();
         assert_eq!(b.silencer.mutes(&other), vec![replacement.id.clone()]);
+        a.stop_and_wait();
+    }
+
+    #[tokio::test]
+    async fn test_silence_delete_and_replacement_unmute_peer_with_zero_retention() {
+        let replica = || {
+            let raw = raw_config();
+            Alertmanager::with_retention(
+                Config {
+                    user: "tenant".into(),
+                    raw_config: raw.into(),
+                    config: AmConfig::load(raw).unwrap(),
+                    templates: Default::default(),
+                },
+                std::time::Duration::ZERO,
+            )
+        };
+        let a = replica();
+        let b = replica();
+        let peer = b.silences.clone();
+        a.silences
+            .set_broadcast(Arc::new(move |bytes: &[u8]| peer.merge(bytes).unwrap()));
+        {
+            let config = a.config_snapshot();
+            a.apply_config_with_templates(&config.config, &config.raw_config, config.templates)
+                .unwrap();
+        }
+        let labels: std::collections::BTreeMap<String, String> =
+            [("alertname".to_string(), "Paging".to_string())].into();
+        let now = Utc::now();
+        let mut sil = silence(
+            vec![matcher("alertname", "Paging")],
+            now - Duration::minutes(1),
+            now + Duration::hours(1),
+        );
+        a.silences.set_mut(&mut sil).unwrap();
+        assert_eq!(b.silencer.mutes(&labels), vec![sil.id.clone()]);
+
+        let response = router(a.api_engine().unwrap())
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v2/silence/{}", sil.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            b.silencer.mutes(&labels).is_empty(),
+            "DELETE with retention 0 must still unmute replica B"
+        );
+
+        let mut original = silence(
+            vec![matcher("alertname", "Paging")],
+            now - Duration::minutes(1),
+            now + Duration::hours(1),
+        );
+        a.silences.set_mut(&mut original).unwrap();
+        assert_eq!(b.silencer.mutes(&labels), vec![original.id.clone()]);
+        let mut replacement = a.silences.get(&original.id).unwrap();
+        replacement.matchers = vec![matcher("alertname", "Other")];
+        replacement.matcher_sets.clear();
+        a.silences.set_mut(&mut replacement).unwrap();
+        assert_ne!(replacement.id, original.id);
+        assert!(
+            b.silencer.mutes(&labels).is_empty(),
+            "replacement with retention 0 must expire the old ID on replica B"
+        );
+        let other: std::collections::BTreeMap<String, String> =
+            [("alertname".to_string(), "Other".to_string())].into();
+        assert_eq!(b.silencer.mutes(&other), vec![replacement.id.clone()]);
+
+        let stale = crate::silence::Silences::new(std::time::Duration::ZERO);
+        stale.merge(&b.silences.marshal_binary().unwrap()).unwrap();
+        assert!(
+            stale.get(&original.id).is_none(),
+            "an already-expired entry unknown locally is still discarded"
+        );
         a.stop_and_wait();
     }
 

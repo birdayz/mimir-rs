@@ -902,6 +902,11 @@ fn test_alertmanager_state_replication() {
     assert_eq!(unknown.status, UpdateStateStatus::MergeError as i32);
     assert_eq!(unknown.error, "key not found while merging");
 
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !tenant.replicated_state().is_some_and(|s| s.ready()) {
+        assert!(std::time::Instant::now() < deadline, "replicated state never settled");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let read = am.read_state(Some("user"));
     assert_eq!(read.status, ReadStateStatus::ReadOk as i32);
     let state = read.state.unwrap();
@@ -1165,7 +1170,8 @@ async fn test_alertmanager_state_replication_initial_sync_from_peers() {
         Arc::new(MemoryStore::default()),
     );
     assert!(matches!(
-        am.read_full_state_for_user("user").await,
+        am.read_full_state_for_user("user", tokio::time::Instant::now() + Duration::from_secs(1))
+            .await,
         Err(ReplicateError::AllReplicasUserNotFound)
     ));
 }
@@ -1511,4 +1517,416 @@ async fn test_tenant_state_persister_writes_snapshot_and_stops_with_tenant() {
         store.get_full_state("persisted").await.is_err(),
         "a stopped persister kept writing"
     );
+}
+
+#[derive(Default)]
+struct SlowPutStore {
+    inner: MemoryStore,
+    in_flight: std::sync::atomic::AtomicUsize,
+    completed: std::sync::atomic::AtomicUsize,
+}
+
+struct InFlightGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl AlertStore for SlowPutStore {
+    async fn list_all_users(&self) -> Result<Vec<String>, crate::alertstore::AlertStoreError> {
+        self.inner.list_all_users().await
+    }
+    async fn get_alert_configs(
+        &self,
+        users: &[String],
+    ) -> Result<BTreeMap<String, AlertConfigDesc>, crate::alertstore::AlertStoreError> {
+        self.inner.get_alert_configs(users).await
+    }
+    async fn get_alert_config(
+        &self,
+        user: &str,
+    ) -> Result<AlertConfigDesc, crate::alertstore::AlertStoreError> {
+        self.inner.get_alert_config(user).await
+    }
+    async fn set_alert_config(
+        &self,
+        cfg: &AlertConfigDesc,
+    ) -> Result<(), crate::alertstore::AlertStoreError> {
+        self.inner.set_alert_config(cfg).await
+    }
+    async fn delete_alert_config(&self, user: &str) -> Result<(), crate::alertstore::AlertStoreError> {
+        self.inner.delete_alert_config(user).await
+    }
+    async fn list_users_with_full_state(
+        &self,
+    ) -> Result<Vec<String>, crate::alertstore::AlertStoreError> {
+        self.inner.list_users_with_full_state().await
+    }
+    async fn get_full_state(
+        &self,
+        user: &str,
+    ) -> Result<FullStateDesc, crate::alertstore::AlertStoreError> {
+        self.inner.get_full_state(user).await
+    }
+    async fn set_full_state(
+        &self,
+        user: &str,
+        state: &FullStateDesc,
+    ) -> Result<(), crate::alertstore::AlertStoreError> {
+        self.in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _guard = InFlightGuard(&self.in_flight);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        self.completed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.set_full_state(user, state).await
+    }
+    async fn delete_full_state(&self, user: &str) -> Result<(), crate::alertstore::AlertStoreError> {
+        self.inner.delete_full_state(user).await
+    }
+}
+
+#[tokio::test]
+async fn test_removed_tenant_aborts_in_flight_slow_persist() {
+    use std::sync::atomic::Ordering;
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(SlowPutStore::default());
+    let mut config = cfg(temp.path().to_str().unwrap());
+    config.persist_interval = Duration::from_millis(20);
+    let am = MultitenantAlertmanager::new(config, store.clone(), None).unwrap();
+    let tenant = am
+        .set_config(&AlertConfigDesc {
+            user: "persisted".into(),
+            raw_config: SIMPLE_ONE.into(),
+            templates: vec![],
+        })
+        .unwrap();
+    let persister = tenant.state_persister().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while store.in_flight.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline, "persist PUT never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let removing = std::time::Instant::now();
+    am.remove_alertmanager("persisted").unwrap();
+    assert!(
+        removing.elapsed() < Duration::from_secs(2),
+        "removal waited {:?} on the slow PUT instead of aborting it",
+        removing.elapsed()
+    );
+    assert_eq!(
+        store.in_flight.load(Ordering::SeqCst),
+        0,
+        "stop_and_wait returned while a PUT was still in flight"
+    );
+    assert_eq!(
+        persister.service().state(),
+        mimir_common::services::State::Terminated
+    );
+    store.delete_full_state("persisted").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(store.in_flight.load(Ordering::SeqCst), 0);
+    assert_eq!(store.completed.load(Ordering::SeqCst), 0);
+    assert!(
+        store.get_full_state("persisted").await.is_err(),
+        "an aborted persist recreated deleted state"
+    );
+}
+
+/// In-process client whose `read_state` is delayed, or never answers.
+struct DelayedReadClient {
+    addr: String,
+    target: Option<std::sync::Weak<MultitenantAlertmanager>>,
+    read_delay: Duration,
+}
+
+#[async_trait::async_trait]
+impl crate::alertmanager_client::AlertmanagerClient for DelayedReadClient {
+    async fn handle_request(&self, _req: &HttpRequest) -> Result<HttpResponse, String> {
+        Err("not supported".into())
+    }
+    async fn update_state(&self, user: &str, part: &Part) -> Result<UpdateStateResponse, String> {
+        let target = self.target.as_ref().and_then(|t| t.upgrade()).ok_or("replica gone")?;
+        Ok(target.update_state(Some(user), part))
+    }
+    async fn read_state(
+        &self,
+        user: &str,
+        _req: &crate::alertmanagerpb::ReadStateRequest,
+    ) -> Result<ReadStateResponse, String> {
+        tokio::time::sleep(self.read_delay).await;
+        let Some(target) = &self.target else {
+            return std::future::pending().await;
+        };
+        let target = target.upgrade().ok_or("replica gone")?;
+        Ok(target.read_state(Some(user)))
+    }
+    fn remote_address(&self) -> &str {
+        &self.addr
+    }
+}
+
+fn delayed_pool(
+    peers: BTreeMap<String, (Option<std::sync::Weak<MultitenantAlertmanager>>, Duration)>,
+) -> Arc<dyn crate::alertmanager_client::ClientsPool> {
+    Arc::new(crate::alertmanager_client::AlertmanagerClientsPool::new(
+        Arc::new(move |addr: &str| {
+            let (target, read_delay) = peers.get(addr).cloned().ok_or("unknown replica")?;
+            Ok(Arc::new(DelayedReadClient {
+                addr: addr.into(),
+                target,
+                read_delay,
+            }) as Arc<dyn crate::alertmanager_client::AlertmanagerClient>)
+        }),
+    ))
+}
+
+fn ring_of(addr: &str, addrs: &[&str]) -> Arc<FakeRing> {
+    Arc::new(FakeRing {
+        addr: addr.into(),
+        instances: addrs
+            .iter()
+            .map(|a| RingInstance {
+                id: (*a).into(),
+                addr: (*a).into(),
+                state: RingInstanceState::Active,
+                timestamp: 0,
+            })
+            .collect(),
+    })
+}
+
+fn stored_silences_state(user: &str) -> (FullStateDesc, String) {
+    let silences = crate::silence::Silences::new(Duration::from_secs(3600));
+    let now = chrono::Utc::now();
+    let id = silences
+        .set(crate::silence::Silence {
+            matchers: vec![crate::silence::Matcher {
+                r#type: crate::silence::MatcherType::Equal as i32,
+                name: "alertname".into(),
+                pattern: "Durable".into(),
+            }],
+            starts_at: Some(prost_types::Timestamp {
+                seconds: now.timestamp() - 60,
+                nanos: 0,
+            }),
+            ends_at: Some(prost_types::Timestamp {
+                seconds: now.timestamp() + 3600,
+                nanos: 0,
+            }),
+            created_by: "test".into(),
+            comment: "durable".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let desc = FullStateDesc {
+        state: Some(crate::clusterpb::FullState {
+            parts: vec![Part {
+                key: format!("sil:{user}"),
+                data: silences.marshal_binary().unwrap(),
+            }],
+        }),
+    };
+    (desc, id)
+}
+
+async fn wait_settled(tenant: &Alertmanager) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !tenant.replicated_state().is_some_and(|s| s.ready()) {
+        assert!(std::time::Instant::now() < deadline, "replicated state never settled");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_unsettled_replica_rejects_read_state_and_simultaneous_restart_recovers_from_storage() {
+    use crate::alertmanagerpb::ReadStateStatus;
+    let store = Arc::new(MemoryStore::default());
+    let (desc, silence_id) = stored_silences_state("user");
+    store.set_full_state("user", &desc).await.unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let addrs = ["127.0.0.1", "127.0.0.2"];
+    let replicas: Vec<Arc<MultitenantAlertmanager>> = ["a", "b"]
+        .iter()
+        .map(|name| {
+            let mut c = cfg(temp.path().join(name).to_str().unwrap());
+            c.replication_factor = 2;
+            Arc::new(MultitenantAlertmanager::new(c, store.clone(), None).unwrap())
+        })
+        .collect();
+    let delay = Duration::from_millis(300);
+    let pool = delayed_pool(
+        [
+            (addrs[0].to_string(), (Some(Arc::downgrade(&replicas[0])), delay)),
+            (addrs[1].to_string(), (Some(Arc::downgrade(&replicas[1])), delay)),
+        ]
+        .into(),
+    );
+    for (replica, addr) in replicas.iter().zip(addrs) {
+        replica.set_ring(ring_of(addr, &addrs));
+        replica.set_clients_pool(pool.clone());
+        replica.set_state(ServiceState::Running);
+    }
+    let desc = AlertConfigDesc {
+        user: "user".into(),
+        raw_config: SIMPLE_ONE.into(),
+        templates: vec![],
+    };
+    let tenants: Vec<_> = replicas
+        .iter()
+        .map(|r| r.set_config(&desc).unwrap())
+        .collect();
+    let read = replicas[0].read_state(Some("user"));
+    assert_eq!(
+        read.status,
+        ReadStateStatus::ReadError as i32,
+        "an unsettled replica must not serve its (empty) state"
+    );
+    assert!(read.state.is_none());
+    for tenant in &tenants {
+        wait_settled(tenant).await;
+    }
+    for (name, tenant) in ["a", "b"].iter().zip(&tenants) {
+        assert!(
+            tenant.silences.get(&silence_id).is_some(),
+            "replica {name} bootstrapped empty from its unsettled peer instead of storage"
+        );
+    }
+    assert_eq!(
+        replicas[1].read_state(Some("user")).status,
+        ReadStateStatus::ReadOk as i32
+    );
+    for replica in &replicas {
+        replica.stop();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_read_full_state_keeps_fast_peer_when_other_peer_stalls_past_deadline() {
+    let temp = tempfile::tempdir().unwrap();
+    let addrs = ["127.0.0.1", "127.0.0.2", "127.0.0.3"];
+    let b_store = Arc::new(MemoryStore::default());
+    let (desc, silence_id) = stored_silences_state("user");
+    b_store.set_full_state("user", &desc).await.unwrap();
+    let mut b_cfg = cfg(temp.path().join("b").to_str().unwrap());
+    b_cfg.replication_factor = 3;
+    let b = Arc::new(MultitenantAlertmanager::new(b_cfg, b_store, None).unwrap());
+    b.set_ring(ring_of(addrs[1], &addrs[1..2]));
+    b.set_state(ServiceState::Running);
+    let b_tenant = b
+        .set_config(&AlertConfigDesc {
+            user: "user".into(),
+            raw_config: SIMPLE_ONE.into(),
+            templates: vec![],
+        })
+        .unwrap();
+    wait_settled(&b_tenant).await;
+    assert!(b_tenant.silences.get(&silence_id).is_some());
+
+    let mut a_cfg = cfg(temp.path().join("a").to_str().unwrap());
+    a_cfg.replication_factor = 3;
+    let a = MultitenantAlertmanager::new(a_cfg, Arc::new(MemoryStore::default()), None).unwrap();
+    a.set_ring(ring_of(addrs[0], &addrs));
+    a.set_clients_pool(delayed_pool(
+        [
+            (addrs[1].to_string(), (Some(Arc::downgrade(&b)), Duration::ZERO)),
+            (addrs[2].to_string(), (None, Duration::ZERO)),
+        ]
+        .into(),
+    ));
+    let started = tokio::time::Instant::now();
+    let states = a
+        .read_full_state_for_user("user", started + Duration::from_millis(300))
+        .await
+        .expect("replica B answered before the deadline");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(states.len(), 1);
+    let sil = states[0]
+        .parts
+        .iter()
+        .find(|p| p.key == "sil:user")
+        .expect("silences part from replica B");
+    let view = crate::silence::Silences::new(Duration::from_secs(3600));
+    view.merge(&sil.data).unwrap();
+    assert!(view.get(&silence_id).is_some(), "B's silence must be returned");
+    b.stop();
+}
+
+struct ErrRing;
+
+#[async_trait::async_trait]
+impl ShardingRing for ErrRing {
+    fn replication_factor(&self) -> usize {
+        2
+    }
+    fn instance_id(&self) -> String {
+        "test".into()
+    }
+    fn instance_addr(&self) -> String {
+        "127.0.0.1".into()
+    }
+    fn get(&self, _token: u32) -> Result<Vec<RingInstance>, String> {
+        Err("ring unavailable".into())
+    }
+    async fn change_state(&self, _state: RingInstanceState) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_persister_requires_confirmed_ring_position_zero() {
+    type Case = (&'static str, Arc<dyn ShardingRing>, Option<usize>);
+    let cases: Vec<Case> = vec![
+        (
+            "removed from the replica set",
+            ring_of("127.0.0.9", &["127.0.0.1", "127.0.0.2"]),
+            None,
+        ),
+        ("ring lookup error", Arc::new(ErrRing), None),
+        (
+            "confirmed position 1",
+            ring_of("127.0.0.2", &["127.0.0.1", "127.0.0.2"]),
+            Some(1),
+        ),
+        (
+            "confirmed position 0",
+            ring_of("127.0.0.1", &["127.0.0.1", "127.0.0.2"]),
+            Some(0),
+        ),
+    ];
+    for (name, ring, confirmed) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemoryStore::default());
+        let mut config = cfg(temp.path().to_str().unwrap());
+        config.replication_factor = 2;
+        config.persist_interval = Duration::from_millis(20);
+        let am = MultitenantAlertmanager::new(config, store.clone(), None).unwrap();
+        am.set_ring(ring);
+        let fallback = if confirmed == Some(1) { 1 } else { 0 };
+        assert_eq!(am.get_position_for_user("user"), fallback, "{name}: notification fallback changed");
+        assert_eq!(am.confirmed_position_for_user("user"), confirmed, "{name}");
+        let tenant = am
+            .set_config(&AlertConfigDesc {
+                user: "user".into(),
+                raw_config: SIMPLE_ONE.into(),
+                templates: vec![],
+            })
+            .unwrap();
+        wait_settled(&tenant).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            store.get_full_state("user").await.is_ok(),
+            confirmed == Some(0),
+            "{name}"
+        );
+        am.stop();
+    }
 }

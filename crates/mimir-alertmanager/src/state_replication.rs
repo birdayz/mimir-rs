@@ -3,7 +3,7 @@
 //! Ported from github.com/grafana/mimir/pkg/alertmanager/state_replication.go
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -27,6 +27,13 @@ pub const DEFAULT_SETTLE_READ_TIMEOUT: Duration = Duration::from_secs(15);
 pub const OUTBOUND_QUEUE_CAPACITY: usize = 1024;
 /// Go `AlertmanagerClient.RemoteTimeout` default, applied per replicated part.
 pub const DEFAULT_PEER_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+/// Slack past the settle deadline for a replicator to hand back the peer
+/// responses it collected before the deadline.
+const PEER_READ_GRACE: Duration = Duration::from_secs(1);
+/// Bounds of the exponential backoff between full-state resends of a dirty
+/// key that the peers did not accept.
+const DIRTY_RETRY_MIN_BACKOFF: Duration = Duration::from_millis(100);
+const DIRTY_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(10);
 pub const SYNC_FROM_REPLICA: &str = "from-replica";
 pub const SYNC_FROM_STORAGE: &str = "from-storage";
 pub const SYNC_USER_NOT_FOUND: &str = "user-not-found";
@@ -64,9 +71,19 @@ pub trait Replicator: Send + Sync {
         part: &Part,
     ) -> Result<(), ReplicateError>;
     fn position_for_user(&self, user_id: &str) -> usize;
+    /// Position of this instance in the tenant's replica set as confirmed by
+    /// the ring: `None` on a ring lookup error or when this instance is no
+    /// longer one of the tenant's replicas.
+    fn confirmed_position_for_user(&self, user_id: &str) -> Option<usize> {
+        Some(self.position_for_user(user_id))
+    }
+    /// Go `ReadFullStateForUser(ctx)` with `deadline` as the ctx deadline:
+    /// responses that arrived before it are returned even if other replicas
+    /// are still pending.
     async fn read_full_state_for_user(
         &self,
         user_id: &str,
+        deadline: tokio::time::Instant,
     ) -> Result<Vec<FullState>, ReplicateError>;
 }
 
@@ -100,17 +117,28 @@ impl Drop for InitialMergeGuard {
     }
 }
 
+/// A key whose partial updates did not fit the queue. `generation` grows on
+/// every overflow; the key is only clean once the peers accepted a full-state
+/// snapshot taken at its latest generation.
+struct DirtyKey {
+    generation: u64,
+    attempts: u32,
+    retry_at: Option<tokio::time::Instant>,
+}
+
 /// Bounded outbound path shared by the replicated state and its channels.
 /// Local writes made before the initial sync settles are buffered and
 /// replayed once Ready; any part that does not fit is not dropped but marks
-/// its key dirty, and the replication loop then sends that key's full state.
+/// its key dirty, and the replication loop then sends that key's full state
+/// until the peers accept it.
 struct Outbound {
     tx: mpsc::Sender<Envelope>,
     replication_factor: usize,
     ready: AtomicBool,
     shutdown: AtomicBool,
     pending: Mutex<VecDeque<Part>>,
-    dirty: Mutex<BTreeSet<String>>,
+    dirty: Mutex<BTreeMap<String, DirtyKey>>,
+    dirty_generation: AtomicU64,
     dirty_notify: Notify,
     overflowed: AtomicU64,
 }
@@ -125,7 +153,7 @@ impl Outbound {
         }
         let mut pending = self.pending.lock();
         if !self.ready.load(Ordering::SeqCst) {
-            if self.dirty.lock().contains(&part.key) {
+            if self.dirty.lock().contains_key(&part.key) {
                 return;
             }
             if pending.len() >= OUTBOUND_QUEUE_CAPACITY {
@@ -144,7 +172,7 @@ impl Outbound {
             self.tx.try_send(Envelope { part, ack: None })
         {
             self.overflowed.fetch_add(1, Ordering::Relaxed);
-            self.dirty.lock().insert(envelope.part.key);
+            self.mark_dirty(envelope.part.key);
             self.dirty_notify.notify_one();
         }
     }
@@ -152,7 +180,20 @@ impl Outbound {
     fn mark_dirty_locked(&self, pending: &mut VecDeque<Part>, key: String) {
         self.overflowed.fetch_add(1, Ordering::Relaxed);
         pending.retain(|p| p.key != key);
-        self.dirty.lock().insert(key);
+        self.mark_dirty(key);
+    }
+
+    fn mark_dirty(&self, key: String) {
+        let generation = self.dirty_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.dirty
+            .lock()
+            .entry(key)
+            .and_modify(|d| d.generation = generation)
+            .or_insert(DirtyKey {
+                generation,
+                attempts: 0,
+                retry_at: None,
+            });
     }
 
     /// Flip to Ready and replay, in order, every write buffered while settling.
@@ -167,8 +208,47 @@ impl Outbound {
         }
     }
 
-    fn take_dirty(&self) -> BTreeSet<String> {
-        std::mem::take(&mut *self.dirty.lock())
+    /// Dirty keys due for a full-state resend, with the generation the
+    /// snapshot about to be taken covers.
+    fn due_dirty(&self, now: tokio::time::Instant) -> Vec<(String, u64)> {
+        self.dirty
+            .lock()
+            .iter()
+            .filter(|(_, d)| d.retry_at.is_none_or(|at| at <= now))
+            .map(|(key, d)| (key.clone(), d.generation))
+            .collect()
+    }
+
+    fn next_dirty_retry(&self) -> Option<tokio::time::Instant> {
+        self.dirty.lock().values().filter_map(|d| d.retry_at).min()
+    }
+
+    /// Clear `key` only if the peers accepted the snapshot of its latest
+    /// generation; otherwise back off before resending.
+    fn settle_dirty(&self, key: &str, generation: u64, delivered: bool) {
+        let mut dirty = self.dirty.lock();
+        let Some(entry) = dirty.get_mut(key) else {
+            return;
+        };
+        if delivered {
+            if entry.generation == generation {
+                dirty.remove(key);
+            } else {
+                entry.attempts = 0;
+                entry.retry_at = None;
+            }
+            return;
+        }
+        entry.attempts = entry.attempts.saturating_add(1);
+        let backoff = DIRTY_RETRY_MIN_BACKOFF
+            .saturating_mul(1u32 << (entry.attempts - 1).min(16))
+            .min(DIRTY_RETRY_MAX_BACKOFF);
+        entry.retry_at = Some(tokio::time::Instant::now() + backoff);
+    }
+
+    #[cfg(test)]
+    fn is_dirty(&self, key: &str) -> bool {
+        self.dirty.lock().contains_key(key)
     }
 }
 
@@ -302,6 +382,7 @@ pub struct ReplicatedState {
     settle_read_timeout: AtomicU64,
     peer_send_timeout: AtomicU64,
     store_read_timeout: Duration,
+    restore_succeeded: AtomicBool,
     states: Mutex<BTreeMap<String, Arc<dyn ClusterState>>>,
     outbound: Arc<Outbound>,
     rx: Mutex<Option<mpsc::Receiver<Envelope>>>,
@@ -335,6 +416,7 @@ impl ReplicatedState {
             settle_read_timeout: AtomicU64::new(duration_nanos(DEFAULT_SETTLE_READ_TIMEOUT)),
             peer_send_timeout: AtomicU64::new(duration_nanos(DEFAULT_PEER_SEND_TIMEOUT)),
             store_read_timeout: read_timeout,
+            restore_succeeded: AtomicBool::new(false),
             states: Mutex::new(BTreeMap::new()),
             outbound: Arc::new(Outbound {
                 tx,
@@ -342,7 +424,8 @@ impl ReplicatedState {
                 ready: AtomicBool::new(false),
                 shutdown: AtomicBool::new(false),
                 pending: Mutex::new(VecDeque::new()),
-                dirty: Mutex::new(BTreeSet::new()),
+                dirty: Mutex::new(BTreeMap::new()),
+                dirty_generation: AtomicU64::new(0),
                 dirty_notify: Notify::new(),
                 overflowed: AtomicU64::new(0),
             }),
@@ -438,6 +521,58 @@ impl ReplicatedState {
         self.replicator.position_for_user(&self.user_id)
     }
 
+    /// Position used to elect the persisting replica. Unlike `position`
+    /// (the notification fallback), an unconfirmed membership is `None`.
+    pub fn confirmed_position_for_persist(&self) -> Option<usize> {
+        self.replicator.confirmed_position_for_user(&self.user_id)
+    }
+
+    /// Whether the durable snapshot has been read and merged (or confirmed
+    /// absent), so overwriting it cannot lose state.
+    pub fn restore_succeeded(&self) -> bool {
+        self.restore_succeeded.load(Ordering::SeqCst)
+    }
+
+    /// Read and merge the stored snapshot unless that already succeeded.
+    /// Called before the persister's first overwrite.
+    pub async fn ensure_restored(&self) -> Result<(), String> {
+        if self.restore_succeeded() {
+            return Ok(());
+        }
+        match self.read_stored_state().await {
+            Err(crate::alertstore::AlertStoreError::NotFound(_)) => {}
+            Ok(desc) => {
+                if let Some(state) = desc.state {
+                    self.merge_full_states(&[state])?;
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to read state from storage before overwriting it: {e}"
+                ))
+            }
+        }
+        self.restore_succeeded.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn read_stored_state(&self) -> Result<FullStateDesc, crate::alertstore::AlertStoreError> {
+        if self.store_read_timeout.is_zero() {
+            return self.store.get_full_state(&self.user_id).await;
+        }
+        match tokio::time::timeout(
+            self.store_read_timeout,
+            self.store.get_full_state(&self.user_id),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(crate::alertstore::AlertStoreError::ObjectStore(
+                "state read timed out".into(),
+            )),
+        }
+    }
+
     pub fn merge_partial_state(&self, part: &Part) -> Result<(), String> {
         self.metrics
             .partial_merges
@@ -493,12 +628,15 @@ impl ReplicatedState {
         Ok(FullState { parts })
     }
 
-    async fn read_replica_state(&self) -> Result<Vec<FullState>, ReplicateError> {
+    async fn read_replica_state(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<FullState>, ReplicateError> {
         let state = self.runtime.state();
         match state {
             Some(state) => {
                 tokio::select! {
-                    result = state.replicator.read_full_state_for_user(&state.user_id) => result,
+                    result = state.replicator.read_full_state_for_user(&state.user_id, deadline) => result,
                     _ = state.shutdown_notify.notified() => Err(ReplicateError::Message("state replication stopped".into())),
                 }
             }
@@ -510,9 +648,10 @@ impl ReplicatedState {
         self.metrics.initial_sync_total.inc();
         if self.replication_factor > 1 {
             self.metrics.fetch_replica.inc();
-            let read = match tokio::time::timeout(
-                self.settle_read_timeout(),
-                self.read_replica_state(),
+            let deadline = tokio::time::Instant::now() + self.settle_read_timeout();
+            let read = match tokio::time::timeout_at(
+                deadline + PEER_READ_GRACE,
+                self.read_replica_state(deadline),
             )
             .await
             {
@@ -540,38 +679,28 @@ impl ReplicatedState {
             }
         }
 
-        let stored: Result<FullStateDesc, _> = if self.store_read_timeout.is_zero() {
-            self.store.get_full_state(&self.user_id).await
-        } else {
-            match tokio::time::timeout(
-                self.store_read_timeout,
-                self.store.get_full_state(&self.user_id),
-            )
-            .await
-            {
-                Ok(r) => r,
-                Err(_) => Err(crate::alertstore::AlertStoreError::ObjectStore(
-                    "state read timed out".into(),
-                )),
-            }
-        };
-        match stored {
+        match self.read_stored_state().await {
             Err(crate::alertstore::AlertStoreError::NotFound(_)) => {
+                self.restore_succeeded.store(true, Ordering::SeqCst);
                 self.metrics
                     .initial_sync_completed
                     .with_label_values(&[SYNC_USER_NOT_FOUND])
                     .inc();
             }
             Ok(desc) => {
-                if let Some(state) = desc.state {
-                    if self.merge_initial_states(&[state]).is_ok() {
-                        self.metrics
-                            .initial_sync_completed
-                            .with_label_values(&[SYNC_FROM_STORAGE])
-                            .inc();
-                        self.outbound.mark_ready();
-                        return Ok(());
+                match desc.state {
+                    Some(state) => {
+                        if self.merge_initial_states(&[state]).is_ok() {
+                            self.restore_succeeded.store(true, Ordering::SeqCst);
+                            self.metrics
+                                .initial_sync_completed
+                                .with_label_values(&[SYNC_FROM_STORAGE])
+                                .inc();
+                            self.outbound.mark_ready();
+                            return Ok(());
+                        }
                     }
+                    None => self.restore_succeeded.store(true, Ordering::SeqCst),
                 }
                 self.metrics
                     .initial_sync_completed
@@ -642,7 +771,8 @@ impl ReplicatedState {
         }
     }
 
-    async fn replicate(&self, ctx: &ServiceContext, part: &Part) {
+    /// Whether every peer accepted `part`.
+    async fn replicate(&self, ctx: &ServiceContext, part: &Part) -> bool {
         self.metrics
             .replication
             .with_label_values(&[&part.key])
@@ -664,24 +794,42 @@ impl ReplicatedState {
                 .with_label_values(&[&part.key])
                 .inc();
         }
+        matches!(result, Some(Ok(())))
     }
 
-    /// Resend the full state of every key whose partial updates overflowed.
+    /// Resend the full state of every due key whose partial updates
+    /// overflowed; a key stays dirty until the peers accept the snapshot of
+    /// its latest generation.
     async fn replicate_dirty(&self, ctx: &ServiceContext) {
-        for key in self.outbound.take_dirty() {
+        for (key, generation) in self.outbound.due_dirty(tokio::time::Instant::now()) {
             let state = self.states.lock().get(&key).cloned();
-            let Some(state) = state else { continue };
-            let Ok(data) = state.marshal_binary() else {
-                self.metrics
-                    .replication_failed
-                    .with_label_values(&[&key])
-                    .inc();
+            let Some(state) = state else {
+                self.outbound.dirty.lock().remove(&key);
                 continue;
             };
-            self.replicate(ctx, &Part { key, data }).await;
+            let delivered = match state.marshal_binary() {
+                Ok(data) => {
+                    self.replicate(
+                        ctx,
+                        &Part {
+                            key: key.clone(),
+                            data,
+                        },
+                    )
+                    .await
+                }
+                Err(_) => {
+                    self.metrics
+                        .replication_failed
+                        .with_label_values(&[&key])
+                        .inc();
+                    false
+                }
+            };
             if self.is_shutdown() || ctx.is_canceled() {
                 return;
             }
+            self.outbound.settle_dirty(&key, generation, delivered);
         }
     }
 
@@ -691,6 +839,13 @@ impl ReplicatedState {
             None => return,
         };
         loop {
+            let next_retry = self.outbound.next_dirty_retry();
+            let retry_due = async move {
+                match next_retry {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
             let envelope = tokio::select! {
                 biased;
                 _ = ctx.canceled() => break,
@@ -699,6 +854,7 @@ impl ReplicatedState {
                     None => break,
                 },
                 _ = self.outbound.dirty_notify.notified() => None,
+                _ = retry_due => None,
             };
             if self.is_shutdown() {
                 if let Some(ack) = envelope.and_then(|e| e.ack) {
@@ -708,7 +864,7 @@ impl ReplicatedState {
             }
             if let Some(Envelope { part, ack }) = envelope {
                 if self.replication_factor > 1 {
-                    self.replicate(&ctx, &part).await;
+                    let _ = self.replicate(&ctx, &part).await;
                 }
                 if let Some(ack) = ack {
                     let _ = ack.send(());
@@ -782,6 +938,12 @@ impl Service for ReplicatedState {
 impl crate::state_persister::PersistableState for ReplicatedState {
     fn position(&self) -> usize {
         ReplicatedState::position(self)
+    }
+    fn confirmed_position_for_persist(&self) -> Option<usize> {
+        ReplicatedState::confirmed_position_for_persist(self)
+    }
+    async fn ensure_restored(&self) -> Result<(), String> {
+        ReplicatedState::ensure_restored(self).await
     }
     async fn get_full_state(&self) -> Result<FullState, String> {
         ReplicatedState::get_full_state(self)

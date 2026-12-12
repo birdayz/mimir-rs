@@ -358,7 +358,15 @@ impl Silences {
         let mut merged = 0usize;
         let mut inner = self.inner.write();
         for (id, entry) in incoming {
-            if entry.expires_at <= now {
+            // Under retention 0 an expiry (DELETE or replacement) arrives
+            // already past expires_at; it must still supersede an older
+            // local copy, or the peer stays muted.
+            if entry.expires_at <= now
+                && inner.entries.get(&id).is_none_or(|old| {
+                    ts_time(old.silence.updated_at.as_ref())
+                        >= ts_time(entry.silence.updated_at.as_ref())
+                })
+            {
                 continue;
             }
             let replace = inner.entries.get(&id).is_none_or(|old| {

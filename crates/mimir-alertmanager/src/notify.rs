@@ -2588,12 +2588,12 @@ fn smtp_tls_server_name(config: &EmailConfig) -> String {
     }
 }
 
-async fn smtp_starttls<'a, S>(
-    stream: &'a mut S,
+async fn smtp_starttls<S>(
+    mut stream: S,
     rd: &mut Vec<u8>,
     config: &EmailConfig,
     ehlo_response: &str,
-) -> Result<tokio_rustls::client::TlsStream<&'a mut S>>
+) -> Result<tokio_rustls::client::TlsStream<S>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -2608,7 +2608,7 @@ where
             config.smarthost
         )));
     }
-    smtp_cmd(stream, rd, "STARTTLS", 220).await?;
+    smtp_cmd(&mut stream, rd, "STARTTLS", 220).await?;
     // Never let plaintext pipelined after the STARTTLS reply be read as if
     // it came over TLS.
     rd.clear();
@@ -2625,6 +2625,35 @@ where
 
 #[allow(clippy::too_many_arguments)]
 async fn smtp_send_authenticated<S>(
+    mut stream: S,
+    mut rd: Vec<u8>,
+    config: &EmailConfig,
+    from: &str,
+    to: &str,
+    message: &str,
+    hello: &str,
+    encrypted: bool,
+) -> Result<bool>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    smtp_deliver(&mut stream, &mut rd, config, from, to, message, hello, encrypted).await?;
+    // The message is accepted once DATA got its 250: QUIT is best-effort
+    // cleanup detached from the flush deadline, so neither a failing nor a
+    // slow QUIT can make RetryStage resend accepted mail (Alertmanager only
+    // logs a failed `Quit`).
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(
+            SMTP_QUIT_TIMEOUT,
+            smtp_cmd(&mut stream, &mut rd, "QUIT", 221),
+        )
+        .await;
+    });
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn smtp_deliver<S>(
     stream: &mut S,
     rd: &mut Vec<u8>,
     config: &EmailConfig,
@@ -2633,7 +2662,7 @@ async fn smtp_send_authenticated<S>(
     message: &str,
     hello: &str,
     encrypted: bool,
-) -> Result<bool>
+) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -2666,10 +2695,7 @@ where
         .await
         .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
     smtp_expect(smtp_read_reply(stream, rd).await?, 250)?;
-    // The message is accepted: a failing QUIT must not make RetryStage
-    // resend it (Alertmanager only logs a failed `Quit`).
-    let _ = tokio::time::timeout(SMTP_QUIT_TIMEOUT, smtp_cmd(stream, rd, "QUIT", 221)).await;
-    Ok(false)
+    Ok(())
 }
 
 #[async_trait]
@@ -2720,8 +2746,8 @@ impl Notifier for Email {
             })?;
             smtp_expect(smtp_read_reply(&mut tls, &mut rd).await?, 220)?;
             return smtp_send_authenticated(
-                &mut tls,
-                &mut rd,
+                tls,
+                rd,
                 &self.config,
                 &from,
                 &to,
@@ -2734,11 +2760,10 @@ impl Notifier for Email {
         smtp_expect(smtp_read_reply(&mut stream, &mut rd).await?, 220)?;
         let ehlo = smtp_cmd(&mut stream, &mut rd, &format!("EHLO {hello}"), 250).await?;
         if require_tls {
-            let mut tls = smtp_starttls(&mut stream, &mut rd, &self.config, &ehlo).await?;
-            let mut tls_rd = Vec::new();
+            let tls = smtp_starttls(stream, &mut rd, &self.config, &ehlo).await?;
             return smtp_send_authenticated(
-                &mut tls,
-                &mut tls_rd,
+                tls,
+                Vec::new(),
                 &self.config,
                 &from,
                 &to,
@@ -2749,8 +2774,8 @@ impl Notifier for Email {
             .await;
         }
         smtp_send_authenticated(
-            &mut stream,
-            &mut rd,
+            stream,
+            rd,
             &self.config,
             &from,
             &to,
@@ -4039,6 +4064,81 @@ mod tests {
             assert!(seen.contains(&"<body>".to_string()), "{seen:?}");
             assert_eq!(seen.last().map(String::as_str), Some("QUIT"), "{seen:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn smtp_slow_quit_near_flush_deadline_does_not_resend_accepted_mail() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let (rd, mut wr) = socket.into_split();
+                    let mut lines = tokio::io::BufReader::new(rd).lines();
+                    if wr.write_all(b"220 localhost\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut in_data = false;
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if in_data {
+                            if line == "." {
+                                in_data = false;
+                                let _ = tx.send("<body>".into());
+                                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                                if wr.write_all(b"250 queued as 1\r\n").await.is_err() {
+                                    return;
+                                }
+                            }
+                            continue;
+                        }
+                        let _ = tx.send(line.clone());
+                        let reply: &[u8] = match line.as_str() {
+                            "DATA" => {
+                                in_data = true;
+                                b"354 go ahead\r\n"
+                            }
+                            "QUIT" => {
+                                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                                b"221 bye\r\n"
+                            }
+                            _ => b"250 OK\r\n",
+                        };
+                        if wr.write_all(reply).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let email = Email::new(smtp_config(addr));
+        let ctx = NotifyContext::new("group", "email");
+        let started = tokio::time::Instant::now();
+        let deadline = started + std::time::Duration::from_millis(400);
+        let mut attempts = 0;
+        let delivered = loop {
+            attempts += 1;
+            match tokio::time::timeout_at(deadline, email.notify(&ctx, &[alert("A")])).await {
+                Ok(Ok(retry)) => break Ok(retry),
+                Ok(Err(e)) if e.recoverable() && tokio::time::Instant::now() < deadline => {}
+                other => break Err(format!("{other:?}")),
+            }
+        };
+        assert_eq!(delivered, Ok(false), "accepted mail reported as failed");
+        assert_eq!(attempts, 1, "accepted mail must not be resent");
+        assert!(started.elapsed() < std::time::Duration::from_millis(400));
+
+        let mut seen = Vec::new();
+        while let Ok(Some(line)) =
+            tokio::time::timeout(std::time::Duration::from_millis(1500), rx.recv()).await
+        {
+            seen.push(line);
+        }
+        assert_eq!(seen.iter().filter(|l| *l == "<body>").count(), 1, "{seen:?}");
+        assert_eq!(seen.last().map(String::as_str), Some("QUIT"), "{seen:?}");
     }
 
     #[tokio::test]

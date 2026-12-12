@@ -43,6 +43,16 @@ impl PersisterConfig {
 #[async_trait]
 pub trait PersistableState: Send + Sync {
     fn position(&self) -> usize;
+    /// Only a replica confirmed at position 0 persists; `None` (ring error,
+    /// not a replica of the tenant) skips persisting.
+    fn confirmed_position_for_persist(&self) -> Option<usize> {
+        Some(self.position())
+    }
+    /// Must succeed before the stored snapshot may be overwritten: reads and
+    /// merges it when the initial restore did not.
+    async fn ensure_restored(&self) -> Result<(), String> {
+        Ok(())
+    }
     async fn get_full_state(&self) -> Result<FullState, String>;
     async fn wait_ready(&self, ctx: ServiceContext) -> Result<(), ServiceError>;
 }
@@ -103,7 +113,13 @@ impl StatePersister {
                         tokio::select! {
                             _ = ctx.canceled() => return Ok(()),
                             _ = ticker.tick() => {
-                                let _ = persist_once(state.clone(), store.clone(), &user, total.clone(), failed.clone(), DEFAULT_PERSIST_TIMEOUT).await;
+                                // Stopping drops an in-flight persist, aborting its PUT,
+                                // so nothing is written once the service terminated.
+                                tokio::select! {
+                                    biased;
+                                    _ = ctx.canceled() => return Ok(()),
+                                    _ = persist_once(state.clone(), store.clone(), &user, total.clone(), failed.clone(), DEFAULT_PERSIST_TIMEOUT) => {}
+                                }
                             }
                         }
                     }
@@ -147,11 +163,14 @@ async fn persist_once(
     failed: prometheus::IntCounter,
     timeout: Duration,
 ) -> Result<(), String> {
-    if state.position() != 0 {
+    if state.confirmed_position_for_persist() != Some(0) {
         return Ok(());
     }
     total.inc();
     let result = async {
+        tokio::time::timeout(timeout, state.ensure_restored())
+            .await
+            .map_err(|_| "reading stored state before persisting timed out".to_string())??;
         let fs = state.get_full_state().await?;
         let desc = FullStateDesc { state: Some(fs) };
         tokio::time::timeout(timeout, store.set_full_state(user, &desc))
