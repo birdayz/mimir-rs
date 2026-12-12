@@ -42,6 +42,8 @@ struct ReadStateResult {
     blocking: bool,
 }
 
+type OnSend = Arc<dyn Fn(&Part) + Send + Sync>;
+
 #[derive(Default)]
 struct FakeReplicator {
     results: Mutex<BTreeMap<String, Part>>,
@@ -51,6 +53,7 @@ struct FakeReplicator {
     fail_replication: Mutex<bool>,
     max_part_size: Mutex<Option<usize>>,
     delivered: Mutex<Vec<Part>>,
+    on_send: Mutex<Option<OnSend>>,
 }
 
 #[async_trait]
@@ -64,6 +67,10 @@ impl Replicator for FakeReplicator {
             .lock()
             .insert(user_id.to_string(), part.clone());
         self.sent.lock().push(part.clone());
+        let on_send = self.on_send.lock().clone();
+        if let Some(on_send) = on_send {
+            on_send(part);
+        }
         if *self.block_replication.lock() {
             std::future::pending::<()>().await;
         }
@@ -1183,5 +1190,176 @@ async fn test_overflowed_expiry_is_delivered_when_peer_rejects_oversized_snapsho
         "the rejected snapshot keeps the key dirty"
     );
     assert_eq!(peer.count_state(SilenceState::Active), 1, "only the bulky silence stays active");
+    stop(&state).await.unwrap();
+}
+
+/// A state whose partial updates no snapshot carries, like silence expiries.
+#[derive(Default)]
+struct UncoveredState {
+    binary: Vec<u8>,
+}
+
+impl ClusterState for UncoveredState {
+    fn marshal_binary(&self) -> Result<Vec<u8>, String> {
+        Ok(self.binary.clone())
+    }
+    fn merge(&self, _data: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+    fn covered_by_snapshot(&self, _part: &[u8]) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn test_tenant_states_are_dropped_after_replication_teardown() {
+    use crate::silence::Silences;
+    let registry = prometheus::Registry::new();
+    let fake_replicator = replicator();
+    let state = new_state(TEST_USER, 3, fake_replicator.clone(), store(), &registry);
+    let silences = Arc::new(Silences::new(Duration::from_secs(3600)));
+    let channel = state.add_state("sil:user-1".into(), silences.clone());
+    silences.set_broadcast(Arc::new(move |b: &[u8]| channel.broadcast(b.to_vec())));
+    start(&state).await.unwrap();
+    silences.set(test_silence("Muted")).unwrap();
+    wait_for("the create to reach the peer", || {
+        fake_replicator
+            .delivered
+            .lock()
+            .iter()
+            .any(|p| p.key == "sil:user-1")
+    })
+    .await;
+    stop(&state).await.unwrap();
+
+    let weak_silences = Arc::downgrade(&silences);
+    let weak_state = Arc::downgrade(&state);
+    drop(silences);
+    drop(state);
+    assert!(
+        weak_state.upgrade().is_none(),
+        "the replicated state must be dropped"
+    );
+    assert!(
+        weak_silences.upgrade().is_none(),
+        "the silences must not outlive their tenant's replication"
+    );
+}
+
+#[tokio::test]
+async fn test_held_overflow_is_bounded_under_sustained_flood() {
+    let registry = prometheus::Registry::new();
+    let fake_replicator = replicator();
+    *fake_replicator.block_replication.lock() = true;
+    let state = new_state(TEST_USER, 3, fake_replicator.clone(), store(), &registry);
+    let channel = state.add_state("sil:user-1".into(), Arc::new(UncoveredState::default()));
+    state.set_peer_send_timeout(Duration::from_secs(30));
+    start(&state).await.unwrap();
+    state.broadcast("nfl:user-1".into(), b"stalled".to_vec());
+    wait_for("the loop to be stuck on a stalled peer", || {
+        !fake_replicator.sent.lock().is_empty()
+    })
+    .await;
+    for _ in 0..OUTBOUND_QUEUE_CAPACITY {
+        state.broadcast("nfl:user-1".into(), b"filler".to_vec());
+    }
+    assert_eq!(state.outbound.tx.capacity(), 0, "the queue must be full");
+
+    let flood = HELD_QUEUE_CAPACITY + 100;
+    for i in 0..flood {
+        channel.broadcast(format!("expiry-{i}").into_bytes());
+        assert!(state.outbound.held.lock().len() <= HELD_QUEUE_CAPACITY);
+    }
+    {
+        let held = state.outbound.held.lock();
+        assert_eq!(held.len(), HELD_QUEUE_CAPACITY);
+        assert_eq!(
+            held.front().unwrap().0.data,
+            format!("expiry-{}", flood - HELD_QUEUE_CAPACITY).into_bytes()
+        );
+        assert_eq!(
+            held.back().unwrap().0.data,
+            format!("expiry-{}", flood - 1).into_bytes()
+        );
+    }
+    assert!(
+        state.outbound.is_dirty("sil:user-1"),
+        "evicted parts fall back to the snapshot"
+    );
+    stop(&state).await.unwrap();
+    assert!(
+        state.outbound.held.lock().is_empty(),
+        "teardown releases held parts"
+    );
+}
+
+#[tokio::test]
+async fn test_sustained_held_overflow_does_not_starve_queued_updates_or_snapshots() {
+    let registry = prometheus::Registry::new();
+    let fake_replicator = replicator();
+    *fake_replicator.block_replication.lock() = true;
+    let state = new_state(TEST_USER, 3, fake_replicator.clone(), store(), &registry);
+    state.add_state("sil:user-1".into(), Arc::new(UncoveredState::default()));
+    state.add_state("nfl:user-1".into(), Arc::new(FakeState::default()));
+    state.add_state(
+        "snap:user-1".into(),
+        Arc::new(FakeState {
+            binary: b"SNAPSHOT".to_vec(),
+            ..Default::default()
+        }),
+    );
+    state.set_peer_send_timeout(Duration::from_millis(200));
+    start(&state).await.unwrap();
+    state.broadcast("nfl:user-1".into(), b"stalled".to_vec());
+    wait_for("the loop to be stuck on a stalled peer", || {
+        !fake_replicator.sent.lock().is_empty()
+    })
+    .await;
+    for i in 0..HELD_QUEUE_CAPACITY {
+        state
+            .outbound
+            .hold(part("sil:user-1", format!("expiry-{i}").as_bytes()), 0);
+    }
+    for i in 0..32 {
+        state.broadcast("nfl:user-1".into(), format!("update-{i}").into_bytes());
+    }
+    state.broadcast("nfl:user-1".into(), b"marker".to_vec());
+    state.mark_dirty_for_test("snap:user-1");
+
+    let outbound = state.outbound.clone();
+    let next = Arc::new(std::sync::atomic::AtomicUsize::new(HELD_QUEUE_CAPACITY));
+    *fake_replicator.on_send.lock() = Some(Arc::new(move |p: &Part| {
+        if p.key == "sil:user-1" {
+            let i = next.fetch_add(1, Ordering::SeqCst);
+            outbound.hold(part("sil:user-1", format!("expiry-{i}").as_bytes()), 0);
+            assert!(outbound.held.lock().len() <= HELD_QUEUE_CAPACITY);
+        }
+    }));
+    *fake_replicator.block_replication.lock() = false;
+
+    wait_for(
+        "queued updates to be delivered under sustained overflow",
+        || {
+            fake_replicator
+                .delivered
+                .lock()
+                .contains(&part("nfl:user-1", b"marker"))
+        },
+    )
+    .await;
+    wait_for(
+        "the dirty snapshot to be delivered under sustained overflow",
+        || !state.outbound.is_dirty("snap:user-1"),
+    )
+    .await;
+    assert!(fake_replicator
+        .delivered
+        .lock()
+        .contains(&part("snap:user-1", b"SNAPSHOT")));
+    assert!(
+        !state.outbound.held.lock().is_empty(),
+        "the overflow must still be sustained"
+    );
+    *fake_replicator.on_send.lock() = None;
     stop(&state).await.unwrap();
 }

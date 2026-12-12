@@ -25,6 +25,12 @@ pub const DEFAULT_SETTLE_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Capacity of the outbound partial-state queue and of the pre-settle replay
 /// buffer. Overflowing keys are resent as one full-state part instead.
 pub const OUTBOUND_QUEUE_CAPACITY: usize = 1024;
+/// Bound on overflowed parts kept for individual delivery. Past it the
+/// oldest is evicted; its key is dirty, so the snapshot still carries it.
+pub const HELD_QUEUE_CAPACITY: usize = OUTBOUND_QUEUE_CAPACITY;
+/// Held parts sent per loop pass, so queued updates and dirty snapshots
+/// keep making progress while overflow continues.
+const MAX_HELD_PER_PASS: usize = 16;
 /// Go `AlertmanagerClient.RemoteTimeout` default, applied per replicated part.
 pub const DEFAULT_PEER_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 /// Slack past the settle deadline for a replicator to hand back the peer
@@ -160,10 +166,12 @@ struct Outbound {
     superseded: Mutex<BTreeMap<String, u64>>,
     /// Classifies each key's parts. Separate from `ReplicatedState::states`,
     /// which is held across `merge` and so across this path's broadcasts.
-    states: Mutex<BTreeMap<String, Arc<dyn ClusterState>>>,
+    /// Weak: each state owns a channel, and so this `Outbound`.
+    states: Mutex<BTreeMap<String, Weak<dyn ClusterState>>>,
     /// Overflowed parts no snapshot carries (silence expiries), kept for
     /// individual delivery: a rejected snapshot must not lose them. Holds at
-    /// most one copy of each distinct part.
+    /// most one copy of each distinct part and at most
+    /// `HELD_QUEUE_CAPACITY` parts.
     held: Mutex<VecDeque<(Part, u64)>>,
 }
 
@@ -230,7 +238,7 @@ impl Outbound {
     /// Whether `part` must reach the peers on its own because no snapshot
     /// carries it.
     fn must_deliver(&self, part: &Part) -> bool {
-        let state = self.states.lock().get(&part.key).cloned();
+        let state = self.states.lock().get(&part.key).and_then(Weak::upgrade);
         state.is_some_and(|s| !s.covered_by_snapshot(&part.data))
     }
 
@@ -242,9 +250,13 @@ impl Outbound {
 
     fn hold(&self, part: Part, seq: u64) {
         let mut held = self.held.lock();
-        if !held.iter().any(|(p, _)| *p == part) {
-            held.push_back((part, seq));
+        if held.iter().any(|(p, _)| *p == part) {
+            return;
         }
+        if held.len() >= HELD_QUEUE_CAPACITY {
+            held.pop_front();
+        }
+        held.push_back((part, seq));
     }
 
     fn mark_dirty(&self, key: String) {
@@ -568,7 +580,10 @@ impl ReplicatedState {
     }
 
     pub fn add_state(&self, key: String, state: Arc<dyn ClusterState>) -> Arc<dyn StateChannel> {
-        self.outbound.states.lock().insert(key.clone(), state.clone());
+        self.outbound
+            .states
+            .lock()
+            .insert(key.clone(), Arc::downgrade(&state));
         self.states.lock().insert(key.clone(), state);
         self.metrics.partial_merges.with_label_values(&[&key]);
         self.metrics.partial_failed.with_label_values(&[&key]);
@@ -829,6 +844,8 @@ impl ReplicatedState {
         if self.outbound.shutdown.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.outbound.states.lock().clear();
+        self.outbound.held.lock().clear();
         self.shutdown_notify.notify_waiters();
         self.outbound.dirty_notify.notify_one();
         let _ = self.outbound.tx.try_send(Envelope {
@@ -897,10 +914,12 @@ impl ReplicatedState {
         matches!(result, Some(Ok(())))
     }
 
-    /// Deliver every overflowed part that no snapshot carries, ahead of the
-    /// dirty keys' snapshots, which a peer may reject as oversized.
+    /// Deliver up to `MAX_HELD_PER_PASS` overflowed parts that no snapshot
+    /// carries, ahead of the dirty keys' snapshots, which a peer may reject
+    /// as oversized. Producers can refill `held` during each send, so the
+    /// rest waits for the next pass.
     async fn replicate_held(&self, ctx: &ServiceContext) {
-        loop {
+        for _ in 0..MAX_HELD_PER_PASS {
             if self.is_shutdown() || ctx.is_canceled() {
                 return;
             }
@@ -910,6 +929,10 @@ impl ReplicatedState {
             if !self.superseded(&part, seq) {
                 let _ = self.replicate(ctx, &part).await;
             }
+        }
+        if !self.outbound.held.lock().is_empty() {
+            self.outbound.dirty_notify.notify_one();
+            tokio::task::yield_now().await;
         }
     }
 
