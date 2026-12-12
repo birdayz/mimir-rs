@@ -267,6 +267,7 @@ impl Log {
     pub fn merge(&self, bytes: &[u8]) -> Result<()> {
         let incoming = decode_state(bytes)?;
         let now = Utc::now();
+        let mut merged = 0usize;
         let mut inner = self.inner.write();
         for (key, entry) in incoming {
             if ts_time(entry.expires_at.as_ref()).is_some_and(|t| t <= now) {
@@ -278,10 +279,18 @@ impl Log {
             });
             if newer {
                 inner.insert(key, entry);
+                merged += 1;
             }
         }
         drop(inner);
-        (self.broadcast.read())(bytes);
+        // Go only re-gossips entries it did not know yet, and never
+        // oversized messages (they already reached every peer).
+        if !oversized_message(bytes) {
+            let broadcast = self.broadcast.read().clone();
+            for _ in 0..merged {
+                broadcast(bytes);
+            }
+        }
         Ok(())
     }
     pub fn len(&self) -> usize {
@@ -291,6 +300,14 @@ impl Log {
         self.len() == 0
     }
 }
+/// Go `cluster.MaxGossipPacketSize`.
+pub const MAX_GOSSIP_PACKET_SIZE: usize = 1400;
+
+/// Go `cluster.OversizedMessage`.
+pub fn oversized_message(b: &[u8]) -> bool {
+    b.len() > MAX_GOSSIP_PACKET_SIZE / 2
+}
+
 fn decode_state<R: Read>(mut r: R) -> Result<BTreeMap<String, MeshEntry>> {
     let mut b = Vec::new();
     r.read_to_end(&mut b)?;

@@ -73,8 +73,14 @@ impl GrpcClientConfig {
 #[async_trait]
 pub trait AlertmanagerClient: Send + Sync {
     async fn handle_request(&self, req: &HttpRequest) -> Result<HttpResponse, String>;
-    async fn update_state(&self, part: &Part) -> Result<UpdateStateResponse, String>;
-    async fn read_state(&self, req: &ReadStateRequest) -> Result<ReadStateResponse, String>;
+    /// `UpdateState` RPC, with `user` injected as the org ID.
+    async fn update_state(&self, user: &str, part: &Part) -> Result<UpdateStateResponse, String>;
+    /// `ReadState` RPC, with `user` injected as the org ID.
+    async fn read_state(
+        &self,
+        user: &str,
+        req: &ReadStateRequest,
+    ) -> Result<ReadStateResponse, String>;
     fn remote_address(&self) -> &str;
     fn close(&self) -> Result<(), String> {
         Ok(())

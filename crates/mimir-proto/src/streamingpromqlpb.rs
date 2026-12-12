@@ -598,16 +598,18 @@ pub mod core {
         pub all_matchers: Vec<crate::streamingpromqlpb::core::LabelMatcher>,
     }
 
+    /// `timestamp` is a nullable gogoproto stdtime field (`*time.Time`):
+    /// omitted on the wire means `None`, never Go's year-1 zero time.
     #[derive(Clone, PartialEq)]
     pub struct SubqueryDetails {
-        pub timestamp: crate::well_known::GoTimestamp,
+        pub timestamp: Option<crate::well_known::GoTimestamp>,
         pub offset: crate::well_known::GoDuration,
         pub range: crate::well_known::GoDuration,
         pub step: crate::well_known::GoDuration,
         pub expression_position: crate::streamingpromqlpb::core::PositionRange,
     }
     crate::go_stdtime_message!(SubqueryDetails {
-        timestamp: timestamp = 1,
+        timestamp: opt = 1,
         offset: msg = 2,
         range: msg = 3,
         step: msg = 4,

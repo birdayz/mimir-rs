@@ -405,6 +405,39 @@ mod tests {
     }
 
     #[test]
+    fn subquery_details_timestamp_is_nullable() {
+        use crate::streamingpromqlpb::core::SubqueryDetails;
+        let omitted = SubqueryDetails {
+            offset: crate::well_known::GoDuration::default(),
+            ..Default::default()
+        };
+        assert_eq!(omitted.timestamp, None);
+        let wire = omitted.encode_to_vec();
+        assert!(
+            !wire.starts_with(&[0x0a]),
+            "omitted timestamp must not be written: {wire:?}"
+        );
+        let decoded = SubqueryDetails::decode(wire.as_slice()).unwrap();
+        assert_eq!(decoded.timestamp, None);
+        assert_eq!(decoded.encode_to_vec(), wire);
+
+        let decoded = SubqueryDetails::decode(&[][..]).unwrap();
+        assert_eq!(decoded.timestamp, None, "missing field must not become year 1");
+
+        let epoch = SubqueryDetails::decode(&[0x0a, 0x00][..]).unwrap();
+        assert_eq!(epoch.timestamp, Some(GoTimestamp::UNIX_EPOCH));
+        let at = SubqueryDetails {
+            timestamp: Some(GoTimestamp::from_unix_seconds(1_700_000_000, 5)),
+            ..Default::default()
+        };
+        let back = SubqueryDetails::decode(at.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(back.timestamp, at.timestamp);
+
+        let alert = crate::rulerpb::AlertStateDesc::decode(&[][..]).unwrap();
+        assert!(alert.active_at.is_go_zero(), "ruler stdtime stays non-nullable");
+    }
+
+    #[test]
     fn resolved_at_can_use_explicit_go_zero_time() {
         let alert = crate::rulerpb::AlertStateDesc {
             resolved_at: GoTimestamp::GO_ZERO,

@@ -564,6 +564,86 @@ fn escape_label_value(v: &str) -> String {
         .replace('\n', "\\n")
 }
 
+/// Tokio runtime owned by the Alertmanager service. Dispatch workers and
+/// state replication always run here, so they start even when the tenant is
+/// initialised from synchronous code and can be joined from any thread.
+pub struct ServiceRuntime {
+    runtime: Option<tokio::runtime::Runtime>,
+    handle: tokio::runtime::Handle,
+}
+
+impl ServiceRuntime {
+    pub fn new() -> Arc<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("alertmanager-service")
+            .enable_all()
+            .build()
+            .expect("build alertmanager service runtime");
+        let handle = runtime.handle().clone();
+        Arc::new(Self {
+            runtime: Some(runtime),
+            handle,
+        })
+    }
+
+    pub fn handle(&self) -> &tokio::runtime::Handle {
+        &self.handle
+    }
+}
+
+impl Drop for ServiceRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// Cluster peer used by the notification pipeline (Go `notify.Peer`):
+/// `GossipSettleStage` waits for `ready`, `WaitStage` waits
+/// `position * peer_timeout` before deduplicating.
+pub trait ClusterPeer: Send + Sync {
+    fn position(&self) -> usize;
+    fn ready(&self) -> bool;
+}
+
+/// Go `notify.MinTimeout`.
+pub const MIN_FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// cenkalti/backoff/v5 `ExponentialBackOff` defaults, as used by Go's
+/// `notify.RetryStage`.
+struct ExponentialBackoff {
+    current: Duration,
+}
+
+impl ExponentialBackoff {
+    const INITIAL: Duration = Duration::from_millis(500);
+    const MULTIPLIER: f64 = 1.5;
+    const RANDOMIZATION: f64 = 0.5;
+    const MAX: Duration = Duration::from_secs(60);
+
+    fn new() -> Self {
+        Self {
+            current: Self::INITIAL,
+        }
+    }
+
+    fn next_backoff(&mut self) -> Duration {
+        let current = self.current.as_secs_f64();
+        let delta = Self::RANDOMIZATION * current;
+        let min = current - delta;
+        let max = current + delta;
+        let next = min + rand::random::<f64>() * (max - min);
+        self.current = if current >= Self::MAX.as_secs_f64() / Self::MULTIPLIER {
+            Self::MAX
+        } else {
+            Duration::from_secs_f64(current * Self::MULTIPLIER)
+        };
+        Duration::from_secs_f64(next)
+    }
+}
+
 pub struct DispatchWorker {
     dispatcher: Arc<Dispatcher>,
     alerts: Arc<dyn crate::provider::AlertProvider>,
@@ -575,8 +655,14 @@ pub struct DispatchWorker {
     inhibitor: Arc<crate::inhibit::Inhibitor>,
     intervener: crate::timeinterval::Intervener,
     notification_log: Arc<parking_lot::RwLock<crate::nflog::Log>>,
+    peer: Option<Arc<dyn ClusterPeer>>,
+    peer_timeout: Duration,
     stopped: Arc<AtomicBool>,
-    done: Arc<tokio::sync::Notify>,
+    cancel: Arc<tokio::sync::Notify>,
+    in_flight: parking_lot::Mutex<BTreeMap<String, tokio::task::JoinHandle<()>>>,
+    main: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    done: parking_lot::Mutex<bool>,
+    done_cv: parking_lot::Condvar,
 }
 impl DispatchWorker {
     #[allow(clippy::too_many_arguments)]
@@ -603,37 +689,104 @@ impl DispatchWorker {
             inhibitor,
             intervener,
             notification_log,
+            peer: None,
+            peer_timeout: Duration::ZERO,
             stopped: Arc::new(AtomicBool::new(false)),
-            done: Arc::new(tokio::sync::Notify::new()),
+            cancel: Arc::new(tokio::sync::Notify::new()),
+            in_flight: parking_lot::Mutex::new(BTreeMap::new()),
+            main: parking_lot::Mutex::new(None),
+            done: parking_lot::Mutex::new(false),
+            done_cv: parking_lot::Condvar::new(),
         }
     }
 
-    pub fn start(self: &Arc<Self>) {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            self.stopped.store(true, Ordering::SeqCst);
-            return;
-        };
-        let this = self.clone();
-        handle.spawn(async move { this.run().await });
+    pub fn with_peer(mut self, peer: Arc<dyn ClusterPeer>, peer_timeout: Duration) -> Self {
+        self.peer = Some(peer);
+        self.peer_timeout = peer_timeout;
+        self
     }
 
+    /// Go `clusterWait`: one peer timeout per replica ahead of us.
+    fn cluster_wait(&self) -> Duration {
+        self.peer
+            .as_ref()
+            .map(|p| self.peer_timeout.saturating_mul(p.position() as u32))
+            .unwrap_or_default()
+    }
+
+    /// Spawn the dispatch loop on `handle`. A stopped worker never starts.
+    pub fn start_on(self: &Arc<Self>, handle: &tokio::runtime::Handle) {
+        let mut main = self.main.lock();
+        if self.stopped.load(Ordering::SeqCst) || main.is_some() {
+            return;
+        }
+        let this = self.clone();
+        *main = Some(handle.spawn(async move { this.run().await }));
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.main
+            .lock()
+            .as_ref()
+            .is_some_and(|main| !main.is_finished())
+    }
+
+    pub fn in_flight_groups(&self) -> usize {
+        self.in_flight
+            .lock()
+            .values()
+            .filter(|task| !task.is_finished())
+            .count()
+    }
+
+    /// Cancel the loop and every in-flight group flush.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.dispatcher.stop();
-        self.done.notify_waiters();
+        self.cancel.notify_waiters();
+        for task in self.in_flight.lock().values() {
+            task.abort();
+        }
+        if self.main.lock().is_none() {
+            self.mark_done();
+        }
     }
 
+    /// Block until the loop task, and with it every group task it drained,
+    /// has completed (a join on the task handle).
     pub fn wait_stopped(&self) {
+        let mut done = self.done.lock();
+        loop {
+            if self
+                .main
+                .lock()
+                .as_ref()
+                .is_none_or(|main| main.is_finished())
+            {
+                return;
+            }
+            let wait = if *done {
+                Duration::from_millis(1)
+            } else {
+                Duration::from_millis(20)
+            };
+            self.done_cv.wait_for(&mut done, wait);
+        }
+    }
+
+    fn mark_done(&self) {
+        *self.done.lock() = true;
+        self.done_cv.notify_all();
+    }
+
+    async fn cancelled(&self) {
+        let notified = self.cancel.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.stopped.load(Ordering::SeqCst) {
             return;
         }
-        let notified = self.done.notified();
-        if self.stopped.load(Ordering::SeqCst) {
-            return;
-        }
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(notified);
-        });
+        notified.await;
     }
 
     async fn run(self: Arc<Self>) {
@@ -647,10 +800,24 @@ impl DispatchWorker {
             tokio::select! {
                 _ = interval.tick() => {}
                 _ = changed.notified() => {}
+                _ = self.cancelled() => break,
             }
             self.tick().await;
         }
-        self.done.notify_waiters();
+        self.drain_in_flight(true).await;
+        self.mark_done();
+    }
+
+    async fn drain_in_flight(&self, abort: bool) {
+        let tasks: Vec<_> = std::mem::take(&mut *self.in_flight.lock())
+            .into_values()
+            .collect();
+        for task in tasks {
+            if abort {
+                task.abort();
+            }
+            let _ = task.await;
+        }
     }
 
     async fn tick(self: &Arc<Self>) {
@@ -670,50 +837,137 @@ impl DispatchWorker {
             self.inhibitor.process_alert(a.clone());
         }
         let groups = self.dispatcher.due_groups(now);
-        let mut tasks = Vec::new();
+        let mut in_flight = self.in_flight.lock();
+        in_flight.retain(|_, task| !task.is_finished());
         for group in groups {
             if self.stopped.load(Ordering::SeqCst) {
                 break;
+            }
+            if in_flight.contains_key(&group.storage_key) {
+                continue;
             }
             let route = self
                 .dispatcher
                 .route_by_index_public(group.route_id.parse().unwrap_or(0))
                 .unwrap_or(&self.dispatcher.route);
-            let timeout = route
-                .opts
-                .group_interval
-                .max(Duration::from_secs(10));
             let group_interval = route.opts.group_interval;
+            let timeout = group_interval.max(MIN_FLUSH_TIMEOUT) + self.cluster_wait();
             let worker = Arc::clone(self);
-            tasks.push(tokio::spawn(async move {
-                let succeeded = tokio::time::timeout(
-                    timeout,
-                    worker.clone().dispatch_group(group.clone(), now),
-                )
-                .await
-                .unwrap_or_default();
-                if succeeded {
-                    worker.dispatcher.mark_notified(&group.storage_key, now);
+            let key = group.storage_key.clone();
+            let task = tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + timeout;
+                let storage_key = group.storage_key.clone();
+                let flushed = tokio::select! {
+                    flushed = tokio::time::timeout_at(
+                        deadline,
+                        worker.dispatch_group(group, now, deadline),
+                    ) => flushed.unwrap_or(false),
+                    _ = worker.cancelled() => return,
+                };
+                if worker.stopped.load(Ordering::SeqCst) {
+                    return;
+                }
+                if flushed {
+                    worker.dispatcher.mark_notified(&storage_key, now);
                 } else {
                     worker
                         .dispatcher
-                        .mark_failed(&group.storage_key, now, group_interval);
+                        .mark_failed(&storage_key, now, group_interval);
                 }
-            }));
+            });
+            in_flight.insert(key, task);
         }
-        for task in tasks {
-            let _ = task.await;
-        }
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub async fn run_once(self: &Arc<Self>) {
-        self.tick().await;
     }
 
+    /// Run one dispatch tick and wait for the group flushes it started.
+    pub async fn run_once(self: &Arc<Self>) {
+        self.tick().await;
+        self.drain_in_flight(false).await;
+    }
+
+    /// Go `RetryStage`: retry recoverable errors with exponential backoff
+    /// until success, an unrecoverable error or the flush deadline.
+    async fn notify_with_retry(
+        &self,
+        integration: &crate::notify::Integration,
+        ctx: &crate::notify::NotifyContext,
+        alerts: &[Alert],
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<(), String> {
+        let mut backoff = ExponentialBackoff::new();
+        let mut attempts = 0usize;
+        let mut last_err: Option<String> = None;
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "{}/{integration:?}: notify retry canceled after {attempts} attempts: {}",
+                    integration.receiver,
+                    last_err.unwrap_or_else(|| "context deadline exceeded".into())
+                ));
+            }
+            let attempt =
+                tokio::time::timeout_at(deadline, integration.notify(ctx, alerts)).await;
+            attempts += 1;
+            match attempt {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(err)) if !err.recoverable() => {
+                    return Err(format!(
+                        "{}/{integration:?}: notify retry canceled due to unrecoverable error after {attempts} attempts: {err}",
+                        integration.receiver
+                    ));
+                }
+                Ok(Err(err)) => last_err = Some(err.to_string()),
+                Err(_) => {
+                    return Err(format!(
+                        "{}/{integration:?}: notify retry canceled after {attempts} attempts: {}",
+                        integration.receiver,
+                        last_err.unwrap_or_else(|| "context deadline exceeded".into())
+                    ));
+                }
+            }
+            let wake = tokio::time::Instant::now() + backoff.next_backoff();
+            tokio::time::sleep_until(wake.min(deadline)).await;
+        }
+    }
+
+    /// Go `GossipSettleStage`: wait until the peer has settled.
+    async fn wait_settled(&self, deadline: tokio::time::Instant) -> bool {
+        let Some(peer) = &self.peer else {
+            return true;
+        };
+        while !peer.ready() {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        true
+    }
+
+    /// Flush one aggregation group. Only alerts from this exact snapshot are
+    /// retired on success, so resolutions or re-fires stored while the flush
+    /// was in flight are kept for the next flush (Go `DeleteIfNotModified`).
     pub(crate) async fn dispatch_group(
         self: &Arc<Self>,
         group: AlertGroup,
         now: DateTime<Utc>,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        let snapshot = group.alerts.clone();
+        let succeeded = self.flush_group(&group, now, deadline).await;
+        if succeeded {
+            self.dispatcher.mark_notified(&group.storage_key, now);
+            self.dispatcher
+                .acknowledge_delivered_snapshot(&group.storage_key, &snapshot, now);
+        }
+        succeeded
+    }
+
+    async fn flush_group(
+        self: &Arc<Self>,
+        group: &AlertGroup,
+        now: DateTime<Utc>,
+        deadline: tokio::time::Instant,
     ) -> bool {
         let route_receiver = group.receiver.clone();
         let route = self
@@ -721,6 +975,9 @@ impl DispatchWorker {
             .route_by_index_public(group.route_id.parse().unwrap_or(0))
             .unwrap_or(&self.dispatcher.route);
         let route_intervals = &route.opts;
+        if !self.wait_settled(deadline).await {
+            return false;
+        }
         let mut notifications = Vec::new();
         for alert in &group.alerts {
             let sil = self.silencer.mutes_at(&alert.labels, now);
@@ -733,8 +990,6 @@ impl DispatchWorker {
             notifications.push(alert.clone());
         }
         if notifications.is_empty() {
-            self.dispatcher.mark_notified(&group.storage_key, now);
-            self.dispatcher.acknowledge_resolved(&group.storage_key, now);
             return true;
         }
         let mut ctx =
@@ -762,14 +1017,20 @@ impl DispatchWorker {
             return true;
         }
         let Some(integrations) = self.integrations.get(&route_receiver) else {
-            return true;
+            return false;
         };
         if integrations.is_empty() {
-            self.dispatcher.mark_notified(&group.storage_key, now);
-            self.dispatcher.acknowledge_resolved(&group.storage_key, now);
             return true;
         }
-        let delivered = notifications.clone();
+        let wait = self.cluster_wait();
+        if !wait.is_zero() {
+            let wake = tokio::time::Instant::now() + wait;
+            if wake >= deadline {
+                tokio::time::sleep_until(deadline).await;
+                return false;
+            }
+            tokio::time::sleep_until(wake).await;
+        }
         let (firing, resolved) = crate::notify::resolved_alerts(&notifications, now);
         let mut pending = Vec::new();
         for integration in integrations.iter() {
@@ -805,49 +1066,44 @@ impl DispatchWorker {
             pending.push((integration, receiver));
         }
         if pending.is_empty() {
-            self.dispatcher.mark_notified(&group.storage_key, now);
-            self.dispatcher.acknowledge_resolved(&group.storage_key, now);
             return true;
         }
-        let mut all_succeeded = true;
-        for (integration, receiver) in pending {
-            let deliveries = if integration.send_resolved {
-                notifications.clone()
-            } else {
-                notifications
-                    .iter()
-                    .filter(|a| !a.resolved_at(now))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            };
-            let result = crate::notify::fanout(
-                std::slice::from_ref(integration),
-                &ctx,
-                &deliveries,
-            )
-            .await;
-            match result {
-                Ok(_) => {
+        let ctx = &ctx;
+        let notifications = &notifications;
+        let firing = &firing;
+        let resolved = &resolved;
+        let group_key = &group.group_key;
+        let repeat_interval = route.opts.repeat_interval;
+        let results = futures::future::join_all(pending.into_iter().map(
+            |(integration, receiver)| async move {
+                let deliveries = if integration.send_resolved {
+                    notifications.clone()
+                } else {
+                    notifications
+                        .iter()
+                        .filter(|a| !a.resolved_at(now))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
+                let result = self
+                    .notify_with_retry(integration, ctx, &deliveries, deadline)
+                    .await;
+                if result.is_ok() {
                     let _ = self.notification_log.read().log_at(
                         receiver,
-                        group.group_key.clone(),
+                        group_key.clone(),
                         firing.clone(),
                         resolved.clone(),
                         None,
-                        route.opts.repeat_interval.saturating_mul(2),
+                        repeat_interval.saturating_mul(2),
                         now,
                     );
                 }
-                Err(_) => all_succeeded = false,
-            }
-        }
-        if !all_succeeded {
-            return false;
-        }
-        self.dispatcher.mark_notified(&group.storage_key, now);
-        self.dispatcher
-            .acknowledge_delivered_snapshot(&group.storage_key, &delivered, now);
-        true
+                result
+            },
+        ))
+        .await;
+        results.iter().all(|r| r.is_ok())
     }
 }
 
@@ -1021,7 +1277,7 @@ mod tests {
         ) -> crate::notify::Result<bool> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.fail.load(Ordering::SeqCst) {
-                Err(crate::notify::NotifyError::Recoverable("test failure".into()))
+                Err(crate::notify::NotifyError::Failed("test failure".into()))
             } else {
                 Ok(false)
             }
@@ -1185,6 +1441,305 @@ mod tests {
                 a
             })
             .collect()
+    }
+
+    struct ScriptedNotifier {
+        calls: Arc<parking_lot::Mutex<Vec<tokio::time::Instant>>>,
+        transient_failures: std::sync::atomic::AtomicUsize,
+        stall: Option<Arc<tokio::sync::Notify>>,
+    }
+    #[async_trait::async_trait]
+    impl crate::notify::Notifier for ScriptedNotifier {
+        async fn notify(
+            &self,
+            _ctx: &crate::notify::NotifyContext,
+            _alerts: &[Alert],
+        ) -> crate::notify::Result<bool> {
+            self.calls.lock().push(tokio::time::Instant::now());
+            if let Some(stall) = &self.stall {
+                stall.notified().await;
+            }
+            let left = self.transient_failures.load(Ordering::SeqCst);
+            if left > 0 {
+                self.transient_failures.store(left - 1, Ordering::SeqCst);
+                return Err(crate::notify::NotifyError::Recoverable("transient".into()));
+            }
+            Ok(false)
+        }
+    }
+
+    fn scripted(
+        failures: usize,
+        stall: Option<Arc<tokio::sync::Notify>>,
+    ) -> (Arc<ScriptedNotifier>, Arc<parking_lot::Mutex<Vec<tokio::time::Instant>>>) {
+        let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        (
+            Arc::new(ScriptedNotifier {
+                calls: calls.clone(),
+                transient_failures: std::sync::atomic::AtomicUsize::new(failures),
+                stall,
+            }),
+            calls,
+        )
+    }
+
+    fn build_worker(
+        root: ConfigRoute,
+        integrations: BTreeMap<String, Vec<crate::notify::Integration>>,
+        silences: Arc<crate::silence::Silences>,
+        alerts: Arc<crate::provider::mem::MemAlerts>,
+    ) -> (Arc<DispatchWorker>, Arc<Dispatcher>) {
+        let dispatcher = Arc::new(Dispatcher::new(
+            Route::new(&root),
+            crate::timeinterval::Intervener::default(),
+        ));
+        let nflog = Arc::new(parking_lot::RwLock::new(crate::nflog::Log::new(
+            Duration::from_secs(3600),
+        )));
+        let worker = Arc::new(DispatchWorker::new(
+            dispatcher.clone(),
+            alerts,
+            integrations,
+            crate::template::Template::new("test").unwrap(),
+            String::new(),
+            Arc::new(crate::inhibit::Marker::new()),
+            Arc::new(crate::silence::Silencer::new(silences)),
+            Arc::new(crate::inhibit::Inhibitor::new(&[])),
+            crate::timeinterval::Intervener::default(),
+            nflog,
+        ));
+        (worker, dispatcher)
+    }
+
+    fn fast_root(receiver: &str) -> ConfigRoute {
+        let mut root = ConfigRoute::default();
+        root.receiver = receiver.into();
+        root.group_by = vec!["alertname".into()];
+        root.group_wait = Some(Duration::ZERO);
+        root.group_interval = Some(Duration::ZERO);
+        root.repeat_interval = Some(Duration::from_secs(3600));
+        root
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_errors_retry_with_exponential_backoff_within_flush() {
+        let alerts = Arc::new(crate::provider::mem::MemAlerts::new());
+        alerts.put(vec![alert("A")]).await.unwrap();
+        let (notifier, calls) = scripted(2, None);
+        let integrations = BTreeMap::from([(
+            "r".to_string(),
+            vec![crate::notify::Integration::new("test", 0, "r", true, notifier)],
+        )]);
+        let silences = Arc::new(crate::silence::Silences::new(Duration::from_secs(3600)));
+        let (worker, dispatcher) = build_worker(fast_root("r"), integrations, silences, alerts);
+        worker.run_once().await;
+        let attempts = calls.lock().clone();
+        assert_eq!(attempts.len(), 3, "transient errors must be retried inside one flush");
+        let first = attempts[1] - attempts[0];
+        let second = attempts[2] - attempts[1];
+        assert!(
+            first >= Duration::from_millis(250) && first <= Duration::from_millis(750),
+            "{first:?}"
+        );
+        assert!(
+            second >= Duration::from_millis(375) && second <= Duration::from_millis(1125),
+            "{second:?}"
+        );
+        assert!(attempts[2] - attempts[0] < MIN_FLUSH_TIMEOUT);
+        assert!(dispatcher.groups()[0].alerts.len() == 1);
+        worker.run_once().await;
+        assert_eq!(calls.lock().len(), 3, "successful flush must be logged to nflog");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_errors_stop_at_flush_deadline() {
+        let alerts = Arc::new(crate::provider::mem::MemAlerts::new());
+        alerts.put(vec![alert("A")]).await.unwrap();
+        let (notifier, calls) = scripted(usize::MAX, None);
+        let integrations = BTreeMap::from([(
+            "r".to_string(),
+            vec![crate::notify::Integration::new("test", 0, "r", true, notifier)],
+        )]);
+        let silences = Arc::new(crate::silence::Silences::new(Duration::from_secs(3600)));
+        let (worker, _) = build_worker(fast_root("r"), integrations, silences, alerts);
+        let started = tokio::time::Instant::now();
+        worker.run_once().await;
+        let elapsed = started.elapsed();
+        assert!(elapsed >= MIN_FLUSH_TIMEOUT && elapsed < MIN_FLUSH_TIMEOUT + Duration::from_secs(1));
+        let n = calls.lock().len();
+        assert!((5..=12).contains(&n), "{n} attempts");
+    }
+
+    #[tokio::test]
+    async fn unrecoverable_error_is_not_retried_within_flush() {
+        let alerts = Arc::new(crate::provider::mem::MemAlerts::new());
+        alerts.put(vec![alert("A")]).await.unwrap();
+        let fail = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (worker, _, _) = worker_for_test(fail, calls.clone(), alerts);
+        let started = std::time::Instant::now();
+        worker.run_once().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stalled_route_does_not_delay_unrelated_fast_route() {
+        let alerts = Arc::new(crate::provider::mem::MemAlerts::new());
+        let mut root = fast_root("fast");
+        let mut slow_route = ConfigRoute::default();
+        slow_route.receiver = "slow".into();
+        slow_route.matchers = Matchers(vec![
+            LabelMatcher::new(MatchType::Equal, "alertname", "Slow").unwrap()
+        ]);
+        slow_route.group_interval = Some(Duration::from_secs(60));
+        root.routes = vec![slow_route];
+        let stall = Arc::new(tokio::sync::Notify::new());
+        let (slow, slow_calls) = scripted(0, Some(stall.clone()));
+        let (fast, fast_calls) = scripted(0, None);
+        let integrations = BTreeMap::from([
+            (
+                "slow".to_string(),
+                vec![crate::notify::Integration::new("test", 0, "slow", true, slow)],
+            ),
+            (
+                "fast".to_string(),
+                vec![crate::notify::Integration::new("test", 0, "fast", true, fast)],
+            ),
+        ]);
+        let silences = Arc::new(crate::silence::Silences::new(Duration::from_secs(3600)));
+        let (worker, _) = build_worker(root, integrations, silences, alerts.clone());
+        worker.start_on(&tokio::runtime::Handle::current());
+
+        alerts.put(vec![alert("Slow"), alert("Fast1")]).await.unwrap();
+        let wait_for = |calls: Arc<parking_lot::Mutex<Vec<tokio::time::Instant>>>, n: usize| async move {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while calls.lock().len() < n {
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for {n} calls");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        wait_for(slow_calls.clone(), 1).await;
+        wait_for(fast_calls.clone(), 1).await;
+        alerts.put(vec![alert("Fast2")]).await.unwrap();
+        wait_for(fast_calls.clone(), 2).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(slow_calls.lock().len(), 1, "in-flight group must not run twice");
+        assert_eq!(worker.in_flight_groups(), 1);
+
+        let stopping = std::time::Instant::now();
+        worker.stop();
+        tokio::task::spawn_blocking({
+            let worker = worker.clone();
+            move || worker.wait_stopped()
+        })
+        .await
+        .unwrap();
+        assert!(stopping.elapsed() < Duration::from_secs(1), "stalled flush was not cancelled");
+        assert!(!worker.is_running());
+        assert_eq!(worker.in_flight_groups(), 0);
+        stall.notify_waiters();
+    }
+
+    async fn resolve_concurrently(
+        alerts: &crate::provider::mem::MemAlerts,
+        dispatcher: &Dispatcher,
+        firing: &Alert,
+    ) -> Alert {
+        let mut resolved = firing.clone();
+        resolved.ends_at = Utc::now() - chrono::Duration::seconds(1);
+        resolved.updated_at = Utc::now();
+        alerts.put(vec![resolved.clone()]).await.unwrap();
+        dispatcher.process(vec![resolved.clone()]);
+        resolved
+    }
+
+    #[tokio::test]
+    async fn dedup_suppressed_flush_keeps_concurrent_resolution() {
+        let alerts = Arc::new(crate::provider::mem::MemAlerts::new());
+        let firing = alert("A");
+        alerts.put(vec![firing.clone()]).await.unwrap();
+        let (notifier, calls) = scripted(0, None);
+        let integrations = BTreeMap::from([(
+            "r".to_string(),
+            vec![crate::notify::Integration::new("test", 0, "r", true, notifier)],
+        )]);
+        let silences = Arc::new(crate::silence::Silences::new(Duration::from_secs(3600)));
+        let (worker, dispatcher) =
+            build_worker(fast_root("r"), integrations, silences, alerts.clone());
+        worker.run_once().await;
+        assert_eq!(calls.lock().len(), 1);
+
+        let stale = dispatcher.groups().remove(0);
+        resolve_concurrently(&alerts, &dispatcher, &firing).await;
+        let deadline = tokio::time::Instant::now() + MIN_FLUSH_TIMEOUT;
+        assert!(worker.dispatch_group(stale, Utc::now(), deadline).await);
+        assert_eq!(calls.lock().len(), 1, "unchanged firing set must be deduplicated");
+        assert_eq!(
+            dispatcher.alert_count(),
+            1,
+            "resolution stored during the flush was swept"
+        );
+
+        worker.run_once().await;
+        assert_eq!(calls.lock().len(), 2, "resolved notification was never sent");
+        assert_eq!(dispatcher.group_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn filtered_and_empty_receiver_flushes_keep_concurrent_resolution() {
+        for case in ["silenced", "empty-receiver"] {
+            let alerts = Arc::new(crate::provider::mem::MemAlerts::new());
+            let firing = alert("A");
+            alerts.put(vec![firing.clone()]).await.unwrap();
+            let silences = Arc::new(crate::silence::Silences::new(Duration::from_secs(3600)));
+            let (notifier, calls) = scripted(0, None);
+            let integrations = if case == "silenced" {
+                let now = Utc::now();
+                silences
+                    .set(crate::silence::Silence {
+                        matchers: vec![crate::silence::Matcher {
+                            r#type: crate::silence::MatcherType::Equal as i32,
+                            name: "alertname".into(),
+                            pattern: "A".into(),
+                        }],
+                        starts_at: Some(prost_types::Timestamp {
+                            seconds: now.timestamp() - 60,
+                            nanos: 0,
+                        }),
+                        ends_at: Some(prost_types::Timestamp {
+                            seconds: now.timestamp() + 3600,
+                            nanos: 0,
+                        }),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                BTreeMap::from([(
+                    "r".to_string(),
+                    vec![crate::notify::Integration::new("test", 0, "r", true, notifier)],
+                )])
+            } else {
+                BTreeMap::from([("r".to_string(), Vec::new())])
+            };
+            let (worker, dispatcher) =
+                build_worker(fast_root("r"), integrations, silences, alerts.clone());
+            worker.run_once().await;
+            assert_eq!(dispatcher.alert_count(), 1, "{case}");
+
+            let stale = dispatcher.groups().remove(0);
+            resolve_concurrently(&alerts, &dispatcher, &firing).await;
+            let deadline = tokio::time::Instant::now() + MIN_FLUSH_TIMEOUT;
+            assert!(worker.dispatch_group(stale, Utc::now(), deadline).await, "{case}");
+            assert_eq!(
+                dispatcher.alert_count(),
+                1,
+                "{case}: resolution stored during the flush was swept"
+            );
+
+            worker.run_once().await;
+            assert_eq!(dispatcher.group_count(), 0, "{case}");
+            assert!(calls.lock().is_empty(), "{case}");
+        }
     }
 
     // Upstream: pkg/alertmanager/alertmanager_test.go::TestDispatcherGroupLimits

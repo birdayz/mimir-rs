@@ -138,6 +138,34 @@ impl ConfigLimits for mimir_config::LimitsConfig {
     }
 }
 
+impl ConfigLimits for mimir_config::Overrides {
+    fn alertmanager_max_config_size(&self, user: &str) -> usize {
+        self.for_tenant(user).alertmanager_max_config_size_bytes.max(0) as usize
+    }
+
+    fn alertmanager_max_templates_count(&self, user: &str) -> usize {
+        self.for_tenant(user).alertmanager_max_templates_count.max(0) as usize
+    }
+
+    fn alertmanager_max_template_size(&self, user: &str) -> usize {
+        self.for_tenant(user)
+            .alertmanager_max_template_size_bytes
+            .max(0) as usize
+    }
+
+    fn alertmanager_receivers_block_cidr_networks(&self, user: &str) -> Vec<String> {
+        self.for_tenant(user)
+            .alertmanager_receivers_firewall_block_cidr_networks
+            .0
+            .clone()
+    }
+
+    fn alertmanager_receivers_block_private_addresses(&self, user: &str) -> bool {
+        self.for_tenant(user)
+            .alertmanager_receivers_firewall_block_private_addresses
+    }
+}
+
 pub trait AlertmanagerApiConfig {
     fn utf8_migration_logging(&self) -> bool;
     fn require_explicit_sns_receiver_credentials(&self) -> bool;

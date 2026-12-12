@@ -209,9 +209,22 @@ impl std::fmt::Debug for Url {
         f.write_str(self.as_str())
     }
 }
+impl Url {
+    /// Go `commoncfg.URL.Redacted`: the password in the userinfo is replaced
+    /// by `xxxxx`. The live URL is left untouched.
+    pub fn redacted(&self) -> String {
+        if self.0.password().is_none() {
+            return self.as_str().to_string();
+        }
+        let mut redacted = self.0.clone();
+        let _ = redacted.set_password(Some(URL_PASSWORD_REDACTION));
+        redacted.to_string()
+    }
+}
+pub const URL_PASSWORD_REDACTION: &str = "xxxxx";
 impl Serialize for Url {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(self.as_str())
+        s.serialize_str(&self.redacted())
     }
 }
 impl<'de> Deserialize<'de> for Url {

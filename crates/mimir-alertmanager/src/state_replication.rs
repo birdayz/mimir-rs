@@ -615,4 +615,13 @@ impl Service for ReplicatedState {
     }
 }
 
+impl crate::dispatch::ClusterPeer for ReplicatedState {
+    fn position(&self) -> usize {
+        ReplicatedState::position(self)
+    }
+    fn ready(&self) -> bool {
+        ReplicatedState::ready(self)
+    }
+}
+
 pub type State = ReplicatedState;

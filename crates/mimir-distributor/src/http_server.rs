@@ -32,24 +32,38 @@ pub struct HttpPushHandler {
 impl HttpPushHandler {
     pub async fn push(&self, req: Request<Body>) -> Response {
         let (parts, body) = req.into_parts();
+        // Go decides RW2 from the Content-Type before reading the body, and
+        // always reports the written counts for RW2, so every pre-admission
+        // rejection (size, Snappy, protobuf, in-flight) carries explicit zeros.
+        let is_rw2 = is_remote_write_2(&parts.headers).unwrap_or(false);
+        let rejected = |mut response: Response| {
+            if is_rw2 {
+                add_write_response_stats(&mut response, &Default::default());
+            }
+            response
+        };
         let body = match Limited::new(body, self.max_request_size.saturating_add(1))
             .collect()
             .await
         {
             Ok(body) => body.to_bytes(),
             Err(err) if err.downcast_ref::<LengthLimitError>().is_some() => {
-                return request_too_large(self.max_request_size.saturating_add(1), self.max_request_size);
+                return rejected(request_too_large(
+                    self.max_request_size.saturating_add(1),
+                    self.max_request_size,
+                ));
             }
-            Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+            Err(err) => {
+                return rejected((StatusCode::BAD_REQUEST, err.to_string()).into_response())
+            }
         };
         let user_id = mimir_common::tenant::extract_org_id_from_http_headers(&parts.headers)
             .unwrap_or_default();
         let mut write_request =
             match decode_write_request_with_limit(&parts.headers, &body, self.max_request_size) {
                 Ok(request) => request,
-                Err(response) => return *response,
+                Err(response) => return rejected(*response),
             };
-        let is_rw2 = is_remote_write_2(&parts.headers).unwrap_or(false);
         let skip_label_name = self.allow_skip_label_name_validation
             && write_request.skip_label_validation
             && header_str(&parts.headers, crate::push::SKIP_LABEL_NAME_VALIDATION_HEADER)
@@ -82,23 +96,7 @@ impl HttpPushHandler {
         // request once it passes admission, regardless of whether the push
         // succeeds. Decode failures and pre-admission rejections stay at zero.
         if let Some(stats) = response_stats {
-            for (name, value) in [
-                (crate::push::RW20_WRITTEN_SAMPLES_HEADER, stats.samples),
-                (
-                    crate::push::RW20_WRITTEN_HISTOGRAMS_HEADER,
-                    stats.histograms,
-                ),
-                (
-                    crate::push::RW20_WRITTEN_EXEMPLARS_HEADER,
-                    stats.exemplars,
-                ),
-            ] {
-                if let Ok(value) = value.to_string().parse() {
-                    response
-                        .headers_mut()
-                        .insert(axum::http::HeaderName::from_static(name), value);
-                }
-            }
+            add_write_response_stats(&mut response, &stats);
         }
         match result {
             Ok(_) => {
@@ -115,6 +113,24 @@ impl HttpPushHandler {
             }
         }
         response
+    }
+}
+
+/// Go `addWriteResponseStats`.
+fn add_write_response_stats(
+    response: &mut Response,
+    stats: &crate::push::WriteResponseStats,
+) {
+    for (name, value) in [
+        (crate::push::RW20_WRITTEN_SAMPLES_HEADER, stats.samples),
+        (crate::push::RW20_WRITTEN_HISTOGRAMS_HEADER, stats.histograms),
+        (crate::push::RW20_WRITTEN_EXEMPLARS_HEADER, stats.exemplars),
+    ] {
+        if let Ok(value) = value.to_string().parse() {
+            response
+                .headers_mut()
+                .insert(axum::http::HeaderName::from_static(name), value);
+        }
     }
 }
 

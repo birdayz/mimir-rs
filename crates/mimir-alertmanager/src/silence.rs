@@ -326,6 +326,7 @@ impl Silences {
     pub fn merge(&self, bytes: &[u8]) -> Result<()> {
         let incoming = decode_state(bytes)?;
         let now = Utc::now();
+        let mut merged = 0usize;
         let mut inner = self.inner.write();
         for (id, entry) in incoming {
             if entry.expires_at <= now {
@@ -346,10 +347,16 @@ impl Silences {
                     *v
                 };
                 inner.index.insert(id, v);
+                merged += 1;
             }
         }
         drop(inner);
-        (self.broadcast.read())(bytes);
+        if !crate::nflog::oversized_message(bytes) {
+            let broadcast = self.broadcast.read().clone();
+            for _ in 0..merged {
+                broadcast(bytes);
+            }
+        }
         Ok(())
     }
     pub fn len(&self) -> usize {

@@ -444,6 +444,150 @@ receivers:
     assert!(!rendered.contains("smtp-pass"));
 }
 
+async fn counting_webhook() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = hits.clone();
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ([(axum::http::header::CONNECTION, "close")], "ok")
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, hits)
+}
+
+fn firing(name: &str) -> crate::provider::Alert {
+    let now = chrono::Utc::now();
+    crate::provider::Alert {
+        labels: [("alertname".to_string(), name.to_string())].into(),
+        starts_at: now,
+        ends_at: now + chrono::Duration::hours(1),
+        updated_at: now,
+        ..Default::default()
+    }
+}
+
+async fn wait_for_hits(hits: &std::sync::atomic::AtomicUsize, want: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while hits.load(std::sync::atomic::Ordering::SeqCst) < want {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for {want} hits");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_tightened_tenant_firewall_limits_apply_to_live_notifiers() {
+    use crate::provider::AlertProvider;
+    let (addr, hits) = counting_webhook().await;
+    let raw = format!(
+        "route:\n  receiver: web\n  group_by: [alertname]\n  group_wait: 10ms\n  group_interval: 10ms\nreceivers:\n- name: web\n  webhook_configs:\n  - url: http://{addr}/\n"
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let am = MultitenantAlertmanager::new(
+        cfg(temp.path().to_str().unwrap()),
+        Arc::new(MemoryStore::default()),
+        None,
+    )
+    .unwrap();
+    let overrides = mimir_config::Overrides::new(mimir_config::LimitsConfig::default());
+    am.set_limits(Arc::new(overrides.clone()));
+    let desc = AlertConfigDesc {
+        user: "user".into(),
+        raw_config: raw.clone(),
+        templates: vec![],
+    };
+    let tenant = am.set_config(&desc).unwrap();
+    let fp = am.config_fingerprint("user");
+
+    tenant.alerts.put(vec![firing("first")]).await.unwrap();
+    wait_for_hits(&hits, 1).await;
+
+    let tightened = mimir_config::LimitsConfig {
+        alertmanager_receivers_firewall_block_private_addresses: true,
+        ..Default::default()
+    };
+    overrides.set_static_override("user", Some(tightened));
+    am.set_config(&desc).unwrap();
+    assert_eq!(am.config_fingerprint("user"), fp);
+    assert!(Arc::ptr_eq(&tenant, &am.get("user").unwrap()));
+
+    tenant.alerts.put(vec![firing("second")]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "tightened tenant limits were not applied to the live notifier"
+    );
+
+    let other = am
+        .set_config(&AlertConfigDesc {
+            user: "other".into(),
+            raw_config: raw,
+            templates: vec![],
+        })
+        .unwrap();
+    other.alerts.put(vec![firing("third")]).await.unwrap();
+    wait_for_hits(&hits, 2).await;
+
+    overrides.set_static_override("user", None);
+    tenant.alerts.put(vec![firing("fourth")]).await.unwrap();
+    wait_for_hits(&hits, 4).await;
+    am.stop();
+}
+
+#[tokio::test]
+async fn test_status_redacts_fallback_proxy_url_password() {
+    let fallback = "route:\n  receiver: r\nreceivers:\n- name: r\n  webhook_configs:\n  - url: http://example.com/hook\n    http_config:\n      proxy_url: http://proxyuser:proxy-pass@proxy:8080\n";
+    let temp = tempfile::tempdir().unwrap();
+    let am = MultitenantAlertmanager::new(
+        cfg(temp.path().to_str().unwrap()),
+        Arc::new(MemoryStore::default()),
+        Some(fallback.as_bytes().to_vec()),
+    )
+    .unwrap();
+    am.set_state(ServiceState::Running);
+    am.alertmanager_from_fallback_config_async("user")
+        .await
+        .unwrap();
+    let response = am
+        .serve_http_async(
+            Some("user"),
+            HttpRequest {
+                method: "GET".into(),
+                url: "http://localhost/alertmanager/api/v2/status".into(),
+                headers: vec![],
+                body: vec![],
+            },
+        )
+        .await;
+    assert_eq!(response.code, 200);
+    let status: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    let original = status["config"]["original"].as_str().unwrap();
+    assert!(!original.contains("proxy-pass"), "{original}");
+    assert!(
+        original.contains("proxy_url: http://proxyuser:xxxxx@proxy:8080/"),
+        "{original}"
+    );
+
+    let live = am.get("user").unwrap().config_snapshot();
+    let proxy = live.config.receivers[0].webhook_configs[0]
+        .http_config
+        .as_ref()
+        .and_then(|h| h.proxy_url.as_ref())
+        .unwrap();
+    assert_eq!(proxy.0.password(), Some("proxy-pass"));
+    assert_eq!(proxy.as_str(), "http://proxyuser:proxy-pass@proxy:8080/");
+}
+
 // Upstream: pkg/alertmanager/multitenant_test.go::TestMultitenantAlertmanager_ServeHTTPWithFallbackConfig
 #[tokio::test]
 async fn test_multitenant_alertmanager_serve_http_with_fallback_config() {
@@ -703,32 +847,313 @@ fn test_alertmanager_replicas_position() {
 // Upstream: pkg/alertmanager/multitenant_test.go::TestAlertmanager_StateReplication
 #[test]
 fn test_alertmanager_state_replication() {
+    use crate::alertmanagerpb::{ReadStateStatus, UpdateStateStatus};
     let temp = tempfile::tempdir().unwrap();
     let am = am(
         temp.path().to_str().unwrap(),
         Arc::new(MemoryStore::default()),
     );
-    let part = Part {
-        key: "nfl:user".into(),
-        data: vec![1],
+    let part = |key: &str, data: Vec<u8>| Part {
+        key: key.into(),
+        data,
     };
     assert_eq!(
-        am.update_state(Some("user"), &part).status,
-        crate::alertmanagerpb::UpdateStateStatus::UserNotFound as i32
-    );
-    am.insert_alertmanager(
-        "user".into(),
-        Arc::new(Alertmanager::new(crate::alertmanager::Config {
-            user: "user".into(),
-            raw_config: SIMPLE_ONE.into(),
-            config: AmConfig::load(SIMPLE_ONE).unwrap(),
-            templates: BTreeMap::new(),
-        })),
+        am.update_state(Some("user"), &part("nfl:user", Vec::new())).status,
+        UpdateStateStatus::UserNotFound as i32
     );
     assert_eq!(
-        am.update_state(Some("user"), &part).status,
-        crate::alertmanagerpb::UpdateStateStatus::Ok as i32
+        am.read_state(Some("user")).status,
+        ReadStateStatus::ReadUserNotFound as i32
     );
+    am.set_config(&AlertConfigDesc {
+        user: "user".into(),
+        raw_config: SIMPLE_ONE.into(),
+        templates: vec![],
+    })
+    .unwrap();
+
+    let peer = crate::nflog::Log::new(Duration::from_secs(3600));
+    peer.log(
+        crate::nflog::Receiver {
+            group_name: "dummy".into(),
+            integration: "webhook".into(),
+            idx: 0,
+        },
+        "{}:{}",
+        vec![42],
+        vec![],
+        None,
+        Duration::ZERO,
+    )
+    .unwrap();
+    let nflog_bytes = peer.marshal_binary().unwrap();
+    assert_eq!(
+        am.update_state(Some("user"), &part("nfl:user", nflog_bytes.clone()))
+            .status,
+        UpdateStateStatus::Ok as i32
+    );
+    let tenant = am.get("user").unwrap();
+    assert_eq!(tenant.notification_log.read().len(), 1);
+
+    let garbage = am.update_state(Some("user"), &part("nfl:user", vec![1]));
+    assert_eq!(garbage.status, UpdateStateStatus::MergeError as i32);
+    assert!(!garbage.error.is_empty());
+    let unknown = am.update_state(Some("user"), &part("unknown:user", Vec::new()));
+    assert_eq!(unknown.status, UpdateStateStatus::MergeError as i32);
+    assert_eq!(unknown.error, "key not found while merging");
+
+    let read = am.read_state(Some("user"));
+    assert_eq!(read.status, ReadStateStatus::ReadOk as i32);
+    let state = read.state.unwrap();
+    let keys: Vec<_> = state.parts.iter().map(|p| p.key.as_str()).collect();
+    assert_eq!(keys, vec!["nfl:user", "sil:user"]);
+    assert_eq!(state.parts[0].data, nflog_bytes);
+    am.stop();
+}
+
+struct InProcessClient {
+    addr: String,
+    target: std::sync::Weak<MultitenantAlertmanager>,
+}
+
+#[async_trait::async_trait]
+impl crate::alertmanager_client::AlertmanagerClient for InProcessClient {
+    async fn handle_request(&self, _req: &HttpRequest) -> Result<HttpResponse, String> {
+        Err("not supported".into())
+    }
+    async fn update_state(&self, user: &str, part: &Part) -> Result<UpdateStateResponse, String> {
+        let target = self.target.upgrade().ok_or("replica gone")?;
+        Ok(target.update_state(Some(user), part))
+    }
+    async fn read_state(
+        &self,
+        user: &str,
+        _req: &crate::alertmanagerpb::ReadStateRequest,
+    ) -> Result<ReadStateResponse, String> {
+        let target = self.target.upgrade().ok_or("replica gone")?;
+        Ok(target.read_state(Some(user)))
+    }
+    fn remote_address(&self) -> &str {
+        &self.addr
+    }
+}
+
+fn replica_ring(addr: &str) -> Arc<FakeRing> {
+    Arc::new(FakeRing {
+        addr: addr.into(),
+        instances: ["127.0.0.1", "127.0.0.2"]
+            .iter()
+            .map(|a| RingInstance {
+                id: (*a).into(),
+                addr: (*a).into(),
+                state: RingInstanceState::Active,
+                timestamp: 0,
+            })
+            .collect(),
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_two_replicas_replicate_nflog_and_silences() {
+    use crate::provider::AlertProvider;
+    let (addr, hits) = counting_webhook().await;
+    let store = Arc::new(MemoryStore::default());
+    let temp = tempfile::tempdir().unwrap();
+    let replicas: Vec<Arc<MultitenantAlertmanager>> = ["a", "b"]
+        .iter()
+        .map(|name| {
+            let mut c = cfg(temp.path().join(name).to_str().unwrap());
+            c.replication_factor = 2;
+            c.peer_timeout = Duration::from_secs(2);
+            Arc::new(MultitenantAlertmanager::new(c, store.clone(), None).unwrap())
+        })
+        .collect();
+    let peers: BTreeMap<String, std::sync::Weak<MultitenantAlertmanager>> = [
+        ("127.0.0.1".to_string(), Arc::downgrade(&replicas[0])),
+        ("127.0.0.2".to_string(), Arc::downgrade(&replicas[1])),
+    ]
+    .into();
+    let pool: Arc<dyn crate::alertmanager_client::ClientsPool> = Arc::new(
+        crate::alertmanager_client::AlertmanagerClientsPool::new(Arc::new(move |addr: &str| {
+            let target = peers.get(addr).cloned().ok_or("unknown replica")?;
+            Ok(Arc::new(InProcessClient {
+                addr: addr.into(),
+                target,
+            }) as Arc<dyn crate::alertmanager_client::AlertmanagerClient>)
+        })),
+    );
+    for (replica, addr) in replicas.iter().zip(["127.0.0.1", "127.0.0.2"]) {
+        replica.set_ring(replica_ring(addr));
+        replica.set_clients_pool(pool.clone());
+        replica.set_state(ServiceState::Running);
+    }
+    let desc = AlertConfigDesc {
+        user: "user".into(),
+        raw_config: format!(
+            "route:\n  receiver: web\n  group_by: [alertname]\n  group_wait: 10ms\n  group_interval: 1h\n  repeat_interval: 1h\nreceivers:\n- name: web\n  webhook_configs:\n  - url: http://{addr}/\n"
+        ),
+        templates: vec![],
+    };
+    let tenants: Vec<_> = replicas
+        .iter()
+        .map(|r| r.set_config(&desc).unwrap())
+        .collect();
+    assert_eq!(replicas[0].get_position_for_user("user"), 0);
+    assert_eq!(replicas[1].get_position_for_user("user"), 1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !tenants
+        .iter()
+        .all(|t| t.replicated_state().is_some_and(|s| s.ready()))
+    {
+        assert!(std::time::Instant::now() < deadline, "replicated state never settled");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let alert = firing("HA");
+    for tenant in &tenants {
+        tenant.alerts.put(vec![alert.clone()]).await.unwrap();
+    }
+    wait_for_hits(&hits, 1).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "replica b did not deduplicate against the nflog entry replicated from a"
+    );
+    assert_eq!(tenants[1].notification_log.read().len(), 1);
+
+    let now = chrono::Utc::now();
+    let id = tenants[0]
+        .silences
+        .set(crate::silence::Silence {
+            matchers: vec![crate::silence::Matcher {
+                r#type: crate::silence::MatcherType::Equal as i32,
+                name: "alertname".into(),
+                pattern: "HA".into(),
+            }],
+            starts_at: Some(prost_types::Timestamp {
+                seconds: now.timestamp(),
+                nanos: 0,
+            }),
+            ends_at: Some(prost_types::Timestamp {
+                seconds: now.timestamp() + 3600,
+                nanos: 0,
+            }),
+            created_by: "test".into(),
+            comment: "replicated".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while tenants[1].silences.get(&id).is_none() {
+        assert!(std::time::Instant::now() < deadline, "silence never reached replica b");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(tenants[1].silences.get(&id).unwrap().comment, "replicated");
+
+    let read = replicas[1].read_state(Some("user"));
+    let state = read.state.unwrap();
+    let sil = state.parts.iter().find(|p| p.key == "sil:user").unwrap();
+    let peer_view = crate::silence::Silences::new(Duration::from_secs(3600));
+    peer_view.merge(&sil.data).unwrap();
+    assert!(peer_view.get(&id).is_some(), "read_state must return the tenant's own state");
+
+    for replica in &replicas {
+        replica.stop();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_removed_tenant_stops_sending_immediately() {
+    use crate::provider::AlertProvider;
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = hits.clone();
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let am = MultitenantAlertmanager::new(
+        cfg(temp.path().to_str().unwrap()),
+        Arc::new(MemoryStore::default()),
+        None,
+    )
+    .unwrap();
+    let desc = AlertConfigDesc {
+        user: "user".into(),
+        raw_config: format!(
+            "route:\n  receiver: web\n  group_by: [alertname]\n  group_wait: 10ms\n  group_interval: 10ms\nreceivers:\n- name: web\n  webhook_configs:\n  - url: http://{addr}/\n"
+        ),
+        templates: vec![],
+    };
+    let tenant = am.set_config(&desc).unwrap();
+    tenant.alerts.put(vec![firing("retrying")]).await.unwrap();
+    wait_for_hits(&hits, 2).await;
+
+    let removing = std::time::Instant::now();
+    am.sync_configs(&BTreeMap::new());
+    assert!(removing.elapsed() < Duration::from_secs(1));
+    assert!(am.get("user").is_none());
+    let worker = tenant.dispatch_worker.read().clone().unwrap();
+    assert!(!worker.is_running(), "removed tenant's worker was not joined");
+    assert_eq!(worker.in_flight_groups(), 0);
+
+    let after_removal = hits.load(std::sync::atomic::Ordering::SeqCst);
+    tenant.alerts.put(vec![firing("after-removal")]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        after_removal,
+        "removed tenant kept sending"
+    );
+}
+
+#[test]
+fn test_dispatcher_starts_when_tenant_is_initialised_outside_tokio() {
+    use crate::provider::AlertProvider;
+    assert!(tokio::runtime::Handle::try_current().is_err());
+    let server = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (addr, hits) = server.block_on(counting_webhook());
+    let temp = tempfile::tempdir().unwrap();
+    let am = MultitenantAlertmanager::new(
+        cfg(temp.path().to_str().unwrap()),
+        Arc::new(MemoryStore::default()),
+        None,
+    )
+    .unwrap();
+    let tenant = am
+        .set_config(&AlertConfigDesc {
+            user: "user".into(),
+            raw_config: format!(
+                "route:\n  receiver: web\n  group_wait: 10ms\nreceivers:\n- name: web\n  webhook_configs:\n  - url: http://{addr}/\n"
+            ),
+            templates: vec![],
+        })
+        .unwrap();
+    assert!(tenant.dispatch_worker.read().as_ref().unwrap().is_running());
+    futures::executor::block_on(tenant.alerts.put(vec![firing("sync")])).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while hits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline, "dispatcher never ran");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    am.stop();
+    assert!(!tenant.dispatch_worker.read().as_ref().unwrap().is_running());
 }
 
 // Upstream: pkg/alertmanager/multitenant_test.go::TestAlertmanager_StateReplication_InitialSyncFromPeers

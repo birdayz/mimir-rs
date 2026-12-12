@@ -9,6 +9,16 @@ use crate::notify::{NotifyError, Result};
 
 pub const BLOCKED_ADDRESS_ERROR: &str = "blocked address";
 
+/// Live source of a tenant's receiver firewall policy. It is consulted on
+/// every request, redirect and DNS dial (Go: `firewallDialerConfigProvider`
+/// reading `Limits` on each `Control` call), so limit changes apply to
+/// already-built notifiers.
+pub type FirewallPolicyProvider = Arc<dyn Fn() -> ReceiverFirewallPolicy + Send + Sync>;
+
+pub fn static_policy(policy: ReceiverFirewallPolicy) -> FirewallPolicyProvider {
+    Arc::new(move || policy.clone())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReceiverFirewallPolicy {
     pub block_cidr_networks: Vec<String>,
@@ -45,17 +55,20 @@ impl ReceiverFirewallPolicy {
         if self.disabled() {
             return Ok(());
         }
-        let host = url
-            .host_str()
-            .ok_or_else(|| NotifyError::Failed("receiver URL has no host".into()))?;
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            return self.check_ip(ip);
+        match url.host() {
+            Some(url::Host::Ipv4(v4)) => self.check_ip(IpAddr::V4(v4)),
+            Some(url::Host::Ipv6(v6)) => self.check_ip(IpAddr::V6(v6)),
+            Some(url::Host::Domain(_)) => Ok(()),
+            None => Err(NotifyError::Failed("receiver URL has no host".into())),
         }
-        Ok(())
     }
 
     pub async fn resolve_allowed(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
-        let addrs = if let Ok(ip) = host.parse::<IpAddr>() {
+        let bare = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        let addrs = if let Ok(ip) = bare.parse::<IpAddr>() {
             vec![SocketAddr::new(ip, port)]
         } else {
             tokio::net::lookup_host((host, port))
@@ -78,21 +91,21 @@ impl ReceiverFirewallPolicy {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct FirewallResolver {
-    policy: Arc<ReceiverFirewallPolicy>,
+    provider: FirewallPolicyProvider,
 }
 
 impl FirewallResolver {
-    pub fn new(policy: Arc<ReceiverFirewallPolicy>) -> Self {
-        Self { policy }
+    pub fn new(provider: FirewallPolicyProvider) -> Self {
+        Self { provider }
     }
 }
 
 impl reqwest::dns::Resolve for FirewallResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_ascii_lowercase();
-        let policy = self.policy.clone();
+        let policy = (self.provider)();
         Box::pin(async move {
             let resolved: std::io::Result<Vec<_>> = if tokio::runtime::Handle::try_current().is_ok() {
                 tokio::net::lookup_host((host.as_str(), 0))
@@ -110,7 +123,7 @@ impl reqwest::dns::Resolve for FirewallResolver {
             let addrs = resolved
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
                 .into_iter()
-                .filter(|addr| policy.allows(addr.ip()))
+                .filter(|addr| policy.disabled() || policy.allows(addr.ip()))
                 .collect::<Vec<_>>();
             if addrs.is_empty() && !policy.disabled() {
                 return Err(format!("{BLOCKED_ADDRESS_ERROR}: {host}").into());
@@ -123,7 +136,7 @@ impl reqwest::dns::Resolve for FirewallResolver {
 
 #[derive(Clone)]
 pub struct FirewallClient {
-    policy: Arc<ReceiverFirewallPolicy>,
+    provider: FirewallPolicyProvider,
     client: reqwest::Client,
 }
 
@@ -135,27 +148,30 @@ impl std::fmt::Debug for FirewallClient {
 
 impl FirewallClient {
     pub fn new(policy: ReceiverFirewallPolicy) -> Result<Self> {
-        let policy = Arc::new(policy);
-        let resolver = Arc::new(FirewallResolver::new(policy.clone()));
-        let redirect_policy = policy.clone();
-        let mut builder = reqwest::Client::builder();
-        if !policy.disabled() {
-            builder = builder
-                .dns_resolver(resolver)
-                .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                    if attempt.previous().len() >= 10 {
-                        return attempt.error("too many redirects");
-                    }
-                    match redirect_policy.check_url(attempt.url()) {
-                        Ok(()) => attempt.follow(),
-                        Err(err) => attempt.error(err),
-                    }
-                }));
-        }
-        let client = builder
+        Self::with_provider(static_policy(policy))
+    }
+
+    pub fn with_provider(provider: FirewallPolicyProvider) -> Result<Self> {
+        let resolver = Arc::new(FirewallResolver::new(provider.clone()));
+        let redirect_provider = provider.clone();
+        let client = reqwest::Client::builder()
+            .dns_resolver(resolver)
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() >= 10 {
+                    return attempt.error("too many redirects");
+                }
+                match redirect_provider().check_url(attempt.url()) {
+                    Ok(()) => attempt.follow(),
+                    Err(err) => attempt.error(err),
+                }
+            }))
             .build()
             .map_err(|e| NotifyError::Failed(format!("build receiver HTTP client: {e}")))?;
-        Ok(Self { policy, client })
+        Ok(Self { provider, client })
+    }
+
+    pub fn policy(&self) -> ReceiverFirewallPolicy {
+        (self.provider)()
     }
 
     /// Resolve and authorize the URL before reqwest sees it. Literal IPs are
@@ -169,9 +185,7 @@ impl FirewallClient {
     ) -> Result<reqwest::RequestBuilder> {
         let parsed = reqwest::Url::parse(url)
             .map_err(|e| NotifyError::Failed(format!("invalid receiver URL: {e}")))?;
-        if !self.policy.disabled() {
-            self.policy.check_url(&parsed)?;
-        }
+        (self.provider)().check_url(&parsed)?;
         Ok(self.client.request(method, parsed))
     }
 
@@ -266,5 +280,137 @@ mod tests {
         )
         .await;
         assert!(accepted.is_err(), "blocked receiver was contacted");
+    }
+
+    fn private_policy() -> ReceiverFirewallPolicy {
+        ReceiverFirewallPolicy {
+            block_cidr_networks: vec![],
+            block_private_addresses: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn literal_ipv6_hosts_are_blocked_on_initial_request() {
+        let firewall = FirewallClient::new(private_policy()).unwrap();
+        for url in ["http://[::1]:8080/", "http://[fe80::1]/", "http://[fc00::1]/"] {
+            let err = match firewall.post(url).await {
+                Ok(_) => panic!("{url} was not blocked"),
+                Err(err) => err.to_string(),
+            };
+            assert!(err.contains(BLOCKED_ADDRESS_ERROR), "{url}: {err}");
+        }
+        let cidr = FirewallClient::new(ReceiverFirewallPolicy {
+            block_cidr_networks: vec!["2001:db8::/32".into()],
+            block_private_addresses: false,
+        })
+        .unwrap();
+        assert!(cidr.post("http://[2001:db8::5]:9093/").await.is_err());
+        assert!(cidr.post("http://[2001:4860::8888]/").await.is_ok());
+        assert!(cidr.post("http://[::ffff:10.0.0.1]/").await.is_ok());
+        assert!(firewall.post("http://[::ffff:10.0.0.1]/").await.is_err());
+    }
+
+    #[test]
+    fn check_url_inspects_parsed_host_kind() {
+        let policy = private_policy();
+        for url in ["http://[::1]/", "http://[fe80::1]/", "http://[fc00::1]/", "http://127.0.0.1/"] {
+            assert!(policy.check_url(&reqwest::Url::parse(url).unwrap()).is_err(), "{url}");
+        }
+        assert!(policy
+            .check_url(&reqwest::Url::parse("http://[2001:4860::8888]/").unwrap())
+            .is_ok());
+        assert!(policy
+            .check_url(&reqwest::Url::parse("http://example.com/").unwrap())
+            .is_ok());
+    }
+
+    async fn redirecting_server(location: String) -> SocketAddr {
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::any(move || {
+                let location = location.clone();
+                async move {
+                    (
+                        axum::http::StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, location)],
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn literal_ipv6_hosts_are_blocked_on_redirect() {
+        let v6_target = tokio::net::TcpListener::bind("[::1]:0").await.ok();
+        let v6_port = v6_target
+            .as_ref()
+            .map(|l| l.local_addr().unwrap().port())
+            .unwrap_or(8080);
+        let policy = ReceiverFirewallPolicy {
+            block_cidr_networks: vec!["::1/128".into(), "fe80::/10".into(), "fc00::/7".into()],
+            block_private_addresses: false,
+        };
+        let firewall = FirewallClient::new(policy).unwrap();
+        for target in [
+            format!("http://[::1]:{v6_port}/"),
+            "http://[fe80::1]/".to_string(),
+            "http://[fc00::1]/".to_string(),
+        ] {
+            let addr = redirecting_server(target.clone()).await;
+            let request = firewall.get(&format!("http://{addr}/")).await.unwrap();
+            let err = request.send().await.expect_err(&target);
+            let chain = format!("{err:?}");
+            assert!(chain.contains(BLOCKED_ADDRESS_ERROR), "{target}: {chain}");
+        }
+        if let Some(listener) = v6_target {
+            let accepted =
+                tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept()).await;
+            assert!(accepted.is_err(), "blocked IPv6 redirect target was contacted");
+        }
+    }
+
+    #[tokio::test]
+    async fn live_provider_tightening_blocks_existing_client_immediately() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    ([(axum::http::header::CONNECTION, "close")], "ok")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let live = Arc::new(parking_lot::RwLock::new(ReceiverFirewallPolicy::default()));
+        let source = live.clone();
+        let firewall =
+            FirewallClient::with_provider(Arc::new(move || source.read().clone())).unwrap();
+        for url in [format!("http://{addr}/"), format!("http://localhost:{}/", addr.port())] {
+            firewall.post(&url).await.unwrap().send().await.unwrap();
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        *live.write() = private_policy();
+        for url in [format!("http://{addr}/"), format!("http://localhost:{}/", addr.port())] {
+            let blocked = match firewall.post(&url).await {
+                Err(err) => err.to_string(),
+                Ok(request) => format!("{:?}", request.send().await.expect_err(&url)),
+            };
+            assert!(blocked.contains(BLOCKED_ADDRESS_ERROR), "{url}: {blocked}");
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

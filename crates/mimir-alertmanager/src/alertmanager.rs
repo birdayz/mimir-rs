@@ -11,7 +11,7 @@ use crate::alertspb::AlertConfigDesc;
 use crate::api::v2::engine::AlertmanagerEngine;
 use crate::config::Config as AmConfig;
 use crate::dispatch::{Dispatcher, Route};
-use crate::firewall::ReceiverFirewallPolicy;
+use crate::firewall::{FirewallPolicyProvider, ReceiverFirewallPolicy};
 use crate::inhibit::{Inhibitor, Marker};
 use crate::provider::mem::MemAlerts;
 use crate::silence::{Silencer, Silences};
@@ -64,7 +64,10 @@ pub struct Alertmanager {
     pub api_engine: parking_lot::RwLock<Option<Arc<AlertmanagerEngine>>>,
     pub dispatch_worker: parking_lot::RwLock<Option<Arc<crate::dispatch::DispatchWorker>>>,
     pub notification_log: Arc<parking_lot::RwLock<crate::nflog::Log>>,
-    pub receiver_firewall: parking_lot::RwLock<ReceiverFirewallPolicy>,
+    pub receiver_firewall: parking_lot::RwLock<Option<FirewallPolicyProvider>>,
+    runtime: parking_lot::Mutex<Option<Arc<crate::dispatch::ServiceRuntime>>>,
+    state: parking_lot::RwLock<Option<Arc<crate::state_replication::ReplicatedState>>>,
+    peer_timeout: parking_lot::RwLock<Duration>,
     stop_mu: parking_lot::Mutex<()>,
     stopped: AtomicBool,
 }
@@ -98,7 +101,10 @@ impl Alertmanager {
             api_engine: parking_lot::RwLock::new(None),
             dispatch_worker: parking_lot::RwLock::new(None),
             notification_log: Arc::new(parking_lot::RwLock::new(crate::nflog::Log::new(retention))),
-            receiver_firewall: parking_lot::RwLock::new(ReceiverFirewallPolicy::default()),
+            receiver_firewall: parking_lot::RwLock::new(None),
+            runtime: parking_lot::Mutex::new(None),
+            state: parking_lot::RwLock::new(None),
+            peer_timeout: parking_lot::RwLock::new(Duration::ZERO),
             stop_mu: parking_lot::Mutex::new(()),
             stopped: AtomicBool::new(false),
         }
@@ -122,7 +128,79 @@ impl Alertmanager {
     }
 
     pub fn set_receiver_firewall(&self, firewall: ReceiverFirewallPolicy) {
-        *self.receiver_firewall.write() = firewall;
+        self.set_receiver_firewall_provider(crate::firewall::static_policy(firewall));
+    }
+
+    pub fn set_receiver_firewall_provider(&self, provider: FirewallPolicyProvider) {
+        *self.receiver_firewall.write() = Some(provider);
+    }
+
+    pub fn set_runtime(&self, runtime: Arc<crate::dispatch::ServiceRuntime>) {
+        *self.runtime.lock() = Some(runtime);
+    }
+
+    /// The service-owned runtime the dispatcher and replication run on.
+    pub fn runtime(&self) -> Arc<crate::dispatch::ServiceRuntime> {
+        self.runtime
+            .lock()
+            .get_or_insert_with(crate::dispatch::ServiceRuntime::new)
+            .clone()
+    }
+
+    /// Register the notification log and silences with the replicated state
+    /// (Go `AddState(nflogStateKeyPrefix+user)` / `silencesStateKeyPrefix`),
+    /// route their broadcasts through it and start the replication service.
+    pub fn enable_state_replication(
+        &self,
+        state: Arc<crate::state_replication::ReplicatedState>,
+        peer_timeout: Duration,
+    ) {
+        let user = self.user();
+        let nflog = state.add_state(
+            format!("{NFLOG_STATE_KEY_PREFIX}{user}"),
+            Arc::new(NflogClusterState(self.notification_log.clone())),
+        );
+        self.notification_log
+            .read()
+            .set_broadcast(Arc::new(move |b: &[u8]| nflog.broadcast(b.to_vec())));
+        let silences = state.add_state(
+            format!("{SILENCES_STATE_KEY_PREFIX}{user}"),
+            self.silences.clone(),
+        );
+        self.silences
+            .set_broadcast(Arc::new(move |b: &[u8]| silences.broadcast(b.to_vec())));
+        *self.peer_timeout.write() = peer_timeout;
+        *self.state.write() = Some(state.clone());
+        self.runtime().handle().spawn(async move {
+            let _ = mimir_common::services::start_and_await_running(
+                mimir_common::services::ServiceContext::background(),
+                state.as_ref(),
+            )
+            .await;
+        });
+    }
+
+    pub fn replicated_state(&self) -> Option<Arc<crate::state_replication::ReplicatedState>> {
+        self.state.read().clone()
+    }
+
+    /// Go `mergePartialExternalState`.
+    pub fn merge_partial_external_state(
+        &self,
+        part: &crate::clusterpb::Part,
+    ) -> Result<(), String> {
+        match self.replicated_state() {
+            Some(state) => state.merge_partial_state(part),
+            None => Err("key not found while merging".into()),
+        }
+    }
+
+    /// Go `getFullState`.
+    pub fn get_full_state(&self) -> Result<crate::clusterpb::FullState, String> {
+        match self.replicated_state() {
+            Some(state) => state.get_full_state(),
+            None => Err("state replication is not enabled".into()),
+        }
     }
 
     pub fn apply_config_with_templates(
@@ -152,12 +230,12 @@ impl Alertmanager {
             .receivers
             .iter()
             .map(|r| {
-                crate::notify::build_integrations_with_firewall(r, Some(firewall.clone()))
+                crate::notify::build_integrations_with_firewall(r, firewall.clone())
                     .map(|integrations| (r.name.clone(), integrations))
                     .map_err(|e| format!("failed to build integrations for {}: {e}", r.name))
             })
             .collect::<Result<_, _>>()?;
-        let worker = Arc::new(crate::dispatch::DispatchWorker::new(
+        let mut worker = crate::dispatch::DispatchWorker::new(
             dispatcher.clone(),
             self.alerts.clone(),
             integrations,
@@ -168,7 +246,12 @@ impl Alertmanager {
             inhibitor.clone(),
             conf.intervener(),
             self.notification_log.clone(),
-        ));
+        );
+        if let Some(state) = self.replicated_state() {
+            worker = worker.with_peer(state, *self.peer_timeout.read());
+        }
+        let worker = Arc::new(worker);
+        let runtime = self.runtime();
 
         let old_worker = {
             let _guard = self.stop_mu.lock();
@@ -185,7 +268,7 @@ impl Alertmanager {
             *self.inhibitor.write() = Some(inhibitor);
             *self.api_engine.write() = Some(engine);
             let old = (*self.dispatch_worker.write()).replace(worker.clone());
-            worker.start();
+            worker.start_on(runtime.handle());
             old
         };
         if let Some(old) = old_worker {
@@ -217,12 +300,16 @@ impl Alertmanager {
         if let Some(dispatcher) = self.dispatcher.read().clone() {
             dispatcher.stop();
         }
-        let worker = self.dispatch_worker.write().take();
-        if let Some(worker) = worker {
+        if let Some(worker) = self.dispatch_worker.read().clone() {
             worker.stop();
+        }
+        if let Some(state) = self.replicated_state() {
+            let _guard = self.runtime().handle().enter();
+            mimir_common::services::Service::stop_async(state.as_ref());
         }
     }
 
+    /// Stop and join the dispatch worker, including in-flight group flushes.
     pub fn stop_and_wait(&self) {
         self.stop();
         if let Some(worker) = self.dispatch_worker.read().clone() {
@@ -236,6 +323,30 @@ impl Alertmanager {
 
     pub fn api_engine(&self) -> Option<Arc<AlertmanagerEngine>> {
         self.api_engine.read().clone()
+    }
+}
+
+pub const NFLOG_STATE_KEY_PREFIX: &str = "nfl:";
+pub const SILENCES_STATE_KEY_PREFIX: &str = "sil:";
+
+/// Replicated-state adapter for the notification log.
+pub struct NflogClusterState(pub Arc<parking_lot::RwLock<crate::nflog::Log>>);
+
+impl crate::state_replication::ClusterState for NflogClusterState {
+    fn marshal_binary(&self) -> Result<Vec<u8>, String> {
+        self.0.read().marshal_binary().map_err(|e| e.to_string())
+    }
+    fn merge(&self, data: &[u8]) -> Result<(), String> {
+        self.0.read().merge(data).map_err(|e| e.to_string())
+    }
+}
+
+impl crate::state_replication::ClusterState for crate::silence::Silences {
+    fn marshal_binary(&self) -> Result<Vec<u8>, String> {
+        crate::silence::Silences::marshal_binary(self).map_err(|e| e.to_string())
+    }
+    fn merge(&self, data: &[u8]) -> Result<(), String> {
+        crate::silence::Silences::merge(self, data).map_err(|e| e.to_string())
     }
 }
 

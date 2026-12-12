@@ -48,6 +48,12 @@ impl ReceiverClient {
         Ok(Self::Firewall(crate::firewall::FirewallClient::new(policy)?))
     }
 
+    pub fn firewalled_with(provider: crate::firewall::FirewallPolicyProvider) -> Result<Self> {
+        Ok(Self::Firewall(crate::firewall::FirewallClient::with_provider(
+            provider,
+        )?))
+    }
+
     pub async fn post(&self, url: &str) -> Result<reqwest::RequestBuilder> {
         match self {
             Self::Direct(client) => Ok(client.post(url)),
@@ -1602,6 +1608,20 @@ struct SnsCredentialsConfig {
     profile: String,
     role_arn: String,
     external_id: String,
+    /// Effective receiver region (`sigv4.region`, else the default chain);
+    /// used for STS endpoint selection and signing, like the AWS SDK's
+    /// `config.WithRegion`.
+    region: String,
+}
+
+impl SnsCredentialsConfig {
+    fn effective_region(&self) -> String {
+        if self.region.is_empty() {
+            sns_region(&self.profile)
+        } else {
+            self.region.clone()
+        }
+    }
 }
 
 fn sns_env_credentials() -> Option<AwsCredentials> {
@@ -1623,6 +1643,7 @@ async fn sns_credentials(
     config: &SnsCredentialsConfig,
     client: &ReceiverClient,
 ) -> Result<AwsCredentials> {
+    let region = config.effective_region();
     let source = if !config.access_key.is_empty() {
         AwsCredentials {
             access_key: config.access_key.clone(),
@@ -1630,7 +1651,7 @@ async fn sns_credentials(
             session_token: None,
         }
     } else {
-        sns_credentials_from_default_chain(&config.profile, client).await?
+        sns_credentials_from_default_chain(&config.profile, client, &region).await?
     };
     if config.role_arn.is_empty() {
         return Ok(source);
@@ -1641,7 +1662,7 @@ async fn sns_credentials(
         &config.role_arn,
         &config.external_id,
         "",
-        &sns_region(&config.profile),
+        &region,
     )
     .await
 }
@@ -1649,6 +1670,7 @@ async fn sns_credentials(
 async fn sns_credentials_from_default_chain(
     profile: &str,
     client: &ReceiverClient,
+    region: &str,
 ) -> Result<AwsCredentials> {
     if !profile.is_empty() {
         let Some(values) = sns_shared_profile_data(profile) else {
@@ -1656,7 +1678,7 @@ async fn sns_credentials_from_default_chain(
                 "failed to get shared config profile, {profile}"
             )));
         };
-        return sns_credentials_from_profile(profile, &values, client).await;
+        return sns_credentials_from_profile(profile, &values, client, region).await;
     }
     if let Some(creds) = sns_env_credentials() {
         return Ok(creds);
@@ -1666,11 +1688,10 @@ async fn sns_credentials_from_default_chain(
     if !token_file.is_empty() && !web_identity_role.is_empty() {
         let token = std::fs::read_to_string(&token_file)
             .map_err(|e| NotifyError::Failed(format!("read web identity token: {e}")))?;
-        let region = sns_region("");
         let session = std::env::var("AWS_ROLE_SESSION_NAME").unwrap_or_default();
         return sns_sts_web_identity_with_session(
             client,
-            &region,
+            region,
             &web_identity_role,
             token.trim(),
             &session,
@@ -1678,7 +1699,7 @@ async fn sns_credentials_from_default_chain(
         .await;
     }
     if let Some(values) = sns_shared_profile_data("") {
-        return sns_credentials_from_profile("", &values, client).await;
+        return sns_credentials_from_profile("", &values, client, region).await;
     }
     if let Some(creds) = sns_ecs_credentials(client).await? {
         return Ok(creds);
@@ -1686,66 +1707,109 @@ async fn sns_credentials_from_default_chain(
     sns_imds_credentials(client).await
 }
 
+/// Maximum `source_profile` chain length before it is treated as a cycle.
+const SNS_MAX_SOURCE_PROFILE_DEPTH: usize = 8;
+
+/// AWS SDK `resolveCredsFromProfile`: a `source_profile` is resolved from
+/// the shared config/credentials files (recursively), never from the
+/// container or instance metadata fallbacks; each profile in the chain then
+/// assumes its own `role_arn`.
 async fn sns_credentials_from_profile(
     profile: &str,
     values: &BTreeMap<String, String>,
     client: &ReceiverClient,
+    region: &str,
 ) -> Result<AwsCredentials> {
-    let value = |k: &str| values.get(k).cloned().unwrap_or_default();
-    let role_arn = value("role_arn");
-    let role_external_id = value("external_id");
-    let role_session_name = value("role_session_name");
-    let access_key = value("aws_access_key_id");
-    let secret_key = value("aws_secret_access_key");
-    if !access_key.is_empty() && !secret_key.is_empty() {
-        let source = AwsCredentials {
+    let mut chain: Vec<(String, BTreeMap<String, String>)> =
+        vec![(profile.to_string(), values.clone())];
+    loop {
+        let (name, current) = chain.last().cloned().unwrap_or_default();
+        let source = current.get("source_profile").cloned().unwrap_or_default();
+        if source.is_empty() || source == name {
+            break;
+        }
+        if chain.len() > SNS_MAX_SOURCE_PROFILE_DEPTH || chain.iter().any(|(n, _)| *n == source) {
+            return Err(NotifyError::Failed(format!(
+                "failed to resolve source_profile chain for profile {profile}: cycle or too deep at {source}"
+            )));
+        }
+        let Some(source_values) = sns_shared_profile_data(&source) else {
+            return Err(NotifyError::Failed(format!(
+                "failed to get shared config profile, {source}"
+            )));
+        };
+        chain.push((source, source_values));
+    }
+    let (_, base) = chain.last().cloned().unwrap_or_default();
+    let value = |v: &BTreeMap<String, String>, k: &str| v.get(k).cloned().unwrap_or_default();
+    let access_key = value(&base, "aws_access_key_id");
+    let secret_key = value(&base, "aws_secret_access_key");
+    let credential_source = value(&base, "credential_source");
+    let token_file = value(&base, "web_identity_token_file");
+    let base_role = value(&base, "role_arn");
+    let mut credentials = if !access_key.is_empty() && !secret_key.is_empty() {
+        AwsCredentials {
             access_key,
             secret_key,
-            session_token: Some(value("aws_session_token")).filter(|v| !v.is_empty()),
-        };
-        if role_arn.is_empty() {
-            return Ok(source);
+            session_token: Some(value(&base, "aws_session_token")).filter(|v| !v.is_empty()),
         }
-        return sns_assume_role(
-            client,
-            &source,
-            &role_arn,
-            &role_external_id,
-            &role_session_name,
-            &sns_region(profile),
-        )
-        .await;
-    }
-    let token_file = value("web_identity_token_file");
-    if !token_file.is_empty() && !role_arn.is_empty() {
+    } else if !credential_source.is_empty() {
+        match credential_source.as_str() {
+            "Environment" => sns_env_credentials().ok_or_else(|| {
+                NotifyError::Failed("credential_source Environment: no credentials in environment".into())
+            })?,
+            "Ec2InstanceMetadata" => sns_imds_credentials(client).await?,
+            "EcsContainer" => sns_ecs_credentials(client).await?.ok_or_else(|| {
+                NotifyError::Failed("credential_source EcsContainer: container credentials not configured".into())
+            })?,
+            other => {
+                return Err(NotifyError::Failed(format!(
+                    "unsupported credential_source {other:?}"
+                )))
+            }
+        }
+    } else if !token_file.is_empty() && !base_role.is_empty() {
         let token = std::fs::read_to_string(token_file)
             .map_err(|e| NotifyError::Failed(format!("read web identity token: {e}")))?;
-        return sns_sts_web_identity_with_session(
+        let creds = sns_sts_web_identity_with_session(
             client,
-            &sns_region(profile),
-            &role_arn,
+            region,
+            &base_role,
             token.trim(),
-            &role_session_name,
+            &value(&base, "role_session_name"),
         )
-        .await;
-    }
-    let source = if let Some(creds) = sns_ecs_credentials(client).await? {
+        .await?;
+        if chain.len() == 1 {
+            return Ok(creds);
+        }
+        chain.pop();
+        creds
+    } else if chain.len() > 1 {
+        let (name, _) = chain.last().cloned().unwrap_or_default();
+        return Err(NotifyError::Failed(format!(
+            "source_profile {name} has no static credentials, credential_source or web identity"
+        )));
+    } else if let Some(creds) = sns_ecs_credentials(client).await? {
         creds
     } else {
         sns_imds_credentials(client).await?
     };
-    if role_arn.is_empty() {
-        return Ok(source);
+    for (_, step) in chain.iter().rev() {
+        let role_arn = value(step, "role_arn");
+        if role_arn.is_empty() {
+            continue;
+        }
+        credentials = sns_assume_role(
+            client,
+            &credentials,
+            &role_arn,
+            &value(step, "external_id"),
+            &value(step, "role_session_name"),
+            region,
+        )
+        .await?;
     }
-    sns_assume_role(
-        client,
-        &source,
-        &role_arn,
-        &role_external_id,
-        &role_session_name,
-        &sns_region(profile),
-    )
-    .await
+    Ok(credentials)
 }
 
 fn sns_region(profile: &str) -> String {
@@ -2258,6 +2322,7 @@ impl Notifier for Sns {
                 profile: self.config.sigv4.profile.clone(),
                 role_arn: self.config.sigv4.role_arn.clone(),
                 external_id: self.config.sigv4.external_id.clone(),
+                region: region.clone(),
             },
             &self.client,
         )
@@ -2298,27 +2363,156 @@ impl Email {
     }
 }
 
-async fn smtp_cmd<S>(stream: &mut S, buf: &mut [u8; 4096], cmd: &str) -> Result<String>
+/// Go `net/smtp` `validateLine`, extended to NUL: a command or header
+/// built from rendered data must stay on a single line.
+pub fn smtp_validate_line(line: &str) -> Result<()> {
+    if line.contains(['\r', '\n', '\0']) {
+        return Err(NotifyError::Failed(
+            "smtp: A line must not contain CR, LF or NUL".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A complete SMTP reply (RFC 5321 4.2), possibly multi-line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmtpReply {
+    pub code: u16,
+    pub lines: Vec<String>,
+}
+
+impl SmtpReply {
+    pub fn raw(&self) -> String {
+        self.lines.join("\r\n")
+    }
+}
+
+/// Read one complete reply: loop over reads until a final `NNN ` (or bare
+/// `NNN`) line terminated by CRLF; `NNN-` lines are continuations. EOF
+/// before the reply is complete is an error. Bytes after the reply stay in
+/// `rd` for the next read.
+pub async fn smtp_read_reply<S>(stream: &mut S, rd: &mut Vec<u8>) -> Result<SmtpReply>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let mut code = None;
+    let mut lines = Vec::new();
+    loop {
+        while let Some(end) = rd.iter().position(|b| *b == b'\n') {
+            let mut line: Vec<u8> = rd.drain(..=end).collect();
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            let line = String::from_utf8_lossy(&line).to_string();
+            let bytes = line.as_bytes();
+            if bytes.len() < 3 || !bytes[..3].iter().all(u8::is_ascii_digit) {
+                return Err(NotifyError::Recoverable(format!(
+                    "SMTP: short or malformed response: {line:?}"
+                )));
+            }
+            let this: u16 = line[..3].parse().unwrap_or_default();
+            if code.is_some_and(|c| c != this) {
+                return Err(NotifyError::Recoverable(format!(
+                    "SMTP: mismatched multi-line response code: {line:?}"
+                )));
+            }
+            code = Some(this);
+            let last = match bytes.get(3) {
+                None | Some(b' ') => true,
+                Some(b'-') => false,
+                Some(_) => {
+                    return Err(NotifyError::Recoverable(format!(
+                        "SMTP: malformed response: {line:?}"
+                    )))
+                }
+            };
+            lines.push(line);
+            if last {
+                return Ok(SmtpReply {
+                    code: this,
+                    lines,
+                });
+            }
+        }
+        let mut chunk = [0u8; 4096];
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
+        if n == 0 {
+            return Err(NotifyError::Recoverable(
+                "SMTP: unexpected EOF before a complete reply".into(),
+            ));
+        }
+        rd.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn smtp_check_reply(reply: SmtpReply) -> Result<String> {
+    if reply.code >= 400 {
+        Err(NotifyError::Recoverable(format!("SMTP: {}", reply.raw())))
+    } else {
+        Ok(reply.raw())
+    }
+}
+
+async fn smtp_cmd<S>(stream: &mut S, rd: &mut Vec<u8>, cmd: &str) -> Result<String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    smtp_validate_line(cmd)?;
     stream
         .write_all(format!("{cmd}\r\n").as_bytes())
         .await
         .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
-    let n = stream
-        .read(buf)
-        .await
-        .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
-    let response = String::from_utf8_lossy(&buf[..n]).to_string();
-    if response.starts_with('4') || response.starts_with('5') {
-        Err(NotifyError::Recoverable(format!(
-            "SMTP: {}",
-            response.trim()
-        )))
-    } else {
-        Ok(response)
+    smtp_check_reply(smtp_read_reply(stream, rd).await?)
+}
+
+/// Go `textproto.DotWriter`: bare LF becomes CRLF (an existing CRLF is kept
+/// as is), lines starting with `.` are dot-stuffed, and the body is closed
+/// with `.\r\n` on its own line.
+pub fn smtp_dot_encode(body: &[u8]) -> Vec<u8> {
+    #[derive(PartialEq)]
+    enum State {
+        Begin,
+        BeginLine,
+        Data,
+        Cr,
     }
+    let mut out = Vec::with_capacity(body.len() + 8);
+    let mut state = State::Begin;
+    for &c in body {
+        match state {
+            State::Begin | State::BeginLine | State::Data => {
+                if state != State::Data && c == b'.' {
+                    out.push(b'.');
+                }
+                state = State::Data;
+                if c == b'\r' {
+                    state = State::Cr;
+                }
+                if c == b'\n' {
+                    out.push(b'\r');
+                    state = State::BeginLine;
+                }
+            }
+            State::Cr => {
+                state = State::Data;
+                if c == b'\n' {
+                    state = State::BeginLine;
+                }
+            }
+        }
+        out.push(c);
+    }
+    match state {
+        State::Begin | State::Data => out.extend_from_slice(b"\r\n"),
+        State::Cr => out.push(b'\n'),
+        State::BeginLine => {}
+    }
+    out.extend_from_slice(b".\r\n");
+    out
 }
 
 fn smtp_tls_config(config: &EmailConfig) -> Result<tokio_rustls::rustls::ClientConfig> {
@@ -2353,7 +2547,7 @@ fn smtp_tls_server_name(config: &EmailConfig) -> String {
 
 async fn smtp_starttls<'a, S>(
     stream: &'a mut S,
-    buf: &mut [u8; 4096],
+    rd: &mut Vec<u8>,
     config: &EmailConfig,
     ehlo_response: &str,
 ) -> Result<tokio_rustls::client::TlsStream<&'a mut S>>
@@ -2371,7 +2565,10 @@ where
             config.smarthost
         )));
     }
-    smtp_cmd(stream, buf, "STARTTLS").await?;
+    smtp_cmd(stream, rd, "STARTTLS").await?;
+    // Never let plaintext pipelined after the STARTTLS reply be read as if
+    // it came over TLS.
+    rd.clear();
     let tls_config = smtp_tls_config(config)?;
     let server_name = smtp_tls_server_name(config);
     let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(server_name)
@@ -2386,7 +2583,7 @@ where
 #[allow(clippy::too_many_arguments)]
 async fn smtp_send_authenticated<S>(
     stream: &mut S,
-    buf: &mut [u8; 4096],
+    rd: &mut Vec<u8>,
     config: &EmailConfig,
     from: &str,
     to: &str,
@@ -2397,7 +2594,7 @@ async fn smtp_send_authenticated<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    smtp_cmd(stream, buf, &format!("EHLO {hello}")).await?;
+    smtp_cmd(stream, rd, &format!("EHLO {hello}")).await?;
     if !config.auth_username.is_empty() {
         let local = matches!(config.smarthost.host.as_str(), "localhost" | "127.0.0.1" | "::1");
         if !encrypted && !local {
@@ -2410,22 +2607,22 @@ where
         );
         smtp_cmd(
             stream,
-            buf,
+            rd,
             &format!("AUTH PLAIN {}", base64_encode(auth.as_bytes())),
         )
         .await?;
     }
-    smtp_cmd(stream, buf, &format!("MAIL FROM:<{from}>")).await?;
+    smtp_cmd(stream, rd, &format!("MAIL FROM:<{from}>")).await?;
     for addr in to.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        smtp_cmd(stream, buf, &format!("RCPT TO:<{addr}>")).await?;
+        smtp_cmd(stream, rd, &format!("RCPT TO:<{addr}>")).await?;
     }
-    smtp_cmd(stream, buf, "DATA").await?;
+    smtp_cmd(stream, rd, "DATA").await?;
     stream
-        .write_all(message.replace('\n', "\r\n").as_bytes())
+        .write_all(&smtp_dot_encode(message.as_bytes()))
         .await
         .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
-    smtp_cmd(stream, buf, "\r\n.").await?;
-    smtp_cmd(stream, buf, "QUIT").await?;
+    smtp_check_reply(smtp_read_reply(stream, rd).await?)?;
+    smtp_cmd(stream, rd, "QUIT").await?;
     Ok(false)
 }
 
@@ -2441,15 +2638,21 @@ impl Notifier for Email {
         let from = r(&self.config.from);
         let subject = r("{{ template \"email.default.subject\" . }}");
         let body = r(&self.config.text);
+        smtp_validate_line(&from)?;
+        smtp_validate_line(&to)?;
+        smtp_validate_line(&subject)?;
         let mut message = format!("From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}");
         for (k, v) in &self.config.headers {
-            message = format!("{k}: {}\r\n{message}", r(v));
+            let value = r(v);
+            smtp_validate_line(k)?;
+            smtp_validate_line(&value)?;
+            message = format!("{k}: {value}\r\n{message}");
         }
         let host = self.config.smarthost.as_string();
         let mut stream = TcpStream::connect(&host)
             .await
             .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
-        let mut buf = [0u8; 4096];
+        let mut rd = Vec::new();
         let hello = if self.config.hello.is_empty() {
             "localhost"
         } else {
@@ -2469,13 +2672,10 @@ impl Notifier for Email {
             let mut tls = connector.connect(server_name, stream).await.map_err(|e| {
                 NotifyError::Recoverable(format!("establish TLS connection to server: {e}"))
             })?;
-            let _ = tls
-                .read(&mut buf)
-                .await
-                .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
+            smtp_check_reply(smtp_read_reply(&mut tls, &mut rd).await?)?;
             return smtp_send_authenticated(
                 &mut tls,
-                &mut buf,
+                &mut rd,
                 &self.config,
                 &from,
                 &to,
@@ -2485,16 +2685,14 @@ impl Notifier for Email {
             )
             .await;
         }
-        let _ = stream
-            .read(&mut buf)
-            .await
-            .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
-        let ehlo = smtp_cmd(&mut stream, &mut buf, &format!("EHLO {hello}")).await?;
+        smtp_check_reply(smtp_read_reply(&mut stream, &mut rd).await?)?;
+        let ehlo = smtp_cmd(&mut stream, &mut rd, &format!("EHLO {hello}")).await?;
         if require_tls {
-            let mut tls = smtp_starttls(&mut stream, &mut buf, &self.config, &ehlo).await?;
+            let mut tls = smtp_starttls(&mut stream, &mut rd, &self.config, &ehlo).await?;
+            let mut tls_rd = Vec::new();
             return smtp_send_authenticated(
                 &mut tls,
-                &mut buf,
+                &mut tls_rd,
                 &self.config,
                 &from,
                 &to,
@@ -2506,7 +2704,7 @@ impl Notifier for Email {
         }
         smtp_send_authenticated(
             &mut stream,
-            &mut buf,
+            &mut rd,
             &self.config,
             &from,
             &to,
@@ -2614,11 +2812,11 @@ pub fn build_integrations(receiver: &Receiver) -> Vec<Integration> {
 
 pub fn build_integrations_with_firewall(
     receiver: &Receiver,
-    firewall: Option<crate::firewall::ReceiverFirewallPolicy>,
+    firewall: Option<crate::firewall::FirewallPolicyProvider>,
 ) -> Result<Vec<Integration>> {
     let client = match firewall {
-        Some(policy) if !policy.disabled() => ReceiverClient::firewalled(policy)?,
-        _ => ReceiverClient::new(),
+        Some(provider) => ReceiverClient::firewalled_with(provider)?,
+        None => ReceiverClient::new(),
     };
     let mut out = Vec::new();
     let name = receiver.name.clone();
@@ -3149,6 +3347,7 @@ mod tests {
                     profile: String::new(),
                     role_arn: String::new(),
                     external_id: String::new(),
+                    region: String::new(),
                 };
                 let client = ReceiverClient::new();
                 futures::executor::block_on(sns_credentials(&config, &client)).unwrap()
@@ -3202,6 +3401,7 @@ mod tests {
             profile: "profile-a".into(),
             role_arn: "arn:aws:iam::123:role/r".into(),
             external_id: "external-123".into(),
+            region: String::new(),
         };
         let creds = sns_credentials(&config, &ReceiverClient::new()).await.unwrap();
         assert_eq!(creds.access_key, "role-ak");
@@ -3271,7 +3471,7 @@ mod tests {
                 format!("{endpoint}/creds"),
             ),
         ]);
-        let creds = sns_credentials_from_default_chain("", &ReceiverClient::new())
+        let creds = sns_credentials_from_default_chain("", &ReceiverClient::new(), &sns_region(""))
             .await
             .unwrap();
         assert_eq!(creds.access_key, "ecs-ak");
@@ -3314,7 +3514,7 @@ mod tests {
             ("AWS_ENDPOINT_URL_STS", endpoint.as_str()),
             ("AWS_REGION", "us-east-1"),
         ]);
-        let creds = sns_credentials_from_default_chain("", &ReceiverClient::new())
+        let creds = sns_credentials_from_default_chain("", &ReceiverClient::new(), &sns_region(""))
             .await
             .unwrap();
         assert_eq!(creds.access_key, "web-ak");
@@ -3342,6 +3542,7 @@ mod tests {
                     profile: String::new(),
                     role_arn: String::new(),
                     external_id: String::new(),
+                    region: String::new(),
                 };
                 let client = ReceiverClient::new();
                 futures::executor::block_on(sns_credentials(&config, &client)).unwrap()
@@ -3374,5 +3575,389 @@ mod tests {
                 .collect();
         assert_eq!(params["MessageGroupId"], group_id);
         assert_eq!(params["MessageDeduplicationId"], group_id);
+    }
+    fn sts_server() -> (
+        axum::Router,
+        tokio::sync::mpsc::UnboundedReceiver<(String, String)>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
+                let tx = tx.clone();
+                async move {
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    let _ = tx.send((auth, body));
+                    r#"<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>role-ak</AccessKeyId><SecretAccessKey>role-sk</SecretAccessKey><SessionToken>role-token</SessionToken></Credentials></AssumeRoleResult></AssumeRoleResponse>"#
+                }
+            }),
+        );
+        (app, rx)
+    }
+
+    async fn serve(app: axum::Router) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn sns_source_profile_is_resolved_from_shared_files_not_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_file = dir.path().join("config");
+        std::fs::write(
+            &config_file,
+            "[profile chained]\nrole_arn = arn:aws:iam::123:role/chained\nsource_profile = base\nrole_session_name = chained-session\n",
+        )
+        .unwrap();
+        let creds_file = dir.path().join("credentials");
+        std::fs::write(
+            &creds_file,
+            "[base]\naws_access_key_id = base-ak\naws_secret_access_key = base-sk\n",
+        )
+        .unwrap();
+        let metadata_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = metadata_hits.clone();
+        let metadata = axum::Router::new().fallback(move || {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                r#"{"AccessKeyId":"metadata-ak","SecretAccessKey":"metadata-sk","Token":"t"}"#
+            }
+        });
+        let metadata_addr = serve(metadata).await;
+        let (sts, mut sts_rx) = sts_server();
+        let sts_addr = serve(sts).await;
+        let sts_endpoint = format!("http://{sts_addr}/");
+        let metadata_url = format!("http://{metadata_addr}/creds");
+        let metadata_endpoint = format!("http://{metadata_addr}");
+        let _env = env_guard_owned(vec![
+            ("AWS_SHARED_CREDENTIALS_FILE", creds_file.to_str().unwrap().into()),
+            ("AWS_CONFIG_FILE", config_file.to_str().unwrap().into()),
+            ("AWS_ENDPOINT_URL_STS", sts_endpoint),
+            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", metadata_url),
+            ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", String::new()),
+            ("AWS_EC2_METADATA_SERVICE_ENDPOINT", metadata_endpoint),
+            ("AWS_EC2_METADATA_DISABLED", String::new()),
+            ("HOME", dir.path().to_str().unwrap().into()),
+            ("AWS_REGION", "us-east-1".into()),
+            ("AWS_ACCESS_KEY_ID", String::new()),
+            ("AWS_SECRET_ACCESS_KEY", String::new()),
+            ("AWS_SESSION_TOKEN", String::new()),
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", String::new()),
+            ("AWS_ROLE_ARN", String::new()),
+        ]);
+        let config = SnsCredentialsConfig {
+            access_key: String::new(),
+            secret_key: String::new(),
+            profile: "chained".into(),
+            role_arn: String::new(),
+            external_id: String::new(),
+            region: String::new(),
+        };
+        let creds = sns_credentials(&config, &ReceiverClient::new()).await.unwrap();
+        assert_eq!(creds.access_key, "role-ak");
+        let (auth, body) = tokio::time::timeout(std::time::Duration::from_secs(1), sts_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(auth.contains("Credential=base-ak/"), "{auth}");
+        assert!(auth.contains("/us-east-1/sts/aws4_request"), "{auth}");
+        assert!(body.contains("RoleArn=arn%3Aaws%3Aiam%3A%3A123%3Arole%2Fchained"));
+        assert!(body.contains("RoleSessionName=chained-session"));
+        assert_eq!(
+            metadata_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "source_profile fell through to ECS/IMDS"
+        );
+
+        std::fs::write(
+            &config_file,
+            "[profile chained]\nrole_arn = arn:aws:iam::123:role/chained\nsource_profile = empty\n[profile empty]\nregion = us-east-1\n",
+        )
+        .unwrap();
+        let err = sns_credentials(&config, &ReceiverClient::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("source_profile empty"), "{err}");
+        std::fs::write(
+            &config_file,
+            "[profile chained]\nrole_arn = arn:aws:iam::123:role/chained\nsource_profile = missing\n",
+        )
+        .unwrap();
+        let err = sns_credentials(&config, &ReceiverClient::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("failed to get shared config profile, missing"));
+        assert_eq!(metadata_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn sns_sigv4_region_drives_sts_endpoint_and_signing() {
+        use axum::http::HeaderMap;
+        let (sts, mut sts_rx) = sts_server();
+        let sts_addr = serve(sts).await;
+        let (publish_tx, mut publish_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let publish = axum::Router::new().route(
+            "/",
+            axum::routing::post(move |headers: HeaderMap| {
+                let tx = publish_tx.clone();
+                async move {
+                    let _ = tx.send(
+                        headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string(),
+                    );
+                    "<PublishResponse><PublishResult><MessageId>id</MessageId></PublishResult></PublishResponse>"
+                }
+            }),
+        );
+        let publish_addr = serve(publish).await;
+        let dir = tempfile::tempdir().unwrap();
+        let sts_endpoint = format!("http://{sts_addr}/");
+        let _env = env_guard_owned(vec![
+            ("AWS_ENDPOINT_URL_STS", sts_endpoint),
+            ("AWS_REGION", "us-east-1".into()),
+            ("AWS_DEFAULT_REGION", "us-east-1".into()),
+            ("AWS_CONFIG_FILE", "/nonexistent".into()),
+            ("AWS_SHARED_CREDENTIALS_FILE", "/nonexistent".into()),
+            ("HOME", dir.path().to_str().unwrap().into()),
+        ]);
+        let config = SnsConfig {
+            api_url: format!("http://{publish_addr}/"),
+            sigv4: crate::config::SigV4Config {
+                region: "eu-west-3".into(),
+                access_key: "AKIDEXAMPLE".into(),
+                secret_key: crate::config::Secret("secret".into()),
+                role_arn: "arn:aws:iam::123:role/sns".into(),
+                ..Default::default()
+            },
+            topic_arn: "arn:aws:sns:eu-west-3:123:topic".into(),
+            message: "hello".into(),
+            ..Default::default()
+        };
+        Sns::new(config)
+            .notify(&NotifyContext::new("group", "sns"), &[alert("A")])
+            .await
+            .unwrap();
+        let (sts_auth, _) = tokio::time::timeout(std::time::Duration::from_secs(5), sts_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sts_auth.contains("Credential=AKIDEXAMPLE/"), "{sts_auth}");
+        assert!(
+            sts_auth.contains("/eu-west-3/sts/aws4_request"),
+            "STS must be signed for sigv4.region: {sts_auth}"
+        );
+        let publish_auth =
+            tokio::time::timeout(std::time::Duration::from_secs(5), publish_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(publish_auth.contains("Credential=role-ak/"), "{publish_auth}");
+        assert!(publish_auth.contains("/eu-west-3/sns/aws4_request"), "{publish_auth}");
+
+        std::env::remove_var("AWS_ENDPOINT_URL_STS");
+        assert_eq!(sns_sts_endpoint("eu-west-3"), "https://sts.eu-west-3.amazonaws.com/");
+    }
+
+    #[test]
+    fn smtp_envelope_and_headers_reject_line_breaks() {
+        for bad in ["a@b.c\r\nRCPT TO:<evil@x>", "a@b.c\nDATA", "a@b.c\0", "a\rb"] {
+            assert!(smtp_validate_line(bad).is_err(), "{bad:?}");
+        }
+        assert!(smtp_validate_line("Alert <a@b.c>").is_ok());
+    }
+
+    #[tokio::test]
+    async fn smtp_injection_in_rendered_envelope_or_header_is_rejected_before_sending() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (to, header) in [
+            ("to@example.com\r\nRCPT TO:<evil@example.com>", "ok"),
+            ("to@example.com", "x\r\nBcc: evil@example.com"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            tokio::spawn(async move {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                socket.write_all(b"220 localhost ESMTP\r\n").await.unwrap();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                    socket.write_all(b"250 OK\r\n").await.unwrap();
+                }
+            });
+            let config = EmailConfig {
+                to: to.into(),
+                from: "from@example.com".into(),
+                smarthost: crate::config::HostPort {
+                    host: "127.0.0.1".into(),
+                    port: addr.port().to_string(),
+                },
+                require_tls: Some(false),
+                headers: [("X-Custom".to_string(), header.to_string())].into(),
+                ..Default::default()
+            };
+            let err = Email::new(config)
+                .notify(&NotifyContext::new("group", "email"), &[alert("A")])
+                .await
+                .unwrap_err();
+            assert!(!err.recoverable());
+            assert!(err.to_string().contains("must not contain CR, LF or NUL"), "{err}");
+            let mut seen = String::new();
+            while let Ok(Some(chunk)) =
+                tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await
+            {
+                seen.push_str(&chunk);
+            }
+            assert!(!seen.contains("evil"), "{seen}");
+            assert!(!seen.contains("MAIL FROM"), "{seen}");
+        }
+    }
+
+    #[test]
+    fn smtp_dot_encoding_matches_go_dot_writer() {
+        assert_eq!(smtp_dot_encode(b"a\nb"), b"a\r\nb\r\n.\r\n");
+        assert_eq!(smtp_dot_encode(b"a\r\nb\r\n"), b"a\r\nb\r\n.\r\n");
+        assert_eq!(smtp_dot_encode(b".x\n..y\r\n.\nz."), b"..x\r\n...y\r\n..\r\nz.\r\n.\r\n");
+        assert_eq!(smtp_dot_encode(b"line\r"), b"line\r\n.\r\n");
+        assert_eq!(smtp_dot_encode(b""), b"\r\n.\r\n");
+        let encoded = smtp_dot_encode(b"Subject: s\r\n\r\nbody\n.\nend");
+        assert!(!encoded.windows(3).any(|w| w == b"\r\r\n"));
+        assert!(!encoded[..encoded.len() - 5].windows(5).any(|w| w == b"\r\n.\r\n"));
+    }
+
+    #[tokio::test]
+    async fn smtp_reply_reader_handles_multiline_split_reads_and_eof() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tokio::io::duplex(64);
+        tokio::spawn(async move {
+            for chunk in [&b"250-mail.example"[..], b".com\r\n250-PIPE", b"LINING\r\n250 STARTTLS\r\n354 go"] {
+                server.write_all(chunk).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            server.write_all(b" ahead\r\n221 bye").await.unwrap();
+        });
+        let mut rd = Vec::new();
+        let reply = smtp_read_reply(&mut client, &mut rd).await.unwrap();
+        assert_eq!(reply.code, 250);
+        assert_eq!(
+            reply.lines,
+            vec!["250-mail.example.com", "250-PIPELINING", "250 STARTTLS"]
+        );
+        let reply = smtp_read_reply(&mut client, &mut rd).await.unwrap();
+        assert_eq!(reply.code, 354);
+        assert_eq!(reply.lines, vec!["354 go ahead"]);
+        let err = smtp_read_reply(&mut client, &mut rd).await.unwrap_err();
+        assert!(err.to_string().contains("unexpected EOF"), "{err}");
+
+        let (mut client, mut server) = tokio::io::duplex(64);
+        server.write_all(b"250-first\r\n").await.unwrap();
+        drop(server);
+        let err = smtp_read_reply(&mut client, &mut Vec::new()).await.unwrap_err();
+        assert!(err.to_string().contains("unexpected EOF"), "{err}");
+
+        let (mut client, mut server) = tokio::io::duplex(64);
+        server.write_all(b"250-first\r\n550 second\r\n").await.unwrap();
+        let err = smtp_read_reply(&mut client, &mut Vec::new()).await.unwrap_err();
+        assert!(err.to_string().contains("mismatched"), "{err}");
+
+        let (mut client, mut server) = tokio::io::duplex(64);
+        server.write_all(b"OK\r\n").await.unwrap();
+        assert!(smtp_read_reply(&mut client, &mut Vec::new()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn smtp_data_is_dot_stuffed_and_multiline_ehlo_is_consumed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(b"220-localhost ESMTP\r\n220 ready\r\n").await.unwrap();
+            let mut seen = Vec::new();
+            let mut in_data = false;
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                seen.extend_from_slice(&buf[..n]);
+                if in_data {
+                    if seen.ends_with(b"\r\n.\r\n") {
+                        in_data = false;
+                        socket.write_all(b"250 queued\r\n").await.unwrap();
+                    }
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                if text.starts_with("EHLO") {
+                    socket
+                        .write_all(b"250-localhost\r\n250-8BITMIME\r\n250 SIZE 1000\r\n")
+                        .await
+                        .unwrap();
+                } else if text.starts_with("DATA") {
+                    in_data = true;
+                    socket.write_all(b"354 go ahead\r\n").await.unwrap();
+                } else if text.starts_with("QUIT") {
+                    socket.write_all(b"221 bye\r\n").await.unwrap();
+                    break;
+                } else {
+                    socket.write_all(b"250 OK\r\n").await.unwrap();
+                }
+            }
+            let _ = tx.send(seen);
+        });
+        let config = EmailConfig {
+            to: "to@example.com".into(),
+            from: "from@example.com".into(),
+            smarthost: crate::config::HostPort {
+                host: "127.0.0.1".into(),
+                port: addr.port().to_string(),
+            },
+            require_tls: Some(false),
+            text: "first\n.hidden\r\nlast".into(),
+            ..Default::default()
+        };
+        Email::new(config)
+            .notify(&NotifyContext::new("group", "email"), &[alert("A")])
+            .await
+            .unwrap();
+        let seen = String::from_utf8(
+            tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(seen.contains("first\r\n..hidden\r\nlast\r\n.\r\n"), "{seen:?}");
+        assert!(!seen.contains("\r\r\n"), "{seen:?}");
+        let commands: Vec<_> = seen
+            .split("\r\n")
+            .filter(|l| ["EHLO", "MAIL", "RCPT", "DATA", "QUIT"].iter().any(|c| l.starts_with(c)))
+            .collect();
+        assert_eq!(commands.first().copied(), Some("EHLO localhost"));
+        assert_eq!(
+            commands[commands.len() - 4..],
+            ["MAIL FROM:<from@example.com>", "RCPT TO:<to@example.com>", "DATA", "QUIT"]
+        );
     }
 }

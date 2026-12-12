@@ -393,3 +393,109 @@ async fn router_rejects_snappy_payload_above_request_limit() {
         .contains("allowed limit of 16 bytes"));
     assert_eq!(prepared[0].ingesters[0].count_calls("Push"), 0);
 }
+
+const RW2_CONTENT_TYPE: &str = "application/x-protobuf; proto=io.prometheus.write.v2.Request";
+
+fn assert_rw2_zero_written(response: &axum::response::Response, case: &str) {
+    for name in [
+        RW20_WRITTEN_SAMPLES_HEADER,
+        RW20_WRITTEN_HISTOGRAMS_HEADER,
+        RW20_WRITTEN_EXEMPLARS_HEADER,
+    ] {
+        assert_eq!(
+            response.headers().get(name).and_then(|v| v.to_str().ok()),
+            Some("0"),
+            "{case}: {name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rw2_pre_admission_rejections_report_zero_written_counts() {
+    let req = make_write_request(7_000, 2, 0, false, false, "rw2_rejected");
+    let wire = snappy(&rw2_wire(&req));
+
+    let prepared = prepare(PrepConfig::default());
+    let mut handler = test_handler(&prepared[0]);
+    handler.max_request_size = 16;
+    let response = router(handler)
+        .oneshot(push_request(wire.clone(), RW2_CONTENT_TYPE))
+        .await
+        .expect("router response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_rw2_zero_written(&response, "oversized body");
+    assert!(response_body(response).await.contains("allowed limit of 16 bytes"));
+
+    let mut request = push_request(Vec::new(), RW2_CONTENT_TYPE);
+    *request.body_mut() = streaming_body(vec![wire[..1].to_vec(), wire[1..].to_vec()]);
+    let mut handler = test_handler(&prepared[0]);
+    handler.max_request_size = 16;
+    let response = router(handler).oneshot(request).await.expect("router response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_rw2_zero_written(&response, "oversized streaming body");
+
+    let raw = rw2_wire(&req);
+    let mut handler = test_handler(&prepared[0]);
+    handler.max_request_size = raw.len() - 1;
+    let compressed = snappy(&raw);
+    assert!(compressed.len() <= handler.max_request_size);
+    let response = router(handler)
+        .oneshot(push_request(compressed, RW2_CONTENT_TYPE))
+        .await
+        .expect("router response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_rw2_zero_written(&response, "decoded size above limit");
+
+    let response = router(test_handler(&prepared[0]))
+        .oneshot(push_request(b"\xff\xff\xff\xff not snappy".to_vec(), RW2_CONTENT_TYPE))
+        .await
+        .expect("router response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_rw2_zero_written(&response, "bad snappy");
+
+    let response = router(test_handler(&prepared[0]))
+        .oneshot(push_request(snappy(&[0x0a, 0xff, 0x01]), RW2_CONTENT_TYPE))
+        .await
+        .expect("router response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_rw2_zero_written(&response, "bad protobuf");
+    assert_eq!(prepared[0].ingesters[0].count_calls("Push"), 0);
+
+    let response = router(test_handler(&prepared[0]))
+        .oneshot(push_request(b"\xff not snappy".to_vec(), "application/x-protobuf"))
+        .await
+        .expect("router response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        response.headers().get(RW20_WRITTEN_SAMPLES_HEADER).is_none(),
+        "RW1 must not carry RW2 written headers"
+    );
+}
+
+#[tokio::test]
+async fn rw2_inflight_limit_rejection_reports_zero_written_counts() {
+    let prepared = prepare(PrepConfig {
+        configure: Some(Box::new(|cfg| {
+            cfg.default_limits.max_inflight_push_requests = 1;
+        })),
+        ..Default::default()
+    });
+    let handler = test_handler(&prepared[0]);
+    handler
+        .distributor
+        .inflight_push_requests
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let req = make_write_request(8_000, 2, 0, false, false, "rw2_inflight");
+    let response = router(handler)
+        .oneshot(push_request(snappy(&rw2_wire(&req)), RW2_CONTENT_TYPE))
+        .await
+        .expect("router response");
+    assert!(
+        response.status().is_client_error() || response.status().is_server_error(),
+        "{}",
+        response.status()
+    );
+    assert_rw2_zero_written(&response, "inflight limit");
+    assert!(response_body(response).await.contains("inflight"));
+    assert_eq!(prepared[0].ingesters[0].count_calls("Push"), 0);
+}

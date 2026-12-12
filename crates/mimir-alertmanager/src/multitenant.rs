@@ -221,8 +221,10 @@ pub struct MultitenantAlertmanager {
     last_request_time: Mutex<BTreeMap<String, i64>>,
     configs_cache: RwLock<BTreeMap<String, AlertConfigDesc>>,
     state: RwLock<ServiceState>,
-    ring: RwLock<Option<Arc<dyn ShardingRing>>>,
-    limits: RwLock<Option<Arc<dyn ConfigLimits>>>,
+    ring: Arc<RwLock<Option<Arc<dyn ShardingRing>>>>,
+    clients_pool: Arc<RwLock<Option<Arc<dyn crate::alertmanager_client::ClientsPool>>>>,
+    runtime: std::sync::OnceLock<Arc<crate::dispatch::ServiceRuntime>>,
+    limits: Arc<RwLock<Option<Arc<dyn ConfigLimits>>>>,
     sync_total: Mutex<BTreeMap<String, u64>>,
     sync_failures: Mutex<BTreeMap<String, u64>>,
     ring_check_errors: Mutex<u64>,
@@ -247,8 +249,10 @@ impl MultitenantAlertmanager {
             last_request_time: Mutex::new(BTreeMap::new()),
             configs_cache: RwLock::new(BTreeMap::new()),
             state: RwLock::new(ServiceState::New),
-            ring: RwLock::new(None),
-            limits: RwLock::new(None),
+            ring: Arc::new(RwLock::new(None)),
+            clients_pool: Arc::new(RwLock::new(None)),
+            runtime: std::sync::OnceLock::new(),
+            limits: Arc::new(RwLock::new(None)),
             sync_total: Mutex::new(BTreeMap::new()),
             sync_failures: Mutex::new(BTreeMap::new()),
             ring_check_errors: Mutex::new(0),
@@ -265,9 +269,36 @@ impl MultitenantAlertmanager {
 
     pub fn stop(&self) {
         self.set_state(ServiceState::Stopping);
-        self.alertmanagers.write().clear();
+        let tenants: Vec<_> = std::mem::take(&mut *self.alertmanagers.write())
+            .into_values()
+            .collect();
+        for am in &tenants {
+            am.stop();
+        }
+        for am in tenants {
+            am.stop_and_wait();
+        }
         self.configs.write().clear();
         self.set_state(ServiceState::Terminated);
+    }
+
+    /// Runtime owned by this service on which every tenant's dispatcher and
+    /// state replication run.
+    pub fn service_runtime(&self) -> Arc<crate::dispatch::ServiceRuntime> {
+        self.runtime
+            .get_or_init(crate::dispatch::ServiceRuntime::new)
+            .clone()
+    }
+
+    pub fn set_clients_pool(&self, pool: Arc<dyn crate::alertmanager_client::ClientsPool>) {
+        *self.clients_pool.write() = Some(pool);
+    }
+
+    fn replicator(&self) -> Arc<MultitenantReplicator> {
+        Arc::new(MultitenantReplicator {
+            ring: self.ring.clone(),
+            clients_pool: self.clients_pool.clone(),
+        })
     }
 
     pub fn running(&self) -> bool {
@@ -317,16 +348,21 @@ impl MultitenantAlertmanager {
         *self.limits.write() = Some(limits);
     }
 
-    fn receiver_firewall_for(&self, user: &str) -> crate::firewall::ReceiverFirewallPolicy {
-        let limits = self.limits.read().clone();
-        let Some(limits) = limits else {
-            return crate::firewall::ReceiverFirewallPolicy::default();
-        };
-        crate::firewall::ReceiverFirewallPolicy {
-            block_cidr_networks: limits.alertmanager_receivers_block_cidr_networks(user),
-            block_private_addresses: limits
-                .alertmanager_receivers_block_private_addresses(user),
-        }
+    /// Go `newFirewallDialerConfigProvider(userID, limits)`: the tenant's
+    /// limits are re-read on every dial, so overrides apply to live notifiers.
+    fn receiver_firewall_for(&self, user: &str) -> crate::firewall::FirewallPolicyProvider {
+        let limits = self.limits.clone();
+        let user = user.to_string();
+        Arc::new(move || {
+            let Some(limits) = limits.read().clone() else {
+                return crate::firewall::ReceiverFirewallPolicy::default();
+            };
+            crate::firewall::ReceiverFirewallPolicy {
+                block_cidr_networks: limits.alertmanager_receivers_block_cidr_networks(&user),
+                block_private_addresses: limits
+                    .alertmanager_receivers_block_private_addresses(&user),
+            }
+        })
     }
 
     pub fn state(&self) -> ServiceState {
@@ -595,7 +631,6 @@ impl MultitenantAlertmanager {
         let templates = crate::alertspb::parse_templates(cfg);
         let firewall = self.receiver_firewall_for(&cfg.user);
         if let Some(existing) = self.get(&cfg.user) {
-            existing.set_receiver_firewall(firewall);
             if self.config_fingerprint(&cfg.user) != Some(fp) {
                 existing
                     .apply_config_with_templates(&parsed, &raw, templates)
@@ -611,10 +646,20 @@ impl MultitenantAlertmanager {
             config: parsed.clone(),
             templates: templates.clone(),
         };
-        let mut new_am = Alertmanager::new(config);
+        let mut new_am = Alertmanager::with_retention(config, self.cfg.retention);
         new_am.external_url = self.cfg.external_url.clone();
-        new_am.set_receiver_firewall(firewall);
+        new_am.set_receiver_firewall_provider(firewall);
+        new_am.set_runtime(self.service_runtime());
         let new_am = Arc::new(new_am);
+        let state = crate::state_replication::ReplicatedState::new(
+            cfg.user.clone(),
+            self.cfg.replication_factor,
+            self.replicator(),
+            self.store.clone(),
+            self.cfg.state_read_timeout,
+            None,
+        );
+        new_am.enable_state_replication(state, self.cfg.peer_timeout);
         std::fs::create_dir_all(self.get_tenant_directory(&cfg.user))
             .map_err(|e| format!("failed to create per-tenant directory: {e}"))?;
         if let Err(e) = new_am.apply_config_with_templates(&parsed, &raw, templates) {
@@ -960,26 +1005,44 @@ impl MultitenantAlertmanager {
                 error: "alertmanager for this user does not exists".into(),
             };
         };
-        let _ = am;
-        let _ = part;
+        if let Err(e) = am.merge_partial_external_state(part) {
+            return UpdateStateResponse {
+                status: crate::alertmanagerpb::UpdateStateStatus::MergeError as i32,
+                error: e,
+            };
+        }
         UpdateStateResponse {
             status: crate::alertmanagerpb::UpdateStateStatus::Ok as i32,
             error: String::new(),
         }
     }
 
-    pub fn read_state(&self, user: Option<&str>, state: FullState) -> ReadStateResponse {
-        let Some(_user) = user else {
+    pub fn read_state(&self, user: Option<&str>) -> ReadStateResponse {
+        let Some(user) = user else {
             return ReadStateResponse {
                 status: crate::alertmanagerpb::ReadStateStatus::ReadError as i32,
                 error: "no org id".into(),
                 state: None,
             };
         };
-        ReadStateResponse {
-            status: crate::alertmanagerpb::ReadStateStatus::ReadOk as i32,
-            error: String::new(),
-            state: Some(state),
+        let Some(am) = self.get(user) else {
+            return ReadStateResponse {
+                status: crate::alertmanagerpb::ReadStateStatus::ReadUserNotFound as i32,
+                error: "alertmanager for this user does not exists".into(),
+                state: None,
+            };
+        };
+        match am.get_full_state() {
+            Ok(state) => ReadStateResponse {
+                status: crate::alertmanagerpb::ReadStateStatus::ReadOk as i32,
+                error: String::new(),
+                state: Some(state),
+            },
+            Err(e) => ReadStateResponse {
+                status: crate::alertmanagerpb::ReadStateStatus::ReadError as i32,
+                error: e,
+                state: None,
+            },
         }
     }
 
@@ -1177,17 +1240,141 @@ pub fn store_template_file(path: &Path, content: &str) -> Result<bool, String> {
     crate::api::store_template_file(path, content)
 }
 
+/// Ring-based replicator shared with every tenant's replicated state
+/// (Go `MultitenantAlertmanager.ReplicateStateForUser` /
+/// `ReadFullStateForUser`).
+pub struct MultitenantReplicator {
+    ring: Arc<RwLock<Option<Arc<dyn ShardingRing>>>>,
+    clients_pool: Arc<RwLock<Option<Arc<dyn crate::alertmanager_client::ClientsPool>>>>,
+}
+
+impl MultitenantReplicator {
+    fn replicas(&self, user_id: &str) -> Result<(Vec<RingInstance>, String), ReplicateError> {
+        let Some(ring) = self.ring.read().clone() else {
+            return Ok((Vec::new(), String::new()));
+        };
+        let instances = ring
+            .get(shard_by_user(user_id))
+            .map_err(ReplicateError::Message)?;
+        Ok((instances, ring.instance_addr()))
+    }
+
+    fn pool(&self) -> Result<Arc<dyn crate::alertmanager_client::ClientsPool>, ReplicateError> {
+        self.clients_pool
+            .read()
+            .clone()
+            .ok_or_else(|| ReplicateError::Message("alertmanager clients pool not configured".into()))
+    }
+}
+
+#[async_trait::async_trait]
+impl Replicator for MultitenantReplicator {
+    async fn replicate_state_for_user(
+        &self,
+        user_id: &str,
+        part: &Part,
+    ) -> Result<(), ReplicateError> {
+        let (instances, self_addr) = self.replicas(user_id)?;
+        let peers: Vec<_> = instances
+            .into_iter()
+            .filter(|i| i.addr != self_addr)
+            .collect();
+        if peers.is_empty() {
+            return Ok(());
+        }
+        let pool = self.pool()?;
+        let sends = peers.iter().map(|peer| {
+            let pool = pool.clone();
+            async move {
+                let client = pool
+                    .get_client_for(&peer.addr)
+                    .await
+                    .map_err(ReplicateError::Message)?;
+                client
+                    .update_state(user_id, part)
+                    .await
+                    .map_err(ReplicateError::Message)?;
+                Ok::<_, ReplicateError>(())
+            }
+        });
+        for result in futures::future::join_all(sends).await {
+            result?;
+        }
+        Ok(())
+    }
+
+    fn position_for_user(&self, user_id: &str) -> usize {
+        let Some(ring) = self.ring.read().clone() else {
+            return 0;
+        };
+        if ring.replication_factor() <= 1 {
+            return 0;
+        }
+        match ring.get(shard_by_user(user_id)) {
+            Ok(instances) => instances
+                .iter()
+                .position(|i| i.addr == ring.instance_addr())
+                .unwrap_or(0),
+            Err(_) => 0,
+        }
+    }
+
+    async fn read_full_state_for_user(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<FullState>, ReplicateError> {
+        let (instances, self_addr) = self.replicas(user_id)?;
+        let addrs: Vec<String> = instances
+            .into_iter()
+            .map(|i| i.addr)
+            .filter(|addr| *addr != self_addr)
+            .collect();
+        let pool = if addrs.is_empty() {
+            None
+        } else {
+            Some(self.pool()?)
+        };
+        let reads = addrs.iter().map(|addr| {
+            let pool = pool.clone();
+            async move {
+                let pool = pool?;
+                let client = pool.get_client_for(addr).await.ok()?;
+                client
+                    .read_state(user_id, &crate::alertmanagerpb::ReadStateRequest {})
+                    .await
+                    .ok()
+            }
+        });
+        let mut results = Vec::new();
+        let mut not_found = 0usize;
+        for resp in futures::future::join_all(reads).await.into_iter().flatten() {
+            if resp.status == crate::alertmanagerpb::ReadStateStatus::ReadOk as i32 {
+                results.extend(resp.state);
+            } else if resp.status == crate::alertmanagerpb::ReadStateStatus::ReadUserNotFound as i32
+            {
+                not_found += 1;
+            }
+        }
+        if not_found == addrs.len() {
+            return Err(ReplicateError::AllReplicasUserNotFound);
+        }
+        if results.is_empty() {
+            return Err(ReplicateError::Message(
+                "failed to read state from any replica".into(),
+            ));
+        }
+        Ok(results)
+    }
+}
+
 #[async_trait::async_trait]
 impl Replicator for MultitenantAlertmanager {
     async fn replicate_state_for_user(
         &self,
         user_id: &str,
-        _part: &Part,
+        part: &Part,
     ) -> Result<(), ReplicateError> {
-        if self.get(user_id).is_none() {
-            return Err(ReplicateError::AllReplicasUserNotFound);
-        }
-        Ok(())
+        self.replicator().replicate_state_for_user(user_id, part).await
     }
 
     fn position_for_user(&self, user_id: &str) -> usize {
@@ -1196,9 +1383,9 @@ impl Replicator for MultitenantAlertmanager {
 
     async fn read_full_state_for_user(
         &self,
-        _user_id: &str,
+        user_id: &str,
     ) -> Result<Vec<FullState>, ReplicateError> {
-        Err(ReplicateError::AllReplicasUserNotFound)
+        self.replicator().read_full_state_for_user(user_id).await
     }
 }
 
