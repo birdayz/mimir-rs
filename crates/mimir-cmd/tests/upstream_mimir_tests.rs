@@ -1780,13 +1780,15 @@ fn test_only_valid_runtime_config_is_loaded() {
     assert_eq!(overrides.for_tenant(user_id).query_ingesters_within, ModelDuration::from_hours(15));
     assert_eq!(get_reload_gauge(&reg), 1.0);
 
+    let write_atomic = |contents: &str| {
+        let tmp = dir.path().join("test.tmp");
+        fs::write(&tmp, contents).unwrap();
+        fs::rename(&tmp, &load_path).unwrap();
+    };
+
     mgr.start_reloader();
 
-    fs::write(
-        &load_path,
-        "overrides:\n  '12345':\n    query_ingesters_within: 2h\n",
-    )
-    .unwrap();
+    write_atomic("overrides:\n  '12345':\n    query_ingesters_within: 2h\n");
     let deadline = Instant::now() + Duration::from_secs(3);
     while get_reload_gauge(&reg) != 0.0 {
         assert!(Instant::now() < deadline, "reload failure gauge never became 0");
@@ -1794,11 +1796,7 @@ fn test_only_valid_runtime_config_is_loaded() {
     }
     assert_eq!(overrides.for_tenant(user_id).query_ingesters_within, ModelDuration::from_hours(15));
 
-    fs::write(
-        &load_path,
-        "overrides:\n  '12345':\n    query_ingesters_within: 20h\n",
-    )
-    .unwrap();
+    write_atomic("overrides:\n  '12345':\n    query_ingesters_within: 20h\n");
     let deadline = Instant::now() + Duration::from_secs(3);
     while get_reload_gauge(&reg) != 1.0 {
         assert!(Instant::now() < deadline, "reload success gauge never became 1");
