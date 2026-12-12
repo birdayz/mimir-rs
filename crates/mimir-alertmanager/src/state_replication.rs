@@ -158,6 +158,13 @@ struct Outbound {
     /// the peers accepted: queued parts up to it are older and must not
     /// follow it.
     superseded: Mutex<BTreeMap<String, u64>>,
+    /// Classifies each key's parts. Separate from `ReplicatedState::states`,
+    /// which is held across `merge` and so across this path's broadcasts.
+    states: Mutex<BTreeMap<String, Arc<dyn ClusterState>>>,
+    /// Overflowed parts no snapshot carries (silence expiries), kept for
+    /// individual delivery: a rejected snapshot must not lose them. Holds at
+    /// most one copy of each distinct part.
+    held: Mutex<VecDeque<(Part, u64)>>,
 }
 
 impl Outbound {
@@ -171,10 +178,11 @@ impl Outbound {
         let mut pending = self.pending.lock();
         if !self.ready.load(Ordering::SeqCst) {
             if self.dirty.lock().contains_key(&part.key) {
+                self.hold_undeliverable(part);
                 return;
             }
             if pending.len() >= OUTBOUND_QUEUE_CAPACITY {
-                self.mark_dirty_locked(&mut pending, part.key);
+                self.mark_dirty_locked(&mut pending, part);
                 return;
             }
             pending.push_back(part);
@@ -196,15 +204,47 @@ impl Outbound {
             ack: None,
         }) {
             self.overflowed.fetch_add(1, Ordering::Relaxed);
-            self.mark_dirty(envelope.part.key);
+            let key = envelope.part.key.clone();
+            if self.must_deliver(&envelope.part) {
+                self.hold(envelope.part, envelope.seq);
+            }
+            self.mark_dirty(key);
             self.dirty_notify.notify_one();
         }
     }
 
-    fn mark_dirty_locked(&self, pending: &mut VecDeque<Part>, key: String) {
+    fn mark_dirty_locked(&self, pending: &mut VecDeque<Part>, part: Part) {
         self.overflowed.fetch_add(1, Ordering::Relaxed);
-        pending.retain(|p| p.key != key);
+        let key = part.key.clone();
+        for queued in std::mem::take(pending) {
+            if queued.key == key {
+                self.hold_undeliverable(queued);
+            } else {
+                pending.push_back(queued);
+            }
+        }
+        self.hold_undeliverable(part);
         self.mark_dirty(key);
+    }
+
+    /// Whether `part` must reach the peers on its own because no snapshot
+    /// carries it.
+    fn must_deliver(&self, part: &Part) -> bool {
+        let state = self.states.lock().get(&part.key).cloned();
+        state.is_some_and(|s| !s.covered_by_snapshot(&part.data))
+    }
+
+    fn hold_undeliverable(&self, part: Part) {
+        if self.must_deliver(&part) {
+            self.hold(part, self.seq());
+        }
+    }
+
+    fn hold(&self, part: Part, seq: u64) {
+        let mut held = self.held.lock();
+        if !held.iter().any(|(p, _)| *p == part) {
+            held.push_back((part, seq));
+        }
     }
 
     fn mark_dirty(&self, key: String) {
@@ -478,6 +518,8 @@ impl ReplicatedState {
                 overflowed: AtomicU64::new(0),
                 next_seq: AtomicU64::new(0),
                 superseded: Mutex::new(BTreeMap::new()),
+                states: Mutex::new(BTreeMap::new()),
+                held: Mutex::new(VecDeque::new()),
             }),
             rx: Mutex::new(Some(rx)),
             shutdown_notify: Arc::new(Notify::new()),
@@ -526,6 +568,7 @@ impl ReplicatedState {
     }
 
     pub fn add_state(&self, key: String, state: Arc<dyn ClusterState>) -> Arc<dyn StateChannel> {
+        self.outbound.states.lock().insert(key.clone(), state.clone());
         self.states.lock().insert(key.clone(), state);
         self.metrics.partial_merges.with_label_values(&[&key]);
         self.metrics.partial_failed.with_label_values(&[&key]);
@@ -854,6 +897,22 @@ impl ReplicatedState {
         matches!(result, Some(Ok(())))
     }
 
+    /// Deliver every overflowed part that no snapshot carries, ahead of the
+    /// dirty keys' snapshots, which a peer may reject as oversized.
+    async fn replicate_held(&self, ctx: &ServiceContext) {
+        loop {
+            if self.is_shutdown() || ctx.is_canceled() {
+                return;
+            }
+            let Some((part, seq)) = self.outbound.held.lock().pop_front() else {
+                return;
+            };
+            if !self.superseded(&part, seq) {
+                let _ = self.replicate(ctx, &part).await;
+            }
+        }
+    }
+
     /// Resend the full state of every due key whose partial updates
     /// overflowed; a key stays dirty until the peers accept the snapshot of
     /// its latest generation.
@@ -941,6 +1000,7 @@ impl ReplicatedState {
                 }
             }
             if self.replication_factor > 1 {
+                self.replicate_held(&ctx).await;
                 self.replicate_dirty(&ctx).await;
             }
         }

@@ -1116,3 +1116,72 @@ async fn test_queued_zero_retention_deletion_survives_snapshot_without_gced_sile
     );
     stop(&state).await.unwrap();
 }
+
+#[tokio::test]
+async fn test_overflowed_expiry_is_delivered_when_peer_rejects_oversized_snapshot() {
+    use crate::silence::{state_at, SilenceState, Silences};
+    let registry = prometheus::Registry::new();
+    let fake_replicator = replicator();
+    let state = new_state(TEST_USER, 3, fake_replicator.clone(), store(), &registry);
+    let silences = Arc::new(Silences::new(Duration::from_secs(3600)));
+    let channel = state.add_state("sil:user-1".into(), silences.clone());
+    silences.set_broadcast(Arc::new(move |b: &[u8]| channel.broadcast(b.to_vec())));
+    state.set_peer_send_timeout(Duration::from_millis(500));
+    start(&state).await.unwrap();
+
+    let id = silences.set(test_silence("Muted")).unwrap();
+    let mut bulky = test_silence("Bulky");
+    bulky.comment = "x".repeat(4096);
+    silences.set(bulky).unwrap();
+    wait_for("both creates to reach the peer", || {
+        fake_replicator
+            .delivered
+            .lock()
+            .iter()
+            .filter(|p| p.key == "sil:user-1")
+            .count()
+            == 2
+    })
+    .await;
+
+    *fake_replicator.block_replication.lock() = true;
+    state.broadcast("nfl:user-1".into(), b"stalled".to_vec());
+    wait_for("the loop to be stuck on a stalled peer", || {
+        fake_replicator.sent.lock().iter().any(|p| p.data == b"stalled")
+    })
+    .await;
+    for _ in 0..OUTBOUND_QUEUE_CAPACITY {
+        state.broadcast("nfl:user-1".into(), b"filler".to_vec());
+    }
+    assert_eq!(state.outbound.tx.capacity(), 0, "the queue must be full before the delete");
+    assert!(!state.outbound.is_dirty("sil:user-1"));
+    silences.expire(&id).unwrap();
+    assert!(state.outbound.is_dirty("sil:user-1"), "the deletion must overflow the queue");
+    let snapshot = part("sil:user-1", &silences.marshal_binary().unwrap());
+    assert!(snapshot.data.len() > 1024, "the snapshot must exceed the peer's limit");
+    *fake_replicator.max_part_size.lock() = Some(1024);
+    *fake_replicator.block_replication.lock() = false;
+
+    let peer = Silences::new(Duration::from_secs(3600));
+    wait_for("the expiry to unmute the peer", || {
+        for delivered in fake_replicator.delivered.lock().iter() {
+            if delivered.key == "sil:user-1" {
+                peer.merge(&delivered.data).unwrap();
+            }
+        }
+        peer.get(&id)
+            .is_some_and(|s| state_at(&s, chrono::Utc::now()) == SilenceState::Expired)
+    })
+    .await;
+    wait_for("the oversized snapshot to be attempted", || {
+        fake_replicator.sent.lock().contains(&snapshot)
+    })
+    .await;
+    assert!(!fake_replicator.delivered.lock().contains(&snapshot));
+    assert!(
+        state.outbound.is_dirty("sil:user-1"),
+        "the rejected snapshot keeps the key dirty"
+    );
+    assert_eq!(peer.count_state(SilenceState::Active), 1, "only the bulky silence stays active");
+    stop(&state).await.unwrap();
+}
