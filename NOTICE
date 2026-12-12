@@ -53,6 +53,9 @@ Grafana dskit
 
 Prometheus  (as vendored by Mimir from the https://github.com/grafana/mimir-prometheus fork)
   https://github.com/prometheus/prometheus
+  The XOR float chunk and bit-stream code translated in
+  crates/mimir-tsdb/src/chunkenc/{xor,bstream}.rs derives from go-tsz and is
+  licensed under BSD-2-Clause; see "BSD 2-Clause License" below.
   NOTICE:
     The Prometheus systems and service monitoring server
     Copyright 2012-2015 The Prometheus Authors
@@ -175,29 +178,44 @@ go-rootcerts
     crates/mimir-ring/src/kv/consul.rs
 
 
-BSD 3-CLAUSE LICENSE  (LICENSES/BSD-3-Clause.txt)
+BSD 2-CLAUSE LICENSE  (LICENSES/BSD-2-Clause.txt)
+=================================================
+
+go-tsz  (chunkenc/xor.go and chunkenc/bstream.go, translated to
+crates/mimir-tsdb/src/chunkenc/{xor,bstream}.rs)
+  https://github.com/dgryski/go-tsz
+  Copyright (c) 2015,2016 Damian Gryski <damian@gryski.com>
+  All rights reserved.
+
+
+BSD 3-CLAUSE LICENSE  (LICENSES/BSD-3-Clause*.txt)
 =================================================
 
 The Go standard library, golang.org/x/crypto, golang.org/x/oauth2, golang.org/x/time and
-github.com/grafana/regexp
+github.com/grafana/regexp  (LICENSES/BSD-3-Clause.txt)
   https://go.dev/
   Copyright 2009 The Go Authors.
 
-Snappy for Go
+gddo  (httputil/negotiate.go, vendored by client_golang)
+  https://github.com/golang/gddo
+  Copyright (c) 2013 The Go Authors. All rights reserved.
+  LICENSES/BSD-3-Clause-gddo.txt
+
+Snappy for Go  (LICENSES/BSD-3-Clause-Google-Inc.txt)
   https://github.com/golang/snappy
   Copyright (c) 2011 The Snappy-Go Authors. All rights reserved.
 
-klauspost/compress (s2)
+klauspost/compress (s2)  (LICENSES/BSD-3-Clause-Google-Inc.txt)
   https://github.com/klauspost/compress
   Copyright (c) 2011 The Snappy-Go Authors. All rights reserved.
   Copyright (c) 2019 Klaus Post. All rights reserved.
 
-franz-go
+franz-go  (LICENSES/BSD-3-Clause-franz-go.txt)
   https://github.com/twmb/franz-go
   Copyright 2020, Travis Bischel.
   All rights reserved.
 
-goautoneg
+goautoneg  (LICENSES/BSD-3-Clause-goautoneg.txt)
   https://github.com/munnerz/goautoneg
   Copyright (c) 2011, Open Knowledge Foundation Ltd.
   All rights reserved.
@@ -243,12 +261,12 @@ go-yaml v3  (emitterc.go and yamlprivateh.go, ported to Go from libyaml)
 
 Bootstrap v5.1.3  (copied unmodified to crates/mimir-cmd/static/)
   https://getbootstrap.com/
-  Copyright 2011-2021 The Bootstrap Authors
-  Copyright 2011-2021 Twitter, Inc.
+  Copyright (c) 2011-2021 Twitter, Inc.
+  Copyright (c) 2011-2021 The Bootstrap Authors
 
 Bootstrap Icons v1.8.1  (copied unmodified to crates/mimir-cmd/static/)
   https://icons.getbootstrap.com/
-  Copyright: The Bootstrap Authors
+  Copyright (c) 2019-2021 The Bootstrap Authors
 
 
 RUST DEPENDENCIES
