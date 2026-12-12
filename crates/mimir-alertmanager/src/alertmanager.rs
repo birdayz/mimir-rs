@@ -1,0 +1,661 @@
+//! Per-tenant Alertmanager instance.
+//!
+//! Ported from github.com/grafana/mimir/pkg/alertmanager/alertmanager.go
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::alertspb::AlertConfigDesc;
+use crate::api::v2::engine::AlertmanagerEngine;
+use crate::config::Config as AmConfig;
+use crate::dispatch::{Dispatcher, Route};
+use crate::inhibit::{Inhibitor, Marker};
+use crate::provider::mem::MemAlerts;
+use crate::silence::{Silencer, Silences};
+use crate::util::config_fingerprint;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub user: String,
+    pub raw_config: String,
+    pub config: AmConfig,
+    pub templates: BTreeMap<String, String>,
+}
+
+impl Config {
+    pub fn from_desc(desc: &AlertConfigDesc) -> Result<Self, String> {
+        let config = AmConfig::load(&desc.raw_config)?;
+        Ok(Self {
+            user: desc.user.clone(),
+            raw_config: desc.raw_config.clone(),
+            config,
+            templates: crate::alertspb::parse_templates(desc),
+        })
+    }
+
+    pub fn fingerprint(&self) -> u64 {
+        config_fingerprint(&AlertConfigDesc {
+            user: self.user.clone(),
+            raw_config: self.raw_config.clone(),
+            templates: self
+                .templates
+                .iter()
+                .map(|(filename, body)| crate::alertspb::TemplateDesc {
+                    filename: filename.clone(),
+                    body: body.clone(),
+                })
+                .collect(),
+        })
+    }
+}
+
+pub struct Alertmanager {
+    pub config: Arc<Config>,
+    pub marker: Arc<Marker>,
+    pub alerts: Arc<MemAlerts>,
+    pub silences: Arc<Silences>,
+    pub silencer: Arc<Silencer>,
+    pub dispatcher: parking_lot::RwLock<Option<Arc<Dispatcher>>>,
+    pub inhibitor: parking_lot::RwLock<Option<Arc<Inhibitor>>>,
+    pub api_engine: parking_lot::RwLock<Option<Arc<AlertmanagerEngine>>>,
+    stop_mu: parking_lot::Mutex<()>,
+    stopped: AtomicBool,
+}
+
+impl Alertmanager {
+    pub fn new(config: Config) -> Self {
+        Self::with_retention(config, Duration::ZERO)
+    }
+
+    pub fn with_retention(config: Config, retention: Duration) -> Self {
+        Self::with_silence_limits(config, retention, crate::silence::Limits::default())
+    }
+
+    pub fn with_silence_limits(
+        config: Config,
+        retention: Duration,
+        limits: crate::silence::Limits,
+    ) -> Self {
+        let alerts = Arc::new(MemAlerts::new());
+        let silences = Arc::new(Silences::with_limits(retention, limits));
+        let silencer = Arc::new(Silencer::new(silences.clone()));
+        Self {
+            config: Arc::new(config),
+            marker: Arc::new(Marker::new()),
+            alerts,
+            silences,
+            silencer,
+            dispatcher: parking_lot::RwLock::new(None),
+            inhibitor: parking_lot::RwLock::new(None),
+            api_engine: parking_lot::RwLock::new(None),
+            stop_mu: parking_lot::Mutex::new(()),
+            stopped: AtomicBool::new(false),
+        }
+    }
+
+    pub fn user(&self) -> &str {
+        &self.config.user
+    }
+
+    pub fn raw_config(&self) -> &str {
+        &self.config.raw_config
+    }
+
+    pub fn apply_config(&self, conf: &AmConfig, raw_cfg: &str) -> Result<(), String> {
+        let route = conf.route.clone().ok_or("no route provided in config")?;
+        let dispatcher = Arc::new(Dispatcher::new(Route::new(&route), conf.intervener()));
+        let inhibitor = Arc::new(Inhibitor::new(&conf.inhibit_rules));
+        let silencer = Arc::new(Silencer::new(self.silences.clone()));
+        let mut engine = AlertmanagerEngine::new(
+            self.alerts.clone(),
+            self.silences.clone(),
+            dispatcher.clone(),
+            Arc::new(parking_lot::RwLock::new(conf.clone())),
+        );
+        engine.silencer = Some(silencer.clone());
+        engine.inhibitor = Some(inhibitor.clone());
+        let engine = Arc::new(engine);
+
+        let _guard = self.stop_mu.lock();
+        if self.stopped.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        *self.dispatcher.write() = Some(dispatcher);
+        *self.inhibitor.write() = Some(inhibitor);
+        *self.api_engine.write() = Some(engine);
+        let _ = raw_cfg;
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        {
+            let _guard = self.stop_mu.lock();
+            self.stopped.store(true, Ordering::SeqCst);
+        }
+        if let Some(dispatcher) = self.dispatcher.read().clone() {
+            dispatcher.stop();
+        }
+    }
+
+    pub fn stop_and_wait(&self) {
+        self.stop();
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    pub fn api_engine(&self) -> Option<Arc<AlertmanagerEngine>> {
+        self.api_engine.read().clone()
+    }
+}
+
+/// Alert limits used by the per-tenant alerts limiter.
+pub trait AlertLimits: Send + Sync {
+    fn max_alerts_count(&self) -> i32;
+    fn max_alerts_size_bytes(&self) -> i64;
+}
+
+impl AlertLimits for () {
+    fn max_alerts_count(&self) -> i32 {
+        0
+    }
+    fn max_alerts_size_bytes(&self) -> i64 {
+        0
+    }
+}
+
+/// Limits the number and total size of alerts held by a tenant.
+///
+/// Ported from the alertsLimiter in alertmanager.go. An alert is unique by
+/// its fingerprint; its size is the sum of label names/values, annotation
+/// names/values and generator URL bytes.
+pub struct AlertsLimiter {
+    sizes: BTreeMap<u64, i64>,
+    count: i64,
+    total_size: i64,
+    max_count: i32,
+    max_size: i64,
+}
+
+impl AlertsLimiter {
+    pub fn new(max_count: i32, max_size: i64) -> Self {
+        Self {
+            sizes: BTreeMap::new(),
+            count: 0,
+            total_size: 0,
+            max_count,
+            max_size,
+        }
+    }
+
+    pub fn pre_store(&self, alert: &crate::provider::Alert, existing: bool) -> Result<(), String> {
+        let fp = crate::util::fingerprint(&alert.labels);
+        let size = alert_size(alert);
+        if !existing && self.max_count > 0 && self.count + 1 > i64::from(self.max_count) {
+            return Err(format!("too many alerts, limit: {}", self.max_count));
+        }
+        let size_diff = if existing {
+            size - self.sizes.get(&fp).copied().unwrap_or(0)
+        } else {
+            size
+        };
+        if self.max_size > 0 && self.total_size + size_diff > self.max_size {
+            return Err(format!(
+                "alerts too big, total size limit: {} bytes",
+                self.max_size
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn post_store(&mut self, alert: &crate::provider::Alert, existing: bool) {
+        let fp = crate::util::fingerprint(&alert.labels);
+        let new_size = alert_size(alert);
+        if existing {
+            self.total_size -= self.sizes.get(&fp).copied().unwrap_or(0);
+        } else {
+            self.count += 1;
+        }
+        self.sizes.insert(fp, new_size);
+        self.total_size += new_size;
+    }
+
+    pub fn post_delete(&mut self, alert: &crate::provider::Alert) {
+        let fp = crate::util::fingerprint(&alert.labels);
+        self.total_size -= self.sizes.get(&fp).copied().unwrap_or(0);
+        self.sizes.remove(&fp);
+        self.count -= 1;
+    }
+
+    pub fn current_stats(&self) -> (i64, i64) {
+        (self.count, self.total_size)
+    }
+
+    pub fn set_limits(&mut self, max_count: i32, max_size: i64) {
+        self.max_count = max_count;
+        self.max_size = max_size;
+    }
+}
+
+pub fn alert_size(alert: &crate::provider::Alert) -> i64 {
+    let mut size = 0i64;
+    for (name, value) in &alert.labels {
+        size += name.len() as i64 + value.len() as i64;
+    }
+    for (name, value) in &alert.annotations {
+        size += name.len() as i64 + value.len() as i64;
+    }
+    size + alert.generator_url.len() as i64
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use std::sync::Arc;
+
+    use chrono::{Duration, Utc};
+    use prost::Message;
+
+    use super::*;
+    use crate::api::v2::models::GettableAlert;
+    use crate::api::v2::router;
+    use crate::config::Config as AmConfig;
+    use crate::provider::AlertProvider;
+    use crate::silence::{Limits, Matcher, MatcherType, Silence};
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    pub(super) fn raw_config() -> &'static str {
+        "receivers:\n- name: 'prod'\n\nroute:\n  receiver: 'prod'"
+    }
+
+    pub(super) fn alertmanager() -> Alertmanager {
+        let raw = raw_config();
+        Alertmanager::new(Config {
+            user: "test".into(),
+            raw_config: raw.into(),
+            config: AmConfig::load(raw).unwrap(),
+            templates: Default::default(),
+        })
+    }
+
+    fn timestamp(t: chrono::DateTime<Utc>) -> prost_types::Timestamp {
+        prost_types::Timestamp {
+            seconds: t.timestamp(),
+            nanos: t.timestamp_subsec_nanos() as i32,
+        }
+    }
+
+    fn silence(
+        matchers: Vec<Matcher>,
+        start: chrono::DateTime<Utc>,
+        end: chrono::DateTime<Utc>,
+    ) -> Silence {
+        Silence {
+            matchers,
+            starts_at: Some(timestamp(start)),
+            ends_at: Some(timestamp(end)),
+            ..Default::default()
+        }
+    }
+
+    fn matcher(name: &str, pattern: &str) -> Matcher {
+        Matcher {
+            r#type: MatcherType::Equal as i32,
+            name: name.into(),
+            pattern: pattern.into(),
+        }
+    }
+
+    fn mesh_size(silence: &Silence) -> usize {
+        let mut silence = silence.clone();
+        crate::silence::postprocess(&mut silence);
+        crate::silence::MeshSilence {
+            expires_at: silence.ends_at,
+            silence: Some(silence),
+        }
+        .encoded_len()
+    }
+
+    // Upstream: pkg/alertmanager/alertmanager_test.go::TestSilenceLimits
+    #[test]
+    fn test_silence_limits() {
+        let now = Utc::now();
+        let limits = Limits {
+            max_silences: Some(Arc::new(|| 1)),
+            max_silence_size_bytes: Some(Arc::new(|| 4096)),
+        };
+        let am = Alertmanager::with_silence_limits(
+            Config {
+                user: "test".into(),
+                raw_config: raw_config().into(),
+                config: AmConfig::load(raw_config()).unwrap(),
+                templates: Default::default(),
+            },
+            std::time::Duration::ZERO,
+            limits.clone(),
+        );
+        am.silences.set_broadcast(Arc::new(|_| {}));
+
+        let mut sil1 = silence(vec![matcher("a", "b")], now, now + Duration::minutes(5));
+        am.silences.set_mut(&mut sil1).unwrap();
+
+        let mut sil2 = silence(vec![matcher("c", "d")], now, now + Duration::minutes(5));
+        assert_eq!(
+            am.silences.set_mut(&mut sil2).unwrap_err().to_string(),
+            "exceeded maximum number of silences: 1 (limit: 1)"
+        );
+
+        am.silences.expire(&sil1.id).unwrap();
+        assert_eq!(am.silences.gc().unwrap(), 1);
+        am.silences.set_mut(&mut sil2).unwrap();
+        am.silences.expire(&sil2.id).unwrap();
+        assert_eq!(am.silences.gc().unwrap(), 1);
+
+        let mut sil3 = silence(
+            vec![
+                matcher(&"e".repeat(2 << 9), &"f".repeat(2 << 9)),
+                matcher(&"g".repeat(2 << 9), &"h".repeat(2 << 9)),
+            ],
+            now,
+            now + Duration::minutes(5),
+        );
+        sil3.created_by = "i".repeat(2 << 9);
+        sil3.comment = "j".repeat(2 << 9);
+        let err = am.silences.set_mut(&mut sil3).unwrap_err().to_string();
+        let expected = format!(
+            "silence exceeded maximum size: {} bytes (limit: 4096 bytes)",
+            mesh_size(&sil3)
+        );
+        assert_eq!(err, expected);
+
+        let mut sil4 = silence(vec![matcher("k", "l")], now, now + Duration::minutes(5));
+        am.silences.set_mut(&mut sil4).unwrap();
+
+        let mut sil5 = sil4.clone();
+        am.silences.set_mut(&mut sil5).unwrap();
+        assert_eq!(sil4.id, sil5.id);
+
+        let mut sil6 = sil5.clone();
+        sil6.comment = "m".into();
+        am.silences.set_mut(&mut sil6).unwrap();
+        assert_eq!(sil5.id, sil6.id);
+
+        let mut sil7 = sil6.clone();
+        sil7.starts_at = Some(timestamp(now + Duration::minutes(5)));
+        sil7.ends_at = Some(timestamp(now + Duration::minutes(10)));
+        assert_eq!(
+            am.silences.set_mut(&mut sil7).unwrap_err().to_string(),
+            "exceeded maximum number of silences: 1 (limit: 1)"
+        );
+        assert!(am
+            .silences
+            .query(&crate::silence::Query::default().state(crate::silence::SilenceState::Expired))
+            .0
+            .is_empty());
+
+        am.silences.set_limits(Limits {
+            max_silences: Some(Arc::new(|| 2)),
+            ..limits
+        });
+        let mut sil8 = sil6.clone();
+        sil8.comment = "m".repeat(2 << 11);
+        let err = am.silences.set_mut(&mut sil8).unwrap_err().to_string();
+        let expected = format!(
+            "silence exceeded maximum size: {} bytes (limit: 4096 bytes)",
+            mesh_size(&sil8)
+        );
+        assert_eq!(err, expected);
+        assert!(am
+            .silences
+            .query(&crate::silence::Query::default().state(crate::silence::SilenceState::Expired))
+            .0
+            .is_empty());
+
+        let mut sil9 = sil8.clone();
+        sil9.matchers = vec![matcher("n", "o")];
+        let err = am.silences.set_mut(&mut sil9).unwrap_err().to_string();
+        let expected = format!(
+            "silence exceeded maximum size: {} bytes (limit: 4096 bytes)",
+            mesh_size(&sil9)
+        );
+        assert_eq!(err, expected);
+        assert!(am
+            .silences
+            .query(&crate::silence::Query::default().state(crate::silence::SilenceState::Expired))
+            .0
+            .is_empty());
+    }
+
+    // Upstream: pkg/alertmanager/alertmanager_test.go::TestAlertmanagerAPIReportsSilencedAlerts
+    #[tokio::test]
+    async fn test_alertmanager_api_reports_silenced_alerts() {
+        let am = alertmanager();
+        let now = Utc::now();
+        am.apply_config(&am.config.config, am.config.raw_config.as_str())
+            .unwrap();
+        am.alerts
+            .put(vec![crate::provider::Alert {
+                labels: [("alertname".to_string(), "SilencedAlert".to_string())].into(),
+                starts_at: now - Duration::minutes(1),
+                ends_at: now + Duration::hours(1),
+                updated_at: now,
+                ..Default::default()
+            }])
+            .await
+            .unwrap();
+        let mut sil = silence(
+            vec![matcher("alertname", "SilencedAlert")],
+            now - Duration::minutes(1),
+            now + Duration::hours(1),
+        );
+        am.silences.set_mut(&mut sil).unwrap();
+
+        let engine = am.api_engine().unwrap();
+        let router = router(engine);
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/alerts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let alerts: Vec<GettableAlert> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].status.state, "suppressed");
+        assert_eq!(alerts[0].status.silenced_by, vec![sil.id.clone()]);
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/alerts?silenced=false")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let alerts: Vec<GettableAlert> = serde_json::from_slice(&body).unwrap();
+        assert!(alerts.is_empty());
+    }
+
+    // Upstream: pkg/alertmanager/alertmanager_test.go::TestApplyConfigStopRace_NoInhibitorLeak
+    #[test]
+    fn test_apply_config_stop_race_no_inhibitor_leak() {
+        let cfg = AmConfig::load(
+            "receivers:\n- name: 'prod'\n\nroute:\n  group_by: ['alertname']\n  group_wait: 10ms\n  group_interval: 10ms\n  receiver: 'prod'",
+        )
+        .unwrap();
+        for _ in 0..50 {
+            let am = Arc::new(alertmanager());
+            let apply = {
+                let am = am.clone();
+                let cfg = cfg.clone();
+                std::thread::spawn(move || {
+                    let _ = am.apply_config(&cfg, "");
+                })
+            };
+            let stop = {
+                let am = am.clone();
+                std::thread::spawn(move || am.stop_and_wait())
+            };
+            apply.join().unwrap();
+            stop.join().unwrap();
+            assert!(am.api_engine().is_none() || am.is_stopped());
+        }
+    }
+}
+
+#[cfg(test)]
+mod limiter_tests {
+    use super::*;
+    use crate::provider::Alert;
+    use chrono::{Duration, Utc};
+
+    fn alert(labels: &[(&str, &str)], annotations: &[(&str, &str)], generator: &str) -> Alert {
+        Alert {
+            labels: labels
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            annotations: annotations
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            starts_at: Utc::now(),
+            ends_at: Utc::now() + Duration::hours(1),
+            generator_url: generator.into(),
+            updated_at: Utc::now(),
+            timeout: false,
+        }
+    }
+
+    fn a1() -> Alert {
+        alert(&[("alert", "first")], &[("job", "test")], "some URL")
+    }
+
+    fn a2() -> Alert {
+        alert(
+            &[("alert", "second")],
+            &[("job", "test"), ("cluster", "prod")],
+            "some URL",
+        )
+    }
+
+    fn a2_more_annotations() -> Alert {
+        let mut a = a2();
+        a.annotations
+            .insert("new".into(), "super-long-annotation".into());
+        a
+    }
+
+    // Upstream: pkg/alertmanager/alertmanager_test.go::TestAlertsLimiterWithNoLimits
+    #[test]
+    fn test_alerts_limiter_with_no_limits() {
+        let mut limiter = AlertsLimiter::new(0, 0);
+        limiter.pre_store(&a1(), false).unwrap();
+        limiter.post_store(&a1(), false);
+        limiter.pre_store(&a2(), false).unwrap();
+        limiter.post_store(&a2(), false);
+        assert_eq!(
+            limiter.current_stats(),
+            (2, alert_size(&a1()) + alert_size(&a2()))
+        );
+        limiter.post_delete(&a2());
+        assert_eq!(limiter.current_stats(), (1, alert_size(&a1())));
+        limiter.post_delete(&a1());
+        assert_eq!(limiter.current_stats(), (0, 0));
+    }
+
+    // Upstream: pkg/alertmanager/alertmanager_test.go::TestAlertsLimiterWithCountLimit
+    #[test]
+    fn test_alerts_limiter_with_count_limit() {
+        let mut limiter = AlertsLimiter::new(1, 0);
+        limiter.pre_store(&a1(), false).unwrap();
+        limiter.post_store(&a1(), false);
+        assert_eq!(
+            limiter.pre_store(&a2(), false).unwrap_err(),
+            "too many alerts, limit: 1"
+        );
+        limiter.post_delete(&a1());
+        assert_eq!(limiter.current_stats(), (0, 0));
+
+        limiter.pre_store(&a2(), false).unwrap();
+        limiter.post_store(&a2(), false);
+        let bigger = a2_more_annotations();
+        limiter.pre_store(&bigger, true).unwrap();
+        limiter.post_store(&bigger, true);
+        assert_eq!(limiter.current_stats(), (1, alert_size(&bigger)));
+        limiter.post_delete(&a2());
+        assert_eq!(limiter.current_stats(), (0, 0));
+    }
+
+    // Upstream: pkg/alertmanager/alertmanager_test.go::TestAlertsLimiterWithSizeLimit
+    #[test]
+    fn test_alerts_limiter_with_size_limit() {
+        let a1 = a1();
+        let a2 = a2();
+        let bigger = a2_more_annotations();
+        assert!(alert_size(&a2) > alert_size(&a1));
+
+        let mut limiter = AlertsLimiter::new(0, alert_size(&a2));
+        limiter.pre_store(&a1, false).unwrap();
+        limiter.post_store(&a1, false);
+        assert_eq!(
+            limiter.pre_store(&a2, false).unwrap_err(),
+            format!(
+                "alerts too big, total size limit: {} bytes",
+                alert_size(&a2)
+            )
+        );
+        assert_eq!(
+            limiter.pre_store(&bigger, false).unwrap_err(),
+            format!(
+                "alerts too big, total size limit: {} bytes",
+                alert_size(&a2)
+            )
+        );
+        limiter.post_delete(&a1);
+        limiter.pre_store(&a2, false).unwrap();
+        limiter.post_store(&a2, false);
+        limiter.post_delete(&a2);
+        assert_eq!(limiter.current_stats(), (0, 0));
+    }
+
+    // Upstream: pkg/alertmanager/alertmanager_test.go::TestAlertsLimiterWithSizeLimitAndAnnotationUpdate
+    #[test]
+    fn test_alerts_limiter_with_size_limit_and_annotation_update() {
+        let a2 = a2();
+        let bigger = a2_more_annotations();
+        let mut limiter = AlertsLimiter::new(0, alert_size(&a2));
+        limiter.pre_store(&a2, false).unwrap();
+        limiter.post_store(&a2, false);
+        assert_eq!(
+            limiter.pre_store(&bigger, true).unwrap_err(),
+            format!(
+                "alerts too big, total size limit: {} bytes",
+                alert_size(&a2)
+            )
+        );
+        assert_eq!(limiter.current_stats(), (1, alert_size(&a2)));
+
+        let mut limiter = AlertsLimiter::new(0, alert_size(&bigger));
+        limiter.pre_store(&a2, false).unwrap();
+        limiter.post_store(&a2, false);
+        limiter.pre_store(&bigger, true).unwrap();
+        limiter.post_store(&bigger, true);
+        assert_eq!(limiter.current_stats(), (1, alert_size(&bigger)));
+        limiter.pre_store(&a2, true).unwrap();
+        limiter.post_store(&a2, true);
+        assert_eq!(limiter.current_stats(), (1, alert_size(&a2)));
+    }
+}

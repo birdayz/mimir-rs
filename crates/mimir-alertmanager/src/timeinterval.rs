@@ -1,0 +1,615 @@
+//! Time interval parsing and matching, ported from Prometheus Alertmanager.
+//!
+//! The YAML representation uses inclusive ranges such as monday:friday and
+//! exclusive-end time ranges such as 09:00-17:00. Named locations are read
+//! from the system zoneinfo database so daylight-saving transitions match Go.
+
+use chrono::{DateTime, Datelike, FixedOffset, Offset, TimeZone, Timelike, Utc, Weekday};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
+use std::fs;
+use std::path::Path;
+
+/// A named location together with the rules needed to resolve UTC offsets.
+#[derive(Debug, Clone)]
+pub struct Location {
+    name: String,
+    kind: LocationKind,
+}
+
+#[derive(Debug, Clone)]
+enum LocationKind {
+    Utc,
+    Fixed(FixedOffset),
+    Zone(ZoneInfo),
+}
+
+impl Location {
+    /// Resolve a location name using the same names accepted by Go's tzdata.
+    pub fn load(name: &str) -> Result<Self, String> {
+        match name {
+            "" | "UTC" | "Etc/UTC" | "Etc/GMT" | "GMT" | "Zulu" => Ok(Self {
+                name: name.into(),
+                kind: LocationKind::Utc,
+            }),
+            "Local" => Ok(Self {
+                name: name.into(),
+                kind: LocationKind::Fixed(local_offset()),
+            }),
+            _ if name.starts_with('+') || name.starts_with('-') => {
+                parse_offset(name).map(|o| Self {
+                    name: name.into(),
+                    kind: LocationKind::Fixed(o),
+                })
+            }
+            _ => {
+                for base in ["/usr/share/zoneinfo", "/usr/lib/zoneinfo", "/etc/zoneinfo"] {
+                    let p = Path::new(base).join(name);
+                    if p.is_file() {
+                        let bytes = fs::read(&p)
+                            .map_err(|e| format!("unable to read timezone {name}: {e}"))?;
+                        return ZoneInfo::parse(&bytes)
+                            .map(|z| Self {
+                                name: name.into(),
+                                kind: LocationKind::Zone(z),
+                            })
+                            .map_err(|e| format!("unable to parse timezone {name}: {e}"));
+                    }
+                }
+                Err(format!("unknown time zone {name}"))
+            }
+        }
+    }
+
+    /// Convert a UTC timestamp into this location.
+    pub fn convert(&self, t: DateTime<Utc>) -> DateTime<FixedOffset> {
+        match &self.kind {
+            LocationKind::Utc => t.with_timezone(&Utc).fixed_offset(),
+            LocationKind::Fixed(o) => t.with_timezone(o),
+            LocationKind::Zone(z) => t.with_timezone(&z.offset_at(t.timestamp())),
+        }
+    }
+}
+
+impl fmt::Display for Location {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+impl Serialize for Location {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.name)
+    }
+}
+impl<'de> Deserialize<'de> for Location {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Self::load(&s).map_err(serde::de::Error::custom)
+    }
+}
+fn local_offset() -> FixedOffset {
+    Utc::now().with_timezone(&chrono::Local).offset().fix()
+}
+fn parse_offset(s: &str) -> Result<FixedOffset, String> {
+    let sign = if s.starts_with('-') { -1 } else { 1 };
+    let raw = s[1..].replace(':', "");
+    if raw.len() != 4 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid UTC offset {s}"));
+    }
+    let h: i32 = raw[..2]
+        .parse()
+        .map_err(|_| format!("invalid UTC offset {s}"))?;
+    let m: i32 = raw[2..]
+        .parse()
+        .map_err(|_| format!("invalid UTC offset {s}"))?;
+    FixedOffset::east_opt(sign * (h * 3600 + m * 60))
+        .ok_or_else(|| format!("invalid UTC offset {s}"))
+}
+
+/// Inclusive integer range used by calendar interval fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InclusiveRange {
+    pub begin: u32,
+    pub end: u32,
+}
+impl InclusiveRange {
+    fn parse(
+        s: &str,
+        names: &[(&str, u32)],
+        min: u32,
+        max: u32,
+        kind: &str,
+    ) -> Result<Self, String> {
+        let lower = s.to_ascii_lowercase();
+        let mut p = lower.split(':');
+        let a = p.next().unwrap_or_default();
+        let b = p.next();
+        if p.next().is_some() {
+            return Err(format!("couldn't parse range {s}, invalid format"));
+        }
+        let one = |v: &str| -> Result<u32, String> {
+            if let Some((_, n)) = names.iter().find(|(name, _)| *name == v) {
+                return Ok(*n);
+            }
+            let n: u32 = v
+                .parse()
+                .map_err(|_| format!("{v} is not a valid {kind}"))?;
+            if n < min || n > max {
+                return Err(format!("{s} is not a valid {kind}: out of range"));
+            }
+            Ok(n)
+        };
+        let begin = one(a)?;
+        let end = match b {
+            Some(v) => one(v)?,
+            None => begin,
+        };
+        if begin > end {
+            return Err(format!("start {kind} cannot be before end {kind}"));
+        }
+        Ok(Self { begin, end })
+    }
+}
+fn serialize_range<S: Serializer>(r: &InclusiveRange, s: S) -> Result<S::Ok, S::Error> {
+    if r.begin == r.end {
+        s.serialize_str(&r.begin.to_string())
+    } else {
+        s.serialize_str(&format!("{}:{}", r.begin, r.end))
+    }
+}
+
+macro_rules! range_type {
+    ($name:ident, $kind:literal, $min:expr, $max:expr, $names:expr) => {
+        #[doc = concat!("Inclusive range for ", $kind, ".")]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct $name(pub InclusiveRange);
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                serialize_range(&self.0, s)
+            }
+        }
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> serde::de::Visitor<'de> for V {
+                    type Value = $name;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("a range")
+                    }
+                    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        InclusiveRange::parse(v, $names, $min, $max, $kind)
+                            .map($name)
+                            .map_err(E::custom)
+                    }
+                    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                        if v < $min as u64 || v > $max as u64 {
+                            return Err(E::custom(format!("{} out of range", v)));
+                        }
+                        Ok($name(InclusiveRange {
+                            begin: v as u32,
+                            end: v as u32,
+                        }))
+                    }
+                    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                        if v < 0 {
+                            return Err(E::custom("negative value out of range"));
+                        }
+                        self.visit_u64(v as u64)
+                    }
+                }
+                d.deserialize_any(V)
+            }
+        }
+    };
+}
+
+const DAYS: &[(&str, u32)] = &[
+    ("sunday", 0),
+    ("monday", 1),
+    ("tuesday", 2),
+    ("wednesday", 3),
+    ("thursday", 4),
+    ("friday", 5),
+    ("saturday", 6),
+];
+const MONTHS: &[(&str, u32)] = &[
+    ("january", 1),
+    ("february", 2),
+    ("march", 3),
+    ("april", 4),
+    ("may", 5),
+    ("june", 6),
+    ("july", 7),
+    ("august", 8),
+    ("september", 9),
+    ("october", 10),
+    ("november", 11),
+    ("december", 12),
+];
+range_type!(WeekdayRange, "day of the week", 0, 6, DAYS);
+range_type!(MonthRange, "month", 1, 12, MONTHS);
+range_type!(YearRange, "year", 0, 9999, &[]);
+
+/// Day-of-month range. Negative values count backwards from month end (-1 is last day).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DayOfMonthRange(pub InclusiveRange);
+impl Serialize for DayOfMonthRange {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        serialize_range(&self.0, s)
+    }
+}
+impl<'de> Deserialize<'de> for DayOfMonthRange {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        let lower = text.to_ascii_lowercase();
+        let mut p = lower.split(':');
+        let a = p.next().unwrap_or_default();
+        let b = p.next();
+        if p.next().is_some() {
+            return Err(serde::de::Error::custom(
+                "couldn't parse range, invalid format",
+            ));
+        }
+        let one = |v: &str| -> Result<i32, String> {
+            let n: i32 = v
+                .parse()
+                .map_err(|_| format!("{v} is not a valid day of the month"))?;
+            if n == 0 || !(-31..=31).contains(&n) {
+                return Err(format!("{n} is not a valid day of the month: out of range"));
+            }
+            Ok(n)
+        };
+        let begin = one(a).map_err(serde::de::Error::custom)?;
+        let end = match b {
+            Some(v) => one(v).map_err(serde::de::Error::custom)?,
+            None => begin,
+        };
+        if begin < 0 && end > 0 {
+            return Err(serde::de::Error::custom(
+                "end day must be negative if start day is negative",
+            ));
+        }
+        let cb = if begin < 0 { 28 + begin } else { begin };
+        let ce = if end < 0 { 28 + end } else { end };
+        if cb > ce {
+            return Err(serde::de::Error::custom(format!(
+                "end day {end} is always before start day {begin}"
+            )));
+        }
+        Ok(Self(InclusiveRange {
+            begin: begin as u32,
+            end: end as u32,
+        }))
+    }
+}
+impl DayOfMonthRange {
+    /// Signed begin/end values, preserving negative-month-day semantics.
+    pub fn signed(&self) -> (i32, i32) {
+        (self.0.begin as i32, self.0.end as i32)
+    }
+}
+
+/// Minutes since midnight. The end minute is exclusive; 24:00 is allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeRange {
+    pub start_minute: u32,
+    pub end_minute: u32,
+}
+impl TimeRange {
+    fn parse(s: &str) -> Result<u32, String> {
+        let (h, m) = s
+            .split_once(':')
+            .ok_or_else(|| format!("couldn't parse timestamp {s}, invalid format"))?;
+        if h.len() != 2 || m.len() != 2 || !h.bytes().chain(m.bytes()).all(|b| b.is_ascii_digit()) {
+            return Err(format!("couldn't parse timestamp {s}, invalid format"));
+        }
+        let h: u32 = h.parse().map_err(|_| format!("invalid timestamp {s}"))?;
+        let m: u32 = m.parse().map_err(|_| format!("invalid timestamp {s}"))?;
+        if h > 24 || m > 59 || (h == 24 && m != 0) {
+            return Err(format!("timestamp {s} out of range"));
+        }
+        Ok(h * 60 + m)
+    }
+}
+impl Serialize for TimeRange {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct R {
+            start_time: String,
+            end_time: String,
+        }
+        R {
+            start_time: format!(
+                "{:02}:{:02}",
+                self.start_minute / 60,
+                self.start_minute % 60
+            ),
+            end_time: format!("{:02}:{:02}", self.end_minute / 60, self.end_minute % 60),
+        }
+        .serialize(s)
+    }
+}
+impl<'de> Deserialize<'de> for TimeRange {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct R {
+            start_time: String,
+            end_time: String,
+        }
+        let r = R::deserialize(d)?;
+        if r.start_time.is_empty() || r.end_time.is_empty() {
+            return Err(serde::de::Error::custom(
+                "both start and end times must be provided",
+            ));
+        }
+        let start = Self::parse(&r.start_time).map_err(serde::de::Error::custom)?;
+        let end = Self::parse(&r.end_time).map_err(serde::de::Error::custom)?;
+        if start >= end {
+            return Err(serde::de::Error::custom(
+                "start time cannot be equal or greater than end time",
+            ));
+        }
+        Ok(Self {
+            start_minute: start,
+            end_minute: end,
+        })
+    }
+}
+
+/// A complete time interval. Empty fields are wildcards.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimeInterval {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub times: Vec<TimeRange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weekdays: Vec<WeekdayRange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub days_of_month: Vec<DayOfMonthRange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub months: Vec<MonthRange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub years: Vec<YearRange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<Location>,
+}
+impl TimeInterval {
+    /// Return true when the timestamp belongs to all specified dimensions.
+    pub fn contains(&self, t: DateTime<Utc>) -> bool {
+        let t = match &self.location {
+            Some(l) => l.convert(t),
+            None => t.fixed_offset(),
+        };
+        let minute = t.hour() * 60 + t.minute();
+        if !self.times.is_empty()
+            && !self
+                .times
+                .iter()
+                .any(|r| minute >= r.start_minute && minute < r.end_minute)
+        {
+            return false;
+        }
+        if !self.days_of_month.is_empty() {
+            let dim = days_in_month(t.year(), t.month()) as i32;
+            let day = t.day() as i32;
+            let ok = self.days_of_month.iter().any(|r| {
+                let (b, e) = r.signed();
+                let begin = if b < 0 { dim + b + 1 } else { b };
+                let end = if e < 0 { dim + e + 1 } else { e };
+                if begin > dim {
+                    return false;
+                }
+                day >= begin.clamp(-dim, dim) && day <= end.clamp(-dim, dim)
+            });
+            if !ok {
+                return false;
+            }
+        }
+        if !self.months.is_empty()
+            && !self
+                .months
+                .iter()
+                .any(|r| t.month() >= r.0.begin && t.month() <= r.0.end)
+        {
+            return false;
+        }
+        if !self.weekdays.is_empty() {
+            let wd = match t.weekday() {
+                Weekday::Sun => 0,
+                Weekday::Mon => 1,
+                Weekday::Tue => 2,
+                Weekday::Wed => 3,
+                Weekday::Thu => 4,
+                Weekday::Fri => 5,
+                Weekday::Sat => 6,
+            };
+            if !self
+                .weekdays
+                .iter()
+                .any(|r| wd >= r.0.begin && wd <= r.0.end)
+            {
+                return false;
+            }
+        }
+        !(!self.years.is_empty()
+            && !self
+                .years
+                .iter()
+                .any(|r| (t.year() as u32) >= r.0.begin && (t.year() as u32) <= r.0.end))
+    }
+}
+fn days_in_month(year: i32, month: u32) -> u32 {
+    let (ny, nm) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let first = Utc.with_ymd_and_hms(year, month, 1, 0, 0, 0).single();
+    let next = Utc.with_ymd_and_hms(ny, nm, 1, 0, 0, 0).single();
+    match (first, next) {
+        (Some(a), Some(b)) => (b - a).num_days() as u32,
+        _ => 30,
+    }
+}
+
+/// A collection of named intervals used by a route.
+#[derive(Debug, Clone, Default)]
+pub struct Intervener {
+    intervals: std::collections::HashMap<String, Vec<TimeInterval>>,
+}
+impl Intervener {
+    pub fn new(intervals: std::collections::HashMap<String, Vec<TimeInterval>>) -> Self {
+        Self { intervals }
+    }
+    /// Returns whether any named interval is active, and the matching names.
+    pub fn mutes(
+        &self,
+        names: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<(bool, Vec<String>), String> {
+        let mut active = Vec::new();
+        for name in names {
+            let tis = self
+                .intervals
+                .get(name)
+                .ok_or_else(|| format!("time interval {name} doesn't exist in config"))?;
+            if tis.iter().any(|ti| ti.contains(now)) {
+                active.push(name.clone());
+            }
+        }
+        Ok((!active.is_empty(), active))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ZoneInfo {
+    transitions: Vec<i64>,
+    indices: Vec<usize>,
+    types: Vec<FixedOffset>,
+}
+impl ZoneInfo {
+    fn parse(data: &[u8]) -> Result<Self, String> {
+        fn be32(b: &[u8], o: usize) -> Result<usize, String> {
+            b.get(o..o + 4)
+                .map(|x| u32::from_be_bytes([x[0], x[1], x[2], x[3]]) as usize)
+                .ok_or_else(|| "truncated tzfile".into())
+        }
+        fn header(
+            b: &[u8],
+            o: usize,
+        ) -> Result<(usize, usize, usize, usize, usize, usize), String> {
+            if b.get(o..o + 4) != Some(b"TZif") {
+                return Err("bad tzfile magic".into());
+            }
+            Ok((
+                be32(b, o + 20)?,
+                be32(b, o + 24)?,
+                be32(b, o + 28)?,
+                be32(b, o + 32)?,
+                be32(b, o + 36)?,
+                be32(b, o + 40)?,
+            ))
+        }
+        let (ttisgmt, ttisstd, leap, timecnt, typecnt, charcnt) = header(data, 0)?;
+        if typecnt == 0 {
+            return Err("tzfile has no local time types".into());
+        }
+        let version = *data.get(4).ok_or_else(|| "truncated tzfile".to_string())?;
+        let (data_start, timecnt_actual, typecnt_actual) = if version == b'2'
+            || version == b'3'
+            || version == b'4'
+        {
+            let h1 =
+                44 + timecnt * 4 + timecnt + typecnt * 6 + charcnt + leap * 8 + ttisstd + ttisgmt;
+            let (a, b, c, d, e, f) = header(data, h1)?;
+            let _ = (a, b, d, f);
+            (h1 + 44, c, e)
+        } else {
+            (44, timecnt, typecnt)
+        };
+        let mut o = data_start;
+        let mut trans = Vec::with_capacity(timecnt_actual);
+        for _ in 0..timecnt_actual {
+            let x = data
+                .get(o..o + 8)
+                .ok_or_else(|| "truncated tzfile transitions".to_string())?;
+            trans.push(i64::from_be_bytes([
+                x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7],
+            ]));
+            o += 8;
+        }
+        let idx_start = o;
+        o += timecnt_actual;
+        let mut types = Vec::with_capacity(typecnt_actual);
+        for i in 0..typecnt_actual {
+            let p = o + i * 6;
+            let x = data
+                .get(p..p + 6)
+                .ok_or_else(|| "truncated tzfile types".to_string())?;
+            let secs = i32::from_be_bytes([x[0], x[1], x[2], x[3]]);
+            let off =
+                FixedOffset::east_opt(secs).ok_or_else(|| "invalid tzfile offset".to_string())?;
+            types.push(off);
+        }
+        let indices = data
+            .get(idx_start..idx_start + timecnt_actual)
+            .ok_or_else(|| "truncated tzfile indices".to_string())?
+            .iter()
+            .map(|v| *v as usize)
+            .collect::<Vec<_>>();
+        Ok(Self {
+            transitions: trans,
+            indices,
+            types,
+        })
+    }
+    fn offset_at(&self, ts: i64) -> FixedOffset {
+        let utc = Utc.fix();
+        if self.transitions.is_empty() {
+            return self.types.first().copied().unwrap_or(utc);
+        }
+        let idx = match self.transitions.binary_search(&ts) {
+            Ok(i) => i,
+            Err(0) => 0,
+            Err(i) => i - 1,
+        };
+        let ty = self.indices.get(idx).copied().unwrap_or(0);
+        self.types.get(ty).copied().unwrap_or(utc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn parses_ranges() {
+        let ti: TimeInterval = serde_yaml::from_str(
+            "weekdays: [monday:friday]
+times: [{start_time: '09:00', end_time: '17:00'}]
+",
+        )
+        .unwrap();
+        assert_eq!(ti.weekdays[0].0, InclusiveRange { begin: 1, end: 5 });
+        let t = Utc.with_ymd_and_hms(2024, 1, 3, 12, 0, 0).unwrap();
+        assert!(ti.contains(t));
+    }
+
+    #[test]
+    fn day_of_month_negative() {
+        let d: DayOfMonthRange = serde_yaml::from_str("-2:-1").unwrap();
+        let ti = TimeInterval {
+            days_of_month: vec![d],
+            ..Default::default()
+        };
+        let t = Utc.with_ymd_and_hms(2024, 2, 29, 12, 0, 0).unwrap();
+        assert!(ti.contains(t));
+    }
+
+    #[test]
+    fn unknown_location_fails() {
+        assert!(serde_yaml::from_str::<TimeInterval>("location: Not/AZone").is_err());
+    }
+}

@@ -1,0 +1,445 @@
+//! HTTP client for querying Mimir and writing series.
+//!
+//! Ported from github.com/grafana/mimir/pkg/continuoustest/client.go
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use mimir_common::logging::{LogLevel, Logger};
+use mimir_proto::cortexpb::{LabelPair, MetricMetadata, TimeSeries};
+use prometheus::Registry;
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CACHE_CONTROL, USER_AGENT};
+use reqwest::{Client as HttpClient, Url};
+
+use crate::config::{ClientConfig, DEFAULT_TENANT};
+use crate::util::{Matrix, QueryValue, Vector, WriteProtocol};
+use crate::write_read_util::MimirClient;
+
+pub const MAX_ERR_MSG_LEN: usize = 256;
+pub const DEFAULT_USER_AGENT: &str = "mimir-continuous-test";
+pub const READ_CONSISTENCY_HEADER: &str = "X-Read-Consistency";
+pub const READ_CONSISTENCY_STRONG: &str = "strong";
+pub const CHUNK_INFO_LOGGING_HEADER: &str = "X-Mimir-Chunk-Info-Logger";
+pub const CLUSTER_VALIDATION_LABEL_HEADER: &str = "X-Cluster";
+
+#[derive(Debug, Clone, Default)]
+pub struct RequestOptions {
+    pub results_cache_disabled: bool,
+    pub additional_headers: HashMap<String, String>,
+}
+
+pub type RequestOption = Box<dyn Fn(&mut RequestOptions) + Send + Sync>;
+
+pub fn with_results_cache_enabled(enabled: bool) -> RequestOption {
+    Box::new(move |options| options.results_cache_disabled = !enabled)
+}
+
+pub fn with_additional_headers(headers: HashMap<String, String>) -> RequestOption {
+    Box::new(move |options| options.additional_headers = headers.clone())
+}
+
+pub(crate) fn apply_request_options(options: &[RequestOption]) -> RequestOptions {
+    let mut actual = RequestOptions::default();
+    for option in options {
+        option(&mut actual);
+    }
+    actual
+}
+
+/// Builds the HTTP headers added to every request, matching clientRoundTripper.RoundTrip.
+pub fn build_request_headers(cfg: &ClientConfig, options: &RequestOptions) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+
+    if options.results_cache_disabled {
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    for (k, v) in &options.additional_headers {
+        if let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            headers.insert(name, value);
+        }
+    }
+
+    if !cfg.bearer_token.is_empty() {
+        if let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", cfg.bearer_token)) {
+            headers.insert(AUTHORIZATION, v);
+        }
+        if cfg.tenant_id != DEFAULT_TENANT {
+            if let Ok(v) = HeaderValue::from_str(&cfg.tenant_id) {
+                headers.insert("X-Scope-OrgID", v);
+            }
+        }
+    } else if !cfg.basic_auth_user.is_empty() && !cfg.basic_auth_password.is_empty() {
+        let encoded = base64_encode(format!(
+            "{}:{}",
+            cfg.basic_auth_user, cfg.basic_auth_password
+        ));
+        if let Ok(v) = HeaderValue::from_str(&format!("Basic {encoded}")) {
+            headers.insert(AUTHORIZATION, v);
+        }
+        if cfg.tenant_id != DEFAULT_TENANT {
+            if let Ok(v) = HeaderValue::from_str(&cfg.tenant_id) {
+                headers.insert("X-Scope-OrgID", v);
+            }
+        }
+    } else if let Ok(v) = HeaderValue::from_str(&cfg.tenant_id) {
+        headers.insert("X-Scope-OrgID", v);
+    }
+
+    if !cfg.user_agent.is_empty() {
+        if let Ok(v) = HeaderValue::from_str(&cfg.user_agent) {
+            headers.insert(USER_AGENT, v);
+        }
+    }
+    headers.insert(
+        READ_CONSISTENCY_HEADER,
+        HeaderValue::from_static(READ_CONSISTENCY_STRONG),
+    );
+    if cfg.request_debug {
+        headers.insert(
+            CHUNK_INFO_LOGGING_HEADER,
+            HeaderValue::from_static("series_id"),
+        );
+    }
+    if !cfg.cluster_validation_label.is_empty() {
+        if let Ok(v) = HeaderValue::from_str(&cfg.cluster_validation_label) {
+            headers.insert(CLUSTER_VALIDATION_LABEL_HEADER, v);
+        }
+    }
+    headers
+}
+
+fn base64_encode(input: String) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub struct Client {
+    pub protocol: WriteProtocol,
+    pub cfg: ClientConfig,
+    http: HttpClient,
+    read_base: Url,
+}
+
+impl Client {
+    pub fn new(
+        cfg: ClientConfig,
+        logger: Arc<dyn Logger>,
+        reg: Option<&Registry>,
+    ) -> Result<Self, String> {
+        if cfg.write_base_endpoint.is_empty() {
+            return Err("the write endpoint has not been set".to_string());
+        }
+        if cfg.read_base_endpoint.is_empty() {
+            return Err("the read endpoint has not been set".to_string());
+        }
+        if (cfg.tenant_id != DEFAULT_TENANT
+            && !cfg.basic_auth_user.is_empty()
+            && !cfg.basic_auth_password.is_empty()
+            && !cfg.bearer_token.is_empty())
+            || (!cfg.basic_auth_user.is_empty()
+                && !cfg.basic_auth_password.is_empty()
+                && !cfg.bearer_token.is_empty())
+        {
+            return Err("either set tests.tenant-id or tests.basic-auth-user/tests.basic-auth-password or tests.bearer-token".to_string());
+        }
+        if !cfg.cluster_validation_label.is_empty() {
+            if let Some(reg) = reg {
+                let cv = prometheus::CounterVec::new(
+                    prometheus::Opts::new(
+                        "mimir_continuous_test_client_invalid_cluster_validation_label_requests_total",
+                        "Number of requests with invalid cluster validation label.",
+                    )
+                    .const_label("protocol", "http"),
+                    &["method"],
+                )
+                .map_err(|e| e.to_string())?;
+                let _ = reg.register(Box::new(cv));
+            }
+            logger.log(
+                LogLevel::Info,
+                &[
+                    (
+                        "msg",
+                        "including cluster validation header with HTTP requests",
+                    ),
+                    ("cluster_validation_label", &cfg.cluster_validation_label),
+                ],
+            );
+        } else {
+            logger.log(
+                LogLevel::Info,
+                &[(
+                    "msg",
+                    "not including cluster validation header with HTTP requests",
+                )],
+            );
+        }
+
+        let read_base = Url::parse(&cfg.read_base_endpoint.to_string())
+            .map_err(|e| format!("failed to create read client: {e}"))?;
+        let http = HttpClient::builder()
+            .build()
+            .map_err(|e| format!("failed to create HTTP client: {e}"))?;
+        Ok(Self {
+            protocol: cfg.write_protocol,
+            cfg,
+            http,
+            read_base,
+        })
+    }
+
+    async fn get_json(
+        &self,
+        url: Url,
+        options: &RequestOptions,
+    ) -> Result<serde_json::Value, String> {
+        let headers = build_request_headers(&self.cfg, options);
+        let resp = self
+            .http
+            .get(url)
+            .headers(headers)
+            .timeout(self.cfg.read_timeout)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "server returned HTTP status {status} and body {body:?} (truncated to {MAX_ERR_MSG_LEN} bytes)"
+            ));
+        }
+        resp.json::<serde_json::Value>()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn query_range(
+        &self,
+        query: &str,
+        start_ms: i64,
+        end_ms: i64,
+        step_ms: i64,
+        options: &[RequestOption],
+    ) -> Result<Matrix, String> {
+        let options = apply_request_options(options);
+        let mut url = self
+            .read_base
+            .join("/api/v1/query_range")
+            .map_err(|e| e.to_string())?;
+        url.query_pairs_mut()
+            .append_pair("query", query)
+            .append_pair("start", &format_time_seconds(start_ms))
+            .append_pair("end", &format_time_seconds(end_ms))
+            .append_pair("step", &format_step(step_ms));
+        let value = self.get_json(url, &options).await?;
+        match crate::wire::parse_query_response(&value, true)? {
+            QueryValue::Matrix(m) => Ok(m),
+            QueryValue::Vector(_) => {
+                Err("was expecting to get a Matrix, but got vector".to_string())
+            }
+        }
+    }
+
+    pub async fn query(
+        &self,
+        query: &str,
+        ts_ms: i64,
+        options: &[RequestOption],
+    ) -> Result<Vector, String> {
+        let options = apply_request_options(options);
+        let mut url = self
+            .read_base
+            .join("/api/v1/query")
+            .map_err(|e| e.to_string())?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("query", query);
+            if ts_ms != 0 {
+                pairs.append_pair("time", &format_time_seconds(ts_ms));
+            }
+        }
+        let value = self.get_json(url, &options).await?;
+        match crate::wire::parse_query_response(&value, false)? {
+            QueryValue::Vector(v) => Ok(v),
+            QueryValue::Matrix(_) => {
+                Err("was expecting to get a Vector, but got matrix".to_string())
+            }
+        }
+    }
+
+    pub async fn metadata(&self, metric_name: &str) -> Result<Metadata, String> {
+        let mut url = self
+            .read_base
+            .join("/api/v1/metadata")
+            .map_err(|e| e.to_string())?;
+        url.query_pairs_mut()
+            .append_pair("metric", metric_name)
+            .append_pair("limit", "1");
+        let value = self.get_json(url, &RequestOptions::default()).await?;
+        let data = value
+            .get("data")
+            .and_then(|d| d.as_object())
+            .ok_or_else(|| "metadata response missing data".to_string())?;
+        let entries = data
+            .get(metric_name)
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| format!("metadata for metric {metric_name:?} not found"))?;
+        let first = entries
+            .first()
+            .ok_or_else(|| format!("metadata for metric {metric_name:?} not found"))?;
+        Ok(Metadata {
+            r#type: first
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            help: first
+                .get("help")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            unit: first
+                .get("unit")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        })
+    }
+
+    pub async fn write_series(
+        &self,
+        series: &[TimeSeries],
+        metadata: &[MetricMetadata],
+    ) -> (i32, Result<(), String>) {
+        let mut last_status = 0;
+        let mut remaining = series;
+        while !remaining.is_empty() {
+            let end = remaining.len().min(self.cfg.write_batch_size);
+            let batch = &remaining[..end];
+            remaining = &remaining[end..];
+            let (status, result) = crate::writer::writer_for_protocol(
+                self.protocol,
+                &self.http,
+                &self.cfg,
+                batch,
+                metadata,
+            )
+            .await;
+            last_status = status;
+            if let Err(e) = result {
+                return (last_status, Err(e));
+            }
+        }
+        (last_status, Ok(()))
+    }
+
+    pub fn protocol(&self) -> WriteProtocol {
+        self.protocol
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Metadata {
+    pub r#type: String,
+    pub help: String,
+    pub unit: String,
+}
+
+fn format_time_seconds(ms: i64) -> String {
+    // strconv.FormatFloat(float64(sec)+float64(nsec)/1e9, 'f', -1, 64)
+    let negative = ms < 0;
+    let abs = ms.unsigned_abs();
+    let secs = abs / 1000;
+    let mut out = if negative {
+        format!("-{secs}")
+    } else {
+        secs.to_string()
+    };
+    let millis = abs % 1000;
+    if millis != 0 {
+        let mut frac = format!("{millis:03}");
+        while frac.ends_with('0') {
+            frac.pop();
+        }
+        out.push('.');
+        out.push_str(&frac);
+    }
+    out
+}
+
+fn format_step(ms: i64) -> String {
+    let secs = ms as f64 / 1000.0;
+    if secs.fract() == 0.0 {
+        format!("{}", secs as i64)
+    } else {
+        format!("{secs}")
+    }
+}
+
+#[async_trait]
+impl MimirClient for Client {
+    async fn write_series(
+        &self,
+        series: &[TimeSeries],
+        metadata: &[MetricMetadata],
+    ) -> (i32, Result<(), String>) {
+        Client::write_series(self, series, metadata).await
+    }
+
+    async fn query_range(
+        &self,
+        query: &str,
+        start_ms: i64,
+        end_ms: i64,
+        step_ms: i64,
+        options: &[RequestOption],
+    ) -> Result<Matrix, String> {
+        Client::query_range(self, query, start_ms, end_ms, step_ms, options).await
+    }
+
+    async fn query(
+        &self,
+        query: &str,
+        ts_ms: i64,
+        options: &[RequestOption],
+    ) -> Result<Vector, String> {
+        Client::query(self, query, ts_ms, options).await
+    }
+
+    async fn metadata(&self, metric_name: &str) -> Result<Metadata, String> {
+        Client::metadata(self, metric_name).await
+    }
+
+    fn protocol(&self) -> WriteProtocol {
+        self.protocol
+    }
+}
+
+pub fn make_label(name: &str, value: &str) -> LabelPair {
+    LabelPair::from_strs(name, value)
+}

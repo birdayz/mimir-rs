@@ -2,14 +2,24 @@
 resolver = "2"
 members = [
     "crates/mimir-proto",
+    "crates/mimir-alertmanager",
     "crates/mimir-common",
+    "crates/mimir-cache",
     "crates/mimir-config",
     "crates/mimir-tsdb",
     "crates/mimir-ring",
     "crates/mimir-storage",
     "crates/mimir-ingester",
+    "crates/mimir-distributor",
     "crates/mimir-cmd",
     "crates/mimir-conformance",
+    "crates/mimir-overrides-exporter",
+    "crates/mimir-continuoustest",
+    "crates/mimir-query-tee",
+    "crates/mimir-metaconvert",
+    "crates/mimir-usagetracker",
+    "crates/mimir-blockbuilder",
+    "crates/mimir-promql",
 ]
 
 [workspace.package]

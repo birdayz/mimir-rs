@@ -1,0 +1,1019 @@
+//! Memcached-backed remote index cache.
+//!
+//! Ported from github.com/grafana/mimir/pkg/storage/tsdb/indexcache/remote.go
+//! (Thanos pkg/store/cache/memcached.go).
+//!
+//! Provenance-includes-location: https://github.com/thanos-io/thanos/blob/main/pkg/store/cache/memcached.go
+//! Provenance-includes-license: Apache-2.0
+//! Provenance-includes-copyright: The Thanos Authors.
+#![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use prometheus::{CounterVec, Opts, Registry};
+use ulid::Ulid;
+
+use super::blake2b;
+use super::cache::{
+    shard_key, BlockIdArg, BytesResult, IndexCache, IndexCacheError, Label, LabelMatchersKey,
+    MapIterator, PostingsKey, SeriesRef, ShardSelector, ALL_CACHE_TYPES,
+    CACHE_TYPE_EXPANDED_POSTINGS, CACHE_TYPE_LABEL_NAMES, CACHE_TYPE_LABEL_VALUES,
+    CACHE_TYPE_POSTINGS, CACHE_TYPE_SERIES_FOR_POSTINGS, CACHE_TYPE_SERIES_FOR_REF, DEFAULT_TTL,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteCacheError {
+    message: String,
+}
+
+impl RemoteCacheError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for RemoteCacheError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RemoteCacheError {}
+
+impl From<RemoteCacheError> for String {
+    fn from(value: RemoteCacheError) -> Self {
+        value.message
+    }
+}
+
+/// Remote cache backend interface, matching the dskit cache.Cache methods used
+/// by the upstream index cache. `get_multi` returns an empty map on error;
+/// implementations may additionally expose the error through their own API.
+#[async_trait]
+pub trait RemoteCache: Send + Sync {
+    async fn get_multi(&self, keys: &[String]) -> HashMap<String, Vec<u8>>;
+    async fn set_async(&self, key: String, value: Vec<u8>, ttl: Duration);
+    async fn set(&self, key: String, value: Vec<u8>, ttl: Duration)
+        -> Result<(), RemoteCacheError>;
+    async fn add(&self, key: String, value: Vec<u8>, ttl: Duration)
+        -> Result<(), RemoteCacheError>;
+    async fn delete(&self, key: String) -> Result<(), RemoteCacheError>;
+    fn name(&self) -> String;
+}
+
+pub type RemoteIndexCacheBackend = dyn RemoteCache;
+pub type RemoteCacheBackend = dyn RemoteCache;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TimedValue {
+    value: Vec<u8>,
+    expires_at: Option<std::time::Instant>,
+}
+
+#[derive(Debug)]
+struct MockState {
+    cache: HashMap<String, TimedValue>,
+    fail_get_multi: bool,
+    get_multi_error: Option<String>,
+    fail_writes: bool,
+    stop_called: bool,
+}
+
+/// Test backend mirroring the upstream mockedRemoteCacheClient. Expired values
+/// are treated as misses.
+#[derive(Clone, Debug)]
+pub struct MockRemoteCache {
+    state: Arc<RwLock<MockState>>,
+    name: String,
+}
+
+impl Default for MockRemoteCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MockRemoteCache {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(RwLock::new(MockState {
+                cache: HashMap::new(),
+                fail_get_multi: false,
+                get_multi_error: None,
+                fail_writes: false,
+                stop_called: false,
+            })),
+            name: "mock".to_string(),
+        }
+    }
+
+    pub fn with_error(error: impl Into<String>) -> Self {
+        let cache = Self::new();
+        cache.set_get_multi_error(Some(error.into()));
+        cache
+    }
+
+    pub fn set_fail_get_multi(&self, fail: bool) {
+        self.state.write().expect("mock cache lock").fail_get_multi = fail;
+    }
+
+    pub fn set_get_multi_error(&self, error: Option<String>) {
+        let mut state = self.state.write().expect("mock cache lock");
+        state.fail_get_multi = error.is_some();
+        state.get_multi_error = error;
+    }
+
+    pub fn set_fail_writes(&self, fail: bool) {
+        self.state.write().expect("mock cache lock").fail_writes = fail;
+    }
+
+    pub fn set_name(&mut self, name: impl Into<String>) {
+        self.name = name.into();
+    }
+
+    pub fn insert(&self, key: impl Into<String>, value: impl Into<Vec<u8>>) {
+        self.state.write().expect("mock cache lock").cache.insert(
+            key.into(),
+            TimedValue {
+                value: value.into(),
+                expires_at: None,
+            },
+        );
+    }
+
+    pub fn get_sync(&self, key: &str) -> Option<Vec<u8>> {
+        let mut state = self.state.write().expect("mock cache lock");
+        let entry = state.cache.get(key)?;
+        let expired = entry
+            .expires_at
+            .is_some_and(|expires_at| expires_at <= std::time::Instant::now());
+        if expired {
+            state.cache.remove(key);
+            return None;
+        }
+        state.cache.get(key).map(|entry| entry.value.clone())
+    }
+
+    pub fn len(&self) -> usize {
+        self.state.read().expect("mock cache lock").cache.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .state
+            .read()
+            .expect("mock cache lock")
+            .cache
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    pub fn clear(&self) {
+        self.state.write().expect("mock cache lock").cache.clear();
+    }
+
+    pub fn stop(&self) {
+        self.state.write().expect("mock cache lock").stop_called = true;
+    }
+
+    pub fn stop_called(&self) -> bool {
+        self.state.read().expect("mock cache lock").stop_called
+    }
+}
+
+#[async_trait]
+impl RemoteCache for MockRemoteCache {
+    async fn get_multi(&self, keys: &[String]) -> HashMap<String, Vec<u8>> {
+        let mut state = self.state.write().expect("mock cache lock");
+        if state.fail_get_multi {
+            return HashMap::new();
+        }
+        let now = std::time::Instant::now();
+        let mut hits = HashMap::new();
+        let mut expired = Vec::new();
+        for key in keys {
+            match state.cache.get(key) {
+                Some(entry) if entry.expires_at.is_none_or(|deadline| deadline > now) => {
+                    hits.insert(key.clone(), entry.value.clone());
+                }
+                Some(_) => expired.push(key.clone()),
+                None => {}
+            }
+        }
+        for key in expired {
+            state.cache.remove(&key);
+        }
+        hits
+    }
+
+    async fn set_async(&self, key: String, value: Vec<u8>, ttl: Duration) {
+        let mut state = self.state.write().expect("mock cache lock");
+        if state.fail_writes {
+            return;
+        }
+        state.cache.insert(
+            key,
+            TimedValue {
+                value,
+                expires_at: if ttl.is_zero() {
+                    None
+                } else {
+                    Some(std::time::Instant::now() + ttl)
+                },
+            },
+        );
+    }
+
+    async fn set(
+        &self,
+        key: String,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) -> Result<(), RemoteCacheError> {
+        if self.state.read().expect("mock cache lock").fail_writes {
+            return Err(RemoteCacheError::new("mocked set error"));
+        }
+        self.set_async(key, value, ttl).await;
+        Ok(())
+    }
+
+    async fn add(
+        &self,
+        key: String,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) -> Result<(), RemoteCacheError> {
+        let mut state = self.state.write().expect("mock cache lock");
+        if state.fail_writes {
+            return Err(RemoteCacheError::new("mocked add error"));
+        }
+        if state.cache.contains_key(&key) {
+            return Err(RemoteCacheError::new("not stored"));
+        }
+        state.cache.insert(
+            key,
+            TimedValue {
+                value,
+                expires_at: if ttl.is_zero() {
+                    None
+                } else {
+                    Some(std::time::Instant::now() + ttl)
+                },
+            },
+        );
+        Ok(())
+    }
+
+    async fn delete(&self, key: String) -> Result<(), RemoteCacheError> {
+        if self.state.read().expect("mock cache lock").fail_writes {
+            return Err(RemoteCacheError::new("mocked delete error"));
+        }
+        self.state
+            .write()
+            .expect("mock cache lock")
+            .cache
+            .remove(&key);
+        Ok(())
+    }
+
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+}
+
+#[derive(Clone)]
+pub struct RemoteIndexCache {
+    pub remote: Arc<dyn RemoteCache>,
+    pub requests: CounterVec,
+    pub hits: CounterVec,
+    pub logger: Option<super::tracing::CacheLogger>,
+}
+
+impl fmt::Debug for RemoteIndexCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteIndexCache")
+            .field("remote", &self.remote.name())
+            .finish()
+    }
+}
+
+fn counter_vec(
+    registry: Option<&Registry>,
+    name: &str,
+    help: &str,
+) -> Result<CounterVec, IndexCacheError> {
+    let metric = CounterVec::new(Opts::new(name, help), &["item_type"])
+        .map_err(|e| IndexCacheError::new(e.to_string()))?;
+    for typ in ALL_CACHE_TYPES {
+        metric.with_label_values(&[typ]);
+    }
+    if let Some(registry) = registry {
+        registry
+            .register(Box::new(metric.clone()))
+            .map_err(|e| IndexCacheError::new(e.to_string()))?;
+    }
+    Ok(metric)
+}
+
+impl RemoteIndexCache {
+    pub fn new_with_registry(
+        remote: Arc<dyn RemoteCache>,
+        registry: Option<&Registry>,
+    ) -> Result<Self, IndexCacheError> {
+        let requests = counter_vec(
+            registry,
+            "thanos_store_index_cache_requests_total",
+            "Total number of items requests to the cache.",
+        )?;
+        let hits = counter_vec(
+            registry,
+            "thanos_store_index_cache_hits_total",
+            "Total number of items requests to the cache that were a hit.",
+        )?;
+        Ok(Self {
+            remote,
+            requests,
+            hits,
+            logger: None,
+        })
+    }
+
+    pub fn new(
+        remote: Arc<dyn RemoteCache>,
+        registry: Option<&Registry>,
+    ) -> Result<Self, IndexCacheError> {
+        Self::new_with_registry(remote, registry)
+    }
+
+    pub fn with_logger(mut self, logger: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+        self.logger = Some(logger);
+        self
+    }
+
+    pub fn remote_get_sync(&self, keys: &[String]) -> HashMap<String, Vec<u8>> {
+        futures::executor::block_on(self.remote.get_multi(keys))
+    }
+
+    fn get(&self, typ: &str, key: String) -> (Option<Vec<u8>>, bool) {
+        self.requests.with_label_values(&[typ]).inc();
+        let results = self.remote_get_sync(std::slice::from_ref(&key));
+        let data = results.get(&key).cloned();
+        if data.is_some() {
+            self.hits.with_label_values(&[typ]).inc();
+        }
+        (data.clone(), data.is_some())
+    }
+
+    pub fn requests(&self, typ: &str) -> f64 {
+        self.requests.with_label_values(&[typ]).get()
+    }
+
+    pub fn hits(&self, typ: &str) -> f64 {
+        self.hits.with_label_values(&[typ]).get()
+    }
+
+    #[allow(non_snake_case)]
+    pub fn StorePostings(
+        &self,
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        label: &Label,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) {
+        let block = block_id.block_id_string();
+        futures::executor::block_on(self.remote.set_async(
+            postingsCacheKey(user_id, &block, label),
+            value,
+            ttl,
+        ));
+    }
+
+    #[allow(non_snake_case)]
+    pub fn FetchMultiPostings(
+        &self,
+        _ctx: &(),
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        labels: &[Label],
+    ) -> Box<dyn BytesResult + Send> {
+        let block = block_id.block_id_string();
+        let keys: Vec<String> = labels
+            .iter()
+            .map(|label| postingsCacheKey(user_id, &block, label))
+            .collect();
+        self.requests
+            .with_label_values(&[CACHE_TYPE_POSTINGS])
+            .inc_by(keys.len() as f64);
+        let results = self.remote_get_sync(&keys);
+        self.hits
+            .with_label_values(&[CACHE_TYPE_POSTINGS])
+            .inc_by(results.len() as f64);
+        Box::new(MapIterator {
+            M: results,
+            Keys: keys,
+            pos: 0,
+        })
+    }
+
+    #[allow(non_snake_case)]
+    pub fn StoreSeriesForRef(
+        &self,
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        id: SeriesRef,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) {
+        let block = block_id.block_id_string();
+        futures::executor::block_on(self.remote.set_async(
+            seriesForRefCacheKey(user_id, &block, id),
+            value,
+            ttl,
+        ));
+    }
+
+    #[allow(non_snake_case)]
+    pub fn FetchMultiSeriesForRefs(
+        &self,
+        _ctx: &(),
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        ids: &[SeriesRef],
+    ) -> (HashMap<SeriesRef, Vec<u8>>, Vec<SeriesRef>) {
+        let block = block_id.block_id_string();
+        let mut keys = Vec::with_capacity(ids.len());
+        let mut keys_mapping = HashMap::with_capacity(ids.len());
+        for id in ids {
+            let key = seriesForRefCacheKey(user_id, &block, *id);
+            keys.push(key.clone());
+            keys_mapping.insert(*id, key);
+        }
+
+        self.requests
+            .with_label_values(&[CACHE_TYPE_SERIES_FOR_REF])
+            .inc_by(ids.len() as f64);
+        let results = self.remote_get_sync(&keys);
+        if results.is_empty() {
+            return (HashMap::new(), ids.to_vec());
+        }
+
+        let mut hits = HashMap::with_capacity(results.len());
+        let mut misses = Vec::with_capacity(ids.len().saturating_sub(results.len()));
+        for id in ids {
+            let Some(key) = keys_mapping.get(id) else {
+                continue;
+            };
+            match results.get(key) {
+                Some(value) => {
+                    hits.insert(*id, value.clone());
+                }
+                None => misses.push(*id),
+            }
+        }
+        self.hits
+            .with_label_values(&[CACHE_TYPE_SERIES_FOR_REF])
+            .inc_by(hits.len() as f64);
+        (hits, misses)
+    }
+
+    #[allow(non_snake_case)]
+    pub fn StoreExpandedPostings(
+        &self,
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        key: LabelMatchersKey,
+        strategy: String,
+        value: Vec<u8>,
+    ) {
+        let block = block_id.block_id_string();
+        futures::executor::block_on(self.remote.set_async(
+            expandedPostingsCacheKey(user_id, &block, &key, &strategy),
+            value,
+            DEFAULT_TTL,
+        ));
+    }
+
+    #[allow(non_snake_case)]
+    pub fn FetchExpandedPostings(
+        &self,
+        _ctx: &(),
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        key: LabelMatchersKey,
+        strategy: String,
+    ) -> (Option<Vec<u8>>, bool) {
+        let block = block_id.block_id_string();
+        self.get(
+            CACHE_TYPE_EXPANDED_POSTINGS,
+            expandedPostingsCacheKey(user_id, &block, &key, &strategy),
+        )
+    }
+
+    #[allow(non_snake_case)]
+    pub fn StoreSeriesForPostings(
+        &self,
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        shard: Option<ShardSelector>,
+        postings_key: PostingsKey,
+        value: Vec<u8>,
+    ) {
+        let block = block_id.block_id_string();
+        futures::executor::block_on(self.remote.set_async(
+            seriesForPostingsCacheKey(user_id, &block, shard, &postings_key),
+            value,
+            DEFAULT_TTL,
+        ));
+    }
+
+    #[allow(non_snake_case)]
+    pub fn FetchSeriesForPostings(
+        &self,
+        _ctx: &(),
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        shard: Option<ShardSelector>,
+        postings_key: PostingsKey,
+    ) -> (Option<Vec<u8>>, bool) {
+        let block = block_id.block_id_string();
+        self.get(
+            CACHE_TYPE_SERIES_FOR_POSTINGS,
+            seriesForPostingsCacheKey(user_id, &block, shard, &postings_key),
+        )
+    }
+
+    #[allow(non_snake_case)]
+    pub fn StoreLabelNames(
+        &self,
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        matchers_key: LabelMatchersKey,
+        value: Vec<u8>,
+    ) {
+        let block = block_id.block_id_string();
+        futures::executor::block_on(self.remote.set_async(
+            labelNamesCacheKey(user_id, &block, &matchers_key),
+            value,
+            DEFAULT_TTL,
+        ));
+    }
+
+    #[allow(non_snake_case)]
+    pub fn FetchLabelNames(
+        &self,
+        _ctx: &(),
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        matchers_key: LabelMatchersKey,
+    ) -> (Option<Vec<u8>>, bool) {
+        let block = block_id.block_id_string();
+        self.get(
+            CACHE_TYPE_LABEL_NAMES,
+            labelNamesCacheKey(user_id, &block, &matchers_key),
+        )
+    }
+
+    #[allow(non_snake_case)]
+    pub fn StoreLabelValues(
+        &self,
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        label_name: String,
+        matchers_key: LabelMatchersKey,
+        value: Vec<u8>,
+    ) {
+        let block = block_id.block_id_string();
+        futures::executor::block_on(self.remote.set_async(
+            labelValuesCacheKey(user_id, &block, &label_name, &matchers_key),
+            value,
+            DEFAULT_TTL,
+        ));
+    }
+
+    #[allow(non_snake_case)]
+    pub fn FetchLabelValues(
+        &self,
+        _ctx: &(),
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        label_name: String,
+        matchers_key: LabelMatchersKey,
+    ) -> (Option<Vec<u8>>, bool) {
+        let block = block_id.block_id_string();
+        self.get(
+            CACHE_TYPE_LABEL_VALUES,
+            labelValuesCacheKey(user_id, &block, &label_name, &matchers_key),
+        )
+    }
+
+    pub fn store_postings(
+        &self,
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        label: &Label,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) {
+        self.StorePostings(user_id, block_id, label, value, ttl)
+    }
+    pub fn fetch_multi_postings(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        labels: &[Label],
+    ) -> Box<dyn BytesResult + Send> {
+        self.FetchMultiPostings(ctx, user_id, block_id, labels)
+    }
+    pub fn store_series_for_ref(
+        &self,
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        id: SeriesRef,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) {
+        self.StoreSeriesForRef(user_id, block_id, id, value, ttl)
+    }
+    pub fn fetch_multi_series_for_refs(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        ids: &[SeriesRef],
+    ) -> (HashMap<SeriesRef, Vec<u8>>, Vec<SeriesRef>) {
+        self.FetchMultiSeriesForRefs(ctx, user_id, block_id, ids)
+    }
+    pub fn store_expanded_postings(
+        &self,
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        key: LabelMatchersKey,
+        strategy: String,
+        value: Vec<u8>,
+    ) {
+        self.StoreExpandedPostings(user_id, block_id, key, strategy, value)
+    }
+    pub fn fetch_expanded_postings(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        key: LabelMatchersKey,
+        strategy: String,
+    ) -> (Option<Vec<u8>>, bool) {
+        self.FetchExpandedPostings(ctx, user_id, block_id, key, strategy)
+    }
+    pub fn store_series_for_postings(
+        &self,
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        shard: Option<ShardSelector>,
+        postings_key: PostingsKey,
+        value: Vec<u8>,
+    ) {
+        self.StoreSeriesForPostings(user_id, block_id, shard, postings_key, value)
+    }
+    pub fn fetch_series_for_postings(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        shard: Option<ShardSelector>,
+        postings_key: PostingsKey,
+    ) -> (Option<Vec<u8>>, bool) {
+        self.FetchSeriesForPostings(ctx, user_id, block_id, shard, postings_key)
+    }
+    pub fn store_label_names(
+        &self,
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        matchers_key: LabelMatchersKey,
+        value: Vec<u8>,
+    ) {
+        self.StoreLabelNames(user_id, block_id, matchers_key, value)
+    }
+    pub fn fetch_label_names(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        matchers_key: LabelMatchersKey,
+    ) -> (Option<Vec<u8>>, bool) {
+        self.FetchLabelNames(ctx, user_id, block_id, matchers_key)
+    }
+    pub fn store_label_values(
+        &self,
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        label_name: String,
+        matchers_key: LabelMatchersKey,
+        value: Vec<u8>,
+    ) {
+        self.StoreLabelValues(user_id, block_id, label_name, matchers_key, value)
+    }
+    pub fn fetch_label_values(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        label_name: String,
+        matchers_key: LabelMatchersKey,
+    ) -> (Option<Vec<u8>>, bool) {
+        self.FetchLabelValues(ctx, user_id, block_id, label_name, matchers_key)
+    }
+}
+
+#[allow(non_snake_case)]
+pub fn new_remote_index_cache(
+    remote: std::sync::Arc<dyn RemoteCache>,
+    registry: Option<&prometheus::Registry>,
+) -> Result<RemoteIndexCache, IndexCacheError> {
+    RemoteIndexCache::new_with_registry(remote, registry)
+}
+
+#[allow(non_snake_case)]
+pub fn NewRemoteIndexCache(
+    remote: std::sync::Arc<dyn RemoteCache>,
+    registry: Option<&prometheus::Registry>,
+) -> Result<RemoteIndexCache, IndexCacheError> {
+    RemoteIndexCache::new_with_registry(remote, registry)
+}
+
+#[allow(non_snake_case)]
+pub fn postingsCacheKey(user_id: &str, block_id: impl BlockIdArg, label: &Label) -> String {
+    const PREFIX: &str = "P2:";
+    let (hash, hash_len) = postingsCacheKeyLabelID(label);
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&hash[..hash_len]);
+    format!("{PREFIX}{user_id}:{}:{encoded}", block_id.block_id_string())
+}
+
+#[allow(non_snake_case)]
+pub fn postings_cache_key(user_id: &str, block_id: impl BlockIdArg, label: &Label) -> String {
+    postingsCacheKey(user_id, block_id, label)
+}
+
+/// Returns the label bytes embedded into a postings cache key and their length.
+/// Short labels are copied verbatim; longer labels are BLAKE2b-256 hashed.
+#[allow(non_snake_case)]
+pub fn postingsCacheKeyLabelID(label: &Label) -> ([u8; 32], usize) {
+    let expected_len = label.name.len() + 1 + label.value.len();
+    let mut out = [0u8; 32];
+    if expected_len <= 32 {
+        let mut offset = 0;
+        out[offset..offset + label.name.len()].copy_from_slice(label.name.as_bytes());
+        offset += label.name.len();
+        out[offset] = b':';
+        offset += 1;
+        out[offset..offset + label.value.len()].copy_from_slice(label.value.as_bytes());
+        offset += label.value.len();
+        return (out, offset);
+    }
+    let hash = blake2b::sum256_parts(&[label.name.as_bytes(), b":", label.value.as_bytes()]);
+    out.copy_from_slice(&hash);
+    (out, 32)
+}
+
+#[allow(non_snake_case)]
+pub fn postings_cache_key_label_id(label: &Label) -> ([u8; 32], usize) {
+    postingsCacheKeyLabelID(label)
+}
+
+#[allow(non_snake_case)]
+pub fn seriesForRefCacheKey(user_id: &str, block_id: impl BlockIdArg, id: SeriesRef) -> String {
+    format!("S:{user_id}:{}:{id}", block_id.block_id_string())
+}
+
+#[allow(non_snake_case)]
+pub fn series_for_ref_cache_key(user_id: &str, block_id: impl BlockIdArg, id: SeriesRef) -> String {
+    seriesForRefCacheKey(user_id, block_id, id)
+}
+
+#[allow(non_snake_case)]
+pub fn expandedPostingsCacheKey(
+    user_id: &str,
+    block_id: impl BlockIdArg,
+    matchers_key: &str,
+    strategy: &str,
+) -> String {
+    let hash = blake2b::sum256(matchers_key.as_bytes());
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash);
+    format!(
+        "E2:{user_id}:{}:{encoded}:{strategy}",
+        block_id.block_id_string()
+    )
+}
+
+#[allow(non_snake_case)]
+pub fn expanded_postings_cache_key(
+    user_id: &str,
+    block_id: impl BlockIdArg,
+    matchers_key: &str,
+    strategy: &str,
+) -> String {
+    expandedPostingsCacheKey(user_id, block_id, matchers_key, strategy)
+}
+
+#[allow(non_snake_case)]
+pub fn seriesForPostingsCacheKey(
+    user_id: &str,
+    block_id: impl BlockIdArg,
+    shard: Option<ShardSelector>,
+    postings_key: &str,
+) -> String {
+    format!(
+        "SP2:{user_id}:{}:{}:{postings_key}",
+        block_id.block_id_string(),
+        shard_key(shard.as_ref())
+    )
+}
+
+#[allow(non_snake_case)]
+pub fn series_for_postings_cache_key(
+    user_id: &str,
+    block_id: impl BlockIdArg,
+    shard: Option<ShardSelector>,
+    postings_key: &str,
+) -> String {
+    seriesForPostingsCacheKey(user_id, block_id, shard, postings_key)
+}
+
+#[allow(non_snake_case)]
+pub fn labelNamesCacheKey(user_id: &str, block_id: impl BlockIdArg, matchers_key: &str) -> String {
+    let hash = blake2b::sum256(matchers_key.as_bytes());
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash);
+    format!("LN:{user_id}:{}:{encoded}", block_id.block_id_string())
+}
+
+#[allow(non_snake_case)]
+pub fn label_names_cache_key(
+    user_id: &str,
+    block_id: impl BlockIdArg,
+    matchers_key: &str,
+) -> String {
+    labelNamesCacheKey(user_id, block_id, matchers_key)
+}
+
+#[allow(non_snake_case)]
+pub fn labelValuesCacheKey(
+    user_id: &str,
+    block_id: impl BlockIdArg,
+    label_name: &str,
+    matchers_key: &str,
+) -> String {
+    let hash = blake2b::sum256(matchers_key.as_bytes());
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash);
+    format!(
+        "LV2:{user_id}:{}:{label_name}:{encoded}",
+        block_id.block_id_string()
+    )
+}
+
+#[allow(non_snake_case)]
+pub fn label_values_cache_key(
+    user_id: &str,
+    block_id: impl BlockIdArg,
+    label_name: &str,
+    matchers_key: &str,
+) -> String {
+    labelValuesCacheKey(user_id, block_id, label_name, matchers_key)
+}
+
+#[allow(non_snake_case)]
+impl IndexCache for RemoteIndexCache {
+    fn StorePostings(
+        &self,
+        user_id: &str,
+        block_id: Ulid,
+        label: Label,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) {
+        self.StorePostings(user_id, block_id.to_string(), &label, value, ttl)
+    }
+    fn FetchMultiPostings(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: Ulid,
+        keys: &[Label],
+    ) -> Box<dyn BytesResult + Send> {
+        self.FetchMultiPostings(ctx, user_id, block_id.to_string(), keys)
+    }
+    fn StoreSeriesForRef(
+        &self,
+        user_id: &str,
+        block_id: Ulid,
+        id: SeriesRef,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) {
+        self.StoreSeriesForRef(user_id, block_id.to_string(), id, value, ttl)
+    }
+    fn FetchMultiSeriesForRefs(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: Ulid,
+        ids: &[SeriesRef],
+    ) -> (HashMap<SeriesRef, Vec<u8>>, Vec<SeriesRef>) {
+        self.FetchMultiSeriesForRefs(ctx, user_id, block_id.to_string(), ids)
+    }
+    fn StoreExpandedPostings(
+        &self,
+        user_id: &str,
+        block_id: Ulid,
+        key: LabelMatchersKey,
+        strategy: String,
+        value: Vec<u8>,
+    ) {
+        self.StoreExpandedPostings(user_id, block_id.to_string(), key, strategy, value)
+    }
+    fn FetchExpandedPostings(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: Ulid,
+        key: LabelMatchersKey,
+        strategy: String,
+    ) -> (Option<Vec<u8>>, bool) {
+        self.FetchExpandedPostings(ctx, user_id, block_id.to_string(), key, strategy)
+    }
+    fn StoreSeriesForPostings(
+        &self,
+        user_id: &str,
+        block_id: Ulid,
+        shard: Option<ShardSelector>,
+        postings_key: PostingsKey,
+        value: Vec<u8>,
+    ) {
+        self.StoreSeriesForPostings(user_id, block_id.to_string(), shard, postings_key, value)
+    }
+    fn FetchSeriesForPostings(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: Ulid,
+        shard: Option<ShardSelector>,
+        postings_key: PostingsKey,
+    ) -> (Option<Vec<u8>>, bool) {
+        self.FetchSeriesForPostings(ctx, user_id, block_id.to_string(), shard, postings_key)
+    }
+    fn StoreLabelNames(
+        &self,
+        user_id: &str,
+        block_id: Ulid,
+        key: LabelMatchersKey,
+        value: Vec<u8>,
+    ) {
+        self.StoreLabelNames(user_id, block_id.to_string(), key, value)
+    }
+    fn FetchLabelNames(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: Ulid,
+        key: LabelMatchersKey,
+    ) -> (Option<Vec<u8>>, bool) {
+        self.FetchLabelNames(ctx, user_id, block_id.to_string(), key)
+    }
+    fn StoreLabelValues(
+        &self,
+        user_id: &str,
+        block_id: Ulid,
+        label_name: String,
+        key: LabelMatchersKey,
+        value: Vec<u8>,
+    ) {
+        self.StoreLabelValues(user_id, block_id.to_string(), label_name, key, value)
+    }
+    fn FetchLabelValues(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: Ulid,
+        label_name: String,
+        key: LabelMatchersKey,
+    ) -> (Option<Vec<u8>>, bool) {
+        self.FetchLabelValues(ctx, user_id, block_id.to_string(), label_name, key)
+    }
+}

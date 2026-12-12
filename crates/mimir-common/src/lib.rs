@@ -22,28 +22,45 @@
 pub mod activitytracker;
 pub mod atomicfs;
 pub mod backoff;
+pub mod chunkinfologger;
 pub mod compartments;
 pub mod concurrency;
 pub mod errors;
-pub mod instrument;
-pub mod multierror;
+pub mod filepool;
+pub mod firewall_dialer;
 pub mod gosort;
 pub mod grpc_deadline;
 pub mod grpc_log;
+pub mod gziphandler;
+pub mod httpgrpcutil;
+pub mod instrument;
+pub mod instrumentation;
 pub mod labels_hash;
 pub mod limiter;
-pub mod netutil;
 pub mod logging;
+pub mod math_util;
+pub mod multierror;
 pub mod native_histogram;
+pub mod netutil;
+pub mod noauth;
+pub mod pool;
+pub mod propagation;
+pub mod queue;
+pub mod rootqueryid;
+pub mod rw2util;
 pub mod services;
 pub mod shutdownmarker;
 pub mod sockaddr;
+pub mod sync_util;
 pub mod tenant;
 pub mod thread_pool;
 pub mod timeutil;
 pub mod tls;
 pub mod tracing;
+pub mod usage;
 pub mod usagestats;
+pub mod vault;
+pub mod version_info;
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -87,9 +104,7 @@ static CACHED_PARALLELISM: std::sync::OnceLock<usize> = std::sync::OnceLock::new
 /// kernel `sys` CPU overhead.
 #[inline]
 pub fn cached_available_parallelism() -> usize {
-    *CACHED_PARALLELISM.get_or_init(|| {
-        std::thread::available_parallelism().map_or(4, |n| n.get())
-    })
+    *CACHED_PARALLELISM.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
 }
 static NANOS_SLAB_MAPPED_BYTES: AtomicUsize = AtomicUsize::new(0);
 static NANOS_SLAB_PAGES: AtomicUsize = AtomicUsize::new(0);

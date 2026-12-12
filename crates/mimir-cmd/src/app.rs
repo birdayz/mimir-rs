@@ -1014,9 +1014,20 @@ pub async fn run_mimir(outcome: CliOutcome) -> Result<()> {
                 None,
                 None,
                 None,
-                Some(Box::new(move |_, err| {
+                Some(Box::new(move |from, err| {
                     if let Some(ref ml_state) = ml_state {
                         ml_state.set(State::Failed);
+                    }
+                    // The startup path starts ingester-ring / ingester-partitions-ring
+                    // itself and awaits them, reporting a Starting failure with dskit's
+                    // dependency wrapping. Do not race it with a raw failure report here.
+                    if from == State::Starting
+                        && matches!(
+                            name_s.as_str(),
+                            "ingester-ring" | "ingester-partitions-ring"
+                        )
+                    {
+                        return;
                     }
                     let _ = tx.send((name_s.clone(), err.to_string()));
                 })),

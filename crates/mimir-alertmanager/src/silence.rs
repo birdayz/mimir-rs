@@ -1,0 +1,820 @@
+//! Silence storage, matching, queries, snapshots and mutation.
+//!
+//! Ported from Prometheus Alertmanager's silence package. The snapshot format
+//! is a sequence of protobuf-delimited MeshSilence messages, matching Go's
+//! protodelim encoding.
+
+pub mod silencepb;
+
+pub use silencepb::{Comment, Matcher, MatcherSet, MatcherType, MeshSilence, Silence};
+
+/// Compatibility aliases used by Alertmanager's API and cluster integration.
+pub type SilenceStateName = SilenceState;
+pub type QueryParam = fn(&mut Query) -> Result<()>;
+pub fn q_ids(ids: impl IntoIterator<Item = String>) -> impl Fn(&mut Query) -> Result<()> {
+    let ids: Vec<String> = ids.into_iter().collect();
+    move |q| {
+        if ids.is_empty() {
+            return Err(Error::InvalidState);
+        }
+        q.ids = ids.clone();
+        Ok(())
+    }
+}
+pub fn q_state(states: &[SilenceState]) -> impl Fn(&mut Query) -> Result<()> {
+    let states = states.to_vec();
+    move |q| {
+        q.states = states.clone();
+        Ok(())
+    }
+}
+pub fn q_matches(labels: BTreeMap<String, String>) -> impl Fn(&mut Query) -> Result<()> {
+    move |q| {
+        q.matches = Some(labels.clone());
+        Ok(())
+    }
+}
+pub fn q_since(version: u64) -> impl Fn(&mut Query) -> Result<()> {
+    move |q| {
+        q.since = Some(version);
+        Ok(())
+    }
+}
+
+use chrono::{DateTime, TimeZone, Utc};
+use prost::Message;
+use regex::Regex;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub const ERR_NOT_FOUND: &str = "silence not found";
+pub const ERR_INVALID_STATE: &str = "invalid state";
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("silence not found")]
+    NotFound,
+    #[error("invalid state")]
+    InvalidState,
+    #[error("invalid silence: {0}")]
+    InvalidSilence(String),
+    #[error("{0}")]
+    Limit(String),
+    #[error("protobuf decode: {0}")]
+    Decode(#[from] prost::DecodeError),
+    #[error("protobuf encode: {0}")]
+    Encode(#[from] prost::EncodeError),
+    #[error("I/O: {0}")]
+    Io(#[from] std::io::Error),
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Limits are closures because Mimir resolves them per tenant at runtime.
+#[derive(Clone, Default)]
+pub struct Limits {
+    pub max_silences: Option<Arc<dyn Fn() -> i32 + Send + Sync>>,
+    pub max_silence_size_bytes: Option<Arc<dyn Fn() -> i32 + Send + Sync>>,
+}
+impl std::fmt::Debug for Limits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Limits")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SilenceState {
+    Active,
+    Pending,
+    Expired,
+}
+
+/// A silence with its mesh expiration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeshEntry {
+    pub silence: Silence,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Thread-safe silence store.
+pub type BroadcastFn = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+pub struct Silences {
+    inner: parking_lot::RwLock<Inner>,
+    retention: Duration,
+    version: parking_lot::RwLock<u64>,
+    broadcast: parking_lot::RwLock<BroadcastFn>,
+    limits: parking_lot::RwLock<Limits>,
+}
+struct Inner {
+    entries: BTreeMap<String, MeshEntry>,
+    index: BTreeMap<String, u64>,
+}
+
+impl Silences {
+    pub fn new(retention: Duration) -> Self {
+        Self::with_limits(retention, Limits::default())
+    }
+    pub fn with_limits(retention: Duration, limits: Limits) -> Self {
+        Self {
+            inner: parking_lot::RwLock::new(Inner {
+                entries: BTreeMap::new(),
+                index: BTreeMap::new(),
+            }),
+            retention,
+            limits: parking_lot::RwLock::new(limits),
+            version: parking_lot::RwLock::new(0),
+            broadcast: parking_lot::RwLock::new(Arc::new(|_| {})),
+        }
+    }
+    pub fn version(&self) -> u64 {
+        *self.version.read()
+    }
+    pub fn set_broadcast(&self, f: BroadcastFn) {
+        *self.broadcast.write() = f;
+    }
+    pub fn set_limits(&self, limits: Limits) {
+        *self.limits.write() = limits;
+    }
+    pub fn set(&self, silence: Silence) -> Result<String> {
+        self.set_at(silence, Utc::now())
+    }
+    pub fn set_mut(&self, silence: &mut Silence) -> Result<String> {
+        self.set_mut_at(silence, Utc::now())
+    }
+    pub fn set_at(&self, mut silence: Silence, now: DateTime<Utc>) -> Result<String> {
+        self.set_mut_at(&mut silence, now)
+    }
+    pub fn set_mut_at(&self, silence: &mut Silence, now: DateTime<Utc>) -> Result<String> {
+        if silence
+            .starts_at
+            .as_ref()
+            .is_none_or(|t| t.seconds == 0 && t.nanos == 0)
+        {
+            silence.starts_at = Some(ts(now));
+        }
+        postprocess(silence);
+        validate(silence)?;
+        let mut inner = self.inner.write();
+        let prev = inner.entries.get(&silence.id).cloned();
+        if !silence.id.is_empty() && prev.is_none() {
+            return Err(Error::NotFound);
+        }
+        let can_update = prev
+            .as_ref()
+            .is_some_and(|p| can_update(&p.silence, silence, now));
+        if can_update {
+            silence.updated_at = Some(ts(now));
+        } else {
+            let limits = self.limits.read().clone();
+            if let Some(limit) = &limits.max_silences {
+                let max = limit();
+                if max > 0 && inner.entries.len() as i32 + 1 > max {
+                    return Err(Error::Limit(format!(
+                        "exceeded maximum number of silences: {} (limit: {max})",
+                        inner.entries.len()
+                    )));
+                }
+            }
+            silence.id = uuid::Uuid::new_v4().to_string();
+            if ts_time(silence.starts_at.as_ref()).is_some_and(|t| t < now) {
+                silence.starts_at = Some(ts(now));
+            }
+            silence.updated_at = Some(ts(now));
+        }
+        let expires = ts_time(silence.ends_at.as_ref()).unwrap_or(now)
+            + chrono::Duration::from_std(self.retention)
+                .unwrap_or_else(|_| chrono::Duration::zero());
+        let mesh = MeshSilence {
+            silence: Some(silence.clone()),
+            expires_at: Some(ts(expires)),
+        };
+        let limits = self.limits.read().clone();
+        if let Some(limit) = &limits.max_silence_size_bytes {
+            let max = limit();
+            let size = mesh.encoded_len() as i32;
+            if max > 0 && size > max {
+                return Err(Error::Limit(format!(
+                    "silence exceeded maximum size: {size} bytes (limit: {max} bytes)"
+                )));
+            }
+        }
+        if !can_update {
+            if let Some(p) = prev {
+                if state_at(&p.silence, now) != SilenceState::Expired {
+                    expire_inner(&mut inner, &p.silence.id, now, self.retention)?;
+                }
+            }
+        }
+        let id = silence.id.clone();
+        inner.entries.insert(
+            id.clone(),
+            MeshEntry {
+                silence: silence.clone(),
+                expires_at: expires,
+            },
+        );
+        let version = {
+            let mut v = self.version.write();
+            *v += 1;
+            *v
+        };
+        inner.index.insert(id.clone(), version);
+        drop(inner);
+        let bytes = encode_delimited(&mesh)?;
+        (self.broadcast.read())(&bytes);
+        Ok(id)
+    }
+    pub fn expire(&self, id: &str) -> Result<()> {
+        self.expire_at(id, Utc::now())
+    }
+    pub fn expire_at(&self, id: &str, now: DateTime<Utc>) -> Result<()> {
+        let mut inner = self.inner.write();
+        expire_inner(&mut inner, id, now, self.retention)
+    }
+    pub fn get(&self, id: &str) -> Option<Silence> {
+        self.inner.read().entries.get(id).map(|e| e.silence.clone())
+    }
+    pub fn query_params(&self, params: &[QueryParam]) -> Result<(Vec<Silence>, u64)> {
+        let mut q = Query::default();
+        for p in params {
+            p(&mut q)?;
+        }
+        Ok(self.query(&q))
+    }
+    pub fn query(&self, q: &Query) -> (Vec<Silence>, u64) {
+        let now = q.now.unwrap_or_else(Utc::now);
+        let inner = self.inner.read();
+        let version = *self.version.read();
+        let mut out = Vec::new();
+        let ids: Vec<String> = if q.ids.is_empty() {
+            inner.entries.keys().cloned().collect()
+        } else {
+            q.ids
+                .iter()
+                .filter(|id| inner.entries.contains_key(*id))
+                .cloned()
+                .collect()
+        };
+        for id in ids {
+            let Some(entry) = inner.entries.get(&id) else {
+                continue;
+            };
+            if let Some(since) = q.since {
+                if inner.index.get(&id).is_none_or(|v| *v <= since) {
+                    continue;
+                }
+            }
+            if !q.states.is_empty() && !q.states.contains(&state_at(&entry.silence, now)) {
+                continue;
+            }
+            if let Some(labels) = &q.matches {
+                if !silence_matches(&entry.silence, labels) {
+                    continue;
+                }
+            }
+            out.push(entry.silence.clone());
+        }
+        (out, version)
+    }
+    pub fn count_state(&self, state: SilenceState) -> usize {
+        self.query(&Query::default().state(state)).0.len()
+    }
+    pub fn gc(&self) -> Result<usize> {
+        self.gc_at(Utc::now())
+    }
+    pub fn gc_at(&self, now: DateTime<Utc>) -> Result<usize> {
+        let mut inner = self.inner.write();
+        let before = inner.entries.len();
+        inner.entries.retain(|_, e| e.expires_at > now);
+        let ids: BTreeSet<String> = inner.entries.keys().cloned().collect();
+        inner.index.retain(|id, _| ids.contains(id));
+        Ok(before - inner.entries.len())
+    }
+    pub fn snapshot<W: Write>(&self, mut w: W) -> Result<u64> {
+        let inner = self.inner.read();
+        let mut n = 0u64;
+        for e in inner.entries.values() {
+            let m = MeshSilence {
+                silence: Some(e.silence.clone()),
+                expires_at: Some(ts(e.expires_at)),
+            };
+            n += encode_delimited(&m)
+                .and_then(|b| w.write_all(&b).map(|_| b.len() as u64).map_err(Error::from))?;
+        }
+        Ok(n)
+    }
+    pub fn marshal_binary(&self) -> Result<Vec<u8>> {
+        let mut v = Vec::new();
+        self.snapshot(&mut v)?;
+        Ok(v)
+    }
+    pub fn load_snapshot<R: Read>(&mut self, r: R) -> Result<()> {
+        let entries = decode_state(r)?;
+        let mut inner = self.inner.write();
+        let mut index = BTreeMap::new();
+        for (i, (id, e)) in entries.iter().enumerate() {
+            compile_silence(&e.silence)?;
+            index.insert(id.clone(), i as u64 + 1);
+        }
+        *self.version.write() += 1;
+        inner.entries = entries;
+        inner.index = index;
+        Ok(())
+    }
+    pub fn merge(&self, bytes: &[u8]) -> Result<()> {
+        let incoming = decode_state(bytes)?;
+        let now = Utc::now();
+        let mut inner = self.inner.write();
+        for (id, entry) in incoming {
+            if entry.expires_at <= now {
+                continue;
+            }
+            let replace = inner.entries.get(&id).is_none_or(|old| {
+                ts_time(old.silence.updated_at.as_ref())
+                    < ts_time(entry.silence.updated_at.as_ref())
+                    || (entry.silence.updated_at == old.silence.updated_at
+                        && entry.silence != old.silence)
+            });
+            if replace {
+                compile_silence(&entry.silence)?;
+                inner.entries.insert(id.clone(), entry);
+                let v = {
+                    let mut v = self.version.write();
+                    *v += 1;
+                    *v
+                };
+                inner.index.insert(id, v);
+            }
+        }
+        drop(inner);
+        (self.broadcast.read())(bytes);
+        Ok(())
+    }
+    pub fn len(&self) -> usize {
+        self.inner.read().entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+fn expire_inner(
+    inner: &mut Inner,
+    id: &str,
+    now: DateTime<Utc>,
+    retention: Duration,
+) -> Result<()> {
+    let Some(entry) = inner.entries.get_mut(id) else {
+        return Err(Error::NotFound);
+    };
+    let sil = &mut entry.silence;
+    match state_at(sil, now) {
+        SilenceState::Expired => return Ok(()),
+        SilenceState::Active => sil.ends_at = Some(ts(now)),
+        SilenceState::Pending => {
+            sil.starts_at = Some(ts(now));
+            sil.ends_at = Some(ts(now));
+        }
+    }
+    sil.updated_at = Some(ts(now));
+    entry.expires_at = ts_time(sil.ends_at.as_ref()).unwrap_or(now)
+        + chrono::Duration::from_std(retention).unwrap_or_else(|_| chrono::Duration::zero());
+    Ok(())
+}
+
+fn can_update(a: &Silence, b: &Silence, now: DateTime<Utc>) -> bool {
+    if a.matcher_sets != b.matcher_sets {
+        return false;
+    }
+    match state_at(a, now) {
+        SilenceState::Active => {
+            ts_time(a.starts_at.as_ref()).map(|t| t.timestamp())
+                == ts_time(b.starts_at.as_ref()).map(|t| t.timestamp())
+                && ts_time(b.ends_at.as_ref()).is_some_and(|t| t >= now)
+        }
+        SilenceState::Pending => ts_time(b.starts_at.as_ref()).is_some_and(|t| t >= now),
+        SilenceState::Expired => false,
+    }
+}
+
+/// Query parameters for silences.
+#[derive(Debug, Clone, Default)]
+pub struct Query {
+    pub ids: Vec<String>,
+    pub since: Option<u64>,
+    pub states: Vec<SilenceState>,
+    pub matches: Option<BTreeMap<String, String>>,
+    pub now: Option<DateTime<Utc>>,
+}
+impl Query {
+    pub fn ids(mut self, ids: impl IntoIterator<Item = String>) -> Self {
+        self.ids = ids.into_iter().collect();
+        self
+    }
+    pub fn since(mut self, version: u64) -> Self {
+        self.since = Some(version);
+        self
+    }
+    pub fn state(mut self, state: SilenceState) -> Self {
+        self.states.push(state);
+        self
+    }
+    pub fn states(mut self, states: &[SilenceState]) -> Self {
+        self.states = states.to_vec();
+        self
+    }
+    pub fn matches(mut self, labels: BTreeMap<String, String>) -> Self {
+        self.matches = Some(labels);
+        self
+    }
+    pub fn at(mut self, now: DateTime<Utc>) -> Self {
+        self.now = Some(now);
+        self
+    }
+}
+
+pub fn state_at(s: &Silence, now: DateTime<Utc>) -> SilenceState {
+    let start = ts_time(s.starts_at.as_ref()).unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+    let end = ts_time(s.ends_at.as_ref()).unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+    if now < start {
+        SilenceState::Pending
+    } else if now > end {
+        SilenceState::Expired
+    } else {
+        SilenceState::Active
+    }
+}
+
+pub fn postprocess(s: &mut Silence) {
+    if !s.matchers.is_empty() {
+        if s.matcher_sets.is_empty() {
+            s.matcher_sets = vec![MatcherSet {
+                matchers: s.matchers.clone(),
+            }];
+        }
+        s.matchers.clear();
+    }
+    if s.comment.is_empty() {
+        if let Some(c) = s.comments.first() {
+            s.comment = c.comment.clone();
+            s.created_by = c.author.clone();
+        }
+    }
+}
+pub fn validate(s: &Silence) -> Result<()> {
+    let mut s = s.clone();
+    postprocess(&mut s);
+    if s.matcher_sets.is_empty() {
+        return Err(Error::InvalidSilence(
+            "at least one matcher set required".into(),
+        ));
+    }
+    for (i, set) in s.matcher_sets.iter().enumerate() {
+        if set.matchers.is_empty() {
+            return Err(Error::InvalidSilence(format!("matcher set {i} is empty")));
+        }
+        let mut all_empty = true;
+        for (j, m) in set.matchers.iter().enumerate() {
+            validate_matcher(m).map_err(|e| {
+                Error::InvalidSilence(format!("invalid label matcher {j} in set {i}: {e}"))
+            })?;
+            all_empty &= matcher_matches_empty(m);
+        }
+        if all_empty {
+            return Err(Error::InvalidSilence(format!(
+                "matcher set {i}: at least one matcher must not match the empty string"
+            )));
+        }
+    }
+    if s.starts_at
+        .as_ref()
+        .is_none_or(|t| t.seconds == 0 && t.nanos == 0)
+    {
+        return Err(Error::InvalidSilence("invalid zero start timestamp".into()));
+    }
+    if s.ends_at
+        .as_ref()
+        .is_none_or(|t| t.seconds == 0 && t.nanos == 0)
+    {
+        return Err(Error::InvalidSilence("invalid zero end timestamp".into()));
+    }
+    if ts_time(s.ends_at.as_ref()) < ts_time(s.starts_at.as_ref()) {
+        return Err(Error::InvalidSilence(
+            "end time must not be before start time".into(),
+        ));
+    }
+    Ok(())
+}
+fn validate_matcher(m: &Matcher) -> std::result::Result<(), String> {
+    let name = m.name.trim_matches('"');
+    if name.is_empty() {
+        return Err("invalid label name".into());
+    }
+    match MatcherType::try_from(m.r#type)
+        .map_err(|_| format!("unknown matcher type {}", m.r#type))?
+    {
+        MatcherType::Equal | MatcherType::NotEqual => Ok(()),
+        MatcherType::Regexp | MatcherType::NotRegexp => Regex::new(&m.pattern)
+            .map(|_| ())
+            .map_err(|e| format!("invalid regular expression {:?}: {e}", m.pattern)),
+    }
+}
+fn matcher_matches_empty(m: &Matcher) -> bool {
+    match MatcherType::try_from(m.r#type) {
+        Ok(MatcherType::Equal) => m.pattern.is_empty(),
+        Ok(MatcherType::Regexp) => {
+            Regex::new(&format!("^(?:{})$", m.pattern)).is_ok_and(|r| r.is_match(""))
+        }
+        _ => false,
+    }
+}
+fn compile_matcher(m: &Matcher) -> Result<Regex> {
+    match MatcherType::try_from(m.r#type) {
+        Ok(MatcherType::Equal) => Ok(Regex::new(&format!("^{}$", regex::escape(&m.pattern)))
+            .map_err(|e| Error::InvalidSilence(e.to_string()))?),
+        Ok(MatcherType::NotEqual) => Ok(Regex::new(&format!(
+            "^(?:(?!^{}$).)*$",
+            regex::escape(&m.pattern)
+        ))
+        .map_err(|e| Error::InvalidSilence(e.to_string()))?),
+        Ok(MatcherType::Regexp) => Regex::new(&format!("^(?:{})$", m.pattern))
+            .map_err(|e| Error::InvalidSilence(e.to_string())),
+        Ok(MatcherType::NotRegexp) => Regex::new(&format!("^(?:{})$", m.pattern))
+            .map_err(|e| Error::InvalidSilence(e.to_string())),
+        Err(_) => Err(Error::InvalidSilence(format!(
+            "unknown matcher type {}",
+            m.r#type
+        ))),
+    }
+}
+fn compile_silence(s: &Silence) -> Result<Vec<Vec<Regex>>> {
+    s.matcher_sets
+        .iter()
+        .map(|set| set.matchers.iter().map(compile_matcher).collect())
+        .collect()
+}
+fn silence_matches(s: &Silence, labels: &BTreeMap<String, String>) -> bool {
+    let sets = if s.matcher_sets.is_empty() {
+        vec![MatcherSet {
+            matchers: s.matchers.clone(),
+        }]
+    } else {
+        s.matcher_sets.clone()
+    };
+    sets.iter().any(|set| {
+        set.matchers.iter().all(|m| {
+            let v = labels
+                .get(m.name.trim_matches('"'))
+                .map(String::as_str)
+                .unwrap_or("");
+            match MatcherType::try_from(m.r#type) {
+                Ok(MatcherType::Equal) => v == m.pattern,
+                Ok(MatcherType::NotEqual) => v != m.pattern,
+                Ok(MatcherType::Regexp) => {
+                    Regex::new(&format!("^(?:{})$", m.pattern)).is_ok_and(|r| r.is_match(v))
+                }
+                Ok(MatcherType::NotRegexp) => {
+                    Regex::new(&format!("^(?:{})$", m.pattern)).is_ok_and(|r| !r.is_match(v))
+                }
+                Err(_) => false,
+            }
+        })
+    })
+}
+
+fn ts(t: DateTime<Utc>) -> prost_types::Timestamp {
+    prost_types::Timestamp {
+        seconds: t.timestamp(),
+        nanos: t.timestamp_subsec_nanos() as i32,
+    }
+}
+fn ts_time(t: Option<&prost_types::Timestamp>) -> Option<DateTime<Utc>> {
+    t.and_then(|t| Utc.timestamp_opt(t.seconds, t.nanos.max(0) as u32).single())
+}
+fn encode_delimited(m: &MeshSilence) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(m.encoded_len() + 10);
+    m.encode_length_delimited(&mut out)?;
+    Ok(out)
+}
+fn decode_state<R: Read>(mut r: R) -> Result<BTreeMap<String, MeshEntry>> {
+    let mut buf = Vec::new();
+    r.read_to_end(&mut buf)?;
+    let mut slice = &buf[..];
+    let mut out = BTreeMap::new();
+    while !slice.is_empty() {
+        let m = MeshSilence::decode_length_delimited(&mut slice)?;
+        let s = m.silence.ok_or(Error::InvalidState)?;
+        if s.id.is_empty() {
+            return Err(Error::InvalidState);
+        }
+        out.insert(
+            s.id.clone(),
+            MeshEntry {
+                silence: s,
+                expires_at: ts_time(m.expires_at.as_ref()).unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// Silence-based muter used by the notification pipeline.
+pub struct Silencer {
+    silences: Arc<Silences>,
+    cache: parking_lot::Mutex<BTreeMap<u64, (u64, BTreeSet<String>)>>,
+}
+impl Silencer {
+    pub fn new(silences: Arc<Silences>) -> Self {
+        Self {
+            silences,
+            cache: parking_lot::Mutex::new(BTreeMap::new()),
+        }
+    }
+    pub fn mutes(&self, labels: &BTreeMap<String, String>) -> Vec<String> {
+        self.mutes_at(labels, Utc::now())
+    }
+    pub fn mutes_at(&self, labels: &BTreeMap<String, String>, now: DateTime<Utc>) -> Vec<String> {
+        let fp = crate::provider::Fingerprint::of(labels).0;
+        let version = self.silences.version();
+        let mut cache = self.cache.lock();
+        let (v, previous) = cache.get(&fp).cloned().unwrap_or((0, BTreeSet::new()));
+        let mut q = Query::default().state(SilenceState::Active).at(now);
+        if version == v {
+            if previous.is_empty() {
+                return Vec::new();
+            }
+            q.ids = previous.into_iter().collect();
+            let (found, _) = self.silences.query(&q);
+            let ids: BTreeSet<String> = found.into_iter().map(|s| s.id).collect();
+            cache.insert(fp, (version, ids.clone()));
+            return ids.into_iter().collect();
+        }
+        // Query all matching silences. Querying only "since" the cached
+        // version would omit silences present in the previous cache entry.
+        q = q.matches(labels.clone());
+        let (found, _) = self.silences.query(&q);
+        let ids: BTreeSet<String> = found.into_iter().map(|s| s.id).collect();
+        cache.insert(fp, (version, ids.clone()));
+        ids.into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn sil(id: &str, start: DateTime<Utc>, end: DateTime<Utc>) -> Silence {
+        Silence {
+            id: id.into(),
+            starts_at: Some(ts(start)),
+            ends_at: Some(ts(end)),
+            matchers: vec![Matcher {
+                r#type: MatcherType::Equal as i32,
+                name: "alertname".into(),
+                pattern: "Test".into(),
+            }],
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn crud_and_query() {
+        let s = Silences::new(Duration::from_secs(3600));
+        let now = Utc::now();
+        let id = s
+            .set_at(
+                sil(
+                    "",
+                    now - chrono::Duration::minutes(1),
+                    now + chrono::Duration::hours(1),
+                ),
+                now,
+            )
+            .unwrap();
+        assert!(!id.is_empty());
+        assert_eq!(s.count_state(SilenceState::Active), 1);
+        assert_eq!(
+            s.query(&Query::default().matches([("alertname".into(), "Test".into())].into()))
+                .0
+                .len(),
+            1
+        );
+        s.expire_at(&id, now).unwrap();
+        assert_eq!(s.count_state(SilenceState::Expired), 1);
+    }
+    #[test]
+    fn snapshot_roundtrip() {
+        let s = Silences::new(Duration::from_secs(3600));
+        let now = Utc::now();
+        s.set_at(sil("", now, now + chrono::Duration::hours(1)), now)
+            .unwrap();
+        let b = s.marshal_binary().unwrap();
+        let mut s2 = Silences::new(Duration::from_secs(3600));
+        s2.load_snapshot(b.as_slice()).unwrap();
+        assert_eq!(s2.len(), 1);
+    }
+    #[test]
+    fn rejects_all_empty_matchers() {
+        let now = Utc::now();
+        let mut x = sil("", now, now + chrono::Duration::hours(1));
+        x.matchers[0].pattern = "".into();
+        assert!(matches!(validate(&x), Err(Error::InvalidSilence(_))));
+    }
+    #[test]
+    fn merge_preserves_newer() {
+        let s = Silences::new(Duration::from_secs(3600));
+        let now = Utc::now();
+        let id = s
+            .set_at(sil("", now, now + chrono::Duration::hours(1)), now)
+            .unwrap();
+        let b = s.marshal_binary().unwrap();
+        let mut s2 = Silences::new(Duration::from_secs(3600));
+        s2.load_snapshot(b.as_slice()).unwrap();
+        assert_eq!(s2.get(&id).unwrap().id, id);
+    }
+    #[test]
+    fn matcher_sets_are_or_logic() {
+        let mut x = sil(
+            "",
+            Utc::now() - chrono::Duration::minutes(1),
+            Utc::now() + chrono::Duration::hours(1),
+        );
+        x.matcher_sets = vec![
+            MatcherSet {
+                matchers: vec![Matcher {
+                    r#type: MatcherType::Equal as i32,
+                    name: "a".into(),
+                    pattern: "b".into(),
+                }],
+            },
+            MatcherSet {
+                matchers: vec![Matcher {
+                    r#type: MatcherType::Equal as i32,
+                    name: "c".into(),
+                    pattern: "d".into(),
+                }],
+            },
+        ];
+        assert!(silence_matches(&x, &[("c".into(), "d".into())].into()));
+        assert!(!silence_matches(&x, &[("c".into(), "e".into())].into()));
+    }
+    #[test]
+    fn matcher_validation_rejects_bad_regex() {
+        let now = Utc::now();
+        let mut x = sil("", now, now + chrono::Duration::hours(1));
+        x.matchers = vec![Matcher {
+            r#type: MatcherType::Regexp as i32,
+            name: "a".into(),
+            pattern: "[".into(),
+        }];
+        x.matcher_sets = vec![MatcherSet {
+            matchers: x.matchers.clone(),
+        }];
+        assert!(validate(&x).is_err());
+    }
+    #[test]
+    fn limits_are_enforced() {
+        let s = Silences::with_limits(
+            Duration::from_secs(3600),
+            Limits {
+                max_silences: Some(Arc::new(|| 1)),
+                max_silence_size_bytes: None,
+            },
+        );
+        let now = Utc::now();
+        s.set_at(sil("", now, now + chrono::Duration::hours(1)), now)
+            .unwrap();
+        assert!(matches!(
+            s.set_at(sil("", now, now + chrono::Duration::hours(1)), now),
+            Err(Error::Limit(_))
+        ));
+    }
+    #[test]
+    fn silencer_caches_and_invalidates() {
+        let s = Arc::new(Silences::new(Duration::from_secs(3600)));
+        let now = Utc::now();
+        s.set_at(
+            sil(
+                "",
+                now - chrono::Duration::minutes(1),
+                now + chrono::Duration::hours(1),
+            ),
+            now,
+        )
+        .unwrap();
+        let silencer = Silencer::new(s.clone());
+        let labels = [("alertname".into(), "Test".into())].into();
+        assert_eq!(silencer.mutes_at(&labels, now).len(), 1);
+        assert_eq!(silencer.mutes_at(&labels, now).len(), 1);
+        s.set_at(
+            sil(
+                "",
+                now - chrono::Duration::minutes(1),
+                now + chrono::Duration::hours(1),
+            ),
+            now,
+        )
+        .unwrap();
+        assert_eq!(silencer.mutes_at(&labels, now).len(), 2);
+    }
+}

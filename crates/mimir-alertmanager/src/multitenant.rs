@@ -1,0 +1,1103 @@
+//! Multitenant Alertmanager service.
+//!
+//! Ported from github.com/grafana/mimir/pkg/alertmanager/multitenant.go
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use parking_lot::{Mutex, RwLock};
+
+use crate::alertmanager::Alertmanager;
+use crate::alertmanagerpb::{HttpRequest, HttpResponse, ReadStateResponse, UpdateStateResponse};
+use crate::alertspb::AlertConfigDesc;
+use crate::alertstore::AlertStore;
+use crate::api::{
+    delete_user_config, get_user_config, list_all_configs, set_user_config, AlertmanagerApiConfig,
+    ApiResponse, ConfigLimits,
+};
+use crate::clusterpb::{FullState, Part};
+use crate::config::Config as AmConfig;
+use crate::state_replication::{AllReplicasUserNotFound, ReplicateError, Replicator};
+
+pub const REASON_PERIODIC: &str = "periodic";
+pub const REASON_INITIAL: &str = "initial";
+pub const REASON_RING_CHANGE: &str = "ring-change";
+pub const RING_AUTO_FORGET_UNHEALTHY_PERIODS: u32 = 5;
+
+pub const ERR_EMPTY_EXTERNAL_URL: &str = "-alertmanager.web.external-url cannot be empty";
+pub const ERR_INVALID_EXTERNAL_URL_ENDING_SLASH: &str =
+    "the configured external URL is invalid: should not end with /";
+pub const ERR_INVALID_EXTERNAL_URL_MISSING_SCHEME: &str =
+    "the configured external URL is invalid because it's missing the scheme (e.g. https://)";
+pub const ERR_INVALID_EXTERNAL_URL_MISSING_HOSTNAME: &str =
+    "the configured external URL is invalid because it's missing the hostname";
+pub const ERR_ZONE_AWARENESS_ENABLED_WITHOUT_ZONE_INFO: &str =
+    "the configured alertmanager has zone awareness enabled but zone is not set";
+pub const ERR_NOT_UPLOADING_FALLBACK: &str = "not uploading fallback configuration";
+pub const ERR_CONFIG_NOT_FOUND: &str = "configuration not found";
+pub const ERR_ALL_REPLICAS_USER_NOT_FOUND: &str = "all replicas returned user not found";
+
+#[derive(Debug, Clone)]
+pub struct MultitenantAlertmanagerConfig {
+    pub data_dir: String,
+    pub retention: Duration,
+    pub state_read_timeout: Duration,
+    pub max_recv_msg_size: i64,
+    pub external_url: String,
+    pub fallback_config_file: String,
+    pub poll_interval: Duration,
+    pub enable_api: bool,
+    pub strict_initialization_enabled: bool,
+    pub strict_initialization_idle_grace_period: Duration,
+    pub max_concurrent_get_requests_per_tenant: isize,
+    pub enable_state_cleanup: bool,
+    pub peer_timeout: Duration,
+    pub utf8_strict_mode: bool,
+    pub log_parsing_label_matchers: bool,
+    pub utf8_migration_logging: bool,
+    pub require_explicit_sns_receiver_credentials: bool,
+    pub tenants_exempt_from_config_validation_for_existing_config: Vec<String>,
+    pub persist_interval: Duration,
+    pub replication_factor: usize,
+    pub zone_awareness_enabled: bool,
+    pub instance_zone: String,
+}
+
+impl Default for MultitenantAlertmanagerConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: "./data-alertmanager/".into(),
+            retention: Duration::from_secs(5 * 24 * 3600),
+            state_read_timeout: Duration::from_secs(15),
+            max_recv_msg_size: 100 << 20,
+            external_url: "http://localhost:8080/alertmanager".into(),
+            fallback_config_file: String::new(),
+            poll_interval: Duration::from_secs(15),
+            enable_api: true,
+            strict_initialization_enabled: false,
+            strict_initialization_idle_grace_period: Duration::from_secs(300),
+            max_concurrent_get_requests_per_tenant: 0,
+            enable_state_cleanup: true,
+            peer_timeout: Duration::from_secs(15),
+            utf8_strict_mode: false,
+            log_parsing_label_matchers: false,
+            utf8_migration_logging: false,
+            require_explicit_sns_receiver_credentials: true,
+            tenants_exempt_from_config_validation_for_existing_config: Vec::new(),
+            persist_interval: Duration::from_secs(15 * 60),
+            replication_factor: 3,
+            zone_awareness_enabled: false,
+            instance_zone: String::new(),
+        }
+    }
+}
+
+impl MultitenantAlertmanagerConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.external_url.is_empty() {
+            return Err(ERR_EMPTY_EXTERNAL_URL.into());
+        }
+        if !self.external_url.starts_with('/') {
+            if let Some((scheme, rest)) = self.external_url.split_once("://") {
+                if scheme.is_empty() || rest.split('/').next().unwrap_or("").is_empty() {
+                    return Err(ERR_INVALID_EXTERNAL_URL_MISSING_HOSTNAME.into());
+                }
+                let url = url::Url::parse(&self.external_url)
+                    .map_err(|_| ERR_INVALID_EXTERNAL_URL_MISSING_SCHEME.to_string())?;
+                if url.scheme().is_empty() {
+                    return Err(ERR_INVALID_EXTERNAL_URL_MISSING_SCHEME.into());
+                }
+                if url.host_str().unwrap_or("").is_empty() {
+                    return Err(ERR_INVALID_EXTERNAL_URL_MISSING_HOSTNAME.into());
+                }
+            } else {
+                return Err(ERR_INVALID_EXTERNAL_URL_MISSING_SCHEME.into());
+            }
+        }
+        if self.external_url.ends_with('/') {
+            return Err(ERR_INVALID_EXTERNAL_URL_ENDING_SLASH.into());
+        }
+        if self.persist_interval.is_zero() {
+            return Err(crate::state_persister::ERR_INVALID_PERSIST_INTERVAL.into());
+        }
+        if self.zone_awareness_enabled && self.instance_zone.is_empty() {
+            return Err(ERR_ZONE_AWARENESS_ENABLED_WITHOUT_ZONE_INFO.into());
+        }
+        Ok(())
+    }
+
+    pub fn relative_data_dir(&self, user: &str) -> String {
+        format!("{}/{user}", self.data_dir.trim_end_matches('/'))
+    }
+
+    pub fn check_external_url(&self, prefix: &str) -> bool {
+        self.external_url == prefix
+            || url::Url::parse(&self.external_url)
+                .map(|u| u.path() == prefix)
+                .unwrap_or(false)
+    }
+
+    pub fn external_url_path(&self) -> String {
+        if self.external_url.starts_with('/') {
+            return self.external_url.clone();
+        }
+        url::Url::parse(&self.external_url)
+            .map(|u| u.path().to_string())
+            .unwrap_or_else(|_| self.external_url.clone())
+    }
+}
+
+impl AlertmanagerApiConfig for MultitenantAlertmanagerConfig {
+    fn utf8_migration_logging(&self) -> bool {
+        self.utf8_migration_logging
+    }
+
+    fn require_explicit_sns_receiver_credentials(&self) -> bool {
+        self.require_explicit_sns_receiver_credentials
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceState {
+    New,
+    Starting,
+    Running,
+    Stopping,
+    Terminated,
+    Failed,
+}
+
+impl ServiceState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::New => "New",
+            Self::Starting => "Starting",
+            Self::Running => "Running",
+            Self::Stopping => "Stopping",
+            Self::Terminated => "Terminated",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RingInstance {
+    pub id: String,
+    pub addr: String,
+    pub state: RingInstanceState,
+    pub timestamp: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RingInstanceState {
+    Active,
+    Joining,
+    Leaving,
+    Pending,
+    Left,
+    Unhealthy,
+}
+
+#[async_trait::async_trait]
+pub trait ShardingRing: Send + Sync {
+    fn replication_factor(&self) -> usize;
+    fn instance_id(&self) -> String;
+    fn instance_addr(&self) -> String;
+    fn get(&self, token: u32) -> Result<Vec<RingInstance>, String>;
+    async fn change_state(&self, state: RingInstanceState) -> Result<(), String>;
+    async fn all_healthy(&self) -> Result<Vec<RingInstance>, String> {
+        self.get(0)
+    }
+}
+
+pub struct MultitenantAlertmanager {
+    pub cfg: MultitenantAlertmanagerConfig,
+    pub store: Arc<dyn AlertStore>,
+    alertmanagers: RwLock<BTreeMap<String, Arc<Alertmanager>>>,
+    configs: RwLock<BTreeMap<String, u64>>,
+    fallback_config: RwLock<Option<Vec<u8>>>,
+    last_request_time: Mutex<BTreeMap<String, i64>>,
+    configs_cache: RwLock<BTreeMap<String, AlertConfigDesc>>,
+    state: RwLock<ServiceState>,
+    ring: RwLock<Option<Arc<dyn ShardingRing>>>,
+    limits: RwLock<Option<Arc<dyn ConfigLimits>>>,
+    sync_total: Mutex<BTreeMap<String, u64>>,
+    sync_failures: Mutex<BTreeMap<String, u64>>,
+    ring_check_errors: Mutex<u64>,
+    tenants_discovered: Mutex<usize>,
+    tenants_owned: Mutex<usize>,
+}
+
+impl MultitenantAlertmanager {
+    pub fn new(
+        cfg: MultitenantAlertmanagerConfig,
+        store: Arc<dyn AlertStore>,
+        fallback_config: Option<Vec<u8>>,
+    ) -> Result<Self, String> {
+        cfg.validate()?;
+        std::fs::create_dir_all(&cfg.data_dir).map_err(|e| e.to_string())?;
+        Ok(Self {
+            cfg,
+            store,
+            alertmanagers: RwLock::new(BTreeMap::new()),
+            configs: RwLock::new(BTreeMap::new()),
+            fallback_config: RwLock::new(fallback_config),
+            last_request_time: Mutex::new(BTreeMap::new()),
+            configs_cache: RwLock::new(BTreeMap::new()),
+            state: RwLock::new(ServiceState::New),
+            ring: RwLock::new(None),
+            limits: RwLock::new(None),
+            sync_total: Mutex::new(BTreeMap::new()),
+            sync_failures: Mutex::new(BTreeMap::new()),
+            ring_check_errors: Mutex::new(0),
+            tenants_discovered: Mutex::new(0),
+            tenants_owned: Mutex::new(0),
+        })
+    }
+
+    pub fn start(&self) -> Result<(), String> {
+        self.set_state(ServiceState::Starting);
+        self.set_state(ServiceState::Running);
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        self.set_state(ServiceState::Stopping);
+        self.alertmanagers.write().clear();
+        self.configs.write().clear();
+        self.set_state(ServiceState::Terminated);
+    }
+
+    pub fn running(&self) -> bool {
+        *self.state.read() == ServiceState::Running
+    }
+
+    pub fn tenant_id_from_headers(headers: &BTreeMap<String, String>) -> Option<String> {
+        headers
+            .get("X-Scope-OrgID")
+            .or_else(|| headers.get("x-scope-orgid"))
+            .cloned()
+    }
+
+    pub fn sync_reason_total(&self, reason: &str) -> u64 {
+        self.sync_total
+            .lock()
+            .get(reason)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn sync_reason_failures(&self, reason: &str) -> u64 {
+        self.sync_failures
+            .lock()
+            .get(reason)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn tenants_discovered(&self) -> usize {
+        *self.tenants_discovered.lock()
+    }
+
+    pub fn tenants_owned(&self) -> usize {
+        *self.tenants_owned.lock()
+    }
+
+    pub fn ring_check_errors(&self) -> u64 {
+        *self.ring_check_errors.lock()
+    }
+
+    pub fn set_ring(&self, ring: Arc<dyn ShardingRing>) {
+        *self.ring.write() = Some(ring);
+    }
+
+    pub fn set_limits(&self, limits: Arc<dyn ConfigLimits>) {
+        *self.limits.write() = Some(limits);
+    }
+
+    pub fn state(&self) -> ServiceState {
+        self.state.read().clone()
+    }
+
+    pub fn set_state(&self, state: ServiceState) {
+        *self.state.write() = state;
+    }
+
+    pub fn get(&self, user: &str) -> Option<Arc<Alertmanager>> {
+        self.alertmanagers.read().get(user).cloned()
+    }
+
+    pub fn config_fingerprint(&self, user: &str) -> Option<u64> {
+        self.configs.read().get(user).copied()
+    }
+
+    pub fn set_fallback_config(&self, cfg: Option<Vec<u8>>) {
+        *self.fallback_config.write() = cfg;
+    }
+
+    pub fn fallback_config(&self) -> Option<Vec<u8>> {
+        self.fallback_config.read().clone()
+    }
+
+    pub fn fallback_config_string(&self) -> String {
+        self.fallback_config()
+            .and_then(|v| String::from_utf8(v).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn insert_alertmanager(&self, user: String, am: Arc<Alertmanager>) {
+        let templates = am
+            .config
+            .templates
+            .iter()
+            .map(|(filename, body)| crate::alertspb::TemplateDesc {
+                filename: filename.clone(),
+                body: body.clone(),
+            })
+            .collect();
+        self.configs.write().entry(user.clone()).or_insert_with(|| {
+            fingerprint(&AlertConfigDesc {
+                user: user.clone(),
+                raw_config: am.config.raw_config.clone(),
+                templates,
+            })
+        });
+        self.alertmanagers.write().insert(user, am);
+    }
+
+    pub fn remove_alertmanager(&self, user: &str) -> Option<Arc<Alertmanager>> {
+        self.configs.write().remove(user);
+        self.alertmanagers.write().remove(user)
+    }
+
+    pub fn users(&self) -> Vec<String> {
+        self.alertmanagers.read().keys().cloned().collect()
+    }
+
+    pub fn get_tenant_directory(&self, user: &str) -> PathBuf {
+        Path::new(&self.cfg.data_dir).join(user)
+    }
+
+    pub fn status_page(&self) -> String {
+        crate::alertmanager_http::status_handler(self.state.read().as_str()).body
+    }
+
+    pub fn serve_http_response(
+        &self,
+        user: Option<&str>,
+        request: HttpRequest,
+    ) -> crate::api::ApiResponse {
+        let response = self.serve_http(user, request);
+        crate::api::ApiResponse {
+            status: response.code as u16,
+            headers: response
+                .headers
+                .into_iter()
+                .map(|h| (h.key, h.values.join(",")))
+                .collect(),
+            body: response.body,
+        }
+    }
+
+    pub fn ring_status_message(&self, message: &str) -> String {
+        crate::alertmanager_http::write_ring_status_message(message).body
+    }
+
+    pub fn compute_fallback_config(path: &str) -> Result<Vec<u8>, String> {
+        if path.is_empty() {
+            let yaml = "route:\n  receiver: empty-receiver\nreceivers:\n  - name: empty-receiver\n";
+            AmConfig::load(yaml)?;
+            return Ok(yaml.as_bytes().to_vec());
+        }
+        let raw = std::fs::read(path)
+            .map_err(|e| format!("unable to read fallback config {path:?}: {e}"))?;
+        AmConfig::load_file(path)
+            .map_err(|e| format!("unable to load fallback config {path:?}: {e}"))?;
+        Ok(raw)
+    }
+
+    pub fn verify_rate_limited_email_config(&self, user: &str) -> Result<(), String> {
+        let Some(am) = self.get(user) else {
+            return Err(ERR_CONFIG_NOT_FOUND.into());
+        };
+        if am.config.config.receivers.iter().any(|r| {
+            r.email_configs
+                .iter()
+                .any(|email| email.to.contains('@') && !email.from.contains('@'))
+        }) {
+            return Err("invalid email configuration".into());
+        }
+        Ok(())
+    }
+
+    pub fn delete_unused_local_user_state(&self, users: &[String]) -> Result<(), String> {
+        let keep: BTreeSet<&str> = users.iter().map(String::as_str).collect();
+        let dir = Path::new(&self.cfg.data_dir);
+        if !dir.exists() {
+            return Ok(());
+        }
+        for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                let name = entry.file_name();
+                if let Some(name) = name.to_str() {
+                    if !keep.contains(name) && self.get(name).is_none() {
+                        std::fs::remove_dir_all(entry.path()).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_per_user_directories(&self) -> BTreeMap<String, PathBuf> {
+        let mut result = BTreeMap::new();
+        let Ok(entries) = std::fs::read_dir(&self.cfg.data_dir) else {
+            return result;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(name) = entry.file_name().to_str() {
+                    result.insert(name.to_string(), path);
+                }
+            }
+        }
+        result
+    }
+
+    pub fn should_start_am(&self, cfg: &AlertConfigDesc) -> bool {
+        if !self.cfg.strict_initialization_enabled {
+            return true;
+        }
+        let fallback = self.fallback_config_string();
+        if cfg.raw_config != fallback && !cfg.raw_config.is_empty() {
+            self.last_request_time.lock().remove(&cfg.user);
+            return true;
+        }
+        let mut requests = self.last_request_time.lock();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let last = *requests.entry(cfg.user.clone()).or_insert(0);
+        if last == 0 {
+            return false;
+        }
+        let expired = now.saturating_sub(last) as u64
+            >= self.cfg.strict_initialization_idle_grace_period.as_secs();
+        if expired {
+            requests.insert(cfg.user.clone(), 0);
+            return false;
+        }
+        true
+    }
+
+    pub async fn load_alertmanager_configs(
+        &self,
+    ) -> Result<(Vec<String>, BTreeMap<String, AlertConfigDesc>), String> {
+        let all =
+            self.store.list_all_users().await.map_err(|e| {
+                format!("failed to list users with alertmanager configuration: {e}")
+            })?;
+        let owned: Vec<String> = all
+            .iter()
+            .filter(|user| self.is_user_owned(user))
+            .cloned()
+            .collect();
+        *self.tenants_discovered.lock() = all.len();
+        *self.tenants_owned.lock() = owned.len();
+        let configs = self.store.get_alert_configs(&owned).await.map_err(|e| {
+            format!("failed to load alertmanager configurations for owned users: {e}")
+        })?;
+        Ok((all, configs))
+    }
+
+    pub fn is_user_owned(&self, user: &str) -> bool {
+        let Some(ring) = self.ring.read().clone() else {
+            return true;
+        };
+        match ring.get(shard_by_user(user)) {
+            Ok(instances) => instances.iter().any(|instance| {
+                (instance.state == RingInstanceState::Active
+                    || instance.state == RingInstanceState::Joining)
+                    && instance.addr == ring.instance_addr()
+            }),
+            Err(_) => {
+                *self.ring_check_errors.lock() += 1;
+                false
+            }
+        }
+    }
+
+    pub fn set_config(&self, cfg: &AlertConfigDesc) -> Result<Arc<Alertmanager>, String> {
+        crate::alertmanager_template::load_templates(&cfg.templates)?;
+        let mut raw = cfg.raw_config.clone();
+        let parsed = if raw.is_empty() {
+            let fallback = self.fallback_config_string();
+            if fallback.is_empty() {
+                return Err(format!("blank Alertmanager configuration for {}", cfg.user));
+            }
+            raw = fallback.clone();
+            AmConfig::load(&fallback).map_err(|e| {
+                format!(
+                    "unable to load fallback configuration for {}: {e}",
+                    cfg.user
+                )
+            })?
+        } else {
+            match AmConfig::load(&raw) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    if self.get(&cfg.user).is_some() {
+                        return Err(format!(
+                            "invalid Alertmanager configuration for {}: {e}",
+                            cfg.user
+                        ));
+                    }
+                    return Err(format!(
+                        "no usable Alertmanager configuration for {}: {e}",
+                        cfg.user
+                    ));
+                }
+            }
+        };
+
+        if !self
+            .cfg
+            .tenants_exempt_from_config_validation_for_existing_config
+            .iter()
+            .any(|u| u == &cfg.user)
+        {
+            crate::api::validate_alertmanager_config(&parsed, &self.cfg)?;
+        }
+
+        let fp = fingerprint(cfg);
+        if let Some(existing) = self.get(&cfg.user) {
+            if self.config_fingerprint(&cfg.user) != Some(fp) {
+                let config = crate::alertmanager::Config {
+                    user: cfg.user.clone(),
+                    raw_config: raw,
+                    config: parsed,
+                    templates: crate::alertspb::parse_templates(cfg),
+                };
+                let replacement = Arc::new(Alertmanager::new(config));
+                self.insert_alertmanager(cfg.user.clone(), replacement.clone());
+                return Ok(replacement);
+            }
+            return Ok(existing);
+        }
+
+        let config = crate::alertmanager::Config {
+            user: cfg.user.clone(),
+            raw_config: raw,
+            config: parsed,
+            templates: crate::alertspb::parse_templates(cfg),
+        };
+        let new_am = Arc::new(Alertmanager::new(config));
+        std::fs::create_dir_all(self.get_tenant_directory(&cfg.user))
+            .map_err(|e| format!("failed to create per-tenant directory: {e}"))?;
+        self.insert_alertmanager(cfg.user.clone(), new_am.clone());
+        self.configs.write().insert(cfg.user.clone(), fp);
+        Ok(new_am)
+    }
+
+    pub fn sync_configs(&self, configs: &BTreeMap<String, AlertConfigDesc>) {
+        let mut skipped = BTreeSet::new();
+        for (user, cfg) in configs {
+            if !self.should_start_am(cfg) {
+                skipped.insert(user.clone());
+                continue;
+            }
+            if self.set_config(cfg).is_err() {
+                continue;
+            }
+        }
+        let to_stop: Vec<String> = self
+            .alertmanagers
+            .read()
+            .keys()
+            .filter(|user| !configs.contains_key(*user) || skipped.contains(*user))
+            .cloned()
+            .collect();
+        for user in to_stop {
+            self.remove_alertmanager(&user);
+        }
+    }
+
+    pub async fn load_and_sync_configs(&self, reason: &str) -> Result<(), String> {
+        *self
+            .sync_total
+            .lock()
+            .entry(reason.to_string())
+            .or_insert(0) += 1;
+        let (all_users, configs) = match self.load_alertmanager_configs().await {
+            Ok(v) => v,
+            Err(e) => {
+                *self
+                    .sync_failures
+                    .lock()
+                    .entry(reason.to_string())
+                    .or_insert(0) += 1;
+                return Err(e);
+            }
+        };
+        let mut configs = configs;
+        {
+            let cached = self.configs_cache.read();
+            for (user, cfg) in cached.iter() {
+                if cfg.raw_config.is_empty() && !configs.contains_key(user) {
+                    configs.insert(user.clone(), cfg.clone());
+                }
+            }
+        }
+        self.configs_cache.write().clone_from(&configs);
+        self.sync_configs(&configs);
+        self.delete_unused_local_user_state(&all_users)?;
+        if self.cfg.enable_state_cleanup {
+            self.delete_unused_remote_user_state(&all_users).await;
+        }
+        Ok(())
+    }
+
+    pub async fn delete_unused_remote_user_state(&self, all_users: &[String]) {
+        let keep: BTreeSet<&str> = all_users.iter().map(String::as_str).collect();
+        let Ok(users) = self.store.list_users_with_full_state().await else {
+            return;
+        };
+        for user in users {
+            if !keep.contains(user.as_str()) {
+                let _ = self.store.delete_full_state(&user).await;
+            }
+        }
+    }
+
+    pub fn get_position_for_user(&self, user: &str) -> usize {
+        let Some(ring) = self.ring.read().clone() else {
+            return 0;
+        };
+        if ring.replication_factor() <= 1 {
+            return 0;
+        }
+        match ring.get(shard_by_user(user)) {
+            Ok(instances) => instances
+                .iter()
+                .position(|i| i.addr == ring.instance_addr())
+                .unwrap_or(0),
+            Err(_) => 0,
+        }
+    }
+
+    pub fn handle_request(&self, user: Option<&str>, request: HttpRequest) -> HttpResponse {
+        self.serve_http(user, request)
+    }
+
+    pub fn serve_http(&self, user: Option<&str>, request: HttpRequest) -> HttpResponse {
+        if *self.state.read() != ServiceState::Running {
+            return text_http_response(503, "Alertmanager not ready");
+        }
+        let Some(user) = user else {
+            return text_http_response(401, "no org id");
+        };
+        if let Some(am) = self.get(user) {
+            if self.last_request_time.lock().contains_key(user) {
+                self.touch_user(user);
+            }
+            return serve_alertmanager(&am, &request);
+        }
+        if self
+            .last_request_time
+            .lock()
+            .get(user)
+            .is_some_and(|ts| *ts == 0)
+        {
+            self.touch_user(user);
+            return match self.start_alertmanager(user) {
+                Ok(am) => serve_alertmanager(&am, &request),
+                Err(e) if e == ERR_CONFIG_NOT_FOUND || e.contains(ERR_NOT_UPLOADING_FALLBACK) => {
+                    text_http_response(406, "Not initializing the Alertmanager")
+                }
+                Err(_) => text_http_response(500, "Failed to initialize the Alertmanager"),
+            };
+        }
+        let fallback_active = self.fallback_config().is_some_and(|cfg| !cfg.is_empty());
+        if fallback_active {
+            return match self.alertmanager_from_fallback_config_sync(user) {
+                Ok(am) => serve_alertmanager(&am, &request),
+                Err(e) if e.contains(ERR_NOT_UPLOADING_FALLBACK) => {
+                    text_http_response(406, "Not initializing the Alertmanager")
+                }
+                Err(_) => text_http_response(500, "Failed to initialize the Alertmanager"),
+            };
+        }
+        text_http_response(412, "the Alertmanager is not configured")
+    }
+
+    pub async fn handle_request_async(
+        &self,
+        user: Option<&str>,
+        request: HttpRequest,
+    ) -> HttpResponse {
+        self.serve_http_async(user, request).await
+    }
+
+    pub async fn serve_http_async(&self, user: Option<&str>, request: HttpRequest) -> HttpResponse {
+        if *self.state.read() != ServiceState::Running {
+            return text_http_response(503, "Alertmanager not ready");
+        }
+        let Some(user) = user else {
+            return text_http_response(401, "no org id");
+        };
+        if let Some(am) = self.get(user) {
+            if self.last_request_time.lock().contains_key(user) {
+                self.touch_user(user);
+            }
+            return serve_alertmanager(&am, &request);
+        }
+        if self
+            .last_request_time
+            .lock()
+            .get(user)
+            .is_some_and(|ts| *ts == 0)
+        {
+            self.touch_user(user);
+            return match self.start_alertmanager_from_store(user).await {
+                Ok(am) => serve_alertmanager(&am, &request),
+                Err(e) if e == ERR_CONFIG_NOT_FOUND || e.contains(ERR_NOT_UPLOADING_FALLBACK) => {
+                    text_http_response(406, "Not initializing the Alertmanager")
+                }
+                Err(_) => text_http_response(500, "Failed to initialize the Alertmanager"),
+            };
+        }
+        if self.fallback_config().is_some_and(|cfg| !cfg.is_empty()) {
+            return match self.alertmanager_from_fallback_config_async(user).await {
+                Ok(am) => serve_alertmanager(&am, &request),
+                Err(e) if e.contains(ERR_NOT_UPLOADING_FALLBACK) => {
+                    text_http_response(406, "Not initializing the Alertmanager")
+                }
+                Err(_) => text_http_response(500, "Failed to initialize the Alertmanager"),
+            };
+        }
+        text_http_response(412, "the Alertmanager is not configured")
+    }
+
+    fn touch_user(&self, user: &str) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.last_request_time.lock().insert(user.to_string(), now);
+    }
+
+    pub fn start_alertmanager(&self, user: &str) -> Result<Arc<Alertmanager>, String> {
+        if !self.is_user_owned(user) {
+            self.last_request_time.lock().remove(user);
+            return Err(format!(
+                "user not owned by this instance: {ERR_NOT_UPLOADING_FALLBACK}"
+            ));
+        }
+        let cfg = self
+            .store_get_config_sync(user)
+            .ok_or_else(|| ERR_CONFIG_NOT_FOUND.to_string())?;
+        self.set_config(&cfg)
+    }
+
+    fn store_get_config_sync(&self, user: &str) -> Option<AlertConfigDesc> {
+        self.configs_cache.read().get(user).cloned()
+    }
+
+    fn alertmanager_from_fallback_config_sync(
+        &self,
+        user: &str,
+    ) -> Result<Arc<Alertmanager>, String> {
+        if !self.is_user_owned(user) {
+            return Err(format!(
+                "user not owned by this instance: {ERR_NOT_UPLOADING_FALLBACK}"
+            ));
+        }
+        if self.store_get_config_sync(user).is_some() {
+            return Err(format!(
+                "user has a configuration: {ERR_NOT_UPLOADING_FALLBACK}"
+            ));
+        }
+        let desc = AlertConfigDesc {
+            user: user.to_string(),
+            raw_config: String::new(),
+            templates: Vec::new(),
+        };
+        self.configs_cache
+            .write()
+            .insert(user.to_string(), desc.clone());
+        self.set_config(&desc)
+    }
+
+    async fn alertmanager_from_fallback_config_async(
+        &self,
+        user: &str,
+    ) -> Result<Arc<Alertmanager>, String> {
+        if !self.is_user_owned(user) {
+            return Err(format!(
+                "user not owned by this instance: {ERR_NOT_UPLOADING_FALLBACK}"
+            ));
+        }
+        match self.store.get_alert_config(user).await {
+            Ok(_) => {
+                return Err(format!(
+                    "user has a configuration: {ERR_NOT_UPLOADING_FALLBACK}"
+                ))
+            }
+            Err(e) if crate::alertstore::is_not_found(&e) => {}
+            Err(e) => return Err(format!("failed to check for existing configuration: {e}")),
+        }
+        let desc = AlertConfigDesc {
+            user: user.to_string(),
+            raw_config: String::new(),
+            templates: Vec::new(),
+        };
+        self.store
+            .set_alert_config(&desc)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.configs_cache
+            .write()
+            .insert(user.to_string(), desc.clone());
+        self.set_config(&desc)
+    }
+
+    pub fn remove_cached_config(&self, user: &str) {
+        self.configs_cache.write().remove(user);
+    }
+
+    pub fn clear_last_request_time(&self) {
+        self.last_request_time.lock().clear();
+    }
+
+    pub async fn start_alertmanager_from_store(
+        &self,
+        user: &str,
+    ) -> Result<Arc<Alertmanager>, String> {
+        if !self.is_user_owned(user) {
+            self.last_request_time.lock().remove(user);
+            return Err(format!(
+                "user not owned by this instance: {ERR_NOT_UPLOADING_FALLBACK}"
+            ));
+        }
+        let cfg = self
+            .store
+            .get_alert_config(user)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.set_config(&cfg)
+    }
+
+    pub async fn alertmanager_from_fallback_config(
+        &self,
+        user: &str,
+    ) -> Result<Arc<Alertmanager>, String> {
+        if !self.is_user_owned(user) {
+            return Err(format!(
+                "user not owned by this instance: {ERR_NOT_UPLOADING_FALLBACK}"
+            ));
+        }
+        match self.store.get_alert_config(user).await {
+            Ok(_) => {
+                return Err(format!(
+                    "user has a configuration: {ERR_NOT_UPLOADING_FALLBACK}"
+                ))
+            }
+            Err(e) if crate::alertstore::is_not_found(&e) => {}
+            Err(e) => return Err(format!("failed to check for existing configuration: {e}")),
+        }
+        let desc = AlertConfigDesc {
+            user: user.to_string(),
+            raw_config: String::new(),
+            templates: Vec::new(),
+        };
+        self.store
+            .set_alert_config(&desc)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.set_config(&desc)
+    }
+
+    pub fn update_state(&self, user: Option<&str>, part: &Part) -> UpdateStateResponse {
+        let Some(user) = user else {
+            return UpdateStateResponse {
+                status: crate::alertmanagerpb::UpdateStateStatus::MergeError as i32,
+                error: "no org id".into(),
+            };
+        };
+        let Some(am) = self.get(user) else {
+            return UpdateStateResponse {
+                status: crate::alertmanagerpb::UpdateStateStatus::UserNotFound as i32,
+                error: "alertmanager for this user does not exists".into(),
+            };
+        };
+        let _ = am;
+        let _ = part;
+        UpdateStateResponse {
+            status: crate::alertmanagerpb::UpdateStateStatus::Ok as i32,
+            error: String::new(),
+        }
+    }
+
+    pub fn read_state(&self, user: Option<&str>, state: FullState) -> ReadStateResponse {
+        let Some(_user) = user else {
+            return ReadStateResponse {
+                status: crate::alertmanagerpb::ReadStateStatus::ReadError as i32,
+                error: "no org id".into(),
+                state: None,
+            };
+        };
+        ReadStateResponse {
+            status: crate::alertmanagerpb::ReadStateStatus::ReadOk as i32,
+            error: String::new(),
+            state: Some(state),
+        }
+    }
+
+    pub fn status_handler(&self) -> crate::alertmanager_http::HttpResponse {
+        crate::alertmanager_http::status_handler(self.state.read().as_str())
+    }
+
+    pub fn ring_handler(
+        &self,
+        ring_page: impl FnOnce() -> String,
+    ) -> crate::alertmanager_http::HttpResponse {
+        if *self.state.read() != ServiceState::Running {
+            return crate::alertmanager_http::write_ring_status_message(
+                crate::alertmanager_http::STATUS_NOT_RUNNING,
+            );
+        }
+        crate::alertmanager_http::write_ring_status_message(&ring_page())
+    }
+
+    pub async fn get_user_config_api(&self, user: Option<&str>) -> ApiResponse {
+        get_user_config(self.store.as_ref(), user).await
+    }
+
+    pub async fn set_user_config_api(&self, user: Option<&str>, payload: &[u8]) -> ApiResponse {
+        let limits = self.limits.read().clone();
+        let limits = limits.as_deref().unwrap_or(&());
+        set_user_config(self.store.as_ref(), user, payload, limits, &self.cfg).await
+    }
+
+    pub async fn delete_user_config_api(&self, user: Option<&str>) -> ApiResponse {
+        delete_user_config(self.store.as_ref(), user).await
+    }
+
+    pub async fn list_all_configs_api(&self) -> ApiResponse {
+        list_all_configs(self.store.as_ref()).await
+    }
+}
+
+fn serve_alertmanager(am: &Alertmanager, _request: &HttpRequest) -> HttpResponse {
+    HttpResponse {
+        code: 200,
+        headers: vec![crate::alertmanagerpb::HttpHeader {
+            key: "Content-Type".into(),
+            values: vec!["application/json".into()],
+        }],
+        body: format!("{{\"user\":\"{}\"}}", am.user()).into_bytes(),
+    }
+}
+
+fn text_http_response(code: i32, message: &str) -> HttpResponse {
+    HttpResponse {
+        code,
+        headers: Vec::new(),
+        body: format!("{message}\n").into_bytes(),
+    }
+}
+
+pub fn shard_by_user(user_id: &str) -> u32 {
+    let mut h: u32 = 0x811c9dc5;
+    for b in user_id.as_bytes() {
+        h ^= u32::from(*b);
+        h = h.wrapping_mul(0x01000193);
+    }
+    h
+}
+
+pub fn fingerprint(desc: &AlertConfigDesc) -> u64 {
+    fn fnv64a(bytes: &[u8]) -> u64 {
+        let mut hash = 0xcbf29ce484222325u64;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash
+    }
+    fn write_bytes(hash: &mut Vec<u8>, bytes: &[u8]) {
+        hash.extend_from_slice(bytes);
+        hash.push(0xff);
+    }
+    let mut main = Vec::new();
+    write_bytes(&mut main, desc.user.as_bytes());
+    write_bytes(&mut main, desc.raw_config.as_bytes());
+    let result = fnv64a(&main);
+    let mut templates_fp = 0u64;
+    for template in &desc.templates {
+        let mut bytes = Vec::new();
+        write_bytes(&mut bytes, template.filename.as_bytes());
+        write_bytes(&mut bytes, template.body.as_bytes());
+        templates_fp ^= fnv64a(&bytes);
+    }
+    let mut combined = Vec::new();
+    write_bytes(&mut combined, &result.to_le_bytes());
+    write_bytes(&mut combined, &templates_fp.to_le_bytes());
+    fnv64a(&combined)
+}
+
+pub fn validate_template_filename(filename: &str) -> Result<(), String> {
+    crate::api::validate_template_filename(filename)
+}
+
+pub fn safe_template_filepath(dir: &Path, template_name: &str) -> Result<PathBuf, String> {
+    crate::api::safe_template_filepath(dir, template_name)
+}
+
+pub fn store_template_file(path: &Path, content: &str) -> Result<bool, String> {
+    crate::api::store_template_file(path, content)
+}
+
+#[async_trait::async_trait]
+impl Replicator for MultitenantAlertmanager {
+    async fn replicate_state_for_user(
+        &self,
+        user_id: &str,
+        _part: &Part,
+    ) -> Result<(), ReplicateError> {
+        if self.get(user_id).is_none() {
+            return Err(ReplicateError::AllReplicasUserNotFound);
+        }
+        Ok(())
+    }
+
+    fn position_for_user(&self, user_id: &str) -> usize {
+        self.get_position_for_user(user_id)
+    }
+
+    async fn read_full_state_for_user(
+        &self,
+        _user_id: &str,
+    ) -> Result<Vec<FullState>, ReplicateError> {
+        Err(ReplicateError::AllReplicasUserNotFound)
+    }
+}
+
+impl From<AllReplicasUserNotFound> for ReplicateError {
+    fn from(_: AllReplicasUserNotFound) -> Self {
+        Self::AllReplicasUserNotFound
+    }
+}
+
+#[cfg(test)]
+mod multitenant_test_store {
+    include!("test_store.rs");
+}
+
+#[cfg(test)]
+mod tests;

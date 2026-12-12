@@ -25,6 +25,48 @@ pub struct LabelAdapter {
     pub value: String,
 }
 
+impl prost::Message for LabelAdapter {
+    fn encode_raw(&self, buf: &mut impl bytes::BufMut) {
+        if !self.name.is_empty() {
+            prost::encoding::string::encode(1, &self.name, buf);
+        }
+        if !self.value.is_empty() {
+            prost::encoding::string::encode(2, &self.value, buf);
+        }
+    }
+
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire_type: prost::encoding::WireType,
+        buf: &mut impl bytes::Buf,
+        ctx: prost::encoding::DecodeContext,
+    ) -> Result<(), prost::DecodeError> {
+        match tag {
+            1 => prost::encoding::string::merge(wire_type, &mut self.name, buf, ctx)?,
+            2 => prost::encoding::string::merge(wire_type, &mut self.value, buf, ctx)?,
+            _ => prost::encoding::skip_field(wire_type, tag, buf, ctx)?,
+        }
+        Ok(())
+    }
+
+    fn encoded_len(&self) -> usize {
+        let mut len = 0;
+        if !self.name.is_empty() {
+            len += prost::encoding::string::encoded_len(1, &self.name);
+        }
+        if !self.value.is_empty() {
+            len += prost::encoding::string::encoded_len(2, &self.value);
+        }
+        len
+    }
+
+    fn clear(&mut self) {
+        self.name.clear();
+        self.value.clear();
+    }
+}
+
 pub type UnsafeMutableLabel = LabelAdapter;
 pub type UnsafeMutableString = String;
 

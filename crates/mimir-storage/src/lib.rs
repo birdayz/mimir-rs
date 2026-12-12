@@ -6,8 +6,14 @@
 //! - github.com/grafana/mimir/pkg/storage/ingest/*
 
 pub mod bucket;
+pub mod chunk;
+pub mod indexheader;
 pub mod ingest;
+pub mod lazyquery;
+pub mod series;
+pub mod sharding;
 pub mod shipper;
+pub mod tsdb_blocks;
 pub mod tsdb_storage;
 
 pub use ulid;

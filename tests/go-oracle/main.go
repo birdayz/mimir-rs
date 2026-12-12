@@ -117,6 +117,8 @@ func main() {
 		out, err = cmdYamlV3Check(input)
 	case "traceparent-check":
 		out, err = cmdTraceparentCheck(input)
+	case "w0-proto":
+		out, err = cmdW0Proto(input)
 	case "ring-merge-check":
 		out, err = cmdRingMergeCheck(input)
 	default:

@@ -1,0 +1,12 @@
+[package]
+name = "mimir-promql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mimir-tsdb = { path = "../mimir-tsdb" }
+mimir-common = { path = "../mimir-common" }
+regex = { workspace = true }
+thiserror = { workspace = true }
+serde_json = { workspace = true }
