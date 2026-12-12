@@ -42,6 +42,8 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
 FROM gcr.io/distroless/cc-debian13@sha256:809d04afa1be033c441f76bb0051878c342fb76d0ea236bc6dc94b655fa0fbd6
 
 COPY --from=builder /out/mimir /bin/mimir
+COPY LICENSE NOTICE /usr/share/licenses/mimir-rs/
+COPY LICENSES /usr/share/licenses/mimir-rs/LICENSES
 
 EXPOSE 8080
 ENTRYPOINT [ "/bin/mimir" ]

@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: MPL-2.0 OR AGPL-3.0-only
+// Portions Copyright (c) HashiCorp, Inc.
+//
+// This file contains code translated from github.com/hashicorp/memberlist (MPL-2.0). This Source
+// Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+// not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/. As part of
+// mimir-rs it may alternatively be used under AGPL-3.0-only (MPL-2.0 section 3.3). See NOTICE.
+
 //! Ported upstream hashicorp/memberlist tests: queue, broadcast, config, keyring, compress, logging, lzw.
 
 use std::net::{IpAddr, TcpListener, TcpStream};

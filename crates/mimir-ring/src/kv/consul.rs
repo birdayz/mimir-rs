@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: MPL-2.0 OR AGPL-3.0-only
+// Portions Copyright (c) HashiCorp, Inc.
+// Portions Copyright IBM Corp. 2016, 2025
+//
+// This file contains code translated from github.com/hashicorp/consul/api and
+// github.com/hashicorp/go-rootcerts (MPL-2.0). This Source Code Form is subject to the terms of the
+// Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can
+// obtain one at https://mozilla.org/MPL/2.0/. As part of mimir-rs it may alternatively be used
+// under AGPL-3.0-only (MPL-2.0 section 3.3). See NOTICE.
+
 //! Consul HTTP/HTTPS KV client.
 //!
 //! Ported from:
