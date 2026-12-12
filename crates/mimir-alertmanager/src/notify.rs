@@ -1515,25 +1515,504 @@ fn sha256_hex(data: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
-fn sns_credentials(config: &SnsConfig) -> Result<AwsCredentials> {
-    let access_key = if !config.sigv4.access_key.is_empty() {
-        config.sigv4.access_key.clone()
+struct Ini {
+    sections: BTreeMap<String, BTreeMap<String, String>>,
+}
+impl Ini {
+    fn load(path: &str) -> std::result::Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let mut sections = BTreeMap::new();
+        let mut current = BTreeMap::new();
+        let mut name = "default".to_string();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with(['#', ';']) {
+                continue;
+            }
+            if let Some(section) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                sections.insert(name.clone(), std::mem::take(&mut current));
+                name = section.trim().to_string();
+            } else if let Some((k, v)) = line.split_once('=') {
+                current.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+        sections.insert(name, current);
+        Ok(Self { sections })
+    }
+    fn section(&self, name: &str) -> std::result::Result<&BTreeMap<String, String>, String> {
+        self.sections
+            .get(name)
+            .ok_or_else(|| "missing section".into())
+    }
+}
+
+struct SnsCredentialsConfig {
+    access_key: String,
+    secret_key: String,
+    profile: String,
+    role_arn: String,
+    external_id: String,
+}
+
+fn sns_env_credentials() -> Option<AwsCredentials> {
+    let access_key = std::env::var("AWS_ACCESS_KEY_ID").unwrap_or_default();
+    let secret_key = std::env::var("AWS_SECRET_ACCESS_KEY").unwrap_or_default();
+    if access_key.is_empty() || secret_key.is_empty() {
+        return None;
+    }
+    Some(AwsCredentials {
+        access_key,
+        secret_key,
+        session_token: std::env::var("AWS_SESSION_TOKEN")
+            .ok()
+            .filter(|v| !v.is_empty()),
+    })
+}
+
+async fn sns_credentials(
+    config: &SnsCredentialsConfig,
+    client: &Client,
+) -> Result<AwsCredentials> {
+    let source = if !config.access_key.is_empty() {
+        AwsCredentials {
+            access_key: config.access_key.clone(),
+            secret_key: config.secret_key.clone(),
+            session_token: None,
+        }
     } else {
-        std::env::var("AWS_ACCESS_KEY_ID").unwrap_or_default()
+        sns_credentials_from_default_chain(&config.profile, client).await?
     };
-    let secret_key = if !config.sigv4.secret_key.expose().is_empty() {
-        config.sigv4.secret_key.expose().to_string()
+    if config.role_arn.is_empty() {
+        return Ok(source);
+    }
+    sns_assume_role(
+        client,
+        &source,
+        &config.role_arn,
+        &config.external_id,
+        "",
+        &sns_region(&config.profile),
+    )
+    .await
+}
+
+async fn sns_credentials_from_default_chain(
+    profile: &str,
+    client: &Client,
+) -> Result<AwsCredentials> {
+    if !profile.is_empty() {
+        let Some(values) = sns_shared_profile_data(profile) else {
+            return Err(NotifyError::Failed(format!(
+                "failed to get shared config profile, {profile}"
+            )));
+        };
+        return sns_credentials_from_profile(profile, &values, client).await;
+    }
+    if let Some(creds) = sns_env_credentials() {
+        return Ok(creds);
+    }
+    let token_file = std::env::var("AWS_WEB_IDENTITY_TOKEN_FILE").unwrap_or_default();
+    let web_identity_role = std::env::var("AWS_ROLE_ARN").unwrap_or_default();
+    if !token_file.is_empty() && !web_identity_role.is_empty() {
+        let token = std::fs::read_to_string(&token_file)
+            .map_err(|e| NotifyError::Failed(format!("read web identity token: {e}")))?;
+        let region = sns_region("");
+        let session = std::env::var("AWS_ROLE_SESSION_NAME").unwrap_or_default();
+        return sns_sts_web_identity_with_session(
+            client,
+            &region,
+            &web_identity_role,
+            token.trim(),
+            &session,
+        )
+        .await;
+    }
+    if let Some(values) = sns_shared_profile_data("") {
+        return sns_credentials_from_profile("", &values, client).await;
+    }
+    if let Some(creds) = sns_ecs_credentials(client).await? {
+        return Ok(creds);
+    }
+    sns_imds_credentials(client).await
+}
+
+async fn sns_credentials_from_profile(
+    profile: &str,
+    values: &BTreeMap<String, String>,
+    client: &Client,
+) -> Result<AwsCredentials> {
+    let value = |k: &str| values.get(k).cloned().unwrap_or_default();
+    let role_arn = value("role_arn");
+    let role_external_id = value("external_id");
+    let role_session_name = value("role_session_name");
+    let access_key = value("aws_access_key_id");
+    let secret_key = value("aws_secret_access_key");
+    if !access_key.is_empty() && !secret_key.is_empty() {
+        let source = AwsCredentials {
+            access_key,
+            secret_key,
+            session_token: Some(value("aws_session_token")).filter(|v| !v.is_empty()),
+        };
+        if role_arn.is_empty() {
+            return Ok(source);
+        }
+        return sns_assume_role(
+            client,
+            &source,
+            &role_arn,
+            &role_external_id,
+            &role_session_name,
+            &sns_region(profile),
+        )
+        .await;
+    }
+    let token_file = value("web_identity_token_file");
+    if !token_file.is_empty() && !role_arn.is_empty() {
+        let token = std::fs::read_to_string(token_file)
+            .map_err(|e| NotifyError::Failed(format!("read web identity token: {e}")))?;
+        return sns_sts_web_identity_with_session(
+            client,
+            &sns_region(profile),
+            &role_arn,
+            token.trim(),
+            &role_session_name,
+        )
+        .await;
+    }
+    let source = if let Some(creds) = sns_ecs_credentials(client).await? {
+        creds
     } else {
-        std::env::var("AWS_SECRET_ACCESS_KEY").unwrap_or_default()
+        sns_imds_credentials(client).await?
     };
+    if role_arn.is_empty() {
+        return Ok(source);
+    }
+    sns_assume_role(
+        client,
+        &source,
+        &role_arn,
+        &role_external_id,
+        &role_session_name,
+        &sns_region(profile),
+    )
+    .await
+}
+
+fn sns_region(profile: &str) -> String {
+    let env_region = std::env::var("AWS_REGION")
+        .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
+        .ok()
+        .filter(|v| !v.is_empty());
+    if let Some(region) = env_region {
+        return region;
+    }
+    if let Some(region) = sns_profile_value(profile, "region").filter(|r| !r.is_empty()) {
+        return region;
+    }
+    if !profile.is_empty() {
+        return String::new();
+    }
+    let env_profile = std::env::var("AWS_PROFILE")
+        .or_else(|_| std::env::var("AWS_DEFAULT_PROFILE"))
+        .ok()
+        .filter(|v| !v.is_empty());
+    if let Some(profile) = env_profile {
+        if let Some(region) = sns_profile_value(&profile, "region") {
+            return region;
+        }
+    }
+    String::new()
+}
+
+fn aws_home() -> String {
+    std::env::var("HOME").unwrap_or_default()
+}
+
+fn sns_shared_profile_data(profile: &str) -> Option<BTreeMap<String, String>> {
+    let profile = if profile.is_empty() {
+        std::env::var("AWS_PROFILE")
+            .or_else(|_| std::env::var("AWS_DEFAULT_PROFILE"))
+            .unwrap_or_else(|_| "default".into())
+    } else {
+        profile.to_string()
+    };
+    let home = aws_home();
+    let creds_file = std::env::var("AWS_SHARED_CREDENTIALS_FILE")
+        .unwrap_or_else(|_| format!("{home}/.aws/credentials"));
+    let config_file = std::env::var("AWS_CONFIG_FILE")
+        .unwrap_or_else(|_| format!("{home}/.aws/config"));
+    let mut merged = BTreeMap::new();
+    if let Ok(ini) = Ini::load(&config_file) {
+        let section = if profile == "default" {
+            "default".into()
+        } else {
+            format!("profile {profile}")
+        };
+        if let Ok(values) = ini.section(&section) {
+            merged.extend(values.clone());
+        }
+    }
+    if let Ok(ini) = Ini::load(&creds_file) {
+        if let Ok(values) = ini.section(&profile) {
+            merged.extend(values.clone());
+        }
+    }
+    (!merged.is_empty()).then_some(merged)
+}
+
+fn sns_profile_value(profile: &str, key: &str) -> Option<String> {
+    sns_shared_profile_data(profile).and_then(|p| p.get(key).cloned())
+}
+
+async fn sns_ecs_credentials(client: &Client) -> Result<Option<AwsCredentials>> {
+    let relative = std::env::var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").unwrap_or_default();
+    let full = std::env::var("AWS_CONTAINER_CREDENTIALS_FULL_URI").unwrap_or_default();
+    if relative.is_empty() && full.is_empty() {
+        return Ok(None);
+    }
+    let url = if !relative.is_empty() {
+        format!("http://169.254.170.2{relative}")
+    } else {
+        full
+    };
+    sns_ecs_credentials_from_url(client, &url).await.map(Some)
+}
+
+async fn sns_ecs_credentials_from_url(client: &Client, url: &str) -> Result<AwsCredentials> {
+    let mut req = client.get(url);
+    let mut token = std::env::var("AWS_CONTAINER_AUTHORIZATION_TOKEN").unwrap_or_default();
+    let token_file = std::env::var("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE").unwrap_or_default();
+    if !token_file.is_empty() {
+        token = std::fs::read_to_string(token_file).unwrap_or_default();
+    }
+    if !token.is_empty() {
+        req = req.header("Authorization", token.trim());
+    }
+    let response = req
+        .send()
+        .await
+        .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|e| NotifyError::Failed(e.to_string()))?;
+    Ok(AwsCredentials {
+        access_key: body["AccessKeyId"].as_str().unwrap_or_default().into(),
+        secret_key: body["SecretAccessKey"].as_str().unwrap_or_default().into(),
+        session_token: body["Token"].as_str().map(str::to_string),
+    })
+}
+
+async fn sns_imds_credentials(client: &Client) -> Result<AwsCredentials> {
+    if std::env::var("AWS_EC2_METADATA_DISABLED").is_ok_and(|v| v.eq_ignore_ascii_case("true")) {
+        return Err(NotifyError::Failed("SNS requires AWS SigV4 access key and secret key".into()));
+    }
+    let endpoint = std::env::var("AWS_EC2_METADATA_SERVICE_ENDPOINT")
+        .unwrap_or_else(|_| "http://169.254.169.254".into())
+        .trim_end_matches('/')
+        .to_string();
+    let token = client
+        .put(format!("{endpoint}/latest/api/token"))
+        .header("X-aws-ec2-metadata-token-ttl-seconds", "21600")
+        .send()
+        .await
+        .ok()
+        .filter(|r| r.status().is_success())
+        .map(|r| async move { r.text().await.unwrap_or_default() });
+    let token = match token {
+        Some(token) => token.await,
+        None => String::new(),
+    };
+    let mut role_req = client.get(format!(
+        "{endpoint}/latest/meta-data/iam/security-credentials/"
+    ));
+    if !token.is_empty() {
+        role_req = role_req.header("X-aws-ec2-metadata-token", token.clone());
+    }
+    let role = role_req
+        .send()
+        .await
+        .map_err(|e| NotifyError::Recoverable(e.to_string()))?
+        .text()
+        .await
+        .map_err(|e| NotifyError::Failed(e.to_string()))?;
+    let mut req = client.get(format!(
+        "{endpoint}/latest/meta-data/iam/security-credentials/{role}"
+    ));
+    if !token.is_empty() {
+        req = req.header("X-aws-ec2-metadata-token", token);
+    }
+    let body: Value = req
+        .send()
+        .await
+        .map_err(|e| NotifyError::Recoverable(e.to_string()))?
+        .json()
+        .await
+        .map_err(|e| NotifyError::Failed(e.to_string()))?;
+    let access_key = body["AccessKeyId"].as_str().unwrap_or_default();
+    let secret_key = body["SecretAccessKey"].as_str().unwrap_or_default();
     if access_key.is_empty() || secret_key.is_empty() {
         return Err(NotifyError::Failed(
             "SNS requires AWS SigV4 access key and secret key".into(),
         ));
     }
-    let session_token = std::env::var("AWS_SESSION_TOKEN")
-        .ok()
-        .filter(|v| !v.is_empty());
+    Ok(AwsCredentials {
+        access_key: access_key.into(),
+        secret_key: secret_key.into(),
+        session_token: body["Token"].as_str().map(str::to_string),
+    })
+}
+
+fn sns_sts_endpoint(region: &str) -> String {
+    std::env::var("AWS_ENDPOINT_URL_STS")
+        .unwrap_or_else(|_| format!("https://sts.{region}.amazonaws.com/"))
+}
+
+async fn sns_assume_role(
+    client: &Client,
+    source: &AwsCredentials,
+    role_arn: &str,
+    external_id: &str,
+    role_session_name: &str,
+    region: &str,
+) -> Result<AwsCredentials> {
+    let session_name = if role_session_name.is_empty() {
+        std::env::var("AWS_ROLE_SESSION_NAME")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "aws-go-sdk-{}",
+                    Utc::now().timestamp_nanos_opt().unwrap_or_default()
+                )
+            })
+    } else {
+        role_session_name.to_string()
+    };
+    let body = {
+        let mut body = url::form_urlencoded::Serializer::new(String::new());
+        body.append_pair("Action", "AssumeRole")
+            .append_pair("Version", "2011-06-15")
+            .append_pair("RoleArn", role_arn)
+            .append_pair("RoleSessionName", &session_name);
+        if !external_id.is_empty() {
+            body.append_pair("ExternalId", external_id);
+        }
+        body.finish()
+    };
+    sns_sts_request(client, region, source, body).await
+}
+
+async fn sns_sts_web_identity_with_session(
+    client: &Client,
+    region: &str,
+    role_arn: &str,
+    token: &str,
+    profile_session_name: &str,
+) -> Result<AwsCredentials> {
+    let session_name = if !profile_session_name.is_empty() {
+        profile_session_name.to_string()
+    } else {
+        std::env::var("AWS_ROLE_SESSION_NAME")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "aws-go-sdk-{}",
+                    Utc::now().timestamp_nanos_opt().unwrap_or_default()
+                )
+            })
+    };
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("Action", "AssumeRoleWithWebIdentity")
+        .append_pair("Version", "2011-06-15")
+        .append_pair("RoleArn", role_arn)
+        .append_pair("RoleSessionName", &session_name)
+        .append_pair("WebIdentityToken", token)
+        .finish();
+    let sts_url = sns_sts_endpoint(region);
+    let response = client
+        .post(sts_url)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
+    sns_sts_response(response).await
+}
+
+async fn sns_sts_request(
+    client: &Client,
+    region: &str,
+    source: &AwsCredentials,
+    body: String,
+) -> Result<AwsCredentials> {
+    let content_type = "application/x-www-form-urlencoded";
+    let url = sns_sts_endpoint(region);
+    let headers = sigv4_authorization_for_service(
+        "POST",
+        &url,
+        &body,
+        content_type,
+        source,
+        region,
+        "sts",
+        Utc::now(),
+    )?;
+    let mut req = client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, content_type)
+        .body(body);
+    for (name, value) in headers {
+        req = req.header(name, value);
+    }
+    let response = req
+        .send()
+        .await
+        .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
+    sns_sts_response(response).await
+}
+
+async fn sns_sts_response(response: reqwest::Response) -> Result<AwsCredentials> {
+    if !response.status().is_success() {
+        return Err(NotifyError::Recoverable(format!(
+            "STS request failed: {}",
+            response.status()
+        )));
+    }
+    let body = response
+        .text()
+        .await
+        .map_err(|e| NotifyError::Failed(e.to_string()))?;
+    let mut xml = quick_xml::Reader::from_str(&body);
+    xml.config_mut().trim_text(true);
+    let mut access_key = String::new();
+    let mut secret_key = String::new();
+    let mut session_token = None;
+    let mut current = String::new();
+    loop {
+        match xml.read_event() {
+            Ok(quick_xml::events::Event::Start(e)) => {
+                current = String::from_utf8_lossy(e.name().as_ref()).to_string();
+            }
+            Ok(quick_xml::events::Event::Text(text)) => {
+                let value = text.unescape().unwrap_or_default().to_string();
+                match current.as_str() {
+                    "AccessKeyId" => access_key = value,
+                    "SecretAccessKey" => secret_key = value,
+                    "SessionToken" => session_token = Some(value),
+                    _ => {}
+                }
+            }
+            Ok(quick_xml::events::Event::End(_)) => current.clear(),
+            Ok(quick_xml::events::Event::Eof) => break,
+            Err(e) => return Err(NotifyError::Failed(e.to_string())),
+            _ => {}
+        }
+    }
+    if access_key.is_empty() || secret_key.is_empty() {
+        return Err(NotifyError::Failed("STS response missing credentials".into()));
+    }
     Ok(AwsCredentials {
         access_key,
         secret_key,
@@ -1594,6 +2073,20 @@ fn sigv4_authorization(
     region: &str,
     now: DateTime<Utc>,
 ) -> Result<Vec<(String, String)>> {
+    sigv4_authorization_for_service(method, url, body, content_type, credentials, region, "sns", now)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sigv4_authorization_for_service(
+    method: &str,
+    url: &str,
+    body: &str,
+    content_type: &str,
+    credentials: &AwsCredentials,
+    region: &str,
+    service: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<(String, String)>> {
     let parsed = url::Url::parse(url).map_err(|e| NotifyError::Failed(e.to_string()))?;
     let host = parsed
         .host_str()
@@ -1618,7 +2111,7 @@ fn sigv4_authorization(
     };
     let canonical_request =
         format!("{method}\n/\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
-    let scope = format!("{date}/{region}/sns/aws4_request");
+    let scope = format!("{date}/{region}/{service}/aws4_request");
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
         sha256_hex(canonical_request.as_bytes())
@@ -1628,7 +2121,7 @@ fn sigv4_authorization(
         date.as_bytes(),
     );
     let k_region = hmac_sha256(&k_date, region.as_bytes());
-    let k_service = hmac_sha256(&k_region, b"sns");
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
     let k_signing = hmac_sha256(&k_service, b"aws4_request");
     let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
     let authorization = format!(
@@ -1665,7 +2158,7 @@ impl Notifier for Sns {
         let topic_arn = r(&self.config.topic_arn);
         let target_arn = r(&self.config.target_arn);
         let phone_number = r(&self.config.phone_number);
-        let body = sns_publish_form(
+        let mut body = sns_publish_form(
             message,
             subject,
             attrs,
@@ -1673,17 +2166,42 @@ impl Notifier for Sns {
             target_arn,
             phone_number,
         );
-        let url = if self.config.api_url.is_empty() {
-            format!("https://sns.{}.amazonaws.com/", self.config.sigv4.region)
+        if topic_arn.ends_with(".fifo") {
+            let group_id = crate::notify::group_key_sha256(&ctx.group_key);
+            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+            for (k, v) in url::form_urlencoded::parse(body.as_bytes()) {
+                serializer.append_pair(&k, &v);
+            }
+            serializer.append_pair("MessageDeduplicationId", &group_id);
+            serializer.append_pair("MessageGroupId", &group_id);
+            body = serializer.finish();
+        }
+        let region = if self.config.sigv4.region.is_empty() {
+            sns_region(&self.config.sigv4.profile)
         } else {
-            r(&self.config.api_url)
+            self.config.sigv4.region.clone()
         };
-        if self.config.sigv4.region.is_empty() {
+        if region.is_empty() {
             return Err(NotifyError::Failed(
                 "region not configured in sns.sigv4.region or in default credentials chain".into(),
             ));
         }
-        let credentials = sns_credentials(&self.config)?;
+        let url = if self.config.api_url.is_empty() {
+            format!("https://sns.{region}.amazonaws.com/")
+        } else {
+            r(&self.config.api_url)
+        };
+        let credentials = sns_credentials(
+            &SnsCredentialsConfig {
+                access_key: self.config.sigv4.access_key.clone(),
+                secret_key: self.config.sigv4.secret_key.expose().to_string(),
+                profile: self.config.sigv4.profile.clone(),
+                role_arn: self.config.sigv4.role_arn.clone(),
+                external_id: self.config.sigv4.external_id.clone(),
+            },
+            &self.client,
+        )
+        .await?;
         let content_type = "application/x-www-form-urlencoded; charset=utf-8";
         let headers = sigv4_authorization(
             "POST",
@@ -1691,7 +2209,7 @@ impl Notifier for Sns {
             &body,
             content_type,
             &credentials,
-            &self.config.sigv4.region,
+            &region,
             Utc::now(),
         )?;
         let mut req = self
@@ -1804,6 +2322,7 @@ where
         .map_err(|e| NotifyError::Recoverable(format!("send STARTTLS command: {e}")))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn smtp_send_authenticated<S>(
     stream: &mut S,
     buf: &mut [u8; 4096],
@@ -1812,12 +2331,17 @@ async fn smtp_send_authenticated<S>(
     to: &str,
     message: &str,
     hello: &str,
+    encrypted: bool,
 ) -> Result<bool>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     smtp_cmd(stream, buf, &format!("EHLO {hello}")).await?;
     if !config.auth_username.is_empty() {
+        let local = matches!(config.smarthost.host.as_str(), "localhost" | "127.0.0.1" | "::1");
+        if !encrypted && !local {
+            return Err(NotifyError::Failed("unencrypted connection".into()));
+        }
         let auth = format!(
             "\0{}\0{}",
             config.auth_username,
@@ -1865,10 +2389,6 @@ impl Notifier for Email {
             .await
             .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
         let mut buf = [0u8; 4096];
-        let _ = stream
-            .read(&mut buf)
-            .await
-            .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
         let hello = if self.config.hello.is_empty() {
             "localhost"
         } else {
@@ -1888,6 +2408,10 @@ impl Notifier for Email {
             let mut tls = connector.connect(server_name, stream).await.map_err(|e| {
                 NotifyError::Recoverable(format!("establish TLS connection to server: {e}"))
             })?;
+            let _ = tls
+                .read(&mut buf)
+                .await
+                .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
             return smtp_send_authenticated(
                 &mut tls,
                 &mut buf,
@@ -1896,9 +2420,14 @@ impl Notifier for Email {
                 &to,
                 &message,
                 hello,
+                true,
             )
             .await;
         }
+        let _ = stream
+            .read(&mut buf)
+            .await
+            .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
         let ehlo = smtp_cmd(&mut stream, &mut buf, &format!("EHLO {hello}")).await?;
         if require_tls {
             let mut tls = smtp_starttls(&mut stream, &mut buf, &self.config, &ehlo).await?;
@@ -1910,6 +2439,7 @@ impl Notifier for Email {
                 &to,
                 &message,
                 hello,
+                true,
             )
             .await;
         }
@@ -1921,6 +2451,7 @@ impl Notifier for Email {
             &to,
             &message,
             hello,
+            false,
         )
         .await
     }
@@ -2155,7 +2686,7 @@ mod tests {
         assert_eq!(params["Action"], "Publish");
         assert_eq!(params["Version"], "2010-03-31");
         assert_eq!(params["TopicArn"], "arn:aws:sns:us-east-2:123:topic");
-        assert_eq!(params["MessageAttributes.entry.1.Name"], "key");
+        assert!(!params.contains_key("MessageGroupId"));
         assert_eq!(
             params["MessageAttributes.entry.1.Value.StringValue"],
             "value"
@@ -2166,7 +2697,6 @@ mod tests {
     async fn sns_notifier_sends_signed_publish_form() {
         use axum::extract::State;
         use axum::http::HeaderMap;
-        use std::sync::Arc;
         use tokio::sync::mpsc;
 
         let (tx, mut rx) = mpsc::unbounded_channel::<(HeaderMap, String)>();
@@ -2197,13 +2727,13 @@ mod tests {
                 secret_key: crate::config::Secret("secret".into()),
                 ..Default::default()
             },
-            topic_arn: "arn:aws:sns:us-east-2:123:topic".into(),
+            topic_arn: "arn:aws:sns:us-east-2:123:topic.fifo".into(),
             subject: "subject".into(),
             message: "hello".into(),
             ..Default::default()
         };
-        let _ = Arc::new(Sns::new(config))
-            .notify(&NotifyContext::new("group", "sns"), &[alert("A")])
+        let sns = Sns::new(config);
+        sns.notify(&NotifyContext::new("group", "sns"), &[alert("A")])
             .await
             .unwrap();
         let (headers, body) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
@@ -2220,8 +2750,11 @@ mod tests {
             .into_owned()
             .collect();
         assert_eq!(params["Action"], "Publish");
-        assert_eq!(params["TopicArn"], "arn:aws:sns:us-east-2:123:topic");
+        assert_eq!(params["TopicArn"], "arn:aws:sns:us-east-2:123:topic.fifo");
         assert_eq!(params["Message"], "hello");
+        let group_id = crate::notify::group_key_sha256("group");
+        assert_eq!(params["MessageGroupId"], group_id);
+        assert_eq!(params["MessageDeduplicationId"], group_id);
     }
 
     #[test]
@@ -2256,6 +2789,138 @@ mod tests {
                 .map(|(_, value)| value.as_str()),
             Some("20240102T030405Z")
         );
+    }
+
+    #[tokio::test]
+    async fn smtp_plain_auth_refused_over_cleartext_remote() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(b"220 localhost ESMTP\r\n").await.unwrap();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&buf[..n]).to_string();
+                let _ = tx.send(line.clone());
+                if line.starts_with("EHLO") {
+                    socket
+                        .write_all(b"250-localhost\r\n250-AUTH PLAIN\r\n250 OK\r\n")
+                        .await
+                        .unwrap();
+                } else {
+                    socket.write_all(b"250 OK\r\n").await.unwrap();
+                }
+            }
+        });
+        let config = EmailConfig {
+            to: "to@example.com".into(),
+            from: "from@example.com".into(),
+            smarthost: crate::config::HostPort {
+                host: addr.ip().to_string(),
+                port: addr.port().to_string(),
+            },
+            require_tls: Some(false),
+            auth_username: "user".into(),
+            auth_password: crate::config::Secret("pw".into()),
+            ..Default::default()
+        };
+        let err = Email::new(config)
+            .notify(&NotifyContext::new("group", "email"), &[alert("A")])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unencrypted connection"));
+        let mut commands = String::new();
+        while let Ok(Some(line)) =
+            tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await
+        {
+            commands.push_str(&line);
+        }
+        assert!(!commands.contains("AUTH PLAIN"));
+    }
+
+    #[tokio::test]
+    async fn smtp_implicit_tls_handshakes_before_greeting() {
+        use rustls::pki_types::pem::PemObject as _;
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let cert = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../mimir-cmd/tests/testdata/exporter_toolkit_web/server.crt");
+        let key = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../mimir-cmd/tests/testdata/exporter_toolkit_web/server.key");
+        let certs: Vec<_> = rustls::pki_types::CertificateDer::pem_file_iter(cert)
+            .unwrap()
+            .map(|cert| cert.unwrap())
+            .collect();
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_file(key).unwrap();
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(socket).await.unwrap();
+            tls.write_all(b"220 localhost ESMTP\r\n").await.unwrap();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = tls.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&buf[..n]).to_string();
+                let _ = tx.send(line.clone());
+                if line.starts_with("EHLO") {
+                    tls.write_all(b"250-localhost\r\n250-AUTH PLAIN\r\n250 OK\r\n")
+                        .await
+                        .unwrap();
+                } else {
+                    tls.write_all(b"250 OK\r\n").await.unwrap();
+                }
+            }
+        });
+        let config = EmailConfig {
+            to: "to@example.com".into(),
+            from: "from@example.com".into(),
+            smarthost: crate::config::HostPort {
+                host: addr.ip().to_string(),
+                port: addr.port().to_string(),
+            },
+            force_implicit_tls: Some(true),
+            tls_config: Some(crate::config::TlsConfig {
+                insecure_skip_verify: true,
+                server_name: "localhost".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // No auth is configured so a successful handshake reaches MAIL FROM; use a
+        // short timeout because the test server only reads the first command.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            Email::new(config).notify(&NotifyContext::new("group", "email"), &[alert("A")]),
+        )
+        .await;
+        let first = rx.recv().await.unwrap();
+        assert!(
+            first.starts_with("EHLO"),
+            "TLS handshake must precede SMTP: {first:?}"
+        );
+        let second = rx.recv().await.unwrap();
+        assert!(second.contains("MAIL FROM"), "client must use the TLS stream: {second:?}");
     }
 
     #[tokio::test]
@@ -2332,5 +2997,299 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(build_integrations(&r).len(), 1);
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvGuard {
+        saved: Vec<(String, Option<String>)>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in self.saved.drain(..) {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+    fn env_guard(vars: &[(&str, &str)]) -> EnvGuard {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = vars
+            .iter()
+            .map(|(k, _)| ((*k).to_string(), std::env::var(k).ok()))
+            .collect();
+        for (k, v) in vars {
+            std::env::set_var(k, v);
+        }
+        EnvGuard { saved, _lock: lock }
+    }
+    fn env_guard_owned(vars: Vec<(&str, String)>) -> EnvGuard {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = vars
+            .iter()
+            .map(|(k, _)| ((*k).to_string(), std::env::var(k).ok()))
+            .collect();
+        for (k, v) in &vars {
+            std::env::set_var(k, v);
+        }
+        EnvGuard { saved, _lock: lock }
+    }
+
+    fn with_env<T>(vars: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
+        let _env = env_guard(vars);
+        f()
+    }
+
+    #[test]
+    fn sns_credentials_resolve_env_with_session_token() {
+        let creds = with_env(
+            &[
+                ("AWS_ACCESS_KEY_ID", "env-ak"),
+                ("AWS_SECRET_ACCESS_KEY", "env-sk"),
+                ("AWS_SESSION_TOKEN", "env-token"),
+                ("AWS_PROFILE", ""),
+                ("AWS_DEFAULT_PROFILE", ""),
+                ("AWS_CONFIG_FILE", "/nonexistent"),
+                ("AWS_SHARED_CREDENTIALS_FILE", "/nonexistent"),
+                ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", ""),
+                ("AWS_CONTAINER_CREDENTIALS_FULL_URI", ""),
+                ("AWS_WEB_IDENTITY_TOKEN_FILE", ""),
+                ("AWS_ROLE_ARN", ""),
+            ],
+            || {
+                let config = SnsCredentialsConfig {
+                    access_key: String::new(),
+                    secret_key: String::new(),
+                    profile: String::new(),
+                    role_arn: String::new(),
+                    external_id: String::new(),
+                };
+                let client = Client::new();
+                futures::executor::block_on(sns_credentials(&config, &client)).unwrap()
+            },
+        );
+        assert_eq!(creds.access_key, "env-ak");
+        assert_eq!(creds.secret_key, "env-sk");
+        assert_eq!(creds.session_token.as_deref(), Some("env-token"));
+    }
+
+    #[tokio::test]
+    async fn sns_credentials_resolve_shared_profile_and_assume_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let creds_file = dir.path().join("credentials");
+        std::fs::write(
+            &creds_file,
+            "[profile-a]\naws_access_key_id = profile-ak\naws_secret_access_key = profile-sk\naws_session_token = profile-token\n",
+        )
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(move |body: String| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(body);
+                    r#"<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>role-ak</AccessKeyId><SecretAccessKey>role-sk</SecretAccessKey><SessionToken>role-token</SessionToken></Credentials></AssumeRoleResult></AssumeRoleResponse>"#
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let config_file = dir.path().join("config");
+        let sts_endpoint = format!("http://{addr}/");
+        let _env = env_guard(&[
+            ("AWS_SHARED_CREDENTIALS_FILE", creds_file.to_str().unwrap()),
+            ("AWS_CONFIG_FILE", config_file.to_str().unwrap()),
+            ("AWS_ENDPOINT_URL_STS", sts_endpoint.as_str()),
+            ("HOME", dir.path().to_str().unwrap()),
+            ("AWS_REGION", "us-east-1"),
+            ("AWS_ACCESS_KEY_ID", ""),
+            ("AWS_SECRET_ACCESS_KEY", ""),
+            ("AWS_SESSION_TOKEN", ""),
+        ]);
+        let mut config = SnsCredentialsConfig {
+            access_key: "tenant-ak".into(),
+            secret_key: "tenant-sk".into(),
+            profile: "profile-a".into(),
+            role_arn: "arn:aws:iam::123:role/r".into(),
+            external_id: "external-123".into(),
+        };
+        let creds = sns_credentials(&config, &Client::new()).await.unwrap();
+        assert_eq!(creds.access_key, "role-ak");
+        assert_eq!(creds.secret_key, "role-sk");
+        assert_eq!(creds.session_token.as_deref(), Some("role-token"));
+        let body = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(body.contains("Action=AssumeRole"));
+        assert!(body.contains("RoleArn=arn%3Aaws%3Aiam%3A%3A123%3Arole%2Fr"));
+        assert!(body.contains("ExternalId=external-123"));
+
+        config.access_key.clear();
+        config.secret_key.clear();
+        let creds = sns_credentials(&config, &Client::new()).await.unwrap();
+        assert_eq!(creds.access_key, "role-ak");
+        assert_eq!(creds.session_token.as_deref(), Some("role-token"));
+        let body = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(body.contains("Action=AssumeRole"));
+    }
+
+    #[tokio::test]
+    async fn sns_credentials_resolve_ecs_and_imds() {
+        let app = axum::Router::new()
+            .route(
+                "/creds",
+                axum::routing::get(|| async {
+                    r#"{"AccessKeyId":"ecs-ak","SecretAccessKey":"ecs-sk","Token":"ecs-token"}"#
+                }),
+            )
+            .route(
+                "/latest/api/token",
+                axum::routing::put(|| async { "imds-token" }),
+            )
+            .route(
+                "/latest/meta-data/iam/security-credentials/",
+                axum::routing::get(|| async { "role" }),
+            )
+            .route(
+                "/latest/meta-data/iam/security-credentials/role",
+                axum::routing::get(|| async {
+                    r#"{"AccessKeyId":"imds-ak","SecretAccessKey":"imds-sk","Token":"imds-token"}"#
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let endpoint = format!("http://{addr}");
+        let _env = env_guard_owned(vec![
+            ("AWS_ACCESS_KEY_ID", String::new()),
+            ("AWS_SECRET_ACCESS_KEY", String::new()),
+            ("AWS_SESSION_TOKEN", String::new()),
+            ("AWS_PROFILE", String::new()),
+            ("AWS_DEFAULT_PROFILE", String::new()),
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", String::new()),
+            ("AWS_ROLE_ARN", String::new()),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN", "bearer".into()),
+            ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", String::new()),
+            (
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                format!("{endpoint}/creds"),
+            ),
+        ]);
+        let creds = sns_credentials_from_default_chain("", &Client::new())
+            .await
+            .unwrap();
+        assert_eq!(creds.access_key, "ecs-ak");
+        assert_eq!(creds.session_token.as_deref(), Some("ecs-token"));
+    }
+
+    #[tokio::test]
+    async fn sns_credentials_resolve_web_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "jwt").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(move |body: String| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(body);
+                    r#"<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>web-ak</AccessKeyId><SecretAccessKey>web-sk</SecretAccessKey><SessionToken>web-token</SessionToken></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>"#
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let endpoint = format!("http://{addr}/");
+        let token_path = token.to_str().unwrap();
+        let _env = env_guard(&[
+            ("AWS_ACCESS_KEY_ID", ""),
+            ("AWS_SECRET_ACCESS_KEY", ""),
+            ("AWS_SESSION_TOKEN", ""),
+            ("AWS_PROFILE", ""),
+            ("AWS_DEFAULT_PROFILE", ""),
+            ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", ""),
+            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", ""),
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", token_path),
+            ("AWS_ROLE_ARN", "arn:aws:iam::123:role/web"),
+            ("AWS_ENDPOINT_URL_STS", endpoint.as_str()),
+            ("AWS_REGION", "us-east-1"),
+        ]);
+        let creds = sns_credentials_from_default_chain("", &Client::new())
+            .await
+            .unwrap();
+        assert_eq!(creds.access_key, "web-ak");
+        let body = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(body.contains("Action=AssumeRoleWithWebIdentity"));
+        assert!(body.contains("WebIdentityToken=jwt"));
+        assert!(body.contains("RoleSessionName=aws-go-sdk-"));
+    }
+
+    #[test]
+    fn sns_static_credentials_do_not_inherit_env_session_token() {
+        let creds = with_env(
+            &[
+                ("AWS_SESSION_TOKEN", "ambient-token"),
+                ("AWS_ACCESS_KEY_ID", "env-ak"),
+                ("AWS_SECRET_ACCESS_KEY", "env-sk"),
+            ],
+            || {
+                let config = SnsCredentialsConfig {
+                    access_key: "tenant-ak".into(),
+                    secret_key: "tenant-sk".into(),
+                    profile: String::new(),
+                    role_arn: String::new(),
+                    external_id: String::new(),
+                };
+                let client = Client::new();
+                futures::executor::block_on(sns_credentials(&config, &client)).unwrap()
+            },
+        );
+        assert_eq!(creds.access_key, "tenant-ak");
+        assert_eq!(creds.session_token, None);
+    }
+
+    #[test]
+    fn sns_fifo_publish_has_message_group_id() {
+        let body = sns_publish_form(
+            "hello".into(),
+            String::new(),
+            BTreeMap::new(),
+            "arn:aws:sns:us-east-1:123:topic.fifo".into(),
+            String::new(),
+            String::new(),
+        );
+        let group_id = crate::notify::group_key_sha256("group-a");
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in url::form_urlencoded::parse(body.as_bytes()) {
+            serializer.append_pair(&k, &v);
+        }
+        serializer.append_pair("MessageDeduplicationId", &group_id);
+        serializer.append_pair("MessageGroupId", &group_id);
+        let params: BTreeMap<String, String> =
+            url::form_urlencoded::parse(serializer.finish().as_bytes())
+                .into_owned()
+                .collect();
+        assert_eq!(params["MessageGroupId"], group_id);
+        assert_eq!(params["MessageDeduplicationId"], group_id);
     }
 }

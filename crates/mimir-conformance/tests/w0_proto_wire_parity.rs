@@ -30,6 +30,7 @@ use mimir_proto::storepb;
 use mimir_proto::streamingpromqlpb;
 use mimir_proto::usagetrackerpb;
 use mimir_proto::well_known::{GoDuration, GoTimestamp};
+use prost::Message;
 use serde::Deserialize;
 
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1015,6 +1016,59 @@ fn w0_rulerpb_wire_parity() {
             keep_firing_since: GoTimestamp::from_unix_seconds(1_700_000_000, 6),
         },
     );
+}
+
+#[test]
+fn w0_go_timestamp_zero_value_wire_parity() {
+    fn alert(resolved_at: GoTimestamp) -> rulerpb::AlertStateDesc {
+        rulerpb::AlertStateDesc {
+            state: "firing".into(),
+            labels: vec![LabelAdapter::new("severity", "critical")],
+            annotations: vec![LabelAdapter::new("a", "b")],
+            value: 7.0,
+            resolved_at,
+            ..Default::default()
+        }
+    }
+
+    let empty = GoTimestamp::default();
+    assert_eq!(empty, GoTimestamp::UNIX_EPOCH);
+    assert_eq!(empty.encode_to_vec(), Vec::<u8>::new());
+
+    let nanos_only = alert(GoTimestamp::from_unix_seconds(0, 1));
+    let response = invoke(&serde_json::json!({
+        "message": "rulerpb.AlertStateDesc",
+        "fields": {
+            "value": {"int": 7},
+            "resolved_at": {"int": 1},
+        },
+        "labels": [{"name": "severity", "value": "critical"}],
+    }));
+    let go_built = b64_decode(&response.marshal_b64);
+    assert_eq!(go_built, nanos_only.encode_to_vec());
+    let response = invoke(&serde_json::json!({
+        "message": "rulerpb.AlertStateDesc",
+        "bytes_b64": b64_encode(&nanos_only.encode_to_vec()),
+    }));
+    assert_eq!(b64_decode(&response.unmarshal_b64), nanos_only.encode_to_vec());
+
+    let go_zero = alert(GoTimestamp::GO_ZERO);
+    // The oracle builds an actual zero Go time.Time for the missing field.
+    let response = invoke(&serde_json::json!({
+        "message": "rulerpb.AlertStateDesc",
+        "fields": {
+            "value": {"int": 7},
+        },
+        "labels": [{"name": "severity", "value": "critical"}],
+    }));
+    let go_built = b64_decode(&response.marshal_b64);
+    assert_eq!(go_built, go_zero.encode_to_vec());
+    let response = invoke(&serde_json::json!({
+        "message": "rulerpb.AlertStateDesc",
+        "bytes_b64": b64_encode(&go_zero.encode_to_vec()),
+    }));
+    let go_roundtrip = b64_decode(&response.unmarshal_b64);
+    assert_eq!(go_roundtrip, go_zero.encode_to_vec());
 }
 
 #[test]

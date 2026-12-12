@@ -25,6 +25,7 @@ use mimir_proto::ingesterpb::{
 use mimir_proto::ringpb::{
     Desc, InstanceDesc, InstanceState, OwnerDesc, OwnerState, PartitionRingDesc, PartitionState,
 };
+use prost::Message;
 use mimir_ring::partition_ring::{InstanceRingReader, PartitionRing, PartitionRingDescExt};
 use mimir_ring::ring::replication_strategy::{DefaultReplicationStrategy, ReplicationSet};
 use mimir_ring::ring::{Ring, RingError, RingSettings};
@@ -46,6 +47,18 @@ use mimir_ring::ring::replication_set_tracker::{BoxDynError, RingContext};
 pub struct MockPartitionWriter {
     pub writes: Mutex<Vec<(String, String, Vec<PartitionWriteRequestOwned>)>>,
     pub fail: AtomicBool,
+    pub error: Mutex<Option<Arc<dyn std::error::Error + Send + Sync>>>,
+    pub max_record_size: AtomicUsize,
+}
+
+impl MockPartitionWriter {
+    pub fn set_error(&self, err: Arc<dyn std::error::Error + Send + Sync>) {
+        *self.error.lock().expect("partition error") = Some(err);
+    }
+
+    pub fn set_max_record_size(&self, max: usize) {
+        self.max_record_size.store(max, Ordering::SeqCst);
+    }
 }
 
 impl MockPartitionWriter {
@@ -69,14 +82,26 @@ impl PartitionWriter for MockPartitionWriter {
         tenant_id: &'a str,
         requests: Vec<PartitionWriteRequestOwned>,
     ) -> BoxFuture<'a, Result<(), BoxDynError>> {
+        let oversized = self.max_record_size.load(Ordering::SeqCst) > 0
+            && requests.iter().any(|r| {
+                r.write_request.encoded_len() > self.max_record_size.load(Ordering::SeqCst)
+            });
         self.writes.lock().expect("partition writes").push((
             topic.to_string(),
             tenant_id.to_string(),
             requests,
         ));
         let fail = self.fail.load(Ordering::SeqCst);
+        let error = self.error.lock().expect("partition error").clone();
         Box::pin(async move {
-            if fail {
+            if let Some(err) = error {
+                Err(err)
+            } else if oversized {
+                Err(Arc::new(crate::errors::wrap_partitions_push_error(
+                    mimir_storage::ingest::WriterError::WriteRequestDataItemTooLarge,
+                    true,
+                )) as BoxDynError)
+            } else if fail {
                 Err(
                     Arc::new(MockIngesterError("partition write failed".to_string()))
                         as BoxDynError,
@@ -345,6 +370,10 @@ pub struct MockIngester {
     pub metadata: RwLock<HashMap<u32, Vec<MetricMetadata>>>,
     pub calls: Mutex<Vec<MockCall>>,
     pub shared_requests: Mutex<Vec<Arc<WriteRequest>>>,
+    pub push_indexes: Mutex<Vec<Arc<[usize]>>>,
+    pub push_metadata: Mutex<Vec<tonic::metadata::MetadataMap>>,
+    pub push_sizes: Mutex<Vec<(usize, usize)>>,
+    pub soft_push_error: AtomicBool,
     pub user_ids: Mutex<Vec<String>>,
     pub tokens: Mutex<Vec<u32>>,
     pub label_names_stream_response_delay: Mutex<Duration>,
@@ -448,6 +477,14 @@ impl MockIngester {
         if !self.is_happy() {
             return Err(Arc::new(MockIngesterError("Fail".to_string())));
         }
+        if self.soft_push_error.load(Ordering::SeqCst) {
+            return Err(Arc::new(crate::errors::IngesterPushError::new(
+                "synthetic soft ingester failure",
+                mimir_proto::cortexpb::ErrorCause::BadData,
+                true,
+                2,
+            )));
+        }
         let mut timeseries = self.timeseries.write().unwrap_or_else(|e| e.into_inner());
         let mut metadata = self.metadata.write().unwrap_or_else(|e| e.into_inner());
         for series in &req.timeseries {
@@ -502,12 +539,21 @@ impl IngesterPushClient for MockIngester {
         _ctx: &'a RingContext,
         user_id: &'a str,
         req: SharedPushRequest,
-        _metadata: &'a tonic::metadata::MetadataMap,
+        metadata: &'a tonic::metadata::MetadataMap,
     ) -> BoxFuture<'a, Result<WriteResponse, BoxDynError>> {
         if let Ok(mut shared) = self.shared_requests.lock() {
             shared.push(Arc::clone(&req.request));
         }
+        if let Ok(mut recorded) = self.push_metadata.lock() {
+            recorded.push(metadata.clone());
+        }
+        if let Ok(mut indexes) = self.push_indexes.lock() {
+            indexes.push(Arc::clone(&req.indexes));
+        }
         let request = req.materialize();
+        if let Ok(mut sizes) = self.push_sizes.lock() {
+            sizes.push((req.serialized_size, request.encoded_len()));
+        }
         let result = self.push_impl(&request, user_id);
         Box::pin(async move { result })
     }
@@ -779,7 +825,9 @@ impl IngesterQueryClient for MockQueryClient {
             if !ingester.is_happy() || ingester.fail_user_stats.load(Ordering::SeqCst) {
                 return Err(QueryError::message("Fail"));
             }
-            Ok(ingester.user_stats.read().map(|s| *s).unwrap_or_default())
+            let mut stats = ingester.user_stats.read().map(|s| *s).unwrap_or_default();
+            stats.num_series = ingester.series().len() as u64;
+            Ok(stats)
         })
     }
 
@@ -906,6 +954,7 @@ pub fn prepare_with_partition(
             ring: partition_ring,
             user_id: String::new(),
             shard_size: 0,
+            lookback: Duration::from_secs(3600),
         };
         query = query.with_partition_rings(Arc::new(StaticPartitionRings::new(vec![Arc::new(
             query_partition_ring,

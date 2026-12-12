@@ -19,7 +19,9 @@ use mimir_distributor::otel::{
 use mimir_distributor::push::{
     add_error_headers, add_success_headers, handle_http_push, to_http_status, HandlerConfig,
     InflightBytesLimiter, PushFunc, PushLimits, PushMetrics, RetryConfig,
-    SKIP_LABEL_COUNT_VALIDATION_HEADER, SKIP_LABEL_NAME_VALIDATION_HEADER,
+    RW20_WRITTEN_EXEMPLARS_HEADER, RW20_WRITTEN_HISTOGRAMS_HEADER,
+    RW20_WRITTEN_SAMPLES_HEADER, SKIP_LABEL_COUNT_VALIDATION_HEADER,
+    SKIP_LABEL_NAME_VALIDATION_HEADER,
 };
 use mimir_proto::compat::LabelAdapter;
 use mimir_proto::cortexpb::{self, ErrorCause};
@@ -335,6 +337,52 @@ fn test_handler_remote_write() {
         Bytes::from_static(b"__name__")
     );
     assert!(!seen[0].skip_label_validation);
+}
+
+// Upstream: pkg/distributor/push_test.go::TestHandler_remoteWrite
+#[test]
+fn test_handler_remote_write_rw2_written_headers() {
+    let limits = overrides(1, Duration::ZERO);
+    let rw1 = cortexpb::WriteRequest::decode(mimir_write_proto(false, false).as_slice())
+        .expect("decode RW1 fixture");
+    let rw2 = mimir_proto::zerocopy::from_write_request_to_rw2(&rw1, 0, None)
+        .expect("convert RW1 to RW2");
+    let mut req = request(
+        snappy(&rw2.encode_to_vec()),
+        "application/x-protobuf",
+        "test",
+    );
+    req.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/x-protobuf; proto=io.prometheus.write.v2.Request"),
+    );
+    req.headers_mut()
+        .insert(CONTENT_ENCODING, HeaderValue::from_static("snappy"));
+    let response = handle_http_push(
+        &req,
+        &handler_config(&limits),
+        &capture_push(Arc::new(Mutex::new(Vec::new()))),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers();
+    assert_eq!(
+        headers
+            .get(RW20_WRITTEN_SAMPLES_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(
+        headers
+            .get(RW20_WRITTEN_HISTOGRAMS_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(
+        headers
+            .get(RW20_WRITTEN_EXEMPLARS_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
 }
 
 // Upstream: pkg/distributor/push_test.go::TestHandler_remoteWriteWithMalformedRequest

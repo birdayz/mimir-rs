@@ -119,6 +119,7 @@ pub trait Engine: Send + Sync {
 
 pub fn router<E: Engine + 'static>(engine: Arc<E>) -> Router {
     Router::new()
+        .route("/", get(|| async { StatusCode::OK }))
         .route(
             "/api/v2/alerts",
             get(get_alerts::<E>).post(post_alerts::<E>),

@@ -20,9 +20,11 @@ use mimir_ring::ring::replication_set_tracker::{BoxDynError, RingContext};
 use mimir_ring::ring::replication_strategy::{Operation, ReplicationSet, WRITE_NO_EXTEND};
 use mimir_ring::ring::RingError;
 use prometheus::{Counter, CounterVec, Gauge, GaugeVec, HistogramVec, Opts, Registry};
+use prost::Message;
 use rand::Rng;
 
 use crate::errors::HaDedupeError;
+use crate::errors::Error as _;
 use crate::errors::{
     error_cause_to_grpc_status_code, is_ingestion_client_error, to_error_with_grpc_status,
     wrap_deadline_exceeded_push_error, wrap_ingester_push_error, ActiveSeriesLimitedError,
@@ -273,6 +275,8 @@ pub struct SharedPushRequest {
     pub request: Arc<WriteRequest>,
     pub indexes: Arc<[usize]>,
     pub initial_metadata_index: usize,
+    /// Serialized size of the per-replica WriteRequest (Go `req.Size()`).
+    pub serialized_size: usize,
 }
 
 impl SharedPushRequest {
@@ -280,6 +284,40 @@ impl SharedPushRequest {
         self.request
             .for_indexes(&self.indexes, self.initial_metadata_index)
     }
+}
+
+/// Exact serialized size of `request.for_indexes(indexes, initial_metadata_index)`.
+fn write_request_slice_size(
+    request: &WriteRequest,
+    indexes: &[usize],
+    initial_metadata_index: usize,
+) -> usize {
+    let mut size = 0;
+    if request.source != 0 {
+        size += 1 + prost::encoding::encoded_len_varint(request.source as u64);
+    }
+    if request.skip_label_validation {
+        size += 3;
+    }
+    for &i in indexes {
+        let field = if i >= initial_metadata_index {
+            request.metadata.get(i - initial_metadata_index)
+        } else {
+            None
+        };
+        let len = if let Some(metadata) = field {
+            metadata.encoded_len()
+        } else if i < initial_metadata_index {
+            match request.timeseries.get(i) {
+                Some(ts) => ts.encoded_len(),
+                None => continue,
+            }
+        } else {
+            continue;
+        };
+        size += 1 + len + prost::encoding::encoded_len_varint(len as u64);
+    }
+    size
 }
 
 pub trait IngesterPushClient: Send + Sync {
@@ -334,6 +372,13 @@ pub trait PartitionRing: Send + Sync {
         user_id: &str,
         shard_size: usize,
     ) -> Result<Arc<ActivePartitionBatchRing>, String>;
+    fn partition_subring(
+        &self,
+        user_id: &str,
+        shard_size: usize,
+        lookback: Duration,
+        now: SystemTime,
+    ) -> Result<Arc<IngestPartitionRing>, String>;
     fn topic(&self) -> String;
     fn partition_ids(&self) -> Vec<i32>;
     fn partition_owner_ids(&self, partition_id: i32) -> Vec<String>;
@@ -390,6 +435,18 @@ impl PartitionRing for StaticPartitionRing {
         Ok(Arc::new(ActivePartitionBatchRing::new(subring)))
     }
 
+    fn partition_subring(
+        &self,
+        user_id: &str,
+        shard_size: usize,
+        lookback: Duration,
+        now: SystemTime,
+    ) -> Result<Arc<IngestPartitionRing>, String> {
+        self.ring
+            .shuffle_shard_with_lookback(user_id, shard_size, lookback, now)
+            .map_err(|e| e.to_string())
+    }
+
     fn topic(&self) -> String {
         self.topic.clone()
     }
@@ -415,6 +472,7 @@ pub struct DistributorQueryPartitionRing {
     pub ring: Arc<dyn PartitionRing>,
     pub user_id: String,
     pub shard_size: usize,
+    pub lookback: Duration,
 }
 
 impl crate::query::QueryPartitionRing for DistributorQueryPartitionRing {
@@ -422,10 +480,6 @@ impl crate::query::QueryPartitionRing for DistributorQueryPartitionRing {
         &self,
         op: Operation,
     ) -> Result<Vec<ReplicationSet>, QueryError> {
-        let batch = self
-            .ring
-            .active_partition_batch_ring(&self.user_id, self.shard_size)
-            .map_err(QueryError::message)?;
         let Some(static_ring) = self.ring.as_any().downcast_ref::<StaticPartitionRing>() else {
             return Err(QueryError::message(
                 "partition ring does not expose instance ownership",
@@ -436,10 +490,13 @@ impl crate::query::QueryPartitionRing for DistributorQueryPartitionRing {
                 "partition ring has no instance ring configured",
             ));
         };
-        let _ = batch;
-        let mut sets = Vec::new();
         let now = SystemTime::now();
-        for partition_id in static_ring.ring.partition_ids() {
+        let subring = static_ring
+            .ring
+            .shuffle_shard_with_lookback(&self.user_id, self.shard_size, self.lookback, now)
+            .map_err(|e| QueryError::message(e.to_string()))?;
+        let mut sets = Vec::new();
+        for partition_id in subring.partition_ids() {
             let mut instances = Vec::new();
             for owner_id in static_ring.ring.partition_owner_ids(partition_id) {
                 let Ok(instance) = instance_ring.get_instance(owner_id) else {
@@ -486,6 +543,7 @@ impl crate::query::QueryPartitionRing for DistributorQueryPartitionRing {
             ring: Arc::clone(&self.ring),
             user_id: user_id.to_string(),
             shard_size,
+            lookback: Duration::ZERO,
         })
     }
 
@@ -493,10 +551,15 @@ impl crate::query::QueryPartitionRing for DistributorQueryPartitionRing {
         &self,
         user_id: &str,
         shard_size: usize,
-        _lookback: Duration,
+        lookback: Duration,
         _now: SystemTime,
     ) -> Arc<dyn crate::query::QueryPartitionRing> {
-        self.shuffle_shard(user_id, shard_size)
+        Arc::new(Self {
+            ring: Arc::clone(&self.ring),
+            user_id: user_id.to_string(),
+            shard_size,
+            lookback,
+        })
     }
 
     fn shuffle_shard_size(&self, size: usize) -> usize {
@@ -1164,6 +1227,7 @@ impl DistributorBuilder {
                 ring: Arc::clone(partition_ring),
                 user_id: String::new(),
                 shard_size: 0,
+                lookback: Duration::ZERO,
             };
             query = query.with_partition_rings(Arc::new(crate::query::StaticPartitionRings::new(
                 vec![Arc::new(query_partition_ring)],
@@ -1516,6 +1580,20 @@ impl Distributor {
         req: WriteRequest,
         state: &mut RequestState,
     ) -> Result<WriteResponse, ErrorWithStatus> {
+        let started = std::time::Instant::now();
+        let result = self.push_with_state_inner(user_id, req, state).await;
+        // Go's outerMaybeDelayMiddleware wraps the whole middleware chain,
+        // including early-limit and error returns.
+        self.finish_artificial_delay(user_id, started).await;
+        result
+    }
+
+    async fn push_with_state_inner(
+        &self,
+        user_id: &str,
+        req: WriteRequest,
+        state: &mut RequestState,
+    ) -> Result<WriteResponse, ErrorWithStatus> {
         let size = prost::Message::encoded_len(&req) as i64;
         if let Err(err) = self.start_push_request(state, 0) {
             return Err(self.handle_push_error(err.as_ref()));
@@ -1554,7 +1632,6 @@ impl Distributor {
         _state: &mut RequestState,
     ) -> Result<WriteResponse, ErrorWithStatus> {
         let now_ms = self.now_ms();
-        let started = std::time::Instant::now();
         let incoming_samples: usize = req
             .timeseries
             .iter()
@@ -1614,15 +1691,22 @@ impl Distributor {
             }
         }
 
-        self.apply_push_middlewares(user_id, &mut req)?;
+        let mut req = self.apply_push_middlewares(user_id, req)?;
         let outcome = self.validate_request_with_group(user_id, &mut req, now_ms, &group)?;
         if outcome.validated_samples == 0 && outcome.validated_metadata == 0 {
             if let Some(err) = outcome.no_data_error {
-                return Err(self.handle_push_error(err.as_ref()));
+                // Matches upstream's hard validationError: soft=false and no
+                // rejected-samples count (the count is only meaningful for
+                // partial-success responses).
+                let validation = ValidationError::from_arc(Arc::from(err));
+                return Err(self.handle_push_error(&validation));
             }
             return Ok(WriteResponse::default());
         }
+        let validated_samples = outcome.validated_samples;
         let first_validation_error = outcome.first_error;
+        let first_metadata_error = outcome.first_metadata_error;
+        let rejected_samples = outcome.rejected_samples as i64;
 
         let limits_key = user_id.to_string();
         let total =
@@ -1655,6 +1739,13 @@ impl Distributor {
         }
         self.ingestion_rate.add(total as i64);
 
+        let (req, max_series_error) = self.apply_max_series_limit(user_id, req)?;
+        if let Some(err) = &max_series_error {
+            if req.timeseries.is_empty() {
+                return Err(self.handle_push_error(err));
+            }
+        }
+
         if req.timeseries.is_empty() && req.metadata.is_empty() {
             return Ok(WriteResponse::default());
         }
@@ -1662,7 +1753,7 @@ impl Distributor {
         self.update_received_metrics(user_id, &req);
         let (keys, initial_metadata_index) = Self::get_series_and_metadata_tokens(user_id, &req);
         let req = Arc::new(req);
-        if !self.cfg.ingest_storage_enabled {
+        let write_result: Result<(), ErrorWithStatus> = if !self.cfg.ingest_storage_enabled {
             let subring = self.ingesters_ring.clone().shuffle_shard(
                 user_id,
                 self.limits
@@ -1670,16 +1761,15 @@ impl Distributor {
                     .ingestion_tenant_shard_size
                     .max(0) as usize,
             );
-            let batch = self.send_write_request_to_ingesters(
+            self.send_write_request_to_ingesters(
                 user_id,
                 subring,
                 Arc::clone(&req),
                 &keys,
                 initial_metadata_index,
-            );
-            if let Err(err) = batch.await {
-                return Err(self.handle_push_error(err.as_ref()));
-            }
+            )
+            .await
+            .map_err(|err| self.handle_push_error(err.as_ref()))
         } else if self.cfg.ingest_storage_send_to_ingesters {
             let subring = self.ingesters_ring.clone().shuffle_shard(
                 user_id,
@@ -1700,23 +1790,55 @@ impl Distributor {
             let (ingesters_res, partitions_res) = tokio::join!(ingesters, partitions);
             if let Err(err) = partitions_res {
                 if !(self.cfg.ingest_storage_ignore_errors && ingesters_res.is_ok()) {
-                    return Err(err);
+                    Err(err)
+                } else {
+                    Ok(())
                 }
-            }
-            if let Err(err) = ingesters_res {
-                return Err(self.handle_push_error(err.as_ref()));
+            } else {
+                ingesters_res.map_err(|err| self.handle_push_error(err.as_ref()))
             }
         } else {
             self.send_write_request_to_partitions(user_id, &req, &keys, initial_metadata_index)
-                .await?;
+                .await
+        };
+
+        if let Err(err) = write_result {
+            let mut err = err;
+            if let Some(active) = &max_series_error {
+                if let Some(combined) =
+                    crate::errors::merge_status_rejected_samples(&err, active.rejected_samples)
+                {
+                    err = combined;
+                }
+            }
+            if let Some(combined) =
+                crate::errors::merge_status_rejected_samples_including_active(
+                    &err,
+                    rejected_samples,
+                )
+            {
+                err = combined;
+            }
+            return Err(err);
         }
-        self.finish_artificial_delay(user_id, started).await;
+
+        if let Some(mut err) = max_series_error {
+            if err.is_soft() && rejected_samples > 0 {
+                err.rejected_samples += rejected_samples;
+            }
+            return Err(self.handle_push_error(&err));
+        }
         if let Some(err) = first_validation_error {
-            let rejected = outcome.validated_samples as i64;
-            return Err(self.handle_push_error(&ValidationError::new_soft(
-                crate::errors::MessageError(err.to_string()),
-                rejected,
-            )));
+            if validated_samples > 0 {
+                return Err(self.handle_push_error(&ValidationError::new_soft(
+                    crate::errors::MessageError(err.to_string()),
+                    rejected_samples,
+                )));
+            }
+            return Err(self.handle_push_error(&ValidationError::from_arc(Arc::from(err))));
+        }
+        if let Some(err) = first_metadata_error {
+            return Err(self.handle_push_error(&ValidationError::from_arc(Arc::from(err))));
         }
         Ok(WriteResponse::default())
     }
@@ -1745,62 +1867,66 @@ impl Distributor {
     fn apply_push_middlewares(
         &self,
         user_id: &str,
-        req: &mut WriteRequest,
-    ) -> Result<(), ErrorWithStatus> {
+        req: WriteRequest,
+    ) -> Result<WriteRequest, ErrorWithStatus> {
         let limits = Arc::clone(&self.limits);
         let tenant = user_id.to_string();
-        self.run_push_middleware(
+        let req = self.run_push_middleware(
             crate::distributor_middleware::pre_push_relabel_middleware(
                 limits.clone(),
                 Some(tenant.clone()),
             ),
             req,
         )?;
-        self.run_push_middleware(
+        let req = self.run_push_middleware(
             crate::distributor_middleware::pre_push_sort_and_filter_middleware(),
             req,
         )?;
         self.run_push_middleware(
-            crate::distributor_middleware::pre_push_merge_middleware(
-                limits.clone(),
-                tenant.clone(),
-            ),
+            crate::distributor_middleware::pre_push_merge_middleware(limits, tenant),
             req,
-        )?;
-        if let Some(tracker) = &self.usage_tracker {
-            let mut middleware = crate::distributor_middleware::MaxSeriesMiddleware::new(
-                limits,
-                Arc::clone(tracker),
-                tenant,
-            );
-            middleware.async_usage_tracker_calls = self.metrics.async_usage_tracker_calls.clone();
-            middleware.discarded_samples_per_user_series_limit =
-                self.metrics.discarded_samples_per_user_series_limit.clone();
-            let push = middleware.wrap(Arc::new(|_| Ok(())));
-            let mut request = Request::new_parsed(req.clone(), 0);
-            let result = push(&mut request);
-            if let Some(updated) = request.request_mut() {
-                *req = updated.clone();
-            }
-            if let Err(err) = result {
-                return Err(self.handle_push_error(err.as_ref()));
-            }
-        }
-        Ok(())
+        )
+    }
+
+    fn apply_max_series_limit(
+        &self,
+        user_id: &str,
+        req: WriteRequest,
+    ) -> Result<(WriteRequest, Option<ActiveSeriesLimitedError>), ErrorWithStatus> {
+        let Some(tracker) = &self.usage_tracker else {
+            return Ok((req, None));
+        };
+        let mut middleware = crate::distributor_middleware::MaxSeriesMiddleware::new(
+            self.limits.clone(),
+            Arc::clone(tracker),
+            user_id.to_string(),
+        );
+        middleware.async_usage_tracker_calls = self.metrics.async_usage_tracker_calls.clone();
+        middleware.discarded_samples_per_user_series_limit =
+            self.metrics.discarded_samples_per_user_series_limit.clone();
+        let mut request = Request::new_parsed(req, 0);
+        let decision = middleware
+            .pretrack(&mut request)
+            .map_err(|err| self.handle_push_error(err.as_ref()))?;
+        Ok((
+            request.take_request().unwrap_or_default(),
+            decision.error,
+        ))
     }
 
     fn run_push_middleware(
         &self,
         middleware: crate::distributor_middleware::PushWrapper,
-        req: &mut WriteRequest,
-    ) -> Result<(), ErrorWithStatus> {
+        req: WriteRequest,
+    ) -> Result<WriteRequest, ErrorWithStatus> {
         let push = middleware(Arc::new(|_| Ok(())));
-        let mut request = Request::new_parsed(req.clone(), 0);
+        let mut request = Request::new_parsed(req, 0);
         let result = push(&mut request);
-        if let Some(updated) = request.request_mut() {
-            *req = updated.clone();
+        let owned = request.take_request().unwrap_or_default();
+        match result {
+            Ok(()) => Ok(owned),
+            Err(err) => Err(self.handle_push_error(err.as_ref())),
         }
-        result.map_err(|err| self.handle_push_error(err.as_ref()))
     }
 
     fn update_received_metrics(&self, user_id: &str, req: &WriteRequest) {
@@ -1884,7 +2010,8 @@ impl Distributor {
             .write_partitions(&topic, user_id, requests)
             .await
             .map_err(|err| {
-                self.handle_push_error(&MessageError(format!("send data to partitions: {err}")))
+                let wrapped = crate::errors::wrap_push_error("send data to partitions", err);
+                self.handle_push_error(wrapped.as_ref())
             })
     }
 
@@ -1910,16 +2037,26 @@ impl Distributor {
                     request: Arc::clone(&req),
                     indexes: Arc::from(indexes),
                     initial_metadata_index,
+                    serialized_size: 0,
                 };
                 let pool = Arc::clone(&pool);
                 let user_id = user_id.clone();
+                let serialized_size = write_request_slice_size(
+                    req.request.as_ref(),
+                    &req.indexes,
+                    req.initial_metadata_index,
+                );
+                let req = SharedPushRequest {
+                    serialized_size,
+                    ..req
+                };
                 async move {
                     let client = pool.get_client_for_instance(&instance).await?;
                     let (ctx, cancel) = RingContext::background().with_timeout(remote_timeout);
                     let mut metadata = tonic::metadata::MetadataMap::new();
                     metadata.insert(
                         mimir_proto::grpcutil::METADATA_MESSAGE_SIZE,
-                        prost::Message::encoded_len(req.request.as_ref())
+                        req.serialized_size
                             .to_string()
                             .parse()
                             .unwrap_or_else(|_| tonic::metadata::MetadataValue::from_static("0")),
@@ -1939,9 +2076,7 @@ impl Distributor {
             Some(Arc::new(|| {})),
         )
         .await
-        .map_err(|err| {
-            Arc::new(MessageError(format!("send data to ingesters: {err}"))) as BoxDynError
-        })
+        .map_err(|err| crate::errors::wrap_push_error("send data to ingesters", err))
     }
 }
 
@@ -2071,6 +2206,7 @@ impl Distributor {
             if let Some(metrics) = &self.metrics.sample_validation {
                 metrics.update(&series_res.discarded_samples_by_reason, user_id, group);
             }
+            outcome.rejected_samples += series_res.rejected_samples as usize;
             if outcome.first_error.is_none() {
                 outcome.first_error = first_err;
             }
@@ -2090,8 +2226,8 @@ impl Distributor {
                 if let Some(err) =
                     clean_and_validate_metadata(metrics, &cfg.metadata, user_id, &mut metadata)
                 {
-                    if outcome.first_error.is_none() {
-                        outcome.first_error = Some(err);
+                    if outcome.first_metadata_error.is_none() {
+                        outcome.first_metadata_error = Some(err);
                     }
                     metadata_remove.push(idx);
                     continue;
@@ -2103,7 +2239,10 @@ impl Distributor {
         req.metadata = remove_indices(&req.metadata, &metadata_remove);
 
         if outcome.validated_samples == 0 && outcome.validated_metadata == 0 {
-            outcome.no_data_error = outcome.first_error.take();
+            outcome.no_data_error = outcome
+                .first_error
+                .take()
+                .or_else(|| outcome.first_metadata_error.take());
         }
         Ok(outcome)
     }
@@ -2397,7 +2536,12 @@ pub struct ValidationOutcome {
     pub validated_exemplars: usize,
     pub validated_metadata: usize,
     pub dropped_native_histograms: usize,
+    /// Samples rejected by distributor validation, excluding duplicate timestamps.
+    pub rejected_samples: usize,
+    /// First series validation error.
     pub first_error: Option<Box<dyn std::error::Error + Send + Sync>>,
+    /// First metadata validation error.
+    pub first_metadata_error: Option<Box<dyn std::error::Error + Send + Sync>>,
     pub no_data_error: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
 

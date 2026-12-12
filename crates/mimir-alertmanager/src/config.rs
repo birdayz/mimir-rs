@@ -1452,6 +1452,8 @@ pub struct SigV4Config {
     pub profile: String,
     #[serde(default)]
     pub role_arn: String,
+    #[serde(default)]
+    pub external_id: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

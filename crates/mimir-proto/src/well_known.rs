@@ -131,7 +131,7 @@ impl From<i128> for GoTimestamp {
 
 impl Default for GoTimestamp {
     fn default() -> Self {
-        Self::GO_ZERO
+        Self::UNIX_EPOCH
     }
 }
 
@@ -162,7 +162,7 @@ impl Message for GoTimestamp {
             _ => prost::encoding::skip_field(wire_type, tag, buf, ctx)?,
         }
         self.nanos_since_unix_epoch = i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
-        self.go_zero = false;
+        self.go_zero = seconds == -62_135_596_800 && nanos == 0;
         Ok(())
     }
 
@@ -181,7 +181,7 @@ impl Message for GoTimestamp {
     }
 
     fn clear(&mut self) {
-        *self = Self::GO_ZERO;
+        *self = Self::UNIX_EPOCH;
     }
 }
 
@@ -222,8 +222,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_timestamp_defaults_to_unix_epoch() {
+        let decoded = GoTimestamp::decode(&[][..]).unwrap();
+        assert_eq!(decoded, GoTimestamp::UNIX_EPOCH);
+        assert_eq!(decoded.seconds(), 0);
+        assert_eq!(decoded.nanos(), 0);
+    }
+
+    #[test]
     fn go_zero_timestamp_roundtrips_year_one() {
-        let zero = GoTimestamp::default();
+        let zero = GoTimestamp::GO_ZERO;
         assert_eq!(zero.seconds(), -62_135_596_800);
         assert_eq!(zero.nanos(), 0);
         let mut buf = Vec::new();
@@ -235,20 +243,27 @@ mod tests {
         let decoded = GoTimestamp::decode(buf.as_slice()).unwrap();
         assert_eq!(decoded.seconds(), -62_135_596_800);
         assert_eq!(decoded.nanos(), 0);
-        assert!(!decoded.go_zero);
+        assert!(decoded.go_zero);
         assert_eq!(
             GoTimestamp::from_unix_seconds(-62_135_596_800, 0),
             GoTimestamp::from_unix_seconds(-62_135_596_800, 0)
         );
-        assert_eq!(GoTimestamp::default(), GoTimestamp::GO_ZERO);
+        assert_eq!(GoTimestamp::default(), GoTimestamp::UNIX_EPOCH);
         assert_eq!(GoTimestamp::from_unix_seconds(0, 0).seconds(), 0);
+        let unix = GoTimestamp::decode(&[][..]).unwrap();
+        assert_eq!(unix, GoTimestamp::UNIX_EPOCH);
+        let nanos_only = GoTimestamp::decode(&[0x10, 0x01][..]).unwrap();
+        assert_eq!(nanos_only, GoTimestamp::from_unix_seconds(0, 1));
     }
 
     #[test]
-    fn resolved_at_unset_uses_go_zero_time() {
-        let alert = crate::rulerpb::AlertStateDesc::default();
-        assert_eq!(alert.resolved_at, GoTimestamp::GO_ZERO);
+    fn resolved_at_can_use_explicit_go_zero_time() {
+        let alert = crate::rulerpb::AlertStateDesc {
+            resolved_at: GoTimestamp::GO_ZERO,
+            ..Default::default()
+        };
         assert_eq!(alert.resolved_at.seconds(), -62_135_596_800);
         assert_eq!(alert.resolved_at.nanos(), 0);
+        assert!(alert.resolved_at.is_go_zero());
     }
 }

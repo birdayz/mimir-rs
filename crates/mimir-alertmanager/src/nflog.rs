@@ -158,7 +158,19 @@ impl Log {
         store: Option<&Store>,
         expiry: Duration,
     ) -> Result<()> {
-        let now = Utc::now();
+        self.log_at(receiver, group_key, firing, resolved, store, expiry, Utc::now())
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_at(
+        &self,
+        receiver: Receiver,
+        group_key: impl Into<String>,
+        firing: Vec<u64>,
+        resolved: Vec<u64>,
+        store: Option<&Store>,
+        expiry: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
         let group_key = group_key.into();
         let key = state_key(&group_key, &receiver);
         let mut inner = self.inner.write();

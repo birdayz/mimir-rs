@@ -140,10 +140,21 @@ impl Request {
         }
     }
 
+    /// Returns the parsed body only if the supplier has already run.
+    pub fn parsed_request(&self) -> Option<&WriteRequest> {
+        self.request.as_ref()
+    }
+
     /// Mutable access to the parsed body once initialized, if any.
     pub fn request_mut(&mut self) -> Option<&mut WriteRequest> {
         self.init_write_request();
         self.request.as_mut()
+    }
+
+    /// Takes ownership of the parsed body once initialized, if any.
+    pub fn take_request(&mut self) -> Option<WriteRequest> {
+        self.init_write_request();
+        self.request.take()
     }
 }
 

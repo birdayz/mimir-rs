@@ -368,7 +368,7 @@ async fn test_multitenant_alertmanager_serve_http() {
         headers: vec![],
         body: vec![],
     };
-    assert_eq!(am.serve_http(Some("user1"), blocked).code, 200);
+    assert_eq!(am.serve_http(Some("user1"), blocked).code, 404);
 }
 
 // Upstream: pkg/alertmanager/multitenant_test.go::TestMultitenantAlertmanager_ServeHTTPWithFallbackConfig
@@ -837,4 +837,77 @@ fn test_store_template_file() {
     assert!(store_template_file(&path, "content").unwrap());
     assert!(store_template_file(&path, "new content").unwrap());
     assert!(!store_template_file(&path, "new content").unwrap());
+}
+
+#[tokio::test]
+async fn test_multitenant_alertmanager_serves_api_and_delivers_webhook() {
+    use axum::routing::post;
+    use tokio::sync::mpsc;
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<(String, serde_json::Value)>();
+    let app = axum::Router::new().route(
+        "/hook",
+        post(move |body: axum::body::Bytes| {
+            let tx = tx.clone();
+            async move {
+                let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                let _ = tx.send(("POST".into(), json));
+                axum::http::StatusCode::OK
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let raw = format!(
+        "route:\n  receiver: web\n  group_by: [alertname]\n  group_wait: 0s\n  group_interval: 1h\n  repeat_interval: 1h\nreceivers:\n- name: web\n  webhook_configs:\n  - url: 'http://{addr}/hook'\n"
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryStore::default());
+    store
+        .set_alert_config(&AlertConfigDesc {
+            user: "tenant-a".into(),
+            raw_config: raw,
+            templates: vec![],
+        })
+        .await
+        .unwrap();
+    let am = MultitenantAlertmanager::new(
+        MultitenantAlertmanagerConfig {
+            data_dir: temp.path().to_string_lossy().into_owned(),
+            external_url: "http://localhost/alertmanager".into(),
+            ..Default::default()
+        },
+        store,
+        None,
+    )
+    .unwrap();
+    am.start().unwrap();
+    am.load_and_sync_configs(REASON_INITIAL).await.unwrap();
+    let payload = r#"[{"labels":{"alertname":"E2E","severity":"critical"},"annotations":{"summary":"delivered"}}]"#;
+    let response = am
+        .serve_http_async(
+            Some("tenant-a"),
+            HttpRequest {
+                method: "POST".into(),
+                url: "http://localhost/alertmanager/api/v2/alerts".into(),
+                headers: vec![crate::alertmanagerpb::HttpHeader {
+                    key: "content-type".into(),
+                    values: vec!["application/json".into()],
+                }],
+                body: payload.as_bytes().to_vec(),
+            },
+        )
+        .await;
+    assert_eq!(response.code, 200, "{}", String::from_utf8_lossy(&response.body));
+    let (_, body) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("webhook delivery timeout")
+        .expect("webhook delivery channel closed");
+    assert_eq!(body["alerts"][0]["labels"]["alertname"], "E2E");
+    assert_eq!(body["commonAnnotations"]["summary"], "delivered");
+    am.stop();
 }

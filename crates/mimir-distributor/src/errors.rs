@@ -114,6 +114,92 @@ pub trait ErrorWithHTTPStatusCode: Error {
 pub type DistributorError = Box<dyn Error + Send + Sync + 'static>;
 pub type PushError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
+/// Context wrapper preserving the wrapped error as `source()`, so typed
+/// distributor errors remain discoverable (Go `errors.Wrap`).
+#[derive(Debug)]
+pub struct WrappedPushError {
+    pub context: String,
+    pub source: PushError,
+}
+
+impl fmt::Display for WrappedPushError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.context, self.source)
+    }
+}
+
+impl std::error::Error for WrappedPushError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+pub fn wrap_push_error(
+    context: impl Into<String>,
+    err: Arc<dyn std::error::Error + Send + Sync>,
+) -> Arc<dyn std::error::Error + Send + Sync> {
+    Arc::new(WrappedPushError {
+        context: context.into(),
+        source: Box::new(ArcError(err)),
+    })
+}
+
+#[derive(Debug)]
+struct ArcError(Arc<dyn std::error::Error + Send + Sync>);
+
+impl fmt::Display for ArcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for ArcError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+/// Adds `extra` rejected samples to a soft ingester error already converted to
+/// `ErrorWithStatus`. Returns `None` for any other error kind.
+pub fn merge_status_rejected_samples(
+    err: &ErrorWithStatus,
+    extra: i64,
+) -> Option<ErrorWithStatus> {
+    merge_status_rejected_samples_inner(err, extra, false)
+}
+
+/// Like `merge_status_rejected_samples`, but also merges into a soft
+/// active-series error (validation middleware behavior).
+pub fn merge_status_rejected_samples_including_active(
+    err: &ErrorWithStatus,
+    extra: i64,
+) -> Option<ErrorWithStatus> {
+    merge_status_rejected_samples_inner(err, extra, true)
+}
+
+fn merge_status_rejected_samples_inner(
+    err: &ErrorWithStatus,
+    extra: i64,
+    include_active_series: bool,
+) -> Option<ErrorWithStatus> {
+    if extra <= 0 {
+        return None;
+    }
+    let combined = merge_rejected_samples_inner(err, extra, include_active_series)?;
+    let mut details = err.details?;
+    details.rejected_samples += extra;
+    details.soft = true;
+    let mut out = ErrorWithStatus::new(err.message.clone(), err.grpc_code, Some(details));
+    if let Some(status) = err.http_status {
+        out = out.with_http_status(status);
+    }
+    if let Some(ctx_err) = err.ctx_err {
+        out = out.with_ctx_err(ctx_err);
+    }
+    out = out.with_do_not_log(err.do_not_log);
+    Some(out.with_underlying_arc(Arc::from(combined)))
+}
+
 /// Error wrapper preserving a concrete distributor error's marker behavior.
 #[derive(Debug)]
 pub struct DistributorErrorBox(pub Box<dyn Error + Send + Sync + 'static>);
@@ -176,6 +262,11 @@ pub fn find_distributor_error<'a>(
 pub fn find_error_with_http_status_code(err: &(dyn std::error::Error + 'static)) -> Option<u16> {
     let mut cur = Some(err);
     while let Some(e) = cur {
+        if let Some(v) = e.downcast_ref::<ErrorWithStatus>() {
+            if let Some(code) = v.http_status {
+                return Some(code);
+            }
+        }
         if let Some(v) = e.downcast_ref::<ActiveSeriesLimitedError>() {
             return Some(v.http_status_code());
         }
@@ -846,6 +937,49 @@ pub fn common_to_cortexpb_error_details(details: ErrorDetails) -> cortexpb::Erro
     }
 }
 
+fn clone_distributor_error_chain(
+    err: &(dyn std::error::Error + 'static),
+) -> Option<PushError> {
+    let mut cur = Some(err);
+    while let Some(e) = cur {
+        if let Some(v) = e.downcast_ref::<ValidationError>() {
+            return Some(Box::new(v.clone()));
+        }
+        if let Some(v) = e.downcast_ref::<ActiveSeriesLimitedError>() {
+            return Some(Box::new(*v));
+        }
+        if let Some(v) = e.downcast_ref::<IngesterPushError>() {
+            return Some(Box::new(v.clone()));
+        }
+        if let Some(v) = e.downcast_ref::<PartitionPushError>() {
+            return Some(Box::new(v.clone()));
+        }
+        if let Some(v) = e.downcast_ref::<ReplicasDidNotMatchError>() {
+            return Some(Box::new(v.clone()));
+        }
+        if let Some(v) = e.downcast_ref::<TooManyClustersError>() {
+            return Some(Box::new(v.clone()));
+        }
+        if let Some(v) = e.downcast_ref::<ReactiveLimiterExceededError>() {
+            return Some(Box::new(v.clone()));
+        }
+        if let Some(v) = e.downcast_ref::<IngestionRateLimitedError>() {
+            return Some(Box::new(*v));
+        }
+        if let Some(v) = e.downcast_ref::<IngestionBurstSizeLimitedError>() {
+            return Some(Box::new(*v));
+        }
+        if let Some(v) = e.downcast_ref::<RequestRateLimitedError>() {
+            return Some(Box::new(*v));
+        }
+        if let Some(v) = e.downcast_ref::<UnavailableError>() {
+            return Some(Box::new(v.clone()));
+        }
+        cur = e.source();
+    }
+    None
+}
+
 /// toErrorWithGRPCStatus.
 pub fn to_error_with_grpc_status(push_err: &(dyn std::error::Error + 'static)) -> ErrorWithStatus {
     let mut details = None;
@@ -854,13 +988,68 @@ pub fn to_error_with_grpc_status(push_err: &(dyn std::error::Error + 'static)) -
         let cause = Error::cause(distributor_err);
         details = Some(ErrorDetails {
             cause: error_cause_to_common(cause),
-            soft: distributor_err.is_soft(),
+            soft: false,
             rejected_samples: 0,
         });
         code = error_cause_to_grpc_status_code(cause);
     }
-    ErrorWithStatus::new(push_err.to_string(), code, details)
-        .with_underlying_arc(Arc::new(MessageError(push_err.to_string())))
+    let http_status = find_error_with_http_status_code(push_err).or_else(|| {
+        details.map(|d| match d.cause {
+            mimir_common::errors::ErrorCause::BadData => 400,
+            mimir_common::errors::ErrorCause::TenantLimit => 400,
+            mimir_common::errors::ErrorCause::IngestionRateLimited
+            | mimir_common::errors::ErrorCause::RequestRateLimited
+            | mimir_common::errors::ErrorCause::ActiveSeriesLimited => 429,
+            mimir_common::errors::ErrorCause::ReplicasDidNotMatch => 202,
+            mimir_common::errors::ErrorCause::TooManyClusters => 400,
+            mimir_common::errors::ErrorCause::TsdbUnavailable
+            | mimir_common::errors::ErrorCause::CircuitBreakerOpen
+            | mimir_common::errors::ErrorCause::InstanceLimit => 503,
+            mimir_common::errors::ErrorCause::MethodNotAllowed => 501,
+            _ => 500,
+        })
+    });
+    let mut wrapped = ErrorWithStatus::new(push_err.to_string(), code, details);
+    if let Some(status) = http_status {
+        wrapped = wrapped.with_http_status(status);
+    }
+    match clone_distributor_error_chain(push_err) {
+        Some(source) => wrapped.with_underlying_arc(Arc::from(source)),
+        None => wrapped.with_underlying_arc(Arc::new(MessageError(push_err.to_string()))),
+    }
+}
+
+fn merge_rejected_samples_inner(
+    err: &(dyn std::error::Error + 'static),
+    extra: i64,
+    include_active_series: bool,
+) -> Option<PushError> {
+    if extra <= 0 {
+        return None;
+    }
+    let mut cur = Some(err);
+    while let Some(e) = cur {
+        if let Some(v) = e.downcast_ref::<IngesterPushError>() {
+            if !v.is_soft() {
+                return None;
+            }
+            let mut combined = v.clone();
+            combined.rejected_samples += extra;
+            return Some(Box::new(combined));
+        }
+        if include_active_series {
+            if let Some(v) = e.downcast_ref::<ActiveSeriesLimitedError>() {
+                if !v.is_soft() {
+                    return None;
+                }
+                let mut combined = *v;
+                combined.rejected_samples += extra;
+                return Some(Box::new(combined));
+            }
+        }
+        cur = e.source();
+    }
+    None
 }
 
 fn status_from_error(err: &(dyn std::error::Error + 'static)) -> Option<Status> {
@@ -925,6 +1114,14 @@ pub fn wrap_ingester_push_error(
     err: &(dyn std::error::Error + 'static),
     ingester_id: &str,
 ) -> PushError {
+    if let Some(ingester_err) = err.downcast_ref::<IngesterPushError>() {
+        let mut wrapped = ingester_err.clone();
+        wrapped.message = format!(
+            "{FAILED_PUSHING_TO_INGESTER_MESSAGE} {ingester_id}: {}",
+            ingester_err.message
+        );
+        return Box::new(wrapped);
+    }
     if let Some(status) = status_from_error(err) {
         if let Some(http_code) = http_status_code_from_error(err) {
             let message = format!(

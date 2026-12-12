@@ -331,6 +331,13 @@ impl MaxSeriesLimits for Overrides {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct MaxSeriesDecision {
+    pub tracked_async: bool,
+    pub error: Option<ActiveSeriesLimitedError>,
+}
+
+#[derive(Clone)]
 pub struct MaxSeriesMiddleware {
     pub user_id: String,
     pub limits: Arc<dyn MaxSeriesLimits>,
@@ -358,95 +365,109 @@ impl MaxSeriesMiddleware {
         }
     }
 
-    pub fn wrap(&self, next: PushFunc) -> PushFunc {
-        let tracker = Arc::clone(&self.tracker);
-        let limits = Arc::clone(&self.limits);
-        let router = self.compartment_router.clone();
-        let user_id = self.user_id.clone();
-        let async_calls = self.async_usage_tracker_calls.clone();
-        let discarded = self.discarded_samples_per_user_series_limit.clone();
-        with_cleanup(next, move |next, req| {
-            let (tenant_id, metadata) = parse_tenant(&user_id)?;
-            let limits_key = metadata.with_tenant(&tenant_id);
-            let group = req.group.clone();
-            let req_body = request_body_mut(req)?;
-            if req_body.timeseries.is_empty() {
-                return next(req);
+    /// Runs the active-series limiter and mutates `req` in place, returning
+    /// the limit error to surface after the downstream write (if any).
+    pub fn pretrack(&self, req: &mut Request) -> Result<MaxSeriesDecision, PushError> {
+        let (tenant_id, metadata) = parse_tenant(&self.user_id)?;
+        let limits_key = metadata.with_tenant(&tenant_id);
+        let group = req.group.clone();
+        let req_body = request_body_mut(req)?;
+        if req_body.timeseries.is_empty() {
+            return Ok(MaxSeriesDecision::default());
+        }
+        let hashes: Vec<u64> = req_body
+            .timeseries
+            .iter()
+            .map(|ts| stable_hash_from_label_pairs(&ts.labels))
+            .collect();
+        let total = hashes.len();
+        let (tracked_async, rejected_hashes) = if let Some(router) = &self.compartment_router {
+            let groups = group_series_hashes_by_read_compartment(
+                router,
+                &tenant_id,
+                &metadata,
+                &req_body.timeseries,
+                &hashes,
+            );
+            track_read_compartment_series(self.tracker.as_ref(), &groups)?
+        } else {
+            track_tenant_series(self.tracker.as_ref(), &limits_key, &hashes)?
+        };
+
+        if tracked_async {
+            if let Some(counter) = &self.async_usage_tracker_calls {
+                counter.with_label_values(&[&tenant_id]).inc();
             }
-            let hashes: Vec<u64> = req_body
-                .timeseries
-                .iter()
-                .map(|ts| stable_hash_from_label_pairs(&ts.labels))
-                .collect();
-            let total = hashes.len();
-            let (tracked_async, rejected_hashes) = if let Some(router) = &router {
-                let groups = group_series_hashes_by_read_compartment(
-                    router,
-                    &tenant_id,
-                    &metadata,
-                    &req_body.timeseries,
-                    &hashes,
-                );
-                track_read_compartment_series(tracker.as_ref(), &groups)?
+            return Ok(MaxSeriesDecision {
+                tracked_async: true,
+                error: None,
+            });
+        }
+
+        let mut error = None;
+        if !rejected_hashes.is_empty() {
+            let discarded_samples =
+                filter_out_rejected_series(req_body, &hashes, &rejected_hashes);
+            if let Some(counter) = &self.discarded_samples_per_user_series_limit {
+                counter
+                    .with_label_values(&[&tenant_id, &group])
+                    .inc_by(discarded_samples as f64);
+            }
+            let code = self
+                .limits
+                .active_series_limit_response_code(&limits_key) as u16;
+            error = Some(if self.compartment_router.is_some() {
+                ActiveSeriesLimitedError::new_in_read_compartments(
+                    total as i64,
+                    rejected_hashes.len() as i64,
+                    code,
+                    discarded_samples,
+                )
             } else {
-                track_tenant_series(tracker.as_ref(), &limits_key, &hashes)?
-            };
+                ActiveSeriesLimitedError::new(
+                    total as i64,
+                    rejected_hashes.len() as i64,
+                    code,
+                    discarded_samples,
+                )
+            });
+        }
+        Ok(MaxSeriesDecision {
+            tracked_async: false,
+            error,
+        })
+    }
 
-            if tracked_async {
-                if let Some(counter) = &async_calls {
-                    counter.with_label_values(&[&tenant_id]).inc();
-                }
+    pub fn wrap(&self, next: PushFunc) -> PushFunc {
+        let this = self.clone();
+        with_cleanup(next, move |next, req| {
+            let decision = this.pretrack(req)?;
+            if decision.tracked_async {
                 return next(req);
             }
-
-            let mut discarded_samples = 0i64;
-            let mut active_series_err = None;
-            if !rejected_hashes.is_empty() {
-                discarded_samples = filter_out_rejected_series(req_body, &hashes, &rejected_hashes);
-                if let Some(counter) = &discarded {
-                    counter
-                        .with_label_values(&[&tenant_id, &group])
-                        .inc_by(discarded_samples as f64);
-                }
-                let code = limits.active_series_limit_response_code(&limits_key) as u16;
-                active_series_err = Some(if router.is_some() {
-                    ActiveSeriesLimitedError::new_in_read_compartments(
-                        total as i64,
-                        rejected_hashes.len() as i64,
-                        code,
-                        discarded_samples,
-                    )
-                } else {
-                    ActiveSeriesLimitedError::new(
-                        total as i64,
-                        rejected_hashes.len() as i64,
-                        code,
-                        discarded_samples,
-                    )
-                });
+            let all_rejected = decision.error.is_some()
+                && req
+                    .request_mut()
+                    .is_none_or(|body| body.timeseries.is_empty());
+            if all_rejected {
+                return Err(Box::new(decision.error.expect("checked")));
             }
-
-            if req_body.timeseries.is_empty() {
-                return match active_series_err {
-                    Some(err) => Err(Box::new(err)),
-                    None => next(req),
-                };
-            }
-
             match next(req) {
                 Err(err) => {
-                    if !rejected_hashes.is_empty() {
-                        if let Some(ing) = err.downcast_ref::<IngesterPushError>() {
-                            if ing.is_soft() {
-                                let mut combined = ing.clone();
-                                combined.rejected_samples += discarded_samples;
-                                return Err(Box::new(combined));
+                    if let Some(active) = decision.error {
+                        if active.is_soft() {
+                            if let Some(ing) = err.downcast_ref::<IngesterPushError>() {
+                                if ing.is_soft() {
+                                    let mut combined = ing.clone();
+                                    combined.rejected_samples += active.rejected_samples;
+                                    return Err(Box::new(combined));
+                                }
                             }
                         }
                     }
                     Err(err)
                 }
-                Ok(()) => match active_series_err {
+                Ok(()) => match decision.error {
                     Some(err) => Err(Box::new(err)),
                     None => Ok(()),
                 },
@@ -793,7 +814,13 @@ impl ValidationMiddleware {
                         rejected_samples_count,
                     )));
                 }
-                first_validation_error(result.into_error(), first_metadata_err)
+                if let Some(err) = result.into_error() {
+                    return Err(Box::new(ValidationError::from_arc(Arc::from(err))));
+                }
+                if let Some(err) = first_metadata_err {
+                    return Err(Box::new(ValidationError::from_arc(Arc::from(err))));
+                }
+                Ok(())
             }
         }
     }

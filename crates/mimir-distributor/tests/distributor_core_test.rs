@@ -12,6 +12,10 @@ use mimir_distributor::distributor::{
 use mimir_distributor::distributor_ring::{
     query_ingester_partitions_ring_zone_sorter, query_ingesters_ring_zone_sorter, unique_zones,
 };
+use mimir_distributor::compartments::UserSeries;
+use mimir_distributor::distributor_middleware::{
+    stable_hash_for_labels, UsageTracker,
+};
 use mimir_distributor::distributor_test_support::{
     generate_test_histogram, label_adapters, make_timeseries, make_write_request,
     mock_write_request, partition_ring_desc, prepare, prepare_default_limits,
@@ -21,11 +25,62 @@ use mimir_distributor::errors::{
     IngestionBurstSizeLimitedError, IngestionRateLimitedError, ReplicasDidNotMatchError,
     RequestRateLimitedError,
 };
+use mimir_distributor::query::QueryLimits;
 use mimir_proto::client::streaming::{
     with_new_series_labels_deduplicator, with_unlimited_memory_tracker, SeriesDeduplicatorMetrics,
 };
 use mimir_proto::cortexpb::{LabelPair, TimeSeries, WriteRequest};
-use mimir_proto::ringpb::{InstanceDesc, InstanceState};
+use mimir_proto::ringpb::{
+    InstanceDesc, InstanceState, OwnerDesc, OwnerState, PartitionRingDesc, PartitionState,
+};
+use mimir_ring::partition_ring::PartitionRingDescExt;
+use prost::Message;
+
+#[derive(Default)]
+struct RejectOneTracker {
+    rejected: Vec<u64>,
+}
+
+impl UsageTracker for RejectOneTracker {
+    fn can_track_async(&self, _user_id: &str) -> bool {
+        false
+    }
+
+    fn track_series(&self, _user_id: &str, series: &[u64]) -> Result<Vec<u64>, String> {
+        Ok(self
+            .rejected
+            .iter()
+            .copied()
+            .filter(|hash| series.contains(hash))
+            .collect())
+    }
+
+    fn track_series_multi(
+        &self,
+        _users: &[UserSeries],
+    ) -> Result<Vec<Vec<u64>>, String> {
+        Ok(Vec::new())
+    }
+
+    fn track_series_async(&self, _user_id: &str, _series: &[u64]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn underlying<T: std::error::Error + 'static>(
+    err: &mimir_common::errors::ErrorWithStatus,
+) -> &T {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = err
+        .underlying()
+        .map(|err| err as &(dyn std::error::Error + 'static));
+    while let Some(candidate) = current {
+        if let Some(found) = candidate.downcast_ref::<T>() {
+            return found;
+        }
+        current = candidate.source();
+    }
+    panic!("expected {} in error chain: {err}", std::any::type_name::<T>());
+}
 
 fn test_time_ms() -> i64 {
     SystemTime::now()
@@ -1174,7 +1229,7 @@ async fn test_distributor_user_stats() {
         )
         .await
         .expect("user stats");
-    assert_eq!(stats.num_series, 0);
+    assert_eq!(stats.num_series, 5);
 }
 
 // Upstream: pkg/distributor/distributor_test.go::TestDistributor_LabelValuesCardinality
@@ -1784,14 +1839,80 @@ fn expected_partition_requests(
 }
 
 // Upstream: pkg/distributor/distributor_ingest_storage_test.go::TestDistributor_Push_ShouldReturnErrorMappedTo4xxStatusCodeIfWriteRequestContainsTimeseriesBiggerThanLimit
-#[test]
-fn test_distributor_push_should_return_error_mapped_to_4xx_status_code_if_write_request_contains_timeseries_bigger_than_limit(
+#[tokio::test]
+async fn test_distributor_push_should_return_error_mapped_to_4xx_status_code_if_write_request_contains_timeseries_bigger_than_limit(
 ) {
-    let prepared = prepare(PrepConfig::default());
-    let err = prepared[0].distributor.handle_push_error(
-        &mimir_distributor::errors::IngestionRateLimitedError::new(10.0, 5),
+    use mimir_distributor::partition_writer::KafkaPartitionWriter;
+    use mimir_storage::ingest::{
+        KafkaProducer, KafkaProducerClient, ProducerError, Writer, WriterOptions, WriterRecord,
+    };
+
+    struct RejectingBroker;
+    impl KafkaProducerClient for RejectingBroker {
+        fn produce(
+            &self,
+            mut record: WriterRecord,
+            on_done: Box<dyn FnOnce(WriterRecord, Result<i64, ProducerError>) + Send>,
+        ) {
+            record.offset = -1;
+            on_done(record, Err(ProducerError::MessageTooLarge));
+        }
+        fn buffered_produce_bytes(&self) -> i64 {
+            0
+        }
+        fn buffered_produce_records(&self) -> i64 {
+            0
+        }
+        fn close(&self) {}
+    }
+
+    let mut limits = prepare_default_limits();
+    let huge = "x".repeat(3 * 1024 * 1024);
+    limits.max_label_value_length = huge.len() as i64;
+    let mut prepared = prepare_ingest_storage(PrepConfig {
+        limits,
+        ..Default::default()
+    });
+    prepared[0].distributor.cfg.ingest_storage_send_to_ingesters = false;
+
+    // Exercise the real KafkaPartitionWriter -> Writer -> KafkaProducer path.
+    // The broker stand-in returns MessageTooLarge, which the writer maps to
+    // WriteRequestDataItemTooLarge and the distributor to a 400.
+    let kafka_cfg = mimir_config::KafkaConfig {
+        address: mimir_config::StringSliceCSV(vec!["127.0.0.1:9".into()]),
+        topic: "ingest".into(),
+        ..Default::default()
+    };
+    let producer = KafkaProducer::new(Arc::new(RejectingBroker), 0, None);
+    let writer = Writer::new(kafka_cfg, None, WriterOptions::default())
+        .expect("writer")
+        .with_producer(producer);
+    prepared[0].distributor.partition_writer =
+        Some(Arc::new(KafkaPartitionWriter::new(Arc::new(writer))));
+
+    let mut req = make_write_request(test_time_ms(), 1, 0, false, false, "huge");
+    req.timeseries[0].labels = vec![LabelPair::from_strs("__name__", &huge)];
+    let err = prepared[0]
+        .distributor
+        .push_request("user", req)
+        .await
+        .expect_err("oversized record must fail");
+    assert_eq!(
+        err.grpc_code,
+        mimir_common::errors::Code::InvalidArgument,
+        "{err}"
     );
-    assert_eq!(err.grpc_code, mimir_common::errors::Code::ResourceExhausted);
+    assert_eq!(mimir_distributor::push::to_http_status(&err), 400);
+    let partition = underlying::<mimir_distributor::errors::PartitionPushError>(&err);
+    assert_eq!(
+        partition.cause,
+        mimir_proto::cortexpb::ErrorCause::BadData,
+        "{err}"
+    );
+    assert!(
+        err.to_string().contains("timeseries or metadata item"),
+        "{err}"
+    );
 }
 
 async fn write_five_series(prepared: &mimir_distributor::distributor_test_support::Prepared) {
@@ -1930,6 +2051,23 @@ async fn test_distributor_user_stats_should_support_ingest_storage() {
         .expect("user stats");
     assert_eq!(stats.num_series, 0);
     assert_eq!(prepared[0].ingesters[0].count_calls("UserStats"), 1);
+
+    let mut limits = prepare_default_limits();
+    limits.ingestion_partitions_tenant_shard_size = 0;
+    let prepared = prepare_ingest_storage_query(PrepConfig {
+        limits,
+        ..Default::default()
+    });
+    write_five_series(&prepared[0]).await;
+    let stats = prepared[0]
+        .distributor
+        .user_stats(
+            &ctx,
+            mimir_distributor::query::CardinalityCountMethod::InMemory,
+        )
+        .await
+        .expect("user stats with data");
+    assert_eq!(stats.num_series, 5);
 }
 
 // Upstream: pkg/distributor/distributor_ingest_storage_test.go::TestDistributor_LabelValuesCardinality_AvailabilityAndConsistencyWithIngestStorage
@@ -1949,7 +2087,7 @@ async fn test_distributor_label_values_cardinality_availability_and_consistency_
         )
         .await
         .expect("cardinality");
-    assert_eq!(num_series, 0);
+    assert_eq!(num_series, 5);
     assert_eq!(response.items.len(), 1);
     assert_eq!(response.items[0].label_name, "__name__");
     assert_eq!(
@@ -1963,14 +2101,16 @@ async fn test_distributor_label_values_cardinality_availability_and_consistency_
 #[tokio::test]
 async fn test_distributor_active_series_availability_and_consistency_with_ingest_storage() {
     let prepared = prepare_ingest_storage_query(PrepConfig::default());
+    write_five_series(&prepared[0]).await;
     let ctx = mimir_distributor::query::QueryContext::new("user");
     let series = prepared[0]
         .distributor
         .active_series(&ctx, &[])
         .await
         .expect("active series");
-    assert!(series.is_empty());
+    assert_eq!(series.len(), 5);
     assert_eq!(prepared[0].ingesters[0].count_calls("ActiveSeries"), 1);
+    assert_eq!(prepared[0].partition_writer.writes().len(), 1);
 }
 
 // Upstream: pkg/distributor/distributor_ingest_storage_test.go::TestDistributor_ActiveSeries_TerminalErrorsWithIngestStorage
@@ -2033,6 +2173,274 @@ fn _assertions(
     _: RequestRateLimitedError,
     _: AtomicI64,
 ) {
+}
+
+#[tokio::test]
+async fn test_message_size_metadata_uses_per_replica_slice_size() {
+    let prepared = prepare(PrepConfig {
+        num_ingesters: 3,
+        happy_ingesters: 3,
+        replication_factor: 1,
+        ..Default::default()
+    });
+    let mut req = make_write_request(10_000, 6, 2, false, false, "message_size");
+    req.source = mimir_proto::cortexpb::write_request::SourceEnum::Rule as i32;
+    req.skip_label_validation = true;
+    let full_len = req.encoded_len();
+    prepared[0]
+        .distributor
+        .push_request("user", req.clone())
+        .await
+        .expect("push");
+
+    let mut seen = 0;
+    for ingester in &prepared[0].ingesters {
+        let metadata = ingester.push_metadata.lock().expect("metadata").clone();
+        let sizes = ingester.push_sizes.lock().expect("sizes").clone();
+        let indexes = ingester.push_indexes.lock().expect("indexes").clone();
+        assert_eq!(metadata.len(), sizes.len());
+        assert_eq!(metadata.len(), indexes.len());
+        for ((metadata, (reported, materialized)), indexes) in
+            metadata.iter().zip(sizes.iter()).zip(indexes.iter())
+        {
+            let message_size = metadata
+                .get(mimir_proto::grpcutil::METADATA_MESSAGE_SIZE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<usize>().ok())
+                .expect("message-size metadata");
+            let expected = req.for_indexes(indexes, req.timeseries.len());
+            assert_eq!(message_size, expected.encoded_len());
+            assert_eq!(*materialized, expected.encoded_len());
+            assert_eq!(*reported, expected.encoded_len());
+            assert!(
+                *reported < full_len,
+                "per-replica size must be smaller than full request"
+            );
+            seen += 1;
+        }
+    }
+    assert!(seen >= 2);
+}
+
+#[tokio::test]
+async fn test_partial_validation_rejected_samples_and_soft_flag() {
+    let mut limits = prepare_default_limits();
+    limits.past_grace_period = mimir_config::ModelDuration::from_hours(1);
+    limits.creation_grace_period = mimir_config::ModelDuration::from_mins(10);
+    limits.ingestion_rate = f64::MAX;
+    limits.ingestion_burst_size = i64::MAX;
+    let prepared = prepare(PrepConfig {
+        limits,
+        ..Default::default()
+    });
+    let now = test_time_ms();
+    let mut req = make_write_request(now, 1, 0, false, false, "partial");
+    req.timeseries[0].samples.push(mimir_proto::cortexpb::Sample {
+        value: 2.0,
+        timestamp_ms: now - 2 * 60 * 60 * 1000,
+    });
+    let err = prepared[0]
+        .distributor
+        .push_request("user", req)
+        .await
+        .expect_err("partial validation");
+    let validation = underlying::<mimir_distributor::errors::ValidationError>(&err);
+    assert!(validation.soft, "{err}");
+    assert_eq!(validation.rejected_samples, 1, "{err}");
+    assert_eq!(prepared[0].ingesters[0].series().len(), 1);
+}
+
+#[tokio::test]
+async fn test_all_rejected_validation_is_hard_and_not_soft() {
+    let mut limits = prepare_default_limits();
+    limits.past_grace_period = mimir_config::ModelDuration::from_hours(1);
+    limits.ingestion_rate = f64::MAX;
+    limits.ingestion_burst_size = i64::MAX;
+    let prepared = prepare(PrepConfig {
+        limits,
+        ..Default::default()
+    });
+    let mut req = make_write_request(10_000, 1, 0, false, false, "rejected");
+    req.timeseries[0].samples[0].timestamp_ms = 1;
+    let err = prepared[0]
+        .distributor
+        .push_request("user", req)
+        .await
+        .expect_err("all rejected");
+    let validation = underlying::<mimir_distributor::errors::ValidationError>(&err);
+    assert!(!validation.soft, "{err}");
+    assert_eq!(err.grpc_code, mimir_common::errors::Code::InvalidArgument);
+    assert!(prepared[0].ingesters[0].series().is_empty());
+}
+
+#[tokio::test]
+async fn test_validation_rejections_merge_into_soft_ingester_error() {
+    let mut limits = prepare_default_limits();
+    limits.past_grace_period = mimir_config::ModelDuration::from_hours(1);
+    limits.ingestion_rate = f64::MAX;
+    limits.ingestion_burst_size = i64::MAX;
+    let prepared = prepare(PrepConfig {
+        limits,
+        ..Default::default()
+    });
+    prepared[0].ingesters[0]
+        .soft_push_error
+        .store(true, Ordering::SeqCst);
+    let now = test_time_ms();
+    let mut req = make_write_request(now, 1, 0, false, false, "merge");
+    req.timeseries[0].samples.push(mimir_proto::cortexpb::Sample {
+        value: 2.0,
+        timestamp_ms: now - 2 * 60 * 60 * 1000,
+    });
+    let err = prepared[0]
+        .distributor
+        .push_request("user", req)
+        .await
+        .expect_err("soft ingester error");
+    let ingester = underlying::<mimir_distributor::errors::IngesterPushError>(&err);
+    assert!(ingester.soft, "{err}");
+    assert_eq!(ingester.rejected_samples, 3, "{err}");
+    assert!(err.to_string().contains("synthetic soft ingester failure"));
+}
+
+#[tokio::test]
+async fn test_active_series_limit_wraps_real_downstream_write() {
+    let mut prepared = prepare(PrepConfig::default());
+    let req = make_write_request(20_000, 2, 0, false, false, "limited");
+    let hash = stable_hash_for_labels(
+        &req.timeseries[0]
+            .labels
+            .iter()
+            .map(mimir_proto::compat::LabelAdapter::from)
+            .collect::<Vec<_>>(),
+    );
+    prepared[0].distributor.usage_tracker = Some(Arc::new(RejectOneTracker {
+        rejected: vec![hash],
+    }));
+
+    let err = prepared[0]
+        .distributor
+        .push_request("user", req.clone())
+        .await
+        .expect_err("active series limited");
+    let active = underlying::<mimir_distributor::errors::ActiveSeriesLimitedError>(&err);
+    assert!(
+        active.rejected_series_from_this_request > 0
+            && active.rejected_series_from_this_request < active.total_series_in_this_request,
+        "active={active:?} err={err}"
+    );
+    assert_eq!(active.rejected_samples, 1, "active={active:?} err={err}");
+    assert_eq!(prepared[0].ingesters[0].series().len(), 1);
+    assert_eq!(
+        prepared[0].ingesters[0].series().values().next().unwrap().samples[0].value,
+        req.timeseries[1].samples[0].value
+    );
+}
+
+#[tokio::test]
+async fn test_partition_query_skips_partitions_outside_tenant_shard() {
+    let mut limits = prepare_default_limits();
+    limits.ingestion_partitions_tenant_shard_size = 1;
+    let mut prepared = prepare_ingest_storage_query(PrepConfig {
+        limits,
+        ..Default::default()
+    });
+    let mut desc = PartitionRingDesc::default();
+    let now = SystemTime::now();
+    let old_partition_time = now - Duration::from_secs(7200);
+    let tenant = "user";
+    for partition in 0..8 {
+        desc.add_partition(partition, PartitionState::PartitionActive, old_partition_time);
+        let owner = format!("ingester-{partition}");
+        desc.owners.insert(
+            owner,
+            OwnerDesc {
+                owned_partition: partition,
+                state: OwnerState::OwnerActive as i32,
+                updated_timestamp: 0,
+            },
+        );
+    }
+    let ring = mimir_ring::partition_ring::PartitionRing::new(desc.clone()).expect("ring");
+    let shard = ring.shuffle_shard(tenant, 1).expect("tenant shard");
+    let expected: Vec<i32> = shard.partition_ids();
+    assert_eq!(expected.len(), 1);
+    let mut instance_desc = mimir_proto::ringpb::Desc::default();
+    for (owner, owner_desc) in &desc.owners {
+        if !expected.contains(&owner_desc.owned_partition) {
+            continue;
+        }
+        instance_desc.ingesters.insert(
+            owner.clone(),
+            InstanceDesc {
+                id: owner.clone(),
+                addr: owner.clone(),
+                state: InstanceState::Active as i32,
+                timestamp: now
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64,
+                registered_timestamp: 0,
+                ..Default::default()
+            },
+        );
+    }
+    let instance_ring = mimir_ring::ring::Ring::from_desc(
+        mimir_ring::ring::RingSettings {
+            heartbeat_timeout: Duration::from_secs(60),
+            replication_factor: 1,
+            zone_awareness_enabled: false,
+            excluded_zones: Vec::new(),
+            subring_cache_disabled: true,
+        },
+        instance_desc,
+        Arc::new(mimir_ring::ring::replication_strategy::DefaultReplicationStrategy),
+    )
+    .expect("instance ring");
+    let static_ring = mimir_distributor::distributor::StaticPartitionRing::from_desc(desc, "ingest")
+        .expect("static partition ring")
+        .with_instance_ring(instance_ring, Duration::from_secs(60));
+    assert_eq!(
+        prepared[0]
+            .distributor
+            .limits
+            .ingestion_partitions_tenant_shard_size(tenant),
+        1
+    );
+    let direct = static_ring
+        .ring
+        .shuffle_shard_with_lookback(tenant, 1, Duration::from_secs(3600), now)
+        .expect("direct shard");
+    assert_eq!(direct.partition_ids(), expected);
+    prepared[0].distributor.partition_ring = Some(Arc::new(static_ring));
+    let query = mimir_distributor::query::DistributorQuery::new(
+        mimir_distributor::query::QueryConfig {
+            ingest_storage_enabled: true,
+            shuffle_sharding_enabled: true,
+            ingesters_lookback_period: Duration::from_secs(3600),
+            ..Default::default()
+        },
+        prepared[0].distributor.limits.clone(),
+        Arc::clone(&prepared[0].distributor.query.ingesters_ring),
+        Arc::clone(&prepared[0].distributor.query.client_pool),
+    )
+    .with_partition_rings(Arc::new(
+        mimir_distributor::query::StaticPartitionRings::new(vec![Arc::new(
+            mimir_distributor::distributor::DistributorQueryPartitionRing {
+                ring: prepared[0].distributor.partition_ring.clone().unwrap(),
+                user_id: String::new(),
+                shard_size: 1,
+                lookback: Duration::from_secs(3600),
+            },
+        )]),
+    ));
+    let sets = query
+        .get_ingester_replication_sets_for_query(tenant, &[])
+        .expect("query sets");
+    let mut actual: Vec<i32> = sets.iter().map(|set| set.partition_id).collect();
+    actual.sort();
+    assert_eq!(actual, expected);
+    assert!(actual.len() < 8);
 }
 
 #[tokio::test]

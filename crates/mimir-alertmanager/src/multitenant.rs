@@ -348,8 +348,8 @@ impl MultitenantAlertmanager {
     }
 
     pub fn insert_alertmanager(&self, user: String, am: Arc<Alertmanager>) {
-        let templates = am
-            .config
+        let snapshot = am.config_snapshot();
+        let templates = snapshot
             .templates
             .iter()
             .map(|(filename, body)| crate::alertspb::TemplateDesc {
@@ -360,7 +360,7 @@ impl MultitenantAlertmanager {
         self.configs.write().entry(user.clone()).or_insert_with(|| {
             fingerprint(&AlertConfigDesc {
                 user: user.clone(),
-                raw_config: am.config.raw_config.clone(),
+                raw_config: snapshot.raw_config,
                 templates,
             })
         });
@@ -422,7 +422,8 @@ impl MultitenantAlertmanager {
         let Some(am) = self.get(user) else {
             return Err(ERR_CONFIG_NOT_FOUND.into());
         };
-        if am.config.config.receivers.iter().any(|r| {
+        let config = am.config_snapshot();
+        if config.config.receivers.iter().any(|r| {
             r.email_configs
                 .iter()
                 .any(|email| email.to.contains('@') && !email.from.contains('@'))
@@ -575,30 +576,35 @@ impl MultitenantAlertmanager {
         }
 
         let fp = fingerprint(cfg);
+        let templates = crate::alertspb::parse_templates(cfg);
         if let Some(existing) = self.get(&cfg.user) {
             if self.config_fingerprint(&cfg.user) != Some(fp) {
-                let config = crate::alertmanager::Config {
-                    user: cfg.user.clone(),
-                    raw_config: raw,
-                    config: parsed,
-                    templates: crate::alertspb::parse_templates(cfg),
-                };
-                let replacement = Arc::new(Alertmanager::new(config));
-                self.insert_alertmanager(cfg.user.clone(), replacement.clone());
-                return Ok(replacement);
+                existing
+                    .apply_config_with_templates(&parsed, &raw, templates)
+                    .map_err(|e| format!("unable to apply Alertmanager config for user {}: {e}", cfg.user))?;
+                self.configs.write().insert(cfg.user.clone(), fp);
             }
             return Ok(existing);
         }
 
         let config = crate::alertmanager::Config {
             user: cfg.user.clone(),
-            raw_config: raw,
-            config: parsed,
-            templates: crate::alertspb::parse_templates(cfg),
+            raw_config: raw.clone(),
+            config: parsed.clone(),
+            templates: templates.clone(),
         };
-        let new_am = Arc::new(Alertmanager::new(config));
+        let mut new_am = Alertmanager::new(config);
+        new_am.external_url = self.cfg.external_url.clone();
+        let new_am = Arc::new(new_am);
         std::fs::create_dir_all(self.get_tenant_directory(&cfg.user))
             .map_err(|e| format!("failed to create per-tenant directory: {e}"))?;
+        if let Err(e) = new_am.apply_config_with_templates(&parsed, &raw, templates) {
+            new_am.stop();
+            return Err(format!(
+                "unable to apply initial config for user {}: {e}",
+                cfg.user
+            ));
+        }
         self.insert_alertmanager(cfg.user.clone(), new_am.clone());
         self.configs.write().insert(cfg.user.clone(), fp);
         Ok(new_am)
@@ -754,7 +760,7 @@ impl MultitenantAlertmanager {
             if self.last_request_time.lock().contains_key(user) {
                 self.touch_user(user);
             }
-            return serve_alertmanager(&am, &request);
+            return serve_alertmanager_async(&am, &request).await;
         }
         if self
             .last_request_time
@@ -764,7 +770,7 @@ impl MultitenantAlertmanager {
         {
             self.touch_user(user);
             return match self.start_alertmanager_from_store(user).await {
-                Ok(am) => serve_alertmanager(&am, &request),
+                Ok(am) => serve_alertmanager_async(&am, &request).await,
                 Err(e) if e == ERR_CONFIG_NOT_FOUND || e.contains(ERR_NOT_UPLOADING_FALLBACK) => {
                     text_http_response(406, "Not initializing the Alertmanager")
                 }
@@ -773,7 +779,7 @@ impl MultitenantAlertmanager {
         }
         if self.fallback_config().is_some_and(|cfg| !cfg.is_empty()) {
             return match self.alertmanager_from_fallback_config_async(user).await {
-                Ok(am) => serve_alertmanager(&am, &request),
+                Ok(am) => serve_alertmanager_async(&am, &request).await,
                 Err(e) if e.contains(ERR_NOT_UPLOADING_FALLBACK) => {
                     text_http_response(406, "Not initializing the Alertmanager")
                 }
@@ -993,15 +999,104 @@ impl MultitenantAlertmanager {
     }
 }
 
-fn serve_alertmanager(am: &Alertmanager, _request: &HttpRequest) -> HttpResponse {
-    HttpResponse {
-        code: 200,
-        headers: vec![crate::alertmanagerpb::HttpHeader {
-            key: "Content-Type".into(),
-            values: vec!["application/json".into()],
-        }],
-        body: format!("{{\"user\":\"{}\"}}", am.user()).into_bytes(),
+fn tenant_http_request(
+    am: &Alertmanager,
+    request: &HttpRequest,
+) -> Result<axum::http::Request<axum::body::Body>, HttpResponse> {
+    let mut path = if request.url.is_empty() {
+        "/".to_string()
+    } else {
+        url::Url::parse(&request.url)
+            .map(|u| {
+                let mut p = u.path().to_string();
+                if let Some(q) = u.query() {
+                    p.push('?');
+                    p.push_str(q);
+                }
+                p
+            })
+            .unwrap_or_else(|_| request.url.clone())
+    };
+    let prefix = am_external_path(am);
+    if !prefix.is_empty() && prefix != "/" {
+        if let Some(rest) = path.strip_prefix(&prefix) {
+            path = if rest.is_empty() { "/".into() } else { rest.to_string() };
+        }
     }
+    let method = if request.method.is_empty() {
+        "GET"
+    } else {
+        request.method.as_str()
+    };
+    let mut builder = axum::http::Request::builder()
+        .method(method)
+        .uri(path);
+    for h in &request.headers {
+        for value in &h.values {
+            builder = builder.header(h.key.as_str(), value);
+        }
+    }
+    builder
+        .body(axum::body::Body::from(request.body.clone()))
+        .map_err(|e| text_http_response(400, &e.to_string()))
+}
+
+fn am_external_path(am: &Alertmanager) -> String {
+    url::Url::parse(&am.external_url)
+        .map(|u| u.path().to_string())
+        .unwrap_or_else(|_| am.external_url.clone())
+}
+
+async fn route_tenant_request(
+    engine: Arc<crate::api::v2::engine::AlertmanagerEngine>,
+    request: axum::http::Request<axum::body::Body>,
+) -> HttpResponse {
+    use tower::ServiceExt;
+    let Ok(response) = crate::api::v2::router(engine).oneshot(request).await;
+    let code = response.status().as_u16() as i32;
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(k, v)| crate::alertmanagerpb::HttpHeader {
+            key: k.as_str().to_string(),
+            values: vec![v.to_str().unwrap_or_default().to_string()],
+        })
+        .collect();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .map(|b| b.to_vec())
+        .unwrap_or_default();
+    HttpResponse { code, headers, body }
+}
+
+async fn serve_alertmanager_async(am: &Alertmanager, request: &HttpRequest) -> HttpResponse {
+    let Some(engine) = am.api_engine() else {
+        return text_http_response(500, "Alertmanager is not initialized");
+    };
+    match tenant_http_request(am, request) {
+        Ok(req) => route_tenant_request(engine, req).await,
+        Err(resp) => resp,
+    }
+}
+
+fn serve_alertmanager(am: &Alertmanager, request: &HttpRequest) -> HttpResponse {
+    let Some(engine) = am.api_engine() else {
+        return text_http_response(500, "Alertmanager is not initialized");
+    };
+    let request = match tenant_http_request(am, request) {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tenant HTTP runtime");
+        let _ = tx.send(rt.block_on(route_tenant_request(engine, request)));
+    });
+    rx.recv()
+        .unwrap_or_else(|_| text_http_response(500, "Alertmanager HTTP router failed"))
 }
 
 fn text_http_response(code: i32, message: &str) -> HttpResponse {

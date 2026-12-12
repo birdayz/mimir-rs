@@ -52,7 +52,7 @@ impl Config {
 }
 
 pub struct Alertmanager {
-    pub config: Arc<Config>,
+    pub config: Arc<parking_lot::RwLock<Config>>,
     pub external_url: String,
     pub marker: Arc<Marker>,
     pub alerts: Arc<MemAlerts>,
@@ -62,6 +62,7 @@ pub struct Alertmanager {
     pub inhibitor: parking_lot::RwLock<Option<Arc<Inhibitor>>>,
     pub api_engine: parking_lot::RwLock<Option<Arc<AlertmanagerEngine>>>,
     pub dispatch_worker: parking_lot::RwLock<Option<Arc<crate::dispatch::DispatchWorker>>>,
+    pub notification_log: Arc<parking_lot::RwLock<crate::nflog::Log>>,
     stop_mu: parking_lot::Mutex<()>,
     stopped: AtomicBool,
 }
@@ -84,7 +85,7 @@ impl Alertmanager {
         let silences = Arc::new(Silences::with_limits(retention, limits));
         let silencer = Arc::new(Silencer::new(silences.clone()));
         Self {
-            config: Arc::new(config),
+            config: Arc::new(parking_lot::RwLock::new(config)),
             external_url: String::new(),
             marker: Arc::new(Marker::new()),
             alerts,
@@ -94,20 +95,36 @@ impl Alertmanager {
             inhibitor: parking_lot::RwLock::new(None),
             api_engine: parking_lot::RwLock::new(None),
             dispatch_worker: parking_lot::RwLock::new(None),
+            notification_log: Arc::new(parking_lot::RwLock::new(crate::nflog::Log::new(retention))),
             stop_mu: parking_lot::Mutex::new(()),
             stopped: AtomicBool::new(false),
         }
     }
 
-    pub fn user(&self) -> &str {
-        &self.config.user
+    pub fn user(&self) -> String {
+        self.config.read().user.clone()
     }
 
-    pub fn raw_config(&self) -> &str {
-        &self.config.raw_config
+    pub fn raw_config(&self) -> String {
+        self.config.read().raw_config.clone()
+    }
+
+    pub fn config_snapshot(&self) -> Config {
+        self.config.read().clone()
     }
 
     pub fn apply_config(&self, conf: &AmConfig, raw_cfg: &str) -> Result<(), String> {
+        let templates = self.config.read().templates.clone();
+        self.apply_config_with_templates(conf, raw_cfg, templates)
+    }
+
+    pub fn apply_config_with_templates(
+        &self,
+        conf: &AmConfig,
+        raw_cfg: &str,
+        templates: BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let user = self.config.read().user.clone();
         let route = conf.route.clone().ok_or("no route provided in config")?;
         let dispatcher = Arc::new(Dispatcher::new(Route::new(&route), conf.intervener()));
         let inhibitor = Arc::new(Inhibitor::new(&conf.inhibit_rules));
@@ -122,7 +139,7 @@ impl Alertmanager {
         engine.inhibitor = Some(inhibitor.clone());
         let engine = Arc::new(engine);
 
-        let templates = self.load_templates()?;
+        let template_engine = self.load_templates(&templates)?;
         let integrations = conf
             .receivers
             .iter()
@@ -132,12 +149,13 @@ impl Alertmanager {
             dispatcher.clone(),
             self.alerts.clone(),
             integrations,
-            templates,
+            template_engine,
             self.external_url.clone(),
             self.marker.clone(),
             silencer.clone(),
             inhibitor.clone(),
             conf.intervener(),
+            self.notification_log.clone(),
         ));
         worker.start();
 
@@ -147,6 +165,12 @@ impl Alertmanager {
                 worker.stop();
                 return Ok(());
             }
+            *self.config.write() = Config {
+                user,
+                raw_config: raw_cfg.to_string(),
+                config: conf.clone(),
+                templates,
+            };
             *self.dispatcher.write() = Some(dispatcher);
             *self.inhibitor.write() = Some(inhibitor);
             *self.api_engine.write() = Some(engine);
@@ -159,10 +183,13 @@ impl Alertmanager {
         Ok(())
     }
 
-    fn load_templates(&self) -> Result<crate::template::Template, String> {
+    fn load_templates(
+        &self,
+        templates: &BTreeMap<String, String>,
+    ) -> Result<crate::template::Template, String> {
         let mut template =
-            crate::template::Template::new(&self.config.user).map_err(|e| e.to_string())?;
-        for body in self.config.templates.values() {
+            crate::template::Template::new(&self.config.read().user).map_err(|e| e.to_string())?;
+        for body in templates.values() {
             template.parse(body).map_err(|e| e.to_string())?;
         }
         template.external_url = self.external_url.clone();
@@ -549,8 +576,11 @@ mod runtime_tests {
     async fn test_alertmanager_api_reports_silenced_alerts() {
         let am = alertmanager();
         let now = Utc::now();
-        am.apply_config(&am.config.config, am.config.raw_config.as_str())
-            .unwrap();
+        {
+            let config = am.config_snapshot();
+            am.apply_config_with_templates(&config.config, &config.raw_config, config.templates)
+                .unwrap();
+        }
         am.alerts
             .put(vec![crate::provider::Alert {
                 labels: [("alertname".to_string(), "SilencedAlert".to_string())].into(),

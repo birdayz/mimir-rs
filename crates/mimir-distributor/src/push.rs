@@ -29,9 +29,9 @@ use crate::request::Request;
 pub const SKIP_LABEL_NAME_VALIDATION_HEADER: &str = "X-Mimir-SkipLabelNameValidation";
 pub const SKIP_LABEL_COUNT_VALIDATION_HEADER: &str = "X-Mimir-SkipLabelCountValidation";
 pub const STATUS_CLIENT_CLOSED_REQUEST: u16 = 499;
-pub const RW20_WRITTEN_SAMPLES_HEADER: &str = "X-Prometheus-Remote-Write-Samples-Written";
-pub const RW20_WRITTEN_HISTOGRAMS_HEADER: &str = "X-Prometheus-Remote-Write-Histograms-Written";
-pub const RW20_WRITTEN_EXEMPLARS_HEADER: &str = "X-Prometheus-Remote-Write-Exemplars-Written";
+pub const RW20_WRITTEN_SAMPLES_HEADER: &str = "x-prometheus-remote-write-samples-written";
+pub const RW20_WRITTEN_HISTOGRAMS_HEADER: &str = "x-prometheus-remote-write-histograms-written";
+pub const RW20_WRITTEN_EXEMPLARS_HEADER: &str = "x-prometheus-remote-write-exemplars-written";
 
 const APP_PROTO_CONTENT_TYPE: &str = "application/x-protobuf";
 
@@ -791,7 +791,25 @@ pub fn handle_http_push(
 
     let started = Instant::now();
     let mut response = Response::new(Vec::new());
-    match push(&mut req) {
+    let result = push(&mut req);
+    let stats = req
+        .parsed_request()
+        .map(crate::distributor::write_response_stats)
+        .unwrap_or_default();
+    if is_rw2 {
+        for (name, value) in [
+            (RW20_WRITTEN_SAMPLES_HEADER, stats.samples),
+            (RW20_WRITTEN_HISTOGRAMS_HEADER, stats.histograms),
+            (RW20_WRITTEN_EXEMPLARS_HEADER, stats.exemplars),
+        ] {
+            if let Ok(value) = HeaderValue::from_str(&value.to_string()) {
+                response
+                    .headers_mut()
+                    .insert(HeaderName::from_static(name), value);
+            }
+        }
+    }
+    match result {
         Ok(()) => {
             if cfg.artificial_delay {
                 if let Some(tenant) = tenant.as_deref() {
@@ -799,26 +817,6 @@ pub fn handle_http_push(
                     if !delay.is_zero() {
                         req.artificial_delay = Some(delay.saturating_sub(started.elapsed()));
                     }
-                }
-            }
-            if is_rw2 {
-                let stats = WriteResponseStats::default();
-                if let Ok(value) = HeaderValue::from_str(&stats.samples.to_string()) {
-                    response
-                        .headers_mut()
-                        .insert(HeaderName::from_static(RW20_WRITTEN_SAMPLES_HEADER), value);
-                }
-                if let Ok(value) = HeaderValue::from_str(&stats.histograms.to_string()) {
-                    response.headers_mut().insert(
-                        HeaderName::from_static(RW20_WRITTEN_HISTOGRAMS_HEADER),
-                        value,
-                    );
-                }
-                if let Ok(value) = HeaderValue::from_str(&stats.exemplars.to_string()) {
-                    response.headers_mut().insert(
-                        HeaderName::from_static(RW20_WRITTEN_EXEMPLARS_HEADER),
-                        value,
-                    );
                 }
             }
             add_success_headers(response.headers_mut(), req.artificial_delay);

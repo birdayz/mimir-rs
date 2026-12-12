@@ -211,6 +211,7 @@ impl BlockBuilder {
         ctx: mimir_common::services::ServiceContext,
     ) -> Result<(), ServiceError> {
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let idle_cancel_rx = service_cancellation_channel(&ctx);
         let scheduler_client = self.scheduler_client.clone();
         let run_ctx = cancel_rx.clone();
         let run_handle = tokio::spawn(async move { scheduler_client.run(run_ctx).await });
@@ -220,17 +221,7 @@ impl BlockBuilder {
                 let _ = run_handle.await;
                 return Ok(());
             }
-            let get_job = self.scheduler_client.get_job(&cancel_rx);
-            tokio::pin!(get_job);
-            let job = tokio::select! {
-                res = &mut get_job => Some(res),
-                _ = ctx.canceled() => None,
-            };
-            let Some(job) = job else {
-                let _ = cancel_tx.send(true);
-                let _ = run_handle.await;
-                return Ok(());
-            };
+            let job = self.scheduler_client.get_job(&idle_cancel_rx).await;
             match job {
                 Ok((key, spec)) => {
                     let job_ctx = cancel_rx.clone();
@@ -545,6 +536,32 @@ fn consume_records(
     Ok(())
 }
 
+fn take_records_before_end(
+    fetched: Vec<FetchedRecord>,
+    end_offset: i64,
+) -> (Vec<FetchedRecord>, bool) {
+    let mut records = Vec::new();
+    for record in fetched {
+        if record.offset >= end_offset {
+            return (records, true);
+        }
+        records.push(record);
+    }
+    (records, false)
+}
+
+fn service_cancellation_channel(
+    ctx: &mimir_common::services::ServiceContext,
+) -> tokio::sync::watch::Receiver<bool> {
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let service_ctx = ctx.clone();
+    tokio::spawn(async move {
+        service_ctx.canceled().await;
+        let _ = cancel_tx.send(true);
+    });
+    cancel_rx
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn consume_range_with_client<C: RecordConsumer>(
     cfg: mimir_config::KafkaConfig,
@@ -582,22 +599,19 @@ async fn consume_range_with_client<C: RecordConsumer>(
             result = &mut fetch_fut => result.map_err(|e| format!("poll fetches: {e}"))?,
             _ = wait_for_cancel(ctx) => return Err("context canceled".into()),
         };
-        let mut records = Vec::new();
-        let mut reached_end = false;
-        for record in fetch.records {
-            if record.offset >= end_offset {
-                reached_end = true;
-                break;
-            }
+        let (records, reached_end) = take_records_before_end(fetch.records, end_offset);
+        for record in &records {
             if first_rec_offset == -1 {
                 first_rec_offset = record.offset;
             }
             last_consumed_offset = record.offset;
-            records.push(record);
         }
         let was_empty = records.is_empty();
         if !was_empty {
             consumer.consume(records, ctx).await?;
+        }
+        if reached_end {
+            break;
         }
         if was_empty && !reached_end && last_consumed_offset < end_offset - 1 {
             // PollFetches can return a non-failed fetch with zero records. Keep
@@ -786,3 +800,99 @@ impl crate::schedulerpb::SchedulerServiceClient for SchedulerRpcClient {
 
 #[allow(dead_code)]
 fn _assert_types(_: &ShipperMetrics, _: &SystemTime) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fetched(offset: i64) -> FetchedRecord {
+        FetchedRecord {
+            offset,
+            timestamp_ms: offset,
+            key: bytes::Bytes::new(),
+            value: bytes::Bytes::new(),
+            headers: Vec::new(),
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct IdleScheduler {
+        get_job_called: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl SchedulerClientTrait for IdleScheduler {
+        async fn run(&self, _ctx: tokio::sync::watch::Receiver<bool>) {}
+        async fn close(&self) {}
+        async fn get_job(
+            &self,
+            ctx: &tokio::sync::watch::Receiver<bool>,
+        ) -> Result<(JobKey, JobSpec), String> {
+            self.get_job_called.notify_one();
+            let mut ctx = ctx.clone();
+            while !*ctx.borrow() {
+                if ctx.changed().await.is_err() {
+                    break;
+                }
+            }
+            Err("context canceled".into())
+        }
+        async fn complete_job(&self, _key: JobKey) -> Result<(), String> {
+            Ok(())
+        }
+        async fn fail_job(&self, _key: JobKey) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn consume_stops_when_first_fetched_offset_is_past_end() {
+        let (records, reached_end) = take_records_before_end(vec![fetched(10)], 7);
+        assert!(records.is_empty());
+        assert!(reached_end);
+
+        let (records, reached_end) = take_records_before_end(vec![fetched(5), fetched(7)], 7);
+        assert_eq!(records.iter().map(|r| r.offset).collect::<Vec<_>>(), [5]);
+        assert!(reached_end);
+    }
+
+    fn test_builder(scheduler: Arc<IdleScheduler>) -> Arc<BlockBuilder> {
+        let data_dir = tempfile::tempdir().unwrap();
+        let bucket_dir = tempfile::tempdir().unwrap();
+        let mut cfg = BlockBuilderConfig {
+            data_dir: data_dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        cfg.kafka.address = mimir_config::StringSliceCSV(vec!["127.0.0.1:9".into()]);
+        cfg.blocks_storage.bucket.backend_cfg.backend = "filesystem".into();
+        cfg.blocks_storage.bucket.backend_cfg.filesystem.dir =
+            bucket_dir.path().to_string_lossy().into_owned();
+        BlockBuilder::new_with_scheduler_client(
+            cfg,
+            Arc::new(Overrides::new(mimir_config::LimitsConfig::default())),
+            None,
+            scheduler,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn idle_job_is_cancelled_by_service_shutdown() {
+        let scheduler = Arc::new(IdleScheduler::default());
+        let builder = test_builder(scheduler.clone());
+        let ctx = mimir_common::services::ServiceContext::background();
+        mimir_common::services::start_and_await_running(ctx.clone(), builder.as_ref())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), scheduler.get_job_called.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            mimir_common::services::stop_and_await_terminated(ctx, builder.as_ref()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+}

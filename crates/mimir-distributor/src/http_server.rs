@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -24,6 +24,8 @@ pub struct HttpPushHandler {
     pub metrics: Arc<PushMetrics>,
     pub retry: RetryConfig,
     pub max_request_size: usize,
+    pub allow_skip_label_name_validation: bool,
+    pub allow_skip_label_count_validation: bool,
 }
 
 impl HttpPushHandler {
@@ -35,24 +37,63 @@ impl HttpPushHandler {
         };
         let user_id = mimir_common::tenant::extract_org_id_from_http_headers(&parts.headers)
             .unwrap_or_default();
-        let write_request =
+        let mut write_request =
             match decode_write_request_with_limit(&parts.headers, &body, self.max_request_size) {
                 Ok(request) => request,
                 Err(response) => return *response,
             };
-        match self.distributor.push_request(&user_id, write_request).await {
-            Ok(_stats) => {
-                let mut response = (StatusCode::OK, "").into_response();
+        let is_rw2 = is_remote_write_2(&parts.headers).unwrap_or(false);
+        let skip_label_name = self.allow_skip_label_name_validation
+            && write_request.skip_label_validation
+            && header_str(&parts.headers, crate::push::SKIP_LABEL_NAME_VALIDATION_HEADER)
+                == Some("true");
+        let skip_label_count = self.allow_skip_label_count_validation
+            && write_request.skip_label_count_validation
+            && header_str(&parts.headers, crate::push::SKIP_LABEL_COUNT_VALIDATION_HEADER)
+                == Some("true");
+        write_request.skip_label_validation = skip_label_name;
+        write_request.skip_label_count_validation = skip_label_count;
+        let response_stats = if is_rw2 {
+            Some(crate::distributor::write_response_stats(&write_request))
+        } else {
+            None
+        };
+        let result = self.distributor.push_request(&user_id, write_request).await;
+        let mut response = match &result {
+            Ok(_) => (StatusCode::OK, String::new()).into_response(),
+            Err(err) => (
+                StatusCode::from_u16(crate::push::to_http_status(err))
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                err.to_string(),
+            )
+                .into_response(),
+        };
+        // RW2 reports the samples/histograms/exemplars received in the
+        // request, regardless of whether the push succeeds.
+        if let Some(stats) = response_stats {
+            for (name, value) in [
+                (crate::push::RW20_WRITTEN_SAMPLES_HEADER, stats.samples),
+                (
+                    crate::push::RW20_WRITTEN_HISTOGRAMS_HEADER,
+                    stats.histograms,
+                ),
+                (
+                    crate::push::RW20_WRITTEN_EXEMPLARS_HEADER,
+                    stats.exemplars,
+                ),
+            ] {
+                if let Ok(value) = value.to_string().parse() {
+                    response
+                        .headers_mut()
+                        .insert(axum::http::HeaderName::from_static(name), value);
+                }
+            }
+        }
+        match result {
+            Ok(_) => {
                 crate::push::add_success_headers(response.headers_mut(), None);
-                response
             }
             Err(err) => {
-                let mut response = (
-                    StatusCode::from_u16(crate::push::to_http_status(&err))
-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                    err.to_string(),
-                )
-                    .into_response();
                 crate::push::add_error_headers(
                     response.headers_mut(),
                     &err,
@@ -60,9 +101,9 @@ impl HttpPushHandler {
                     crate::push::to_http_status(&err),
                     &self.retry,
                 );
-                response
             }
         }
+        response
     }
 }
 
@@ -182,6 +223,10 @@ pub fn decode_write_request_with_limit(
         .map_err(|err| bad_request(err.to_string()))
 }
 
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
 pub fn router(handler: HttpPushHandler) -> Router {
     Router::new()
         .route(
@@ -205,6 +250,7 @@ pub fn router(handler: HttpPushHandler) -> Router {
             ),
         )
         .route("/distributor/health", get(|| async { "healthy" }))
+        .layer(DefaultBodyLimit::disable())
         .with_state(handler)
 }
 

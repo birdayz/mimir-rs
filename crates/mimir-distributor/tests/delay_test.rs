@@ -6,7 +6,9 @@ use std::time::{Duration, SystemTime};
 
 use mimir_config::{LimitsConfig, ModelDuration, Overrides};
 use mimir_distributor::distributor::Distributor;
-use mimir_distributor::distributor_test_support::{prepare, PrepConfig};
+use mimir_distributor::distributor_test_support::{
+    make_write_request, prepare, PrepConfig,
+};
 use mimir_distributor::errors::PushError;
 use mimir_distributor::request::Request;
 use mimir_proto::cortexpb::WriteRequest;
@@ -186,4 +188,56 @@ async fn test_outer_maybe_delay_middleware() {
             _ => assert_eq!(req.artificial_delay, None),
         }
     }
+}
+
+#[tokio::test]
+async fn artificial_delay_wraps_early_error_paths() {
+    let mut distributor = prepare(PrepConfig::default())
+        .into_iter()
+        .next()
+        .expect("one prepared distributor")
+        .distributor;
+    let mut tenants = HashMap::new();
+    tenants.insert(
+        "user1".to_string(),
+        LimitsConfig {
+            ingestion_artificial_delay: ModelDuration(
+                Duration::from_secs(1).as_nanos() as i64
+            ),
+            ..Default::default()
+        },
+    );
+    distributor.limits =
+        Arc::new(Overrides::with_static_map(LimitsConfig::default(), tenants));
+    let slept = Arc::new(Mutex::new(Duration::ZERO));
+    let slept_by_push = Arc::clone(&slept);
+    distributor.async_sleep = Arc::new(move |d| {
+        let slept_by_push = Arc::clone(&slept_by_push);
+        Box::pin(async move {
+            *slept_by_push.lock().expect("sleep lock") += d;
+        })
+    });
+
+    let mut req = make_write_request(0, 1, 0, false, false, "limited");
+    req.timeseries[0].samples[0].timestamp_ms = 1;
+    let limits = LimitsConfig {
+        max_label_value_length: 1,
+        ingestion_artificial_delay: ModelDuration(
+            Duration::from_secs(1).as_nanos() as i64
+        ),
+        ..Default::default()
+    };
+    let mut tenants = HashMap::new();
+    tenants.insert("user1".to_string(), limits);
+    distributor.limits =
+        Arc::new(Overrides::with_static_map(LimitsConfig::default(), tenants));
+    let err = distributor
+        .push_request("user1", req)
+        .await
+        .expect_err("validation error");
+    assert!(!err.to_string().is_empty());
+    assert!(
+        *slept.lock().expect("sleep lock") >= Duration::from_millis(500),
+        "outer delay must run for error outcomes"
+    );
 }
