@@ -1062,10 +1062,13 @@ impl MultitenantAlertmanager {
                 state: None,
             };
         };
-        // An unsettled replica would hand out empty state: on an all-replica
-        // restart every replica would then bootstrap empty from the others
-        // instead of falling back to storage.
-        if am.replicated_state().is_some_and(|s| !s.ready()) {
+        // A replica that has not recovered its state (still settling, or its
+        // initial restore failed) would hand out empty state: peers would
+        // bootstrap empty from it instead of falling back to storage.
+        if am
+            .replicated_state()
+            .is_some_and(|s| !s.ready() || !s.is_restored())
+        {
             return ReadStateResponse {
                 status: crate::alertmanagerpb::ReadStateStatus::ReadError as i32,
                 error: "alertmanager state for this user has not settled yet".into(),
@@ -1330,13 +1333,22 @@ impl Replicator for MultitenantReplicator {
                     .get_client_for(&peer.addr)
                     .await
                     .map_err(ReplicateError::Message)?;
-                tokio::time::timeout(
+                let resp = tokio::time::timeout(
                     crate::state_replication::DEFAULT_PEER_SEND_TIMEOUT,
                     client.update_state(user_id, part),
                 )
                 .await
                 .map_err(|_| ReplicateError::Message("context deadline exceeded".into()))?
                 .map_err(ReplicateError::Message)?;
+                if resp.status != crate::alertmanagerpb::UpdateStateStatus::Ok as i32 {
+                    let status = resp
+                        .status_enum()
+                        .map_or_else(|| resp.status.to_string(), |s| format!("{s:?}"));
+                    return Err(ReplicateError::Rejected(format!(
+                        "peer {} rejected state for key {}: {status}: {}",
+                        peer.addr, part.key, resp.error
+                    )));
+                }
                 Ok::<_, ReplicateError>(())
             }
         });

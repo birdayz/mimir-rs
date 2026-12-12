@@ -57,14 +57,25 @@ pub trait PersistableState: Send + Sync {
     async fn wait_ready(&self, ctx: ServiceContext) -> Result<(), ServiceError>;
 }
 
+type PutHandle = tokio::task::JoinHandle<Result<(), String>>;
+
 pub struct StatePersister {
+    persist: Persist,
+    service: Arc<ManagedBasicService>,
+}
+
+#[derive(Clone)]
+struct Persist {
     state: Arc<dyn PersistableState>,
     store: Arc<dyn AlertStore>,
-    user_id: String,
+    user: String,
+    total: prometheus::IntCounter,
+    failed: prometheus::IntCounter,
     timeout: Duration,
-    persist_total: prometheus::IntCounter,
-    persist_failed: prometheus::IntCounter,
-    service: Arc<ManagedBasicService>,
+    /// A PUT that outlived its timeout. The object store may run it on a
+    /// blocking thread a dropped future cannot stop, so it is always joined:
+    /// before the next PUT and before the service terminates.
+    in_flight: Arc<parking_lot::Mutex<Option<PutHandle>>>,
 }
 
 impl StatePersister {
@@ -89,65 +100,49 @@ impl StatePersister {
             let _ = reg.register(Box::new(persist_total.clone()));
             let _ = reg.register(Box::new(persist_failed.clone()));
         }
-        let state_for_start = state.clone();
-        let state_for_iter = state.clone();
-        let store_for_iter = store.clone();
-        let user_for_iter = user_id.clone();
-        let total_for_iter = persist_total.clone();
-        let failed_for_iter = persist_failed.clone();
+        let persist = Persist {
+            state: state.clone(),
+            store,
+            user: user_id,
+            total: persist_total,
+            failed: persist_failed,
+            timeout: DEFAULT_PERSIST_TIMEOUT,
+            in_flight: Arc::new(parking_lot::Mutex::new(None)),
+        };
+        let state_for_start = state;
+        let persist_for_iter = persist.clone();
         let svc = basic_service(
             Some(Box::new(move |ctx| {
                 let state = state_for_start.clone();
                 Box::pin(async move { state.wait_ready(ctx).await })
             })),
             Some(Box::new(move |ctx| {
-                let state = state_for_iter.clone();
-                let store = store_for_iter.clone();
-                let user = user_for_iter.clone();
-                let total = total_for_iter.clone();
-                let failed = failed_for_iter.clone();
+                let persist = persist_for_iter.clone();
                 Box::pin(async move {
                     let mut ticker = tokio::time::interval(cfg.interval);
                     ticker.tick().await;
                     loop {
                         tokio::select! {
-                            _ = ctx.canceled() => return Ok(()),
+                            _ = ctx.canceled() => break,
                             _ = ticker.tick() => {
-                                // Stopping drops an in-flight persist, aborting its PUT,
-                                // so nothing is written once the service terminated.
-                                tokio::select! {
-                                    biased;
-                                    _ = ctx.canceled() => return Ok(()),
-                                    _ = persist_once(state.clone(), store.clone(), &user, total.clone(), failed.clone(), DEFAULT_PERSIST_TIMEOUT) => {}
-                                }
+                                let _ = persist.once(Some(&ctx)).await;
                             }
                         }
                     }
+                    persist.join_in_flight(None).await;
+                    Ok(())
                 })
             })),
             None,
         );
         Self {
-            state,
-            store,
-            user_id,
-            timeout: DEFAULT_PERSIST_TIMEOUT,
-            persist_total,
-            persist_failed,
+            persist,
             service: svc,
         }
     }
 
     pub async fn persist(&self) -> Result<(), String> {
-        persist_once(
-            self.state.clone(),
-            self.store.clone(),
-            &self.user_id,
-            self.persist_total.clone(),
-            self.persist_failed.clone(),
-            self.timeout,
-        )
-        .await
+        self.persist.once(None).await
     }
 
     pub fn service(&self) -> Arc<dyn Service> {
@@ -155,34 +150,88 @@ impl StatePersister {
     }
 }
 
-async fn persist_once(
-    state: Arc<dyn PersistableState>,
-    store: Arc<dyn AlertStore>,
-    user: &str,
-    total: prometheus::IntCounter,
-    failed: prometheus::IntCounter,
-    timeout: Duration,
-) -> Result<(), String> {
-    if state.confirmed_position_for_persist() != Some(0) {
-        return Ok(());
+impl Persist {
+    fn is_primary(&self) -> bool {
+        self.state.confirmed_position_for_persist() == Some(0)
     }
-    total.inc();
-    let result = async {
-        tokio::time::timeout(timeout, state.ensure_restored())
-            .await
-            .map_err(|_| "reading stored state before persisting timed out".to_string())??;
-        let fs = state.get_full_state().await?;
-        let desc = FullStateDesc { state: Some(fs) };
-        tokio::time::timeout(timeout, store.set_full_state(user, &desc))
-            .await
-            .map_err(|_| "persist timed out".to_string())?
-            .map_err(|e| e.to_string())
+
+    /// One persist. `stop` cancels it up to the PUT; a PUT once issued is
+    /// never abandoned.
+    async fn once(&self, stop: Option<&ServiceContext>) -> Result<(), String> {
+        if !self.is_primary() {
+            return Ok(());
+        }
+        self.total.inc();
+        let result = self.write(stop).await;
+        if result.is_err() {
+            self.failed.inc();
+        }
+        result
     }
-    .await;
-    if result.is_err() {
-        failed.inc();
+
+    async fn write(&self, stop: Option<&ServiceContext>) -> Result<(), String> {
+        let restore = tokio::time::timeout(self.timeout, self.state.ensure_restored());
+        let restored = match stop {
+            Some(ctx) => tokio::select! {
+                biased;
+                _ = ctx.canceled() => return Ok(()),
+                restored = restore => restored,
+            },
+            None => restore.await,
+        };
+        restored.map_err(|_| "reading stored state before persisting timed out".to_string())??;
+        // The ring may have moved the tenant away during the restore GET.
+        if !self.is_primary() {
+            return Ok(());
+        }
+        let desc = FullStateDesc {
+            state: Some(self.state.get_full_state().await?),
+        };
+        if !self.join_in_flight(stop).await
+            || stop.is_some_and(ServiceContext::is_canceled)
+            || !self.is_primary()
+        {
+            return Ok(());
+        }
+        let store = self.store.clone();
+        let user = self.user.clone();
+        let mut put = tokio::spawn(async move {
+            store
+                .set_full_state(&user, &desc)
+                .await
+                .map_err(|e| e.to_string())
+        });
+        match tokio::time::timeout(self.timeout, &mut put).await {
+            Ok(joined) => joined.map_err(|e| e.to_string())?,
+            Err(_) => {
+                *self.in_flight.lock() = Some(put);
+                Err("persist timed out".into())
+            }
+        }
     }
-    result
+
+    /// Wait for a PUT left over from a timed-out persist. Returns false if
+    /// `stop` fired first; the PUT then stays tracked for the final join.
+    async fn join_in_flight(&self, stop: Option<&ServiceContext>) -> bool {
+        let Some(mut put) = self.in_flight.lock().take() else {
+            return true;
+        };
+        let joined = match stop {
+            Some(ctx) => tokio::select! {
+                biased;
+                _ = &mut put => true,
+                _ = ctx.canceled() => false,
+            },
+            None => {
+                let _ = (&mut put).await;
+                true
+            }
+        };
+        if !joined {
+            *self.in_flight.lock() = Some(put);
+        }
+        joined
+    }
 }
 
 #[cfg(test)]
@@ -197,12 +246,35 @@ mod tests {
         state: FullState,
         ready: tokio::sync::Notify,
         ready_flag: std::sync::atomic::AtomicBool,
+        confirmed: Mutex<Option<usize>>,
+        moved_during_restore: Option<Option<usize>>,
+    }
+
+    fn fake_state(position: usize) -> FakeState {
+        FakeState {
+            position,
+            state: full_state(),
+            ready: tokio::sync::Notify::new(),
+            ready_flag: std::sync::atomic::AtomicBool::new(true),
+            confirmed: Mutex::new(Some(position)),
+            moved_during_restore: None,
+        }
     }
 
     #[async_trait]
     impl PersistableState for FakeState {
         fn position(&self) -> usize {
             self.position
+        }
+        fn confirmed_position_for_persist(&self) -> Option<usize> {
+            *self.confirmed.lock().unwrap()
+        }
+        async fn ensure_restored(&self) -> Result<(), String> {
+            tokio::task::yield_now().await;
+            if let Some(moved) = self.moved_during_restore {
+                *self.confirmed.lock().unwrap() = moved;
+            }
+            Ok(())
         }
         async fn get_full_state(&self) -> Result<FullState, String> {
             Ok(self.state.clone())
@@ -284,12 +356,7 @@ mod tests {
     // Upstream: pkg/alertmanager/state_persister_test.go::TestStatePersister_Position0ShouldWrite
     #[tokio::test]
     async fn test_state_persister_position_0_should_write() {
-        let state = Arc::new(FakeState {
-            position: 0,
-            state: full_state(),
-            ready: tokio::sync::Notify::new(),
-            ready_flag: std::sync::atomic::AtomicBool::new(true),
-        });
+        let state = Arc::new(fake_state(0));
         let store = Arc::new(FakeStore::default());
         let p = StatePersister::new(
             PersisterConfig {
@@ -310,12 +377,7 @@ mod tests {
     // Upstream: pkg/alertmanager/state_persister_test.go::TestStatePersister_Position1ShouldNotWrite
     #[tokio::test]
     async fn test_state_persister_position_1_should_not_write() {
-        let state = Arc::new(FakeState {
-            position: 1,
-            state: full_state(),
-            ready: tokio::sync::Notify::new(),
-            ready_flag: std::sync::atomic::AtomicBool::new(true),
-        });
+        let state = Arc::new(fake_state(1));
         let store = Arc::new(FakeStore::default());
         let p = StatePersister::new(
             PersisterConfig {
@@ -328,5 +390,34 @@ mod tests {
         );
         p.persist().await.unwrap();
         assert!(store.writes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_state_persister_skips_put_when_ring_moves_tenant_during_restore() {
+        for (name, moved) in [
+            ("demoted to position 1", Some(1)),
+            ("removed from replica set", None),
+        ] {
+            let state = Arc::new(FakeState {
+                moved_during_restore: Some(moved),
+                ..fake_state(0)
+            });
+            let store = Arc::new(FakeStore::default());
+            let p = StatePersister::new(
+                PersisterConfig {
+                    interval: Duration::from_secs(1),
+                },
+                "user-1".into(),
+                state.clone(),
+                store.clone(),
+                None,
+            );
+            p.persist().await.unwrap();
+            assert_eq!(state.confirmed_position_for_persist(), moved, "{name}");
+            assert!(
+                store.writes.lock().unwrap().is_empty(),
+                "{name}: demoted primary issued a PUT"
+            );
+        }
     }
 }

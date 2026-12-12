@@ -55,6 +55,11 @@ pub enum ReplicateError {
     Message(String),
     #[error("user not found on all replicas")]
     AllReplicasUserNotFound,
+    /// A peer answered `UpdateState` with a non-OK status. Go only logs
+    /// this, so it is not counted as a replication failure, but the part
+    /// was not accepted.
+    #[error("{0}")]
+    Rejected(String),
 }
 
 #[async_trait]
@@ -93,6 +98,7 @@ pub trait StateChannel: Send + Sync {
 
 struct Envelope {
     part: Part,
+    seq: u64,
     ack: Option<oneshot::Sender<()>>,
 }
 
@@ -141,6 +147,10 @@ struct Outbound {
     dirty_generation: AtomicU64,
     dirty_notify: Notify,
     overflowed: AtomicU64,
+    next_seq: AtomicU64,
+    /// Per key, the last sequence number covered by a full-state snapshot
+    /// already sent: queued parts up to it are older and must not follow it.
+    superseded: Mutex<BTreeMap<String, u64>>,
 }
 
 impl Outbound {
@@ -167,10 +177,17 @@ impl Outbound {
         self.enqueue(part);
     }
 
+    fn seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     fn enqueue(&self, part: Part) {
-        if let Err(mpsc::error::TrySendError::Full(envelope)) =
-            self.tx.try_send(Envelope { part, ack: None })
-        {
+        let seq = self.seq();
+        if let Err(mpsc::error::TrySendError::Full(envelope)) = self.tx.try_send(Envelope {
+            part,
+            seq,
+            ack: None,
+        }) {
             self.overflowed.fetch_add(1, Ordering::Relaxed);
             self.mark_dirty(envelope.part.key);
             self.dirty_notify.notify_one();
@@ -217,6 +234,20 @@ impl Outbound {
             .filter(|(_, d)| d.retry_at.is_none_or(|at| at <= now))
             .map(|(key, d)| (key.clone(), d.generation))
             .collect()
+    }
+
+    /// Mark every part of `key` queued so far as covered by the snapshot
+    /// about to be taken.
+    fn supersede_queued(&self, key: &str) {
+        let upto = self.next_seq.load(Ordering::SeqCst);
+        self.superseded.lock().insert(key.to_string(), upto);
+    }
+
+    fn is_superseded(&self, part: &Part, seq: u64) -> bool {
+        self.superseded
+            .lock()
+            .get(&part.key)
+            .is_some_and(|upto| seq <= *upto)
     }
 
     fn next_dirty_retry(&self) -> Option<tokio::time::Instant> {
@@ -428,6 +459,8 @@ impl ReplicatedState {
                 dirty_generation: AtomicU64::new(0),
                 dirty_notify: Notify::new(),
                 overflowed: AtomicU64::new(0),
+                next_seq: AtomicU64::new(0),
+                superseded: Mutex::new(BTreeMap::new()),
             }),
             rx: Mutex::new(Some(rx)),
             shutdown_notify: Arc::new(Notify::new()),
@@ -527,16 +560,18 @@ impl ReplicatedState {
         self.replicator.confirmed_position_for_user(&self.user_id)
     }
 
-    /// Whether the durable snapshot has been read and merged (or confirmed
-    /// absent), so overwriting it cannot lose state.
-    pub fn restore_succeeded(&self) -> bool {
+    /// Whether the initial state was recovered from a peer or from storage
+    /// (including a confirmed absent snapshot), or the stored snapshot was
+    /// merged since. Only then may this replica serve its state to peers or
+    /// overwrite the stored snapshot.
+    pub fn is_restored(&self) -> bool {
         self.restore_succeeded.load(Ordering::SeqCst)
     }
 
-    /// Read and merge the stored snapshot unless that already succeeded.
-    /// Called before the persister's first overwrite.
+    /// Read and merge the stored snapshot unless the state was already
+    /// recovered. Called before the persister's first overwrite.
     pub async fn ensure_restored(&self) -> Result<(), String> {
-        if self.restore_succeeded() {
+        if self.is_restored() {
             return Ok(());
         }
         match self.read_stored_state().await {
@@ -661,6 +696,9 @@ impl ReplicatedState {
             match read {
                 Ok(states) => match self.merge_initial_states(&states) {
                     Ok(()) => {
+                        // Peer state is authoritative: re-merging an older
+                        // stored snapshot would resurrect peer deletions.
+                        self.restore_succeeded.store(true, Ordering::SeqCst);
                         self.metrics
                             .initial_sync_completed
                             .with_label_values(&[SYNC_FROM_REPLICA])
@@ -735,6 +773,7 @@ impl ReplicatedState {
         self.outbound.dirty_notify.notify_one();
         let _ = self.outbound.tx.try_send(Envelope {
             part: Part::default(),
+            seq: 0,
             ack: None,
         });
     }
@@ -760,6 +799,7 @@ impl ReplicatedState {
         let (ack, done) = oneshot::channel();
         let send = self.outbound.tx.send(Envelope {
             part: Part { key, data },
+            seq: self.outbound.seq(),
             ack: Some(ack),
         });
         let sent = tokio::select! {
@@ -788,7 +828,7 @@ impl ReplicatedState {
             _ = ctx.canceled() => None,
             _ = self.shutdown_notify.notified() => None,
         };
-        if matches!(result, Some(Err(_))) {
+        if matches!(result, Some(Err(ref e)) if !matches!(e, ReplicateError::Rejected(_))) {
             self.metrics
                 .replication_failed
                 .with_label_values(&[&part.key])
@@ -807,6 +847,7 @@ impl ReplicatedState {
                 self.outbound.dirty.lock().remove(&key);
                 continue;
             };
+            self.outbound.supersede_queued(&key);
             let delivered = match state.marshal_binary() {
                 Ok(data) => {
                     self.replicate(
@@ -862,8 +903,8 @@ impl ReplicatedState {
                 }
                 continue;
             }
-            if let Some(Envelope { part, ack }) = envelope {
-                if self.replication_factor > 1 {
+            if let Some(Envelope { part, seq, ack }) = envelope {
+                if self.replication_factor > 1 && !self.outbound.is_superseded(&part, seq) {
                     let _ = self.replicate(&ctx, &part).await;
                 }
                 if let Some(ack) = ack {
@@ -884,6 +925,17 @@ impl ReplicatedState {
 
     pub fn service(&self) -> Arc<dyn Service> {
         self.service.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_dirty_for_test(&self, key: &str) {
+        self.outbound.mark_dirty(key.to_string());
+        self.outbound.dirty_notify.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_dirty_for_test(&self, key: &str) -> bool {
+        self.outbound.is_dirty(key)
     }
 }
 

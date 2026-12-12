@@ -368,8 +368,9 @@ impl Alertmanager {
     }
 
     /// Stop and join the dispatch worker, including in-flight group flushes,
-    /// and the state persister. Stopping aborts an in-flight persist, so once
-    /// this returns no PUT of this tenant's state is still running.
+    /// and the state persister. Stopping cancels a persist up to its PUT and
+    /// joins a PUT already issued, so once this returns no PUT of this
+    /// tenant's state is still running.
     pub fn stop_and_wait(&self) {
         self.stop();
         if let Some(worker) = self.dispatch_worker.read().clone() {

@@ -1519,20 +1519,17 @@ async fn test_tenant_state_persister_writes_snapshot_and_stops_with_tenant() {
     );
 }
 
+/// Store whose `set_full_state` runs on a blocking thread, like
+/// `object_store`'s filesystem backend: dropping the future does not stop it.
 #[derive(Default)]
 struct SlowPutStore {
-    inner: MemoryStore,
-    in_flight: std::sync::atomic::AtomicUsize,
-    completed: std::sync::atomic::AtomicUsize,
+    inner: Arc<MemoryStore>,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    completed: Arc<std::sync::atomic::AtomicUsize>,
+    fail_reads: std::sync::atomic::AtomicBool,
 }
 
-struct InFlightGuard<'a>(&'a std::sync::atomic::AtomicUsize);
-
-impl Drop for InFlightGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
+const SLOW_PUT: Duration = Duration::from_millis(1500);
 
 #[async_trait::async_trait]
 impl AlertStore for SlowPutStore {
@@ -1569,6 +1566,11 @@ impl AlertStore for SlowPutStore {
         &self,
         user: &str,
     ) -> Result<FullStateDesc, crate::alertstore::AlertStoreError> {
+        if self.fail_reads.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::alertstore::AlertStoreError::ObjectStore(
+                "bucket unavailable".into(),
+            ));
+        }
         self.inner.get_full_state(user).await
     }
     async fn set_full_state(
@@ -1576,13 +1578,23 @@ impl AlertStore for SlowPutStore {
         user: &str,
         state: &FullStateDesc,
     ) -> Result<(), crate::alertstore::AlertStoreError> {
-        self.in_flight
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let _guard = InFlightGuard(&self.in_flight);
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        self.completed
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.set_full_state(user, state).await
+        use std::sync::atomic::Ordering;
+        let (inner, in_flight, completed) = (
+            self.inner.clone(),
+            self.in_flight.clone(),
+            self.completed.clone(),
+        );
+        let (user, state) = (user.to_string(), state.clone());
+        tokio::task::spawn_blocking(move || {
+            in_flight.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(SLOW_PUT);
+            let result = futures::executor::block_on(inner.set_full_state(&user, &state));
+            completed.fetch_add(1, Ordering::SeqCst);
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            result
+        })
+        .await
+        .map_err(|e| crate::alertstore::AlertStoreError::ObjectStore(e.to_string()))?
     }
     async fn delete_full_state(&self, user: &str) -> Result<(), crate::alertstore::AlertStoreError> {
         self.inner.delete_full_state(user).await
@@ -1590,7 +1602,7 @@ impl AlertStore for SlowPutStore {
 }
 
 #[tokio::test]
-async fn test_removed_tenant_aborts_in_flight_slow_persist() {
+async fn test_removed_tenant_waits_for_already_issued_spawn_blocking_persist() {
     use std::sync::atomic::Ordering;
     let temp = tempfile::tempdir().unwrap();
     let store = Arc::new(SlowPutStore::default());
@@ -1610,31 +1622,264 @@ async fn test_removed_tenant_aborts_in_flight_slow_persist() {
         assert!(std::time::Instant::now() < deadline, "persist PUT never started");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    assert_eq!(store.completed.load(Ordering::SeqCst), 0);
 
     let removing = std::time::Instant::now();
     am.remove_alertmanager("persisted").unwrap();
-    assert!(
-        removing.elapsed() < Duration::from_secs(2),
-        "removal waited {:?} on the slow PUT instead of aborting it",
-        removing.elapsed()
-    );
+    let waited = removing.elapsed();
     assert_eq!(
-        store.in_flight.load(Ordering::SeqCst),
-        0,
-        "stop_and_wait returned while a PUT was still in flight"
+        store.completed.load(Ordering::SeqCst),
+        1,
+        "stop_and_wait returned after {waited:?} while the issued PUT was still running"
     );
+    assert_eq!(store.in_flight.load(Ordering::SeqCst), 0);
+    assert!(waited < SLOW_PUT + Duration::from_secs(2), "{waited:?}");
     assert_eq!(
         persister.service().state(),
         mimir_common::services::State::Terminated
     );
     store.delete_full_state("persisted").await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(SLOW_PUT + Duration::from_millis(300)).await;
     assert_eq!(store.in_flight.load(Ordering::SeqCst), 0);
-    assert_eq!(store.completed.load(Ordering::SeqCst), 0);
+    assert_eq!(store.completed.load(Ordering::SeqCst), 1, "a stopped persister issued a PUT");
     assert!(
         store.get_full_state("persisted").await.is_err(),
-        "an aborted persist recreated deleted state"
+        "a PUT outlived stop_and_wait and recreated deleted state"
     );
+}
+
+fn in_process_pool(
+    peers: BTreeMap<String, Arc<dyn crate::alertmanager_client::AlertmanagerClient>>,
+) -> Arc<dyn crate::alertmanager_client::ClientsPool> {
+    Arc::new(crate::alertmanager_client::AlertmanagerClientsPool::new(
+        Arc::new(move |addr: &str| peers.get(addr).cloned().ok_or_else(|| "unknown replica".into())),
+    ))
+}
+
+fn two_replicas(
+    temp: &std::path::Path,
+    store: Arc<dyn AlertStore>,
+) -> Vec<Arc<MultitenantAlertmanager>> {
+    ["a", "b"]
+        .iter()
+        .map(|name| {
+            let mut c = cfg(temp.join(name).to_str().unwrap());
+            c.replication_factor = 2;
+            Arc::new(MultitenantAlertmanager::new(c, store.clone(), None).unwrap())
+        })
+        .collect()
+}
+
+fn user_config() -> AlertConfigDesc {
+    AlertConfigDesc {
+        user: "user".into(),
+        raw_config: SIMPLE_ONE.into(),
+        templates: vec![],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_failed_restore_replica_rejects_read_state_so_peer_falls_back_to_storage() {
+    use crate::alertmanagerpb::ReadStateStatus;
+    use std::sync::atomic::Ordering;
+    let store = Arc::new(SlowPutStore::default());
+    let (stored, silence_id) = stored_silences_state("user");
+    store.inner.set_full_state("user", &stored).await.unwrap();
+    store.fail_reads.store(true, Ordering::SeqCst);
+    let temp = tempfile::tempdir().unwrap();
+    let replicas = two_replicas(temp.path(), store.clone());
+    let addrs = ["127.0.0.1", "127.0.0.2"];
+    let pool = in_process_pool(
+        replicas
+            .iter()
+            .zip(addrs)
+            .map(|(r, addr)| {
+                (
+                    addr.to_string(),
+                    Arc::new(InProcessClient {
+                        addr: addr.into(),
+                        target: Arc::downgrade(r),
+                    }) as Arc<dyn crate::alertmanager_client::AlertmanagerClient>,
+                )
+            })
+            .collect(),
+    );
+    for (replica, addr) in replicas.iter().zip(addrs) {
+        replica.set_ring(replica_ring(addr));
+        replica.set_clients_pool(pool.clone());
+        replica.set_state(ServiceState::Running);
+    }
+
+    let a = replicas[0].set_config(&user_config()).unwrap();
+    wait_settled(&a).await;
+    let a_state = a.replicated_state().unwrap();
+    assert!(a_state.ready());
+    assert!(!a_state.is_restored(), "neither peer nor storage restore succeeded");
+    let read = replicas[0].read_state(Some("user"));
+    assert_eq!(
+        read.status,
+        ReadStateStatus::ReadError as i32,
+        "a failed-restore replica must not serve its empty state"
+    );
+    assert!(read.state.is_none());
+
+    store.fail_reads.store(false, Ordering::SeqCst);
+    let b = replicas[1].set_config(&user_config()).unwrap();
+    wait_settled(&b).await;
+    assert!(
+        b.silences.get(&silence_id).is_some(),
+        "replica b bootstrapped empty from the failed-restore replica instead of storage"
+    );
+    assert!(b.replicated_state().unwrap().is_restored());
+    assert_eq!(
+        replicas[1].read_state(Some("user")).status,
+        ReadStateStatus::ReadOk as i32
+    );
+    for replica in &replicas {
+        replica.stop();
+    }
+}
+
+/// In-process client answering `UpdateState` with `MERGE_ERROR` while
+/// `reject` is set.
+struct RejectingClient {
+    addr: String,
+    target: std::sync::Weak<MultitenantAlertmanager>,
+    reject: Arc<std::sync::atomic::AtomicBool>,
+    rejected: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl crate::alertmanager_client::AlertmanagerClient for RejectingClient {
+    async fn handle_request(&self, _req: &HttpRequest) -> Result<HttpResponse, String> {
+        Err("not supported".into())
+    }
+    async fn update_state(&self, user: &str, part: &Part) -> Result<UpdateStateResponse, String> {
+        use std::sync::atomic::Ordering;
+        if self.reject.load(Ordering::SeqCst) {
+            if part.key.starts_with("sil:") {
+                self.rejected.fetch_add(1, Ordering::SeqCst);
+            }
+            return Ok(UpdateStateResponse {
+                status: crate::alertmanagerpb::UpdateStateStatus::MergeError as i32,
+                error: "merge failed".into(),
+            });
+        }
+        let target = self.target.upgrade().ok_or("replica gone")?;
+        Ok(target.update_state(Some(user), part))
+    }
+    async fn read_state(
+        &self,
+        user: &str,
+        _req: &crate::alertmanagerpb::ReadStateRequest,
+    ) -> Result<ReadStateResponse, String> {
+        let target = self.target.upgrade().ok_or("replica gone")?;
+        Ok(target.read_state(Some(user)))
+    }
+    fn remote_address(&self) -> &str {
+        &self.addr
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_peer_merge_error_keeps_dirty_key_until_peer_accepts_snapshot() {
+    use std::sync::atomic::Ordering;
+    let store = Arc::new(MemoryStore::default());
+    let temp = tempfile::tempdir().unwrap();
+    let replicas = two_replicas(temp.path(), store);
+    let addrs = ["127.0.0.1", "127.0.0.2"];
+    let reject = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rejected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pool = in_process_pool(
+        [
+            (
+                addrs[0].to_string(),
+                Arc::new(InProcessClient {
+                    addr: addrs[0].into(),
+                    target: Arc::downgrade(&replicas[0]),
+                }) as Arc<dyn crate::alertmanager_client::AlertmanagerClient>,
+            ),
+            (
+                addrs[1].to_string(),
+                Arc::new(RejectingClient {
+                    addr: addrs[1].into(),
+                    target: Arc::downgrade(&replicas[1]),
+                    reject: reject.clone(),
+                    rejected: rejected.clone(),
+                }) as Arc<dyn crate::alertmanager_client::AlertmanagerClient>,
+            ),
+        ]
+        .into(),
+    );
+    for (replica, addr) in replicas.iter().zip(addrs) {
+        replica.set_ring(replica_ring(addr));
+        replica.set_clients_pool(pool.clone());
+        replica.set_state(ServiceState::Running);
+    }
+    let tenants: Vec<_> = replicas
+        .iter()
+        .map(|r| r.set_config(&user_config()).unwrap())
+        .collect();
+    for tenant in &tenants {
+        wait_settled(tenant).await;
+    }
+    let a_state = tenants[0].replicated_state().unwrap();
+
+    reject.store(true, Ordering::SeqCst);
+    let now = chrono::Utc::now();
+    let id = tenants[0]
+        .silences
+        .set(crate::silence::Silence {
+            matchers: vec![crate::silence::Matcher {
+                r#type: crate::silence::MatcherType::Equal as i32,
+                name: "alertname".into(),
+                pattern: "Rejected".into(),
+            }],
+            starts_at: Some(prost_types::Timestamp {
+                seconds: now.timestamp() - 60,
+                nanos: 0,
+            }),
+            ends_at: Some(prost_types::Timestamp {
+                seconds: now.timestamp() + 3600,
+                nanos: 0,
+            }),
+            created_by: "test".into(),
+            comment: "rejected".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    a_state.mark_dirty_for_test("sil:user");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while rejected.load(Ordering::SeqCst) < 3 {
+        assert!(std::time::Instant::now() < deadline, "full-state resend was not retried");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        a_state.is_dirty_for_test("sil:user"),
+        "a MERGE_ERROR snapshot cleared the dirty key"
+    );
+    assert!(tenants[1].silences.get(&id).is_none());
+
+    reject.store(false, Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while a_state.is_dirty_for_test("sil:user") || tenants[1].silences.get(&id).is_none() {
+        assert!(std::time::Instant::now() < deadline, "peer never accepted the snapshot");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        replicas[0].replicate_state_for_user("user", &Part {
+            key: "unknown:user".into(),
+            data: Vec::new(),
+        })
+        .await,
+        Err(ReplicateError::Rejected(
+            "peer 127.0.0.2 rejected state for key unknown:user: MergeError: key not found while merging".into()
+        )),
+        "a non-OK UpdateState status must surface as an error"
+    );
+    for replica in &replicas {
+        replica.stop();
+    }
 }
 
 /// In-process client whose `read_state` is delayed, or never answers.

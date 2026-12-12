@@ -853,7 +853,7 @@ async fn test_persist_after_failed_initial_restore_merges_stored_snapshot_first(
     state.add_state("sil:user-1".into(), silences.clone());
     start(&state).await.unwrap();
     assert!(state.ready());
-    assert!(!state.restore_succeeded(), "the initial GET timed out");
+    assert!(!state.is_restored(), "the initial GET timed out");
     assert_eq!(outcome(&registry, SYNC_FAILED), 1.0);
     let local_id = silences.set(test_silence("Local")).unwrap();
 
@@ -873,16 +873,128 @@ async fn test_persist_after_failed_initial_restore_merges_stored_snapshot_first(
     assert!(persister.persist().await.is_err(), "bucket still down");
     let view = stored(&fake_store);
     assert!(view.get(&stored_id).is_some() && view.get(&local_id).is_none(), "backup was overwritten");
-    assert!(!state.restore_succeeded());
+    assert!(!state.is_restored());
 
     fake_store
         .hang_get
         .store(false, std::sync::atomic::Ordering::SeqCst);
     persister.persist().await.unwrap();
-    assert!(state.restore_succeeded());
+    assert!(state.is_restored());
     assert!(silences.get(&stored_id).is_some(), "stored snapshot merged locally");
     let view = stored(&fake_store);
     assert!(view.get(&stored_id).is_some(), "stored silence must be preserved");
     assert!(view.get(&local_id).is_some(), "local silence must be persisted");
+    stop(&state).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_restart_synced_from_peer_does_not_resurrect_silence_deleted_on_peer() {
+    use crate::silence::{SilenceState, Silences};
+    use crate::state_persister::{PersisterConfig, StatePersister};
+    let registry = prometheus::Registry::new();
+    let older = Silences::new(Duration::ZERO);
+    let id = older.set(test_silence("Deleted")).unwrap();
+    let fake_store = store();
+    fake_store.states.lock().insert(
+        TEST_USER.to_string(),
+        FullStateDesc {
+            state: Some(full_state(vec![part(
+                "sil:user-1",
+                &older.marshal_binary().unwrap(),
+            )])),
+        },
+    );
+    older.expire(&id).unwrap();
+    older.gc().unwrap();
+    assert!(older.get(&id).is_none(), "retention 0 drops the deleted silence");
+    let fake_replicator = replicator();
+    fake_replicator.read.lock().res = vec![full_state(vec![part(
+        "sil:user-1",
+        &older.marshal_binary().unwrap(),
+    )])];
+
+    let state = new_state(TEST_USER, 2, fake_replicator, fake_store.clone(), &registry);
+    let silences = Arc::new(Silences::new(Duration::ZERO));
+    state.add_state("sil:user-1".into(), silences.clone());
+    start(&state).await.unwrap();
+    assert_eq!(outcome(&registry, SYNC_FROM_REPLICA), 1.0);
+    assert!(state.is_restored(), "a peer restore is a successful recovery");
+
+    let persister = StatePersister::new(
+        PersisterConfig {
+            interval: Duration::from_secs(3600),
+        },
+        TEST_USER.into(),
+        state.clone(),
+        fake_store.clone(),
+        None,
+    );
+    persister.persist().await.unwrap();
+    assert!(silences.get(&id).is_none(), "stale bucket snapshot was re-merged");
+    let desc = fake_store.states.lock().get(TEST_USER).cloned().unwrap();
+    let stored = silences_in(&desc.state.unwrap().parts[0].data);
+    assert_eq!(stored.count_state(SilenceState::Active), 0, "deleted silence was persisted live");
+    stop(&state).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_queued_create_is_not_delivered_after_dirty_deletion_snapshot() {
+    use crate::silence::{SilenceState, Silences};
+    let registry = prometheus::Registry::new();
+    let fake_replicator = replicator();
+    *fake_replicator.block_replication.lock() = true;
+    let state = new_state(TEST_USER, 3, fake_replicator.clone(), store(), &registry);
+    let silences = Arc::new(Silences::new(Duration::ZERO));
+    let channel = state.add_state("sil:user-1".into(), silences.clone());
+    silences.set_broadcast(Arc::new(move |b: &[u8]| channel.broadcast(b.to_vec())));
+    state.set_peer_send_timeout(Duration::from_millis(200));
+    start(&state).await.unwrap();
+
+    state.broadcast("nfl:user-1".into(), b"stalled".to_vec());
+    wait_for("the loop to be stuck on a stalled peer", || {
+        !fake_replicator.sent.lock().is_empty()
+    })
+    .await;
+    let id = silences.set(test_silence("Resurrected")).unwrap();
+    let create = fake_replicator.sent.lock().len();
+    for _ in 0..OUTBOUND_QUEUE_CAPACITY {
+        state.broadcast("sil:user-1".into(), b"filler".to_vec());
+    }
+    assert!(state.outbound.is_dirty("sil:user-1"), "the queue must overflow");
+    silences.expire(&id).unwrap();
+    silences.gc().unwrap();
+    assert!(silences.get(&id).is_none(), "retention 0 drops the deleted silence");
+    *fake_replicator.block_replication.lock() = false;
+
+    let snapshot = part("sil:user-1", &silences.marshal_binary().unwrap());
+    wait_for("the deletion snapshot to be delivered", || {
+        fake_replicator.delivered.lock().contains(&snapshot)
+    })
+    .await;
+    wait_for("the key to be clean", || !state.outbound.is_dirty("sil:user-1")).await;
+    state.broadcast("nfl:user-1".into(), b"marker".to_vec());
+    wait_for("the queue to drain", || {
+        fake_replicator
+            .delivered
+            .lock()
+            .contains(&part("nfl:user-1", b"marker"))
+    })
+    .await;
+    assert_eq!(create, 1, "only the stalled part was sent before the create was queued");
+    let peer = Silences::new(Duration::ZERO);
+    for delivered in fake_replicator.delivered.lock().iter() {
+        if delivered.key == "sil:user-1" && delivered.data != b"filler" {
+            peer.merge(&delivered.data).unwrap();
+        }
+    }
+    assert_eq!(peer.count_state(SilenceState::Active), 0, "peer must end unmuted");
+    assert!(
+        !fake_replicator
+            .delivered
+            .lock()
+            .iter()
+            .any(|p| p.data == b"filler"),
+        "parts queued before the snapshot must be discarded"
+    );
     stop(&state).await.unwrap();
 }
