@@ -91,35 +91,62 @@ impl ReceiverFirewallPolicy {
     }
 }
 
-#[derive(Clone)]
-pub struct FirewallResolver {
-    provider: FirewallPolicyProvider,
-}
+/// Host lookup used by [`FirewallResolver`]; injectable for tests.
+pub type HostLookup = Arc<
+    dyn Fn(
+            String,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::io::Result<Vec<SocketAddr>>> + Send>,
+        > + Send
+        + Sync,
+>;
 
-impl FirewallResolver {
-    pub fn new(provider: FirewallPolicyProvider) -> Self {
-        Self { provider }
-    }
-}
-
-impl reqwest::dns::Resolve for FirewallResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_ascii_lowercase();
-        let policy = (self.provider)();
+fn system_lookup() -> HostLookup {
+    Arc::new(|host: String| {
         Box::pin(async move {
-            let resolved: std::io::Result<Vec<_>> = if tokio::runtime::Handle::try_current().is_ok() {
+            if tokio::runtime::Handle::try_current().is_ok() {
                 tokio::net::lookup_host((host.as_str(), 0))
                     .await
                     .map(|addrs| addrs.collect())
             } else {
-                let host = host.clone();
                 tokio::task::spawn_blocking(move || {
                     std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 0))
                         .map(|addrs| addrs.collect())
                 })
                 .await
                 .map_err(|e| std::io::Error::other(e.to_string()))?
-            };
+            }
+        })
+    })
+}
+
+#[derive(Clone)]
+pub struct FirewallResolver {
+    provider: FirewallPolicyProvider,
+    lookup: HostLookup,
+}
+
+impl FirewallResolver {
+    pub fn new(provider: FirewallPolicyProvider) -> Self {
+        Self::with_lookup(provider, system_lookup())
+    }
+
+    pub fn with_lookup(provider: FirewallPolicyProvider, lookup: HostLookup) -> Self {
+        Self { provider, lookup }
+    }
+}
+
+impl reqwest::dns::Resolve for FirewallResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_ascii_lowercase();
+        let provider = self.provider.clone();
+        let lookup = self.lookup.clone();
+        Box::pin(async move {
+            let resolved = lookup(host.clone()).await;
+            // Go checks the live policy in the dialer's Control hook, i.e.
+            // when the socket is dialed: read it after the lookup so a
+            // policy tightened while DNS was in flight still applies.
+            let policy = provider();
             let addrs = resolved
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
                 .into_iter()
@@ -152,7 +179,11 @@ impl FirewallClient {
     }
 
     pub fn with_provider(provider: FirewallPolicyProvider) -> Result<Self> {
-        let resolver = Arc::new(FirewallResolver::new(provider.clone()));
+        Self::with_resolver(provider.clone(), FirewallResolver::new(provider))
+    }
+
+    pub fn with_resolver(provider: FirewallPolicyProvider, resolver: FirewallResolver) -> Result<Self> {
+        let resolver = Arc::new(resolver);
         let redirect_provider = provider.clone();
         let client = reqwest::Client::builder()
             .dns_resolver(resolver)
@@ -412,5 +443,53 @@ mod tests {
             assert!(blocked.contains(BLOCKED_ADDRESS_ERROR), "{url}: {blocked}");
         }
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn policy_tightened_during_dns_lookup_blocks_the_new_socket() {
+        use reqwest::dns::Resolve as _;
+        let live = Arc::new(parking_lot::RwLock::new(ReceiverFirewallPolicy::default()));
+        let source = live.clone();
+        let provider: FirewallPolicyProvider = Arc::new(move || source.read().clone());
+        let (looking_up_tx, looking_up_rx) = tokio::sync::oneshot::channel::<()>();
+        let (tightened_tx, tightened_rx) = tokio::sync::oneshot::channel::<()>();
+        let gate = Arc::new(parking_lot::Mutex::new(Some((looking_up_tx, tightened_rx))));
+        let lookup: HostLookup = Arc::new(move |_host: String| {
+            let gate = gate.lock().take();
+            Box::pin(async move {
+                if let Some((looking_up, tightened)) = gate {
+                    let _ = looking_up.send(());
+                    let _ = tightened.await;
+                }
+                Ok(vec!["93.184.216.34:0".parse().unwrap()])
+            })
+        });
+        let resolver = FirewallResolver::with_lookup(provider, lookup);
+        let resolving = resolver.resolve("receiver.example.com".parse().unwrap());
+        let resolve = tokio::spawn(resolving);
+        looking_up_rx.await.unwrap();
+        *live.write() = ReceiverFirewallPolicy {
+            block_cidr_networks: vec!["93.184.216.0/24".into()],
+            block_private_addresses: false,
+        };
+        tightened_tx.send(()).unwrap();
+        let err = match resolve.await.unwrap() {
+            Ok(addrs) => panic!("resolved {:?} despite tightened policy", addrs.collect::<Vec<_>>()),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains(BLOCKED_ADDRESS_ERROR), "{err}");
+
+        let allowed = resolver
+            .resolve("receiver.example.com".parse().unwrap())
+            .await
+            .map(|addrs| addrs.collect::<Vec<_>>());
+        assert!(allowed.is_err(), "policy stays tightened for later dials");
+        *live.write() = ReceiverFirewallPolicy::default();
+        let addrs: Vec<_> = resolver
+            .resolve("receiver.example.com".parse().unwrap())
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(addrs, vec!["93.184.216.34:0".parse::<SocketAddr>().unwrap()]);
     }
 }

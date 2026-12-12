@@ -663,6 +663,8 @@ pub struct DispatchWorker {
     main: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
     done: parking_lot::Mutex<bool>,
     done_cv: parking_lot::Condvar,
+    started_at: parking_lot::Mutex<Option<std::time::Instant>>,
+    finished_at: parking_lot::Mutex<Option<std::time::Instant>>,
 }
 impl DispatchWorker {
     #[allow(clippy::too_many_arguments)]
@@ -697,6 +699,8 @@ impl DispatchWorker {
             main: parking_lot::Mutex::new(None),
             done: parking_lot::Mutex::new(false),
             done_cv: parking_lot::Condvar::new(),
+            started_at: parking_lot::Mutex::new(None),
+            finished_at: parking_lot::Mutex::new(None),
         }
     }
 
@@ -721,7 +725,18 @@ impl DispatchWorker {
             return;
         }
         let this = self.clone();
+        *self.started_at.lock() = Some(std::time::Instant::now());
         *main = Some(handle.spawn(async move { this.run().await }));
+    }
+
+    /// When the dispatch loop was spawned.
+    pub fn started_at(&self) -> Option<std::time::Instant> {
+        *self.started_at.lock()
+    }
+
+    /// When the dispatch loop and every in-flight flush it drained finished.
+    pub fn finished_at(&self) -> Option<std::time::Instant> {
+        *self.finished_at.lock()
     }
 
     pub fn is_running(&self) -> bool {
@@ -805,6 +820,7 @@ impl DispatchWorker {
             self.tick().await;
         }
         self.drain_in_flight(true).await;
+        *self.finished_at.lock() = Some(std::time::Instant::now());
         self.mark_done();
     }
 

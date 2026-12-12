@@ -133,6 +133,16 @@ func w0Time(in w0ProtoInput, key string) time.Time {
 	return time.Unix(0, w0Field(in, key).int()).UTC()
 }
 
+// w0OptTime builds a nullable gogoproto stdtime field: nil when the field is
+// omitted, so omitted and Unix-epoch timestamps stay distinguishable.
+func w0OptTime(in w0ProtoInput, key string) *time.Time {
+	if in.Fields[key].Int == nil {
+		return nil
+	}
+	t := time.Unix(0, w0Field(in, key).int()).UTC()
+	return &t
+}
+
 func w0IsGoogleMessage(msg any) bool {
 	switch msg.(type) {
 	case *alertspb.AlertConfigDesc, *alertspb.TemplateDesc, *alertspb.FullStateDesc,
@@ -742,6 +752,23 @@ func buildW0Message(in w0ProtoInput) (proto.Message, error) {
 			Function:           functions.FUNCTION_RATE,
 			AbsentLabels:       []mimirpb.LabelAdapter{{Name: "__name__", Value: "up"}},
 			ExpressionPosition: corepb.PositionRange{Start: 1, End: 2},
+		}, nil
+	case "streamingpromqlpb.core.VectorSelectorDetails":
+		return &corepb.VectorSelectorDetails{
+			Matchers:               []corepb.LabelMatcher{{Type: 0, Name: "__name__", Value: "up"}},
+			Timestamp:              w0OptTime(in, "timestamp"),
+			Offset:                 w0Duration(in, "offset"),
+			ExpressionPosition:     corepb.PositionRange{Start: 1, End: 2},
+			ReturnSampleTimestamps: w0Field(in, "return_sample_timestamps").boolean(),
+		}, nil
+	case "streamingpromqlpb.core.MatrixSelectorDetails":
+		return &corepb.MatrixSelectorDetails{
+			Matchers:           []corepb.LabelMatcher{{Type: 0, Name: "__name__", Value: "up"}},
+			Timestamp:          w0OptTime(in, "timestamp"),
+			Offset:             w0Duration(in, "offset"),
+			Range:              w0Duration(in, "range"),
+			ExpressionPosition: corepb.PositionRange{Start: 3, End: 9},
+			Anchored:           w0Field(in, "anchored").boolean(),
 		}, nil
 	case "streamingpromqlpb.types.EncodedQueryTimeRange":
 		return &types.EncodedQueryTimeRange{

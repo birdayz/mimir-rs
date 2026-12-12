@@ -45,6 +45,7 @@ struct ReadStateResult {
 #[derive(Default)]
 struct FakeReplicator {
     results: Mutex<BTreeMap<String, Part>>,
+    sent: Mutex<Vec<Part>>,
     read: Mutex<ReadStateResult>,
     block_replication: Mutex<bool>,
 }
@@ -59,6 +60,7 @@ impl Replicator for FakeReplicator {
         self.results
             .lock()
             .insert(user_id.to_string(), part.clone());
+        self.sent.lock().push(part.clone());
         if *self.block_replication.lock() {
             std::future::pending::<()>().await;
         }
@@ -79,6 +81,9 @@ impl Replicator for FakeReplicator {
             std::future::pending::<()>().await;
         }
         match read.err {
+            Some(err) if err == AllReplicasUserNotFound.to_string() => {
+                Err(ReplicateError::AllReplicasUserNotFound)
+            }
             Some(err) => Err(ReplicateError::Message(err)),
             None => Ok(read.res),
         }
@@ -385,7 +390,6 @@ async fn test_state_replication_settle() {
             )]),
             results: BTreeMap::from([merge("key1", b"Datum1")]),
             fetch_replica_state_failed_total: 1,
-            ..Default::default()
         },
         Case {
             name: "when reading from replicas and from storage fails, still become ready.",
@@ -435,7 +439,7 @@ async fn test_state_replication_settle() {
         let key2_state = Arc::new(FakeState::default());
         state.add_state("key1".into(), key1_state.clone());
         state.add_state("key2".into(), key2_state.clone());
-        state.settle_read_timeout = Duration::from_millis(50);
+        state.set_settle_read_timeout(Duration::from_millis(50));
         assert!(!state.ready());
         start(&state).await.unwrap();
         assert!(state.ready(), "{}", case.name);
@@ -467,7 +471,8 @@ async fn test_state_replication_settle() {
 // Upstream: pkg/alertmanager/state_replication_test.go::TestStateReplication_GetFullState
 #[test]
 fn test_state_replication_get_full_state() {
-    let cases: Vec<(&str, BTreeMap<String, Vec<u8>>, Vec<Part>)> = vec![
+    type Case = (&'static str, BTreeMap<String, Vec<u8>>, Vec<Part>);
+    let cases: Vec<Case> = vec![
         ("no keys", BTreeMap::new(), vec![]),
         (
             "zero length data",
@@ -521,10 +526,7 @@ async fn test_state_replication_keeps_running_after_broadcast_with_rf1() {
         &registry,
     );
     start(&state).await.unwrap();
-    state
-        .tx
-        .send(part("nflog", b"OK"))
-        .expect("replication loop should consume messages");
+    state.send_part(part("nflog", b"OK"));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     while state.state() != ServiceState::Running {
         assert!(tokio::time::Instant::now() < deadline);
@@ -555,9 +557,9 @@ async fn test_state_replication_broadcast_does_not_block_after_shutdown() {
     let second = state.clone();
     let channel_for_task = channel.clone();
     tokio::spawn(async move {
-        first.broadcast_for_test("nflog".into(), b"slow-message".to_vec());
+        first.broadcast("nflog".into(), b"slow-message".to_vec());
         let _ = blocked_tx.send(());
-        second.broadcast_for_test("nflog".into(), b"blocked-until-shutdown".to_vec());
+        second.broadcast("nflog".into(), b"blocked-until-shutdown".to_vec());
         let _ = done_tx.send(());
         drop(channel_for_task);
     });
@@ -571,4 +573,151 @@ async fn test_state_replication_broadcast_does_not_block_after_shutdown() {
         .await
         .expect("broadcast blocked after state shutdown")
         .unwrap();
+}
+
+async fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !cond() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+#[tokio::test]
+async fn test_state_replication_stalled_peer_falls_back_to_storage() {
+    let registry = prometheus::Registry::new();
+    let fake_replicator = replicator();
+    fake_replicator.read.lock().blocking = true;
+    let fake_store = store();
+    fake_store.states.lock().insert(
+        TEST_USER.to_string(),
+        FullStateDesc {
+            state: Some(full_state(vec![part("key1", b"from-storage")])),
+        },
+    );
+    let state = new_state(TEST_USER, 3, fake_replicator, fake_store, &registry);
+    let key1 = Arc::new(FakeState::default());
+    state.add_state("key1".into(), key1.clone());
+    state.set_settle_read_timeout(Duration::from_millis(100));
+    tokio::time::timeout(Duration::from_secs(5), start(&state))
+        .await
+        .expect("a stalled peer must not block initial sync past settle_read_timeout")
+        .unwrap();
+    assert!(state.ready());
+    assert_eq!(key1.merges.lock().as_slice(), &[b"from-storage".to_vec()]);
+    assert_eq!(outcome(&registry, SYNC_FROM_STORAGE), 1.0);
+    assert_eq!(
+        metric_value(&registry, "alertmanager_state_fetch_replica_state_failed_total"),
+        1.0
+    );
+    stop(&state).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_state_replication_replays_local_writes_made_before_settle() {
+    let registry = prometheus::Registry::new();
+    let fake_replicator = replicator();
+    fake_replicator.read.lock().blocking = true;
+    let state = new_state(TEST_USER, 3, fake_replicator.clone(), store(), &registry);
+    let channel = state.add_state("sil:user-1".into(), Arc::new(FakeState::default()));
+    state.set_settle_read_timeout(Duration::from_millis(200));
+    let starting = state.clone();
+    let started = tokio::spawn(async move { start(&starting).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!state.ready(), "write must happen while still settling");
+    channel.broadcast(b"acknowledged-silence".to_vec());
+    started.await.unwrap().unwrap();
+    assert!(state.ready());
+    wait_for("pre-settle write to reach peers", || {
+        fake_replicator
+            .sent
+            .lock()
+            .contains(&part("sil:user-1", b"acknowledged-silence"))
+    })
+    .await;
+    stop(&state).await.unwrap();
+}
+
+struct EchoState {
+    channel: std::sync::OnceLock<Arc<dyn StateChannel>>,
+}
+
+impl ClusterState for EchoState {
+    fn marshal_binary(&self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+    fn merge(&self, data: &[u8]) -> Result<(), String> {
+        if let Some(channel) = self.channel.get() {
+            channel.broadcast(data.to_vec());
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_state_replication_initial_merge_is_not_rebroadcast() {
+    let registry = prometheus::Registry::new();
+    let fake_replicator = replicator();
+    fake_replicator.read.lock().res = vec![full_state(vec![part("echo", b"from-peer")])];
+    let state = new_state(TEST_USER, 3, fake_replicator.clone(), store(), &registry);
+    let echo = Arc::new(EchoState {
+        channel: std::sync::OnceLock::new(),
+    });
+    let channel = state.add_state("echo".into(), echo.clone());
+    let _ = echo.channel.set(channel.clone());
+    start(&state).await.unwrap();
+    channel.broadcast(b"local".to_vec());
+    wait_for("local write", || {
+        fake_replicator.sent.lock().contains(&part("echo", b"local"))
+    })
+    .await;
+    assert!(!fake_replicator
+        .sent
+        .lock()
+        .contains(&part("echo", b"from-peer")));
+    stop(&state).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_state_replication_outbound_queue_is_bounded_and_overflow_resends_full_state() {
+    let registry = prometheus::Registry::new();
+    let fake_replicator = replicator();
+    *fake_replicator.block_replication.lock() = true;
+    let state = new_state(TEST_USER, 3, fake_replicator.clone(), store(), &registry);
+    let channel = state.add_state(
+        "nfl:user-1".into(),
+        Arc::new(FakeState {
+            binary: b"FULL".to_vec(),
+            ..Default::default()
+        }),
+    );
+    state.set_peer_send_timeout(Duration::from_millis(20));
+    start(&state).await.unwrap();
+    channel.broadcast(b"stalled".to_vec());
+    wait_for("the loop to be stuck on a stalled peer", || {
+        !fake_replicator.sent.lock().is_empty()
+    })
+    .await;
+    for i in 0..3 * OUTBOUND_QUEUE_CAPACITY {
+        channel.broadcast(i.to_string().into_bytes());
+    }
+    assert!(
+        state.overflowed_parts() >= OUTBOUND_QUEUE_CAPACITY as u64,
+        "overflowed {}",
+        state.overflowed_parts()
+    );
+    assert!(state.outbound.tx.capacity() <= OUTBOUND_QUEUE_CAPACITY);
+    *fake_replicator.block_replication.lock() = false;
+    wait_for("full-state resend of the overflowed key", || {
+        fake_replicator.sent.lock().contains(&part("nfl:user-1", b"FULL"))
+    })
+    .await;
+    let failed: f64 = registry
+        .gather()
+        .iter()
+        .filter(|family| family.get_name() == "alertmanager_state_replication_failed_total")
+        .flat_map(|family| family.get_metric().iter().map(|m| m.get_counter().get_value()))
+        .sum();
+    assert!(failed >= 1.0, "stalled send must time out");
+    stop(&state).await.unwrap();
 }

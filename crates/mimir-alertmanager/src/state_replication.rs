@@ -2,8 +2,9 @@
 //!
 //! Ported from github.com/grafana/mimir/pkg/alertmanager/state_replication.go
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -21,6 +22,11 @@ use crate::alertstore::AlertStore;
 use crate::clusterpb::{FullState, Part};
 
 pub const DEFAULT_SETTLE_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Capacity of the outbound partial-state queue and of the pre-settle replay
+/// buffer. Overflowing keys are resent as one full-state part instead.
+pub const OUTBOUND_QUEUE_CAPACITY: usize = 1024;
+/// Go `AlertmanagerClient.RemoteTimeout` default, applied per replicated part.
+pub const DEFAULT_PEER_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 pub const SYNC_FROM_REPLICA: &str = "from-replica";
 pub const SYNC_FROM_STORAGE: &str = "from-storage";
 pub const SYNC_USER_NOT_FOUND: &str = "user-not-found";
@@ -73,28 +79,109 @@ struct Envelope {
     ack: Option<oneshot::Sender<()>>,
 }
 
-pub struct StateChannelHandle {
-    tx: mpsc::UnboundedSender<Envelope>,
-    key: String,
-    ready: Arc<AtomicBool>,
+thread_local! {
+    static MERGING_INITIAL_STATE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Broadcasts caused by merging the initial peer/storage state are not
+/// re-gossiped (Go `broadcast` ignores them while not Ready).
+struct InitialMergeGuard;
+
+impl InitialMergeGuard {
+    fn enter() -> Self {
+        MERGING_INITIAL_STATE.with(|m| m.set(true));
+        Self
+    }
+}
+
+impl Drop for InitialMergeGuard {
+    fn drop(&mut self) {
+        MERGING_INITIAL_STATE.with(|m| m.set(false));
+    }
+}
+
+/// Bounded outbound path shared by the replicated state and its channels.
+/// Local writes made before the initial sync settles are buffered and
+/// replayed once Ready; any part that does not fit is not dropped but marks
+/// its key dirty, and the replication loop then sends that key's full state.
+struct Outbound {
+    tx: mpsc::Sender<Envelope>,
     replication_factor: usize,
-    shutdown: Arc<AtomicBool>,
+    ready: AtomicBool,
+    shutdown: AtomicBool,
+    pending: Mutex<VecDeque<Part>>,
+    dirty: Mutex<BTreeSet<String>>,
+    dirty_notify: Notify,
+    overflowed: AtomicU64,
+}
+
+impl Outbound {
+    fn broadcast(&self, part: Part) {
+        if self.shutdown.load(Ordering::SeqCst)
+            || self.replication_factor <= 1
+            || MERGING_INITIAL_STATE.with(Cell::get)
+        {
+            return;
+        }
+        let mut pending = self.pending.lock();
+        if !self.ready.load(Ordering::SeqCst) {
+            if self.dirty.lock().contains(&part.key) {
+                return;
+            }
+            if pending.len() >= OUTBOUND_QUEUE_CAPACITY {
+                self.mark_dirty_locked(&mut pending, part.key);
+                return;
+            }
+            pending.push_back(part);
+            return;
+        }
+        drop(pending);
+        self.enqueue(part);
+    }
+
+    fn enqueue(&self, part: Part) {
+        if let Err(mpsc::error::TrySendError::Full(envelope)) =
+            self.tx.try_send(Envelope { part, ack: None })
+        {
+            self.overflowed.fetch_add(1, Ordering::Relaxed);
+            self.dirty.lock().insert(envelope.part.key);
+            self.dirty_notify.notify_one();
+        }
+    }
+
+    fn mark_dirty_locked(&self, pending: &mut VecDeque<Part>, key: String) {
+        self.overflowed.fetch_add(1, Ordering::Relaxed);
+        pending.retain(|p| p.key != key);
+        self.dirty.lock().insert(key);
+    }
+
+    /// Flip to Ready and replay, in order, every write buffered while settling.
+    fn mark_ready(&self) {
+        let mut pending = self.pending.lock();
+        self.ready.store(true, Ordering::SeqCst);
+        for part in pending.drain(..) {
+            self.enqueue(part);
+        }
+        if !self.dirty.lock().is_empty() {
+            self.dirty_notify.notify_one();
+        }
+    }
+
+    fn take_dirty(&self) -> BTreeSet<String> {
+        std::mem::take(&mut *self.dirty.lock())
+    }
+}
+
+pub struct StateChannelHandle {
+    outbound: Arc<Outbound>,
+    key: String,
 }
 
 impl StateChannel for StateChannelHandle {
     fn broadcast(&self, data: Vec<u8>) {
-        if !self.ready.load(Ordering::SeqCst)
-            || self.shutdown.load(Ordering::SeqCst)
-            || self.replication_factor <= 1
-        {
-            return;
-        }
-        let _ = self.tx.send(Envelope {
-            part: Part {
-                key: self.key.clone(),
-                data,
-            },
-            ack: None,
+        self.outbound.broadcast(Part {
+            key: self.key.clone(),
+            data,
         });
     }
 }
@@ -212,13 +299,12 @@ pub struct ReplicatedState {
     replication_factor: usize,
     replicator: Arc<dyn Replicator>,
     store: Arc<dyn AlertStore>,
-    pub settle_read_timeout: Duration,
+    settle_read_timeout: AtomicU64,
+    peer_send_timeout: AtomicU64,
     store_read_timeout: Duration,
     states: Mutex<BTreeMap<String, Arc<dyn ClusterState>>>,
-    tx: mpsc::UnboundedSender<Envelope>,
-    rx: Mutex<Option<mpsc::UnboundedReceiver<Envelope>>>,
-    ready: Arc<AtomicBool>,
-    shutdown: Arc<AtomicBool>,
+    outbound: Arc<Outbound>,
+    rx: Mutex<Option<mpsc::Receiver<Envelope>>>,
     shutdown_notify: Arc<Notify>,
     metrics: Metrics,
     runtime: Arc<Runtime>,
@@ -234,7 +320,7 @@ impl ReplicatedState {
         read_timeout: Duration,
         registry: Option<&prometheus::Registry>,
     ) -> Arc<Self> {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(OUTBOUND_QUEUE_CAPACITY);
         let keys = vec!["nflog".to_string(), "silences".to_string()];
         let metrics = Metrics::new(registry, &user_id, &keys);
         let runtime = Arc::new(Runtime {
@@ -246,13 +332,21 @@ impl ReplicatedState {
             replication_factor,
             replicator,
             store,
-            settle_read_timeout: DEFAULT_SETTLE_READ_TIMEOUT,
+            settle_read_timeout: AtomicU64::new(duration_nanos(DEFAULT_SETTLE_READ_TIMEOUT)),
+            peer_send_timeout: AtomicU64::new(duration_nanos(DEFAULT_PEER_SEND_TIMEOUT)),
             store_read_timeout: read_timeout,
             states: Mutex::new(BTreeMap::new()),
-            tx,
+            outbound: Arc::new(Outbound {
+                tx,
+                replication_factor,
+                ready: AtomicBool::new(false),
+                shutdown: AtomicBool::new(false),
+                pending: Mutex::new(VecDeque::new()),
+                dirty: Mutex::new(BTreeSet::new()),
+                dirty_notify: Notify::new(),
+                overflowed: AtomicU64::new(0),
+            }),
             rx: Mutex::new(Some(rx)),
-            ready: Arc::new(AtomicBool::new(false)),
-            shutdown: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
             metrics,
             runtime,
@@ -305,16 +399,39 @@ impl ReplicatedState {
         self.metrics.replication.with_label_values(&[&key]);
         self.metrics.replication_failed.with_label_values(&[&key]);
         Arc::new(StateChannelHandle {
-            tx: self.tx.clone(),
+            outbound: self.outbound.clone(),
             key,
-            ready: self.ready.clone(),
-            replication_factor: self.replication_factor,
-            shutdown: self.shutdown.clone(),
         })
     }
 
     pub fn ready(&self) -> bool {
-        self.ready.load(Ordering::SeqCst)
+        self.outbound.ready.load(Ordering::SeqCst)
+    }
+
+    /// Go `settleReadTimeout`: bound on reading the initial state from peers.
+    pub fn settle_read_timeout(&self) -> Duration {
+        Duration::from_nanos(self.settle_read_timeout.load(Ordering::SeqCst))
+    }
+
+    pub fn set_settle_read_timeout(&self, timeout: Duration) {
+        self.settle_read_timeout
+            .store(duration_nanos(timeout), Ordering::SeqCst);
+    }
+
+    /// Bound on replicating one part to the peers.
+    pub fn peer_send_timeout(&self) -> Duration {
+        Duration::from_nanos(self.peer_send_timeout.load(Ordering::SeqCst))
+    }
+
+    pub fn set_peer_send_timeout(&self, timeout: Duration) {
+        self.peer_send_timeout
+            .store(duration_nanos(timeout), Ordering::SeqCst);
+    }
+
+    /// Parts that did not fit the bounded queue and were coalesced into a
+    /// full-state resend of their key.
+    pub fn overflowed_parts(&self) -> u64 {
+        self.outbound.overflowed.load(Ordering::Relaxed)
     }
 
     pub fn position(&self) -> usize {
@@ -393,15 +510,23 @@ impl ReplicatedState {
         self.metrics.initial_sync_total.inc();
         if self.replication_factor > 1 {
             self.metrics.fetch_replica.inc();
-            let read = self.read_replica_state().await;
+            let read = match tokio::time::timeout(
+                self.settle_read_timeout(),
+                self.read_replica_state(),
+            )
+            .await
+            {
+                Ok(read) => read,
+                Err(_) => Err(ReplicateError::Message("context deadline exceeded".into())),
+            };
             match read {
-                Ok(states) => match self.merge_full_states(&states) {
+                Ok(states) => match self.merge_initial_states(&states) {
                     Ok(()) => {
                         self.metrics
                             .initial_sync_completed
                             .with_label_values(&[SYNC_FROM_REPLICA])
                             .inc();
-                        self.ready.store(true, Ordering::SeqCst);
+                        self.outbound.mark_ready();
                         return Ok(());
                     }
                     Err(_) => {
@@ -439,12 +564,12 @@ impl ReplicatedState {
             }
             Ok(desc) => {
                 if let Some(state) = desc.state {
-                    if self.merge_full_states(&[state]).is_ok() {
+                    if self.merge_initial_states(&[state]).is_ok() {
                         self.metrics
                             .initial_sync_completed
                             .with_label_values(&[SYNC_FROM_STORAGE])
                             .inc();
-                        self.ready.store(true, Ordering::SeqCst);
+                        self.outbound.mark_ready();
                         return Ok(());
                     }
                 }
@@ -460,53 +585,103 @@ impl ReplicatedState {
                     .inc();
             }
         }
-        self.ready.store(true, Ordering::SeqCst);
+        self.outbound.mark_ready();
         Ok(())
     }
 
+    fn merge_initial_states(&self, full_states: &[FullState]) -> Result<(), String> {
+        let _guard = InitialMergeGuard::enter();
+        self.merge_full_states(full_states)
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.outbound.shutdown.load(Ordering::SeqCst)
+    }
+
     fn initiate_shutdown(&self) {
-        if self.shutdown.swap(true, Ordering::SeqCst) {
+        if self.outbound.shutdown.swap(true, Ordering::SeqCst) {
             return;
         }
         self.shutdown_notify.notify_waiters();
-        let _ = self.tx.send(Envelope {
+        self.outbound.dirty_notify.notify_one();
+        let _ = self.outbound.tx.try_send(Envelope {
             part: Part::default(),
             ack: None,
         });
     }
 
+    /// Go `state.broadcast`, except that writes made before the initial
+    /// sync settles are replayed once Ready instead of being dropped.
     pub fn broadcast(&self, key: String, data: Vec<u8>) {
-        if !self.ready() || self.shutdown.load(Ordering::SeqCst) || self.replication_factor <= 1 {
-            return;
-        }
-        let _ = self.tx.send(Envelope {
-            part: Part { key, data },
-            ack: None,
-        });
+        self.outbound.broadcast(Part { key, data });
     }
 
     /// Sends directly to the replication loop, bypassing broadcast's RF guard.
     pub fn send_part(&self, part: Part) {
-        if self.shutdown.load(Ordering::SeqCst) {
+        if self.is_shutdown() {
             return;
         }
-        let _ = self.tx.send(Envelope { part, ack: None });
+        self.outbound.enqueue(part);
     }
 
     pub async fn broadcast_and_wait(&self, key: String, data: Vec<u8>) {
-        if !self.ready() || self.shutdown.load(Ordering::SeqCst) || self.replication_factor <= 1 {
+        if !self.ready() || self.is_shutdown() || self.replication_factor <= 1 {
             return;
         }
         let (ack, done) = oneshot::channel();
-        if self
-            .tx
-            .send(Envelope {
-                part: Part { key, data },
-                ack: Some(ack),
-            })
-            .is_ok()
-        {
+        let send = self.outbound.tx.send(Envelope {
+            part: Part { key, data },
+            ack: Some(ack),
+        });
+        let sent = tokio::select! {
+            sent = send => sent.is_ok(),
+            _ = self.shutdown_notify.notified() => false,
+        };
+        if sent {
             let _ = done.await;
+        }
+    }
+
+    async fn replicate(&self, ctx: &ServiceContext, part: &Part) {
+        self.metrics
+            .replication
+            .with_label_values(&[&part.key])
+            .inc();
+        let replicate = tokio::time::timeout(
+            self.peer_send_timeout(),
+            self.replicator.replicate_state_for_user(&self.user_id, part),
+        );
+        let result = tokio::select! {
+            result = replicate => Some(result.unwrap_or_else(|_| {
+                Err(ReplicateError::Message("context deadline exceeded".into()))
+            })),
+            _ = ctx.canceled() => None,
+            _ = self.shutdown_notify.notified() => None,
+        };
+        if matches!(result, Some(Err(_))) {
+            self.metrics
+                .replication_failed
+                .with_label_values(&[&part.key])
+                .inc();
+        }
+    }
+
+    /// Resend the full state of every key whose partial updates overflowed.
+    async fn replicate_dirty(&self, ctx: &ServiceContext) {
+        for key in self.outbound.take_dirty() {
+            let state = self.states.lock().get(&key).cloned();
+            let Some(state) = state else { continue };
+            let Ok(data) = state.marshal_binary() else {
+                self.metrics
+                    .replication_failed
+                    .with_label_values(&[&key])
+                    .inc();
+                continue;
+            };
+            self.replicate(ctx, &Part { key, data }).await;
+            if self.is_shutdown() || ctx.is_canceled() {
+                return;
+            }
         }
     }
 
@@ -520,39 +695,27 @@ impl ReplicatedState {
                 biased;
                 _ = ctx.canceled() => break,
                 envelope = rx.recv() => match envelope {
-                    Some(envelope) => envelope,
+                    Some(envelope) => Some(envelope),
                     None => break,
                 },
+                _ = self.outbound.dirty_notify.notified() => None,
             };
-            if self.shutdown.load(Ordering::SeqCst) {
-                if let Some(ack) = envelope.ack {
+            if self.is_shutdown() {
+                if let Some(ack) = envelope.and_then(|e| e.ack) {
                     let _ = ack.send(());
                 }
                 continue;
             }
-            let Envelope { part, ack } = envelope;
-            if self.replication_factor > 1 {
-                self.metrics
-                    .replication
-                    .with_label_values(&[&part.key])
-                    .inc();
-                let replicate = self
-                    .replicator
-                    .replicate_state_for_user(&self.user_id, &part);
-                let result = tokio::select! {
-                    result = replicate => Some(result),
-                    _ = ctx.canceled() => None,
-                    _ = self.shutdown_notify.notified() => None,
-                };
-                if matches!(result, Some(Err(_))) {
-                    self.metrics
-                        .replication_failed
-                        .with_label_values(&[&part.key])
-                        .inc();
+            if let Some(Envelope { part, ack }) = envelope {
+                if self.replication_factor > 1 {
+                    self.replicate(&ctx, &part).await;
+                }
+                if let Some(ack) = ack {
+                    let _ = ack.send(());
                 }
             }
-            if let Some(ack) = ack {
-                let _ = ack.send(());
+            if self.replication_factor > 1 {
+                self.replicate_dirty(&ctx).await;
             }
         }
         self.initiate_shutdown();
@@ -615,6 +778,20 @@ impl Service for ReplicatedState {
     }
 }
 
+#[async_trait]
+impl crate::state_persister::PersistableState for ReplicatedState {
+    fn position(&self) -> usize {
+        ReplicatedState::position(self)
+    }
+    async fn get_full_state(&self) -> Result<FullState, String> {
+        ReplicatedState::get_full_state(self)
+    }
+    /// Go `WaitReady`: `AwaitRunning` on the replication service.
+    async fn wait_ready(&self, ctx: ServiceContext) -> Result<(), ServiceError> {
+        self.service.await_running_ctx(ctx).await
+    }
+}
+
 impl crate::dispatch::ClusterPeer for ReplicatedState {
     fn position(&self) -> usize {
         ReplicatedState::position(self)
@@ -625,3 +802,10 @@ impl crate::dispatch::ClusterPeer for ReplicatedState {
 }
 
 pub type State = ReplicatedState;
+
+fn duration_nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests;

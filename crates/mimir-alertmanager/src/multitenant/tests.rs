@@ -1409,3 +1409,106 @@ async fn test_multitenant_alertmanager_serves_api_and_delivers_webhook() {
     assert_eq!(body["commonAnnotations"]["summary"], "delivered");
     am.stop();
 }
+
+#[test]
+fn test_concurrent_first_requests_start_exactly_one_tenant() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let am = Arc::new(am(temp.path().to_str().unwrap(), store));
+    let desc = AlertConfigDesc {
+        user: "racy".into(),
+        raw_config: SIMPLE_ONE.into(),
+        templates: vec![],
+    };
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let am = am.clone();
+            let desc = desc.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                am.set_config(&desc).unwrap()
+            })
+        })
+        .collect();
+    let started: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let published = am.get("racy").unwrap();
+    for tenant in &started {
+        assert!(
+            Arc::ptr_eq(tenant, &published),
+            "a concurrent first request started a second, orphaned Alertmanager"
+        );
+        assert!(!tenant.is_stopped());
+    }
+    assert_eq!(am.users(), vec!["racy".to_string()]);
+    am.stop();
+    assert!(published.is_stopped());
+}
+
+#[test]
+fn test_no_tenant_starts_once_service_is_stopping() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let am = am(temp.path().to_str().unwrap(), store);
+    am.start().unwrap();
+    am.stop();
+    let err = match am.set_config(&AlertConfigDesc {
+        user: "late".into(),
+        raw_config: SIMPLE_ONE.into(),
+        templates: vec![],
+    }) {
+        Ok(_) => panic!("a tenant was started after shutdown began"),
+        Err(err) => err,
+    };
+    assert_eq!(err, ERR_SERVICE_STOPPING);
+    assert!(am.get("late").is_none());
+    assert!(am.users().is_empty());
+}
+
+#[tokio::test]
+async fn test_tenant_state_persister_writes_snapshot_and_stops_with_tenant() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let mut config = cfg(temp.path().to_str().unwrap());
+    config.persist_interval = Duration::from_millis(50);
+    let am = MultitenantAlertmanager::new(config, store.clone(), None).unwrap();
+    let tenant = am
+        .set_config(&AlertConfigDesc {
+            user: "persisted".into(),
+            raw_config: SIMPLE_ONE.into(),
+            templates: vec![],
+        })
+        .unwrap();
+    let persister = tenant.state_persister().expect("persister wired with the tenant");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let snapshot = loop {
+        if let Ok(desc) = store.get_full_state("persisted").await {
+            break desc;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "state was never persisted");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let mut keys: Vec<_> = snapshot
+        .state
+        .expect("full state")
+        .parts
+        .into_iter()
+        .map(|p| p.key)
+        .collect();
+    keys.sort();
+    assert_eq!(keys, vec!["nfl:persisted".to_string(), "sil:persisted".to_string()]);
+    assert_eq!(persister.service().state(), mimir_common::services::State::Running);
+
+    am.remove_alertmanager("persisted").unwrap();
+    assert!(matches!(
+        persister.service().state(),
+        mimir_common::services::State::Terminated | mimir_common::services::State::Failed
+    ));
+    store.delete_full_state("persisted").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        store.get_full_state("persisted").await.is_err(),
+        "a stopped persister kept writing"
+    );
+}

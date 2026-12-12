@@ -546,8 +546,8 @@ pub mod core {
     pub struct VectorSelectorDetails {
         #[prost(message, repeated, tag = "1")]
         pub matchers: Vec<crate::streamingpromqlpb::core::LabelMatcher>,
-        #[prost(message, required, tag = "2")]
-        pub timestamp: crate::well_known::GoTimestamp,
+        #[prost(message, optional, tag = "2")]
+        pub timestamp: Option<crate::well_known::GoTimestamp>,
         #[prost(message, required, tag = "3")]
         pub offset: crate::well_known::GoDuration,
         #[prost(message, required, tag = "4")]
@@ -568,8 +568,8 @@ pub mod core {
     pub struct MatrixSelectorDetails {
         #[prost(message, repeated, tag = "1")]
         pub matchers: Vec<crate::streamingpromqlpb::core::LabelMatcher>,
-        #[prost(message, required, tag = "2")]
-        pub timestamp: crate::well_known::GoTimestamp,
+        #[prost(message, optional, tag = "2")]
+        pub timestamp: Option<crate::well_known::GoTimestamp>,
         #[prost(message, required, tag = "3")]
         pub offset: crate::well_known::GoDuration,
         #[prost(message, required, tag = "4")]

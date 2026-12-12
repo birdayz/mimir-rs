@@ -230,7 +230,10 @@ pub struct MultitenantAlertmanager {
     ring_check_errors: Mutex<u64>,
     tenants_discovered: Mutex<usize>,
     tenants_owned: Mutex<usize>,
+    tenants_mu: Mutex<()>,
 }
+
+pub const ERR_SERVICE_STOPPING: &str = "alertmanager service is stopping";
 
 impl MultitenantAlertmanager {
     pub fn new(
@@ -258,6 +261,7 @@ impl MultitenantAlertmanager {
             ring_check_errors: Mutex::new(0),
             tenants_discovered: Mutex::new(0),
             tenants_owned: Mutex::new(0),
+            tenants_mu: Mutex::new(()),
         })
     }
 
@@ -268,10 +272,13 @@ impl MultitenantAlertmanager {
     }
 
     pub fn stop(&self) {
-        self.set_state(ServiceState::Stopping);
-        let tenants: Vec<_> = std::mem::take(&mut *self.alertmanagers.write())
-            .into_values()
-            .collect();
+        let tenants: Vec<_> = {
+            let _tenants = self.tenants_mu.lock();
+            self.set_state(ServiceState::Stopping);
+            std::mem::take(&mut *self.alertmanagers.write())
+                .into_values()
+                .collect()
+        };
         for am in &tenants {
             am.stop();
         }
@@ -416,6 +423,7 @@ impl MultitenantAlertmanager {
     }
 
     pub fn remove_alertmanager(&self, user: &str) -> Option<Arc<Alertmanager>> {
+        let _tenants = self.tenants_mu.lock();
         self.configs.write().remove(user);
         let removed = self.alertmanagers.write().remove(user);
         if let Some(am) = &removed {
@@ -585,7 +593,18 @@ impl MultitenantAlertmanager {
         }
     }
 
+    /// Go `setConfig`, run under `alertmanagersMtx`: creating, initialising
+    /// and publishing a tenant is serialised, so concurrent first requests
+    /// for one tenant start exactly one Alertmanager, and no tenant is
+    /// started once the service is stopping.
     pub fn set_config(&self, cfg: &AlertConfigDesc) -> Result<Arc<Alertmanager>, String> {
+        let _tenants = self.tenants_mu.lock();
+        if matches!(
+            self.state(),
+            ServiceState::Stopping | ServiceState::Terminated | ServiceState::Failed
+        ) {
+            return Err(ERR_SERVICE_STOPPING.into());
+        }
         crate::alertmanager_template::load_templates(&cfg.templates)?;
         let mut raw = cfg.raw_config.clone();
         let parsed = if raw.is_empty() {
@@ -660,10 +679,21 @@ impl MultitenantAlertmanager {
             None,
         );
         new_am.enable_state_replication(state, self.cfg.peer_timeout);
-        std::fs::create_dir_all(self.get_tenant_directory(&cfg.user))
-            .map_err(|e| format!("failed to create per-tenant directory: {e}"))?;
+        if let Err(e) = new_am.enable_state_persister(
+            crate::state_persister::PersisterConfig {
+                interval: self.cfg.persist_interval,
+            },
+            self.store.clone(),
+        ) {
+            new_am.stop_and_wait();
+            return Err(format!("failed to start state persister service: {e}"));
+        }
+        if let Err(e) = std::fs::create_dir_all(self.get_tenant_directory(&cfg.user)) {
+            new_am.stop_and_wait();
+            return Err(format!("failed to create per-tenant directory: {e}"));
+        }
         if let Err(e) = new_am.apply_config_with_templates(&parsed, &raw, templates) {
-            new_am.stop();
+            new_am.stop_and_wait();
             return Err(format!(
                 "unable to apply initial config for user {}: {e}",
                 cfg.user
@@ -1290,10 +1320,13 @@ impl Replicator for MultitenantReplicator {
                     .get_client_for(&peer.addr)
                     .await
                     .map_err(ReplicateError::Message)?;
-                client
-                    .update_state(user_id, part)
-                    .await
-                    .map_err(ReplicateError::Message)?;
+                tokio::time::timeout(
+                    crate::state_replication::DEFAULT_PEER_SEND_TIMEOUT,
+                    client.update_state(user_id, part),
+                )
+                .await
+                .map_err(|_| ReplicateError::Message("context deadline exceeded".into()))?
+                .map_err(ReplicateError::Message)?;
                 Ok::<_, ReplicateError>(())
             }
         });

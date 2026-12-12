@@ -1332,6 +1332,81 @@ fn w0_streamingpromqlpb_wire_parity() {
 }
 
 #[test]
+fn w0_streamingpromqlpb_selector_timestamp_presence_parity() {
+    use streamingpromqlpb::core::{
+        LabelMatcher, MatrixSelectorDetails, PositionRange, VectorSelectorDetails,
+    };
+    let matchers = vec![LabelMatcher {
+        r#type: 0,
+        name: "__name__".into(),
+        value: "up".into(),
+    }];
+    let cases = [
+        (None, None),
+        (Some(0i64), Some(GoTimestamp::UNIX_EPOCH)),
+        (
+            Some(1_234_000_000i64),
+            Some(GoTimestamp::from_unix_seconds(1, 234_000_000)),
+        ),
+    ];
+    for (nanos, timestamp) in cases {
+        let with_timestamp = |mut fields: serde_json::Value| {
+            if let Some(nanos) = nanos {
+                fields["timestamp"] = serde_json::json!({"int": nanos});
+            }
+            fields
+        };
+
+        let vector = VectorSelectorDetails {
+            matchers: matchers.clone(),
+            timestamp,
+            offset: GoDuration(5_000_000_000),
+            expression_position: PositionRange { start: 1, end: 2 },
+            return_sample_timestamps: true,
+            ..Default::default()
+        };
+        let response = invoke(&serde_json::json!({
+            "message": "streamingpromqlpb.core.VectorSelectorDetails",
+            "fields": with_timestamp(serde_json::json!({
+                "offset": {"int": 5_000_000_000i64},
+                "return_sample_timestamps": {"bool": true}
+            })),
+        }));
+        let go_built = b64_decode(&response.marshal_b64);
+        assert_eq!(go_built, vector.encode_to_vec(), "vector selector {nanos:?}");
+        let decoded = VectorSelectorDetails::decode(go_built.as_slice()).unwrap();
+        assert_eq!(decoded.timestamp, timestamp, "vector selector {nanos:?}");
+        check("streamingpromqlpb.core.VectorSelectorDetails", &vector);
+
+        let matrix = MatrixSelectorDetails {
+            matchers: matchers.clone(),
+            timestamp,
+            offset: GoDuration(5_000_000_000),
+            range: GoDuration(60_000_000_000),
+            expression_position: PositionRange { start: 3, end: 9 },
+            anchored: true,
+            ..Default::default()
+        };
+        let response = invoke(&serde_json::json!({
+            "message": "streamingpromqlpb.core.MatrixSelectorDetails",
+            "fields": with_timestamp(serde_json::json!({
+                "offset": {"int": 5_000_000_000i64},
+                "range": {"int": 60_000_000_000i64},
+                "anchored": {"bool": true}
+            })),
+        }));
+        let go_built = b64_decode(&response.marshal_b64);
+        assert_eq!(go_built, matrix.encode_to_vec(), "matrix selector {nanos:?}");
+        let decoded = MatrixSelectorDetails::decode(go_built.as_slice()).unwrap();
+        assert_eq!(decoded.timestamp, timestamp, "matrix selector {nanos:?}");
+        check("streamingpromqlpb.core.MatrixSelectorDetails", &matrix);
+    }
+    let omitted = VectorSelectorDetails::default();
+    assert_eq!(omitted.timestamp, None);
+    assert!(!omitted.encode_to_vec().starts_with(&[0x12]));
+}
+
+#[test]
 fn w0_usagetrackerpb_wire_parity() {
     check(
         "usagetrackerpb.TrackSeriesBatchRequest",

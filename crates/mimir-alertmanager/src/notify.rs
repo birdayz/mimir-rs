@@ -1725,8 +1725,22 @@ async fn sns_credentials_from_profile(
     loop {
         let (name, current) = chain.last().cloned().unwrap_or_default();
         let source = current.get("source_profile").cloned().unwrap_or_default();
-        if source.is_empty() || source == name {
+        if source.is_empty() {
             break;
+        }
+        if source == name {
+            // AWS SDK `setFromIniSections`: the self-linked instance only
+            // contributes static keys; without them it is a cycle, never a
+            // fall-through to container/instance metadata.
+            let has_keys = ["aws_access_key_id", "aws_secret_access_key"]
+                .iter()
+                .all(|k| current.get(*k).is_some_and(|v| !v.is_empty()));
+            if has_keys {
+                break;
+            }
+            return Err(NotifyError::Failed(format!(
+                "failed to resolve source_profile chain for profile {profile}: profile {source} names itself as source_profile without static credentials (cycle)"
+            )));
         }
         if chain.len() > SNS_MAX_SOURCE_PROFILE_DEPTH || chain.iter().any(|(n, _)| *n == source) {
             return Err(NotifyError::Failed(format!(
@@ -2397,8 +2411,16 @@ where
 {
     let mut code = None;
     let mut lines = Vec::new();
+    let mut total = 0usize;
     loop {
         while let Some(end) = rd.iter().position(|b| *b == b'\n') {
+            if end > SMTP_MAX_REPLY_LINE {
+                return Err(smtp_reply_too_long("line"));
+            }
+            total += end + 1;
+            if total > SMTP_MAX_REPLY_BYTES {
+                return Err(smtp_reply_too_long("multi-line reply"));
+            }
             let mut line: Vec<u8> = rd.drain(..=end).collect();
             line.pop();
             if line.last() == Some(&b'\r') {
@@ -2435,6 +2457,9 @@ where
                 });
             }
         }
+        if rd.len() > SMTP_MAX_REPLY_LINE {
+            return Err(smtp_reply_too_long("line"));
+        }
         let mut chunk = [0u8; 4096];
         let n = stream
             .read(&mut chunk)
@@ -2449,15 +2474,33 @@ where
     }
 }
 
-fn smtp_check_reply(reply: SmtpReply) -> Result<String> {
-    if reply.code >= 400 {
-        Err(NotifyError::Recoverable(format!("SMTP: {}", reply.raw())))
-    } else {
+/// Longest single SMTP reply line accepted from a smarthost.
+pub const SMTP_MAX_REPLY_LINE: usize = 8 << 10;
+/// Largest complete (multi-line) SMTP reply accepted from a smarthost.
+pub const SMTP_MAX_REPLY_BYTES: usize = 64 << 10;
+/// QUIT after an accepted message is cleanup only; never wait on it long.
+const SMTP_QUIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn smtp_reply_too_long(what: &str) -> NotifyError {
+    NotifyError::Recoverable(format!("SMTP: response {what} too long"))
+}
+
+/// Go `textproto.Reader.ReadResponse(expectCode)`: a 3-digit `expect` must
+/// match exactly, a 2-digit one matches its prefix (`25` accepts 250/251).
+fn smtp_expect(reply: SmtpReply, expect: u16) -> Result<String> {
+    let matches = match expect {
+        100..=999 => reply.code == expect,
+        10..=99 => reply.code / 10 == expect,
+        _ => reply.code / 100 == expect,
+    };
+    if matches {
         Ok(reply.raw())
+    } else {
+        Err(NotifyError::Recoverable(format!("SMTP: {}", reply.raw())))
     }
 }
 
-async fn smtp_cmd<S>(stream: &mut S, rd: &mut Vec<u8>, cmd: &str) -> Result<String>
+async fn smtp_cmd<S>(stream: &mut S, rd: &mut Vec<u8>, cmd: &str, expect: u16) -> Result<String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -2466,7 +2509,7 @@ where
         .write_all(format!("{cmd}\r\n").as_bytes())
         .await
         .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
-    smtp_check_reply(smtp_read_reply(stream, rd).await?)
+    smtp_expect(smtp_read_reply(stream, rd).await?, expect)
 }
 
 /// Go `textproto.DotWriter`: bare LF becomes CRLF (an existing CRLF is kept
@@ -2565,7 +2608,7 @@ where
             config.smarthost
         )));
     }
-    smtp_cmd(stream, rd, "STARTTLS").await?;
+    smtp_cmd(stream, rd, "STARTTLS", 220).await?;
     // Never let plaintext pipelined after the STARTTLS reply be read as if
     // it came over TLS.
     rd.clear();
@@ -2594,7 +2637,7 @@ async fn smtp_send_authenticated<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    smtp_cmd(stream, rd, &format!("EHLO {hello}")).await?;
+    smtp_cmd(stream, rd, &format!("EHLO {hello}"), 250).await?;
     if !config.auth_username.is_empty() {
         let local = matches!(config.smarthost.host.as_str(), "localhost" | "127.0.0.1" | "::1");
         if !encrypted && !local {
@@ -2609,20 +2652,23 @@ where
             stream,
             rd,
             &format!("AUTH PLAIN {}", base64_encode(auth.as_bytes())),
+            235,
         )
         .await?;
     }
-    smtp_cmd(stream, rd, &format!("MAIL FROM:<{from}>")).await?;
+    smtp_cmd(stream, rd, &format!("MAIL FROM:<{from}>"), 250).await?;
     for addr in to.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        smtp_cmd(stream, rd, &format!("RCPT TO:<{addr}>")).await?;
+        smtp_cmd(stream, rd, &format!("RCPT TO:<{addr}>"), 25).await?;
     }
-    smtp_cmd(stream, rd, "DATA").await?;
+    smtp_cmd(stream, rd, "DATA", 354).await?;
     stream
         .write_all(&smtp_dot_encode(message.as_bytes()))
         .await
         .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
-    smtp_check_reply(smtp_read_reply(stream, rd).await?)?;
-    smtp_cmd(stream, rd, "QUIT").await?;
+    smtp_expect(smtp_read_reply(stream, rd).await?, 250)?;
+    // The message is accepted: a failing QUIT must not make RetryStage
+    // resend it (Alertmanager only logs a failed `Quit`).
+    let _ = tokio::time::timeout(SMTP_QUIT_TIMEOUT, smtp_cmd(stream, rd, "QUIT", 221)).await;
     Ok(false)
 }
 
@@ -2672,7 +2718,7 @@ impl Notifier for Email {
             let mut tls = connector.connect(server_name, stream).await.map_err(|e| {
                 NotifyError::Recoverable(format!("establish TLS connection to server: {e}"))
             })?;
-            smtp_check_reply(smtp_read_reply(&mut tls, &mut rd).await?)?;
+            smtp_expect(smtp_read_reply(&mut tls, &mut rd).await?, 220)?;
             return smtp_send_authenticated(
                 &mut tls,
                 &mut rd,
@@ -2685,8 +2731,8 @@ impl Notifier for Email {
             )
             .await;
         }
-        smtp_check_reply(smtp_read_reply(&mut stream, &mut rd).await?)?;
-        let ehlo = smtp_cmd(&mut stream, &mut rd, &format!("EHLO {hello}")).await?;
+        smtp_expect(smtp_read_reply(&mut stream, &mut rd).await?, 220)?;
+        let ehlo = smtp_cmd(&mut stream, &mut rd, &format!("EHLO {hello}"), 250).await?;
         if require_tls {
             let mut tls = smtp_starttls(&mut stream, &mut rd, &self.config, &ehlo).await?;
             let mut tls_rd = Vec::new();
@@ -3697,6 +3743,302 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("failed to get shared config profile, missing"));
         assert_eq!(metadata_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn sns_self_linked_source_profile_is_a_cycle_not_a_metadata_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_file = dir.path().join("config");
+        std::fs::write(
+            &config_file,
+            "[profile selfish]\nrole_arn = arn:aws:iam::123:role/selfish\nsource_profile = selfish\n",
+        )
+        .unwrap();
+        let creds_file = dir.path().join("credentials");
+        std::fs::write(&creds_file, "").unwrap();
+        let metadata_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = metadata_hits.clone();
+        let metadata = axum::Router::new().fallback(move || {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                r#"{"AccessKeyId":"metadata-ak","SecretAccessKey":"metadata-sk","Token":"t"}"#
+            }
+        });
+        let metadata_addr = serve(metadata).await;
+        let (sts, mut sts_rx) = sts_server();
+        let sts_addr = serve(sts).await;
+        let _env = env_guard_owned(vec![
+            ("AWS_SHARED_CREDENTIALS_FILE", creds_file.to_str().unwrap().into()),
+            ("AWS_CONFIG_FILE", config_file.to_str().unwrap().into()),
+            ("AWS_ENDPOINT_URL_STS", format!("http://{sts_addr}/")),
+            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", format!("http://{metadata_addr}/creds")),
+            ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", String::new()),
+            ("AWS_EC2_METADATA_SERVICE_ENDPOINT", format!("http://{metadata_addr}")),
+            ("AWS_EC2_METADATA_DISABLED", String::new()),
+            ("HOME", dir.path().to_str().unwrap().into()),
+            ("AWS_REGION", "us-east-1".into()),
+            ("AWS_ACCESS_KEY_ID", String::new()),
+            ("AWS_SECRET_ACCESS_KEY", String::new()),
+            ("AWS_SESSION_TOKEN", String::new()),
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", String::new()),
+            ("AWS_ROLE_ARN", String::new()),
+        ]);
+        let config = SnsCredentialsConfig {
+            access_key: String::new(),
+            secret_key: String::new(),
+            profile: "selfish".into(),
+            role_arn: String::new(),
+            external_id: String::new(),
+            region: String::new(),
+        };
+        let err = sns_credentials(&config, &ReceiverClient::new())
+            .await
+            .unwrap_err();
+        assert!(!err.recoverable());
+        assert!(err.to_string().contains("cycle"), "{err}");
+        assert!(err.to_string().contains("selfish"), "{err}");
+        assert_eq!(
+            metadata_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "self-linked source_profile fell through to ECS/IMDS"
+        );
+        assert!(sts_rx.try_recv().is_err(), "no role may be assumed");
+
+        std::fs::write(
+            &creds_file,
+            "[selfish]\naws_access_key_id = self-ak\naws_secret_access_key = self-sk\n",
+        )
+        .unwrap();
+        let creds = sns_credentials(&config, &ReceiverClient::new()).await.unwrap();
+        assert_eq!(creds.access_key, "role-ak");
+        let (auth, body) = tokio::time::timeout(std::time::Duration::from_secs(1), sts_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(auth.contains("Credential=self-ak/"), "{auth}");
+        assert!(body.contains("RoleArn=arn%3Aaws%3Aiam%3A%3A123%3Arole%2Fselfish"));
+        assert_eq!(metadata_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Minimal smarthost: `reply` maps each command line to its response
+    /// (`None` closes the connection); `data_reply` answers the message body.
+    async fn scripted_smtp(
+        greeting: &'static [u8],
+        reply: fn(&str) -> Option<&'static [u8]>,
+        data_reply: &'static [u8],
+    ) -> (std::net::SocketAddr, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            if socket.write_all(greeting).await.is_err() {
+                return;
+            }
+            let mut pending = Vec::new();
+            let mut in_data = false;
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                pending.extend_from_slice(&buf[..n]);
+                loop {
+                    if in_data {
+                        let Some(end) = pending.windows(5).position(|w| w == b"\r\n.\r\n") else {
+                            break;
+                        };
+                        pending.drain(..end + 5);
+                        in_data = false;
+                        let _ = tx.send("<body>".into());
+                        if socket.write_all(data_reply).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    let Some(end) = pending.windows(2).position(|w| w == b"\r\n") else {
+                        break;
+                    };
+                    let line = String::from_utf8_lossy(&pending[..end]).to_string();
+                    pending.drain(..end + 2);
+                    let _ = tx.send(line.clone());
+                    let Some(response) = reply(&line) else {
+                        return;
+                    };
+                    if line == "DATA" && response.starts_with(b"354") {
+                        in_data = true;
+                    }
+                    if socket.write_all(response).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        (addr, rx)
+    }
+
+    fn smtp_config(addr: std::net::SocketAddr) -> EmailConfig {
+        EmailConfig {
+            to: "to@example.com".into(),
+            from: "from@example.com".into(),
+            smarthost: crate::config::HostPort {
+                host: "127.0.0.1".into(),
+                port: addr.port().to_string(),
+            },
+            require_tls: Some(false),
+            ..Default::default()
+        }
+    }
+
+    fn standard_reply(line: &str) -> Option<&'static [u8]> {
+        Some(match line {
+            l if l.starts_with("EHLO") => b"250-localhost\r\n250 AUTH PLAIN\r\n",
+            "DATA" => b"354 go ahead\r\n",
+            "QUIT" => b"221 bye\r\n",
+            l if l.starts_with("AUTH") => b"235 2.7.0 Authentication successful\r\n",
+            _ => b"250 OK\r\n",
+        })
+    }
+
+    async fn drain_commands(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> Vec<String> {
+        let mut seen = Vec::new();
+        while let Ok(Some(line)) =
+            tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await
+        {
+            seen.push(line);
+        }
+        seen
+    }
+
+    #[tokio::test]
+    async fn smtp_reply_reader_caps_line_and_total_reply_size() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let endless = vec![b'2'; 4096];
+            while server.write_all(&endless).await.is_ok() {}
+        });
+        let err = smtp_read_reply(&mut client, &mut Vec::new()).await.unwrap_err();
+        assert!(err.to_string().contains("line too long"), "{err}");
+
+        let (mut client, mut server) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let line = format!("250-{}\r\n", "x".repeat(1000));
+            while server.write_all(line.as_bytes()).await.is_ok() {}
+        });
+        let err = smtp_read_reply(&mut client, &mut Vec::new()).await.unwrap_err();
+        assert!(err.to_string().contains("multi-line reply too long"), "{err}");
+
+        let (mut client, mut server) = tokio::io::duplex(1 << 16);
+        let max_line = format!("250 {}\r\n", "y".repeat(SMTP_MAX_REPLY_LINE - 5));
+        server.write_all(max_line.as_bytes()).await.unwrap();
+        let reply = smtp_read_reply(&mut client, &mut Vec::new()).await.unwrap();
+        assert_eq!(reply.code, 250);
+    }
+
+    #[tokio::test]
+    async fn smtp_requires_the_exact_reply_code_per_command() {
+        let (addr, mut rx) =
+            scripted_smtp(b"220 localhost\r\n", standard_reply, b"354 still waiting\r\n").await;
+        let err = Email::new(smtp_config(addr))
+            .notify(&NotifyContext::new("group", "email"), &[alert("A")])
+            .await
+            .unwrap_err();
+        assert!(err.recoverable());
+        assert!(err.to_string().contains("354 still waiting"), "{err}");
+        assert!(!drain_commands(&mut rx).await.contains(&"QUIT".to_string()));
+
+        let (addr, mut rx) = scripted_smtp(
+            b"220 localhost\r\n",
+            |line| if line == "DATA" { Some(b"250 OK\r\n") } else { standard_reply(line) },
+            b"250 queued\r\n",
+        )
+        .await;
+        let err = Email::new(smtp_config(addr))
+            .notify(&NotifyContext::new("group", "email"), &[alert("A")])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("250 OK"), "{err}");
+        assert!(!drain_commands(&mut rx).await.contains(&"<body>".to_string()));
+
+        let (addr, _rx) = scripted_smtp(b"250 not a greeting\r\n", standard_reply, b"250 queued\r\n").await;
+        let err = Email::new(smtp_config(addr))
+            .notify(&NotifyContext::new("group", "email"), &[alert("A")])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not a greeting"), "{err}");
+
+        let (addr, mut rx) = scripted_smtp(
+            b"220 localhost\r\n",
+            |line| if line.starts_with("AUTH") { Some(b"250 OK\r\n") } else { standard_reply(line) },
+            b"250 queued\r\n",
+        )
+        .await;
+        let mut config = smtp_config(addr);
+        config.auth_username = "user".into();
+        config.auth_password = crate::config::Secret("pw".into());
+        let err = Email::new(config)
+            .notify(&NotifyContext::new("group", "email"), &[alert("A")])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("250 OK"), "{err}");
+        assert!(!drain_commands(&mut rx).await.iter().any(|l| l.starts_with("MAIL")));
+
+        let (addr, mut rx) = scripted_smtp(
+            b"220 localhost\r\n",
+            |line| if line.starts_with("RCPT") { Some(b"251 forwarded\r\n") } else { standard_reply(line) },
+            b"250 queued\r\n",
+        )
+        .await;
+        let retry = Email::new(smtp_config(addr))
+            .notify(&NotifyContext::new("group", "email"), &[alert("A")])
+            .await
+            .unwrap();
+        assert!(!retry);
+        assert!(drain_commands(&mut rx).await.contains(&"<body>".to_string()));
+    }
+
+    #[tokio::test]
+    async fn smtp_quit_failure_after_accepted_data_is_not_an_error() {
+        for quit in [None, Some(&b"554 no thanks\r\n"[..])] {
+            let (addr, mut rx) = match quit {
+                None => {
+                    scripted_smtp(
+                        b"220 localhost\r\n",
+                        |line| if line == "QUIT" { None } else { standard_reply(line) },
+                        b"250 queued as 1\r\n",
+                    )
+                    .await
+                }
+                Some(_) => {
+                    scripted_smtp(
+                        b"220 localhost\r\n",
+                        |line| {
+                            if line == "QUIT" {
+                                Some(b"554 no thanks\r\n")
+                            } else {
+                                standard_reply(line)
+                            }
+                        },
+                        b"250 queued as 1\r\n",
+                    )
+                    .await
+                }
+            };
+            let retry = Email::new(smtp_config(addr))
+                .notify(&NotifyContext::new("group", "email"), &[alert("A")])
+                .await
+                .expect("an accepted message must not be reported as failed");
+            assert!(!retry, "an accepted message must not be retried");
+            let seen = drain_commands(&mut rx).await;
+            assert!(seen.contains(&"<body>".to_string()), "{seen:?}");
+            assert_eq!(seen.last().map(String::as_str), Some("QUIT"), "{seen:?}");
+        }
     }
 
     #[tokio::test]

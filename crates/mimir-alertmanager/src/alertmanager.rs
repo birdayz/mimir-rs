@@ -67,10 +67,15 @@ pub struct Alertmanager {
     pub receiver_firewall: parking_lot::RwLock<Option<FirewallPolicyProvider>>,
     runtime: parking_lot::Mutex<Option<Arc<crate::dispatch::ServiceRuntime>>>,
     state: parking_lot::RwLock<Option<Arc<crate::state_replication::ReplicatedState>>>,
+    persister: parking_lot::RwLock<Option<Arc<crate::state_persister::StatePersister>>>,
     peer_timeout: parking_lot::RwLock<Duration>,
+    reload_mu: parking_lot::Mutex<()>,
     stop_mu: parking_lot::Mutex<()>,
     stopped: AtomicBool,
 }
+
+/// Upper bound on joining the state persister when a tenant stops.
+const PERSISTER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Alertmanager {
     pub fn new(config: Config) -> Self {
@@ -104,7 +109,9 @@ impl Alertmanager {
             receiver_firewall: parking_lot::RwLock::new(None),
             runtime: parking_lot::Mutex::new(None),
             state: parking_lot::RwLock::new(None),
+            persister: parking_lot::RwLock::new(None),
             peer_timeout: parking_lot::RwLock::new(Duration::ZERO),
+            reload_mu: parking_lot::Mutex::new(()),
             stop_mu: parking_lot::Mutex::new(()),
             stopped: AtomicBool::new(false),
         }
@@ -184,6 +191,44 @@ impl Alertmanager {
         self.state.read().clone()
     }
 
+    /// Go `newStatePersister` + `persister.StartAsync`: periodically write
+    /// the replicated silences/nflog snapshot to storage. Requires state
+    /// replication to be enabled; stopped and joined with the tenant.
+    pub fn enable_state_persister(
+        &self,
+        cfg: crate::state_persister::PersisterConfig,
+        store: Arc<dyn crate::alertstore::AlertStore>,
+    ) -> Result<(), String> {
+        let state = self
+            .replicated_state()
+            .ok_or("state replication is not enabled")?;
+        let persister = Arc::new(crate::state_persister::StatePersister::new(
+            cfg,
+            self.user(),
+            state,
+            store,
+            None,
+        ));
+        let service = persister.service();
+        let _guard = self.stop_mu.lock();
+        if self.stopped.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        *self.persister.write() = Some(persister);
+        self.runtime().handle().spawn(async move {
+            let _ = mimir_common::services::start_and_await_running(
+                mimir_common::services::ServiceContext::background(),
+                service.as_ref(),
+            )
+            .await;
+        });
+        Ok(())
+    }
+
+    pub fn state_persister(&self) -> Option<Arc<crate::state_persister::StatePersister>> {
+        self.persister.read().clone()
+    }
+
     /// Go `mergePartialExternalState`.
     pub fn merge_partial_external_state(
         &self,
@@ -253,29 +298,36 @@ impl Alertmanager {
         let worker = Arc::new(worker);
         let runtime = self.runtime();
 
+        // Go `ApplyConfig`: the old dispatcher is stopped (and its in-flight
+        // flushes joined) before the replacement starts, so two dispatchers
+        // never flush the same due group.
+        let _reload = self.reload_mu.lock();
         let old_worker = {
             let _guard = self.stop_mu.lock();
             if self.stopped.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            *self.config.write() = Config {
-                user,
-                raw_config: raw_cfg.to_string(),
-                config: conf.clone(),
-                templates,
-            };
-            *self.dispatcher.write() = Some(dispatcher);
-            *self.inhibitor.write() = Some(inhibitor);
-            *self.api_engine.write() = Some(engine);
-            let old = (*self.dispatch_worker.write()).replace(worker.clone());
-            worker.start_on(runtime.handle());
-            old
+            self.dispatch_worker.read().clone()
         };
         if let Some(old) = old_worker {
             old.stop();
             old.wait_stopped();
         }
-        let _ = raw_cfg;
+        let _guard = self.stop_mu.lock();
+        if self.stopped.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        *self.config.write() = Config {
+            user,
+            raw_config: raw_cfg.to_string(),
+            config: conf.clone(),
+            templates,
+        };
+        *self.dispatcher.write() = Some(dispatcher);
+        *self.inhibitor.write() = Some(inhibitor);
+        *self.api_engine.write() = Some(engine);
+        *self.dispatch_worker.write() = Some(worker.clone());
+        worker.start_on(runtime.handle());
         Ok(())
     }
 
@@ -303,17 +355,36 @@ impl Alertmanager {
         if let Some(worker) = self.dispatch_worker.read().clone() {
             worker.stop();
         }
-        if let Some(state) = self.replicated_state() {
-            let _guard = self.runtime().handle().enter();
+        let persister = self.state_persister();
+        let state = self.replicated_state();
+        if persister.is_none() && state.is_none() {
+            return;
+        }
+        let rt = self.runtime();
+        let _guard = rt.handle().enter();
+        if let Some(persister) = persister {
+            persister.service().stop_async();
+        }
+        if let Some(state) = state {
             mimir_common::services::Service::stop_async(state.as_ref());
         }
     }
 
-    /// Stop and join the dispatch worker, including in-flight group flushes.
+    /// Stop and join the dispatch worker, including in-flight group flushes,
+    /// and the state persister.
     pub fn stop_and_wait(&self) {
         self.stop();
         if let Some(worker) = self.dispatch_worker.read().clone() {
             worker.wait_stopped();
+        }
+        if let Some(persister) = self.state_persister() {
+            let service = persister.service();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            self.runtime().handle().spawn(async move {
+                let _ = service.await_terminated().await;
+                let _ = done_tx.send(());
+            });
+            let _ = done_rx.recv_timeout(PERSISTER_STOP_TIMEOUT);
         }
     }
 
@@ -696,6 +767,80 @@ mod runtime_tests {
             .is_empty());
     }
 
+    #[tokio::test]
+    async fn test_silence_delete_and_replacement_broadcast_unmutes_peer_replica() {
+        let replica = |user: &str| {
+            let raw = raw_config();
+            Alertmanager::with_retention(
+                Config {
+                    user: user.into(),
+                    raw_config: raw.into(),
+                    config: AmConfig::load(raw).unwrap(),
+                    templates: Default::default(),
+                },
+                std::time::Duration::from_secs(3600),
+            )
+        };
+        let a = replica("tenant");
+        let b = replica("tenant");
+        let peer = b.silences.clone();
+        a.silences
+            .set_broadcast(Arc::new(move |bytes: &[u8]| peer.merge(bytes).unwrap()));
+        {
+            let config = a.config_snapshot();
+            a.apply_config_with_templates(&config.config, &config.raw_config, config.templates)
+                .unwrap();
+        }
+        let labels: std::collections::BTreeMap<String, String> =
+            [("alertname".to_string(), "Paging".to_string())].into();
+        let now = Utc::now();
+        let mut sil = silence(
+            vec![matcher("alertname", "Paging")],
+            now - Duration::minutes(1),
+            now + Duration::hours(1),
+        );
+        a.silences.set_mut(&mut sil).unwrap();
+        assert_eq!(b.silencer.mutes(&labels), vec![sil.id.clone()]);
+
+        let response = router(a.api_engine().unwrap())
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v2/silence/{}", sil.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            b.silencer.mutes(&labels).is_empty(),
+            "DELETE on replica A must unmute replica B"
+        );
+        assert!(b.silences.get(&sil.id).unwrap().ends_at.is_some_and(|t| t.seconds <= Utc::now().timestamp()));
+
+        let mut original = silence(
+            vec![matcher("alertname", "Paging")],
+            now - Duration::minutes(1),
+            now + Duration::hours(1),
+        );
+        a.silences.set_mut(&mut original).unwrap();
+        assert_eq!(b.silencer.mutes(&labels), vec![original.id.clone()]);
+        let mut replacement = a.silences.get(&original.id).unwrap();
+        replacement.matchers = vec![matcher("alertname", "Other")];
+        replacement.matcher_sets.clear();
+        a.silences.set_mut(&mut replacement).unwrap();
+        assert_ne!(replacement.id, original.id);
+        assert!(
+            b.silencer.mutes(&labels).is_empty(),
+            "replacing a silence must expire the old ID on replica B"
+        );
+        let other: std::collections::BTreeMap<String, String> =
+            [("alertname".to_string(), "Other".to_string())].into();
+        assert_eq!(b.silencer.mutes(&other), vec![replacement.id.clone()]);
+        a.stop_and_wait();
+    }
+
     // Upstream: pkg/alertmanager/alertmanager_test.go::TestAlertmanagerAPIReportsSilencedAlerts
     #[tokio::test]
     async fn test_alertmanager_api_reports_silenced_alerts() {
@@ -781,6 +926,31 @@ mod runtime_tests {
             stop.join().unwrap();
             assert!(am.api_engine().is_none() || am.is_stopped());
         }
+    }
+
+    #[test]
+    fn test_reload_joins_old_dispatcher_before_starting_replacement() {
+        let cfg = AmConfig::load(
+            "receivers:\n- name: 'prod'\n\nroute:\n  group_by: ['alertname']\n  group_wait: 10ms\n  group_interval: 10ms\n  receiver: 'prod'",
+        )
+        .unwrap();
+        let am = alertmanager();
+        am.apply_config(&cfg, "").unwrap();
+        for _ in 0..20 {
+            let old = am.dispatch_worker.read().clone().unwrap();
+            am.apply_config(&cfg, "").unwrap();
+            let new = am.dispatch_worker.read().clone().unwrap();
+            assert!(!Arc::ptr_eq(&old, &new));
+            assert!(!old.is_running());
+            let finished = old.finished_at().expect("old dispatcher was joined");
+            let started = new.started_at().expect("replacement dispatcher started");
+            assert!(
+                finished <= started,
+                "replacement started {:?} before the old dispatcher finished",
+                finished - started
+            );
+        }
+        am.stop_and_wait();
     }
 }
 

@@ -200,10 +200,11 @@ impl Silences {
                 )));
             }
         }
+        let mut expired = None;
         if !can_update {
             if let Some(p) = prev {
                 if state_at(&p.silence, now) != SilenceState::Expired {
-                    expire_inner(&mut inner, &p.silence.id, now, self.retention)?;
+                    expired = self.expire_locked(&mut inner, &p.silence.id, now)?;
                 }
             }
         }
@@ -222,16 +223,44 @@ impl Silences {
         };
         inner.index.insert(id.clone(), version);
         drop(inner);
-        let bytes = encode_delimited(&mesh)?;
-        (self.broadcast.read())(&bytes);
+        let broadcast = self.broadcast.read().clone();
+        if let Some(expired) = expired {
+            broadcast(&encode_delimited(&expired)?);
+        }
+        broadcast(&encode_delimited(&mesh)?);
         Ok(id)
     }
     pub fn expire(&self, id: &str) -> Result<()> {
         self.expire_at(id, Utc::now())
     }
+    /// Go `Silences.expire` goes through `setSilence`: the expired silence
+    /// gets a new version and is broadcast so peers unmute immediately.
     pub fn expire_at(&self, id: &str, now: DateTime<Utc>) -> Result<()> {
         let mut inner = self.inner.write();
-        expire_inner(&mut inner, id, now, self.retention)
+        let expired = self.expire_locked(&mut inner, id, now)?;
+        drop(inner);
+        if let Some(expired) = expired {
+            let bytes = encode_delimited(&expired)?;
+            (self.broadcast.read().clone())(&bytes);
+        }
+        Ok(())
+    }
+    fn expire_locked(
+        &self,
+        inner: &mut Inner,
+        id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<MeshSilence>> {
+        let Some(mesh) = expire_inner(inner, id, now, self.retention)? else {
+            return Ok(None);
+        };
+        let version = {
+            let mut v = self.version.write();
+            *v += 1;
+            *v
+        };
+        inner.index.insert(id.to_string(), version);
+        Ok(Some(mesh))
     }
     pub fn get(&self, id: &str) -> Option<Silence> {
         self.inner.read().entries.get(id).map(|e| e.silence.clone())
@@ -372,13 +401,13 @@ fn expire_inner(
     id: &str,
     now: DateTime<Utc>,
     retention: Duration,
-) -> Result<()> {
+) -> Result<Option<MeshSilence>> {
     let Some(entry) = inner.entries.get_mut(id) else {
         return Err(Error::NotFound);
     };
     let sil = &mut entry.silence;
     match state_at(sil, now) {
-        SilenceState::Expired => return Ok(()),
+        SilenceState::Expired => return Ok(None),
         SilenceState::Active => sil.ends_at = Some(ts(now)),
         SilenceState::Pending => {
             sil.starts_at = Some(ts(now));
@@ -388,7 +417,10 @@ fn expire_inner(
     sil.updated_at = Some(ts(now));
     entry.expires_at = ts_time(sil.ends_at.as_ref()).unwrap_or(now)
         + chrono::Duration::from_std(retention).unwrap_or_else(|_| chrono::Duration::zero());
-    Ok(())
+    Ok(Some(MeshSilence {
+        silence: Some(entry.silence.clone()),
+        expires_at: Some(ts(entry.expires_at)),
+    }))
 }
 
 fn can_update(a: &Silence, b: &Silence, now: DateTime<Utc>) -> bool {
