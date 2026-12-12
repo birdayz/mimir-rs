@@ -1,0 +1,1042 @@
+//! Per-partition event/snapshot lifecycle for the usage tracker.
+//!
+//! Ported from github.com/grafana/mimir/pkg/usagetracker/partition_handler.go
+
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use mimir_common::services::{
+    basic_service, start_and_await_running, ManagedBasicService, Service, ServiceContext,
+    ServiceError, State,
+};
+use mimir_storage::bucket::BucketClient;
+use mimir_storage::ingest::{KafkaClient, KafkaReaderClient, KafkaWriterClient};
+use parking_lot::Mutex;
+use prometheus::{Counter, CounterVec, Gauge, Opts, Registry};
+use prost::Message;
+use tracing::{debug, error};
+
+use crate::config::Config;
+use crate::tenantshard::Factory;
+use crate::tracker_store::{Events, Limiter, TrackerStore};
+use crate::usagetrackerpb::{SeriesCreatedEvent, SnapshotEvent, SnapshotFile, SnapshotRecord};
+
+pub const INSTANCE_RECORD_HEADER: &str = "instance";
+pub const EVENT_TYPE_RECORD_HEADER: &str = "event_type";
+pub const EVENT_TYPE_SERIES_CREATED: &str = "series_created";
+pub const EVENT_TYPE_SNAPSHOT: &str = "snapshot";
+
+#[derive(Debug, Clone)]
+pub struct KafkaRecord {
+    pub offset: i64,
+    pub timestamp_ms: i64,
+    pub headers: Vec<(String, Vec<u8>)>,
+    pub value: Vec<u8>,
+}
+
+/// Minimal Kafka surface needed by one partition handler. Tests provide an
+/// in-memory implementation.
+#[async_trait]
+pub trait PartitionBroker: Send + Sync {
+    async fn produce(
+        &self,
+        partition: i32,
+        headers: Vec<(String, Vec<u8>)>,
+        value: Vec<u8>,
+    ) -> Result<i64, String>;
+    async fn end_offset(&self, partition: i32) -> Result<i64, String>;
+    async fn first_offset_after(&self, partition: i32, millis: i64) -> Result<i64, String>;
+    async fn fetch(
+        &self,
+        partition: i32,
+        offset: i64,
+        max_records: usize,
+        max_wait: Duration,
+    ) -> Result<Vec<KafkaRecord>, String>;
+    async fn snapshots_end_offset(&self, partition: i32) -> Result<i64, String> {
+        self.end_offset(partition).await
+    }
+    async fn snapshots_first_offset_after(
+        &self,
+        partition: i32,
+        millis: i64,
+    ) -> Result<i64, String> {
+        self.first_offset_after(partition, millis).await
+    }
+    async fn snapshots_fetch(
+        &self,
+        partition: i32,
+        offset: i64,
+        max_records: usize,
+        max_wait: Duration,
+    ) -> Result<Vec<KafkaRecord>, String> {
+        self.fetch(partition, offset, max_records, max_wait).await
+    }
+    async fn close(&self);
+}
+
+pub struct KafkaPartitionBroker {
+    events_writer: Arc<KafkaWriterClient>,
+    snapshots_writer: Arc<KafkaWriterClient>,
+    events_reader: Arc<KafkaReaderClient>,
+    snapshots_reader: Arc<KafkaReaderClient>,
+    events_topic: String,
+    snapshots_topic: String,
+    compression: mimir_storage::ingest::KafkaCompression,
+    fetch_max_wait: Duration,
+}
+
+impl KafkaPartitionBroker {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        events_writer: Arc<KafkaWriterClient>,
+        snapshots_writer: Arc<KafkaWriterClient>,
+        events_reader: Arc<KafkaReaderClient>,
+        snapshots_reader: Arc<KafkaReaderClient>,
+        events_topic: String,
+        snapshots_topic: String,
+        compression: mimir_storage::ingest::KafkaCompression,
+        fetch_max_wait: Duration,
+    ) -> Self {
+        Self {
+            events_writer,
+            snapshots_writer,
+            events_reader,
+            snapshots_reader,
+            events_topic,
+            snapshots_topic,
+            compression,
+            fetch_max_wait,
+        }
+    }
+
+    fn writer(&self, partition: i32) -> (&Arc<KafkaWriterClient>, &str) {
+        if partition < 0 {
+            (&self.snapshots_writer, self.snapshots_topic.as_str())
+        } else {
+            (&self.events_writer, self.events_topic.as_str())
+        }
+    }
+
+    async fn produce_to(
+        &self,
+        writer: &Arc<KafkaWriterClient>,
+        topic: &str,
+        partition: i32,
+        headers: Vec<(String, Vec<u8>)>,
+        value: Vec<u8>,
+    ) -> Result<i64, String> {
+        let record = mimir_storage::ingest::writer_client::WriterRecord {
+            topic: topic.to_string(),
+            partition,
+            key: Bytes::new(),
+            value: Bytes::from(value),
+            headers: headers
+                .into_iter()
+                .map(|(k, v)| (k, Bytes::from(v)))
+                .collect(),
+            timestamp_ms: None,
+            offset: 0,
+        };
+        let _ = self.compression;
+        let _ = &self.events_topic;
+        writer.produce_sync(record).await.map_err(|e| e.to_string())
+    }
+}
+
+#[async_trait]
+impl PartitionBroker for KafkaPartitionBroker {
+    async fn produce(
+        &self,
+        partition: i32,
+        headers: Vec<(String, Vec<u8>)>,
+        value: Vec<u8>,
+    ) -> Result<i64, String> {
+        let (writer, topic) = self.writer(partition);
+        let actual_partition = if partition < 0 {
+            -partition - 1
+        } else {
+            partition
+        };
+        self.produce_to(writer, topic, actual_partition, headers, value)
+            .await
+    }
+
+    async fn end_offset(&self, partition: i32) -> Result<i64, String> {
+        self.events_reader
+            .inner()
+            .fetch_partition_last_produced_offset(&self.events_topic, partition)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn first_offset_after(&self, partition: i32, millis: i64) -> Result<i64, String> {
+        self.events_reader
+            .inner()
+            .list_offset_with_timestamp(&self.events_topic, partition, millis)
+            .await
+            .map(|o| o.offset)
+            .map_err(|e| e.to_string())
+    }
+
+    async fn snapshots_end_offset(&self, partition: i32) -> Result<i64, String> {
+        self.snapshots_reader
+            .inner()
+            .fetch_partition_last_produced_offset(&self.snapshots_topic, partition)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn snapshots_first_offset_after(
+        &self,
+        partition: i32,
+        millis: i64,
+    ) -> Result<i64, String> {
+        self.snapshots_reader
+            .inner()
+            .list_offset_with_timestamp(&self.snapshots_topic, partition, millis)
+            .await
+            .map(|o| o.offset)
+            .map_err(|e| e.to_string())
+    }
+
+    async fn snapshots_fetch(
+        &self,
+        partition: i32,
+        offset: i64,
+        _max_records: usize,
+        max_wait: Duration,
+    ) -> Result<Vec<KafkaRecord>, String> {
+        let res = self
+            .snapshots_reader
+            .inner()
+            .fetch(
+                &self.snapshots_topic,
+                partition,
+                offset,
+                max_wait.max(self.fetch_max_wait),
+                1,
+                50_000_000,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(res
+            .records
+            .into_iter()
+            .map(|r| KafkaRecord {
+                offset: r.offset,
+                timestamp_ms: r.timestamp_ms,
+                headers: r
+                    .headers
+                    .into_iter()
+                    .map(|(k, v)| (k, v.to_vec()))
+                    .collect(),
+                value: r.value.to_vec(),
+            })
+            .collect())
+    }
+
+    async fn fetch(
+        &self,
+        partition: i32,
+        offset: i64,
+        _max_records: usize,
+        max_wait: Duration,
+    ) -> Result<Vec<KafkaRecord>, String> {
+        let res = self
+            .events_reader
+            .inner()
+            .fetch(
+                &self.events_topic,
+                partition,
+                offset,
+                max_wait.max(self.fetch_max_wait),
+                1,
+                50_000_000,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(res
+            .records
+            .into_iter()
+            .map(|r| KafkaRecord {
+                offset: r.offset,
+                timestamp_ms: r.timestamp_ms,
+                headers: r
+                    .headers
+                    .into_iter()
+                    .map(|(k, v)| (k, v.to_vec()))
+                    .collect(),
+                value: r.value.to_vec(),
+            })
+            .collect())
+    }
+
+    async fn close(&self) {
+        self.events_reader.close().await;
+        self.snapshots_reader.close().await;
+    }
+}
+
+pub type ConsumeEventCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+pub struct PartitionHandler {
+    cfg: Arc<Config>,
+    partition_id: i32,
+    instance_id: String,
+    store: Arc<TrackerStore>,
+    broker: Arc<dyn PartitionBroker>,
+    bucket: Arc<BucketClient>,
+    registry: Option<Arc<Registry>>,
+
+    snapshots_rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<SnapshotEvent>>,
+    pending_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
+
+    ignore_snapshot_events_until: AtomicI64,
+    last_published_event_offset: AtomicI64,
+    loaded_last_snapshot_timestamp: Mutex<Option<SystemTime>>,
+
+    snapshot_load_failed_at_startup: Gauge,
+    event_fetch_failures: Counter,
+    series_created_events_received: Counter,
+    series_created_events_total_errors: CounterVec,
+    series_created_events_publish_failures: Counter,
+    snapshot_events_received: Counter,
+    snapshot_events_total_errors: CounterVec,
+    snapshot_events_publish_failures: Counter,
+
+    service: std::sync::OnceLock<Arc<ManagedBasicService>>,
+    stopping: Arc<AtomicBool>,
+    on_consume_event: Mutex<Option<ConsumeEventCallback>>,
+    force_update_limits: Arc<tokio::sync::Notify>,
+    consume_offset: AtomicI64,
+    lifecycler: Mutex<Option<Arc<mimir_ring::partition_ring::PartitionInstanceLifecycler>>>,
+}
+
+impl PartitionHandler {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        partition_id: i32,
+        cfg: Arc<Config>,
+        broker: Arc<dyn PartitionBroker>,
+        bucket: Arc<BucketClient>,
+        limiter: Arc<dyn Limiter>,
+        new_shard: Factory,
+        instance_id: String,
+        registry: Option<Arc<Registry>>,
+    ) -> Arc<Self> {
+        let (pending_tx, pending_rx) = tokio::sync::mpsc::unbounded_channel();
+        let events: Arc<dyn Events> = Arc::new(ChannelEvents {
+            sender: Arc::new(pending_tx.clone()),
+        });
+        let store = TrackerStore::new(
+            cfg.idle_timeout,
+            cfg.user_close_to_limit_percentage_threshold as u64,
+            limiter,
+            events,
+            cfg.enable_verbose_series_creation_deletion_prometheus_metrics,
+            cfg.min_time_between_shards_cleanup,
+            new_shard,
+        );
+        let (_snapshot_tx, snapshot_rx) =
+            tokio::sync::mpsc::channel(cfg.num_shards.max(1) as usize);
+        let metrics = PartitionMetrics::new(registry.as_deref());
+        let handler = Arc::new(PartitionHandler {
+            cfg,
+            partition_id,
+            instance_id,
+            store,
+            broker,
+            bucket,
+            registry,
+            snapshots_rx: tokio::sync::Mutex::new(snapshot_rx),
+            pending_rx: tokio::sync::Mutex::new(pending_rx),
+            ignore_snapshot_events_until: AtomicI64::new(0),
+            last_published_event_offset: AtomicI64::new(0),
+            loaded_last_snapshot_timestamp: Mutex::new(None),
+            snapshot_load_failed_at_startup: metrics.snapshot_load_failed_at_startup,
+            event_fetch_failures: metrics.event_fetch_failures,
+            series_created_events_received: metrics.series_created_events_received,
+            series_created_events_total_errors: metrics.series_created_events_total_errors,
+            series_created_events_publish_failures: metrics.series_created_events_publish_failures,
+            snapshot_events_received: metrics.snapshot_events_received,
+            snapshot_events_total_errors: metrics.snapshot_events_total_errors,
+            snapshot_events_publish_failures: metrics.snapshot_events_publish_failures,
+            service: std::sync::OnceLock::new(),
+            stopping: Arc::new(AtomicBool::new(false)),
+            on_consume_event: Mutex::new(None),
+            force_update_limits: Arc::new(tokio::sync::Notify::new()),
+            consume_offset: AtomicI64::new(0),
+            lifecycler: Mutex::new(None),
+        });
+        let weak = Arc::downgrade(&handler);
+        let service = basic_service(
+            Some(Box::new({
+                let weak = weak.clone();
+                move |ctx| {
+                    let weak = weak.clone();
+                    Box::pin(async move {
+                        if let Some(h) = weak.upgrade() {
+                            h.start(ctx).await?;
+                        }
+                        Ok(())
+                    })
+                }
+            })),
+            Some(Box::new({
+                let weak = weak.clone();
+                move |ctx| {
+                    let weak = weak.clone();
+                    Box::pin(async move {
+                        if let Some(h) = weak.upgrade() {
+                            h.run(ctx).await?;
+                        }
+                        Ok(())
+                    })
+                }
+            })),
+            Some(Box::new(move |_err| {
+                let weak = weak.clone();
+                Box::pin(async move {
+                    if let Some(h) = weak.upgrade() {
+                        h.stop().await?;
+                    }
+                    Ok(())
+                })
+            })),
+        );
+        let _ = handler.service.set(service);
+        handler
+    }
+
+    pub fn store(&self) -> &Arc<TrackerStore> {
+        &self.store
+    }
+
+    pub fn state(&self) -> State {
+        self.service.get().map(|s| s.state()).unwrap_or(State::New)
+    }
+
+    fn service(&self) -> &Arc<ManagedBasicService> {
+        self.service
+            .get()
+            .unwrap_or_else(|| unreachable!("service initialized"))
+    }
+
+    pub async fn start_and_await_running(&self) -> Result<(), String> {
+        start_and_await_running(ServiceContext::background(), self.service().as_ref())
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn stop_and_await_terminated(&self) {
+        self.service().stop_async();
+        let _ = self.service().await_terminated().await;
+    }
+
+    pub fn set_on_consume_event(&self, f: Arc<dyn Fn(&str) + Send + Sync>) {
+        *self.on_consume_event.lock() = Some(f);
+    }
+
+    pub fn last_published_event_offset(&self) -> i64 {
+        self.last_published_event_offset.load(Ordering::Acquire)
+    }
+
+    pub fn force_update_limits(&self) {
+        self.force_update_limits.notify_one();
+    }
+
+    pub fn set_remove_owner_on_shutdown(&self, remove: bool) {
+        if let Some(lifecycler) = self.lifecycler.lock().as_ref() {
+            lifecycler.set_remove_owner_on_shutdown(remove);
+        }
+    }
+
+    pub fn set_lifecycler(
+        &self,
+        lifecycler: Arc<mimir_ring::partition_ring::PartitionInstanceLifecycler>,
+    ) {
+        *self.lifecycler.lock() = Some(lifecycler);
+    }
+
+    async fn start(&self, ctx: ServiceContext) -> Result<(), ServiceError> {
+        if let Some(reg) = &self.registry {
+            let _ = reg;
+        }
+        if let Err(err) = self.try_load_snapshot_and_events(ctx.clone()).await {
+            self.snapshot_load_failed_at_startup.set(1.0);
+            if !err.contains("snapshot loading took longer than data range it covers") {
+                return Err(ServiceError::failure(format!(
+                    "unable to load events in reasonable amount of time, if this prevents startup multiple times, consider setting -usage-tracker.skip-snapshot-loading-at-startup=true temporarily: {err}"
+                )));
+            }
+            error!(err = %err, "snapshot and events loading timed out at startup, starting with partial state");
+        }
+        self.store.update_limits();
+        let lifecycler = self.lifecycler.lock().clone();
+        if let Some(lifecycler) = lifecycler {
+            let svc = lifecycler.into_service();
+            start_and_await_running(ServiceContext::background(), svc.as_ref())
+                .await
+                .map_err(|e| {
+                    ServiceError::failure(format!("unable to start partition lifecycler: {e}"))
+                })?;
+        }
+        Ok(())
+    }
+
+    async fn run(&self, ctx: ServiceContext) -> Result<(), ServiceError> {
+        let mut cleanup = tokio::time::interval(Duration::from_secs(60));
+        let mut limits = tokio::time::interval(Duration::from_secs(1));
+        let mut snapshot_tick =
+            tokio::time::interval(self.snapshot_interval().max(Duration::from_millis(1)));
+        let mut batch_tick = tokio::time::interval(
+            self.cfg
+                .created_series_events_batch_ttl
+                .max(Duration::from_millis(1)),
+        );
+        cleanup.tick().await;
+        limits.tick().await;
+        snapshot_tick.tick().await;
+        batch_tick.tick().await;
+        let mut batch: Vec<Vec<u8>> = Vec::new();
+        loop {
+            tokio::select! {
+                _ = ctx.canceled() => {
+                    self.flush_created_batch(&mut batch).await;
+                    self.stopping.store(true, Ordering::Release);
+                    return Ok(());
+                }
+                _ = cleanup.tick() => self.store.cleanup(SystemTime::now()),
+                _ = limits.tick() => self.store.update_limits(),
+                _ = self.force_update_limits.notified() => self.store.update_limits(),
+                _ = snapshot_tick.tick() => {
+                    if let Err(e) = self.publish_snapshot().await {
+                        self.snapshot_events_publish_failures.inc();
+                        error!(err = %e, "failed to publish snapshot");
+                    }
+                }
+                _ = batch_tick.tick() => self.flush_created_batch(&mut batch).await,
+                event = self.next_pending_event() => {
+                    if let Some(data) = event {
+                        batch.push(data);
+                        if batch.len() >= 64 { self.flush_created_batch(&mut batch).await; }
+                    }
+                }
+                snap = self.next_snapshot_event() => {
+                    if let Some(ev) = snap {
+                        let _ = self.load_snapshot_event(ev).await;
+                    }
+                }
+                _ = self.consume_one() => {}
+            }
+        }
+    }
+
+    async fn stop(&self) -> Result<(), ServiceError> {
+        self.stopping.store(true, Ordering::Release);
+        let lifecycler = self.lifecycler.lock().clone();
+        if let Some(lifecycler) = lifecycler {
+            let svc = lifecycler.into_service();
+            svc.stop_async();
+            let _ = svc.await_terminated().await;
+        }
+        self.broker.close().await;
+        Ok(())
+    }
+
+    async fn next_pending_event(&self) -> Option<Vec<u8>> {
+        self.pending_rx.lock().await.recv().await
+    }
+
+    async fn next_snapshot_event(&self) -> Option<SnapshotEvent> {
+        self.snapshots_rx.lock().await.recv().await
+    }
+
+    async fn consume_one(&self) {
+        if self.stopping.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            return;
+        }
+        let offset = self.last_consumed_offset();
+        match self
+            .broker
+            .fetch(
+                self.partition_id,
+                offset,
+                self.cfg.max_events_fetch_size as usize,
+                Duration::from_secs(1),
+            )
+            .await
+        {
+            Ok(records) => {
+                for r in records {
+                    self.process_record(r).await;
+                }
+            }
+            Err(e) => {
+                self.event_fetch_failures.inc();
+                debug!(err = %e, "failed to fetch event records");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+
+    fn last_consumed_offset(&self) -> i64 {
+        self.consume_offset.load(Ordering::Acquire)
+    }
+
+    async fn process_record(&self, record: KafkaRecord) {
+        self.process_record_inner(record, true).await;
+    }
+
+    async fn process_record_inner(&self, record: KafkaRecord, skip_own: bool) {
+        let Some(event_type) = header(&record, EVENT_TYPE_RECORD_HEADER) else {
+            return;
+        };
+        if skip_own {
+            if let Some(instance) = header(&record, INSTANCE_RECORD_HEADER) {
+                if instance == self.instance_id {
+                    self.consume_offset
+                        .store(record.offset + 1, Ordering::Release);
+                    return;
+                }
+            }
+        }
+        match event_type.as_str() {
+            EVENT_TYPE_SERIES_CREATED => self.process_series_created_record(&record),
+            EVENT_TYPE_SNAPSHOT => self.process_snapshot_record(&record).await,
+            _ => {}
+        }
+        self.consume_offset
+            .store(record.offset + 1, Ordering::Release);
+        if let Some(cb) = self.on_consume_event.lock().as_ref() {
+            cb(&event_type);
+        }
+    }
+
+    fn process_series_created_record(&self, record: &KafkaRecord) {
+        self.series_created_events_received.inc();
+        let mut ev = SeriesCreatedEvent::default();
+        if ev.merge(record.value.as_slice()).is_err() {
+            self.series_created_events_total_errors
+                .with_label_values(&["unmarshal"])
+                .inc();
+            return;
+        }
+        let ts = UNIX_EPOCH + Duration::from_secs(ev.timestamp.max(0) as u64);
+        self.store.process_created_series_event(
+            &ev.user_id,
+            &mut ev.series_hashes,
+            ts,
+            SystemTime::now(),
+        );
+    }
+
+    async fn process_snapshot_record(&self, record: &KafkaRecord) {
+        if record.offset <= self.ignore_snapshot_events_until.load(Ordering::Acquire) {
+            return;
+        }
+        let mut ev = SnapshotEvent::default();
+        if ev.merge(record.value.as_slice()).is_err() {
+            self.snapshot_events_total_errors
+                .with_label_values(&["unmarshal_event"])
+                .inc();
+            return;
+        }
+        let event_time = UNIX_EPOCH + Duration::from_millis(ev.timestamp.max(0) as u64);
+        if SystemTime::now()
+            .duration_since(event_time)
+            .unwrap_or_default()
+            > self.cfg.idle_timeout
+        {
+            return;
+        }
+        let _ = self.load_snapshot_event(ev).await;
+    }
+
+    async fn load_snapshot_event(&self, ev: SnapshotEvent) -> Result<(), String> {
+        self.snapshot_events_received.inc();
+        let bytes = match self.bucket.download(&ev.filename).await {
+            Ok(b) => b,
+            Err(e) => {
+                self.snapshot_events_total_errors
+                    .with_label_values(&["download"])
+                    .inc();
+                return Err(e.to_string());
+            }
+        };
+        let mut file = SnapshotFile::default();
+        if file.merge(bytes.as_ref()).is_err() {
+            self.snapshot_events_total_errors
+                .with_label_values(&["unmarshal_file"])
+                .inc();
+            return Err("unmarshal snapshot file".to_string());
+        }
+        if let Err(e) = self.store.load_snapshots(&file.data, SystemTime::now()) {
+            self.snapshot_events_total_errors
+                .with_label_values(&["load"])
+                .inc();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    async fn flush_created_batch(&self, batch: &mut Vec<Vec<u8>>) {
+        if batch.is_empty() {
+            return;
+        }
+        for data in batch.drain(..) {
+            let headers = vec![
+                (
+                    EVENT_TYPE_RECORD_HEADER.to_string(),
+                    EVENT_TYPE_SERIES_CREATED.as_bytes().to_vec(),
+                ),
+                (
+                    INSTANCE_RECORD_HEADER.to_string(),
+                    self.instance_id.as_bytes().to_vec(),
+                ),
+            ];
+            match self.broker.produce(self.partition_id, headers, data).await {
+                Ok(offset) => self
+                    .last_published_event_offset
+                    .store(offset, Ordering::Release),
+                Err(e) => {
+                    self.series_created_events_publish_failures.inc();
+                    error!(err = %e, "failed to publish series created event");
+                }
+            }
+        }
+    }
+
+    pub fn snapshot_interval(&self) -> Duration {
+        self.cfg.idle_timeout / 2
+    }
+
+    pub async fn publish_snapshot(&self) -> Result<(), String> {
+        let mut filenames = Vec::new();
+        let mut file = SnapshotFile::default();
+        let mut file_data_len = 0usize;
+        let t0 = SystemTime::now();
+        let first_snapshot_event_offset = self.last_published_event_offset.load(Ordering::Acquire);
+        let mut last_snapshot_event_offset = 0i64;
+
+        for s in 0..self.store.num_shards() {
+            let shard_snapshot = self.store.snapshot(s as u8, SystemTime::now(), Vec::new());
+            file_data_len += shard_snapshot.len();
+            file.data.push(shard_snapshot);
+            if file_data_len > self.cfg.target_snapshot_file_size_bytes.max(0) as usize {
+                let (f, off) = self
+                    .write_snapshot_file(&mut file, first_snapshot_event_offset)
+                    .await?;
+                filenames.extend(f);
+                last_snapshot_event_offset = off;
+                file_data_len = 0;
+            }
+        }
+        if !file.data.is_empty() {
+            let (f, off) = self
+                .write_snapshot_file(&mut file, first_snapshot_event_offset)
+                .await?;
+            filenames.extend(f);
+            last_snapshot_event_offset = off;
+        }
+
+        let record = SnapshotRecord {
+            timestamp: millis(t0),
+            filenames,
+            last_event_offset_published_before_snapshot: first_snapshot_event_offset,
+            last_snapshot_event_offset,
+        };
+        let data = record.encode_to_vec();
+        self.broker
+            .produce(-self.partition_id - 1, Vec::new(), data)
+            .await?;
+        Ok(())
+    }
+
+    async fn write_snapshot_file(
+        &self,
+        file: &mut SnapshotFile,
+        _first_snapshot_event_offset: i64,
+    ) -> Result<(Vec<String>, i64), String> {
+        let data = file.encode_to_vec();
+        // Upstream sleeps 1ms so snapshot file names (millisecond timestamp)
+        // are unique across files of the same snapshot.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let filename = crate::tracker::snapshot_filename(
+            SystemTime::now(),
+            &self.instance_id,
+            self.partition_id,
+        );
+        self.bucket
+            .upload(&filename, data)
+            .await
+            .map_err(|e| e.to_string())?;
+        let event = SnapshotEvent {
+            timestamp: millis(SystemTime::now()),
+            filename: filename.clone(),
+        };
+        let event_data = event.encode_to_vec();
+        let headers = vec![
+            (
+                EVENT_TYPE_RECORD_HEADER.to_string(),
+                EVENT_TYPE_SNAPSHOT.as_bytes().to_vec(),
+            ),
+            (
+                INSTANCE_RECORD_HEADER.to_string(),
+                self.instance_id.as_bytes().to_vec(),
+            ),
+        ];
+        let offset = self
+            .broker
+            .produce(self.partition_id, headers, event_data)
+            .await?;
+        file.data.clear();
+        Ok((vec![filename], offset))
+    }
+
+    async fn try_load_snapshot_and_events(&self, ctx: ServiceContext) -> Result<(), String> {
+        if self.cfg.skip_snapshot_loading_at_startup {
+            return Ok(());
+        }
+        let timeout = self.snapshot_interval();
+        let started = std::time::Instant::now();
+        let result = self.load_last_snapshot_and_events(ctx.clone()).await;
+        if started.elapsed() > timeout {
+            return Err(format!(
+                "snapshot loading took longer than data range it covers: {result:?}"
+            ));
+        }
+        result
+    }
+
+    async fn load_last_snapshot_and_events(&self, _ctx: ServiceContext) -> Result<(), String> {
+        let end = self
+            .broker
+            .snapshots_end_offset(self.partition_id)
+            .await
+            .unwrap_or(0);
+        if end > 0 {
+            let after_idle = self
+                .broker
+                .snapshots_first_offset_after(
+                    self.partition_id,
+                    millis(SystemTime::now() - self.cfg.idle_timeout),
+                )
+                .await
+                .unwrap_or(end);
+            if after_idle < end {
+                let records = self
+                    .broker
+                    .snapshots_fetch(self.partition_id, after_idle, 1, Duration::from_secs(1))
+                    .await?;
+                if let Some(record) = records.into_iter().last() {
+                    let mut snapshot = SnapshotRecord::default();
+                    if snapshot.merge(record.value.as_slice()).is_ok()
+                        && SystemTime::now()
+                            .duration_since(
+                                UNIX_EPOCH
+                                    + Duration::from_millis(snapshot.timestamp.max(0) as u64),
+                            )
+                            .unwrap_or_default()
+                            <= self.cfg.idle_timeout
+                    {
+                        for filename in &snapshot.filenames {
+                            if let Ok(bytes) = self.bucket.download(filename).await {
+                                if let Ok(file) = SnapshotFile::decode(bytes.as_ref()) {
+                                    self.store.load_snapshots(&file.data, SystemTime::now())?;
+                                }
+                            }
+                        }
+                        *self.loaded_last_snapshot_timestamp.lock() = Some(
+                            UNIX_EPOCH + Duration::from_millis(snapshot.timestamp.max(0) as u64),
+                        );
+                        self.ignore_snapshot_events_until
+                            .store(snapshot.last_snapshot_event_offset, Ordering::Release);
+                    }
+                }
+            }
+        }
+        let events_end = self.broker.end_offset(self.partition_id).await.unwrap_or(0);
+        let _ = end;
+        self.load_events_until(events_end.saturating_sub(1)).await
+    }
+
+    async fn load_events_until(&self, last_expected_offset: i64) -> Result<(), String> {
+        if last_expected_offset < 0 {
+            return Ok(());
+        }
+        let start = self
+            .broker
+            .first_offset_after(
+                self.partition_id,
+                millis(SystemTime::now() - self.cfg.idle_timeout),
+            )
+            .await
+            .unwrap_or(0);
+        self.consume_offset.store(start, Ordering::Release);
+        let mut last = -1i64;
+        while last < last_expected_offset {
+            let records = self
+                .broker
+                .fetch(
+                    self.partition_id,
+                    self.consume_offset.load(Ordering::Acquire),
+                    self.cfg.max_events_fetch_size as usize,
+                    Duration::from_secs(1),
+                )
+                .await?;
+            if records.is_empty() {
+                break;
+            }
+            for r in records {
+                last = r.offset;
+                self.process_record_inner(r, false).await;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn header(record: &KafkaRecord, name: &str) -> Option<String> {
+    record
+        .headers
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+}
+
+fn millis(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+struct ChannelEvents {
+    sender: Arc<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+}
+
+impl Events for ChannelEvents {
+    fn publish_created_series(
+        &self,
+        tenant_id: &str,
+        series: &mut Vec<u64>,
+        timestamp: SystemTime,
+    ) -> Result<(), String> {
+        let ev = SeriesCreatedEvent {
+            user_id: tenant_id.to_string(),
+            timestamp: timestamp
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+            series_hashes: std::mem::take(series),
+        };
+        let data = ev.encode_to_vec();
+        self.sender
+            .send(data)
+            .map_err(|_| "created series events channel is closed".to_string())
+    }
+}
+
+struct PartitionMetrics {
+    snapshot_load_failed_at_startup: Gauge,
+    event_fetch_failures: Counter,
+    series_created_events_received: Counter,
+    series_created_events_total_errors: CounterVec,
+    series_created_events_publish_failures: Counter,
+    snapshot_events_received: Counter,
+    snapshot_events_total_errors: CounterVec,
+    snapshot_events_publish_failures: Counter,
+}
+
+impl PartitionMetrics {
+    fn new(reg: Option<&Registry>) -> Self {
+        let snapshot_load_failed_at_startup = Gauge::with_opts(Opts::new(
+            "cortex_usage_tracker_snapshot_load_failed_at_startup",
+            "Set to 1 when the partition handler failed to load the snapshot and events within the snapshot interval at startup; reset to 0 after 10 minutes.",
+        ))
+        .unwrap_or_else(|_| Gauge::with_opts(Opts::new("invalid_g", "invalid")).expect("fallback"));
+        let event_fetch_failures = Counter::with_opts(Opts::new(
+            "cortex_usage_tracker_event_fetch_failures_total",
+            "Total number of failures while fetching events from Kafka.",
+        ))
+        .unwrap_or_else(|_| {
+            Counter::with_opts(Opts::new("invalid_c", "invalid")).expect("fallback")
+        });
+        let series_created_events_received = Counter::with_opts(Opts::new(
+            "cortex_usage_tracker_series_created_events_received_total",
+            "Total number of series created events received from Kafka.",
+        ))
+        .unwrap_or_else(|_| {
+            Counter::with_opts(Opts::new("invalid_c2", "invalid")).expect("fallback")
+        });
+        let series_created_events_total_errors = CounterVec::new(
+            Opts::new(
+                "cortex_usage_tracker_series_created_events_errors_total",
+                "Total number of errors while processing series created events from Kafka.",
+            ),
+            &["error"],
+        )
+        .unwrap_or_else(|_| {
+            CounterVec::new(Opts::new("invalid_cv", "invalid"), &["error"]).expect("fallback")
+        });
+        let series_created_events_publish_failures = Counter::with_opts(Opts::new(
+            "cortex_usage_tracker_series_created_events_publish_failures_total",
+            "Total number of failures while publishing series created events to Kafka.",
+        ))
+        .unwrap_or_else(|_| {
+            Counter::with_opts(Opts::new("invalid_c3", "invalid")).expect("fallback")
+        });
+        let snapshot_events_received = Counter::with_opts(Opts::new(
+            "cortex_usage_tracker_snapshot_events_received_total",
+            "Total number of snapshot events received from Kafka.",
+        ))
+        .unwrap_or_else(|_| {
+            Counter::with_opts(Opts::new("invalid_c4", "invalid")).expect("fallback")
+        });
+        let snapshot_events_total_errors = CounterVec::new(
+            Opts::new(
+                "cortex_usage_tracker_snapshot_events_errors_total",
+                "Total number of errors while processing snapshot events from Kafka.",
+            ),
+            &["error"],
+        )
+        .unwrap_or_else(|_| {
+            CounterVec::new(Opts::new("invalid_cv2", "invalid"), &["error"]).expect("fallback")
+        });
+        let snapshot_events_publish_failures = Counter::with_opts(Opts::new(
+            "cortex_usage_tracker_snapshot_events_publish_failures_total",
+            "Total number of failures while publishing snapshot events to Kafka.",
+        ))
+        .unwrap_or_else(|_| {
+            Counter::with_opts(Opts::new("invalid_c5", "invalid")).expect("fallback")
+        });
+        if let Some(reg) = reg {
+            let _ = reg.register(Box::new(snapshot_load_failed_at_startup.clone()));
+            let _ = reg.register(Box::new(event_fetch_failures.clone()));
+            let _ = reg.register(Box::new(series_created_events_received.clone()));
+            let _ = reg.register(Box::new(series_created_events_total_errors.clone()));
+            let _ = reg.register(Box::new(series_created_events_publish_failures.clone()));
+            let _ = reg.register(Box::new(snapshot_events_received.clone()));
+            let _ = reg.register(Box::new(snapshot_events_total_errors.clone()));
+            let _ = reg.register(Box::new(snapshot_events_publish_failures.clone()));
+        }
+        Self {
+            snapshot_load_failed_at_startup,
+            event_fetch_failures,
+            series_created_events_received,
+            series_created_events_total_errors,
+            series_created_events_publish_failures,
+            snapshot_events_received,
+            snapshot_events_total_errors,
+            snapshot_events_publish_failures,
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn _assert_kafka_types(_k: KafkaClient, _r: KafkaReaderClient, _w: KafkaWriterClient) {}

@@ -13,6 +13,7 @@
 pub mod duration;
 pub mod env;
 pub mod error;
+pub mod extra_section;
 pub mod flagext;
 pub mod flags;
 pub mod help;
@@ -27,8 +28,8 @@ pub mod server;
 pub mod sha256;
 pub mod storage;
 pub mod types;
-pub mod yaml_v3_emit;
 pub mod yaml_v3;
+pub mod yaml_v3_emit;
 
 pub use duration::{
     format_go_duration, format_model_duration, parse_duration, parse_go_duration,
@@ -41,10 +42,9 @@ pub use flagext::{
     track_registered_flags, DayValue, FlagTime, LimitsMapValidator, RegisteredFlags, URLValue,
     ValidatedLimitsMap,
 };
-pub use secret::Secret;
 pub use flags::{
-    format_modules, format_version, go_version_str, is_targetable_module, parse_config_file_parameter, FlagSet,
-    MainFlags, USER_VISIBLE_MODULES,
+    format_modules, format_version, go_version_str, is_targetable_module,
+    parse_config_file_parameter, FlagSet, MainFlags, USER_VISIBLE_MODULES,
 };
 pub use ingester::{
     ActiveSeriesConfig, BackoffConfig, CircuitBreakerConfig, ClusterValidationConfig, ConsulConfig,
@@ -72,16 +72,16 @@ pub use mimir::{
 };
 pub use runtime_config::{
     assign_config_source_ids, is_url, merge_limits, merge_limits_in_place,
-    parse_config_source_entry, parse_runtime_config_yaml,
-    parse_runtime_config_yaml_with_defaults, parse_tenant_id_with_metadata,
-    runtime_config_source_ids, sanitize_url_for_metrics, sanitize_url_for_metrics_checked,
-    DistributorInstanceLimits, GenericRuntimeConfigManager, GenericRuntimeConfigOptions,
-    HttpProvider, HttpProviderError, MultiRuntimeConfig, Overrides, ParsedConfigSource,
-    RuntimeConfigHttpObserver, RuntimeConfigLoadEvent, RuntimeConfigLoader,
+    parse_config_source_entry, parse_runtime_config_yaml, parse_runtime_config_yaml_with_defaults,
+    parse_tenant_id_with_metadata, runtime_config_source_ids, sanitize_url_for_metrics,
+    sanitize_url_for_metrics_checked, DistributorInstanceLimits, GenericRuntimeConfigManager,
+    GenericRuntimeConfigOptions, HttpProvider, HttpProviderError, MultiRuntimeConfig, Overrides,
+    ParsedConfigSource, RuntimeConfigHttpObserver, RuntimeConfigLoadEvent, RuntimeConfigLoader,
     RuntimeConfigManager, RuntimeConfigManagerOptions, RuntimeConfigMapLoader,
     RuntimeConfigObserver, RuntimeConfigPreprocessor, RuntimeConfigSourceStatus,
     RuntimeConfigValues, SourceParameter,
 };
+pub use secret::Secret;
 pub use server::{
     ActivityTrackerConfig, ClusterValidationProtocolConfig, ClusterValidationProtocolConfigForHTTP,
     CompartmentsConfig, CompartmentsReadConfig, CompartmentsWriteConfig, MemberlistConfig,
@@ -95,8 +95,7 @@ pub use storage::{
     IndexCacheConfig, IndexHeaderCacheConfig, IndexHeaderConfig, IndexLookupPlanningConfig,
     IngestStorageConfig, KafkaConfig, MemcachedClientConfig, MetadataCacheConfig, MigrationConfig,
     OffsetCatalogueConfig, OrderedConsumptionConfig, S3Config, S3SSEConfig, S3TraceConfig,
-    S3_SUPPORTED_STORAGE_CLASSES,
-    StorageBackendConfig, SwiftConfig, TSDBConfig,
+    StorageBackendConfig, SwiftConfig, TSDBConfig, S3_SUPPORTED_STORAGE_CLASSES,
 };
 pub use types::{
     parse_go_bool, parse_go_yaml_timestamp, parse_go_yaml_timestamp_dt, CIDRSliceCSV, HumanBytes,

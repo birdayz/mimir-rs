@@ -577,6 +577,13 @@ impl Writer {
         })
     }
 
+    /// Uses an already-built producer instead of connecting to Kafka. Intended
+    /// for tests that exercise serialization and error mapping.
+    pub fn with_producer(self, producer: Arc<KafkaProducer>) -> Self {
+        *self.client.write() = Some(producer);
+        self
+    }
+
     pub async fn start(&self) -> Result<(), WriterError> {
         if self.kafka_cfg.auto_create_topic_enabled {
             let topic_refs: Vec<&str> = self.auto_create_topics.iter().map(String::as_str).collect();

@@ -1,0 +1,2639 @@
+//! Alertmanager configuration loading and validation.
+//!
+//! Mirrors the YAML surface of Prometheus Alertmanager's config package:
+//! strict keys, receiver defaults, route validation, classic matchers and the
+//! newer UTF-8 matcher syntax. The original input is retained for Mimir.
+
+use crate::timeinterval::TimeInterval as Interval;
+use regex::Regex;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::time::Duration;
+
+pub const SECRET_TOKEN: &str = "<secret>";
+
+/// Deserialize Go/Prometheus-style duration strings into std::time::Duration.
+pub mod duration {
+    use super::*;
+    pub fn parse(s: &str) -> Result<Duration, String> {
+        let s = s.trim();
+        if s.is_empty() {
+            return Ok(Duration::ZERO);
+        }
+        if let Ok(v) = s.parse::<f64>() {
+            return Duration::try_from_secs_f64(v).map_err(|e| e.to_string());
+        }
+        let mut total = Duration::ZERO;
+        let mut num = String::new();
+        let mut chars = s.chars().peekable();
+        while chars.peek().is_some() {
+            num.clear();
+            while chars
+                .peek()
+                .is_some_and(|c| c.is_ascii_digit() || *c == '.')
+            {
+                if let Some(c) = chars.next() {
+                    num.push(c);
+                }
+            }
+            if num.is_empty() {
+                return Err(format!("invalid duration {s:?}"));
+            }
+            let value: f64 = num.parse().map_err(|_| format!("invalid duration {s:?}"))?;
+            let mut unit = String::new();
+            while chars.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+                if let Some(c) = chars.next() {
+                    unit.push(c);
+                }
+            }
+            let secs = match unit.as_str() {
+                "ns" => value / 1e9,
+                "us" | "µs" => value / 1e6,
+                "ms" => value / 1e3,
+                "s" => value,
+                "m" => value * 60.0,
+                "h" => value * 3600.0,
+                "d" => value * 86400.0,
+                "w" => value * 604800.0,
+                "y" => value * 31536000.0,
+                _ => return Err(format!("unknown unit {unit:?} in duration {s:?}")),
+            };
+            total = total
+                .checked_add(Duration::try_from_secs_f64(secs).map_err(|e| e.to_string())?)
+                .ok_or_else(|| format!("duration out of range {s:?}"))?;
+        }
+        Ok(total)
+    }
+    pub fn format(d: Duration) -> String {
+        if d.as_nanos() == 0 {
+            "0s".into()
+        } else if d.as_millis().is_multiple_of(1000) {
+            let secs = d.as_secs();
+            if secs.is_multiple_of(3600) {
+                format!("{}h", secs / 3600)
+            } else if secs.is_multiple_of(60) {
+                format!("{}m", secs / 60)
+            } else {
+                format!("{secs}s")
+            }
+        } else {
+            format!("{}ms", d.as_millis())
+        }
+    }
+    pub fn serialize<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format(*d))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+        let v = serde_yaml::Value::deserialize(d)?;
+        match v {
+            serde_yaml::Value::String(s) => parse(&s).map_err(serde::de::Error::custom),
+            serde_yaml::Value::Number(n) => n
+                .as_f64()
+                .ok_or_else(|| serde::de::Error::custom("invalid duration"))
+                .and_then(|v| parse(&v.to_string()).map_err(serde::de::Error::custom)),
+            _ => Err(serde::de::Error::custom("invalid duration")),
+        }
+    }
+}
+pub mod duration_opt {
+    use super::*;
+    pub fn serialize<S: Serializer>(d: &Option<Duration>, s: S) -> Result<S::Ok, S::Error> {
+        match d {
+            Some(d) => s.serialize_str(&duration::format(*d)),
+            None => s.serialize_none(),
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
+        let v = Option::<serde_yaml::Value>::deserialize(d)?;
+        match v {
+            None | Some(serde_yaml::Value::Null) => Ok(None),
+            Some(serde_yaml::Value::String(s)) => duration::parse(&s)
+                .map(Some)
+                .map_err(serde::de::Error::custom),
+            Some(serde_yaml::Value::Number(n)) => n
+                .as_f64()
+                .ok_or_else(|| serde::de::Error::custom("invalid duration"))
+                .and_then(|v| {
+                    duration::parse(&v.to_string())
+                        .map(Some)
+                        .map_err(serde::de::Error::custom)
+                }),
+            _ => Err(serde::de::Error::custom("invalid duration")),
+        }
+    }
+}
+
+/// A secret value which serializes as the Alertmanager redaction token.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Secret(pub String);
+impl Secret {
+    pub fn new(v: impl Into<String>) -> Self {
+        Self(v.into())
+    }
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<secret>")
+    }
+}
+impl std::fmt::Display for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl Serialize for Secret {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if self.0.is_empty() {
+            s.serialize_str("")
+        } else {
+            s.serialize_str(SECRET_TOKEN)
+        }
+    }
+}
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Ok(Self(if s == SECRET_TOKEN { String::new() } else { s }))
+    }
+}
+impl From<&str> for Secret {
+    fn from(v: &str) -> Self {
+        Self(v.into())
+    }
+}
+impl From<String> for Secret {
+    fn from(v: String) -> Self {
+        Self(v)
+    }
+}
+
+/// An HTTP(S) URL that validates on deserialization.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Url(pub url::Url);
+impl Url {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let u = url::Url::parse(s).map_err(|e| e.to_string())?;
+        if u.scheme() != "http" && u.scheme() != "https" {
+            return Err(format!("unsupported scheme {:?} for URL", u.scheme()));
+        }
+        if u.host_str().is_none() {
+            return Err("missing host for URL".into());
+        }
+        Ok(Self(u))
+    }
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+    pub fn set_path_trailing_slash(&mut self) {
+        let mut p = self.0.path().to_string();
+        if !p.ends_with('/') {
+            p.push('/');
+        }
+        self.0.set_path(&p);
+    }
+}
+impl std::fmt::Display for Url {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+impl std::fmt::Debug for Url {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+impl Url {
+    /// Go `commoncfg.URL.Redacted`: the password in the userinfo is replaced
+    /// by `xxxxx`. The live URL is left untouched.
+    pub fn redacted(&self) -> String {
+        if self.0.password().is_none() {
+            return self.as_str().to_string();
+        }
+        let mut redacted = self.0.clone();
+        let _ = redacted.set_password(Some(URL_PASSWORD_REDACTION));
+        redacted.to_string()
+    }
+}
+pub const URL_PASSWORD_REDACTION: &str = "xxxxx";
+impl Serialize for Url {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.redacted())
+    }
+}
+impl<'de> Deserialize<'de> for Url {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+/// A URL which contains credentials or tokens and is redacted when serialized.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SecretUrl(pub Option<Url>);
+impl SecretUrl {
+    pub fn new(u: Url) -> Self {
+        Self(Some(u))
+    }
+    pub fn as_ref(&self) -> Option<&Url> {
+        self.0.as_ref()
+    }
+    pub fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+    pub fn is_none(&self) -> bool {
+        self.0.is_none()
+    }
+}
+impl std::fmt::Debug for SecretUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<secret>")
+    }
+}
+impl Serialize for SecretUrl {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match &self.0 {
+            Some(_) => s.serialize_str(SECRET_TOKEN),
+            None => s.serialize_none(),
+        }
+    }
+}
+impl<'de> Deserialize<'de> for SecretUrl {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        if s == SECRET_TOKEN {
+            return Ok(Self(None));
+        }
+        Url::parse(&s)
+            .map(Self::new)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// A URL which may contain Go template expressions.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SecretTemplateUrl(pub String);
+impl std::fmt::Debug for SecretTemplateUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<secret>")
+    }
+}
+impl Serialize for SecretTemplateUrl {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if self.0.is_empty() {
+            s.serialize_none()
+        } else {
+            s.serialize_str(SECRET_TOKEN)
+        }
+    }
+}
+impl<'de> Deserialize<'de> for SecretTemplateUrl {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        if s != SECRET_TOKEN && !s.is_empty() && !s.contains("{{") {
+            Url::parse(&s).map_err(|e| serde::de::Error::custom(format!("invalid URL: {e}")))?;
+        }
+        Ok(Self(if s == SECRET_TOKEN { String::new() } else { s }))
+    }
+}
+
+/// A host:port pair used by SMTP configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HostPort {
+    pub host: String,
+    pub port: String,
+}
+impl HostPort {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        if s.is_empty() {
+            return Ok(Self {
+                host: String::new(),
+                port: String::new(),
+            });
+        }
+        if let Some((h, p)) = s.rsplit_once(':') {
+            if p.is_empty() {
+                return Err(format!("address {s:?}: port cannot be empty"));
+            }
+            let host = h
+                .strip_prefix('[')
+                .and_then(|v| v.strip_suffix(']'))
+                .unwrap_or(h);
+            Ok(Self {
+                host: host.into(),
+                port: p.into(),
+            })
+        } else {
+            Err(format!("address {s:?}: missing port in address"))
+        }
+    }
+    pub fn as_string(&self) -> String {
+        if self.host.is_empty() && self.port.is_empty() {
+            String::new()
+        } else if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.host.is_empty() && self.port.is_empty()
+    }
+}
+impl std::fmt::Display for HostPort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.as_string())
+    }
+}
+impl Serialize for HostPort {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.as_string())
+    }
+}
+impl<'de> Deserialize<'de> for HostPort {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Match operation compatible with Prometheus label matchers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchType {
+    Equal,
+    NotEqual,
+    Regex,
+    NotRegex,
+}
+impl MatchType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Equal => "=",
+            Self::NotEqual => "!=",
+            Self::Regex => "=~",
+            Self::NotRegex => "!~",
+        }
+    }
+}
+
+/// One classic or UTF-8 aware label matcher.
+#[derive(Debug, Clone)]
+pub struct LabelMatcher {
+    pub name: String,
+    pub value: String,
+    pub match_type: MatchType,
+    compiled: Option<Regex>,
+}
+impl LabelMatcher {
+    pub fn new(
+        match_type: MatchType,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<Self, String> {
+        let mut m = Self {
+            name: name.into(),
+            value: value.into(),
+            match_type,
+            compiled: None,
+        };
+        if !valid_label_name(&m.name) {
+            return Err(format!("invalid label name {:?}", m.name));
+        }
+        if matches!(match_type, MatchType::Regex | MatchType::NotRegex) {
+            m.compiled =
+                Some(Regex::new(&format!("^(?:{})$", m.value)).map_err(|e| e.to_string())?);
+        }
+        Ok(m)
+    }
+    pub fn matches(&self, value: &str) -> bool {
+        match self.match_type {
+            MatchType::Equal => self.value == value,
+            MatchType::NotEqual => self.value != value,
+            MatchType::Regex => self.compiled.as_ref().is_some_and(|r| r.is_match(value)),
+            MatchType::NotRegex => !self.compiled.as_ref().is_some_and(|r| r.is_match(value)),
+        }
+    }
+    pub fn matches_empty(&self) -> bool {
+        match self.match_type {
+            MatchType::Equal => self.value.is_empty(),
+            MatchType::Regex => self.compiled.as_ref().is_some_and(|r| r.is_match("")),
+            _ => false,
+        }
+    }
+}
+impl PartialEq for LabelMatcher {
+    fn eq(&self, o: &Self) -> bool {
+        self.name == o.name && self.value == o.value && self.match_type == o.match_type
+    }
+}
+impl Eq for LabelMatcher {}
+impl std::fmt::Display for LabelMatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}{}{:?}",
+            self.name,
+            self.match_type.as_str(),
+            self.value
+        )
+    }
+}
+impl Serialize for LabelMatcher {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = s.serialize_struct("Matcher", 3)?;
+        st.serialize_field("name", &self.name)?;
+        st.serialize_field("value", &self.value)?;
+        st.serialize_field("type", &self.match_type)?;
+        st.end()
+    }
+}
+
+/// A set of matchers which all have to match.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Matchers(pub Vec<LabelMatcher>);
+impl Matchers {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn iter(&self) -> std::slice::Iter<'_, LabelMatcher> {
+        self.0.iter()
+    }
+    pub fn matches(&self, labels: &BTreeMap<String, String>) -> bool {
+        self.0
+            .iter()
+            .all(|m| m.matches(labels.get(&m.name).map(String::as_str).unwrap_or("")))
+    }
+}
+impl From<Vec<LabelMatcher>> for Matchers {
+    fn from(v: Vec<LabelMatcher>) -> Self {
+        Self(v)
+    }
+}
+impl Serialize for Matchers {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0
+            .iter()
+            .map(|m| m.to_string())
+            .collect::<Vec<_>>()
+            .serialize(s)
+    }
+}
+impl<'de> Deserialize<'de> for Matchers {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let lines = Vec::<String>::deserialize(d)?;
+        let mut out = Vec::new();
+        for line in lines {
+            out.extend(parse_matchers(&line).map_err(serde::de::Error::custom)?);
+        }
+        out.sort_by(|a, b| {
+            (&a.name, &a.value, a.match_type.as_str()).cmp(&(
+                &b.name,
+                &b.value,
+                b.match_type.as_str(),
+            ))
+        });
+        Ok(Self(out))
+    }
+}
+
+fn valid_label_name(s: &str) -> bool {
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        return true;
+    }
+    let mut b = s.bytes();
+    match b.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == b'_' => {}
+        _ => return false,
+    }
+    b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+/// Parse one or more Prometheus matcher expressions, e.g. {a="b", c=~"d+"}.
+pub fn parse_matchers(input: &str) -> Result<Vec<LabelMatcher>, String> {
+    let s = input.trim();
+    let body = if s.starts_with('{') && s.ends_with('}') {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    };
+    if body.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut rest = body;
+    while !rest.trim().is_empty() {
+        rest = rest.trim_start();
+        let (name, tail) = if let Some(stripped) = rest.strip_prefix('"') {
+            let mut escaped = false;
+            let mut end = None;
+            for (i, c) in stripped.char_indices() {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    end = Some(i);
+                    break;
+                }
+            }
+            let e = end.ok_or_else(|| format!("unterminated quoted label name in {input}"))?;
+            (format!("\"{}\"", &stripped[..e]), &stripped[e + 1..])
+        } else {
+            let pos = rest
+                .find(['=', '!', ','])
+                .ok_or_else(|| format!("invalid matcher {input}"))?;
+            (rest[..pos].trim().to_string(), &rest[pos..])
+        };
+        let tail = tail.trim_start();
+        let (op, tail) = if let Some(t) = tail.strip_prefix("!~") {
+            (MatchType::NotRegex, t)
+        } else if let Some(t) = tail.strip_prefix("!=") {
+            (MatchType::NotEqual, t)
+        } else if let Some(t) = tail.strip_prefix("=~") {
+            (MatchType::Regex, t)
+        } else if let Some(t) = tail.strip_prefix('=') {
+            (MatchType::Equal, t)
+        } else {
+            return Err(format!("invalid matcher operator in {input}"));
+        };
+        let tail = tail.trim_start();
+        let quoted = tail
+            .strip_prefix('"')
+            .ok_or_else(|| format!("matcher value for {name} must be quoted"))?;
+        let mut value = String::new();
+        let mut escaped = false;
+        let mut end = None;
+        for (i, c) in quoted.char_indices() {
+            if escaped {
+                value.push(match c {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    x => x,
+                });
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                end = Some(i);
+                break;
+            } else {
+                value.push(c);
+            }
+        }
+        let e = end.ok_or_else(|| format!("unterminated matcher value in {input}"))?;
+        out.push(LabelMatcher::new(op, name, value)?);
+        rest = quoted[e + 1..].trim_start();
+        if rest.starts_with(',') {
+            rest = &rest[1..];
+        } else if !rest.is_empty() {
+            return Err(format!("unexpected token after matcher in {input}"));
+        }
+    }
+    Ok(out)
+}
+
+/// Regular expression with the value anchored as Alertmanager does for match_re.
+#[derive(Debug, Clone)]
+pub struct Regexp {
+    pub original: String,
+    pub regex: Regex,
+}
+impl Regexp {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        Ok(Self {
+            original: s.into(),
+            regex: Regex::new(&format!("^(?:{s})$")).map_err(|e| e.to_string())?,
+        })
+    }
+}
+impl Serialize for Regexp {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.original)
+    }
+}
+impl<'de> Deserialize<'de> for Regexp {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotifierConfig {
+    pub send_resolved: bool,
+}
+impl NotifierConfig {
+    pub fn new(send_resolved: bool) -> Self {
+        Self { send_resolved }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsConfig {
+    #[serde(default)]
+    pub ca_file: String,
+    #[serde(default)]
+    pub cert_file: String,
+    #[serde(default)]
+    pub key_file: String,
+    #[serde(default)]
+    pub server_name: String,
+    #[serde(default)]
+    pub insecure_skip_verify: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Authorization {
+    #[serde(default = "bearer")]
+    pub r#type: String,
+    #[serde(default)]
+    pub credentials: Secret,
+    #[serde(default)]
+    pub credentials_file: String,
+}
+fn bearer() -> String {
+    "Bearer".into()
+}
+impl Default for Authorization {
+    fn default() -> Self {
+        Self {
+            r#type: bearer(),
+            credentials: Secret::default(),
+            credentials_file: String::new(),
+        }
+    }
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OAuth2 {
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: Secret,
+    #[serde(default)]
+    pub client_secret_file: String,
+    #[serde(default)]
+    pub token_url: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub endpoint_params: BTreeMap<String, String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpConfig {
+    #[serde(default)]
+    pub authorization: Option<Authorization>,
+    #[serde(default)]
+    pub oauth2: Option<OAuth2>,
+    #[serde(default)]
+    pub bearer_token: Secret,
+    #[serde(default)]
+    pub bearer_token_file: String,
+    #[serde(default)]
+    pub tls_config: TlsConfig,
+    #[serde(default)]
+    pub proxy_url: Option<Url>,
+    #[serde(default)]
+    pub no_proxy: String,
+    #[serde(default)]
+    pub proxy_from_environment: bool,
+    #[serde(default)]
+    pub follow_redirects: bool,
+    #[serde(default = "yes")]
+    pub enable_http2: bool,
+}
+fn yes() -> bool {
+    true
+}
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            authorization: None,
+            oauth2: None,
+            bearer_token: Secret::default(),
+            bearer_token_file: String::new(),
+            tls_config: TlsConfig::default(),
+            proxy_url: None,
+            no_proxy: String::new(),
+            proxy_from_environment: false,
+            follow_redirects: true,
+            enable_http2: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GlobalConfig {
+    #[serde(default = "default_resolve_timeout", with = "duration")]
+    pub resolve_timeout: Duration,
+    #[serde(default)]
+    pub http_config: HttpConfig,
+    #[serde(default)]
+    pub jira_api_url: Option<Url>,
+    #[serde(default)]
+    pub smtp_from: String,
+    #[serde(default = "localhost")]
+    pub smtp_hello: String,
+    #[serde(default)]
+    pub smtp_smarthost: HostPort,
+    #[serde(default)]
+    pub smtp_auth_username: String,
+    #[serde(default)]
+    pub smtp_auth_password: Secret,
+    #[serde(default)]
+    pub smtp_auth_password_file: String,
+    #[serde(default)]
+    pub smtp_auth_secret: Secret,
+    #[serde(default)]
+    pub smtp_auth_secret_file: String,
+    #[serde(default)]
+    pub smtp_auth_identity: String,
+    #[serde(default = "yes")]
+    pub smtp_require_tls: bool,
+    #[serde(default)]
+    pub smtp_tls_config: TlsConfig,
+    #[serde(default)]
+    pub smtp_force_implicit_tls: Option<bool>,
+    #[serde(default)]
+    pub slack_api_url: Option<SecretUrl>,
+    #[serde(default)]
+    pub slack_api_url_file: String,
+    #[serde(default)]
+    pub slack_app_token: Secret,
+    #[serde(default)]
+    pub slack_app_token_file: String,
+    #[serde(default = "slack_app_url")]
+    pub slack_app_url: Option<Url>,
+    #[serde(default = "pagerduty_url")]
+    pub pagerduty_url: Option<Url>,
+    #[serde(default = "opsgenie_url")]
+    pub opsgenie_api_url: Option<Url>,
+    #[serde(default)]
+    pub opsgenie_api_key: Secret,
+    #[serde(default)]
+    pub opsgenie_api_key_file: String,
+    #[serde(default = "wechat_url")]
+    pub wechat_api_url: Option<Url>,
+    #[serde(default)]
+    pub wechat_api_secret: Secret,
+    #[serde(default)]
+    pub wechat_api_secret_file: String,
+    #[serde(default)]
+    pub wechat_api_corp_id: String,
+    #[serde(default = "victorops_url")]
+    pub victorops_api_url: Option<Url>,
+    #[serde(default)]
+    pub victorops_api_key: Secret,
+    #[serde(default)]
+    pub victorops_api_key_file: String,
+    #[serde(default = "telegram_url")]
+    pub telegram_api_url: Option<Url>,
+    #[serde(default)]
+    pub telegram_bot_token: Secret,
+    #[serde(default)]
+    pub telegram_bot_token_file: String,
+    #[serde(default = "webex_url")]
+    pub webex_api_url: Option<Url>,
+    #[serde(default = "rocketchat_url")]
+    pub rocketchat_api_url: Option<Url>,
+    #[serde(default)]
+    pub rocketchat_token: Option<Secret>,
+    #[serde(default)]
+    pub rocketchat_token_file: String,
+    #[serde(default)]
+    pub rocketchat_token_id: Option<Secret>,
+    #[serde(default)]
+    pub rocketchat_token_id_file: String,
+    #[serde(default)]
+    pub mattermost_webhook_url: Option<SecretUrl>,
+    #[serde(default)]
+    pub mattermost_webhook_url_file: String,
+}
+fn localhost() -> String {
+    "localhost".into()
+}
+fn default_resolve_timeout() -> Duration {
+    Duration::from_secs(300)
+}
+fn parse_url_opt(s: &str) -> Option<Url> {
+    Url::parse(s).ok()
+}
+fn pagerduty_url() -> Option<Url> {
+    parse_url_opt("https://events.pagerduty.com/v2/enqueue")
+}
+fn opsgenie_url() -> Option<Url> {
+    parse_url_opt("https://api.opsgenie.com/")
+}
+fn wechat_url() -> Option<Url> {
+    parse_url_opt("https://qyapi.weixin.qq.com/cgi-bin/")
+}
+fn victorops_url() -> Option<Url> {
+    parse_url_opt("https://alert.victorops.com/integrations/generic/20131114/alert/")
+}
+fn telegram_url() -> Option<Url> {
+    parse_url_opt("https://api.telegram.org")
+}
+fn webex_url() -> Option<Url> {
+    parse_url_opt("https://webexapis.com/v1/messages")
+}
+fn rocketchat_url() -> Option<Url> {
+    parse_url_opt("https://open.rocket.chat/")
+}
+fn slack_app_url() -> Option<Url> {
+    parse_url_opt("https://slack.com/api/chat.postMessage")
+}
+impl Default for GlobalConfig {
+    fn default() -> Self {
+        Self {
+            resolve_timeout: default_resolve_timeout(),
+            http_config: HttpConfig::default(),
+            jira_api_url: None,
+            smtp_from: String::new(),
+            smtp_hello: "localhost".into(),
+            smtp_smarthost: HostPort::default(),
+            smtp_auth_username: String::new(),
+            smtp_auth_password: Secret::default(),
+            smtp_auth_password_file: String::new(),
+            smtp_auth_secret: Secret::default(),
+            smtp_auth_secret_file: String::new(),
+            smtp_auth_identity: String::new(),
+            smtp_require_tls: true,
+            smtp_tls_config: TlsConfig::default(),
+            smtp_force_implicit_tls: None,
+            slack_api_url: None,
+            slack_api_url_file: String::new(),
+            slack_app_token: Secret::default(),
+            slack_app_token_file: String::new(),
+            slack_app_url: slack_app_url(),
+            pagerduty_url: pagerduty_url(),
+            opsgenie_api_url: opsgenie_url(),
+            opsgenie_api_key: Secret::default(),
+            opsgenie_api_key_file: String::new(),
+            wechat_api_url: wechat_url(),
+            wechat_api_secret: Secret::default(),
+            wechat_api_secret_file: String::new(),
+            wechat_api_corp_id: String::new(),
+            victorops_api_url: victorops_url(),
+            victorops_api_key: Secret::default(),
+            victorops_api_key_file: String::new(),
+            telegram_api_url: telegram_url(),
+            telegram_bot_token: Secret::default(),
+            telegram_bot_token_file: String::new(),
+            webex_api_url: webex_url(),
+            rocketchat_api_url: rocketchat_url(),
+            rocketchat_token: None,
+            rocketchat_token_file: String::new(),
+            rocketchat_token_id: None,
+            rocketchat_token_id_file: String::new(),
+            mattermost_webhook_url: None,
+            mattermost_webhook_url_file: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimeInterval {
+    pub name: String,
+    #[serde(default)]
+    pub time_intervals: Vec<Interval>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MuteTimeInterval {
+    pub name: String,
+    #[serde(default)]
+    pub time_intervals: Vec<Interval>,
+}
+
+/// A routing tree node.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub receiver: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_by: Vec<String>,
+    #[serde(skip)]
+    pub group_by_all: bool,
+    #[serde(skip)]
+    pub group_by_set: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub r#match: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub match_re: BTreeMap<String, Regexp>,
+    #[serde(default, skip_serializing_if = "Matchers::is_empty")]
+    pub matchers: Matchers,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mute_time_intervals: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_time_intervals: Vec<String>,
+    #[serde(default)]
+    pub r#continue: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<Route>,
+    #[serde(
+        default,
+        with = "duration_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub group_wait: Option<Duration>,
+    #[serde(
+        default,
+        with = "duration_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub group_interval: Option<Duration>,
+    #[serde(
+        default,
+        with = "duration_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub repeat_interval: Option<Duration>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+}
+impl<'de> Deserialize<'de> for Route {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            #[serde(default)]
+            receiver: String,
+            #[serde(default)]
+            group_by: Option<Vec<String>>,
+            #[serde(default)]
+            r#match: BTreeMap<String, String>,
+            #[serde(default)]
+            match_re: BTreeMap<String, Regexp>,
+            #[serde(default)]
+            matchers: Matchers,
+            #[serde(default)]
+            mute_time_intervals: Vec<String>,
+            #[serde(default)]
+            active_time_intervals: Vec<String>,
+            #[serde(default)]
+            r#continue: bool,
+            #[serde(default)]
+            routes: Vec<Route>,
+            #[serde(default, with = "duration_opt")]
+            group_wait: Option<Duration>,
+            #[serde(default, with = "duration_opt")]
+            group_interval: Option<Duration>,
+            #[serde(default, with = "duration_opt")]
+            repeat_interval: Option<Duration>,
+            #[serde(default)]
+            labels: BTreeMap<String, String>,
+        }
+        let raw = Raw::deserialize(d)?;
+        let group_by_set = raw.group_by.is_some();
+        let group_by = raw.group_by.unwrap_or_default();
+        let group_by_all = group_by.iter().any(|g| g == "...");
+        Ok(Route {
+            receiver: raw.receiver,
+            group_by,
+            group_by_all,
+            group_by_set,
+            r#match: raw.r#match,
+            match_re: raw.match_re,
+            matchers: raw.matchers,
+            mute_time_intervals: raw.mute_time_intervals,
+            active_time_intervals: raw.active_time_intervals,
+            r#continue: raw.r#continue,
+            routes: raw.routes,
+            group_wait: raw.group_wait,
+            group_interval: raw.group_interval,
+            repeat_interval: raw.repeat_interval,
+            labels: raw.labels,
+        })
+    }
+}
+
+impl Route {
+    pub fn matches(&self, labels: &BTreeMap<String, String>) -> bool {
+        self.r#match.iter().all(|(k, v)| labels.get(k) == Some(v))
+            && self.match_re.iter().all(|(k, re)| {
+                re.regex
+                    .is_match(labels.get(k).map(String::as_str).unwrap_or(""))
+            })
+            && self.matchers.matches(labels)
+    }
+    pub fn walk(&self, f: &mut impl FnMut(&Route) -> Result<(), String>) -> Result<(), String> {
+        for r in &self.routes {
+            r.walk(f)?;
+        }
+        f(self)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InhibitRule {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub source_match: BTreeMap<String, String>,
+    #[serde(default)]
+    pub source_match_re: BTreeMap<String, Regexp>,
+    #[serde(default)]
+    pub source_matchers: Matchers,
+    #[serde(default)]
+    pub target_match: BTreeMap<String, String>,
+    #[serde(default)]
+    pub target_match_re: BTreeMap<String, Regexp>,
+    #[serde(default)]
+    pub target_matchers: Matchers,
+    #[serde(default)]
+    pub equal: Vec<String>,
+}
+impl InhibitRule {
+    pub fn source_matches(&self, l: &BTreeMap<String, String>) -> bool {
+        map_matches(
+            &self.source_match,
+            &self.source_match_re,
+            &self.source_matchers,
+            l,
+        )
+    }
+    pub fn target_matches(&self, l: &BTreeMap<String, String>) -> bool {
+        map_matches(
+            &self.target_match,
+            &self.target_match_re,
+            &self.target_matchers,
+            l,
+        )
+    }
+}
+fn map_matches(
+    m: &BTreeMap<String, String>,
+    re: &BTreeMap<String, Regexp>,
+    ms: &Matchers,
+    l: &BTreeMap<String, String>,
+) -> bool {
+    m.iter().all(|(k, v)| l.get(k) == Some(v))
+        && re
+            .iter()
+            .all(|(k, r)| r.regex.is_match(l.get(k).map(String::as_str).unwrap_or("")))
+        && ms.matches(l)
+}
+
+macro_rules! receiver_config {
+    ($name:ident { $( $(#[$attr:meta])* $field:ident : $ty:ty = $def:expr ),* $(,)? }) => {
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        pub struct $name {
+            pub send_resolved: bool,
+            $( $(#[$attr])* pub $field : $ty, )*
+        }
+        impl Default for $name { fn default() -> Self { Self { send_resolved: true, $( $field: $def ),* } } }
+    };
+    ($name:ident, send_resolved = $send:expr, { $( $field:ident : $ty:ty = $def:expr ),* $(,)? }) => {
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        pub struct $name {
+            pub send_resolved: bool,
+            $( pub $field : $ty, )*
+        }
+        impl Default for $name { fn default() -> Self { Self { send_resolved: $send, $( $field: $def ),* } } }
+    };
+}
+receiver_config!(WebhookConfig {
+    http_config: Option<HttpConfig> = None,
+    url: SecretTemplateUrl = SecretTemplateUrl::default(),
+    url_file: String = String::new(),
+    max_alerts: u64 = 0,
+    #[serde(with = "duration")]
+    timeout: Duration = Duration::ZERO,
+    payload: Option<serde_json::Value> = None,
+});
+impl WebhookConfig {
+    fn validate(&self) -> Result<(), String> {
+        if self.url.0.is_empty() && self.url_file.is_empty() {
+            return Err("one of url or url_file must be configured".into());
+        }
+        if !self.url.0.is_empty() && !self.url_file.is_empty() {
+            return Err("at most one of url & url_file must be configured".into());
+        }
+        Ok(())
+    }
+}
+
+receiver_config!(EmailThreading {
+    enabled: bool = false,
+    thread_by_date: String = String::new()
+});
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmailConfig {
+    #[serde(default)]
+    pub send_resolved: bool,
+    #[serde(default)]
+    pub to: String,
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub hello: String,
+    #[serde(default)]
+    pub smarthost: HostPort,
+    #[serde(default)]
+    pub auth_username: String,
+    #[serde(default)]
+    pub auth_password: Secret,
+    #[serde(default)]
+    pub auth_password_file: String,
+    #[serde(default)]
+    pub auth_secret: Secret,
+    #[serde(default)]
+    pub auth_secret_file: String,
+    #[serde(default)]
+    pub auth_identity: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default = "email_html")]
+    pub html: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub require_tls: Option<bool>,
+    #[serde(default)]
+    pub tls_config: Option<TlsConfig>,
+    #[serde(default)]
+    pub force_implicit_tls: Option<bool>,
+    #[serde(default)]
+    pub threading: EmailThreading,
+}
+fn email_html() -> String {
+    "{{ template \"email.default.html\" . }}".into()
+}
+impl Default for EmailConfig {
+    fn default() -> Self {
+        Self {
+            send_resolved: false,
+            to: String::new(),
+            from: String::new(),
+            hello: String::new(),
+            smarthost: HostPort::default(),
+            auth_username: String::new(),
+            auth_password: Secret::default(),
+            auth_password_file: String::new(),
+            auth_secret: Secret::default(),
+            auth_secret_file: String::new(),
+            auth_identity: String::new(),
+            headers: BTreeMap::new(),
+            html: email_html(),
+            text: String::new(),
+            require_tls: None,
+            tls_config: None,
+            force_implicit_tls: None,
+            threading: EmailThreading::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SlackField {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub short: Option<bool>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SlackConfirmationField {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub ok_text: String,
+    #[serde(default)]
+    pub dismiss_text: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SlackAction {
+    #[serde(default)]
+    pub r#type: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub style: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub confirm: Option<SlackConfirmationField>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SlackConfig {
+    pub send_resolved: bool,
+    pub http_config: Option<HttpConfig>,
+    pub api_url: Option<SecretUrl>,
+    pub api_url_file: String,
+    pub app_token: Secret,
+    pub app_token_file: String,
+    pub app_url: Option<Url>,
+    pub channel: String,
+    pub username: String,
+    pub color: String,
+    pub title: String,
+    pub title_link: String,
+    pub pretext: String,
+    pub text: String,
+    pub message_text: String,
+    pub fields: Vec<SlackField>,
+    pub short_fields: bool,
+    pub footer: String,
+    pub fallback: String,
+    pub callback_id: String,
+    pub icon_emoji: String,
+    pub icon_url: String,
+    pub image_url: String,
+    pub thumb_url: String,
+    pub link_names: bool,
+    pub mrkdwn_in: Vec<String>,
+    pub actions: Vec<SlackAction>,
+    pub update_message: bool,
+    #[serde(default, with = "duration")]
+    pub timeout: Duration,
+}
+impl Default for SlackConfig {
+    fn default() -> Self {
+        let t = |s: &str| s.to_string();
+        Self {
+            send_resolved: false,
+            http_config: None,
+            api_url: None,
+            api_url_file: String::new(),
+            app_token: Secret::default(),
+            app_token_file: String::new(),
+            app_url: None,
+            channel: String::new(),
+            username: t("{{ template \"slack.default.username\" . }}"),
+            color: t("{{ template \"slack.default.color\" . }}"),
+            title: t("{{ template \"slack.default.title\" . }}"),
+            title_link: t("{{ template \"slack.default.titlelink\" . }}"),
+            pretext: t("{{ template \"slack.default.pretext\" . }}"),
+            text: t("{{ template \"slack.default.text\" . }}"),
+            message_text: String::new(),
+            fields: vec![],
+            short_fields: false,
+            footer: t("{{ template \"slack.default.footer\" . }}"),
+            fallback: t("{{ template \"slack.default.fallback\" . }}"),
+            callback_id: t("{{ template \"slack.default.callbackid\" . }}"),
+            icon_emoji: t("{{ template \"slack.default.iconemoji\" . }}"),
+            icon_url: t("{{ template \"slack.default.iconurl\" . }}"),
+            image_url: String::new(),
+            thumb_url: String::new(),
+            link_names: false,
+            mrkdwn_in: vec![],
+            actions: vec![],
+            update_message: false,
+            timeout: Duration::ZERO,
+        }
+    }
+}
+
+receiver_config!(PagerdutyLink {
+    href: String = String::new(),
+    text: String = String::new()
+});
+receiver_config!(PagerdutyImage {
+    src: String = String::new(),
+    alt: String = String::new(),
+    href: String = String::new()
+});
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PagerdutyConfig {
+    pub send_resolved: bool,
+    pub http_config: Option<HttpConfig>,
+    pub service_key: Secret,
+    pub service_key_file: String,
+    pub routing_key: Secret,
+    pub routing_key_file: String,
+    pub url: Option<Url>,
+    pub client: String,
+    pub client_url: String,
+    pub description: String,
+    pub details: BTreeMap<String, serde_json::Value>,
+    pub images: Vec<PagerdutyImage>,
+    pub links: Vec<PagerdutyLink>,
+    pub source: String,
+    pub severity: String,
+    pub class: String,
+    pub component: String,
+    pub group: String,
+    #[serde(default, with = "duration")]
+    pub timeout: Duration,
+}
+impl Default for PagerdutyConfig {
+    fn default() -> Self {
+        Self {
+            send_resolved: true,
+            http_config: None,
+            service_key: Secret::default(),
+            service_key_file: String::new(),
+            routing_key: Secret::default(),
+            routing_key_file: String::new(),
+            url: None,
+            client: "{{ template \"pagerduty.default.client\" . }}".into(),
+            client_url: "{{ template \"pagerduty.default.clientURL\" . }}".into(),
+            description: "{{ template \"pagerduty.default.description\" .}}".into(),
+            details: BTreeMap::new(),
+            images: vec![],
+            links: vec![],
+            source: String::new(),
+            severity: String::new(),
+            class: String::new(),
+            component: String::new(),
+            group: String::new(),
+            timeout: Duration::ZERO,
+        }
+    }
+}
+
+receiver_config!(OpsGenieResponder {
+    id: String = String::new(),
+    name: String = String::new(),
+    username: String = String::new(),
+    r#type: String = String::new()
+});
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OpsGenieConfig {
+    pub send_resolved: bool,
+    pub http_config: Option<HttpConfig>,
+    pub api_key: Secret,
+    pub api_key_file: String,
+    pub api_url: Option<Url>,
+    pub message: String,
+    pub description: String,
+    pub source: String,
+    pub details: BTreeMap<String, String>,
+    pub entity: String,
+    pub responders: Vec<OpsGenieResponder>,
+    pub actions: String,
+    pub tags: String,
+    pub note: String,
+    pub priority: String,
+    pub update_alerts: bool,
+}
+impl Default for OpsGenieConfig {
+    fn default() -> Self {
+        Self {
+            send_resolved: true,
+            http_config: None,
+            api_key: Secret::default(),
+            api_key_file: String::new(),
+            api_url: None,
+            message: "{{ template \"opsgenie.default.message\" . }}".into(),
+            description: "{{ template \"opsgenie.default.description\" . }}".into(),
+            source: "{{ template \"opsgenie.default.source\" . }}".into(),
+            details: BTreeMap::new(),
+            entity: String::new(),
+            responders: vec![],
+            actions: String::new(),
+            tags: String::new(),
+            note: String::new(),
+            priority: String::new(),
+            update_alerts: false,
+        }
+    }
+}
+
+receiver_config!(VictorOpsConfig {
+    http_config: Option<HttpConfig> = None, api_key: Secret = Secret::default(), api_key_file: String = String::new(),
+    api_url: Option<Url> = None, routing_key: String = String::new(), message_type: String = "CRITICAL".into(),
+    state_message: String = "{{ template \"victorops.default.state_message\" . }}".into(),
+    entity_display_name: String = "{{ template \"victorops.default.entity_display_name\" . }}".into(),
+    monitoring_tool: String = "{{ template \"victorops.default.monitoring_tool\" . }}".into(),
+    custom_fields: BTreeMap<String,String> = BTreeMap::new(),
+});
+receiver_config!(PushoverConfig {
+    http_config: Option<HttpConfig> = None, user_key: Secret = Secret::default(), user_key_file: String = String::new(),
+    token: Secret = Secret::default(), token_file: String = String::new(),
+    title: String = "{{ template \"pushover.default.title\" . }}".into(),
+    message: String = "{{ template \"pushover.default.message\" . }}".into(),
+    url: String = "{{ template \"pushover.default.url\" . }}".into(), url_title: String = String::new(), device: String = String::new(), sound: String = String::new(),
+    priority: String = "{{ if eq .Status \"firing\" }}2{{ else }}0{{ end }}".into(),
+    #[serde(with = "duration")]
+    retry: Duration = Duration::from_secs(60),
+    #[serde(with = "duration")]
+    expire: Duration = Duration::from_secs(3600),
+    #[serde(with = "duration")]
+    ttl: Duration = Duration::ZERO,
+    html: bool = false, monospace: bool = false,
+});
+receiver_config!(WechatConfig, send_resolved = false, {
+    http_config: Option<HttpConfig> = None, api_secret: Secret = Secret::default(), api_secret_file: String = String::new(),
+    corp_id: String = String::new(), message: String = "{{ template \"wechat.default.message\" . }}".into(), api_url: Option<Url> = None,
+    to_user: String = "{{ template \"wechat.default.to_user\" . }}".into(), to_party: String = "{{ template \"wechat.default.to_party\" . }}".into(),
+    to_tag: String = "{{ template \"wechat.default.to_tag\" . }}".into(), agent_id: String = "{{ template \"wechat.default.agent_id\" . }}".into(), message_type: String = "text".into(),
+});
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[derive(Default)]
+pub struct SigV4Config {
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub access_key: String,
+    #[serde(default)]
+    pub secret_key: Secret,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub role_arn: String,
+    #[serde(default)]
+    pub external_id: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SnsConfig {
+    pub send_resolved: bool,
+    pub http_config: Option<HttpConfig>,
+    pub api_url: String,
+    pub sigv4: SigV4Config,
+    pub topic_arn: String,
+    pub phone_number: String,
+    pub target_arn: String,
+    pub subject: String,
+    pub message: String,
+    pub attributes: BTreeMap<String, String>,
+    pub use_aws_http_client: bool,
+}
+impl Default for SnsConfig {
+    fn default() -> Self {
+        Self {
+            send_resolved: true,
+            http_config: None,
+            api_url: String::new(),
+            sigv4: SigV4Config::default(),
+            topic_arn: String::new(),
+            phone_number: String::new(),
+            target_arn: String::new(),
+            subject: "{{ template \"sns.default.subject\" . }}".into(),
+            message: "{{ template \"sns.default.message\" . }}".into(),
+            attributes: BTreeMap::new(),
+            use_aws_http_client: false,
+        }
+    }
+}
+pub type SNSConfig = SnsConfig;
+
+receiver_config!(TelegramConfig {
+    http_config: Option<HttpConfig> = None, api_url: Option<Url> = None, bot_token: Secret = Secret::default(), bot_token_file: String = String::new(),
+    chat_id: i64 = 0, chat_id_file: String = String::new(), message_thread_id: i64 = 0,
+    message: String = "{{ template \"telegram.default.message\" . }}".into(), disable_notifications: bool = false, parse_mode: String = "HTML".into(),
+});
+receiver_config!(WebexConfig {
+    http_config: Option<HttpConfig> = None, api_url: Option<Url> = None,
+    message: String = "{{ template \"webex.default.message\" . }}".into(), room_id: String = String::new(),
+});
+receiver_config!(MSTeamsConfig {
+    http_config: Option<HttpConfig> = None, webhook_url: Option<SecretUrl> = None, webhook_url_file: String = String::new(),
+    title: String = "{{ template \"msteams.default.title\" . }}".into(), summary: String = "{{ template \"msteams.default.summary\" . }}".into(),
+    text: String = "{{ template \"msteams.default.text\" . }}".into(),
+});
+receiver_config!(MSTeamsV2Config {
+    http_config: Option<HttpConfig> = None, webhook_url: Option<SecretUrl> = None, webhook_url_file: String = String::new(),
+    title: String = "{{ template \"msteamsv2.default.title\" . }}".into(), text: String = "{{ template \"msteamsv2.default.text\" . }}".into(),
+});
+receiver_config!(DiscordConfig {
+    http_config: Option<HttpConfig> = None, webhook_url: Option<SecretUrl> = None, webhook_url_file: String = String::new(),
+    content: String = String::new(), title: String = "{{ template \"discord.default.title\" . }}".into(),
+    message: String = "{{ template \"discord.default.message\" . }}".into(), username: String = String::new(), avatar_url: String = String::new(),
+});
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JiraFieldConfig {
+    #[serde(default)]
+    pub template: String,
+    #[serde(default)]
+    pub enable_update: Option<bool>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JiraConfig {
+    pub send_resolved: bool,
+    pub http_config: Option<HttpConfig>,
+    pub api_url: Option<Url>,
+    pub api_type: String,
+    pub project: String,
+    pub summary: JiraFieldConfig,
+    pub description: JiraFieldConfig,
+    pub labels: Vec<String>,
+    pub priority: String,
+    pub issue_type: String,
+    pub reopen_transition: String,
+    pub resolve_transition: String,
+    pub wont_fix_resolution: String,
+    #[serde(with = "duration")]
+    pub reopen_duration: Duration,
+    pub fields: BTreeMap<String, serde_json::Value>,
+}
+impl Default for JiraConfig {
+    fn default() -> Self {
+        Self {
+            send_resolved: true,
+            http_config: None,
+            api_url: None,
+            api_type: "auto".into(),
+            project: String::new(),
+            summary: JiraFieldConfig {
+                template: "{{ template \"jira.default.summary\" . }}".into(),
+                enable_update: None,
+            },
+            description: JiraFieldConfig {
+                template: "{{ template \"jira.default.description\" . }}".into(),
+                enable_update: None,
+            },
+            labels: vec![],
+            priority: "{{ template \"jira.default.priority\" . }}".into(),
+            issue_type: String::new(),
+            reopen_transition: String::new(),
+            resolve_transition: String::new(),
+            wont_fix_resolution: String::new(),
+            reopen_duration: Duration::ZERO,
+            fields: BTreeMap::new(),
+        }
+    }
+}
+receiver_config!(RocketchatAttachmentField { short: Option<bool> = None, title: String = String::new(), value: String = String::new() });
+receiver_config!(RocketchatAttachmentAction {
+    r#type: String = String::new(),
+    text: String = String::new(),
+    url: String = String::new(),
+    image_url: String = String::new(),
+    is_webview: bool = false,
+    webview_height_ratio: String = String::new(),
+    msg: String = String::new(),
+    msg_in_chat_window: bool = false,
+    msg_processing_type: String = String::new(),
+});
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RocketchatConfig {
+    pub send_resolved: bool,
+    pub http_config: Option<HttpConfig>,
+    pub api_url: Option<Url>,
+    pub token_id: Option<Secret>,
+    pub token_id_file: String,
+    pub token: Option<Secret>,
+    pub token_file: String,
+    pub channel: String,
+    pub color: String,
+    pub title: String,
+    pub title_link: String,
+    pub text: String,
+    pub fields: Vec<RocketchatAttachmentField>,
+    pub short_fields: bool,
+    pub emoji: String,
+    pub icon_url: String,
+    pub image_url: String,
+    pub thumb_url: String,
+    pub link_names: bool,
+    pub actions: Vec<RocketchatAttachmentAction>,
+}
+impl Default for RocketchatConfig {
+    fn default() -> Self {
+        Self {
+            send_resolved: false,
+            http_config: None,
+            api_url: None,
+            token_id: None,
+            token_id_file: String::new(),
+            token: None,
+            token_file: String::new(),
+            channel: String::new(),
+            color: "{{ if eq .Status \"firing\" }}red{{ else }}green{{ end }}".into(),
+            title: "{{ template \"rocketchat.default.title\" . }}".into(),
+            title_link: "{{ template \"rocketchat.default.titlelink\" . }}".into(),
+            text: "{{ template \"rocketchat.default.text\" . }}".into(),
+            fields: vec![],
+            short_fields: false,
+            emoji: "{{ template \"rocketchat.default.emoji\" . }}".into(),
+            icon_url: "{{ template \"rocketchat.default.iconurl\" . }}".into(),
+            image_url: String::new(),
+            thumb_url: String::new(),
+            link_names: false,
+            actions: vec![],
+        }
+    }
+}
+receiver_config!(IncidentioConfig {
+    http_config: Option<HttpConfig> = None, url: Option<Url> = None, url_file: String = String::new(),
+    alert_source_token: Secret = Secret::default(), alert_source_token_file: String = String::new(), max_alerts: u64 = 0,
+    #[serde(with = "duration")]
+    timeout: Duration = Duration::ZERO,
+});
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MattermostField {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub short: Option<bool>,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MattermostProps {
+    #[serde(default)]
+    pub card: String,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MattermostPriority {
+    #[serde(default)]
+    pub priority: String,
+    #[serde(default)]
+    pub requested_ack: bool,
+    #[serde(default)]
+    pub persistent_notifications: bool,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MattermostAttachment {
+    #[serde(default)]
+    pub fallback: String,
+    #[serde(default)]
+    pub color: String,
+    #[serde(default)]
+    pub pretext: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub author_name: String,
+    #[serde(default)]
+    pub author_link: String,
+    #[serde(default)]
+    pub author_icon: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub title_link: String,
+    #[serde(default)]
+    pub fields: Vec<MattermostField>,
+    #[serde(default)]
+    pub thumb_url: String,
+    #[serde(default)]
+    pub footer: String,
+    #[serde(default)]
+    pub footer_icon: String,
+    #[serde(default)]
+    pub image_url: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MattermostConfig {
+    pub send_resolved: bool,
+    pub http_config: Option<HttpConfig>,
+    pub webhook_url: Option<SecretUrl>,
+    pub webhook_url_file: String,
+    pub channel: String,
+    pub username: String,
+    pub text: String,
+    pub fallback: String,
+    pub color: String,
+    pub pretext: String,
+    pub author_name: String,
+    pub author_link: String,
+    pub author_icon: String,
+    pub title: String,
+    pub title_link: String,
+    pub fields: Vec<MattermostField>,
+    pub thumb_url: String,
+    pub footer: String,
+    pub footer_icon: String,
+    pub image_url: String,
+    pub icon_url: String,
+    pub icon_emoji: String,
+    pub attachments: Vec<MattermostAttachment>,
+    pub r#type: String,
+    pub props: Option<MattermostProps>,
+    pub priority: Option<MattermostPriority>,
+}
+impl Default for MattermostConfig {
+    fn default() -> Self {
+        Self {
+            send_resolved: true,
+            http_config: None,
+            webhook_url: None,
+            webhook_url_file: String::new(),
+            channel: String::new(),
+            username: "{{ template \"mattermost.default.username\" . }}".into(),
+            text: "{{ template \"mattermost.default.text\" . }}".into(),
+            fallback: "{{ template \"mattermost.default.fallback\" . }}".into(),
+            color: "{{ template \"mattermost.default.color\" . }}".into(),
+            pretext: String::new(),
+            author_name: String::new(),
+            author_link: String::new(),
+            author_icon: String::new(),
+            title: "{{ template \"mattermost.default.title\" . }}".into(),
+            title_link: "{{ template \"mattermost.default.titlelink\" . }}".into(),
+            fields: vec![],
+            thumb_url: String::new(),
+            footer: String::new(),
+            footer_icon: String::new(),
+            image_url: String::new(),
+            icon_url: String::new(),
+            icon_emoji: String::new(),
+            attachments: vec![],
+            r#type: String::new(),
+            props: None,
+            priority: None,
+        }
+    }
+}
+
+/// A receiver with all integration lists. Empty receivers are valid.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Receiver {
+    pub name: String,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discord_configs: Vec<DiscordConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub email_configs: Vec<EmailConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incidentio_configs: Vec<IncidentioConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pagerduty_configs: Vec<PagerdutyConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slack_configs: Vec<SlackConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub webhook_configs: Vec<WebhookConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opsgenie_configs: Vec<OpsGenieConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wechat_configs: Vec<WechatConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pushover_configs: Vec<PushoverConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub victorops_configs: Vec<VictorOpsConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sns_configs: Vec<SnsConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub telegram_configs: Vec<TelegramConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub webex_configs: Vec<WebexConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub msteams_configs: Vec<MSTeamsConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub msteamsv2_configs: Vec<MSTeamsV2Config>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jira_configs: Vec<JiraConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rocketchat_configs: Vec<RocketchatConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mattermost_configs: Vec<MattermostConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TracingConfig {
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub sampling_fraction: f64,
+    #[serde(default)]
+    pub insecure: bool,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventRecorderConfig {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[derive(Default)]
+pub struct Config {
+    #[serde(default)]
+    pub global: GlobalConfig,
+    #[serde(default)]
+    pub route: Option<Route>,
+    #[serde(default)]
+    pub inhibit_rules: Vec<InhibitRule>,
+    #[serde(default)]
+    pub receivers: Vec<Receiver>,
+    #[serde(default)]
+    pub templates: Vec<String>,
+    #[serde(default)]
+    pub mute_time_intervals: Vec<MuteTimeInterval>,
+    #[serde(default)]
+    pub time_intervals: Vec<TimeInterval>,
+    #[serde(default)]
+    pub tracing: TracingConfig,
+    #[serde(default)]
+    pub event_recorder: EventRecorderConfig,
+    #[serde(skip)]
+    pub original: String,
+}
+impl Config {
+    pub fn original(&self) -> &str {
+        &self.original
+    }
+    pub fn global(&self) -> &GlobalConfig {
+        &self.global
+    }
+    pub fn load(input: &str) -> Result<Self, String> {
+        let mut c: Self = serde_yaml::from_str(input).map_err(|e| e.to_string())?;
+        c.original = input.into();
+        c.normalize_and_validate()?;
+        Ok(c)
+    }
+    pub fn load_file(path: impl AsRef<Path>) -> Result<Self, String> {
+        let p = path.as_ref();
+        let input = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
+        let mut c = Self::load(&input)?;
+        let base = p.parent().unwrap_or_else(|| Path::new(""));
+        c.resolve_filepaths(base);
+        Ok(c)
+    }
+    fn resolve_filepaths(&mut self, base: &Path) {
+        for t in &mut self.templates {
+            if !Path::new(t).is_absolute() {
+                *t = base.join(&t).to_string_lossy().into_owned();
+            }
+        }
+    }
+    /// Build a time-interval lookup covering both current and deprecated names.
+    pub fn intervener(&self) -> crate::timeinterval::Intervener {
+        let mut map = HashMap::new();
+        for ti in &self.mute_time_intervals {
+            map.insert(ti.name.clone(), ti.time_intervals.clone());
+        }
+        for ti in &self.time_intervals {
+            map.insert(ti.name.clone(), ti.time_intervals.clone());
+        }
+        crate::timeinterval::Intervener::new(map)
+    }
+    fn normalize_and_validate(&mut self) -> Result<(), String> {
+        let g = self.global.clone();
+        if !g.slack_app_token.is_empty() && !g.slack_app_token_file.is_empty() {
+            return Err(
+                "at most one of slack_app_token & slack_app_token_file must be configured".into(),
+            );
+        }
+        if g.slack_api_url.is_some() && !g.slack_api_url_file.is_empty() {
+            return Err(
+                "at most one of slack_api_url & slack_api_url_file must be configured".into(),
+            );
+        }
+        if !g.opsgenie_api_key.is_empty() && !g.opsgenie_api_key_file.is_empty() {
+            return Err(
+                "at most one of opsgenie_api_key & opsgenie_api_key_file must be configured".into(),
+            );
+        }
+        if !g.victorops_api_key.is_empty() && !g.victorops_api_key_file.is_empty() {
+            return Err(
+                "at most one of victorops_api_key & victorops_api_key_file must be configured"
+                    .into(),
+            );
+        }
+        if !g.telegram_bot_token.is_empty() && !g.telegram_bot_token_file.is_empty() {
+            return Err(
+                "at most one of telegram_bot_token & telegram_bot_token_file must be configured"
+                    .into(),
+            );
+        }
+        if !g.smtp_auth_password.is_empty() && !g.smtp_auth_password_file.is_empty() {
+            return Err(
+                "at most one of smtp_auth_password & smtp_auth_password_file must be configured"
+                    .into(),
+            );
+        }
+        if !g.smtp_auth_secret.is_empty() && !g.smtp_auth_secret_file.is_empty() {
+            return Err(
+                "at most one of smtp_auth_secret & smtp_auth_secret_file must be configured".into(),
+            );
+        }
+        if !g.wechat_api_secret.is_empty() && !g.wechat_api_secret_file.is_empty() {
+            return Err(
+                "at most one of wechat_api_secret & wechat_api_secret_file must be configured"
+                    .into(),
+            );
+        }
+        if g.mattermost_webhook_url.is_some() && !g.mattermost_webhook_url_file.is_empty() {
+            return Err("at most one of mattermost_webhook_url & mattermost_webhook_url_file must be configured".into());
+        }
+        let mut names = HashMap::new();
+        for (i, r) in self.receivers.iter_mut().enumerate() {
+            if r.name.is_empty() {
+                return Err("missing name in receiver".into());
+            }
+            if let Some(v) = r.labels.get("name") {
+                if v != &r.name {
+                    return Err(format!(
+                        "receiver label \"name\" must match receiver name {:?}, got {:?}",
+                        r.name, v
+                    ));
+                }
+            }
+            r.labels.insert("name".into(), r.name.clone());
+            if names.insert(r.name.clone(), i).is_some() {
+                return Err(format!(
+                    "notification config name {:?} is not unique",
+                    r.name
+                ));
+            }
+            normalize_receiver(r, &g)?;
+        }
+        let Some(root) = &self.route else {
+            return Err("no route provided in config".into());
+        };
+        if root.receiver.is_empty() {
+            return Err("root route must specify a default receiver".into());
+        }
+        if !root.r#match.is_empty() || !root.match_re.is_empty() || !root.matchers.is_empty() {
+            return Err("root route must not have any matchers".into());
+        }
+        if !root.mute_time_intervals.is_empty() {
+            return Err("root route must not have any mute time intervals".into());
+        }
+        if !root.active_time_intervals.is_empty() {
+            return Err("root route must not have any active time intervals".into());
+        }
+        if root.r#continue {
+            return Err("cannot have continue in root route".into());
+        }
+        validate_route(root, &names)?;
+        let mut tis = HashMap::new();
+        for m in &self.mute_time_intervals {
+            if m.name.is_empty() {
+                return Err("missing name in mute time interval".into());
+            }
+            if tis.insert(m.name.clone(), ()).is_some() {
+                return Err(format!("mute time interval {:?} is not unique", m.name));
+            }
+        }
+        for t in &self.time_intervals {
+            if t.name.is_empty() {
+                return Err("missing name in time interval".into());
+            }
+            if tis.insert(t.name.clone(), ()).is_some() {
+                return Err(format!("time interval {:?} is not unique", t.name));
+            }
+        }
+        validate_time_refs(root, &tis)?;
+        for rule in &self.inhibit_rules {
+            for n in rule.source_match.keys().chain(rule.target_match.keys()) {
+                if !valid_label_name(n) {
+                    return Err(format!("invalid label name {n:?}"));
+                }
+            }
+            for n in &rule.equal {
+                if !valid_label_name(n) {
+                    return Err(format!("invalid label name {n:?} in equal list"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_route(r: &Route, receivers: &HashMap<String, usize>) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for name in &r.group_by {
+        if name == "..." {
+            continue;
+        }
+        if !valid_label_name(name) {
+            return Err(format!("invalid label name {name:?} in group_by list"));
+        }
+        if !seen.insert(name) {
+            return Err(format!("duplicated label {name:?} in group_by"));
+        }
+    }
+    if r.group_by.iter().any(|x| x == "...") && r.group_by.len() > 1 {
+        return Err(
+            "cannot have wildcard group_by (`...`) and other labels at the same time".into(),
+        );
+    }
+    if let Some(d) = r.group_interval {
+        if d.is_zero() {
+            return Err("group_interval cannot be zero".into());
+        }
+    }
+    if let Some(d) = r.repeat_interval {
+        if d.is_zero() {
+            return Err("repeat_interval cannot be zero".into());
+        }
+    }
+    for n in r.r#match.keys().chain(r.labels.keys()) {
+        if !valid_label_name(n) {
+            return Err(format!("invalid label name {n:?}"));
+        }
+    }
+    if !r.receiver.is_empty() && !receivers.contains_key(&r.receiver) {
+        return Err(format!("undefined receiver {:?} used in route", r.receiver));
+    }
+    for child in &r.routes {
+        validate_route(child, receivers)?;
+    }
+    Ok(())
+}
+fn validate_time_refs(r: &Route, names: &HashMap<String, ()>) -> Result<(), String> {
+    for child in &r.routes {
+        validate_time_refs(child, names)?;
+    }
+    for n in &r.active_time_intervals {
+        if !names.contains_key(n) {
+            return Err(format!("undefined time interval {n:?} used in route"));
+        }
+    }
+    for n in &r.mute_time_intervals {
+        if !names.contains_key(n) {
+            return Err(format!("undefined time interval {n:?} used in route"));
+        }
+    }
+    Ok(())
+}
+fn normalize_receiver(r: &mut Receiver, g: &GlobalConfig) -> Result<(), String> {
+    for w in &r.webhook_configs {
+        w.validate()?;
+    }
+    for e in &mut r.email_configs {
+        if e.to.is_empty() {
+            return Err("missing to address in email config".into());
+        }
+        if e.smarthost.is_empty() {
+            e.smarthost = g.smtp_smarthost.clone();
+        }
+        if e.smarthost.is_empty() {
+            return Err("no global SMTP smarthost set".into());
+        }
+        if e.from.is_empty() {
+            e.from = g.smtp_from.clone();
+        }
+        if e.from.is_empty() {
+            return Err("no global SMTP from set".into());
+        }
+        if e.hello.is_empty() {
+            e.hello = g.smtp_hello.clone();
+        }
+        if e.auth_username.is_empty() {
+            e.auth_username = g.smtp_auth_username.clone();
+        }
+        if e.auth_password.is_empty() && e.auth_password_file.is_empty() {
+            e.auth_password = g.smtp_auth_password.clone();
+            e.auth_password_file = g.smtp_auth_password_file.clone();
+        }
+        if e.require_tls.is_none() {
+            e.require_tls = Some(g.smtp_require_tls);
+        }
+        if e.force_implicit_tls.is_none() {
+            e.force_implicit_tls = g.smtp_force_implicit_tls;
+        }
+        if e.tls_config.is_none() {
+            e.tls_config = Some(g.smtp_tls_config.clone());
+        }
+    }
+    for s in &mut r.slack_configs {
+        if s.app_url.is_none() {
+            s.app_url = g.slack_app_url.clone();
+        }
+        if s.app_url.is_none() {
+            return Err("no global Slack App URL set".into());
+        }
+        if s.api_url.is_none() && s.api_url_file.is_empty() {
+            s.api_url = g.slack_api_url.clone();
+            s.api_url_file = g.slack_api_url_file.clone();
+        }
+        if s.api_url.is_none()
+            && s.api_url_file.is_empty()
+            && s.app_token.is_empty()
+            && s.app_token_file.is_empty()
+        {
+            return Err("no Slack API URL nor App token set either inline or in a file".into());
+        }
+        if s.api_url.is_some() && !s.api_url_file.is_empty() {
+            return Err("at most one of api_url & api_url_file must be configured".into());
+        }
+        if !s.app_token.is_empty() && !s.app_token_file.is_empty() {
+            return Err("at most one of app_token & app_token_file must be configured".into());
+        }
+        if (s.api_url.is_some() || !s.api_url_file.is_empty())
+            && (!s.app_token.is_empty() || !s.app_token_file.is_empty())
+        {
+            return Err(
+                "at most one of api_url/api_url_file & app_token/app_token_file must be configured"
+                    .into(),
+            );
+        }
+    }
+    for p in &mut r.pagerduty_configs {
+        if p.routing_key.is_empty()
+            && p.routing_key_file.is_empty()
+            && p.service_key.is_empty()
+            && p.service_key_file.is_empty()
+        {
+            return Err("missing service or routing key in PagerDuty config".into());
+        }
+        if !p.routing_key.is_empty() && !p.routing_key_file.is_empty() {
+            return Err("at most one of routing_key & routing_key_file must be configured".into());
+        }
+        if !p.service_key.is_empty() && !p.service_key_file.is_empty() {
+            return Err("at most one of service_key & service_key_file must be configured".into());
+        }
+        if p.url.is_none() {
+            p.url = g.pagerduty_url.clone();
+        }
+        if p.url.is_none() {
+            return Err("no global PagerDuty URL set".into());
+        }
+        if p.source.is_empty() {
+            p.source = p.client.clone();
+        }
+    }
+    for o in &mut r.opsgenie_configs {
+        if o.api_url.is_none() {
+            o.api_url = g.opsgenie_api_url.clone();
+        }
+        if o.api_url.is_none() {
+            return Err("no global OpsGenie URL set".into());
+        }
+        if let Some(u) = &mut o.api_url {
+            u.set_path_trailing_slash();
+        }
+        if o.api_key.is_empty() {
+            o.api_key = g.opsgenie_api_key.clone();
+        }
+        if o.api_key_file.is_empty() {
+            o.api_key_file = g.opsgenie_api_key_file.clone();
+        }
+        if o.api_key.is_empty() && o.api_key_file.is_empty() {
+            return Err("no global OpsGenie API Key set either inline or in a file".into());
+        }
+    }
+    for v in &mut r.victorops_configs {
+        if v.routing_key.is_empty() {
+            return Err("missing Routing key in VictorOps config".into());
+        }
+        if v.api_url.is_none() {
+            v.api_url = g.victorops_api_url.clone();
+        }
+        if v.api_url.is_none() {
+            return Err("no global VictorOps URL set".into());
+        }
+        if let Some(u) = &mut v.api_url {
+            u.set_path_trailing_slash();
+        }
+        if v.api_key.is_empty() {
+            v.api_key = g.victorops_api_key.clone();
+        }
+        if v.api_key_file.is_empty() {
+            v.api_key_file = g.victorops_api_key_file.clone();
+        }
+        if v.api_key.is_empty() && v.api_key_file.is_empty() {
+            return Err("no global VictorOps API Key set".into());
+        }
+        for k in v.custom_fields.keys() {
+            if [
+                "routing_key",
+                "message_type",
+                "state_message",
+                "entity_display_name",
+                "monitoring_tool",
+                "entity_id",
+                "entity_state",
+            ]
+            .contains(&k.as_str())
+            {
+                return Err(format!("victorOps config contains custom field {k} which cannot be used as it conflicts with the fixed/static fields"));
+            }
+        }
+    }
+    for w in &mut r.wechat_configs {
+        if w.api_url.is_none() {
+            w.api_url = g.wechat_api_url.clone();
+        }
+        if w.api_url.is_none() {
+            return Err("no global Wechat URL set".into());
+        }
+        if w.corp_id.is_empty() {
+            w.corp_id = g.wechat_api_corp_id.clone();
+        }
+        if w.corp_id.is_empty() {
+            return Err("no global Wechat CorpID set".into());
+        }
+        if w.api_secret.is_empty() && w.api_secret_file.is_empty() {
+            w.api_secret = g.wechat_api_secret.clone();
+            w.api_secret_file = g.wechat_api_secret_file.clone();
+        }
+        if w.api_secret.is_empty() && w.api_secret_file.is_empty() {
+            return Err("no global Wechat Api Secret set either inline or in a file".into());
+        }
+        if let Some(u) = &mut w.api_url {
+            u.set_path_trailing_slash();
+        }
+        if !["text", "markdown"].contains(&w.message_type.as_str()) {
+            return Err(format!(
+                "weChat message type {:?} does not match valid options ^(text|markdown)$",
+                w.message_type
+            ));
+        }
+    }
+    for p in &mut r.pushover_configs {
+        if p.user_key.is_empty() && p.user_key_file.is_empty() {
+            return Err("one of user_key or user_key_file must be configured".into());
+        }
+        if !p.user_key.is_empty() && !p.user_key_file.is_empty() {
+            return Err("at most one of user_key & user_key_file must be configured".into());
+        }
+        if p.token.is_empty() && p.token_file.is_empty() {
+            return Err("one of token or token_file must be configured".into());
+        }
+        if !p.token.is_empty() && !p.token_file.is_empty() {
+            return Err("at most one of token & token_file must be configured".into());
+        }
+        if p.html && p.monospace {
+            return Err("at most one of monospace & html must be configured".into());
+        }
+    }
+    for s in &r.sns_configs {
+        let c = [
+            s.target_arn.is_empty(),
+            s.topic_arn.is_empty(),
+            s.phone_number.is_empty(),
+        ]
+        .iter()
+        .filter(|x| **x)
+        .count();
+        if c != 2 {
+            return Err(
+                "must provide either a Target ARN, Topic ARN, or Phone Number for SNS config"
+                    .into(),
+            );
+        }
+    }
+    for t in &mut r.telegram_configs {
+        if t.api_url.is_none() {
+            t.api_url = g.telegram_api_url.clone();
+        }
+        if t.bot_token.is_empty() && t.bot_token_file.is_empty() {
+            t.bot_token = g.telegram_bot_token.clone();
+            t.bot_token_file = g.telegram_bot_token_file.clone();
+        }
+        if t.bot_token.is_empty() && t.bot_token_file.is_empty() {
+            return Err("missing bot_token or bot_token_file on telegram_config".into());
+        }
+        if !t.bot_token.is_empty() && !t.bot_token_file.is_empty() {
+            return Err("at most one of bot_token & bot_token_file must be configured".into());
+        }
+        if t.chat_id == 0 && t.chat_id_file.is_empty() {
+            return Err("missing chat_id or chat_id_file on telegram_config".into());
+        }
+        if t.chat_id != 0 && !t.chat_id_file.is_empty() {
+            return Err("at most one of chat_id & chat_id_file must be configured".into());
+        }
+        if !t.parse_mode.is_empty()
+            && !["Markdown", "MarkdownV2", "HTML"].contains(&t.parse_mode.as_str())
+        {
+            return Err("unknown parse_mode on telegram_config, must be Markdown, MarkdownV2, HTML or empty string".into());
+        }
+    }
+    for w in &mut r.webex_configs {
+        if w.room_id.is_empty() {
+            return Err("missing room_id on webex_config".into());
+        }
+        if w.api_url.is_none() {
+            w.api_url = g.webex_api_url.clone();
+        }
+        if w.api_url.is_none() {
+            return Err("no global Webex URL set".into());
+        }
+    }
+    for m in &r.msteams_configs {
+        if m.webhook_url.is_none() && m.webhook_url_file.is_empty() {
+            return Err("no msteams webhook URL or URLFile provided".into());
+        }
+    }
+    for m in &r.msteamsv2_configs {
+        if m.webhook_url.is_none() && m.webhook_url_file.is_empty() {
+            return Err("no msteamsv2 webhook URL or URLFile provided".into());
+        }
+    }
+    for d in &r.discord_configs {
+        if d.webhook_url.is_none() && d.webhook_url_file.is_empty() {
+            return Err("no discord webhook URL or URLFile provided".into());
+        }
+        if d.webhook_url.is_some() && !d.webhook_url_file.is_empty() {
+            return Err("at most one of webhook_url & webhook_url_file must be configured".into());
+        }
+    }
+    for j in &mut r.jira_configs {
+        if j.project.is_empty() {
+            return Err("missing project in jira_config".into());
+        }
+        if j.issue_type.is_empty() {
+            return Err("missing issue_type in jira_config".into());
+        }
+        if !["auto", "cloud", "datacenter"].contains(&j.api_type.as_str()) {
+            return Err(
+                "unknown api_type on jira_config, must be auto, cloud or datacenter".into(),
+            );
+        }
+        if j.api_url.is_none() {
+            j.api_url = g.jira_api_url.clone();
+        }
+        if j.api_url.is_none() {
+            return Err("no global Jira Cloud URL set".into());
+        }
+    }
+    for rc in &mut r.rocketchat_configs {
+        if rc.api_url.is_none() {
+            rc.api_url = g.rocketchat_api_url.clone();
+        }
+        if rc.token_id.is_none() {
+            rc.token_id = g.rocketchat_token_id.clone();
+        }
+        if rc.token_id_file.is_empty() {
+            rc.token_id_file = g.rocketchat_token_id_file.clone();
+        }
+        if rc.token_id.is_none() && rc.token_id_file.is_empty() {
+            return Err("no global Rocketchat TokenID set either inline or in a file".into());
+        }
+        if rc.token.is_none() {
+            rc.token = g.rocketchat_token.clone();
+        }
+        if rc.token_file.is_empty() {
+            rc.token_file = g.rocketchat_token_file.clone();
+        }
+        if rc.token.is_none() && rc.token_file.is_empty() {
+            return Err("no global Rocketchat Token set either inline or in a file".into());
+        }
+    }
+    for m in &mut r.mattermost_configs {
+        if m.webhook_url.is_none() && m.webhook_url_file.is_empty() {
+            if g.mattermost_webhook_url.is_none() && g.mattermost_webhook_url_file.is_empty() {
+                return Err("missing webhook_url or webhook_url_file on mattermost_config".into());
+            }
+            m.webhook_url = g.mattermost_webhook_url.clone();
+            m.webhook_url_file = g.mattermost_webhook_url_file.clone();
+        }
+        if m.webhook_url.is_some() && !m.webhook_url_file.is_empty() {
+            return Err("at most one of webhook_url & webhook_url_file must be configured".into());
+        }
+    }
+    for i in &r.incidentio_configs {
+        if i.url.is_none() && i.url_file.is_empty() {
+            return Err("one of url or url_file must be configured".into());
+        }
+        if i.url.is_some() && !i.url_file.is_empty() {
+            return Err("at most one of url & url_file must be configured".into());
+        }
+    }
+    Ok(())
+}
+
+/// Parse an Alertmanager YAML document (compatibility entry point).
+pub fn load(input: &str) -> Result<Config, String> {
+    Config::load(input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(route: &str) -> String {
+        format!("route:\n{route}receivers:\n- name: default\n")
+    }
+
+    #[test]
+    fn defaults_are_loaded() {
+        let c = Config::load(&cfg("  receiver: default\n")).unwrap();
+        assert_eq!(c.global.resolve_timeout, Duration::from_secs(300));
+        assert_eq!(c.global.smtp_hello, "localhost");
+        assert!(c.global.smtp_require_tls);
+        assert!(c.global.pagerduty_url.is_some());
+        assert!(c.global.slack_app_url.is_some());
+    }
+
+    #[test]
+    fn go_durations_are_parsed() {
+        let c = Config::load(&cfg("  receiver: default\n  group_wait: 1m30s\n  group_interval: 5m\n  repeat_interval: 4h\n")).unwrap();
+        let r = c.route.unwrap();
+        assert_eq!(r.group_wait, Some(Duration::from_secs(90)));
+        assert_eq!(r.group_interval, Some(Duration::from_secs(300)));
+        assert_eq!(r.repeat_interval, Some(Duration::from_secs(14400)));
+    }
+
+    #[test]
+    fn route_inheritance_and_continue_validation() {
+        let c = Config::load("route:\n  receiver: default\n  group_by: [a]\n  routes:\n  - receiver: default\n    matchers: ['b=\"c\"']\nreceivers:\n- name: default\n").unwrap();
+        assert_eq!(c.route.unwrap().routes[0].group_by, Vec::<String>::new());
+        assert!(Config::load(
+            "route:\n  receiver: default\n  continue: true\nreceivers:\n- name: default\n"
+        )
+        .unwrap_err()
+        .contains("root"));
+    }
+
+    #[test]
+    fn receiver_defaults_and_validation() {
+        let c = Config::load("route:\n  receiver: default\nreceivers:\n- name: default\n  webhook_configs:\n  - url: http://example.com\n").unwrap();
+        assert!(c.receivers[0].webhook_configs[0].send_resolved);
+        assert!(Config::load("route:\n  receiver: default\nreceivers:\n- name: default\n  webhook_configs:\n  - url: http://example.com\n    url_file: /tmp/url\n").is_err());
+    }
+
+    #[test]
+    fn global_smtp_is_inherited() {
+        let c = Config::load("global:\n  smtp_smarthost: mail:25\n  smtp_from: a@example.com\nroute:\n  receiver: default\nreceivers:\n- name: default\n  email_configs:\n  - to: b@example.com\n").unwrap();
+        let e = &c.receivers[0].email_configs[0];
+        assert_eq!(e.smarthost.as_string(), "mail:25");
+        assert_eq!(e.from, "a@example.com");
+        assert_eq!(e.require_tls, Some(true));
+    }
+
+    #[test]
+    fn inhibits_validate_names_and_matchers() {
+        let raw = "route:\n  receiver: default\ninhibit_rules:\n- source_matchers: ['severity=\"critical\"']\n  target_matchers: ['severity=\"warning\"']\n  equal: [alertname, cluster]\nreceivers:\n- name: default\n";
+        let c = Config::load(raw).unwrap();
+        assert_eq!(c.inhibit_rules[0].equal, vec!["alertname", "cluster"]);
+        let bad = "route:\n  receiver: default\ninhibit_rules:\n- source_matchers: ['a=\"b\"']\n  target_matchers: ['c=\"d\"']\n  equal: ['bad-name']\nreceivers:\n- name: default\n";
+        assert!(Config::load(bad).is_err());
+    }
+
+    #[test]
+    fn interval_references_and_uniqueness() {
+        assert!(Config::load("route:\n  receiver: default\n  mute_time_intervals: [missing]\nreceivers:\n- name: default\n").is_err());
+        assert!(Config::load("route:\n  receiver: default\ntime_intervals:\n- name: x\n  time_intervals: []\n- name: x\n  time_intervals: []\nreceivers:\n- name: default\n").is_err());
+    }
+
+    #[test]
+    fn strict_unknown_keys_are_rejected() {
+        assert!(Config::load(
+            "route:\n  receiver: default\n  unknown_key: true\nreceivers:\n- name: default\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn all_receiver_types_parse() {
+        let raw = r#"route:
+  receiver: all
+receivers:
+- name: all
+  webhook_configs:
+  - url: http://localhost/hook
+  email_configs:
+  - to: a@example.com
+    smarthost: localhost:25
+    from: from@example.com
+  slack_configs:
+  - api_url: http://localhost/slack
+  pagerduty_configs:
+  - routing_key: key
+  opsgenie_configs:
+  - api_key: key
+  victorops_configs:
+  - api_key: key
+    routing_key: route
+  pushover_configs:
+  - user_key: user
+    token: token
+  wechat_configs:
+  - corp_id: corp
+    api_secret: secret
+  sns_configs:
+  - topic_arn: arn
+    sigv4:
+      region: us-east-1
+  telegram_configs:
+  - bot_token: token
+    chat_id: 1
+  webex_configs:
+  - room_id: room
+  discord_configs:
+  - webhook_url: http://localhost/discord
+  msteams_configs:
+  - webhook_url: http://localhost/teams
+  msteamsv2_configs:
+  - webhook_url: http://localhost/teams2
+  jira_configs:
+  - project: P
+    issue_type: Bug
+    api_url: http://localhost/jira
+  rocketchat_configs:
+  - token: token
+    token_id: id
+  mattermost_configs:
+  - webhook_url: http://localhost/mattermost
+  incidentio_configs:
+  - url: http://localhost/incident
+"#;
+        let c = Config::load(raw).unwrap();
+        let r = &c.receivers[0];
+        assert_eq!(r.webhook_configs.len(), 1);
+        assert_eq!(r.email_configs.len(), 1);
+        assert_eq!(r.slack_configs.len(), 1);
+        assert_eq!(r.pagerduty_configs.len(), 1);
+        assert_eq!(r.opsgenie_configs.len(), 1);
+        assert_eq!(r.victorops_configs.len(), 1);
+        assert_eq!(r.pushover_configs.len(), 1);
+        assert_eq!(r.wechat_configs.len(), 1);
+        assert_eq!(r.sns_configs.len(), 1);
+        assert_eq!(r.telegram_configs.len(), 1);
+        assert_eq!(r.webex_configs.len(), 1);
+        assert_eq!(r.discord_configs.len(), 1);
+        assert_eq!(r.msteams_configs.len(), 1);
+        assert_eq!(r.msteamsv2_configs.len(), 1);
+        assert_eq!(r.jira_configs.len(), 1);
+        assert_eq!(r.rocketchat_configs.len(), 1);
+        assert_eq!(r.mattermost_configs.len(), 1);
+        assert_eq!(r.incidentio_configs.len(), 1);
+    }
+
+    #[test]
+    fn duplicate_receiver_labels_are_rejected() {
+        assert!(Config::load("route:\n  receiver: r\nreceivers:\n- name: r\n- name: r\n").is_err());
+    }
+    #[test]
+    fn route_group_by_empty_is_explicit() {
+        let c = Config::load(
+            "route:
+  receiver: r
+  group_by: ['a']
+  routes:
+  - receiver: r
+    group_by: []
+receivers:
+- name: r
+",
+        )
+        .unwrap();
+        let root = c.route.unwrap();
+        assert!(root.group_by_set);
+        assert!(root.routes[0].group_by_set);
+        assert!(root.routes[0].group_by.is_empty());
+    }
+    #[test]
+    fn route_group_by_all_is_tracked() {
+        let c = Config::load(
+            "route:
+  receiver: r
+  group_by: ['...']
+receivers:
+- name: r
+",
+        )
+        .unwrap();
+        assert!(c.route.unwrap().group_by_all);
+        assert!(Config::load(
+            "route:
+  receiver: r
+  group_by: ['...', 'a']
+receivers:
+- name: r
+"
+        )
+        .is_err());
+    }
+    #[test]
+    fn webhook_timeout_and_payload_parse() {
+        let c = Config::load(
+            "route:
+  receiver: r
+receivers:
+- name: r
+  webhook_configs:
+  - url: http://localhost
+    timeout: 2m
+    payload:
+      text: hello
+",
+        )
+        .unwrap();
+        let w = &c.receivers[0].webhook_configs[0];
+        assert_eq!(w.timeout, Duration::from_secs(120));
+        assert!(w.payload.is_some());
+    }
+}

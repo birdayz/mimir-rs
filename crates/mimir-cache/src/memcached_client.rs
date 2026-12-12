@@ -1,0 +1,1552 @@
+//! High-level Memcached cache client.
+//!
+//! Ported from github.com/grafana/dskit/cache/memcached_client.go.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use mimir_common::logging::{LogLevel, Logger};
+use mimir_common::tls::ClientConfig as TlsClientConfig;
+use mimir_ring::dns::{Provider, MIEKGDNS_RESOLVER_TYPE};
+use prometheus::Registry;
+
+use crate::async_queue::{AsyncQueue, AsyncQueueFull};
+use crate::cache::{
+    apply_options, log_debug, log_error, log_warn, Cache, CacheContext, CacheError, Option, Options,
+};
+use crate::memcache::{
+    self, ConnectTimeoutError, Item, MemcacheClient, MemcacheError, MemcacheOption, ServerSelector,
+    DEFAULT_TIMEOUT,
+};
+use crate::memcached_client_metrics::{
+    new_client_metrics, ClientMetrics, MetricsRegistry, BACKEND_VALUE_MEMCACHED,
+    CACHE_METRIC_NAME_PREFIX, CLIENT_INFO_METRIC_NAME, GET_MULTI_METRIC_NAME_PREFIX,
+    LABEL_CACHE_BACKEND, LABEL_CACHE_NAME, OP_ADD, OP_COMPARE_AND_SWAP, OP_DECREMENT, OP_DELETE,
+    OP_FLUSH, OP_GET_MULTI, OP_INCREMENT, OP_SET, OP_TOUCH, REASON_ASYNC_BUFFER_FULL,
+    REASON_CACHE_MISS, REASON_CANCELED, REASON_CAS_CONFLICT, REASON_CONNECT_TIMEOUT,
+    REASON_INVALID_TTL, REASON_MALFORMED_KEY, REASON_MAX_ITEM_SIZE, REASON_NETWORK_ERROR,
+    REASON_NOT_STORED, REASON_OTHER, REASON_SERVER_ERROR, REASON_TIMEOUT,
+};
+use crate::memcached_server_selector::MemcachedJumpHashSelector;
+
+pub const DNS_PROVIDER_UPDATE_INTERVAL: Duration = Duration::from_secs(30);
+pub const MAX_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+pub use crate::memcache::new_options as test_options;
+pub use crate::memcache::Item as MemcachedItem;
+
+/// Go `NewMemcachedClientWithConfig` equivalent used by
+/// `cache.CreateClient`.
+pub fn create_memcached_client(
+    name: &str,
+    config: MemcachedClientConfig,
+    logger: std::option::Option<Arc<dyn Logger>>,
+    registry: std::option::Option<Registry>,
+) -> Result<MemcachedClient, CacheError> {
+    MemcachedClient::new_with_config_and_registry(logger, name, config, registry)
+}
+
+/// Go `updatableServerSelector`.
+pub trait UpdatableServerSelector: ServerSelector {
+    fn set_servers(&self, servers: &[String]) -> Result<(), MemcacheError>;
+}
+
+impl UpdatableServerSelector for MemcachedJumpHashSelector {
+    fn set_servers(&self, servers: &[String]) -> Result<(), MemcacheError> {
+        MemcachedJumpHashSelector::set_servers(self, servers)
+    }
+}
+
+/// Go `memcachedClientBackend`.
+#[async_trait]
+pub trait MemcachedClientBackend: Send + Sync {
+    async fn get_multi(
+        &self,
+        ctx: &CacheContext,
+        keys: &[String],
+        opts: &[MemcacheOption],
+    ) -> Result<HashMap<String, Arc<Item>>, MemcacheError>;
+    async fn set(&self, item: &Item) -> Result<(), MemcacheError>;
+    async fn add(&self, item: &Item) -> Result<(), MemcacheError>;
+    async fn delete(&self, key: &str) -> Result<(), MemcacheError>;
+    async fn decrement(&self, key: &str, delta: u64) -> Result<u64, MemcacheError>;
+    async fn increment(&self, key: &str, delta: u64) -> Result<u64, MemcacheError>;
+    async fn touch(&self, key: &str, seconds: i32) -> Result<(), MemcacheError>;
+    async fn close(&self);
+    async fn compare_and_swap(&self, item: &Item) -> Result<(), MemcacheError>;
+    async fn flush_all(&self) -> Result<(), MemcacheError>;
+}
+
+#[async_trait]
+impl MemcachedClientBackend for MemcacheClient {
+    async fn get_multi(
+        &self,
+        ctx: &CacheContext,
+        keys: &[String],
+        opts: &[MemcacheOption],
+    ) -> Result<HashMap<String, Arc<Item>>, MemcacheError> {
+        MemcacheClient::get_multi(self, ctx, keys, opts).await
+    }
+
+    async fn set(&self, item: &Item) -> Result<(), MemcacheError> {
+        MemcacheClient::set(self, item).await
+    }
+
+    async fn add(&self, item: &Item) -> Result<(), MemcacheError> {
+        MemcacheClient::add(self, item).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), MemcacheError> {
+        MemcacheClient::delete(self, key).await
+    }
+
+    async fn decrement(&self, key: &str, delta: u64) -> Result<u64, MemcacheError> {
+        MemcacheClient::decrement(self, key, delta).await
+    }
+
+    async fn increment(&self, key: &str, delta: u64) -> Result<u64, MemcacheError> {
+        MemcacheClient::increment(self, key, delta).await
+    }
+
+    async fn touch(&self, key: &str, seconds: i32) -> Result<(), MemcacheError> {
+        MemcacheClient::touch(self, key, seconds).await
+    }
+
+    async fn close(&self) {
+        MemcacheClient::close(self);
+    }
+
+    async fn compare_and_swap(&self, item: &Item) -> Result<(), MemcacheError> {
+        MemcacheClient::compare_and_swap(self, item).await
+    }
+
+    async fn flush_all(&self) -> Result<(), MemcacheError> {
+        MemcacheClient::flush_all(self).await
+    }
+}
+
+/// Go `MemcachedClientConfig`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemcachedClientConfig {
+    pub addresses: String,
+    pub addresses_lookup_period: Duration,
+    pub addresses_lookup_pool_size: u64,
+    pub timeout: Duration,
+    pub connect_timeout: Duration,
+    pub min_idle_connections_headroom_percentage: f64,
+    pub max_idle_connections: usize,
+    pub max_async_concurrency: usize,
+    pub max_async_buffer_size: usize,
+    pub max_get_multi_concurrency: usize,
+    pub max_get_multi_batch_size: usize,
+    pub max_item_size: usize,
+    pub free_list_shards: usize,
+    pub tls_enabled: bool,
+    pub tls: TlsClientConfig,
+}
+
+impl Default for MemcachedClientConfig {
+    fn default() -> Self {
+        Self {
+            addresses: String::new(),
+            addresses_lookup_period: DNS_PROVIDER_UPDATE_INTERVAL,
+            addresses_lookup_pool_size: 0,
+            timeout: Duration::from_millis(200),
+            connect_timeout: Duration::from_millis(200),
+            min_idle_connections_headroom_percentage: -1.0,
+            max_idle_connections: 100,
+            max_async_concurrency: 50,
+            max_async_buffer_size: 25000,
+            max_get_multi_concurrency: 100,
+            max_get_multi_batch_size: 100,
+            max_item_size: 1024 * 1024,
+            free_list_shards: 1,
+            tls_enabled: false,
+            tls: TlsClientConfig::default(),
+        }
+    }
+}
+
+impl serde::Serialize for MemcachedClientConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_mimir_config().serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for MemcachedClientConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let cfg = mimir_config::MemcachedClientConfig::deserialize(deserializer)?;
+        Ok(Self::from_mimir_config(&cfg))
+    }
+}
+
+impl MemcachedClientConfig {
+    /// Parses the comma-separated address list (`flagext.StringSliceCSV`).
+    pub fn addresses(&self) -> Vec<String> {
+        if self.addresses.is_empty() {
+            return Vec::new();
+        }
+        self.addresses
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    /// Go `MemcachedClientConfig.Validate`.
+    pub fn validate(&self) -> Result<(), CacheError> {
+        if self.addresses().is_empty() {
+            return Err(CacheError::NoMemcachedAddresses);
+        }
+        if self.max_async_concurrency == 0 {
+            return Err(CacheError::MaxAsyncConcurrencyNotPositive);
+        }
+        if self.addresses_lookup_period.is_zero() {
+            return Err(CacheError::AddressLookupPeriodNotPositive);
+        }
+        if self.free_list_shards == 0 {
+            return Err(CacheError::FreeListShardsNotPositive);
+        }
+        Ok(())
+    }
+
+    /// Converts the equivalent `mimir_config::MemcachedClientConfig` used by
+    /// YAML/CLI parsing into this runtime config.
+    pub fn from_mimir_config(cfg: &mimir_config::MemcachedClientConfig) -> Self {
+        Self {
+            addresses: cfg.addresses.clone(),
+            addresses_lookup_period: Duration::from_nanos(
+                cfg.addresses_lookup_period.as_nanos().max(0) as u64,
+            ),
+            addresses_lookup_pool_size: cfg.addresses_lookup_pool_size.max(0) as u64,
+            timeout: Duration::from_nanos(cfg.timeout.as_nanos().max(0) as u64),
+            connect_timeout: Duration::from_nanos(cfg.connect_timeout.as_nanos().max(0) as u64),
+            min_idle_connections_headroom_percentage: cfg.min_idle_connections_headroom_percentage,
+            max_idle_connections: cfg.max_idle_connections.max(0) as usize,
+            max_async_concurrency: cfg.max_async_concurrency.max(0) as usize,
+            max_async_buffer_size: cfg.max_async_buffer_size.max(0) as usize,
+            max_get_multi_concurrency: cfg.max_get_multi_concurrency.max(0) as usize,
+            max_get_multi_batch_size: cfg.max_get_multi_batch_size.max(0) as usize,
+            max_item_size: cfg.max_item_size.max(0) as usize,
+            free_list_shards: cfg.free_list_shards.max(0) as usize,
+            tls_enabled: cfg.tls_enabled,
+            tls: TlsClientConfig {
+                cert_path: cfg.tls_cert_path.clone(),
+                key_path: cfg.tls_key_path.clone(),
+                ca_path: cfg.tls_ca_path.clone(),
+                server_name: cfg.tls_server_name.clone(),
+                insecure_skip_verify: cfg.tls_insecure_skip_verify,
+                cipher_suites: cfg.tls_cipher_suites.clone(),
+                min_version: cfg.tls_min_version.clone(),
+            },
+        }
+    }
+
+    /// Converts this runtime config into the YAML/CLI config used by
+    /// `mimir_config`.
+    pub fn to_mimir_config(&self) -> mimir_config::MemcachedClientConfig {
+        let mut cfg = mimir_config::MemcachedClientConfig {
+            addresses: self.addresses.clone(),
+            ..Default::default()
+        };
+        cfg.addresses_lookup_period =
+            mimir_config::GoDuration::from_nanos(self.addresses_lookup_period.as_nanos() as i64);
+        cfg.addresses_lookup_pool_size = self.addresses_lookup_pool_size as i64;
+        cfg.timeout = mimir_config::GoDuration::from_nanos(self.timeout.as_nanos() as i64);
+        cfg.connect_timeout =
+            mimir_config::GoDuration::from_nanos(self.connect_timeout.as_nanos() as i64);
+        cfg.min_idle_connections_headroom_percentage =
+            self.min_idle_connections_headroom_percentage;
+        cfg.max_idle_connections = self.max_idle_connections as i64;
+        cfg.max_async_concurrency = self.max_async_concurrency as i64;
+        cfg.max_async_buffer_size = self.max_async_buffer_size as i64;
+        cfg.max_get_multi_concurrency = self.max_get_multi_concurrency as i64;
+        cfg.max_get_multi_batch_size = self.max_get_multi_batch_size as i64;
+        cfg.max_item_size = self.max_item_size as i64;
+        cfg.free_list_shards = self.free_list_shards as i64;
+        cfg.tls_enabled = self.tls_enabled;
+        cfg.tls_cert_path = self.tls.cert_path.clone();
+        cfg.tls_key_path = self.tls.key_path.clone();
+        cfg.tls_ca_path = self.tls.ca_path.clone();
+        cfg.tls_server_name = self.tls.server_name.clone();
+        cfg.tls_insecure_skip_verify = self.tls.insecure_skip_verify;
+        cfg.tls_cipher_suites = self.tls.cipher_suites.clone();
+        cfg.tls_min_version = self.tls.min_version.clone();
+        cfg
+    }
+}
+
+/// Go `AddressProvider`.
+#[async_trait]
+pub trait AddressProvider: Send + Sync {
+    async fn resolve(&self, addrs: &[String]) -> Result<(), CacheError>;
+    fn addresses(&self) -> Vec<String>;
+}
+
+/// DNS-backed address provider using `mimir_ring::dns`.
+pub struct DnsAddressProvider {
+    provider: Arc<Provider>,
+}
+
+impl DnsAddressProvider {
+    pub fn new(logger: std::option::Option<Arc<dyn Logger>>) -> Result<Self, CacheError> {
+        let _ = logger;
+        let provider = Provider::new(&MIEKGDNS_RESOLVER_TYPE, 0, None, "", HashMap::new())
+            .map_err(|e| CacheError::Other(e.to_string()))?;
+        Ok(Self {
+            provider: Arc::new(provider),
+        })
+    }
+
+    pub fn with_provider(provider: Arc<Provider>) -> Self {
+        Self { provider }
+    }
+}
+
+#[async_trait]
+impl AddressProvider for DnsAddressProvider {
+    async fn resolve(&self, addrs: &[String]) -> Result<(), CacheError> {
+        self.provider
+            .resolve(addrs)
+            .await
+            .map_err(|e| CacheError::Other(e.to_string()))
+    }
+
+    fn addresses(&self) -> Vec<String> {
+        self.provider.addresses()
+    }
+}
+
+/// CAS value returned by `get_multi_with_cas`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CASItem {
+    pub value: Vec<u8>,
+    pub cas_id: u64,
+}
+
+/// Store operation selected by `store_operation`.
+#[derive(Debug, Clone, Copy)]
+pub enum StoreOperationKind {
+    Set,
+    Add,
+    CompareAndSwap(u64),
+}
+
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ClientCore {
+    logger: std::option::Option<Arc<dyn Logger>>,
+    config: MemcachedClientConfig,
+    client: Arc<dyn MemcachedClientBackend>,
+    metrics: ClientMetrics,
+}
+
+/// Go `MemcachedClient`.
+pub struct MemcachedClient {
+    core: ClientCore,
+    selector: Arc<dyn UpdatableServerSelector>,
+    queue: Arc<AsyncQueue>,
+    name: String,
+    address_provider: Arc<dyn AddressProvider>,
+    stop: Arc<AtomicBool>,
+    get_multi_gate: std::option::Option<Arc<GetMultiGate>>,
+}
+
+impl std::ops::Deref for MemcachedClient {
+    type Target = ClientCore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl MemcachedClient {
+    /// Go `NewMemcachedClientWithConfig`.
+    pub fn new_with_config(
+        logger: std::option::Option<Arc<dyn Logger>>,
+        name: &str,
+        config: MemcachedClientConfig,
+    ) -> Result<Self, CacheError> {
+        Self::new_with_config_and_registry(logger, name, config, None)
+    }
+
+    pub fn new_with_config_and_registry(
+        logger: std::option::Option<Arc<dyn Logger>>,
+        name: &str,
+        config: MemcachedClientConfig,
+        registry: std::option::Option<Registry>,
+    ) -> Result<Self, CacheError> {
+        config.validate()?;
+
+        let selector = Arc::new(MemcachedJumpHashSelector::new());
+        let mut raw = MemcacheClient::new_sharded_from_selector(
+            Arc::clone(&selector) as Arc<dyn ServerSelector>,
+            config.free_list_shards,
+        );
+        {
+            let raw_mut = Arc::get_mut(&mut raw).ok_or_else(|| {
+                CacheError::Other("memcache client unexpectedly shared".to_string())
+            })?;
+            raw_mut.timeout = config.timeout;
+            raw_mut.connect_timeout = config.connect_timeout;
+            raw_mut.min_idle_conns_headroom_percentage =
+                config.min_idle_connections_headroom_percentage;
+            raw_mut.max_idle_conns = config.max_idle_connections;
+            if config.tls_enabled {
+                let tls = config
+                    .tls
+                    .get_tls_config()
+                    .map_err(|e| CacheError::Tls(e.to_string()))?;
+                raw_mut.tls_config = Some(tls);
+            }
+        }
+
+        let client: Arc<dyn MemcachedClientBackend> = raw;
+        let registry = registry.map(|reg| {
+            let base = MetricsRegistry::new(reg);
+            base.wrap_with([(LABEL_CACHE_NAME, name.to_string())])
+        });
+        let address_provider =
+            Arc::new(DnsAddressProvider::new(logger.clone())?) as Arc<dyn AddressProvider>;
+        let mc = Self::new_client(
+            logger,
+            client,
+            selector,
+            config,
+            registry,
+            name,
+            Some(address_provider),
+        )?;
+
+        // Initial DNS resolution. The background loop is started separately
+        // by start_resolve_addrs_loop.
+        if let Err(err) = mc.resolve_addrs_blocking() {
+            mc.stop_client();
+            return Err(err);
+        }
+        Ok(mc)
+    }
+
+    /// Test-facing constructor matching Go `newMemcachedClient`.
+    pub fn new_client(
+        logger: std::option::Option<Arc<dyn Logger>>,
+        client: Arc<dyn MemcachedClientBackend>,
+        selector: Arc<dyn UpdatableServerSelector>,
+        config: MemcachedClientConfig,
+        registry: std::option::Option<MetricsRegistry>,
+        name: &str,
+        address_provider: std::option::Option<Arc<dyn AddressProvider>>,
+    ) -> Result<Self, CacheError> {
+        let registry = registry.unwrap_or_else(|| MetricsRegistry::new(Registry::new()));
+        let registry = registry
+            .wrap_with([(LABEL_CACHE_BACKEND, BACKEND_VALUE_MEMCACHED.to_string())])
+            .wrap_with_prefix(CACHE_METRIC_NAME_PREFIX);
+        let address_provider = match address_provider {
+            Some(provider) => provider,
+            None => Arc::new(DnsAddressProvider::new(logger.clone())?),
+        };
+        let metrics = new_client_metrics(&registry)
+            .map_err(|e| CacheError::Other(format!("failed to register cache metrics: {e}")))?;
+
+        let queue = AsyncQueue::new(config.max_async_buffer_size, config.max_async_concurrency);
+        let get_multi_gate = if config.max_get_multi_concurrency > 0 {
+            Some(Arc::new(GetMultiGate::new(
+                config.max_get_multi_concurrency,
+                &registry.wrap_with_prefix(GET_MULTI_METRIC_NAME_PREFIX),
+            )?))
+        } else {
+            None
+        };
+
+        let client_info = registry
+            .register_gauge(
+                CLIENT_INFO_METRIC_NAME,
+                "A metric with a constant '1' value labeled by configuration options from which memcached client was configured.",
+            )
+            .map_err(|e| CacheError::Other(e.to_string()))?;
+        client_info.set(1.0);
+
+        Ok(Self {
+            core: ClientCore {
+                logger,
+                config,
+                client,
+                metrics,
+            },
+            selector,
+            queue,
+            name: name.to_string(),
+            address_provider,
+            stop: Arc::new(AtomicBool::new(false)),
+            get_multi_gate,
+        })
+    }
+
+    pub fn config(&self) -> &MemcachedClientConfig {
+        &self.config
+    }
+
+    pub fn config_mut(&mut self) -> &mut MemcachedClientConfig {
+        &mut self.core.config
+    }
+
+    pub fn metrics(&self) -> &ClientMetrics {
+        &self.metrics
+    }
+
+    /// Go `MemcachedClient.Stop`.
+    pub fn stop_client(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let queue = Arc::clone(&self.queue);
+        let client = Arc::clone(&self.client);
+        tokio::spawn(async move {
+            queue.stop().await;
+            client.close().await;
+        });
+    }
+
+    /// Test helper: submits a barrier operation and waits for it, like Go
+    /// `wait()`.
+    pub async fn wait(&self) -> Result<(), CacheError> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.queue
+            .submit(move || {
+                let _ = tx.send(());
+            })
+            .map_err(|_: AsyncQueueFull| {
+                CacheError::Other("the async queue is full".to_string())
+            })?;
+        rx.await
+            .map_err(|_| CacheError::Other("async queue stopped".to_string()))
+    }
+
+    /// Go `SetAsync`.
+    pub fn set_async_value(&self, key: String, value: Vec<u8>, ttl: Duration) {
+        if !self.item_size_is_acceptable(&key, &value, OP_SET) {
+            return;
+        }
+        let core = self.core.clone();
+        let submitted = self.queue.submit_async(async move {
+            let _ = core
+                .store_operation(
+                    &CacheContext::background(),
+                    &key,
+                    &value,
+                    ttl,
+                    OP_SET,
+                    StoreOperationKind::Set,
+                )
+                .await;
+        });
+        if submitted.is_err() {
+            if let Ok(metric) = self
+                .metrics
+                .skipped
+                .get_metric_with_label_values(&[OP_SET, REASON_ASYNC_BUFFER_FULL])
+            {
+                metric.inc();
+            }
+            log_debug(
+                &self.logger,
+                &[
+                    (
+                        "msg",
+                        "failed to store item to cache because the async buffer is full",
+                    ),
+                    ("key", ""),
+                    ("err", "the async queue is full"),
+                    (
+                        "buffer_size",
+                        &self.config.max_async_buffer_size.to_string(),
+                    ),
+                ],
+            );
+        }
+    }
+
+    fn item_size_is_acceptable(&self, key: &str, value: &[u8], op: &str) -> bool {
+        if self.config.max_item_size > 0 && value.len() > self.config.max_item_size {
+            if let Ok(metric) = self
+                .metrics
+                .skipped
+                .get_metric_with_label_values(&[op, REASON_MAX_ITEM_SIZE])
+            {
+                metric.inc();
+            }
+            if let Ok(metric) = self
+                .metrics
+                .skipped_data_size
+                .get_metric_with_label_values(&[op])
+            {
+                metric.observe(value.len() as f64);
+            }
+            log_debug(
+                &self.logger,
+                &[
+                    (
+                        "msg",
+                        "failed to store item to cache because it is too large",
+                    ),
+                    ("key", key),
+                    ("size", &value.len().to_string()),
+                    ("max_item_size", &self.config.max_item_size.to_string()),
+                    ("op", op),
+                ],
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Go `Increment`.
+    pub async fn increment(
+        &self,
+        ctx: &CacheContext,
+        key: &str,
+        delta: u64,
+    ) -> Result<u64, CacheError> {
+        self.incr_decr(ctx, key, OP_INCREMENT, delta, self.client.clone())
+            .await
+    }
+
+    /// Go `Decrement`.
+    pub async fn decrement(
+        &self,
+        ctx: &CacheContext,
+        key: &str,
+        delta: u64,
+    ) -> Result<u64, CacheError> {
+        self.incr_decr(ctx, key, OP_DECREMENT, delta, self.client.clone())
+            .await
+    }
+
+    async fn incr_decr(
+        &self,
+        ctx: &CacheContext,
+        key: &str,
+        operation: &str,
+        delta: u64,
+        client: Arc<dyn MemcachedClientBackend>,
+    ) -> Result<u64, CacheError> {
+        let start = Instant::now();
+        if let Ok(metric) = self
+            .metrics
+            .operations
+            .get_metric_with_label_values(&[operation])
+        {
+            metric.inc();
+        }
+        let result = match ctx.err() {
+            Some(err) => Err(err),
+            None => match operation {
+                OP_INCREMENT => client.increment(key, delta).await,
+                _ => client.decrement(key, delta).await,
+            }
+            .map_err(CacheError::Memcache),
+        };
+        match &result {
+            Ok(_) => {
+                if let Ok(metric) = self
+                    .metrics
+                    .duration
+                    .get_metric_with_label_values(&[operation])
+                {
+                    metric.observe(start.elapsed().as_secs_f64());
+                }
+            }
+            Err(err) => self.track_error(
+                operation,
+                err,
+                &[
+                    "msg",
+                    "failed to incr/decr cache item",
+                    "operation",
+                    operation,
+                    "key",
+                    key,
+                ],
+            ),
+        }
+        result
+    }
+
+    /// Go `Touch`.
+    pub async fn touch(
+        &self,
+        ctx: &CacheContext,
+        key: &str,
+        ttl: Duration,
+    ) -> Result<(), CacheError> {
+        let start = Instant::now();
+        if let Ok(metric) = self
+            .metrics
+            .operations
+            .get_metric_with_label_values(&[OP_TOUCH])
+        {
+            metric.inc();
+        }
+        let result = match ctx.err() {
+            Some(err) => Err(err),
+            None => self
+                .client
+                .touch(key, ttl.as_secs() as i32)
+                .await
+                .map_err(CacheError::Memcache),
+        };
+        match &result {
+            Ok(()) => {
+                if let Ok(metric) = self
+                    .metrics
+                    .duration
+                    .get_metric_with_label_values(&[OP_TOUCH])
+                {
+                    metric.observe(start.elapsed().as_secs_f64());
+                }
+            }
+            Err(err) => self.track_error(
+                OP_TOUCH,
+                err,
+                &["msg", "failed to touch cache item", "key", key],
+            ),
+        }
+        result
+    }
+
+    /// Go `CompareAndSwap`.
+    pub async fn compare_and_swap(
+        &self,
+        ctx: &CacheContext,
+        key: &str,
+        value: Vec<u8>,
+        ttl: Duration,
+        cas_id: u64,
+    ) -> Result<(), CacheError> {
+        if !self.item_size_is_acceptable(key, &value, OP_COMPARE_AND_SWAP) {
+            return Err(CacheError::ItemTooLarge.wrap(format!(
+                "{} bytes for compare-and-swap operation on {key}",
+                value.len()
+            )));
+        }
+        self.store_operation(
+            ctx,
+            key,
+            &value,
+            ttl,
+            OP_COMPARE_AND_SWAP,
+            StoreOperationKind::CompareAndSwap(cas_id),
+        )
+        .await
+    }
+
+    /// Go `FlushAll`.
+    pub async fn flush_all(&self, ctx: &CacheContext) -> Result<(), CacheError> {
+        let start = Instant::now();
+        if let Ok(metric) = self
+            .metrics
+            .operations
+            .get_metric_with_label_values(&[OP_FLUSH])
+        {
+            metric.inc();
+        }
+        let result = match ctx.err() {
+            Some(err) => Err(err),
+            None => self.client.flush_all().await.map_err(CacheError::Memcache),
+        };
+        match &result {
+            Ok(()) => {
+                if let Ok(metric) = self
+                    .metrics
+                    .duration
+                    .get_metric_with_label_values(&[OP_FLUSH])
+                {
+                    metric.observe(start.elapsed().as_secs_f64());
+                }
+            }
+            Err(err) => self.track_error(OP_FLUSH, err, &["msg", "failed to flush all cache"]),
+        }
+        result
+    }
+
+    fn track_error(&self, op: &str, err: &CacheError, msg: &[&str]) {
+        let mut severity = LogLevel::Debug;
+        let reason = match err {
+            CacheError::Memcache(MemcacheError::ConnectTimeout(_)) => REASON_CONNECT_TIMEOUT,
+            CacheError::Memcache(MemcacheError::Io(io_err)) => {
+                if io_err.kind() == std::io::ErrorKind::TimedOut {
+                    REASON_TIMEOUT
+                } else {
+                    REASON_NETWORK_ERROR
+                }
+            }
+            _ if err.is_not_stored() => REASON_NOT_STORED,
+            _ if err.is_cas_conflict() => REASON_CAS_CONFLICT,
+            _ if err.is_memcache(&MemcacheError::CacheMiss) => REASON_CACHE_MISS,
+            _ if err.is_invalid_ttl() => REASON_INVALID_TTL,
+            _ if err.is_memcache(&MemcacheError::MalformedKey) => REASON_MALFORMED_KEY,
+            _ if err.is_memcache_server_error() => REASON_SERVER_ERROR,
+            _ if err.is_canceled() => REASON_CANCELED,
+            _ => {
+                severity = LogLevel::Warn;
+                REASON_OTHER
+            }
+        };
+        if let Ok(metric) = self
+            .metrics
+            .failures
+            .get_metric_with_label_values(&[op, reason])
+        {
+            metric.inc();
+        }
+        if let Some(logger) = &self.logger {
+            let err_string = err.to_string();
+            let mut kvs: Vec<(&str, &str)> = Vec::new();
+            for pair in msg.chunks(2) {
+                if let [k, v] = pair {
+                    kvs.push((k, v));
+                }
+            }
+            kvs.push(("err", &err_string));
+            logger.log(severity, &kvs);
+        }
+    }
+
+    async fn get_multi_batched(
+        &self,
+        ctx: &CacheContext,
+        keys: &[String],
+        opts: &[MemcacheOption],
+    ) -> Result<
+        (
+            Vec<HashMap<String, Arc<Item>>>,
+            std::option::Option<MemcacheError>,
+        ),
+        CacheError,
+    > {
+        if self.config.max_get_multi_batch_size == 0
+            || keys.len() <= self.config.max_get_multi_batch_size
+        {
+            if let Some(gate) = &self.get_multi_gate {
+                gate.start(ctx).await.map_err(|err| {
+                    err.wrap(format!("failed to wait for turn. Instance: {}", self.name))
+                })?;
+            }
+            let result = self.get_multi_single(ctx, keys, opts).await;
+            if let Some(gate) = &self.get_multi_gate {
+                gate.done();
+            }
+            return match result {
+                Ok(items) => Ok((vec![items], None)),
+                Err(err) => Ok((Vec::new(), Some(err))),
+            };
+        }
+
+        let batch_size = self.config.max_get_multi_batch_size;
+        let num_results = keys.len().div_ceil(batch_size);
+        let sorted_keys = self.sort_keys_by_server(keys);
+        let mut futures = Vec::with_capacity(num_results);
+
+        for start in (0..keys.len()).step_by(batch_size) {
+            let end = (start + batch_size).min(keys.len());
+            let batch_keys = sorted_keys[start..end].to_vec();
+            let ctx = ctx.clone();
+            let opts = opts.to_vec();
+            let gate = self.get_multi_gate.clone();
+            futures.push(async move {
+                if let Some(gate) = gate.as_deref() {
+                    if let Err(err) = gate.start(&ctx).await {
+                        return (HashMap::new(), Some(MemcacheError::Other(err.to_string())));
+                    }
+                }
+                let result = self.get_multi_single(&ctx, &batch_keys, &opts).await;
+                if let Some(gate) = gate.as_deref() {
+                    gate.done();
+                }
+                match result {
+                    Ok(items) => (items, None),
+                    Err(err) => (HashMap::new(), Some(err)),
+                }
+            });
+        }
+
+        let mut items = Vec::with_capacity(num_results);
+        let mut last_err = None;
+        for (batch, err) in futures::future::join_all(futures).await {
+            match err {
+                None => items.push(batch),
+                Some(err) => last_err = Some(err),
+            }
+        }
+        Ok((items, last_err))
+    }
+
+    async fn get_multi_single(
+        &self,
+        ctx: &CacheContext,
+        keys: &[String],
+        opts: &[MemcacheOption],
+    ) -> Result<HashMap<String, Arc<Item>>, MemcacheError> {
+        let start = Instant::now();
+        if let Ok(metric) = self
+            .metrics
+            .operations
+            .get_metric_with_label_values(&[OP_GET_MULTI])
+        {
+            metric.inc();
+        }
+        let items = self.client.get_multi(ctx, keys, opts).await;
+        match &items {
+            Err(err) => self.track_error(
+                OP_GET_MULTI,
+                &CacheError::Memcache(err.clone()),
+                &["msg", "failed to get multiple items from memcached"],
+            ),
+            Ok(items) => {
+                let total: usize = items.values().map(|item| item.value.len()).sum();
+                if let Ok(metric) = self
+                    .metrics
+                    .data_size
+                    .get_metric_with_label_values(&[OP_GET_MULTI])
+                {
+                    metric.observe(total as f64);
+                }
+                if let Ok(metric) = self
+                    .metrics
+                    .duration
+                    .get_metric_with_label_values(&[OP_GET_MULTI])
+                {
+                    metric.observe(start.elapsed().as_secs_f64());
+                }
+            }
+        }
+        items
+    }
+
+    fn sort_keys_by_server(&self, keys: &[String]) -> Vec<String> {
+        let mut bucketed: HashMap<String, Vec<String>> = HashMap::new();
+        for key in keys {
+            let addr = match self.selector.pick_server(key) {
+                Ok(addr) => addr.as_string(),
+                Err(_) => return keys.to_vec(),
+            };
+            bucketed.entry(addr).or_default().push(key.clone());
+        }
+        if let Ok(metric) = self
+            .metrics
+            .servers_touched
+            .get_metric_with_label_values(&[OP_GET_MULTI])
+        {
+            metric.observe(bucketed.len() as f64);
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for values in bucketed.values() {
+            out.extend(values.iter().cloned());
+        }
+        out
+    }
+
+    async fn get_multi_inner<T>(
+        &self,
+        ctx: &CacheContext,
+        keys: &[String],
+        opts: &[Option],
+        conv: impl Fn(&Item) -> T,
+    ) -> (HashMap<String, T>, std::option::Option<CacheError>) {
+        if keys.is_empty() {
+            return (HashMap::new(), None);
+        }
+        self.metrics.requests.inc_by(keys.len() as f64);
+        let options = to_memcache_options(opts);
+        let (batches, err) = match self.get_multi_batched(ctx, keys, &options).await {
+            Ok(result) => result,
+            Err(err) => return (HashMap::new(), Some(err)),
+        };
+        let mut hits = HashMap::new();
+        for batch in batches {
+            for (key, item) in batch {
+                hits.insert(key, conv(&item));
+            }
+        }
+        self.metrics.hits.inc_by(hits.len() as f64);
+        (hits, err.map(CacheError::Memcache))
+    }
+
+    /// Go `GetMultiWithCAS`.
+    pub async fn get_multi_with_cas(
+        &self,
+        ctx: &CacheContext,
+        keys: &[String],
+        opts: &[Option],
+    ) -> (HashMap<String, CASItem>, std::option::Option<CacheError>) {
+        self.get_multi_inner(ctx, keys, opts, |item| CASItem {
+            value: item.value.clone(),
+            cas_id: item.cas_id,
+        })
+        .await
+    }
+
+    /// Go `resolveAddrs`.
+    pub fn resolve_addrs_blocking(&self) -> Result<(), CacheError> {
+        let addrs = self.config.addresses();
+        let provider = Arc::clone(&self.address_provider);
+        let resolved = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(provider.resolve(&addrs))
+        });
+        if let Err(err) = resolved {
+            log_error(
+                &self.logger,
+                &[
+                    ("msg", "failed to resolve addresses for memcached"),
+                    ("addresses", &self.config.addresses),
+                    ("err", &err.to_string()),
+                ],
+            );
+        }
+        let servers = provider.addresses();
+        if servers.is_empty() {
+            return Err(CacheError::NoResolvedAddresses);
+        }
+        self.selector
+            .set_servers(&servers)
+            .map_err(CacheError::Memcache)
+    }
+
+    /// Go `resolveAddrsLoop`.
+    pub fn start_resolve_addrs_loop(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let period = self.config.addresses_lookup_period;
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(period).await;
+                let Some(client) = weak.upgrade() else {
+                    return;
+                };
+                if client.stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Err(err) = client.resolve_addrs().await {
+                    log_warn(&client.logger, "failed update memcached servers list", &err);
+                }
+            }
+        });
+    }
+
+    async fn resolve_addrs(&self) -> Result<(), CacheError> {
+        let addrs = self.config.addresses();
+        if let Err(err) = self.address_provider.resolve(&addrs).await {
+            log_error(
+                &self.logger,
+                &[
+                    ("msg", "failed to resolve addresses for memcached"),
+                    ("addresses", &self.config.addresses),
+                    ("err", &err.to_string()),
+                ],
+            );
+        }
+        let servers = self.address_provider.addresses();
+        if servers.is_empty() {
+            return Err(CacheError::NoResolvedAddresses);
+        }
+        self.selector
+            .set_servers(&servers)
+            .map_err(CacheError::Memcache)
+    }
+}
+
+impl ClientCore {
+    async fn store_operation(
+        &self,
+        ctx: &CacheContext,
+        key: &str,
+        value: &[u8],
+        ttl: Duration,
+        operation: &str,
+        operation_kind: StoreOperationKind,
+    ) -> Result<(), CacheError> {
+        if !self.item_size_is_acceptable(key, value, operation) {
+            return Ok(());
+        }
+        let start = Instant::now();
+        if let Ok(metric) = self
+            .metrics
+            .operations
+            .get_metric_with_label_values(&[operation])
+        {
+            metric.inc();
+        }
+        let err = match ctx.err() {
+            Some(err) => Err(err),
+            None => match operation_kind {
+                StoreOperationKind::Set => self.set_single_item(ctx, key, value, ttl).await,
+                StoreOperationKind::Add => self.add_single_item(key, value, ttl).await,
+                StoreOperationKind::CompareAndSwap(cas_id) => {
+                    self.compare_and_swap_item(key, value, ttl, cas_id).await
+                }
+            },
+        };
+        if let Err(err) = &err {
+            let size = value.len().to_string();
+            self.track_error(
+                operation,
+                err,
+                &[
+                    "msg",
+                    "failed to store item to cache",
+                    "operation",
+                    operation,
+                    "key",
+                    key,
+                    "sizeBytes",
+                    &size,
+                ],
+            );
+        }
+        if let Ok(metric) = self
+            .metrics
+            .data_size
+            .get_metric_with_label_values(&[operation])
+        {
+            metric.observe(value.len() as f64);
+        }
+        if let Ok(metric) = self
+            .metrics
+            .duration
+            .get_metric_with_label_values(&[operation])
+        {
+            metric.observe(start.elapsed().as_secs_f64());
+        }
+        err
+    }
+
+    fn item_size_is_acceptable(&self, key: &str, value: &[u8], op: &str) -> bool {
+        if self.config.max_item_size > 0 && value.len() > self.config.max_item_size {
+            if let Ok(metric) = self
+                .metrics
+                .skipped
+                .get_metric_with_label_values(&[op, REASON_MAX_ITEM_SIZE])
+            {
+                metric.inc();
+            }
+            if let Ok(metric) = self
+                .metrics
+                .skipped_data_size
+                .get_metric_with_label_values(&[op])
+            {
+                metric.observe(value.len() as f64);
+            }
+            log_debug(
+                &self.logger,
+                &[
+                    (
+                        "msg",
+                        "failed to store item to cache because it is too large",
+                    ),
+                    ("key", key),
+                    ("size", &value.len().to_string()),
+                    ("max_item_size", &self.config.max_item_size.to_string()),
+                    ("op", op),
+                ],
+            );
+            return false;
+        }
+        true
+    }
+
+    async fn set_single_item(
+        &self,
+        _ctx: &CacheContext,
+        key: &str,
+        value: &[u8],
+        ttl: Duration,
+    ) -> Result<(), CacheError> {
+        let ttl_seconds = to_seconds(ttl).ok_or_else(|| {
+            CacheError::InvalidTTL.wrap(format!("for set operation on {key} {ttl:?}"))
+        })?;
+        self.client
+            .set(&Item {
+                key: key.to_string(),
+                value: value.to_vec(),
+                expiration: ttl_seconds,
+                ..Item::default()
+            })
+            .await
+            .map_err(CacheError::Memcache)
+    }
+
+    async fn add_single_item(
+        &self,
+        key: &str,
+        value: &[u8],
+        ttl: Duration,
+    ) -> Result<(), CacheError> {
+        let ttl_seconds = to_seconds(ttl).ok_or_else(|| {
+            CacheError::InvalidTTL.wrap(format!("for add operation on {key} {ttl:?}"))
+        })?;
+        match self
+            .client
+            .add(&Item {
+                key: key.to_string(),
+                value: value.to_vec(),
+                expiration: ttl_seconds,
+                ..Item::default()
+            })
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(MemcacheError::NotStored) => {
+                Err(CacheError::NotStored.wrap(format!("for add operation on {key}")))
+            }
+            Err(err) => Err(CacheError::Memcache(err)),
+        }
+    }
+
+    async fn compare_and_swap_item(
+        &self,
+        key: &str,
+        value: &[u8],
+        ttl: Duration,
+        cas_id: u64,
+    ) -> Result<(), CacheError> {
+        let ttl_seconds = to_seconds(ttl).ok_or_else(|| {
+            CacheError::InvalidTTL.wrap(format!("for compare-and-swap operation on {key} {ttl:?}"))
+        })?;
+        match self
+            .client
+            .compare_and_swap(&Item {
+                key: key.to_string(),
+                value: value.to_vec(),
+                expiration: ttl_seconds,
+                cas_id,
+                ..Item::default()
+            })
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(MemcacheError::CASConflict) => {
+                Err(CacheError::CASConflict
+                    .wrap(format!("for compare-and-swap operation on {key}")))
+            }
+            Err(err) => Err(CacheError::Memcache(err)),
+        }
+    }
+
+    fn track_error(&self, op: &str, err: &CacheError, msg: &[&str]) {
+        let mut severity = LogLevel::Debug;
+        let reason = match err {
+            CacheError::Memcache(MemcacheError::ConnectTimeout(_)) => REASON_CONNECT_TIMEOUT,
+            CacheError::Memcache(MemcacheError::Io(io_err)) => {
+                if io_err.kind() == std::io::ErrorKind::TimedOut {
+                    REASON_TIMEOUT
+                } else {
+                    REASON_NETWORK_ERROR
+                }
+            }
+            _ if err.is_not_stored() => REASON_NOT_STORED,
+            _ if err.is_cas_conflict() => REASON_CAS_CONFLICT,
+            _ if err.is_memcache(&MemcacheError::CacheMiss) => REASON_CACHE_MISS,
+            _ if err.is_invalid_ttl() => REASON_INVALID_TTL,
+            _ if err.is_memcache(&MemcacheError::MalformedKey) => REASON_MALFORMED_KEY,
+            _ if err.is_memcache_server_error() => REASON_SERVER_ERROR,
+            _ if err.is_canceled() => REASON_CANCELED,
+            _ => {
+                severity = LogLevel::Warn;
+                REASON_OTHER
+            }
+        };
+        if let Ok(metric) = self
+            .metrics
+            .failures
+            .get_metric_with_label_values(&[op, reason])
+        {
+            metric.inc();
+        }
+        if let Some(logger) = &self.logger {
+            let err_string = err.to_string();
+            let mut kvs: Vec<(&str, &str)> = Vec::new();
+            for pair in msg.chunks(2) {
+                if let [k, v] = pair {
+                    kvs.push((k, v));
+                }
+            }
+            kvs.push(("err", &err_string));
+            logger.log(severity, &kvs);
+        }
+    }
+}
+
+#[async_trait]
+impl Cache for MemcachedClient {
+    async fn get_multi(
+        &self,
+        ctx: &CacheContext,
+        keys: &[String],
+        opts: &[Option],
+    ) -> HashMap<String, Vec<u8>> {
+        let (hits, err) = self.get_multi_with_error(ctx, keys, opts).await;
+        if let Some(err) = err {
+            if err.is_canceled() {
+                return HashMap::new();
+            }
+            let first_key = keys.first().map(String::as_str).unwrap_or("");
+            let num_keys = keys.len().to_string();
+            if let Some(logger) = &self.logger {
+                logger.log(
+                    LogLevel::Warn,
+                    &[
+                        ("msg", "failed to fetch items from memcached"),
+                        ("numKeys", &num_keys),
+                        ("firstKey", first_key),
+                        ("err", &err.to_string()),
+                    ],
+                );
+            }
+            return HashMap::new();
+        }
+        hits
+    }
+
+    async fn get_multi_with_error(
+        &self,
+        ctx: &CacheContext,
+        keys: &[String],
+        opts: &[Option],
+    ) -> (HashMap<String, Vec<u8>>, std::option::Option<CacheError>) {
+        self.get_multi_inner(ctx, keys, opts, |item| item.value.clone())
+            .await
+    }
+
+    fn set_async(&self, key: String, value: Vec<u8>, ttl: Duration) {
+        self.set_async_value(key, value, ttl);
+    }
+
+    fn set_multi_async(&self, data: HashMap<String, Vec<u8>>, ttl: Duration) {
+        for (key, value) in data {
+            self.set_async_value(key, value, ttl);
+        }
+    }
+
+    async fn set(
+        &self,
+        ctx: &CacheContext,
+        key: &str,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) -> Result<(), CacheError> {
+        self.core
+            .store_operation(ctx, key, &value, ttl, OP_SET, StoreOperationKind::Set)
+            .await
+    }
+
+    async fn add(
+        &self,
+        ctx: &CacheContext,
+        key: &str,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) -> Result<(), CacheError> {
+        self.core
+            .store_operation(ctx, key, &value, ttl, OP_ADD, StoreOperationKind::Add)
+            .await
+    }
+
+    async fn delete(&self, ctx: &CacheContext, key: &str) -> Result<(), CacheError> {
+        let start = Instant::now();
+        if let Ok(metric) = self
+            .metrics
+            .operations
+            .get_metric_with_label_values(&[OP_DELETE])
+        {
+            metric.inc();
+        }
+        let result = match ctx.err() {
+            Some(err) => Err(err),
+            None => self.client.delete(key).await.map_err(CacheError::Memcache),
+        };
+        match &result {
+            Ok(()) => {
+                if let Ok(metric) = self
+                    .metrics
+                    .duration
+                    .get_metric_with_label_values(&[OP_DELETE])
+                {
+                    metric.observe(start.elapsed().as_secs_f64());
+                }
+            }
+            Err(err) => self.track_error(
+                OP_DELETE,
+                err,
+                &["msg", "failed to delete cache item", "key", key],
+            ),
+        }
+        result
+    }
+
+    fn stop(&self) {
+        self.stop_client();
+    }
+
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+}
+
+/// Go `toSeconds`.
+pub fn to_seconds(ttl: Duration) -> std::option::Option<i32> {
+    if ttl > MAX_TTL {
+        return None;
+    }
+    let secs = ttl.as_secs() as i64 as i32;
+    if !ttl.is_zero() && secs <= 0 {
+        return None;
+    }
+    Some(secs)
+}
+
+fn to_memcache_options(opts: &[Option]) -> Vec<MemcacheOption> {
+    if opts.is_empty() {
+        return Vec::new();
+    }
+    let base: Options = apply_options(opts);
+    let mut out = Vec::new();
+    if let Some(alloc) = base.alloc {
+        out.push(memcache::with_allocator(alloc));
+    }
+    out
+}
+
+/// Go `doWithBatch`.
+pub async fn do_with_batch<F, Fut>(
+    total_size: usize,
+    batch_size: usize,
+    gate: std::option::Option<Arc<GetMultiGate>>,
+    f: F,
+) -> Result<(), CacheError>
+where
+    F: Fn(usize, usize) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<(), CacheError>> + Send + 'static,
+{
+    if total_size == 0 {
+        return Ok(());
+    }
+    if batch_size == 0 {
+        return f(0, total_size).await;
+    }
+    let f = Arc::new(f);
+    let mut handles = Vec::new();
+    for start in (0..total_size).step_by(batch_size) {
+        let end = (start + batch_size).min(total_size);
+        let gate = gate.clone();
+        let f = Arc::clone(&f);
+        handles.push(tokio::spawn(async move {
+            if let Some(gate) = gate.as_deref() {
+                if gate.start(&CacheContext::background()).await.is_err() {
+                    return Ok(());
+                }
+            }
+            let result = f(start, end).await;
+            if let Some(gate) = gate.as_deref() {
+                gate.done();
+            }
+            result
+        }));
+    }
+    let mut result = Ok(());
+    for handle in handles {
+        match handle.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => result = Err(err),
+            Err(err) => {
+                result = Err(CacheError::Other(format!("batch task failed: {err}")));
+            }
+        }
+    }
+    result
+}
+
+/// Go `gate.New(reg, maxConcurrent)` subset used by the memcached client.
+pub struct GetMultiGate {
+    _max: prometheus::Gauge,
+    inflight: prometheus::Gauge,
+    duration: prometheus::HistogramVec,
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
+impl GetMultiGate {
+    pub fn new(max_concurrent: usize, registry: &MetricsRegistry) -> Result<Self, CacheError> {
+        let max = registry
+            .register_gauge(
+                "gate_queries_concurrent_max",
+                "Number of maximum concurrent queries allowed.",
+            )
+            .map_err(|e| CacheError::Other(e.to_string()))?;
+        let inflight = registry
+            .register_gauge(
+                "gate_queries_in_flight",
+                "Number of queries that are currently in flight.",
+            )
+            .map_err(|e| CacheError::Other(e.to_string()))?;
+        let duration = registry
+            .register_histogram_vec(
+                "gate_duration_seconds",
+                "How many seconds it took for queries to wait at the gate.",
+                &[
+                    0.01, 0.1, 0.3, 0.6, 1.0, 3.0, 6.0, 9.0, 20.0, 30.0, 60.0, 90.0, 120.0, 240.0,
+                    360.0, 720.0,
+                ],
+                &["outcome"],
+            )
+            .map_err(|e| CacheError::Other(e.to_string()))?;
+        max.set(max_concurrent as f64);
+        Ok(Self {
+            _max: max,
+            inflight,
+            duration,
+            permits: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
+        })
+    }
+
+    pub async fn start(&self, ctx: &CacheContext) -> Result<(), CacheError> {
+        let start = Instant::now();
+        let permit = match ctx.err() {
+            Some(err) => Err(err),
+            None => self
+                .permits
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| CacheError::Other("gate semaphore closed".to_string())),
+        };
+        let outcome = match &permit {
+            Ok(_) => "permitted",
+            Err(CacheError::Canceled) => "rejected_canceled",
+            Err(CacheError::DeadlineExceeded) => "rejected_deadline_exceeded",
+            Err(_) => "rejected_other",
+        };
+        if let Ok(metric) = self.duration.get_metric_with_label_values(&[outcome]) {
+            metric.observe(start.elapsed().as_secs_f64());
+        }
+        match permit {
+            Ok(permit) => {
+                std::mem::forget(permit);
+                self.inflight.inc();
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn done(&self) {
+        self.inflight.dec();
+        self.permits.add_permits(1);
+    }
+}
+
+#[allow(dead_code)]
+fn _assert_connect_timeout(_: ConnectTimeoutError) {}
+
+#[allow(dead_code)]
+fn _assert_default_timeout() -> Duration {
+    DEFAULT_TIMEOUT
+}

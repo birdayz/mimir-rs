@@ -34,7 +34,15 @@ ulid = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]
+mimir-blockbuilder = { path = "../mimir-blockbuilder" }
+mimir-metaconvert = { path = "../mimir-metaconvert" }
+mimir-query-tee = { path = "../mimir-query-tee" }
+async-trait = { workspace = true }
 chrono = { workspace = true }
+prost = { workspace = true }
+serde = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
 serde_yaml = { workspace = true }
 http-body-util = "0.1"
 hyper = { workspace = true }

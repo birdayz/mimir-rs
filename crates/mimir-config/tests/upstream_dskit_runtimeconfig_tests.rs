@@ -1012,7 +1012,9 @@ fn test_manager_listener_with_default_limits() {
     mgr.start_reloader();
 
     let cfg2 = b"overrides:\n    user2:\n        limit2: 200\n";
-    std::fs::write(&f, cfg2).unwrap();
+    let tmp = f.with_extension("yaml.tmp");
+    std::fs::write(&tmp, cfg2).unwrap();
+    std::fs::rename(&tmp, &f).unwrap();
 
     let new_val = rx.blocking_recv().expect("listener value");
     assert_eq!(new_val.overrides["user2"].as_ref().unwrap().limit2, 200);

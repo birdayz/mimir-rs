@@ -406,7 +406,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
- "cpufeatures",
+ "cpufeatures 0.3.1",
  "rand_core 0.10.1",
 ]
 
@@ -497,6 +497,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2bb79cb74d735044c972aae58ed0aaa9a837e85b01106a54c39e42e97f62253"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "cpufeatures"
+version = "0.2.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -779,6 +788,7 @@ checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer",
  "crypto-common",
+ "subtle",
 ]
 
 [[package]]
@@ -1216,6 +1226,15 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "hmac"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
+dependencies = [
+ "digest",
 ]
 
 [[package]]
@@ -1812,6 +1831,112 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
+name = "mimir-alertmanager"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum 0.7.9",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "flate2",
+ "futures",
+ "hex",
+ "hmac",
+ "http",
+ "md-5",
+ "mimir-common",
+ "mimir-config",
+ "object_store",
+ "parking_lot",
+ "percent-encoding",
+ "prometheus",
+ "prost 0.13.5",
+ "prost-types 0.13.5",
+ "quick-xml",
+ "rand 0.8.8",
+ "regex",
+ "reqwest",
+ "ring",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tonic 0.12.3",
+ "tower 0.5.3",
+ "tracing",
+ "url",
+ "uuid",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "mimir-blockbuilder"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "crc32c",
+ "flate2",
+ "futures",
+ "hex",
+ "mimir-common",
+ "mimir-config",
+ "mimir-proto",
+ "mimir-storage",
+ "mimir-tsdb",
+ "parking_lot",
+ "prometheus",
+ "prost 0.13.5",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tonic 0.12.3",
+ "tracing",
+ "ulid",
+]
+
+[[package]]
+name = "mimir-cache"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "crc32c",
+ "crc32fast",
+ "futures",
+ "md-5",
+ "mimir-common",
+ "mimir-config",
+ "mimir-proto",
+ "mimir-ring",
+ "parking_lot",
+ "prometheus",
+ "rand 0.8.8",
+ "serde",
+ "snap",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "xxhash-rust",
+ "zstd",
+]
+
+[[package]]
 name = "mimir-cmd"
 version = "0.1.0"
 dependencies = [
@@ -1866,6 +1991,7 @@ name = "mimir-common"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "flate2",
  "http",
  "hyper",
  "libc",
@@ -1874,6 +2000,7 @@ dependencies = [
  "parking_lot",
  "prometheus",
  "rand 0.8.8",
+ "reqwest",
  "rustls",
  "rustls-native-certs",
  "serde",
@@ -1913,6 +2040,7 @@ name = "mimir-conformance"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum 0.7.9",
  "base64 0.22.1",
  "bytes",
@@ -1923,16 +2051,20 @@ dependencies = [
  "hyper",
  "hyper-util",
  "kafka-protocol",
+ "mimir-blockbuilder",
  "mimir-cmd",
  "mimir-common",
  "mimir-config",
  "mimir-ingester",
+ "mimir-metaconvert",
  "mimir-proto",
+ "mimir-query-tee",
  "mimir-ring",
  "mimir-storage",
  "mimir-tsdb",
  "parking_lot",
  "prometheus",
+ "prost 0.13.5",
  "reqwest",
  "serde",
  "serde_json",
@@ -1946,6 +2078,72 @@ dependencies = [
  "tower 0.5.3",
  "tracing",
  "ulid",
+ "zstd",
+]
+
+[[package]]
+name = "mimir-continuoustest"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "flate2",
+ "futures",
+ "mimir-common",
+ "mimir-config",
+ "mimir-proto",
+ "mimir-storage",
+ "prometheus",
+ "prost 0.13.5",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "snap",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "mimir-distributor"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum 0.7.9",
+ "bytes",
+ "chrono",
+ "flate2",
+ "futures",
+ "http",
+ "http-body-util",
+ "hyper",
+ "mimir-common",
+ "mimir-config",
+ "mimir-proto",
+ "mimir-ring",
+ "mimir-storage",
+ "mimir-tsdb",
+ "parking_lot",
+ "prometheus",
+ "prost 0.13.5",
+ "prost-types 0.13.5",
+ "rand 0.8.8",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "smallvec",
+ "snap",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tonic 0.12.3",
+ "tower 0.5.3",
+ "tracing",
+ "xxhash-rust",
  "zstd",
 ]
 
@@ -1990,6 +2188,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "mimir-metaconvert"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "mimir-common",
+ "mimir-config",
+ "mimir-storage",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "ulid",
+]
+
+[[package]]
+name = "mimir-overrides-exporter"
+version = "0.1.0"
+dependencies = [
+ "axum 0.7.9",
+ "chrono",
+ "futures",
+ "http-body-util",
+ "mimir-common",
+ "mimir-config",
+ "mimir-proto",
+ "mimir-ring",
+ "parking_lot",
+ "prometheus",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "mimir-promql"
+version = "0.1.0"
+dependencies = [
+ "mimir-common",
+ "mimir-tsdb",
+ "regex",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "mimir-proto"
 version = "0.1.0"
 dependencies = [
@@ -2013,6 +2260,38 @@ dependencies = [
  "tonic 0.12.3",
  "tower 0.5.3",
  "xxhash-rust",
+]
+
+[[package]]
+name = "mimir-query-tee"
+version = "0.1.0"
+dependencies = [
+ "axum 0.7.9",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "mimir-common",
+ "mimir-config",
+ "mimir-proto",
+ "percent-encoding",
+ "prometheus",
+ "rand 0.8.8",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic 0.12.3",
+ "tower 0.5.3",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -2071,6 +2350,7 @@ dependencies = [
  "mimir-common",
  "mimir-config",
  "mimir-proto",
+ "mimir-tsdb",
  "object_store",
  "parking_lot",
  "prometheus",
@@ -2122,6 +2402,39 @@ dependencies = [
  "ulid",
  "xxhash-rust",
  "zstd",
+]
+
+[[package]]
+name = "mimir-usagetracker"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum 0.7.9",
+ "bytes",
+ "chrono",
+ "futures",
+ "libc",
+ "mimir-common",
+ "mimir-config",
+ "mimir-proto",
+ "mimir-ring",
+ "mimir-storage",
+ "parking_lot",
+ "prometheus",
+ "prost 0.13.5",
+ "protobuf",
+ "rand 0.8.8",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tonic 0.12.3",
+ "tower 0.5.3",
+ "tracing",
 ]
 
 [[package]]
@@ -3211,6 +3524,17 @@ dependencies = [
  "ryu",
  "serde",
  "unsafe-libyaml",
+]
+
+[[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest",
 ]
 
 [[package]]

@@ -149,7 +149,11 @@ jobs:
       - name: Build Go mimir, Go oracle and Rust mimir
         run: |
           ./scripts/build-go-oracle.sh
+          go -C .ref/mimir build -mod=vendor -o "$PWD/target/go-query-tee" ./cmd/query-tee
+          go -C .ref/mimir build -mod=vendor -o "$PWD/target/go-metaconvert" ./cmd/metaconvert
           cargo build --release -p mimir-cmd
+          cargo build -p mimir-query-tee --bin query-tee -p mimir-metaconvert --bin metaconvert
+          cargo build -p mimir-metaconvert -p mimir-query-tee
           cargo test -p mimir-conformance ${{ steps.targets.outputs.args }} --no-run
       - name: Run conformance tests
         run: |

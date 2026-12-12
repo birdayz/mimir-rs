@@ -1,0 +1,25 @@
+[package]
+name = "mimir-overrides-exporter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mimir-common = { path = "../mimir-common" }
+mimir-config = { path = "../mimir-config" }
+mimir-proto = { path = "../mimir-proto" }
+mimir-ring = { path = "../mimir-ring" }
+axum = { workspace = true }
+chrono = { workspace = true }
+futures = { workspace = true }
+parking_lot = { workspace = true }
+prometheus = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+http-body-util = "0.1"

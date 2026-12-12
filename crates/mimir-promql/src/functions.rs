@@ -1,0 +1,446 @@
+//! Ported from github.com/prometheus/prometheus/promql/parser/functions.go
+//!
+//! The complete PromQL function registry (Prometheus v3.x / Mimir v1.99-compatible).
+
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+use crate::value::ValueType;
+
+/// A function of the expression language.
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub name: String,
+    pub arg_types: Vec<ValueType>,
+    pub variadic: i64,
+    pub return_type: ValueType,
+    pub experimental: bool,
+}
+
+fn f(
+    name: &'static str,
+    arg_types: &[ValueType],
+    variadic: i64,
+    return_type: ValueType,
+    experimental: bool,
+) -> (&'static str, Function) {
+    (
+        name,
+        Function {
+            name: name.to_string(),
+            arg_types: arg_types.to_vec(),
+            variadic,
+            return_type,
+            experimental,
+        },
+    )
+}
+
+/// The default set of functions supported by PromQL.
+pub static FUNCTIONS: LazyLock<HashMap<&'static str, Function>> = LazyLock::new(|| {
+    let entries: Vec<(&'static str, Function)> = vec![
+        f("abs", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f("absent", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f(
+            "absent_over_time",
+            &[ValueType::Matrix],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f("acos", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f("acosh", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f("asin", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f("asinh", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f("atan", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f("atanh", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f(
+            "avg_over_time",
+            &[ValueType::Matrix],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f("ceil", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f("changes", &[ValueType::Matrix], 0, ValueType::Vector, false),
+        f(
+            "clamp",
+            &[ValueType::Vector, ValueType::Scalar, ValueType::Scalar],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f(
+            "clamp_max",
+            &[ValueType::Vector, ValueType::Scalar],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f(
+            "clamp_min",
+            &[ValueType::Vector, ValueType::Scalar],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f("cos", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f("cosh", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f(
+            "count_over_time",
+            &[ValueType::Matrix],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f(
+            "day_of_month",
+            &[ValueType::Vector],
+            1,
+            ValueType::Vector,
+            false,
+        ),
+        f(
+            "day_of_week",
+            &[ValueType::Vector],
+            1,
+            ValueType::Vector,
+            false,
+        ),
+        f(
+            "day_of_year",
+            &[ValueType::Vector],
+            1,
+            ValueType::Vector,
+            false,
+        ),
+        f(
+            "days_in_month",
+            &[ValueType::Vector],
+            1,
+            ValueType::Vector,
+            false,
+        ),
+        f("deg", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f("delta", &[ValueType::Matrix], 0, ValueType::Vector, false),
+        f("deriv", &[ValueType::Matrix], 0, ValueType::Vector, false),
+        f(
+            "double_exponential_smoothing",
+            &[ValueType::Matrix, ValueType::Scalar, ValueType::Scalar],
+            0,
+            ValueType::Vector,
+            true,
+        ),
+        f("end", &[], 0, ValueType::Scalar, true),
+        f("exp", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f(
+            "first_over_time",
+            &[ValueType::Matrix],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f("floor", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f(
+            "histogram_avg",
+            &[ValueType::Vector],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f(
+            "histogram_count",
+            &[ValueType::Vector],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f(
+            "histogram_fraction",
+            &[ValueType::Scalar, ValueType::Scalar, ValueType::Vector],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f(
+            "histogram_quantile",
+            &[ValueType::Scalar, ValueType::Vector],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f(
+            "histogram_quantiles",
+            &[
+                ValueType::Vector,
+                ValueType::String,
+                ValueType::Scalar,
+                ValueType::Scalar,
+            ],
+            9,
+            ValueType::Vector,
+            true,
+        ),
+        f(
+            "histogram_stddev",
+            &[ValueType::Vector],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f(
+            "histogram_stdvar",
+            &[ValueType::Vector],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f(
+            "histogram_sum",
+            &[ValueType::Vector],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f("hour", &[ValueType::Vector], 1, ValueType::Vector, false),
+        f("idelta", &[ValueType::Matrix], 0, ValueType::Vector, false),
+        f(
+            "increase",
+            &[ValueType::Matrix],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f(
+            "info",
+            &[ValueType::Vector, ValueType::Vector],
+            1,
+            ValueType::Vector,
+            true,
+        ),
+        f(
+            "integral",
+            &[ValueType::Matrix, ValueType::Scalar],
+            1,
+            ValueType::Vector,
+            true,
+        ),
+        f("irate", &[ValueType::Matrix], 0, ValueType::Vector, false),
+        f(
+            "label_join",
+            &[
+                ValueType::Vector,
+                ValueType::String,
+                ValueType::String,
+                ValueType::String,
+            ],
+            -1,
+            ValueType::Vector,
+            false,
+        ),
+        f(
+            "label_replace",
+            &[
+                ValueType::Vector,
+                ValueType::String,
+                ValueType::String,
+                ValueType::String,
+                ValueType::String,
+            ],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f(
+            "last_over_time",
+            &[ValueType::Matrix],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f("ln", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f("log10", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f("log2", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f(
+            "mad_over_time",
+            &[ValueType::Matrix],
+            0,
+            ValueType::Vector,
+            true,
+        ),
+        f(
+            "max_of",
+            &[ValueType::Scalar, ValueType::Scalar],
+            0,
+            ValueType::Scalar,
+            true,
+        ),
+        f(
+            "max_over_time",
+            &[ValueType::Matrix],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f(
+            "min_of",
+            &[ValueType::Scalar, ValueType::Scalar],
+            0,
+            ValueType::Scalar,
+            true,
+        ),
+        f(
+            "min_over_time",
+            &[ValueType::Matrix],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f("minute", &[ValueType::Vector], 1, ValueType::Vector, false),
+        f("month", &[ValueType::Vector], 1, ValueType::Vector, false),
+        f("pi", &[], 0, ValueType::Scalar, false),
+        f(
+            "predict_linear",
+            &[ValueType::Matrix, ValueType::Scalar],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f(
+            "present_over_time",
+            &[ValueType::Matrix],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f(
+            "quantile_over_time",
+            &[ValueType::Scalar, ValueType::Matrix],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f("rad", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f("range", &[], 0, ValueType::Scalar, true),
+        f("rate", &[ValueType::Matrix], 0, ValueType::Vector, false),
+        f("resets", &[ValueType::Matrix], 0, ValueType::Vector, false),
+        f(
+            "round",
+            &[ValueType::Vector, ValueType::Scalar],
+            1,
+            ValueType::Vector,
+            false,
+        ),
+        f("scalar", &[ValueType::Vector], 0, ValueType::Scalar, false),
+        f("sgn", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f("sin", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f("sinh", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f("sort", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f(
+            "sort_by_label",
+            &[ValueType::Vector, ValueType::String],
+            -1,
+            ValueType::Vector,
+            true,
+        ),
+        f(
+            "sort_by_label_desc",
+            &[ValueType::Vector, ValueType::String],
+            -1,
+            ValueType::Vector,
+            true,
+        ),
+        f(
+            "sort_desc",
+            &[ValueType::Vector],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f("sqrt", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f("start", &[], 0, ValueType::Scalar, true),
+        f(
+            "start_timestamp",
+            &[ValueType::Vector],
+            0,
+            ValueType::Vector,
+            true,
+        ),
+        f(
+            "stddev_over_time",
+            &[ValueType::Matrix],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f(
+            "stdvar_over_time",
+            &[ValueType::Matrix],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f("step", &[], 0, ValueType::Scalar, true),
+        f(
+            "sum_over_time",
+            &[ValueType::Matrix],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f("tan", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f("tanh", &[ValueType::Vector], 0, ValueType::Vector, false),
+        f("time", &[], 0, ValueType::Scalar, false),
+        f(
+            "timestamp",
+            &[ValueType::Vector],
+            0,
+            ValueType::Vector,
+            false,
+        ),
+        f(
+            "ts_of_first_over_time",
+            &[ValueType::Matrix],
+            0,
+            ValueType::Vector,
+            true,
+        ),
+        f(
+            "ts_of_last_over_time",
+            &[ValueType::Matrix],
+            0,
+            ValueType::Vector,
+            true,
+        ),
+        f(
+            "ts_of_max_over_time",
+            &[ValueType::Matrix],
+            0,
+            ValueType::Vector,
+            true,
+        ),
+        f(
+            "ts_of_min_over_time",
+            &[ValueType::Matrix],
+            0,
+            ValueType::Vector,
+            true,
+        ),
+        f("vector", &[ValueType::Scalar], 0, ValueType::Vector, false),
+        f("year", &[ValueType::Vector], 1, ValueType::Vector, false),
+    ];
+    entries.into_iter().collect()
+});
+
+/// Looks up a function in the given function set.
+pub fn get_function<'a>(
+    name: &str,
+    functions: &'a HashMap<&'static str, Function>,
+) -> Option<&'a Function> {
+    functions.get(name)
+}
+
+/// Returns a clone of the default function set, suitable for extending.
+pub fn clone_functions() -> HashMap<&'static str, Function> {
+    FUNCTIONS.clone()
+}

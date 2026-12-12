@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 mimir-common = { path = "../mimir-common" }
+mimir-tsdb = { path = "../mimir-tsdb" }
 mimir-config = { path = "../mimir-config" }
 mimir-proto = { path = "../mimir-proto" }
 anyhow = { workspace = true }
