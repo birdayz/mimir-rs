@@ -2,6 +2,7 @@
 //! and distributor_ingest_storage_test.go.
 
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mimir_distributor::distributor::{
@@ -13,7 +14,8 @@ use mimir_distributor::distributor_ring::{
 };
 use mimir_distributor::distributor_test_support::{
     generate_test_histogram, label_adapters, make_timeseries, make_write_request,
-    mock_write_request, prepare, prepare_default_limits, write_request_for_labels, PrepConfig,
+    mock_write_request, partition_ring_desc, prepare, prepare_default_limits,
+    prepare_ingest_storage, prepare_ingest_storage_query, write_request_for_labels, PrepConfig,
 };
 use mimir_distributor::errors::{
     IngestionBurstSizeLimitedError, IngestionRateLimitedError, ReplicasDidNotMatchError,
@@ -281,6 +283,46 @@ async fn test_distributor_push_request_rate_limiter() {
             .await
             .is_ok());
     }
+}
+
+#[tokio::test]
+async fn test_distributor_validation_metrics_use_configured_group_label_value() {
+    let mut limits = prepare_default_limits();
+    limits.max_label_name_length = 5;
+    limits.separate_metrics_group_label = "group".to_string();
+    let prepared = prepare(PrepConfig {
+        num_ingesters: 1,
+        happy_ingesters: 1,
+        replication_factor: 1,
+        limits,
+        ..Default::default()
+    });
+    let req = write_request_for_labels(
+        &[
+            ("__name__", "foo"),
+            ("group", "team-a"),
+            ("bad-label-name", "x"),
+        ],
+        1,
+        test_time_ms(),
+    );
+    assert!(prepared[0]
+        .distributor
+        .push_request("user", req)
+        .await
+        .is_err());
+
+    use prometheus::Encoder;
+    let mut buf = Vec::new();
+    prometheus::TextEncoder::new()
+        .encode(&prepared[0].registry.gather(), &mut buf)
+        .expect("encode metrics");
+    let metrics = String::from_utf8(buf).expect("utf8 metrics");
+    assert!(
+        metrics.contains("cortex_discarded_samples_total"),
+        "{metrics}"
+    );
+    assert!(metrics.contains("group=\"team-a\""), "{metrics}");
 }
 
 // Upstream: pkg/distributor/distributor_test.go::TestDistributor_PushIngestionRateLimiter
@@ -604,6 +646,8 @@ async fn test_distributor_validate_series() {
         .await
         .is_ok());
 
+    // Sort/filter drops the label-less series before validation, so there is
+    // nothing left to ingest and upstream returns success.
     let req = WriteRequest {
         timeseries: vec![TimeSeries::default()],
         ..Default::default()
@@ -612,7 +656,8 @@ async fn test_distributor_validate_series() {
         .distributor
         .push_request("user", req)
         .await
-        .is_err());
+        .is_ok());
+    assert_eq!(prepared[0].ingesters[0].count_calls("Push"), 1);
 }
 
 // Upstream: pkg/distributor/distributor_test.go::TestDistributor_ExemplarValidation
@@ -650,21 +695,28 @@ async fn test_distributor_exemplar_validation() {
 #[tokio::test]
 async fn test_distributor_histogram_reduction() {
     let mut limits = prepare_default_limits();
-    limits.max_native_histogram_buckets = 1;
+    limits.max_native_histogram_buckets = 7;
     limits.reduce_native_histogram_over_max_buckets = true;
     let prepared = prepare(PrepConfig {
         limits,
         ..Default::default()
     });
-    let mut histogram = generate_test_histogram(1000, 3, false);
-    histogram.schema = -4;
+    let histogram = generate_test_histogram(1000, 3, false);
     let mut ts = make_timeseries(&[("__name__", "foo")], &[], &[], &[]);
     ts.histograms.push(histogram);
     let req = WriteRequest {
         timeseries: vec![ts],
         ..Default::default()
     };
-    let _ = prepared[0].distributor.push_request("user", req).await;
+    prepared[0]
+        .distributor
+        .push_request("user", req)
+        .await
+        .expect("push succeeds");
+    let stored = prepared[0].ingesters[0].series();
+    let hist = &stored.values().next().expect("series").histograms[0];
+    assert_eq!(hist.schema, 0);
+    assert_eq!(hist.bucket_count(), 6);
 }
 
 // Upstream: pkg/distributor/distributor_test.go::TestSlowQueries
@@ -815,7 +867,7 @@ async fn test_distributor_active_native_histogram_series() {
 async fn test_distributor_active_series_availability_and_consistency() {
     let prepared = prepare(PrepConfig {
         num_ingesters: 3,
-        happy_ingesters: 2,
+        happy_ingesters: 3,
         ..Default::default()
     });
     let req = make_write_request(1000, 2, 0, false, false, "foo");
@@ -825,7 +877,20 @@ async fn test_distributor_active_series_availability_and_consistency() {
         .await
         .is_ok());
     let ctx = mimir_distributor::query::QueryContext::new("user");
-    let _ = prepared[0].distributor.active_series(&ctx, &[]).await;
+    let series = prepared[0]
+        .distributor
+        .active_series(&ctx, &[])
+        .await
+        .expect("active series");
+    assert_eq!(series.len(), 2);
+
+    // A single-zone classic ring requires every replica to answer.
+    prepared[0].ingesters[2].set_happy(false);
+    assert!(prepared[0]
+        .distributor
+        .active_series(&ctx, &[])
+        .await
+        .is_err());
 }
 
 // Upstream: pkg/distributor/distributor_test.go::TestDistributor_ActiveSeries_TerminalErrors
@@ -843,11 +908,12 @@ async fn test_distributor_active_series_terminal_errors() {
         .await
         .is_ok());
     let ctx = mimir_distributor::query::QueryContext::new("user");
-    let _ = prepared[0]
+    let series = prepared[0]
         .distributor
         .active_series(&ctx, &[])
         .await
         .expect("active series");
+    assert_eq!(series.len(), 2);
 }
 
 // Upstream: pkg/distributor/distributor_test.go::TestDistributor_LabelNames
@@ -1152,7 +1218,7 @@ async fn test_distributor_label_values_cardinality() {
 async fn test_distributor_label_values_cardinality_availability_and_consistency() {
     let prepared = prepare(PrepConfig {
         num_ingesters: 3,
-        happy_ingesters: 2,
+        happy_ingesters: 3,
         ..Default::default()
     });
     let req = make_write_request(1000, 5, 0, false, false, "foo");
@@ -1162,7 +1228,7 @@ async fn test_distributor_label_values_cardinality_availability_and_consistency(
         .await
         .is_ok());
     let ctx = mimir_distributor::query::QueryContext::new("user");
-    let _ = prepared[0]
+    let (_, response) = prepared[0]
         .distributor
         .label_values_cardinality(
             &ctx,
@@ -1170,7 +1236,26 @@ async fn test_distributor_label_values_cardinality_availability_and_consistency(
             &[],
             mimir_distributor::query::CardinalityCountMethod::InMemory,
         )
-        .await;
+        .await
+        .expect("cardinality");
+    assert_eq!(response.items.len(), 1);
+    assert_eq!(
+        response.items[0].label_value_series.get("foo").copied(),
+        Some(5)
+    );
+
+    // A single-zone classic ring requires every replica to answer.
+    prepared[0].ingesters[2].set_happy(false);
+    assert!(prepared[0]
+        .distributor
+        .label_values_cardinality(
+            &ctx,
+            &["__name__".to_string()],
+            &[],
+            mimir_distributor::query::CardinalityCountMethod::InMemory,
+        )
+        .await
+        .is_err());
 }
 
 // Upstream: pkg/distributor/distributor_test.go::TestDistributor_LabelValuesCardinality_Limit
@@ -1485,8 +1570,6 @@ fn test_distributor_push_with_reactive_limiter_inflight_metrics() {
 #[test]
 fn test_distributor_acquire_reactive_limiter_permit() {
     let prepared = prepare(PrepConfig::default());
-    let state = mimir_distributor::distributor::RequestState::default();
-    let _ = state;
     assert!(prepared[0].distributor.reactive_limiter.is_none());
 }
 
@@ -1616,13 +1699,88 @@ async fn test_check_started_middleware() {
 // Upstream: pkg/distributor/distributor_ingest_storage_test.go::TestDistributor_Push_ShouldSupportIngestStorage
 #[tokio::test]
 async fn test_distributor_push_should_support_ingest_storage() {
-    let prepared = prepare(PrepConfig::default());
+    let prepared = prepare_ingest_storage(PrepConfig::default());
     let req = make_write_request(test_time_ms(), 5, 2, false, false, "foo");
-    assert!(prepared[0]
+    let (keys, initial_metadata_index) =
+        mimir_distributor::distributor::get_series_and_metadata_tokens("user", &req);
+    let expected =
+        expected_partition_requests(&partition_ring_desc(2), &req, &keys, initial_metadata_index);
+    prepared[0]
         .distributor
         .push_request("user", req)
         .await
-        .is_ok());
+        .expect("partition write succeeds");
+
+    let writes = prepared[0].partition_writer.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].0, "ingest");
+    assert_eq!(writes[0].1, "user");
+    assert_eq!(writes[0].2.len(), expected.len());
+    let mut got_sorted = writes[0].2.clone();
+    got_sorted.sort_by_key(|r| r.partition_id);
+    assert_eq!(got_sorted.len(), expected.len());
+    for (got, (want_pid, want_req)) in got_sorted.iter().zip(expected.iter()) {
+        assert_eq!(got.partition_id, *want_pid);
+        assert_eq!(
+            metric_names_in(&got.write_request),
+            metric_names_in(want_req)
+        );
+        assert_eq!(
+            metadata_names_in(&got.write_request),
+            metadata_names_in(want_req)
+        );
+    }
+    // The classic ingester path must not be used when ingest storage is enabled.
+    assert_eq!(prepared[0].ingesters[0].count_calls("Push"), 0);
+}
+
+fn metric_names_in(req: &WriteRequest) -> Vec<String> {
+    let mut names: Vec<String> = req
+        .timeseries
+        .iter()
+        .filter_map(|ts| {
+            ts.labels
+                .iter()
+                .find(|l| l.name_str().ok() == Some("__name__"))
+                .and_then(|l| l.value_str().ok())
+                .map(str::to_string)
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+fn metadata_names_in(req: &WriteRequest) -> Vec<String> {
+    let mut names: Vec<String> = req
+        .metadata
+        .iter()
+        .map(|m| m.metric_family_name.clone())
+        .collect();
+    names.sort();
+    names
+}
+
+fn expected_partition_requests(
+    desc: &mimir_proto::ringpb::PartitionRingDesc,
+    req: &WriteRequest,
+    keys: &[u32],
+    initial_metadata_index: usize,
+) -> Vec<(i32, WriteRequest)> {
+    let ring = mimir_ring::partition_ring::PartitionRing::new(desc.clone()).expect("ring");
+    let batch = mimir_ring::partition_ring::ActivePartitionBatchRing::new(ring);
+    let mut out: Vec<(i32, WriteRequest)> = batch
+        .get_keys_by_partition(None, keys)
+        .expect("keys by partition")
+        .into_iter()
+        .map(|pk| {
+            (
+                pk.partition_id,
+                req.for_indexes(&pk.indexes, initial_metadata_index),
+            )
+        })
+        .collect();
+    out.sort_by_key(|(pid, _)| *pid);
+    out
 }
 
 // Upstream: pkg/distributor/distributor_ingest_storage_test.go::TestDistributor_Push_ShouldReturnErrorMappedTo4xxStatusCodeIfWriteRequestContainsTimeseriesBiggerThanLimit
@@ -1636,29 +1794,67 @@ fn test_distributor_push_should_return_error_mapped_to_4xx_status_code_if_write_
     assert_eq!(err.grpc_code, mimir_common::errors::Code::ResourceExhausted);
 }
 
+async fn write_five_series(prepared: &mimir_distributor::distributor_test_support::Prepared) {
+    let req = make_write_request(test_time_ms(), 5, 0, false, false, "foo");
+    let result = prepared.distributor.push_request("user", req).await;
+    assert!(result.is_ok(), "push failed: {result:?}");
+}
+
+fn expected_ingester_series(
+    ingesters: &[std::sync::Arc<mimir_distributor::distributor_test_support::MockIngester>],
+) -> Vec<String> {
+    let mut names: Vec<String> = ingesters.iter().flat_map(|i| i.metric_names()).collect();
+    names.sort();
+    names
+}
+
 // Upstream: pkg/distributor/distributor_ingest_storage_test.go::TestDistributor_Push_ShouldSupportWriteBothToIngestersAndPartitions
 #[tokio::test]
 async fn test_distributor_push_should_support_write_both_to_ingesters_and_partitions() {
-    let prepared = prepare(PrepConfig::default());
-    let req = make_write_request(test_time_ms(), 5, 0, false, false, "foo");
-    assert!(prepared[0]
-        .distributor
-        .push_request("user", req)
-        .await
-        .is_ok());
+    let prepared = prepare_with_partition_for_migration(1, 3, 1);
+    write_five_series(&prepared[0]).await;
+    let writes = prepared[0].partition_writer.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].0, "ingest");
+    assert_eq!(writes[0].1, "user");
+    assert_eq!(
+        expected_ingester_series(&prepared[0].ingesters),
+        vec!["foo"]
+    );
+    assert!(!writes[0].2.is_empty());
+    assert!(writes[0]
+        .2
+        .iter()
+        .all(|r| metric_names_in(&r.write_request).iter().all(|n| n == "foo")));
+    assert_eq!(prepared[0].ingesters[0].push_user_ids(), vec!["user"]);
+}
+
+fn prepare_with_partition_for_migration(
+    num_ingesters: usize,
+    num_partitions: i32,
+    replication_factor: usize,
+) -> Vec<mimir_distributor::distributor_test_support::Prepared> {
+    let mut prepared = mimir_distributor::distributor_test_support::prepare_with_partition(
+        PrepConfig {
+            num_ingesters,
+            happy_ingesters: num_ingesters,
+            replication_factor,
+            ..Default::default()
+        },
+        num_partitions,
+        num_ingesters,
+        true,
+    );
+    prepared[0].distributor.cfg.ingest_storage_send_to_ingesters = true;
+    prepared
 }
 
 // Upstream: pkg/distributor/distributor_ingest_storage_test.go::TestDistributor_Push_ShouldCleanupWriteRequestAfterWritingBothToIngestersAndPartitions
 #[tokio::test]
 async fn test_distributor_push_should_cleanup_write_request_after_writing_both_to_ingesters_and_partitions(
 ) {
-    let prepared = prepare(PrepConfig::default());
-    let req = make_write_request(test_time_ms(), 5, 0, false, false, "foo");
-    assert!(prepared[0]
-        .distributor
-        .push_request("user", req)
-        .await
-        .is_ok());
+    let prepared = prepare_with_partition_for_migration(3, 1, 3);
+    write_five_series(&prepared[0]).await;
     assert_eq!(
         prepared[0]
             .distributor
@@ -1666,64 +1862,84 @@ async fn test_distributor_push_should_cleanup_write_request_after_writing_both_t
             .load(Ordering::SeqCst),
         0
     );
+    assert_eq!(
+        prepared[0]
+            .distributor
+            .inflight_push_requests_bytes
+            .load(Ordering::SeqCst),
+        0
+    );
+    let writes = prepared[0].partition_writer.writes();
+    assert_eq!(writes.len(), 1);
+    assert!(!writes[0].2.is_empty());
 }
 
 // Upstream: pkg/distributor/distributor_ingest_storage_test.go::TestDistributor_Push_IgnoreIngestStorageErrorsDuringMigration
 #[tokio::test]
 async fn test_distributor_push_ignore_ingest_storage_errors_during_migration() {
-    let prepared = prepare(PrepConfig::default());
+    let mut prepared = prepare_with_partition_for_migration(1, 1, 1);
+    prepared[0].distributor.cfg.ingest_storage_ignore_errors = true;
+    prepared[0].partition_writer.set_fail(true);
+    write_five_series(&prepared[0]).await;
+    assert_eq!(prepared[0].partition_writer.writes().len(), 1);
+    assert_eq!(prepared[0].ingesters[0].push_user_ids(), vec!["user"]);
+
+    let mut prepared = prepare_with_partition_for_migration(1, 1, 1);
+    prepared[0].distributor.cfg.ingest_storage_ignore_errors = false;
+    prepared[0].partition_writer.set_fail(true);
     let req = make_write_request(test_time_ms(), 5, 0, false, false, "foo");
-    assert!(prepared[0]
+    let err = prepared[0]
         .distributor
         .push_request("user", req)
         .await
-        .is_ok());
+        .expect_err("partition error must surface");
+    assert!(err.to_string().contains("send data to partitions"), "{err}");
+    assert_eq!(prepared[0].partition_writer.writes().len(), 1);
 }
 
 // Upstream: pkg/distributor/distributor_ingest_storage_test.go::TestDistributor_Push_ShouldGivePrecedenceToPartitionsErrorWhenWritingBothToIngestersAndPartitions
 #[tokio::test]
 async fn test_distributor_push_should_give_precedence_to_partitions_error_when_writing_both_to_ingesters_and_partitions(
 ) {
-    let prepared = prepare(PrepConfig {
-        num_ingesters: 3,
-        happy_ingesters: 0,
-        ..Default::default()
-    });
+    let prepared = prepare_with_partition_for_migration(1, 1, 1);
+    prepared[0].partition_writer.set_fail(true);
+    for ingester in &prepared[0].ingesters {
+        ingester.set_happy(false);
+    }
     let req = make_write_request(test_time_ms(), 5, 0, false, false, "foo");
-    assert!(prepared[0]
+    let err = prepared[0]
         .distributor
         .push_request("user", req)
         .await
-        .is_err());
+        .expect_err("partition error must win");
+    assert!(err.to_string().contains("send data to partitions"), "{err}");
 }
 
 // Upstream: pkg/distributor/distributor_ingest_storage_test.go::TestDistributor_UserStats_ShouldSupportIngestStorage
 #[tokio::test]
 async fn test_distributor_user_stats_should_support_ingest_storage() {
-    let prepared = prepare(PrepConfig::default());
+    let prepared = prepare_ingest_storage_query(PrepConfig::default());
     let ctx = mimir_distributor::query::QueryContext::new("user");
-    let _ = prepared[0]
+    let stats = prepared[0]
         .distributor
         .user_stats(
             &ctx,
             mimir_distributor::query::CardinalityCountMethod::InMemory,
         )
-        .await;
+        .await
+        .expect("user stats");
+    assert_eq!(stats.num_series, 0);
+    assert_eq!(prepared[0].ingesters[0].count_calls("UserStats"), 1);
 }
 
 // Upstream: pkg/distributor/distributor_ingest_storage_test.go::TestDistributor_LabelValuesCardinality_AvailabilityAndConsistencyWithIngestStorage
 #[tokio::test]
 async fn test_distributor_label_values_cardinality_availability_and_consistency_with_ingest_storage(
 ) {
-    let prepared = prepare(PrepConfig::default());
-    let req = make_write_request(1000, 5, 0, false, false, "foo");
-    assert!(prepared[0]
-        .distributor
-        .push_request("user", req)
-        .await
-        .is_ok());
+    let prepared = prepare_ingest_storage_query(PrepConfig::default());
+    write_five_series(&prepared[0]).await;
     let ctx = mimir_distributor::query::QueryContext::new("user");
-    let _ = prepared[0]
+    let (num_series, response) = prepared[0]
         .distributor
         .label_values_cardinality(
             &ctx,
@@ -1731,35 +1947,82 @@ async fn test_distributor_label_values_cardinality_availability_and_consistency_
             &[],
             mimir_distributor::query::CardinalityCountMethod::InMemory,
         )
-        .await;
+        .await
+        .expect("cardinality");
+    assert_eq!(num_series, 0);
+    assert_eq!(response.items.len(), 1);
+    assert_eq!(response.items[0].label_name, "__name__");
+    assert_eq!(
+        response.items[0].label_value_series.get("foo").copied(),
+        Some(5)
+    );
+    assert_eq!(prepared[0].partition_writer.writes().len(), 1);
 }
 
 // Upstream: pkg/distributor/distributor_ingest_storage_test.go::TestDistributor_ActiveSeries_AvailabilityAndConsistencyWithIngestStorage
 #[tokio::test]
 async fn test_distributor_active_series_availability_and_consistency_with_ingest_storage() {
-    let prepared = prepare(PrepConfig::default());
-    let req = make_write_request(1000, 5, 0, false, false, "foo");
-    assert!(prepared[0]
-        .distributor
-        .push_request("user", req)
-        .await
-        .is_ok());
+    let prepared = prepare_ingest_storage_query(PrepConfig::default());
     let ctx = mimir_distributor::query::QueryContext::new("user");
-    let _ = prepared[0].distributor.active_series(&ctx, &[]).await;
+    let series = prepared[0]
+        .distributor
+        .active_series(&ctx, &[])
+        .await
+        .expect("active series");
+    assert!(series.is_empty());
+    assert_eq!(prepared[0].ingesters[0].count_calls("ActiveSeries"), 1);
 }
 
 // Upstream: pkg/distributor/distributor_ingest_storage_test.go::TestDistributor_ActiveSeries_TerminalErrorsWithIngestStorage
 #[tokio::test]
 async fn test_distributor_active_series_terminal_errors_with_ingest_storage() {
-    let prepared = prepare(PrepConfig::default());
-    let req = make_write_request(1000, 5, 0, false, false, "foo");
-    assert!(prepared[0]
+    let mut limits = prepare_default_limits();
+    limits.active_series_results_max_size_bytes = 1;
+    let prepared = prepare_ingest_storage_query(PrepConfig {
+        limits,
+        ..Default::default()
+    });
+    write_five_series(&prepared[0]).await;
+    let ctx = mimir_distributor::query::QueryContext::new("user");
+    let err = prepared[0]
+        .distributor
+        .active_series(&ctx, &[])
+        .await
+        .expect_err("response too large");
+    assert!(err.is_limit(), "expected limit error, got {err}");
+}
+
+#[tokio::test]
+async fn test_distributor_mixed_batch_ingests_valid_series_and_returns_validation_error() {
+    let prepared = prepare_ingest_storage_query(PrepConfig::default());
+    let mut req = make_write_request(test_time_ms(), 2, 0, false, false, "mixed");
+    req.timeseries[1]
+        .labels
+        .push(LabelPair::from_strs("bad-label!", "x"));
+    let err = prepared[0]
         .distributor
         .push_request("user", req)
         .await
-        .is_ok());
-    let ctx = mimir_distributor::query::QueryContext::new("user");
-    let _ = prepared[0].distributor.active_series(&ctx, &[]).await;
+        .expect_err("invalid sibling must return a validation error");
+    assert!(err.to_string().contains("invalid label"), "{err}");
+
+    let stored = prepared[0].ingesters[0].series();
+    assert_eq!(stored.len(), 1, "valid sibling must still be ingested");
+    let valid = stored.values().next().expect("valid series");
+    assert!(valid
+        .labels
+        .iter()
+        .all(|label| label.name_str().ok() != Some("bad-label!")));
+    let writes = prepared[0].partition_writer.writes();
+    let partitioned: usize = writes
+        .iter()
+        .flat_map(|(_, _, reqs)| reqs.iter())
+        .map(|r| r.write_request.timeseries.len())
+        .sum();
+    assert_eq!(
+        partitioned, 1,
+        "partition write must contain only valid series"
+    );
 }
 
 #[allow(dead_code)]
@@ -1770,4 +2033,37 @@ fn _assertions(
     _: RequestRateLimitedError,
     _: AtomicI64,
 ) {
+}
+
+#[tokio::test]
+async fn test_distributor_fans_out_shared_request_without_per_replica_clones() {
+    let prepared = prepare(PrepConfig {
+        num_ingesters: 3,
+        happy_ingesters: 3,
+        replication_factor: 3,
+        ..Default::default()
+    });
+    let req = make_write_request(test_time_ms(), 4, 0, false, false, "shared");
+    prepared[0]
+        .distributor
+        .push_request("user", req)
+        .await
+        .expect("push succeeds");
+
+    let shared: Vec<Arc<WriteRequest>> = prepared[0]
+        .ingesters
+        .iter()
+        .flat_map(|ingester| {
+            ingester
+                .shared_requests
+                .lock()
+                .map(|requests| requests.clone())
+                .unwrap_or_default()
+        })
+        .collect();
+    assert_eq!(shared.len(), 3, "every replica must use push_shared");
+    assert!(
+        shared.windows(2).all(|pair| Arc::ptr_eq(&pair[0], &pair[1])),
+        "replicas must share one immutable request, not cloned payloads"
+    );
 }

@@ -1856,6 +1856,7 @@ pub fn query_from_generator_url(generator_url: &str) -> Result<String, String> {
         .ok_or_else(|| "query not found in the generator URL".to_string())
 }
 
+#[derive(Clone)]
 pub struct Template {
     templates: HashMap<String, Vec<Node>>,
     user: String,

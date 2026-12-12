@@ -4,6 +4,7 @@
 //! (which calls the blocking Thanos objstore API directly).
 
 use std::future::Future;
+use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -101,6 +102,54 @@ impl IntoBucketRead for std::sync::Arc<dyn BucketRead> {
     }
 }
 
+type BucketJob = Box<dyn FnOnce(&tokio::runtime::Runtime) + Send + 'static>;
+
+fn bucket_worker() -> Result<&'static std::sync::mpsc::Sender<BucketJob>> {
+    static WORKER: OnceLock<std::result::Result<std::sync::mpsc::Sender<BucketJob>, String>> =
+        OnceLock::new();
+    match WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<BucketJob>();
+        std::thread::Builder::new()
+            .name("indexheader-bucket-io".to_string())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                match runtime {
+                    Ok(runtime) => {
+                        while let Ok(job) = rx.recv() {
+                            job(&runtime);
+                        }
+                    }
+                    Err(err) => eprintln!("failed to create bucket I/O runtime: {err}"),
+                }
+            })
+            .map_err(|err| err.to_string())?;
+        Ok(tx)
+    }) {
+        Ok(tx) => Ok(tx),
+        Err(err) => Err(EncodingError::message(format!(
+            "failed to start bucket I/O worker: {err}"
+        ))),
+    }
+}
+
+fn shared_runtime() -> Result<&'static tokio::runtime::Runtime> {
+    static RUNTIME: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> =
+        OnceLock::new();
+    match RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| err.to_string())
+    }) {
+        Ok(runtime) => Ok(runtime),
+        Err(err) => Err(EncodingError::message(format!(
+            "failed to create shared bucket I/O runtime: {err}"
+        ))),
+    }
+}
+
 pub(crate) fn block_on_bucket<T, F>(future: F) -> Result<T>
 where
     T: Send + 'static,
@@ -112,27 +161,67 @@ where
             map(tokio::task::block_in_place(|| handle.block_on(future)))
         }
         Ok(_) => {
-            let join = std::thread::Builder::new()
-                .name("indexheader-bucket-io".to_string())
-                .spawn(move || -> std::result::Result<T, BucketError> {
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(BucketError::Io)?;
-                    runtime.block_on(future)
-                })
-                .map_err(EncodingError::Io)?;
-            match join.join() {
+            let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
+            bucket_worker()?
+                .send(Box::new(move |runtime| {
+                    let _ = result_tx.send(runtime.block_on(future));
+                }))
+                .map_err(|_| EncodingError::message("bucket I/O worker stopped"))?;
+            match result_rx.recv() {
                 Ok(result) => map(result),
-                Err(_) => Err(EncodingError::message("bucket I/O helper thread panicked")),
+                Err(_) => Err(EncodingError::message("bucket I/O worker dropped result")),
             }
         }
-        Err(_) => {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(EncodingError::Io)?;
-            map(runtime.block_on(future))
+        Err(_) => map(shared_runtime()?.block_on(future)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct OkBucket;
+
+    #[async_trait]
+    impl BucketRead for OkBucket {
+        async fn get_range(
+            &self,
+            _name: &str,
+            _offset: u64,
+            _length: u64,
+        ) -> std::result::Result<Bytes, BucketError> {
+            Ok(Bytes::from_static(b"ok"))
         }
+
+        async fn attributes(
+            &self,
+            _name: &str,
+        ) -> std::result::Result<ObjectAttributes, BucketError> {
+            Err(BucketError::NotFound("unused".into()))
+        }
+
+        async fn get(&self, _name: &str) -> std::result::Result<Bytes, BucketError> {
+            Ok(Bytes::from_static(b"ok"))
+        }
+
+        fn with_expected_not_found(&self) -> std::sync::Arc<dyn BucketRead> {
+            std::sync::Arc::new(OkBucket)
+        }
+    }
+
+    #[test]
+    fn current_thread_runtime_uses_worker_without_per_call_thread() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            for _ in 0..100 {
+                let bucket = OkBucket;
+                let value = block_on_bucket(async move { bucket.get_range("obj", 0, 2).await })
+                    .expect("bucket read");
+                assert_eq!(value, Bytes::from_static(b"ok"));
+            }
+        });
     }
 }

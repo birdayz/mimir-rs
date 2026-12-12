@@ -45,7 +45,7 @@ impl NotifyError {
 
 #[async_trait]
 pub trait Notifier: Send + Sync {
-    async fn notify(&self, alerts: &[Alert]) -> Result<bool>;
+    async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool>;
     fn send_resolved(&self) -> bool {
         true
     }
@@ -76,8 +76,8 @@ impl Integration {
             notifier,
         }
     }
-    pub async fn notify(&self, alerts: &[Alert]) -> Result<bool> {
-        self.notifier.notify(alerts).await
+    pub async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
+        self.notifier.notify(ctx, alerts).await
     }
 }
 impl std::fmt::Debug for Integration {
@@ -211,6 +211,9 @@ impl TemplateData {
 
 pub trait TemplateRenderer: Send + Sync {
     fn render(&self, text: &str, data: &TemplateData) -> String;
+    fn render_html(&self, text: &str, data: &TemplateData) -> String {
+        self.render(text, data)
+    }
 }
 #[derive(Debug, Default, Clone)]
 pub struct PlainTemplate;
@@ -220,13 +223,69 @@ impl TemplateRenderer for PlainTemplate {
     }
 }
 
+/// Renderer backed by Alertmanager's real template engine.
+#[derive(Clone)]
+pub struct AlertmanagerTemplate {
+    pub template: Arc<crate::template::Template>,
+}
+impl AlertmanagerTemplate {
+    pub fn new(template: crate::template::Template) -> Self {
+        Self {
+            template: Arc::new(template),
+        }
+    }
+}
+impl From<&TemplateData> for crate::template::Data {
+    fn from(d: &TemplateData) -> Self {
+        let alerts = d
+            .alerts
+            .iter()
+            .map(|a| crate::template::Alert {
+                status: a.status.clone(),
+                labels: crate::template::KV(a.labels.clone()),
+                annotations: crate::template::KV(a.annotations.clone()),
+                starts_at: a.starts_at,
+                ends_at: a.ends_at,
+                generator_url: a.generator_url.clone(),
+                fingerprint: a.fingerprint.clone(),
+            })
+            .collect();
+        Self {
+            receiver: d.receiver.clone(),
+            status: d.status.clone(),
+            alerts: crate::template::Alerts(alerts),
+            notification_reason: d.notification_reason.clone(),
+            group_labels: crate::template::KV(d.group_labels.clone()),
+            common_labels: crate::template::KV(d.common_labels.clone()),
+            common_annotations: crate::template::KV(d.common_annotations.clone()),
+            route_labels: crate::template::KV(d.route_labels.clone()),
+            external_url: d.external_url.clone(),
+            route_labels_rendered: true,
+        }
+    }
+}
+impl TemplateRenderer for AlertmanagerTemplate {
+    fn render(&self, text: &str, data: &TemplateData) -> String {
+        self.template
+            .execute_text_string(text, &data.into())
+            .unwrap_or_default()
+    }
+    fn render_html(&self, text: &str, data: &TemplateData) -> String {
+        self.template
+            .execute_html_string(text, &data.into())
+            .unwrap_or_default()
+    }
+}
+
 /// Context for one notification attempt.
 #[derive(Clone)]
 pub struct NotifyContext {
     pub group_key: String,
     pub receiver: String,
     pub group_labels: BTreeMap<String, String>,
+    pub route_labels: BTreeMap<String, String>,
     pub external_url: String,
+    pub notification_reason: String,
     pub renderer: Arc<dyn TemplateRenderer>,
     pub now: DateTime<Utc>,
 }
@@ -236,7 +295,9 @@ impl NotifyContext {
             group_key: group_key.into(),
             receiver: receiver.into(),
             group_labels: BTreeMap::new(),
+            route_labels: BTreeMap::new(),
             external_url: String::new(),
+            notification_reason: "unknown".into(),
             renderer: Arc::new(PlainTemplate),
             now: Utc::now(),
         }
@@ -248,7 +309,8 @@ impl NotifyContext {
             self.external_url.clone(),
             alerts,
         );
-        d.notification_reason = "unknown".into();
+        d.route_labels = self.route_labels.clone();
+        d.notification_reason = self.notification_reason.clone();
         d
     }
 }
@@ -256,6 +318,7 @@ impl NotifyContext {
 fn render(ctx: &NotifyContext, data: &TemplateData, text: &str) -> String {
     ctx.renderer.render(text, data)
 }
+
 fn url_str(v: &Option<crate::config::SecretUrl>) -> String {
     v.as_ref()
         .and_then(|s| s.as_ref())
@@ -336,8 +399,7 @@ impl Notifier for Webhook {
     fn send_resolved(&self) -> bool {
         self.config.send_resolved
     }
-    async fn notify(&self, alerts: &[Alert]) -> Result<bool> {
-        let ctx = NotifyContext::new("", "");
+    async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
         let max = self.config.max_alerts as usize;
         let n = if max > 0 {
@@ -345,13 +407,17 @@ impl Notifier for Webhook {
         } else {
             alerts.len()
         };
+        let url = render(
+            ctx,
+            &data,
+            &file_or(&self.config.url.0, &self.config.url_file)?,
+        );
         let msg = WebhookMessage {
             data: ctx.data(&alerts[..n]),
             version: "4".into(),
             group_key: ctx.group_key.clone(),
             truncated_alerts: alerts.len().saturating_sub(n) as u64,
         };
-        let url = file_or(&self.config.url.0, &self.config.url_file)?;
         if url.is_empty() {
             return Err(NotifyError::Failed(
                 "webhook URL is empty after templating".into(),
@@ -435,10 +501,9 @@ impl Notifier for Slack {
     fn send_resolved(&self) -> bool {
         self.config.send_resolved
     }
-    async fn notify(&self, alerts: &[Alert]) -> Result<bool> {
-        let ctx = NotifyContext::new("", "");
+    async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(&ctx, &data, s);
+        let r = |s: &str| render(ctx, &data, s);
         let md = if self.config.mrkdwn_in.is_empty() {
             vec!["fallback".into(), "pretext".into(), "text".into()]
         } else {
@@ -568,24 +633,26 @@ impl PagerDuty {
             client: Client::new(),
         }
     }
+    pub fn dedup_key(&self, group_key: &str) -> String {
+        group_key_sha256(group_key)
+    }
 }
 #[async_trait]
 impl Notifier for PagerDuty {
     fn send_resolved(&self) -> bool {
         self.config.send_resolved
     }
-    async fn notify(&self, alerts: &[Alert]) -> Result<bool> {
-        let ctx = NotifyContext::new("", "");
+    async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(&ctx, &data, s);
+        let r = |s: &str| render(ctx, &data, s);
         let resolved = data.status == "resolved";
         let action = if resolved { "resolve" } else { "trigger" };
         let details = self.config.details.clone();
         let msg = PagerDutyMessage {
             routing_key: r(self.config.routing_key.expose()),
             service_key: r(self.config.service_key.expose()),
-            dedup_key: ctx.group_key.clone(),
-            incident_key: ctx.group_key.clone(),
+            dedup_key: self.dedup_key(&ctx.group_key),
+            incident_key: self.dedup_key(&ctx.group_key),
             event_type: "alert".into(),
             description: r(&self.config.description),
             event_action: action.into(),
@@ -676,16 +743,18 @@ impl OpsGenie {
             client: Client::new(),
         }
     }
+    pub fn alias(&self, group_key: &str) -> String {
+        group_key_sha256(group_key)
+    }
 }
 #[async_trait]
 impl Notifier for OpsGenie {
     fn send_resolved(&self) -> bool {
         self.config.send_resolved
     }
-    async fn notify(&self, alerts: &[Alert]) -> Result<bool> {
-        let ctx = NotifyContext::new("", "");
+    async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(&ctx, &data, s);
+        let r = |s: &str| render(ctx, &data, s);
         let base = self
             .config
             .api_url
@@ -693,11 +762,9 @@ impl Notifier for OpsGenie {
             .map(|u| u.as_str().to_string())
             .unwrap_or_default();
         let resolved = data.status == "resolved";
+        let alias = self.alias(&ctx.group_key);
         let url = if resolved {
-            format!(
-                "{base}v2/alerts/{}/close?identifierType=alias",
-                ctx.group_key
-            )
+            format!("{base}v2/alerts/{}/close?identifierType=alias", alias)
         } else {
             format!("{base}v2/alerts")
         };
@@ -720,7 +787,7 @@ impl Notifier for OpsGenie {
             json!({"source":r(&self.config.source)})
         } else {
             serde_json::to_value(OpsGenieMessage {
-                alias: ctx.group_key.clone(),
+                alias: alias.clone(),
                 message: truncate_runes(&r(&self.config.message), 130).0,
                 description: r(&self.config.description),
                 details,
@@ -766,16 +833,18 @@ impl VictorOps {
             client: Client::new(),
         }
     }
+    pub fn entity_id(&self, group_key: &str) -> String {
+        group_key_sha256(group_key)
+    }
 }
 #[async_trait]
 impl Notifier for VictorOps {
     fn send_resolved(&self) -> bool {
         self.config.send_resolved
     }
-    async fn notify(&self, alerts: &[Alert]) -> Result<bool> {
-        let ctx = NotifyContext::new("", "");
+    async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(&ctx, &data, s);
+        let r = |s: &str| render(ctx, &data, s);
         let mut custom = BTreeMap::new();
         for (k, v) in &self.config.custom_fields {
             custom.insert(k.clone(), r(v));
@@ -786,7 +855,7 @@ impl Notifier for VictorOps {
             } else {
                 r(&self.config.message_type)
             },
-            entity_id: ctx.group_key.clone(),
+            entity_id: self.entity_id(&ctx.group_key),
             entity_display_name: r(&self.config.entity_display_name),
             state_message: r(&self.config.state_message),
             monitoring_tool: r(&self.config.monitoring_tool),
@@ -822,10 +891,9 @@ impl Notifier for Pushover {
     fn send_resolved(&self) -> bool {
         self.config.send_resolved
     }
-    async fn notify(&self, alerts: &[Alert]) -> Result<bool> {
-        let ctx = NotifyContext::new("", "");
+    async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(&ctx, &data, s);
+        let r = |s: &str| render(ctx, &data, s);
         let token = file_or(self.config.token.expose(), &self.config.token_file)?;
         let user = file_or(self.config.user_key.expose(), &self.config.user_key_file)?;
         let mut msg = truncate_runes(&r(&self.config.message), 1024).0;
@@ -918,10 +986,9 @@ impl Notifier for WeChat {
     fn send_resolved(&self) -> bool {
         self.config.send_resolved
     }
-    async fn notify(&self, alerts: &[Alert]) -> Result<bool> {
-        let ctx = NotifyContext::new("", "");
+    async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(&ctx, &data, s);
+        let r = |s: &str| render(ctx, &data, s);
         let base = self
             .config
             .api_url
@@ -1024,10 +1091,9 @@ impl Notifier for Telegram {
     fn send_resolved(&self) -> bool {
         self.config.send_resolved
     }
-    async fn notify(&self, alerts: &[Alert]) -> Result<bool> {
-        let ctx = NotifyContext::new("", "");
+    async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(&ctx, &data, s);
+        let r = |s: &str| render(ctx, &data, s);
         let base = self
             .config
             .api_url
@@ -1066,10 +1132,9 @@ impl Notifier for Webex {
     fn send_resolved(&self) -> bool {
         self.config.send_resolved
     }
-    async fn notify(&self, alerts: &[Alert]) -> Result<bool> {
-        let ctx = NotifyContext::new("", "");
+    async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(&ctx, &data, s);
+        let r = |s: &str| render(ctx, &data, s);
         let url = self
             .config
             .api_url
@@ -1098,10 +1163,9 @@ impl Notifier for MSTeams {
     fn send_resolved(&self) -> bool {
         self.config.send_resolved
     }
-    async fn notify(&self, alerts: &[Alert]) -> Result<bool> {
-        let ctx = NotifyContext::new("", "");
+    async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(&ctx, &data, s);
+        let r = |s: &str| render(ctx, &data, s);
         let color = if data.status == "resolved" {
             "00FF00"
         } else {
@@ -1133,10 +1197,9 @@ impl Notifier for MSTeamsV2 {
     fn send_resolved(&self) -> bool {
         self.config.send_resolved
     }
-    async fn notify(&self, alerts: &[Alert]) -> Result<bool> {
-        let ctx = NotifyContext::new("", "");
+    async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(&ctx, &data, s);
+        let r = |s: &str| render(ctx, &data, s);
         let color = if data.status == "resolved" {
             "Good"
         } else if data.status == "firing" {
@@ -1171,10 +1234,9 @@ impl Notifier for Discord {
     fn send_resolved(&self) -> bool {
         self.config.send_resolved
     }
-    async fn notify(&self, alerts: &[Alert]) -> Result<bool> {
-        let ctx = NotifyContext::new("", "");
+    async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(&ctx, &data, s);
+        let r = |s: &str| render(ctx, &data, s);
         let color = if data.status == "resolved" {
             0x00ff00
         } else if data.status == "firing" {
@@ -1209,10 +1271,9 @@ impl Notifier for Rocketchat {
     fn send_resolved(&self) -> bool {
         self.config.send_resolved
     }
-    async fn notify(&self, alerts: &[Alert]) -> Result<bool> {
-        let ctx = NotifyContext::new("", "");
+    async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(&ctx, &data, s);
+        let r = |s: &str| render(ctx, &data, s);
         let base = self
             .config
             .api_url
@@ -1249,10 +1310,9 @@ impl Notifier for Mattermost {
     fn send_resolved(&self) -> bool {
         self.config.send_resolved
     }
-    async fn notify(&self, alerts: &[Alert]) -> Result<bool> {
-        let ctx = NotifyContext::new("", "");
+    async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(&ctx, &data, s);
+        let r = |s: &str| render(ctx, &data, s);
         let url = if let Some(u) = &self.config.webhook_url {
             url_str(&Some(u.clone()))
         } else {
@@ -1292,8 +1352,7 @@ impl Notifier for Incidentio {
     fn send_resolved(&self) -> bool {
         self.config.send_resolved
     }
-    async fn notify(&self, alerts: &[Alert]) -> Result<bool> {
-        let ctx = NotifyContext::new("", "");
+    async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let n = if self.config.max_alerts > 0 {
             alerts.len().min(self.config.max_alerts as usize)
         } else {
@@ -1340,10 +1399,9 @@ impl Notifier for Jira {
     fn send_resolved(&self) -> bool {
         self.config.send_resolved
     }
-    async fn notify(&self, alerts: &[Alert]) -> Result<bool> {
-        let ctx = NotifyContext::new("", "");
+    async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(&ctx, &data, s);
+        let r = |s: &str| render(ctx, &data, s);
         let base = self
             .config
             .api_url
@@ -1420,8 +1478,7 @@ impl Notifier for Jira {
     }
 }
 
-/// SNS HTTP JSON publisher. AWS SigV4 is intentionally represented as a
-/// dedicated signer hook; the payload matches the SNS Publish JSON protocol.
+/// SNS HTTP query-protocol publisher with AWS Signature Version 4 signing.
 pub struct Sns {
     pub config: SnsConfig,
     pub client: Client,
@@ -1434,42 +1491,225 @@ impl Sns {
         }
     }
 }
+
+#[derive(Debug, Clone)]
+struct AwsCredentials {
+    access_key: String,
+    secret_key: String,
+    session_token: Option<String>,
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let mut mac = Hmac::<Sha256>::new_from_slice(key)
+        .unwrap_or_else(|_| unreachable!("HMAC accepts keys of any size"));
+    mac.update(data);
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(data);
+    hex::encode(h.finalize())
+}
+
+fn sns_credentials(config: &SnsConfig) -> Result<AwsCredentials> {
+    let access_key = if !config.sigv4.access_key.is_empty() {
+        config.sigv4.access_key.clone()
+    } else {
+        std::env::var("AWS_ACCESS_KEY_ID").unwrap_or_default()
+    };
+    let secret_key = if !config.sigv4.secret_key.expose().is_empty() {
+        config.sigv4.secret_key.expose().to_string()
+    } else {
+        std::env::var("AWS_SECRET_ACCESS_KEY").unwrap_or_default()
+    };
+    if access_key.is_empty() || secret_key.is_empty() {
+        return Err(NotifyError::Failed(
+            "SNS requires AWS SigV4 access key and secret key".into(),
+        ));
+    }
+    let session_token = std::env::var("AWS_SESSION_TOKEN")
+        .ok()
+        .filter(|v| !v.is_empty());
+    Ok(AwsCredentials {
+        access_key,
+        secret_key,
+        session_token,
+    })
+}
+
+fn sns_publish_form(
+    message: String,
+    subject: String,
+    attrs: BTreeMap<String, String>,
+    topic_arn: String,
+    target_arn: String,
+    phone_number: String,
+) -> String {
+    let mut pairs = vec![
+        ("Action".to_string(), "Publish".to_string()),
+        ("Version".to_string(), "2010-03-31".to_string()),
+        ("Message".to_string(), message),
+    ];
+    if !subject.is_empty() {
+        pairs.push(("Subject".into(), subject));
+    }
+    if !topic_arn.is_empty() {
+        pairs.push(("TopicArn".into(), topic_arn));
+    }
+    if !target_arn.is_empty() {
+        pairs.push(("TargetArn".into(), target_arn));
+    }
+    if !phone_number.is_empty() {
+        pairs.push(("PhoneNumber".into(), phone_number));
+    }
+    for (i, (name, value)) in attrs.into_iter().enumerate() {
+        let n = i + 1;
+        pairs.push((format!("MessageAttributes.entry.{n}.Name"), name));
+        pairs.push((
+            format!("MessageAttributes.entry.{n}.Value.DataType"),
+            "String".into(),
+        ));
+        pairs.push((
+            format!("MessageAttributes.entry.{n}.Value.StringValue"),
+            value,
+        ));
+    }
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in pairs {
+        serializer.append_pair(&k, &v);
+    }
+    serializer.finish()
+}
+
+fn sigv4_authorization(
+    method: &str,
+    url: &str,
+    body: &str,
+    content_type: &str,
+    credentials: &AwsCredentials,
+    region: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<(String, String)>> {
+    let parsed = url::Url::parse(url).map_err(|e| NotifyError::Failed(e.to_string()))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| NotifyError::Failed("SNS endpoint has no host".into()))?;
+    let host = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date = now.format("%Y%m%d").to_string();
+    let payload_hash = sha256_hex(body.as_bytes());
+    let canonical_headers =
+        format!("content-type:{content_type}\nhost:{host}\nx-amz-date:{amz_date}\n");
+    let signed_headers = if credentials.session_token.is_some() {
+        "content-type;host;x-amz-date;x-amz-security-token"
+    } else {
+        "content-type;host;x-amz-date"
+    };
+    let canonical_headers = match &credentials.session_token {
+        Some(token) => format!("{canonical_headers}x-amz-security-token:{token}\n"),
+        None => canonical_headers,
+    };
+    let canonical_request =
+        format!("{method}\n/\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+    let scope = format!("{date}/{region}/sns/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+    let k_date = hmac_sha256(
+        format!("AWS4{}", credentials.secret_key).as_bytes(),
+        date.as_bytes(),
+    );
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"sns");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
+        credentials.access_key
+    );
+    let mut headers = vec![
+        ("Authorization".into(), authorization),
+        ("x-amz-date".into(), amz_date),
+        ("host".into(), host),
+    ];
+    if let Some(token) = &credentials.session_token {
+        headers.push(("x-amz-security-token".into(), token.clone()));
+    }
+    Ok(headers)
+}
+
 #[async_trait]
 impl Notifier for Sns {
     fn send_resolved(&self) -> bool {
         self.config.send_resolved
     }
-    async fn notify(&self, alerts: &[Alert]) -> Result<bool> {
-        let ctx = NotifyContext::new("", "");
+    async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(&ctx, &data, s);
-        let mut attrs = BTreeMap::new();
-        for (k, v) in &self.config.attributes {
-            attrs.insert(r(k), json!({"DataType":"String","StringValue":r(v)}));
-        }
-        let mut body = json!({"Message":r(&self.config.message),"Subject":r(&self.config.subject),"MessageAttributes":attrs});
-        if !self.config.topic_arn.is_empty() {
-            body["TopicArn"] = json!(r(&self.config.topic_arn));
-        }
-        if !self.config.target_arn.is_empty() {
-            body["TargetArn"] = json!(r(&self.config.target_arn));
-        }
-        if !self.config.phone_number.is_empty() {
-            body["PhoneNumber"] = json!(r(&self.config.phone_number));
-        }
+        let r = |s: &str| render(ctx, &data, s);
+        let attrs = self
+            .config
+            .attributes
+            .iter()
+            .map(|(k, v)| (r(k), r(v)))
+            .collect();
+        let message = r(&self.config.message);
+        let subject = r(&self.config.subject);
+        let topic_arn = r(&self.config.topic_arn);
+        let target_arn = r(&self.config.target_arn);
+        let phone_number = r(&self.config.phone_number);
+        let body = sns_publish_form(
+            message,
+            subject,
+            attrs,
+            topic_arn.clone(),
+            target_arn,
+            phone_number,
+        );
         let url = if self.config.api_url.is_empty() {
             format!("https://sns.{}.amazonaws.com/", self.config.sigv4.region)
         } else {
             r(&self.config.api_url)
         };
-        check_response(post_json(&self.client, &url, &body).await?).await
+        if self.config.sigv4.region.is_empty() {
+            return Err(NotifyError::Failed(
+                "region not configured in sns.sigv4.region or in default credentials chain".into(),
+            ));
+        }
+        let credentials = sns_credentials(&self.config)?;
+        let content_type = "application/x-www-form-urlencoded; charset=utf-8";
+        let headers = sigv4_authorization(
+            "POST",
+            &url,
+            &body,
+            content_type,
+            &credentials,
+            &self.config.sigv4.region,
+            Utc::now(),
+        )?;
+        let mut req = self
+            .client
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body);
+        for (name, value) in headers {
+            req = req.header(name, value);
+        }
+        let response = req
+            .send()
+            .await
+            .map_err(|e| NotifyError::Recoverable(redact_url(&e.to_string())))?;
+        check_response(response).await
     }
 }
-
-/// Minimal SMTP client supporting EHLO, optional STARTTLS-independent plain
-/// authentication and DATA. TLS handshaking is delegated to the OS trust store
-/// only when the endpoint itself is already TLS terminated; basic SMTP is
-/// usable for local relays.
+/// Minimal SMTP client supporting EHLO, STARTTLS and AUTH PLAIN.
 pub struct Email {
     pub config: EmailConfig,
 }
@@ -1478,31 +1718,153 @@ impl Email {
         Self { config }
     }
 }
+
+async fn smtp_cmd<S>(stream: &mut S, buf: &mut [u8; 4096], cmd: &str) -> Result<String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    stream
+        .write_all(format!("{cmd}\r\n").as_bytes())
+        .await
+        .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
+    let n = stream
+        .read(buf)
+        .await
+        .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
+    let response = String::from_utf8_lossy(&buf[..n]).to_string();
+    if response.starts_with('4') || response.starts_with('5') {
+        Err(NotifyError::Recoverable(format!(
+            "SMTP: {}",
+            response.trim()
+        )))
+    } else {
+        Ok(response)
+    }
+}
+
+fn smtp_tls_config(config: &EmailConfig) -> Result<tokio_rustls::rustls::ClientConfig> {
+    let tls = config.tls_config.clone().unwrap_or_default();
+    let configured = mimir_common::tls::ClientConfig {
+        cert_path: tls.cert_file,
+        key_path: tls.key_file,
+        ca_path: tls.ca_file,
+        server_name: tls.server_name,
+        insecure_skip_verify: tls.insecure_skip_verify,
+        cipher_suites: String::new(),
+        min_version: String::new(),
+    };
+    let resolved = configured
+        .get_tls_config()
+        .map_err(|e| NotifyError::Failed(format!("parse TLS configuration: {e}")))?;
+    Ok((*resolved.config).clone())
+}
+
+fn smtp_tls_server_name(config: &EmailConfig) -> String {
+    let server_name = config
+        .tls_config
+        .as_ref()
+        .map(|t| t.server_name.as_str())
+        .unwrap_or_default();
+    if server_name.is_empty() {
+        config.smarthost.host.clone()
+    } else {
+        server_name.to_string()
+    }
+}
+
+async fn smtp_starttls<'a, S>(
+    stream: &'a mut S,
+    buf: &mut [u8; 4096],
+    config: &EmailConfig,
+    ehlo_response: &str,
+) -> Result<tokio_rustls::client::TlsStream<&'a mut S>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let supports_starttls = ehlo_response.lines().any(|line| {
+        line.strip_prefix("250-")
+            .or_else(|| line.strip_prefix("250 "))
+            .is_some_and(|rest| rest.trim().eq_ignore_ascii_case("STARTTLS"))
+    });
+    if !supports_starttls {
+        return Err(NotifyError::Failed(format!(
+            "'require_tls' is true (default) but \"{}\" does not advertise the STARTTLS extension",
+            config.smarthost
+        )));
+    }
+    smtp_cmd(stream, buf, "STARTTLS").await?;
+    let tls_config = smtp_tls_config(config)?;
+    let server_name = smtp_tls_server_name(config);
+    let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(server_name)
+        .map_err(|e| NotifyError::Failed(format!("invalid TLS server name: {e}")))?;
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls_config));
+    connector
+        .connect(server_name, stream)
+        .await
+        .map_err(|e| NotifyError::Recoverable(format!("send STARTTLS command: {e}")))
+}
+
+async fn smtp_send_authenticated<S>(
+    stream: &mut S,
+    buf: &mut [u8; 4096],
+    config: &EmailConfig,
+    from: &str,
+    to: &str,
+    message: &str,
+    hello: &str,
+) -> Result<bool>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    smtp_cmd(stream, buf, &format!("EHLO {hello}")).await?;
+    if !config.auth_username.is_empty() {
+        let auth = format!(
+            "\0{}\0{}",
+            config.auth_username,
+            config.auth_password.expose()
+        );
+        smtp_cmd(
+            stream,
+            buf,
+            &format!("AUTH PLAIN {}", base64_encode(auth.as_bytes())),
+        )
+        .await?;
+    }
+    smtp_cmd(stream, buf, &format!("MAIL FROM:<{from}>")).await?;
+    for addr in to.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        smtp_cmd(stream, buf, &format!("RCPT TO:<{addr}>")).await?;
+    }
+    smtp_cmd(stream, buf, "DATA").await?;
+    stream
+        .write_all(message.replace('\n', "\r\n").as_bytes())
+        .await
+        .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
+    smtp_cmd(stream, buf, "\r\n.").await?;
+    smtp_cmd(stream, buf, "QUIT").await?;
+    Ok(false)
+}
+
 #[async_trait]
 impl Notifier for Email {
     fn send_resolved(&self) -> bool {
         self.config.send_resolved
     }
-    async fn notify(&self, alerts: &[Alert]) -> Result<bool> {
-        let ctx = NotifyContext::new("", "");
+    async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(&ctx, &data, s);
+        let r = |s: &str| render(ctx, &data, s);
         let to = r(&self.config.to);
         let from = r(&self.config.from);
         let subject = r("{{ template \"email.default.subject\" . }}");
         let body = r(&self.config.text);
-        let mut message=format!("From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}");
+        let mut message = format!("From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}");
         for (k, v) in &self.config.headers {
             message = format!("{k}: {}\r\n{message}", r(v));
         }
-        let host = format!(
-            "{}:{}",
-            self.config.smarthost.host, self.config.smarthost.port
-        );
+        let host = self.config.smarthost.as_string();
         let mut stream = TcpStream::connect(&host)
             .await
             .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
-        let mut buf = [0u8; 1024];
+        let mut buf = [0u8; 4096];
         let _ = stream
             .read(&mut buf)
             .await
@@ -1512,48 +1874,55 @@ impl Notifier for Email {
         } else {
             &self.config.hello
         };
-        smtp_cmd(&mut stream, &mut buf, &format!("EHLO {hello}")).await?;
-        if !self.config.auth_username.is_empty() {
-            let auth = format!(
-                "\0{}\0{}",
-                self.config.auth_username,
-                self.config.auth_password.expose()
-            );
-            smtp_cmd(
-                &mut stream,
+        let require_tls = self.config.require_tls.unwrap_or(true);
+        let implicit_tls = self
+            .config
+            .force_implicit_tls
+            .unwrap_or(self.config.smarthost.port == "465");
+        if implicit_tls {
+            let tls_config = smtp_tls_config(&self.config)?;
+            let server_name = smtp_tls_server_name(&self.config);
+            let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(server_name)
+                .map_err(|e| NotifyError::Failed(format!("invalid TLS server name: {e}")))?;
+            let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls_config));
+            let mut tls = connector.connect(server_name, stream).await.map_err(|e| {
+                NotifyError::Recoverable(format!("establish TLS connection to server: {e}"))
+            })?;
+            return smtp_send_authenticated(
+                &mut tls,
                 &mut buf,
-                &format!("AUTH PLAIN {}", base64_encode(auth.as_bytes())),
+                &self.config,
+                &from,
+                &to,
+                &message,
+                hello,
             )
-            .await?;
+            .await;
         }
-        smtp_cmd(&mut stream, &mut buf, &format!("MAIL FROM:<{from}>")).await?;
-        for addr in to.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            smtp_cmd(&mut stream, &mut buf, &format!("RCPT TO:<{addr}>")).await?;
+        let ehlo = smtp_cmd(&mut stream, &mut buf, &format!("EHLO {hello}")).await?;
+        if require_tls {
+            let mut tls = smtp_starttls(&mut stream, &mut buf, &self.config, &ehlo).await?;
+            return smtp_send_authenticated(
+                &mut tls,
+                &mut buf,
+                &self.config,
+                &from,
+                &to,
+                &message,
+                hello,
+            )
+            .await;
         }
-        smtp_cmd(&mut stream, &mut buf, "DATA").await?;
-        stream
-            .write_all(message.replace('\n', "\r\n").as_bytes())
-            .await
-            .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
-        smtp_cmd(&mut stream, &mut buf, "\r\n.").await?;
-        smtp_cmd(&mut stream, &mut buf, "QUIT").await?;
-        Ok(false)
-    }
-}
-async fn smtp_cmd(stream: &mut TcpStream, buf: &mut [u8; 1024], cmd: &str) -> Result<String> {
-    stream
-        .write_all(format!("{cmd}\r\n").as_bytes())
+        smtp_send_authenticated(
+            &mut stream,
+            &mut buf,
+            &self.config,
+            &from,
+            &to,
+            &message,
+            hello,
+        )
         .await
-        .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
-    let n = stream
-        .read(buf)
-        .await
-        .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
-    let s = String::from_utf8_lossy(&buf[..n]).to_string();
-    if s.starts_with('4') || s.starts_with('5') {
-        Err(NotifyError::Recoverable(format!("SMTP: {}", s.trim())))
-    } else {
-        Ok(s)
     }
 }
 fn base64_encode(data: &[u8]) -> String {
@@ -1562,11 +1931,15 @@ fn base64_encode(data: &[u8]) -> String {
 }
 
 /// Fanout executes all receiver integrations concurrently-ish and joins errors.
-pub async fn fanout(integrations: &[Integration], alerts: &[Alert]) -> Result<bool> {
+pub async fn fanout(
+    integrations: &[Integration],
+    ctx: &NotifyContext,
+    alerts: &[Alert],
+) -> Result<bool> {
     let mut retry = false;
     let mut errors = Vec::new();
     for i in integrations {
-        match i.notify(alerts).await {
+        match i.notify(ctx, alerts).await {
             Ok(r) => retry |= r,
             Err(e) => {
                 retry |= e.recoverable();
@@ -1689,6 +2062,13 @@ pub fn hash_alert(alert: &Alert) -> u64 {
 pub fn group_key_hash(group_key: &str) -> String {
     format!("{:016x}", crate::util::xxh64(group_key.as_bytes()))
 }
+
+pub fn group_key_sha256(group_key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(group_key.as_bytes());
+    format!("{:x}", h.finalize())
+}
 pub fn resolved_alerts(alerts: &[Alert], now: DateTime<Utc>) -> (Vec<u64>, Vec<u64>) {
     let mut firing = Vec::new();
     let mut resolved = Vec::new();
@@ -1734,6 +2114,210 @@ mod tests {
         let a = alert("A");
         assert_eq!(hash_alert(&a), hash_alert(&a.clone()));
     }
+    #[test]
+    fn real_template_renderer_renders_group_and_receiver() {
+        let template = crate::template::Template::new("tenant-a").unwrap();
+        let mut ctx = NotifyContext::new("route:{}:labels", "receiver-a");
+        ctx.group_labels
+            .insert("alertname".into(), "TestAlert".into());
+        ctx.renderer = Arc::new(AlertmanagerTemplate::new(template));
+        let rendered = render(
+            &ctx,
+            &ctx.data(&[alert("TestAlert")]),
+            "{{ .Receiver }} {{ .GroupLabels.alertname }}",
+        );
+        assert_eq!(rendered, "receiver-a TestAlert");
+    }
+
+    #[test]
+    fn dedup_keys_match_alertmanager_sha256() {
+        let key = "{}:{alertname=\"A\"}";
+        let expected = "ad4b39d3af6c5f089ddb8504a474cd124febe3ef322f263d58074fb0c51dc572";
+        assert_eq!(group_key_sha256(key), expected);
+        assert_eq!(PagerDuty::new(Default::default()).dedup_key(key), expected);
+        assert_eq!(OpsGenie::new(Default::default()).alias(key), expected);
+        assert_eq!(VictorOps::new(Default::default()).entity_id(key), expected);
+    }
+
+    #[test]
+    fn sns_publish_form_uses_query_action_publish() {
+        let body = sns_publish_form(
+            "hello".into(),
+            "subject".into(),
+            BTreeMap::from([("key".into(), "value".into())]),
+            "arn:aws:sns:us-east-2:123:topic".into(),
+            String::new(),
+            String::new(),
+        );
+        let params: BTreeMap<String, String> = url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect();
+        assert_eq!(params["Action"], "Publish");
+        assert_eq!(params["Version"], "2010-03-31");
+        assert_eq!(params["TopicArn"], "arn:aws:sns:us-east-2:123:topic");
+        assert_eq!(params["MessageAttributes.entry.1.Name"], "key");
+        assert_eq!(
+            params["MessageAttributes.entry.1.Value.StringValue"],
+            "value"
+        );
+    }
+
+    #[tokio::test]
+    async fn sns_notifier_sends_signed_publish_form() {
+        use axum::extract::State;
+        use axum::http::HeaderMap;
+        use std::sync::Arc;
+        use tokio::sync::mpsc;
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<(HeaderMap, String)>();
+        let app = axum::Router::new()
+            .route(
+                "/",
+                axum::routing::post(
+                    |State(tx): State<mpsc::UnboundedSender<(HeaderMap, String)>>,
+                     headers: HeaderMap,
+                     body: String| async move {
+                        let _ = tx.send((headers, body));
+                        "<PublishResponse><PublishResult><MessageId>id</MessageId></PublishResult></PublishResponse>"
+                    },
+                ),
+            )
+            .with_state(tx);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let config = SnsConfig {
+            api_url: format!("http://{addr}/"),
+            sigv4: crate::config::SigV4Config {
+                region: "us-east-2".into(),
+                access_key: "AKIDEXAMPLE".into(),
+                secret_key: crate::config::Secret("secret".into()),
+                ..Default::default()
+            },
+            topic_arn: "arn:aws:sns:us-east-2:123:topic".into(),
+            subject: "subject".into(),
+            message: "hello".into(),
+            ..Default::default()
+        };
+        let _ = Arc::new(Sns::new(config))
+            .notify(&NotifyContext::new("group", "sns"), &[alert("A")])
+            .await
+            .unwrap();
+        let (headers, body) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let auth = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"));
+        assert!(auth.contains("/us-east-2/sns/aws4_request, SignedHeaders="));
+        let params: BTreeMap<String, String> = url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect();
+        assert_eq!(params["Action"], "Publish");
+        assert_eq!(params["TopicArn"], "arn:aws:sns:us-east-2:123:topic");
+        assert_eq!(params["Message"], "hello");
+    }
+
+    #[test]
+    fn sns_sigv4_authorization_has_required_scope_and_signature() {
+        let credentials = AwsCredentials {
+            access_key: "AKIDEXAMPLE".into(),
+            secret_key: "secret".into(),
+            session_token: None,
+        };
+        let now = chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 2, 3, 4, 5).unwrap();
+        let headers = sigv4_authorization(
+            "POST",
+            "https://sns.us-east-2.amazonaws.com/",
+            "Action=Publish&Version=2010-03-31&Message=hello",
+            "application/x-www-form-urlencoded; charset=utf-8",
+            &credentials,
+            "us-east-2",
+            now,
+        )
+        .unwrap();
+        let auth = headers
+            .iter()
+            .find(|(name, _)| name == "Authorization")
+            .map(|(_, value)| value.as_str())
+            .unwrap();
+        assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20240102/us-east-2/sns/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature="));
+        assert!(auth.contains("Signature="));
+        assert_eq!(
+            headers
+                .iter()
+                .find(|(name, _)| name == "x-amz-date")
+                .map(|(_, value)| value.as_str()),
+            Some("20240102T030405Z")
+        );
+    }
+
+    #[tokio::test]
+    async fn smtp_require_tls_refuses_cleartext_auth_and_mail() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(b"220 localhost ESMTP\r\n").await.unwrap();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&buf[..n]).to_string();
+                let _ = tx.send(line.clone());
+                if line.starts_with("EHLO") {
+                    socket
+                        .write_all(b"250-localhost\r\n250-AUTH PLAIN\r\n250 OK\r\n")
+                        .await
+                        .unwrap();
+                } else {
+                    socket.write_all(b"250 OK\r\n").await.unwrap();
+                }
+            }
+        });
+
+        let mut config = EmailConfig {
+            to: "to@example.com".into(),
+            from: "from@example.com".into(),
+            smarthost: crate::config::HostPort {
+                host: addr.ip().to_string(),
+                port: addr.port().to_string(),
+            },
+            require_tls: Some(true),
+            ..Default::default()
+        };
+        config.auth_username = "user".into();
+        config.auth_password = crate::config::Secret("password".into());
+        let err = Email::new(config)
+            .notify(&NotifyContext::new("group", "email"), &[alert("A")])
+            .await
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("does not advertise the STARTTLS extension"));
+        let mut commands = String::new();
+        while let Ok(Some(line)) =
+            tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await
+        {
+            commands.push_str(&line);
+        }
+        assert!(commands.contains("EHLO"));
+        assert!(!commands.contains("AUTH PLAIN"));
+        assert!(!commands.contains("MAIL FROM"));
+        assert!(!commands.contains("DATA"));
+    }
+
     #[test]
     fn retry_returns_unrecoverable() {
         let e = NotifyError::Failed("x".into());

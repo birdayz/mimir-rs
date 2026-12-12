@@ -14,6 +14,7 @@ use mimir_proto::cortexpb::{
 };
 use mimir_proto::ingesterpb::{LabelValueSeriesCount, LabelValues, LabelValuesCardinalityResponse};
 use mimir_proto::sharding::{shard_by_all_labels, shard_by_metric_name};
+use mimir_ring::partition_ring::{ActivePartitionBatchRing, PartitionRing as IngestPartitionRing};
 use mimir_ring::ring::batch::{do_batch, DoBatchRing};
 use mimir_ring::ring::replication_set_tracker::{BoxDynError, RingContext};
 use mimir_ring::ring::replication_strategy::{Operation, ReplicationSet, WRITE_NO_EXTEND};
@@ -56,6 +57,7 @@ pub const META_LABEL_TENANT_ID: &str = "__meta_tenant_id";
 pub const INSTANCE_INGESTION_RATE_TICK_INTERVAL: Duration = Duration::from_secs(1);
 pub const INGESTION_RATE_LIMIT_CLEANUP_INTERVAL: Duration = Duration::from_secs(3600);
 pub const INGESTION_RATE_LIMIT_STALENESS_DURATION: Duration = Duration::from_secs(24 * 3600);
+pub const ARTIFICIAL_DELAY_JITTER: f64 = 0.10;
 pub const WRITE_REQUEST_SLAB_POOL_SIZE: usize = 512 * 1024;
 pub const DECOMPRESSION_EST_MULTIPLIER: i64 = 8;
 
@@ -88,6 +90,10 @@ pub struct Config {
     pub write_requests_buffer_pooling_enabled: bool,
     pub reusable_ingester_push_workers: usize,
     pub ingest_storage_enabled: bool,
+    /// ingest_storage.migration.distributor_send_to_ingesters_enabled
+    pub ingest_storage_send_to_ingesters: bool,
+    /// ingest_storage.migration.ignore_ingest_storage_errors
+    pub ingest_storage_ignore_errors: bool,
     pub compartments_enabled: bool,
     pub write_compartment_id: usize,
     pub read_compartments: usize,
@@ -101,6 +107,14 @@ impl std::fmt::Debug for Config {
             .field("max_influx_request_size", &self.max_influx_request_size)
             .field("remote_timeout", &self.remote_timeout)
             .field("ingest_storage_enabled", &self.ingest_storage_enabled)
+            .field(
+                "ingest_storage_send_to_ingesters",
+                &self.ingest_storage_send_to_ingesters,
+            )
+            .field(
+                "ingest_storage_ignore_errors",
+                &self.ingest_storage_ignore_errors,
+            )
             .field("compartments_enabled", &self.compartments_enabled)
             .field("write_compartment_id", &self.write_compartment_id)
             .finish_non_exhaustive()
@@ -130,6 +144,8 @@ impl Default for Config {
             write_requests_buffer_pooling_enabled: true,
             reusable_ingester_push_workers: 0,
             ingest_storage_enabled: false,
+            ingest_storage_send_to_ingesters: false,
+            ingest_storage_ignore_errors: false,
             compartments_enabled: false,
             write_compartment_id: 0,
             read_compartments: 1,
@@ -171,6 +187,18 @@ impl Config {
 /// Push-specific view of the ingester ring.
 pub trait PushRing: Send + Sync {
     fn get_replication_set(&self, key: u32, op: Operation) -> Result<ReplicationSet, RingError>;
+    /// dskit ReadRing.GetAllHealthy: one ring-wide scan, no token lookups.
+    fn get_all_healthy(&self, op: Operation) -> Result<ReplicationSet, RingError> {
+        self.get_replication_set(0, op)
+    }
+    /// dskit ReadRing.GetReplicationSetForOperation: every healthy instance in
+    /// the ring in a single replication set, with quorum metadata.
+    fn get_replication_set_for_operation(
+        &self,
+        op: Operation,
+    ) -> Result<ReplicationSet, RingError> {
+        self.get_all_healthy(op)
+    }
     fn replication_factor(&self) -> usize;
     fn instances_count(&self) -> usize;
     fn shuffle_shard(self: Arc<Self>, user_id: &str, shard_size: usize) -> Arc<dyn PushRing>;
@@ -196,6 +224,17 @@ impl DoBatchRing for DoBatchRingAdapter<'_> {
 impl PushRing for mimir_ring::ring::Ring {
     fn get_replication_set(&self, key: u32, op: Operation) -> Result<ReplicationSet, RingError> {
         self.get(key, op)
+    }
+
+    fn get_all_healthy(&self, op: Operation) -> Result<ReplicationSet, RingError> {
+        mimir_ring::ring::Ring::get_all_healthy(self, op)
+    }
+
+    fn get_replication_set_for_operation(
+        &self,
+        op: Operation,
+    ) -> Result<ReplicationSet, RingError> {
+        mimir_ring::ring::Ring::get_replication_set_for_operation(self, op)
     }
 
     fn replication_factor(&self) -> usize {
@@ -225,6 +264,24 @@ impl DoBatchRing for dyn PushRing {
     }
 }
 
+/// A write request shared across all replicas with per-replica indexes.
+///
+/// This mirrors upstream's PreallocTimeseries pointers: the request payload is
+/// materialized once and each replica receives an Arc plus the indexes it owns.
+#[derive(Clone, Debug)]
+pub struct SharedPushRequest {
+    pub request: Arc<WriteRequest>,
+    pub indexes: Arc<[usize]>,
+    pub initial_metadata_index: usize,
+}
+
+impl SharedPushRequest {
+    pub fn materialize(&self) -> WriteRequest {
+        self.request
+            .for_indexes(&self.indexes, self.initial_metadata_index)
+    }
+}
+
 pub trait IngesterPushClient: Send + Sync {
     fn push<'a>(
         &'a self,
@@ -233,6 +290,17 @@ pub trait IngesterPushClient: Send + Sync {
         req: &'a WriteRequest,
         metadata: &'a tonic::metadata::MetadataMap,
     ) -> futures::future::BoxFuture<'a, Result<WriteResponse, BoxDynError>>;
+
+    fn push_shared<'a>(
+        &'a self,
+        ctx: &'a RingContext,
+        user_id: &'a str,
+        req: SharedPushRequest,
+        metadata: &'a tonic::metadata::MetadataMap,
+    ) -> futures::future::BoxFuture<'a, Result<WriteResponse, BoxDynError>> {
+        let req = req.materialize();
+        Box::pin(async move { self.push(ctx, user_id, &req, metadata).await })
+    }
 }
 
 pub trait IngesterPushPool: Send + Sync {
@@ -240,6 +308,213 @@ pub trait IngesterPushPool: Send + Sync {
         &'a self,
         instance: &'a mimir_proto::ringpb::InstanceDesc,
     ) -> futures::future::BoxFuture<'a, Result<Arc<dyn IngesterPushClient>, BoxDynError>>;
+}
+
+/// Write path for ingest-storage partitions.
+pub trait PartitionWriter: Send + Sync {
+    fn write_partitions<'a>(
+        &'a self,
+        topic: &'a str,
+        tenant_id: &'a str,
+        requests: Vec<PartitionWriteRequestOwned>,
+    ) -> futures::future::BoxFuture<'a, Result<(), BoxDynError>>;
+}
+
+#[derive(Clone, Debug)]
+pub struct PartitionWriteRequestOwned {
+    pub partition_id: i32,
+    pub write_request: WriteRequest,
+}
+
+/// View of the ingest-storage partition ring needed by the distributor.
+pub trait PartitionRing: Send + Sync {
+    fn as_any(&self) -> &dyn std::any::Any;
+    fn active_partition_batch_ring(
+        &self,
+        user_id: &str,
+        shard_size: usize,
+    ) -> Result<Arc<ActivePartitionBatchRing>, String>;
+    fn topic(&self) -> String;
+    fn partition_ids(&self) -> Vec<i32>;
+    fn partition_owner_ids(&self, partition_id: i32) -> Vec<String>;
+    fn partitions_count(&self) -> usize;
+    fn active_partitions_count(&self) -> usize;
+}
+
+pub struct StaticPartitionRing {
+    pub ring: Arc<IngestPartitionRing>,
+    pub topic: String,
+    pub instance_ring: Option<Arc<dyn mimir_ring::partition_ring::InstanceRingReader>>,
+    pub heartbeat_timeout: Duration,
+}
+
+impl StaticPartitionRing {
+    pub fn from_desc(
+        desc: mimir_proto::ringpb::PartitionRingDesc,
+        topic: impl Into<String>,
+    ) -> Result<Self, String> {
+        let ring = IngestPartitionRing::new(desc).map_err(|e| e.to_string())?;
+        Ok(Self {
+            ring,
+            topic: topic.into(),
+            instance_ring: None,
+            heartbeat_timeout: Duration::from_secs(60),
+        })
+    }
+
+    pub fn with_instance_ring(
+        mut self,
+        ring: Arc<dyn mimir_ring::partition_ring::InstanceRingReader>,
+        heartbeat_timeout: Duration,
+    ) -> Self {
+        self.instance_ring = Some(ring);
+        self.heartbeat_timeout = heartbeat_timeout;
+        self
+    }
+}
+
+impl PartitionRing for StaticPartitionRing {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn active_partition_batch_ring(
+        &self,
+        user_id: &str,
+        shard_size: usize,
+    ) -> Result<Arc<ActivePartitionBatchRing>, String> {
+        let subring = self
+            .ring
+            .shuffle_shard(user_id, shard_size)
+            .map_err(|e| e.to_string())?;
+        Ok(Arc::new(ActivePartitionBatchRing::new(subring)))
+    }
+
+    fn topic(&self) -> String {
+        self.topic.clone()
+    }
+
+    fn partition_ids(&self) -> Vec<i32> {
+        self.ring.partition_ids()
+    }
+
+    fn partition_owner_ids(&self, partition_id: i32) -> Vec<String> {
+        self.ring.partition_owner_ids_copy(partition_id)
+    }
+
+    fn partitions_count(&self) -> usize {
+        self.ring.partitions_count()
+    }
+
+    fn active_partitions_count(&self) -> usize {
+        self.ring.active_partitions_count()
+    }
+}
+
+pub struct DistributorQueryPartitionRing {
+    pub ring: Arc<dyn PartitionRing>,
+    pub user_id: String,
+    pub shard_size: usize,
+}
+
+impl crate::query::QueryPartitionRing for DistributorQueryPartitionRing {
+    fn get_replication_sets_for_operation(
+        &self,
+        op: Operation,
+    ) -> Result<Vec<ReplicationSet>, QueryError> {
+        let batch = self
+            .ring
+            .active_partition_batch_ring(&self.user_id, self.shard_size)
+            .map_err(QueryError::message)?;
+        let Some(static_ring) = self.ring.as_any().downcast_ref::<StaticPartitionRing>() else {
+            return Err(QueryError::message(
+                "partition ring does not expose instance ownership",
+            ));
+        };
+        let Some(instance_ring) = &static_ring.instance_ring else {
+            return Err(QueryError::message(
+                "partition ring has no instance ring configured",
+            ));
+        };
+        let _ = batch;
+        let mut sets = Vec::new();
+        let now = SystemTime::now();
+        for partition_id in static_ring.ring.partition_ids() {
+            let mut instances = Vec::new();
+            for owner_id in static_ring.ring.partition_owner_ids(partition_id) {
+                let Ok(instance) = instance_ring.get_instance(owner_id) else {
+                    continue;
+                };
+                if !mimir_ring::ring::model::InstanceDescExt::is_healthy(
+                    &instance,
+                    op,
+                    static_ring.heartbeat_timeout,
+                    now,
+                ) {
+                    continue;
+                }
+                instances.push(instance);
+            }
+            if instances.is_empty() {
+                return Err(QueryError::message(format!(
+                    "partition {partition_id}: no healthy owners"
+                )));
+            }
+            let mut zones = Vec::new();
+            for inst in &instances {
+                if !zones.contains(&inst.zone) {
+                    zones.push(inst.zone.clone());
+                }
+            }
+            sets.push(ReplicationSet {
+                instances,
+                max_errors: 0,
+                max_unavailable_zones: zones.len().saturating_sub(1),
+                zone_awareness_enabled: true,
+                partition_id,
+            });
+        }
+        Ok(sets)
+    }
+
+    fn shuffle_shard(
+        &self,
+        user_id: &str,
+        shard_size: usize,
+    ) -> Arc<dyn crate::query::QueryPartitionRing> {
+        Arc::new(Self {
+            ring: Arc::clone(&self.ring),
+            user_id: user_id.to_string(),
+            shard_size,
+        })
+    }
+
+    fn shuffle_shard_with_lookback(
+        &self,
+        user_id: &str,
+        shard_size: usize,
+        _lookback: Duration,
+        _now: SystemTime,
+    ) -> Arc<dyn crate::query::QueryPartitionRing> {
+        self.shuffle_shard(user_id, shard_size)
+    }
+
+    fn shuffle_shard_size(&self, size: usize) -> usize {
+        let active = self.ring.active_partitions_count();
+        if size == 0 || size > active {
+            active
+        } else {
+            size
+        }
+    }
+
+    fn partitions_count(&self) -> usize {
+        self.ring.partitions_count()
+    }
+
+    fn active_partitions_count(&self) -> usize {
+        self.ring.active_partitions_count()
+    }
 }
 
 pub struct FnPushPool<F>(pub F);
@@ -677,6 +952,8 @@ impl DistributorMetrics {
 #[derive(Clone)]
 pub struct Distributor {
     pub cfg: Config,
+    pub partition_ring: Option<Arc<dyn PartitionRing>>,
+    pub partition_writer: Option<Arc<dyn PartitionWriter>>,
     pub limits: Arc<Overrides>,
     pub ingesters_ring: Arc<dyn PushRing>,
     pub ingester_pool: Arc<dyn IngesterPushPool>,
@@ -698,7 +975,8 @@ pub struct Distributor {
     pub cost_attribution: Option<Arc<crate::costattribution::Manager>>,
     pub state: Arc<AtomicU8>,
     pub now: Arc<dyn Fn() -> SystemTime + Send + Sync>,
-    pub sleep: Arc<dyn Fn(Duration) + Send + Sync>,
+    pub async_sleep: AsyncSleepFn,
+    pub usage_tracker: Option<Arc<dyn crate::distributor_middleware::UsageTracker>>,
     pub do_batch_push_workers_count: Arc<AtomicI64>,
 }
 
@@ -766,6 +1044,8 @@ impl EwmaRate {
 
 pub struct DistributorBuilder {
     pub cfg: Config,
+    pub partition_ring: Option<Arc<dyn PartitionRing>>,
+    pub partition_writer: Option<Arc<dyn PartitionWriter>>,
     pub limits: Arc<Overrides>,
     pub ring: Arc<dyn PushRing>,
     pub pool: Arc<dyn IngesterPushPool>,
@@ -777,6 +1057,7 @@ pub struct DistributorBuilder {
     pub query_ring: Option<Arc<dyn crate::query::QueryRing>>,
     pub query_client_pool: Option<Arc<dyn crate::query::IngesterClientPool>>,
     pub now: Option<Arc<dyn Fn() -> SystemTime + Send + Sync>>,
+    pub async_sleep: Option<AsyncSleepFn>,
     pub state: ServiceState,
 }
 
@@ -792,6 +1073,8 @@ impl DistributorBuilder {
             limits,
             ring,
             pool,
+            partition_ring: None,
+            partition_writer: None,
             reg: None,
             ha_tracker: None,
             ha_dedupe: None,
@@ -800,6 +1083,7 @@ impl DistributorBuilder {
             query_ring: None,
             query_client_pool: None,
             now: None,
+            async_sleep: None,
             state: ServiceState::Running,
         }
     }
@@ -856,7 +1140,7 @@ impl DistributorBuilder {
         let query_pool = self
             .query_client_pool
             .unwrap_or_else(|| Arc::new(EmptyQueryClientPool));
-        let query = Arc::new(DistributorQuery::new(
+        let mut query = DistributorQuery::new(
             QueryConfig {
                 ingest_storage_enabled: self.cfg.ingest_storage_enabled,
                 shuffle_sharding_enabled: self.cfg.shuffle_sharding_enabled,
@@ -874,9 +1158,22 @@ impl DistributorBuilder {
             query_limits,
             query_ring,
             query_pool,
-        ));
+        );
+        if let Some(partition_ring) = &self.partition_ring {
+            let query_partition_ring = DistributorQueryPartitionRing {
+                ring: Arc::clone(partition_ring),
+                user_id: String::new(),
+                shard_size: 0,
+            };
+            query = query.with_partition_rings(Arc::new(crate::query::StaticPartitionRings::new(
+                vec![Arc::new(query_partition_ring)],
+            )));
+        }
+        let query = Arc::new(query);
         Distributor {
             cfg: self.cfg,
+            partition_ring: self.partition_ring,
+            partition_writer: self.partition_writer,
             limits: self.limits,
             ingesters_ring: self.ring,
             ingester_pool: self.pool,
@@ -898,7 +1195,8 @@ impl DistributorBuilder {
             cost_attribution: self.cost_attribution,
             state: Arc::new(AtomicU8::new(self.state as u8)),
             now: self.now.unwrap_or_else(|| Arc::new(SystemTime::now)),
-            sleep: Arc::new(std::thread::sleep),
+            async_sleep: self.async_sleep.unwrap_or_else(|| Arc::new(tokio_sleep)),
+            usage_tracker: None,
             do_batch_push_workers_count: Arc::new(AtomicI64::new(0)),
         }
     }
@@ -953,24 +1251,13 @@ impl crate::query::QueryRing for QueryRingFromPush {
         &self,
         op: Operation,
     ) -> Result<ReplicationSet, QueryError> {
-        let mut all = Vec::new();
-        for key in 0..=u32::MAX / 16 {
-            if let Ok(set) = self.ring.get_replication_set(key, op) {
-                if !all
-                    .iter()
-                    .any(|s: &ReplicationSet| s.instances == set.instances)
-                {
-                    all.push(set);
-                }
-            }
-        }
-        all.into_iter()
-            .next()
-            .ok_or_else(|| QueryError::message("no ring instances"))
+        self.ring
+            .get_replication_set_for_operation(op)
+            .map_err(QueryError::from)
     }
 
-    fn get_all_healthy(&self, _op: Operation) -> Result<ReplicationSet, QueryError> {
-        self.get_replication_set_for_operation(crate::query::read_no_extend())
+    fn get_all_healthy(&self, op: Operation) -> Result<ReplicationSet, QueryError> {
+        self.ring.get_all_healthy(op).map_err(QueryError::from)
     }
 
     fn shuffle_shard(&self, user_id: &str, shard_size: usize) -> Arc<dyn crate::query::QueryRing> {
@@ -1267,6 +1554,7 @@ impl Distributor {
         _state: &mut RequestState,
     ) -> Result<WriteResponse, ErrorWithStatus> {
         let now_ms = self.now_ms();
+        let started = std::time::Instant::now();
         let incoming_samples: usize = req
             .timeseries
             .iter()
@@ -1301,14 +1589,8 @@ impl Distributor {
                 .observe(incoming_exemplars as f64);
         }
 
-        if let Some(delay) = self.artificial_delay(user_id) {
-            if !delay.is_zero() {
-                (self.sleep)(delay);
-            }
-        }
-
+        let group = crate::validate::metrics_group_label(&self.limits, user_id, &req);
         if let Some(dedupe) = &self.ha_dedupe {
-            let group = crate::ha_dedupe::request_group(&req, "group");
             let mut next = |req: &mut WriteRequest| -> Result<(), HaDedupeError> {
                 let _ = req;
                 Ok(())
@@ -1332,17 +1614,15 @@ impl Distributor {
             }
         }
 
-        self.drop_labels(user_id, &mut req);
-        let outcome = self.validate_request(user_id, &mut req, now_ms)?;
-        if let Some(err) = outcome.first_error {
-            return Err(self.handle_push_error(err.as_ref()));
-        }
+        self.apply_push_middlewares(user_id, &mut req)?;
+        let outcome = self.validate_request_with_group(user_id, &mut req, now_ms, &group)?;
         if outcome.validated_samples == 0 && outcome.validated_metadata == 0 {
             if let Some(err) = outcome.no_data_error {
                 return Err(self.handle_push_error(err.as_ref()));
             }
             return Ok(WriteResponse::default());
         }
+        let first_validation_error = outcome.first_error;
 
         let limits_key = user_id.to_string();
         let total =
@@ -1351,7 +1631,7 @@ impl Distributor {
         if !self.ingestion_rate_limiter.allow_n(now, &limits_key, total) {
             DistributorMetrics::inc(
                 &self.metrics.discarded_samples_rate_limited,
-                &[user_id, ""],
+                &[user_id, group.as_str()],
                 outcome.validated_samples as f64,
             );
             DistributorMetrics::inc(
@@ -1381,17 +1661,62 @@ impl Distributor {
 
         self.update_received_metrics(user_id, &req);
         let (keys, initial_metadata_index) = Self::get_series_and_metadata_tokens(user_id, &req);
-        let subring = self.ingesters_ring.clone().shuffle_shard(
-            user_id,
-            self.limits
-                .for_tenant(user_id)
-                .ingestion_tenant_shard_size
-                .max(0) as usize,
-        );
-        let batch =
-            self.send_write_request_to_ingesters(subring, &req, &keys, initial_metadata_index);
-        if let Err(err) = batch.await {
-            return Err(self.handle_push_error(err.as_ref()));
+        let req = Arc::new(req);
+        if !self.cfg.ingest_storage_enabled {
+            let subring = self.ingesters_ring.clone().shuffle_shard(
+                user_id,
+                self.limits
+                    .for_tenant(user_id)
+                    .ingestion_tenant_shard_size
+                    .max(0) as usize,
+            );
+            let batch = self.send_write_request_to_ingesters(
+                user_id,
+                subring,
+                Arc::clone(&req),
+                &keys,
+                initial_metadata_index,
+            );
+            if let Err(err) = batch.await {
+                return Err(self.handle_push_error(err.as_ref()));
+            }
+        } else if self.cfg.ingest_storage_send_to_ingesters {
+            let subring = self.ingesters_ring.clone().shuffle_shard(
+                user_id,
+                self.limits
+                    .for_tenant(user_id)
+                    .ingestion_tenant_shard_size
+                    .max(0) as usize,
+            );
+            let ingesters = self.send_write_request_to_ingesters(
+                user_id,
+                subring,
+                Arc::clone(&req),
+                &keys,
+                initial_metadata_index,
+            );
+            let partitions =
+                self.send_write_request_to_partitions(user_id, &req, &keys, initial_metadata_index);
+            let (ingesters_res, partitions_res) = tokio::join!(ingesters, partitions);
+            if let Err(err) = partitions_res {
+                if !(self.cfg.ingest_storage_ignore_errors && ingesters_res.is_ok()) {
+                    return Err(err);
+                }
+            }
+            if let Err(err) = ingesters_res {
+                return Err(self.handle_push_error(err.as_ref()));
+            }
+        } else {
+            self.send_write_request_to_partitions(user_id, &req, &keys, initial_metadata_index)
+                .await?;
+        }
+        self.finish_artificial_delay(user_id, started).await;
+        if let Some(err) = first_validation_error {
+            let rejected = outcome.validated_samples as i64;
+            return Err(self.handle_push_error(&ValidationError::new_soft(
+                crate::errors::MessageError(err.to_string()),
+                rejected,
+            )));
         }
         Ok(WriteResponse::default())
     }
@@ -1405,20 +1730,77 @@ impl Distributor {
         }
     }
 
-    fn drop_labels(&self, user_id: &str, req: &mut WriteRequest) {
-        let drop_labels = self.limits.for_tenant(user_id).drop_labels.clone();
-        if drop_labels.is_empty() {
+    async fn finish_artificial_delay(&self, user_id: &str, started: std::time::Instant) {
+        let Some(delay) = self.artificial_delay(user_id) else {
+            return;
+        };
+        let remaining = delay.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
             return;
         }
-        for series in &mut req.timeseries {
-            series.labels.retain(|label| {
-                label
-                    .name_str()
-                    .map(|name| !drop_labels.iter().any(|drop| drop == name))
-                    .unwrap_or(true)
-            });
+        let jittered = duration_with_jitter(remaining, ARTIFICIAL_DELAY_JITTER);
+        (self.async_sleep)(jittered).await;
+    }
+
+    fn apply_push_middlewares(
+        &self,
+        user_id: &str,
+        req: &mut WriteRequest,
+    ) -> Result<(), ErrorWithStatus> {
+        let limits = Arc::clone(&self.limits);
+        let tenant = user_id.to_string();
+        self.run_push_middleware(
+            crate::distributor_middleware::pre_push_relabel_middleware(
+                limits.clone(),
+                Some(tenant.clone()),
+            ),
+            req,
+        )?;
+        self.run_push_middleware(
+            crate::distributor_middleware::pre_push_sort_and_filter_middleware(),
+            req,
+        )?;
+        self.run_push_middleware(
+            crate::distributor_middleware::pre_push_merge_middleware(
+                limits.clone(),
+                tenant.clone(),
+            ),
+            req,
+        )?;
+        if let Some(tracker) = &self.usage_tracker {
+            let mut middleware = crate::distributor_middleware::MaxSeriesMiddleware::new(
+                limits,
+                Arc::clone(tracker),
+                tenant,
+            );
+            middleware.async_usage_tracker_calls = self.metrics.async_usage_tracker_calls.clone();
+            middleware.discarded_samples_per_user_series_limit =
+                self.metrics.discarded_samples_per_user_series_limit.clone();
+            let push = middleware.wrap(Arc::new(|_| Ok(())));
+            let mut request = Request::new_parsed(req.clone(), 0);
+            let result = push(&mut request);
+            if let Some(updated) = request.request_mut() {
+                *req = updated.clone();
+            }
+            if let Err(err) = result {
+                return Err(self.handle_push_error(err.as_ref()));
+            }
         }
-        req.timeseries.retain(|series| !series.labels.is_empty());
+        Ok(())
+    }
+
+    fn run_push_middleware(
+        &self,
+        middleware: crate::distributor_middleware::PushWrapper,
+        req: &mut WriteRequest,
+    ) -> Result<(), ErrorWithStatus> {
+        let push = middleware(Arc::new(|_| Ok(())));
+        let mut request = Request::new_parsed(req.clone(), 0);
+        let result = push(&mut request);
+        if let Some(updated) = request.request_mut() {
+            *req = updated.clone();
+        }
+        result.map_err(|err| self.handle_push_error(err.as_ref()))
     }
 
     fn update_received_metrics(&self, user_id: &str, req: &WriteRequest) {
@@ -1462,16 +1844,61 @@ impl Distributor {
         );
     }
 
-    async fn send_write_request_to_ingesters(
+    async fn send_write_request_to_partitions(
         &self,
-        ring: Arc<dyn PushRing>,
+        user_id: &str,
         req: &WriteRequest,
         keys: &[u32],
         initial_metadata_index: usize,
+    ) -> Result<(), ErrorWithStatus> {
+        let Some(ring) = &self.partition_ring else {
+            return Err(self.handle_push_error(&MessageError(
+                "ingest storage is enabled but no partition ring is configured".to_string(),
+            )));
+        };
+        let Some(writer) = &self.partition_writer else {
+            return Err(self.handle_push_error(&MessageError(
+                "ingest storage is enabled but no partition writer is configured".to_string(),
+            )));
+        };
+        let shard_size = self
+            .limits
+            .for_tenant(user_id)
+            .effective_ingestion_partitions_tenant_write_shard_size()
+            .max(0) as usize;
+        let batch_ring = ring
+            .active_partition_batch_ring(user_id, shard_size)
+            .map_err(|err| self.handle_push_error(&MessageError(err)))?;
+        let partition_keys = batch_ring
+            .get_keys_by_partition(None, keys)
+            .map_err(|err| self.handle_push_error(&MessageError(err.to_string())))?;
+        let requests = partition_keys
+            .into_iter()
+            .map(|pk| PartitionWriteRequestOwned {
+                partition_id: pk.partition_id,
+                write_request: req.for_indexes(&pk.indexes, initial_metadata_index),
+            })
+            .collect();
+        let topic = ring.topic();
+        writer
+            .write_partitions(&topic, user_id, requests)
+            .await
+            .map_err(|err| {
+                self.handle_push_error(&MessageError(format!("send data to partitions: {err}")))
+            })
+    }
+
+    async fn send_write_request_to_ingesters(
+        &self,
+        user_id: &str,
+        ring: Arc<dyn PushRing>,
+        req: Arc<WriteRequest>,
+        keys: &[u32],
+        initial_metadata_index: usize,
     ) -> Result<(), BoxDynError> {
-        let req = req.clone();
         let pool = Arc::clone(&self.ingester_pool);
         let remote_timeout = self.cfg.remote_timeout;
+        let user_id = user_id.to_string();
         let batch_ring = DoBatchRingAdapter(ring.as_ref());
         do_batch(
             &RingContext::background(),
@@ -1479,20 +1906,25 @@ impl Distributor {
             &batch_ring,
             keys,
             move |instance, indexes| {
-                let req = req.for_indexes(&indexes, initial_metadata_index);
+                let req = SharedPushRequest {
+                    request: Arc::clone(&req),
+                    indexes: Arc::from(indexes),
+                    initial_metadata_index,
+                };
                 let pool = Arc::clone(&pool);
+                let user_id = user_id.clone();
                 async move {
                     let client = pool.get_client_for_instance(&instance).await?;
                     let (ctx, cancel) = RingContext::background().with_timeout(remote_timeout);
                     let mut metadata = tonic::metadata::MetadataMap::new();
                     metadata.insert(
                         mimir_proto::grpcutil::METADATA_MESSAGE_SIZE,
-                        prost::Message::encoded_len(&req)
+                        prost::Message::encoded_len(req.request.as_ref())
                             .to_string()
                             .parse()
                             .unwrap_or_else(|_| tonic::metadata::MetadataValue::from_static("0")),
                     );
-                    let result = client.push(&ctx, "", &req, &metadata).await;
+                    let result = client.push_shared(&ctx, &user_id, req, &metadata).await;
                     cancel.cancel(None);
                     match result {
                         Ok(_) => Ok(()),
@@ -1520,6 +1952,17 @@ impl Distributor {
         req: &mut WriteRequest,
         now_ms: i64,
     ) -> Result<ValidationOutcome, ErrorWithStatus> {
+        let group = crate::validate::metrics_group_label(&self.limits, user_id, req);
+        self.validate_request_with_group(user_id, req, now_ms, &group)
+    }
+
+    fn validate_request_with_group(
+        &self,
+        user_id: &str,
+        req: &mut WriteRequest,
+        now_ms: i64,
+        group: &str,
+    ) -> Result<ValidationOutcome, ErrorWithStatus> {
         let mut cfg = new_validation_config(user_id, user_id, &self.limits);
         if req.skip_label_validation {
             cfg.labels.max_label_names_per_series = i64::MAX;
@@ -1529,7 +1972,7 @@ impl Distributor {
         if req.skip_label_count_validation {
             cfg.labels.max_label_names_per_series = i64::MAX;
         }
-        self.run_validation(user_id, req, now_ms, cfg)
+        self.run_validation(user_id, req, now_ms, cfg, group)
     }
 
     fn run_validation(
@@ -1538,6 +1981,7 @@ impl Distributor {
         req: &mut WriteRequest,
         now_ms: i64,
         cfg: ValidationConfig,
+        group: &str,
     ) -> Result<ValidationOutcome, ErrorWithStatus> {
         let mut earliest = i64::MAX;
         let mut latest = 0i64;
@@ -1625,7 +2069,7 @@ impl Distributor {
                 }
             }
             if let Some(metrics) = &self.metrics.sample_validation {
-                metrics.update(&series_res.discarded_samples_by_reason, user_id, "");
+                metrics.update(&series_res.discarded_samples_by_reason, user_id, group);
             }
             if outcome.first_error.is_none() {
                 outcome.first_error = first_err;
@@ -2047,6 +2491,12 @@ pub fn is_context_deadline_exceeded(err: &(dyn std::error::Error + 'static)) -> 
 }
 
 pub type PushError = Box<dyn std::error::Error + Send + Sync + 'static>;
+pub type AsyncSleepFn =
+    Arc<dyn Fn(Duration) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+pub fn tokio_sleep(duration: Duration) -> futures::future::BoxFuture<'static, ()> {
+    Box::pin(tokio::time::sleep(duration))
+}
 
 pub fn write_response_stats(req: &WriteRequest) -> WriteResponseStats {
     let mut stats = WriteResponseStats::default();
@@ -2094,13 +2544,15 @@ impl std::fmt::Display for IngestDummy {
 }
 impl std::error::Error for IngestDummy {}
 
-#[allow(dead_code)]
-fn random_jitter(max: Duration) -> Duration {
-    if max.is_zero() {
-        return Duration::ZERO;
+/// Port of util.DurationWithJitter: input ± input*variance.
+pub fn duration_with_jitter(duration: Duration, variance: f64) -> Duration {
+    let variance_ns = (duration.as_nanos() as f64 * variance) as i64;
+    if variance_ns <= 0 {
+        return duration;
     }
-    let millis = rand::thread_rng().gen_range(0..=max.as_millis() as u64);
-    Duration::from_millis(millis)
+    let jitter = rand::thread_rng().gen_range(-variance_ns..=variance_ns);
+    let adjusted = duration.as_nanos() as i128 + jitter as i128;
+    Duration::from_nanos(adjusted.clamp(0, u64::MAX as i128) as u64)
 }
 
 #[allow(dead_code)]

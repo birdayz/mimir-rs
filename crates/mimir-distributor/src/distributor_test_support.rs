@@ -22,16 +22,108 @@ use mimir_proto::ingesterpb::{
     MetricsMetadataRequest, MetricsMetadataResponse, QueryRequest, QueryStreamResponse,
     UserStatsRequest, UserStatsResponse, UsersStatsResponse,
 };
-use mimir_proto::ringpb::{Desc, InstanceDesc, InstanceState};
+use mimir_proto::ringpb::{
+    Desc, InstanceDesc, InstanceState, OwnerDesc, OwnerState, PartitionRingDesc, PartitionState,
+};
+use mimir_ring::partition_ring::{InstanceRingReader, PartitionRing, PartitionRingDescExt};
 use mimir_ring::ring::replication_strategy::{DefaultReplicationStrategy, ReplicationSet};
 use mimir_ring::ring::{Ring, RingError, RingSettings};
 
-use crate::distributor::{Config, Distributor, IngesterPushClient, IngesterPushPool, PushRing};
+use crate::distributor::{
+    Config, Distributor, DistributorQueryPartitionRing, IngesterPushClient, IngesterPushPool,
+    PartitionRing as PartitionRingTrait, PartitionWriteRequestOwned, PartitionWriter, PushRing,
+    SharedPushRequest, StaticPartitionRing,
+};
 use crate::query::{
-    IngesterClientPool, IngesterQueryClient, QueryError, QueryRing, ResponseStream,
+    DistributorQuery, IngesterClientPool, IngesterQueryClient, QueryConfig, QueryError,
+    QueryLimits, QueryRing, ResponseStream, StaticPartitionRings,
 };
 use mimir_proto::client::streaming::QueryStreamClient;
-use mimir_ring::ring::replication_set_tracker::RingContext;
+use mimir_ring::ring::replication_set_tracker::{BoxDynError, RingContext};
+
+/// Records every partition write; optionally fails the whole batch.
+#[derive(Default)]
+pub struct MockPartitionWriter {
+    pub writes: Mutex<Vec<(String, String, Vec<PartitionWriteRequestOwned>)>>,
+    pub fail: AtomicBool,
+}
+
+impl MockPartitionWriter {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn set_fail(&self, fail: bool) {
+        self.fail.store(fail, Ordering::SeqCst);
+    }
+
+    pub fn writes(&self) -> Vec<(String, String, Vec<PartitionWriteRequestOwned>)> {
+        self.writes.lock().map(|w| w.clone()).unwrap_or_default()
+    }
+}
+
+impl PartitionWriter for MockPartitionWriter {
+    fn write_partitions<'a>(
+        &'a self,
+        topic: &'a str,
+        tenant_id: &'a str,
+        requests: Vec<PartitionWriteRequestOwned>,
+    ) -> BoxFuture<'a, Result<(), BoxDynError>> {
+        self.writes.lock().expect("partition writes").push((
+            topic.to_string(),
+            tenant_id.to_string(),
+            requests,
+        ));
+        let fail = self.fail.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if fail {
+                Err(
+                    Arc::new(MockIngesterError("partition write failed".to_string()))
+                        as BoxDynError,
+                )
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+pub fn partition_ring(num_partitions: i32, owners_per_partition: usize) -> Arc<PartitionRing> {
+    let mut desc = PartitionRingDesc::default();
+    let now = SystemTime::now();
+    for p in 0..num_partitions {
+        desc.add_partition(p, PartitionState::PartitionActive, now);
+        for o in 0..owners_per_partition {
+            let instance_id = format!("ingester-{}", p * 100 + o as i32);
+            desc.add_or_update_owner(&instance_id, OwnerState::OwnerActive, p, now);
+        }
+    }
+    PartitionRing::new(desc).expect("partition ring")
+}
+
+pub fn partition_ring_desc(num_partitions: i32) -> PartitionRingDesc {
+    let mut desc = PartitionRingDesc::default();
+    let now = SystemTime::now();
+    for p in 0..num_partitions {
+        desc.add_partition(p, PartitionState::PartitionActive, now);
+        desc.owners.insert(
+            format!("ingester-{p}"),
+            OwnerDesc {
+                owned_partition: p,
+                state: OwnerState::OwnerActive as i32,
+                updated_timestamp: 0,
+            },
+        );
+    }
+    desc
+}
+
+pub fn static_partition_ring(num_partitions: i32, topic: &str) -> Arc<dyn PartitionRingTrait> {
+    Arc::new(
+        StaticPartitionRing::from_desc(partition_ring_desc(num_partitions), topic)
+            .expect("static partition ring"),
+    )
+}
 
 pub fn label_adapters(pairs: &[(&str, &str)]) -> Vec<LabelAdapter> {
     pairs
@@ -237,6 +329,7 @@ pub fn write_request_for_labels(
 #[derive(Debug, Clone)]
 pub struct MockCall {
     pub name: String,
+    pub user_id: String,
     pub req: Option<WriteRequest>,
 }
 
@@ -251,6 +344,8 @@ pub struct MockIngester {
     pub timeseries: RwLock<HashMap<u32, TimeSeries>>,
     pub metadata: RwLock<HashMap<u32, Vec<MetricMetadata>>>,
     pub calls: Mutex<Vec<MockCall>>,
+    pub shared_requests: Mutex<Vec<Arc<WriteRequest>>>,
+    pub user_ids: Mutex<Vec<String>>,
     pub tokens: Mutex<Vec<u32>>,
     pub label_names_stream_response_delay: Mutex<Duration>,
     pub user_stats: RwLock<UserStatsResponse>,
@@ -295,6 +390,13 @@ impl MockIngester {
             .unwrap_or(0)
     }
 
+    pub fn push_user_ids(&self) -> Vec<String> {
+        self.user_ids
+            .lock()
+            .map(|ids| ids.clone())
+            .unwrap_or_default()
+    }
+
     pub fn series(&self) -> HashMap<u32, TimeSeries> {
         self.timeseries
             .read()
@@ -319,17 +421,21 @@ impl MockIngester {
         names
     }
 
-    fn track(&self, name: &str, req: Option<WriteRequest>) {
+    fn track(&self, name: &str, user_id: &str, req: Option<WriteRequest>) {
         if let Ok(mut calls) = self.calls.lock() {
             calls.push(MockCall {
                 name: name.to_string(),
+                user_id: user_id.to_string(),
                 req,
             });
         }
     }
 
     fn push_impl(&self, req: &WriteRequest, org_id: &str) -> Result<WriteResponse, BoxDynError> {
-        self.track("Push", Some(req.clone()));
+        self.track("Push", org_id, Some(req.clone()));
+        if let Ok(mut user_ids) = self.user_ids.lock() {
+            user_ids.push(org_id.to_string());
+        }
         let delay = self.push_delay.lock().map(|d| *d).unwrap_or_default();
         if !delay.is_zero() {
             std::thread::sleep(delay);
@@ -379,8 +485,6 @@ impl std::fmt::Display for MockIngesterError {
 
 impl std::error::Error for MockIngesterError {}
 
-pub type BoxDynError = Arc<dyn std::error::Error + Send + Sync>;
-
 impl IngesterPushClient for MockIngester {
     fn push<'a>(
         &'a self,
@@ -390,6 +494,21 @@ impl IngesterPushClient for MockIngester {
         _metadata: &'a tonic::metadata::MetadataMap,
     ) -> BoxFuture<'a, Result<WriteResponse, BoxDynError>> {
         let result = self.push_impl(req, user_id);
+        Box::pin(async move { result })
+    }
+
+    fn push_shared<'a>(
+        &'a self,
+        _ctx: &'a RingContext,
+        user_id: &'a str,
+        req: SharedPushRequest,
+        _metadata: &'a tonic::metadata::MetadataMap,
+    ) -> BoxFuture<'a, Result<WriteResponse, BoxDynError>> {
+        if let Ok(mut shared) = self.shared_requests.lock() {
+            shared.push(Arc::clone(&req.request));
+        }
+        let request = req.materialize();
+        let result = self.push_impl(&request, user_id);
         Box::pin(async move { result })
     }
 }
@@ -431,7 +550,7 @@ impl IngesterQueryClient for MockQueryClient {
         _user_id: &'a str,
         req: &'a QueryRequest,
     ) -> BoxFuture<'a, Result<Box<dyn QueryStreamClient>, QueryError>> {
-        self.ingester.track("QueryStream", None);
+        self.ingester.track("QueryStream", "", None);
         let ingester = Arc::clone(&self.ingester);
         let req = req.clone();
         Box::pin(async move {
@@ -456,7 +575,7 @@ impl IngesterQueryClient for MockQueryClient {
         _user_id: &'a str,
         _req: &'a mimir_proto::ingesterpb::ExemplarQueryRequest,
     ) -> BoxFuture<'a, Result<ExemplarQueryResponse, QueryError>> {
-        self.ingester.track("QueryExemplars", None);
+        self.ingester.track("QueryExemplars", "", None);
         let ingester = Arc::clone(&self.ingester);
         Box::pin(async move {
             if !ingester.is_happy() {
@@ -474,7 +593,7 @@ impl IngesterQueryClient for MockQueryClient {
         _user_id: &'a str,
         req: &'a LabelValuesRequest,
     ) -> BoxFuture<'a, Result<LabelValuesResponse, QueryError>> {
-        self.ingester.track("LabelValues", None);
+        self.ingester.track("LabelValues", "", None);
         let ingester = Arc::clone(&self.ingester);
         let req = req.clone();
         Box::pin(async move {
@@ -494,7 +613,7 @@ impl IngesterQueryClient for MockQueryClient {
         _user_id: &'a str,
         req: &'a LabelNamesRequest,
     ) -> BoxFuture<'a, Result<LabelNamesResponse, QueryError>> {
-        self.ingester.track("LabelNames", None);
+        self.ingester.track("LabelNames", "", None);
         let ingester = Arc::clone(&self.ingester);
         let req = req.clone();
         Box::pin(async move {
@@ -512,7 +631,7 @@ impl IngesterQueryClient for MockQueryClient {
         _user_id: &'a str,
         req: &'a MetricsForLabelMatchersRequest,
     ) -> BoxFuture<'a, Result<MetricsForLabelMatchersResponse, QueryError>> {
-        self.ingester.track("MetricsForLabelMatchers", None);
+        self.ingester.track("MetricsForLabelMatchers", "", None);
         let ingester = Arc::clone(&self.ingester);
         let req = req.clone();
         Box::pin(async move {
@@ -533,7 +652,7 @@ impl IngesterQueryClient for MockQueryClient {
         _user_id: &'a str,
         _req: &'a MetricsMetadataRequest,
     ) -> BoxFuture<'a, Result<MetricsMetadataResponse, QueryError>> {
-        self.ingester.track("MetricsMetadata", None);
+        self.ingester.track("MetricsMetadata", "", None);
         let ingester = Arc::clone(&self.ingester);
         Box::pin(async move {
             if !ingester.is_happy() {
@@ -555,7 +674,7 @@ impl IngesterQueryClient for MockQueryClient {
         _req: &'a LabelNamesAndValuesRequest,
     ) -> BoxFuture<'a, Result<Box<dyn ResponseStream<LabelNamesAndValuesResponse>>, QueryError>>
     {
-        self.ingester.track("LabelNamesAndValues", None);
+        self.ingester.track("LabelNamesAndValues", "", None);
         let ingester = Arc::clone(&self.ingester);
         Box::pin(async move {
             if !ingester.is_happy() {
@@ -583,7 +702,7 @@ impl IngesterQueryClient for MockQueryClient {
         req: &'a LabelValuesCardinalityRequest,
     ) -> BoxFuture<'a, Result<Box<dyn ResponseStream<LabelValuesCardinalityResponse>>, QueryError>>
     {
-        self.ingester.track("LabelValuesCardinality", None);
+        self.ingester.track("LabelValuesCardinality", "", None);
         let ingester = Arc::clone(&self.ingester);
         let req = req.clone();
         Box::pin(async move {
@@ -608,7 +727,7 @@ impl IngesterQueryClient for MockQueryClient {
         _user_id: &'a str,
         req: &'a ActiveSeriesRequest,
     ) -> BoxFuture<'a, Result<Box<dyn ResponseStream<ActiveSeriesResponse>>, QueryError>> {
-        self.ingester.track("ActiveSeries", None);
+        self.ingester.track("ActiveSeries", "", None);
         let ingester = Arc::clone(&self.ingester);
         let req = req.clone();
         Box::pin(async move {
@@ -654,7 +773,7 @@ impl IngesterQueryClient for MockQueryClient {
         _user_id: &'a str,
         _req: &'a UserStatsRequest,
     ) -> BoxFuture<'a, Result<UserStatsResponse, QueryError>> {
-        self.ingester.track("UserStats", None);
+        self.ingester.track("UserStats", "", None);
         let ingester = Arc::clone(&self.ingester);
         Box::pin(async move {
             if !ingester.is_happy() || ingester.fail_user_stats.load(Ordering::SeqCst) {
@@ -707,6 +826,116 @@ pub struct Prepared {
     pub distributor: Distributor,
     pub ingesters: Vec<Arc<MockIngester>>,
     pub registry: prometheus::Registry,
+    pub partition_writer: Arc<MockPartitionWriter>,
+    pub instance_ring: Arc<dyn InstanceRingReader>,
+}
+
+pub fn prepare_ingest_storage(cfg: PrepConfig) -> Vec<Prepared> {
+    prepare_with_partition(cfg, 2, 1, true)
+}
+
+/// Dual-writes to ingesters so the ingest-storage query path can be exercised
+/// against the mock ingester ring.
+pub fn prepare_ingest_storage_query(cfg: PrepConfig) -> Vec<Prepared> {
+    let mut cfg = cfg;
+    cfg.num_ingesters = 1;
+    cfg.happy_ingesters = 1;
+    let mut prepared = prepare_with_partition(cfg, 1, 1, true);
+    for p in &mut prepared {
+        p.distributor.cfg.ingest_storage_send_to_ingesters = true;
+    }
+    prepared
+}
+
+pub fn prepare_with_partition(
+    cfg: PrepConfig,
+    num_partitions: i32,
+    _owners_per_partition: usize,
+    install_writer: bool,
+) -> Vec<Prepared> {
+    let mut prepared = prepare(cfg);
+    let writer = MockPartitionWriter::new();
+    for p in &mut prepared {
+        p.distributor.cfg.ingest_storage_enabled = true;
+        let owner_ids: Vec<String> = p
+            .ingesters
+            .iter()
+            .map(|ingester| ingester.instance_id())
+            .collect();
+        let mut desc = PartitionRingDesc::default();
+        let now = SystemTime::now();
+        for partition in 0..num_partitions {
+            desc.add_partition(partition, PartitionState::PartitionActive, now);
+            if !owner_ids.is_empty() {
+                let owner = &owner_ids[(partition as usize) % owner_ids.len()];
+                desc.owners.insert(
+                    owner.clone(),
+                    OwnerDesc {
+                        owned_partition: partition,
+                        state: OwnerState::OwnerActive as i32,
+                        updated_timestamp: 0,
+                    },
+                );
+            }
+        }
+        let mut partition_ring = StaticPartitionRing::from_desc(desc, "ingest")
+            .expect("partition ring")
+            .with_instance_ring(Arc::clone(&p.instance_ring), Duration::from_secs(60));
+        partition_ring.instance_ring = Some(Arc::clone(&p.instance_ring));
+        let partition_ring: Arc<dyn PartitionRingTrait> = Arc::new(partition_ring);
+        p.distributor.partition_ring = Some(Arc::clone(&partition_ring));
+        if install_writer {
+            p.distributor.partition_writer = Some(Arc::clone(&writer) as Arc<dyn PartitionWriter>);
+        }
+        p.partition_writer = Arc::clone(&writer);
+
+        let query_limits: Arc<dyn QueryLimits> = p.distributor.limits.clone();
+        let mut query = DistributorQuery::new(
+            QueryConfig {
+                ingest_storage_enabled: true,
+                shuffle_sharding_enabled: true,
+                ingesters_lookback_period: Duration::from_secs(3600),
+                streaming_chunks_per_ingester_series_buffer_size: 128,
+                ..QueryConfig::default()
+            },
+            query_limits,
+            Arc::clone(&p.distributor.query.ingesters_ring),
+            Arc::clone(&p.distributor.query.client_pool),
+        );
+        let query_partition_ring = DistributorQueryPartitionRing {
+            ring: partition_ring,
+            user_id: String::new(),
+            shard_size: 0,
+        };
+        query = query.with_partition_rings(Arc::new(StaticPartitionRings::new(vec![Arc::new(
+            query_partition_ring,
+        )])));
+        p.distributor.query = Arc::new(query);
+    }
+    prepared
+}
+
+pub fn partition_ring_desc_with_owners(
+    num_partitions: i32,
+    owners_per_partition: usize,
+) -> PartitionRingDesc {
+    let mut desc = PartitionRingDesc::default();
+    let now = SystemTime::now();
+    for p in 0..num_partitions {
+        desc.add_partition(p, PartitionState::PartitionActive, now);
+        for o in 0..owners_per_partition {
+            let id = format!("ingester-{}", p * owners_per_partition as i32 + o as i32);
+            desc.owners.insert(
+                id,
+                OwnerDesc {
+                    owned_partition: p,
+                    state: OwnerState::OwnerActive as i32,
+                    updated_timestamp: 0,
+                },
+            );
+        }
+    }
+    desc
 }
 
 pub fn prepare_default_limits() -> LimitsConfig {
@@ -776,6 +1005,7 @@ pub fn prepare(cfg: PrepConfig) -> Vec<Prepared> {
         Arc::new(DefaultReplicationStrategy),
     )
     .unwrap_or_else(|err| panic!("test ring: {err}"));
+    let instance_ring: Arc<dyn InstanceRingReader> = ring.clone();
     let mut limits = cfg.limits;
     limits.ingestion_tenant_shard_size = 0;
     let overrides = Arc::new(Overrides::new(limits));
@@ -815,6 +1045,8 @@ pub fn prepare(cfg: PrepConfig) -> Vec<Prepared> {
         distributor: builder.build(),
         ingesters,
         registry,
+        partition_writer: MockPartitionWriter::new(),
+        instance_ring,
     }]
 }
 

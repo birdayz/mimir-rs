@@ -417,10 +417,3 @@ fn test_metrics_gathering_is_not_concurrent() {
 
 #[allow(dead_code)]
 fn _unused_minutes(_m: Option<Minutes>) {}
-
-// Upstream: pkg/usagetracker/tracker_test.go::TestMain
-#[test]
-fn test_main() {
-    // Upstream TestMain installs goleak's leak detector. Rust tests do not
-    // need a process-wide leak harness, so this is a no-op smoke test.
-}

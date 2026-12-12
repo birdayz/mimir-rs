@@ -56,16 +56,6 @@ jobs:
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - name: Fetch upstream Go reference (.ref/mimir)
         run: ./scripts/fetch-upstream-mimir.sh
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: .ref/mimir/go.mod
-          cache: false
-      - name: Prebuild Go oracle and auxiliary reference binaries
-        run: |
-          ./scripts/build-go-oracle.sh
-          go -C .ref/mimir build -mod=vendor -o "$PWD/target/go-query-tee" ./cmd/query-tee
-          go -C .ref/mimir build -mod=vendor -o "$PWD/target/go-metaconvert" ./cmd/metaconvert
       - name: Set up Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@v2
@@ -159,7 +149,11 @@ jobs:
       - name: Build Go mimir, Go oracle and Rust mimir
         run: |
           ./scripts/build-go-oracle.sh
+          go -C .ref/mimir build -mod=vendor -o "$PWD/target/go-query-tee" ./cmd/query-tee
+          go -C .ref/mimir build -mod=vendor -o "$PWD/target/go-metaconvert" ./cmd/metaconvert
           cargo build --release -p mimir-cmd
+          cargo build -p mimir-query-tee --bin query-tee -p mimir-metaconvert --bin metaconvert
+          cargo build -p mimir-metaconvert -p mimir-query-tee
           cargo test -p mimir-conformance ${{ steps.targets.outputs.args }} --no-run
       - name: Run conformance tests
         run: |

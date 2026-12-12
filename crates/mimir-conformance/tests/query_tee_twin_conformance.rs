@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -70,37 +70,37 @@ fn repo_root() -> PathBuf {
 }
 
 fn ensure_go_query_tee() -> PathBuf {
-    let root = repo_root();
-    let binary = root.join("target/go-query-tee");
-    if binary.exists() {
-        return binary;
+    static BUILT: OnceLock<std::result::Result<PathBuf, String>> = OnceLock::new();
+    match BUILT.get_or_init(|| {
+        let root = repo_root();
+        let binary = root.join("target/go-query-tee");
+        if binary.exists() {
+            return Ok(binary);
+        }
+        let status = Command::new("go")
+            .args([
+                "-C",
+                ".ref/mimir",
+                "build",
+                "-mod=vendor",
+                "-o",
+                binary.to_str().unwrap_or("target/go-query-tee"),
+                "./cmd/query-tee",
+            ])
+            .current_dir(&root)
+            .status()
+            .map_err(|e| format!("failed to run go build: {e}"))?;
+        if !status.success() {
+            return Err("go build query-tee failed".to_string());
+        }
+        Ok(binary)
+    }) {
+        Ok(binary) => binary.clone(),
+        Err(err) => panic!("{err}"),
     }
-    let status = Command::new("go")
-        .args([
-            "-C",
-            ".ref/mimir",
-            "build",
-            "-mod=vendor",
-            "-o",
-            binary.to_str().unwrap_or("target/go-query-tee"),
-            "./cmd/query-tee",
-        ])
-        .current_dir(&root)
-        .status()
-        .unwrap_or_else(|e| panic!("failed to run go build: {e}"));
-    assert!(status.success(), "go build query-tee failed");
-    binary
 }
 
 fn rust_query_tee() -> PathBuf {
-    let mut path =
-        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("target/debug/query-tee"));
-    path.pop();
-    path.pop();
-    path.push("query-tee");
-    if path.exists() {
-        return path;
-    }
     repo_root().join("target/debug/query-tee")
 }
 

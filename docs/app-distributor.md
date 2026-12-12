@@ -1,6 +1,6 @@
 # Distributor (`-target=distributor`)
 
-- **Status:** PORTED & VERIFIED (branch `w1-dist` @ `4cabddb`, pending `mimir-cmd` wiring & Tier 2/3 twin-process conformance)
+- **Status:** CRATE PORTED, INTEGRATION PENDING (branch `w1-dist` @ `4cabddb`; `mimir-cmd` still rejects `-target=distributor`, Tier 2/3 twin-process and mixed-cluster conformance not done)
 - **Wave:** Wave 1 (Core Write Path)
 - **Rust Crate(s):** `crates/mimir-distributor`
 - **Upstream Reference:** `grafana/mimir` `v3.2.5` @ `06de3ebd` (`.ref/mimir`)

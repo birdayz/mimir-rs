@@ -9,6 +9,7 @@ mimir-common = { path = "../mimir-common" }
 mimir-config = { path = "../mimir-config" }
 mimir-proto = { path = "../mimir-proto" }
 mimir-ring = { path = "../mimir-ring" }
+mimir-storage = { path = "../mimir-storage" }
 mimir-tsdb = { path = "../mimir-tsdb" }
 async-trait = { workspace = true }
 axum = { workspace = true }

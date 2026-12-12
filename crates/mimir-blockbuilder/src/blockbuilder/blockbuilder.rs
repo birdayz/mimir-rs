@@ -21,7 +21,7 @@ use crate::blockbuilder::metrics::{
     new_block_builder_metrics, new_tsdb_builder_metrics, BlockBuilderMetrics, TsdbBuilderMetrics,
 };
 use crate::blockbuilder::multi_cluster_merge::{
-    KafkaClusterOffsetRange, KafkaClusterSource, RecordConsumer,
+    wait_for_cancel, KafkaClusterOffsetRange, KafkaClusterSource, RecordConsumer,
 };
 use crate::blockbuilder::tsdb::{new_tsdb_builder, TsdbBuilder};
 use crate::config::BlockBuilderConfig;
@@ -233,7 +233,8 @@ impl BlockBuilder {
             };
             match job {
                 Ok((key, spec)) => {
-                    if let Err(err) = self.consume_job(&key, &spec).await {
+                    let job_ctx = cancel_rx.clone();
+                    if let Err(err) = self.consume_job_with_ctx(&key, &spec, &job_ctx).await {
                         error!(job_id = %key.id, epoch = key.epoch, %err, "failed to consume job");
                         if let Err(fail_err) = self.scheduler_client.fail_job(key.clone()).await {
                             error!(job_id = %key.id, epoch = key.epoch, %fail_err, "failed to fail job");
@@ -258,6 +259,16 @@ impl BlockBuilder {
     }
 
     pub async fn consume_job(&self, key: &JobKey, spec: &JobSpec) -> Result<(), String> {
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        self.consume_job_with_ctx(key, spec, &cancel_rx).await
+    }
+
+    async fn consume_job_with_ctx(
+        &self,
+        key: &JobKey,
+        spec: &JobSpec,
+        ctx: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), String> {
         let start = std::time::Instant::now();
         let mut err_result = Ok(());
         if let Err(err) = spec.validate(
@@ -266,15 +277,15 @@ impl BlockBuilder {
         ) {
             err_result = Err(format!("invalid job spec: {err}"));
         }
-        let mut builder: Option<TsdbBuilder> = None;
+        let mut builder: Option<Arc<TsdbBuilder>> = None;
         if err_result.is_ok() {
-            let b = new_tsdb_builder(
+            let b = Arc::new(new_tsdb_builder(
                 spec.partition,
                 self.cfg.clone(),
                 self.limits.clone(),
                 self.tsdb_builder_metrics.clone(),
-            );
-            err_result = self.consume_into_builder(&b, spec).await;
+            ));
+            err_result = self.consume_into_builder(&b, spec, ctx).await;
             builder = Some(b);
         }
         if err_result.is_ok() {
@@ -309,15 +320,16 @@ impl BlockBuilder {
 
     async fn consume_into_builder(
         &self,
-        builder: &TsdbBuilder,
+        builder: &Arc<TsdbBuilder>,
         spec: &JobSpec,
+        ctx: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), String> {
         let active_ranges = self.active_ranges(spec)?;
         if active_ranges.is_empty() {
             return Ok(());
         }
         if self.cfg.compartments.enabled {
-            self.consume_multi_cluster(builder, spec, &active_ranges)
+            self.consume_multi_cluster(builder, spec, &active_ranges, ctx)
                 .await
         } else {
             let range = active_ranges[0].clone();
@@ -328,6 +340,7 @@ impl BlockBuilder {
                 range.range.start_offset,
                 range.range.end_offset,
                 0,
+                ctx,
             )
             .await
         }
@@ -352,10 +365,22 @@ impl BlockBuilder {
 
     async fn consume_multi_cluster(
         &self,
-        builder: &TsdbBuilder,
+        builder: &Arc<TsdbBuilder>,
         spec: &JobSpec,
         active_ranges: &[KafkaClusterOffsetRange],
+        ctx: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), String> {
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut outer = ctx.clone();
+        let outer_cancel_tx = cancel_tx.clone();
+        tokio::spawn(async move {
+            while !*outer.borrow() {
+                if outer.changed().await.is_err() {
+                    return;
+                }
+            }
+            let _ = outer_cancel_tx.send(true);
+        });
         let mut handles = Vec::new();
         let mut sources = Vec::new();
         for range in active_ranges {
@@ -367,6 +392,7 @@ impl BlockBuilder {
             let partition = spec.partition;
             let start_offset = range.range.start_offset;
             let end_offset = range.range.end_offset;
+            let consumer_ctx = cancel_rx.clone();
             let handle = tokio::spawn(async move {
                 let keepalive = tx.clone();
                 let consumer = ChannelConsumer { tx };
@@ -377,8 +403,8 @@ impl BlockBuilder {
                     start_offset,
                     end_offset,
                     consumer,
-                    0,
-                    false,
+                    None,
+                    &consumer_ctx,
                 )
                 .await;
                 if let Err(err) = &result {
@@ -394,38 +420,50 @@ impl BlockBuilder {
             handles.push(handle);
         }
         let mut batch: Vec<FetchedRecord> = Vec::new();
-        let builder_ptr = builder as *const TsdbBuilder as usize;
-        let (_tx, rx) = tokio::sync::watch::channel(false);
         let merge_result = crate::blockbuilder::multi_cluster_merge::merge_sources_by_timestamp(
-            &rx,
+            &cancel_rx,
             &mut sources,
             |record| {
                 batch.push(record);
                 if batch.len() >= 1000 {
                     let records = std::mem::take(&mut batch);
-                    consume_records(builder_ptr, records)?;
+                    consume_records(builder, records)?;
                 }
                 Ok(())
             },
         )
         .await;
-        if merge_result.is_ok() && !batch.is_empty() {
-            consume_records(builder_ptr, batch)?;
+        // A producer failure (or merge failure) must unblock sibling producers
+        // before joining them; they may be blocked sending into a full channel.
+        if merge_result.is_err() {
+            let _ = cancel_tx.send(true);
         }
+        if merge_result.is_ok() && !batch.is_empty() {
+            if let Err(err) = consume_records(builder, batch) {
+                let _ = cancel_tx.send(true);
+                for handle in handles {
+                    let _ = handle.await;
+                }
+                return Err(err);
+            }
+        }
+        let _ = cancel_tx.send(true);
         for handle in handles {
             let _ = handle.await;
         }
         merge_result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn consume_partition_section(
         &self,
-        builder: &TsdbBuilder,
+        builder: &Arc<TsdbBuilder>,
         topic: &str,
         partition: i32,
         start_offset: i64,
         end_offset: i64,
         cluster_id: usize,
+        ctx: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), String> {
         if start_offset >= end_offset {
             info!("nothing to consume");
@@ -437,9 +475,8 @@ impl BlockBuilder {
             .ok_or_else(|| format!("cluster {cluster_id} not configured"))?
             .cfg
             .clone();
-        let builder_ptr = builder as *const TsdbBuilder as usize;
         let consumer = BuilderConsumerPtr {
-            builder: builder_ptr,
+            builder: Arc::clone(builder),
         };
         consume_range_with_client(
             cluster_cfg,
@@ -448,8 +485,8 @@ impl BlockBuilder {
             start_offset,
             end_offset,
             consumer,
-            builder_ptr,
-            true,
+            Some(Arc::clone(builder)),
+            ctx,
         )
         .await
     }
@@ -459,11 +496,19 @@ struct ChannelConsumer {
     tx: tokio::sync::mpsc::Sender<FetchedRecord>,
 }
 
+#[async_trait::async_trait]
 impl RecordConsumer for ChannelConsumer {
-    fn consume(&self, records: Vec<FetchedRecord>) -> Result<(), String> {
+    async fn consume(
+        &self,
+        records: Vec<FetchedRecord>,
+        ctx: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), String> {
         for record in records {
-            if self.tx.try_send(record).is_err() {
-                return Err("context canceled".into());
+            tokio::select! {
+                result = self.tx.send(record) => {
+                    result.map_err(|_| "context canceled".to_string())?;
+                }
+                _ = wait_for_cancel(ctx) => return Err("context canceled".into()),
             }
         }
         Ok(())
@@ -471,26 +516,31 @@ impl RecordConsumer for ChannelConsumer {
 }
 
 struct BuilderConsumerPtr {
-    builder: usize,
+    builder: Arc<TsdbBuilder>,
 }
 
+#[async_trait::async_trait]
 impl RecordConsumer for BuilderConsumerPtr {
-    fn consume(&self, records: Vec<FetchedRecord>) -> Result<(), String> {
-        consume_records(self.builder, records)
+    async fn consume(
+        &self,
+        records: Vec<FetchedRecord>,
+        _ctx: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        consume_records(&self.builder, records)
     }
 }
 
-fn consume_records(builder_ptr: usize, records: Vec<FetchedRecord>) -> Result<(), String> {
-    // SAFETY: the builder outlives all consumer tasks within consume_job.
-    let builder = unsafe { &*(builder_ptr as *const TsdbBuilder) };
+fn consume_records(
+    builder: &Arc<TsdbBuilder>,
+    records: Vec<FetchedRecord>,
+) -> Result<(), String> {
     let mut scratch = WriteRequestScratch::new();
     for record in records {
         let decoded = match decode_fetched_record(&record, &mut scratch) {
             Ok(d) => d,
             Err(err) => return Err(format!("decode record: {err}")),
         };
-        let req = decoded.write_request.to_owned_write_request();
-        builder.push_to_storage_and_release_request(decoded.tenant, &req)?;
+        builder.push_borrowed_to_storage(decoded.tenant, &decoded.write_request)?;
     }
     Ok(())
 }
@@ -503,65 +553,60 @@ async fn consume_range_with_client<C: RecordConsumer>(
     start_offset: i64,
     end_offset: i64,
     consumer: C,
-    builder_ptr: usize,
-    compact: bool,
+    builder: Option<Arc<TsdbBuilder>>,
+    ctx: &tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     let client = IngestKafkaClient::from_config(&cfg, None).map_err(|e| e.to_string())?;
     let mut last_consumed_offset = start_offset - 1;
     let mut first_rec_offset = -1i64;
     let max_wait = Duration::from_nanos(cfg.fetch_max_wait.as_nanos().max(0) as u64);
-    let mut empty_polls_since = std::time::Instant::now();
     while last_consumed_offset < end_offset - 1 {
-        if compact && builder_ptr != 0 {
-            let builder = unsafe { &*(builder_ptr as *const TsdbBuilder) };
+        if *ctx.borrow() {
+            return Err("context canceled".into());
+        }
+        if let Some(builder) = &builder {
             if let Err(err) = builder.compact_to_reduce_in_memory_series() {
                 error!(%err, "failed to run early head compaction");
             }
         }
-        let fetch = client
-            .fetch(
-                &topic,
-                partition,
-                last_consumed_offset + 1,
-                max_wait,
-                1,
-                1024 * 1024,
-            )
-            .await
-            .map_err(|e| format!("poll fetches: {e}"))?;
+        let fetch_fut = client.fetch(
+            &topic,
+            partition,
+            last_consumed_offset + 1,
+            max_wait,
+            1,
+            1024 * 1024,
+        );
+        tokio::pin!(fetch_fut);
+        let fetch = tokio::select! {
+            result = &mut fetch_fut => result.map_err(|e| format!("poll fetches: {e}"))?,
+            _ = wait_for_cancel(ctx) => return Err("context canceled".into()),
+        };
         let mut records = Vec::new();
-        for rec in &fetch.records {
-            if rec.offset >= end_offset {
+        let mut reached_end = false;
+        for record in fetch.records {
+            if record.offset >= end_offset {
+                reached_end = true;
                 break;
             }
             if first_rec_offset == -1 {
-                first_rec_offset = rec.offset;
+                first_rec_offset = record.offset;
             }
-            last_consumed_offset = rec.offset;
-            records.push(rec.clone());
+            last_consumed_offset = record.offset;
+            records.push(record);
         }
-        if !records.is_empty() {
-            empty_polls_since = std::time::Instant::now();
-            consumer.consume(records)?;
+        let was_empty = records.is_empty();
+        if !was_empty {
+            consumer.consume(records, ctx).await?;
         }
-        if fetch.records.is_empty() && last_consumed_offset < end_offset - 1 {
-            // A fetch at/after the high watermark yields no records. If the requested
-            // range extends past the log, surface OffsetOutOfRange (matching kgo) rather
-            // than polling forever.
-            if fetch.high_watermark >= 0 && last_consumed_offset + 1 >= fetch.high_watermark {
-                return Err(format!(
-                    "OffsetOutOfRange: requested offset {} is past the high watermark {} for partition {partition}",
-                    last_consumed_offset + 1,
-                    fetch.high_watermark
-                ));
+        if was_empty && !reached_end && last_consumed_offset < end_offset - 1 {
+            // PollFetches can return a non-failed fetch with zero records. Keep
+            // polling until the expected end offset or cancellation, matching
+            // the upstream consume loop.
+            tokio::select! {
+                _ = tokio::task::yield_now() => {}
+                _ = wait_for_cancel(ctx) => return Err("context canceled".into()),
             }
-            if empty_polls_since.elapsed() > Duration::from_secs(5) {
-                return Err(format!(
-                    "OffsetOutOfRange: requested offset {} is past the end of the log for partition {partition}",
-                    last_consumed_offset + 1
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
     if first_rec_offset == -1 {

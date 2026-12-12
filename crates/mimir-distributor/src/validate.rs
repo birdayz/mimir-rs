@@ -67,6 +67,26 @@ pub const CREATION_GRACE_PERIOD_FLAG: &str = "validation.create-grace-period";
 pub const PAST_GRACE_PERIOD_FLAG: &str = "validation.past-grace-period";
 pub const OUT_OF_ORDER_TIME_WINDOW_FLAG: &str = "ingester.out-of-order-time-window";
 
+/// Value of the configured group label on the first series of the request.
+///
+/// Ported from validation.GroupLabel in pkg/util/validation/separate_metrics.go.
+pub fn metrics_group_label(limits: &Overrides, user_id: &str, req: &cortexpb::WriteRequest) -> String {
+    let label_name = limits.for_tenant(user_id).separate_metrics_group_label.clone();
+    if label_name.is_empty() {
+        return String::new();
+    }
+    let Some(series) = req.timeseries.first() else {
+        return String::new();
+    };
+    series
+        .labels
+        .iter()
+        .find(|label| label.name_str().ok() == Some(label_name.as_str()))
+        .and_then(|label| label.value_str().ok())
+        .unwrap_or_default()
+        .to_string()
+}
+
 macro_rules! limit_message {
     ($msg:expr, $id:expr, $flag:expr) => {
         concat!(

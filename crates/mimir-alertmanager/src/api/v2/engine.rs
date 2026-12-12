@@ -181,9 +181,11 @@ impl Engine for AlertmanagerEngine {
             out.push(a);
         }
         self.alerts
-            .put(out)
+            .put(out.clone())
             .await
-            .map_err(|e| ApiError::Internal(e.to_string()))
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        self.dispatcher.process(out);
+        Ok(())
     }
     async fn alert_groups(&self, filter: AlertQuery) -> Result<Vec<AlertGroup>> {
         let groups = self.dispatcher.groups_filtered(|_, _| true);

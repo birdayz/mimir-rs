@@ -13,12 +13,6 @@ use prost::Message;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GoDuration(pub i64);
 
-/// A `google.protobuf.Timestamp` whose Rust representation is Unix nanoseconds.
-///
-/// The Go counterpart is `time.Time` with `gogoproto.stdtime`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GoTimestamp(pub i64);
-
 impl Message for GoDuration {
     fn encode_raw(&self, buf: &mut impl bytes::BufMut) {
         let d = self.0;
@@ -73,10 +67,78 @@ impl Message for GoDuration {
     }
 }
 
+/// Unix nanoseconds for Go's zero `time.Time` (year 1, UTC).
+pub const GO_ZERO_UNIX_NANOS: i128 = -62_135_596_800_i128 * 1_000_000_000;
+
+/// A `google.protobuf.Timestamp` whose Rust representation is Unix nanoseconds.
+///
+/// The Go counterpart is `time.Time` with `gogoproto.stdtime`. The i128
+/// representation covers every protobuf-valid timestamp, including Go's year-1
+/// zero time, which does not fit in an i64 nanosecond count. `go_zero` keeps
+/// Go's zero `time.Time` distinct from an explicitly set Unix-epoch instant so
+/// required stdtime fields marshal like gogo/protobuf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GoTimestamp {
+    pub nanos_since_unix_epoch: i128,
+    pub go_zero: bool,
+}
+
+impl GoTimestamp {
+    pub const GO_ZERO: Self = Self {
+        nanos_since_unix_epoch: GO_ZERO_UNIX_NANOS,
+        go_zero: true,
+    };
+    pub const UNIX_EPOCH: Self = Self {
+        nanos_since_unix_epoch: 0,
+        go_zero: false,
+    };
+
+    pub fn from_unix_seconds(seconds: i64, nanos: i32) -> Self {
+        Self {
+            nanos_since_unix_epoch: i128::from(seconds) * 1_000_000_000 + i128::from(nanos),
+            go_zero: false,
+        }
+    }
+
+    pub fn seconds(&self) -> i64 {
+        let seconds = self.nanos_since_unix_epoch.div_euclid(1_000_000_000);
+        if seconds > i128::from(i64::MAX) {
+            i64::MAX
+        } else if seconds < i128::from(i64::MIN) {
+            i64::MIN
+        } else {
+            seconds as i64
+        }
+    }
+
+    pub fn nanos(&self) -> i32 {
+        self.nanos_since_unix_epoch.rem_euclid(1_000_000_000) as i32
+    }
+
+    pub fn is_go_zero(&self) -> bool {
+        self.go_zero
+    }
+}
+
+impl From<i128> for GoTimestamp {
+    fn from(nanos: i128) -> Self {
+        Self {
+            nanos_since_unix_epoch: nanos,
+            go_zero: false,
+        }
+    }
+}
+
+impl Default for GoTimestamp {
+    fn default() -> Self {
+        Self::GO_ZERO
+    }
+}
+
 impl Message for GoTimestamp {
     fn encode_raw(&self, buf: &mut impl bytes::BufMut) {
-        let secs = self.0.div_euclid(1_000_000_000);
-        let nanos = self.0.rem_euclid(1_000_000_000) as i32;
+        let secs = self.seconds();
+        let nanos = self.nanos();
         if secs != 0 {
             prost::encoding::int64::encode(1, &secs, buf);
         }
@@ -92,23 +154,21 @@ impl Message for GoTimestamp {
         buf: &mut impl bytes::Buf,
         ctx: prost::encoding::DecodeContext,
     ) -> Result<(), prost::DecodeError> {
-        let mut seconds = self.0.div_euclid(1_000_000_000);
-        let mut nanos = self.0.rem_euclid(1_000_000_000) as i32;
+        let mut seconds = self.seconds();
+        let mut nanos = self.nanos();
         match tag {
             1 => prost::encoding::int64::merge(wire_type, &mut seconds, buf, ctx)?,
             2 => prost::encoding::int32::merge(wire_type, &mut nanos, buf, ctx)?,
             _ => prost::encoding::skip_field(wire_type, tag, buf, ctx)?,
         }
-        self.0 = seconds
-            .checked_mul(1_000_000_000)
-            .and_then(|v| v.checked_add(i64::from(nanos)))
-            .ok_or_else(|| prost::DecodeError::new("timestamp out of range"))?;
+        self.nanos_since_unix_epoch = i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
+        self.go_zero = false;
         Ok(())
     }
 
     fn encoded_len(&self) -> usize {
-        let secs = self.0.div_euclid(1_000_000_000);
-        let nanos = self.0.rem_euclid(1_000_000_000) as i32;
+        let secs = self.seconds();
+        let nanos = self.nanos();
         (if secs != 0 {
             prost::encoding::int64::encoded_len(1, &secs)
         } else {
@@ -121,7 +181,7 @@ impl Message for GoTimestamp {
     }
 
     fn clear(&mut self) {
-        self.0 = 0;
+        *self = Self::GO_ZERO;
     }
 }
 
@@ -139,9 +199,15 @@ pub fn duration_to_nanos(d: &prost_types::Duration) -> Option<i64> {
 }
 
 pub fn timestamp_from_unix_nanos(t: i64) -> prost_types::Timestamp {
-    prost_types::Timestamp {
-        seconds: t.div_euclid(1_000_000_000),
-        nanos: t.rem_euclid(1_000_000_000) as i32,
+    GoTimestamp::from(i128::from(t)).as_prost_timestamp()
+}
+
+impl GoTimestamp {
+    pub fn as_prost_timestamp(&self) -> prost_types::Timestamp {
+        prost_types::Timestamp {
+            seconds: self.seconds(),
+            nanos: self.nanos(),
+        }
     }
 }
 
@@ -149,4 +215,40 @@ pub fn timestamp_to_unix_nanos(t: &prost_types::Timestamp) -> Option<i64> {
     t.seconds
         .checked_mul(1_000_000_000)
         .and_then(|v| v.checked_add(i64::from(t.nanos)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn go_zero_timestamp_roundtrips_year_one() {
+        let zero = GoTimestamp::default();
+        assert_eq!(zero.seconds(), -62_135_596_800);
+        assert_eq!(zero.nanos(), 0);
+        let mut buf = Vec::new();
+        zero.encode(&mut buf).unwrap();
+        assert_eq!(
+            buf,
+            vec![0x08, 0x80, 0x92, 0xb8, 0xc3, 0x98, 0xfe, 0xff, 0xff, 0xff, 0x01]
+        );
+        let decoded = GoTimestamp::decode(buf.as_slice()).unwrap();
+        assert_eq!(decoded.seconds(), -62_135_596_800);
+        assert_eq!(decoded.nanos(), 0);
+        assert!(!decoded.go_zero);
+        assert_eq!(
+            GoTimestamp::from_unix_seconds(-62_135_596_800, 0),
+            GoTimestamp::from_unix_seconds(-62_135_596_800, 0)
+        );
+        assert_eq!(GoTimestamp::default(), GoTimestamp::GO_ZERO);
+        assert_eq!(GoTimestamp::from_unix_seconds(0, 0).seconds(), 0);
+    }
+
+    #[test]
+    fn resolved_at_unset_uses_go_zero_time() {
+        let alert = crate::rulerpb::AlertStateDesc::default();
+        assert_eq!(alert.resolved_at, GoTimestamp::GO_ZERO);
+        assert_eq!(alert.resolved_at.seconds(), -62_135_596_800);
+        assert_eq!(alert.resolved_at.nanos(), 0);
+    }
 }

@@ -249,10 +249,7 @@ impl From<tonic::Status> for QueryError {
 pub const ERR_RESPONSE_TOO_LARGE: &str = "response too large";
 pub const ERR_STREAM_CLOSED: &str = "stream closed";
 
-fn query_is_limit_error(err: &(dyn std::error::Error + '_)) -> bool {
-    // SAFETY: TerminalErrorFn is invoked with the 'static error stored in the
-    // replication set; only the borrow is shorter.
-    let err: &(dyn std::error::Error + 'static) = unsafe { std::mem::transmute(err) };
+fn query_is_limit_error(err: &(dyn std::error::Error + 'static)) -> bool {
     let Some(q) = err.downcast_ref::<QueryError>() else {
         return false;
     };

@@ -13,25 +13,6 @@ use mimir_proto::cortexpb::WriteRequest;
 
 const ARTIFICIAL_DELAY_JITTER: f64 = 0.10;
 
-// Mirrors pkg/util.DurationWithJitter, which the Rust distributor does not
-// expose yet. The upstream test asserts within this jitter bound.
-fn duration_with_jitter(input: Duration, variance_perc: f64) -> Duration {
-    if variance_perc <= 0.0 {
-        return input;
-    }
-    let variance = (input.as_nanos() as f64 * variance_perc) as i64;
-    if variance <= 0 {
-        return input;
-    }
-    let span = (variance as u64).saturating_mul(2);
-    if span == 0 {
-        return input;
-    }
-    let jitter = (rand::random::<u64>() % span) as i64 - variance;
-    let out_ns = input.as_nanos() as i128 + jitter as i128;
-    Duration::from_nanos(out_ns.max(0) as u64)
-}
-
 #[derive(Debug)]
 struct MockTimeSource {
     current_time: Mutex<SystemTime>,
@@ -84,10 +65,10 @@ fn distributor_with_delay(user_id: &str, delay: Duration) -> Distributor {
     distributor
 }
 
-// Rust has no upstream-equivalent middleware method on Distributor yet, so the
-// test drives a local port of outerMaybeDelayMiddleware using its now/sleep
-// fields. tenant_id models tenant.TenantID(ctx): None is the extraction error.
-fn outer_maybe_delay_middleware(
+// Test drives a local port of outerMaybeDelayMiddleware using the distributor's
+// async sleep seam. tenant_id models tenant.TenantID(ctx): None is the
+// extraction error.
+async fn outer_maybe_delay_middleware(
     distributor: &Distributor,
     tenant_id: Option<&str>,
     next: impl FnOnce(&mut Request) -> Result<(), PushError>,
@@ -113,17 +94,20 @@ fn outer_maybe_delay_middleware(
         .unwrap_or(Duration::ZERO);
     let remaining = Duration::from_nanos(configured_nanos as u64).saturating_sub(elapsed);
     if remaining > Duration::ZERO {
-        let delay = duration_with_jitter(remaining, ARTIFICIAL_DELAY_JITTER);
+        let delay = mimir_distributor::distributor::duration_with_jitter(
+            remaining,
+            ARTIFICIAL_DELAY_JITTER,
+        );
         req.artificial_delay = Some(delay);
-        (distributor.sleep)(delay);
+        (distributor.async_sleep)(delay).await;
     } else {
         req.artificial_delay = Some(Duration::ZERO);
     }
     result
 }
 
-#[test]
-fn test_outer_maybe_delay_middleware() {
+#[tokio::test]
+async fn test_outer_maybe_delay_middleware() {
     let tests = [
         (
             "No delay configured",
@@ -164,11 +148,12 @@ fn test_outer_maybe_delay_middleware() {
         }
         {
             let time_source = Arc::clone(&time_source);
-            distributor.sleep = Arc::new(move |d| time_source.sleep(d));
+            distributor.async_sleep = Arc::new(move |d| {
+                let time_source = Arc::clone(&time_source);
+                Box::pin(async move { time_source.sleep(d) })
+            });
         }
 
-        // The fake push advances mocked time so the middleware sees a request
-        // that took push_duration without sleeping in the test.
         let push = |_: &mut Request| -> Result<(), PushError> {
             time_source.add(push_duration);
             Ok(())
@@ -180,10 +165,9 @@ fn test_outer_maybe_delay_middleware() {
         };
         let mut req = Request::new_parsed(WriteRequest::default(), 0);
         outer_maybe_delay_middleware(&distributor, tenant_id, push, &mut req)
+            .await
             .expect("push succeeds");
 
-        // DurationWithJitter(delay, 0.10) is not deterministic, so check it is
-        // within 10% of the expected value.
         let difference = time_source.slept().abs_diff(expected_sleep);
         assert!(
             difference <= expected_sleep / 10,

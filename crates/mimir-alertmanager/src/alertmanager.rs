@@ -53,6 +53,7 @@ impl Config {
 
 pub struct Alertmanager {
     pub config: Arc<Config>,
+    pub external_url: String,
     pub marker: Arc<Marker>,
     pub alerts: Arc<MemAlerts>,
     pub silences: Arc<Silences>,
@@ -60,6 +61,7 @@ pub struct Alertmanager {
     pub dispatcher: parking_lot::RwLock<Option<Arc<Dispatcher>>>,
     pub inhibitor: parking_lot::RwLock<Option<Arc<Inhibitor>>>,
     pub api_engine: parking_lot::RwLock<Option<Arc<AlertmanagerEngine>>>,
+    pub dispatch_worker: parking_lot::RwLock<Option<Arc<crate::dispatch::DispatchWorker>>>,
     stop_mu: parking_lot::Mutex<()>,
     stopped: AtomicBool,
 }
@@ -83,6 +85,7 @@ impl Alertmanager {
         let silencer = Arc::new(Silencer::new(silences.clone()));
         Self {
             config: Arc::new(config),
+            external_url: String::new(),
             marker: Arc::new(Marker::new()),
             alerts,
             silences,
@@ -90,6 +93,7 @@ impl Alertmanager {
             dispatcher: parking_lot::RwLock::new(None),
             inhibitor: parking_lot::RwLock::new(None),
             api_engine: parking_lot::RwLock::new(None),
+            dispatch_worker: parking_lot::RwLock::new(None),
             stop_mu: parking_lot::Mutex::new(()),
             stopped: AtomicBool::new(false),
         }
@@ -118,15 +122,51 @@ impl Alertmanager {
         engine.inhibitor = Some(inhibitor.clone());
         let engine = Arc::new(engine);
 
-        let _guard = self.stop_mu.lock();
-        if self.stopped.load(Ordering::SeqCst) {
-            return Ok(());
+        let templates = self.load_templates()?;
+        let integrations = conf
+            .receivers
+            .iter()
+            .map(|r| (r.name.clone(), crate::notify::build_integrations(r)))
+            .collect();
+        let worker = Arc::new(crate::dispatch::DispatchWorker::new(
+            dispatcher.clone(),
+            self.alerts.clone(),
+            integrations,
+            templates,
+            self.external_url.clone(),
+            self.marker.clone(),
+            silencer.clone(),
+            inhibitor.clone(),
+            conf.intervener(),
+        ));
+        worker.start();
+
+        let old_worker = {
+            let _guard = self.stop_mu.lock();
+            if self.stopped.load(Ordering::SeqCst) {
+                worker.stop();
+                return Ok(());
+            }
+            *self.dispatcher.write() = Some(dispatcher);
+            *self.inhibitor.write() = Some(inhibitor);
+            *self.api_engine.write() = Some(engine);
+            (*self.dispatch_worker.write()).replace(worker)
+        };
+        if let Some(old) = old_worker {
+            old.stop();
         }
-        *self.dispatcher.write() = Some(dispatcher);
-        *self.inhibitor.write() = Some(inhibitor);
-        *self.api_engine.write() = Some(engine);
         let _ = raw_cfg;
         Ok(())
+    }
+
+    fn load_templates(&self) -> Result<crate::template::Template, String> {
+        let mut template =
+            crate::template::Template::new(&self.config.user).map_err(|e| e.to_string())?;
+        for body in self.config.templates.values() {
+            template.parse(body).map_err(|e| e.to_string())?;
+        }
+        template.external_url = self.external_url.clone();
+        Ok(template)
     }
 
     pub fn stop(&self) {
@@ -137,10 +177,16 @@ impl Alertmanager {
         if let Some(dispatcher) = self.dispatcher.read().clone() {
             dispatcher.stop();
         }
+        if let Some(worker) = self.dispatch_worker.read().clone() {
+            worker.stop();
+        }
     }
 
     pub fn stop_and_wait(&self) {
         self.stop();
+        if let Some(worker) = self.dispatch_worker.read().clone() {
+            worker.wait_stopped();
+        }
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -318,6 +364,74 @@ mod runtime_tests {
             silence: Some(silence),
         }
         .encoded_len()
+    }
+
+    #[tokio::test]
+    async fn webhook_dispatch_end_to_end_renders_template() {
+        use tokio::sync::mpsc;
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<(String, serde_json::Value)>();
+        let app = axum::Router::new().route(
+            "/:receiver/:alertname",
+            axum::routing::post(
+                move |axum::extract::Path((receiver, alertname)): axum::extract::Path<(
+                    String,
+                    String,
+                )>,
+                      body: axum::body::Bytes| {
+                    let tx = tx.clone();
+                    async move {
+                        let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                        let _ = tx.send((format!("/{receiver}/{alertname}"), json));
+                        axum::http::StatusCode::OK
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let raw = format!(
+            "route:\n  receiver: web\n  group_by: [alertname]\n  group_wait: 10ms\n  group_interval: 20ms\nreceivers:\n- name: web\n  webhook_configs:\n  - url: 'http://{addr}/{{{{ .Receiver }}}}/{{{{ .GroupLabels.alertname }}}}'\n"
+        );
+        let config = AmConfig::load(&raw).unwrap();
+        let mut am = Alertmanager::new(Config {
+            user: "tenant-a".into(),
+            raw_config: raw,
+            config: config.clone(),
+            templates: Default::default(),
+        });
+        am.external_url = "http://alertmanager.example".into();
+        am.apply_config(&config, "").unwrap();
+        let engine = am.api_engine().unwrap();
+        let response = router(engine)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/alerts")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"[{"labels":{"alertname":"E2E","severity":"critical"},"annotations":{"summary":"rendered"}}]"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let (path, payload) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(path, "/web/E2E");
+        assert_eq!(payload["receiver"], "web");
+        assert_eq!(payload["groupLabels"]["alertname"], "E2E");
+        assert_eq!(payload["commonAnnotations"]["summary"], "rendered");
+        assert!(payload["groupKey"].as_str().is_some_and(|k| !k.is_empty()));
+        am.stop();
     }
 
     // Upstream: pkg/alertmanager/alertmanager_test.go::TestSilenceLimits

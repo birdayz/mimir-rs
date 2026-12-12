@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::config::BlockBuilderConfig;
 use mimir_config::{BlocksStorageConfig, Overrides};
 use mimir_proto::cortexpb::{self, Histogram as ProtoHistogram};
+use mimir_proto::zerocopy::{BorrowedHistogramView, BorrowedWriteRequest};
 use mimir_storage::shipper::{
     BlockMeta as ShipperBlockMeta, SourceType, ThanosMeta as ShipperThanosMeta,
 };
@@ -190,6 +191,87 @@ fn histogram_from_proto(h: &ProtoHistogram) -> (bool, Option<Histogram>, Option<
                 positive_buckets: h.positive_deltas.clone(),
                 negative_buckets: h.negative_deltas.clone(),
                 custom_values: h.custom_values.clone(),
+            }),
+            None,
+        )
+    }
+}
+
+fn histogram_from_borrowed(
+    h: &BorrowedHistogramView<'_>,
+) -> (bool, Option<Histogram>, Option<FloatHistogram>) {
+    let is_float = matches!(h.count(), Some(cortexpb::histogram::Count::CountFloat(_)));
+    let hint = u8::try_from(h.reset_hint())
+        .map(CounterResetHint::from_u8)
+        .unwrap_or(CounterResetHint::UnknownCounterReset);
+    let pos_spans: Vec<HistogramSpan> = h
+        .positive_spans()
+        .iter()
+        .map(|s| HistogramSpan {
+            offset: s.offset,
+            length: s.length,
+        })
+        .collect();
+    let neg_spans: Vec<HistogramSpan> = h
+        .negative_spans()
+        .iter()
+        .map(|s| HistogramSpan {
+            offset: s.offset,
+            length: s.length,
+        })
+        .collect();
+    if is_float {
+        let count = match h.count() {
+            Some(cortexpb::histogram::Count::CountFloat(v)) => v,
+            Some(cortexpb::histogram::Count::CountInt(v)) => v as f64,
+            None => 0.0,
+        };
+        let zero_count = match h.zero_count() {
+            Some(cortexpb::histogram::ZeroCount::ZeroCountFloat(v)) => v,
+            Some(cortexpb::histogram::ZeroCount::ZeroCountInt(_)) | None => 0.0,
+        };
+        (
+            true,
+            None,
+            Some(FloatHistogram {
+                counter_reset_hint: hint,
+                schema: h.schema(),
+                zero_threshold: h.zero_threshold(),
+                zero_count,
+                count,
+                sum: h.sum(),
+                positive_spans: pos_spans,
+                negative_spans: neg_spans,
+                positive_buckets: h.positive_counts().to_vec(),
+                negative_buckets: h.negative_counts().to_vec(),
+                custom_values: h.custom_values().to_vec(),
+            }),
+        )
+    } else {
+        let count = match h.count() {
+            Some(cortexpb::histogram::Count::CountInt(v)) => v,
+            Some(cortexpb::histogram::Count::CountFloat(v)) => v as u64,
+            None => 0,
+        };
+        let zero_count = match h.zero_count() {
+            Some(cortexpb::histogram::ZeroCount::ZeroCountInt(v)) => v,
+            Some(cortexpb::histogram::ZeroCount::ZeroCountFloat(v)) => v as u64,
+            None => 0,
+        };
+        (
+            false,
+            Some(Histogram {
+                counter_reset_hint: hint,
+                schema: h.schema(),
+                zero_threshold: h.zero_threshold(),
+                zero_count,
+                count,
+                sum: h.sum(),
+                positive_spans: pos_spans,
+                negative_spans: neg_spans,
+                positive_buckets: h.positive_deltas().to_vec(),
+                negative_buckets: h.negative_deltas().to_vec(),
+                custom_values: h.custom_values().to_vec(),
             }),
             None,
         )
@@ -451,6 +533,178 @@ impl TsdbBuilder {
                     )
                 } else {
                     app.append_histogram(series_ref, &pairs, 0, h.timestamp, ih.unwrap_or_default())
+                };
+                match append_res {
+                    Ok(r) => series_ref = Some(r),
+                    Err(err) => {
+                        if !is_soft_error(&err) {
+                            result = Err(format!(
+                                "failed to process record for tenant {tenant_id}: {err}"
+                            ));
+                            break;
+                        }
+                        discarded_samples += 1;
+                    }
+                }
+            }
+            if result.is_err() {
+                break;
+            }
+        }
+
+        if discarded_samples > 0 {
+            self.metrics
+                .process_samples_discarded
+                .with_label_values(&[&self.partition_id.to_string()])
+                .inc_by(discarded_samples as f64);
+        }
+
+        if result.is_err() {
+            let _ = app.rollback();
+            return result;
+        }
+        app.commit().map_err(|e| e.to_string())
+    }
+
+    /// Zero-copy variant of `push_to_storage_and_release_request` for Kafka ingestion.
+    ///
+    /// The decoded request borrows the record payload in `WriteRequestScratch`, so appending
+    /// directly from it avoids materializing an owned copy of every sample and histogram.
+    pub fn push_borrowed_to_storage(
+        &self,
+        tenant_id: &str,
+        req: &BorrowedWriteRequest<'_, '_>,
+    ) -> Result<(), String> {
+        if req.timeseries_len() == 0 {
+            return Ok(());
+        }
+        let tenant = TsdbTenant {
+            partition_id: self.partition_id,
+            tenant_id: tenant_id.to_string(),
+        };
+        let db = self.get_or_create_tsdb(tenant)?;
+        let mut app = db.db.appender();
+        let native_histograms_enabled = self.limits.native_histograms_ingestion_enabled(tenant_id);
+        let mut discarded_samples = 0i64;
+        let mut result: Result<(), String> = Ok(());
+
+        for ts in req.timeseries() {
+            let mut labels: Vec<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> =
+                match ts.labels_str() {
+                    Some(iter) => iter
+                        .map(|(name, value)| {
+                            (
+                                std::borrow::Cow::Borrowed(name),
+                                std::borrow::Cow::Borrowed(value),
+                            )
+                        })
+                        .collect(),
+                    None => ts
+                        .labels()
+                        .map(|label| {
+                            (
+                                String::from_utf8_lossy(label.name),
+                                String::from_utf8_lossy(label.value),
+                            )
+                        })
+                        .collect(),
+                };
+            labels.sort_by(|a, b| a.0.cmp(&b.0));
+            let pairs: Vec<(&str, &str)> = labels
+                .iter()
+                .map(|(name, value)| (name.as_ref(), value.as_ref()))
+                .collect();
+            let created_timestamp = ts.created_timestamp();
+            let first_histogram_timestamp = ts.histograms().next().map(|h| h.timestamp());
+            let has_histograms = first_histogram_timestamp.is_some();
+            let mut series_ref: Option<u64> = None;
+            let mut ingest_created_timestamp = created_timestamp > 0;
+
+            for s in ts.samples() {
+                if ingest_created_timestamp
+                    && created_timestamp < s.timestamp_ms
+                    && (!native_histograms_enabled
+                        || !has_histograms
+                        || first_histogram_timestamp.is_some_and(|ts| ts >= s.timestamp_ms))
+                {
+                    match app.append_float_reject_ooo(series_ref, &pairs, created_timestamp, 0.0) {
+                        Ok(r) => series_ref = Some(r),
+                        Err(err) => {
+                            let msg = err.to_string();
+                            if !msg.contains("duplicate sample") && !msg.contains("out of order") {
+                                warn!(%msg, "failed to store zero float sample for created timestamp");
+                                discarded_samples += 1;
+                            }
+                        }
+                    }
+                    ingest_created_timestamp = false;
+                }
+                match app.append_float_with_st(series_ref, &pairs, 0, s.timestamp_ms, s.value) {
+                    Ok(r) => series_ref = Some(r),
+                    Err(err) => {
+                        if !is_soft_error(&err) {
+                            result = Err(format!(
+                                "failed to process record for tenant {tenant_id}: {err}"
+                            ));
+                            break;
+                        }
+                        discarded_samples += 1;
+                    }
+                }
+            }
+            if result.is_err() {
+                break;
+            }
+            if !native_histograms_enabled {
+                continue;
+            }
+            for h in ts.histograms() {
+                let (is_float, ih, fh) = histogram_from_borrowed(&h);
+                if ingest_created_timestamp && created_timestamp < h.timestamp() {
+                    let (zih, zfh) = zero_histogram_for(&ih, &fh);
+                    let append_res = if is_float {
+                        app.append_float_histogram_reject_ooo(
+                            series_ref,
+                            &pairs,
+                            created_timestamp,
+                            zfh.unwrap_or_default(),
+                        )
+                    } else {
+                        app.append_histogram_reject_ooo(
+                            series_ref,
+                            &pairs,
+                            created_timestamp,
+                            zih.unwrap_or_default(),
+                        )
+                    };
+                    match append_res {
+                        Ok(r) => series_ref = Some(r),
+                        Err(err) => {
+                            let msg = err.to_string();
+                            if !msg.contains("duplicate sample") && !msg.contains("out of order") {
+                                warn!(%msg, "failed to store zero histogram sample for created timestamp");
+                                discarded_samples += 1;
+                            }
+                        }
+                    }
+                    ingest_created_timestamp = false;
+                }
+                let append_res = if is_float {
+                    app.append_float_histogram(
+                        series_ref,
+                        &pairs,
+                        0,
+                        h.timestamp(),
+                        fh.unwrap_or_default(),
+                    )
+                } else {
+                    app.append_histogram(
+                        series_ref,
+                        &pairs,
+                        0,
+                        h.timestamp(),
+                        ih.unwrap_or_default(),
+                    )
                 };
                 match append_res {
                     Ok(r) => series_ref = Some(r),

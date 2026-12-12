@@ -3,6 +3,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::OnceLock;
 
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -29,7 +30,10 @@ pub fn go_mimir_bin() -> PathBuf {
 
 /// Returns the path to `target/release/mimir`.
 pub fn rust_mimir_release_bin() -> PathBuf {
-    workspace_root().join("target").join("release").join("mimir")
+    workspace_root()
+        .join("target")
+        .join("release")
+        .join("mimir")
 }
 
 /// Ensures `target/release/mimir` exists, building it if missing.
@@ -51,21 +55,31 @@ pub fn ensure_rust_mimir_release_built() -> Result<PathBuf> {
 
 /// Ensures `target/go-oracle` (and `target/go-mimir`) exist, running `scripts/build-go-oracle.sh` if missing.
 pub fn ensure_go_oracle_built() -> Result<PathBuf> {
-    let oracle = go_oracle_bin();
-    let mimir = go_mimir_bin();
-    if oracle.exists() && mimir.exists() {
-        return Ok(oracle);
-    }
+    static BUILT: OnceLock<std::result::Result<PathBuf, String>> = OnceLock::new();
+    match BUILT.get_or_init(|| {
+        let oracle = go_oracle_bin();
+        let mimir = go_mimir_bin();
+        if oracle.exists() && mimir.exists() {
+            return Ok(oracle);
+        }
 
-    let script = workspace_root().join("scripts").join("build-go-oracle.sh");
-    let status = Command::new(&script)
-        .current_dir(workspace_root())
-        .status()
-        .with_context(|| format!("failed to execute {}", script.display()))?;
-    if !status.success() {
-        bail!("{} exited with status {}", script.display(), status);
+        let script = workspace_root().join("scripts").join("build-go-oracle.sh");
+        let status = Command::new(&script)
+            .current_dir(workspace_root())
+            .status()
+            .map_err(|err| format!("failed to execute {}: {err}", script.display()))?;
+        if !status.success() {
+            return Err(format!(
+                "{} exited with status {}",
+                script.display(),
+                status
+            ));
+        }
+        Ok(oracle)
+    }) {
+        Ok(oracle) => Ok(oracle.clone()),
+        Err(err) => bail!("{err}"),
     }
-    Ok(oracle)
 }
 
 /// Invokes `target/go-oracle <subcommand>` with JSON on stdin and deserializes JSON from stdout.
@@ -444,8 +458,7 @@ impl SpawnedKfakeBroker {
         if let (Some(port), Some(obj)) = (port, value.as_object_mut()) {
             obj.insert("port".to_string(), serde_json::Value::from(port));
         }
-        let mut payload =
-            serde_json::to_vec(&value).context("serialize kfake-broker request")?;
+        let mut payload = serde_json::to_vec(&value).context("serialize kfake-broker request")?;
         payload.push(b'\n');
 
         let mut child = Command::new(&bin)

@@ -176,8 +176,13 @@ struct CaptureConsumer {
     err: Option<String>,
 }
 
+#[async_trait::async_trait]
 impl RecordConsumer for CaptureConsumer {
-    fn consume(&self, records: Vec<FetchedRecord>) -> Result<(), String> {
+    async fn consume(
+        &self,
+        records: Vec<FetchedRecord>,
+        _ctx: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), String> {
         if let Some(err) = &self.err {
             return Err(err.clone());
         }
@@ -187,15 +192,16 @@ impl RecordConsumer for CaptureConsumer {
 }
 
 // Upstream: pkg/blockbuilder/multi_cluster_merge_test.go::TestRecordBatcher
-#[test]
-fn test_record_batcher() {
+#[tokio::test]
+async fn test_record_batcher() {
+    let (_cancel_tx, ctx) = tokio::sync::watch::channel(false);
     let c = CaptureConsumer::default();
     let mut b = RecordBatcher::new(c.clone(), 2);
-    assert!(!b.add(rec(0, 10)).unwrap());
-    assert!(b.add(rec(1, 20)).unwrap());
-    assert!(!b.add(rec(2, 30)).unwrap());
-    b.flush().unwrap();
-    let batches = c.batches.lock();
+    assert!(!b.add(&ctx, rec(0, 10)).await.unwrap());
+    assert!(b.add(&ctx, rec(1, 20)).await.unwrap());
+    assert!(!b.add(&ctx, rec(2, 30)).await.unwrap());
+    b.flush(&ctx).await.unwrap();
+    let batches = c.batches.lock().clone();
     assert_eq!(batches.len(), 2);
     assert_eq!(batches[0].len(), 2);
     assert_eq!(batches[1].len(), 1);
@@ -203,7 +209,7 @@ fn test_record_batcher() {
 
     let c = CaptureConsumer::default();
     let mut b = RecordBatcher::new(c.clone(), 2);
-    b.flush().unwrap();
+    b.flush(&ctx).await.unwrap();
     assert!(c.batches.lock().is_empty());
 
     let c = CaptureConsumer {
@@ -211,26 +217,70 @@ fn test_record_batcher() {
         ..Default::default()
     };
     let mut b = RecordBatcher::new(c, 1);
-    assert_eq!(b.add(rec(0, 10)).unwrap_err(), "consume failed");
+    assert_eq!(b.add(&ctx, rec(0, 10)).await.unwrap_err(), "consume failed");
 }
 
 // Upstream: pkg/blockbuilder/multi_cluster_merge_test.go::TestRecordChannelConsumer
-#[test]
-fn test_record_channel_consumer() {
+#[tokio::test]
+async fn test_record_channel_consumer() {
+    let (_cancel_tx, ctx) = tokio::sync::watch::channel(false);
     let (tx, mut rx) = mpsc::channel(2);
     let c = RecordChannelConsumer { records: tx };
-    c.consume(vec![rec(0, 10), rec(1, 20)]).unwrap();
+    c.consume(vec![rec(0, 10), rec(1, 20)], &ctx).await.unwrap();
     let mut got = Vec::new();
     while let Ok(r) = rx.try_recv() {
         got.push(r.offset);
     }
     assert_eq!(got, vec![0, 1]);
 
+    // A full channel must wait, not masquerade as cancellation.
+    let (tx, mut rx) = mpsc::channel(1);
+    let c = RecordChannelConsumer { records: tx };
+    c.consume(vec![rec(0, 10)], &ctx).await.unwrap();
+    let consumer = c.clone();
+    let ctx2 = ctx.clone();
+    let producer =
+        tokio::spawn(async move { consumer.consume(vec![rec(1, 20), rec(2, 30)], &ctx2).await });
+    assert_eq!(rx.recv().await.unwrap().offset, 0);
+    assert_eq!(rx.recv().await.unwrap().offset, 1);
+    assert_eq!(rx.recv().await.unwrap().offset, 2);
+    producer.await.unwrap().unwrap();
+
     let (tx, _rx) = mpsc::channel(1);
     let c = RecordChannelConsumer { records: tx };
-    assert!(c.consume(vec![rec(0, 10)]).is_ok());
-    let err = c.consume(vec![rec(1, 20), rec(2, 30)]).unwrap_err();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    cancel_tx.send(true).unwrap();
+    let err = c
+        .consume(vec![rec(0, 10), rec(1, 20)], &cancel_rx)
+        .await
+        .unwrap_err();
     assert!(err.contains("context canceled"));
+}
+
+// Regression: a producer faster than a slow consumer must block on the full channel
+// rather than report spurious cancellation (mergeSourceBufferSize is 1000 upstream).
+#[tokio::test]
+async fn test_record_channel_consumer_slow_consumer_no_spurious_cancel() {
+    let (tx, mut rx) = mpsc::channel(1000);
+    let c = RecordChannelConsumer { records: tx };
+    let (_cancel_tx, ctx) = tokio::sync::watch::channel(false);
+    let consumer = c.clone();
+    let producer_ctx = ctx.clone();
+    let producer = tokio::spawn(async move {
+        let records = (0..5000)
+            .map(|offset| rec(offset, offset))
+            .collect::<Vec<_>>();
+        consumer.consume(records, &producer_ctx).await
+    });
+    let mut received = Vec::new();
+    for _ in 0..5000 {
+        received.push(rx.recv().await.unwrap().offset);
+        tokio::time::sleep(Duration::from_micros(20)).await;
+    }
+    producer.await.unwrap().unwrap();
+    assert_eq!(received.len(), 5000);
+    assert_eq!(received[0], 0);
+    assert_eq!(received[4999], 4999);
 }
 
 #[test]

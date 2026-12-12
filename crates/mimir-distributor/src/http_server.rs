@@ -13,13 +13,17 @@ use axum::Router;
 use mimir_proto::cortexpb::WriteRequest;
 
 use crate::distributor::Distributor;
+use crate::errors::DistributorMaxWriteMessageSizeError;
 use crate::push::{PushLimits, PushMetrics, RetryConfig};
+
+pub const DEFAULT_MAX_REQUEST_SIZE: usize = 100 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct HttpPushHandler {
     pub distributor: Arc<Distributor>,
     pub metrics: Arc<PushMetrics>,
     pub retry: RetryConfig,
+    pub max_request_size: usize,
 }
 
 impl HttpPushHandler {
@@ -27,16 +31,15 @@ impl HttpPushHandler {
         let (parts, body) = req.into_parts();
         let body = match axum::body::to_bytes(body, usize::MAX).await {
             Ok(body) => body,
-            Err(err) => {
-                return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
-            }
+            Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
         };
         let user_id = mimir_common::tenant::extract_org_id_from_http_headers(&parts.headers)
             .unwrap_or_default();
-        let write_request = match decode_write_request(&parts.headers, &body) {
-            Ok(request) => request,
-            Err(response) => return *response,
-        };
+        let write_request =
+            match decode_write_request_with_limit(&parts.headers, &body, self.max_request_size) {
+                Ok(request) => request,
+                Err(response) => return *response,
+            };
         match self.distributor.push_request(&user_id, write_request).await {
             Ok(_stats) => {
                 let mut response = (StatusCode::OK, "").into_response();
@@ -63,21 +66,120 @@ impl HttpPushHandler {
     }
 }
 
+fn bad_request(message: impl Into<String>) -> Box<Response> {
+    Box::new((StatusCode::BAD_REQUEST, message.into()).into_response())
+}
+
 pub type DecodeWriteRequestResult = Result<WriteRequest, Box<Response>>;
 
-pub fn decode_write_request(headers: &HeaderMap, body: &[u8]) -> DecodeWriteRequestResult {
+pub fn is_remote_write_2(headers: &HeaderMap) -> Result<bool, String> {
     let content_type = headers
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
-    let is_rw2 = content_type.contains("2.0.0") || content_type.contains("protobuf");
+    if content_type.is_empty() {
+        return Ok(false);
+    }
+    let mut parts = content_type.split(';');
+    if parts.next() != Some("application/x-protobuf") {
+        return Ok(false);
+    }
+    for parameter in parts {
+        let pair: Vec<&str> = parameter.trim().split('=').collect();
+        if pair.len() != 2 {
+            return Err(format!(
+                "as per https://www.rfc-editor.org/rfc/rfc9110#parameter expected parameters to be key-values, got {} in {content_type} content-type",
+                parameter.trim()
+            ));
+        }
+        if pair[0] == "proto" {
+            return match pair[1] {
+                "prometheus.WriteRequest" => Ok(false),
+                "io.prometheus.write.v2.Request" => Ok(true),
+                _ => Err(format!(
+                    "got {content_type} content type; expected prometheus.WriteRequest or io.prometheus.write.v2.Request"
+                )),
+            };
+        }
+    }
+    Ok(false)
+}
+
+fn decode_snappy(body: &[u8], max_request_size: usize) -> Result<Vec<u8>, Box<Response>> {
+    if body.len() > max_request_size {
+        let err = DistributorMaxWriteMessageSizeError {
+            compressed: body.len(),
+            actual: 0,
+            limit: max_request_size,
+        };
+        return Err(Box::new(
+            (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        ));
+    }
+    let decoded_len = snap::raw::decompress_len(body)
+        .map_err(|err| bad_request(format!("getting snappy decoded length: {err}")))?;
+    if decoded_len > max_request_size {
+        return Err(Box::new(
+            (
+                StatusCode::BAD_REQUEST,
+                DistributorMaxWriteMessageSizeError {
+                    compressed: 0,
+                    actual: decoded_len,
+                    limit: max_request_size,
+                }
+                .to_string(),
+            )
+                .into_response(),
+        ));
+    }
+    let decoded = snap::raw::Decoder::new()
+        .decompress_vec(body)
+        .map_err(|err| bad_request(format!("decompress snappy: {err}")))?;
+    if decoded.len() > max_request_size {
+        return Err(Box::new(
+            (
+                StatusCode::BAD_REQUEST,
+                DistributorMaxWriteMessageSizeError {
+                    compressed: 0,
+                    actual: decoded.len(),
+                    limit: max_request_size,
+                }
+                .to_string(),
+            )
+                .into_response(),
+        ));
+    }
+    Ok(decoded)
+}
+
+pub fn decode_write_request(headers: &HeaderMap, body: &[u8]) -> DecodeWriteRequestResult {
+    decode_write_request_with_limit(headers, body, DEFAULT_MAX_REQUEST_SIZE)
+}
+
+pub fn decode_write_request_with_limit(
+    headers: &HeaderMap,
+    body: &[u8],
+    max_request_size: usize,
+) -> DecodeWriteRequestResult {
+    let is_rw2 = is_remote_write_2(headers).map_err(bad_request)?;
+    if let Some(encoding) = headers.get(axum::http::header::CONTENT_ENCODING) {
+        let encoding = encoding
+            .to_str()
+            .map_err(|_| bad_request("invalid Content-Encoding header"))?;
+        if !encoding.is_empty() && !encoding.eq_ignore_ascii_case("snappy") {
+            return Err(bad_request(format!(
+                "unsupported content encoding: {encoding}"
+            )));
+        }
+    }
+    let body = decode_snappy(body, max_request_size)?;
     let mut req = mimir_proto::timeseries::PreallocWriteRequest {
         unmarshal_from_rw2: is_rw2,
         ..Default::default()
     };
-    req.unmarshal(body)
+    req.unmarshal(&body)
         .map(|()| req.write_request)
-        .map_err(|err| Box::new((StatusCode::BAD_REQUEST, err.to_string()).into_response()))
+        .map_err(|err| bad_request(err.to_string()))
 }
 
 pub fn router(handler: HttpPushHandler) -> Router {

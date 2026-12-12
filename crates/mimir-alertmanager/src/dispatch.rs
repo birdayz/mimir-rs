@@ -47,6 +47,7 @@ pub struct Route {
     pub continue_matching: bool,
     pub routes: Vec<Route>,
     pub idx: usize,
+    pub key: String,
 }
 impl Route {
     pub fn new(config: &ConfigRoute) -> Self {
@@ -55,7 +56,7 @@ impl Route {
     }
     fn build(
         c: &ConfigRoute,
-        _parent: Option<usize>,
+        parent_key: Option<&str>,
         inherited: &RouteOpts,
         idx: &mut usize,
     ) -> Self {
@@ -96,9 +97,13 @@ impl Route {
                 matchers.0.push(m);
             }
         }
+        let my_key = match parent_key {
+            Some(parent) => format!("{parent}/{}", matchers_string(&matchers)),
+            None => matchers_string(&matchers),
+        };
         let mut routes = Vec::new();
         for child in &c.routes {
-            routes.push(Self::build(child, _parent, &opts, &mut *idx));
+            routes.push(Self::build(child, Some(&my_key), &opts, &mut *idx));
         }
         let my_idx = *idx;
         *idx += 1;
@@ -108,6 +113,7 @@ impl Route {
             continue_matching: c.r#continue,
             routes,
             idx: my_idx,
+            key: my_key,
         }
     }
     /// Depth-first matching with Alertmanager continue semantics.
@@ -130,7 +136,7 @@ impl Route {
         all
     }
     pub fn key(&self) -> String {
-        format!("{:?}", self.matchers)
+        self.key.clone()
     }
     pub fn walk(&self, f: &mut impl FnMut(&Route)) {
         f(self);
@@ -188,6 +194,7 @@ pub struct Dispatcher {
     pub group_limit_reached_total: prometheus::IntCounter,
     pub insight_log: Arc<parking_lot::Mutex<Vec<String>>>,
     stopped: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
 }
 impl Dispatcher {
     pub fn new(route: Route, intervener: crate::timeinterval::Intervener) -> Self {
@@ -211,7 +218,15 @@ impl Dispatcher {
             group_limit_reached_total,
             insight_log: Arc::new(parking_lot::Mutex::new(Vec::new())),
             stopped: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+    pub fn with_default_receiver(mut self, receiver: &str) -> Self {
+        self.route.opts.receiver = receiver.into();
+        self
+    }
+    pub fn change_notifier(&self) -> Arc<tokio::sync::Notify> {
+        self.notify.clone()
     }
     pub fn with_limit(mut self, limits: Arc<dyn Fn() -> i32 + Send + Sync>) -> Self {
         self.limits = Some(limits);
@@ -219,6 +234,7 @@ impl Dispatcher {
     }
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
     }
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
@@ -232,7 +248,7 @@ impl Dispatcher {
         for alert in alerts {
             for route in self.route.matches(&alert.labels) {
                 let labels = route.group_labels(&alert);
-                let key = format!("{}:{labels:?}", route.idx);
+                let key = format!("{}:{}", route.key, label_set_string(&labels));
                 if !groups.contains_key(&key) {
                     if let Some(limit) = &self.limits {
                         let max = limit();
@@ -253,6 +269,7 @@ impl Dispatcher {
                     );
                     self.insight_log.lock().push("level=debug component=dispatcher insight=true msg=created aggregation group".into());
                     count += 1;
+                    self.notify.notify_one();
                 }
                 if let Some(g) = groups.get_mut(&key) {
                     g.alerts.insert(alert.fingerprint(), alert.clone());
@@ -304,6 +321,9 @@ impl Dispatcher {
             g.alerts.sort_by_key(|a| a.fingerprint());
         }
         out
+    }
+    pub fn route_by_index_public(&self, idx: usize) -> Option<&Route> {
+        self.route_by_index(idx)
     }
     fn route_by_index(&self, idx: usize) -> Option<&Route> {
         fn find(r: &Route, idx: usize) -> Option<&Route> {
@@ -393,6 +413,202 @@ impl Dispatcher {
         };
         let route = self.route_by_index(g.route).unwrap_or(&self.route);
         now.signed_duration_since(last).to_std().unwrap_or_default() >= route.opts.repeat_interval
+    }
+}
+
+pub fn matchers_string(matchers: &Matchers) -> String {
+    let mut parts: Vec<String> = matchers
+        .0
+        .iter()
+        .map(|m| {
+            format!(
+                "{}{}\"{}\"",
+                m.name,
+                m.match_type.as_str(),
+                escape_label_value(&m.value)
+            )
+        })
+        .collect();
+    parts.sort();
+    format!("{{{}}}", parts.join(","))
+}
+
+pub fn label_set_string(labels: &Labels) -> String {
+    let parts: Vec<String> = labels
+        .iter()
+        .map(|(k, v)| format!("{k}=\"{}\"", escape_label_value(v)))
+        .collect();
+    format!("{{{}}}", parts.join(", "))
+}
+
+fn escape_label_value(v: &str) -> String {
+    v.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+pub struct DispatchWorker {
+    dispatcher: Arc<Dispatcher>,
+    alerts: Arc<dyn crate::provider::AlertProvider>,
+    integrations: Arc<BTreeMap<String, Vec<crate::notify::Integration>>>,
+    template: Arc<crate::template::Template>,
+    external_url: String,
+    marker: Arc<crate::inhibit::Marker>,
+    silencer: Arc<crate::silence::Silencer>,
+    inhibitor: Arc<crate::inhibit::Inhibitor>,
+    intervener: crate::timeinterval::Intervener,
+    stopped: Arc<AtomicBool>,
+    done: Arc<tokio::sync::Notify>,
+}
+impl DispatchWorker {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        dispatcher: Arc<Dispatcher>,
+        alerts: Arc<dyn crate::provider::AlertProvider>,
+        integrations: BTreeMap<String, Vec<crate::notify::Integration>>,
+        template: crate::template::Template,
+        external_url: String,
+        marker: Arc<crate::inhibit::Marker>,
+        silencer: Arc<crate::silence::Silencer>,
+        inhibitor: Arc<crate::inhibit::Inhibitor>,
+        intervener: crate::timeinterval::Intervener,
+    ) -> Self {
+        Self {
+            dispatcher,
+            alerts,
+            integrations: Arc::new(integrations),
+            template: Arc::new(template),
+            external_url,
+            marker,
+            silencer,
+            inhibitor,
+            intervener,
+            stopped: Arc::new(AtomicBool::new(false)),
+            done: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    pub fn start(self: &Arc<Self>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.stopped.store(true, Ordering::SeqCst);
+            return;
+        };
+        let this = self.clone();
+        handle.spawn(async move { this.run().await });
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.dispatcher.stop();
+        self.done.notify_waiters();
+    }
+
+    pub fn wait_stopped(&self) {
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let notified = self.done.notified();
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(notified);
+        });
+    }
+
+    async fn run(self: Arc<Self>) {
+        let mut interval = tokio::time::interval(Duration::from_millis(50));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let changed = self.dispatcher.change_notifier();
+        loop {
+            if self.stopped.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = changed.notified() => {}
+            }
+            self.tick().await;
+        }
+        self.done.notify_waiters();
+    }
+
+    async fn tick(&self) {
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let now = Utc::now();
+        let active = self
+            .alerts
+            .list()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| !a.resolved_at(now))
+            .collect::<Vec<_>>();
+        if !active.is_empty() {
+            self.dispatcher.process(active.clone());
+        }
+        for a in &active {
+            self.inhibitor.process_alert(a.clone());
+        }
+        let groups = self.dispatcher.due_groups(now);
+        for group in groups {
+            if self.stopped.load(Ordering::SeqCst) {
+                break;
+            }
+            let route_receiver = group.receiver.clone();
+            let route = self
+                .dispatcher
+                .route_by_index_public(group.route_id.parse().unwrap_or(0))
+                .unwrap_or(&self.dispatcher.route);
+            let route_intervals = &route.opts;
+            let mut notifications = Vec::new();
+            for alert in &group.alerts {
+                let sil = self.silencer.mutes_at(&alert.labels, now);
+                let inh = self.inhibitor.inhibited_by(&alert.labels, now);
+                if !sil.is_empty() || !inh.is_empty() {
+                    self.marker.set_silenced(alert.fingerprint(), sil);
+                    self.marker.set_inhibited(alert.fingerprint(), inh);
+                    continue;
+                }
+                notifications.push(alert.clone());
+            }
+            if notifications.is_empty() {
+                continue;
+            }
+            let mut ctx =
+                crate::notify::NotifyContext::new(group.group_key.clone(), route_receiver.clone());
+            ctx.group_labels = group.labels.clone();
+            ctx.route_labels = group.route_labels.clone();
+            ctx.external_url = self.external_url.clone();
+            ctx.now = now;
+            ctx.renderer = Arc::new(crate::notify::AlertmanagerTemplate::new(
+                (*self.template).clone(),
+            ));
+            ctx.notification_reason = "unknown".into();
+            let muted = self
+                .intervener
+                .mutes(&route_intervals.mute_time_intervals, now)
+                .map(|(m, _)| m)
+                .unwrap_or(false);
+            let active = self
+                .intervener
+                .mutes(&route_intervals.active_time_intervals, now)
+                .map(|(m, _)| !m)
+                .unwrap_or(true);
+            if muted || !active {
+                continue;
+            }
+            if let Some(integrations) = self.integrations.get(&route_receiver) {
+                let _ = crate::notify::fanout(integrations, &ctx, &notifications).await;
+            }
+            self.dispatcher.mark_notified(&group.group_key, now);
+        }
+        self.dispatcher.remove_destroyed(now);
+    }
+    pub async fn run_once(&self) {
+        self.tick().await;
     }
 }
 

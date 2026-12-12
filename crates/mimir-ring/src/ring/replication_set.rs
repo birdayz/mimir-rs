@@ -14,9 +14,9 @@ use tokio::sync::{mpsc, Notify};
 
 use super::replication_set_tracker::{
     BoxDynError, CancelCauseFunc, CancellationError, ContextError, DefaultContextTracker,
-    DefaultResultTracker, ReplicationSetContextTracker, ReplicationSetResultTracker, RingContext,
-    TrackerLogger, ZoneAwareContextTracker, ZoneAwareResultTracker, ZoneSorter,
-    InflightInstanceTracker, NoopTrackerLogger,
+    DefaultResultTracker, InflightInstanceTracker, NoopTrackerLogger, ReplicationSetContextTracker,
+    ReplicationSetResultTracker, RingContext, TrackerLogger, ZoneAwareContextTracker,
+    ZoneAwareResultTracker, ZoneSorter,
 };
 use super::replication_strategy::ReplicationSet;
 
@@ -33,7 +33,10 @@ impl std::fmt::Display for SimpleError {
 
 impl std::error::Error for SimpleError {}
 
-pub fn context_with_available_replicas(ctx: &RingContext, available_replicas: usize) -> RingContext {
+pub fn context_with_available_replicas(
+    ctx: &RingContext,
+    available_replicas: usize,
+) -> RingContext {
     ctx.with_value::<AvailableReplicasKey, usize>(available_replicas)
 }
 
@@ -105,7 +108,8 @@ impl ReplicationSet {
             ))
         };
 
-        let (tx, mut rx) = mpsc::channel::<(usize, Result<T, BoxDynError>)>(self.instances.len().max(1));
+        let (tx, mut rx) =
+            mpsc::channel::<(usize, Result<T, BoxDynError>)>(self.instances.len().max(1));
         let force_notify = Arc::new(Notify::new());
         let (child_ctx, cancel) = ctx.with_cancel();
         let f = Arc::new(f);
@@ -179,7 +183,7 @@ impl ReplicationSet {
     }
 }
 
-pub type TerminalErrorFn = Arc<dyn Fn(&dyn std::error::Error) -> bool + Send + Sync>;
+pub type TerminalErrorFn = Arc<dyn Fn(&(dyn std::error::Error + 'static)) -> bool + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct DoUntilQuorumConfig {
@@ -230,8 +234,14 @@ where
         async move { f_c(c, inst).await }
     };
 
-    do_until_quorum_without_successful_context_cancellation(&child_ctx, r, cfg, wrapped, cleanup_func)
-        .await
+    do_until_quorum_without_successful_context_cancellation(
+        &child_ctx,
+        r,
+        cfg,
+        wrapped,
+        cleanup_func,
+    )
+    .await
 }
 
 pub async fn do_until_quorum_without_successful_context_cancellation<T, F, Fut, C>(
@@ -490,8 +500,7 @@ where
         )
         .await;
     }
-    let (res, _workers_ctx) =
-        do_multi_until_quorum_inner(ctx, sets, cfg, f, cleanup_func).await;
+    let (res, _workers_ctx) = do_multi_until_quorum_inner(ctx, sets, cfg, f, cleanup_func).await;
     res
 }
 

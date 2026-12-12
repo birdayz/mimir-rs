@@ -513,3 +513,4 @@ fn test_consume_job_rejects_compartment_spec_when_compartments_disabled() {
     .unwrap_err();
     assert!(err.contains("offset_ranges should not be set"), "{err}");
 }
+

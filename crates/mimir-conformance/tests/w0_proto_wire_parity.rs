@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use mimir_proto::alertmanagerpb;
 use mimir_proto::alertspb;
@@ -89,24 +90,13 @@ fn b64_decode(input: &str) -> Vec<u8> {
     out
 }
 
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace root")
-        .to_path_buf()
-}
-
 fn oracle() -> PathBuf {
-    let bin = workspace_root().join("target").join("go-oracle");
-    if !bin.exists() {
-        let status = Command::new(workspace_root().join("scripts/build-go-oracle.sh"))
-            .current_dir(workspace_root())
-            .status()
-            .expect("build go-oracle");
-        assert!(status.success(), "build-go-oracle.sh failed");
-    }
-    bin
+    static ORACLE: OnceLock<PathBuf> = OnceLock::new();
+    ORACLE
+        .get_or_init(|| {
+            mimir_conformance::oracle::ensure_go_oracle_built().expect("build go-oracle")
+        })
+        .clone()
 }
 
 #[derive(Debug, Deserialize)]
@@ -1003,9 +993,10 @@ fn w0_rulerpb_wire_parity() {
                     ..Default::default()
                 }),
                 state: "inactive".to_string(),
+                evaluation_timestamp: GoTimestamp::UNIX_EPOCH,
                 ..Default::default()
             }],
-            evaluation_timestamp: GoTimestamp(1_700_000_000_123_456_789),
+            evaluation_timestamp: GoTimestamp::from_unix_seconds(1_700_000_000, 123_456_789),
             evaluation_duration: GoDuration(1_500_000),
         },
     );
@@ -1016,12 +1007,12 @@ fn w0_rulerpb_wire_parity() {
             labels: vec![LabelAdapter::new("severity", "critical")],
             annotations: vec![LabelAdapter::new("a", "b")],
             value: 7.0,
-            active_at: GoTimestamp(1_700_000_000_000_000_001),
-            fired_at: GoTimestamp(1_700_000_000_000_000_002),
-            resolved_at: GoTimestamp(1_700_000_000_000_000_003),
-            last_sent_at: GoTimestamp(1_700_000_000_000_000_004),
-            valid_until: GoTimestamp(1_700_000_000_000_000_005),
-            keep_firing_since: GoTimestamp(1_700_000_000_000_000_006),
+            active_at: GoTimestamp::from_unix_seconds(1_700_000_000, 1),
+            fired_at: GoTimestamp::from_unix_seconds(1_700_000_000, 2),
+            resolved_at: GoTimestamp::from_unix_seconds(1_700_000_000, 3),
+            last_sent_at: GoTimestamp::from_unix_seconds(1_700_000_000, 4),
+            valid_until: GoTimestamp::from_unix_seconds(1_700_000_000, 5),
+            keep_firing_since: GoTimestamp::from_unix_seconds(1_700_000_000, 6),
         },
     );
 }

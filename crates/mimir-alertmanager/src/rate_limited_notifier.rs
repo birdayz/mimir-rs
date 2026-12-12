@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use crate::notify::Notifier;
+use crate::notify::{Notifier, NotifyContext};
 
 /// Limits used by the rate-limited notifier.
 pub trait RateLimits: Send + Sync {
@@ -83,6 +83,7 @@ impl<N: Notifier> RateLimitedNotifier<N> {
 
     pub async fn notify(
         &self,
+        ctx: &NotifyContext,
         alerts: &[crate::notify::Alert],
     ) -> Result<bool, crate::notify::NotifyError> {
         let now = Instant::now();
@@ -130,7 +131,7 @@ impl<N: Notifier> RateLimitedNotifier<N> {
             }
         }
 
-        self.upstream.notify(alerts).await
+        self.upstream.notify(ctx, alerts).await
     }
 }
 
@@ -146,7 +147,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Notifier for MockNotifier {
-        async fn notify(&self, _alerts: &[Alert]) -> Result<bool, NotifyError> {
+        async fn notify(
+            &self,
+            _ctx: &NotifyContext,
+            _alerts: &[Alert],
+        ) -> Result<bool, NotifyError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(false)
         }
@@ -185,7 +190,8 @@ mod tests {
         let alert = Alert::default();
         for _ in 0..10 {
             n.set_recheck_at(0);
-            let _ = n.notify(std::slice::from_ref(&alert)).await;
+            let ctx = NotifyContext::new("group", "receiver");
+            let _ = n.notify(&ctx, std::slice::from_ref(&alert)).await;
         }
         assert_eq!(counter.get(), 5);
     }

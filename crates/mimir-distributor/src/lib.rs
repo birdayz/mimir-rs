@@ -20,6 +20,7 @@ pub mod http_server;
 pub mod instance_count;
 pub mod instance_limits;
 pub mod otel;
+pub mod partition_writer;
 pub mod push;
 pub mod query;
 pub mod rate_strategy;

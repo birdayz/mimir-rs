@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 
 use mimir_common::logging::{LogFormat, LogLevel};
 use mimir_storage::shipper::{
@@ -22,9 +23,13 @@ fn workspace_root() -> PathBuf {
 }
 
 fn go_metaconvert() -> PathBuf {
-    let root = workspace_root();
-    let bin = root.join("target/go-metaconvert");
-    if !bin.exists() {
+    static BUILT: OnceLock<std::result::Result<PathBuf, String>> = OnceLock::new();
+    match BUILT.get_or_init(|| {
+        let root = workspace_root();
+        let bin = root.join("target/go-metaconvert");
+        if bin.exists() {
+            return Ok(bin);
+        }
         let status = Command::new("go")
             .arg("-C")
             .arg(root.join(".ref/mimir"))
@@ -32,14 +37,25 @@ fn go_metaconvert() -> PathBuf {
             .arg(&bin)
             .arg("./cmd/metaconvert")
             .status()
-            .expect("run go build for metaconvert");
-        assert!(status.success(), "go build metaconvert failed");
+            .map_err(|e| format!("run go build for metaconvert: {e}"))?;
+        if !status.success() {
+            return Err("go build metaconvert failed".to_string());
+        }
+        Ok(bin)
+    }) {
+        Ok(bin) => bin.clone(),
+        Err(err) => panic!("{err}"),
     }
-    bin
 }
 
 fn rust_metaconvert() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_metaconvert"))
+    let path = workspace_root().join("target/debug/metaconvert");
+    assert!(
+        path.exists(),
+        "missing {}; build it with cargo build -p mimir-metaconvert",
+        path.display()
+    );
+    path
 }
 
 fn run(bin: &Path, args: &[&str], cwd: &Path) -> Output {
