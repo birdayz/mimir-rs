@@ -241,3 +241,105 @@ async fn artificial_delay_wraps_early_error_paths() {
         "outer delay must run for error outcomes"
     );
 }
+
+#[tokio::test]
+async fn successful_push_releases_inflight_capacity_exactly_once() {
+    let mut distributor = prepare(PrepConfig::default())
+        .into_iter()
+        .next()
+        .expect("one prepared distributor")
+        .distributor;
+    distributor.cfg.default_limits.max_inflight_push_requests = 1;
+
+    distributor
+        .push_request(
+            "user1",
+            make_write_request(0, 1, 0, false, false, "success"),
+        )
+        .await
+        .expect("push succeeds");
+
+    assert_eq!(
+        distributor
+            .inflight_push_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        distributor
+            .inflight_push_requests_bytes
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    let mut state = mimir_distributor::distributor::RequestState::default();
+    distributor
+        .start_push_request(&mut state, 0)
+        .expect("capacity must remain available after a successful push");
+    distributor.finish_push_request(&state);
+}
+
+#[tokio::test]
+async fn inflight_capacity_is_released_when_push_is_cancelled_during_artificial_delay() {
+    let mut distributor = distributor_with_delay("user1", Duration::from_secs(60));
+    distributor.cfg.default_limits.max_inflight_push_requests = 1;
+    let delay_started = Arc::new(tokio::sync::Notify::new());
+    let notify = Arc::clone(&delay_started);
+    distributor.async_sleep = Arc::new(move |_| {
+        let notify = Arc::clone(&notify);
+        Box::pin(async move {
+            notify.notify_one();
+            std::future::pending::<()>().await;
+        })
+    });
+
+    let observed = distributor.clone();
+    let task = tokio::spawn(async move {
+        distributor
+            .push_request(
+                "user1",
+                make_write_request(0, 1, 0, false, false, "cancelled"),
+            )
+            .await
+    });
+
+    delay_started.notified().await;
+    assert_eq!(
+        observed
+            .inflight_push_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "inflight requests must be released when the inner push finishes"
+    );
+    assert_eq!(
+        observed
+            .inflight_push_requests_bytes
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "inflight bytes must be released when the inner push finishes"
+    );
+
+    let mut state = mimir_distributor::distributor::RequestState::default();
+    observed
+        .start_push_request(&mut state, 0)
+        .expect("released capacity must be reusable while the outer delay is pending");
+    observed.finish_push_request(&state);
+
+    task.abort();
+    let err = task.await.expect_err("push task must be cancelled");
+    assert!(err.is_cancelled());
+    assert_eq!(
+        observed
+            .inflight_push_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "cancelling during the outer delay must not leak inflight requests"
+    );
+    assert_eq!(
+        observed
+            .inflight_push_requests_bytes
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "cancelling during the outer delay must not leak inflight bytes"
+    );
+}

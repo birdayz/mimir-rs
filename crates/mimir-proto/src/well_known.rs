@@ -217,6 +217,158 @@ pub fn timestamp_to_unix_nanos(t: &prost_types::Timestamp) -> Option<i64> {
         .and_then(|v| v.checked_add(i64::from(t.nanos)))
 }
 
+/// Encode/decode a non-nullable gogoproto `stdtime` field with presence semantics.
+///
+/// Go's generated code always emits required stdtime fields. A missing field
+/// therefore means Go's zero `time.Time` (year 1), while an explicitly present
+/// but empty Timestamp message means the Unix epoch.
+pub fn merge_go_stdtime(
+    wire_type: prost::encoding::WireType,
+    field: &mut GoTimestamp,
+    buf: &mut impl bytes::Buf,
+) -> Result<(), prost::DecodeError> {
+    if wire_type != prost::encoding::WireType::LengthDelimited {
+        return Err(prost::DecodeError::new("invalid wire type for stdtime"));
+    }
+    let len = prost::encoding::decode_varint(buf)? as usize;
+    if len > buf.remaining() {
+        return Err(prost::DecodeError::new("buffer underflow"));
+    }
+    let mut bytes = buf.copy_to_bytes(len);
+    let mut decoded = GoTimestamp::UNIX_EPOCH;
+    decoded.merge(&mut bytes)?;
+    *field = decoded;
+    Ok(())
+}
+
+/// Implement `prost::Message` for a parent struct containing non-nullable
+/// gogoproto `stdtime` fields. `timestamp` fields default to Go year-1 and use
+/// `merge_go_stdtime` so explicit empty messages stay distinct from omission.
+#[macro_export]
+macro_rules! go_stdtime_message {
+    ($name:ident { $($field:ident : $kind:ident = $tag:literal),* $(,)? }) => {
+        impl ::core::default::Default for $name {
+            fn default() -> Self {
+                Self {
+                    $($field: $crate::go_stdtime_message!(@default $kind),)*
+                }
+            }
+        }
+        impl ::core::fmt::Debug for $name {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                f.debug_struct(stringify!($name)).finish_non_exhaustive()
+            }
+        }
+        impl prost::Message for $name {
+            fn encode_raw(&self, buf: &mut impl prost::bytes::BufMut) {
+                $(
+                    $crate::go_stdtime_message!(@encode self.$field, $kind, $tag, buf);
+                )*
+            }
+            fn merge_field(
+                &mut self,
+                tag: u32,
+                wire_type: prost::encoding::WireType,
+                buf: &mut impl prost::bytes::Buf,
+                ctx: prost::encoding::DecodeContext,
+            ) -> Result<(), prost::DecodeError> {
+                match tag {
+                    $(
+                        $tag => $crate::go_stdtime_message!(@merge self.$field, $kind, wire_type, buf, ctx),
+                    )*
+                    _ => prost::encoding::skip_field(wire_type, tag, buf, ctx),
+                }
+            }
+            fn encoded_len(&self) -> usize {
+                0 $(+ $crate::go_stdtime_message!(@len self.$field, $kind, $tag))*
+            }
+            fn clear(&mut self) {
+                *self = Self::default();
+            }
+        }
+    };
+    (@default timestamp) => { $crate::well_known::GoTimestamp::GO_ZERO };
+    (@default $kind:ident) => { ::core::default::Default::default() };
+    (@encode $field:expr, str, $tag:literal, $buf:expr) => {
+        if !$field.is_empty() {
+            prost::encoding::string::encode($tag, &$field, $buf);
+        }
+    };
+    (@encode $field:expr, bool, $tag:literal, $buf:expr) => {
+        if $field {
+            prost::encoding::bool::encode($tag, &$field, $buf);
+        }
+    };
+    (@encode $field:expr, double, $tag:literal, $buf:expr) => {
+        if $field != 0.0 {
+            prost::encoding::double::encode($tag, &$field, $buf);
+        }
+    };
+    (@encode $field:expr, msg, $tag:literal, $buf:expr) => {
+        prost::encoding::message::encode($tag, &$field, $buf);
+    };
+    (@encode $field:expr, timestamp, $tag:literal, $buf:expr) => {
+        prost::encoding::message::encode($tag, &$field, $buf);
+    };
+    (@encode $field:expr, opt, $tag:literal, $buf:expr) => {
+        if let Some(value) = &$field {
+            prost::encoding::message::encode($tag, value, $buf);
+        }
+    };
+    (@encode $field:expr, rep, $tag:literal, $buf:expr) => {
+        for value in &$field {
+            prost::encoding::message::encode($tag, value, $buf);
+        }
+    };
+    (@merge $field:expr, str, $wire:expr, $buf:expr, $ctx:expr) => {
+        prost::encoding::string::merge($wire, &mut $field, $buf, $ctx)
+    };
+    (@merge $field:expr, bool, $wire:expr, $buf:expr, $ctx:expr) => {
+        prost::encoding::bool::merge($wire, &mut $field, $buf, $ctx)
+    };
+    (@merge $field:expr, double, $wire:expr, $buf:expr, $ctx:expr) => {
+        prost::encoding::double::merge($wire, &mut $field, $buf, $ctx)
+    };
+    (@merge $field:expr, msg, $wire:expr, $buf:expr, $ctx:expr) => {
+        prost::encoding::message::merge($wire, &mut $field, $buf, $ctx)
+    };
+    (@merge $field:expr, timestamp, $wire:expr, $buf:expr, $ctx:expr) => {
+        $crate::well_known::merge_go_stdtime($wire, &mut $field, $buf)
+    };
+    (@merge $field:expr, opt, $wire:expr, $buf:expr, $ctx:expr) => {
+        prost::encoding::message::merge(
+            $wire,
+            $field.get_or_insert_with(::core::default::Default::default),
+            $buf,
+            $ctx,
+        )
+    };
+    (@merge $field:expr, rep, $wire:expr, $buf:expr, $ctx:expr) => {
+        prost::encoding::message::merge_repeated($wire, &mut $field, $buf, $ctx)
+    };
+    (@len $field:expr, str, $tag:literal) => {
+        if $field.is_empty() { 0 } else { prost::encoding::string::encoded_len($tag, &$field) }
+    };
+    (@len $field:expr, bool, $tag:literal) => {
+        if $field { prost::encoding::bool::encoded_len($tag, &$field) } else { 0 }
+    };
+    (@len $field:expr, double, $tag:literal) => {
+        if $field != 0.0 { prost::encoding::double::encoded_len($tag, &$field) } else { 0 }
+    };
+    (@len $field:expr, msg, $tag:literal) => {
+        prost::encoding::message::encoded_len($tag, &$field)
+    };
+    (@len $field:expr, timestamp, $tag:literal) => {
+        prost::encoding::message::encoded_len($tag, &$field)
+    };
+    (@len $field:expr, opt, $tag:literal) => {
+        $field.as_ref().map_or(0, |value| prost::encoding::message::encoded_len($tag, value))
+    };
+    (@len $field:expr, rep, $tag:literal) => {
+        prost::encoding::message::encoded_len_repeated($tag, &$field)
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,10 +396,6 @@ mod tests {
         assert_eq!(decoded.seconds(), -62_135_596_800);
         assert_eq!(decoded.nanos(), 0);
         assert!(decoded.go_zero);
-        assert_eq!(
-            GoTimestamp::from_unix_seconds(-62_135_596_800, 0),
-            GoTimestamp::from_unix_seconds(-62_135_596_800, 0)
-        );
         assert_eq!(GoTimestamp::default(), GoTimestamp::UNIX_EPOCH);
         assert_eq!(GoTimestamp::from_unix_seconds(0, 0).seconds(), 0);
         let unix = GoTimestamp::decode(&[][..]).unwrap();

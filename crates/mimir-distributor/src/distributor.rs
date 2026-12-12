@@ -603,6 +603,38 @@ pub struct RequestState {
     pub write_request_size: i64,
     pub reactive_limiter_permit_acquired: bool,
     pub push_handler_performs_cleanup: bool,
+    pub inflight_counters_released: bool,
+    /// RW2 counts, populated only once the request has passed the
+    /// distributor's admission checks (limits middleware).
+    pub write_response_stats: Option<WriteResponseStats>,
+}
+
+struct InflightRequestGuard<'a> {
+    distributor: &'a Distributor,
+    sizes: Option<(i64, i64)>,
+}
+
+impl<'a> InflightRequestGuard<'a> {
+    fn new(distributor: &'a Distributor, state: &RequestState) -> Self {
+        Self {
+            distributor,
+            sizes: Some((state.httpgrpc_request_size, state.write_request_size)),
+        }
+    }
+
+    fn release(&mut self) {
+        let Some((httpgrpc_size, write_size)) = self.sizes.take() else {
+            return;
+        };
+        self.distributor
+            .decrease_inflight_push_request_counters_by_size(httpgrpc_size, write_size);
+    }
+}
+
+impl Drop for InflightRequestGuard<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 #[derive(Clone)]
@@ -1502,8 +1534,19 @@ impl Distributor {
     }
 
     pub fn decrease_inflight_push_request_counters(&self, state: &RequestState) {
+        self.decrease_inflight_push_request_counters_by_size(
+            state.httpgrpc_request_size,
+            state.write_request_size,
+        );
+    }
+
+    fn decrease_inflight_push_request_counters_by_size(
+        &self,
+        httpgrpc_request_size: i64,
+        write_request_size: i64,
+    ) {
         self.inflight_push_requests.fetch_sub(1, Ordering::AcqRel);
-        let bytes = state.httpgrpc_request_size + state.write_request_size;
+        let bytes = httpgrpc_request_size + write_request_size;
         if bytes != 0 {
             self.inflight_push_requests_bytes
                 .fetch_sub(bytes, Ordering::AcqRel);
@@ -1512,7 +1555,7 @@ impl Distributor {
     }
 
     pub fn finish_push_request(&self, state: &RequestState) {
-        if state.push_handler_performs_cleanup {
+        if state.push_handler_performs_cleanup || state.inflight_counters_released {
             return;
         }
         self.decrease_inflight_push_request_counters(state);
@@ -1566,12 +1609,22 @@ impl Distributor {
         user_id: &str,
         req: WriteRequest,
     ) -> Result<WriteResponse, ErrorWithStatus> {
+        self.push_request_with_state(user_id, req).await.0
+    }
+
+    /// Like `push_request`, but also returns the request state so HTTP handlers
+    /// can read post-admission RW2 response statistics.
+    pub async fn push_request_with_state(
+        &self,
+        user_id: &str,
+        req: WriteRequest,
+    ) -> (Result<WriteResponse, ErrorWithStatus>, RequestState) {
         let mut state = RequestState::default();
         let result = self.push_with_state(user_id, req, &mut state).await;
         if result.is_ok() {
             self.finish_push_request(&state);
         }
-        result
+        (result, state)
     }
 
     pub async fn push_with_state(
@@ -1618,10 +1671,11 @@ impl Distributor {
             return Err(self.handle_push_error(&err));
         }
 
+        let mut inflight_guard = InflightRequestGuard::new(self, state);
+        state.write_response_stats = Some(write_response_stats(&req));
         let result = self.push_inner(user_id, req, state).await;
-        if result.is_err() {
-            self.decrease_inflight_push_request_counters(state);
-        }
+        inflight_guard.release();
+        state.inflight_counters_released = true;
         result
     }
 
@@ -2098,18 +2152,19 @@ impl Distributor {
         now_ms: i64,
         group: &str,
     ) -> Result<ValidationOutcome, ErrorWithStatus> {
-        let mut cfg = new_validation_config(user_id, user_id, &self.limits);
-        if req.skip_label_validation {
-            cfg.labels.max_label_names_per_series = i64::MAX;
-            cfg.labels.max_label_name_length = i64::MAX;
-            cfg.labels.max_label_value_length = i64::MAX;
-        }
-        if req.skip_label_count_validation {
-            cfg.labels.max_label_names_per_series = i64::MAX;
-        }
-        self.run_validation(user_id, req, now_ms, cfg, group)
+        let cfg = new_validation_config(user_id, user_id, &self.limits);
+        self.run_validation(
+            user_id,
+            req,
+            now_ms,
+            cfg,
+            group,
+            req.skip_label_validation,
+            req.skip_label_count_validation,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_validation(
         &self,
         user_id: &str,
@@ -2117,6 +2172,8 @@ impl Distributor {
         now_ms: i64,
         cfg: ValidationConfig,
         group: &str,
+        skip_label_validation: bool,
+        skip_label_count_validation: bool,
     ) -> Result<ValidationOutcome, ErrorWithStatus> {
         let mut earliest = i64::MAX;
         let mut latest = 0i64;
@@ -2155,8 +2212,6 @@ impl Distributor {
             .limits
             .for_tenant(user_id)
             .native_histograms_ingestion_enabled;
-        let skip_validation = cfg.labels.max_label_name_length == i64::MAX;
-
         let mut remove_series = Vec::new();
         let mut outcome = ValidationOutcome::default();
         let mut series_res = ValidationResult::default();
@@ -2175,8 +2230,8 @@ impl Distributor {
                 &mut series_res,
                 &cfg.labels,
                 &mut labels,
-                skip_validation,
-                skip_validation,
+                skip_label_validation,
+                skip_label_count_validation,
                 Some(&mut value_summaries),
                 (ts.samples.len() + ts.histograms.len()) as i64,
             ) {

@@ -1561,6 +1561,17 @@ fn ingest_storage_test_setup(
     (d, ingesters)
 }
 
+fn wait_for_ingester_calls(ingesters: &[Arc<MockIngester>], expected: usize) -> usize {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let calls: usize = ingesters.iter().map(|i| i.calls()).sum();
+        if calls == expected || std::time::Instant::now() >= deadline {
+            return calls;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 // Upstream: pkg/distributor/query_ingest_storage_test.go::TestDistributor_QueryStream_ShouldSupportIngestStorage
 #[test]
 fn test_distributor_query_stream_supports_ingest_storage() {
@@ -1838,7 +1849,9 @@ fn test_distributor_query_stream_supports_ingest_storage() {
         let mut expected = case.expected.clone();
         expected.sort();
         assert_eq!(names, expected, "{}", case.name);
-        let calls: usize = ingesters.iter().map(|i| i.calls()).sum();
+        // The query returns as soon as quorum is reached, while requests
+        // already released to other ingesters may still register their calls.
+        let calls = wait_for_ingester_calls(&ingesters, case.expected_calls);
         assert_eq!(calls, case.expected_calls, "{}", case.name);
     }
 }

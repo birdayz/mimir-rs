@@ -300,6 +300,8 @@ impl Engine for AlertmanagerEngine {
             return Ok(s.clone());
         }
         let cfg = self.config.read();
+        let original = serde_yaml::to_string(&*cfg)
+            .map_err(|e| ApiError::Internal(format!("failed to marshal Alertmanager config: {e}")))?;
         Ok(AlertmanagerStatus {
             cluster: ClusterStatus {
                 name: String::new(),
@@ -314,9 +316,7 @@ impl Engine for AlertmanagerEngine {
                 build_date: String::new(),
                 go_version: String::new(),
             },
-            config: super::models::Config {
-                original: cfg.original().to_string(),
-            },
+            config: super::models::Config { original },
             uptime: self.started_at,
         })
     }

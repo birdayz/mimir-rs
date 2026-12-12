@@ -19,6 +19,7 @@ pub mod clusterpb;
 pub mod config;
 pub mod dispatch;
 pub mod distributor;
+pub mod firewall;
 pub mod inhibit;
 pub mod merger;
 pub mod multitenant;

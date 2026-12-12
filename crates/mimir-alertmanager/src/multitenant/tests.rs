@@ -371,6 +371,79 @@ async fn test_multitenant_alertmanager_serve_http() {
     assert_eq!(am.serve_http(Some("user1"), blocked).code, 404);
 }
 
+#[tokio::test]
+async fn test_status_redacts_fallback_config_secrets() {
+    let fallback = r#"global:
+  smtp_auth_password: smtp-pass
+  slack_app_token: slack-token
+  opsgenie_api_key: og-key
+route:
+  receiver: r
+receivers:
+- name: r
+  webhook_configs:
+  - url: http://example.com/hook
+    http_config:
+      authorization:
+        credentials: webhook-cred
+  pagerduty_configs:
+  - routing_key: pd-key
+  sns_configs:
+  - topic_arn: arn:aws:sns:us-east-1:123456789012:alerts
+    sigv4:
+      access_key: AKID
+      secret_key: sns-secret
+  telegram_configs:
+  - bot_token: bot-token
+    chat_id: 1
+"#
+    .to_string();
+    let secret_values = [
+        "smtp-pass",
+        "slack-token",
+        "webhook-cred",
+        "pd-key",
+        "og-key",
+        "sns-secret",
+        "bot-token",
+    ];
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let am = MultitenantAlertmanager::new(
+        cfg(temp.path().to_str().unwrap()),
+        store,
+        Some(fallback.into_bytes()),
+    )
+    .unwrap();
+    am.set_state(ServiceState::Running);
+    if let Err(err) = am.alertmanager_from_fallback_config_async("user").await {
+        panic!("fallback init failed: {err}");
+    }
+    let response = am
+        .serve_http_async(
+            Some("user"),
+            HttpRequest {
+                method: "GET".into(),
+                url: "http://localhost/alertmanager/api/v2/status".into(),
+                headers: vec![],
+                body: vec![],
+            },
+        )
+        .await;
+    assert_eq!(response.code, 200, "{}", String::from_utf8_lossy(&response.body));
+    let body = String::from_utf8(response.body).unwrap();
+    assert!(body.contains("<secret>"));
+    let body = body.replace("<secret>", "");
+    for secret in secret_values {
+        assert!(!body.contains(secret), "status leaked {secret:?}: {body}");
+    }
+    let status: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let config = status["config"]["original"].as_str().unwrap();
+    let parsed: serde_yaml::Value = serde_yaml::from_str(config).unwrap();
+    let rendered = serde_yaml::to_string(&parsed).unwrap();
+    assert!(!rendered.contains("smtp-pass"));
+}
+
 // Upstream: pkg/alertmanager/multitenant_test.go::TestMultitenantAlertmanager_ServeHTTPWithFallbackConfig
 #[tokio::test]
 async fn test_multitenant_alertmanager_serve_http_with_fallback_config() {

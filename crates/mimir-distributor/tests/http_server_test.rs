@@ -306,6 +306,68 @@ async fn router_accepts_valid_body_larger_than_2mib() {
     );
 }
 
+fn streaming_body(chunks: Vec<Vec<u8>>) -> Body {
+    Body::from_stream(futures::stream::iter(
+        chunks.into_iter().map(Ok::<_, std::io::Error>),
+    ))
+}
+
+#[tokio::test]
+async fn router_accepts_valid_streaming_body_larger_than_2mib() {
+    let mut seed = 0x0bad_f00d_dead_beefu64;
+    let mut value = String::with_capacity(3 * 1024 * 1024);
+    for _ in 0..3 * 1024 * 1024 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        value.push((b'a' + (seed % 26) as u8) as char);
+    }
+    let limits = mimir_config::LimitsConfig {
+        max_label_value_length: value.len() as i64,
+        ..Default::default()
+    };
+    let prepared = prepare(PrepConfig {
+        limits,
+        ..Default::default()
+    });
+    let mut req = make_write_request(6_500, 1, 0, false, false, "big_stream");
+    req.timeseries[0].labels = vec![
+        mimir_proto::cortexpb::LabelPair::from_strs("__name__", "big_stream"),
+        mimir_proto::cortexpb::LabelPair::from_strs("payload", &value),
+    ];
+    let wire = snappy(&req.encode_to_vec());
+    assert!(wire.len() > 2 * 1024 * 1024, "compressed body must exceed 2 MiB");
+    let split = wire.len() / 2;
+    let body = streaming_body(vec![wire[..split].to_vec(), wire[split..].to_vec()]);
+    let mut request = push_request(Vec::new(), "application/x-protobuf");
+    *request.body_mut() = body;
+    let mut handler = test_handler(&prepared[0]);
+    handler.max_request_size = 8 * 1024 * 1024;
+    let response = router(handler).oneshot(request).await.expect("router response");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "body: {}",
+        response_body(response).await
+    );
+}
+
+#[tokio::test]
+async fn router_rejects_streaming_body_above_request_limit() {
+    let prepared = prepare(PrepConfig::default());
+    let req = make_write_request(3_500, 1, 0, false, false, "too_large_stream");
+    let wire = snappy(&req.encode_to_vec());
+    let body = streaming_body(vec![wire[..1].to_vec(), wire[1..].to_vec()]);
+    let mut request = push_request(Vec::new(), "application/x-protobuf");
+    *request.body_mut() = body;
+    let mut handler = test_handler(&prepared[0]);
+    handler.max_request_size = 16;
+    let response = router(handler).oneshot(request).await.expect("router response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(response_body(response).await.contains("allowed limit of 16 bytes"));
+    assert_eq!(prepared[0].ingesters[0].count_calls("Push"), 0);
+}
+
 #[tokio::test]
 async fn router_rejects_snappy_payload_above_request_limit() {
     let prepared = prepare(PrepConfig::default());

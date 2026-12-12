@@ -598,19 +598,21 @@ pub mod core {
         pub all_matchers: Vec<crate::streamingpromqlpb::core::LabelMatcher>,
     }
 
-    #[derive(Clone, PartialEq, prost::Message)]
+    #[derive(Clone, PartialEq)]
     pub struct SubqueryDetails {
-        #[prost(message, required, tag = "1")]
         pub timestamp: crate::well_known::GoTimestamp,
-        #[prost(message, required, tag = "2")]
         pub offset: crate::well_known::GoDuration,
-        #[prost(message, required, tag = "3")]
         pub range: crate::well_known::GoDuration,
-        #[prost(message, required, tag = "4")]
         pub step: crate::well_known::GoDuration,
-        #[prost(message, required, tag = "5")]
         pub expression_position: crate::streamingpromqlpb::core::PositionRange,
     }
+    crate::go_stdtime_message!(SubqueryDetails {
+        timestamp: timestamp = 1,
+        offset: msg = 2,
+        range: msg = 3,
+        step: msg = 4,
+        expression_position: msg = 5,
+    });
 
     #[derive(Clone, PartialEq, prost::Message)]
     pub struct StepInvariantExpressionDetails {}

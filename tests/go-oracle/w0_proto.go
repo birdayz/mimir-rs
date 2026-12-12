@@ -127,14 +127,10 @@ func w0Duration(in w0ProtoInput, key string) time.Duration {
 }
 
 func w0Time(in w0ProtoInput, key string) time.Time {
-	return time.Unix(0, w0Field(in, key).int()).UTC()
-}
-
-func w0TimeOrZero(in w0ProtoInput, key string) time.Time {
 	if in.Fields[key].Int == nil {
 		return time.Time{}
 	}
-	return w0Time(in, key)
+	return time.Unix(0, w0Field(in, key).int()).UTC()
 }
 
 func w0IsGoogleMessage(msg any) bool {
@@ -545,7 +541,7 @@ func buildW0Message(in w0ProtoInput) (proto.Message, error) {
 			Value:           float64(w0Field(in, "value").int()),
 			ActiveAt:        w0Time(in, "active_at"),
 			FiredAt:         w0Time(in, "fired_at"),
-			ResolvedAt:      w0TimeOrZero(in, "resolved_at"),
+			ResolvedAt:      w0Time(in, "resolved_at"),
 			LastSentAt:      w0Time(in, "last_sent_at"),
 			ValidUntil:      w0Time(in, "valid_until"),
 			KeepFiringSince: w0Time(in, "keep_firing_since"),

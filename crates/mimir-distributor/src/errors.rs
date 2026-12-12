@@ -103,6 +103,9 @@ fn go_f64(v: f64) -> String {
 pub trait Error: std::error::Error {
     fn cause(&self) -> ErrorCause;
     fn is_soft(&self) -> bool;
+    fn rejected_samples(&self) -> i64 {
+        0
+    }
 }
 
 /// Optional interface used to override the HTTP status code derived from the cause.
@@ -401,6 +404,10 @@ impl Error for ValidationError {
     fn is_soft(&self) -> bool {
         self.soft
     }
+
+    fn rejected_samples(&self) -> i64 {
+        self.rejected_samples
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -507,6 +514,10 @@ impl Error for ActiveSeriesLimitedError {
     fn is_soft(&self) -> bool {
         self.rejected_series_from_this_request > 0
             && self.rejected_series_from_this_request < self.total_series_in_this_request
+    }
+
+    fn rejected_samples(&self) -> i64 {
+        self.rejected_samples
     }
 }
 
@@ -670,6 +681,10 @@ impl Error for IngesterPushError {
 
     fn is_soft(&self) -> bool {
         self.soft
+    }
+
+    fn rejected_samples(&self) -> i64 {
+        self.rejected_samples
     }
 }
 
@@ -988,8 +1003,8 @@ pub fn to_error_with_grpc_status(push_err: &(dyn std::error::Error + 'static)) -
         let cause = Error::cause(distributor_err);
         details = Some(ErrorDetails {
             cause: error_cause_to_common(cause),
-            soft: false,
-            rejected_samples: 0,
+            soft: distributor_err.is_soft(),
+            rejected_samples: distributor_err.rejected_samples(),
         });
         code = error_cause_to_grpc_status_code(cause);
     }

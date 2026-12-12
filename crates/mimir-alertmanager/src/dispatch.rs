@@ -181,6 +181,7 @@ struct GroupState {
     route: usize,
     alerts: BTreeMap<crate::provider::Fingerprint, Alert>,
     last_notify: Option<DateTime<Utc>>,
+    next_flush: Option<DateTime<Utc>>,
     created: DateTime<Utc>,
 }
 
@@ -269,6 +270,7 @@ impl Dispatcher {
                             route: route.idx,
                             alerts: BTreeMap::new(),
                             last_notify: None,
+                            next_flush: None,
                             created: Utc::now(),
                         },
                     );
@@ -368,17 +370,20 @@ impl Dispatcher {
             if !active_ok || mute {
                 continue;
             }
-            let due = match g.last_notify {
-                None => {
-                    now.signed_duration_since(g.created)
-                        .to_std()
-                        .unwrap_or_default()
-                        >= route.opts.group_wait
-                }
-                Some(t) => {
-                    now.signed_duration_since(t).to_std().unwrap_or_default()
-                        >= route.opts.group_interval
-                }
+            let due = match g.next_flush {
+                Some(next) => now >= next,
+                None => match g.last_notify {
+                    None => {
+                        now.signed_duration_since(g.created)
+                            .to_std()
+                            .unwrap_or_default()
+                            >= route.opts.group_wait
+                    }
+                    Some(t) => {
+                        now.signed_duration_since(t).to_std().unwrap_or_default()
+                            >= route.opts.group_interval
+                    }
+                },
             };
             if due {
                 due_keys.push(key.clone());
@@ -407,8 +412,22 @@ impl Dispatcher {
         };
         if let Some(g) = self.groups.write().get_mut(&storage_key) {
             g.last_notify = Some(at);
+            g.next_flush = None;
         }
     }
+
+    /// Record a failed delivery. Alertmanager resets each group's timer
+    /// before flushing, so a failed notification waits one group interval.
+    pub fn mark_failed(&self, group_key: &str, at: DateTime<Utc>, interval: Duration) {
+        let Some(storage_key) = self.resolve_storage_key(group_key) else {
+            return;
+        };
+        if let Some(g) = self.groups.write().get_mut(&storage_key) {
+            g.last_notify = Some(at);
+            g.next_flush = Some(at + chrono::Duration::from_std(interval).unwrap_or_default());
+        }
+    }
+
     pub fn acknowledge_resolved(&self, group_key: &str, now: DateTime<Utc>) {
         let Some(storage_key) = self.resolve_storage_key(group_key) else {
             return;
@@ -420,6 +439,33 @@ impl Dispatcher {
         group.alerts.retain(|_, a| !a.resolved_at(now));
         if group.alerts.is_empty() {
             groups.remove(&storage_key);
+        }
+    }
+
+    /// Acknowledge only the exact resolved alerts that were part of a
+    /// successful delivery snapshot. Alerts added or re-fired after the
+    /// snapshot are left untouched.
+    pub fn acknowledge_delivered_snapshot(
+        &self,
+        storage_key: &str,
+        delivered: &[Alert],
+        now: DateTime<Utc>,
+    ) {
+        let mut groups = self.groups.write();
+        let Some(group) = groups.get_mut(storage_key) else {
+            return;
+        };
+        for alert in delivered {
+            if !alert.resolved_at(now) {
+                continue;
+            }
+            let fp = alert.fingerprint();
+            if group.alerts.get(&fp) == Some(alert) {
+                group.alerts.remove(&fp);
+            }
+        }
+        if group.alerts.is_empty() {
+            groups.remove(storage_key);
         }
     }
     pub fn remove_destroyed(&self, now: DateTime<Utc>) -> usize {
@@ -607,7 +653,7 @@ impl DispatchWorker {
         self.done.notify_waiters();
     }
 
-    async fn tick(&self) {
+    async fn tick(self: &Arc<Self>) {
         if self.stopped.load(Ordering::SeqCst) {
             return;
         }
@@ -624,83 +670,164 @@ impl DispatchWorker {
             self.inhibitor.process_alert(a.clone());
         }
         let groups = self.dispatcher.due_groups(now);
+        let mut tasks = Vec::new();
         for group in groups {
             if self.stopped.load(Ordering::SeqCst) {
                 break;
             }
-            let route_receiver = group.receiver.clone();
             let route = self
                 .dispatcher
                 .route_by_index_public(group.route_id.parse().unwrap_or(0))
                 .unwrap_or(&self.dispatcher.route);
-            let route_intervals = &route.opts;
-            let mut notifications = Vec::new();
-            for alert in &group.alerts {
-                let sil = self.silencer.mutes_at(&alert.labels, now);
-                let inh = self.inhibitor.inhibited_by(&alert.labels, now);
-                if !sil.is_empty() || !inh.is_empty() {
-                    self.marker.set_silenced(alert.fingerprint(), sil);
-                    self.marker.set_inhibited(alert.fingerprint(), inh);
-                    continue;
+            let timeout = route
+                .opts
+                .group_interval
+                .max(Duration::from_secs(10));
+            let group_interval = route.opts.group_interval;
+            let worker = Arc::clone(self);
+            tasks.push(tokio::spawn(async move {
+                let succeeded = tokio::time::timeout(
+                    timeout,
+                    worker.clone().dispatch_group(group.clone(), now),
+                )
+                .await
+                .unwrap_or_default();
+                if succeeded {
+                    worker.dispatcher.mark_notified(&group.storage_key, now);
+                } else {
+                    worker
+                        .dispatcher
+                        .mark_failed(&group.storage_key, now, group_interval);
                 }
-                notifications.push(alert.clone());
-            }
-            if notifications.is_empty() {
+            }));
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_once(self: &Arc<Self>) {
+        self.tick().await;
+    }
+
+    pub(crate) async fn dispatch_group(
+        self: &Arc<Self>,
+        group: AlertGroup,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let route_receiver = group.receiver.clone();
+        let route = self
+            .dispatcher
+            .route_by_index_public(group.route_id.parse().unwrap_or(0))
+            .unwrap_or(&self.dispatcher.route);
+        let route_intervals = &route.opts;
+        let mut notifications = Vec::new();
+        for alert in &group.alerts {
+            let sil = self.silencer.mutes_at(&alert.labels, now);
+            let inh = self.inhibitor.inhibited_by(&alert.labels, now);
+            if !sil.is_empty() || !inh.is_empty() {
+                self.marker.set_silenced(alert.fingerprint(), sil);
+                self.marker.set_inhibited(alert.fingerprint(), inh);
                 continue;
             }
-            let mut ctx =
-                crate::notify::NotifyContext::new(group.group_key.clone(), route_receiver.clone());
-            ctx.group_labels = group.labels.clone();
-            ctx.route_labels = group.route_labels.clone();
-            ctx.external_url = self.external_url.clone();
-            ctx.now = now;
-            ctx.renderer = Arc::new(crate::notify::AlertmanagerTemplate::new(
-                (*self.template).clone(),
-            ));
-            ctx.notification_reason = "unknown".into();
-            let muted = self
+            notifications.push(alert.clone());
+        }
+        if notifications.is_empty() {
+            self.dispatcher.mark_notified(&group.storage_key, now);
+            self.dispatcher.acknowledge_resolved(&group.storage_key, now);
+            return true;
+        }
+        let mut ctx =
+            crate::notify::NotifyContext::new(group.group_key.clone(), route_receiver.clone());
+        ctx.group_labels = group.labels.clone();
+        ctx.route_labels = group.route_labels.clone();
+        ctx.external_url = self.external_url.clone();
+        ctx.now = now;
+        ctx.renderer = Arc::new(crate::notify::AlertmanagerTemplate::new(
+            (*self.template).clone(),
+        ));
+        ctx.notification_reason = "unknown".into();
+        let muted = self
+            .intervener
+            .mutes(&route_intervals.mute_time_intervals, now)
+            .map(|(m, _)| m)
+            .unwrap_or(false);
+        let active = route_intervals.active_time_intervals.is_empty()
+            || self
                 .intervener
-                .mutes(&route_intervals.mute_time_intervals, now)
+                .mutes(&route_intervals.active_time_intervals, now)
                 .map(|(m, _)| m)
                 .unwrap_or(false);
-            let active = route_intervals.active_time_intervals.is_empty()
-                || self
-                    .intervener
-                    .mutes(&route_intervals.active_time_intervals, now)
-                    .map(|(m, _)| m)
-                    .unwrap_or(false);
-            if muted || !active {
-                continue;
-            }
-            let Some(integrations) = self.integrations.get(&route_receiver) else {
-                continue;
+        if muted || !active {
+            return true;
+        }
+        let Some(integrations) = self.integrations.get(&route_receiver) else {
+            return true;
+        };
+        if integrations.is_empty() {
+            self.dispatcher.mark_notified(&group.storage_key, now);
+            self.dispatcher.acknowledge_resolved(&group.storage_key, now);
+            return true;
+        }
+        let delivered = notifications.clone();
+        let (firing, resolved) = crate::notify::resolved_alerts(&notifications, now);
+        let mut pending = Vec::new();
+        for integration in integrations.iter() {
+            let receiver = crate::nflog::Receiver {
+                group_name: route_receiver.clone(),
+                integration: integration.name.clone(),
+                idx: integration.index as u32,
             };
-            if integrations.is_empty() {
-                self.dispatcher.mark_notified(&group.group_key, now);
-                self.dispatcher.acknowledge_resolved(&group.group_key, now);
+            if notifications_suppressed(
+                &self.notification_log.read(),
+                &receiver,
+                &group.group_key,
+                integration.send_resolved,
+                &firing,
+                &resolved,
+                route.opts.repeat_interval,
+                now,
+            ) {
                 continue;
             }
-            let (firing, resolved) = crate::notify::resolved_alerts(&notifications, now);
-            let mut pending = Vec::new();
-            for integration in integrations.iter() {
-                let receiver = crate::nflog::Receiver {
-                    group_name: route_receiver.clone(),
-                    integration: integration.name.clone(),
-                    idx: integration.index as u32,
-                };
-                if notifications_suppressed(
-                    &self.notification_log.read(),
-                    &receiver,
-                    &group.group_key,
-                    integration.send_resolved,
-                    &firing,
-                    &resolved,
-                    route.opts.repeat_interval,
+            if !integration.send_resolved && firing.is_empty() {
+                let _ = self.notification_log.read().log_at(
+                    receiver,
+                    group.group_key.clone(),
+                    firing.clone(),
+                    resolved.clone(),
+                    None,
+                    route.opts.repeat_interval.saturating_mul(2),
                     now,
-                ) {
-                    continue;
-                }
-                if !integration.send_resolved && firing.is_empty() {
+                );
+                continue;
+            }
+            pending.push((integration, receiver));
+        }
+        if pending.is_empty() {
+            self.dispatcher.mark_notified(&group.storage_key, now);
+            self.dispatcher.acknowledge_resolved(&group.storage_key, now);
+            return true;
+        }
+        let mut all_succeeded = true;
+        for (integration, receiver) in pending {
+            let deliveries = if integration.send_resolved {
+                notifications.clone()
+            } else {
+                notifications
+                    .iter()
+                    .filter(|a| !a.resolved_at(now))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            let result = crate::notify::fanout(
+                std::slice::from_ref(integration),
+                &ctx,
+                &deliveries,
+            )
+            .await;
+            match result {
+                Ok(_) => {
                     let _ = self.notification_log.read().log_at(
                         receiver,
                         group.group_key.clone(),
@@ -710,57 +837,17 @@ impl DispatchWorker {
                         route.opts.repeat_interval.saturating_mul(2),
                         now,
                     );
-                    continue;
                 }
-                pending.push((integration, receiver));
+                Err(_) => all_succeeded = false,
             }
-            if pending.is_empty() {
-                self.dispatcher.mark_notified(&group.storage_key, now);
-                self.dispatcher.acknowledge_resolved(&group.storage_key, now);
-                continue;
-            }
-            let mut all_succeeded = true;
-            for (integration, receiver) in pending {
-                let deliveries = if integration.send_resolved {
-                    notifications.clone()
-                } else {
-                    notifications
-                        .iter()
-                        .filter(|a| !a.resolved_at(now))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                };
-                let result = crate::notify::fanout(
-                    std::slice::from_ref(integration),
-                    &ctx,
-                    &deliveries,
-                )
-                .await;
-                match result {
-                    Ok(_) => {
-                        let _ = self.notification_log.read().log_at(
-                            receiver,
-                            group.group_key.clone(),
-                            firing.clone(),
-                            resolved.clone(),
-                            None,
-                            route.opts.repeat_interval.saturating_mul(2),
-                            now,
-                        );
-                    }
-                    Err(_) => all_succeeded = false,
-                }
-            }
-            if !all_succeeded {
-                continue;
-            }
-            self.dispatcher.mark_notified(&group.storage_key, now);
-            self.dispatcher.acknowledge_resolved(&group.storage_key, now);
         }
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub async fn run_once(&self) {
-        self.tick().await;
+        if !all_succeeded {
+            return false;
+        }
+        self.dispatcher.mark_notified(&group.storage_key, now);
+        self.dispatcher
+            .acknowledge_delivered_snapshot(&group.storage_key, &delivered, now);
+        true
     }
 }
 

@@ -96,6 +96,12 @@ pub trait ConfigLimits: Send + Sync {
     fn alertmanager_max_config_size(&self, user: &str) -> usize;
     fn alertmanager_max_templates_count(&self, user: &str) -> usize;
     fn alertmanager_max_template_size(&self, user: &str) -> usize;
+    fn alertmanager_receivers_block_cidr_networks(&self, _user: &str) -> Vec<String> {
+        Vec::new()
+    }
+    fn alertmanager_receivers_block_private_addresses(&self, _user: &str) -> bool {
+        false
+    }
 }
 
 impl ConfigLimits for () {
@@ -107,6 +113,28 @@ impl ConfigLimits for () {
     }
     fn alertmanager_max_template_size(&self, _user: &str) -> usize {
         0
+    }
+}
+
+impl ConfigLimits for mimir_config::LimitsConfig {
+    fn alertmanager_max_config_size(&self, _user: &str) -> usize {
+        self.alertmanager_max_config_size_bytes.max(0) as usize
+    }
+
+    fn alertmanager_max_templates_count(&self, _user: &str) -> usize {
+        self.alertmanager_max_templates_count.max(0) as usize
+    }
+
+    fn alertmanager_max_template_size(&self, _user: &str) -> usize {
+        self.alertmanager_max_template_size_bytes.max(0) as usize
+    }
+
+    fn alertmanager_receivers_block_cidr_networks(&self, _user: &str) -> Vec<String> {
+        self.alertmanager_receivers_firewall_block_cidr_networks.0.clone()
+    }
+
+    fn alertmanager_receivers_block_private_addresses(&self, _user: &str) -> bool {
+        self.alertmanager_receivers_firewall_block_private_addresses
     }
 }
 

@@ -56,59 +56,65 @@ pub struct SyncRulesRequest {
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct SyncRulesResponse {}
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq)]
 pub struct GroupStateDesc {
-    #[prost(message, optional, tag = "1")]
     pub group: Option<crate::rulespb::RuleGroupDesc>,
-    #[prost(message, repeated, tag = "2")]
     pub active_rules: Vec<crate::rulerpb::RuleStateDesc>,
-    #[prost(message, required, tag = "3")]
     pub evaluation_timestamp: crate::well_known::GoTimestamp,
-    #[prost(message, required, tag = "4")]
     pub evaluation_duration: crate::well_known::GoDuration,
 }
+crate::go_stdtime_message!(GroupStateDesc {
+    group: opt = 1,
+    active_rules: rep = 2,
+    evaluation_timestamp: timestamp = 3,
+    evaluation_duration: msg = 4,
+});
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq)]
 pub struct RuleStateDesc {
-    #[prost(message, optional, tag = "1")]
     pub rule: Option<crate::rulespb::RuleDesc>,
-    #[prost(string, tag = "2")]
     pub state: String,
-    #[prost(string, tag = "3")]
     pub health: String,
-    #[prost(string, tag = "4")]
     pub last_error: String,
-    #[prost(message, repeated, tag = "5")]
     pub alerts: Vec<crate::rulerpb::AlertStateDesc>,
-    #[prost(message, required, tag = "6")]
     pub evaluation_timestamp: crate::well_known::GoTimestamp,
-    #[prost(message, required, tag = "7")]
     pub evaluation_duration: crate::well_known::GoDuration,
 }
+crate::go_stdtime_message!(RuleStateDesc {
+    rule: opt = 1,
+    state: str = 2,
+    health: str = 3,
+    last_error: str = 4,
+    alerts: rep = 5,
+    evaluation_timestamp: timestamp = 6,
+    evaluation_duration: msg = 7,
+});
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq)]
 pub struct AlertStateDesc {
-    #[prost(string, tag = "1")]
     pub state: String,
-    #[prost(message, repeated, tag = "2")]
     pub labels: Vec<crate::compat::LabelAdapter>,
-    #[prost(message, repeated, tag = "3")]
     pub annotations: Vec<crate::compat::LabelAdapter>,
-    #[prost(double, tag = "4")]
     pub value: f64,
-    #[prost(message, required, tag = "5")]
     pub active_at: crate::well_known::GoTimestamp,
-    #[prost(message, required, tag = "6")]
     pub fired_at: crate::well_known::GoTimestamp,
-    #[prost(message, required, tag = "7")]
     pub resolved_at: crate::well_known::GoTimestamp,
-    #[prost(message, required, tag = "8")]
     pub last_sent_at: crate::well_known::GoTimestamp,
-    #[prost(message, required, tag = "9")]
     pub valid_until: crate::well_known::GoTimestamp,
-    #[prost(message, required, tag = "10")]
     pub keep_firing_since: crate::well_known::GoTimestamp,
 }
+crate::go_stdtime_message!(AlertStateDesc {
+    state: str = 1,
+    labels: rep = 2,
+    annotations: rep = 3,
+    value: double = 4,
+    active_at: timestamp = 5,
+    fired_at: timestamp = 6,
+    resolved_at: timestamp = 7,
+    last_sent_at: timestamp = 8,
+    valid_until: timestamp = 9,
+    keep_firing_since: timestamp = 10,
+});
 
 /// Generated-equivalent Tonic gRPC client for ruler.Ruler.
 pub mod ruler_client {

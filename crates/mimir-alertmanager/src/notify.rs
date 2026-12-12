@@ -24,6 +24,52 @@ use tokio::net::TcpStream;
 
 pub type Result<T> = std::result::Result<T, NotifyError>;
 
+/// Outbound HTTP client used by receiver integrations. Direct clients preserve
+/// the pre-firewall behavior; firewalled clients validate the target and every
+/// DNS answer before a connection can be made.
+#[derive(Clone)]
+pub enum ReceiverClient {
+    Direct(Client),
+    Firewall(crate::firewall::FirewallClient),
+}
+
+impl Default for ReceiverClient {
+    fn default() -> Self {
+        Self::Direct(Client::new())
+    }
+}
+
+impl ReceiverClient {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn firewalled(policy: crate::firewall::ReceiverFirewallPolicy) -> Result<Self> {
+        Ok(Self::Firewall(crate::firewall::FirewallClient::new(policy)?))
+    }
+
+    pub async fn post(&self, url: &str) -> Result<reqwest::RequestBuilder> {
+        match self {
+            Self::Direct(client) => Ok(client.post(url)),
+            Self::Firewall(client) => client.post(url).await,
+        }
+    }
+
+    pub async fn get(&self, url: &str) -> Result<reqwest::RequestBuilder> {
+        match self {
+            Self::Direct(client) => Ok(client.get(url)),
+            Self::Firewall(client) => client.get(url).await,
+        }
+    }
+
+    pub async fn put(&self, url: &str) -> Result<reqwest::RequestBuilder> {
+        match self {
+            Self::Direct(client) => Ok(client.put(url)),
+            Self::Firewall(client) => client.put(url).await,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error, Clone)]
 pub enum NotifyError {
     #[error("failed to notify due to rate limits")]
@@ -337,9 +383,10 @@ fn file_or(value: &str, file: &str) -> Result<String> {
     }
 }
 
-async fn post_json(client: &Client, url: &str, body: &Value) -> Result<reqwest::Response> {
+async fn post_json(client: &ReceiverClient, url: &str, body: &Value) -> Result<reqwest::Response> {
     let response = client
         .post(url)
+        .await?
         .json(body)
         .send()
         .await
@@ -384,13 +431,13 @@ pub struct WebhookMessage {
 }
 pub struct Webhook {
     pub config: WebhookConfig,
-    pub client: Client,
+    pub client: ReceiverClient,
 }
 impl Webhook {
     pub fn new(config: WebhookConfig) -> Self {
         Self {
             config,
-            client: Client::new(),
+            client: ReceiverClient::new(),
         }
     }
 }
@@ -486,13 +533,13 @@ struct SlackRequest {
 }
 pub struct Slack {
     pub config: SlackConfig,
-    pub client: Client,
+    pub client: ReceiverClient,
 }
 impl Slack {
     pub fn new(config: SlackConfig) -> Self {
         Self {
             config,
-            client: Client::new(),
+            client: ReceiverClient::new(),
         }
     }
 }
@@ -624,13 +671,13 @@ struct PagerDutyMessage {
 }
 pub struct PagerDuty {
     pub config: PagerdutyConfig,
-    pub client: Client,
+    pub client: ReceiverClient,
 }
 impl PagerDuty {
     pub fn new(config: PagerdutyConfig) -> Self {
         Self {
             config,
-            client: Client::new(),
+            client: ReceiverClient::new(),
         }
     }
     pub fn dedup_key(&self, group_key: &str) -> String {
@@ -734,13 +781,13 @@ struct OpsGenieResponder {
 }
 pub struct OpsGenie {
     pub config: OpsGenieConfig,
-    pub client: Client,
+    pub client: ReceiverClient,
 }
 impl OpsGenie {
     pub fn new(config: OpsGenieConfig) -> Self {
         Self {
             config,
-            client: Client::new(),
+            client: ReceiverClient::new(),
         }
     }
     pub fn alias(&self, group_key: &str) -> String {
@@ -824,13 +871,13 @@ struct VictorOpsMessage {
 }
 pub struct VictorOps {
     pub config: VictorOpsConfig,
-    pub client: Client,
+    pub client: ReceiverClient,
 }
 impl VictorOps {
     pub fn new(config: VictorOpsConfig) -> Self {
         Self {
             config,
-            client: Client::new(),
+            client: ReceiverClient::new(),
         }
     }
     pub fn entity_id(&self, group_key: &str) -> String {
@@ -876,13 +923,13 @@ impl Notifier for VictorOps {
 
 pub struct Pushover {
     pub config: PushoverConfig,
-    pub client: Client,
+    pub client: ReceiverClient,
 }
 impl Pushover {
     pub fn new(config: PushoverConfig) -> Self {
         Self {
             config,
-            client: Client::new(),
+            client: ReceiverClient::new(),
         }
     }
 }
@@ -934,6 +981,7 @@ impl Notifier for Pushover {
         let resp = self
             .client
             .post(&url)
+            .await?
             .send()
             .await
             .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
@@ -969,14 +1017,14 @@ impl WeChatMessageContent {
 }
 pub struct WeChat {
     pub config: WechatConfig,
-    pub client: Client,
+    pub client: ReceiverClient,
     token: parking_lot::Mutex<Option<(String, DateTime<Utc>)>>,
 }
 impl WeChat {
     pub fn new(config: WechatConfig) -> Self {
         Self {
             config,
-            client: Client::new(),
+            client: ReceiverClient::new(),
             token: parking_lot::Mutex::new(None),
         }
     }
@@ -1019,6 +1067,7 @@ impl Notifier for WeChat {
                 let v: Value = self
                     .client
                     .get(&url)
+                    .await?
                     .send()
                     .await
                     .map_err(|e| NotifyError::Recoverable(e.to_string()))?
@@ -1076,13 +1125,13 @@ fn urlencoding(s: &str) -> String {
 
 pub struct Telegram {
     pub config: TelegramConfig,
-    pub client: Client,
+    pub client: ReceiverClient,
 }
 impl Telegram {
     pub fn new(config: TelegramConfig) -> Self {
         Self {
             config,
-            client: Client::new(),
+            client: ReceiverClient::new(),
         }
     }
 }
@@ -1117,13 +1166,13 @@ impl Notifier for Telegram {
 
 pub struct Webex {
     pub config: WebexConfig,
-    pub client: Client,
+    pub client: ReceiverClient,
 }
 impl Webex {
     pub fn new(config: WebexConfig) -> Self {
         Self {
             config,
-            client: Client::new(),
+            client: ReceiverClient::new(),
         }
     }
 }
@@ -1148,13 +1197,13 @@ impl Notifier for Webex {
 
 pub struct MSTeams {
     pub config: MSTeamsConfig,
-    pub client: Client,
+    pub client: ReceiverClient,
 }
 impl MSTeams {
     pub fn new(config: MSTeamsConfig) -> Self {
         Self {
             config,
-            client: Client::new(),
+            client: ReceiverClient::new(),
         }
     }
 }
@@ -1182,13 +1231,13 @@ impl Notifier for MSTeams {
 }
 pub struct MSTeamsV2 {
     pub config: MSTeamsV2Config,
-    pub client: Client,
+    pub client: ReceiverClient,
 }
 impl MSTeamsV2 {
     pub fn new(config: MSTeamsV2Config) -> Self {
         Self {
             config,
-            client: Client::new(),
+            client: ReceiverClient::new(),
         }
     }
 }
@@ -1219,13 +1268,13 @@ impl Notifier for MSTeamsV2 {
 
 pub struct Discord {
     pub config: DiscordConfig,
-    pub client: Client,
+    pub client: ReceiverClient,
 }
 impl Discord {
     pub fn new(config: DiscordConfig) -> Self {
         Self {
             config,
-            client: Client::new(),
+            client: ReceiverClient::new(),
         }
     }
 }
@@ -1256,13 +1305,13 @@ impl Notifier for Discord {
 
 pub struct Rocketchat {
     pub config: RocketchatConfig,
-    pub client: Client,
+    pub client: ReceiverClient,
 }
 impl Rocketchat {
     pub fn new(config: RocketchatConfig) -> Self {
         Self {
             config,
-            client: Client::new(),
+            client: ReceiverClient::new(),
         }
     }
 }
@@ -1295,13 +1344,13 @@ impl Notifier for Rocketchat {
 
 pub struct Mattermost {
     pub config: MattermostConfig,
-    pub client: Client,
+    pub client: ReceiverClient,
 }
 impl Mattermost {
     pub fn new(config: MattermostConfig) -> Self {
         Self {
             config,
-            client: Client::new(),
+            client: ReceiverClient::new(),
         }
     }
 }
@@ -1337,13 +1386,13 @@ impl Notifier for Mattermost {
 
 pub struct Incidentio {
     pub config: IncidentioConfig,
-    pub client: Client,
+    pub client: ReceiverClient,
 }
 impl Incidentio {
     pub fn new(config: IncidentioConfig) -> Self {
         Self {
             config,
-            client: Client::new(),
+            client: ReceiverClient::new(),
         }
     }
 }
@@ -1369,7 +1418,7 @@ impl Notifier for Incidentio {
         } else {
             file_or("", &self.config.url_file)?
         };
-        let mut req = self.client.post(&url);
+        let mut req = self.client.post(&url).await?;
         if !self.config.alert_source_token.is_empty() {
             req = req.bearer_auth(self.config.alert_source_token.expose());
         }
@@ -1384,13 +1433,13 @@ impl Notifier for Incidentio {
 
 pub struct Jira {
     pub config: JiraConfig,
-    pub client: Client,
+    pub client: ReceiverClient,
 }
 impl Jira {
     pub fn new(config: JiraConfig) -> Self {
         Self {
             config,
-            client: Client::new(),
+            client: ReceiverClient::new(),
         }
     }
 }
@@ -1464,6 +1513,7 @@ impl Notifier for Jira {
                 let resp = self
                     .client
                     .put(&url)
+                    .await?
                     .json(&body)
                     .send()
                     .await
@@ -1481,13 +1531,13 @@ impl Notifier for Jira {
 /// SNS HTTP query-protocol publisher with AWS Signature Version 4 signing.
 pub struct Sns {
     pub config: SnsConfig,
-    pub client: Client,
+    pub client: ReceiverClient,
 }
 impl Sns {
     pub fn new(config: SnsConfig) -> Self {
         Self {
             config,
-            client: Client::new(),
+            client: ReceiverClient::new(),
         }
     }
 }
@@ -1571,7 +1621,7 @@ fn sns_env_credentials() -> Option<AwsCredentials> {
 
 async fn sns_credentials(
     config: &SnsCredentialsConfig,
-    client: &Client,
+    client: &ReceiverClient,
 ) -> Result<AwsCredentials> {
     let source = if !config.access_key.is_empty() {
         AwsCredentials {
@@ -1598,7 +1648,7 @@ async fn sns_credentials(
 
 async fn sns_credentials_from_default_chain(
     profile: &str,
-    client: &Client,
+    client: &ReceiverClient,
 ) -> Result<AwsCredentials> {
     if !profile.is_empty() {
         let Some(values) = sns_shared_profile_data(profile) else {
@@ -1639,7 +1689,7 @@ async fn sns_credentials_from_default_chain(
 async fn sns_credentials_from_profile(
     profile: &str,
     values: &BTreeMap<String, String>,
-    client: &Client,
+    client: &ReceiverClient,
 ) -> Result<AwsCredentials> {
     let value = |k: &str| values.get(k).cloned().unwrap_or_default();
     let role_arn = value("role_arn");
@@ -1764,7 +1814,7 @@ fn sns_profile_value(profile: &str, key: &str) -> Option<String> {
     sns_shared_profile_data(profile).and_then(|p| p.get(key).cloned())
 }
 
-async fn sns_ecs_credentials(client: &Client) -> Result<Option<AwsCredentials>> {
+async fn sns_ecs_credentials(client: &ReceiverClient) -> Result<Option<AwsCredentials>> {
     let relative = std::env::var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").unwrap_or_default();
     let full = std::env::var("AWS_CONTAINER_CREDENTIALS_FULL_URI").unwrap_or_default();
     if relative.is_empty() && full.is_empty() {
@@ -1778,8 +1828,11 @@ async fn sns_ecs_credentials(client: &Client) -> Result<Option<AwsCredentials>> 
     sns_ecs_credentials_from_url(client, &url).await.map(Some)
 }
 
-async fn sns_ecs_credentials_from_url(client: &Client, url: &str) -> Result<AwsCredentials> {
-    let mut req = client.get(url);
+async fn sns_ecs_credentials_from_url(
+    client: &ReceiverClient,
+    url: &str,
+) -> Result<AwsCredentials> {
+    let mut req = client.get(url).await?;
     let mut token = std::env::var("AWS_CONTAINER_AUTHORIZATION_TOKEN").unwrap_or_default();
     let token_file = std::env::var("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE").unwrap_or_default();
     if !token_file.is_empty() {
@@ -1803,7 +1856,7 @@ async fn sns_ecs_credentials_from_url(client: &Client, url: &str) -> Result<AwsC
     })
 }
 
-async fn sns_imds_credentials(client: &Client) -> Result<AwsCredentials> {
+async fn sns_imds_credentials(client: &ReceiverClient) -> Result<AwsCredentials> {
     if std::env::var("AWS_EC2_METADATA_DISABLED").is_ok_and(|v| v.eq_ignore_ascii_case("true")) {
         return Err(NotifyError::Failed("SNS requires AWS SigV4 access key and secret key".into()));
     }
@@ -1812,7 +1865,8 @@ async fn sns_imds_credentials(client: &Client) -> Result<AwsCredentials> {
         .trim_end_matches('/')
         .to_string();
     let token = client
-        .put(format!("{endpoint}/latest/api/token"))
+        .put(&format!("{endpoint}/latest/api/token"))
+        .await?
         .header("X-aws-ec2-metadata-token-ttl-seconds", "21600")
         .send()
         .await
@@ -1823,9 +1877,11 @@ async fn sns_imds_credentials(client: &Client) -> Result<AwsCredentials> {
         Some(token) => token.await,
         None => String::new(),
     };
-    let mut role_req = client.get(format!(
-        "{endpoint}/latest/meta-data/iam/security-credentials/"
-    ));
+    let mut role_req = client
+        .get(&format!(
+            "{endpoint}/latest/meta-data/iam/security-credentials/"
+        ))
+        .await?;
     if !token.is_empty() {
         role_req = role_req.header("X-aws-ec2-metadata-token", token.clone());
     }
@@ -1836,9 +1892,11 @@ async fn sns_imds_credentials(client: &Client) -> Result<AwsCredentials> {
         .text()
         .await
         .map_err(|e| NotifyError::Failed(e.to_string()))?;
-    let mut req = client.get(format!(
-        "{endpoint}/latest/meta-data/iam/security-credentials/{role}"
-    ));
+    let mut req = client
+        .get(&format!(
+            "{endpoint}/latest/meta-data/iam/security-credentials/{role}"
+        ))
+        .await?;
     if !token.is_empty() {
         req = req.header("X-aws-ec2-metadata-token", token);
     }
@@ -1869,7 +1927,7 @@ fn sns_sts_endpoint(region: &str) -> String {
 }
 
 async fn sns_assume_role(
-    client: &Client,
+    client: &ReceiverClient,
     source: &AwsCredentials,
     role_arn: &str,
     external_id: &str,
@@ -1904,7 +1962,7 @@ async fn sns_assume_role(
 }
 
 async fn sns_sts_web_identity_with_session(
-    client: &Client,
+    client: &ReceiverClient,
     region: &str,
     role_arn: &str,
     token: &str,
@@ -1932,7 +1990,8 @@ async fn sns_sts_web_identity_with_session(
         .finish();
     let sts_url = sns_sts_endpoint(region);
     let response = client
-        .post(sts_url)
+        .post(&sts_url)
+        .await?
         .header("content-type", "application/x-www-form-urlencoded")
         .body(body)
         .send()
@@ -1942,7 +2001,7 @@ async fn sns_sts_web_identity_with_session(
 }
 
 async fn sns_sts_request(
-    client: &Client,
+    client: &ReceiverClient,
     region: &str,
     source: &AwsCredentials,
     body: String,
@@ -1961,6 +2020,7 @@ async fn sns_sts_request(
     )?;
     let mut req = client
         .post(&url)
+        .await?
         .header(reqwest::header::CONTENT_TYPE, content_type)
         .body(body);
     for (name, value) in headers {
@@ -2215,6 +2275,7 @@ impl Notifier for Sns {
         let mut req = self
             .client
             .post(&url)
+            .await?
             .header(reqwest::header::CONTENT_TYPE, content_type)
             .body(body);
         for (name, value) in headers {
@@ -2548,9 +2609,31 @@ impl MuteStage {
 
 /// Build all configured integrations for a receiver.
 pub fn build_integrations(receiver: &Receiver) -> Vec<Integration> {
+    build_integrations_with_firewall(receiver, None).unwrap_or_default()
+}
+
+pub fn build_integrations_with_firewall(
+    receiver: &Receiver,
+    firewall: Option<crate::firewall::ReceiverFirewallPolicy>,
+) -> Result<Vec<Integration>> {
+    let client = match firewall {
+        Some(policy) if !policy.disabled() => ReceiverClient::firewalled(policy)?,
+        _ => ReceiverClient::new(),
+    };
     let mut out = Vec::new();
     let name = receiver.name.clone();
     macro_rules! add {
+        ($field:ident,$ty:ty,$n:expr) => {
+            let mut idx = 0;
+            for c in &receiver.$field {
+                let mut notifier = <$ty>::new(c.clone());
+                notifier.client = client.clone();
+                out.push(Integration::new($n, idx, name.clone(), c.send_resolved, Arc::new(notifier)));
+                idx += 1;
+            }
+        };
+    }
+    macro_rules! add_email {
         ($field:ident,$ty:ty,$n:expr) => {
             let mut idx = 0;
             for c in &receiver.$field {
@@ -2582,8 +2665,8 @@ pub fn build_integrations(receiver: &Receiver) -> Vec<Integration> {
     add!(jira_configs, Jira, "jira");
     add!(incidentio_configs, Incidentio, "incidentio");
     add!(sns_configs, Sns, "sns");
-    add!(email_configs, Email, "email");
-    out
+    add_email!(email_configs, Email, "email");
+    Ok(out)
 }
 
 /// Notification dedup hash over sorted labels.
@@ -3067,7 +3150,7 @@ mod tests {
                     role_arn: String::new(),
                     external_id: String::new(),
                 };
-                let client = Client::new();
+                let client = ReceiverClient::new();
                 futures::executor::block_on(sns_credentials(&config, &client)).unwrap()
             },
         );
@@ -3120,7 +3203,7 @@ mod tests {
             role_arn: "arn:aws:iam::123:role/r".into(),
             external_id: "external-123".into(),
         };
-        let creds = sns_credentials(&config, &Client::new()).await.unwrap();
+        let creds = sns_credentials(&config, &ReceiverClient::new()).await.unwrap();
         assert_eq!(creds.access_key, "role-ak");
         assert_eq!(creds.secret_key, "role-sk");
         assert_eq!(creds.session_token.as_deref(), Some("role-token"));
@@ -3134,7 +3217,7 @@ mod tests {
 
         config.access_key.clear();
         config.secret_key.clear();
-        let creds = sns_credentials(&config, &Client::new()).await.unwrap();
+        let creds = sns_credentials(&config, &ReceiverClient::new()).await.unwrap();
         assert_eq!(creds.access_key, "role-ak");
         assert_eq!(creds.session_token.as_deref(), Some("role-token"));
         let body = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
@@ -3188,7 +3271,7 @@ mod tests {
                 format!("{endpoint}/creds"),
             ),
         ]);
-        let creds = sns_credentials_from_default_chain("", &Client::new())
+        let creds = sns_credentials_from_default_chain("", &ReceiverClient::new())
             .await
             .unwrap();
         assert_eq!(creds.access_key, "ecs-ak");
@@ -3231,7 +3314,7 @@ mod tests {
             ("AWS_ENDPOINT_URL_STS", endpoint.as_str()),
             ("AWS_REGION", "us-east-1"),
         ]);
-        let creds = sns_credentials_from_default_chain("", &Client::new())
+        let creds = sns_credentials_from_default_chain("", &ReceiverClient::new())
             .await
             .unwrap();
         assert_eq!(creds.access_key, "web-ak");
@@ -3260,7 +3343,7 @@ mod tests {
                     role_arn: String::new(),
                     external_id: String::new(),
                 };
-                let client = Client::new();
+                let client = ReceiverClient::new();
                 futures::executor::block_on(sns_credentials(&config, &client)).unwrap()
             },
         );

@@ -592,6 +592,95 @@ async fn test_distributor_push_label_name_validation() {
     assert!(err.to_string().contains("invalid label"));
 }
 
+#[tokio::test]
+async fn test_skip_label_name_validation_does_not_bypass_other_label_limits() {
+    let limits = mimir_config::LimitsConfig {
+        max_label_names_per_series: 2,
+        max_label_name_length: 10,
+        max_label_value_length: 8,
+        ..Default::default()
+    };
+    let prepared = prepare(PrepConfig {
+        limits,
+        ..Default::default()
+    });
+
+    let mut req = write_request_for_labels(
+        &[("__name__", "foo"), ("bad-label!", "x"), ("third", "y")],
+        1,
+        1,
+    );
+    req.skip_label_validation = true;
+    let err = prepared[0]
+        .distributor
+        .push_request("user", req)
+        .await
+        .expect_err("name skip must not bypass count limit");
+    assert!(err.to_string().contains("number of labels exceeds the limit"));
+
+    let mut req = write_request_for_labels(
+        &[("__name__", "foo"), ("bad-label-name!", "x")],
+        1,
+        1,
+    );
+    req.skip_label_validation = true;
+    let err = prepared[0]
+        .distributor
+        .push_request("user", req)
+        .await
+        .expect_err("name skip must not bypass name length limit");
+    assert!(err.to_string().contains("label name length exceeds the limit"));
+
+    let mut req = write_request_for_labels(
+        &[("__name__", "foo"), ("bad-label!", "value-too-long")],
+        1,
+        1,
+    );
+    req.skip_label_validation = true;
+    let err = prepared[0]
+        .distributor
+        .push_request("user", req)
+        .await
+        .expect_err("name skip must not bypass value length limit");
+    assert!(err.to_string().contains("label value length of"));
+}
+
+#[tokio::test]
+async fn test_skip_label_validation_is_independent_from_count_validation() {
+    let limits = mimir_config::LimitsConfig {
+        max_label_names_per_series: 3,
+        ..Default::default()
+    };
+    let prepared = prepare(PrepConfig {
+        limits,
+        ..Default::default()
+    });
+    let mut req = write_request_for_labels(
+        &[("__name__", "foo"), ("bad-label!", "x")],
+        1,
+        1,
+    );
+    req.skip_label_count_validation = true;
+    let err = prepared[0]
+        .distributor
+        .push_request("user", req)
+        .await
+        .expect_err("count skip must not bypass label name validation");
+    assert!(err.to_string().contains("invalid label"));
+
+    let mut req = write_request_for_labels(
+        &[("__name__", "foo"), ("a", "1"), ("b", "2"), ("c", "3")],
+        1,
+        1,
+    );
+    req.skip_label_count_validation = true;
+    prepared[0]
+        .distributor
+        .push_request("user", req)
+        .await
+        .expect("count skip still bypasses count limit");
+}
+
 // Upstream: pkg/distributor/distributor_test.go::TestDistributor_Push_ExemplarValidation
 #[tokio::test]
 async fn test_distributor_push_exemplar_validation() {

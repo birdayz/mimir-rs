@@ -11,6 +11,7 @@ use crate::alertspb::AlertConfigDesc;
 use crate::api::v2::engine::AlertmanagerEngine;
 use crate::config::Config as AmConfig;
 use crate::dispatch::{Dispatcher, Route};
+use crate::firewall::ReceiverFirewallPolicy;
 use crate::inhibit::{Inhibitor, Marker};
 use crate::provider::mem::MemAlerts;
 use crate::silence::{Silencer, Silences};
@@ -63,6 +64,7 @@ pub struct Alertmanager {
     pub api_engine: parking_lot::RwLock<Option<Arc<AlertmanagerEngine>>>,
     pub dispatch_worker: parking_lot::RwLock<Option<Arc<crate::dispatch::DispatchWorker>>>,
     pub notification_log: Arc<parking_lot::RwLock<crate::nflog::Log>>,
+    pub receiver_firewall: parking_lot::RwLock<ReceiverFirewallPolicy>,
     stop_mu: parking_lot::Mutex<()>,
     stopped: AtomicBool,
 }
@@ -96,6 +98,7 @@ impl Alertmanager {
             api_engine: parking_lot::RwLock::new(None),
             dispatch_worker: parking_lot::RwLock::new(None),
             notification_log: Arc::new(parking_lot::RwLock::new(crate::nflog::Log::new(retention))),
+            receiver_firewall: parking_lot::RwLock::new(ReceiverFirewallPolicy::default()),
             stop_mu: parking_lot::Mutex::new(()),
             stopped: AtomicBool::new(false),
         }
@@ -116,6 +119,10 @@ impl Alertmanager {
     pub fn apply_config(&self, conf: &AmConfig, raw_cfg: &str) -> Result<(), String> {
         let templates = self.config.read().templates.clone();
         self.apply_config_with_templates(conf, raw_cfg, templates)
+    }
+
+    pub fn set_receiver_firewall(&self, firewall: ReceiverFirewallPolicy) {
+        *self.receiver_firewall.write() = firewall;
     }
 
     pub fn apply_config_with_templates(
@@ -140,11 +147,16 @@ impl Alertmanager {
         let engine = Arc::new(engine);
 
         let template_engine = self.load_templates(&templates)?;
+        let firewall = self.receiver_firewall.read().clone();
         let integrations = conf
             .receivers
             .iter()
-            .map(|r| (r.name.clone(), crate::notify::build_integrations(r)))
-            .collect();
+            .map(|r| {
+                crate::notify::build_integrations_with_firewall(r, Some(firewall.clone()))
+                    .map(|integrations| (r.name.clone(), integrations))
+                    .map_err(|e| format!("failed to build integrations for {}: {e}", r.name))
+            })
+            .collect::<Result<_, _>>()?;
         let worker = Arc::new(crate::dispatch::DispatchWorker::new(
             dispatcher.clone(),
             self.alerts.clone(),
@@ -157,12 +169,10 @@ impl Alertmanager {
             conf.intervener(),
             self.notification_log.clone(),
         ));
-        worker.start();
 
         let old_worker = {
             let _guard = self.stop_mu.lock();
             if self.stopped.load(Ordering::SeqCst) {
-                worker.stop();
                 return Ok(());
             }
             *self.config.write() = Config {
@@ -174,10 +184,13 @@ impl Alertmanager {
             *self.dispatcher.write() = Some(dispatcher);
             *self.inhibitor.write() = Some(inhibitor);
             *self.api_engine.write() = Some(engine);
-            (*self.dispatch_worker.write()).replace(worker)
+            let old = (*self.dispatch_worker.write()).replace(worker.clone());
+            worker.start();
+            old
         };
         if let Some(old) = old_worker {
             old.stop();
+            old.wait_stopped();
         }
         let _ = raw_cfg;
         Ok(())
@@ -204,7 +217,8 @@ impl Alertmanager {
         if let Some(dispatcher) = self.dispatcher.read().clone() {
             dispatcher.stop();
         }
-        if let Some(worker) = self.dispatch_worker.read().clone() {
+        let worker = self.dispatch_worker.write().take();
+        if let Some(worker) = worker {
             worker.stop();
         }
     }

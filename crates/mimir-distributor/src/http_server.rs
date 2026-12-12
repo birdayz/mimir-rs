@@ -7,6 +7,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, Request, StatusCode};
+use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
@@ -31,8 +32,14 @@ pub struct HttpPushHandler {
 impl HttpPushHandler {
     pub async fn push(&self, req: Request<Body>) -> Response {
         let (parts, body) = req.into_parts();
-        let body = match axum::body::to_bytes(body, usize::MAX).await {
-            Ok(body) => body,
+        let body = match Limited::new(body, self.max_request_size.saturating_add(1))
+            .collect()
+            .await
+        {
+            Ok(body) => body.to_bytes(),
+            Err(err) if err.downcast_ref::<LengthLimitError>().is_some() => {
+                return request_too_large(self.max_request_size.saturating_add(1), self.max_request_size);
+            }
             Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
         };
         let user_id = mimir_common::tenant::extract_org_id_from_http_headers(&parts.headers)
@@ -53,12 +60,15 @@ impl HttpPushHandler {
                 == Some("true");
         write_request.skip_label_validation = skip_label_name;
         write_request.skip_label_count_validation = skip_label_count;
+        let (result, state) = self
+            .distributor
+            .push_request_with_state(&user_id, write_request)
+            .await;
         let response_stats = if is_rw2 {
-            Some(crate::distributor::write_response_stats(&write_request))
+            Some(state.write_response_stats.unwrap_or_default())
         } else {
             None
         };
-        let result = self.distributor.push_request(&user_id, write_request).await;
         let mut response = match &result {
             Ok(_) => (StatusCode::OK, String::new()).into_response(),
             Err(err) => (
@@ -69,7 +79,8 @@ impl HttpPushHandler {
                 .into_response(),
         };
         // RW2 reports the samples/histograms/exemplars received in the
-        // request, regardless of whether the push succeeds.
+        // request once it passes admission, regardless of whether the push
+        // succeeds. Decode failures and pre-admission rejections stay at zero.
         if let Some(stats) = response_stats {
             for (name, value) in [
                 (crate::push::RW20_WRITTEN_SAMPLES_HEADER, stats.samples),
@@ -109,6 +120,19 @@ impl HttpPushHandler {
 
 fn bad_request(message: impl Into<String>) -> Box<Response> {
     Box::new((StatusCode::BAD_REQUEST, message.into()).into_response())
+}
+
+fn request_too_large(compressed: usize, limit: usize) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        DistributorMaxWriteMessageSizeError {
+            compressed,
+            actual: 0,
+            limit,
+        }
+        .to_string(),
+    )
+        .into_response()
 }
 
 pub type DecodeWriteRequestResult = Result<WriteRequest, Box<Response>>;
@@ -232,20 +256,9 @@ pub fn router(handler: HttpPushHandler) -> Router {
         .route(
             "/api/v1/push",
             post(
-                move |State(handler): State<HttpPushHandler>,
-                      headers: HeaderMap,
-                      body: axum::body::Bytes| {
+                move |State(handler): State<HttpPushHandler>, request: Request<Body>| {
                     let handler = handler.clone();
-                    async move {
-                        let mut request = match Request::builder().body(Body::from(body)) {
-                            Ok(request) => request,
-                            Err(err) => {
-                                return (StatusCode::BAD_REQUEST, err.to_string()).into_response()
-                            }
-                        };
-                        *request.headers_mut() = headers;
-                        handler.push(request).await
-                    }
+                    async move { handler.push(request).await }
                 },
             ),
         )

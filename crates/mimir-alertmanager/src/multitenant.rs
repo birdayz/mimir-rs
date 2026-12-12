@@ -317,6 +317,18 @@ impl MultitenantAlertmanager {
         *self.limits.write() = Some(limits);
     }
 
+    fn receiver_firewall_for(&self, user: &str) -> crate::firewall::ReceiverFirewallPolicy {
+        let limits = self.limits.read().clone();
+        let Some(limits) = limits else {
+            return crate::firewall::ReceiverFirewallPolicy::default();
+        };
+        crate::firewall::ReceiverFirewallPolicy {
+            block_cidr_networks: limits.alertmanager_receivers_block_cidr_networks(user),
+            block_private_addresses: limits
+                .alertmanager_receivers_block_private_addresses(user),
+        }
+    }
+
     pub fn state(&self) -> ServiceState {
         self.state.read().clone()
     }
@@ -369,7 +381,11 @@ impl MultitenantAlertmanager {
 
     pub fn remove_alertmanager(&self, user: &str) -> Option<Arc<Alertmanager>> {
         self.configs.write().remove(user);
-        self.alertmanagers.write().remove(user)
+        let removed = self.alertmanagers.write().remove(user);
+        if let Some(am) = &removed {
+            am.stop_and_wait();
+        }
+        removed
     }
 
     pub fn users(&self) -> Vec<String> {
@@ -577,7 +593,9 @@ impl MultitenantAlertmanager {
 
         let fp = fingerprint(cfg);
         let templates = crate::alertspb::parse_templates(cfg);
+        let firewall = self.receiver_firewall_for(&cfg.user);
         if let Some(existing) = self.get(&cfg.user) {
+            existing.set_receiver_firewall(firewall);
             if self.config_fingerprint(&cfg.user) != Some(fp) {
                 existing
                     .apply_config_with_templates(&parsed, &raw, templates)
@@ -595,6 +613,7 @@ impl MultitenantAlertmanager {
         };
         let mut new_am = Alertmanager::new(config);
         new_am.external_url = self.cfg.external_url.clone();
+        new_am.set_receiver_firewall(firewall);
         let new_am = Arc::new(new_am);
         std::fs::create_dir_all(self.get_tenant_directory(&cfg.user))
             .map_err(|e| format!("failed to create per-tenant directory: {e}"))?;

@@ -224,8 +224,13 @@ impl BlockBuilder {
             let job = self.scheduler_client.get_job(&idle_cancel_rx).await;
             match job {
                 Ok((key, spec)) => {
-                    let job_ctx = cancel_rx.clone();
+                    let job_ctx = idle_cancel_rx.clone();
                     if let Err(err) = self.consume_job_with_ctx(&key, &spec, &job_ctx).await {
+                        if ctx.is_canceled() {
+                            let _ = cancel_tx.send(true);
+                            let _ = run_handle.await;
+                            return Ok(());
+                        }
                         error!(job_id = %key.id, epoch = key.epoch, %err, "failed to consume job");
                         if let Err(fail_err) = self.scheduler_client.fail_job(key.clone()).await {
                             error!(job_id = %key.id, epoch = key.epoch, %fail_err, "failed to fail job");
@@ -804,6 +809,7 @@ fn _assert_types(_: &ShipperMetrics, _: &SystemTime) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     fn fetched(offset: i64) -> FetchedRecord {
         FetchedRecord {
@@ -856,7 +862,7 @@ mod tests {
         assert!(reached_end);
     }
 
-    fn test_builder(scheduler: Arc<IdleScheduler>) -> Arc<BlockBuilder> {
+    fn test_builder(scheduler: Arc<dyn SchedulerClientTrait>) -> Arc<BlockBuilder> {
         let data_dir = tempfile::tempdir().unwrap();
         let bucket_dir = tempfile::tempdir().unwrap();
         let mut cfg = BlockBuilderConfig {
@@ -874,6 +880,105 @@ mod tests {
             scheduler,
         )
         .unwrap()
+    }
+
+    #[derive(Clone)]
+    struct AssignedJobScheduler {
+        job: Arc<parking_lot::Mutex<Option<(JobKey, JobSpec)>>>,
+        assigned: Arc<tokio::sync::Notify>,
+        fail_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl SchedulerClientTrait for AssignedJobScheduler {
+        async fn run(&self, _ctx: tokio::sync::watch::Receiver<bool>) {}
+        async fn close(&self) {}
+        async fn get_job(
+            &self,
+            ctx: &tokio::sync::watch::Receiver<bool>,
+        ) -> Result<(JobKey, JobSpec), String> {
+            if let Some(job) = self.job.lock().take() {
+                self.assigned.notify_one();
+                return Ok(job);
+            }
+            let mut ctx = ctx.clone();
+            while !*ctx.borrow() {
+                if ctx.changed().await.is_err() {
+                    break;
+                }
+            }
+            Err("context canceled".into())
+        }
+        async fn complete_job(&self, _key: JobKey) -> Result<(), String> {
+            Ok(())
+        }
+        async fn fail_job(&self, _key: JobKey) -> Result<(), String> {
+            self.fail_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn assigned_job_is_cancelled_by_service_shutdown() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let kafka_addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let scheduler = Arc::new(AssignedJobScheduler {
+            job: Arc::new(parking_lot::Mutex::new(Some((
+                JobKey {
+                    id: "job".into(),
+                    epoch: 1,
+                },
+                JobSpec {
+                    topic: "ingest".into(),
+                    partition: 0,
+                    start_offset: 0,
+                    end_offset: 1,
+                    offset_ranges: Default::default(),
+                },
+            )))),
+            assigned: Arc::new(tokio::sync::Notify::new()),
+            fail_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        let data_dir = tempfile::tempdir().unwrap();
+        let bucket_dir = tempfile::tempdir().unwrap();
+        let mut cfg = BlockBuilderConfig {
+            data_dir: data_dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        cfg.kafka.address = mimir_config::StringSliceCSV(vec![kafka_addr]);
+        cfg.blocks_storage.bucket.backend_cfg.backend = "filesystem".into();
+        cfg.blocks_storage.bucket.backend_cfg.filesystem.dir =
+            bucket_dir.path().to_string_lossy().into_owned();
+        let builder = BlockBuilder::new_with_scheduler_client(
+            cfg,
+            Arc::new(Overrides::new(mimir_config::LimitsConfig::default())),
+            None,
+            scheduler.clone(),
+        )
+        .unwrap();
+        let ctx = mimir_common::services::ServiceContext::background();
+        mimir_common::services::start_and_await_running(ctx.clone(), builder.as_ref())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), scheduler.assigned.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            mimir_common::services::stop_and_await_terminated(ctx, builder.as_ref()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(scheduler.fail_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
