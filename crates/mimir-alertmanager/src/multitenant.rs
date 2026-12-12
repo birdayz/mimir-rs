@@ -230,7 +230,13 @@ pub struct MultitenantAlertmanager {
     ring_check_errors: Mutex<u64>,
     tenants_discovered: Mutex<usize>,
     tenants_owned: Mutex<usize>,
+    /// Guards the Stopping check against publishing a tenant. Held briefly,
+    /// never across a tenant's start or stop.
     tenants_mu: Mutex<()>,
+    /// Per-tenant fence: creating, reconfiguring and removing one tenant are
+    /// serialised, and a removed tenant cannot be recreated before its
+    /// `stop_and_wait` returned. Other tenants are not blocked.
+    tenant_fences: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
 }
 
 pub const ERR_SERVICE_STOPPING: &str = "alertmanager service is stopping";
@@ -262,6 +268,7 @@ impl MultitenantAlertmanager {
             tenants_discovered: Mutex::new(0),
             tenants_owned: Mutex::new(0),
             tenants_mu: Mutex::new(()),
+            tenant_fences: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -284,6 +291,10 @@ impl MultitenantAlertmanager {
         }
         for am in tenants {
             am.stop_and_wait();
+        }
+        let fences: Vec<_> = self.tenant_fences.lock().values().cloned().collect();
+        for fence in fences {
+            drop(fence.lock());
         }
         self.configs.write().clear();
         self.set_state(ServiceState::Terminated);
@@ -423,13 +434,35 @@ impl MultitenantAlertmanager {
     }
 
     pub fn remove_alertmanager(&self, user: &str) -> Option<Arc<Alertmanager>> {
-        let _tenants = self.tenants_mu.lock();
-        self.configs.write().remove(user);
-        let removed = self.alertmanagers.write().remove(user);
-        if let Some(am) = &removed {
-            am.stop_and_wait();
+        self.with_tenant_fence(user, || {
+            let removed = {
+                let _tenants = self.tenants_mu.lock();
+                self.configs.write().remove(user);
+                self.alertmanagers.write().remove(user)
+            };
+            if let Some(am) = &removed {
+                am.stop_and_wait();
+            }
+            removed
+        })
+    }
+
+    fn with_tenant_fence<R>(&self, user: &str, f: impl FnOnce() -> R) -> R {
+        let fence = self
+            .tenant_fences
+            .lock()
+            .entry(user.to_string())
+            .or_default()
+            .clone();
+        let result = {
+            let _fenced = fence.lock();
+            f()
+        };
+        let mut fences = self.tenant_fences.lock();
+        if Arc::strong_count(&fence) == 2 {
+            fences.remove(user);
         }
-        removed
+        result
     }
 
     pub fn users(&self) -> Vec<String> {
@@ -593,16 +626,23 @@ impl MultitenantAlertmanager {
         }
     }
 
-    /// Go `setConfig`, run under `alertmanagersMtx`: creating, initialising
-    /// and publishing a tenant is serialised, so concurrent first requests
-    /// for one tenant start exactly one Alertmanager, and no tenant is
-    /// started once the service is stopping.
+    /// Go `setConfig`: creating, initialising and publishing a tenant is
+    /// serialised per tenant, so concurrent first requests for one tenant
+    /// start exactly one Alertmanager, and no tenant is published once the
+    /// service is stopping.
     pub fn set_config(&self, cfg: &AlertConfigDesc) -> Result<Arc<Alertmanager>, String> {
-        let _tenants = self.tenants_mu.lock();
-        if matches!(
+        self.with_tenant_fence(&cfg.user, || self.set_config_fenced(cfg))
+    }
+
+    fn stopping(&self) -> bool {
+        matches!(
             self.state(),
             ServiceState::Stopping | ServiceState::Terminated | ServiceState::Failed
-        ) {
+        )
+    }
+
+    fn set_config_fenced(&self, cfg: &AlertConfigDesc) -> Result<Arc<Alertmanager>, String> {
+        if self.stopping() {
             return Err(ERR_SERVICE_STOPPING.into());
         }
         crate::alertmanager_template::load_templates(&cfg.templates)?;
@@ -699,9 +739,16 @@ impl MultitenantAlertmanager {
                 cfg.user
             ));
         }
-        self.insert_alertmanager(cfg.user.clone(), new_am.clone());
-        self.configs.write().insert(cfg.user.clone(), fp);
-        Ok(new_am)
+        {
+            let _tenants = self.tenants_mu.lock();
+            if !self.stopping() {
+                self.insert_alertmanager(cfg.user.clone(), new_am.clone());
+                self.configs.write().insert(cfg.user.clone(), fp);
+                return Ok(new_am);
+            }
+        }
+        new_am.stop_and_wait();
+        Err(ERR_SERVICE_STOPPING.into())
     }
 
     pub fn sync_configs(&self, configs: &BTreeMap<String, AlertConfigDesc>) {

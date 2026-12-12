@@ -418,6 +418,11 @@ impl crate::state_replication::ClusterState for crate::silence::Silences {
     fn merge(&self, data: &[u8]) -> Result<(), String> {
         crate::silence::Silences::merge(self, data).map_err(|e| e.to_string())
     }
+    /// Under retention 0, GC drops an expired silence before a snapshot can
+    /// carry it, so a queued expiry is always delivered.
+    fn covered_by_snapshot(&self, part: &[u8]) -> bool {
+        !crate::silence::only_expiries(part)
+    }
 }
 
 /// Alert limits used by the per-tenant alerts limiter.

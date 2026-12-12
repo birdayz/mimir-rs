@@ -187,15 +187,21 @@ impl Persist {
         let desc = FullStateDesc {
             state: Some(self.state.get_full_state().await?),
         };
-        if !self.join_in_flight(stop).await
-            || stop.is_some_and(ServiceContext::is_canceled)
-            || !self.is_primary()
-        {
+        if !self.join_in_flight(stop).await {
             return Ok(());
         }
         let store = self.store.clone();
         let user = self.user.clone();
+        let state = self.state.clone();
+        let stop = stop.cloned();
+        // Go `SetFullState` is an unconditional overwrite: recheck stop and
+        // primacy in the writer task itself, right before the PUT.
         let mut put = tokio::spawn(async move {
+            if stop.as_ref().is_some_and(ServiceContext::is_canceled)
+                || state.confirmed_position_for_persist() != Some(0)
+            {
+                return Ok(());
+            }
             store
                 .set_full_state(&user, &desc)
                 .await
@@ -248,6 +254,8 @@ mod tests {
         ready_flag: std::sync::atomic::AtomicBool,
         confirmed: Mutex<Option<usize>>,
         moved_during_restore: Option<Option<usize>>,
+        checked_in: Mutex<Vec<Option<tokio::task::Id>>>,
+        demote_on_check: Option<usize>,
     }
 
     fn fake_state(position: usize) -> FakeState {
@@ -258,6 +266,8 @@ mod tests {
             ready_flag: std::sync::atomic::AtomicBool::new(true),
             confirmed: Mutex::new(Some(position)),
             moved_during_restore: None,
+            checked_in: Mutex::new(Vec::new()),
+            demote_on_check: None,
         }
     }
 
@@ -267,6 +277,11 @@ mod tests {
             self.position
         }
         fn confirmed_position_for_persist(&self) -> Option<usize> {
+            let mut checked = self.checked_in.lock().unwrap();
+            checked.push(tokio::task::try_id());
+            if self.demote_on_check == Some(checked.len()) {
+                *self.confirmed.lock().unwrap() = None;
+            }
             *self.confirmed.lock().unwrap()
         }
         async fn ensure_restored(&self) -> Result<(), String> {
@@ -291,6 +306,7 @@ mod tests {
     #[derive(Default)]
     struct FakeStore {
         writes: Mutex<Vec<(String, FullStateDesc)>>,
+        written_in: Mutex<Vec<Option<tokio::task::Id>>>,
     }
 
     #[async_trait]
@@ -333,6 +349,7 @@ mod tests {
             user: &str,
             desc: &FullStateDesc,
         ) -> Result<(), AlertStoreError> {
+            self.written_in.lock().unwrap().push(tokio::task::try_id());
             self.writes
                 .lock()
                 .unwrap()
@@ -419,5 +436,49 @@ mod tests {
                 "{name}: demoted primary issued a PUT"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_state_persister_rechecks_primacy_in_the_writer_task_before_put() {
+        let persister = |state: Arc<FakeState>, store: Arc<FakeStore>| {
+            StatePersister::new(
+                PersisterConfig {
+                    interval: Duration::from_secs(1),
+                },
+                "user-1".into(),
+                state,
+                store,
+                None,
+            )
+        };
+        let state = Arc::new(fake_state(0));
+        let store = Arc::new(FakeStore::default());
+        persister(state.clone(), store.clone())
+            .persist()
+            .await
+            .unwrap();
+        let put_task = store.written_in.lock().unwrap()[0];
+        assert!(put_task.is_some(), "the PUT runs in a spawned writer task");
+        assert_eq!(
+            state.checked_in.lock().unwrap().last().copied(),
+            Some(put_task),
+            "the last primacy check must run in the writer task"
+        );
+
+        let checks = state.checked_in.lock().unwrap().len();
+        let state = Arc::new(FakeState {
+            demote_on_check: Some(checks),
+            ..fake_state(0)
+        });
+        let store = Arc::new(FakeStore::default());
+        persister(state.clone(), store.clone())
+            .persist()
+            .await
+            .unwrap();
+        assert_eq!(state.checked_in.lock().unwrap().len(), checks);
+        assert!(
+            store.writes.lock().unwrap().is_empty(),
+            "demoted right before the PUT, the writer task still wrote"
+        );
     }
 }

@@ -1648,6 +1648,54 @@ async fn test_removed_tenant_waits_for_already_issued_spawn_blocking_persist() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_stalled_persist_of_one_tenant_does_not_block_other_tenants() {
+    use std::sync::atomic::Ordering;
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(SlowPutStore::default());
+    let mut config = cfg(temp.path().to_str().unwrap());
+    config.persist_interval = Duration::from_millis(20);
+    let am = Arc::new(MultitenantAlertmanager::new(config, store.clone(), None).unwrap());
+    let tenant = |user: &str, raw: &str| AlertConfigDesc {
+        user: user.into(),
+        raw_config: raw.into(),
+        templates: vec![],
+    };
+    am.set_config(&tenant("slow", SIMPLE_ONE)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while store.in_flight.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline, "persist PUT never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let removing = {
+        let am = am.clone();
+        std::thread::spawn(move || am.remove_alertmanager("slow"))
+    };
+    while am.get("slow").is_some() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let started = std::time::Instant::now();
+    am.set_config(&tenant("other", SIMPLE_ONE)).unwrap();
+    am.set_config(&tenant("other", SIMPLE_TWO)).unwrap();
+    assert_eq!(
+        store.completed.load(Ordering::SeqCst),
+        0,
+        "tenant other waited {:?} for the PUT of tenant slow",
+        started.elapsed()
+    );
+    assert!(store.inner.get_full_state("slow").await.is_err());
+
+    let recreated = am.set_config(&tenant("slow", SIMPLE_ONE)).unwrap();
+    assert!(
+        store.inner.get_full_state("slow").await.is_ok(),
+        "tenant slow was recreated before its old PUT settled"
+    );
+    assert!(removing.join().unwrap().is_some());
+    assert!(Arc::ptr_eq(&am.get("slow").unwrap(), &recreated));
+    am.stop();
+}
+
 fn in_process_pool(
     peers: BTreeMap<String, Arc<dyn crate::alertmanager_client::AlertmanagerClient>>,
 ) -> Arc<dyn crate::alertmanager_client::ClientsPool> {

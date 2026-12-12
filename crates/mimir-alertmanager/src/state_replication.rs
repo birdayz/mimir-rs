@@ -66,6 +66,12 @@ pub enum ReplicateError {
 pub trait ClusterState: Send + Sync {
     fn marshal_binary(&self) -> Result<Vec<u8>, String>;
     fn merge(&self, data: &[u8]) -> Result<(), String>;
+    /// Whether a later full-state snapshot of this key carries the queued
+    /// partial update `part`, so it may be dropped once that snapshot was
+    /// accepted.
+    fn covered_by_snapshot(&self, _part: &[u8]) -> bool {
+        true
+    }
 }
 
 #[async_trait]
@@ -149,7 +155,8 @@ struct Outbound {
     overflowed: AtomicU64,
     next_seq: AtomicU64,
     /// Per key, the last sequence number covered by a full-state snapshot
-    /// already sent: queued parts up to it are older and must not follow it.
+    /// the peers accepted: queued parts up to it are older and must not
+    /// follow it.
     superseded: Mutex<BTreeMap<String, u64>>,
 }
 
@@ -236,11 +243,21 @@ impl Outbound {
             .collect()
     }
 
-    /// Mark every part of `key` queued so far as covered by the snapshot
-    /// about to be taken.
-    fn supersede_queued(&self, key: &str) {
-        let upto = self.next_seq.load(Ordering::SeqCst);
-        self.superseded.lock().insert(key.to_string(), upto);
+    /// Sequence number of the last part queued so far. Read before taking
+    /// a snapshot: every part up to it was applied before being queued, so
+    /// the snapshot carries it.
+    fn snapshot_seq(&self) -> u64 {
+        self.next_seq.load(Ordering::SeqCst)
+    }
+
+    /// Mark the parts of `key` up to `upto` as covered by an accepted
+    /// snapshot.
+    fn supersede_queued(&self, key: &str, upto: u64) {
+        self.superseded
+            .lock()
+            .entry(key.to_string())
+            .and_modify(|u| *u = (*u).max(upto))
+            .or_insert(upto);
     }
 
     fn is_superseded(&self, part: &Part, seq: u64) -> bool {
@@ -847,7 +864,7 @@ impl ReplicatedState {
                 self.outbound.dirty.lock().remove(&key);
                 continue;
             };
-            self.outbound.supersede_queued(&key);
+            let snapshot_seq = self.outbound.snapshot_seq();
             let delivered = match state.marshal_binary() {
                 Ok(data) => {
                     self.replicate(
@@ -870,8 +887,20 @@ impl ReplicatedState {
             if self.is_shutdown() || ctx.is_canceled() {
                 return;
             }
+            if delivered {
+                self.outbound.supersede_queued(&key, snapshot_seq);
+            }
             self.outbound.settle_dirty(&key, generation, delivered);
         }
+    }
+
+    /// Whether an accepted snapshot queued after `part` already carries it.
+    fn superseded(&self, part: &Part, seq: u64) -> bool {
+        if !self.outbound.is_superseded(part, seq) {
+            return false;
+        }
+        let state = self.states.lock().get(&part.key).cloned();
+        state.is_none_or(|s| s.covered_by_snapshot(&part.data))
     }
 
     async fn run_loop(&self, ctx: ServiceContext) {
@@ -904,7 +933,7 @@ impl ReplicatedState {
                 continue;
             }
             if let Some(Envelope { part, seq, ack }) = envelope {
-                if self.replication_factor > 1 && !self.outbound.is_superseded(&part, seq) {
+                if self.replication_factor > 1 && !self.superseded(&part, seq) {
                     let _ = self.replicate(&ctx, &part).await;
                 }
                 if let Some(ack) = ack {

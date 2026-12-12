@@ -98,6 +98,9 @@ pub struct MeshEntry {
 }
 
 /// Thread-safe silence store.
+///
+/// The broadcast callback runs with the store locked, so parts are queued in
+/// mutation order; it must not call back into the same store.
 pub type BroadcastFn = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 pub struct Silences {
@@ -222,12 +225,12 @@ impl Silences {
             *v
         };
         inner.index.insert(id.clone(), version);
-        drop(inner);
         let broadcast = self.broadcast.read().clone();
         if let Some(expired) = expired {
             broadcast(&encode_delimited(&expired)?);
         }
         broadcast(&encode_delimited(&mesh)?);
+        drop(inner);
         Ok(id)
     }
     pub fn expire(&self, id: &str) -> Result<()> {
@@ -238,11 +241,11 @@ impl Silences {
     pub fn expire_at(&self, id: &str, now: DateTime<Utc>) -> Result<()> {
         let mut inner = self.inner.write();
         let expired = self.expire_locked(&mut inner, id, now)?;
-        drop(inner);
         if let Some(expired) = expired {
             let bytes = encode_delimited(&expired)?;
             (self.broadcast.read().clone())(&bytes);
         }
+        drop(inner);
         Ok(())
     }
     fn expire_locked(
@@ -387,13 +390,13 @@ impl Silences {
                 merged += 1;
             }
         }
-        drop(inner);
         if !crate::nflog::oversized_message(bytes) {
             let broadcast = self.broadcast.read().clone();
             for _ in 0..merged {
                 broadcast(bytes);
             }
         }
+        drop(inner);
         Ok(())
     }
     pub fn len(&self) -> usize {
@@ -402,6 +405,18 @@ impl Silences {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// Whether `bytes` carry only expired silences: a DELETE, or the expiry
+/// half of a replacement. Delivering one can never mute a peer.
+pub fn only_expiries(bytes: &[u8]) -> bool {
+    let now = Utc::now();
+    decode_state(bytes).is_ok_and(|entries| {
+        !entries.is_empty()
+            && entries
+                .values()
+                .all(|e| state_at(&e.silence, now) == SilenceState::Expired)
+    })
 }
 
 fn expire_inner(
@@ -724,6 +739,38 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn broadcast_runs_with_the_mutation_still_locked() {
+        let locked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let store = || {
+            let s = Arc::new(Silences::new(Duration::from_secs(3600)));
+            let (weak, seen) = (Arc::downgrade(&s), locked.clone());
+            s.set_broadcast(Arc::new(move |_| {
+                let s = weak.upgrade().unwrap();
+                seen.lock().push(s.inner.try_read().is_none());
+            }));
+            s
+        };
+        let (s, peer) = (store(), store());
+        let now = Utc::now();
+        let mut first = sil(
+            "",
+            now - chrono::Duration::minutes(1),
+            now + chrono::Duration::hours(1),
+        );
+        s.set_mut_at(&mut first, now).unwrap();
+        let mut replacement = first.clone();
+        replacement.matcher_sets[0].matchers[0].pattern = "Other".into();
+        s.set_mut_at(&mut replacement, now).unwrap();
+        s.expire_at(&replacement.id, now).unwrap();
+        peer.merge(&s.marshal_binary().unwrap()).unwrap();
+        assert_eq!(
+            *locked.lock(),
+            vec![true; 6],
+            "create, replacement (expiry + new), delete, and two merged re-broadcasts"
+        );
+    }
+
     #[test]
     fn crud_and_query() {
         let s = Silences::new(Duration::from_secs(3600));

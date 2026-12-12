@@ -49,6 +49,7 @@ struct FakeReplicator {
     read: Mutex<ReadStateResult>,
     block_replication: Mutex<bool>,
     fail_replication: Mutex<bool>,
+    max_part_size: Mutex<Option<usize>>,
     delivered: Mutex<Vec<Part>>,
 }
 
@@ -68,6 +69,15 @@ impl Replicator for FakeReplicator {
         }
         if *self.fail_replication.lock() {
             return Err(ReplicateError::Message("context deadline exceeded".into()));
+        }
+        if self
+            .max_part_size
+            .lock()
+            .is_some_and(|max| part.data.len() > max)
+        {
+            return Err(ReplicateError::Rejected(
+                "grpc: received message larger than max".into(),
+            ));
         }
         self.delivered.lock().push(part.clone());
         Ok(())
@@ -995,6 +1005,114 @@ async fn test_queued_create_is_not_delivered_after_dirty_deletion_snapshot() {
             .iter()
             .any(|p| p.data == b"filler"),
         "parts queued before the snapshot must be discarded"
+    );
+    stop(&state).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_rejected_snapshot_does_not_discard_deliverable_queued_parts() {
+    let registry = prometheus::Registry::new();
+    let fake_replicator = replicator();
+    *fake_replicator.block_replication.lock() = true;
+    let state = new_state(TEST_USER, 3, fake_replicator.clone(), store(), &registry);
+    let channel = state.add_state(
+        "nfl:user-1".into(),
+        Arc::new(FakeState {
+            binary: vec![b'F'; 4096],
+            ..Default::default()
+        }),
+    );
+    state.set_peer_send_timeout(Duration::from_millis(200));
+    start(&state).await.unwrap();
+    channel.broadcast(b"stalled".to_vec());
+    wait_for("the loop to be stuck on a stalled peer", || {
+        !fake_replicator.sent.lock().is_empty()
+    })
+    .await;
+    channel.broadcast(b"small".to_vec());
+    state.mark_dirty_for_test("nfl:user-1");
+    *fake_replicator.max_part_size.lock() = Some(1024);
+    *fake_replicator.block_replication.lock() = false;
+
+    wait_for("the queued small part to be delivered", || {
+        fake_replicator
+            .delivered
+            .lock()
+            .contains(&part("nfl:user-1", b"small"))
+    })
+    .await;
+    assert!(
+        fake_replicator
+            .sent
+            .lock()
+            .iter()
+            .any(|p| p.data.len() == 4096),
+        "the oversized snapshot was attempted first"
+    );
+    assert!(state.outbound.is_dirty("nfl:user-1"), "a rejected snapshot keeps the key dirty");
+    stop(&state).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_queued_zero_retention_deletion_survives_snapshot_without_gced_silence() {
+    use crate::silence::{SilenceState, Silences};
+    let registry = prometheus::Registry::new();
+    let fake_replicator = replicator();
+    let state = new_state(TEST_USER, 3, fake_replicator.clone(), store(), &registry);
+    let silences = Arc::new(Silences::new(Duration::ZERO));
+    let channel = state.add_state("sil:user-1".into(), silences.clone());
+    silences.set_broadcast(Arc::new(move |b: &[u8]| channel.broadcast(b.to_vec())));
+    state.set_peer_send_timeout(Duration::from_millis(200));
+    start(&state).await.unwrap();
+
+    let id = silences.set(test_silence("Muted")).unwrap();
+    wait_for("the create to reach the peer", || {
+        fake_replicator.delivered.lock().iter().any(|p| p.key == "sil:user-1")
+    })
+    .await;
+    *fake_replicator.block_replication.lock() = true;
+    state.broadcast("nfl:user-1".into(), b"stalled".to_vec());
+    wait_for("the loop to be stuck on a stalled peer", || {
+        fake_replicator.sent.lock().iter().any(|p| p.data == b"stalled")
+    })
+    .await;
+    silences.expire(&id).unwrap();
+    for _ in 0..OUTBOUND_QUEUE_CAPACITY {
+        state.broadcast("sil:user-1".into(), b"filler".to_vec());
+    }
+    assert!(state.outbound.is_dirty("sil:user-1"), "the queue must overflow");
+    silences.gc().unwrap();
+    assert!(silences.get(&id).is_none(), "retention 0 drops the deleted silence");
+    *fake_replicator.block_replication.lock() = false;
+
+    let snapshot = part("sil:user-1", &silences.marshal_binary().unwrap());
+    wait_for("the snapshot to be delivered", || {
+        fake_replicator.delivered.lock().contains(&snapshot)
+    })
+    .await;
+    wait_for("the key to be clean", || !state.outbound.is_dirty("sil:user-1")).await;
+    state.broadcast("nfl:user-1".into(), b"marker".to_vec());
+    wait_for("the queue to drain", || {
+        fake_replicator
+            .delivered
+            .lock()
+            .contains(&part("nfl:user-1", b"marker"))
+    })
+    .await;
+    let peer = Silences::new(Duration::ZERO);
+    for delivered in fake_replicator.delivered.lock().iter() {
+        if delivered.key == "sil:user-1" && delivered.data != b"filler" {
+            peer.merge(&delivered.data).unwrap();
+        }
+    }
+    assert_eq!(peer.count_state(SilenceState::Active), 0, "peer must end unmuted");
+    assert!(
+        !fake_replicator
+            .delivered
+            .lock()
+            .iter()
+            .any(|p| p.data == b"filler"),
+        "covered parts are still discarded"
     );
     stop(&state).await.unwrap();
 }
