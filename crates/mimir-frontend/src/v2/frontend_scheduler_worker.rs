@@ -26,6 +26,27 @@ use mimir_common::rootqueryid;
 
 pub const SCHEDULER_WORKER_CANCEL_CAPACITY: usize = SCHEDULER_WORKER_CANCEL_CHAN_CAPACITY;
 
+enum WorkEvent<R, V> {
+    Request(Option<R>),
+    Reserved(Option<R>),
+    Reserve(Option<V>),
+}
+
+// Unbiased on purpose: Go's select picks uniformly among ready queues, so a busy
+// ordinary queue must not starve the reservation queues.
+async fn next_work<R, V>(
+    requests: &SharedReceiver<R>,
+    reserved: &SharedReceiver<R>,
+    reserve: &SharedReceiver<V>,
+    supports_reservations: bool,
+) -> WorkEvent<R, V> {
+    tokio::select! {
+        req = requests.recv() => WorkEvent::Request(req),
+        req = reserved.recv(), if supports_reservations => WorkEvent::Reserved(req),
+        req = reserve.recv(), if supports_reservations => WorkEvent::Reserve(req),
+    }
+}
+
 struct ReservationStreamCountInner {
     count: usize,
     gone: SharedQueue<()>,
@@ -314,9 +335,11 @@ impl FrontendSchedulerWorker {
                 biased;
                 _ = self.wait_stopped() => Event::Stopped,
                 c = async { cancel_recv.lock().await.recv().await } => Event::Cancel(c),
-                req = requests_recv.recv() => Event::Request(req),
-                req = reserved_recv.recv(), if supports_reservations => Event::Reserved(req),
-                req = reserve_recv.recv(), if supports_reservations => Event::Reserve(req),
+                work = next_work(&requests_recv, &reserved_recv, &reserve_recv, supports_reservations) => match work {
+                    WorkEvent::Request(req) => Event::Request(req),
+                    WorkEvent::Reserved(req) => Event::Reserved(req),
+                    WorkEvent::Reserve(req) => Event::Reserve(req),
+                },
             };
 
             match event {
@@ -917,5 +940,67 @@ impl FrontendSchedulerWorkers {
             }
         }
         let _ = self.start_discovery(self.cfg.memberlist_kv.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn next_work_does_not_starve_reservation_queues() {
+        let requests = SharedQueue::<u32>::new();
+        let reserved = SharedQueue::<u32>::new();
+        let reserve = SharedQueue::<u32>::new();
+        for i in 0..64 {
+            let _ = requests.sender().send(i);
+        }
+        let _ = reserved.sender().send(1000);
+        let _ = reserve.sender().send(2000);
+
+        let (mut got_reserved, mut got_reserve) = (false, false);
+        for i in 0..64 {
+            let _ = requests.sender().send(100 + i);
+            match next_work(
+                &requests.receiver(),
+                &reserved.receiver(),
+                &reserve.receiver(),
+                true,
+            )
+            .await
+            {
+                WorkEvent::Reserved(Some(_)) => got_reserved = true,
+                WorkEvent::Reserve(Some(_)) => got_reserve = true,
+                _ => {}
+            }
+            if got_reserved && got_reserve {
+                break;
+            }
+        }
+        assert!(got_reserved, "reserved queue starved by ordinary queue");
+        assert!(got_reserve, "reserve queue starved by ordinary queue");
+    }
+
+    #[tokio::test]
+    async fn next_work_ignores_reservation_queues_when_unsupported() {
+        let requests = SharedQueue::<u32>::new();
+        let reserved = SharedQueue::<u32>::new();
+        let reserve = SharedQueue::<u32>::new();
+        let _ = reserved.sender().send(1);
+        let _ = reserve.sender().send(2);
+        let _ = requests.sender().send(3);
+        for _ in 0..16 {
+            let _ = requests.sender().send(3);
+            assert!(matches!(
+                next_work(
+                    &requests.receiver(),
+                    &reserved.receiver(),
+                    &reserve.receiver(),
+                    false
+                )
+                .await,
+                WorkEvent::Request(Some(3))
+            ));
+        }
     }
 }

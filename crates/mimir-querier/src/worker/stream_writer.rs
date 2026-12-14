@@ -413,6 +413,32 @@ impl Drop for TonicFrontendResultStream {
     }
 }
 
+/// Aborts the spawned frontend RPC task when dropped, so a `close_and_recv` future dropped
+/// mid-await cannot detach it.
+struct AbortOnDrop(Option<tokio::task::JoinHandle<Result<QueryResultResponse, BoxError>>>);
+
+impl AbortOnDrop {
+    async fn join(&mut self) -> Result<QueryResultResponse, BoxError> {
+        let Some(handle) = self.0.as_mut() else {
+            return Ok(QueryResultResponse {});
+        };
+        let result = handle.await;
+        self.0 = None;
+        match result {
+            Ok(result) => result,
+            Err(err) => Err(Box::new(StreamError(err.to_string())) as BoxError),
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 async fn bounded<T>(
     stall_timeout: Duration,
     future: impl std::future::Future<Output = T>,
@@ -447,13 +473,14 @@ impl FrontendResultStream for TonicFrontendResultStream {
     async fn close_and_recv(&self) -> Result<QueryResultResponse, BoxError> {
         self.sender.lock().take();
         let handle = self.handle.lock().take();
-        let Some(mut handle) = handle else {
+        let Some(handle) = handle else {
             return Ok(QueryResultResponse {});
         };
-        match bounded(self.stall_timeout, &mut handle).await {
-            Some(result) => result.map_err(|e| Box::new(StreamError(e.to_string())) as BoxError)?,
+        let mut handle = AbortOnDrop(Some(handle));
+        match bounded(self.stall_timeout, handle.join()).await {
+            Some(result) => result,
             None => {
-                handle.abort();
+                drop(handle);
                 Err(Box::new(StreamError(
                     "timed out waiting for query-frontend to acknowledge the result stream"
                         .to_string(),
@@ -496,5 +523,68 @@ mod cluster_label_tests {
         assert!(metadata.get("x-cluster").is_none());
         inject_cluster_label(&mut metadata, "cluster-b");
         assert_eq!(metadata.get("x-cluster").unwrap(), "cluster-b");
+    }
+}
+
+#[cfg(test)]
+mod abort_on_drop_tests {
+    use super::*;
+
+    struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    fn stalled_stream(
+        stall_timeout: Duration,
+    ) -> (TonicFrontendResultStream, tokio::sync::oneshot::Receiver<()>) {
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let _signal = DropSignal(Some(dropped_tx));
+            std::future::pending::<Result<QueryResultResponse, BoxError>>().await
+        });
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        (
+            TonicFrontendResultStream {
+                sender: Mutex::new(Some(tx)),
+                handle: Mutex::new(Some(handle)),
+                stall_timeout,
+            },
+            dropped_rx,
+        )
+    }
+
+    #[tokio::test]
+    async fn dropping_pending_close_and_recv_aborts_the_frontend_rpc_task() {
+        let (stream, dropped) = stalled_stream(Duration::ZERO);
+        let stream = Arc::new(stream);
+        let closing = {
+            let stream = Arc::clone(&stream);
+            tokio::spawn(async move { stream.close_and_recv().await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!closing.is_finished());
+        closing.abort();
+        let _ = closing.await;
+        tokio::time::timeout(Duration::from_secs(2), dropped)
+            .await
+            .expect("the spawned frontend RPC task must be aborted when close_and_recv is dropped")
+            .expect("drop signal");
+    }
+
+    #[tokio::test]
+    async fn stalled_close_and_recv_times_out_and_aborts_the_task() {
+        let (stream, dropped) = stalled_stream(Duration::from_millis(50));
+        let err = stream.close_and_recv().await.expect_err("stall timeout");
+        assert!(err.to_string().contains("timed out waiting"), "{err}");
+        tokio::time::timeout(Duration::from_secs(2), dropped)
+            .await
+            .expect("task aborted")
+            .expect("drop signal");
     }
 }

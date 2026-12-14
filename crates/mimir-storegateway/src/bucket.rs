@@ -2019,7 +2019,22 @@ fn fetch_cached_series_for_postings(
         key.to_string(),
     );
     let data = data.filter(|_| ok)?;
-    let raw = snap::raw::Decoder::new().decompress_vec(&data).ok()?;
+    decode_cached_series_for_postings(&data, encoded_postings)
+}
+
+/// Upper bound for the uncompressed size of a cached series-for-postings entry. The Snappy
+/// header is untrusted, so it is checked before anything is allocated for it.
+const MAX_CACHED_SERIES_FOR_POSTINGS_BYTES: usize = 64 * 1024 * 1024;
+
+fn decode_cached_series_for_postings(
+    data: &[u8],
+    encoded_postings: &[u8],
+) -> Option<Vec<Labels>> {
+    let decompressed_len = snap::raw::decompress_len(data).ok()?;
+    if decompressed_len > MAX_CACHED_SERIES_FOR_POSTINGS_BYTES {
+        return None;
+    }
+    let raw = snap::raw::Decoder::new().decompress_vec(data).ok()?;
     let entry = <mimir_proto::storepb::CachedSeries as prost::Message>::decode(raw.as_slice()).ok()?;
     if entry.diff_encoded_postings != encoded_postings {
         return None;
@@ -2114,3 +2129,43 @@ pub fn raw_chunk_from_data(data: &ChunkData) -> Chunk {
 fn _labels_used(_: &Label, _: &Registry) {}
 #[allow(dead_code)]
 fn _raw_posting_group(_: RawPostingGroup, _: PostingGroup, _: QueryStats) {}
+
+#[cfg(test)]
+mod cached_series_for_postings_tests {
+    use super::*;
+
+    fn entry(postings: &[u8]) -> Vec<u8> {
+        let entry = mimir_proto::storepb::CachedSeries {
+            series: vec![mimir_proto::cortexpb::Metric {
+                labels: vec![mimir_proto::cortexpb::LabelPair::from_strs("a", "b")],
+            }],
+            diff_encoded_postings: postings.to_vec(),
+        };
+        snap::raw::Encoder::new()
+            .compress_vec(&prost::Message::encode_to_vec(&entry))
+            .unwrap()
+    }
+
+    #[test]
+    fn valid_entry_round_trips() {
+        let data = entry(b"postings");
+        let series = decode_cached_series_for_postings(&data, b"postings").unwrap();
+        assert_eq!(1, series.len());
+        assert!(decode_cached_series_for_postings(&data, b"other").is_none());
+    }
+
+    #[test]
+    fn oversized_snappy_header_is_a_cache_miss_without_allocating() {
+        // Snappy preamble: varint(1 GiB) followed by garbage.
+        let mut data = vec![0x80, 0x80, 0x80, 0x80, 0x04];
+        data.extend_from_slice(&[0u8; 16]);
+        assert_eq!(1 << 30, snap::raw::decompress_len(&data).unwrap());
+        assert!(decode_cached_series_for_postings(&data, b"postings").is_none());
+    }
+
+    #[test]
+    fn corrupt_entry_is_a_cache_miss() {
+        assert!(decode_cached_series_for_postings(&[0xff; 4], b"postings").is_none());
+        assert!(decode_cached_series_for_postings(&[], b"postings").is_none());
+    }
+}

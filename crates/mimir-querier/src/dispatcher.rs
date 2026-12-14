@@ -1640,7 +1640,11 @@ impl NodeWork {
         }
     }
 
-    fn perform_work(&mut self, observer: &mut dyn EvaluationObserver) -> Result<bool, Error> {
+    fn perform_work(
+        &mut self,
+        observer: &mut dyn EvaluationObserver,
+        cancel: &crate::block_streaming::StreamContext,
+    ) -> Result<bool, Error> {
         match self {
             Self::Instant {
                 node,
@@ -1724,6 +1728,7 @@ impl NodeWork {
                 operator.next_series()?;
                 let mut step_index = 0;
                 loop {
+                    check_query_cancelled(cancel)?;
                     match operator.next_step_samples() {
                         Ok(step) => {
                             observer.range_vector_step_samples_evaluated(
@@ -1853,7 +1858,7 @@ fn evaluate_requests(
         let mut next_remaining = Vec::with_capacity(remaining.len());
         for index in remaining {
             check_query_cancelled(cancel)?;
-            let more = work[index].perform_work(observer)?;
+            let more = work[index].perform_work(observer, cancel)?;
             if more || !work[index].is_done() {
                 next_remaining.push(index);
             } else {
@@ -1863,12 +1868,14 @@ fn evaluate_requests(
         remaining = next_remaining;
     }
 
+    check_query_cancelled(cancel)?;
     let mut completed_nodes = BTreeMap::new();
     for (index, item) in work.into_iter().enumerate() {
         let (stats, annotations) = item.finalize()?;
         completed_nodes.insert(index, NodeCompletionInfo { annotations, stats });
     }
     let mut summary = EvaluationSummary { completed_nodes };
+    check_query_cancelled(cancel)?;
     observer.evaluation_completed(&mut summary)?;
     evaluator.summary = Some(summary);
     Ok(())

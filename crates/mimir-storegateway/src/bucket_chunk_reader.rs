@@ -107,7 +107,7 @@ impl BucketChunkReader {
         result: &mut [SeriesChunks],
         stats: &SafeQueryStats,
     ) -> Result<(), String> {
-        self.load_with_cancel(result, stats, &|| false)
+        self.load_inner(result, stats, None)
     }
 
     pub fn load_with_cancel(
@@ -116,7 +116,18 @@ impl BucketChunkReader {
         stats: &SafeQueryStats,
         is_canceled: &CancelFn,
     ) -> Result<(), String> {
-        check_canceled(is_canceled)?;
+        self.load_inner(result, stats, Some(is_canceled))
+    }
+
+    fn load_inner(
+        &mut self,
+        result: &mut [SeriesChunks],
+        stats: &SafeQueryStats,
+        is_canceled: Option<&CancelFn>,
+    ) -> Result<(), String> {
+        if let Some(is_canceled) = is_canceled {
+            check_canceled(is_canceled)?;
+        }
         let mut local = QueryStats::default();
         let mut to_load = std::mem::take(&mut self.to_load);
         for (seq, loads) in to_load.iter_mut().enumerate() {
@@ -135,15 +146,20 @@ impl BucketChunkReader {
                 }),
             };
             for part in parts {
-                check_canceled(is_canceled)?;
+                if let Some(is_canceled) = is_canceled {
+                    check_canceled(is_canceled)?;
+                }
                 self.load_chunks(
                     seq,
                     &part,
                     &loads[part.elem_rng[0]..part.elem_rng[1]],
                     result,
                     &mut local,
+                    is_canceled,
                 )?;
-                check_canceled(is_canceled)?;
+                if let Some(is_canceled) = is_canceled {
+                    check_canceled(is_canceled)?;
+                }
             }
         }
         self.to_load = to_load;
@@ -158,6 +174,7 @@ impl BucketChunkReader {
         loads: &[LoadIdx],
         result: &mut [SeriesChunks],
         stats: &mut QueryStats,
+        is_canceled: Option<&CancelFn>,
     ) -> Result<(), String> {
         let name = self
             .chunk_objects
@@ -165,10 +182,14 @@ impl BucketChunkReader {
             .ok_or_else(|| format!("unknown segment file for index {seq}"))?;
         stats.chunks_fetched += loads.len();
         stats.chunks_fetched_size_sum += (part.end - part.start) as usize;
-        let bytes = self
-            .reader
-            .read_range(name, part.start, part.end - part.start)
-            .map_err(|e| format!("get range reader: {e}"))?;
+        let bytes = read_range_cancelable(
+            &self.reader,
+            name,
+            part.start,
+            part.end - part.start,
+            is_canceled,
+        )?
+        .map_err(|e| format!("get range reader: {e}"))?;
         for (i, load) in loads.iter().enumerate() {
             let relative = load.offset as u64 - part.start;
             let mut cursor = relative as usize;
@@ -189,15 +210,19 @@ impl BucketChunkReader {
                     return Err(format!("underread with {chunks_left} more remaining chunks in seq {seq} start {} end {}", part.start, part.end));
                 }
                 let start = part.start + cursor as u64 + copied as u64;
-                let rest = self
-                    .reader
-                    .read_range(name, start, (full_len - copied) as u64)
-                    .map_err(|e| {
-                        format!(
-                            "refetching chunk seq {seq} offset {:#x} length {}: {e}",
-                            load.offset, load.length
-                        )
-                    })?;
+                let rest = read_range_cancelable(
+                    &self.reader,
+                    name,
+                    start,
+                    (full_len - copied) as u64,
+                    is_canceled,
+                )?
+                .map_err(|e| {
+                    format!(
+                        "refetching chunk seq {seq} offset {:#x} length {}: {e}",
+                        load.offset, load.length
+                    )
+                })?;
                 if rest.len() < full_len - copied {
                     return Err("read refetched chunk: unexpected EOF".to_string());
                 }
@@ -222,6 +247,43 @@ impl BucketChunkReader {
                 n + CHUNK_ENCODING_SIZE + data_len as usize + CRC32_SIZE;
         }
         Ok(())
+    }
+}
+
+const CANCEL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Runs a blocking range read so a canceled query stops waiting on a stalled object store.
+/// The read itself cannot be interrupted: it finishes on its own thread and the result is
+/// discarded, but the caller returns (and releases its block pin) as soon as the cancel fires.
+/// The outer error is the cancellation; the inner one is the read failure.
+fn read_range_cancelable(
+    reader: &Arc<dyn BucketReader>,
+    name: &str,
+    offset: u64,
+    length: u64,
+    is_canceled: Option<&CancelFn>,
+) -> Result<io::Result<Vec<u8>>, String> {
+    let Some(is_canceled) = is_canceled else {
+        return Ok(reader.read_range(name, offset, length));
+    };
+    check_canceled(is_canceled)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = Arc::clone(reader);
+    let name = name.to_string();
+    std::thread::Builder::new()
+        .name("chunk-range-read".to_string())
+        .spawn(move || {
+            let _ = tx.send(reader.read_range(&name, offset, length));
+        })
+        .map_err(|e| format!("spawning range read: {e}"))?;
+    loop {
+        match rx.recv_timeout(CANCEL_POLL_INTERVAL) {
+            Ok(result) => return Ok(result),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => check_canceled(is_canceled)?,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("chunk range read thread panicked".to_string())
+            }
+        }
     }
 }
 

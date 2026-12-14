@@ -1301,3 +1301,146 @@ async fn test_dispatcher_zero_query_timeout_disables_the_deadline() {
     };
     assert_eq!(QueryErrorType::Canceled as i32, error.r#type, "{error:?}");
 }
+
+struct CancelOnIterateSeries {
+    inner: Arc<dyn mimir_storage::series::Series>,
+    cancel: mimir_querier::block_streaming::StreamContext,
+}
+
+impl mimir_storage::series::Series for CancelOnIterateSeries {
+    fn labels(&self) -> Labels {
+        self.inner.labels()
+    }
+
+    fn iterator(&self) -> Box<dyn mimir_storage::series::SeriesIterator> {
+        self.cancel.cancel_with("context deadline exceeded");
+        self.inner.iterator()
+    }
+}
+
+struct CancelOnLastSeriesQueryable {
+    inner: MemoryStorageQueryable,
+    last_idx: &'static str,
+}
+
+impl mimir_storage::lazyquery::Queryable for CancelOnLastSeriesQueryable {
+    fn querier(
+        &self,
+        mint: i64,
+        maxt: i64,
+    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, String> {
+        Ok(Box::new(CancelOnLastSeriesQuerier {
+            inner: self.inner.querier(mint, maxt)?,
+            last_idx: self.last_idx,
+        }))
+    }
+}
+
+struct CancelOnLastSeriesQuerier {
+    inner: Box<dyn mimir_storage::lazyquery::Querier>,
+    last_idx: &'static str,
+}
+
+impl mimir_storage::lazyquery::Querier for CancelOnLastSeriesQuerier {
+    fn select(
+        &self,
+        ctx: &mimir_storage::lazyquery::Context,
+        sort_series: bool,
+        hints: Option<&mimir_storage::lazyquery::SelectHints>,
+        matchers: &[mimir_tsdb::matcher::LabelMatcher],
+    ) -> Box<dyn mimir_storage::series::SeriesSet> {
+        let cancel = mimir_querier::query_context::query_cancellation(&ctx.propagation)
+            .expect("the dispatcher attaches the query cancellation");
+        let mut set = self.inner.select(ctx, sort_series, hints, matchers);
+        let mut series: Vec<Arc<dyn mimir_storage::series::Series>> = Vec::new();
+        while set.next() {
+            let Some(item) = set.at() else { continue };
+            if item.labels().get("idx") == self.last_idx {
+                series.push(Arc::new(CancelOnIterateSeries {
+                    inner: item,
+                    cancel: cancel.clone(),
+                }));
+            } else {
+                series.push(item);
+            }
+        }
+        Box::new(mimir_storage::series::ConcreteSeriesSet::from_sorted_series(series))
+    }
+
+    fn label_values(
+        &self,
+        ctx: &mimir_storage::lazyquery::Context,
+        name: &str,
+        hints: Option<&mimir_storage::lazyquery::LabelHints>,
+        matchers: &[mimir_tsdb::matcher::LabelMatcher],
+    ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
+        self.inner.label_values(ctx, name, hints, matchers)
+    }
+
+    fn label_names(
+        &self,
+        ctx: &mimir_storage::lazyquery::Context,
+        hints: Option<&mimir_storage::lazyquery::LabelHints>,
+        matchers: &[mimir_tsdb::matcher::LabelMatcher],
+    ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
+        self.inner.label_names(ctx, hints, matchers)
+    }
+
+    fn close(&self) -> Result<(), String> {
+        self.inner.close()
+    }
+}
+
+#[test]
+fn test_dispatcher_range_vector_cancelled_during_last_series_drain_reports_error() {
+    let storage = mimir_streamingpromql::test_engine::load(
+        r#"
+load 10s
+  my_series{idx="0"} 0+1x10
+  my_series{idx="1"} 1+2x10
+"#,
+    )
+    .expect("storage");
+    let queryable: Arc<dyn mimir_storage::lazyquery::Queryable> =
+        Arc::new(CancelOnLastSeriesQueryable {
+            inner: MemoryStorageQueryable { storage },
+            last_idx: "1",
+        });
+    let (engine, planner, _) = test_engine();
+    let req = query_request(
+        &planner,
+        "my_series[20s]",
+        QueryTimeRange::new_instant(0),
+        false,
+        true,
+        1,
+        &[&[]],
+    );
+    let (_registry, request_metrics, server_metrics) = new_metrics();
+    let stream = Arc::new(MockStream::new(Registry::new()));
+    let dispatcher = Dispatcher::new(
+        Some(Arc::new(engine)),
+        Some(queryable),
+        request_metrics,
+        server_metrics,
+        Arc::new(NoopExtractor),
+        Arc::new(NopLogger),
+    );
+    dispatcher.handle_protobuf(&tenant_context("tenant-1"), Some(&req), None, stream.clone());
+
+    let messages = stream.messages();
+    let last = messages.last().expect("messages");
+    let Some(Data::Error(error)) = &last.data else {
+        panic!("expected a terminal timeout error, got {messages:#?}");
+    };
+    assert_eq!(QueryErrorType::Timeout as i32, error.r#type, "{error:?}");
+    assert!(
+        !messages.iter().any(|message| matches!(
+            message.data,
+            Some(Data::EvaluateQueryResponse(EvaluateQueryResponse {
+                message: Some(ResponseMessage::EvaluationCompleted(_))
+            }))
+        )),
+        "a query cancelled mid-drain must not report success: {messages:#?}"
+    );
+}

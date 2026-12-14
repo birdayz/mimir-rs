@@ -388,3 +388,88 @@ fn blocks_queried_metric_reports_out_of_order_from_compaction_hint() {
     assert_eq!(1, queried.len());
     assert_eq!(1, queried[0].get_summary().get_sample_count());
 }
+
+struct StalledRangeReader {
+    stall_from_call: usize,
+    calls: AtomicUsize,
+    first_response: Vec<u8>,
+    release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl BucketReader for StalledRangeReader {
+    fn read_range(&self, _name: &str, _offset: u64, _length: u64) -> std::io::Result<Vec<u8>> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call < self.stall_from_call {
+            return Ok(self.first_response.clone());
+        }
+        let (lock, cv) = &*self.release;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cv.wait(released).unwrap();
+        }
+        Err(std::io::Error::other("released"))
+    }
+}
+
+fn assert_stalled_load_is_canceled(stall_from_call: usize, first_response: Vec<u8>) {
+    let (_dir, meta, index, objects) = stage(1);
+    let bucket: Arc<dyn BucketReader> = Arc::new(ObjectBucketReader::new(objects));
+    let cache: Arc<dyn IndexCache> = mimir_storegateway::bucket::new_noop_index_cache();
+    let block = Arc::new(new_block(meta, index, bucket, cache));
+
+    let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let stalled = Arc::new(StalledRangeReader {
+        stall_from_call,
+        calls: AtomicUsize::new(0),
+        first_response,
+        release: release.clone(),
+    });
+    let mut reader = block.chunk_reader();
+    reader.reader = stalled.clone();
+    reader.add_load(0, 0, 0, 100).unwrap();
+    assert_eq!(1, block.pending_readers.load(Ordering::SeqCst));
+
+    let canceled = Arc::new(AtomicBool::new(false));
+    let trigger = canceled.clone();
+    let canceler = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        trigger.store(true, Ordering::SeqCst);
+    });
+
+    let mut result = vec![mimir_storegateway::bucket_chunk_reader::SeriesChunks {
+        chunks: vec![Default::default()],
+        ..Default::default()
+    }];
+    let started = Instant::now();
+    let err = reader
+        .load_with_cancel(&mut result, &SafeQueryStats::default(), &|| {
+            canceled.load(Ordering::SeqCst)
+        })
+        .expect_err("a canceled load must fail");
+    let elapsed = started.elapsed();
+    canceler.join().unwrap();
+
+    assert_eq!(ERR_CONTEXT_CANCELED, err);
+    assert!(elapsed < Duration::from_millis(200), "cancel took {elapsed:?}");
+    assert!(
+        stalled.calls.load(Ordering::SeqCst) > stall_from_call,
+        "the stalled read was never reached"
+    );
+    drop(reader);
+    assert_eq!(0, block.pending_readers.load(Ordering::SeqCst), "canceled load leaked a block pin");
+
+    let (lock, cv) = &*release;
+    *lock.lock().unwrap() = true;
+    cv.notify_all();
+}
+
+#[test]
+fn chunk_load_cancels_a_stalled_range_read_and_releases_the_pin() {
+    assert_stalled_load_is_canceled(0, Vec::new());
+}
+
+#[test]
+fn chunk_load_cancels_a_stalled_refetch_and_releases_the_pin() {
+    // uvarint(1000) declares a 1000 byte chunk but only 3 bytes follow: the reader refetches.
+    assert_stalled_load_is_canceled(1, vec![0xe8, 0x07, 1, 2, 3]);
+}
