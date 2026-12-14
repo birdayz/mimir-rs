@@ -303,16 +303,24 @@ fn w2_overrides_exporter_twin() {
 #[test]
 fn w2_usage_tracker_twin() {
     mimir_common::block_on_for_tests(async {
-        let broker = SpawnedKfakeBroker::spawn(&KfakeBrokerRequest {
-            topic: "usage-tracker-events".into(),
-            partitions: 8,
-            compression: None,
-            records: vec![],
-        })
-        .unwrap();
         let tmp = tempfile::tempdir().unwrap();
+        let mut brokers = Vec::new();
         let mut procs = Vec::new();
         for which in BOTH {
+            let events_broker = SpawnedKfakeBroker::spawn(&KfakeBrokerRequest {
+                topic: "usage-tracker-events".into(),
+                partitions: 8,
+                compression: None,
+                records: vec![],
+            })
+            .unwrap();
+            let snapshots_broker = SpawnedKfakeBroker::spawn(&KfakeBrokerRequest {
+                topic: "usage-tracker-snapshots".into(),
+                partitions: 8,
+                compression: None,
+                records: vec![],
+            })
+            .unwrap();
             let p = ports();
             let dir = tmp.path().join(which.name());
             let yaml = format!(
@@ -341,9 +349,12 @@ fn w2_usage_tracker_twin() {
     address: {}
     topic: {}
 ", base("usage-tracker", &p),
-                broker.broker_addr(), broker.topic(), broker.broker_addr(), broker.topic(),
-                broker.broker_addr(), broker.topic(), broker.broker_addr(), broker.topic(),
+                events_broker.broker_addr(), events_broker.topic(),
+                events_broker.broker_addr(), events_broker.topic(),
+                snapshots_broker.broker_addr(), snapshots_broker.topic(),
+                snapshots_broker.broker_addr(), snapshots_broker.topic(),
             );
+            brokers.push((events_broker, snapshots_broker));
             let (mut proc, client) = boot(which, "usage-tracker", &dir, &yaml).await;
             wait_ready(&client, &mut proc, p.http, Duration::from_secs(60)).await;
             let (code, body) = get(&client, p.http, "/ready").await;
