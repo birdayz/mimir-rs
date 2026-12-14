@@ -311,11 +311,12 @@ impl FrontendSchedulerWorker {
             }
 
             let event = tokio::select! {
+                biased;
                 _ = self.wait_stopped() => Event::Stopped,
+                c = async { cancel_recv.lock().await.recv().await } => Event::Cancel(c),
                 req = requests_recv.recv() => Event::Request(req),
                 req = reserved_recv.recv(), if supports_reservations => Event::Reserved(req),
                 req = reserve_recv.recv(), if supports_reservations => Event::Reserve(req),
-                c = async { cancel_recv.lock().await.recv().await } => Event::Cancel(c),
             };
 
             match event {

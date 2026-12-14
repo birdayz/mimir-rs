@@ -35,6 +35,20 @@ pub use crate::v2::remoteexec::{ProtobufFrontend, ResponseStream};
 pub const STATUS_CLIENT_CLOSED_REQUEST: i32 = 499;
 pub const SCHEDULER_ADDRESS_LABEL: &str = "scheduler_address";
 pub const SCHEDULER_WORKER_CANCEL_CHAN_CAPACITY: usize = 1000;
+const CANCEL_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) async fn send_cancel_bounded(cancel_ch: &mpsc::Sender<CancelRequest>, query_id: u64) {
+    let cancel = CancelRequest {
+        query_id,
+        ..CancelRequest::default()
+    };
+    match cancel_ch.try_send(cancel) {
+        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+        Err(mpsc::error::TrySendError::Full(cancel)) => {
+            let _ = tokio::time::timeout(CANCEL_SEND_TIMEOUT, cancel_ch.send(cancel)).await;
+        }
+    }
+}
 
 pub const ENQUEUE_OUTCOME_ENQUEUED: &str = "enqueued";
 pub const ENQUEUE_OUTCOME_CANCELLED: &str = "cancelled";
@@ -1624,10 +1638,7 @@ impl Frontend {
         };
         tokio::select! {
             _ = stream_ctx.cancelled() => {
-                let _ = cancel_ch.try_send(CancelRequest {
-                    query_id: freq.query_id,
-                    ..CancelRequest::default()
-                });
+                send_cancel_bounded(&cancel_ch, freq.query_id).await;
                 if let Some(resp) = freq.try_recv_http_response() {
                     if resp.query_result.http_response.as_ref().is_some_and(|resp| should_track_http_grpc_response(resp.code)) {
                         if let Some(stats) = stream_ctx.stats() {
@@ -2450,19 +2461,16 @@ impl ProtobufResponseStream {
         }
         if self.state.lock().response_started {
             self.close();
-            return;
+        } else {
+            self.stream_context.record_queue_time(
+                self.frontend
+                    .requests_in_progress
+                    .get(self.query_id)
+                    .and_then(|request| request.enqueued_at.lock().map(|start| start.elapsed()))
+                    .unwrap_or_default(),
+            );
         }
-        self.stream_context.record_queue_time(
-            self.frontend
-                .requests_in_progress
-                .get(self.query_id)
-                .and_then(|request| request.enqueued_at.lock().map(|start| start.elapsed()))
-                .unwrap_or_default(),
-        );
-        let _ = cancel_ch.try_send(CancelRequest {
-            query_id: self.query_id,
-            ..CancelRequest::default()
-        });
+        send_cancel_bounded(&cancel_ch, self.query_id).await;
     }
 
     pub fn close(&self) {
@@ -2904,4 +2912,31 @@ pub fn body_of(message: &QueryResultStreamRequest) -> Option<&[u8]> {
 
 pub fn is_error_message(message: &QueryResultStreamRequest) -> bool {
     matches!(message.data, Some(QueryResultData::Error(_)))
+}
+
+#[cfg(test)]
+mod cancel_send_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn send_cancel_bounded_waits_for_capacity_instead_of_dropping() {
+        let (tx, mut rx) = mpsc::channel(1);
+        send_cancel_bounded(&tx, 1).await;
+        let sender = tokio::spawn({
+            let tx = tx.clone();
+            async move { send_cancel_bounded(&tx, 2).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!sender.is_finished());
+        assert_eq!(rx.recv().await.unwrap().query_id, 1);
+        sender.await.unwrap();
+        assert_eq!(rx.recv().await.unwrap().query_id, 2);
+    }
+
+    #[tokio::test]
+    async fn send_cancel_bounded_returns_when_worker_gone() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        send_cancel_bounded(&tx, 1).await;
+    }
 }

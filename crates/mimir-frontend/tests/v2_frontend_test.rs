@@ -562,6 +562,59 @@ async fn test_protobuf_should_not_cancel_request_after_success() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn protobuf_cancel_after_stalled_querier_started_response_still_notifies_scheduler() {
+    let (stall_tx, stall_rx) = std::sync::mpsc::channel::<()>();
+    let stall_rx = Arc::new(parking_lot::Mutex::new(Some(stall_rx)));
+    let reply: Arc<ReplyFn> = Arc::new(move |frontend, msg| {
+        let frontend = frontend.clone();
+        let query_id = msg.query_id;
+        let stall_rx = Arc::new(parking_lot::Mutex::new(stall_rx.lock().take().expect("single request")));
+        tokio::spawn(async move {
+            let ctx = context_with_user(&RequestContext::background(), USER);
+            let first = with_query_id(remoteexec::new_string_message("first"), query_id);
+            let req = frontend
+                .receive_first_stream_message(&ctx, Some(first.clone()))
+                .await
+                .expect("register response");
+            let _ = frontend
+                .receive_result_for_protobuf_request(&req, first, || {
+                    let _ = tokio::task::block_in_place(|| stall_rx.lock().recv());
+                    Ok(None)
+                })
+                .await;
+        });
+        SchedulerToFrontend {
+            status: SchedulerToFrontendStatus::OK as i32,
+            ..Default::default()
+        }
+    });
+    let tf = setup(false, reply, None).await;
+    let caller = response_ctx();
+    let ctx = context_with_parallelism_limiter(
+        &caller,
+        Arc::new(mimir_frontend::querymiddleware::limits::ParallelismLimiter::new(usize::MAX)),
+    );
+    let stream = tf
+        .frontend
+        .do_protobuf_request(
+            &ctx,
+            EvaluateQueryRequest::default(),
+            SystemTime::now(),
+            SystemTime::now(),
+        )
+        .await
+        .expect("do protobuf");
+    assert_eq!(first_string(&stream.next_message(&ctx).expect("first")), "first");
+    caller.cancel(FrontendError::Canceled("context canceled".into()));
+    wait_for({
+        let state = tf.states[0].clone();
+        move || !messages(&state, FrontendToSchedulerType::CANCEL).is_empty()
+    })
+    .await;
+    drop(stall_tx);
+}
+
 // Upstream: pkg/frontend/v2/frontend_test.go::TestFrontend_Protobuf_QuerierResponseReceivedBeforeSchedulerResponse
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_protobuf_querier_response_received_before_scheduler_response() {

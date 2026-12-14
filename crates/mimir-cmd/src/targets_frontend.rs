@@ -1960,8 +1960,23 @@ impl TransportRoundTripper for TransportAdapter {
 struct GatedRoundTripper {
     inner: Arc<dyn QueryRoundTripper>,
     service: Arc<std::sync::OnceLock<Arc<dyn Service>>>,
+    frontend_stopped: Arc<std::sync::atomic::AtomicBool>,
     timeout: Duration,
     metrics: Arc<QueryMiddlewareMetrics>,
+}
+
+impl GatedRoundTripper {
+    /// Go gates on the inner frontend service, which keeps running while the query-frontend
+    /// module is Stopping and in-flight requests drain; it only stops after the handler is done.
+    fn frontend_state(&self, service: &Arc<dyn Service>) -> State {
+        match service.state() {
+            State::Stopping if !self.frontend_stopped.load(std::sync::atomic::Ordering::Acquire) => {
+                State::Running
+            }
+            State::Stopping => State::Terminated,
+            state => state,
+        }
+    }
 }
 
 impl QueryRoundTripper for GatedRoundTripper {
@@ -1980,12 +1995,10 @@ impl QueryRoundTripper for GatedRoundTripper {
             .get()
             .cloned()
             .ok_or_else(|| unavailable("frontend not running: New".to_string()))?;
-        if service.state() != State::Running {
-            if self.timeout.is_zero() {
-                return Err(unavailable(format!(
-                    "frontend not running: {}",
-                    service.state()
-                )));
+        let state = self.frontend_state(&service);
+        if state != State::Running {
+            if self.timeout.is_zero() || matches!(state, State::Terminated | State::Failed) {
+                return Err(unavailable(format!("frontend not running: {state}")));
             }
             let wait = service.await_running();
             match block_on(async { tokio::time::timeout(self.timeout, wait).await }) {
@@ -2014,6 +2027,7 @@ fn build_service(
     frontend: Arc<Frontend>,
     handler: Arc<Handler>,
     graceful_shutdown_timeout: Duration,
+    frontend_stopped: Arc<std::sync::atomic::AtomicBool>,
 ) -> Arc<dyn Service> {
     let starting_frontend = Arc::clone(&frontend);
     let running_frontend = Arc::clone(&frontend);
@@ -2042,10 +2056,12 @@ fn build_service(
         Some(Box::new(move |_failure| {
             let frontend = Arc::clone(&stopping_frontend);
             let handler = stopping_handler.clone();
+            let frontend_stopped = Arc::clone(&frontend_stopped);
             Box::pin(async move {
                 if let Some(handler) = handler.upgrade() {
                     handler.stop_async_with_timeout(graceful_shutdown_timeout).await;
                 }
+                frontend_stopped.store(true, std::sync::atomic::Ordering::Release);
                 frontend.stop_and_await_terminated().await;
                 Ok(())
             }) as BoxFuture<'static, Result<(), ServiceError>>
@@ -2086,6 +2102,7 @@ pub(crate) fn init(
         .map_err(|err| anyhow!("query-frontend init: {err}"))?;
     let service_slot: Arc<std::sync::OnceLock<Arc<dyn Service>>> =
         Arc::new(std::sync::OnceLock::new());
+    let frontend_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let middleware_metrics = Arc::new(QueryMiddlewareMetrics::new(registry));
     let offsets_reader = build_topic_offsets_reader(
         cfg,
@@ -2146,6 +2163,7 @@ pub(crate) fn init(
             inner: Arc::new(GatedRoundTripper {
                 inner: downstream,
                 service: Arc::clone(&service_slot),
+                frontend_stopped: Arc::clone(&frontend_stopped),
                 timeout: combined.query_middleware.not_running_timeout,
                 metrics: middleware_metrics,
             }),
@@ -2157,6 +2175,7 @@ pub(crate) fn init(
         Arc::clone(&frontend),
         Arc::clone(&handler),
         cfg.server.graceful_shutdown_timeout.as_std().unwrap_or_default(),
+        frontend_stopped,
     );
     service_slot
         .set(Arc::clone(&service))
@@ -3059,6 +3078,7 @@ mod tests {
         let gated = GatedRoundTripper {
             inner: tripperware(downstream),
             service: slot,
+            frontend_stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             timeout: Duration::ZERO,
             metrics: Arc::clone(&metrics),
         };
@@ -3466,5 +3486,59 @@ mod tests {
         assert_eq!(kv.etcd.endpoints, vec!["etcd-a:2379".to_string()]);
         assert_eq!(kv.multi.primary, "consul");
         assert_eq!(kv.multi.secondary, "etcd");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gated_round_trip_drains_while_module_stopping_and_fails_fast_once_frontend_stopped() {
+        let registry = Registry::new();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let stop_release = Arc::clone(&release);
+        let down: mimir_common::services::StoppingFn = Box::new(move |_| {
+            let release = Arc::clone(&stop_release);
+            Box::pin(async move {
+                release.notified().await;
+                Ok(())
+            })
+        });
+        let service = mimir_common::services::idle_service(None, Some(down));
+        service.start_async(ServiceContext::background()).await.unwrap();
+        service.await_running().await.unwrap();
+        service.stop_async();
+        while service.state() != State::Stopping {
+            tokio::task::yield_now().await;
+        }
+        let slot: Arc<std::sync::OnceLock<Arc<dyn Service>>> = Arc::new(std::sync::OnceLock::new());
+        let service_dyn: Arc<dyn Service> = service.clone();
+        let _ = slot.set(service_dyn);
+        let frontend_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let downstream: Arc<dyn QueryRoundTripper> = Arc::new(|_: &http::Request<Vec<u8>>| {
+            Ok(http::Response::builder().body(Vec::new()).unwrap())
+        });
+        let gated = Arc::new(GatedRoundTripper {
+            inner: downstream,
+            service: slot,
+            frontend_stopped: Arc::clone(&frontend_stopped),
+            timeout: Duration::from_secs(30),
+            metrics: Arc::new(QueryMiddlewareMetrics::new(&registry)),
+        });
+        let call = |gated: Arc<GatedRoundTripper>| {
+            tokio::task::spawn_blocking(move || {
+                let request = http::Request::builder()
+                    .uri("/prometheus/api/v1/query?query=up")
+                    .header("X-Scope-OrgID", "tenant-1")
+                    .body(Vec::new())
+                    .unwrap();
+                gated.round_trip(&request)
+            })
+        };
+
+        assert!(call(Arc::clone(&gated)).await.unwrap().is_ok());
+
+        frontend_stopped.store(true, std::sync::atomic::Ordering::Release);
+        let started = std::time::Instant::now();
+        let result = call(Arc::clone(&gated)).await.unwrap();
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        release.notify_waiters();
     }
 }

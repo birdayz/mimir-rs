@@ -434,3 +434,47 @@ impl CacheBackend for MemoryCache {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod sort_warning_parity_tests {
+    use super::*;
+    use crate::types::annotations::new_sort_in_range_query_warning;
+    use mimir_promql::posrange::PositionRange;
+
+    const QUERY: &str = "sort_desc(sum by (instance) (soak_gauge))";
+
+    fn encode(annotations: &Annotations) -> CachedAnnotations {
+        let (warnings, infos) = annotations.as_strings(QUERY, 0, 0);
+        CachedAnnotations { warnings, infos }
+    }
+
+    fn fresh() -> Annotations {
+        let mut annotations = Annotations::new();
+        annotations.add(new_sort_in_range_query_warning(PositionRange::default()));
+        annotations
+    }
+
+    fn rendered(annotations: &Annotations) -> Vec<String> {
+        annotations.as_strings(QUERY, 0, 0).0
+    }
+
+    #[test]
+    fn sort_in_range_warning_counts_match_upstream_across_cache_states() {
+        let cold = fresh();
+        let cold_rendered = rendered(&cold);
+        assert_eq!(cold_rendered.len(), 1);
+        assert!(cold_rendered[0].ends_with(" (1:1)"), "{cold_rendered:?}");
+
+        let cached = encode(&cold);
+        assert_eq!(cached.warnings, cold_rendered);
+
+        let full_hit = decode_annotations(&cached);
+        assert_eq!(rendered(&full_hit), cold_rendered);
+
+        let mut partial_hit = Annotations::new();
+        partial_hit.merge(&decode_annotations(&cached));
+        partial_hit.merge(&fresh());
+        let partial_rendered = rendered(&partial_hit);
+        assert_eq!(partial_rendered, vec![cold_rendered[0].clone(), cold_rendered[0].clone()]);
+    }
+}
