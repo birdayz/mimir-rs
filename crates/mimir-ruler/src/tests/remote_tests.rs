@@ -424,3 +424,310 @@ fn test_wrap_queryable_with_read_consistency() {
     assert_eq!(ReadConsistencyLevel::Eventual.as_str(), "eventual");
     assert_eq!(ReadConsistencyLevel::parse("strong"), Some(ReadConsistencyLevel::Strong));
 }
+
+mod read_consistency_propagation {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::query::{QueryResult, RuleQueryable, RuleSeries};
+    use crate::query_utils::remote_querier::prompb;
+    use crate::query_utils::rule_query_consistency::{
+        apply_read_consistency_for_selector, ReadConsistencyRuleQueryable, READ_CONSISTENCY_HEADER,
+        READ_CONSISTENCY_MAX_DELAY_HEADER,
+    };
+
+    fn querier() -> RemoteQuerier<MockTransport> {
+        RemoteQuerier::new(
+            MockTransport::new(vec![]),
+            Duration::from_secs(1),
+            0.0,
+            FORMAT_JSON,
+            "http://frontend",
+        )
+    }
+
+    #[test]
+    fn create_request_sets_strong_header() {
+        let ctx = QueryContext::default().with_read_consistency(ReadConsistencyLevel::Strong);
+        let req = querier()
+            .create_request_with_context("up", 1000, Some("t1"), Some(&ctx))
+            .unwrap();
+        assert_eq!(req.headers.get(READ_CONSISTENCY_HEADER).map(String::as_str), Some("strong"));
+        assert!(!req.headers.contains_key(READ_CONSISTENCY_MAX_DELAY_HEADER));
+    }
+
+    #[test]
+    fn create_request_sets_max_delay_header() {
+        let ctx = QueryContext::default().with_read_consistency_max_delay(Duration::from_secs(5));
+        let req = querier()
+            .create_request_with_context("up", 1000, None, Some(&ctx))
+            .unwrap();
+        assert_eq!(
+            req.headers.get(READ_CONSISTENCY_MAX_DELAY_HEADER).map(String::as_str),
+            Some("5s")
+        );
+        assert!(!req.headers.contains_key(READ_CONSISTENCY_HEADER));
+    }
+
+    #[test]
+    fn create_request_sets_no_headers_when_unset() {
+        for ctx in [Some(QueryContext::default()), None] {
+            let req = querier()
+                .create_request_with_context("up", 1000, None, ctx.as_ref())
+                .unwrap();
+            assert!(!req.headers.contains_key(READ_CONSISTENCY_HEADER));
+            assert!(!req.headers.contains_key(READ_CONSISTENCY_MAX_DELAY_HEADER));
+        }
+    }
+
+    #[test]
+    fn create_request_ignores_zero_max_delay() {
+        let ctx = QueryContext::default().with_read_consistency_max_delay(Duration::ZERO);
+        let req = querier()
+            .create_request_with_context("up", 1000, None, Some(&ctx))
+            .unwrap();
+        assert!(!req.headers.contains_key(READ_CONSISTENCY_MAX_DELAY_HEADER));
+    }
+
+    #[test]
+    fn read_with_context_sets_strong_for_alerts_for_state() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let querier = RemoteQuerier::new(
+            RecordingTransport { inner: MockTransport::new(vec![]), seen: seen.clone() },
+            Duration::from_secs(1),
+            0.0,
+            FORMAT_JSON,
+            "http://frontend",
+        );
+        let ctx = apply_read_consistency_for_selector(
+            &QueryContext::default(),
+            "ALERTS_FOR_STATE{alertname=\"a\"}[5m]",
+        );
+        let query = prompb::Query {
+            start_timestamp_ms: 0,
+            end_timestamp_ms: 1,
+            matchers: Vec::new(),
+            hints: None,
+        };
+        let _ = querier.read_with_context(&query, true, Some("t1"), Some(&ctx));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].headers.get(READ_CONSISTENCY_HEADER).map(String::as_str),
+            Some("strong")
+        );
+    }
+
+    #[test]
+    fn read_with_context_none_sets_no_headers() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let querier = RemoteQuerier::new(
+            RecordingTransport { inner: MockTransport::new(vec![]), seen: seen.clone() },
+            Duration::from_secs(1),
+            0.0,
+            FORMAT_JSON,
+            "http://frontend",
+        );
+        let query = prompb::Query {
+            start_timestamp_ms: 0,
+            end_timestamp_ms: 1,
+            matchers: Vec::new(),
+            hints: None,
+        };
+        let _ = querier.read_with_context(&query, true, None, None);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(!seen[0].headers.contains_key(READ_CONSISTENCY_HEADER));
+    }
+
+    #[derive(Default, Clone)]
+    struct CapturingQueryable {
+        instant: Arc<Mutex<Vec<QueryContext>>>,
+        select: Arc<Mutex<Vec<QueryContext>>>,
+    }
+
+    #[async_trait]
+    impl RuleQueryable for CapturingQueryable {
+        async fn instant_query(&self, _q: &str, _ts: i64) -> Result<QueryResult, String> {
+            Ok(QueryResult::default())
+        }
+
+        async fn instant_query_with_context(
+            &self,
+            ctx: &QueryContext,
+            _q: &str,
+            _ts: i64,
+        ) -> Result<QueryResult, String> {
+            self.instant.lock().unwrap().push(ctx.clone());
+            Ok(QueryResult::default())
+        }
+
+        async fn instant_query_for_tenant_with_context(
+            &self,
+            ctx: &QueryContext,
+            _tenant: &str,
+            _source_tenants: &[String],
+            _q: &str,
+            _ts: i64,
+        ) -> Result<QueryResult, String> {
+            self.instant.lock().unwrap().push(ctx.clone());
+            Ok(QueryResult::default())
+        }
+
+        async fn select_series_with_context(
+            &self,
+            ctx: &QueryContext,
+            _q: &str,
+            _ts: i64,
+        ) -> Result<Vec<RuleSeries>, String> {
+            self.select.lock().unwrap().push(ctx.clone());
+            Ok(Vec::new())
+        }
+
+        async fn select_series_for_tenant_with_context(
+            &self,
+            ctx: &QueryContext,
+            _tenant: &str,
+            _q: &str,
+            _ts: i64,
+        ) -> Result<Vec<RuleSeries>, String> {
+            self.select.lock().unwrap().push(ctx.clone());
+            Ok(Vec::new())
+        }
+    }
+
+    fn rule_ctx(no_dependency_rules: bool) -> QueryContext {
+        let mut ctx = QueryContext::default();
+        ctx.rule_detail.no_dependency_rules = no_dependency_rules;
+        ctx
+    }
+
+    #[tokio::test]
+    async fn dependent_rules_get_strong_consistency() {
+        let inner = CapturingQueryable::default();
+        let q = ReadConsistencyRuleQueryable::new(inner.clone(), Duration::from_secs(5));
+        q.instant_query_with_context(&rule_ctx(false), "up", 1).await.unwrap();
+        q.instant_query_for_tenant_with_context(&rule_ctx(false), "t", &[], "up", 1)
+            .await
+            .unwrap();
+        let seen = inner.instant.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        for ctx in seen.iter() {
+            assert_eq!(ctx.read_consistency, Some(ReadConsistencyLevel::Strong));
+            assert_eq!(ctx.read_consistency_max_delay, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_rules_get_max_delay() {
+        let inner = CapturingQueryable::default();
+        let q = ReadConsistencyRuleQueryable::new(inner.clone(), Duration::from_secs(5));
+        q.instant_query_with_context(&rule_ctx(true), "up", 1).await.unwrap();
+        let seen = inner.instant.lock().unwrap();
+        assert_eq!(seen[0].read_consistency, None);
+        assert_eq!(seen[0].read_consistency_max_delay, Some(Duration::from_secs(5)));
+    }
+
+    #[tokio::test]
+    async fn independent_rules_with_zero_max_delay_stay_unset() {
+        let inner = CapturingQueryable::default();
+        let q = ReadConsistencyRuleQueryable::new(inner.clone(), Duration::ZERO);
+        q.instant_query_with_context(&rule_ctx(true), "up", 1).await.unwrap();
+        let seen = inner.instant.lock().unwrap();
+        assert_eq!(seen[0].read_consistency, None);
+        assert_eq!(seen[0].read_consistency_max_delay, None);
+    }
+
+    #[tokio::test]
+    async fn alerts_for_state_selects_get_strong_consistency() {
+        let inner = CapturingQueryable::default();
+        let q = ReadConsistencyRuleQueryable::new(inner.clone(), Duration::from_secs(5));
+        q.select_series_with_context(&rule_ctx(true), "ALERTS_FOR_STATE{alertname=\"a\"}[5m]", 1)
+            .await
+            .unwrap();
+        q.select_series_for_tenant_with_context(&rule_ctx(true), "t", "ALERTS_FOR_STATE[5m]", 1)
+            .await
+            .unwrap();
+        let seen = inner.select.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        for ctx in seen.iter() {
+            assert_eq!(ctx.read_consistency, Some(ReadConsistencyLevel::Strong));
+        }
+    }
+
+    #[tokio::test]
+    async fn other_selects_stay_unset() {
+        let inner = CapturingQueryable::default();
+        let q = ReadConsistencyRuleQueryable::new(inner.clone(), Duration::from_secs(5));
+        q.select_series_with_context(&rule_ctx(true), "ALERTS{alertname=\"a\"}[5m]", 1)
+            .await
+            .unwrap();
+        q.select_series_for_tenant_with_context(&rule_ctx(false), "t", "up[5m]", 1)
+            .await
+            .unwrap();
+        let seen = inner.select.lock().unwrap();
+        for ctx in seen.iter() {
+            assert_eq!(ctx.read_consistency, None);
+            assert_eq!(ctx.read_consistency_max_delay, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn rule_group_eval_propagates_read_consistency_and_restore_end_to_end() {
+        use crate::engine::RuleGroup;
+        use mimir_proto::rulespb::{RuleDesc, RuleGroupDesc};
+
+        let desc = RuleGroupDesc {
+            name: "g".into(),
+            namespace: "ns".into(),
+            user: "t1".into(),
+            rules: vec![
+                RuleDesc {
+                    record: "rec_a".into(),
+                    expr: "up".into(),
+                    ..Default::default()
+                },
+                RuleDesc {
+                    record: "rec_b".into(),
+                    expr: "rec_a + 1".into(),
+                    ..Default::default()
+                },
+                RuleDesc {
+                    alert: "HighA".into(),
+                    expr: "up == 0".into(),
+                    r#for: mimir_proto::well_known::GoDuration(60_000_000_000),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut group = RuleGroup::from_desc(&desc, "/rules/ns".into(), false);
+        let inner = CapturingQueryable::default();
+        let q = ReadConsistencyRuleQueryable::new(inner.clone(), Duration::from_secs(10));
+        group
+            .eval(&q, None, 10_000, Duration::from_secs(60), Duration::from_secs(60), "http://r")
+            .await;
+        group
+            .eval(&q, None, 70_000, Duration::from_secs(60), Duration::from_secs(60), "http://r")
+            .await;
+        let seen = inner.instant.lock().unwrap();
+        assert_eq!(seen.len(), 6);
+        // Rule 0 (rec_a, independent): max-delay = 10s, no forced strong
+        assert_eq!(seen[0].read_consistency, None);
+        assert_eq!(seen[0].read_consistency_max_delay, Some(Duration::from_secs(10)));
+        // Rule 1 (rec_b, depends on rec_a): strong consistency
+        assert_eq!(seen[1].read_consistency, Some(ReadConsistencyLevel::Strong));
+        assert_eq!(seen[1].read_consistency_max_delay, None);
+        // Rule 2 (HighA, independent): max-delay = 10s
+        assert_eq!(seen[2].read_consistency, None);
+        assert_eq!(seen[2].read_consistency_max_delay, Some(Duration::from_secs(10)));
+
+        // 2nd eval triggered restore_for_state on ALERTS_FOR_STATE -> strong consistency
+        let selects = inner.select.lock().unwrap();
+        assert_eq!(selects.len(), 1);
+        assert_eq!(selects[0].read_consistency, Some(ReadConsistencyLevel::Strong));
+    }
+}

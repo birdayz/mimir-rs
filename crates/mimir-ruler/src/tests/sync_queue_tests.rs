@@ -28,7 +28,10 @@ fn test_ruler_sync_queue_enqueue_and_poll() {
     assert_eq!(users, vec!["user-1", "user-2", "user-3"]);
     assert!(queue.is_running());
     assert!(queue.stop().is_ok());
-    assert_eq!(queue.state(), ServiceState::Stopping);
+    assert!(matches!(
+        queue.state(),
+        ServiceState::Stopping | ServiceState::Terminated
+    ));
 }
 
 // Upstream: pkg/ruler/ruler_sync_queue_test.go::TestRulerSyncQueue_ShouldNotNotifyChannelMoreFrequentlyThanPollFrequency

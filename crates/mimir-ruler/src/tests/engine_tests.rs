@@ -36,6 +36,7 @@ fn ctx<'a>(
         external_url: "http://localhost:9090",
         external_labels: EMPTY.get_or_init(BTreeMap::new),
         limit,
+        query_context: crate::query_utils::QueryContext::default(),
     }
 }
 

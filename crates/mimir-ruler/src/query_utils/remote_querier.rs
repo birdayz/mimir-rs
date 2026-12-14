@@ -11,6 +11,8 @@ use parking_lot::Mutex;
 use prost::Message;
 
 use crate::query::{QueryResult, RuleQueryable, RuleSeries};
+use crate::query_utils::rule_query_consistency::inject_read_consistency_headers;
+use crate::query_utils::QueryContext;
 
 pub const FORMAT_JSON: &str = "json";
 pub const FORMAT_PROTOBUF: &str = "protobuf";
@@ -258,6 +260,16 @@ impl<T: HttpRoundTripper> RemoteQuerier<T> {
         timestamp_ms: i64,
         org_id: Option<&str>,
     ) -> Result<HttpRequest, String> {
+        self.create_request_with_context(query, timestamp_ms, org_id, None)
+    }
+
+    pub fn create_request_with_context(
+        &self,
+        query: &str,
+        timestamp_ms: i64,
+        org_id: Option<&str>,
+        ctx: Option<&QueryContext>,
+    ) -> Result<HttpRequest, String> {
         let mut body = format!("query={}", urlencoding(query));
         if timestamp_ms != 0 {
             let ts = format_rfc3339_nano(timestamp_ms);
@@ -276,6 +288,9 @@ impl<T: HttpRoundTripper> RemoteQuerier<T> {
         headers.insert("User-Agent".into(), user_agent());
         if let Some(org) = org_id {
             headers.insert("X-Scope-OrgID".into(), org.to_string());
+        }
+        if let Some(ctx) = ctx {
+            inject_read_consistency_headers(ctx, &mut headers);
         }
         let mut request = HttpRequest {
             method: "POST".into(),
@@ -305,7 +320,17 @@ impl<T: HttpRoundTripper> RemoteQuerier<T> {
         timestamp_ms: i64,
         org_id: Option<&str>,
     ) -> Result<Vec<crate::query::RuleSample>, String> {
-        let response = self.send_request(query, timestamp_ms, org_id)?;
+        self.query_with_context(query, timestamp_ms, org_id, None)
+    }
+
+    pub fn query_with_context(
+        &self,
+        query: &str,
+        timestamp_ms: i64,
+        org_id: Option<&str>,
+        ctx: Option<&QueryContext>,
+    ) -> Result<Vec<crate::query::RuleSample>, String> {
+        let response = self.send_request_with_context(query, timestamp_ms, org_id, ctx)?;
         if !(200..300).contains(&response.status) {
             return Err(format!(
                 "unexpected response status code {}: {}",
@@ -322,7 +347,13 @@ impl<T: HttpRoundTripper> RemoteQuerier<T> {
     /// sendRequest: 4xx responses and 4xx-coded errors are final; other
     /// failures are retried up to MAX_REQUEST_RETRIES times with backoff,
     /// rate limited by `max_retries_rate`, all within `timeout`.
-    fn send_request(&self, query: &str, timestamp_ms: i64, org_id: Option<&str>) -> Result<HttpResponse, String> {
+    fn send_request_with_context(
+        &self,
+        query: &str,
+        timestamp_ms: i64,
+        org_id: Option<&str>,
+        ctx: Option<&QueryContext>,
+    ) -> Result<HttpResponse, String> {
         let deadline = Instant::now() + self.timeout;
         let mut retries = 0usize;
         let mut delay = self.min_backoff;
@@ -331,7 +362,7 @@ impl<T: HttpRoundTripper> RemoteQuerier<T> {
             if remaining.is_zero() {
                 return Err("context deadline exceeded".into());
             }
-            let request = self.create_request_for(query, timestamp_ms, org_id)?;
+            let request = self.create_request_with_context(query, timestamp_ms, org_id, ctx)?;
             let err = match self.client.round_trip_with_timeout(request, remaining) {
                 Ok(resp) if resp.status / 100 == 4 => {
                     return Err(format!(
@@ -382,6 +413,16 @@ impl<T: HttpRoundTripper> RemoteQuerier<T> {
         sort_series: bool,
         org_id: Option<&str>,
     ) -> Result<RemoteReadResult, String> {
+        self.read_with_context(query, sort_series, org_id, None)
+    }
+
+    pub fn read_with_context(
+        &self,
+        query: &prompb::Query,
+        sort_series: bool,
+        org_id: Option<&str>,
+        ctx: Option<&QueryContext>,
+    ) -> Result<RemoteReadResult, String> {
         let request = prompb::ReadRequest {
             queries: vec![query.clone()],
             accepted_response_types: Vec::new(),
@@ -397,6 +438,9 @@ impl<T: HttpRoundTripper> RemoteQuerier<T> {
         headers.insert("X-Prometheus-Remote-Read-Version".into(), "0.1.0".into());
         if let Some(org) = org_id {
             headers.insert("X-Scope-OrgID".into(), org.to_string());
+        }
+        if let Some(ctx) = ctx {
+            inject_read_consistency_headers(ctx, &mut headers);
         }
         let mut request = HttpRequest {
             method: "POST".into(),
@@ -740,6 +784,35 @@ impl<T: HttpRoundTripper + 'static> RuleQueryable for RemoteRuleQueryable<T> {
         query: &str,
         timestamp_ms: i64,
     ) -> Result<QueryResult, String> {
+        self.instant_query_for_tenant_with_context(
+            &QueryContext::default(),
+            tenant,
+            source_tenants,
+            query,
+            timestamp_ms,
+        )
+        .await
+    }
+
+    async fn instant_query_with_context(
+        &self,
+        ctx: &QueryContext,
+        query: &str,
+        timestamp_ms: i64,
+    ) -> Result<QueryResult, String> {
+        self.instant_query_for_tenant_with_context(ctx, "", &[], query, timestamp_ms)
+            .await
+    }
+
+    async fn instant_query_for_tenant_with_context(
+        &self,
+        ctx: &QueryContext,
+        tenant: &str,
+        source_tenants: &[String],
+        query: &str,
+        timestamp_ms: i64,
+    ) -> Result<QueryResult, String> {
+        let ctx = ctx.clone();
         let org = if source_tenants.is_empty() {
             tenant.to_string()
         } else {
@@ -755,7 +828,12 @@ impl<T: HttpRoundTripper + 'static> RuleQueryable for RemoteRuleQueryable<T> {
         let samples = tokio::time::timeout(
             timeout,
             tokio::task::spawn_blocking(move || {
-                querier.query_for(&query, timestamp_ms, (!org.is_empty()).then_some(org.as_str()))
+                querier.query_with_context(
+                    &query,
+                    timestamp_ms,
+                    (!org.is_empty()).then_some(org.as_str()),
+                    Some(&ctx),
+                )
             }),
         )
         .await
@@ -782,6 +860,33 @@ impl<T: HttpRoundTripper + 'static> RuleQueryable for RemoteRuleQueryable<T> {
         query: &str,
         timestamp_ms: i64,
     ) -> Result<Vec<RuleSeries>, String> {
+        self.select_series_for_tenant_with_context(
+            &QueryContext::default(),
+            tenant,
+            query,
+            timestamp_ms,
+        )
+        .await
+    }
+
+    async fn select_series_with_context(
+        &self,
+        ctx: &QueryContext,
+        query: &str,
+        timestamp_ms: i64,
+    ) -> Result<Vec<RuleSeries>, String> {
+        self.select_series_for_tenant_with_context(ctx, "", query, timestamp_ms)
+            .await
+    }
+
+    async fn select_series_for_tenant_with_context(
+        &self,
+        ctx: &QueryContext,
+        tenant: &str,
+        query: &str,
+        timestamp_ms: i64,
+    ) -> Result<Vec<RuleSeries>, String> {
+        let ctx = ctx.clone();
         let prompb_query = selector_to_prompb_query(query, timestamp_ms)?;
         let querier = Arc::clone(&self.querier);
         let timeout = querier.timeout;
@@ -789,10 +894,11 @@ impl<T: HttpRoundTripper + 'static> RuleQueryable for RemoteRuleQueryable<T> {
         let result = tokio::time::timeout(
             timeout,
             tokio::task::spawn_blocking(move || {
-                querier.read_for(
+                querier.read_with_context(
                     &prompb_query,
                     true,
                     (!org.is_empty()).then_some(org.as_str()),
+                    Some(&ctx),
                 )
             }),
         )

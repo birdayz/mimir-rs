@@ -246,6 +246,25 @@ pub(crate) fn read_consistency(
     .cloned()
 }
 
+pub(crate) fn propagation_with_rule_query_context(
+    ctx: &mimir_ruler::query_utils::QueryContext,
+) -> mimir_common::propagation::Context {
+    let max_delay = ctx.read_consistency_max_delay.filter(|d| !d.is_zero());
+    let propagation = mimir_common::propagation::Context::background();
+    if ctx.read_consistency.is_none() && max_delay.is_none() {
+        return propagation;
+    }
+    let consistency = mimir_querier::api::ReadConsistencyContext {
+        level: ctx.read_consistency.map(|l| l.as_str().to_string()),
+        offsets: None,
+        max_delay,
+    };
+    propagation.with_typed_value::<mimir_querier::api::ReadConsistencyContext, _>(
+        READ_CONSISTENCY_CONTEXT_KEY,
+        consistency,
+    )
+}
+
 pub(crate) fn query_context_with_propagation(
     tenant_id: String,
     propagation: &mimir_common::propagation::Context,
@@ -3497,6 +3516,7 @@ impl TenantRuleQueryable {
         &self,
         queryable: Arc<dyn Queryable>,
         tenant_id: String,
+        propagation: mimir_common::propagation::Context,
         query: &str,
         timestamp_ms: i64,
     ) -> Result<mimir_ruler::query::QueryResult, String> {
@@ -3505,7 +3525,7 @@ impl TenantRuleQueryable {
             let storage: Arc<dyn classic::storage::Queryable> = Arc::new(ClassicQueryable {
                 inner: queryable,
                 tenant_id,
-                propagation: mimir_common::propagation::Context::background(),
+                propagation: propagation.clone(),
             });
             mimir_ruler::query::ClassicRuleQueryable::new(Arc::clone(&self.classic_engine), storage)
         };
@@ -3517,7 +3537,7 @@ impl TenantRuleQueryable {
         let storage: Arc<dyn Storage> = Arc::new(StreamingStorage {
             inner: Arc::clone(&queryable),
             tenant_id: tenant_id.clone(),
-            propagation: mimir_common::propagation::Context::background(),
+            propagation: propagation.clone(),
         });
         let streaming =
             mimir_ruler::query::StreamingRuleQueryable::new(Arc::clone(&self.streaming_engine), storage);
@@ -3543,18 +3563,56 @@ impl mimir_ruler::query::RuleQueryable for TenantRuleQueryable {
         query: &str,
         timestamp_ms: i64,
     ) -> Result<mimir_ruler::query::QueryResult, String> {
+        self.instant_query_with_context(
+            &mimir_ruler::query_utils::QueryContext::default(),
+            query,
+            timestamp_ms,
+        )
+        .await
+    }
+
+    async fn instant_query_with_context(
+        &self,
+        ctx: &mimir_ruler::query_utils::QueryContext,
+        query: &str,
+        timestamp_ms: i64,
+    ) -> Result<mimir_ruler::query::QueryResult, String> {
         let tenant_id = current_rule_tenant();
         let queryable = if tenant_id.contains(tenant::TENANT_IDS_SEPARATOR) {
             Arc::clone(&self.federated_queryable)
         } else {
             Arc::clone(&self.queryable)
         };
-        self.eval_instant(queryable, tenant_id, query, timestamp_ms)
-            .await
+        self.eval_instant(
+            queryable,
+            tenant_id,
+            propagation_with_rule_query_context(ctx),
+            query,
+            timestamp_ms,
+        )
+        .await
     }
 
     async fn instant_query_for_tenant(
         &self,
+        tenant: &str,
+        source_tenants: &[String],
+        query: &str,
+        timestamp_ms: i64,
+    ) -> Result<mimir_ruler::query::QueryResult, String> {
+        self.instant_query_for_tenant_with_context(
+            &mimir_ruler::query_utils::QueryContext::default(),
+            tenant,
+            source_tenants,
+            query,
+            timestamp_ms,
+        )
+        .await
+    }
+
+    async fn instant_query_for_tenant_with_context(
+        &self,
+        ctx: &mimir_ruler::query_utils::QueryContext,
         tenant: &str,
         source_tenants: &[String],
         query: &str,
@@ -3568,8 +3626,14 @@ impl mimir_ruler::query::RuleQueryable for TenantRuleQueryable {
         } else {
             Arc::clone(&self.queryable)
         };
-        self.eval_instant(queryable, query_tenant, query, timestamp_ms)
-            .await
+        self.eval_instant(
+            queryable,
+            query_tenant,
+            propagation_with_rule_query_context(ctx),
+            query,
+            timestamp_ms,
+        )
+        .await
     }
 
     fn failed_query_reason(&self, err: &str) -> Option<&'static str> {
@@ -3595,12 +3659,39 @@ impl mimir_ruler::query::RuleQueryable for TenantRuleQueryable {
         query: &str,
         timestamp_ms: i64,
     ) -> Result<Vec<mimir_ruler::query::RuleSeries>, String> {
+        self.select_series_for_tenant_with_context(
+            &mimir_ruler::query_utils::QueryContext::default(),
+            tenant,
+            query,
+            timestamp_ms,
+        )
+        .await
+    }
+
+    async fn select_series_with_context(
+        &self,
+        ctx: &mimir_ruler::query_utils::QueryContext,
+        query: &str,
+        timestamp_ms: i64,
+    ) -> Result<Vec<mimir_ruler::query::RuleSeries>, String> {
+        self.select_series_for_tenant_with_context(ctx, &current_rule_tenant(), query, timestamp_ms)
+            .await
+    }
+
+    async fn select_series_for_tenant_with_context(
+        &self,
+        ctx: &mimir_ruler::query_utils::QueryContext,
+        tenant: &str,
+        query: &str,
+        timestamp_ms: i64,
+    ) -> Result<Vec<mimir_ruler::query::RuleSeries>, String> {
         let tenant_id = tenant.to_string();
+        let propagation = propagation_with_rule_query_context(ctx);
         if self.engine_name == "prometheus" {
             let storage: Arc<dyn classic::storage::Queryable> = Arc::new(ClassicQueryable {
                 inner: Arc::clone(&self.queryable),
                 tenant_id,
-                propagation: mimir_common::propagation::Context::background(),
+                propagation,
             });
             return mimir_ruler::query::ClassicRuleQueryable::new(
                 Arc::clone(&self.classic_engine),
@@ -3612,7 +3703,7 @@ impl mimir_ruler::query::RuleQueryable for TenantRuleQueryable {
         let storage: Arc<dyn Storage> = Arc::new(StreamingStorage {
             inner: Arc::clone(&self.queryable),
             tenant_id,
-            propagation: mimir_common::propagation::Context::background(),
+            propagation,
         });
         mimir_ruler::query::StreamingRuleQueryable::new(Arc::clone(&self.streaming_engine), storage)
             .select_series(query, timestamp_ms)

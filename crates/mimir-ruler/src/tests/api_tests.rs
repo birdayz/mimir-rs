@@ -10,6 +10,7 @@ use crate::query::NoopRuleQueryStats;
 use crate::ruler::Ruler;
 use crate::test_support::{MemoryRuleStore, ScriptedQueryable, TestLimits};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use crate::manager::ConfigLimits;
 use mimir_proto::rulespb::{RuleDesc, RuleGroupDesc};
 
 fn test_api(store: Arc<MemoryRuleStore>, limits: Arc<TestLimits>) -> Arc<API> {
@@ -236,4 +237,151 @@ rules:
     ));
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert!(body.contains("per-rule group rate limit exceeded"));
+}
+
+fn legacy_test_api() -> Arc<API> {
+    let mut limits = ConfigLimits::default();
+    limits.defaults.name_validation_scheme = mimir_config::NameValidationScheme::Legacy;
+    let limits = Arc::new(limits);
+    let store = Arc::new(MemoryRuleStore::new());
+    let cfg = Config {
+        rule_path: std::env::temp_dir()
+            .join(format!("ruler-test-{}", uuid::Uuid::new_v4()))
+            .to_string_lossy()
+            .into_owned(),
+        ..Config::default()
+    };
+    let manager = Arc::new(DefaultMultiTenantManager::new(
+        cfg.clone(),
+        limits.clone(),
+        Arc::new(ScriptedQueryable::new(Vec::new())),
+        None,
+        Arc::new(NoopRuleQueryStats),
+        None,
+    ));
+    let ruler = Arc::new(Ruler::new(cfg, manager, store.clone(), limits.clone()));
+    Arc::new(API::new(ruler, store, limits))
+}
+
+fn post_rules(api: Arc<API>, payload: &str) -> (StatusCode, String) {
+    futures::executor::block_on(request(
+        api,
+        Method::POST,
+        "/prometheus/config/v1/rules/namespace",
+        "user1",
+        payload,
+    ))
+}
+
+fn default_post_rules(payload: &str) -> (StatusCode, String) {
+    post_rules(
+        test_api(Arc::new(MemoryRuleStore::new()), Arc::new(TestLimits::new())),
+        payload,
+    )
+}
+
+#[test]
+fn api_create_rule_group_rejects_invalid_annotation_template() {
+    let (status, body) = default_post_rules(
+        "name: g
+rules:
+- alert: A
+  expr: up
+  annotations:
+    summary: '{{ $labels.instance '
+",
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.contains("group \"g\", rule 0, \"A\": annotation \"summary\": error parsing template __alert_A: template: __alert_A:1:"),
+        "{body}"
+    );
+}
+
+#[test]
+fn api_create_rule_group_rejects_invalid_label_template() {
+    let (status, body) = default_post_rules(
+        "name: g
+rules:
+- alert: A
+  expr: up
+  labels:
+    sev: '{{ nope . }}'
+",
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.contains("group \"g\", rule 0, \"A\": label \"sev\": error parsing template __alert_A: template: __alert_A:1: function \"nope\" not defined"),
+        "{body}"
+    );
+}
+
+#[test]
+fn api_create_rule_group_accepts_valid_alert_templates() {
+    let (status, body) = default_post_rules(
+        "name: g
+rules:
+- alert: A
+  expr: up
+  labels:
+    sev: '{{ $labels.severity }}'
+  annotations:
+    summary: 'instance {{ $labels.instance }} value {{ $value | humanize }}'
+",
+    );
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+#[test]
+fn api_create_rule_group_rejects_invalid_annotation_name_with_legacy_scheme() {
+    let (status, body) = post_rules(
+        legacy_test_api(),
+        "name: g
+rules:
+- alert: A
+  expr: up
+  annotations:
+    run-book: x
+",
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.contains("group \"g\", rule 0, \"A\": invalid annotation name: run-book"),
+        "{body}"
+    );
+}
+
+#[test]
+fn api_create_rule_group_rejects_braces_in_recording_rule_name() {
+    let payload = "name: g
+rules:
+- record: 'foo{bar=\"baz\"}'
+  expr: up
+";
+    let (status, body) = default_post_rules(payload);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.contains("braces present in the recording rule name; should it be in expr?:"),
+        "{body}"
+    );
+    let (status, body) = post_rules(legacy_test_api(), payload);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.contains("braces present in the recording rule name; should it be in expr?:"),
+        "{body}"
+    );
+}
+
+#[test]
+fn api_create_rule_group_does_not_parse_templates_of_recording_rules() {
+    let (status, body) = default_post_rules(
+        "name: g
+rules:
+- record: r
+  expr: up
+  labels:
+    foo: '{{ $labels.instance '
+",
+    );
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use mimir_proto::rulespb::{RuleDesc, RuleGroupDesc};
 use crate::manager::{
-    filter_rule_groups_by_not_empty_users, DefaultMultiTenantManager, ManagerMetrics,
+    filter_rule_groups_by_not_empty_users, DefaultMultiTenantManager, GroupMetrics, ManagerMetrics,
     RuleGroupsByUser,
 };
 use crate::query::NoopRuleQueryStats;
@@ -191,6 +191,36 @@ fn test_manager_metrics() {
     assert!(families
         .iter()
         .any(|family| family.get_name() == "cortex_ruler_managers_total"));
+
+    let tenant_registry = Arc::new(prometheus::Registry::new());
+    let group_metrics = GroupMetrics::new(Some(&tenant_registry));
+    group_metrics.group_rules.with_label_values(&["f;g"]).set(2.0);
+    group_metrics.eval_total.with_label_values(&["f;g"]).inc_by(5.0);
+    metrics.add_user_registry("user2", tenant_registry);
+    let aggregated = registry.gather();
+    let rules = aggregated
+        .iter()
+        .find(|family| family.get_name() == "cortex_prometheus_rule_group_rules")
+        .expect("per-user rule group gauge");
+    assert_eq!(rules.get_metric().len(), 1);
+    assert_eq!(rules.get_metric()[0].get_gauge().get_value(), 2.0);
+    let labels: Vec<(&str, &str)> = rules.get_metric()[0]
+        .get_label()
+        .iter()
+        .map(|label| (label.get_name(), label.get_value()))
+        .collect();
+    assert_eq!(labels, vec![("rule_group", "f;g"), ("user", "user2")]);
+    let evaluations = aggregated
+        .iter()
+        .find(|family| family.get_name() == "cortex_prometheus_rule_evaluations_total")
+        .expect("per-user evaluations counter");
+    assert_eq!(evaluations.get_metric()[0].get_counter().get_value(), 5.0);
+
+    metrics.remove_user_registry("user2");
+    assert!(!registry
+        .gather()
+        .iter()
+        .any(|family| family.get_name() == "cortex_prometheus_rule_group_rules"));
 }
 
 // Upstream: pkg/ruler/manager_metrics_test.go::TestMetricsArePerUser

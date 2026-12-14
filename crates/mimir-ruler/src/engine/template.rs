@@ -94,6 +94,18 @@ pub fn expand_alert_template(
     expand_text(&full, name, root, ctx, allow_query)
 }
 
+pub fn parse_alert_template_test(text: &str, rule_name: &str) -> Result<(), TemplateError> {
+    let full = format!("{ALERT_TEMPLATE_DEFS}{text}");
+    let name = format!("__alert_{rule_name}");
+    match parse(&full) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(TemplateError::Parse {
+            message: format!("template: {name}:{}: {}", line_of(&full, e.pos), e.msg),
+            name,
+        }),
+    }
+}
+
 fn expand_text(
     text: &str,
     name: &str,

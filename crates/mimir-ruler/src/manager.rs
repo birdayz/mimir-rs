@@ -3,14 +3,17 @@
 //! Ported from github.com/grafana/mimir/pkg/ruler/manager.go and
 //! manager_metrics.go.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mimir_config::LimitsConfig;
 use mimir_proto::rulespb::{FormattedRuleGroup, RuleGroupDesc};
 use mimir_tsdb::labels::ValidationScheme;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
+use prometheus::core::{Collector, Desc};
+use prometheus::proto as pb;
 use tokio::task::JoinHandle;
 
 use crate::config::Config;
@@ -161,6 +164,7 @@ impl RulesLimits for ConfigLimits {
 /// (Prometheus waits two group intervals before cleanupStaleSeries).
 #[derive(Clone, Debug)]
 pub struct PendingStaleSeries {
+    pub stopped_ms: i64,
     pub due_ms: i64,
     pub query_offset: Duration,
     pub series: Vec<mimir_tsdb::labels::Labels>,
@@ -175,10 +179,14 @@ pub struct TenantManager {
     pub running: bool,
     pub task: Option<JoinHandle<()>>,
     pub pending_stale: Vec<PendingStaleSeries>,
+    pub registry: Arc<prometheus::Registry>,
+    pub group_metrics: Arc<GroupMetrics>,
 }
 
 impl TenantManager {
     fn new(user: String) -> Self {
+        let registry = Arc::new(prometheus::Registry::new());
+        let group_metrics = Arc::new(GroupMetrics::new(Some(&registry)));
         Self {
             user,
             groups: Vec::new(),
@@ -188,12 +196,538 @@ impl TenantManager {
             running: false,
             task: None,
             pending_stale: Vec::new(),
+            registry,
+            group_metrics,
         }
     }
 }
 
+const SUMMARY_MAX_AGE: Duration = Duration::from_secs(600);
+const SUMMARY_MAX_WINDOW_SAMPLES: usize = 8192;
+
+struct SummaryState {
+    count: u64,
+    sum: f64,
+    samples: VecDeque<(Instant, f64)>,
+}
+
+impl SummaryState {
+    fn prune_expired(&mut self, now: Instant) {
+        while let Some(&(ts, _)) = self.samples.front() {
+            if now.saturating_duration_since(ts) > SUMMARY_MAX_AGE {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+struct SummaryInner {
+    desc: Desc,
+    quantiles: Vec<f64>,
+    state: Mutex<SummaryState>,
+}
+
+/// A label-less Prometheus summary with sliding-window quantiles over Go's
+/// DefMaxAge (10 minutes), as prometheus.NewSummary in rules.NewGroupMetrics.
+#[derive(Clone)]
+pub struct RuleSummary(Arc<SummaryInner>);
+
+impl RuleSummary {
+    pub fn new(name: &str, help: &str, quantiles: &[f64]) -> Self {
+        let desc = abort_on_invalid_metric(Desc::new(
+            name.to_string(),
+            help.to_string(),
+            Vec::new(),
+            HashMap::new(),
+        ));
+        Self(Arc::new(SummaryInner {
+            desc,
+            quantiles: quantiles.to_vec(),
+            state: Mutex::new(SummaryState {
+                count: 0,
+                sum: 0.0,
+                samples: VecDeque::new(),
+            }),
+        }))
+    }
+
+    pub fn observe(&self, value: f64) {
+        let now = Instant::now();
+        let mut state = self.0.state.lock();
+        state.count += 1;
+        state.sum += value;
+        state.prune_expired(now);
+        if state.samples.len() >= SUMMARY_MAX_WINDOW_SAMPLES {
+            state.samples.pop_front();
+        }
+        state.samples.push_back((now, value));
+    }
+
+    pub fn sample_count(&self) -> u64 {
+        self.0.state.lock().count
+    }
+}
+
+impl Collector for RuleSummary {
+    fn desc(&self) -> Vec<&Desc> {
+        vec![&self.0.desc]
+    }
+
+    fn collect(&self) -> Vec<pb::MetricFamily> {
+        let (count, sum, mut values) = {
+            let mut state = self.0.state.lock();
+            state.prune_expired(Instant::now());
+            let values: Vec<f64> = state.samples.iter().map(|&(_, v)| v).collect();
+            (state.count, state.sum, values)
+        };
+        values.sort_unstable_by(f64::total_cmp);
+        let quantiles: Vec<pb::Quantile> = self
+            .0
+            .quantiles
+            .iter()
+            .map(|&q| {
+                let value = if values.is_empty() {
+                    f64::NAN
+                } else {
+                    let idx = ((q * (values.len() - 1) as f64).round() as usize).min(values.len() - 1);
+                    values[idx]
+                };
+                quantile(q, value)
+            })
+            .collect();
+        vec![family(
+            &self.0.desc,
+            pb::MetricType::SUMMARY,
+            vec![summary_metric(Vec::new(), count, sum, quantiles)],
+        )]
+    }
+}
+
+fn quantile(q: f64, value: f64) -> pb::Quantile {
+    let mut out = pb::Quantile::default();
+    out.set_quantile(q);
+    out.set_value(value);
+    out
+}
+
+fn label_pair(name: &str, value: &str) -> pb::LabelPair {
+    let mut pair = pb::LabelPair::default();
+    pair.set_name(name.to_string());
+    pair.set_value(value.to_string());
+    pair
+}
+
+fn summary_metric(
+    labels: Vec<pb::LabelPair>,
+    count: u64,
+    sum: f64,
+    quantiles: Vec<pb::Quantile>,
+) -> pb::Metric {
+    let mut summary = pb::Summary::default();
+    summary.set_sample_count(count);
+    summary.set_sample_sum(sum);
+    summary.set_quantile(quantiles.into());
+    let mut metric = pb::Metric::default();
+    metric.set_label(labels.into());
+    metric.set_summary(summary);
+    metric
+}
+
+fn family(desc: &Desc, kind: pb::MetricType, metrics: Vec<pb::Metric>) -> pb::MetricFamily {
+    let mut out = pb::MetricFamily::default();
+    out.set_name(desc.fq_name.clone());
+    out.set_help(desc.help.clone());
+    out.set_field_type(kind);
+    out.set_metric(metrics.into());
+    out
+}
+
+/// rules.Metrics of Prometheus (rules.NewGroupMetrics), minus the native
+/// histogram variants which Mimir does not aggregate.
+pub struct GroupMetrics {
+    pub eval_duration: RuleSummary,
+    pub iteration_duration: RuleSummary,
+    pub iterations_missed: prometheus::CounterVec,
+    pub iterations_scheduled: prometheus::CounterVec,
+    pub eval_total: prometheus::CounterVec,
+    pub eval_failures: prometheus::CounterVec,
+    pub group_interval: prometheus::GaugeVec,
+    pub group_last_eval_time: prometheus::GaugeVec,
+    pub group_last_duration: prometheus::GaugeVec,
+    pub group_last_rule_duration_sum: prometheus::GaugeVec,
+    pub group_last_restore_duration: prometheus::GaugeVec,
+    pub group_rules: prometheus::GaugeVec,
+    pub group_samples: prometheus::GaugeVec,
+}
+
+fn rule_counter_vec(name: &str, help: &str, labels: &[&str]) -> prometheus::CounterVec {
+    abort_on_invalid_metric(prometheus::CounterVec::new(
+        prometheus::Opts::new(name, help),
+        labels,
+    ))
+}
+
+fn rule_gauge_vec(name: &str, help: &str) -> prometheus::GaugeVec {
+    abort_on_invalid_metric(prometheus::GaugeVec::new(
+        prometheus::Opts::new(name, help),
+        &["rule_group"],
+    ))
+}
+
+impl GroupMetrics {
+    pub fn new(registry: Option<&prometheus::Registry>) -> Self {
+        let metrics = Self {
+            eval_duration: RuleSummary::new(
+                "prometheus_rule_evaluation_duration_seconds",
+                "The duration for a rule to execute.",
+                &[0.5, 0.9, 0.99],
+            ),
+            iteration_duration: RuleSummary::new(
+                "prometheus_rule_group_duration_seconds",
+                "The duration of rule group evaluations.",
+                &[0.01, 0.05, 0.5, 0.9, 0.99],
+            ),
+            iterations_missed: rule_counter_vec(
+                "prometheus_rule_group_iterations_missed_total",
+                "The total number of rule group evaluations missed due to slow rule group evaluation.",
+                &["rule_group"],
+            ),
+            iterations_scheduled: rule_counter_vec(
+                "prometheus_rule_group_iterations_total",
+                "The total number of scheduled rule group evaluations, whether executed or missed.",
+                &["rule_group"],
+            ),
+            eval_total: rule_counter_vec(
+                "prometheus_rule_evaluations_total",
+                "The total number of rule evaluations.",
+                &["rule_group"],
+            ),
+            eval_failures: rule_counter_vec(
+                "prometheus_rule_evaluation_failures_total",
+                "The total number of rule evaluation failures.",
+                &["rule_group", "reason"],
+            ),
+            group_interval: rule_gauge_vec(
+                "prometheus_rule_group_interval_seconds",
+                "The interval of a rule group.",
+            ),
+            group_last_eval_time: rule_gauge_vec(
+                "prometheus_rule_group_last_evaluation_timestamp_seconds",
+                "The timestamp of the last rule group evaluation in seconds.",
+            ),
+            group_last_duration: rule_gauge_vec(
+                "prometheus_rule_group_last_duration_seconds",
+                "The duration of the last rule group evaluation.",
+            ),
+            group_last_rule_duration_sum: rule_gauge_vec(
+                "prometheus_rule_group_last_rule_duration_sum_seconds",
+                "The sum of time in seconds it took to evaluate each rule in the group regardless of concurrency. This should be higher than the group duration if rules are evaluated concurrently.",
+            ),
+            group_last_restore_duration: rule_gauge_vec(
+                "prometheus_rule_group_last_restore_duration_seconds",
+                "The duration of the last alert rules alerts restoration using the `ALERTS_FOR_STATE` series.",
+            ),
+            group_rules: rule_gauge_vec("prometheus_rule_group_rules", "The number of rules."),
+            group_samples: rule_gauge_vec(
+                "prometheus_rule_group_last_evaluation_samples",
+                "The number of samples returned during the last rule group evaluation.",
+            ),
+        };
+        if let Some(registry) = registry {
+            let collectors: Vec<Box<dyn Collector>> = vec![
+                Box::new(metrics.eval_duration.clone()),
+                Box::new(metrics.iteration_duration.clone()),
+                Box::new(metrics.iterations_missed.clone()),
+                Box::new(metrics.iterations_scheduled.clone()),
+                Box::new(metrics.eval_total.clone()),
+                Box::new(metrics.eval_failures.clone()),
+                Box::new(metrics.group_interval.clone()),
+                Box::new(metrics.group_last_eval_time.clone()),
+                Box::new(metrics.group_last_duration.clone()),
+                Box::new(metrics.group_last_rule_duration_sum.clone()),
+                Box::new(metrics.group_last_restore_duration.clone()),
+                Box::new(metrics.group_rules.clone()),
+                Box::new(metrics.group_samples.clone()),
+            ];
+            for collector in collectors {
+                abort_on_invalid_metric(registry.register(collector));
+            }
+        }
+        metrics
+    }
+
+    /// Manager.Update: drops the label values of a removed rule group.
+    pub fn delete_group(&self, key: &str) {
+        let _ = self.iterations_missed.remove_label_values(&[key]);
+        let _ = self.iterations_scheduled.remove_label_values(&[key]);
+        let _ = self.eval_total.remove_label_values(&[key]);
+        let _ = self.eval_failures.remove_label_values(&[key, "user"]);
+        let _ = self.eval_failures.remove_label_values(&[key, "operator"]);
+        let _ = self.group_interval.remove_label_values(&[key]);
+        let _ = self.group_last_eval_time.remove_label_values(&[key]);
+        let _ = self.group_last_duration.remove_label_values(&[key]);
+        let _ = self.group_rules.remove_label_values(&[key]);
+        let _ = self.group_samples.remove_label_values(&[key]);
+        let _ = self.group_last_rule_duration_sum.remove_label_values(&[key]);
+        let _ = self.group_last_restore_duration.remove_label_values(&[key]);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AggregateKind {
+    Summary,
+    Counter,
+    Gauge,
+}
+
+struct AggregatedFamily {
+    name: &'static str,
+    help: &'static str,
+    labels: &'static [&'static str],
+    source: &'static str,
+    kind: AggregateKind,
+}
+
+const AGGREGATED_FAMILIES: [AggregatedFamily; 13] = [
+    AggregatedFamily {
+        name: "cortex_prometheus_rule_evaluation_duration_seconds",
+        help: "The duration for a rule to execute.",
+        labels: &[],
+        source: "prometheus_rule_evaluation_duration_seconds",
+        kind: AggregateKind::Summary,
+    },
+    AggregatedFamily {
+        name: "cortex_prometheus_rule_group_duration_seconds",
+        help: "The duration of rule group evaluations.",
+        labels: &[],
+        source: "prometheus_rule_group_duration_seconds",
+        kind: AggregateKind::Summary,
+    },
+    AggregatedFamily {
+        name: "cortex_prometheus_rule_group_last_restore_duration_seconds",
+        help: "The duration of the last alert rules alerts restoration using the `ALERTS_FOR_STATE` series across all rule groups.",
+        labels: &[],
+        source: "prometheus_rule_group_last_restore_duration_seconds",
+        kind: AggregateKind::Gauge,
+    },
+    AggregatedFamily {
+        name: "cortex_prometheus_rule_group_iterations_missed_total",
+        help: "The total number of rule group evaluations missed due to slow rule group evaluation.",
+        labels: &["rule_group"],
+        source: "prometheus_rule_group_iterations_missed_total",
+        kind: AggregateKind::Counter,
+    },
+    AggregatedFamily {
+        name: "cortex_prometheus_rule_group_iterations_total",
+        help: "The total number of scheduled rule group evaluations, whether executed or missed.",
+        labels: &["rule_group"],
+        source: "prometheus_rule_group_iterations_total",
+        kind: AggregateKind::Counter,
+    },
+    AggregatedFamily {
+        name: "cortex_prometheus_rule_evaluations_total",
+        help: "The total number of rule evaluations.",
+        labels: &["rule_group"],
+        source: "prometheus_rule_evaluations_total",
+        kind: AggregateKind::Counter,
+    },
+    AggregatedFamily {
+        name: "cortex_prometheus_rule_evaluation_failures_total",
+        help: "The total number of rule evaluation failures.",
+        labels: &["rule_group", "reason"],
+        source: "prometheus_rule_evaluation_failures_total",
+        kind: AggregateKind::Counter,
+    },
+    AggregatedFamily {
+        name: "cortex_prometheus_rule_group_interval_seconds",
+        help: "The interval of a rule group.",
+        labels: &["rule_group"],
+        source: "prometheus_rule_group_interval_seconds",
+        kind: AggregateKind::Gauge,
+    },
+    AggregatedFamily {
+        name: "cortex_prometheus_rule_group_last_evaluation_timestamp_seconds",
+        help: "The timestamp of the last rule group evaluation in seconds.",
+        labels: &["rule_group"],
+        source: "prometheus_rule_group_last_evaluation_timestamp_seconds",
+        kind: AggregateKind::Gauge,
+    },
+    AggregatedFamily {
+        name: "cortex_prometheus_rule_group_last_duration_seconds",
+        help: "The duration of the last rule group evaluation.",
+        labels: &["rule_group"],
+        source: "prometheus_rule_group_last_duration_seconds",
+        kind: AggregateKind::Gauge,
+    },
+    AggregatedFamily {
+        name: "cortex_prometheus_rule_group_last_rule_duration_sum_seconds",
+        help: "The sum of time in seconds it took to evaluate each rule in the group regardless of concurrency. This should be higher than the group duration if rules are evaluated concurrently.",
+        labels: &["rule_group"],
+        source: "prometheus_rule_group_last_rule_duration_sum_seconds",
+        kind: AggregateKind::Gauge,
+    },
+    AggregatedFamily {
+        name: "cortex_prometheus_rule_group_rules",
+        help: "The number of rules.",
+        labels: &["rule_group"],
+        source: "prometheus_rule_group_rules",
+        kind: AggregateKind::Gauge,
+    },
+    AggregatedFamily {
+        name: "cortex_prometheus_last_evaluation_samples",
+        help: "The number of samples returned during the last rule group evaluation.",
+        labels: &["rule_group"],
+        source: "prometheus_rule_group_last_evaluation_samples",
+        kind: AggregateKind::Gauge,
+    },
+];
+
+type UserRegistries = Arc<RwLock<HashMap<String, Arc<prometheus::Registry>>>>;
+
+/// Aggregates the per-tenant rule group registries into the per-user
+/// cortex_prometheus_* families (ManagerMetrics.Collect).
+struct ManagerMetricsCollector {
+    users: UserRegistries,
+    descs: Vec<Desc>,
+}
+
+impl ManagerMetricsCollector {
+    fn new(users: UserRegistries) -> Self {
+        let descs = AGGREGATED_FAMILIES
+            .iter()
+            .map(|spec| {
+                let mut labels = vec!["user".to_string()];
+                labels.extend(spec.labels.iter().map(|l| l.to_string()));
+                abort_on_invalid_metric(Desc::new(
+                    spec.name.to_string(),
+                    spec.help.to_string(),
+                    labels,
+                    HashMap::new(),
+                ))
+            })
+            .collect();
+        Self { users, descs }
+    }
+}
+
+fn metric_label_values(metric: &pb::Metric, names: &[&str]) -> Option<Vec<String>> {
+    names
+        .iter()
+        .map(|name| {
+            metric
+                .get_label()
+                .iter()
+                .find(|label| label.get_name() == *name)
+                .map(|label| label.get_value().to_string())
+        })
+        .collect()
+}
+
+fn sorted_labels(user: &str, names: &[&str], values: &[String]) -> Vec<pb::LabelPair> {
+    let mut pairs: Vec<(&str, &str)> = vec![("user", user)];
+    pairs.extend(names.iter().copied().zip(values.iter().map(String::as_str)));
+    pairs.sort_by(|a, b| a.0.cmp(b.0));
+    pairs.into_iter().map(|(n, v)| label_pair(n, v)).collect()
+}
+
+impl Collector for ManagerMetricsCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        self.descs.iter().collect()
+    }
+
+    fn collect(&self) -> Vec<pb::MetricFamily> {
+        let mut registries: Vec<(String, Arc<prometheus::Registry>)> = self
+            .users
+            .read()
+            .iter()
+            .map(|(user, registry)| (user.clone(), Arc::clone(registry)))
+            .collect();
+        registries.sort_by(|a, b| a.0.cmp(&b.0));
+        let tenants: Vec<(String, Vec<pb::MetricFamily>)> = registries
+            .into_iter()
+            .map(|(user, registry)| (user, registry.gather()))
+            .collect();
+
+        let mut out = Vec::new();
+        for (spec, desc) in AGGREGATED_FAMILIES.iter().zip(&self.descs) {
+            let mut metrics = Vec::new();
+            for (user, families) in &tenants {
+                let source: &[pb::Metric] = families
+                    .iter()
+                    .find(|f| f.get_name() == spec.source)
+                    .map(|f| f.get_metric())
+                    .unwrap_or_default();
+                match spec.kind {
+                    AggregateKind::Summary => {
+                        let mut count = 0u64;
+                        let mut sum = 0.0;
+                        let mut quantiles: BTreeMap<u64, (f64, f64)> = BTreeMap::new();
+                        for metric in source {
+                            let summary = metric.get_summary();
+                            count += summary.get_sample_count();
+                            sum += summary.get_sample_sum();
+                            for q in summary.get_quantile() {
+                                quantiles
+                                    .entry(q.get_quantile().to_bits())
+                                    .or_insert((q.get_quantile(), 0.0))
+                                    .1 += q.get_value();
+                            }
+                        }
+                        metrics.push(summary_metric(
+                            sorted_labels(user, &[], &[]),
+                            count,
+                            sum,
+                            quantiles.into_values().map(|(q, v)| quantile(q, v)).collect(),
+                        ));
+                    }
+                    AggregateKind::Counter | AggregateKind::Gauge => {
+                        let mut sums: BTreeMap<Vec<String>, f64> = BTreeMap::new();
+                        for metric in source {
+                            let Some(values) = metric_label_values(metric, spec.labels) else {
+                                continue;
+                            };
+                            let value = if spec.kind == AggregateKind::Counter {
+                                metric.get_counter().get_value()
+                            } else {
+                                metric.get_gauge().get_value()
+                            };
+                            *sums.entry(values).or_insert(0.0) += value;
+                        }
+                        for (values, value) in sums {
+                            let mut metric = pb::Metric::default();
+                            metric.set_label(sorted_labels(user, spec.labels, &values).into());
+                            if spec.kind == AggregateKind::Counter {
+                                let mut counter = pb::Counter::default();
+                                counter.set_value(value);
+                                metric.set_counter(counter);
+                            } else {
+                                let mut gauge = pb::Gauge::default();
+                                gauge.set_value(value);
+                                metric.set_gauge(gauge);
+                            }
+                            metrics.push(metric);
+                        }
+                    }
+                }
+            }
+            if metrics.is_empty() {
+                continue;
+            }
+            let kind = match spec.kind {
+                AggregateKind::Summary => pb::MetricType::SUMMARY,
+                AggregateKind::Counter => pb::MetricType::COUNTER,
+                AggregateKind::Gauge => pb::MetricType::GAUGE,
+            };
+            out.push(family(desc, kind, metrics));
+        }
+        out
+    }
+}
+
 pub struct ManagerMetrics {
-    pub users: RwLock<HashMap<String, Arc<prometheus::Registry>>>,
+    pub users: UserRegistries,
     pub managers_total: prometheus::Gauge,
     pub last_reload_successful: prometheus::GaugeVec,
     pub last_reload_successful_timestamp: prometheus::GaugeVec,
@@ -203,7 +737,7 @@ pub struct ManagerMetrics {
 impl ManagerMetrics {
     pub fn new(registry: Option<&prometheus::Registry>) -> Self {
         let metrics = Self {
-            users: RwLock::new(HashMap::new()),
+            users: Arc::new(RwLock::new(HashMap::new())),
             managers_total: make_gauge(
                 "cortex_ruler_managers_total",
                 "Total number of managers registered and running in the ruler",
@@ -226,6 +760,7 @@ impl ManagerMetrics {
             let _ = registry.register(Box::new(metrics.last_reload_successful.clone()));
             let _ = registry.register(Box::new(metrics.last_reload_successful_timestamp.clone()));
             let _ = registry.register(Box::new(metrics.config_updates_total.clone()));
+            let _ = registry.register(Box::new(ManagerMetricsCollector::new(Arc::clone(&metrics.users))));
         }
         metrics
     }
@@ -344,19 +879,12 @@ impl DefaultMultiTenantManager {
     }
 
     pub fn sync_full_rule_groups(&self, rule_groups: &RuleGroupsByUser) {
-        let _ = self.try_sync_full_rule_groups(rule_groups);
-    }
-
-    pub fn try_sync_full_rule_groups(
-        &self,
-        rule_groups: &RuleGroupsByUser,
-    ) -> Result<(), String> {
         let mut cloned = rule_groups.clone();
         if !self.cfg.tenant_federation.enabled {
             remove_federated_rule_groups(&mut cloned);
         }
         let (filtered, _empty) = filter_rule_groups_by_not_empty_users(&cloned);
-        let sync_res = self.sync_rules_to_manager(&filtered);
+        self.sync_rules_to_manager(&filtered);
         let removed_managers: Vec<(String, TenantManager)> = {
             let mut managers = self.user_managers.write();
             let users_to_remove: Vec<String> = managers
@@ -378,23 +906,15 @@ impl DefaultMultiTenantManager {
         for (user, manager) in removed_managers {
             self.finish_stop_user_manager(&user, Some(manager));
         }
-        sync_res
     }
 
     pub fn sync_partial_rule_groups(&self, rule_groups: &RuleGroupsByUser) {
-        let _ = self.try_sync_partial_rule_groups(rule_groups);
-    }
-
-    pub fn try_sync_partial_rule_groups(
-        &self,
-        rule_groups: &RuleGroupsByUser,
-    ) -> Result<(), String> {
         let mut cloned = rule_groups.clone();
         if !self.cfg.tenant_federation.enabled {
             remove_federated_rule_groups(&mut cloned);
         }
         let (filtered, removed) = filter_rule_groups_by_not_empty_users(&cloned);
-        let sync_res = self.sync_rules_to_manager(&filtered);
+        self.sync_rules_to_manager(&filtered);
         let removed_managers: Vec<(String, Option<TenantManager>)> = {
             let mut managers = self.user_managers.write();
             let mut out = Vec::with_capacity(removed.len());
@@ -410,23 +930,13 @@ impl DefaultMultiTenantManager {
         for (user, manager) in removed_managers {
             self.finish_stop_user_manager(&user, manager);
         }
-        sync_res
     }
 
-    fn sync_rules_to_manager(&self, rule_groups: &RuleGroupsByUser) -> Result<(), String> {
+    fn sync_rules_to_manager(&self, rule_groups: &RuleGroupsByUser) {
         let mut users: Vec<&String> = rule_groups.keys().collect();
         users.sort();
-        let mut errors = Vec::new();
         for user in users {
-            let groups = &rule_groups[user];
-            if let Err(err) = self.sync_rules_for_user(user, groups) {
-                errors.push(err);
-            }
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join("; "))
+            self.sync_rules_for_user(user, &rule_groups[user]);
         }
     }
 
@@ -462,14 +972,28 @@ impl DefaultMultiTenantManager {
                 None => new_groups.push(group),
             }
         }
+        let group_metrics = Arc::clone(&manager.group_metrics);
+        for group in &new_groups {
+            let key = group.key();
+            group_metrics
+                .group_rules
+                .with_label_values(&[&key])
+                .set(group.rules.len() as f64);
+            group_metrics
+                .group_interval
+                .with_label_values(&[&key])
+                .set(group.effective_interval(self.evaluation_interval).as_secs_f64());
+        }
         let now_ms = current_unix_millis();
-        for (_, removed) in old {
+        for (key, removed) in old {
+            group_metrics.delete_group(&key);
             let series = removed.series_to_mark_stale();
             if series.is_empty() {
                 continue;
             }
             let interval = removed.effective_interval(self.evaluation_interval);
             manager.pending_stale.push(PendingStaleSeries {
+                stopped_ms: now_ms,
                 due_ms: now_ms + 2 * interval.as_millis() as i64,
                 query_offset: removed.effective_query_offset(),
                 series,
@@ -478,21 +1002,27 @@ impl DefaultMultiTenantManager {
         manager.groups = new_groups;
     }
 
-    fn sync_rules_for_user(&self, user: &str, groups: &[RuleGroupDesc]) -> Result<(), String> {
+    fn sync_rules_for_user(&self, user: &str, groups: &[RuleGroupDesc]) {
         let formatted: Vec<FormattedRuleGroup> =
             groups.iter().map(FormattedRuleGroup::from_proto).collect();
         match self.mapper.map_rules(user, &formatted) {
             Ok((updated, _files)) => {
                 let mut managers = self.user_managers.write();
-                let manager = managers
-                    .entry(user.to_string())
-                    .or_insert_with(|| TenantManager::new(user.to_string()));
+                let manager = match managers.entry(user.to_string()) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let created = TenantManager::new(user.to_string());
+                        self.manager_metrics
+                            .add_user_registry(user, Arc::clone(&created.registry));
+                        entry.insert(created)
+                    }
+                };
                 let default_offset = self.limits.ruler_evaluation_delay(user);
                 for group in &mut manager.groups {
                     group.default_query_offset = default_offset;
                 }
                 if !updated && manager.config_updates_total > 0 {
-                    return Ok(());
+                    return;
                 }
                 self.update_groups(manager, user, groups);
                 manager.last_reload_successful = true;
@@ -510,20 +1040,16 @@ impl DefaultMultiTenantManager {
                     .config_updates_total
                     .with_label_values(&[user])
                     .inc();
-                Ok(())
             }
             Err(error) => {
-                let mut managers = self.user_managers.write();
-                let manager = managers
-                    .entry(user.to_string())
-                    .or_insert_with(|| TenantManager::new(user.to_string()));
-                manager.last_reload_successful = false;
+                if let Some(manager) = self.user_managers.write().get_mut(user) {
+                    manager.last_reload_successful = false;
+                }
                 self.manager_metrics
                     .last_reload_successful
                     .with_label_values(&[user])
                     .set(0.0);
                 tracing::error!(%error, user, "unable to map rule files");
-                Err(format!("unable to map rule files for user {user}: {error}"))
             }
         }
     }

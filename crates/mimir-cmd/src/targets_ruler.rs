@@ -76,6 +76,13 @@ fn extra_f64(cfg: &MimirConfig, path: &[&str], flag: &str, default: f64) -> Resu
         .ok_or_else(|| anyhow!("{}: cannot unmarshal {cur:?} into float64", path.join(".")))
 }
 
+fn ruler_client_pool(
+    rc: &RulerConfig,
+    request_duration: Option<prometheus::HistogramVec>,
+) -> mimir_ruler::ruler::GrpcRulerClientPool {
+    mimir_ruler::ruler::GrpcRulerClientPool::with_config(rc.ruler_client.clone(), request_duration)
+}
+
 fn ruler_config(cfg: &MimirConfig, grpc_port: u16) -> Result<RulerConfig> {
     let mut c = RulerConfig::default();
     c.external_url = extra_str(cfg, &["ruler", "external_url"], "ruler.external.url", "");
@@ -1166,11 +1173,10 @@ pub(crate) async fn init(
                 instance_addr: lifecycler.instance_addr().to_string(),
             });
         }
-        ruler.set_client_pool(Arc::new(
-            mimir_ruler::ruler::GrpcRulerClientPool::with_request_duration(
-                ruler.metrics.prom.client_request_duration.clone(),
-            ),
-        ));
+        ruler.set_client_pool(Arc::new(ruler_client_pool(
+            &rc,
+            Some(ruler.metrics.prom.client_request_duration.clone()),
+        )));
         ring = Some(rr);
     }
     let _ = cfg;
@@ -1469,10 +1475,29 @@ impl RemoteRuleQueryable {
         query: &str,
         timestamp_ms: i64,
     ) -> Result<mimir_ruler::query::QueryResult, String> {
+        self.query_with_context(
+            tenant,
+            &mimir_ruler::query_utils::QueryContext::default(),
+            query,
+            timestamp_ms,
+        )
+        .await
+    }
+
+    async fn query_with_context(
+        &self,
+        tenant: String,
+        ctx: &mimir_ruler::query_utils::QueryContext,
+        query: &str,
+        timestamp_ms: i64,
+    ) -> Result<mimir_ruler::query::QueryResult, String> {
         let querier = self.build_querier(tenant)?;
         let query = query.to_string();
-        let samples = tokio::task::spawn_blocking(move || querier.query(&query, timestamp_ms))
-            .await
+        let ctx = ctx.clone();
+        let samples = tokio::task::spawn_blocking(move || {
+            querier.query_with_context(&query, timestamp_ms, None, Some(&ctx))
+        })
+        .await
             .map_err(|e| format!("remote rule query task failed: {e}"))??;
         Ok(mimir_ruler::query::QueryResult {
             samples,
@@ -1504,6 +1529,35 @@ impl RuleQueryable for RemoteRuleQueryable {
         self.query(query_tenant, query, timestamp_ms).await
     }
 
+    async fn instant_query_with_context(
+        &self,
+        ctx: &mimir_ruler::query_utils::QueryContext,
+        query: &str,
+        timestamp_ms: i64,
+    ) -> Result<mimir_ruler::query::QueryResult, String> {
+        self.query_with_context(
+            crate::targets_querier::current_rule_tenant(),
+            ctx,
+            query,
+            timestamp_ms,
+        )
+        .await
+    }
+
+    async fn instant_query_for_tenant_with_context(
+        &self,
+        ctx: &mimir_ruler::query_utils::QueryContext,
+        tenant: &str,
+        source_tenants: &[String],
+        query: &str,
+        timestamp_ms: i64,
+    ) -> Result<mimir_ruler::query::QueryResult, String> {
+        let query_tenant =
+            crate::targets_querier::normalize_rule_query_tenant(tenant, source_tenants);
+        self.query_with_context(query_tenant, ctx, query, timestamp_ms)
+            .await
+    }
+
     async fn select_series(
         &self,
         query: &str,
@@ -1520,12 +1574,39 @@ impl RuleQueryable for RemoteRuleQueryable {
         query: &str,
         timestamp_ms: i64,
     ) -> Result<Vec<mimir_ruler::query::RuleSeries>, String> {
+        self.select_series_for_tenant_with_context(
+            &mimir_ruler::query_utils::QueryContext::default(),
+            tenant,
+            query,
+            timestamp_ms,
+        )
+        .await
+    }
+
+    async fn select_series_with_context(
+        &self,
+        ctx: &mimir_ruler::query_utils::QueryContext,
+        query: &str,
+        timestamp_ms: i64,
+    ) -> Result<Vec<mimir_ruler::query::RuleSeries>, String> {
+        let tenant = crate::targets_querier::current_rule_tenant();
+        self.select_series_for_tenant_with_context(ctx, &tenant, query, timestamp_ms)
+            .await
+    }
+
+    async fn select_series_for_tenant_with_context(
+        &self,
+        ctx: &mimir_ruler::query_utils::QueryContext,
+        tenant: &str,
+        query: &str,
+        timestamp_ms: i64,
+    ) -> Result<Vec<mimir_ruler::query::RuleSeries>, String> {
         let querier = self.build_querier(tenant.to_string())?;
         let delegate = mimir_ruler::query_utils::remote_querier::RemoteRuleQueryable {
             querier: Arc::new(querier),
         };
         delegate
-            .select_series_for_tenant(tenant, query, timestamp_ms)
+            .select_series_for_tenant_with_context(ctx, tenant, query, timestamp_ms)
             .await
     }
 
@@ -2031,6 +2112,32 @@ mod tests {
         assert!(rc.ruler_client.tls_enabled);
         assert_eq!(rc.ruler_client.cluster_validation_label, "ruler-cluster");
         assert_eq!(rc.ruler_client.grpc_compression, "gzip");
+    }
+
+    #[test]
+    fn ruler_client_pool_uses_ruler_client_config() {
+        let cfg = cfg_from_args(&[
+            "-target=ruler",
+            "-ruler.client.tls-enabled=true",
+            "-ruler.client.grpc-max-recv-msg-size=4096",
+            "-ruler.client.grpc-compression=gzip",
+            "-ruler.client.cluster-validation.label=ruler-cluster",
+        ]);
+        let rc = ruler_config(&cfg, 9095).unwrap();
+        assert!(rc.ruler_client.tls_enabled);
+        assert_eq!(rc.ruler_client.max_recv_msg_size, 4096);
+        assert_eq!(rc.ruler_client.grpc_compression, "gzip");
+        assert_eq!(rc.ruler_client.cluster_validation_label, "ruler-cluster");
+
+        let configured = ruler_client_pool(&rc, None);
+        assert!(configured.grpc_config().tls_enabled);
+        assert_eq!(configured.grpc_config().max_recv_msg_size, 4096);
+        assert_eq!(configured.grpc_config().grpc_compression, "gzip");
+        assert_eq!(configured.grpc_config().cluster_validation_label, "ruler-cluster");
+        assert!(configured.endpoint("ruler-1:9095").unwrap().tls_enabled());
+
+        let defaults = ruler_client_pool(&ruler_config(&MimirConfig::default(), 9095).unwrap(), None);
+        assert!(!defaults.endpoint("ruler-1:9095").unwrap().tls_enabled());
     }
 
     #[test]

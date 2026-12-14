@@ -4,6 +4,7 @@
 //! github.com/grafana/mimir/pkg/ruler.
 
 mod alerting;
+mod dependencies;
 mod gofmt;
 mod group;
 mod recording;
@@ -13,11 +14,12 @@ pub use alerting::{
     is_stale_nan, stale_nan, table_link_for_expression, Alert, AlertState, AlertingRule,
     ERR_DUPLICATE_ALERT_LABEL_SET,
 };
+pub use dependencies::analyse_rule_dependencies;
 pub use group::{group_key, EvalContext, GroupStateDesc, RuleGroup, RuleStateDesc, RuleStats};
 pub use recording::{RecordingRule, ERR_DUPLICATE_RECORDING_LABEL_SET};
 pub use template::{
-    expand_alert_template, expand_template, AlertTemplateData, Expansion, TemplateContext,
-    TemplateError, TemplateQuerySample,
+    expand_alert_template, expand_template, parse_alert_template_test, AlertTemplateData,
+    Expansion, TemplateContext, TemplateError, TemplateQuerySample,
 };
 
 use std::time::Duration;

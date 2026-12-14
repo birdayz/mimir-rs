@@ -3065,15 +3065,12 @@ async fn ruler_initial_sync_surfaces_ring_lookup_and_mapping_errors() {
         );
     }
 
-    // Case B: local rule-file mapping failure (unwritable rule_path) -> retries and returns Err.
+    // Case B: a tenant's local rule-file mapping failure is logged and flagged via
+    // last_reload_successful=0; initial_sync still succeeds and other tenants sync.
     {
         let dir = tempfile::tempdir().unwrap();
-        // A regular file where a directory is expected fails create_dir_all regardless of uid.
-        let blocked_path = dir.path().join("blocked-rule-dir");
-        std::fs::write(&blocked_path, b"not-a-directory").unwrap();
-
         let cfg = Config {
-            rule_path: blocked_path.to_string_lossy().into_owned(),
+            rule_path: dir.path().to_string_lossy().into_owned(),
             ..Config::default()
         };
         let limits = Arc::new(TestLimits::new());
@@ -3085,27 +3082,32 @@ async fn ruler_initial_sync_surfaces_ring_lookup_and_mapping_errors() {
             Arc::new(NoopRuleQueryStats),
             None,
         ));
-        let store = Arc::new(MemoryRuleStore::with_groups(by_user(vec![rule_group(
-            "tenant-1",
-            "ns",
-            "g1",
-            vec![record_rule("r1", "vector(1)")],
-        )])));
-        let mut ruler = Ruler::new(cfg, manager, store, limits);
+        let long_namespace = "n".repeat(300);
+        let store = Arc::new(MemoryRuleStore::with_groups(by_user(vec![
+            rule_group(
+                "tenant-1",
+                &long_namespace,
+                "g1",
+                vec![record_rule("r1", "vector(1)")],
+            ),
+            rule_group("tenant-2", "ns", "g2", vec![record_rule("r2", "vector(1)")]),
+        ])));
+        let mut ruler = Ruler::new(cfg, Arc::clone(&manager), store, limits);
         ruler.sync_backoff = mimir_common::backoff::BackoffConfig {
             min_backoff: Duration::from_millis(5),
             max_backoff: Duration::from_millis(10),
             max_retries: 2,
         };
 
-        let err = ruler
+        ruler
             .initial_sync()
             .await
-            .expect_err("initial_sync must fail when local rule mapping fails");
-        assert!(
-            err.contains("unable to map rule files"),
-            "unexpected error: {err}"
-        );
+            .expect("initial_sync must not fail on a tenant's local rule mapping failure");
+        let reload = &manager.manager_metrics.last_reload_successful;
+        assert_eq!(reload.with_label_values(&["tenant-1"]).get(), 0.0);
+        assert_eq!(reload.with_label_values(&["tenant-2"]).get(), 1.0);
+        assert_eq!(manager.get_rules("tenant-2").len(), 1);
+        assert!(manager.get_rules("tenant-1").is_empty());
     }
 }
 

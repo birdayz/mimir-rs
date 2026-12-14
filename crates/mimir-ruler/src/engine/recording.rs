@@ -92,7 +92,11 @@ impl Rule for RecordingRule {
         self.evaluation_timestamp_ms = ctx.timestamp_ms;
         let result = match ctx
             .queryable
-            .instant_query(&self.query, ctx.timestamp_ms - ctx.query_offset_ms)
+            .instant_query_with_context(
+                &ctx.query_context,
+                &self.query,
+                ctx.timestamp_ms - ctx.query_offset_ms,
+            )
             .await
         {
             Ok(result) => result,

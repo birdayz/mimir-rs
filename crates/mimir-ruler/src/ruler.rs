@@ -223,6 +223,10 @@ impl GrpcRulerClientPool {
         }
     }
 
+    pub fn grpc_config(&self) -> &crate::config::GrpcClientConfig {
+        &self.grpc_config
+    }
+
     pub fn endpoint(&self, addr: &str) -> Result<mimir_common::grpc::GrpcEndpoint, String> {
         self.grpc_config.build_endpoint(addr)
     }
@@ -731,12 +735,12 @@ impl Ruler {
         configs = filter_rule_groups_by_enabled(&configs, self.limits.as_ref());
         configs = apply_rule_group_limits(&configs, self.limits.as_ref(), &self.cfg);
         if user_ids.is_empty() {
-            self.manager.try_sync_full_rule_groups(&configs)?;
+            self.manager.sync_full_rule_groups(&configs);
         } else {
             for user in user_ids {
                 configs.entry(user.clone()).or_default();
             }
-            self.manager.try_sync_partial_rule_groups(&configs)?;
+            self.manager.sync_partial_rule_groups(&configs);
         }
         self.scheduler.notify_sync();
         let elapsed = start.elapsed().as_secs_f64();

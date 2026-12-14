@@ -311,7 +311,7 @@ impl AlertingRule {
                 Expansion::NeedQuery(q) => {
                     let result = ctx
                         .queryable
-                        .instant_query(&q, ctx.timestamp_ms)
+                        .instant_query_with_context(&ctx.query_context, &q, ctx.timestamp_ms)
                         .await
                         .map(|r| {
                             r.samples
@@ -446,7 +446,11 @@ impl Rule for AlertingRule {
         let start = std::time::Instant::now();
         self.evaluation_timestamp_ms = ctx.timestamp_ms;
         let query_ts = ctx.timestamp_ms - ctx.query_offset_ms;
-        let result = match ctx.queryable.instant_query(&self.query, query_ts).await {
+        let result = match ctx
+            .queryable
+            .instant_query_with_context(&ctx.query_context, &self.query, query_ts)
+            .await
+        {
             Ok(result) => result,
             Err(error) => return self.fail(start, error),
         };

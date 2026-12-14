@@ -7,10 +7,10 @@ use std::collections::BTreeMap;
 
 use mimir_config::{format_model_duration, parse_model_duration};
 use mimir_promql::labels::{Labels, LabelsBuilder, ValidationScheme};
-use mimir_promql::{parse_expr, Expr};
-use mimir_proto::compat::{
-    from_label_adapters_to_labels, from_labels_to_label_adapters, PromLabel,
-};
+use mimir_promql::promqlext::parse_expr;
+use mimir_promql::Expr;
+use mimir_proto::compat::{from_labels_to_label_adapters, PromLabel};
+use crate::engine::parse_alert_template_test;
 use mimir_proto::rulespb::{FormattedRule, FormattedRuleGroup, RuleGroupDesc};
 use serde_yaml::{Mapping, Value};
 
@@ -778,69 +778,78 @@ impl RuleGroupDescExt for RuleGroupDesc {
                 self.name
             ));
         }
+        let group_name = mimir_promql::ast::go_quote(&self.name);
         for (idx, rule) in self.rules.iter().enumerate() {
             let name = if rule.alert.is_empty() {
                 &rule.record
             } else {
                 &rule.alert
             };
+            let mut rule_errors: Vec<String> = Vec::new();
             if !rule.record.is_empty() && !rule.alert.is_empty() {
-                errors.push(format!(
-                    "group '{}' rule {} '{}': only one of 'record' and 'alert' must be set",
-                    self.name, idx, name
-                ));
+                rule_errors.push("only one of 'record' and 'alert' must be set".into());
             }
             if rule.record.is_empty() && rule.alert.is_empty() {
-                errors.push(format!(
-                    "group '{}' rule {} '{}': one of 'record' or 'alert' must be set",
-                    self.name, idx, name
-                ));
+                rule_errors.push("one of 'record' or 'alert' must be set".into());
             }
             if rule.expr.is_empty() {
-                errors.push(format!(
-                    "group '{}' rule {} '{}': field 'expr' must be set in rule",
-                    self.name, idx, name
-                ));
+                rule_errors.push("field 'expr' must be set in rule".into());
             } else if let (_, Err(e)) = parse_expr(&rule.expr) {
-                errors.push(format!(
-                    "group '{}' rule {} '{}': could not parse expression: {e}",
-                    self.name, idx, name
-                ));
+                rule_errors.push(format!("could not parse expression: {e}"));
             }
             if !rule.record.is_empty() {
-                if !scheme.is_valid_metric_name(&rule.record) {
-                    errors.push(format!(
-                        "group '{}' rule {} '{}': invalid recording rule name: {}",
-                        self.name, idx, name, rule.record
-                    ));
-                }
                 if !rule.annotations.is_empty() {
-                    errors.push(format!(
-                        "group '{}' rule {} '{}': invalid field 'annotations' in recording rule",
-                        self.name, idx, name
-                    ));
+                    rule_errors.push("invalid field 'annotations' in recording rule".into());
                 }
                 if rule.r#for.0 != 0 {
-                    errors.push(format!(
-                        "group '{}' rule {} '{}': invalid field 'for' in recording rule",
-                        self.name, idx, name
-                    ));
+                    rule_errors.push("invalid field 'for' in recording rule".into());
                 }
                 if rule.keep_firing_for.0 != 0 {
-                    errors.push(format!(
-                        "group '{}' rule {} '{}': invalid field 'keep_firing_for' in recording rule",
-                        self.name, idx, name
+                    rule_errors.push("invalid field 'keep_firing_for' in recording rule".into());
+                }
+                if !scheme.is_valid_metric_name(&rule.record) {
+                    rule_errors.push(format!("invalid recording rule name: {}", rule.record));
+                }
+                if rule.record.contains('{') || rule.record.contains('}') {
+                    rule_errors.push(format!(
+                        "braces present in the recording rule name; should it be in expr?: {}",
+                        rule.record
                     ));
                 }
             }
-            let labels = from_label_adapters_to_labels(&rule.labels);
-            for label in &labels.labels {
-                if label.name == METRIC_NAME || !scheme.is_valid_label_name(&label.name) {
-                    errors.push(format!(
-                        "group '{}' rule {} '{}': invalid label name: {}",
-                        self.name, idx, name, label.name
-                    ));
+            for label in &rule.labels {
+                if !scheme.is_valid_label_name(&label.name) || label.name == METRIC_NAME {
+                    rule_errors.push(format!("invalid label name: {}", label.name));
                 }
+            }
+            for annotation in &rule.annotations {
+                if !scheme.is_valid_label_name(&annotation.name) {
+                    rule_errors.push(format!("invalid annotation name: {}", annotation.name));
+                }
+            }
+            if !rule.alert.is_empty() {
+                for label in &rule.labels {
+                    if let Err(e) = parse_alert_template_test(&label.value, &rule.alert) {
+                        rule_errors.push(format!(
+                            "label {}: {e}",
+                            mimir_promql::ast::go_quote(&label.name)
+                        ));
+                    }
+                }
+                for annotation in &rule.annotations {
+                    if let Err(e) = parse_alert_template_test(&annotation.value, &rule.alert) {
+                        rule_errors.push(format!(
+                            "annotation {}: {e}",
+                            mimir_promql::ast::go_quote(&annotation.name)
+                        ));
+                    }
+                }
+            }
+            let rule_name = mimir_promql::ast::go_quote(name);
+            for message in rule_errors {
+                errors.push(format!(
+                    "group {group_name}, rule {idx}, {rule_name}: {message}"
+                ));
             }
         }
         errors
