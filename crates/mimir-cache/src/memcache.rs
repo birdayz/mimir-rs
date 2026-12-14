@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crc32fast::Hasher;
@@ -23,7 +23,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
-use crate::cache::{Allocator, CacheContext, CacheError, DefaultAllocator};
+use crate::cache::{Allocator, CacheContext, CacheError};
 
 /// Go `memcache.ErrCacheMiss` and friends.
 #[derive(Debug, Error)]
@@ -161,6 +161,9 @@ impl NetAddr for StaticAddr {
 /// Go `memcache.ServerSelector`.
 pub trait ServerSelector: Send + Sync {
     fn pick_server(&self, key: &str) -> Result<Arc<dyn NetAddr>, MemcacheError>;
+    fn single_server(&self) -> Option<Arc<dyn NetAddr>> {
+        None
+    }
     fn each(
         &self,
         f: &mut dyn FnMut(Arc<dyn NetAddr>) -> Result<(), MemcacheError>,
@@ -305,6 +308,58 @@ pub struct MemcacheOptions {
     pub explicit_allocator: bool,
 }
 
+const SUBRANGE_POOL_SHARDS: usize = 8;
+const SUBRANGE_POOL_MAX_PER_SHARD: usize = 64;
+const SUBRANGE_MIN_BYTES: usize = 14_000;
+const SUBRANGE_MAX_BYTES: usize = 32_768;
+
+fn subrange_pool() -> &'static [Mutex<Vec<Vec<u8>>>; SUBRANGE_POOL_SHARDS] {
+    static POOL: OnceLock<[Mutex<Vec<Vec<u8>>>; SUBRANGE_POOL_SHARDS]> = OnceLock::new();
+    POOL.get_or_init(|| std::array::from_fn(|_| Mutex::new(Vec::new())))
+}
+
+fn next_pool_shard() -> usize {
+    static CURSOR: AtomicUsize = AtomicUsize::new(0);
+    CURSOR.fetch_add(1, Ordering::Relaxed) % SUBRANGE_POOL_SHARDS
+}
+
+/// Returns a 16 KiB-class subrange buffer to the bounded pool so jemalloc does not repeatedly
+/// unmap/re-fault 20 KiB extents and `parse_get_response` avoids zero-filling already initialized
+/// bytes.
+pub fn recycle_subrange_buf(buf: Vec<u8>) {
+    let cap = buf.capacity();
+    if (SUBRANGE_MIN_BYTES..=SUBRANGE_MAX_BYTES).contains(&cap) {
+        let mut shard = subrange_pool()[next_pool_shard()].lock();
+        if shard.len() < SUBRANGE_POOL_MAX_PER_SHARD {
+            shard.push(buf);
+        }
+    }
+}
+
+fn take_subrange_buf(size: usize) -> Vec<u8> {
+    if (SUBRANGE_MIN_BYTES..=SUBRANGE_MAX_BYTES).contains(&size) {
+        let mut shard = subrange_pool()[next_pool_shard()].lock();
+        if let Some(buf) = shard.pop() {
+            if buf.capacity() >= size {
+                return buf;
+            }
+        }
+    }
+    Vec::with_capacity(size)
+}
+
+struct SubrangePooledAllocator;
+
+impl Allocator for SubrangePooledAllocator {
+    fn get(&self, size: usize) -> Vec<u8> {
+        take_subrange_buf(size)
+    }
+
+    fn put(&self, buf: Vec<u8>) {
+        recycle_subrange_buf(buf);
+    }
+}
+
 impl MemcacheOptions {
     /// Go tests construct `&memcache.Options{}` directly (no default
     /// allocator), then apply options before inspecting `Alloc`.
@@ -316,9 +371,13 @@ impl MemcacheOptions {
     }
 
     pub fn allocator(&self) -> Arc<dyn Allocator> {
-        self.alloc
-            .clone()
-            .unwrap_or_else(|| Arc::new(DefaultAllocator))
+        match &self.alloc {
+            Some(a) => Arc::clone(a),
+            None => {
+                static DEFAULT_ALLOC: OnceLock<Arc<dyn Allocator>> = OnceLock::new();
+                Arc::clone(DEFAULT_ALLOC.get_or_init(|| Arc::new(SubrangePooledAllocator)))
+            }
+        }
     }
 }
 
@@ -682,7 +741,7 @@ impl Client {
         } else {
             Stream::Tcp(stream)
         };
-        Ok(BufReader::new(stream))
+        Ok(BufReader::with_capacity(64 * 1024, stream))
     }
 
     async fn get_conn(&self, addr: &Arc<dyn NetAddr>) -> Result<ConnGuard<'_>, MemcacheError> {
@@ -723,7 +782,14 @@ impl Client {
                     MemcacheError::Other("memcache: connection already released".to_string())
                 })?
                 .stream;
-            let command = format!("gets {}\r\n", keys.join(" "));
+            let cap = 7 + keys.iter().map(|k| k.len() + 1).sum::<usize>();
+            let mut command = String::with_capacity(cap);
+            command.push_str("gets");
+            for key in keys {
+                command.push(' ');
+                command.push_str(key);
+            }
+            command.push_str("\r\n");
             self.run_with_timeout(async {
                 stream.write_all(command.as_bytes()).await?;
                 stream.flush().await?;
@@ -794,7 +860,11 @@ impl Client {
             };
             let read_size = size + 2;
             let mut buf = allocator.get(read_size);
-            buf.resize(read_size, 0);
+            if buf.len() < read_size {
+                buf.resize(read_size, 0);
+            } else {
+                buf.truncate(read_size);
+            }
             let read_res = self
                 .run_with_timeout(async {
                     stream
@@ -877,6 +947,23 @@ impl Client {
         }
 
         let options = new_options(opts);
+        if let Some(addr) = self.selector.single_server() {
+            if !keys.iter().all(|key| legal_key(key)) {
+                return Err(MemcacheError::MalformedKey);
+            }
+            if keys.is_empty() {
+                return Ok(HashMap::new());
+            }
+            let mut results = HashMap::with_capacity(keys.len());
+            self.get_from_addr(ctx, &addr, keys, &options, &mut |item| {
+                results.insert(item.key.clone(), Arc::new(item));
+            })
+            .await?;
+            if let Some(err) = ctx.err() {
+                return Err(MemcacheError::Other(format!("memcache GetMulti: {err}")));
+            }
+            return Ok(results);
+        }
         let results = Arc::new(Mutex::new(HashMap::new()));
         let mut key_map: HashMap<String, (Arc<dyn NetAddr>, Vec<String>)> = HashMap::new();
         for key in keys {
@@ -907,6 +994,90 @@ impl Client {
                     let mut results = results.lock();
                     for item in local {
                         results.insert(item.key.clone(), Arc::new(item));
+                    }
+                }
+                result
+            });
+        }
+
+        let mut last_err = None;
+        for result in futures::future::join_all(futures).await {
+            if let Err(err) = result {
+                last_err = Some(err);
+            }
+        }
+        if let Some(err) = ctx.err() {
+            return Err(MemcacheError::Other(format!("memcache GetMulti: {err}")));
+        }
+
+        let out = Arc::try_unwrap(results)
+            .map_err(|_| MemcacheError::Other("memcache: result contention".to_string()))?
+            .into_inner();
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+        Ok(out)
+    }
+
+    /// Like `get_multi` but returns owned values without `Arc<Item>` wrapping.
+    pub async fn get_multi_values(
+        &self,
+        ctx: &CacheContext,
+        keys: &[String],
+        opts: &[MemcacheOption],
+    ) -> Result<HashMap<String, Vec<u8>>, MemcacheError> {
+        if let Some(err) = ctx.err() {
+            return Err(MemcacheError::Other(format!("memcache GetMulti: {err}")));
+        }
+
+        let options = new_options(opts);
+        if let Some(addr) = self.selector.single_server() {
+            if !keys.iter().all(|key| legal_key(key)) {
+                return Err(MemcacheError::MalformedKey);
+            }
+            if keys.is_empty() {
+                return Ok(HashMap::new());
+            }
+            let mut results = HashMap::with_capacity(keys.len());
+            self.get_from_addr(ctx, &addr, keys, &options, &mut |item| {
+                results.insert(item.key, item.value);
+            })
+            .await?;
+            if let Some(err) = ctx.err() {
+                return Err(MemcacheError::Other(format!("memcache GetMulti: {err}")));
+            }
+            return Ok(results);
+        }
+        let results: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let mut key_map: HashMap<String, (Arc<dyn NetAddr>, Vec<String>)> = HashMap::new();
+        for key in keys {
+            if !legal_key(key) {
+                return Err(MemcacheError::MalformedKey);
+            }
+            let addr = self.selector.pick_server(key)?;
+            let entry = key_map
+                .entry(addr.as_string())
+                .or_insert_with(|| (Arc::clone(&addr), Vec::new()));
+            entry.1.push(key.clone());
+        }
+
+        let mut futures = Vec::new();
+        for (_, (addr, keys)) in key_map {
+            let options = MemcacheOptions {
+                alloc: options.alloc.clone(),
+                explicit_allocator: options.explicit_allocator,
+            };
+            let results = Arc::clone(&results);
+            let ctx = ctx.clone();
+            futures.push(async move {
+                let mut local = Vec::new();
+                let result = self
+                    .get_from_addr(&ctx, &addr, &keys, &options, &mut |item| local.push(item))
+                    .await;
+                if result.is_ok() {
+                    let mut results = results.lock();
+                    for item in local {
+                        results.insert(item.key, item.value);
                     }
                 }
                 result
@@ -1325,3 +1496,25 @@ fn cut(s: &str, sep: char) -> (&str, &str, bool) {
 pub fn memcache_error_to_cache(err: MemcacheError) -> CacheError {
     CacheError::Memcache(err)
 }
+
+#[cfg(test)]
+mod subrange_pool_tests {
+    use super::*;
+
+    #[test]
+    fn recycle_and_take_reuses_capacity() {
+        let cap = 16_386;
+        let mut buf = vec![0xABu8; 16_384];
+        buf.reserve_exact(cap - buf.len());
+        let actual_cap = buf.capacity();
+        assert!(actual_cap >= cap);
+        for _ in 0..SUBRANGE_POOL_SHARDS {
+            recycle_subrange_buf(vec![0xCDu8; cap]);
+        }
+        let reused = take_subrange_buf(cap);
+        assert!(reused.capacity() >= cap);
+        assert_eq!(reused.len(), cap);
+        recycle_subrange_buf(buf);
+    }
+}
+

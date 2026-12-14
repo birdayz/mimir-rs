@@ -304,6 +304,10 @@ pub struct RemoteIndexCache {
     pub remote: Arc<dyn RemoteCache>,
     pub requests: CounterVec,
     pub hits: CounterVec,
+    requests_series_for_ref: prometheus::Counter,
+    hits_series_for_ref: prometheus::Counter,
+    requests_postings: prometheus::Counter,
+    hits_postings: prometheus::Counter,
     pub logger: Option<super::tracing::CacheLogger>,
 }
 
@@ -350,6 +354,10 @@ impl RemoteIndexCache {
         )?;
         Ok(Self {
             remote,
+            requests_series_for_ref: requests.with_label_values(&[CACHE_TYPE_SERIES_FOR_REF]),
+            hits_series_for_ref: hits.with_label_values(&[CACHE_TYPE_SERIES_FOR_REF]),
+            requests_postings: requests.with_label_values(&[CACHE_TYPE_POSTINGS]),
+            hits_postings: hits.with_label_values(&[CACHE_TYPE_POSTINGS]),
             requests,
             hits,
             logger: None,
@@ -374,12 +382,13 @@ impl RemoteIndexCache {
 
     fn get(&self, typ: &str, key: String) -> (Option<Vec<u8>>, bool) {
         self.requests.with_label_values(&[typ]).inc();
-        let results = self.remote_get_sync(std::slice::from_ref(&key));
-        let data = results.get(&key).cloned();
-        if data.is_some() {
+        let mut results = self.remote_get_sync(std::slice::from_ref(&key));
+        let data = results.remove(&key);
+        let hit = data.is_some();
+        if hit {
             self.hits.with_label_values(&[typ]).inc();
         }
-        (data.clone(), data.is_some())
+        (data, hit)
     }
 
     pub fn requests(&self, typ: &str) -> f64 {
@@ -420,13 +429,9 @@ impl RemoteIndexCache {
             .iter()
             .map(|label| postingsCacheKey(user_id, &block, label))
             .collect();
-        self.requests
-            .with_label_values(&[CACHE_TYPE_POSTINGS])
-            .inc_by(keys.len() as f64);
+        self.requests_postings.inc_by(keys.len() as f64);
         let results = self.remote_get_sync(&keys);
-        self.hits
-            .with_label_values(&[CACHE_TYPE_POSTINGS])
-            .inc_by(results.len() as f64);
+        self.hits_postings.inc_by(results.len() as f64);
         Box::new(MapIterator {
             M: results,
             Keys: keys,
@@ -460,38 +465,31 @@ impl RemoteIndexCache {
         ids: &[SeriesRef],
     ) -> (HashMap<SeriesRef, Vec<u8>>, Vec<SeriesRef>) {
         let block = block_id.block_id_string();
-        let mut keys = Vec::with_capacity(ids.len());
-        let mut keys_mapping = HashMap::with_capacity(ids.len());
-        for id in ids {
-            let key = seriesForRefCacheKey(user_id, &block, *id);
-            keys.push(key.clone());
-            keys_mapping.insert(*id, key);
-        }
+        let keys: Vec<String> = ids
+            .iter()
+            .map(|id| seriesForRefCacheKey(user_id, &block, *id))
+            .collect();
 
-        self.requests
-            .with_label_values(&[CACHE_TYPE_SERIES_FOR_REF])
-            .inc_by(ids.len() as f64);
-        let results = self.remote_get_sync(&keys);
+        self.requests_series_for_ref.inc_by(ids.len() as f64);
+        let mut results = self.remote_get_sync(&keys);
         if results.is_empty() {
             return (HashMap::new(), ids.to_vec());
         }
 
         let mut hits = HashMap::with_capacity(results.len());
         let mut misses = Vec::with_capacity(ids.len().saturating_sub(results.len()));
-        for id in ids {
-            let Some(key) = keys_mapping.get(id) else {
+        for (id, key) in ids.iter().zip(keys.iter()) {
+            if hits.contains_key(id) {
                 continue;
-            };
-            match results.get(key) {
+            }
+            match results.remove(key) {
                 Some(value) => {
-                    hits.insert(*id, value.clone());
+                    hits.insert(*id, value);
                 }
                 None => misses.push(*id),
             }
         }
-        self.hits
-            .with_label_values(&[CACHE_TYPE_SERIES_FOR_REF])
-            .inc_by(hits.len() as f64);
+        self.hits_series_for_ref.inc_by(hits.len() as f64);
         (hits, misses)
     }
 

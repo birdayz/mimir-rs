@@ -76,6 +76,18 @@ pub trait MemcachedClientBackend: Send + Sync {
         keys: &[String],
         opts: &[MemcacheOption],
     ) -> Result<HashMap<String, Arc<Item>>, MemcacheError>;
+    async fn get_multi_values(
+        &self,
+        ctx: &CacheContext,
+        keys: &[String],
+        opts: &[MemcacheOption],
+    ) -> Result<HashMap<String, Vec<u8>>, MemcacheError> {
+        self.get_multi(ctx, keys, opts).await.map(|map| {
+            map.into_iter()
+                .map(|(k, v)| (k, take_item_value(v)))
+                .collect()
+        })
+    }
     async fn set(&self, item: &Item) -> Result<(), MemcacheError>;
     async fn add(&self, item: &Item) -> Result<(), MemcacheError>;
     async fn delete(&self, key: &str) -> Result<(), MemcacheError>;
@@ -96,6 +108,14 @@ impl MemcachedClientBackend for MemcacheClient {
         opts: &[MemcacheOption],
     ) -> Result<HashMap<String, Arc<Item>>, MemcacheError> {
         MemcacheClient::get_multi(self, ctx, keys, opts).await
+    }
+    async fn get_multi_values(
+        &self,
+        ctx: &CacheContext,
+        keys: &[String],
+        opts: &[MemcacheOption],
+    ) -> Result<HashMap<String, Vec<u8>>, MemcacheError> {
+        MemcacheClient::get_multi_values(self, ctx, keys, opts).await
     }
 
     async fn set(&self, item: &Item) -> Result<(), MemcacheError> {
@@ -421,7 +441,7 @@ pub struct ClientCore {
 
 /// Go `MemcachedClient`.
 pub struct MemcachedClient {
-    core: ClientCore,
+    core: Arc<ClientCore>,
     selector: Arc<dyn UpdatableServerSelector>,
     queue: Arc<AsyncQueue>,
     name: String,
@@ -533,12 +553,12 @@ impl MemcachedClient {
         client_info.set(1.0);
 
         Ok(Self {
-            core: ClientCore {
+            core: Arc::new(ClientCore {
                 logger,
                 config,
                 client,
                 metrics,
-            },
+            }),
             selector,
             queue,
             name: name.to_string(),
@@ -553,7 +573,7 @@ impl MemcachedClient {
     }
 
     pub fn config_mut(&mut self) -> &mut MemcachedClientConfig {
-        &mut self.core.config
+        &mut Arc::make_mut(&mut self.core).config
     }
 
     pub fn metrics(&self) -> &ClientMetrics {
@@ -591,13 +611,13 @@ impl MemcachedClient {
         if !self.item_size_is_acceptable(&key, &value, OP_SET) {
             return;
         }
-        let core = self.core.clone();
+        let core = Arc::clone(&self.core);
         let submitted = self.queue.submit_async(async move {
             let _ = core
-                .store_operation(
+                .store_operation_owned(
                     &CacheContext::background(),
-                    &key,
-                    &value,
+                    key,
+                    value,
                     ttl,
                     OP_SET,
                     StoreOperationKind::Set,
@@ -605,13 +625,7 @@ impl MemcachedClient {
                 .await;
         });
         if submitted.is_err() {
-            if let Ok(metric) = self
-                .metrics
-                .skipped
-                .get_metric_with_label_values(&[OP_SET, REASON_ASYNC_BUFFER_FULL])
-            {
-                metric.inc();
-            }
+            self.metrics.inc_skipped(OP_SET, REASON_ASYNC_BUFFER_FULL);
             log_debug(
                 &self.logger,
                 &[
@@ -632,20 +646,9 @@ impl MemcachedClient {
 
     fn item_size_is_acceptable(&self, key: &str, value: &[u8], op: &str) -> bool {
         if self.config.max_item_size > 0 && value.len() > self.config.max_item_size {
-            if let Ok(metric) = self
-                .metrics
-                .skipped
-                .get_metric_with_label_values(&[op, REASON_MAX_ITEM_SIZE])
-            {
-                metric.inc();
-            }
-            if let Ok(metric) = self
-                .metrics
-                .skipped_data_size
-                .get_metric_with_label_values(&[op])
-            {
-                metric.observe(value.len() as f64);
-            }
+            self.metrics.inc_skipped(op, REASON_MAX_ITEM_SIZE);
+            self.metrics
+                .observe_skipped_data_size(op, value.len() as f64);
             log_debug(
                 &self.logger,
                 &[
@@ -908,12 +911,19 @@ impl MemcachedClient {
 
         let batch_size = self.config.max_get_multi_batch_size;
         let num_results = keys.len().div_ceil(batch_size);
-        let sorted_keys = self.sort_keys_by_server(keys);
+        let sorted_storage;
+        let sorted_keys: &[String] = if self.selector.single_server().is_some() {
+            self.metrics.observe_servers_touched(OP_GET_MULTI, 1.0);
+            keys
+        } else {
+            sorted_storage = self.sort_keys_by_server(keys);
+            &sorted_storage
+        };
         let mut futures = Vec::with_capacity(num_results);
 
         for start in (0..keys.len()).step_by(batch_size) {
             let end = (start + batch_size).min(keys.len());
-            let batch_keys = sorted_keys[start..end].to_vec();
+            let batch_keys = &sorted_keys[start..end];
             let ctx = ctx.clone();
             let opts = opts.to_vec();
             let gate = self.get_multi_gate.clone();
@@ -923,7 +933,7 @@ impl MemcachedClient {
                         return (HashMap::new(), Some(MemcacheError::Other(err.to_string())));
                     }
                 }
-                let result = self.get_multi_single(&ctx, &batch_keys, &opts).await;
+                let result = self.get_multi_single(&ctx, batch_keys, &opts).await;
                 if let Some(gate) = gate.as_deref() {
                     gate.done();
                 }
@@ -945,6 +955,108 @@ impl MemcachedClient {
         Ok((items, last_err))
     }
 
+    async fn get_multi_values_batched(
+        &self,
+        ctx: &CacheContext,
+        keys: &[String],
+        opts: &[MemcacheOption],
+    ) -> Result<(HashMap<String, Vec<u8>>, std::option::Option<MemcacheError>), CacheError> {
+        if self.config.max_get_multi_batch_size == 0
+            || keys.len() <= self.config.max_get_multi_batch_size
+        {
+            if let Some(gate) = &self.get_multi_gate {
+                gate.start(ctx).await.map_err(|err| {
+                    err.wrap(format!("failed to wait for turn. Instance: {}", self.name))
+                })?;
+            }
+            let result = self.get_multi_values_single(ctx, keys, opts).await;
+            if let Some(gate) = &self.get_multi_gate {
+                gate.done();
+            }
+            return match result {
+                Ok(items) => Ok((items, None)),
+                Err(err) => Ok((HashMap::new(), Some(err))),
+            };
+        }
+
+        let batch_size = self.config.max_get_multi_batch_size;
+        let num_results = keys.len().div_ceil(batch_size);
+        let sorted_storage;
+        let sorted_keys: &[String] = if self.selector.single_server().is_some() {
+            self.metrics.observe_servers_touched(OP_GET_MULTI, 1.0);
+            keys
+        } else {
+            sorted_storage = self.sort_keys_by_server(keys);
+            &sorted_storage
+        };
+        let mut futures = Vec::with_capacity(num_results);
+
+        for start in (0..keys.len()).step_by(batch_size) {
+            let end = (start + batch_size).min(keys.len());
+            let batch_keys = &sorted_keys[start..end];
+            let ctx = ctx.clone();
+            let opts = opts.to_vec();
+            let gate = self.get_multi_gate.clone();
+            futures.push(async move {
+                if let Some(gate) = gate.as_deref() {
+                    if let Err(err) = gate.start(&ctx).await {
+                        return (HashMap::new(), Some(MemcacheError::Other(err.to_string())));
+                    }
+                }
+                let result = self.get_multi_values_single(&ctx, batch_keys, &opts).await;
+                if let Some(gate) = gate.as_deref() {
+                    gate.done();
+                }
+                match result {
+                    Ok(items) => (items, None),
+                    Err(err) => (HashMap::new(), Some(err)),
+                }
+            });
+        }
+
+        let mut batches: Vec<HashMap<String, Vec<u8>>> = Vec::with_capacity(num_results);
+        let mut last_err = None;
+        for (batch, err) in futures::future::join_all(futures).await {
+            match err {
+                None => batches.push(batch),
+                Some(err) => last_err = Some(err),
+            }
+        }
+        let mut iter = batches.into_iter();
+        let mut out = iter.next().unwrap_or_default();
+        let rest: Vec<HashMap<String, Vec<u8>>> = iter.collect();
+        out.reserve(rest.iter().map(HashMap::len).sum());
+        for batch in rest {
+            out.extend(batch);
+        }
+        Ok((out, last_err))
+    }
+
+    async fn get_multi_values_single(
+        &self,
+        ctx: &CacheContext,
+        keys: &[String],
+        opts: &[MemcacheOption],
+    ) -> Result<HashMap<String, Vec<u8>>, MemcacheError> {
+        let start = Instant::now();
+        self.metrics.inc_operation(OP_GET_MULTI);
+        let items = self.client.get_multi_values(ctx, keys, opts).await;
+        match &items {
+            Err(err) => self.track_error(
+                OP_GET_MULTI,
+                &CacheError::Memcache(err.clone()),
+                &["msg", "failed to get multiple items from memcached"],
+            ),
+            Ok(items) => {
+                let total: usize = items.values().map(Vec::len).sum();
+                self.metrics.observe_data_size(OP_GET_MULTI, total as f64);
+                self.metrics
+                    .observe_duration(OP_GET_MULTI, start.elapsed().as_secs_f64());
+            }
+        }
+        items
+    }
+
     async fn get_multi_single(
         &self,
         ctx: &CacheContext,
@@ -952,13 +1064,7 @@ impl MemcachedClient {
         opts: &[MemcacheOption],
     ) -> Result<HashMap<String, Arc<Item>>, MemcacheError> {
         let start = Instant::now();
-        if let Ok(metric) = self
-            .metrics
-            .operations
-            .get_metric_with_label_values(&[OP_GET_MULTI])
-        {
-            metric.inc();
-        }
+        self.metrics.inc_operation(OP_GET_MULTI);
         let items = self.client.get_multi(ctx, keys, opts).await;
         match &items {
             Err(err) => self.track_error(
@@ -968,20 +1074,9 @@ impl MemcachedClient {
             ),
             Ok(items) => {
                 let total: usize = items.values().map(|item| item.value.len()).sum();
-                if let Ok(metric) = self
-                    .metrics
-                    .data_size
-                    .get_metric_with_label_values(&[OP_GET_MULTI])
-                {
-                    metric.observe(total as f64);
-                }
-                if let Ok(metric) = self
-                    .metrics
-                    .duration
-                    .get_metric_with_label_values(&[OP_GET_MULTI])
-                {
-                    metric.observe(start.elapsed().as_secs_f64());
-                }
+                self.metrics.observe_data_size(OP_GET_MULTI, total as f64);
+                self.metrics
+                    .observe_duration(OP_GET_MULTI, start.elapsed().as_secs_f64());
             }
         }
         items
@@ -996,16 +1091,11 @@ impl MemcachedClient {
             };
             bucketed.entry(addr).or_default().push(key.clone());
         }
-        if let Ok(metric) = self
-            .metrics
-            .servers_touched
-            .get_metric_with_label_values(&[OP_GET_MULTI])
-        {
-            metric.observe(bucketed.len() as f64);
-        }
+        self.metrics
+            .observe_servers_touched(OP_GET_MULTI, bucketed.len() as f64);
         let mut out = Vec::with_capacity(keys.len());
-        for values in bucketed.values() {
-            out.extend(values.iter().cloned());
+        for values in bucketed.into_values() {
+            out.extend(values);
         }
         out
     }
@@ -1032,6 +1122,25 @@ impl MemcachedClient {
                 hits.insert(key, conv(item));
             }
         }
+        self.metrics.hits.inc_by(hits.len() as f64);
+        (hits, err.map(CacheError::Memcache))
+    }
+
+    async fn get_multi_values_inner(
+        &self,
+        ctx: &CacheContext,
+        keys: &[String],
+        opts: &[Option],
+    ) -> (HashMap<String, Vec<u8>>, std::option::Option<CacheError>) {
+        if keys.is_empty() {
+            return (HashMap::new(), None);
+        }
+        self.metrics.requests.inc_by(keys.len() as f64);
+        let options = to_memcache_options(opts);
+        let (hits, err) = match self.get_multi_values_batched(ctx, keys, &options).await {
+            Ok(result) => result,
+            Err(err) => return (HashMap::new(), Some(err)),
+        };
         self.metrics.hits.inc_by(hits.len() as f64);
         (hits, err.map(CacheError::Memcache))
     }
@@ -1152,13 +1261,7 @@ impl ClientCore {
             return Ok(());
         }
         let start = Instant::now();
-        if let Ok(metric) = self
-            .metrics
-            .operations
-            .get_metric_with_label_values(&[operation])
-        {
-            metric.inc();
-        }
+        self.metrics.inc_operation(operation);
         let err = match ctx.err() {
             Some(err) => Err(err),
             None => match operation_kind {
@@ -1186,39 +1289,79 @@ impl ClientCore {
                 ],
             );
         }
-        if let Ok(metric) = self
-            .metrics
-            .data_size
-            .get_metric_with_label_values(&[operation])
-        {
-            metric.observe(value.len() as f64);
+        self.metrics.observe_data_size(operation, value.len() as f64);
+        self.metrics
+            .observe_duration(operation, start.elapsed().as_secs_f64());
+        err
+    }
+
+    async fn store_operation_owned(
+        &self,
+        ctx: &CacheContext,
+        key: String,
+        value: Vec<u8>,
+        ttl: Duration,
+        operation: &str,
+        operation_kind: StoreOperationKind,
+    ) -> Result<(), CacheError> {
+        if !matches!(operation_kind, StoreOperationKind::Set) {
+            return self
+                .store_operation(ctx, &key, &value, ttl, operation, operation_kind)
+                .await;
         }
-        if let Ok(metric) = self
-            .metrics
-            .duration
-            .get_metric_with_label_values(&[operation])
-        {
-            metric.observe(start.elapsed().as_secs_f64());
+        if !self.item_size_is_acceptable(&key, &value, operation) {
+            return Ok(());
         }
+        let start = Instant::now();
+        self.metrics.inc_operation(operation);
+        let size = value.len();
+        let mut item = Item {
+            key,
+            value,
+            ..Item::default()
+        };
+        let err = match ctx.err() {
+            Some(err) => Err(err),
+            None => match to_seconds(ttl) {
+                None => Err(CacheError::InvalidTTL
+                    .wrap(format!("for set operation on {} {ttl:?}", item.key))),
+                Some(ttl_seconds) => {
+                    item.expiration = ttl_seconds;
+                    self.client
+                        .set(&item)
+                        .await
+                        .map_err(CacheError::Memcache)
+                }
+            },
+        };
+        if let Err(err) = &err {
+            let size_str = size.to_string();
+            self.track_error(
+                operation,
+                err,
+                &[
+                    "msg",
+                    "failed to store item to cache",
+                    "operation",
+                    operation,
+                    "key",
+                    &item.key,
+                    "sizeBytes",
+                    &size_str,
+                ],
+            );
+        }
+        self.metrics.observe_data_size(operation, size as f64);
+        self.metrics
+            .observe_duration(operation, start.elapsed().as_secs_f64());
         err
     }
 
     fn item_size_is_acceptable(&self, key: &str, value: &[u8], op: &str) -> bool {
         if self.config.max_item_size > 0 && value.len() > self.config.max_item_size {
-            if let Ok(metric) = self
-                .metrics
-                .skipped
-                .get_metric_with_label_values(&[op, REASON_MAX_ITEM_SIZE])
-            {
-                metric.inc();
-            }
-            if let Ok(metric) = self
-                .metrics
-                .skipped_data_size
-                .get_metric_with_label_values(&[op])
-            {
-                metric.observe(value.len() as f64);
-            }
+            self.metrics.inc_skipped(op, REASON_MAX_ITEM_SIZE);
+            self.metrics
+                .observe_skipped_data_size(op, value.len() as f64);
             log_debug(
                 &self.logger,
                 &[
@@ -1395,8 +1538,7 @@ impl Cache for MemcachedClient {
         keys: &[String],
         opts: &[Option],
     ) -> (HashMap<String, Vec<u8>>, std::option::Option<CacheError>) {
-        self.get_multi_inner(ctx, keys, opts, take_item_value)
-            .await
+        self.get_multi_values_inner(ctx, keys, opts).await
     }
 
     fn set_async(&self, key: String, value: Vec<u8>, ttl: Duration) {
@@ -1648,6 +1790,92 @@ mod tests {
             client.selector.pick_server("key").unwrap().as_string(),
             "127.0.0.1:11211"
         );
+        client.stop_client();
+    }
+
+    async fn spawn_fake_memcached() -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            loop {
+                let (sock, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (rd, mut wr) = sock.into_split();
+                    let mut rd = BufReader::new(rd);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if rd.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let mut out = String::new();
+                        for key in line.trim_end().split(' ').skip(1) {
+                            if !key.starts_with("miss") {
+                                let value = format!("v-{key}");
+                                out.push_str(&format!("VALUE {key} 0 {}\r\n{value}\r\n", value.len()));
+                            }
+                        }
+                        out.push_str("END\r\n");
+                        if wr.write_all(out.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_server_get_multi_fast_path() {
+        let addr = spawn_fake_memcached().await;
+        let config = MemcachedClientConfig {
+            addresses: addr,
+            max_get_multi_batch_size: 2,
+            ..Default::default()
+        };
+        let client = MemcachedClient::new_with_config(None, "fast-path", config).unwrap();
+        assert!(client.selector.single_server().is_some());
+        let ctx = CacheContext::background();
+
+        let keys: Vec<String> = ["a", "b", "miss1", "c", "d", "miss2", "e"]
+            .iter()
+            .map(|k| k.to_string())
+            .collect();
+        let (batches, err) = client.get_multi_batched(&ctx, &keys, &[]).await.unwrap();
+        assert!(err.is_none());
+        let mut hits: HashMap<String, Vec<u8>> = HashMap::new();
+        for batch in batches {
+            for (k, item) in batch {
+                hits.insert(k, item.value.clone());
+            }
+        }
+        assert_eq!(hits.len(), 5);
+        assert_eq!(hits["c"], b"v-c");
+        assert!(!hits.contains_key("miss1"));
+
+        let touched = client
+            .metrics
+            .servers_touched
+            .get_metric_with_label_values(&[OP_GET_MULTI])
+            .unwrap();
+        assert_eq!(touched.get_sample_count(), 1);
+        assert_eq!(touched.get_sample_sum(), 1.0);
+
+        let (items, err) = client.get_multi_single(&ctx, &keys[..2], &[]).await.map_or_else(
+            |e| (HashMap::new(), Some(e)),
+            |i| (i, None),
+        );
+        assert!(err.is_none());
+        assert_eq!(items.len(), 2);
+
+        let bad = vec!["bad key".to_string()];
+        let err = client.get_multi_single(&ctx, &bad, &[]).await.unwrap_err();
+        assert!(matches!(err, MemcacheError::MalformedKey));
+
+        let empty = client.get_multi_single(&ctx, &[], &[]).await.unwrap();
+        assert!(empty.is_empty());
         client.stop_client();
     }
 }

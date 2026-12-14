@@ -21,6 +21,71 @@ use crate::tsdb_blocks::bucketcache::caching_bucket_config::{
     AttributesConfig, CachingBucketConfig, ExistsConfig, GetRangeConfig,
 };
 
+/// Result of a ranged read: either one contiguous buffer or the cached subrange slices.
+#[derive(Debug, Clone)]
+pub enum BucketRangeData {
+    Contiguous(Bytes),
+    Subranges {
+        start_offset: u64,
+        length: u64,
+        base_offset: u64,
+        subrange_size: u64,
+        slices: Vec<Vec<u8>>,
+    },
+}
+
+impl Drop for BucketRangeData {
+    fn drop(&mut self) {
+        if let Self::Subranges { slices, .. } = self {
+            for slice in slices.drain(..) {
+                mimir_cache::memcache::recycle_subrange_buf(slice);
+            }
+        }
+    }
+}
+
+impl BucketRangeData {
+    pub fn into_bytes(mut self) -> Result<Bytes, BucketError> {
+        match &mut self {
+            BucketRangeData::Contiguous(b) => Ok(std::mem::take(b)),
+            BucketRangeData::Subranges {
+                start_offset,
+                length,
+                base_offset,
+                subrange_size,
+                slices,
+            } => {
+                let (base_offset, subrange_size) = (*base_offset, *subrange_size);
+                let length = *length;
+                let mut result = Vec::with_capacity(length as usize);
+                let mut read_offset = *start_offset;
+                let mut remaining = length;
+                while remaining > 0 {
+                    let idx = ((read_offset - base_offset) / subrange_size) as usize;
+                    let current_subrange_offset = base_offset + (idx as u64) * subrange_size;
+                    let subrange = slices.get(idx).ok_or_else(|| {
+                        BucketError::Config(format!(
+                            "subrange for offset {current_subrange_offset} not found"
+                        ))
+                    })?;
+                    let offset_in_subrange = (read_offset - current_subrange_offset) as usize;
+                    if offset_in_subrange >= subrange.len() {
+                        return Err(BucketError::Config(format!(
+                            "no more data left in subrange at position {current_subrange_offset}, subrange length {}, reading position {read_offset}",
+                            subrange.len()
+                        )));
+                    }
+                    let to_copy = (subrange.len() - offset_in_subrange).min(remaining as usize);
+                    result.extend_from_slice(&subrange[offset_in_subrange..offset_in_subrange + to_copy]);
+                    read_offset += to_copy as u64;
+                    remaining -= to_copy as u64;
+                }
+                Ok(Bytes::from(result))
+            }
+        }
+    }
+}
+
 pub const ORIGIN_CACHE: &str = "cache";
 pub const ORIGIN_BUCKET: &str = "bucket";
 
@@ -638,6 +703,28 @@ impl CachingBucket {
         length: i64,
         cache_options: CacheOptions,
     ) -> Result<Bytes, BucketError> {
+        self.get_range_data_with_cache_options(name, offset, length, cache_options)
+            .await?
+            .into_bytes()
+    }
+
+    pub async fn get_range_data(
+        &self,
+        name: &str,
+        offset: i64,
+        length: i64,
+    ) -> Result<BucketRangeData, BucketError> {
+        self.get_range_data_with_cache_options(name, offset, length, CacheOptions::none())
+            .await
+    }
+
+    pub async fn get_range_data_with_cache_options(
+        &self,
+        name: &str,
+        offset: i64,
+        length: i64,
+        cache_options: CacheOptions,
+    ) -> Result<BucketRangeData, BucketError> {
         if offset < 0 || length <= 0 {
             return Err(BucketError::InvalidPath(
                 name.to_string(),
@@ -652,16 +739,18 @@ impl CachingBucket {
             return self
                 .bucket
                 .get_range(name, offset as u64, length as u64)
-                .await;
+                .await
+                .map(BucketRangeData::Contiguous);
         }
         let Some((cfg_name, cfg)) = self.cfg.find_get_range_config(&self.key_name(name)) else {
             return self
                 .bucket
                 .get_range(name, offset as u64, length as u64)
-                .await;
+                .await
+                .map(BucketRangeData::Contiguous);
         };
         let key_gen = new_cache_key_builder(&self.bucket_id, &self.key_name(name));
-        self.cached_get_range(name, &key_gen, offset, length, cfg_name, cfg, cache_options)
+        self.cached_get_range_data(name, &key_gen, offset, length, cfg_name, cfg, cache_options)
             .await
     }
 
@@ -732,7 +821,7 @@ impl CachingBucket {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn cached_get_range(
+    async fn cached_get_range_data(
         &self,
         name: &str,
         key_gen: &CacheKeyBuilder,
@@ -741,7 +830,7 @@ impl CachingBucket {
         cfg_name: &str,
         cfg: &GetRangeConfig,
         cache_options: CacheOptions,
-    ) -> Result<Bytes, BucketError> {
+    ) -> Result<BucketRangeData, BucketError> {
         let attrs = self
             .cached_attributes(name, key_gen, cfg_name, &cfg.attributes, cache_options)
             .await
@@ -769,15 +858,13 @@ impl CachingBucket {
         }
 
         let num_subranges = ((end_range - start_range) / cfg.subrange_size).max(0) as usize;
-        let mut offset_keys: HashMap<i64, String> = HashMap::with_capacity(num_subranges);
         let mut keys: Vec<String> = Vec::with_capacity(num_subranges);
         for off in (start_range..end_range).step_by(cfg.subrange_size as usize) {
             if off >= object_size {
                 continue;
             }
             let key = key_gen.object_subrange(off, (off + cfg.subrange_size).min(object_size));
-            keys.push(key.clone());
-            offset_keys.insert(off, key);
+            keys.push(key);
         }
 
         self.metrics
@@ -811,7 +898,8 @@ impl CachingBucket {
                 name,
                 start_range,
                 end_range,
-                &offset_keys,
+                cfg.subrange_size,
+                &keys,
                 &mut hits,
                 last_subrange_offset,
                 last_subrange_length,
@@ -822,34 +910,23 @@ impl CachingBucket {
             .await?;
         }
 
-        let mut result = Vec::with_capacity(length.max(0) as usize);
-        let mut read_offset = offset;
-        let mut remaining = length.max(0);
-        while remaining > 0 {
-            let current_subrange_offset = (read_offset / cfg.subrange_size) * cfg.subrange_size;
-            let key = offset_keys.get(&current_subrange_offset).ok_or_else(|| {
+        let mut slices: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
+        for (i, key) in keys.iter().enumerate() {
+            let slice = hits.remove(key).ok_or_else(|| {
                 BucketError::Config(format!(
-                    "subrange for offset {current_subrange_offset} not found"
+                    "subrange for offset {} not found",
+                    start_range + (i as i64) * cfg.subrange_size
                 ))
             })?;
-            let subrange = hits.get(key).ok_or_else(|| {
-                BucketError::Config(format!(
-                    "subrange for offset {current_subrange_offset} not found"
-                ))
-            })?;
-            let offset_in_subrange = (read_offset - current_subrange_offset) as usize;
-            if offset_in_subrange >= subrange.len() {
-                return Err(BucketError::Config(format!(
-                    "no more data left in subrange at position {current_subrange_offset}, subrange length {}, reading position {read_offset}",
-                    subrange.len()
-                )));
-            }
-            let to_copy = (subrange.len() - offset_in_subrange).min(remaining as usize);
-            result.extend_from_slice(&subrange[offset_in_subrange..offset_in_subrange + to_copy]);
-            read_offset += to_copy as i64;
-            remaining -= to_copy as i64;
+            slices.push(slice);
         }
-        Ok(Bytes::from(result))
+        Ok(BucketRangeData::Subranges {
+            start_offset: offset as u64,
+            length: length.max(0) as u64,
+            base_offset: start_range as u64,
+            subrange_size: cfg.subrange_size as u64,
+            slices,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -858,7 +935,8 @@ impl CachingBucket {
         name: &str,
         start_range: i64,
         end_range: i64,
-        cache_keys: &HashMap<i64, String>,
+        subrange_size: i64,
+        keys: &[String],
         hits: &mut HashMap<String, Vec<u8>>,
         last_subrange_offset: i64,
         last_subrange_length: usize,
@@ -867,8 +945,8 @@ impl CachingBucket {
         cache_options: CacheOptions,
     ) -> Result<(), BucketError> {
         let mut missing = Vec::new();
-        for off in (start_range..end_range).step_by(cfg.subrange_size as usize) {
-            if let Some(key) = cache_keys.get(&off) {
+        for off in (start_range..end_range).step_by(subrange_size as usize) {
+            if let Some(key) = keys.get(((off - start_range) / subrange_size) as usize) {
                 if !hits.contains_key(key) {
                     missing.push(ByteRange {
                         start: off,
@@ -898,7 +976,7 @@ impl CachingBucket {
 
             let mut read = 0usize;
             for off in (range.start..range.end).step_by(cfg.subrange_size as usize) {
-                let Some(key) = cache_keys.get(&off) else {
+                let Some(key) = keys.get(((off - start_range) / subrange_size) as usize) else {
                     return Err(BucketError::Config(format!(
                         "fetching range [{}, {}]: caching key for offset {off} not found",
                         range.start, range.end

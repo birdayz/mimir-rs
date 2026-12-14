@@ -1,6 +1,6 @@
 //! Ported from github.com/grafana/mimir/pkg/storegateway/bucket_index_reader.go
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -47,6 +47,11 @@ fn run_parts<I: Sync, T: Send>(
     crate::runtime::run_bounded_parallel(items, is_canceled, |item, stop| work(item, stop))
 }
 
+enum SymbolLookup<'a> {
+    Dense(&'a [u32]),
+    Binary(&'a [u32]),
+}
+
 /// Removes the leader's promise from the block and wakes waiters even if the leader unwinds.
 struct PromiseLeaderGuard<'a> {
     block: &'a BucketBlock,
@@ -75,19 +80,6 @@ pub struct SymbolsReaderGuard(pub Arc<dyn SymbolsReader>);
 impl Drop for SymbolsReaderGuard {
     fn drop(&mut self) {
         let _ = self.0.close();
-    }
-}
-
-/// Symbols resolved up front (in ascending order, as the forward-only index-header symbols
-/// reader requires) and served to the per-series decoder.
-struct PrefetchedSymbols(HashMap<u32, String>);
-
-impl SymbolsReader for PrefetchedSymbols {
-    fn read(&self, offset: u32) -> Result<String, IndexHeaderError> {
-        self.0
-            .get(&offset)
-            .cloned()
-            .ok_or_else(|| IndexHeaderError::Other(format!("symbol {offset} was not prefetched")))
     }
 }
 
@@ -342,31 +334,283 @@ impl BucketIndexReader {
         if !self.block.has_index_header || ids.iter().any(|id| !entries.contains_key(id)) {
             return ids.iter().map(|id| per_series(*id)).collect();
         }
-        let mut offsets = BTreeSet::new();
+        let mut sym_pairs: Vec<(u32, u32)> = Vec::new();
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(ids.len());
+        let mut all_metas: Vec<Vec<ChunkMeta>> = Vec::with_capacity(ids.len());
+        let mut size_sum = 0usize;
         for id in ids {
-            Self::collect_symbol_offsets(&entries[id], &mut offsets)
+            let entry = &entries[id];
+            size_sum += entry.len();
+            let start = sym_pairs.len();
+            let mut dec = Decbuf::new(entry);
+            Self::decode_symbol_pairs(&mut dec, &mut sym_pairs)
                 .map_err(|e| format!("series {id}: {e}"))?;
+            let mut metas = Vec::new();
+            Self::decode_chunk_metas(&mut dec, *id, &mut metas)?;
+            ranges.push((start, sym_pairs.len()));
+            all_metas.push(metas);
         }
-        let Some(reader) = self.symbols_reader()? else {
+        let offsets = Self::sorted_unique_offsets(&sym_pairs);
+        let Some(resolved) = self.resolve_symbols(&offsets)? else {
             return ids.iter().map(|id| per_series(*id)).collect();
         };
-        let _close = SymbolsReaderGuard(Arc::clone(&reader));
-        let mut resolved = HashMap::with_capacity(offsets.len());
-        for offset in offsets {
-            resolved.insert(offset, reader.read(offset).map_err(|e| e.to_string())?);
+        let dense = Self::dense_symbol_index(&offsets);
+        let lookup = match &dense {
+            Some(dense) => SymbolLookup::Dense(dense),
+            None => SymbolLookup::Binary(&offsets),
+        };
+        let mut scratch: Vec<(&str, &str)> = Vec::new();
+        let mut out = Vec::with_capacity(ids.len());
+        for ((start, end), metas) in ranges.into_iter().zip(all_metas) {
+            let labels =
+                Self::labels_from_symbols(&sym_pairs[start..end], &lookup, &resolved, &mut scratch)?;
+            out.push((labels, metas));
         }
-        let prefetched = PrefetchedSymbols(resolved);
-        ids.iter()
-            .map(|id| self.series_from_entry_with_symbols(*id, &entries[id], Some(&prefetched)))
-            .collect()
+        self.stats.update(|s| {
+            s.series_processed += ids.len();
+            s.series_processed_size_sum += size_sum;
+        });
+        Ok(out)
     }
 
-    fn collect_symbol_offsets(entry: &[u8], out: &mut BTreeSet<u32>) -> Result<(), String> {
-        let mut dec = Decbuf::new(entry);
+    /// Streaming variant of the Go `loadingSeriesChunkRefsSetIterator.Next` for one batch of
+    /// postings: decodes the entries, clamps the last chunk length of the previous series
+    /// (Go `clampLastChunkLength`), converts the metas overlapping `[min_time, max_time]` to chunk
+    /// refs, and only then resolves the symbols of the series that have such refs. Series that
+    /// fail the shard, matcher or pending matcher filters are dropped.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_series_batch_streaming(
+        &self,
+        ids: &[SeriesRef],
+        entries: &HashMap<SeriesRef, Vec<u8>>,
+        min_time: i64,
+        max_time: i64,
+        shard: Option<&mimir_storage::sharding::ShardSelector>,
+        hasher: Option<&crate::series_refs::cachedSeriesHasher>,
+        matchers: &[LabelMatcher],
+        pending: &[LabelMatcher],
+        local_stats: &mut QueryStats,
+    ) -> Result<Vec<(Labels, Vec<crate::series_refs::seriesChunkRef>)>, String> {
+        struct Slot {
+            id: SeriesRef,
+            refs: Vec<crate::series_refs::seriesChunkRef>,
+            sym_start: usize,
+            sym_end: usize,
+            labels: Option<Labels>,
+            keep: bool,
+        }
+
+        let block_id = self.block.meta.ulid;
+        let from_entries =
+            self.block.has_index_header && ids.iter().all(|id| entries.contains_key(id));
+        let mut slots: Vec<Slot> = Vec::with_capacity(ids.len());
+        let mut sym_pairs: Vec<(u32, u32)> = Vec::new();
+        let mut metas: Vec<ChunkMeta> = Vec::new();
+        let mut size_sum = 0usize;
+        for &id in ids {
+            let sym_start = sym_pairs.len();
+            let mut labels = None;
+            let has_labels;
+            metas.clear();
+            if from_entries {
+                let entry = &entries[&id];
+                size_sum += entry.len();
+                let mut dec = Decbuf::new(entry);
+                Self::decode_symbol_pairs(&mut dec, &mut sym_pairs)
+                    .map_err(|e| format!("series {id}: {e}"))?;
+                Self::decode_chunk_metas(&mut dec, id, &mut metas)?;
+                has_labels = sym_pairs.len() > sym_start;
+            } else {
+                let (series_labels, series_metas) = self.series(id)?;
+                has_labels = !series_labels.is_empty();
+                labels = Some(series_labels);
+                metas = series_metas;
+            }
+            if let Some(prev) = slots.last_mut() {
+                crate::series_refs::clamp_last_chunk_length(&mut prev.refs, &metas);
+            }
+            let refs = crate::series_refs::metas_to_chunk_refs(
+                &metas,
+                block_id,
+                min_time,
+                max_time,
+                local_stats,
+            );
+            let keep = has_labels && !refs.is_empty();
+            if !keep {
+                sym_pairs.truncate(sym_start);
+                labels = None;
+            }
+            slots.push(Slot {
+                id,
+                refs,
+                sym_start,
+                sym_end: sym_pairs.len(),
+                labels,
+                keep,
+            });
+        }
+        if from_entries {
+            self.stats.update(|s| {
+                s.series_processed += ids.len();
+                s.series_processed_size_sum += size_sum;
+            });
+        }
+
+        let offsets = Self::sorted_unique_offsets(&sym_pairs);
+        let resolved = if offsets.is_empty() {
+            Vec::new()
+        } else {
+            self.resolve_symbols(&offsets)?
+                .ok_or_else(|| "symbols reader unavailable".to_string())?
+        };
+        let dense = Self::dense_symbol_index(&offsets);
+        let lookup = match &dense {
+            Some(dense) => SymbolLookup::Dense(dense),
+            None => SymbolLookup::Binary(&offsets),
+        };
+        let mut scratch: Vec<(&str, &str)> = Vec::new();
+        let mut out = Vec::with_capacity(slots.len());
+        for slot in slots {
+            if !slot.keep {
+                continue;
+            }
+            let labels = match slot.labels {
+                Some(labels) => labels,
+                None => Self::labels_from_symbols(
+                    &sym_pairs[slot.sym_start..slot.sym_end],
+                    &lookup,
+                    &resolved,
+                    &mut scratch,
+                )?,
+            };
+            if let (Some(shard), Some(hasher)) = (shard, hasher) {
+                if !crate::series_refs::shard_owned(Some(shard), hasher, slot.id, &labels, local_stats) {
+                    continue;
+                }
+            }
+            if !labels.matches(matchers)
+                || !pending.iter().all(|m| labels.matches(std::slice::from_ref(m)))
+            {
+                continue;
+            }
+            out.push((labels, slot.refs));
+        }
+        Ok(out)
+    }
+
+    fn sorted_unique_offsets(sym_pairs: &[(u32, u32)]) -> Vec<u32> {
+        let mut offsets = Vec::with_capacity(sym_pairs.len() * 2);
+        for &(name, value) in sym_pairs {
+            offsets.push(name);
+            offsets.push(value);
+        }
+        offsets.sort_unstable();
+        offsets.dedup();
+        offsets
+    }
+
+    /// Reads every offset (sorted, unique) once through a single forward-only symbols reader.
+    /// `None` when the block has no index-header.
+    fn resolve_symbols(&self, offsets: &[u32]) -> Result<Option<Vec<String>>, String> {
+        let Some(reader) = self.symbols_reader()? else {
+            return Ok(None);
+        };
+        let _close = SymbolsReaderGuard(Arc::clone(&reader));
+        let mut resolved = Vec::with_capacity(offsets.len());
+        for &offset in offsets {
+            resolved.push(reader.read(offset).map_err(|e| e.to_string())?);
+        }
+        Ok(Some(resolved))
+    }
+
+    /// Flat offset -> index table for small symbol tables; `None` when offsets reach 65536.
+    fn dense_symbol_index(offsets: &[u32]) -> Option<Vec<u32>> {
+        let max = *offsets.last()?;
+        if max >= 65_536 {
+            return None;
+        }
+        let mut dense = vec![u32::MAX; max as usize + 1];
+        for (idx, &off) in offsets.iter().enumerate() {
+            dense[off as usize] = idx as u32;
+        }
+        Some(dense)
+    }
+
+    fn labels_from_symbols<'a>(
+        sym_pairs: &[(u32, u32)],
+        symbols: &SymbolLookup<'_>,
+        resolved: &'a [String],
+        scratch: &mut Vec<(&'a str, &'a str)>,
+    ) -> Result<Labels, String> {
+        let lookup = |offset: u32| -> Result<&'a str, String> {
+            let idx = match symbols {
+                SymbolLookup::Dense(dense) => dense
+                    .get(offset as usize)
+                    .copied()
+                    .filter(|&idx| idx != u32::MAX)
+                    .map(|idx| idx as usize),
+                SymbolLookup::Binary(offsets) => offsets.binary_search(&offset).ok(),
+            };
+            idx.map(|idx| resolved[idx].as_str())
+                .ok_or_else(|| format!("symbol {offset} was not resolved"))
+        };
+        scratch.clear();
+        let mut sorted = true;
+        for &(name_offset, value_offset) in sym_pairs {
+            let name = lookup(name_offset)?;
+            if sorted && scratch.last().is_some_and(|prev| prev.0 > name) {
+                sorted = false;
+            }
+            scratch.push((name, lookup(value_offset)?));
+        }
+        if !sorted {
+            scratch.sort_by(|a, b| a.0.cmp(b.0));
+        }
+        Ok(Labels::from_sorted_slice(scratch))
+    }
+
+    fn decode_symbol_pairs(dec: &mut Decbuf<'_>, out: &mut Vec<(u32, u32)>) -> Result<(), String> {
         let label_count = dec.uvarint().map_err(|e| e.to_string())?;
+        out.reserve(label_count.min(1024));
         for _ in 0..label_count {
-            out.insert(dec.uvarint32().map_err(|e| e.to_string())?);
-            out.insert(dec.uvarint32().map_err(|e| e.to_string())?);
+            let name_offset = dec.uvarint32().map_err(|e| e.to_string())?;
+            let value_offset = dec.uvarint32().map_err(|e| e.to_string())?;
+            out.push((name_offset, value_offset));
+        }
+        Ok(())
+    }
+
+    fn decode_chunk_metas(
+        dec: &mut Decbuf<'_>,
+        id: SeriesRef,
+        chunks: &mut Vec<ChunkMeta>,
+    ) -> Result<(), String> {
+        let chunk_count = dec.uvarint().map_err(|e| e.to_string())?;
+        chunks.reserve(chunk_count.min(65_536));
+        if chunk_count > 0 {
+            let mut mint = dec.varint64().map_err(|e| e.to_string())?;
+            let mut maxt = mint.wrapping_add(dec.uvarint64().map_err(|e| e.to_string())? as i64);
+            let mut chunk_ref = dec.uvarint64().map_err(|e| e.to_string())? as i64;
+            chunks.push(ChunkMeta {
+                ref_id: chunk_ref as u64,
+                min_time: mint,
+                max_time: maxt,
+                chunk: None,
+            });
+            for _ in 1..chunk_count {
+                mint = maxt.wrapping_add(dec.uvarint64().map_err(|e| e.to_string())? as i64);
+                maxt = mint.wrapping_add(dec.uvarint64().map_err(|e| e.to_string())? as i64);
+                chunk_ref = chunk_ref
+                    .checked_add(dec.varint64().map_err(|e| e.to_string())?)
+                    .ok_or_else(|| format!("invalid chunk ref for series {id}"))?;
+                chunks.push(ChunkMeta {
+                    ref_id: chunk_ref as u64,
+                    min_time: mint,
+                    max_time: maxt,
+                    chunk: None,
+                });
+            }
         }
         Ok(())
     }
@@ -436,32 +680,8 @@ impl BucketIndexReader {
         }
         let labels = Labels::from_labels(labels);
 
-        let chunk_count = dec.uvarint().map_err(|e| e.to_string())?;
-        let mut chunks = Vec::with_capacity(chunk_count);
-        if chunk_count > 0 {
-            let mut mint = dec.varint64().map_err(|e| e.to_string())?;
-            let mut maxt = mint.wrapping_add(dec.uvarint64().map_err(|e| e.to_string())? as i64);
-            let mut chunk_ref = dec.uvarint64().map_err(|e| e.to_string())? as i64;
-            chunks.push(ChunkMeta {
-                ref_id: chunk_ref as u64,
-                min_time: mint,
-                max_time: maxt,
-                chunk: None,
-            });
-            for _ in 1..chunk_count {
-                mint = maxt.wrapping_add(dec.uvarint64().map_err(|e| e.to_string())? as i64);
-                maxt = mint.wrapping_add(dec.uvarint64().map_err(|e| e.to_string())? as i64);
-                chunk_ref = chunk_ref
-                    .checked_add(dec.varint64().map_err(|e| e.to_string())?)
-                    .ok_or_else(|| format!("invalid chunk ref for series {id}"))?;
-                chunks.push(ChunkMeta {
-                    ref_id: chunk_ref as u64,
-                    min_time: mint,
-                    max_time: maxt,
-                    chunk: None,
-                });
-            }
-        }
+        let mut chunks = Vec::new();
+        Self::decode_chunk_metas(&mut dec, id, &mut chunks)?;
         Ok((labels, chunks))
     }
 

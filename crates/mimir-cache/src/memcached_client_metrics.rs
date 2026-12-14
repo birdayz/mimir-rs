@@ -8,7 +8,9 @@
 
 use std::collections::HashMap;
 
-use prometheus::{Counter, CounterVec, Gauge, HistogramOpts, HistogramVec, Opts, Registry};
+use prometheus::{
+    Counter, CounterVec, Gauge, Histogram, HistogramOpts, HistogramVec, Opts, Registry,
+};
 
 pub const OP_ADD: &str = "add";
 pub const OP_SET: &str = "set";
@@ -187,6 +189,94 @@ pub struct ClientMetrics {
     pub data_size: HistogramVec,
     pub skipped_data_size: HistogramVec,
     pub servers_touched: HistogramVec,
+    op_set: Counter,
+    op_get_multi: Counter,
+    op_add: Counter,
+    duration_set: Histogram,
+    duration_get_multi: Histogram,
+    duration_add: Histogram,
+    data_size_set: Histogram,
+    data_size_get_multi: Histogram,
+    data_size_add: Histogram,
+    skipped_set_async_full: Counter,
+    skipped_set_max_size: Counter,
+    skipped_data_size_set: Histogram,
+    servers_touched_get_multi: Histogram,
+}
+
+impl ClientMetrics {
+    pub(crate) fn inc_operation(&self, op: &str) {
+        match op {
+            OP_SET => self.op_set.inc(),
+            OP_GET_MULTI => self.op_get_multi.inc(),
+            OP_ADD => self.op_add.inc(),
+            _ => {
+                if let Ok(metric) = self.operations.get_metric_with_label_values(&[op]) {
+                    metric.inc();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn observe_duration(&self, op: &str, secs: f64) {
+        match op {
+            OP_SET => self.duration_set.observe(secs),
+            OP_GET_MULTI => self.duration_get_multi.observe(secs),
+            OP_ADD => self.duration_add.observe(secs),
+            _ => {
+                if let Ok(metric) = self.duration.get_metric_with_label_values(&[op]) {
+                    metric.observe(secs);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn observe_data_size(&self, op: &str, bytes: f64) {
+        match op {
+            OP_SET => self.data_size_set.observe(bytes),
+            OP_GET_MULTI => self.data_size_get_multi.observe(bytes),
+            OP_ADD => self.data_size_add.observe(bytes),
+            _ => {
+                if let Ok(metric) = self.data_size.get_metric_with_label_values(&[op]) {
+                    metric.observe(bytes);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn inc_skipped(&self, op: &str, reason: &str) {
+        match (op, reason) {
+            (OP_SET, REASON_ASYNC_BUFFER_FULL) => self.skipped_set_async_full.inc(),
+            (OP_SET, REASON_MAX_ITEM_SIZE) => self.skipped_set_max_size.inc(),
+            _ => {
+                if let Ok(metric) = self.skipped.get_metric_with_label_values(&[op, reason]) {
+                    metric.inc();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn observe_skipped_data_size(&self, op: &str, bytes: f64) {
+        match op {
+            OP_SET => self.skipped_data_size_set.observe(bytes),
+            _ => {
+                if let Ok(metric) = self.skipped_data_size.get_metric_with_label_values(&[op]) {
+                    metric.observe(bytes);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn observe_servers_touched(&self, op: &str, count: f64) {
+        match op {
+            OP_GET_MULTI => self.servers_touched_get_multi.observe(count),
+            _ => {
+                if let Ok(metric) = self.servers_touched.get_metric_with_label_values(&[op]) {
+                    metric.observe(count);
+                }
+            }
+        }
+    }
 }
 
 fn touch_counter(vec: &CounterVec, labels: &[&str]) -> Result<(), prometheus::Error> {
@@ -317,6 +407,20 @@ pub fn new_client_metrics(reg: &MetricsRegistry) -> Result<ClientMetrics, promet
     touch_histogram(&servers_touched, &[OP_GET_MULTI])?;
 
     Ok(ClientMetrics {
+        op_set: operations.get_metric_with_label_values(&[OP_SET])?,
+        op_get_multi: operations.get_metric_with_label_values(&[OP_GET_MULTI])?,
+        op_add: operations.get_metric_with_label_values(&[OP_ADD])?,
+        duration_set: duration.get_metric_with_label_values(&[OP_SET])?,
+        duration_get_multi: duration.get_metric_with_label_values(&[OP_GET_MULTI])?,
+        duration_add: duration.get_metric_with_label_values(&[OP_ADD])?,
+        data_size_set: data_size.get_metric_with_label_values(&[OP_SET])?,
+        data_size_get_multi: data_size.get_metric_with_label_values(&[OP_GET_MULTI])?,
+        data_size_add: data_size.get_metric_with_label_values(&[OP_ADD])?,
+        skipped_set_async_full: skipped
+            .get_metric_with_label_values(&[OP_SET, REASON_ASYNC_BUFFER_FULL])?,
+        skipped_set_max_size: skipped.get_metric_with_label_values(&[OP_SET, REASON_MAX_ITEM_SIZE])?,
+        skipped_data_size_set: skipped_data_size.get_metric_with_label_values(&[OP_SET])?,
+        servers_touched_get_multi: servers_touched.get_metric_with_label_values(&[OP_GET_MULTI])?,
         requests,
         hits,
         operations,

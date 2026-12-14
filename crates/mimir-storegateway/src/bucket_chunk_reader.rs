@@ -1,6 +1,6 @@
 //! Ported from github.com/grafana/mimir/pkg/storegateway/bucket_chunk_reader.go
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -10,7 +10,7 @@ use mimir_proto::storepb::chunk::Encoding as ProtoEncoding;
 use mimir_proto::storepb::{AggrChunk, Chunk};
 use ulid::Ulid;
 
-use crate::bucket::{check_canceled, BucketReader, CancelFn};
+use crate::bucket::{check_canceled, BucketRangeData, BucketReader, CancelFn};
 use crate::stats::{QueryStats, SafeQueryStats};
 
 /// Go: maxChunkDataLen.
@@ -60,13 +60,14 @@ impl Drop for BucketChunkReader {
 
 impl BucketChunkReader {
     pub fn new(block_id: Ulid, chunk_objects: Vec<String>, reader: Arc<dyn BucketReader>) -> Self {
+        let n_objects = chunk_objects.len();
         Self {
             block_id,
             chunk_objects,
             reader,
             partitioner: Arc::new(crate::partitioner::GapBasedPartitioner::new(0, None)),
             partitioners: None,
-            to_load: Vec::new(),
+            to_load: vec![Vec::new(); n_objects],
             chunk_counter: AtomicI64::new(-1),
             block: None,
         }
@@ -182,7 +183,7 @@ impl BucketChunkReader {
             .ok_or_else(|| format!("unknown segment file for index {seq}"))?;
         stats.chunks_fetched += loads.len();
         stats.chunks_fetched_size_sum += (part.end - part.start) as usize;
-        let bytes = read_range_cancelable(
+        let data = read_range_data_cancelable(
             &self.reader,
             name,
             part.start,
@@ -190,6 +191,48 @@ impl BucketChunkReader {
             is_canceled,
         )?
         .map_err(|e| format!("get range reader: {e}"))?;
+        match &data {
+            BucketRangeData::Contiguous(bytes) => {
+                self.decode_contiguous(seq, name, part, loads, bytes, result, stats, is_canceled)
+            }
+            BucketRangeData::Subranges {
+                start_offset,
+                length,
+                base_offset,
+                subrange_size,
+                slices,
+            } => self.decode_subranges(
+                seq,
+                name,
+                part,
+                loads,
+                SubrangeView {
+                    start_offset: *start_offset,
+                    range_end: start_offset.saturating_add(*length),
+                    base_offset: *base_offset,
+                    subrange_size: *subrange_size,
+                    slices,
+                },
+                result,
+                stats,
+                is_canceled,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_contiguous(
+        &self,
+        seq: usize,
+        name: &str,
+        part: &crate::partitioner::Part,
+        loads: &[LoadIdx],
+        bytes: &Bytes,
+        result: &mut [SeriesChunks],
+        stats: &mut QueryStats,
+        is_canceled: Option<&CancelFn>,
+    ) -> Result<(), String> {
+        let zero_copy = bytes.len() <= ZERO_COPY_MAX_BYTES;
         for (i, load) in loads.iter().enumerate() {
             let relative = load.offset as u64 - part.start;
             let mut cursor = relative as usize;
@@ -200,36 +243,55 @@ impl BucketChunkReader {
                 return Err(format!("chunk seq {seq}: parsed data length {data_len} exceeds expected maximum chunk size {MAX_CHUNK_DATA_LEN}"));
             }
             let full_len = CHUNK_ENCODING_SIZE + data_len as usize + CRC32_SIZE;
-            let mut chunk = vec![0u8; full_len];
             let available = bytes.len().saturating_sub(cursor);
-            let copied = available.min(full_len);
-            chunk[..copied].copy_from_slice(&bytes[cursor..cursor + copied]);
-            if copied < full_len {
-                let chunks_left = loads.len() - 1 - i;
-                if chunks_left != 0 {
-                    return Err(format!("underread with {chunks_left} more remaining chunks in seq {seq} start {} end {}", part.start, part.end));
+            if available >= full_len {
+                let verify = self.chunk_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                let out = &mut result[load.series_entry].chunks[load.chunk_entry];
+                if verify % 128 == 0 {
+                    populate_checksummed_chunk(out, &bytes[cursor..cursor + full_len])?;
+                } else {
+                    let data_start = cursor + CHUNK_ENCODING_SIZE;
+                    let data_end = data_start + data_len as usize;
+                    let r#type = chunk_encoding(bytes[cursor])? as i32;
+                    let data = if zero_copy {
+                        bytes.slice(data_start..data_end)
+                    } else {
+                        Bytes::copy_from_slice(&bytes[data_start..data_end])
+                    };
+                    out.raw = Chunk { r#type, data };
                 }
-                let start = part.start + cursor as u64 + copied as u64;
-                let rest = read_range_cancelable(
-                    &self.reader,
-                    name,
-                    start,
-                    (full_len - copied) as u64,
-                    is_canceled,
-                )?
-                .map_err(|e| {
-                    format!(
-                        "refetching chunk seq {seq} offset {:#x} length {}: {e}",
-                        load.offset, load.length
-                    )
-                })?;
-                if rest.len() < full_len - copied {
-                    return Err("read refetched chunk: unexpected EOF".to_string());
-                }
-                chunk[copied..].copy_from_slice(&rest[..full_len - copied]);
-                stats.chunks_refetched += 1;
-                stats.chunks_refetched_size_sum += full_len - copied;
+                stats.chunks_touched += 1;
+                stats.chunks_touched_size_sum +=
+                    n + CHUNK_ENCODING_SIZE + data_len as usize + CRC32_SIZE;
+                continue;
             }
+            let mut chunk = vec![0u8; full_len];
+            let copied = available;
+            chunk[..copied].copy_from_slice(&bytes[cursor..cursor + copied]);
+            let chunks_left = loads.len() - 1 - i;
+            if chunks_left != 0 {
+                return Err(format!("underread with {chunks_left} more remaining chunks in seq {seq} start {} end {}", part.start, part.end));
+            }
+            let start = part.start + cursor as u64 + copied as u64;
+            let rest = read_range_cancelable(
+                &self.reader,
+                name,
+                start,
+                (full_len - copied) as u64,
+                is_canceled,
+            )?
+            .map_err(|e| {
+                format!(
+                    "refetching chunk seq {seq} offset {:#x} length {}: {e}",
+                    load.offset, load.length
+                )
+            })?;
+            if rest.len() < full_len - copied {
+                return Err("read refetched chunk: unexpected EOF".to_string());
+            }
+            chunk[copied..].copy_from_slice(&rest[..full_len - copied]);
+            stats.chunks_refetched += 1;
+            stats.chunks_refetched_size_sum += full_len - copied;
             let verify = self.chunk_counter.fetch_add(1, Ordering::SeqCst) + 1;
             if verify % 128 == 0 {
                 populate_checksummed_chunk(
@@ -248,6 +310,170 @@ impl BucketChunkReader {
         }
         Ok(())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_subranges(
+        &self,
+        seq: usize,
+        name: &str,
+        part: &crate::partitioner::Part,
+        loads: &[LoadIdx],
+        view: SubrangeView<'_>,
+        result: &mut [SeriesChunks],
+        stats: &mut QueryStats,
+        is_canceled: Option<&CancelFn>,
+    ) -> Result<(), String> {
+        let SubrangeView {
+            start_offset,
+            range_end,
+            base_offset,
+            subrange_size,
+            slices,
+        } = view;
+        if subrange_size == 0 {
+            return Err("invalid zero subrange size".to_string());
+        }
+        let mut scratch: Vec<u8> = Vec::new();
+        for (i, load) in loads.iter().enumerate() {
+            let abs_off = load.offset as u64;
+            if abs_off < start_offset || abs_off < base_offset {
+                return Err(format!(
+                    "chunk seq {seq} offset {abs_off} is before the loaded range start {start_offset}"
+                ));
+            }
+            let idx = ((abs_off - base_offset) / subrange_size) as usize;
+            let in_slice = ((abs_off - base_offset) % subrange_size) as usize;
+            if let Some(slice) = slices.get(idx).filter(|s| in_slice < s.len()) {
+                if let Ok((data_len, n)) = read_uvarint(&slice[in_slice..]) {
+                    if data_len > MAX_CHUNK_DATA_LEN as u64 {
+                        return Err(format!("chunk seq {seq}: parsed data length {data_len} exceeds expected maximum chunk size {MAX_CHUNK_DATA_LEN}"));
+                    }
+                    let full_len = CHUNK_ENCODING_SIZE + data_len as usize + CRC32_SIZE;
+                    let cursor = in_slice + n;
+                    if cursor + full_len <= slice.len()
+                        && abs_off + (n + full_len) as u64 <= range_end
+                    {
+                        let verify = self.chunk_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                        let out = &mut result[load.series_entry].chunks[load.chunk_entry];
+                        if verify % 128 == 0 {
+                            populate_checksummed_chunk(out, &slice[cursor..cursor + full_len])?;
+                        } else {
+                            populate_chunk(
+                                out,
+                                &slice[cursor..cursor + CHUNK_ENCODING_SIZE + data_len as usize],
+                            )?;
+                        }
+                        stats.chunks_touched += 1;
+                        stats.chunks_touched_size_sum += n + full_len;
+                        continue;
+                    }
+                }
+            }
+
+            scratch.clear();
+            read_subrange_bytes(
+                base_offset,
+                subrange_size,
+                range_end,
+                slices,
+                abs_off,
+                10,
+                &mut scratch,
+            );
+            let (data_len, n) =
+                read_uvarint(&scratch).map_err(|e| format!("parsing chunk length: {e}"))?;
+            if data_len > MAX_CHUNK_DATA_LEN as u64 {
+                return Err(format!("chunk seq {seq}: parsed data length {data_len} exceeds expected maximum chunk size {MAX_CHUNK_DATA_LEN}"));
+            }
+            let full_len = CHUNK_ENCODING_SIZE + data_len as usize + CRC32_SIZE;
+            scratch.clear();
+            read_subrange_bytes(
+                base_offset,
+                subrange_size,
+                range_end,
+                slices,
+                abs_off + n as u64,
+                full_len,
+                &mut scratch,
+            );
+            if scratch.len() < full_len {
+                let chunks_left = loads.len() - 1 - i;
+                if chunks_left != 0 {
+                    return Err(format!("underread with {chunks_left} more remaining chunks in seq {seq} start {} end {}", part.start, part.end));
+                }
+                let copied = scratch.len();
+                let start = abs_off + n as u64 + copied as u64;
+                let rest = read_range_cancelable(
+                    &self.reader,
+                    name,
+                    start,
+                    (full_len - copied) as u64,
+                    is_canceled,
+                )?
+                .map_err(|e| {
+                    format!(
+                        "refetching chunk seq {seq} offset {:#x} length {}: {e}",
+                        load.offset, load.length
+                    )
+                })?;
+                if rest.len() < full_len - copied {
+                    return Err("read refetched chunk: unexpected EOF".to_string());
+                }
+                scratch.extend_from_slice(&rest[..full_len - copied]);
+                stats.chunks_refetched += 1;
+                stats.chunks_refetched_size_sum += full_len - copied;
+            }
+            let verify = self.chunk_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let out = &mut result[load.series_entry].chunks[load.chunk_entry];
+            if verify % 128 == 0 {
+                populate_checksummed_chunk(out, &scratch)?;
+            } else {
+                populate_chunk(out, &scratch[..CHUNK_ENCODING_SIZE + data_len as usize])?;
+            }
+            stats.chunks_touched += 1;
+            stats.chunks_touched_size_sum += n + full_len;
+        }
+        Ok(())
+    }
+}
+
+/// Largest range buffer whose chunk payloads may share its allocation; bigger buffers are copied
+/// per chunk so a long-lived chunk never pins a multi-MB read.
+const ZERO_COPY_MAX_BYTES: usize = 32 * 1024;
+
+struct SubrangeView<'a> {
+    start_offset: u64,
+    range_end: u64,
+    base_offset: u64,
+    subrange_size: u64,
+    slices: &'a [Vec<u8>],
+}
+
+/// Appends up to `max_len` bytes starting at `abs_off` across adjacent subrange slices, stopping
+/// at `range_end` or at the end of the available slice data.
+fn read_subrange_bytes(
+    base_offset: u64,
+    subrange_size: u64,
+    range_end: u64,
+    slices: &[Vec<u8>],
+    abs_off: u64,
+    max_len: usize,
+    dst: &mut Vec<u8>,
+) {
+    let end = abs_off.saturating_add(max_len as u64).min(range_end);
+    let mut pos = abs_off;
+    while pos < end {
+        let rel = pos - base_offset;
+        let idx = (rel / subrange_size) as usize;
+        let in_slice = (rel % subrange_size) as usize;
+        let Some(slice) = slices.get(idx) else { break };
+        if in_slice >= slice.len() {
+            break;
+        }
+        let take = (slice.len() - in_slice).min((end - pos) as usize);
+        dst.extend_from_slice(&slice[in_slice..in_slice + take]);
+        pos += take as u64;
+    }
 }
 
 const CANCEL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(5);
@@ -255,6 +481,81 @@ const PERMIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mill
 const MAX_INFLIGHT_CHUNK_READS: usize = 128;
 
 static CHUNK_READ_PERMITS: ChunkReadPermits = ChunkReadPermits::new(MAX_INFLIGHT_CHUNK_READS);
+
+type ChunkReadJob = Box<dyn FnOnce() + Send>;
+
+const CHUNK_READ_WORKER_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+static CHUNK_READ_POOL: ChunkReadPool = ChunkReadPool::new();
+
+struct ChunkReadPoolState {
+    queue: VecDeque<ChunkReadJob>,
+    idle: usize,
+    total: usize,
+}
+
+/// Reusable worker threads for range reads; idle workers exit after a quiet period.
+struct ChunkReadPool {
+    state: Mutex<ChunkReadPoolState>,
+    wake: Condvar,
+}
+
+impl ChunkReadPool {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(ChunkReadPoolState {
+                queue: VecDeque::new(),
+                idle: 0,
+                total: 0,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn submit(&'static self, job: ChunkReadJob) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.queue.push_back(job);
+        if state.queue.len() > state.idle && state.total < MAX_INFLIGHT_CHUNK_READS {
+            state.total += 1;
+            let spawned = std::thread::Builder::new()
+                .name("chunk-range-read".to_string())
+                .spawn(move || self.worker());
+            if let Err(e) = spawned {
+                state.total -= 1;
+                state.queue.pop_back();
+                return Err(format!("spawning range read: {e}"));
+            }
+        }
+        drop(state);
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    fn worker(&'static self) {
+        loop {
+            let job = {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if let Some(job) = state.queue.pop_front() {
+                        break job;
+                    }
+                    state.idle += 1;
+                    let (guard, timeout) = self
+                        .wake
+                        .wait_timeout(state, CHUNK_READ_WORKER_IDLE_TIMEOUT)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state = guard;
+                    state.idle -= 1;
+                    if timeout.timed_out() && state.queue.is_empty() {
+                        state.total -= 1;
+                        return;
+                    }
+                }
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        }
+    }
+}
 
 /// Bounds the detached range-read threads, which outlive a canceled caller.
 struct ChunkReadPermits {
@@ -333,18 +634,54 @@ fn read_range_cancelable_with(
     let Some(is_canceled) = is_canceled else {
         return Ok(reader.read_range(name, offset, length));
     };
+    let reader = Arc::clone(reader);
+    let name = name.to_string();
+    run_cancelable(permits, is_canceled, move || {
+        reader.read_range(&name, offset, length)
+    })
+}
+
+/// Same as `read_range_cancelable`, but keeps the subrange slices of a caching bucket intact.
+fn read_range_data_cancelable(
+    reader: &Arc<dyn BucketReader>,
+    name: &str,
+    offset: u64,
+    length: u64,
+    is_canceled: Option<&CancelFn>,
+) -> Result<io::Result<BucketRangeData>, String> {
+    read_range_data_cancelable_with(&CHUNK_READ_PERMITS, reader, name, offset, length, is_canceled)
+}
+
+fn read_range_data_cancelable_with(
+    permits: &'static ChunkReadPermits,
+    reader: &Arc<dyn BucketReader>,
+    name: &str,
+    offset: u64,
+    length: u64,
+    is_canceled: Option<&CancelFn>,
+) -> Result<io::Result<BucketRangeData>, String> {
+    let Some(is_canceled) = is_canceled else {
+        return Ok(reader.read_range_data(name, offset, length));
+    };
+    let reader = Arc::clone(reader);
+    let name = name.to_string();
+    run_cancelable(permits, is_canceled, move || {
+        reader.read_range_data(&name, offset, length)
+    })
+}
+
+fn run_cancelable<T: Send + 'static>(
+    permits: &'static ChunkReadPermits,
+    is_canceled: &CancelFn,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
     check_canceled(is_canceled)?;
     let permit = permits.acquire(is_canceled)?;
     let (tx, rx) = std::sync::mpsc::channel();
-    let reader = Arc::clone(reader);
-    let name = name.to_string();
-    std::thread::Builder::new()
-        .name("chunk-range-read".to_string())
-        .spawn(move || {
-            let _permit = permit;
-            let _ = tx.send(reader.read_range(&name, offset, length));
-        })
-        .map_err(|e| format!("spawning range read: {e}"))?;
+    CHUNK_READ_POOL.submit(Box::new(move || {
+        let _permit = permit;
+        let _ = tx.send(job());
+    }))?;
     loop {
         match rx.recv_timeout(CANCEL_POLL_INTERVAL) {
             Ok(result) => return Ok(result),
@@ -494,6 +831,183 @@ mod tests {
             assert!(Instant::now() < deadline, "condition not reached in time");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    fn encoded_chunk(data: &[u8]) -> Vec<u8> {
+        let mut body = vec![1u8];
+        body.extend_from_slice(data);
+        let crc = crc32c::crc32c(&body);
+        let mut out = vec![data.len() as u8];
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out
+    }
+
+    fn load_all(object: Vec<u8>, loads: &[(u32, u32)]) -> Vec<AggrChunk> {
+        let mut objects = HashMap::new();
+        objects.insert("000001".to_string(), Bytes::from(object));
+        let reader: Arc<dyn BucketReader> = Arc::new(InMemoryBucketReader::new(objects));
+        load_with_reader(reader, loads)
+    }
+
+    fn load_with_reader(reader: Arc<dyn BucketReader>, loads: &[(u32, u32)]) -> Vec<AggrChunk> {
+        let mut cr = BucketChunkReader::new(Ulid::nil(), vec!["000001".to_string()], reader);
+        let mut result = vec![SeriesChunks {
+            labels: Default::default(),
+            chunks: vec![AggrChunk::default(); loads.len()],
+        }];
+        for (i, (off, len)) in loads.iter().enumerate() {
+            cr.add_load(*off as u64, 0, i, *len).unwrap();
+        }
+        cr.load(&mut result, &SafeQueryStats::default()).unwrap();
+        result.remove(0).chunks
+    }
+
+    fn encoded_chunk_varint(data: &[u8]) -> Vec<u8> {
+        let mut body = vec![1u8];
+        body.extend_from_slice(data);
+        let crc = crc32c::crc32c(&body);
+        let mut out = Vec::new();
+        let mut v = data.len() as u64;
+        while v >= 0x80 {
+            out.push((v as u8 & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out
+    }
+
+    struct SubrangeReader {
+        data: Vec<u8>,
+        subrange_size: u64,
+    }
+
+    impl BucketReader for SubrangeReader {
+        fn read_range(&self, _: &str, offset: u64, length: u64) -> io::Result<Vec<u8>> {
+            let len = self.data.len();
+            let start = (offset as usize).min(len);
+            let end = (offset.saturating_add(length) as usize).min(len);
+            Ok(self.data[start..end].to_vec())
+        }
+
+        fn read_range_data(&self, _: &str, offset: u64, length: u64) -> io::Result<BucketRangeData> {
+            let ss = self.subrange_size;
+            let len = self.data.len() as u64;
+            let end = offset.saturating_add(length).min(len);
+            let start = offset.min(end);
+            let base = (start / ss) * ss;
+            let mut slices = Vec::new();
+            let mut off = base;
+            while off < end {
+                let e = (off + ss).min(len);
+                slices.push(self.data[off as usize..e as usize].to_vec());
+                off += ss;
+            }
+            Ok(BucketRangeData::Subranges {
+                start_offset: start,
+                length: end - start,
+                base_offset: base,
+                subrange_size: ss,
+                slices,
+            })
+        }
+    }
+
+    fn subrange_load(payloads: &[Vec<u8>], subrange_size: u64) -> Vec<AggrChunk> {
+        let mut object = Vec::new();
+        let mut loads = Vec::new();
+        for p in payloads {
+            let enc = encoded_chunk_varint(p);
+            loads.push((object.len() as u32, enc.len() as u32));
+            object.extend_from_slice(&enc);
+        }
+        let reader: Arc<dyn BucketReader> = Arc::new(SubrangeReader {
+            data: object,
+            subrange_size,
+        });
+        load_with_reader(reader, &loads)
+    }
+
+    fn assert_payloads(chunks: &[AggrChunk], payloads: &[Vec<u8>]) {
+        assert_eq!(chunks.len(), payloads.len());
+        for (chunk, p) in chunks.iter().zip(payloads) {
+            assert_eq!(chunk.raw.r#type, ProtoEncoding::Chunk_XOR as i32);
+            assert_eq!(&chunk.raw.data[..], &p[..]);
+        }
+    }
+
+    #[test]
+    fn subranges_chunks_within_one_subrange() {
+        let payloads = vec![b"aaaaaaaa".to_vec(), b"bbbbbbbbbb".to_vec(), b"cccccc".to_vec()];
+        assert_payloads(&subrange_load(&payloads, 1024), &payloads);
+    }
+
+    #[test]
+    fn subranges_varint_crossing_a_subrange_boundary() {
+        let first = b"abc".to_vec();
+        let second = vec![7u8; 200];
+        let ss = encoded_chunk_varint(&first).len() as u64 + 1;
+        let payloads = vec![first, second, b"tail".to_vec()];
+        assert_payloads(&subrange_load(&payloads, ss), &payloads);
+    }
+
+    #[test]
+    fn subranges_body_and_crc_crossing_subrange_boundaries() {
+        let payloads: Vec<Vec<u8>> = (0..12u8)
+            .map(|i| (0..(3 + i as usize * 5)).map(|j| i.wrapping_add(j as u8)).collect())
+            .collect();
+        assert_payloads(&subrange_load(&payloads, 16), &payloads);
+    }
+
+    #[test]
+    fn subranges_underread_refetches_the_chunk_tail() {
+        let payload = b"0123456789abcdefghij".to_vec();
+        let object = encoded_chunk_varint(&payload);
+        let reader: Arc<dyn BucketReader> = Arc::new(SubrangeReader {
+            data: object,
+            subrange_size: 16,
+        });
+        let chunks = load_with_reader(reader, &[(0, 5)]);
+        assert_eq!(&chunks[0].raw.data[..], &payload[..]);
+    }
+
+    #[test]
+    fn dense_and_refetch_paths_decode_chunks_identically() {
+        let payloads: [&[u8]; 3] = [b"aaaaaaaa", b"bbbbbbbbbb", b"cccccc"];
+        let mut object = Vec::new();
+        let mut loads = Vec::new();
+        for p in payloads {
+            let enc = encoded_chunk(p);
+            loads.push((object.len() as u32, enc.len() as u32));
+            object.extend_from_slice(&enc);
+        }
+        let dense = load_all(object.clone(), &loads);
+        for (chunk, p) in dense.iter().zip(payloads) {
+            assert_eq!(chunk.raw.r#type, ProtoEncoding::Chunk_XOR as i32);
+            assert_eq!(&chunk.raw.data[..], p);
+        }
+
+        let single = encoded_chunk(b"0123456789abcdefghij");
+        let refetched = load_all(single, &[(0, 5)]);
+        assert_eq!(&refetched[0].raw.data[..], b"0123456789abcdefghij");
+    }
+
+    #[test]
+    fn many_sequential_cancelable_reads_reuse_workers_and_release_permits() {
+        static PERMITS: ChunkReadPermits = ChunkReadPermits::new(4);
+        let mut objects = HashMap::new();
+        objects.insert("x".to_string(), Bytes::from_static(b"0123456789"));
+        let reader: Arc<dyn BucketReader> = Arc::new(InMemoryBucketReader::new(objects));
+        let never = || false;
+        for _ in 0..200 {
+            let got = read_range_cancelable_with(&PERMITS, &reader, "x", 2, 3, Some(&never))
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, b"234");
+        }
+        wait_for(|| *PERMITS.inflight.lock().unwrap_or_else(PoisonError::into_inner) == 0);
     }
 
     #[test]

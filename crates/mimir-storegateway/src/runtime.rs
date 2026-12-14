@@ -27,6 +27,17 @@ pub(crate) fn shared_runtime() -> &'static tokio::runtime::Runtime {
 pub(crate) const MAX_PER_CALL_WORKERS: usize = 8;
 const MAX_GLOBAL_EXTRA_WORKERS: usize = 64;
 
+fn worker_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(MAX_GLOBAL_EXTRA_WORKERS)
+            .thread_name(|i| format!("sg-worker-{i}"))
+            .build()
+            .unwrap_or_else(|err| panic!("failed to create store-gateway worker pool: {err}"))
+    })
+}
+
 static GLOBAL_EXTRA_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 struct ExtraWorkerPermits(usize);
@@ -106,21 +117,26 @@ where
         }
         results.lock().push((i, result));
     };
-    let permits =
-        ExtraWorkerPermits::acquire(items.len().min(MAX_PER_CALL_WORKERS).saturating_sub(1));
-    let handle = tokio::runtime::Handle::try_current().ok();
-    std::thread::scope(|scope| {
-        for _ in 0..permits.0 {
-            let spawned = std::thread::Builder::new().spawn_scoped(scope, || {
-                let _entered = handle.as_ref().map(|h| h.enter());
-                run();
-            });
-            if spawned.is_err() {
-                break;
-            }
-        }
+    let nested = rayon::current_thread_index().is_some();
+    let permits = if nested {
+        ExtraWorkerPermits(0)
+    } else {
+        ExtraWorkerPermits::acquire(items.len().min(MAX_PER_CALL_WORKERS).saturating_sub(1))
+    };
+    if permits.0 == 0 {
         run();
-    });
+    } else {
+        let handle = tokio::runtime::Handle::try_current().ok();
+        worker_pool().scope(|scope| {
+            for _ in 0..permits.0 {
+                scope.spawn(|_| {
+                    let _entered = handle.as_ref().map(|h| h.enter());
+                    run();
+                });
+            }
+            run();
+        });
+    }
     drop(permits);
     if let Some(err) = root_error.into_inner() {
         return Err(err);

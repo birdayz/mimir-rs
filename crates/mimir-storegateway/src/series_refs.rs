@@ -709,6 +709,24 @@ pub fn new_truncating_series_chunk_refs_set_iterator<I: iterator<seriesChunkRefs
 pub trait seriesHasher {
     fn Hash(&self, series_id: SeriesId, lset: &Labels, stats: &mut QueryStats) -> u64;
     fn CachedHash(&self, series_id: SeriesId, stats: &mut QueryStats) -> (u64, bool);
+
+    fn filter_postings_by_shard_in_place(
+        &self,
+        postings: &mut Vec<SeriesId>,
+        shard: &ShardSelector,
+        stats: &mut QueryStats,
+    ) {
+        let mut write_idx = 0;
+        for read_idx in 0..postings.len() {
+            let series_id = postings[read_idx];
+            let (hash, ok) = self.CachedHash(series_id, stats);
+            if !ok || hash % shard.shard_count == shard.shard_index {
+                postings[write_idx] = series_id;
+                write_idx += 1;
+            }
+        }
+        postings.truncate(write_idx);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -774,6 +792,28 @@ impl seriesHasher for cachedSeriesHasher {
             (0, false)
         }
     }
+
+    fn filter_postings_by_shard_in_place(
+        &self,
+        postings: &mut Vec<SeriesId>,
+        shard: &ShardSelector,
+        stats: &mut QueryStats,
+    ) {
+        match &self.cache {
+            Some(cache) => {
+                let (requests, hits) = cache.filter_postings_by_shard_in_place(
+                    postings,
+                    shard.shard_index,
+                    shard.shard_count,
+                );
+                stats.series_hash_cache_requests += requests;
+                stats.series_hash_cache_hits += hits;
+            }
+            None => {
+                stats.series_hash_cache_requests += postings.len();
+            }
+        }
+    }
 }
 
 pub fn shard_owned(
@@ -808,16 +848,7 @@ pub fn filter_postings_by_cached_shard_hash_in_place(
     hasher: &dyn seriesHasher,
     stats: &mut QueryStats,
 ) {
-    let mut write_idx = 0;
-    for read_idx in 0..postings.len() {
-        let series_id = postings[read_idx];
-        let (hash, ok) = hasher.CachedHash(series_id, stats);
-        if !ok || hash % shard.shard_count == shard.shard_index {
-            postings[write_idx] = series_id;
-            write_idx += 1;
-        }
-    }
-    postings.truncate(write_idx);
+    hasher.filter_postings_by_shard_in_place(postings, shard, stats);
 }
 
 pub fn create_series_chunk_refs_set(
@@ -837,6 +868,26 @@ pub fn create_series_chunk_refs_set(
         });
     }
     set
+}
+
+/// Go `clampLastChunkLength`: clamps the length of the last chunk of the previous series to the
+/// distance to the first chunk of the next series, when both live in the same segment file.
+pub fn clamp_last_chunk_length(
+    prev_refs: &mut [seriesChunkRef],
+    next_metas: &[mimir_tsdb::chunks_block::ChunkMeta],
+) {
+    let (Some(last), Some(first)) = (prev_refs.last_mut(), next_metas.first()) else {
+        return;
+    };
+    if last.segmentFile != chunk_segment_file(first.ref_id) {
+        return;
+    }
+    let Some(diff) = chunk_offset(first.ref_id).checked_sub(last.segFileOffset) else {
+        return;
+    };
+    if diff > 0 && last.length > diff {
+        last.length = diff;
+    }
 }
 
 pub fn metas_to_chunk_refs(

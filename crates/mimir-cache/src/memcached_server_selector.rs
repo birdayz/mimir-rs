@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 
 use crate::jump_hash::jump_hash;
 use crate::memcache::{resolve_servers, MemcacheError, NetAddr, ServerSelector};
@@ -12,7 +12,7 @@ use crate::memcache::{resolve_servers, MemcacheError, NetAddr, ServerSelector};
 /// Go `MemcachedJumpHashSelector`.
 #[derive(Debug, Default)]
 pub struct MemcachedJumpHashSelector {
-    addrs: Mutex<Vec<Arc<dyn NetAddr>>>,
+    addrs: RwLock<Vec<Arc<dyn NetAddr>>>,
 }
 
 impl MemcachedJumpHashSelector {
@@ -26,18 +26,28 @@ impl MemcachedJumpHashSelector {
         let mut sorted = servers.to_vec();
         nat_sort(&mut sorted);
         let addrs = resolve_servers(&sorted)?;
-        *self.addrs.lock() = addrs;
+        *self.addrs.write() = addrs;
         Ok(())
     }
 
     pub fn addrs(&self) -> Vec<Arc<dyn NetAddr>> {
-        self.addrs.lock().clone()
+        self.addrs.read().clone()
+    }
+
+    /// Returns the only server when exactly one is configured.
+    pub fn single_server(&self) -> Option<Arc<dyn NetAddr>> {
+        let addrs = self.addrs.read();
+        if addrs.len() == 1 {
+            Some(Arc::clone(&addrs[0]))
+        } else {
+            None
+        }
     }
 }
 
 impl ServerSelector for MemcachedJumpHashSelector {
     fn pick_server(&self, key: &str) -> Result<Arc<dyn NetAddr>, MemcacheError> {
-        let addrs = self.addrs.lock();
+        let addrs = self.addrs.read();
         if addrs.is_empty() {
             return Err(MemcacheError::NoServers);
         }
@@ -49,11 +59,15 @@ impl ServerSelector for MemcachedJumpHashSelector {
         Ok(Arc::clone(&addrs[idx]))
     }
 
+    fn single_server(&self) -> Option<Arc<dyn NetAddr>> {
+        Self::single_server(self)
+    }
+
     fn each(
         &self,
         f: &mut dyn FnMut(Arc<dyn NetAddr>) -> Result<(), MemcacheError>,
     ) -> Result<(), MemcacheError> {
-        let addrs = self.addrs.lock().clone();
+        let addrs = self.addrs.read().clone();
         for addr in addrs {
             f(addr)?;
         }

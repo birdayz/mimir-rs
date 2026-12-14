@@ -236,6 +236,85 @@ impl BlockSeriesHashCache {
             .find_map(|generation| generation.stripe(series_id).read().get(&series_id).copied())
     }
 
+    /// Drops the postings whose cached hash falls outside the shard, keeping cache misses.
+    /// Returns `(requests, hits)` exactly as one `fetch` per posting would count them.
+    pub fn filter_postings_by_shard_in_place(
+        &self,
+        postings: &mut Vec<u64>,
+        shard_index: u64,
+        shard_count: u64,
+    ) -> (usize, usize) {
+        const BATCH_THRESHOLD: usize = 32;
+        const KEEP: u8 = 1;
+        const DROP: u8 = 2;
+
+        let total = postings.len();
+        if total == 0 {
+            return (0, 0);
+        }
+        let Some(current) = self.current.as_ref() else {
+            return (total, 0);
+        };
+        if total < BATCH_THRESHOLD {
+            let mut hits = 0usize;
+            let mut write_idx = 0usize;
+            for read_idx in 0..total {
+                let id = postings[read_idx];
+                let keep = match self.fetch(id) {
+                    Some(hash) => {
+                        hits += 1;
+                        hash % shard_count == shard_index
+                    }
+                    None => true,
+                };
+                if keep {
+                    postings[write_idx] = id;
+                    write_idx += 1;
+                }
+            }
+            postings.truncate(write_idx);
+            return (total, hits);
+        }
+
+        let mut active: Vec<&Arc<BlockCacheGeneration>> = Vec::with_capacity(NUM_GENERATIONS);
+        active.extend(current.block.get());
+        active.extend(self.older.iter().flatten());
+        if active.is_empty() {
+            return (total, 0);
+        }
+
+        let mut state = vec![0u8; total];
+        let mut hits = 0usize;
+        for generation in active {
+            let guards: [_; NUM_STRIPES] = std::array::from_fn(|i| generation.stripes[i].read());
+            let mut remaining = 0usize;
+            for (slot, &id) in state.iter_mut().zip(postings.iter()) {
+                if *slot != 0 {
+                    continue;
+                }
+                let stripe_idx = (id.wrapping_mul(STRIPE_MULTIPLIER) >> 60) as usize;
+                if let Some(&hash) = guards[stripe_idx].get(&id) {
+                    hits += 1;
+                    *slot = if hash % shard_count == shard_index { KEEP } else { DROP };
+                } else {
+                    remaining += 1;
+                }
+            }
+            drop(guards);
+            if remaining == 0 {
+                break;
+            }
+        }
+
+        let mut idx = 0usize;
+        postings.retain(|_| {
+            let keep = state[idx] != DROP;
+            idx += 1;
+            keep
+        });
+        (total, hits)
+    }
+
     pub fn store(&self, series_id: u64, hash: u64) {
         let Some(current) = &self.current else {
             return;

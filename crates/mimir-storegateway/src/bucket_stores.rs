@@ -177,7 +177,7 @@ use crate::sharding_strategy::ShardingMetadataFilter;
 use crate::sharding_strategy::ShardingStrategy;
 
 pub const GRPC_CONTEXT_METADATA_TENANT_ID: &str = "__org_id__";
-const SERIES_STREAM_BUFFER: usize = 16;
+const SERIES_STREAM_BUFFER: usize = 4;
 
 /// Blocks on a full response channel but gives up as soon as the store-gateway shuts down, so a
 /// client that stopped reading cannot pin block readers and stall `BucketStores::close_all`.

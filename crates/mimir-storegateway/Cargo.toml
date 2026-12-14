@@ -21,6 +21,7 @@ futures = { workspace = true }
 parking_lot = { workspace = true }
 prometheus = { workspace = true }
 prost = { workspace = true }
+rayon = "1.12"
 rand = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
