@@ -663,7 +663,7 @@ mod section_bounds_tests {
     use crate::bucket::{BucketError, ObjectAttributes};
     use crate::indexheader::encoding::bucket_bridge::BucketRead;
     use crate::indexheader::encoding::bucket_reader::BucketBufReader;
-    use crate::indexheader::encoding::file_reader::FileReader;
+    use crate::indexheader::encoding::file_reader::{FileReader, READER_BUFFER_SIZE};
     use async_trait::async_trait;
     use bytes::Bytes;
     use std::sync::Arc;
@@ -715,9 +715,15 @@ mod section_bounds_tests {
 
     #[test]
     fn file_section_followed_by_next_section_never_leaks_bytes() {
-        // Logical section ends right after varint length 5, while physical file contains "LEAK!".
+        // Logical section contains a valid preceding entry ("init") followed by a truncated
+        // varint-prefixed entry (declares 5 bytes, only 2 bytes "ab" lie inside the section).
+        // Physical file immediately continues with next-section bytes "LEAK!...".
         let mut file_bytes = Vec::new();
+        encode_uvarint(4, &mut file_bytes);
+        file_bytes.extend_from_slice(b"init");
+        let first_entry_len = file_bytes.len();
         encode_uvarint(5, &mut file_bytes);
+        file_bytes.extend_from_slice(b"ab");
         let section_len = file_bytes.len();
         file_bytes.extend_from_slice(b"LEAK!extra_trailing_section_data");
 
@@ -725,32 +731,90 @@ mod section_bounds_tests {
         let path = dir.path().join("sections.bin");
         std::fs::write(&path, &file_bytes).unwrap();
 
-        // Short length (<= buffer size) crossing logical section boundary.
+        // Prime FileReader's 4096B buffer by reading the valid first entry so both the
+        // logical tail and next-section bytes are already buffered in memory.
         let r = FileReader::open(&path, 0, section_len).unwrap();
         let mut d = Decbuf::from_reader(Box::new(r));
-        let got = d.uvarint_str();
-        assert_eq!(got, "", "failed uvarint_str must not leak next-section bytes");
+        assert_eq!(d.uvarint_str(), "init");
+        assert!(d.err().is_none());
+        let mut out = "prefix:".to_string();
+        d.append_uvarint_str(&mut out);
+        assert_eq!(
+            out, "prefix:",
+            "primed buffered append_uvarint_str must preserve prefix and never leak next-section bytes"
+        );
         assert!(matches!(d.err(), Some(e) if e.is_invalid_size()));
 
-        // Existing prefix in caller output buffer must stay untouched on failure.
+        // Same primed-buffer check through skip_and_append_uvarint_str.
         let r2 = FileReader::open(&path, 0, section_len).unwrap();
         let mut d2 = Decbuf::from_reader(Box::new(r2));
-        let mut out = "prefix:".to_string();
-        d2.skip_and_append_uvarint_str(0, &mut out);
-        assert_eq!(out, "prefix:");
+        assert_eq!(d2.uvarint_str(), "init");
+        assert!(d2.err().is_none());
+        let mut out2 = "prefix:".to_string();
+        d2.skip_and_append_uvarint_str(0, &mut out2);
+        assert_eq!(out2, "prefix:");
         assert!(matches!(d2.err(), Some(e) if e.is_invalid_size()));
 
-        // Large length (> buffer size) with physical trailing data past logical section.
+        // Direct FileReader::read across the logical section boundary with next-section
+        // bytes already buffered in the 4096B FillBuffer.
+        let mut fr_read = FileReader::open(&path, 0, section_len).unwrap();
+        assert_eq!(fr_read.read(first_entry_len).unwrap(), b"\x04init");
+        assert!(
+            fr_read.buffered() > fr_read.len(),
+            "next-section bytes must already be buffered in memory"
+        );
+        assert_eq!(fr_read.buffered_slice(), b"\x05ab");
+        let err = fr_read.read(6).unwrap_err();
+        assert!(err.is_invalid_size(), "expected InvalidSize, got {err:?}");
+        assert_eq!(fr_read.offset(), section_len);
+        assert_eq!(fr_read.len(), 0);
+
+        // Direct FileReader::read_into across the logical section boundary with sentinel bytes
+        // in the destination slice (must never be overwritten by buffered next-section bytes).
+        let mut fr_into = FileReader::open(&path, 0, section_len).unwrap();
+        let mut head = [0u8; 5];
+        fr_into.read_into(&mut head).unwrap();
+        assert_eq!(&head, b"\x04init");
+        assert!(
+            fr_into.buffered() > fr_into.len(),
+            "next-section bytes must already be buffered in memory"
+        );
+        let mut dst = [0xAAu8; 6];
+        let err = fr_into.read_into(&mut dst).unwrap_err();
+        assert!(err.is_invalid_size(), "expected InvalidSize, got {err:?}");
+        assert_eq!(&dst[..3], b"\x05ab");
+        assert_eq!(
+            &dst[3..],
+            &[0xAA, 0xAA, 0xAA],
+            "sentinel suffix must remain untouched past logical section boundary"
+        );
+        assert_eq!(fr_into.offset(), section_len);
+        assert_eq!(fr_into.len(), 0);
+        let mut dst_at_eof = [0x55u8; 4];
+        let err = fr_into.read_into(&mut dst_at_eof).unwrap_err();
+        assert!(err.is_invalid_size());
+        assert_eq!(&dst_at_eof, &[0x55; 4]);
+
+        // Truly > READER_BUFFER_SIZE (4096B) declared length with physical trailing data
+        // past the logical section, exercised with a primed buffer.
         let mut file_bytes2 = Vec::new();
-        let large_len = 256u64;
+        encode_uvarint(4, &mut file_bytes2);
+        file_bytes2.extend_from_slice(b"init");
+        let large_len = (READER_BUFFER_SIZE + 1) as u64;
         encode_uvarint(large_len, &mut file_bytes2);
+        file_bytes2.extend_from_slice(b"hi");
         let section_len2 = file_bytes2.len();
         file_bytes2.extend(std::iter::repeat_n(b'Z', large_len as usize));
         let path2 = dir.path().join("sections_large.bin");
         std::fs::write(&path2, &file_bytes2).unwrap();
+
         let r3 = FileReader::open(&path2, 0, section_len2).unwrap();
         let mut d3 = Decbuf::from_reader(Box::new(r3));
-        assert_eq!(d3.uvarint_str(), "");
+        assert_eq!(d3.uvarint_str(), "init");
+        assert!(d3.err().is_none());
+        let mut out3 = "keep:".to_string();
+        d3.append_uvarint_str(&mut out3);
+        assert_eq!(out3, "keep:");
         assert!(matches!(d3.err(), Some(e) if e.is_invalid_size()));
     }
 

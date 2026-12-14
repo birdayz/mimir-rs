@@ -12,6 +12,8 @@ use crate::indexheader::encoding::reader::BufReader;
 /// Size of the buffer used for bucket reads.
 pub const READ_BUFFER_SIZE: usize = 1 << 20;
 
+const DISCARD_CHUNK_SIZE: usize = 64 * 1024;
+
 /// Low-level range reader over a single object segment.
 ///
 /// The Go implementation additionally implements io.Seeker; this Rust port
@@ -86,7 +88,25 @@ impl BucketReader {
             .checked_add(self.off)
             .ok_or(EncodingError::InvalidSize)? as u64;
         let length = to_read as u64;
-        let bytes = block_on_bucket(async move { bkt.get_range(&name, offset, length).await })?;
+        let bkt_for_read = Arc::clone(&bkt);
+        let name_for_read = name.clone();
+        let bytes = match block_on_bucket(async move {
+            bkt_for_read.get_range(&name_for_read, offset, length).await
+        }) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let bkt_for_attrs = Arc::clone(&bkt);
+                let name_for_attrs = name.clone();
+                let beyond_end =
+                    block_on_bucket(async move { bkt_for_attrs.attributes(&name_for_attrs).await })
+                        .map(|attrs| offset >= attrs.size)
+                        .unwrap_or(false);
+                if beyond_end {
+                    return Ok(0);
+                }
+                return Err(err);
+            }
+        };
         let n = bytes.len().min(to_read);
         dst[..n].copy_from_slice(&bytes[..n]);
         self.off += n;
@@ -125,8 +145,16 @@ impl BufReader for BucketReader {
         let avail = self.len();
         if n > avail {
             if avail > 0 {
-                let mut sink = vec![0u8; avail];
-                let _ = self.read_available(&mut sink)?;
+                let mut remaining = avail;
+                let mut sink = vec![0u8; remaining.min(DISCARD_CHUNK_SIZE)];
+                while remaining > 0 {
+                    let want = remaining.min(sink.len());
+                    let read = self.read_available(&mut sink[..want])?;
+                    if read == 0 {
+                        break;
+                    }
+                    remaining -= read;
+                }
             }
             return Err(EncodingError::Eof);
         }
@@ -415,5 +443,128 @@ impl BufReader for BucketBufReader {
 impl Drop for BucketBufReader {
     fn drop(&mut self) {
         let _ = self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bucket::{BucketError, ObjectAttributes};
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use parking_lot::Mutex;
+
+    struct RecordingBucket {
+        data: Vec<u8>,
+        error_beyond_eof: bool,
+        requests: Mutex<Vec<(u64, u64)>>,
+    }
+
+    impl RecordingBucket {
+        fn new(data: Vec<u8>, error_beyond_eof: bool) -> Arc<Self> {
+            Arc::new(Self {
+                data,
+                error_beyond_eof,
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn requests(&self) -> Vec<(u64, u64)> {
+            self.requests.lock().clone()
+        }
+    }
+
+    #[async_trait]
+    impl BucketRead for RecordingBucket {
+        async fn get_range(
+            &self,
+            _name: &str,
+            offset: u64,
+            length: u64,
+        ) -> std::result::Result<Bytes, BucketError> {
+            self.requests.lock().push((offset, length));
+            assert!(
+                length <= DISCARD_CHUNK_SIZE as u64,
+                "bucket_reader requested oversized range: {length} > {DISCARD_CHUNK_SIZE}"
+            );
+            let start = offset as usize;
+            if start >= self.data.len() {
+                if self.error_beyond_eof {
+                    return Err(BucketError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "range start beyond object size",
+                    )));
+                }
+                return Ok(Bytes::new());
+            }
+            let end = start.saturating_add(length as usize).min(self.data.len());
+            Ok(Bytes::copy_from_slice(&self.data[start..end]))
+        }
+
+        async fn attributes(
+            &self,
+            _name: &str,
+        ) -> std::result::Result<ObjectAttributes, BucketError> {
+            Ok(ObjectAttributes {
+                size: self.data.len() as u64,
+                last_modified_unix_secs: 0,
+                last_modified_subsec_nanos: 0,
+                version: None,
+            })
+        }
+
+        async fn get(&self, _name: &str) -> std::result::Result<Bytes, BucketError> {
+            Ok(Bytes::copy_from_slice(&self.data))
+        }
+
+        fn with_expected_not_found(&self) -> Arc<dyn BucketRead> {
+            Arc::new(Self {
+                data: self.data.clone(),
+                error_beyond_eof: self.error_beyond_eof,
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[test]
+    fn bucket_reader_oversized_read_on_huge_logical_range_stays_bounded() {
+        let huge_logical_len = 1usize << 40;
+        for error_beyond_eof in [false, true] {
+            let bkt = RecordingBucket::new(b"tiny_payload".to_vec(), error_beyond_eof);
+            let bkt_dyn: Arc<dyn BucketRead> = bkt.clone();
+            let mut reader = BucketReader::with_bucket_read(bkt_dyn, "obj", 0, huge_logical_len);
+
+            let err = reader.read(huge_logical_len + 1).unwrap_err();
+            assert!(err.is_eof(), "expected EOF error, got {err:?}");
+            assert_eq!(reader.offset(), 12);
+
+            let reqs = bkt.requests();
+            assert_eq!(reqs.len(), 2, "should stop immediately at physical EOF: {reqs:?}");
+            assert_eq!(reqs[0], (0, DISCARD_CHUNK_SIZE as u64));
+            assert_eq!(reqs[1], (12, DISCARD_CHUNK_SIZE as u64));
+        }
+
+        // Multi-chunk logical range over matching physical object drains in <= 64 KiB steps.
+        let multi_len = 150 * 1024;
+        let bkt = RecordingBucket::new(vec![0xAB; multi_len], false);
+        let bkt_dyn: Arc<dyn BucketRead> = bkt.clone();
+        let mut reader = BucketReader::with_bucket_read(bkt_dyn, "multi", 0, multi_len);
+        let err = reader.read(multi_len + 1).unwrap_err();
+        assert!(err.is_eof());
+        assert_eq!(reader.offset(), multi_len);
+        let reqs = bkt.requests();
+        assert_eq!(
+            reqs,
+            vec![
+                (0, 65536),
+                (65536, 65536),
+                (131072, (multi_len - 131072) as u64),
+            ]
+        );
+
+        // At logical EOF (avail == 0), no bucket reads occur.
+        let err = reader.read(1).unwrap_err();
+        assert!(err.is_eof());
+        assert_eq!(bkt.requests().len(), 3);
     }
 }
