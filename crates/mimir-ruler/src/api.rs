@@ -211,9 +211,10 @@ impl API {
             }
         }
         let proto = mimir_proto::rulespb::to_proto(user, namespace, &parsed.group);
-        let errors = proto.validation_errors(
+        let errors = proto.validation_errors_with_metadata(
             self.ruler.cfg.tenant_federation.enabled,
             self.limits.name_validation_scheme(user),
+            &parsed.rule_metadata,
         );
         if !errors.is_empty() {
             return http_error(StatusCode::BAD_REQUEST, &errors.join(", "));

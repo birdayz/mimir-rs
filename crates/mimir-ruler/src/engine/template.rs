@@ -113,8 +113,8 @@ fn expand_text(
     ctx: &TemplateContext,
     allow_query: bool,
 ) -> Expansion {
-    let nodes = match parse(text) {
-        Ok(nodes) => nodes,
+    let tree = match parse(text) {
+        Ok(tree) => tree,
         Err(e) => {
             return Expansion::Done(Err(TemplateError::Parse {
                 name: name.to_string(),
@@ -129,20 +129,23 @@ fn expand_text(
         out: String::new(),
         ctx,
         allow_query,
+        defs: &tree.defs,
+        depth: 0,
     };
-    match state.exec_list(&nodes, &root) {
+    match state.exec_list(&tree.root, &root) {
         Ok(_) => Expansion::Done(Ok(state.out)),
         Err(ExecErr::NeedQuery(q)) => Expansion::NeedQuery(q),
         Err(ExecErr::Panic(msg)) => Expansion::Done(Err(TemplateError::Panic {
             name: name.to_string(),
             message: msg,
         })),
-        Err(ExecErr::Msg { pos, at, msg }) => {
+        Err(ExecErr::Msg { pos, at, msg, tmpl }) => {
             let (line, col) = line_col(text, pos);
+            let tmpl = tmpl.as_deref().unwrap_or(name);
             Expansion::Done(Err(TemplateError::Execute {
                 name: name.to_string(),
                 message: format!(
-                    "template: {name}:{line}:{col}: executing {name:?} at <{at}>: {msg}"
+                    "template: {name}:{line}:{col}: executing {tmpl:?} at <{at}>: {msg}"
                 ),
             }))
         }
@@ -559,7 +562,16 @@ enum Node {
     With(Pipe, Vec<Node>, Option<Vec<Node>>),
     Break,
     Continue,
+    Template(usize, String, Option<Pipe>),
 }
+
+struct Tree {
+    root: Vec<Node>,
+    defs: HashMap<String, Vec<Node>>,
+}
+
+const MAX_PARSE_DEPTH: usize = 100;
+const MAX_EXEC_DEPTH: usize = 200;
 
 #[derive(Clone, Debug)]
 struct Pipe {
@@ -650,9 +662,11 @@ struct Parser {
     end_pos: usize,
     vars: Vec<String>,
     range_depth: usize,
+    depth: usize,
+    defs: HashMap<String, Vec<Node>>,
 }
 
-fn parse(text: &str) -> Result<Vec<Node>, ParseErr> {
+fn parse(text: &str) -> Result<Tree, ParseErr> {
     let items = lex(text)?;
     let mut p = Parser {
         items,
@@ -660,10 +674,15 @@ fn parse(text: &str) -> Result<Vec<Node>, ParseErr> {
         end_pos: text.len(),
         vars: vec!["$".into()],
         range_depth: 0,
+        depth: 0,
+        defs: HashMap::new(),
     };
     let (nodes, term) = p.list()?;
     match term {
-        Term::Eof => Ok(nodes),
+        Term::Eof => Ok(Tree {
+            root: nodes,
+            defs: p.defs,
+        }),
         Term::End => perr(p.last_pos(), "unexpected {{end}}"),
         Term::Else(_) => perr(p.last_pos(), "unexpected {{else}}"),
     }
@@ -757,8 +776,20 @@ impl Parser {
                                 nodes.push(Node::Continue);
                             }
                         }
-                        Some("define") | Some("template") | Some("block") => {
-                            return perr(kw_pos, format!("{{{{{}}}}} is not supported", kw.unwrap_or_default()));
+                        Some("define") if self.depth == 0 => {
+                            self.i += 1;
+                            self.definition(kw_pos)?;
+                        }
+                        Some("template") => {
+                            self.i += 1;
+                            nodes.push(self.template_call(kw_pos)?);
+                        }
+                        Some("block") => {
+                            self.i += 1;
+                            nodes.push(self.block(kw_pos)?);
+                        }
+                        Some("define") => {
+                            return perr(kw_pos, "unexpected <define> in command");
                         }
                         _ => {
                             let pipe = self.pipeline("command", true)?;
@@ -771,16 +802,106 @@ impl Parser {
         }
     }
 
+    fn enter(&mut self, pos: usize) -> Result<(), ParseErr> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return perr(pos, format!("exceeded maximum template depth ({MAX_PARSE_DEPTH})"));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn string_arg(&mut self, ctx: &str) -> Result<String, ParseErr> {
+        self.skip_space();
+        match self.next() {
+            Some(Item { tok: Tok::Str(s), .. }) => Ok(s),
+            Some(item) => perr(item.pos, format!("unexpected {:?} in {ctx}", item.tok)),
+            None => perr(self.end_pos, "unexpected EOF"),
+        }
+    }
+
+    fn body(&mut self, ctx: &str, pos: usize) -> Result<Vec<Node>, ParseErr> {
+        let saved_vars = std::mem::replace(&mut self.vars, vec!["$".to_string()]);
+        let saved_range = std::mem::replace(&mut self.range_depth, 0);
+        self.enter(pos)?;
+        let result = self.list();
+        self.depth -= 1;
+        self.vars = saved_vars;
+        self.range_depth = saved_range;
+        match result? {
+            (nodes, Term::End) => Ok(nodes),
+            (_, Term::Eof) => perr(pos, "unexpected EOF"),
+            (_, Term::Else(_)) => perr(self.last_pos(), format!("unexpected {{{{else}}}} in {ctx}")),
+        }
+    }
+
+    fn add_def(&mut self, pos: usize, name: String, body: Vec<Node>) -> Result<(), ParseErr> {
+        let empty = |nodes: &[Node]| {
+            nodes.iter().all(|n| match n {
+                Node::Text(t) => t.trim().is_empty(),
+                _ => false,
+            })
+        };
+        match self.defs.get(&name) {
+            Some(existing) if !empty(existing) => {
+                if !empty(&body) {
+                    return perr(pos, format!("template: multiple definition of template {}", go_quote(&name)));
+                }
+            }
+            _ => {
+                self.defs.insert(name, body);
+            }
+        }
+        Ok(())
+    }
+
+    fn definition(&mut self, pos: usize) -> Result<(), ParseErr> {
+        let name = self.string_arg("define clause")?;
+        self.expect_right("define clause")?;
+        let body = self.body("define clause", pos)?;
+        self.add_def(pos, name, body)
+    }
+
+    fn template_call(&mut self, pos: usize) -> Result<Node, ParseErr> {
+        let name = self.string_arg("template clause")?;
+        self.skip_space();
+        if self.peek() == Some(&Tok::Right) {
+            self.i += 1;
+            return Ok(Node::Template(pos, name, None));
+        }
+        let vars_mark = self.vars.len();
+        let pipe = self.pipeline("template clause", false)?;
+        self.vars.truncate(vars_mark);
+        Ok(Node::Template(pos, name, Some(pipe)))
+    }
+
+    fn block(&mut self, pos: usize) -> Result<Node, ParseErr> {
+        let name = self.string_arg("block clause")?;
+        let vars_mark = self.vars.len();
+        let pipe = self.pipeline("block clause", false)?;
+        self.vars.truncate(vars_mark);
+        let body = self.body("block clause", pos)?;
+        self.add_def(pos, name.clone(), body)?;
+        Ok(Node::Template(pos, name, Some(pipe)))
+    }
+
     fn control(&mut self, kw: &str, pos: usize) -> Result<Node, ParseErr> {
+        self.enter(pos)?;
+        let node = self.control_inner(kw, pos);
+        self.depth -= 1;
+        node
+    }
+
+    fn control_inner(&mut self, kw: &str, pos: usize) -> Result<Node, ParseErr> {
         let vars_mark = self.vars.len();
         let pipe = self.pipeline(kw, kw == "range")?;
         if kw == "range" {
             self.range_depth += 1;
         }
-        let (list, term) = self.list()?;
+        let list = self.list();
         if kw == "range" {
             self.range_depth -= 1;
         }
+        let (list, term) = list?;
         let else_list = match term {
             Term::End => None,
             Term::Eof => return perr(pos, "unexpected EOF"),
@@ -883,6 +1004,17 @@ impl Parser {
         if cmds.is_empty() {
             return perr(pos, format!("missing value for {ctx}"));
         }
+        for (i, cmd) in cmds.iter().enumerate().skip(1) {
+            if matches!(
+                cmd.args[0].kind,
+                ArgKind::Bool(_) | ArgKind::Dot | ArgKind::Nil | ArgKind::Num(..) | ArgKind::Str(_)
+            ) {
+                return perr(
+                    cmd.args[0].pos,
+                    format!("non executable command in pipeline stage {}", i + 1),
+                );
+            }
+        }
         if !assign {
             for name in &decl {
                 self.vars.push(name.clone());
@@ -949,8 +1081,10 @@ impl Parser {
                 ArgKind::Ident(name)
             }
             Tok::LParen => {
-                let pipe = self.pipeline("paren", false)?;
-                ArgKind::Pipe(Box::new(pipe), Vec::new())
+                self.enter(pos)?;
+                let pipe = self.pipeline("paren", false);
+                self.depth -= 1;
+                ArgKind::Pipe(Box::new(pipe?), Vec::new())
             }
             other => return perr(pos, format!("unexpected {other:?} in operand")),
         };
@@ -1076,7 +1210,7 @@ fn fmt_sample(s: &TemplateQuerySample) -> String {
 }
 
 enum ExecErr {
-    Msg { pos: usize, at: String, msg: String },
+    Msg { pos: usize, at: String, msg: String, tmpl: Option<String> },
     NeedQuery(String),
     Panic(String),
 }
@@ -1096,6 +1230,8 @@ struct State<'a> {
     out: String,
     ctx: &'a TemplateContext,
     allow_query: bool,
+    defs: &'a HashMap<String, Vec<Node>>,
+    depth: usize,
 }
 
 fn err_at<T>(arg: &Arg, msg: impl Into<String>) -> Result<T, ExecErr> {
@@ -1103,6 +1239,7 @@ fn err_at<T>(arg: &Arg, msg: impl Into<String>) -> Result<T, ExecErr> {
         pos: arg.pos,
         at: arg.display(),
         msg: msg.into(),
+        tmpl: None,
     })
 }
 
@@ -1123,6 +1260,21 @@ impl State<'_> {
     }
 
     fn exec_list(&mut self, nodes: &[Node], dot: &V) -> Result<Flow, ExecErr> {
+        if self.depth >= MAX_EXEC_DEPTH {
+            return Err(ExecErr::Msg {
+                pos: 0,
+                at: String::new(),
+                msg: format!("exceeded maximum template depth ({MAX_EXEC_DEPTH})"),
+                tmpl: None,
+            });
+        }
+        self.depth += 1;
+        let result = self.exec_nodes(nodes, dot);
+        self.depth -= 1;
+        result
+    }
+
+    fn exec_nodes(&mut self, nodes: &[Node], dot: &V) -> Result<Flow, ExecErr> {
         for node in nodes {
             match node {
                 Node::Text(t) => self.out.push_str(t),
@@ -1169,6 +1321,7 @@ impl State<'_> {
                                 pos: pipe.pos,
                                 at: "range".into(),
                                 msg: format!("range can't iterate over {}", fmt_v(other)),
+                                tmpl: None,
                             })
                         }
                     };
@@ -1211,6 +1364,49 @@ impl State<'_> {
                         }
                     }
                     self.vars.truncate(mark);
+                }
+                Node::Template(pos, name, pipe) => {
+                    let mut at = format!("{{{{template {}", go_quote(name));
+                    if let Some(pipe) = pipe {
+                        let stages: Vec<String> = pipe
+                            .cmds
+                            .iter()
+                            .map(|c| c.args.iter().map(Arg::display).collect::<Vec<_>>().join(" "))
+                            .collect();
+                        at.push(' ');
+                        at.push_str(&stages.join(" | "));
+                    }
+                    at.push_str("}}");
+                    let Some(body) = self.defs.get(name) else {
+                        return Err(ExecErr::Msg {
+                            pos: *pos,
+                            at,
+                            msg: format!("template {} not defined", go_quote(name)),
+                            tmpl: None,
+                        });
+                    };
+                    let new_dot = match pipe {
+                        Some(pipe) => self.eval_pipe(dot, pipe)?,
+                        None => V::Nil,
+                    };
+                    let saved = std::mem::replace(
+                        &mut self.vars,
+                        vec![("$".to_string(), new_dot.clone())],
+                    );
+                    let result = self.exec_list(body, &new_dot);
+                    self.vars = saved;
+                    match result {
+                        Ok(_) => {}
+                        Err(ExecErr::Msg { pos, at, msg, tmpl }) => {
+                            return Err(ExecErr::Msg {
+                                pos,
+                                at,
+                                msg,
+                                tmpl: tmpl.or_else(|| Some(name.clone())),
+                            })
+                        }
+                        Err(other) => return Err(other),
+                    }
                 }
                 Node::Break => return Ok(Flow::Break),
                 Node::Continue => return Ok(Flow::Continue),

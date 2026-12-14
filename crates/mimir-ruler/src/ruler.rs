@@ -394,6 +394,10 @@ impl Ruler {
         *self.clients.write() = Some(clients);
     }
 
+    pub fn client_pool(&self) -> Option<Arc<dyn RulerClientPool>> {
+        self.clients.read().clone()
+    }
+
     fn user_ring(&self, membership: &RulerRingMembership, user: &str) -> Option<Arc<mimir_ring::ring::Ring>> {
         let shard_size = self.limits.ruler_tenant_shard_size(user);
         if shard_size > 0 {

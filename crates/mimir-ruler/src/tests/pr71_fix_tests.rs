@@ -3074,13 +3074,14 @@ async fn ruler_initial_sync_surfaces_ring_lookup_and_mapping_errors() {
             ..Config::default()
         };
         let limits = Arc::new(TestLimits::new());
+        let registry = prometheus::Registry::new();
         let manager = Arc::new(DefaultMultiTenantManager::new(
             cfg.clone(),
             Arc::clone(&limits) as Arc<dyn crate::manager::RulesLimits>,
             Arc::new(StaticQueryable::default()),
             None,
             Arc::new(NoopRuleQueryStats),
-            None,
+            Some(&registry),
         ));
         let long_namespace = "n".repeat(300);
         let store = Arc::new(MemoryRuleStore::with_groups(by_user(vec![
@@ -3103,9 +3104,23 @@ async fn ruler_initial_sync_surfaces_ring_lookup_and_mapping_errors() {
             .initial_sync()
             .await
             .expect("initial_sync must not fail on a tenant's local rule mapping failure");
-        let reload = &manager.manager_metrics.last_reload_successful;
-        assert_eq!(reload.with_label_values(&["tenant-1"]).get(), 0.0);
-        assert_eq!(reload.with_label_values(&["tenant-2"]).get(), 1.0);
+        let reload: HashMap<String, f64> = registry
+            .gather()
+            .into_iter()
+            .filter(|family| family.get_name() == "cortex_ruler_config_last_reload_successful")
+            .flat_map(|family| family.get_metric().to_vec())
+            .map(|metric| {
+                let user = metric
+                    .get_label()
+                    .iter()
+                    .find(|label| label.get_name() == "user")
+                    .map(|label| label.get_value().to_string())
+                    .unwrap_or_default();
+                (user, metric.get_gauge().get_value())
+            })
+            .collect();
+        assert_eq!(reload.get("tenant-1"), Some(&0.0), "{reload:?}");
+        assert_eq!(reload.get("tenant-2"), Some(&1.0), "{reload:?}");
         assert_eq!(manager.get_rules("tenant-2").len(), 1);
         assert!(manager.get_rules("tenant-1").is_empty());
     }

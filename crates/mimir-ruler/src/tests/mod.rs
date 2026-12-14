@@ -14,6 +14,7 @@ mod manager_upstream_tests;
 mod mapper_tests;
 mod namespace_tests;
 mod pr71_fix_tests;
+mod pr87_fix_tests;
 mod remote_tests;
 mod ring_tests;
 mod ruler_upstream_tests;

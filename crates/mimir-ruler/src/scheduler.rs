@@ -193,10 +193,11 @@ impl Scheduler {
         let mut replaced_handles: HashMap<(String, String), JoinHandle<()>> = HashMap::new();
         for key in to_remove {
             if let Some(scheduled) = tasks.remove(&key) {
-                let _ = scheduled.stop.send(TaskStop::Cancel);
                 if wanted.contains_key(&key) {
+                    let _ = scheduled.stop.send(TaskStop::Cancel);
                     replaced_handles.insert(key, scheduled.handle);
                 } else if !scheduled.handle.is_finished() {
+                    let _ = scheduled.stop.send(TaskStop::Drain);
                     self.draining.lock().push(scheduled.handle);
                 }
             }
@@ -298,7 +299,6 @@ async fn run_group(
             if missed > 0 {
                 let mut managers = manager.user_managers.write();
                 if let Some(tenant) = managers.get_mut(&user) {
-                    let group_metrics = Arc::clone(&tenant.group_metrics);
                     if let Some(g) = tenant
                         .groups
                         .iter_mut()
@@ -306,14 +306,10 @@ async fn run_group(
                     {
                         g.stats.iterations_missed += missed as u64;
                         g.stats.iterations_scheduled += missed as u64;
-                        group_metrics
-                            .iterations_missed
-                            .with_label_values(&[&key])
-                            .inc_by(missed as f64);
-                        group_metrics
-                            .iterations_scheduled
-                            .with_label_values(&[&key])
-                            .inc_by(missed as f64);
+                        if let Some(handles) = &g.metrics {
+                            handles.iterations_missed.inc_by(missed as f64);
+                            handles.iterations_scheduled.inc_by(missed as f64);
+                        }
                     }
                 }
             }
@@ -355,12 +351,11 @@ async fn evaluate_group(
     if *stop_rx.borrow() == TaskStop::Cancel {
         return false;
     }
-    let (mut group, group_metrics) = {
+    let mut group = {
         let mut managers = manager.user_managers.write();
         let Some(tenant) = managers.get_mut(user) else {
             return false;
         };
-        let group_metrics = Arc::clone(&tenant.group_metrics);
         let Some(slot) = tenant
             .groups
             .iter_mut()
@@ -368,13 +363,14 @@ async fn evaluate_group(
         else {
             return false;
         };
-        let snapshot = slot.snapshot();
-        (std::mem::replace(slot, snapshot), group_metrics)
+        let mut snapshot = slot.snapshot();
+        snapshot.evaluating = true;
+        std::mem::replace(slot, snapshot)
     };
-    group_metrics
-        .iterations_scheduled
-        .with_label_values(&[key])
-        .inc();
+    let handles = group.metrics.clone();
+    if let Some(handles) = &handles {
+        handles.iterations_scheduled.inc();
+    }
     let iteration_start = Instant::now();
     let start_unix_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -399,14 +395,13 @@ async fn evaluate_group(
         None
     };
     let cancelled = tokio::select! {
-        _ = group.eval_with_metrics(
+        _ = group.eval(
             &queryable,
             pusher.as_ref().map(|p| p as &dyn crate::query::RulePusher),
             eval_ts_ns.div_euclid(1_000_000),
             manager.evaluation_interval,
             manager.resend_delay,
             &manager.external_url,
-            Some(group_metrics.as_ref()),
         ) => false,
         _ = wait_for_cancel(stop_rx) => true,
     };
@@ -414,39 +409,47 @@ async fn evaluate_group(
         return false;
     }
     let iteration_secs = iteration_start.elapsed().as_secs_f64();
-    group_metrics.iteration_duration.observe(iteration_secs);
-    group_metrics
-        .group_last_duration
-        .with_label_values(&[key])
-        .set(iteration_secs);
-    group_metrics
-        .group_last_eval_time
-        .with_label_values(&[key])
-        .set(start_unix_secs);
+    if let Some(handles) = &handles {
+        handles.iteration_duration.observe(iteration_secs);
+        handles.group_last_duration.set(iteration_secs);
+        handles.group_last_eval_time.set(start_unix_secs);
+    }
     let notifications = std::mem::take(&mut group.notifications);
     group.alerts_to_send.clear();
-    let mut removed = false;
     let committed = {
         let mut managers = manager.user_managers.write();
-        match managers
-            .get_mut(user)
-            .and_then(|m| m.groups.iter_mut().find(|g| g.key() == key))
-        {
-            Some(slot) if slot.generation == expected_generation => {
-                *slot = group;
-                true
+        match managers.get_mut(user) {
+            Some(tenant) => {
+                match tenant
+                    .groups
+                    .iter_mut()
+                    .find(|g| g.key() == key && g.generation == expected_generation)
+                {
+                    Some(slot) => {
+                        *slot = group;
+                        true
+                    }
+                    None => {
+                        if let Some(pending) = tenant
+                            .pending_stale
+                            .iter_mut()
+                            .find(|p| p.awaiting_final && p.generation == expected_generation)
+                        {
+                            let interval = group.effective_interval(manager.evaluation_interval);
+                            let now_ms = current_unix_millis();
+                            pending.series = group.series_to_mark_stale();
+                            pending.stopped_ms = now_ms;
+                            pending.due_ms = now_ms + 2 * interval.as_millis() as i64;
+                            pending.awaiting_final = false;
+                        }
+                        false
+                    }
+                }
             }
-            Some(_) => false,
-            None => {
-                removed = true;
-                false
-            }
+            None => false,
         }
     };
     if !committed {
-        if removed {
-            group_metrics.delete_group(key);
-        }
         return false;
     }
     if let Some(notifier) = notifier {
@@ -480,6 +483,9 @@ pub async fn flush_due_stale_series(manager: &DefaultMultiTenantManager, now_ms:
         return;
     }
     for (user, pending) in due {
+        if pending.series.is_empty() {
+            continue;
+        }
         let ts = pending.stopped_ms - pending.query_offset.as_millis() as i64;
         let samples = pending
             .series

@@ -97,10 +97,12 @@ impl RulerSyncQueue {
     }
 
     pub fn stop(&self) -> Result<(), String> {
-        self.stopped.store(true, Ordering::SeqCst);
         let mut state = self.queue.lock();
         state.running = false;
-        state.state = ServiceState::Stopping;
+        if state.state != ServiceState::Terminated {
+            state.state = ServiceState::Stopping;
+        }
+        self.stopped.store(true, Ordering::SeqCst);
         drop(state);
         let (lock, condvar) = &*self.wake;
         *lock.lock() = true;
@@ -188,8 +190,11 @@ impl RulerSyncQueueProcessor {
     }
 
     pub fn stop(&self) -> Result<(), String> {
+        let mut state = self.state.lock();
+        if *state != ServiceState::Terminated {
+            *state = ServiceState::Stopping;
+        }
         self.stopped.store(true, Ordering::SeqCst);
-        *self.state.lock() = ServiceState::Stopping;
         Ok(())
     }
 

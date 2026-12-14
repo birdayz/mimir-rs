@@ -83,6 +83,13 @@ fn ruler_client_pool(
     mimir_ruler::ruler::GrpcRulerClientPool::with_config(rc.ruler_client.clone(), request_duration)
 }
 
+fn install_ruler_client_pool(ruler: &Ruler, rc: &RulerConfig) {
+    ruler.set_client_pool(Arc::new(ruler_client_pool(
+        rc,
+        Some(ruler.metrics.prom.client_request_duration.clone()),
+    )));
+}
+
 fn ruler_config(cfg: &MimirConfig, grpc_port: u16) -> Result<RulerConfig> {
     let mut c = RulerConfig::default();
     c.external_url = extra_str(cfg, &["ruler", "external_url"], "ruler.external.url", "");
@@ -1173,10 +1180,7 @@ pub(crate) async fn init(
                 instance_addr: lifecycler.instance_addr().to_string(),
             });
         }
-        ruler.set_client_pool(Arc::new(ruler_client_pool(
-            &rc,
-            Some(ruler.metrics.prom.client_request_duration.clone()),
-        )));
+        install_ruler_client_pool(&ruler, &rc);
         ring = Some(rr);
     }
     let _ = cfg;
@@ -2138,6 +2142,100 @@ mod tests {
 
         let defaults = ruler_client_pool(&ruler_config(&MimirConfig::default(), 9095).unwrap(), None);
         assert!(!defaults.endpoint("ruler-1:9095").unwrap().tls_enabled());
+    }
+
+    struct SizedRulerService {
+        response_bytes: usize,
+        synced: Arc<parking_lot::Mutex<Vec<usize>>>,
+    }
+
+    #[tonic::async_trait]
+    impl mimir_proto::rulerpb::ruler_server::Ruler for SizedRulerService {
+        async fn rules(
+            &self,
+            _request: tonic::Request<mimir_proto::rulerpb::RulesRequest>,
+        ) -> Result<tonic::Response<mimir_proto::rulerpb::RulesResponse>, tonic::Status> {
+            Ok(tonic::Response::new(mimir_proto::rulerpb::RulesResponse {
+                groups: vec![mimir_proto::rulerpb::GroupStateDesc {
+                    group: Some(RuleGroupDesc {
+                        name: "g".repeat(self.response_bytes),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                warnings: Vec::new(),
+            }))
+        }
+
+        async fn sync_rules(
+            &self,
+            request: tonic::Request<mimir_proto::rulerpb::SyncRulesRequest>,
+        ) -> Result<tonic::Response<mimir_proto::rulerpb::SyncRulesResponse>, tonic::Status> {
+            self.synced.lock().push(request.into_inner().user_ids.len());
+            Ok(tonic::Response::new(mimir_proto::rulerpb::SyncRulesResponse::default()))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn installed_ruler_client_pool_enforces_configured_message_limits() {
+        use mimir_proto::rulerpb::ruler_server::RulerServer;
+        use mimir_ruler::ruler::{GrpcRulerClientPool, RulerClientPool};
+        use mimir_ruler::test_support::{MemoryRuleStore, ScriptedQueryable, TestLimits};
+
+        let synced = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let service = SizedRulerService {
+            response_bytes: 8192,
+            synced: Arc::clone(&synced),
+        };
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(RulerServer::new(service))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+
+        let cfg = cfg_from_args(&[
+            "-target=ruler",
+            "-ruler.client.grpc-max-recv-msg-size=2048",
+            "-ruler.client.grpc-max-send-msg-size=2048",
+        ]);
+        let rc = ruler_config(&cfg, 9095).unwrap();
+        let limits = Arc::new(TestLimits::new());
+        let manager = Arc::new(DefaultMultiTenantManager::new(
+            rc.clone(),
+            limits.clone(),
+            Arc::new(ScriptedQueryable::new(Vec::new())),
+            None,
+            Arc::new(mimir_ruler::query::NoopRuleQueryStats),
+            None,
+        ));
+        let ruler = Ruler::new(rc.clone(), manager, Arc::new(MemoryRuleStore::new()), limits);
+        ruler.set_client_pool(Arc::new(GrpcRulerClientPool::default()));
+        install_ruler_client_pool(&ruler, &rc);
+        let installed = ruler.client_pool().expect("a pool is installed");
+
+        installed.sync_rules(&addr, vec!["tenant-1".into()]).await.unwrap();
+        assert_eq!(*synced.lock(), vec![1]);
+
+        let users: Vec<String> = (0..600).map(|i| format!("tenant-{i:05}")).collect();
+        assert!(installed.sync_rules(&addr, users.clone()).await.is_err(), "send limit");
+        assert_eq!(synced.lock().len(), 1, "the oversized request never reached the server");
+        let err = installed
+            .rules(&addr, "tenant-1", mimir_proto::rulerpb::RulesRequest::default())
+            .await
+            .expect_err("recv limit");
+        assert!(!err.is_empty());
+
+        let unconfigured = GrpcRulerClientPool::default();
+        unconfigured.sync_rules(&addr, users).await.unwrap();
+        unconfigured
+            .rules(&addr, "tenant-1", mimir_proto::rulerpb::RulesRequest::default())
+            .await
+            .unwrap();
+        server.abort();
     }
 
     #[test]

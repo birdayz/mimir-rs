@@ -140,7 +140,7 @@ struct FixedQueryable;
 impl RuleQueryable for FixedQueryable {
     async fn instant_query(&self, query: &str, timestamp_ms: i64) -> Result<QueryResult, String> {
         if query == "bad" {
-            return Err("rpc error: code = InvalidArgument desc = bad query".into());
+            return Err("rpc error: code = Code(400) desc = bad query".into());
         }
         Ok(QueryResult {
             samples: vec![RuleSample::float(labels(&[("job", "a")]), 1.0, timestamp_ms)],
@@ -185,6 +185,24 @@ fn families(
         .into_iter()
         .map(|family| (family.get_name().to_string(), family))
         .collect()
+}
+
+fn reload_gauges(registry: &prometheus::Registry) -> HashMap<String, f64> {
+    families(registry)
+        .get("cortex_ruler_config_last_reload_successful")
+        .map(|family| {
+            family
+                .get_metric()
+                .iter()
+                .map(|metric| {
+                    (
+                        label_value(metric, "user").unwrap_or_default().to_string(),
+                        metric.get_gauge().get_value(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn label_value<'a>(metric: &'a prometheus::proto::Metric, name: &str) -> Option<&'a str> {
@@ -355,14 +373,7 @@ async fn scheduled_evaluation_exports_cortex_prometheus_metrics() {
     }
     scheduler.stop();
 
-    let (key, group_metrics) = {
-        let managers = manager.user_managers.read();
-        (
-            managers["u"].groups[0].key(),
-            Arc::clone(&managers["u"].group_metrics),
-        )
-    };
-    group_metrics.iterations_missed.with_label_values(&[&key]).inc();
+    let key = manager.user_managers.read()["u"].groups[0].key();
 
     let exported = families(&registry);
     for name in AGGREGATED_NAMES {
@@ -385,7 +396,16 @@ async fn scheduled_evaluation_exports_cortex_prometheus_metrics() {
     let evaluations = &exported["cortex_prometheus_rule_evaluations_total"];
     assert!(evaluations.get_metric()[0].get_counter().get_value() >= 2.0);
     let failures = &exported["cortex_prometheus_rule_evaluation_failures_total"];
-    assert_eq!(label_value(&failures.get_metric()[0], "reason"), Some("user"));
+    let failure_count = |reason: &str| {
+        failures
+            .get_metric()
+            .iter()
+            .find(|metric| label_value(metric, "reason") == Some(reason))
+            .map(|metric| metric.get_counter().get_value())
+            .unwrap_or_else(|| panic!("missing {reason} failure series"))
+    };
+    assert!(failure_count("user") >= 1.0);
+    assert_eq!(failure_count("operator"), 0.0);
     assert_eq!(
         exported["cortex_prometheus_rule_group_rules"].get_metric()[0]
             .get_gauge()
@@ -407,7 +427,10 @@ async fn scheduled_evaluation_exports_cortex_prometheus_metrics() {
     let rules = &after_removal["cortex_prometheus_rule_group_rules"];
     assert_eq!(rules.get_metric().len(), 1);
     assert_ne!(label_value(&rules.get_metric()[0], "rule_group"), Some(key.as_str()));
-    assert!(!after_removal.contains_key("cortex_prometheus_rule_evaluations_total"));
+    let evaluations_after = &after_removal["cortex_prometheus_rule_evaluations_total"];
+    assert_eq!(evaluations_after.get_metric().len(), 1);
+    assert_ne!(label_value(&evaluations_after.get_metric()[0], "rule_group"), Some(key.as_str()));
+    assert_eq!(evaluations_after.get_metric()[0].get_counter().get_value(), 0.0);
 
     manager.sync_full_rule_groups(&RuleGroupsByUser::new());
     let gone = families(&registry);
@@ -422,7 +445,8 @@ async fn scheduled_evaluation_exports_cortex_prometheus_metrics() {
 async fn failing_tenant_mapping_does_not_fail_sync_or_other_tenants() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = config_for(dir.path());
-    let manager = manager_for(cfg.clone(), None, None);
+    let registry = prometheus::Registry::new();
+    let manager = manager_for(cfg.clone(), Some(&registry), None);
 
     let mut bad = group("g", "bad-user", vec![rule("r", "", "up")]);
     bad.namespace = "n".repeat(300);
@@ -442,9 +466,9 @@ async fn failing_tenant_mapping_does_not_fail_sync_or_other_tenants() {
         .await
         .expect("a single tenant's mapping failure must not fail sync_rules");
 
-    let reload = &manager.manager_metrics.last_reload_successful;
-    assert_eq!(reload.with_label_values(&["bad-user"]).get(), 0.0);
-    assert_eq!(reload.with_label_values(&["good-user"]).get(), 1.0);
+    let reload = reload_gauges(&registry);
+    assert_eq!(reload.get("bad-user"), Some(&0.0), "{reload:?}");
+    assert_eq!(reload.get("good-user"), Some(&1.0), "{reload:?}");
     assert!(manager.get_rules("bad-user").is_empty());
 
     let mut evaluated = manager.user_managers.read()["good-user"].groups[0].snapshot();

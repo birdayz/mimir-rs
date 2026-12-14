@@ -4,6 +4,7 @@
 //! github.com/grafana/mimir/pkg/ruler/ruler.go.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use mimir_proto::rulespb::RuleGroupDesc;
@@ -13,7 +14,7 @@ use super::{
     rule_identity, stale_nan, Alert, Rule, RuleHealth, ERR_DUPLICATE_ALERT_LABEL_SET,
     ERR_DUPLICATE_RECORDING_LABEL_SET,
 };
-use crate::manager::GroupMetrics;
+use crate::manager::GroupMetricHandles;
 use crate::query::{RulePusher, RuleQueryable, RuleSample, RuleWrite};
 
 pub struct EvalContext<'a> {
@@ -71,6 +72,8 @@ pub struct RuleGroup {
     /// Identity of this group instance; a reload that replaces the group
     /// (Equals is false) assigns a new generation.
     pub generation: u64,
+    pub evaluating: bool,
+    pub metrics: Option<Arc<GroupMetricHandles>>,
     no_dependency_rules: Vec<bool>,
     series_in_previous_eval: Vec<HashSet<Labels>>,
     stale_series: Vec<Labels>,
@@ -107,6 +110,8 @@ impl RuleGroup {
             for_grace_period: Duration::from_secs(600),
             desc: desc.clone(),
             generation: 0,
+            evaluating: false,
+            metrics: None,
             no_dependency_rules,
             series_in_previous_eval: vec![HashSet::new(); n],
             stale_series: Vec::new(),
@@ -141,6 +146,8 @@ impl RuleGroup {
             for_grace_period: self.for_grace_period,
             desc: self.desc.clone(),
             generation: self.generation,
+            evaluating: self.evaluating,
+            metrics: self.metrics.clone(),
             no_dependency_rules: self.no_dependency_rules.clone(),
             series_in_previous_eval: self.series_in_previous_eval.clone(),
             stale_series: self.stale_series.clone(),
@@ -272,6 +279,8 @@ impl RuleGroup {
     /// committed before the next rule runs, so dependent rules see them.
     /// After the second evaluation of a new group the alert 'for' state is
     /// restored from `ALERTS_FOR_STATE` (RestoreNewRuleGroups).
+    /// Per-rule and per-group evaluation metrics are recorded on the handles
+    /// bound to this group generation.
     pub async fn eval(
         &mut self,
         queryable: &dyn RuleQueryable,
@@ -281,33 +290,9 @@ impl RuleGroup {
         resend_delay: Duration,
         external_url: &str,
     ) -> Vec<RuleStateDesc> {
-        self.eval_with_metrics(
-            queryable,
-            pusher,
-            timestamp_ms,
-            default_interval,
-            resend_delay,
-            external_url,
-            None,
-        )
-        .await
-    }
-
-    /// Group.Eval, additionally recording the per-rule and per-group
-    /// evaluation metrics of rules.Metrics when `metrics` is set.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn eval_with_metrics(
-        &mut self,
-        queryable: &dyn RuleQueryable,
-        pusher: Option<&dyn RulePusher>,
-        timestamp_ms: i64,
-        default_interval: Duration,
-        resend_delay: Duration,
-        external_url: &str,
-        metrics: Option<&GroupMetrics>,
-    ) -> Vec<RuleStateDesc> {
+        let metrics = self.metrics.clone();
+        let metrics = metrics.as_deref();
         let start = std::time::Instant::now();
-        let group_key = self.key();
         let mut rule_duration_sum = Duration::ZERO;
         let interval = self.effective_interval(default_interval);
         let query_offset_ms = self.effective_query_offset().as_millis() as i64;
@@ -344,7 +329,7 @@ impl RuleGroup {
                 });
             let rule_start = std::time::Instant::now();
             if let Some(metrics) = metrics {
-                metrics.eval_total.with_label_values(&[&group_key]).inc();
+                metrics.eval_total.inc();
             }
             let result = rule.eval(&ctx).await;
             if result.error.is_none() {
@@ -370,21 +355,19 @@ impl RuleGroup {
                     }
                 }
                 let committed = match pusher {
-                    Some(pusher) if !write.is_empty() => {
-                        pusher.push(RuleWrite { samples: write }).await.map(|_| ())
-                    }
+                    Some(pusher) if !write.is_empty() => pusher
+                        .push_classified(RuleWrite { samples: write })
+                        .await
+                        .map(|_| ()),
                     _ => Ok(()),
                 };
                 match committed {
                     Ok(()) => self.series_in_previous_eval[i] = returned,
-                    Err(err) => {
+                    Err((err, client_error)) => {
                         tracing::warn!(%err, rule = rule.name(), "Rule sample appending failed");
                         if let Some(metrics) = metrics {
-                            let reason = classify_eval_failure(queryable, &err);
-                            metrics
-                                .eval_failures
-                                .with_label_values(&[&group_key, reason])
-                                .inc();
+                            let reason = classify_eval_failure(queryable, &err, client_error);
+                            metrics.eval_failure(reason).inc();
                         }
                         rule.set_health(RuleHealth::Bad, Some(err));
                         failures += 1;
@@ -392,11 +375,8 @@ impl RuleGroup {
                 }
             } else {
                 if let (Some(metrics), Some(err)) = (metrics, result.error.as_deref()) {
-                    let reason = classify_eval_failure(queryable, err);
-                    metrics
-                        .eval_failures
-                        .with_label_values(&[&group_key, reason])
-                        .inc();
+                    let reason = classify_eval_failure(queryable, err, false);
+                    metrics.eval_failure(reason).inc();
                 }
                 failures += 1;
             }
@@ -416,13 +396,9 @@ impl RuleGroup {
             });
         }
         if let Some(metrics) = metrics {
-            metrics
-                .group_samples
-                .with_label_values(&[&group_key])
-                .set(samples_count as f64);
+            metrics.group_samples.set(samples_count as f64);
             metrics
                 .group_last_rule_duration_sum
-                .with_label_values(&[&group_key])
                 .set(rule_duration_sum.as_secs_f64());
         }
         self.cleanup_stale_series(pusher, timestamp_ms - query_offset_ms).await;
@@ -442,8 +418,7 @@ impl RuleGroup {
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(timestamp_ms)
                 .max(timestamp_ms);
-            self.restore_for_state_with_metrics(queryable, now_ms, metrics)
-                .await;
+            self.restore_for_state(queryable, now_ms).await;
         }
         states
     }
@@ -469,16 +444,6 @@ impl RuleGroup {
 
     /// Group.RestoreForState.
     pub async fn restore_for_state(&mut self, queryable: &dyn RuleQueryable, ts_ms: i64) {
-        self.restore_for_state_with_metrics(queryable, ts_ms, None)
-            .await;
-    }
-
-    pub async fn restore_for_state_with_metrics(
-        &mut self,
-        queryable: &dyn RuleQueryable,
-        ts_ms: i64,
-        metrics: Option<&GroupMetrics>,
-    ) {
         let start = std::time::Instant::now();
         let tolerance_ms = self.outage_tolerance.as_millis() as i64;
         let grace = self.for_grace_period;
@@ -508,11 +473,8 @@ impl RuleGroup {
             self.restored = true;
         }
         self.stats.last_restore_duration_ms = start.elapsed().as_millis() as i64;
-        if let Some(metrics) = metrics {
-            metrics
-                .group_last_restore_duration
-                .with_label_values(&[&self.key()])
-                .set(start.elapsed().as_secs_f64());
+        if let Some(metrics) = &self.metrics {
+            metrics.set_restore_duration(start.elapsed().as_secs_f64());
         }
     }
 
@@ -542,19 +504,27 @@ impl RuleGroup {
 
 /// rulerErrorClassifier.IsOperatorControllable for evaluation errors that reach
 /// the ruler as strings: the `reason` label of `rule_evaluation_failures_total`.
-pub fn classify_eval_failure(queryable: &dyn RuleQueryable, err: &str) -> &'static str {
+pub fn classify_eval_failure(
+    queryable: &dyn RuleQueryable,
+    err: &str,
+    client_error: bool,
+) -> &'static str {
     if err.contains(ERR_DUPLICATE_ALERT_LABEL_SET) || err.contains(ERR_DUPLICATE_RECORDING_LABEL_SET) {
         return "user";
     }
-    if let Some(code) = err
-        .split_once("rpc error: code = ")
-        .and_then(|(_, rest)| rest.split_whitespace().next())
-    {
-        return match code {
-            "InvalidArgument" | "NotFound" | "AlreadyExists" | "PermissionDenied"
-            | "Unauthenticated" | "FailedPrecondition" | "OutOfRange" => "user",
-            _ => "operator",
+    let http_code = crate::query_utils::remote_querier::error_status_code(err);
+    if (100..600).contains(&http_code) {
+        return if http_code / 100 == 4 && http_code != 429 {
+            "user"
+        } else {
+            "operator"
         };
+    }
+    if client_error {
+        return "user";
+    }
+    if err.contains("rpc error: code = ") {
+        return "operator";
     }
     if err.contains("context canceled")
         || err.contains("context deadline exceeded")

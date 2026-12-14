@@ -28,10 +28,16 @@ fn test_ruler_sync_queue_enqueue_and_poll() {
     assert_eq!(users, vec!["user-1", "user-2", "user-3"]);
     assert!(queue.is_running());
     assert!(queue.stop().is_ok());
-    assert!(matches!(
-        queue.state(),
-        ServiceState::Stopping | ServiceState::Terminated
-    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while queue.state() != ServiceState::Terminated {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "queue stuck in {:?} after stop",
+            queue.state()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!queue.is_running());
 }
 
 // Upstream: pkg/ruler/ruler_sync_queue_test.go::TestRulerSyncQueue_ShouldNotNotifyChannelMoreFrequentlyThanPollFrequency

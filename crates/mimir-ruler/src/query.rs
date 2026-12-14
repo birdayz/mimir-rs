@@ -335,42 +335,56 @@ impl RulePusher for TenantRulePusher {
         self.push_for_tenant(&self.tenant, write).await
     }
 
+    async fn push_classified(&self, write: RuleWrite) -> Result<RuleWriteResponse, (String, bool)> {
+        self.push_for_tenant_classified(&self.tenant, write).await
+    }
+
     async fn push_for_tenant(
         &self,
         tenant: &str,
         write: RuleWrite,
     ) -> Result<RuleWriteResponse, String> {
+        self.push_for_tenant_classified(tenant, write)
+            .await
+            .map_err(|(err, _)| err)
+    }
+
+    async fn push_for_tenant_classified(
+        &self,
+        tenant: &str,
+        write: RuleWrite,
+    ) -> Result<RuleWriteResponse, (String, bool)> {
         let effective_tenant = if tenant.is_empty() {
             self.tenant.as_str()
         } else {
             tenant
         };
         let Some(metrics) = &self.metrics else {
-            return self.inner.push_for_tenant(effective_tenant, write).await;
+            return self
+                .inner
+                .push_for_tenant_classified(effective_tenant, write)
+                .await;
         };
         metrics
             .total_writes
             .with_label_values(&[effective_tenant])
             .inc();
-        match self
+        let result = self
             .inner
             .push_for_tenant_classified(effective_tenant, write)
-            .await
-        {
-            Ok(resp) => Ok(resp),
-            Err((err, client_error)) => {
-                let reason = if client_error {
-                    FAILURE_REASON_CLIENT_ERROR
-                } else {
-                    FAILURE_REASON_SERVER_ERROR
-                };
-                metrics
-                    .failed_writes
-                    .with_label_values(&[effective_tenant, reason])
-                    .inc();
-                Err(err)
-            }
+            .await;
+        if let Err((_, client_error)) = &result {
+            let reason = if *client_error {
+                FAILURE_REASON_CLIENT_ERROR
+            } else {
+                FAILURE_REASON_SERVER_ERROR
+            };
+            metrics
+                .failed_writes
+                .with_label_values(&[effective_tenant, reason])
+                .inc();
         }
+        result
     }
 }
 
@@ -393,6 +407,11 @@ pub trait RulePusher: Send + Sync {
         tenant: &str,
         write: RuleWrite,
     ) -> Result<RuleWriteResponse, String>;
+
+    /// Like push, reporting whether a failure is a tenant (client) rejection.
+    async fn push_classified(&self, write: RuleWrite) -> Result<RuleWriteResponse, (String, bool)> {
+        self.push(write).await.map_err(|err| (err, false))
+    }
 
     /// Like push_for_tenant; a failure also reports whether it is a tenant (client) rejection
     /// (isRulerClientPushError).

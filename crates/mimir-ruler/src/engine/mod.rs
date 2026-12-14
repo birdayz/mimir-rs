@@ -15,7 +15,7 @@ pub use alerting::{
     ERR_DUPLICATE_ALERT_LABEL_SET,
 };
 pub use dependencies::analyse_rule_dependencies;
-pub use group::{group_key, EvalContext, GroupStateDesc, RuleGroup, RuleStateDesc, RuleStats};
+pub use group::{classify_eval_failure, group_key, EvalContext, GroupStateDesc, RuleGroup, RuleStateDesc, RuleStats};
 pub use recording::{RecordingRule, ERR_DUPLICATE_RECORDING_LABEL_SET};
 pub use template::{
     expand_alert_template, expand_template, parse_alert_template_test, AlertTemplateData,

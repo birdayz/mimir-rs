@@ -38,8 +38,28 @@ fn err(message: impl Into<String>) -> RuleGroupValidationError {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParsedRuleGroup {
     pub group: FormattedRuleGroup,
+    pub rule_metadata: Vec<Option<RuleMetadata>>,
     pub evaluation_delay: Option<i64>,
     pub query_offset: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RuleMetadata {
+    pub metric_type: String,
+}
+
+fn rule_metadata_field(map: &Mapping) -> Result<Option<RuleMetadata>, RuleGroupValidationError> {
+    match get(map, "metadata") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Mapping(values)) => {
+            let mut metadata = RuleMetadata::default();
+            if let Some(v) = get(values, "type") {
+                metadata.metric_type = scalar_string(v)?;
+            }
+            Ok(Some(metadata))
+        }
+        Some(_) => Err(err("cannot unmarshal metadata into metadata.Metadata")),
+    }
 }
 
 fn key(s: &str) -> Value {
@@ -112,7 +132,10 @@ fn labels_field(map: &Mapping, name: &str) -> Result<Vec<PromLabel>, RuleGroupVa
     Ok(out)
 }
 
-fn parse_rule(value: &Value, rule_idx: usize) -> Result<FormattedRule, RuleGroupValidationError> {
+fn parse_rule(
+    value: &Value,
+    rule_idx: usize,
+) -> Result<(FormattedRule, Option<RuleMetadata>), RuleGroupValidationError> {
     let Value::Mapping(map) = value else {
         return Err(err(format!("rule {rule_idx} must be a map")));
     };
@@ -126,7 +149,7 @@ fn parse_rule(value: &Value, rule_idx: usize) -> Result<FormattedRule, RuleGroup
     string_field(map, "expr", &mut rule.expr)?;
     rule.for_nanos = duration_field(map, "for")?.unwrap_or(0);
     rule.keep_firing_for_nanos = duration_field(map, "keep_firing_for")?.unwrap_or(0);
-    Ok(rule)
+    Ok((rule, rule_metadata_field(map)?))
 }
 
 pub fn parse_rule_group(yaml: &str) -> Result<ParsedRuleGroup, RuleGroupValidationError> {
@@ -182,15 +205,17 @@ pub fn parse_rule_group(yaml: &str) -> Result<ParsedRuleGroup, RuleGroupValidati
     if let Some(v) = get(&map, "limit") {
         group.limit = v.as_i64().unwrap_or(0) as i32;
     }
+    let mut rule_metadata = Vec::new();
     if let Some(Value::Sequence(rules)) = get(&map, "rules") {
-        group.rules = rules
-            .iter()
-            .enumerate()
-            .map(|(i, v)| parse_rule(v, i))
-            .collect::<Result<_, _>>()?;
+        for (i, v) in rules.iter().enumerate() {
+            let (rule, metadata) = parse_rule(v, i)?;
+            group.rules.push(rule);
+            rule_metadata.push(metadata);
+        }
     }
     Ok(ParsedRuleGroup {
         group,
+        rule_metadata,
         evaluation_delay,
         query_offset,
     })
@@ -747,10 +772,37 @@ impl RuleGroupListExt for Vec<RuleGroupDesc> {
 
 pub trait RuleGroupDescExt {
     fn validation_errors(&self, federation_enabled: bool, scheme: ValidationScheme) -> Vec<String>;
+
+    fn validation_errors_with_metadata(
+        &self,
+        federation_enabled: bool,
+        scheme: ValidationScheme,
+        metadata: &[Option<RuleMetadata>],
+    ) -> Vec<String>;
 }
+
+const VALID_METRIC_TYPES: &[&str] = &[
+    "counter",
+    "gauge",
+    "histogram",
+    "gaugehistogram",
+    "summary",
+    "info",
+    "stateset",
+    "unknown",
+];
 
 impl RuleGroupDescExt for RuleGroupDesc {
     fn validation_errors(&self, federation_enabled: bool, scheme: ValidationScheme) -> Vec<String> {
+        self.validation_errors_with_metadata(federation_enabled, scheme, &[])
+    }
+
+    fn validation_errors_with_metadata(
+        &self,
+        federation_enabled: bool,
+        scheme: ValidationScheme,
+        metadata: &[Option<RuleMetadata>],
+    ) -> Vec<String> {
         let mut errors = Vec::new();
         if self.name.is_empty() {
             errors.push("invalid rules configuration: rule group name must not be empty".into());
@@ -786,6 +838,7 @@ impl RuleGroupDescExt for RuleGroupDesc {
                 &rule.alert
             };
             let mut rule_errors: Vec<String> = Vec::new();
+            let rule_metadata = metadata.get(idx).and_then(Option::as_ref);
             if !rule.record.is_empty() && !rule.alert.is_empty() {
                 rule_errors.push("only one of 'record' and 'alert' must be set".into());
             }
@@ -816,6 +869,19 @@ impl RuleGroupDescExt for RuleGroupDesc {
                         rule.record
                     ));
                 }
+                if let Some(meta) = rule_metadata {
+                    if !meta.metric_type.is_empty()
+                        && !VALID_METRIC_TYPES.contains(&meta.metric_type.as_str())
+                    {
+                        rule_errors.push(format!(
+                            "invalid metric type {} in recording rule",
+                            mimir_promql::ast::go_quote(&meta.metric_type)
+                        ));
+                    }
+                }
+            }
+            if !rule.alert.is_empty() && rule_metadata.is_some() {
+                rule_errors.push("invalid field 'metadata' in alerting rule".into());
             }
             for label in &rule.labels {
                 if !scheme.is_valid_label_name(&label.name) || label.name == METRIC_NAME {

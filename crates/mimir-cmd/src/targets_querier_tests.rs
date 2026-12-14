@@ -2057,3 +2057,123 @@ fn status_query_error_keeps_http_in_grpc_code_and_never_retries_422() {
     let unavailable = status_query_error(&tonic::Status::new(tonic::Code::Unavailable, "down"));
     assert!(mimir_querier::blocks_store_queryable::should_retry(&unavailable));
 }
+
+type SeenConsistency = Vec<(Option<String>, Option<mimir_querier::api::ReadConsistencyContext>)>;
+
+struct ConsistencyProbe {
+    seen: Arc<Mutex<SeenConsistency>>,
+}
+
+struct ConsistencyProbeQuerier {
+    seen: Arc<Mutex<SeenConsistency>>,
+}
+
+impl Queryable for ConsistencyProbe {
+    fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+        Ok(Box::new(ConsistencyProbeQuerier {
+            seen: Arc::clone(&self.seen),
+        }))
+    }
+}
+
+impl Querier for ConsistencyProbeQuerier {
+    fn select(
+        &self,
+        ctx: &LazyContext,
+        _sort: bool,
+        _hints: Option<&SelectHints>,
+        _matchers: &[LabelMatcher],
+    ) -> Box<dyn SeriesSet> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((ctx.tenant_id.clone(), read_consistency(&ctx.propagation)));
+        Box::new(ConcreteSeriesSet::from_sorted_series(Vec::new()))
+    }
+    fn label_values(
+        &self,
+        _ctx: &LazyContext,
+        _name: &str,
+        _hints: Option<&LabelHints>,
+        _matchers: &[LabelMatcher],
+    ) -> Result<(Vec<String>, Annotations), String> {
+        Ok((Vec::new(), Annotations::new()))
+    }
+    fn label_names(
+        &self,
+        _ctx: &LazyContext,
+        _hints: Option<&LabelHints>,
+        _matchers: &[LabelMatcher],
+    ) -> Result<(Vec<String>, Annotations), String> {
+        Ok((Vec::new(), Annotations::new()))
+    }
+    fn close(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_rule_queryable_delivers_read_consistency_to_storage_for_both_engines() {
+    use mimir_ruler::query_utils::{QueryContext, ReadConsistencyLevel};
+
+    let strong = QueryContext::default().with_read_consistency(ReadConsistencyLevel::Strong);
+    let delayed = QueryContext::default().with_read_consistency_max_delay(Duration::from_secs(9));
+    let unset = QueryContext::default();
+
+    for engine in ["prometheus", "mimir"] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut classic_opts = classic::engine::EngineOpts::default();
+        classic_opts.enable_binop_fill_modifiers = true;
+        let classic_engine = Arc::new(classic::Engine::new(classic_opts));
+        let streaming_engine = Arc::new(
+            StreamingEngine::new(EngineOptions::default(), QueryLimits::default())
+                .unwrap()
+                .with_fallback_metrics(&prometheus::Registry::new())
+                .unwrap(),
+        );
+        let rq = rule_queryable(
+            engine,
+            classic_engine,
+            streaming_engine,
+            Arc::new(ConsistencyProbe { seen: Arc::clone(&seen) }),
+            true,
+            0,
+        );
+
+        rq.instant_query_for_tenant_with_context(&strong, "tenant-a", &[], "up", 100_000)
+            .await
+            .unwrap();
+        rq.instant_query_for_tenant_with_context(&delayed, "tenant-a", &[], "up", 100_000)
+            .await
+            .unwrap();
+        rq.instant_query_for_tenant_with_context(&unset, "tenant-a", &[], "up", 100_000)
+            .await
+            .unwrap();
+        rq.select_series_for_tenant_with_context(&strong, "tenant-b", "ALERTS_FOR_STATE{alertname=\"a\"}[5m]", 100_000)
+            .await
+            .unwrap();
+        rq.select_series_for_tenant_with_context(&unset, "tenant-b", "ALERTS_FOR_STATE{alertname=\"a\"}[5m]", 100_000)
+            .await
+            .unwrap();
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 5, "{engine}: one storage select per query");
+        let strong_ctx = mimir_querier::api::ReadConsistencyContext {
+            level: Some("strong".into()),
+            offsets: None,
+            max_delay: None,
+        };
+        let delayed_ctx = mimir_querier::api::ReadConsistencyContext {
+            level: None,
+            offsets: None,
+            max_delay: Some(Duration::from_secs(9)),
+        };
+        assert_eq!(seen[0].0.as_deref(), Some("tenant-a"), "{engine}");
+        assert!(seen[0].1.as_ref() == Some(&strong_ctx), "{engine}: strong instant");
+        assert!(seen[1].1.as_ref() == Some(&delayed_ctx), "{engine}: max delay instant");
+        assert!(seen[2].1.is_none(), "{engine}: unset instant");
+        assert_eq!(seen[3].0.as_deref(), Some("tenant-b"), "{engine}");
+        assert!(seen[3].1.as_ref() == Some(&strong_ctx), "{engine}: strong restore select");
+        assert!(seen[4].1.is_none(), "{engine}: unset restore select");
+    }
+}

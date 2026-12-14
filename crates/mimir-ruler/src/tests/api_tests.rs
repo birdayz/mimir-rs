@@ -385,3 +385,100 @@ rules:
     );
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
 }
+
+#[test]
+fn api_create_rule_group_validates_rule_metadata() {
+    let (status, body) = default_post_rules(
+        "name: g
+rules:
+- alert: A
+  expr: up
+  metadata:
+    type: counter
+",
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.contains("group \"g\", rule 0, \"A\": invalid field 'metadata' in alerting rule"),
+        "{body}"
+    );
+
+    let (status, body) = default_post_rules(
+        "name: g
+rules:
+- record: r
+  expr: up
+  metadata:
+    type: bogus
+",
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.contains("group \"g\", rule 0, \"r\": invalid metric type \"bogus\" in recording rule"),
+        "{body}"
+    );
+
+    for metadata in ["type: counter", "type: gaugehistogram\n    help: some help\n    unit: seconds", "{}"] {
+        let (status, body) = default_post_rules(&format!(
+            "name: g
+rules:
+- record: r
+  expr: up
+  metadata:
+    {metadata}
+"
+        ));
+        assert_eq!(status, StatusCode::ACCEPTED, "{metadata}: {body}");
+    }
+}
+
+#[test]
+fn api_create_rule_group_validates_template_pipelines_and_named_templates() {
+    let (status, body) = default_post_rules(
+        "name: g
+rules:
+- alert: A
+  expr: up
+  annotations:
+    summary: '{{ $value | 1 }}'
+",
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("non executable command in pipeline stage 2"), "{body}");
+
+    let (status, body) = default_post_rules(
+        "name: g
+rules:
+- alert: A
+  expr: up
+  labels:
+    sev: '{{ $value | \"x\" }}'
+",
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("non executable command in pipeline stage 2"), "{body}");
+
+    let (status, body) = default_post_rules(
+        "name: g
+rules:
+- alert: A
+  expr: up
+  annotations:
+    summary: '{{define \"msg\"}}firing{{end}}{{template \"msg\" .}}'
+",
+    );
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    let nested = "{{if 1}}".repeat(20_000);
+    let (status, body) = default_post_rules(&format!(
+        "name: g
+rules:
+- alert: A
+  expr: up
+  annotations:
+    summary: '{nested}'
+"
+    ));
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("exceeded maximum template depth"), "{body}");
+}

@@ -164,6 +164,8 @@ impl RulesLimits for ConfigLimits {
 /// (Prometheus waits two group intervals before cleanupStaleSeries).
 #[derive(Clone, Debug)]
 pub struct PendingStaleSeries {
+    pub generation: u64,
+    pub awaiting_final: bool,
     pub stopped_ms: i64,
     pub due_ms: i64,
     pub query_offset: Duration,
@@ -458,6 +460,32 @@ impl GroupMetrics {
         metrics
     }
 
+    /// NewGroup: materializes the zero-valued children of one rule group and
+    /// binds them to that group generation.
+    pub fn group_handles(&self, key: &str) -> GroupMetricHandles {
+        GroupMetricHandles {
+            eval_duration: self.eval_duration.clone(),
+            iteration_duration: self.iteration_duration.clone(),
+            iterations_missed: self.iterations_missed.with_label_values(&[key]),
+            iterations_scheduled: self.iterations_scheduled.with_label_values(&[key]),
+            eval_total: self.eval_total.with_label_values(&[key]),
+            eval_failures_user: self.eval_failures.with_label_values(&[key, "user"]),
+            eval_failures_operator: self.eval_failures.with_label_values(&[key, "operator"]),
+            group_last_eval_time: self.group_last_eval_time.with_label_values(&[key]),
+            group_last_duration: self.group_last_duration.with_label_values(&[key]),
+            group_last_rule_duration_sum: self.group_last_rule_duration_sum.with_label_values(&[key]),
+            group_rules: self.group_rules.with_label_values(&[key]),
+            group_samples: self.group_samples.with_label_values(&[key]),
+            group_interval: self.group_interval.with_label_values(&[key]),
+            restore_duration: Mutex::new(RestoreDuration {
+                vec: self.group_last_restore_duration.clone(),
+                key: key.to_string(),
+                child: None,
+                retired: false,
+            }),
+        }
+    }
+
     /// Manager.Update: drops the label values of a removed rule group.
     pub fn delete_group(&self, key: &str) {
         let _ = self.iterations_missed.remove_label_values(&[key]);
@@ -472,6 +500,60 @@ impl GroupMetrics {
         let _ = self.group_samples.remove_label_values(&[key]);
         let _ = self.group_last_rule_duration_sum.remove_label_values(&[key]);
         let _ = self.group_last_restore_duration.remove_label_values(&[key]);
+    }
+}
+
+struct RestoreDuration {
+    vec: prometheus::GaugeVec,
+    key: String,
+    child: Option<prometheus::Gauge>,
+    retired: bool,
+}
+
+/// The metric children of one rule group generation. Handles stay valid
+/// after the children are deleted from their vectors, so a retiring
+/// generation can never re-create or delete the children of a later one.
+pub struct GroupMetricHandles {
+    pub eval_duration: RuleSummary,
+    pub iteration_duration: RuleSummary,
+    pub iterations_missed: prometheus::Counter,
+    pub iterations_scheduled: prometheus::Counter,
+    pub eval_total: prometheus::Counter,
+    pub eval_failures_user: prometheus::Counter,
+    pub eval_failures_operator: prometheus::Counter,
+    pub group_last_eval_time: prometheus::Gauge,
+    pub group_last_duration: prometheus::Gauge,
+    pub group_last_rule_duration_sum: prometheus::Gauge,
+    pub group_rules: prometheus::Gauge,
+    pub group_samples: prometheus::Gauge,
+    pub group_interval: prometheus::Gauge,
+    restore_duration: Mutex<RestoreDuration>,
+}
+
+impl GroupMetricHandles {
+    pub fn eval_failure(&self, reason: &str) -> &prometheus::Counter {
+        if reason == "user" {
+            &self.eval_failures_user
+        } else {
+            &self.eval_failures_operator
+        }
+    }
+
+    pub fn set_restore_duration(&self, seconds: f64) {
+        let mut state = self.restore_duration.lock();
+        if state.retired {
+            return;
+        }
+        if state.child.is_none() {
+            state.child = Some(state.vec.with_label_values(&[&state.key]));
+        }
+        if let Some(child) = &state.child {
+            child.set(seconds);
+        }
+    }
+
+    fn retire(&self) {
+        self.restore_duration.lock().retired = true;
     }
 }
 
@@ -973,28 +1055,40 @@ impl DefaultMultiTenantManager {
             }
         }
         let group_metrics = Arc::clone(&manager.group_metrics);
-        for group in &new_groups {
-            let key = group.key();
-            group_metrics
-                .group_rules
-                .with_label_values(&[&key])
-                .set(group.rules.len() as f64);
-            group_metrics
+        for group in &mut new_groups {
+            let handles = match &group.metrics {
+                Some(handles) => Arc::clone(handles),
+                None => {
+                    let handles = Arc::new(group_metrics.group_handles(&group.key()));
+                    group.metrics = Some(Arc::clone(&handles));
+                    handles
+                }
+            };
+            handles.group_rules.set(group.rules.len() as f64);
+            handles
                 .group_interval
-                .with_label_values(&[&key])
                 .set(group.effective_interval(self.evaluation_interval).as_secs_f64());
         }
         let now_ms = current_unix_millis();
         for (key, removed) in old {
+            if let Some(handles) = &removed.metrics {
+                handles.retire();
+            }
             group_metrics.delete_group(&key);
+            let interval = removed.effective_interval(self.evaluation_interval);
             let series = removed.series_to_mark_stale();
-            if series.is_empty() {
+            if series.is_empty() && !removed.evaluating {
                 continue;
             }
-            let interval = removed.effective_interval(self.evaluation_interval);
             manager.pending_stale.push(PendingStaleSeries {
+                generation: removed.generation,
+                awaiting_final: removed.evaluating,
                 stopped_ms: now_ms,
-                due_ms: now_ms + 2 * interval.as_millis() as i64,
+                due_ms: if removed.evaluating {
+                    i64::MAX
+                } else {
+                    now_ms + 2 * interval.as_millis() as i64
+                },
                 query_offset: removed.effective_query_offset(),
                 series,
             });
@@ -1021,7 +1115,7 @@ impl DefaultMultiTenantManager {
                 for group in &mut manager.groups {
                     group.default_query_offset = default_offset;
                 }
-                if !updated && manager.config_updates_total > 0 {
+                if !updated && manager.config_updates_total > 0 && manager.last_reload_successful {
                     return;
                 }
                 self.update_groups(manager, user, groups);
