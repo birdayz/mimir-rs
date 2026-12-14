@@ -707,20 +707,83 @@ fn with_limiter_sync<R>(
         .expect("synchronous future completes on first poll")
 }
 
-type FanOutJob = Box<dyn FnOnce() + Send + 'static>;
+trait FanOutTask: Send + 'static {
+    fn is_alive(&self) -> bool;
+    fn run(self: Box<Self>);
+}
+
+struct WeakFanOutTask<T, F>(std::sync::Weak<FanOutBatch<T, F>>);
+
+impl<T, F> FanOutTask for WeakFanOutTask<T, F>
+where
+    T: Send + 'static,
+    F: Fn(&dyn Querier) -> T + Send + Sync + 'static,
+{
+    fn is_alive(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|b| !b.closed.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn run(self: Box<Self>) {
+        if let Some(b) = self.0.upgrade() {
+            b.tickets_popped
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            b.run_worker();
+        }
+    }
+}
+
+struct ClearClassificationOnDrop;
+
+impl Drop for ClearClassificationOnDrop {
+    fn drop(&mut self) {
+        mimir_querier::error_translate_queryable::clear_last_error_classification();
+    }
+}
 
 struct QuerierFanOutPoolState {
-    queue: std::collections::VecDeque<FanOutJob>,
+    queue: std::collections::VecDeque<Box<dyn FanOutTask>>,
     idle_workers: usize,
     spawned_workers: usize,
+    shutdown: bool,
 }
 
 struct QuerierFanOutPool {
     state: Arc<(parking_lot::Mutex<QuerierFanOutPoolState>, parking_lot::Condvar)>,
     max_workers: usize,
+    #[cfg(test)]
+    fail_spawns: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for QuerierFanOutPool {
+    fn drop(&mut self) {
+        let (mu, cv) = &*self.state;
+        let mut st = mu.lock();
+        st.shutdown = true;
+        st.queue.clear();
+        cv.notify_all();
+    }
 }
 
 impl QuerierFanOutPool {
+    fn new(max_workers: usize) -> Self {
+        Self {
+            state: Arc::new((
+                parking_lot::Mutex::new(QuerierFanOutPoolState {
+                    queue: std::collections::VecDeque::new(),
+                    idle_workers: 0,
+                    spawned_workers: 0,
+                    shutdown: false,
+                }),
+                parking_lot::Condvar::new(),
+            )),
+            max_workers,
+            #[cfg(test)]
+            fail_spawns: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
     fn global() -> &'static Self {
         static POOL: std::sync::OnceLock<QuerierFanOutPool> = std::sync::OnceLock::new();
         POOL.get_or_init(|| {
@@ -728,66 +791,101 @@ impl QuerierFanOutPool {
                 .map(|n| n.get())
                 .unwrap_or(8);
             let max_workers = (cpus * 4).clamp(32, 128);
-            Self {
-                state: Arc::new((
-                    parking_lot::Mutex::new(QuerierFanOutPoolState {
-                        queue: std::collections::VecDeque::new(),
-                        idle_workers: 0,
-                        spawned_workers: 0,
-                    }),
-                    parking_lot::Condvar::new(),
-                )),
-                max_workers,
-            }
+            Self::new(max_workers)
         })
     }
 
-    fn submit_batch(&self, jobs: impl ExactSizeIterator<Item = FanOutJob>) {
-        let count = jobs.len();
-        if count == 0 {
-            return;
+    #[cfg(test)]
+    fn spawned_workers(&self) -> usize {
+        self.state.0.lock().spawned_workers
+    }
+
+    #[cfg(test)]
+    fn queue_len(&self) -> usize {
+        self.state.0.lock().queue.len()
+    }
+
+    fn prune_closed(&self) {
+        let (mu, _) = &*self.state;
+        let mut st = mu.lock();
+        st.queue.retain(|t| t.is_alive());
+    }
+
+    fn submit_batch(
+        &self,
+        max_helpers: usize,
+        mut make_task: impl FnMut() -> Box<dyn FanOutTask>,
+    ) -> usize {
+        if max_helpers == 0 || self.max_workers == 0 {
+            return 0;
         }
         let (mu, cv) = &*self.state;
-        let to_spawn = {
+        let (admit, to_spawn) = {
             let mut st = mu.lock();
-            st.queue.extend(jobs);
-            let wake = count.min(st.idle_workers);
+            if !st.queue.is_empty() {
+                st.queue.retain(|t| t.is_alive());
+            }
+            let queue_room = self.max_workers.saturating_sub(st.queue.len());
+            let admit = max_helpers.min(queue_room);
+            if admit == 0 {
+                return 0;
+            }
+            for _ in 0..admit {
+                st.queue.push_back(make_task());
+            }
+            let wake = admit.min(st.idle_workers);
             for _ in 0..wake {
                 cv.notify_one();
             }
-            let deficit = count.saturating_sub(st.idle_workers);
+            let deficit = st.queue.len().saturating_sub(st.idle_workers);
             let avail = self.max_workers.saturating_sub(st.spawned_workers);
             let spawn_n = deficit.min(avail);
             st.spawned_workers += spawn_n;
-            spawn_n
+            (admit, spawn_n)
         };
-        for _ in 0..to_spawn {
+        for i in 0..to_spawn {
             let shared = Arc::clone(&self.state);
-            let res = std::thread::Builder::new()
-                .name("mimir-querier-fanout".to_string())
-                .spawn(move || {
-                    let (mu, cv) = &*shared;
-                    loop {
-                        let job = {
-                            let mut st = mu.lock();
-                            loop {
-                                if let Some(job) = st.queue.pop_front() {
-                                    break job;
+            #[cfg(test)]
+            let injected_fail = self.fail_spawns.load(std::sync::atomic::Ordering::Acquire);
+            #[cfg(not(test))]
+            let injected_fail = false;
+            let res = if injected_fail {
+                Err(std::io::Error::other("injected spawn failure"))
+            } else {
+                std::thread::Builder::new()
+                    .name("mimir-querier-fanout".to_string())
+                    .spawn(move || {
+                        let (mu, cv) = &*shared;
+                        loop {
+                            let job = {
+                                let mut st = mu.lock();
+                                loop {
+                                    if let Some(job) = st.queue.pop_front() {
+                                        break job;
+                                    }
+                                    if st.shutdown {
+                                        st.spawned_workers = st.spawned_workers.saturating_sub(1);
+                                        return;
+                                    }
+                                    st.idle_workers += 1;
+                                    cv.wait(&mut st);
+                                    st.idle_workers -= 1;
                                 }
-                                st.idle_workers += 1;
-                                cv.wait(&mut st);
-                                st.idle_workers -= 1;
-                            }
-                        };
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
-                    }
-                });
+                            };
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                move || job.run(),
+                            ));
+                        }
+                    })
+            };
             if res.is_err() {
+                let unspawned = to_spawn - i;
                 let mut st = mu.lock();
-                st.spawned_workers = st.spawned_workers.saturating_sub(1);
+                st.spawned_workers = st.spawned_workers.saturating_sub(unspawned);
                 break;
             }
         }
+        admit
     }
 }
 
@@ -805,6 +903,8 @@ struct FanOutBatch<T, F> {
     rt_handle: Option<tokio::runtime::Handle>,
     next_task: std::sync::atomic::AtomicUsize,
     in_flight: std::sync::atomic::AtomicUsize,
+    tickets_admitted: std::sync::atomic::AtomicUsize,
+    tickets_popped: std::sync::atomic::AtomicUsize,
     closed: std::sync::atomic::AtomicBool,
     done_mu: parking_lot::Mutex<()>,
     done_cv: parking_lot::Condvar,
@@ -845,6 +945,8 @@ where
         let Some(q) = self.inputs[idx].lock().take() else {
             return;
         };
+        mimir_querier::error_translate_queryable::clear_last_error_classification();
+        let _clear_guard = ClearClassificationOnDrop;
         let out = (self.call)(q.as_ref());
         let cls = mimir_querier::error_translate_queryable::take_last_error_classification();
         *self.outputs[idx].lock() = Some((q, out, cls));
@@ -887,6 +989,18 @@ where
 /// fallback so nested calls can never deadlock, returning results and queriers in original order.
 /// Must run inside `with_limiter_sync` so the snapshot carries the scoped `QueryLimiter`.
 fn fan_out_queriers<T, F>(
+    queriers: Vec<Box<dyn Querier>>,
+    call: F,
+) -> (Vec<T>, Vec<Box<dyn Querier>>)
+where
+    T: Send + 'static,
+    F: Fn(&dyn Querier) -> T + Send + Sync + 'static,
+{
+    fan_out_queriers_on_pool(QuerierFanOutPool::global(), queriers, call)
+}
+
+fn fan_out_queriers_on_pool<T, F>(
+    pool: &QuerierFanOutPool,
     mut queriers: Vec<Box<dyn Querier>>,
     call: F,
 ) -> (Vec<T>, Vec<Box<dyn Querier>>)
@@ -914,21 +1028,29 @@ where
         rt_handle: tokio::runtime::Handle::try_current().ok(),
         next_task: std::sync::atomic::AtomicUsize::new(0),
         in_flight: std::sync::atomic::AtomicUsize::new(0),
+        tickets_admitted: std::sync::atomic::AtomicUsize::new(0),
+        tickets_popped: std::sync::atomic::AtomicUsize::new(0),
         closed: std::sync::atomic::AtomicBool::new(false),
         done_mu: parking_lot::Mutex::new(()),
         done_cv: parking_lot::Condvar::new(),
         first_panic: parking_lot::Mutex::new(None),
     });
 
-    QuerierFanOutPool::global().submit_batch((0..rest_len).map(|_| {
-        let b = Arc::clone(&batch);
-        Box::new(move || b.run_worker()) as FanOutJob
-    }));
+    let admitted = pool.submit_batch(rest_len, || {
+        Box::new(WeakFanOutTask(Arc::downgrade(&batch))) as Box<dyn FanOutTask>
+    });
+    batch
+        .tickets_admitted
+        .store(admitted, std::sync::atomic::Ordering::Release);
 
-    struct FanOutWaitGuard<'a, T, F>(&'a FanOutBatch<T, F>)
+    struct FanOutWaitGuard<'a, T, F>
     where
         T: Send + 'static,
-        F: Fn(&dyn Querier) -> T + Send + Sync + 'static;
+        F: Fn(&dyn Querier) -> T + Send + Sync + 'static,
+    {
+        pool: &'a QuerierFanOutPool,
+        batch: &'a FanOutBatch<T, F>,
+    }
 
     impl<T, F> Drop for FanOutWaitGuard<'_, T, F>
     where
@@ -936,15 +1058,32 @@ where
         F: Fn(&dyn Querier) -> T + Send + Sync + 'static,
     {
         fn drop(&mut self) {
-            self.0.wait_in_flight();
+            self.batch.wait_in_flight();
+            if self
+                .batch
+                .tickets_popped
+                .load(std::sync::atomic::Ordering::Acquire)
+                < self
+                    .batch
+                    .tickets_admitted
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                self.pool.prune_closed();
+            }
         }
     }
 
     let (first_out, mut classification) = {
-        let _guard = FanOutWaitGuard(&batch);
-        let first_out = (batch.call)(first_q.as_ref());
-        let first_cls =
-            mimir_querier::error_translate_queryable::take_last_error_classification();
+        let _guard = FanOutWaitGuard {
+            pool,
+            batch: &batch,
+        };
+        let (first_out, first_cls) = {
+            let _clear_first = ClearClassificationOnDrop;
+            let out = (batch.call)(first_q.as_ref());
+            let cls = mimir_querier::error_translate_queryable::take_last_error_classification();
+            (out, cls)
+        };
         while let Some(idx) = batch.try_claim() {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 batch.run_one(idx);
@@ -4215,36 +4354,198 @@ mod fan_out_tests {
             (0..n).map(|i| Box::new(IdQuerier(i)) as Box<dyn Querier>).collect()
         }
 
-        // Nested fan_out_queriers must never deadlock and must preserve exact querier order.
-        let (outs, restored) = fan_out_queriers(make_qs(6), |q| {
-            let id = q.label_names(&ctx(), None, &[]).unwrap().0[0].clone();
-            let (inner, _) = fan_out_queriers(make_qs(4), |iq| {
-                iq.label_names(&ctx(), None, &[]).unwrap().0[0].clone()
+        // F2: Isolated 1-worker pool, synchronized so the sole worker is inside the outer call
+        // when it runs a nested fan-out, bounded by a channel deadline.
+        {
+            let pool = Arc::new(QuerierFanOutPool::new(1));
+            let pool_outer = Arc::clone(&pool);
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let outer_handle = std::thread::spawn(move || {
+                let caller_tid = std::thread::current().id();
+                let barrier = Arc::new(std::sync::Barrier::new(2));
+                let worker_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let pool_in = Arc::clone(&pool_outer);
+                let b_in = Arc::clone(&barrier);
+                let we_in = Arc::clone(&worker_entered);
+                let (outs, restored) = fan_out_queriers_on_pool(&pool_outer, make_qs(2), move |q| {
+                    let id = q.label_names(&ctx(), None, &[]).unwrap().0[0].clone();
+                    if id == "1" {
+                        assert_ne!(
+                            std::thread::current().id(),
+                            caller_tid,
+                            "sole pool worker must execute outer task 1"
+                        );
+                        we_in.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    b_in.wait();
+                    let (inner, _) = fan_out_queriers_on_pool(&pool_in, make_qs(4), |iq| {
+                        iq.label_names(&ctx(), None, &[]).unwrap().0[0].clone()
+                    });
+                    format!("{id}:{}", inner.join(","))
+                });
+                assert!(worker_entered.load(std::sync::atomic::Ordering::SeqCst));
+                assert_eq!(restored.len(), 2);
+                assert_eq!(outs, vec!["0:0,1,2,3", "1:0,1,2,3"]);
+                assert_eq!(pool_outer.spawned_workers(), 1);
+                let _ = done_tx.send(());
             });
-            format!("{id}:{}", inner.join(","))
-        });
-        assert_eq!(restored.len(), 6);
-        for (i, out) in outs.iter().enumerate() {
-            assert_eq!(out, &format!("{i}:0,1,2,3"));
-            assert_eq!(restored[i].label_names(&ctx(), None, &[]).unwrap().0, vec![i.to_string()]);
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("nested fan-out on saturated 1-worker pool deadlocked");
+            outer_handle.join().unwrap();
         }
 
-        // Panic in a worker must propagate without breaking the pool.
-        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = fan_out_queriers(make_qs(4), |q| {
+        // F3 + F11/F12/F13: Confirmed helper thread panic with exact payload, no leaked
+        // error classification across worker reuse, and confirmed helper execution on follow-up.
+        {
+            let pool = Arc::new(QuerierFanOutPool::new(1));
+            let caller_tid = std::thread::current().id();
+            let (panic_started_tx, panic_started_rx) =
+                std::sync::mpsc::sync_channel::<std::thread::ThreadId>(1);
+            let panic_started_rx = std::sync::Mutex::new(panic_started_rx);
+            let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let tx = panic_started_tx.clone();
+                let _ = fan_out_queriers_on_pool(&pool, make_qs(2), move |q| {
+                    let id = q.label_names(&ctx(), None, &[]).unwrap().0[0].clone();
+                    if id == "0" {
+                        assert_eq!(std::thread::current().id(), caller_tid);
+                        // Hold task 0 until confirmed helper thread is about to panic on task 1.
+                        let _ = panic_started_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .expect("helper thread never started panicking task");
+                        id
+                    } else {
+                        let wt = std::thread::current().id();
+                        assert_ne!(wt, caller_tid, "task 1 must execute on pooled helper");
+                        // Record a thread-local classification before unwinding (F11/F12).
+                        mimir_querier::error_translate_queryable::restore_last_error_classification(
+                            Some(mimir_querier::error_translate_queryable::ErrorClassification {
+                                status: 504,
+                                error_type: "timeout",
+                            }),
+                        );
+                        tx.send(wt).unwrap();
+                        panic!("simulated helper fanout panic payload");
+                    }
+                });
+            }));
+            let payload = panic_res.expect_err("worker panic must propagate");
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("<non-string panic>");
+            assert_eq!(msg, "simulated helper fanout panic payload");
+
+            // Follow-up batch must be serviced by the reused helper thread with clean TLS classification.
+            mimir_querier::error_translate_queryable::clear_last_error_classification();
+            let (helper_tx, helper_rx) = std::sync::mpsc::sync_channel::<std::thread::ThreadId>(1);
+            let helper_rx = std::sync::Mutex::new(helper_rx);
+            let (after, _) = fan_out_queriers_on_pool(&pool, make_qs(2), move |q| {
                 let id = q.label_names(&ctx(), None, &[]).unwrap().0[0].clone();
-                if id == "2" {
-                    panic!("simulated fanout panic");
+                if id == "0" {
+                    let wt = helper_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("follow-up task 1 must run on pooled helper");
+                    assert_ne!(wt, caller_tid);
+                } else {
+                    let wt = std::thread::current().id();
+                    assert_ne!(wt, caller_tid);
+                    assert!(
+                        mimir_querier::error_translate_queryable::take_last_error_classification()
+                            .is_none(),
+                        "panicking helper must not leak error classification to next query"
+                    );
+                    helper_tx.send(wt).unwrap();
                 }
                 id
             });
-        }));
-        assert!(panic_res.is_err());
+            assert_eq!(after, vec!["0", "1"]);
+            assert!(
+                mimir_querier::error_translate_queryable::take_last_error_classification().is_none(),
+                "caller must not inherit leaked classification from prior panicking query"
+            );
+            assert_eq!(pool.spawned_workers(), 1);
+        }
 
-        let (after, _) = fan_out_queriers(make_qs(3), |q| {
-            q.label_names(&ctx(), None, &[]).unwrap().0[0].clone()
-        });
-        assert_eq!(after, vec!["0", "1", "2"]);
+        // F1: Saturated pool must not retain completed query snapshots/batches in its queue.
+        {
+            let pool = Arc::new(QuerierFanOutPool::new(1));
+            let (worker_busy_tx, worker_busy_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let pool_blocker = Arc::clone(&pool);
+            let blocker = std::thread::spawn(move || {
+                let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+                let _ = fan_out_queriers_on_pool(&pool_blocker, make_qs(2), move |q| {
+                    let id = q.label_names(&ctx(), None, &[]).unwrap().0[0].clone();
+                    if id == "1" {
+                        let _ = worker_busy_tx.send(());
+                        let _ = release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5));
+                    }
+                    id
+                });
+            });
+            worker_busy_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("sole worker must enter blocking task");
+
+            // While the sole worker is blocked, run completed queries with tracked memory trackers.
+            let tracked = Arc::new(mimir_proto::client::streaming::MemoryConsumptionTracker::unlimited());
+            let (outs, _) = with_tracker(Arc::clone(&tracked), || {
+                fan_out_queriers_on_pool(&pool, make_qs(4), |q| {
+                    q.label_names(&ctx(), None, &[]).unwrap().0[0].clone()
+                })
+            });
+            assert_eq!(outs, vec!["0", "1", "2", "3"]);
+            assert_eq!(pool.queue_len(), 0, "closed query must not remain queued while pool is saturated");
+            assert_eq!(
+                Arc::strong_count(&tracked),
+                1,
+                "completed query context snapshot must be dropped immediately under saturation"
+            );
+
+            let _ = release_tx.send(());
+            blocker.join().unwrap();
+        }
+
+        // F10: Spawn failure must roll back all unattempted worker reservations so capacity recovers.
+        {
+            let pool = Arc::new(QuerierFanOutPool::new(4));
+            pool.fail_spawns.store(true, std::sync::atomic::Ordering::Release);
+            let (outs, _) = fan_out_queriers_on_pool(&pool, make_qs(5), |q| {
+                q.label_names(&ctx(), None, &[]).unwrap().0[0].clone()
+            });
+            assert_eq!(outs, vec!["0", "1", "2", "3", "4"]);
+            assert_eq!(
+                pool.spawned_workers(),
+                0,
+                "failed spawn must release all unattempted reservations"
+            );
+
+            // Clear failure and prove all 4 workers can now spawn and run concurrently.
+            pool.fail_spawns.store(false, std::sync::atomic::Ordering::Release);
+            let barrier = Arc::new(std::sync::Barrier::new(5));
+            let b_clone = Arc::clone(&barrier);
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let pool_rec = Arc::clone(&pool);
+            let h = std::thread::spawn(move || {
+                let (outs, _) = fan_out_queriers_on_pool(&pool_rec, make_qs(5), move |q| {
+                    b_clone.wait();
+                    q.label_names(&ctx(), None, &[]).unwrap().0[0].clone()
+                });
+                assert_eq!(outs, vec!["0", "1", "2", "3", "4"]);
+                let _ = done_tx.send(());
+            });
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("pool failed to recover full 4-worker capacity after spawn failure");
+            h.join().unwrap();
+            assert_eq!(pool.spawned_workers(), 4);
+        }
     }
 
     #[test]

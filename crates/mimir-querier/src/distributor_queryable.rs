@@ -249,8 +249,11 @@ fn err_series_set(err: impl Into<String>) -> Box<dyn SeriesSet> {
     Box::new(ErrSeriesSet(err.into()))
 }
 
-fn labels_from_prom(labels: &PromLabels) -> Labels {
-    Labels::from_raw_stringlabels_bytes(labels.encode_stringlabels_bytes())
+fn labels_from_prom(labels: &PromLabels) -> Result<Labels, String> {
+    let raw = labels
+        .try_encode_stringlabels_bytes()
+        .map_err(str::to_string)?;
+    Labels::try_from_raw_stringlabels_bytes(raw).map_err(|e| e.to_string())
 }
 
 fn label_matcher_to_prom(matcher: &LabelMatcher) -> Result<PromLabelMatcher, String> {
@@ -338,16 +341,18 @@ impl<D: Distributor + Send + Sync + 'static> Queryable for DistributorQueryable<
 }
 
 fn labels_to_concrete(labels: &[PromLabels]) -> Box<dyn SeriesSet> {
-    let mut series: Vec<Arc<dyn Series>> = labels
-        .iter()
-        .map(|labels| {
-            Arc::new(mimir_storage::series::ConcreteSeries::new(
-                labels_from_prom(labels),
-                Vec::new(),
-                Vec::new(),
-            )) as Arc<dyn Series>
-        })
-        .collect();
+    let mut series: Vec<Arc<dyn Series>> = Vec::with_capacity(labels.len());
+    for labels in labels {
+        let tsdb_labels = match labels_from_prom(labels) {
+            Ok(l) => l,
+            Err(e) => return err_series_set(e),
+        };
+        series.push(Arc::new(mimir_storage::series::ConcreteSeries::new(
+            tsdb_labels,
+            Vec::new(),
+            Vec::new(),
+        )) as Arc<dyn Series>);
+    }
     series.sort_by_key(|left| left.labels());
     Box::new(mimir_storage::series::ConcreteSeriesSet::from_sorted_series(series))
 }
@@ -803,8 +808,16 @@ impl<D> DistributorQuerier<D> {
         let mut series: Vec<Arc<dyn Series>> = Vec::with_capacity(result.streaming_series.len());
         let last = result.streaming_series.len().saturating_sub(1);
         for (idx, streaming) in result.streaming_series.into_iter().enumerate() {
+            let raw = match streaming.labels.try_stringlabels_bytes() {
+                Ok(b) => b,
+                Err(e) => return err_series_set(e),
+            };
+            let labels = match Labels::try_from_raw_stringlabels_bytes(raw) {
+                Ok(l) => l,
+                Err(e) => return err_series_set(e.to_string()),
+            };
             series.push(Arc::new(StreamingChunkSeries {
-                labels: Labels::from_raw_stringlabels_bytes(streaming.labels.stringlabels_bytes()),
+                labels,
                 sources: streaming.sources,
                 context: Arc::clone(&context),
                 already_created: std::sync::atomic::AtomicBool::new(false),

@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use std::hash::{BuildHasher, Hasher};
 
 use crate::compat::{
+    are_label_adapters_sorted_by_name, are_label_pairs_sorted_by_name,
     from_label_adapters_to_labels_with_copy, from_label_pairs_to_labels, hash_label_adapters,
     hash_label_pairs, prom_labels_eq_adapters, prom_labels_eq_pairs, LabelAdapter, PromLabels,
     SharedPromLabels,
@@ -972,14 +973,20 @@ impl SeriesLabelsDeduplicator {
         new_labels: PromLabels,
         tracker: &MemoryConsumptionTracker,
     ) -> Result<(SharedPromLabels, u64), LimitError> {
-        let fingerprint = self.compute_hash(&new_labels);
-        self.deduplicate_with_lookup(
-            fingerprint,
+        let lookup_key = self.compute_hash(&new_labels);
+        let (shared, _) = self.deduplicate_with_lookup(
+            lookup_key,
             new_labels,
             |existing, cand| existing == cand,
             |cand| cand,
             tracker,
-        )
+        )?;
+        let canonical = if self.custom_hash_func.is_some() {
+            shared.hash()
+        } else {
+            lookup_key
+        };
+        Ok((shared, canonical))
     }
 
     pub fn deduplicate_label_pairs_shared(
@@ -987,7 +994,7 @@ impl SeriesLabelsDeduplicator {
         pairs: &[cortexpb::LabelPair],
         tracker: &MemoryConsumptionTracker,
     ) -> Result<(SharedPromLabels, u64), LimitError> {
-        if self.custom_hash_func.is_some() {
+        if self.custom_hash_func.is_some() || !are_label_pairs_sorted_by_name(pairs) {
             return self.deduplicate_shared(from_label_pairs_to_labels(pairs), tracker);
         }
         let fingerprint = hash_label_pairs(pairs);
@@ -1005,7 +1012,7 @@ impl SeriesLabelsDeduplicator {
         adapters: &[LabelAdapter],
         tracker: &MemoryConsumptionTracker,
     ) -> Result<(SharedPromLabels, u64), LimitError> {
-        if self.custom_hash_func.is_some() {
+        if self.custom_hash_func.is_some() || !are_label_adapters_sorted_by_name(adapters) {
             return self
                 .deduplicate_shared(from_label_adapters_to_labels_with_copy(adapters), tracker);
         }
@@ -1310,6 +1317,8 @@ impl SeriesChunksStreamReader {
     pub fn abort(&mut self) {
         let _ = self.local_cancel_tx.send(true);
         self.free_buffer();
+        self.series_batch.clear();
+        self.series_batch_offset = 0;
         self.series_message_rx = None;
         self.error_rx = None;
         if let Some(mut c) = self.client.take() {
@@ -1324,8 +1333,6 @@ impl SeriesChunksStreamReader {
     pub fn free_buffer(&mut self) {
         if self.has_buffered_message {
             self.has_buffered_message = false;
-            self.series_batch.clear();
-            self.series_batch_offset = 0;
             let size = std::mem::take(&mut self.last_message_size);
             self.memory_tracker.decrease_memory_consumption(size);
         }
@@ -1702,15 +1709,137 @@ mod dedup_shared_tests {
 
         let p1 = vec![cortexpb::LabelPair::from_strs("__name__", "m1")];
         let p2 = vec![cortexpb::LabelPair::from_strs("__name__", "m2")];
-        let (a1, _) = dedup.deduplicate_label_pairs_shared(&p1, &tracker).unwrap();
-        let (b1, _) = dedup.deduplicate_label_pairs_shared(&p2, &tracker).unwrap();
-        let (a2, _) = dedup.deduplicate_label_pairs_shared(&p1, &tracker).unwrap();
-        let (b2, _) = dedup.deduplicate_label_pairs_shared(&p2, &tracker).unwrap();
+        let (a1, h_a1) = dedup.deduplicate_label_pairs_shared(&p1, &tracker).unwrap();
+        let (b1, h_b1) = dedup.deduplicate_label_pairs_shared(&p2, &tracker).unwrap();
+        let (a2, h_a2) = dedup.deduplicate_label_pairs_shared(&p1, &tracker).unwrap();
+        let (b2, h_b2) = dedup.deduplicate_label_pairs_shared(&p2, &tracker).unwrap();
         assert!(SharedPromLabels::ptr_eq(&a1, &a2));
         assert!(SharedPromLabels::ptr_eq(&b1, &b2));
         assert!(!SharedPromLabels::ptr_eq(&a1, &b1));
         assert_eq!(dedup.conflict_bucket_len(42), 1);
         assert_eq!(dedup.series_count(), 2);
+        // Returned limiter fingerprint must be the canonical label hash, not the colliding custom key.
+        assert_eq!(h_a1, a1.hash());
+        assert_eq!(h_a2, a1.hash());
+        assert_eq!(h_b1, b1.hash());
+        assert_eq!(h_b2, b1.hash());
+        assert_ne!(h_a1, h_b1);
+    }
+
+    #[test]
+    fn deduplicate_label_pairs_canonicalizes_unsorted_wire_order() {
+        let metrics = SeriesDeduplicatorMetrics::new(None);
+        let dedup = SeriesLabelsDeduplicator::new(metrics);
+        let tracker = MemoryConsumptionTracker::unlimited();
+
+        let sorted = vec![
+            cortexpb::LabelPair::from_strs("__name__", "up"),
+            cortexpb::LabelPair::from_strs("job", "api"),
+        ];
+        let reversed = vec![
+            cortexpb::LabelPair::from_strs("job", "api"),
+            cortexpb::LabelPair::from_strs("__name__", "up"),
+        ];
+        let (s1, h1) = dedup.deduplicate_label_pairs_shared(&sorted, &tracker).unwrap();
+        let (s2, h2) = dedup.deduplicate_label_pairs_shared(&reversed, &tracker).unwrap();
+        assert!(SharedPromLabels::ptr_eq(&s1, &s2));
+        assert_eq!(h1, h2);
+        assert_eq!(dedup.series_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn free_buffer_preserves_unread_series_in_multi_series_message_and_moves_chunks() {
+        struct MockClient {
+            msgs: std::collections::VecDeque<ingesterpb::QueryStreamResponse>,
+        }
+        #[tonic::async_trait]
+        impl QueryStreamClient for MockClient {
+            async fn recv(&mut self) -> Result<Option<ingesterpb::QueryStreamResponse>, StreamError> {
+                Ok(self.msgs.pop_front())
+            }
+            fn close_send(&mut self) {}
+        }
+
+        let make_chunk = |b: u8| ingesterpb::Chunk {
+            start_timestamp_ms: 1000,
+            end_timestamp_ms: 2000,
+            encoding: 1,
+            data: bytes::Bytes::from(vec![b; 16]),
+        };
+        let chunks0 = vec![make_chunk(0xAA)];
+        let chunks1 = vec![make_chunk(0xBB)];
+        let chunks2 = vec![make_chunk(0xCC)];
+        let ptr0 = chunks0.as_ptr();
+        let ptr1 = chunks1.as_ptr();
+        let ptr2 = chunks2.as_ptr();
+
+        let msg1 = ingesterpb::QueryStreamResponse {
+            streaming_series_chunks: vec![
+                ingesterpb::QueryStreamSeriesChunks {
+                    series_index: 0,
+                    chunks: chunks0,
+                },
+                ingesterpb::QueryStreamSeriesChunks {
+                    series_index: 1,
+                    chunks: chunks1,
+                },
+            ],
+            ..Default::default()
+        };
+        let msg1_size = msg1.encoded_len() as u64;
+        let msg2 = ingesterpb::QueryStreamResponse {
+            streaming_series_chunks: vec![ingesterpb::QueryStreamSeriesChunks {
+                series_index: 2,
+                chunks: chunks2,
+            }],
+            ..Default::default()
+        };
+        let msg2_size = msg2.encoded_len() as u64;
+
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let tracker = Arc::new(MemoryConsumptionTracker::new_with_details(
+            1_000_000, None, "test", None,
+        ));
+        let limiter = Arc::new(QueryLimiter::new(0, 0, 0, 0));
+        let mut reader = SeriesChunksStreamReader::new(
+            cancel_rx,
+            Box::new(MockClient {
+                msgs: std::collections::VecDeque::from([msg1, msg2]),
+            }),
+            "ingester-0",
+            3,
+            limiter,
+            Arc::clone(&tracker),
+            Arc::new(|| {}),
+        );
+        reader.start_buffering();
+
+        // Read series 0 from msg1 (2-series batch).
+        let got0 = reader.get_chunks(0).await.expect("series 0");
+        assert_eq!(got0.as_ptr(), ptr0, "chunks Vec must be moved without cloning");
+        assert_eq!(got0[0].data.as_ref(), &[0xAA; 16]);
+        assert_eq!(tracker.current_estimated_memory_consumption_bytes(), msg1_size);
+
+        // Free buffer between series 0 and series 1 (and call idempotently twice).
+        reader.free_buffer();
+        assert_eq!(tracker.current_estimated_memory_consumption_bytes(), 0);
+        reader.free_buffer();
+        assert_eq!(tracker.current_estimated_memory_consumption_bytes(), 0);
+
+        // Unread series 1 from msg1 must still be delivered without reading msg2!
+        let got1 = reader.get_chunks(1).await.expect("series 1 after free_buffer");
+        assert_eq!(got1.as_ptr(), ptr1, "chunks Vec must be moved without cloning");
+        assert_eq!(got1[0].data.as_ref(), &[0xBB; 16]);
+        assert_eq!(tracker.current_estimated_memory_consumption_bytes(), 0);
+
+        // Series 2 advances to msg2 and charges msg2_size.
+        let got2 = reader.get_chunks(2).await.expect("series 2 from msg2");
+        assert_eq!(got2.as_ptr(), ptr2, "chunks Vec must be moved without cloning");
+        assert_eq!(got2[0].data.as_ref(), &[0xCC; 16]);
+        assert_eq!(tracker.current_estimated_memory_consumption_bytes(), msg2_size);
+
+        reader.free_buffer();
+        assert_eq!(tracker.current_estimated_memory_consumption_bytes(), 0);
     }
 
     #[test]

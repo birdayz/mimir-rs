@@ -342,6 +342,7 @@ impl NonOverlappingIterator {
             let iter = chunk.data.new_iterator(self.reuse_iter.take());
             if let Some(err) = iter.err() {
                 self.err = Some(err.to_string());
+                self.reuse_iter = None;
                 self.cur_iter = None;
                 self.cur_type = ValueType::None;
                 return false;
@@ -350,6 +351,7 @@ impl NonOverlappingIterator {
             self.cur_iter = Some(iter);
             return true;
         }
+        self.reuse_iter = None;
         self.cur_iter = None;
         self.cur_type = ValueType::None;
         false
