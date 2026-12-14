@@ -616,7 +616,9 @@ fn evaluate_classic(
         mimir_querier::query_context::query_cancellation(&request.propagation),
         q.cancel_token(),
     );
-    let mut res = block_on(with_query_context(async { q.exec() }));
+    let (mut res, q) = block_on(with_query_context(mimir_querier::query_context::run_blocking(
+        move || (q.exec(), q),
+    )));
     mimir_querier::stats_renderer::stats_renderer(
         &mimir_querier::stats::StatsContext::from_option(
             mimir_querier::query_context::query_stats(&request.propagation),
@@ -675,13 +677,12 @@ fn evaluate_streaming_with_fallback(
         opts.use_start_timestamps,
         Vec::new(),
     );
-    let query_context: mimir_streamingpromql::planning::QueryContext = Arc::new(
-        mimir_querier::query_context::TenantQueryContext::new(
-            tenant,
-            &request.propagation,
-            mimir_querier::query_context::query_stats(&request.propagation),
-        ),
-    );
+    let tenant_context = Arc::new(mimir_querier::query_context::TenantQueryContext::new(
+        tenant,
+        &request.propagation,
+        mimir_querier::query_context::query_stats(&request.propagation),
+    ));
+    let query_context: mimir_streamingpromql::planning::QueryContext = tenant_context.clone();
     let built = if range {
         module.streaming_engine.new_range_query_with_context_typed(
             storage,
@@ -729,8 +730,11 @@ fn evaluate_streaming_with_fallback(
             flag,
         )
     });
-    let res = block_on(with_query_context(async { q.exec() }));
+    let (res, mut q) = block_on(with_query_context(mimir_querier::query_context::run_blocking(
+        move || (q.exec(), q),
+    )));
     q.close();
+    tenant_context.flush_stats();
     if module.fallback {
         if let Some(reason) = res.not_supported_reason() {
             record_fallback(module, reason);

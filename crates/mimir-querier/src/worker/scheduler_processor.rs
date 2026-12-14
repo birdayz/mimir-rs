@@ -74,8 +74,8 @@ pub fn stats_to_proto(stats: Option<Arc<SafeStats>>) -> Option<statspb::SafeStat
             .into_iter()
             .map(|matcher| statspb::LabelMatcher {
                 r#type: matcher.matcher_type as i64,
-                name: matcher.name.to_string(),
-                value: matcher.value.to_string(),
+                name: matcher.name,
+                value: matcher.value,
             })
             .collect(),
         min_t: cardinality.min_t,

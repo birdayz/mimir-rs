@@ -223,6 +223,10 @@ impl MaterializeContext {
             self.matchers(matchers)?,
             Arc::clone(&self.memory_tracker),
         );
+        selector.query_stats = self
+            .query_context
+            .as_ref()
+            .and_then(|ctx| ctx.query_stats());
         selector.timestamp = timestamp_ms;
         selector.offset_ms = offset.0 / 1_000_000;
         selector.range_ms = range_ms;

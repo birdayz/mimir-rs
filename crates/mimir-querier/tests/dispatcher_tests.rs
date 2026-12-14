@@ -1444,3 +1444,50 @@ load 10s
         "a query cancelled mid-drain must not report success: {messages:#?}"
     );
 }
+
+#[test]
+fn test_dispatcher_selector_stats_reach_worker_stats() {
+    let storage = mimir_streamingpromql::test_engine::load(
+        r#"
+load 10s
+  my_series{idx="0"} 0+1x10
+  my_series{idx="1"} 1+2x10
+"#,
+    )
+    .expect("storage");
+    let queryable: Arc<dyn mimir_storage::lazyquery::Queryable> =
+        Arc::new(MemoryStorageQueryable { storage });
+    let (engine, planner, _) = test_engine();
+    let req = query_request(
+        &planner,
+        "my_series",
+        QueryTimeRange::new_instant(0),
+        false,
+        true,
+        1,
+        &[&[]],
+    );
+    let (registry, request_metrics, server_metrics) = new_metrics();
+    let stream = Arc::new(MockStream::new(registry));
+    let dispatcher = Dispatcher::new(
+        Some(Arc::new(engine)),
+        Some(queryable),
+        request_metrics,
+        server_metrics,
+        Arc::new(NoopExtractor),
+        Arc::new(NopLogger),
+    );
+    let stats = Arc::new(SafeStats::default());
+    dispatcher.handle_protobuf(&stats_context(Arc::clone(&stats)), Some(&req), None, stream);
+
+    assert!(stats.load_physical_samples_read() > 0, "physical samples read");
+    let seen = stats
+        .load_seen_selector_cardinalities()
+        .expect("the selector's cardinality must reach the worker stats");
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].series_count, 2);
+    assert!(seen[0]
+        .matchers
+        .iter()
+        .any(|matcher| matcher.name == "__name__" && matcher.value == "my_series"));
+}

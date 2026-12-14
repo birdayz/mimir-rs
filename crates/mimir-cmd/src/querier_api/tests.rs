@@ -2286,6 +2286,14 @@ async fn worker_query_stats_reach_storage_and_renderer_on_both_engines() {
         .await;
         assert_eq!(response.code, 200, "{engine}: {}", String::from_utf8_lossy(&response.body));
         assert_query_stats(&stats, engine);
+        if engine == "mimir" {
+            assert!(stats.load_physical_samples_read() > 0, "physical samples read");
+            let seen = stats
+                .load_seen_selector_cardinalities()
+                .expect("selector cardinality must reach the worker stats");
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].series_count, 2);
+        }
     }
 }
 

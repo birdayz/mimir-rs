@@ -20,11 +20,30 @@ pub const REJECT_REASONS: [&str; 5] = [
     REJECT_REASON_MAX_ESTIMATED_QUERY_MEMORY_CONSUMPTION,
 ];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LabelMatcher {
     pub matcher_type: i32,
-    pub name: &'static str,
-    pub value: &'static str,
+    pub name: String,
+    pub value: String,
+}
+
+impl From<&mimir_proto::statspb::SelectorCardinality> for SelectorCardinality {
+    fn from(cardinality: &mimir_proto::statspb::SelectorCardinality) -> Self {
+        Self {
+            matchers: cardinality
+                .matchers
+                .iter()
+                .map(|matcher| LabelMatcher {
+                    matcher_type: matcher.r#type as i32,
+                    name: matcher.name.clone(),
+                    value: matcher.value.clone(),
+                })
+                .collect(),
+            min_t: cardinality.min_t,
+            max_t: cardinality.max_t,
+            series_count: cardinality.series_count,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

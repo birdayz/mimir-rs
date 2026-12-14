@@ -210,3 +210,161 @@ fn federation_workers_propagate_error_classification_to_caller() {
         .expect("classification from a worker thread must reach the calling thread");
     assert_eq!(classification.status, 422);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn federation_fan_out_off_the_runtime_thread_lets_spawned_producers_run() {
+    let counters = Arc::new(Counters::default());
+    let tracker = Arc::new(MemoryConsumptionTracker::unlimited());
+    let upstream = Arc::new(MemoryTrackingQueryable::new(
+        Arc::new(ProbeQueryable {
+            counters: Arc::clone(&counters),
+        }),
+        None,
+    ));
+    let federated = FederatedMergeQueryable::new(upstream, "__tenant_id__", 0).with_max_concurrency(16);
+    let queryable = Arc::new(ErrorTranslateQueryable::new(Arc::new(federated)));
+
+    let selecting = with_memory_tracker(
+        Arc::clone(&tracker),
+        with_new_series_labels_deduplicator(
+            SeriesDeduplicatorMetrics::new(None),
+            mimir_querier::query_context::run_blocking(move || {
+                let querier = queryable.querier(0, 10_000).unwrap();
+                let mut set = querier.select(&ctx_with_tenant("t1|t2|t3|t4"), true, None, &[]);
+                let mut count = 0;
+                while set.next() {
+                    count += 1;
+                }
+                (count, set.err())
+            }),
+        ),
+    );
+    let (series_count, error) = tokio::time::timeout(Duration::from_secs(30), selecting)
+        .await
+        .expect("producers spawned on the current-thread runtime must keep running");
+
+    assert_eq!(error, None);
+    assert_eq!(series_count, 4);
+    assert_eq!(counters.spawned_done.load(Ordering::SeqCst), 4);
+}
+
+struct CountingQueryable {
+    series_per_tenant: usize,
+    pulled: Arc<AtomicUsize>,
+}
+
+struct CountingQuerier {
+    series_per_tenant: usize,
+    pulled: Arc<AtomicUsize>,
+}
+
+struct CountingSet {
+    remaining: std::ops::Range<usize>,
+    pulled: Arc<AtomicUsize>,
+    current: Option<Arc<dyn Series>>,
+}
+
+impl SeriesSet for CountingSet {
+    fn next(&mut self) -> bool {
+        let Some(index) = self.remaining.next() else {
+            self.current = None;
+            return false;
+        };
+        self.pulled.fetch_add(1, Ordering::SeqCst);
+        let labels = Labels::from_pairs([("__name__", "up"), ("i", format!("{index:03}").as_str())]);
+        self.current = Some(Arc::new(new_concrete_series(
+            labels,
+            vec![SamplePair::new(1000, 1.0)],
+            Vec::new(),
+        )));
+        true
+    }
+
+    fn at(&mut self) -> Option<Arc<dyn Series>> {
+        self.current.clone()
+    }
+
+    fn err(&self) -> Option<String> {
+        None
+    }
+
+    fn warnings(&self) -> Annotations {
+        Annotations::new()
+    }
+}
+
+impl Queryable for CountingQueryable {
+    fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+        Ok(Box::new(CountingQuerier {
+            series_per_tenant: self.series_per_tenant,
+            pulled: Arc::clone(&self.pulled),
+        }))
+    }
+}
+
+impl Querier for CountingQuerier {
+    fn select(
+        &self,
+        _ctx: &Context,
+        _sort_series: bool,
+        _hints: Option<&SelectHints>,
+        _matchers: &[TsdbMatcher],
+    ) -> Box<dyn SeriesSet> {
+        Box::new(CountingSet {
+            remaining: 0..self.series_per_tenant,
+            pulled: Arc::clone(&self.pulled),
+            current: None,
+        })
+    }
+
+    fn label_values(
+        &self,
+        _ctx: &Context,
+        _name: &str,
+        _hints: Option<&LabelHints>,
+        _matchers: &[TsdbMatcher],
+    ) -> Result<(Vec<String>, Annotations), String> {
+        Ok((Vec::new(), Annotations::new()))
+    }
+
+    fn label_names(
+        &self,
+        _ctx: &Context,
+        _hints: Option<&LabelHints>,
+        _matchers: &[TsdbMatcher],
+    ) -> Result<(Vec<String>, Annotations), String> {
+        Ok((Vec::new(), Annotations::new()))
+    }
+
+    fn close(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn federation_merges_tenant_series_lazily_instead_of_draining_every_tenant() {
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let upstream = Arc::new(CountingQueryable {
+        series_per_tenant: 50,
+        pulled: Arc::clone(&pulled),
+    });
+    let federated = FederatedMergeQueryable::new(upstream, "__tenant_id__", 0).with_max_concurrency(4);
+    let querier = federated.querier(0, 10_000).unwrap();
+
+    let mut set = querier.select(&ctx_with_tenant("t1|t2|t3|t4"), true, None, &[]);
+    assert!(set.next());
+    let pulled_for_first_series = pulled.load(Ordering::SeqCst);
+    assert!(
+        pulled_for_first_series <= 4 + 1,
+        "federation retained {pulled_for_first_series} series before the first one was consumed"
+    );
+
+    let mut labels = vec![set.at().unwrap().labels()];
+    while set.next() {
+        labels.push(set.at().unwrap().labels());
+    }
+    assert_eq!(set.err(), None);
+    assert_eq!(labels.len(), 200);
+    assert!(labels.windows(2).all(|pair| pair[0] <= pair[1]));
+    assert_eq!(pulled.load(Ordering::SeqCst), 200);
+}

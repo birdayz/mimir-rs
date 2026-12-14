@@ -26,6 +26,33 @@ pub fn query_cancellation(ctx: &mimir_common::propagation::Context) -> Option<St
         .cloned()
 }
 
+/// Runs synchronous query work on a blocking-pool thread while the awaiting runtime thread keeps
+/// polling, so tasks the work spawns and then waits on (series producers, streams) can make
+/// progress even on a current-thread runtime. The query's task-local context and the last error
+/// classification travel with the work.
+pub async fn run_blocking<R, F>(work: F) -> R
+where
+    R: Send + 'static,
+    F: FnOnce() -> R + Send + 'static,
+{
+    let context = mimir_proto::client::streaming::QueryContextSnapshot::capture();
+    let joined = tokio::task::spawn_blocking(move || {
+        let result = context.sync_scope(work);
+        (result, crate::error_translate_queryable::take_last_error_classification())
+    })
+    .await;
+    match joined {
+        Ok((result, classification)) => {
+            crate::error_translate_queryable::restore_last_error_classification(classification);
+            result
+        }
+        Err(err) => match err.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(err) => panic!("query worker was cancelled: {err}"),
+        },
+    }
+}
+
 pub const QUERY_STATS_CONTEXT_KEY: &str = "querier.stats";
 
 struct QueryStatsKey;
@@ -42,10 +69,22 @@ pub fn query_stats(ctx: &mimir_common::propagation::Context) -> Option<Arc<SafeS
         .cloned()
 }
 
+/// Operator-side counters already folded into the worker's stats.
+#[derive(Default)]
+struct FlushedOperatorStats {
+    equivalent_samples_read: u64,
+    physical_samples_read: u64,
+    split_range_vectors: u32,
+    seen_selector_cardinalities: usize,
+    estimated_selector_cardinalities: usize,
+}
+
 pub struct TenantQueryContext {
     org_id: String,
     label_policy_hash: String,
     stats: Option<Arc<SafeStats>>,
+    operator_stats: Option<mimir_proto::statspb::SafeStats>,
+    flushed: std::sync::Mutex<FlushedOperatorStats>,
 }
 
 impl TenantQueryContext {
@@ -57,11 +96,53 @@ impl TenantQueryContext {
         let label_policy_hash = crate::labelaccess::extract_label_matchers_propagation(propagation)
             .map(|policies| if policies.is_empty() { String::new() } else { policies.hash() })
             .unwrap_or_default();
+        let operator_stats = stats
+            .as_ref()
+            .map(|_| mimir_proto::statspb::SafeStats::new());
         Self {
             org_id: org_id.into(),
             label_policy_hash,
             stats,
+            operator_stats,
+            flushed: std::sync::Mutex::new(FlushedOperatorStats::default()),
         }
+    }
+
+    /// Go's selectors write into `stats.FromContext(ctx)` directly; the operators here write into
+    /// their own sink, which this folds into the worker's stats. Only the growth since the last
+    /// call is added, so it can be called any number of times.
+    pub fn flush_stats(&self) {
+        let (Some(worker), Some(operators)) = (&self.stats, &self.operator_stats) else {
+            return;
+        };
+        let operators = operators.snapshot();
+        let mut flushed = self.flushed.lock().unwrap_or_else(|e| e.into_inner());
+        worker.add_equivalent_samples_read(
+            operators.equivalent_samples_read - flushed.equivalent_samples_read,
+        );
+        worker.add_physical_samples_read(
+            operators.physical_samples_read - flushed.physical_samples_read,
+        );
+        worker.add_split_range_vectors(
+            operators.split_range_vectors - flushed.split_range_vectors,
+        );
+        for cardinality in &operators.seen_selector_cardinalities
+            [flushed.seen_selector_cardinalities..]
+        {
+            worker.add_seen_selector_cardinality(cardinality.into());
+        }
+        for cardinality in &operators.estimated_selector_cardinalities
+            [flushed.estimated_selector_cardinalities..]
+        {
+            worker.add_estimated_selector_cardinality(cardinality.into());
+        }
+        *flushed = FlushedOperatorStats {
+            equivalent_samples_read: operators.equivalent_samples_read,
+            physical_samples_read: operators.physical_samples_read,
+            split_range_vectors: operators.split_range_vectors,
+            seen_selector_cardinalities: operators.seen_selector_cardinalities.len(),
+            estimated_selector_cardinalities: operators.estimated_selector_cardinalities.len(),
+        };
     }
 
     /// Go `labelaccess.getPolicyHash` on a querier: the hash of the request's label policies.
@@ -85,9 +166,7 @@ impl QueryContextValue for TenantQueryContext {
         Some(&self.org_id)
     }
 
-    fn add_split_range_vectors(&self, count: u32) {
-        if let Some(stats) = &self.stats {
-            stats.add_split_range_vectors(count);
-        }
+    fn query_stats(&self) -> Option<mimir_proto::statspb::SafeStats> {
+        self.operator_stats.clone()
     }
 }

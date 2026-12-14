@@ -1076,7 +1076,7 @@ impl Dispatcher {
             }),
         );
         query_context.sync_scope(|| {
-        let context = match materialize_context(
+        let (context, tenant_context) = match materialize_context(
             engine,
             self.queryable.clone(),
             ctx.org_id().map(str::to_string),
@@ -1147,6 +1147,7 @@ impl Dispatcher {
             instant_vector_batches: HashMap::with_capacity(instant_vector_node_count),
             original_expression: params.original_expression,
             stats: ctx.stats(),
+            tenant_context: tenant_context.clone(),
             node_indices_by_request: req.nodes.iter().map(|node| node.node_index).collect(),
         };
         if let Err(err) = evaluate_requests(&mut evaluator, &mut observer, cancel) {
@@ -1155,6 +1156,11 @@ impl Dispatcher {
             } else {
                 observer.writer.write_error(APIErrorType::Exec, &err);
             }
+        }
+        drop(observer);
+        drop(evaluator);
+        if let Some(tenant_context) = &tenant_context {
+            tenant_context.flush_stats();
         }
         });
     }
@@ -1188,18 +1194,21 @@ fn materialize_context(
     params: &mimir_streamingpromql::planning::QueryParameters,
     memory_tracker: Arc<mimir_streamingpromql::MemoryConsumptionTracker>,
     stats: Option<Arc<SafeStats>>,
-) -> Result<MaterializeContext, Error> {
+) -> Result<(MaterializeContext, Option<Arc<crate::query_context::TenantQueryContext>>), Error> {
     let propagated = match &stats {
         Some(stats) => crate::query_context::with_query_stats(&propagated, Arc::clone(stats)),
         None => propagated,
     };
-    let query_context = tenant_id.as_ref().map(|tenant_id| {
+    let tenant_context = tenant_id.as_ref().map(|tenant_id| {
         Arc::new(crate::query_context::TenantQueryContext::new(
             tenant_id.clone(),
             &propagated,
             stats,
-        )) as mimir_streamingpromql::planning::QueryContext
+        ))
     });
+    let query_context = tenant_context
+        .clone()
+        .map(|ctx| ctx as mimir_streamingpromql::planning::QueryContext);
     let storage: Arc<dyn mimir_streamingpromql::operators::selectors::Storage> = match queryable {
         Some(queryable) => Arc::new(QueryableStorage::new(queryable, tenant_id, propagated)),
         None => {
@@ -1208,14 +1217,15 @@ fn materialize_context(
             ));
         }
     };
-    Ok(MaterializeContext::new(
+    let context = MaterializeContext::new(
         storage,
         params.clone(),
         memory_tracker,
         engine.options().eager_load_selectors,
     )
     .with_custom_materializer(engine.custom_materializer())
-    .with_query_context(query_context))
+    .with_query_context(query_context);
+    Ok((context, tenant_context))
 }
 
 struct EvaluationObserverAdapter<'a> {
@@ -1229,6 +1239,7 @@ struct EvaluationObserverAdapter<'a> {
     instant_vector_batches: HashMap<usize, InstantVectorBatch>,
     original_expression: String,
     stats: Option<Arc<SafeStats>>,
+    tenant_context: Option<Arc<crate::query_context::TenantQueryContext>>,
     node_indices_by_request: Vec<i64>,
 }
 
@@ -1276,6 +1287,9 @@ impl EvaluationObserverAdapter<'_> {
         let Some(stats) = &self.stats else {
             return statspb::Stats::default();
         };
+        if let Some(tenant_context) = &self.tenant_context {
+            tenant_context.flush_stats();
+        }
         let elapsed = (self.time_now)()
             .duration_since(self.start_time)
             .unwrap_or_default();
