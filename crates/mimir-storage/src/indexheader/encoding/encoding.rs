@@ -223,9 +223,137 @@ impl Decbuf {
 
     /// Reads varint-prefixed bytes into an owned string.
     pub fn uvarint_str(&mut self) -> String {
-        match self.uvarint_bytes() {
-            Some(b) => String::from_utf8_lossy(&b).into_owned(),
-            None => String::new(),
+        let mut out = String::new();
+        self.append_uvarint_str(&mut out);
+        out
+    }
+
+    /// Appends a varint-prefixed UTF-8 string directly into `out`, avoiding intermediate `Vec<u8>`
+    /// allocations and virtual dispatch when the bytes are already buffered.
+    #[inline]
+    pub fn append_uvarint_str(&mut self, out: &mut String) {
+        if let Some(r) = self.reader_mut_checked() {
+            let buf = r.buffered_slice();
+            if !buf.is_empty() {
+                let b0 = buf[0];
+                let (l, n) = if b0 < 0x80 {
+                    (b0 as usize, 1usize)
+                } else {
+                    let (x, n) = decode_uvarint(buf);
+                    if n > 0 && x <= usize::MAX as u64 {
+                        (x as usize, n as usize)
+                    } else {
+                        (0, 0)
+                    }
+                };
+                if n > 0 {
+                    if let Some(end) = n.checked_add(l) {
+                        if end <= buf.len() {
+                            append_utf8_lossy(&buf[n..end], out);
+                            r.consume_buffered(end);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        self.append_uvarint_str_slow(out);
+    }
+
+    fn append_uvarint_str_slow(&mut self, out: &mut String) {
+        let l = self.uvarint64();
+        if self.err.is_some() {
+            return;
+        }
+        let Some(r) = self.reader_mut_checked() else {
+            return;
+        };
+        if l > r.size() as u64 {
+            match r.read(l as usize) {
+                Ok(b) => append_utf8_lossy(&b, out),
+                Err(e) => self.set_err(e),
+            }
+        } else {
+            let b = match r.peek(l as usize) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.set_err(e);
+                    return;
+                }
+            };
+            if b.len() != l as usize {
+                self.set_err(EncodingError::InvalidSize);
+                return;
+            }
+            append_utf8_lossy(b, out);
+            if let Err(e) = r.skip(l as usize) {
+                self.set_err(e);
+            }
+        }
+    }
+
+    /// Skips `skip_count` varint-prefixed byte entries and appends the following string to `out`,
+    /// scanning directly over the reader's buffered slice to avoid per-entry virtual dispatch.
+    pub fn skip_and_append_uvarint_str(&mut self, mut skip_count: u32, out: &mut String) {
+        while self.err.is_none() {
+            let Some(r) = self.reader_mut_checked() else {
+                return;
+            };
+            let buf = r.buffered_slice();
+            let mut pos = 0usize;
+            while skip_count > 0 && pos < buf.len() {
+                let b0 = buf[pos];
+                let (l, n) = if b0 < 0x80 {
+                    (b0 as usize, 1usize)
+                } else {
+                    let (x, n) = decode_uvarint(&buf[pos..]);
+                    if n > 0 && x <= usize::MAX as u64 {
+                        (x as usize, n as usize)
+                    } else {
+                        break;
+                    }
+                };
+                let Some(next) = pos.checked_add(n).and_then(|v| v.checked_add(l)) else {
+                    break;
+                };
+                if next > buf.len() {
+                    break;
+                }
+                pos = next;
+                skip_count -= 1;
+            }
+            if skip_count == 0 && pos < buf.len() {
+                let b0 = buf[pos];
+                let (l, n) = if b0 < 0x80 {
+                    (b0 as usize, 1usize)
+                } else {
+                    let (x, n) = decode_uvarint(&buf[pos..]);
+                    if n > 0 && x <= usize::MAX as u64 {
+                        (x as usize, n as usize)
+                    } else {
+                        (0, 0)
+                    }
+                };
+                if n > 0 {
+                    if let Some(end) = pos.checked_add(n).and_then(|v| v.checked_add(l)) {
+                        if end <= buf.len() {
+                            append_utf8_lossy(&buf[pos + n..end], out);
+                            r.consume_buffered(end);
+                            return;
+                        }
+                    }
+                }
+            }
+            if pos > 0 {
+                r.consume_buffered(pos);
+            }
+            if skip_count > 0 {
+                self.skip_uvarint_bytes();
+                skip_count -= 1;
+            } else {
+                self.append_uvarint_str_slow(out);
+                return;
+            }
         }
     }
 
@@ -426,6 +554,14 @@ impl std::fmt::Debug for Decbuf {
             .field("len", &self.len())
             .field("err", &self.err)
             .finish()
+    }
+}
+
+#[inline]
+fn append_utf8_lossy(bytes: &[u8], out: &mut String) {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => out.push_str(s),
+        Err(_) => out.push_str(&String::from_utf8_lossy(bytes)),
     }
 }
 

@@ -52,6 +52,25 @@ enum SymbolLookup<'a> {
     Binary(&'a [u32]),
 }
 
+struct PackedSymbols {
+    data: String,
+    bounds: Vec<usize>,
+}
+
+impl PackedSymbols {
+    fn empty() -> Self {
+        Self {
+            data: String::new(),
+            bounds: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, idx: usize) -> &str {
+        &self.data[self.bounds[idx]..self.bounds[idx + 1]]
+    }
+}
+
 /// Removes the leader's promise from the block and wakes waiters even if the leader unwinds.
 struct PromiseLeaderGuard<'a> {
     block: &'a BucketBlock,
@@ -351,7 +370,7 @@ impl BucketIndexReader {
             all_metas.push(metas);
         }
         let offsets = Self::sorted_unique_offsets(&sym_pairs);
-        let Some(resolved) = self.resolve_symbols(&offsets)? else {
+        let Some(resolved) = self.resolve_symbols_packed(&offsets)? else {
             return ids.iter().map(|id| per_series(*id)).collect();
         };
         let dense = Self::dense_symbol_index(&offsets);
@@ -383,6 +402,7 @@ impl BucketIndexReader {
         &self,
         ids: &[SeriesRef],
         entries: &HashMap<SeriesRef, Vec<u8>>,
+        block_idx: u32,
         min_time: i64,
         max_time: i64,
         shard: Option<&mimir_storage::sharding::ShardSelector>,
@@ -390,17 +410,16 @@ impl BucketIndexReader {
         matchers: &[LabelMatcher],
         pending: &[LabelMatcher],
         local_stats: &mut QueryStats,
-    ) -> Result<Vec<(Labels, Vec<crate::series_refs::seriesChunkRef>)>, String> {
+    ) -> Result<Vec<(Labels, Vec<crate::bucket::CompactChunkRef>)>, String> {
         struct Slot {
             id: SeriesRef,
-            refs: Vec<crate::series_refs::seriesChunkRef>,
+            refs: Vec<crate::bucket::CompactChunkRef>,
             sym_start: usize,
             sym_end: usize,
             labels: Option<Labels>,
             keep: bool,
         }
 
-        let block_id = self.block.meta.ulid;
         let from_entries =
             self.block.has_index_header && ids.iter().all(|id| entries.contains_key(id));
         let mut slots: Vec<Slot> = Vec::with_capacity(ids.len());
@@ -427,11 +446,11 @@ impl BucketIndexReader {
                 metas = series_metas;
             }
             if let Some(prev) = slots.last_mut() {
-                crate::series_refs::clamp_last_chunk_length(&mut prev.refs, &metas);
+                crate::bucket::CompactChunkRef::clamp_last_length(&mut prev.refs, &metas);
             }
-            let refs = crate::series_refs::metas_to_chunk_refs(
+            let refs = crate::bucket::CompactChunkRef::from_metas(
                 &metas,
-                block_id,
+                block_idx,
                 min_time,
                 max_time,
                 local_stats,
@@ -459,9 +478,9 @@ impl BucketIndexReader {
 
         let offsets = Self::sorted_unique_offsets(&sym_pairs);
         let resolved = if offsets.is_empty() {
-            Vec::new()
+            PackedSymbols::empty()
         } else {
-            self.resolve_symbols(&offsets)?
+            self.resolve_symbols_packed(&offsets)?
                 .ok_or_else(|| "symbols reader unavailable".to_string())?
         };
         let dense = Self::dense_symbol_index(&offsets);
@@ -510,27 +529,29 @@ impl BucketIndexReader {
         offsets
     }
 
-    /// Reads every offset (sorted, unique) once through a single forward-only symbols reader.
+    /// Reads every offset (sorted, unique) once through a single forward-only symbols reader
+    /// into a contiguous packed string buffer (zero per-symbol heap allocations).
     /// `None` when the block has no index-header.
-    fn resolve_symbols(&self, offsets: &[u32]) -> Result<Option<Vec<String>>, String> {
+    fn resolve_symbols_packed(&self, offsets: &[u32]) -> Result<Option<PackedSymbols>, String> {
         let Some(reader) = self.symbols_reader()? else {
             return Ok(None);
         };
         let _close = SymbolsReaderGuard(Arc::clone(&reader));
-        let mut resolved = Vec::with_capacity(offsets.len());
-        for &offset in offsets {
-            resolved.push(reader.read(offset).map_err(|e| e.to_string())?);
-        }
-        Ok(Some(resolved))
+        let mut data = String::with_capacity(offsets.len().saturating_mul(16));
+        let mut bounds = Vec::with_capacity(offsets.len() + 1);
+        reader
+            .read_batch(offsets, &mut data, &mut bounds)
+            .map_err(|e| e.to_string())?;
+        Ok(Some(PackedSymbols { data, bounds }))
     }
 
-    /// Flat offset -> index table for small symbol tables; `None` when offsets reach 65536.
+    /// Flat offset -> index table when compact enough to beat binary search without large memset.
     fn dense_symbol_index(offsets: &[u32]) -> Option<Vec<u32>> {
-        let max = *offsets.last()?;
-        if max >= 65_536 {
+        let max = *offsets.last()? as usize;
+        if max >= 65_536 || max > (offsets.len().saturating_mul(8)).max(1024) {
             return None;
         }
-        let mut dense = vec![u32::MAX; max as usize + 1];
+        let mut dense = vec![u32::MAX; max + 1];
         for (idx, &off) in offsets.iter().enumerate() {
             dense[off as usize] = idx as u32;
         }
@@ -540,29 +561,48 @@ impl BucketIndexReader {
     fn labels_from_symbols<'a>(
         sym_pairs: &[(u32, u32)],
         symbols: &SymbolLookup<'_>,
-        resolved: &'a [String],
+        resolved: &'a PackedSymbols,
         scratch: &mut Vec<(&'a str, &'a str)>,
     ) -> Result<Labels, String> {
-        let lookup = |offset: u32| -> Result<&'a str, String> {
-            let idx = match symbols {
-                SymbolLookup::Dense(dense) => dense
-                    .get(offset as usize)
-                    .copied()
-                    .filter(|&idx| idx != u32::MAX)
-                    .map(|idx| idx as usize),
-                SymbolLookup::Binary(offsets) => offsets.binary_search(&offset).ok(),
-            };
-            idx.map(|idx| resolved[idx].as_str())
-                .ok_or_else(|| format!("symbol {offset} was not resolved"))
-        };
         scratch.clear();
         let mut sorted = true;
-        for &(name_offset, value_offset) in sym_pairs {
-            let name = lookup(name_offset)?;
-            if sorted && scratch.last().is_some_and(|prev| prev.0 > name) {
-                sorted = false;
+        match symbols {
+            SymbolLookup::Dense(dense) => {
+                for &(name_offset, value_offset) in sym_pairs {
+                    let ni = dense
+                        .get(name_offset as usize)
+                        .copied()
+                        .filter(|&i| i != u32::MAX)
+                        .ok_or_else(|| format!("symbol {name_offset} was not resolved"))?
+                        as usize;
+                    let vi = dense
+                        .get(value_offset as usize)
+                        .copied()
+                        .filter(|&i| i != u32::MAX)
+                        .ok_or_else(|| format!("symbol {value_offset} was not resolved"))?
+                        as usize;
+                    let name = resolved.get(ni);
+                    if sorted && scratch.last().is_some_and(|prev| prev.0 > name) {
+                        sorted = false;
+                    }
+                    scratch.push((name, resolved.get(vi)));
+                }
             }
-            scratch.push((name, lookup(value_offset)?));
+            SymbolLookup::Binary(offsets) => {
+                for &(name_offset, value_offset) in sym_pairs {
+                    let ni = offsets
+                        .binary_search(&name_offset)
+                        .map_err(|_| format!("symbol {name_offset} was not resolved"))?;
+                    let vi = offsets
+                        .binary_search(&value_offset)
+                        .map_err(|_| format!("symbol {value_offset} was not resolved"))?;
+                    let name = resolved.get(ni);
+                    if sorted && scratch.last().is_some_and(|prev| prev.0 > name) {
+                        sorted = false;
+                    }
+                    scratch.push((name, resolved.get(vi)));
+                }
+            }
         }
         if !sorted {
             scratch.sort_by(|a, b| a.0.cmp(b.0));
@@ -1775,6 +1815,27 @@ impl SymbolsReader for IndexBytesSymbolsReader {
             .lookup_symbol(offset)
             .map(str::to_string)
             .map_err(|e| IndexHeaderError::Other(e.to_string()))
+    }
+
+    fn read_batch(
+        &self,
+        offsets: &[u32],
+        out_data: &mut String,
+        out_bounds: &mut Vec<usize>,
+    ) -> Result<(), IndexHeaderError> {
+        out_data.clear();
+        out_bounds.clear();
+        out_bounds.reserve(offsets.len() + 1);
+        out_bounds.push(0);
+        for &offset in offsets {
+            let sym = self
+                .index
+                .lookup_symbol(offset)
+                .map_err(|e| IndexHeaderError::Other(e.to_string()))?;
+            out_data.push_str(sym);
+            out_bounds.push(out_data.len());
+        }
+        Ok(())
     }
 }
 

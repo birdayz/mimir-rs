@@ -47,6 +47,14 @@ pub trait BufReader: Send {
     /// Bytes that can be read from already-buffered memory.
     fn buffered(&self) -> usize;
 
+    /// Returns currently buffered unread bytes without performing I/O.
+    fn buffered_slice(&self) -> &[u8] {
+        &[]
+    }
+
+    /// Advances the cursor by `n` bytes already present in `buffered_slice()`.
+    fn consume_buffered(&mut self, _n: usize) {}
+
     fn close(&mut self) -> Result<()>;
 
     fn as_any(&self) -> &dyn Any;

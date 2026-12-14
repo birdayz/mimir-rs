@@ -54,25 +54,74 @@ macro_rules! send_timed {
 
 /// 32-byte, heap-free chunk reference spooled between the series and the chunks phase.
 #[derive(Clone, Copy, Debug)]
-struct CompactChunkRef {
-    block_idx: u32,
-    segment_file: u32,
-    seg_file_offset: u32,
-    length: u32,
-    min_time: i64,
-    max_time: i64,
+pub(crate) struct CompactChunkRef {
+    pub(crate) block_idx: u32,
+    pub(crate) segment_file: u32,
+    pub(crate) seg_file_offset: u32,
+    pub(crate) length: u32,
+    pub(crate) min_time: i64,
+    pub(crate) max_time: i64,
 }
 
 impl CompactChunkRef {
-    fn new(block_idx: u32, r: &crate::series_refs::seriesChunkRef) -> Self {
-        Self {
-            block_idx,
-            segment_file: r.segmentFile,
-            seg_file_offset: r.segFileOffset,
-            length: r.length,
-            min_time: r.minTime,
-            max_time: r.maxTime,
+    pub(crate) fn clamp_last_length(
+        prev_refs: &mut [Self],
+        next_metas: &[mimir_tsdb::chunks_block::ChunkMeta],
+    ) {
+        let (Some(last), Some(first)) = (prev_refs.last_mut(), next_metas.first()) else {
+            return;
+        };
+        if last.segment_file != crate::series_refs::chunk_segment_file(first.ref_id) {
+            return;
         }
+        let Some(diff) = crate::series_refs::chunk_offset(first.ref_id)
+            .checked_sub(last.seg_file_offset)
+        else {
+            return;
+        };
+        if diff > 0 && last.length > diff {
+            last.length = diff;
+        }
+    }
+
+    pub(crate) fn from_metas(
+        metas: &[mimir_tsdb::chunks_block::ChunkMeta],
+        block_idx: u32,
+        min_t: i64,
+        max_t: i64,
+        stats: &mut QueryStats,
+    ) -> Vec<Self> {
+        let count = metas
+            .iter()
+            .filter(|m| m.overlaps_closed_interval(min_t, max_t))
+            .count();
+        let mut refs = Vec::with_capacity(count);
+        for (idx, meta) in metas.iter().enumerate() {
+            if !meta.overlaps_closed_interval(min_t, max_t) {
+                continue;
+            }
+            let mut chunk_len = crate::bucket_index_postings::ESTIMATED_MAX_CHUNK_SIZE;
+            if idx + 1 < metas.len()
+                && crate::series_refs::chunk_segment_file(metas[idx + 1].ref_id)
+                    == crate::series_refs::chunk_segment_file(meta.ref_id)
+            {
+                let diff = crate::series_refs::chunk_offset(metas[idx + 1].ref_id)
+                    .wrapping_sub(crate::series_refs::chunk_offset(meta.ref_id));
+                chunk_len = diff.min(crate::bucket_index_postings::ESTIMATED_MAX_CHUNK_SIZE);
+                stats.chunks_inferred_size_count += 1;
+            } else {
+                stats.chunks_fallback_size_count += 1;
+            }
+            refs.push(Self {
+                block_idx,
+                segment_file: crate::series_refs::chunk_segment_file(meta.ref_id),
+                seg_file_offset: crate::series_refs::chunk_offset(meta.ref_id),
+                length: chunk_len,
+                min_time: meta.min_time,
+                max_time: meta.max_time,
+            });
+        }
+        refs
     }
 
     fn ref_id(&self) -> u64 {
@@ -85,6 +134,59 @@ impl CompactChunkRef {
             .cmp(&other.min_time)
             .then(self.max_time.cmp(&other.max_time))
     }
+}
+
+/// Fast byte-level Prometheus label set comparison matching Go `labels.Compare` / `Labels::cmp`.
+#[inline]
+fn cmp_labels_fast(a: &Labels, b: &Labels) -> std::cmp::Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab == bb {
+        return std::cmp::Ordering::Equal;
+    }
+    let mut p = 0usize;
+    let min_len = ab.len().min(bb.len());
+    while p < min_len {
+        let ba = ab[p];
+        let bb0 = bb[p];
+        if ba == 255 || bb0 == 255 {
+            return a.cmp(b);
+        }
+        let nstart = p + 1;
+        let an_end = nstart + ba as usize;
+        let bn_end = nstart + bb0 as usize;
+        if ba == bb0 {
+            let vba = ab[an_end];
+            let vbb = bb[an_end];
+            if vba == vbb && vba != 255 {
+                let end = an_end + 1 + vba as usize;
+                if ab[nstart..end] == bb[nstart..end] {
+                    p = end;
+                    continue;
+                }
+            }
+        }
+        let an = &ab[nstart..an_end];
+        let bn = &bb[nstart..bn_end];
+        if an != bn {
+            return an.cmp(bn);
+        }
+        let vba = ab[an_end];
+        let vbb = bb[bn_end];
+        if vba == 255 || vbb == 255 {
+            return a.cmp(b);
+        }
+        let vstart = an_end + 1;
+        let av_end = vstart + vba as usize;
+        let bv_end = vstart + vbb as usize;
+        let av = &ab[vstart..av_end];
+        let bv = &bb[vstart..bv_end];
+        if av != bv {
+            return av.cmp(bv);
+        }
+        p = av_end;
+    }
+    ab.len().cmp(&bb.len())
 }
 
 struct HeapEntry {
@@ -109,9 +211,7 @@ impl PartialOrd for HeapEntry {
 
 impl Ord for HeapEntry {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.lset
-            .cmp(&other.lset)
-            .then(self.block_idx.cmp(&other.block_idx))
+        cmp_labels_fast(&self.lset, &other.lset).then(self.block_idx.cmp(&other.block_idx))
     }
 }
 
@@ -131,7 +231,6 @@ struct LoadCtx<'a> {
     max_time: i64,
     matchers: &'a [LabelMatcher],
     shard: Option<&'a mimir_storage::sharding::ShardSelector>,
-    series_hash_cache: &'a crate::hashcache::SeriesHashCache,
     batch_limit: usize,
     request_stats: &'a Arc<crate::stats::SafeQueryStats>,
 }
@@ -149,6 +248,7 @@ struct LoadedBatch {
 fn load_series_batch(
     block: &BucketBlock,
     index: &crate::bucket_index_reader::BucketIndexReader,
+    hasher: Option<&crate::series_refs::cachedSeriesHasher>,
     postings: &[u64],
     pending: &[LabelMatcher],
     start_offset: usize,
@@ -160,21 +260,17 @@ fn load_series_batch(
         stats: QueryStats::default(),
         sink: ctx.request_stats,
     };
-    let hasher = ctx.shard.map(|_| {
-        crate::series_refs::cachedSeriesHasher::from_block_cache(
-            ctx.series_hash_cache
-                .get_block_cache(&block.user_id, &block.meta.ulid.to_string()),
-        )
-    });
     let mut offset = start_offset;
     let mut filter_duration = Duration::ZERO;
     let mut load_duration = Duration::ZERO;
+    let mut batch_postings: Vec<u64> = Vec::new();
     while offset < postings.len() {
         check_canceled(stop)?;
         let end = (offset + ctx.batch_limit).min(postings.len());
-        let mut batch_postings = postings[offset..end].to_vec();
+        batch_postings.clear();
+        batch_postings.extend_from_slice(&postings[offset..end]);
         offset = end;
-        if let (Some(shard), Some(hasher)) = (ctx.shard, hasher.as_ref()) {
+        if let (Some(shard), Some(hasher)) = (ctx.shard, hasher) {
             let filter_start = std::time::Instant::now();
             crate::series_refs::filter_postings_by_cached_shard_hash_in_place(
                 &mut batch_postings,
@@ -195,10 +291,11 @@ fn load_series_batch(
             .decode_series_batch_streaming(
                 &batch_postings,
                 &entries,
+                block_idx,
                 ctx.min_time,
                 ctx.max_time,
                 ctx.shard,
-                hasher.as_ref(),
+                hasher,
                 ctx.matchers,
                 pending,
                 &mut local.stats,
@@ -208,19 +305,12 @@ fn load_series_batch(
         if series.is_empty() {
             continue;
         }
-        if !series.windows(2).all(|w| w[0].0 <= w[1].0) {
-            series.sort_by(|a, b| a.0.cmp(&b.0));
+        if !series
+            .windows(2)
+            .all(|w| cmp_labels_fast(&w[0].0, &w[1].0) != std::cmp::Ordering::Greater)
+        {
+            series.sort_by(|a, b| cmp_labels_fast(&a.0, &b.0));
         }
-        let series = series
-            .into_iter()
-            .map(|(lset, refs)| {
-                let compact = refs
-                    .iter()
-                    .map(|r| CompactChunkRef::new(block_idx, r))
-                    .collect();
-                (lset, compact)
-            })
-            .collect();
         return Ok(LoadedBatch {
             next_offset: offset,
             series,
@@ -241,7 +331,9 @@ struct BlockSeriesCursor<'a> {
     block_idx: usize,
     block: &'a Arc<BucketBlock>,
     index: crate::bucket_index_reader::BucketIndexReader,
+    hasher: Option<crate::series_refs::cachedSeriesHasher>,
     postings: Vec<u64>,
+    postings_len: usize,
     pending: Vec<LabelMatcher>,
     next_offset: usize,
     batch: std::collections::VecDeque<(Labels, Vec<CompactChunkRef>)>,
@@ -251,10 +343,14 @@ impl BlockSeriesCursor<'_> {
     fn apply(&mut self, loaded: LoadedBatch) {
         self.next_offset = loaded.next_offset;
         self.batch = loaded.series.into();
+        if self.next_offset >= self.postings.len() && !self.postings.is_empty() {
+            self.postings = Vec::new();
+            self.pending = Vec::new();
+        }
     }
 
     fn exhausted(&self) -> bool {
-        self.batch.is_empty() && self.next_offset >= self.postings.len()
+        self.batch.is_empty() && self.next_offset >= self.postings_len
     }
 
     fn push_front(&mut self, heap: &mut std::collections::BinaryHeap<std::cmp::Reverse<HeapEntry>>) {
@@ -284,6 +380,7 @@ fn refill_cursors(
             load_series_batch(
                 cursor.block,
                 &cursor.index,
+                cursor.hasher.as_ref(),
                 &cursor.postings,
                 &cursor.pending,
                 cursor.next_offset,
@@ -1649,7 +1746,6 @@ impl BucketStore {
             max_time: req.max_time,
             matchers,
             shard,
-            series_hash_cache: &self.series_hash_cache,
             batch_limit: cursor_batch_limit,
             request_stats,
         };
@@ -1661,7 +1757,14 @@ impl BucketStore {
                 block,
                 index: block
                     .index_reader_with_stats(postings_strategy.clone(), Arc::clone(request_stats)),
+                hasher: shard.map(|_| {
+                    crate::series_refs::cachedSeriesHasher::from_block_cache(
+                        self.series_hash_cache
+                            .get_block_cache(&block.user_id, &block.meta.ulid.to_string()),
+                    )
+                }),
                 postings: Vec::new(),
+                postings_len: 0,
                 pending: Vec::new(),
                 next_offset: 0,
                 batch: std::collections::VecDeque::new(),
@@ -1679,6 +1782,7 @@ impl BucketStore {
             let first = load_series_batch(
                 cursor.block,
                 &cursor.index,
+                cursor.hasher.as_ref(),
                 &postings,
                 &pending,
                 0,
@@ -1695,6 +1799,7 @@ impl BucketStore {
         for (cursor, (postings, pending, expand_duration, first)) in cursors.iter_mut().zip(initial) {
             max_expand = max_expand.max(expand_duration + first.filter_duration);
             max_load = max_load.max(first.load_duration);
+            cursor.postings_len = postings.len();
             cursor.postings = postings;
             cursor.pending = pending;
             cursor.apply(first);
@@ -1784,7 +1889,7 @@ impl BucketStore {
                     }
                 }
                 let charged_refs = |idx: usize, len: usize| {
-                    if cursors[idx].postings.len() <= series_per_batch {
+                    if cursors[idx].postings_len <= series_per_batch {
                         len
                     } else {
                         0
@@ -1835,21 +1940,24 @@ impl BucketStore {
                 .reserve(window_chunk_count as u64)
                 .map_err(|err| format!("expand series set: {err}"))?;
             total_series += window_labels.len();
+            let mut prev_label_count = 16usize;
             for lset in window_labels.drain(..) {
-                let mut labels = Vec::with_capacity(16);
+                let mut labels = Vec::with_capacity(prev_label_count);
                 for (name, value) in lset.iter() {
                     labels.push(mimir_proto::compat::LabelAdapter {
                         name: name.to_string(),
                         value: value.to_string(),
                     });
                 }
+                prev_label_count = labels.len();
                 series_batch.push(StreamingSeries { labels });
                 if series_batch.len() == batch_size {
+                    let next_cap = batch_size.min(1024);
                     send_timed!(
                         stats,
                         send,
                         new_streaming_series_response(StreamingSeriesBatch {
-                            series: std::mem::take(&mut series_batch),
+                            series: std::mem::replace(&mut series_batch, Vec::with_capacity(next_cap)),
                             is_end_of_series_stream: false,
                         })
                     )?;
@@ -1858,6 +1966,11 @@ impl BucketStore {
         }
         drop(heap);
         drop(cursors);
+        drop(window_labels);
+        drop(merged_tmp);
+        drop(extra);
+        drop(popped);
+        drop(needs_refill);
 
         // Go sends stats before the end-of-series-stream message, which carries the remainder.
         let index_stats = request_stats.export();
@@ -1890,7 +2003,9 @@ impl BucketStore {
         );
         let mut sent_estimate = false;
         let mut series_index = 0u64;
-        let mut chunks_batch: Vec<mimir_proto::storepb::StreamingChunks> = Vec::new();
+        let chunks_batch_cap = batch_size.min(1024);
+        let mut chunks_batch: Vec<mimir_proto::storepb::StreamingChunks> =
+            Vec::with_capacity(chunks_batch_cap);
         let mut batch_size_bytes = 0usize;
         let mut series_count = 0usize;
         let mut chunks_count = 0usize;
@@ -1961,7 +2076,10 @@ impl BucketStore {
                         stats,
                         send,
                         new_streaming_chunks_response(mimir_proto::storepb::StreamingChunksBatch {
-                            series: std::mem::take(&mut chunks_batch),
+                            series: std::mem::replace(
+                                &mut chunks_batch,
+                                Vec::with_capacity(chunks_batch_cap),
+                            ),
                         })
                     )?;
                     batch_size_bytes = 0;
@@ -1972,7 +2090,10 @@ impl BucketStore {
                     stats,
                     send,
                     new_streaming_chunks_response(mimir_proto::storepb::StreamingChunksBatch {
-                        series: std::mem::take(&mut chunks_batch),
+                        series: std::mem::replace(
+                            &mut chunks_batch,
+                            Vec::with_capacity(chunks_batch_cap),
+                        ),
                     })
                 )?;
                 batch_size_bytes = 0;
@@ -2699,3 +2820,94 @@ mod cached_series_for_postings_tests {
         assert!(decode_cached_series_for_postings(&[], b"postings").is_none());
     }
 }
+
+#[cfg(test)]
+mod perf_w2_bucket_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn cmp_labels_fast_matches_labels_cmp_exhaustively() {
+        let long_name = "l".repeat(300);
+        let long_val_a = "v".repeat(260) + "a";
+        let long_val_b = "v".repeat(260) + "b";
+        let med_val = "m".repeat(140);
+        let samples = vec![
+            Labels::empty(),
+            Labels::from_sorted_slice(&[("a", "1")]),
+            Labels::from_sorted_slice(&[("a", "1"), ("b", "2")]),
+            Labels::from_sorted_slice(&[("a", "1"), ("b", "20")]),
+            Labels::from_sorted_slice(&[("a", "1"), ("ba", "2")]),
+            Labels::from_sorted_slice(&[("a", "10")]),
+            Labels::from_sorted_slice(&[("a", &med_val)]),
+            Labels::from_sorted_slice(&[("a", &long_val_a)]),
+            Labels::from_sorted_slice(&[("a", &long_val_b)]),
+            Labels::from_sorted_slice(&[(&long_name, "1")]),
+            Labels::from_sorted_slice(&[(&long_name, "2")]),
+            Labels::from_sorted_slice(&[("__name__", "m"), ("job", "αβγ")]),
+            Labels::from_sorted_slice(&[("__name__", "m"), ("job", "αβδ")]),
+            Labels::from_sorted_slice(&[("__name__", "m"), ("job", "a"), ("z", "1")]),
+        ];
+        for a in &samples {
+            for b in &samples {
+                assert_eq!(
+                    cmp_labels_fast(a, b),
+                    a.cmp(b),
+                    "mismatch comparing {a} vs {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bench_heap_entry_cmp_labels() {
+        let mut entries = Vec::with_capacity(2048);
+        for i in 0..2048usize {
+            let instance = format!("10.0.{}.{}:9090", (i / 256) % 256, i % 256);
+            let pod = format!("app-worker-{:04}", i);
+            let lset = Labels::from_sorted_slice(&[
+                ("__name__", "http_requests_total"),
+                ("cluster", "prod-us-east-1a"),
+                ("container", "server"),
+                ("env", "production"),
+                ("handler", "/api/v1/query_range"),
+                ("instance", &instance),
+                ("job", "mimir-store-gateway"),
+                ("method", "POST"),
+                ("namespace", "observability-metrics"),
+                ("pod", &pod),
+                ("service", "store-gateway"),
+                ("status", "200"),
+            ]);
+            entries.push(HeapEntry {
+                lset,
+                block_idx: i % 8,
+                refs: Vec::new(),
+            });
+        }
+        let rounds: usize = std::env::var("PERF_W2_BENCH_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+
+        let t0 = Instant::now();
+        let mut acc = 0isize;
+        for _ in 0..rounds {
+            for i in 0..entries.len() {
+                // Mix of identical labels and common-prefix differing labels
+                let ord_eq = entries[i].cmp(&entries[i]);
+                let ord_diff = entries[i].cmp(&entries[(i + 1) % entries.len()]);
+                acc += ord_eq as isize + ord_diff as isize;
+            }
+        }
+        let elapsed = t0.elapsed();
+        std::hint::black_box(acc);
+        let cmps = (rounds * entries.len() * 2) as f64;
+        eprintln!(
+            "[BENCH heap_entry_cmp] {:.2}ms ({:.2} ns/cmp) rounds={rounds}",
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_nanos() as f64 / cmps,
+        );
+    }
+}
+

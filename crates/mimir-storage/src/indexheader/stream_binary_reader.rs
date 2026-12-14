@@ -572,6 +572,18 @@ impl SymbolsReader for CachedLabelNamesSymbolsReader {
         super::index::SymbolsReader::read(&mut *inner, offset).map_err(index_error)
     }
 
+    fn read_batch(
+        &self,
+        offsets: &[u32],
+        out_data: &mut String,
+        out_bounds: &mut Vec<usize>,
+    ) -> Result<()> {
+        let mut inner = self.inner.lock();
+        inner
+            .read_batch_into(offsets, Some(&self.label_names), out_data, out_bounds)
+            .map_err(index_error)
+    }
+
     fn close(&self) -> Result<()> {
         let mut inner = self.inner.lock();
         super::index::SymbolsReader::close(&mut *inner).map_err(index_error)

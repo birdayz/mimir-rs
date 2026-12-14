@@ -1,8 +1,9 @@
 //! Ported from github.com/prometheus/prometheus/tsdb/hashcache/series_hash_cache.go
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use parking_lot::RwLock;
@@ -10,32 +11,37 @@ use parking_lot::RwLock;
 pub const NUM_GENERATIONS: usize = 4;
 pub const APPROX_BYTES_PER_ENTRY: u64 = 36;
 
-const NUM_STRIPES: usize = 16;
-const STRIPE_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
+const HASH_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
+const MAX_TLS_SCRATCH_CAP: usize = 1024 * 1024;
+
+thread_local! {
+    static FILTER_STATE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 #[derive(Debug, Default)]
-struct U64MixHasher(u64);
+struct FxU64Hasher(u64);
 
-impl Hasher for U64MixHasher {
+impl Hasher for FxU64Hasher {
+    #[inline(always)]
     fn finish(&self) -> u64 {
         self.0
     }
 
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 = (self.0.rotate_left(5) ^ u64::from(*byte)).wrapping_mul(STRIPE_MULTIPLIER);
+        for &byte in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(byte)).wrapping_mul(HASH_MULTIPLIER);
         }
     }
 
+    #[inline(always)]
     fn write_u64(&mut self, value: u64) {
-        let mut x = value.wrapping_add(STRIPE_MULTIPLIER);
-        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        self.0 = x ^ (x >> 31);
+        let x = value.wrapping_mul(HASH_MULTIPLIER);
+        self.0 = x ^ (x >> 32);
     }
 }
 
-type Stripe = RwLock<HashMap<u64, u64, BuildHasherDefault<U64MixHasher>>>;
+type SeriesMap = HashMap<u64, u64, BuildHasherDefault<FxU64Hasher>>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct BlockCacheKey {
@@ -45,25 +51,57 @@ struct BlockCacheKey {
 
 #[derive(Debug)]
 struct BlockCacheGeneration {
-    stripes: [Stripe; NUM_STRIPES],
+    mutable: RwLock<Option<SeriesMap>>,
+    frozen: OnceLock<SeriesMap>,
     length: Arc<AtomicU64>,
 }
 
 impl BlockCacheGeneration {
     fn new(length: Arc<AtomicU64>) -> Self {
         Self {
-            stripes: std::array::from_fn(|_| RwLock::new(HashMap::default())),
+            mutable: RwLock::new(Some(HashMap::default())),
+            frozen: OnceLock::new(),
             length,
         }
     }
 
-    fn stripe(&self, series_id: u64) -> &Stripe {
-        &self.stripes[(series_id.wrapping_mul(STRIPE_MULTIPLIER) >> 60) as usize]
+    fn freeze(&self) {
+        let mut guard = self.mutable.write();
+        if let Some(map) = guard.take() {
+            let _ = self.frozen.set(map);
+        }
+    }
+
+    #[inline]
+    fn with_map_or<R>(&self, default: R, f: impl FnOnce(&SeriesMap) -> R) -> R {
+        if let Some(map) = self.frozen.get() {
+            return f(map);
+        }
+        let guard = self.mutable.read();
+        if let Some(map) = guard.as_ref() {
+            return f(map);
+        }
+        drop(guard);
+        match self.frozen.get() {
+            Some(map) => f(map),
+            None => default,
+        }
+    }
+
+    #[inline]
+    fn fetch(&self, series_id: u64) -> Option<u64> {
+        self.with_map_or(None, |map| map.get(&series_id).copied())
     }
 
     fn insert(&self, series_id: u64, hash: u64, max_entries: u64) {
-        let mut stripe = self.stripe(series_id).write();
-        if let Some(existing) = stripe.get_mut(&series_id) {
+        if self.frozen.get().is_some() {
+            return;
+        }
+        let mut guard = self.mutable.write();
+        let Some(map) = guard.as_mut() else {
+            return;
+        };
+        if let Some(existing) = map.get_mut(&series_id) {
             *existing = hash;
             return;
         }
@@ -83,7 +121,7 @@ impl BlockCacheGeneration {
             }
         };
         if admitted {
-            stripe.insert(series_id, hash);
+            map.insert(series_id, hash);
         }
     }
 }
@@ -92,6 +130,7 @@ impl BlockCacheGeneration {
 struct CacheGeneration {
     blocks: RwLock<HashMap<BlockCacheKey, Arc<BlockCacheGeneration>>>,
     length: Arc<AtomicU64>,
+    frozen: AtomicBool,
 }
 
 impl CacheGeneration {
@@ -99,6 +138,15 @@ impl CacheGeneration {
         Self {
             blocks: RwLock::new(HashMap::new()),
             length: Arc::new(AtomicU64::new(0)),
+            frozen: AtomicBool::new(false),
+        }
+    }
+
+    fn freeze(&self) {
+        let blocks = self.blocks.write();
+        self.frozen.store(true, Ordering::Release);
+        for block in blocks.values() {
+            block.freeze();
         }
     }
 }
@@ -181,14 +229,17 @@ impl SeriesHashCache {
     }
 
     fn gc(&self) {
-        let evicted = {
+        let (rotated, evicted) = {
             let mut generations = self.generations.write();
             if generations[0].length.load(Ordering::Acquire) < self.max_entries_per_generation {
                 return;
             }
             generations.rotate_right(1);
-            std::mem::replace(&mut generations[0], Arc::new(CacheGeneration::new()))
+            let evicted = std::mem::replace(&mut generations[0], Arc::new(CacheGeneration::new()));
+            let rotated = Arc::clone(&generations[1]);
+            (rotated, evicted)
         };
+        rotated.freeze();
         drop(evicted);
     }
 }
@@ -202,14 +253,120 @@ struct CurrentBlock {
 }
 
 impl CurrentBlock {
-    fn block(&self, gen0: &CacheGeneration) -> &Arc<BlockCacheGeneration> {
-        self.block.get_or_init(|| {
-            let mut blocks = gen0.blocks.write();
-            Arc::clone(blocks.entry(self.key.clone()).or_insert_with(|| {
-                Arc::new(BlockCacheGeneration::new(Arc::clone(&gen0.length)))
-            }))
-        })
+    fn block(&self, gen0: &CacheGeneration) -> Option<&Arc<BlockCacheGeneration>> {
+        if let Some(block) = self.block.get() {
+            return Some(block);
+        }
+        if gen0.frozen.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut blocks = gen0.blocks.write();
+        if gen0.frozen.load(Ordering::Acquire) {
+            return None;
+        }
+        let block = Arc::clone(blocks.entry(self.key.clone()).or_insert_with(|| {
+            Arc::new(BlockCacheGeneration::new(Arc::clone(&gen0.length)))
+        }));
+        drop(blocks);
+        let _ = self.block.set(block);
+        self.block.get()
     }
+}
+
+#[inline]
+fn filter_single_map(
+    map: &SeriesMap,
+    postings: &mut Vec<u64>,
+    shard_index: u64,
+    shard_count: u64,
+) -> (usize, usize) {
+    let total = postings.len();
+    let mut hits = 0usize;
+    let mut write_idx = 0usize;
+    if shard_count.is_power_of_two() {
+        let mask = shard_count - 1;
+        for read_idx in 0..total {
+            let id = postings[read_idx];
+            let keep = match map.get(&id) {
+                Some(&hash) => {
+                    hits += 1;
+                    (hash & mask) == shard_index
+                }
+                None => true,
+            };
+            if keep {
+                postings[write_idx] = id;
+                write_idx += 1;
+            }
+        }
+    } else {
+        for read_idx in 0..total {
+            let id = postings[read_idx];
+            let keep = match map.get(&id) {
+                Some(&hash) => {
+                    hits += 1;
+                    hash % shard_count == shard_index
+                }
+                None => true,
+            };
+            if keep {
+                postings[write_idx] = id;
+                write_idx += 1;
+            }
+        }
+    }
+    postings.truncate(write_idx);
+    (total, hits)
+}
+
+#[inline]
+fn probe_map_into_state(
+    map: &SeriesMap,
+    postings: &[u64],
+    state: &mut [u8],
+    shard_index: u64,
+    shard_count: u64,
+) -> (usize, usize) {
+    const KEEP: u8 = 1;
+    const DROP: u8 = 2;
+
+    let mut hits = 0usize;
+    let mut remaining = 0usize;
+    if shard_count.is_power_of_two() {
+        let mask = shard_count - 1;
+        for (slot, &id) in state.iter_mut().zip(postings.iter()) {
+            if *slot != 0 {
+                continue;
+            }
+            if let Some(&hash) = map.get(&id) {
+                hits += 1;
+                *slot = if (hash & mask) == shard_index {
+                    KEEP
+                } else {
+                    DROP
+                };
+            } else {
+                remaining += 1;
+            }
+        }
+    } else {
+        for (slot, &id) in state.iter_mut().zip(postings.iter()) {
+            if *slot != 0 {
+                continue;
+            }
+            if let Some(&hash) = map.get(&id) {
+                hits += 1;
+                *slot = if hash % shard_count == shard_index {
+                    KEEP
+                } else {
+                    DROP
+                };
+            } else {
+                remaining += 1;
+            }
+        }
+    }
+    (hits, remaining)
 }
 
 #[derive(Clone, Debug)]
@@ -233,7 +390,7 @@ impl BlockSeriesHashCache {
             .get()
             .into_iter()
             .chain(self.older.iter().flatten())
-            .find_map(|generation| generation.stripe(series_id).read().get(&series_id).copied())
+            .find_map(|generation| generation.fetch(series_id))
     }
 
     /// Drops the postings whose cached hash falls outside the shard, keeping cache misses.
@@ -244,8 +401,6 @@ impl BlockSeriesHashCache {
         shard_index: u64,
         shard_count: u64,
     ) -> (usize, usize) {
-        const BATCH_THRESHOLD: usize = 32;
-        const KEEP: u8 = 1;
         const DROP: u8 = 2;
 
         let total = postings.len();
@@ -255,64 +410,56 @@ impl BlockSeriesHashCache {
         let Some(current) = self.current.as_ref() else {
             return (total, 0);
         };
-        if total < BATCH_THRESHOLD {
+
+        let mut active: [Option<&BlockCacheGeneration>; NUM_GENERATIONS] = [None; NUM_GENERATIONS];
+        let mut active_len = 0usize;
+        if let Some(block) = current.block.get() {
+            active[active_len] = Some(block.as_ref());
+            active_len += 1;
+        }
+        for older in self.older.iter().flatten() {
+            active[active_len] = Some(older.as_ref());
+            active_len += 1;
+        }
+        if active_len == 0 {
+            return (total, 0);
+        }
+        if active_len == 1 {
+            return active[0].unwrap().with_map_or((total, 0), |map| {
+                filter_single_map(map, postings, shard_index, shard_count)
+            });
+        }
+
+        FILTER_STATE_SCRATCH.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.clear();
+            state.resize(total, 0);
+
             let mut hits = 0usize;
+            for generation in active[..active_len].iter().flatten() {
+                let (gen_hits, remaining) = generation.with_map_or((0, total), |map| {
+                    probe_map_into_state(map, postings, &mut state, shard_index, shard_count)
+                });
+                hits += gen_hits;
+                if remaining == 0 {
+                    break;
+                }
+            }
+
             let mut write_idx = 0usize;
             for read_idx in 0..total {
-                let id = postings[read_idx];
-                let keep = match self.fetch(id) {
-                    Some(hash) => {
-                        hits += 1;
-                        hash % shard_count == shard_index
-                    }
-                    None => true,
-                };
-                if keep {
-                    postings[write_idx] = id;
+                if state[read_idx] != DROP {
+                    postings[write_idx] = postings[read_idx];
                     write_idx += 1;
                 }
             }
             postings.truncate(write_idx);
-            return (total, hits);
-        }
 
-        let mut active: Vec<&Arc<BlockCacheGeneration>> = Vec::with_capacity(NUM_GENERATIONS);
-        active.extend(current.block.get());
-        active.extend(self.older.iter().flatten());
-        if active.is_empty() {
-            return (total, 0);
-        }
-
-        let mut state = vec![0u8; total];
-        let mut hits = 0usize;
-        for generation in active {
-            let guards: [_; NUM_STRIPES] = std::array::from_fn(|i| generation.stripes[i].read());
-            let mut remaining = 0usize;
-            for (slot, &id) in state.iter_mut().zip(postings.iter()) {
-                if *slot != 0 {
-                    continue;
-                }
-                let stripe_idx = (id.wrapping_mul(STRIPE_MULTIPLIER) >> 60) as usize;
-                if let Some(&hash) = guards[stripe_idx].get(&id) {
-                    hits += 1;
-                    *slot = if hash % shard_count == shard_index { KEEP } else { DROP };
-                } else {
-                    remaining += 1;
-                }
+            if state.capacity() > MAX_TLS_SCRATCH_CAP {
+                *state = Vec::new();
             }
-            drop(guards);
-            if remaining == 0 {
-                break;
-            }
-        }
-
-        let mut idx = 0usize;
-        postings.retain(|_| {
-            let keep = state[idx] != DROP;
-            idx += 1;
-            keep
-        });
-        (total, hits)
+            (total, hits)
+        })
     }
 
     pub fn store(&self, series_id: u64, hash: u64) {
@@ -326,9 +473,9 @@ impl BlockSeriesHashCache {
         {
             return;
         }
-        current
-            .block(&gen0)
-            .insert(series_id, hash, current.max_entries);
+        if let Some(block) = current.block(&gen0) {
+            block.insert(series_id, hash, current.max_entries);
+        }
     }
 }
 
@@ -344,3 +491,103 @@ impl BlockSeriesHashCacheProvider {
         self.cache.get_block_cache(&self.user_id, &self.block_id)
     }
 }
+#[cfg(test)]
+mod perf_w2_hashcache_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn filter_postings_correctness_pow2_and_non_pow2_multi_gen() {
+        let per_gen = 512u64;
+        let cache = SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * per_gen);
+
+        let b0 = cache.get_block_cache("t", "blk");
+        for id in 0..per_gen {
+            b0.store(id, id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x55AA);
+        }
+        let b1 = cache.get_block_cache("t", "blk");
+        for id in per_gen..per_gen * 2 {
+            b1.store(id, id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x55AA);
+        }
+
+        let all_ids: Vec<u64> = (0..per_gen * 2 + 100).collect();
+        for &shard_count in &[1u64, 3, 4, 7, 16, 17] {
+            for shard_index in 0..shard_count {
+                let mut got = all_ids.clone();
+                let (reqs, hits) =
+                    b1.filter_postings_by_shard_in_place(&mut got, shard_index, shard_count);
+                assert_eq!(reqs, all_ids.len());
+                assert_eq!(hits, (per_gen * 2) as usize);
+
+                let expected: Vec<u64> = all_ids
+                    .iter()
+                    .copied()
+                    .filter(|&id| match b1.fetch(id) {
+                        Some(h) => h % shard_count == shard_index,
+                        None => true,
+                    })
+                    .collect();
+                assert_eq!(got, expected, "mismatch shard {shard_index}/{shard_count}");
+            }
+        }
+    }
+
+    #[test]
+    fn bench_filter_postings_in_place() {
+        let per_gen = 65_536u64;
+        let cache = SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * per_gen);
+        let b0 = cache.get_block_cache("tenant", "block-0");
+        for id in 0..per_gen {
+            b0.store(id * 3, id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        }
+
+        let base_postings: Vec<u64> = (0..16_384u64).map(|i| i * 3).collect();
+        let rounds: usize = std::env::var("PERF_W2_BENCH_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+
+        let mut work = Vec::with_capacity(base_postings.len());
+        let t0 = Instant::now();
+        let mut total_kept = 0usize;
+        for _ in 0..rounds {
+            for shard in 0..16u64 {
+                work.clear();
+                work.extend_from_slice(&base_postings);
+                let (reqs, hits) = b0.filter_postings_by_shard_in_place(&mut work, shard, 16);
+                assert_eq!(reqs, base_postings.len());
+                assert_eq!(hits, base_postings.len());
+                total_kept += work.len();
+            }
+        }
+        let gen0_elapsed = t0.elapsed();
+        assert_eq!(total_kept, rounds * base_postings.len());
+
+        // Rotate gen0 into gen1 (older generation) and benchmark again.
+        let b_rot = cache.get_block_cache("tenant", "block-0");
+        let t1 = Instant::now();
+        let mut rot_kept = 0usize;
+        for _ in 0..rounds {
+            for shard in 0..16u64 {
+                work.clear();
+                work.extend_from_slice(&base_postings);
+                let (reqs, hits) = b_rot.filter_postings_by_shard_in_place(&mut work, shard, 16);
+                assert_eq!(reqs, base_postings.len());
+                assert_eq!(hits, base_postings.len());
+                rot_kept += work.len();
+            }
+        }
+        let gen1_elapsed = t1.elapsed();
+        assert_eq!(rot_kept, rounds * base_postings.len());
+
+        let total_ops = (rounds * 16 * base_postings.len()) as f64;
+        eprintln!(
+            "[BENCH hashcache] gen0={:.2}ms ({:.2} ns/posting) gen1={:.2}ms ({:.2} ns/posting) rounds={rounds}",
+            gen0_elapsed.as_secs_f64() * 1000.0,
+            gen0_elapsed.as_nanos() as f64 / total_ops,
+            gen1_elapsed.as_secs_f64() * 1000.0,
+            gen1_elapsed.as_nanos() as f64 / total_ops,
+        );
+    }
+}
+

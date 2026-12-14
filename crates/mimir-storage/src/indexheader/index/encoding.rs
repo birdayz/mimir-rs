@@ -244,6 +244,17 @@ impl BufReader for SliceBufReader {
         self.len()
     }
 
+    #[inline]
+    fn buffered_slice(&self) -> &[u8] {
+        &self.data[self.base + self.pos..self.base + self.length]
+    }
+
+    #[inline]
+    fn consume_buffered(&mut self, n: usize) {
+        let n = n.min(self.len());
+        self.pos += n;
+    }
+
     fn close(&mut self) -> Result<()> {
         Ok(())
     }

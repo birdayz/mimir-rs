@@ -717,10 +717,18 @@ pub trait seriesHasher {
         stats: &mut QueryStats,
     ) {
         let mut write_idx = 0;
+        let is_pow2 = shard.shard_count.is_power_of_two();
+        let mask = shard.shard_count.wrapping_sub(1);
         for read_idx in 0..postings.len() {
             let series_id = postings[read_idx];
             let (hash, ok) = self.CachedHash(series_id, stats);
-            if !ok || hash % shard.shard_count == shard.shard_index {
+            let keep = !ok
+                || if is_pow2 {
+                    (hash & mask) == shard.shard_index
+                } else {
+                    hash % shard.shard_count == shard.shard_index
+                };
+            if keep {
                 postings[write_idx] = series_id;
                 write_idx += 1;
             }
@@ -827,7 +835,11 @@ pub fn shard_owned(
         None => true,
         Some(shard) => {
             let hash = hasher.Hash(id, lset, stats);
-            hash % shard.shard_count == shard.shard_index
+            if shard.shard_count.is_power_of_two() {
+                (hash & (shard.shard_count - 1)) == shard.shard_index
+            } else {
+                hash % shard.shard_count == shard.shard_index
+            }
         }
     }
 }
@@ -897,15 +909,15 @@ pub fn metas_to_chunk_refs(
     max_t: i64,
     stats: &mut QueryStats,
 ) -> Vec<seriesChunkRef> {
-    let overlapping: Vec<usize> = metas
+    let count = metas
         .iter()
-        .enumerate()
-        .filter(|(_, m)| m.overlaps_closed_interval(min_t, max_t))
-        .map(|(i, _)| i)
-        .collect();
-    let mut refs = Vec::with_capacity(overlapping.len());
-    for idx in overlapping {
-        let meta = &metas[idx];
+        .filter(|m| m.overlaps_closed_interval(min_t, max_t))
+        .count();
+    let mut refs = Vec::with_capacity(count);
+    for (idx, meta) in metas.iter().enumerate() {
+        if !meta.overlaps_closed_interval(min_t, max_t) {
+            continue;
+        }
         let mut chunk_len = crate::bucket_index_postings::ESTIMATED_MAX_CHUNK_SIZE;
         if idx + 1 < metas.len()
             && chunk_segment_file(metas[idx + 1].ref_id) == chunk_segment_file(meta.ref_id)

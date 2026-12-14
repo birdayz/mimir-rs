@@ -53,6 +53,11 @@ impl<S: ReadSource> FillBuffer<S> {
         self.end - self.start
     }
 
+    #[inline]
+    pub(crate) fn buffered_slice(&self) -> &[u8] {
+        &self.buf[self.start..self.end]
+    }
+
     pub(crate) fn clear(&mut self) {
         self.start = 0;
         self.end = 0;

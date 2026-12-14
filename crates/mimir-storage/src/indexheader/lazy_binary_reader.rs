@@ -437,6 +437,15 @@ impl SymbolsReader for LazySymbolsReader {
         self.inner.read(offset)
     }
 
+    fn read_batch(
+        &self,
+        offsets: &[u32],
+        out_data: &mut String,
+        out_bounds: &mut Vec<usize>,
+    ) -> Result<()> {
+        self.inner.read_batch(offsets, out_data, out_bounds)
+    }
+
     fn close(&self) -> Result<()> {
         self.close_async()
     }

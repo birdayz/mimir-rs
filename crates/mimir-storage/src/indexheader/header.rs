@@ -170,6 +170,23 @@ pub struct OnDiskIndexHeader {
 /// Go: index.SymbolsReader. Implementations require monotonically increasing symbol IDs.
 pub trait SymbolsReader: Send + Sync {
     fn read(&self, offset: u32) -> Result<String>;
+    fn read_batch(
+        &self,
+        offsets: &[u32],
+        out_data: &mut String,
+        out_bounds: &mut Vec<usize>,
+    ) -> Result<()> {
+        out_data.clear();
+        out_bounds.clear();
+        out_bounds.reserve(offsets.len() + 1);
+        out_bounds.push(0);
+        for &offset in offsets {
+            let sym = self.read(offset)?;
+            out_data.push_str(&sym);
+            out_bounds.push(out_data.len());
+        }
+        Ok(())
+    }
     fn close(&self) -> Result<()> {
         Ok(())
     }

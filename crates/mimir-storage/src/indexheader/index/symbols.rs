@@ -136,11 +136,8 @@ impl SymbolsTable {
             return Err(symbol_not_found(format!("symbol offset {o}")));
         }
         d.reset_at(self.sampled_offset((o / SYMBOL_FACTOR) as usize)?);
-        // Walk until we find the one we want.
-        for _ in (1..=o % SYMBOL_FACTOR).rev() {
-            d.skip_uvarint_bytes();
-        }
-        let sym = d.uvarint_str();
+        let mut sym = String::new();
+        d.skip_and_append_uvarint_str(o % SYMBOL_FACTOR, &mut sym);
         if let Some(err) = d.err() {
             return Err(err.into());
         }
@@ -306,11 +303,11 @@ impl SymbolsTableReaderV2 {
     pub fn sparse_symbols(&self) -> &SparseSymbols {
         &self.sparse_symbols
     }
-}
 
-impl SymbolsReader for SymbolsTableReaderV2 {
-    /// Go: SymbolsTableReaderV2.Read.
-    fn read(&mut self, o: u32) -> Result<String, IndexError> {
+    /// Appends symbol `o` directly into `out`, preserving exact `SymbolsTableReaderV2::read`
+    /// ordering, reset, and error semantics.
+    #[inline]
+    pub fn read_into(&mut self, o: u32, out: &mut String) -> Result<(), IndexError> {
         if let Some(err) = self.d.err() {
             return Err(err.into());
         }
@@ -324,8 +321,6 @@ impl SymbolsReader for SymbolsTableReaderV2 {
         let target_offset_idx = o / SYMBOL_FACTOR;
         let current_offset_idx = self.at_symbol / SYMBOL_FACTOR;
         if target_offset_idx > current_offset_idx {
-            // Only reset to a bigger offset: resetting backwards would make
-            // remote readers re-read data they have already consumed.
             let idx = target_offset_idx as usize;
             if idx >= self.sparse_symbols.num_offsets() {
                 return Err(IndexError::InvalidSize);
@@ -333,15 +328,170 @@ impl SymbolsReader for SymbolsTableReaderV2 {
             self.d.reset_at(self.sparse_symbols.table_offset(idx));
             self.at_symbol = target_offset_idx * SYMBOL_FACTOR;
         }
-        for _ in (1..=o - self.at_symbol).rev() {
-            self.d.skip_uvarint_bytes();
-            self.at_symbol += 1;
-        }
-        let sym = self.d.uvarint_str();
-        self.at_symbol += 1;
+        let skip = o - self.at_symbol;
+        self.d.skip_and_append_uvarint_str(skip, out);
+        self.at_symbol = o + 1;
         if let Some(err) = self.d.err() {
             return Err(err.into());
         }
+        Ok(())
+    }
+
+    /// Reads a monotonically increasing batch of symbol offsets into a single packed `String`
+    /// buffer (`out_data`) and boundary index slice (`out_bounds` of length `offsets.len() + 1`).
+    pub fn read_batch_into(
+        &mut self,
+        offsets: &[u32],
+        cached: Option<&std::collections::HashMap<u32, String>>,
+        out_data: &mut String,
+        out_bounds: &mut Vec<usize>,
+    ) -> Result<(), IndexError> {
+        use crate::indexheader::encoding::decode_uvarint;
+
+        out_data.clear();
+        out_bounds.clear();
+        out_bounds.reserve(offsets.len() + 1);
+        out_bounds.push(0);
+
+        let total_count = self.sparse_symbols.count();
+        let num_sampled = self.sparse_symbols.num_offsets();
+        let mut idx = 0usize;
+        while idx < offsets.len() {
+            if let Some(sym) = cached.and_then(|c| c.get(&offsets[idx])) {
+                out_data.push_str(sym);
+                out_bounds.push(out_data.len());
+                idx += 1;
+                continue;
+            }
+            if self.d.err().is_none() {
+                if let Some(r) = self.d.reader_mut() {
+                    let base_off = r.offset();
+                    let buf = r.buffered_slice();
+                    if !buf.is_empty() {
+                        let mut pos = 0usize;
+                        let mut at_sym = self.at_symbol;
+                        while idx < offsets.len() {
+                            let o = offsets[idx];
+                            if let Some(sym) = cached.and_then(|c| c.get(&o)) {
+                                out_data.push_str(sym);
+                                out_bounds.push(out_data.len());
+                                idx += 1;
+                                continue;
+                            }
+                            if o < at_sym || (o as usize) >= total_count {
+                                break;
+                            }
+                            let target_grp = o / SYMBOL_FACTOR;
+                            let current_grp = at_sym / SYMBOL_FACTOR;
+                            let mut next_pos = pos;
+                            let mut next_at = at_sym;
+                            if target_grp > current_grp {
+                                let g = target_grp as usize;
+                                if g >= num_sampled {
+                                    break;
+                                }
+                                let target_off = self.sparse_symbols.table_offset(g);
+                                let Some(rel) = target_off.checked_sub(base_off) else {
+                                    break;
+                                };
+                                if rel >= buf.len() {
+                                    break;
+                                }
+                                next_pos = rel;
+                                next_at = target_grp * SYMBOL_FACTOR;
+                            }
+                            let mut skip = o - next_at;
+                            let mut ok = true;
+                            while skip > 0 {
+                                if next_pos >= buf.len() {
+                                    ok = false;
+                                    break;
+                                }
+                                let b0 = buf[next_pos];
+                                let (l, n) = if b0 < 0x80 {
+                                    (b0 as usize, 1usize)
+                                } else {
+                                    let (x, n) = decode_uvarint(&buf[next_pos..]);
+                                    if n > 0 && x <= usize::MAX as u64 {
+                                        (x as usize, n as usize)
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                };
+                                let Some(after) =
+                                    next_pos.checked_add(n).and_then(|v| v.checked_add(l))
+                                else {
+                                    ok = false;
+                                    break;
+                                };
+                                if after > buf.len() {
+                                    ok = false;
+                                    break;
+                                }
+                                next_pos = after;
+                                skip -= 1;
+                            }
+                            if !ok || next_pos >= buf.len() {
+                                break;
+                            }
+                            let b0 = buf[next_pos];
+                            let (l, n) = if b0 < 0x80 {
+                                (b0 as usize, 1usize)
+                            } else {
+                                let (x, n) = decode_uvarint(&buf[next_pos..]);
+                                if n > 0 && x <= usize::MAX as u64 {
+                                    (x as usize, n as usize)
+                                } else {
+                                    break;
+                                }
+                            };
+                            let Some(end) = next_pos.checked_add(n).and_then(|v| v.checked_add(l))
+                            else {
+                                break;
+                            };
+                            if end > buf.len() {
+                                break;
+                            }
+                            let bytes = &buf[next_pos + n..end];
+                            match std::str::from_utf8(bytes) {
+                                Ok(s) => out_data.push_str(s),
+                                Err(_) => out_data.push_str(&String::from_utf8_lossy(bytes)),
+                            }
+                            out_bounds.push(out_data.len());
+                            pos = end;
+                            at_sym = o + 1;
+                            idx += 1;
+                        }
+                        if pos > 0 {
+                            r.consume_buffered(pos);
+                            self.at_symbol = at_sym;
+                        }
+                        if idx >= offsets.len() {
+                            break;
+                        }
+                        if let Some(sym) = cached.and_then(|c| c.get(&offsets[idx])) {
+                            out_data.push_str(sym);
+                            out_bounds.push(out_data.len());
+                            idx += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            self.read_into(offsets[idx], out_data)?;
+            out_bounds.push(out_data.len());
+            idx += 1;
+        }
+        Ok(())
+    }
+}
+
+impl SymbolsReader for SymbolsTableReaderV2 {
+    /// Go: SymbolsTableReaderV2.Read.
+    fn read(&mut self, o: u32) -> Result<String, IndexError> {
+        let mut sym = String::new();
+        self.read_into(o, &mut sym)?;
         Ok(sym)
     }
 
@@ -516,4 +666,85 @@ mod tests {
             Err(IndexError::NoSymbols)
         );
     }
+
+    #[test]
+    fn bench_symbols_table_reader_v2_file_scan() {
+        use crate::indexheader::encoding::FilePoolDecbufFactory;
+        use std::time::Instant;
+
+        let num_symbols = 8_192usize;
+        let mut buf = Vec::with_capacity(num_symbols * 24);
+        let symbols_start = 0usize;
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&(num_symbols as u32).to_be_bytes());
+        let mut expected = Vec::with_capacity(num_symbols);
+        for i in 0..num_symbols {
+            let sym = format!("label_value_segment_{i:05}_prod_cluster");
+            uvarint_str(&sym, &mut buf);
+            expected.push(sym);
+        }
+        let body_len = (buf.len() - 4) as u32;
+        buf[0..4].copy_from_slice(&body_len.to_be_bytes());
+        let checksum = crc32c::crc32c(&buf[4..]);
+        buf.extend_from_slice(&checksum.to_be_bytes());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("symbols.bin");
+        std::fs::write(&path, &buf).unwrap();
+        let factory = Arc::new(FilePoolDecbufFactory::from_path(&path, 4));
+        let sparse = sparse_values_from_symbols_table(factory.as_ref(), symbols_start, true).unwrap();
+        let table =
+            new_symbols_table_reader(INDEX_FORMAT_V2, factory.clone(), symbols_start, sparse)
+                .unwrap();
+
+        let offsets: Vec<u32> = (0..num_symbols as u32).step_by(3).collect();
+        let rounds: usize = std::env::var("PERF_W2_BENCH_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+
+        let t0 = Instant::now();
+        let mut total_bytes = 0usize;
+        for _ in 0..rounds {
+            let mut r = table.reader();
+            for &o in &offsets {
+                let sym = r.read(o).unwrap();
+                debug_assert_eq!(sym, expected[o as usize]);
+                total_bytes += sym.len();
+            }
+            r.close().unwrap();
+        }
+        let elapsed = t0.elapsed();
+        assert!(total_bytes > 0);
+        let mut batch_data = String::new();
+        let mut batch_bounds = Vec::new();
+        let t1 = Instant::now();
+        let mut batch_bytes = 0usize;
+        for _ in 0..rounds {
+            let mut r = table.reader();
+            r.read_batch_into(&offsets, None, &mut batch_data, &mut batch_bounds)
+                .unwrap();
+            assert_eq!(batch_bounds.len(), offsets.len() + 1);
+            for (idx, &o) in offsets.iter().enumerate() {
+                debug_assert_eq!(
+                    &batch_data[batch_bounds[idx]..batch_bounds[idx + 1]],
+                    expected[o as usize]
+                );
+            }
+            batch_bytes += batch_data.len();
+            r.close().unwrap();
+        }
+        let batch_elapsed = t1.elapsed();
+        assert_eq!(batch_bytes, total_bytes);
+        eprintln!(
+            "[BENCH symbols_v2_read] read={:.2}ms ({:.1} ns/sym) batch={:.2}ms ({:.1} ns/sym) rounds={rounds} syms={}",
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_nanos() as f64 / (rounds * offsets.len()) as f64,
+            batch_elapsed.as_secs_f64() * 1000.0,
+            batch_elapsed.as_nanos() as f64 / (rounds * offsets.len()) as f64,
+            offsets.len(),
+        );
+        factory.close().unwrap();
+    }
+
 }

@@ -373,6 +373,19 @@ impl BufReader for BucketBufReader {
         self.buf.buffered()
     }
 
+    #[inline]
+    fn buffered_slice(&self) -> &[u8] {
+        let avail = self.buf.buffered().min(self.len());
+        &self.buf.buffered_slice()[..avail]
+    }
+
+    #[inline]
+    fn consume_buffered(&mut self, n: usize) {
+        let n = n.min(self.buf.buffered().min(self.len()));
+        self.buf.consume(n);
+        self.off += n;
+    }
+
     fn close(&mut self) -> Result<()> {
         self.closed = true;
         Ok(())
