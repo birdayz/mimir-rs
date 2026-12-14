@@ -277,6 +277,7 @@ pub struct StoreGatewayStreamReader {
     error_tx: Mutex<Option<QueueSender<StreamError>>>,
     error_rx: Mutex<Option<QueueReceiver<StreamError>>>,
     batch_state: Mutex<BatchState>,
+    refill_lock: Mutex<()>,
     err: Mutex<Option<StreamError>>,
 }
 
@@ -312,6 +313,7 @@ impl StoreGatewayStreamReader {
             error_tx: Mutex::new(Some(error_tx)),
             error_rx: Mutex::new(Some(error_rx)),
             batch_state: Mutex::new(BatchState::default()),
+            refill_lock: Mutex::new(()),
             err: Mutex::new(None),
         })
     }
@@ -460,20 +462,29 @@ impl StoreGatewayStreamReader {
     }
 
     fn get_chunks_inner(&self, series_index: u64) -> Result<Vec<AggrChunk>, StreamError> {
-        let mut state = self.lock_batch()?;
-        if state.aborted {
-            return Err(self.cancelled_error());
-        }
-        if state.chunks_batch.is_empty() {
-            drop(state);
-            self.read_next_batch(series_index)?;
-            state = self.lock_batch()?;
+        let chunks = loop {
+            let mut state = self.lock_batch()?;
             if state.aborted {
                 return Err(self.cancelled_error());
             }
-        }
-        let chunks = state.chunks_batch.pop_front().unwrap_or_default();
-        drop(state);
+            if let Some(chunks) = state.chunks_batch.pop_front() {
+                break chunks;
+            }
+            drop(state);
+            let _refill = self
+                .refill_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let state = self.lock_batch()?;
+            if state.aborted {
+                return Err(self.cancelled_error());
+            }
+            let still_empty = state.chunks_batch.is_empty();
+            drop(state);
+            if still_empty {
+                self.read_next_batch(series_index)?;
+            }
+        };
         if chunks.series_index != series_index {
             return Err(StreamError::new(format!(
                 "attempted to read series at index {series_index} from store-gateway chunks stream, but the stream has series with index {}",

@@ -139,6 +139,32 @@ fn hashcache_held_handle_respects_the_admission_cap() {
 }
 
 #[test]
+fn hashcache_held_handle_does_not_write_to_an_evicted_generation() {
+    let per_generation = 4u64;
+    let cache = SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * per_generation);
+    let held = cache.get_block_cache(TENANT, "held");
+    held.store(1, 10);
+    let filler = cache.get_block_cache(TENANT, "filler");
+    for id in 0..per_generation - 1 {
+        filler.store(id, 1);
+    }
+    assert_eq!(Some(10), held.fetch(1));
+
+    for round in 1..=NUM_GENERATIONS as u64 {
+        let filler = cache.get_block_cache(TENANT, "filler");
+        for id in 0..per_generation {
+            filler.store(round * 100 + id, 1);
+        }
+    }
+
+    held.store(1, 99);
+    held.store(2, 20);
+    assert_eq!(Some(10), held.fetch(1), "an evicted generation must not be written through a held handle");
+    assert_eq!(None, held.fetch(2));
+    assert_eq!(None, cache.get_block_cache(TENANT, "held").fetch(1));
+}
+
+#[test]
 fn hashcache_empty_blocks_allocate_no_entries() {
     let cache = SeriesHashCache::new(1024 * 1024);
     for block in 0..100 {
@@ -723,8 +749,41 @@ fn sharded_series_never_reuse_another_tenants_hashes_for_the_same_block_ulid() {
     assert!(expected_a.iter().all(|s| s.0[1].1.starts_with('a')));
     assert!(expected_b.iter().all(|s| s.0[1].1.starts_with('b')));
 
+    let assert_per_shard = |store: &BucketStore, expected: &[SeriesKey], tenant: &str| {
+        let mut seen: Vec<SeriesKey> = Vec::new();
+        for shard in 0..SHARDS {
+            let responses = store.series(&sharded_request(shard, SHARDS)).unwrap();
+            let returned = series_keys(decode_series(&responses));
+            for series in &returned {
+                let labels = Labels::from_pairs(series.0.iter().map(|(n, v)| (n.as_str(), v.as_str())));
+                assert_eq!(
+                    shard as u64,
+                    labels.stable_hash() % SHARDS as u64,
+                    "{tenant} returned {:?} on shard {shard}, which does not own it",
+                    series.0
+                );
+            }
+            let owned: Vec<&SeriesKey> = expected
+                .iter()
+                .filter(|series| {
+                    let labels = Labels::from_pairs(series.0.iter().map(|(n, v)| (n.as_str(), v.as_str())));
+                    labels.stable_hash() % SHARDS as u64 == shard as u64
+                })
+                .collect();
+            assert_eq!(owned.len(), returned.len(), "{tenant} shard {shard} returned the wrong number of series");
+            for series in owned {
+                assert!(returned.contains(series), "{tenant} shard {shard} is missing {:?}", series.0);
+            }
+            seen.extend(returned);
+        }
+        seen.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(expected, seen.as_slice(), "{tenant} lost or duplicated series across shards");
+    };
+
     for _ in 0..2 {
         assert_eq!(expected_a, sharded_union(&tenant_a), "tenant-a lost or mis-sharded series");
         assert_eq!(expected_b, sharded_union(&tenant_b), "tenant-b lost or mis-sharded series");
+        assert_per_shard(&tenant_a, &expected_a, "tenant-a");
+        assert_per_shard(&tenant_b, &expected_b, "tenant-b");
     }
 }

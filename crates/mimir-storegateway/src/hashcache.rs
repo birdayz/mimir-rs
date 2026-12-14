@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use parking_lot::RwLock;
 
@@ -153,6 +153,7 @@ impl SeriesHashCache {
         };
         let generations = self.generations.read();
         let gen0 = Arc::clone(&generations[0]);
+        let gen0_weak = Arc::downgrade(&gen0);
         let existing = gen0.blocks.read().get(&key).cloned();
         let older = std::array::from_fn(|idx| generations[idx + 1].blocks.read().get(&key).cloned());
         drop(generations);
@@ -160,7 +161,7 @@ impl SeriesHashCache {
             older,
             current: Some(Arc::new(CurrentBlock {
                 block: existing.map_or_else(OnceLock::new, OnceLock::from),
-                gen0,
+                gen0: gen0_weak,
                 key,
                 max_entries: self.max_entries_per_generation,
             })),
@@ -194,18 +195,18 @@ impl SeriesHashCache {
 
 #[derive(Debug)]
 struct CurrentBlock {
-    gen0: Arc<CacheGeneration>,
+    gen0: Weak<CacheGeneration>,
     key: BlockCacheKey,
     max_entries: u64,
     block: OnceLock<Arc<BlockCacheGeneration>>,
 }
 
 impl CurrentBlock {
-    fn block(&self) -> &Arc<BlockCacheGeneration> {
+    fn block(&self, gen0: &CacheGeneration) -> &Arc<BlockCacheGeneration> {
         self.block.get_or_init(|| {
-            let mut blocks = self.gen0.blocks.write();
+            let mut blocks = gen0.blocks.write();
             Arc::clone(blocks.entry(self.key.clone()).or_insert_with(|| {
-                Arc::new(BlockCacheGeneration::new(Arc::clone(&self.gen0.length)))
+                Arc::new(BlockCacheGeneration::new(Arc::clone(&gen0.length)))
             }))
         })
     }
@@ -239,13 +240,15 @@ impl BlockSeriesHashCache {
         let Some(current) = &self.current else {
             return;
         };
-        if current.block.get().is_none()
-            && current.gen0.length.load(Ordering::Relaxed) >= current.max_entries
+        let Some(gen0) = current.gen0.upgrade() else {
+            return;
+        };
+        if current.block.get().is_none() && gen0.length.load(Ordering::Relaxed) >= current.max_entries
         {
             return;
         }
         current
-            .block()
+            .block(&gen0)
             .insert(series_id, hash, current.max_entries);
     }
 }

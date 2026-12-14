@@ -544,7 +544,8 @@ fn test_filter_postings_by_cached_shard_hash_no_allocations() {
     use mimir_storegateway::stats::QueryStats;
 
     let shard = ShardSelector { shard_index: 0, shard_count: 2 };
-    let cache = SeriesHashCache::new(1024 * 1024).get_block_cache("", "test");
+    let hash_cache = SeriesHashCache::new(1024 * 1024);
+    let cache = hash_cache.get_block_cache("", "test");
     for id in 0..6u64 {
         cache.store(id, id);
     }

@@ -1088,6 +1088,51 @@ fn test_store_gateway_stream_reader_aborted_before_read_never_charges() {
 }
 
 #[test]
+fn test_store_gateway_stream_reader_concurrent_get_chunks_never_drops_an_unread_series() {
+    for round in 0..100 {
+        let reader = new_reader(
+            StreamContext::background(),
+            vec![
+                new_streaming_chunks_estimate(2),
+                chunks_message(0, 1),
+                chunks_message(1, 1),
+            ],
+            2,
+            unlimited_limiter(),
+            unlimited_memory(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        reader.start_buffering();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let reader = Arc::clone(&reader);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    reader.get_chunks(0)
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        let delivered: Vec<_> = results.iter().filter_map(|result| result.as_ref().ok()).collect();
+        assert_eq!(1, delivered.len(), "round {round}: {results:?}");
+        assert_eq!(
+            vec![1000],
+            delivered[0].iter().map(|chunk| chunk.min_time).collect::<Vec<_>>(),
+            "round {round}: series 0 must be delivered exactly once: {results:?}"
+        );
+        assert!(
+            results.iter().any(|result| result.is_err()),
+            "round {round}: {results:?}"
+        );
+    }
+}
+
+#[test]
 fn test_store_gateway_stream_reader_get_chunks_moves_the_received_chunks() {
     let chunks = vec![create_chunk(1000, 1.0), create_chunk(2000, 2.0)];
     let ptr = chunks.as_ptr();

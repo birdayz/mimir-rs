@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use bytes::Bytes;
 use mimir_proto::storepb::chunk::Encoding as ProtoEncoding;
@@ -251,12 +251,79 @@ impl BucketChunkReader {
 }
 
 const CANCEL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(5);
+const PERMIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+const MAX_INFLIGHT_CHUNK_READS: usize = 128;
+
+static CHUNK_READ_PERMITS: ChunkReadPermits = ChunkReadPermits::new(MAX_INFLIGHT_CHUNK_READS);
+
+/// Bounds the detached range-read threads, which outlive a canceled caller.
+struct ChunkReadPermits {
+    inflight: Mutex<usize>,
+    released: Condvar,
+    max: usize,
+}
+
+struct ChunkReadPermit {
+    permits: &'static ChunkReadPermits,
+}
+
+impl ChunkReadPermits {
+    const fn new(max: usize) -> Self {
+        Self {
+            inflight: Mutex::new(0),
+            released: Condvar::new(),
+            max,
+        }
+    }
+
+    fn acquire(&'static self, is_canceled: &CancelFn) -> Result<ChunkReadPermit, String> {
+        let mut inflight = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            check_canceled(is_canceled)?;
+            if *inflight < self.max {
+                *inflight += 1;
+                return Ok(ChunkReadPermit { permits: self });
+            }
+            inflight = self
+                .released
+                .wait_timeout(inflight, PERMIT_POLL_INTERVAL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+impl Drop for ChunkReadPermit {
+    fn drop(&mut self) {
+        let mut inflight = self
+            .permits
+            .inflight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *inflight -= 1;
+        drop(inflight);
+        self.permits.released.notify_one();
+    }
+}
 
 /// Runs a blocking range read so a canceled query stops waiting on a stalled object store.
 /// The read itself cannot be interrupted: it finishes on its own thread and the result is
 /// discarded, but the caller returns (and releases its block pin) as soon as the cancel fires.
+/// The read thread keeps its permit until the read actually returns, so canceled queries cannot
+/// pile up more than `MAX_INFLIGHT_CHUNK_READS` detached reads.
 /// The outer error is the cancellation; the inner one is the read failure.
 fn read_range_cancelable(
+    reader: &Arc<dyn BucketReader>,
+    name: &str,
+    offset: u64,
+    length: u64,
+    is_canceled: Option<&CancelFn>,
+) -> Result<io::Result<Vec<u8>>, String> {
+    read_range_cancelable_with(&CHUNK_READ_PERMITS, reader, name, offset, length, is_canceled)
+}
+
+fn read_range_cancelable_with(
+    permits: &'static ChunkReadPermits,
     reader: &Arc<dyn BucketReader>,
     name: &str,
     offset: u64,
@@ -267,12 +334,14 @@ fn read_range_cancelable(
         return Ok(reader.read_range(name, offset, length));
     };
     check_canceled(is_canceled)?;
+    let permit = permits.acquire(is_canceled)?;
     let (tx, rx) = std::sync::mpsc::channel();
     let reader = Arc::clone(reader);
     let name = name.to_string();
     std::thread::Builder::new()
         .name("chunk-range-read".to_string())
         .spawn(move || {
+            let _permit = permit;
             let _ = tx.send(reader.read_range(&name, offset, length));
         })
         .map_err(|e| format!("spawning range read: {e}"))?;
@@ -385,5 +454,81 @@ impl BucketReader for InMemoryBucketReader {
         let start = (offset as usize).min(data.len());
         let end = ((offset + length) as usize).min(data.len());
         Ok(data[start..end].to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    static TEST_PERMITS: ChunkReadPermits = ChunkReadPermits::new(1);
+
+    struct StalledReader {
+        release: Arc<AtomicBool>,
+        exited: Arc<AtomicBool>,
+    }
+
+    impl BucketReader for StalledReader {
+        fn read_range(&self, _: &str, _: u64, _: u64) -> io::Result<Vec<u8>> {
+            while !self.release.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.exited.store(true, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+    }
+
+    fn inflight() -> usize {
+        *TEST_PERMITS
+            .inflight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait_for(mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(Instant::now() < deadline, "condition not reached in time");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn canceled_chunk_read_holds_its_permit_until_the_read_exits() {
+        let release = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let reader: Arc<dyn BucketReader> = Arc::new(StalledReader {
+            release: Arc::clone(&release),
+            exited: Arc::clone(&exited),
+        });
+        let canceled = AtomicBool::new(false);
+        let first_canceled = || canceled.load(Ordering::SeqCst);
+
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                read_range_cancelable_with(&TEST_PERMITS, &reader, "x", 0, 1, Some(&first_canceled))
+            });
+            wait_for(|| inflight() == 1);
+            canceled.store(true, Ordering::SeqCst);
+            let err = first.join().unwrap().unwrap_err();
+            assert_eq!(crate::bucket_stores::ERR_CONTEXT_CANCELED, err);
+        });
+
+        assert_eq!(1, inflight(), "the permit must outlive the canceled caller");
+        assert!(!exited.load(Ordering::SeqCst));
+
+        let started = Instant::now();
+        let second_canceled = || started.elapsed() > Duration::from_millis(50);
+        let err = read_range_cancelable_with(&TEST_PERMITS, &reader, "y", 0, 1, Some(&second_canceled))
+            .unwrap_err();
+        assert_eq!(crate::bucket_stores::ERR_CONTEXT_CANCELED, err);
+        assert_eq!(1, inflight(), "a caller canceled while waiting must not take a permit");
+
+        release.store(true, Ordering::SeqCst);
+        wait_for(|| inflight() == 0);
+        assert!(exited.load(Ordering::SeqCst));
     }
 }

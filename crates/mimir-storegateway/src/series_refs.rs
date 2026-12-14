@@ -714,6 +714,7 @@ pub trait seriesHasher {
 #[derive(Clone, Debug)]
 pub struct cachedSeriesHasher {
     cache: Option<crate::hashcache::BlockSeriesHashCache>,
+    _owned_cache: Option<std::sync::Arc<crate::hashcache::SeriesHashCache>>,
 }
 
 impl Default for cachedSeriesHasher {
@@ -728,15 +729,26 @@ impl cachedSeriesHasher {
     }
 
     pub fn with_capacity(capacity: usize) -> Self {
-        Self::from_block_cache(crate::hashcache::SeriesHashCache::new(capacity as u64).get_block_cache("", ""))
+        let owned = std::sync::Arc::new(crate::hashcache::SeriesHashCache::new(capacity as u64));
+        let block = owned.get_block_cache("", "");
+        Self {
+            cache: Some(block),
+            _owned_cache: Some(owned),
+        }
     }
 
     pub fn from_block_cache(cache: crate::hashcache::BlockSeriesHashCache) -> Self {
-        Self { cache: Some(cache) }
+        Self {
+            cache: Some(cache),
+            _owned_cache: None,
+        }
     }
 
     pub fn none() -> Self {
-        Self { cache: None }
+        Self {
+            cache: None,
+            _owned_cache: None,
+        }
     }
 }
 
