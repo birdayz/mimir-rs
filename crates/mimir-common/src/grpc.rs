@@ -5,6 +5,31 @@
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+pub const DEFAULT_HTTP2_INITIAL_WINDOW_SIZE: u32 = 65_535;
+pub const EFFECTIVE_DEFAULT_STREAM_WINDOW_SIZE: u32 = 256 * 1024;
+pub const EFFECTIVE_DEFAULT_CONNECTION_WINDOW_SIZE: u32 = 256 * 1024 * 1024;
+pub const MAX_HTTP2_WINDOW_SIZE: u32 = (1 << 31) - 1;
+
+/// Resolves the HTTP/2 stream and connection windows for a client. h2 ties the connection
+/// window to per-stream application reads, so a few paused streams exhaust a default
+/// 64 KiB connection window and stall every other RPC on it; values at or below the
+/// HTTP/2 default are therefore raised.
+pub fn effective_http2_window_sizes(configured_stream: u64, configured_connection: u64) -> (u32, u32) {
+    let stream = if configured_stream > DEFAULT_HTTP2_INITIAL_WINDOW_SIZE as u64 {
+        configured_stream.min(MAX_HTTP2_WINDOW_SIZE as u64) as u32
+    } else {
+        EFFECTIVE_DEFAULT_STREAM_WINDOW_SIZE
+    };
+    let conn = if configured_connection > DEFAULT_HTTP2_INITIAL_WINDOW_SIZE as u64 {
+        configured_connection.min(MAX_HTTP2_WINDOW_SIZE as u64) as u32
+    } else {
+        (EFFECTIVE_DEFAULT_CONNECTION_WINDOW_SIZE as u64)
+            .max((stream as u64).saturating_mul(64))
+            .min(1 << 30) as u32
+    };
+    (stream, conn.max(stream))
+}
+
 pub const ERR_CLOSE_AND_EXHAUST_TIMED_OUT: &str =
     "timed out waiting to exhaust stream after calling CloseSend, will continue exhausting stream in background";
 
@@ -164,14 +189,18 @@ impl GrpcClientSettings {
         endpoint: tonic::transport::Endpoint,
     ) -> tonic::transport::Endpoint {
         let (keepalive_time, keepalive_timeout) = self.keepalive_params();
+        let (stream_window, conn_window) = effective_http2_window_sizes(
+            u64::from(self.initial_stream_window_size),
+            u64::from(self.initial_connection_window_size),
+        );
         endpoint
             .connect_timeout(self.connect_timeout)
             .tcp_keepalive(Some(keepalive_time))
             .http2_keep_alive_interval(keepalive_time)
             .keep_alive_timeout(keepalive_timeout)
             .keep_alive_while_idle(true)
-            .initial_stream_window_size(Some(self.initial_stream_window_size))
-            .initial_connection_window_size(Some(self.initial_connection_window_size))
+            .initial_stream_window_size(Some(stream_window))
+            .initial_connection_window_size(Some(conn_window))
     }
 
     pub fn connect(&self, address: &str) -> Result<GrpcEndpoint, String> {
@@ -207,5 +236,56 @@ impl GrpcClientSettings {
             self.max_recv_msg_size,
             self.max_send_msg_size,
         )
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn defaults_are_raised() {
+        let want = (EFFECTIVE_DEFAULT_STREAM_WINDOW_SIZE, EFFECTIVE_DEFAULT_CONNECTION_WINDOW_SIZE);
+        assert_eq!(effective_http2_window_sizes(65535, 65535), want);
+        assert_eq!(effective_http2_window_sizes(0, 0), want);
+        assert_eq!(want, (256 * 1024, 256 * 1024 * 1024));
+    }
+
+    #[test]
+    fn explicit_stream_only_scales_connection() {
+        assert_eq!(
+            effective_http2_window_sizes(8 * MIB, 65535),
+            ((8 * MIB) as u32, (512 * MIB) as u32)
+        );
+    }
+
+    #[test]
+    fn explicit_both_are_kept() {
+        assert_eq!(
+            effective_http2_window_sizes(MIB, 2 * MIB),
+            (MIB as u32, (2 * MIB) as u32)
+        );
+    }
+
+    #[test]
+    fn connection_is_at_least_stream() {
+        assert_eq!(
+            effective_http2_window_sizes(4 * MIB, MIB),
+            ((4 * MIB) as u32, (4 * MIB) as u32)
+        );
+    }
+
+    #[test]
+    fn overflow_is_clamped() {
+        assert_eq!(
+            effective_http2_window_sizes(u64::MAX, u64::MAX),
+            (MAX_HTTP2_WINDOW_SIZE, MAX_HTTP2_WINDOW_SIZE)
+        );
+        assert_eq!(
+            effective_http2_window_sizes(u64::MAX, 65535),
+            (MAX_HTTP2_WINDOW_SIZE, MAX_HTTP2_WINDOW_SIZE)
+        );
     }
 }

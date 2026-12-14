@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use mimir_proto::grpcclient::{Config, DEFAULT_INITIAL_WINDOW_SIZE};
+use mimir_proto::grpcclient::Config;
 use tonic::transport::{Channel, Endpoint};
 
 /// Builds an endpoint carrying the keepalive, window-size and connect-timeout settings.
@@ -20,18 +20,13 @@ pub fn endpoint(address: &str, cfg: &Config) -> Result<Endpoint, String> {
     if cfg.connect_timeout > Duration::ZERO {
         endpoint = endpoint.connect_timeout(cfg.connect_timeout);
     }
-    // Go only sets a window size when it is larger than the default (setting it always
-    // disables the BDP estimator).
-    if cfg.initial_stream_window_size > DEFAULT_INITIAL_WINDOW_SIZE {
-        endpoint = endpoint.initial_stream_window_size(Some(
-            cfg.initial_stream_window_size.min(u32::MAX as u64) as u32,
-        ));
-    }
-    if cfg.initial_connection_window_size > DEFAULT_INITIAL_WINDOW_SIZE {
-        endpoint = endpoint.initial_connection_window_size(Some(
-            cfg.initial_connection_window_size.min(u32::MAX as u64) as u32,
-        ));
-    }
+    let (stream_window, conn_window) = mimir_common::grpc::effective_http2_window_sizes(
+        cfg.initial_stream_window_size,
+        cfg.initial_connection_window_size,
+    );
+    endpoint = endpoint
+        .initial_stream_window_size(Some(stream_window))
+        .initial_connection_window_size(Some(conn_window));
     Ok(endpoint)
 }
 
@@ -99,6 +94,96 @@ mod tests {
         assert_eq!(keepalive.time, Duration::from_secs(20));
         assert_eq!(keepalive.timeout, Duration::from_secs(10));
         endpoint("127.0.0.1:1", &cfg).expect("endpoint with zero keepalive");
+    }
+
+    #[derive(Clone)]
+    struct BigStream;
+
+    impl tonic::server::NamedService for BigStream {
+        const NAME: &'static str = "test.Svc";
+    }
+
+    impl tower::Service<http::Request<tonic::body::BoxBody>> for BigStream {
+        type Response = http::Response<tonic::body::BoxBody>;
+        type Error = std::convert::Infallible;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: http::Request<tonic::body::BoxBody>) -> Self::Future {
+            use http_body_util::BodyExt;
+            let mut frames: Vec<Result<http_body::Frame<bytes::Bytes>, std::convert::Infallible>> = (0..5)
+                .map(|_| Ok(http_body::Frame::data(bytes::Bytes::from(vec![7u8; 64 * 1024]))))
+                .collect();
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+            frames.push(Ok(http_body::Frame::trailers(trailers)));
+            let body = http_body_util::StreamBody::new(futures::stream::iter(frames))
+                .map_err(|never| match never {})
+                .boxed_unsync();
+            let resp = http::Response::builder()
+                .header("content-type", "application/grpc")
+                .body(body)
+                .expect("response");
+            std::future::ready(Ok(resp))
+        }
+    }
+
+    #[tokio::test]
+    async fn unread_streams_do_not_starve_connection_window() {
+        use http_body_util::BodyExt;
+        use tower::{Service, ServiceExt};
+
+        let addr = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            l.local_addr().expect("addr")
+        };
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(BigStream)
+                .serve(addr),
+        );
+        let chan = channel(&addr.to_string(), &Config::default()).expect("channel");
+
+        let mut parked = Vec::new();
+        for _ in 0..15 {
+            let mut c = chan.clone();
+            let req = http::Request::builder()
+                .method("POST")
+                .uri("/test.Svc/Stream")
+                .header("content-type", "application/grpc")
+                .body(tonic::body::empty_body())
+                .expect("request");
+            let resp = tokio::time::timeout(
+                Duration::from_secs(5),
+                async move { c.ready().await.expect("ready").call(req).await },
+            )
+            .await
+            .expect("headers timed out")
+            .expect("call");
+            parked.push(resp);
+        }
+
+        let mut c = chan.clone();
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/test.Svc/Stream")
+            .header("content-type", "application/grpc")
+            .body(tonic::body::empty_body())
+            .expect("request");
+        let resp = c.ready().await.expect("ready").call(req).await.expect("call");
+        let collected = tokio::time::timeout(Duration::from_secs(2), resp.into_body().collect())
+            .await
+            .expect("stream 16 starved by unread streams")
+            .expect("collect");
+        assert!(collected.to_bytes().len() >= 300 * 1024);
+        drop(parked);
+        server.abort();
     }
 
     #[test]

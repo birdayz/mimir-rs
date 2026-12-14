@@ -587,8 +587,10 @@ async fn serve_conn<T>(
         })
         // grpc-go defaultServerMaxHeaderListSize.
         .max_header_list_size(16 << 20)
-        // grpc-go adjusts windows with BDP estimation.
-        .adaptive_window(true)
+        // adaptive_window couples the conn window to a 64 KiB stream window, so paused streaming RPCs
+        // starve sibling RPCs; explicit 1 MiB stream + 256 MiB conn windows avoid that without upfront allocation.
+        .initial_stream_window_size(1024 * 1024)
+        .initial_connection_window_size(mimir_common::grpc::EFFECTIVE_DEFAULT_CONNECTION_WINDOW_SIZE)
         .keep_alive_interval(cfg.keepalive_time)
         .keep_alive_timeout(cfg.keepalive_timeout);
     let conn = b.serve_connection(TokioIo::new(io), svc);

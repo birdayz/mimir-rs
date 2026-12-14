@@ -2483,13 +2483,17 @@ impl BlocksStoreQuerier {
         matchers: &[LabelMatcher],
         index_meta: Option<&Metadata>,
     ) -> Result<LabelsResult, QueryError> {
-        let mut result = LabelsResult {
-            sets: Vec::new(),
-            queried_blocks: Vec::new(),
-            warnings: Annotations::new(),
-        };
-        for (client, partitions) in clients {
-            for block_ids in partitions {
+        let tasks = flatten_store_tasks(clients);
+        let (outs, first_failed) = run_store_tasks(
+            ctx,
+            &tasks,
+            |out: &Result<LabelsResult, QueryError>| out.as_ref().err().map(ToString::to_string),
+            |ctx, client, block_ids| -> Result<LabelsResult, QueryError> {
+                let mut result = LabelsResult {
+                    sets: Vec::new(),
+                    queried_blocks: Vec::new(),
+                    warnings: Annotations::new(),
+                };
                 let request =
                     create_label_names_request(min_t, max_t, block_ids, limit, matchers.to_vec())?;
                 let response = match client.label_names(
@@ -2497,7 +2501,7 @@ impl BlocksStoreQuerier {
                     store_gateway_request_context(ctx, tenant_id, index_meta),
                 ) {
                     Ok(response) => response,
-                    Err(err) if should_retry(&err) => continue,
+                    Err(err) if should_retry(&err) => return Ok(result),
                     Err(err) => {
                         return Err(QueryError::new(format!(
                             "non-retriable error while fetching label names from store: {err}"
@@ -2513,9 +2517,10 @@ impl BlocksStoreQuerier {
                 for warning in response.warnings {
                     result.warnings.add(warning);
                 }
-            }
-        }
-        Ok(result)
+                Ok(result)
+            },
+        );
+        merge_labels_results(outs, first_failed)
     }
 
     fn fetch_label_values_from_store(
@@ -2530,13 +2535,17 @@ impl BlocksStoreQuerier {
         matchers: &[LabelMatcher],
         index_meta: Option<&Metadata>,
     ) -> Result<LabelsResult, QueryError> {
-        let mut result = LabelsResult {
-            sets: Vec::new(),
-            queried_blocks: Vec::new(),
-            warnings: Annotations::new(),
-        };
-        for (client, partitions) in clients {
-            for block_ids in partitions {
+        let tasks = flatten_store_tasks(clients);
+        let (outs, first_failed) = run_store_tasks(
+            ctx,
+            &tasks,
+            |out: &Result<LabelsResult, QueryError>| out.as_ref().err().map(ToString::to_string),
+            |ctx, client, block_ids| -> Result<LabelsResult, QueryError> {
+                let mut result = LabelsResult {
+                    sets: Vec::new(),
+                    queried_blocks: Vec::new(),
+                    warnings: Annotations::new(),
+                };
                 let request = create_label_values_request(
                     min_t,
                     max_t,
@@ -2550,7 +2559,7 @@ impl BlocksStoreQuerier {
                     store_gateway_request_context(ctx, tenant_id, index_meta),
                 ) {
                     Ok(response) => response,
-                    Err(err) if should_retry(&err) => continue,
+                    Err(err) if should_retry(&err) => return Ok(result),
                     Err(err) => {
                         return Err(QueryError::new(format!(
                             "non-retriable error while fetching label values from store: {err}"
@@ -2568,9 +2577,10 @@ impl BlocksStoreQuerier {
                 for warning in response.warnings {
                     result.warnings.add(warning);
                 }
-            }
-        }
-        Ok(result)
+                Ok(result)
+            },
+        );
+        merge_labels_results(outs, first_failed)
     }
 }
 
@@ -2619,61 +2629,236 @@ impl BlocksStoreQuerier {
         matchers: &[LabelMatcher],
         index_meta: Option<&Metadata>,
     ) -> Result<(), QueryError> {
-        let skip_chunks = hints.is_some_and(|hints| hints.func == "series");
-        for (client, partitions) in clients {
-            for block_ids in partitions {
-                let request = create_series_request(
-                    min_t,
-                    max_t,
-                    matchers.to_vec(),
-                    skip_chunks,
-                    hints,
-                    block_ids,
-                    self.streaming_chunks_batch_size,
-                )?;
-                let stream = match client.series(
-                    request,
-                    store_gateway_request_context(ctx, tenant_id, index_meta),
-                ) {
-                    Ok(stream) => stream,
-                    Err(err) if should_retry(&err) => continue,
-                    Err(err) => return Err(err),
+        let params = SeriesTaskParams {
+            hints,
+            min_t,
+            max_t,
+            tenant_id,
+            matchers,
+            index_meta,
+            skip_chunks: hints.is_some_and(|hints| hints.func == "series"),
+            streaming_chunks_batch_size: self.streaming_chunks_batch_size,
+            streaming_metrics: &self.metrics.streaming,
+        };
+        let tasks = flatten_store_tasks(clients);
+        let (mut outs, first_failed) = run_store_tasks(
+            ctx,
+            &tasks,
+            |out: &SeriesTaskOut| out.err.as_ref().map(ToString::to_string),
+            |ctx, client, block_ids| {
+                let mut result = SeriesResult {
+                    sets: Vec::new(),
+                    queried_blocks: Vec::new(),
+                    warnings: Annotations::new(),
+                    stream_readers: Vec::new(),
+                    chunk_estimates: Vec::new(),
+                    chunks_received: 0,
+                    chunks_received_at_error: 0,
                 };
-                let mut chunks_received = 0;
-                match receive_series(
-                    ctx,
-                    stream,
-                    skip_chunks,
-                    &self.metrics.streaming,
-                    &mut chunks_received,
-                ) {
-                    Ok((series, hints_blocks, warnings, estimate, stream_reader)) => {
-                        result.queried_blocks.extend(hints_blocks);
-                        result.warnings.merge(&warnings);
-                        if let Some(reader) = stream_reader {
-                            result.stream_readers.push(reader);
-                        } else if estimate > 0 {
-                            result.chunk_estimates.push(estimate);
-                        }
-                        result.chunks_received += chunks_received;
-                        if !series.is_empty() {
-                            result
-                                .sets
-                                .push(Box::new(BufferedSeriesSet { series, index: -1 }));
-                        }
-                    }
-                    Err(err) if should_retry(&err) => {
-                        result.chunks_received_at_error += chunks_received;
-                        continue;
-                    }
-                    Err(err) => {
-                        result.chunks_received_at_error += chunks_received;
-                        return Err(err);
-                    }
-                }
+                let err = fetch_series_task(&mut result, ctx, client, block_ids, &params).err();
+                SeriesTaskOut { result, err }
+            },
+        );
+        for out in &outs {
+            result.chunks_received_at_error += out.result.chunks_received_at_error;
+        }
+        if let Some(idx) = first_failed {
+            for reader in result
+                .stream_readers
+                .iter()
+                .chain(outs.iter().flat_map(|out| out.result.stream_readers.iter()))
+            {
+                reader.abort();
             }
+            return Err(outs
+                .swap_remove(idx)
+                .err
+                .unwrap_or_else(|| QueryError::new("store-gateway request failed")));
+        }
+        for out in outs {
+            let task = out.result;
+            result.queried_blocks.extend(task.queried_blocks);
+            result.warnings.merge(&task.warnings);
+            result.stream_readers.extend(task.stream_readers);
+            result.chunk_estimates.extend(task.chunk_estimates);
+            result.chunks_received += task.chunks_received;
+            result.sets.extend(task.sets);
         }
         Ok(())
+    }
+}
+
+fn flatten_store_tasks(
+    clients: &[(Arc<dyn BlocksStoreClient>, Vec<Vec<Ulid>>)],
+) -> Vec<(&Arc<dyn BlocksStoreClient>, &[Ulid])> {
+    clients
+        .iter()
+        .flat_map(|(client, partitions)| {
+            partitions
+                .iter()
+                .map(move |block_ids| (client, block_ids.as_slice()))
+        })
+        .collect()
+}
+
+/// Port of the per-store-gateway goroutines in `fetchSeriesFromStores`/`fetchLabelNamesFromStore`/
+/// `fetchLabelValuesFromStore`. The first task runs on the calling thread, the rest on scoped
+/// threads. Like upstream, the shared request context is only cancelled when a call fails (never
+/// on success) because returned stream readers derive their cancellation from it. Returns the
+/// outputs in task order plus the index of the task that failed first.
+fn run_store_tasks<T: Send>(
+    ctx: &BlocksStoreQueryContext,
+    tasks: &[(&Arc<dyn BlocksStoreClient>, &[Ulid])],
+    failure: impl Fn(&T) -> Option<String> + Sync,
+    run: impl Fn(&BlocksStoreQueryContext, &Arc<dyn BlocksStoreClient>, &[Ulid]) -> T + Sync,
+) -> (Vec<T>, Option<usize>) {
+    if tasks.len() <= 1 {
+        let outs: Vec<T> = tasks
+            .iter()
+            .map(|(client, block_ids)| run(ctx, client, block_ids))
+            .collect();
+        let first_failed = outs.iter().position(|out| failure(out).is_some());
+        return (outs, first_failed);
+    }
+    let req_cancel = ctx.cancellation.child();
+    let mut req_ctx = ctx.clone();
+    req_ctx.cancellation = req_cancel.clone();
+    let first_failed: Mutex<Option<usize>> = Mutex::new(None);
+    let snapshot = mimir_proto::client::streaming::QueryContextSnapshot::capture();
+    let rt_handle = tokio::runtime::Handle::try_current().ok();
+    let exec = |idx: usize| -> T {
+        let (client, block_ids) = tasks[idx];
+        let out = run(&req_ctx, client, block_ids);
+        if let Some(cause) = failure(&out) {
+            {
+                let mut guard = first_failed.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_none() {
+                    *guard = Some(idx);
+                }
+            }
+            req_cancel.cancel_with(cause);
+        }
+        out
+    };
+    let outs = std::thread::scope(|scope| {
+        let handles: Vec<_> = (1..tasks.len())
+            .map(|idx| {
+                let exec = &exec;
+                let snapshot = &snapshot;
+                let rt_handle = &rt_handle;
+                scope.spawn(move || {
+                    let _entered = rt_handle.as_ref().map(|h| h.enter());
+                    snapshot.sync_scope(|| exec(idx))
+                })
+            })
+            .collect();
+        let mut outs = Vec::with_capacity(tasks.len());
+        outs.push(exec(0));
+        for handle in handles {
+            outs.push(
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            );
+        }
+        outs
+    });
+    let first_failed = *first_failed.lock().unwrap_or_else(|e| e.into_inner());
+    (outs, first_failed)
+}
+
+fn merge_labels_results(
+    outs: Vec<Result<LabelsResult, QueryError>>,
+    first_failed: Option<usize>,
+) -> Result<LabelsResult, QueryError> {
+    if let Some(idx) = first_failed {
+        return Err(outs
+            .into_iter()
+            .nth(idx)
+            .and_then(Result::err)
+            .unwrap_or_else(|| QueryError::new("store-gateway request failed")));
+    }
+    let mut merged = LabelsResult {
+        sets: Vec::new(),
+        queried_blocks: Vec::new(),
+        warnings: Annotations::new(),
+    };
+    for out in outs {
+        let out = out?;
+        merged.sets.extend(out.sets);
+        merged.queried_blocks.extend(out.queried_blocks);
+        merged.warnings.merge(&out.warnings);
+    }
+    Ok(merged)
+}
+
+struct SeriesTaskOut {
+    result: SeriesResult,
+    err: Option<QueryError>,
+}
+
+struct SeriesTaskParams<'a> {
+    hints: Option<&'a SelectHints>,
+    min_t: i64,
+    max_t: i64,
+    tenant_id: &'a str,
+    matchers: &'a [LabelMatcher],
+    index_meta: Option<&'a Metadata>,
+    skip_chunks: bool,
+    streaming_chunks_batch_size: u64,
+    streaming_metrics: &'a Arc<StreamingMetrics>,
+}
+
+fn fetch_series_task(
+    result: &mut SeriesResult,
+    ctx: &BlocksStoreQueryContext,
+    client: &Arc<dyn BlocksStoreClient>,
+    block_ids: &[Ulid],
+    p: &SeriesTaskParams<'_>,
+) -> Result<(), QueryError> {
+    let request = create_series_request(
+        p.min_t,
+        p.max_t,
+        p.matchers.to_vec(),
+        p.skip_chunks,
+        p.hints,
+        block_ids,
+        p.streaming_chunks_batch_size,
+    )?;
+    let stream = match client.series(
+        request,
+        store_gateway_request_context(ctx, p.tenant_id, p.index_meta),
+    ) {
+        Ok(stream) => stream,
+        Err(err) if should_retry(&err) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let mut chunks_received = 0;
+    match receive_series(ctx, stream, p.skip_chunks, p.streaming_metrics, &mut chunks_received) {
+        Ok((series, hints_blocks, warnings, estimate, stream_reader)) => {
+            result.queried_blocks.extend(hints_blocks);
+            result.warnings.merge(&warnings);
+            if let Some(reader) = stream_reader {
+                result.stream_readers.push(reader);
+            } else if estimate > 0 {
+                result.chunk_estimates.push(estimate);
+            }
+            result.chunks_received += chunks_received;
+            if !series.is_empty() {
+                result
+                    .sets
+                    .push(Box::new(BufferedSeriesSet { series, index: -1 }));
+            }
+            Ok(())
+        }
+        Err(err) if should_retry(&err) => {
+            result.chunks_received_at_error += chunks_received;
+            Ok(())
+        }
+        Err(err) => {
+            result.chunks_received_at_error += chunks_received;
+            Err(err)
+        }
     }
 }
 
@@ -3014,5 +3199,277 @@ impl BlocksStoreClient for VecBlocksStoreClient {
     }
     fn remote_zone(&self) -> String {
         self.remote_zone.clone()
+    }
+}
+
+#[cfg(test)]
+mod fan_out_tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// Two-party rendezvous with a deadline: a serial fan-out times out instead of deadlocking.
+    struct Rendezvous {
+        arrived: AtomicUsize,
+        met: AtomicBool,
+    }
+
+    impl Rendezvous {
+        fn new() -> Arc<Self> {
+            Arc::new(Self { arrived: AtomicUsize::new(0), met: AtomicBool::new(false) })
+        }
+
+        fn meet(&self) {
+            self.arrived.fetch_add(1, Ordering::SeqCst);
+            wait_until(|| self.arrived.load(Ordering::SeqCst) >= 2);
+            if self.arrived.load(Ordering::SeqCst) >= 2 {
+                self.met.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn wait_until(cond: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        cond()
+    }
+
+    type SeriesFn = Box<dyn Fn() -> Result<Box<dyn SeriesStream>, QueryError> + Send + Sync>;
+
+    struct MockClient {
+        series_fn: SeriesFn,
+        label_rendezvous: Option<Arc<Rendezvous>>,
+    }
+
+    impl MockClient {
+        fn series(series_fn: SeriesFn) -> Arc<dyn BlocksStoreClient> {
+            Arc::new(Self { series_fn, label_rendezvous: None })
+        }
+
+        fn labels(rendezvous: &Arc<Rendezvous>) -> Arc<dyn BlocksStoreClient> {
+            Arc::new(Self {
+                series_fn: Box::new(|| Err(QueryError::new("unused"))),
+                label_rendezvous: Some(Arc::clone(rendezvous)),
+            })
+        }
+    }
+
+    impl BlocksStoreClient for MockClient {
+        fn series(
+            &self,
+            _request: SeriesRequest,
+            _context: crate::store_gateway_client::StoreGatewayRequestContext,
+        ) -> Result<Box<dyn SeriesStream>, QueryError> {
+            (self.series_fn)()
+        }
+
+        fn label_names(
+            &self,
+            _request: LabelNamesRequest,
+            _context: crate::store_gateway_client::StoreGatewayRequestContext,
+        ) -> Result<LabelNamesResponse, QueryError> {
+            if let Some(rendezvous) = &self.label_rendezvous {
+                rendezvous.meet();
+            }
+            Ok(LabelNamesResponse::default())
+        }
+
+        fn label_values(
+            &self,
+            _request: LabelValuesRequest,
+            _context: crate::store_gateway_client::StoreGatewayRequestContext,
+        ) -> Result<LabelValuesResponse, QueryError> {
+            if let Some(rendezvous) = &self.label_rendezvous {
+                rendezvous.meet();
+            }
+            Ok(LabelValuesResponse::default())
+        }
+
+        fn remote_address(&self) -> String {
+            "mock".to_string()
+        }
+    }
+
+    /// Blocks in `recv_with_cancel` until cancelled, recording whether cancellation arrived.
+    struct BlockingStream {
+        entered: Arc<AtomicBool>,
+        cancelled: Arc<AtomicBool>,
+    }
+
+    impl SeriesStream for BlockingStream {
+        fn recv(&mut self) -> Result<Option<SeriesResponse>, QueryError> {
+            Ok(None)
+        }
+
+        fn recv_with_cancel(
+            &mut self,
+            ctx: &crate::block_streaming::StreamContext,
+        ) -> Result<Option<SeriesResponse>, QueryError> {
+            self.entered.store(true, Ordering::SeqCst);
+            if ctx.wait_timeout(Duration::from_secs(10)) {
+                self.cancelled.store(true, Ordering::SeqCst);
+                return Err(cancelled_query_error(ctx));
+            }
+            Ok(None)
+        }
+    }
+
+    /// Waits until the sibling failed, then yields one warning; records whether it was cancelled.
+    struct WarningStream {
+        sibling_failed: Arc<AtomicBool>,
+        cancelled: Arc<AtomicBool>,
+        sent: bool,
+    }
+
+    impl SeriesStream for WarningStream {
+        fn recv(&mut self) -> Result<Option<SeriesResponse>, QueryError> {
+            if self.sent {
+                return Ok(None);
+            }
+            self.sent = true;
+            Ok(Some(SeriesResponse {
+                result: Some(mimir_proto::storepb::series_response::Result::Warning(
+                    "from-sg2".to_string(),
+                )),
+            }))
+        }
+
+        fn recv_with_cancel(
+            &mut self,
+            ctx: &crate::block_streaming::StreamContext,
+        ) -> Result<Option<SeriesResponse>, QueryError> {
+            wait_until(|| self.sibling_failed.load(Ordering::SeqCst));
+            if ctx.is_cancelled() {
+                self.cancelled.store(true, Ordering::SeqCst);
+                return Err(cancelled_query_error(ctx));
+            }
+            self.recv()
+        }
+    }
+
+    fn querier() -> BlocksStoreQuerier {
+        BlocksStoreQuerier {
+            min_t: 0,
+            max_t: 1000,
+            compartments: Vec::new(),
+            router: None,
+            dynamic_replication: Arc::new(
+                mimir_storegateway::dynamic_replication::NopDynamicReplication::new(3),
+            ),
+            metrics: Arc::new(BlocksStoreQueryableMetrics::new(CompartmentsConfig::default(), None)),
+            limits: Arc::new(|_tenant_id: &str| Duration::ZERO),
+            consistency: Arc::new(BlocksConsistency::new(Duration::ZERO, None)),
+            streaming_chunks_batch_size: 0,
+            query_store_after: Duration::ZERO,
+            closed: false,
+            closed_atomic: Arc::new(AtomicBool::new(false)),
+            stream_readers: Arc::new(Mutex::new(Vec::new())),
+            cancel: crate::block_streaming::StreamContext::background(),
+        }
+    }
+
+    fn two(
+        a: Arc<dyn BlocksStoreClient>,
+        b: Arc<dyn BlocksStoreClient>,
+    ) -> Vec<(Arc<dyn BlocksStoreClient>, Vec<Vec<Ulid>>)> {
+        vec![(a, vec![vec![Ulid::new()]]), (b, vec![vec![Ulid::new()]])]
+    }
+
+    fn fetch_series(
+        clients: &[(Arc<dyn BlocksStoreClient>, Vec<Vec<Ulid>>)],
+    ) -> Result<SeriesResult, QueryError> {
+        let ctx = BlocksStoreQueryContext::for_tenant("user");
+        querier().fetch_series_from_stores(&ctx, None, clients, 0, 1000, "user", &[], None)
+    }
+
+    #[test]
+    fn series_fetch_runs_store_gateways_concurrently() {
+        let rendezvous = Rendezvous::new();
+        let make = || {
+            let rendezvous = Arc::clone(&rendezvous);
+            MockClient::series(Box::new(move || {
+                rendezvous.meet();
+                Err(QueryError::new("retryable"))
+            }))
+        };
+        let result = fetch_series(&two(make(), make())).unwrap_or_else(|e| panic!("{e}"));
+        assert!(rendezvous.met.load(Ordering::SeqCst), "store-gateways did not run concurrently");
+        assert!(result.sets.is_empty());
+    }
+
+    #[test]
+    fn non_retryable_error_cancels_sibling_store_gateway() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let failing = {
+            let entered = Arc::clone(&entered);
+            MockClient::series(Box::new(move || {
+                wait_until(|| entered.load(Ordering::SeqCst));
+                Err(QueryError::canceled("sg1 failed non-retryably"))
+            }))
+        };
+        let blocking = {
+            let (entered, cancelled) = (Arc::clone(&entered), Arc::clone(&cancelled));
+            MockClient::series(Box::new(move || {
+                Ok(Box::new(BlockingStream {
+                    entered: Arc::clone(&entered),
+                    cancelled: Arc::clone(&cancelled),
+                }) as Box<dyn SeriesStream>)
+            }))
+        };
+        let err = fetch_series(&two(failing, blocking)).err().expect("must fail");
+        assert!(err.to_string().contains("sg1 failed non-retryably"), "{err}");
+        assert!(cancelled.load(Ordering::SeqCst), "sibling was not cancelled");
+    }
+
+    #[test]
+    fn retryable_error_does_not_cancel_sibling_store_gateway() {
+        let sibling_failed = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let failing = {
+            let sibling_failed = Arc::clone(&sibling_failed);
+            MockClient::series(Box::new(move || {
+                sibling_failed.store(true, Ordering::SeqCst);
+                Err(QueryError::new("retryable"))
+            }))
+        };
+        let healthy = {
+            let (sibling_failed, cancelled) = (Arc::clone(&sibling_failed), Arc::clone(&cancelled));
+            MockClient::series(Box::new(move || {
+                Ok(Box::new(WarningStream {
+                    sibling_failed: Arc::clone(&sibling_failed),
+                    cancelled: Arc::clone(&cancelled),
+                    sent: false,
+                }) as Box<dyn SeriesStream>)
+            }))
+        };
+        let result = fetch_series(&two(failing, healthy)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!cancelled.load(Ordering::SeqCst), "sibling must not be cancelled");
+        assert!(!result.warnings.is_empty(), "sibling's result must be returned");
+    }
+
+    #[test]
+    fn label_fetches_run_store_gateways_concurrently() {
+        let ctx = BlocksStoreQueryContext::for_tenant("user");
+        let rendezvous = Rendezvous::new();
+        let clients = two(MockClient::labels(&rendezvous), MockClient::labels(&rendezvous));
+        querier()
+            .fetch_label_names_from_store(&ctx, &clients, 0, 1000, "user", 0, &[], None)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(rendezvous.met.load(Ordering::SeqCst), "label names not concurrent");
+
+        let rendezvous = Rendezvous::new();
+        let clients = two(MockClient::labels(&rendezvous), MockClient::labels(&rendezvous));
+        querier()
+            .fetch_label_values_from_store(&ctx, &clients, "job", 0, 1000, "user", 0, &[], None)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(rendezvous.met.load(Ordering::SeqCst), "label values not concurrent");
     }
 }

@@ -129,15 +129,13 @@ impl GrpcClientConfig {
         if self.connect_timeout > Duration::ZERO {
             endpoint = endpoint.connect_timeout(self.connect_timeout);
         }
-        // Go only sets a window size when it is larger than the default (setting it always
-        // disables the BDP estimator).
-        if self.initial_stream_window_size > DEFAULT_INITIAL_WINDOW_SIZE {
-            endpoint = endpoint.initial_stream_window_size(Some(self.initial_stream_window_size));
-        }
-        if self.initial_connection_window_size > DEFAULT_INITIAL_WINDOW_SIZE {
-            endpoint = endpoint
-                .initial_connection_window_size(Some(self.initial_connection_window_size));
-        }
+        let (stream_window, conn_window) = mimir_common::grpc::effective_http2_window_sizes(
+            u64::from(self.initial_stream_window_size),
+            u64::from(self.initial_connection_window_size),
+        );
+        endpoint = endpoint
+            .initial_stream_window_size(Some(stream_window))
+            .initial_connection_window_size(Some(conn_window));
         Ok(endpoint)
     }
 

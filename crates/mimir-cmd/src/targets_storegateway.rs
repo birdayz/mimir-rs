@@ -506,9 +506,11 @@ impl mimir_proto::storegatewaypb::store_gateway_server::StoreGateway for StoreGa
         request: tonic::Request<LabelNamesRequest>,
     ) -> Result<tonic::Response<LabelNamesResponse>, tonic::Status> {
         let tenant = tenant_from_metadata(&request)?;
-        self.gateway
-            .stores
-            .label_names(&tenant, &request.into_inner())
+        let stores = Arc::clone(&self.gateway.stores);
+        let req = request.into_inner();
+        tokio::task::spawn_blocking(move || stores.label_names(&tenant, &req))
+            .await
+            .map_err(|err| tonic::Status::internal(err.to_string()))?
             .map(tonic::Response::new)
             .map_err(|err| map_label_error(&err))
     }
@@ -518,9 +520,11 @@ impl mimir_proto::storegatewaypb::store_gateway_server::StoreGateway for StoreGa
         request: tonic::Request<LabelValuesRequest>,
     ) -> Result<tonic::Response<LabelValuesResponse>, tonic::Status> {
         let tenant = tenant_from_metadata(&request)?;
-        self.gateway
-            .stores
-            .label_values(&tenant, &request.into_inner())
+        let stores = Arc::clone(&self.gateway.stores);
+        let req = request.into_inner();
+        tokio::task::spawn_blocking(move || stores.label_values(&tenant, &req))
+            .await
+            .map_err(|err| tonic::Status::internal(err.to_string()))?
             .map(tonic::Response::new)
             .map_err(|err| map_label_error(&err))
     }
@@ -544,10 +548,11 @@ impl mimir_proto::storegatewaypb::store_gateway_server::StoreGateway for StoreGa
         request: tonic::Request<SearchLabelNamesRequest>,
     ) -> Result<tonic::Response<Self::SearchLabelNamesStream>, tonic::Status> {
         let tenant = tenant_from_metadata(&request)?;
-        let responses = self
-            .gateway
-            .stores
-            .search_label_names(&tenant, &request.into_inner())
+        let stores = Arc::clone(&self.gateway.stores);
+        let req = request.into_inner();
+        let responses = tokio::task::spawn_blocking(move || stores.search_label_names(&tenant, &req))
+            .await
+            .map_err(|err| tonic::Status::internal(err.to_string()))?
             .map_err(|err| map_label_error(&err))?;
         Ok(tonic::Response::new(Box::pin(tokio_stream::iter(
             responses.into_iter().map(Ok),
@@ -561,10 +566,11 @@ impl mimir_proto::storegatewaypb::store_gateway_server::StoreGateway for StoreGa
         request: tonic::Request<SearchLabelValuesRequest>,
     ) -> Result<tonic::Response<Self::SearchLabelValuesStream>, tonic::Status> {
         let tenant = tenant_from_metadata(&request)?;
-        let responses = self
-            .gateway
-            .stores
-            .search_label_values(&tenant, &request.into_inner())
+        let stores = Arc::clone(&self.gateway.stores);
+        let req = request.into_inner();
+        let responses = tokio::task::spawn_blocking(move || stores.search_label_values(&tenant, &req))
+            .await
+            .map_err(|err| tonic::Status::internal(err.to_string()))?
             .map_err(|err| map_label_error(&err))?;
         Ok(tonic::Response::new(Box::pin(tokio_stream::iter(
             responses.into_iter().map(Ok),

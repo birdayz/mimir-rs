@@ -668,6 +668,50 @@ fn with_limiter_sync<R>(
         .expect("synchronous future completes on first poll")
 }
 
+/// Port of the goroutine fan-out in `multiQuerier.Select`/`LabelValues`/`LabelNames`: the first
+/// querier runs on the calling thread, the rest on scoped threads, results in querier order.
+/// Must run inside `with_limiter_sync` so the snapshot carries the scoped `QueryLimiter`.
+fn fan_out_queriers<T: Send>(
+    queriers: &[Box<dyn Querier>],
+    call: impl Fn(&dyn Querier) -> T + Sync,
+) -> Vec<T> {
+    if queriers.len() <= 1 {
+        return queriers.iter().map(|q| call(q.as_ref())).collect();
+    }
+    let snapshot = mimir_proto::client::streaming::QueryContextSnapshot::capture();
+    let rt_handle = tokio::runtime::Handle::try_current().ok();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = queriers[1..]
+            .iter()
+            .map(|q| {
+                let snapshot = &snapshot;
+                let rt_handle = &rt_handle;
+                let call = &call;
+                scope.spawn(move || {
+                    let _entered = rt_handle.as_ref().map(|h| h.enter());
+                    let out = snapshot.sync_scope(|| call(q.as_ref()));
+                    (out, mimir_querier::error_translate_queryable::take_last_error_classification())
+                })
+            })
+            .collect();
+        let first = call(queriers[0].as_ref());
+        let mut classification = mimir_querier::error_translate_queryable::take_last_error_classification();
+        let mut out = Vec::with_capacity(queriers.len());
+        out.push(first);
+        for handle in handles {
+            let (value, spawned) = handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            if classification.is_none() {
+                classification = spawned;
+            }
+            out.push(value);
+        }
+        mimir_querier::error_translate_queryable::restore_last_error_classification(classification);
+        out
+    })
+}
+
 struct ErrSeriesSet(String);
 
 impl SeriesSet for ErrSeriesSet {
@@ -851,10 +895,8 @@ impl MultiQuerier {
         sp.limit = new_limit;
         let ResolvedQueriers { ctx, limiter, queriers, .. } = resolved;
         let set = with_limiter_sync(limiter, || {
-            let mut sets: Vec<Box<dyn SeriesSet>> = queriers
-                .iter()
-                .map(|querier| querier.select(&ctx, true, Some(&sp), matchers))
-                .collect();
+            let mut sets: Vec<Box<dyn SeriesSet>> =
+                fan_out_queriers(&queriers, |querier| querier.select(&ctx, true, Some(&sp), matchers));
             match sets.len() {
                 0 => empty_series_set(),
                 1 => sets.pop().unwrap_or_else(empty_series_set),
@@ -880,7 +922,8 @@ impl MultiQuerier {
         hints: Option<&LabelHints>,
         max_limit: impl Fn(&mimir_config::LimitsConfig) -> i64,
         flag: &str,
-        call: impl Fn(&dyn Querier, &LazyContext, &LabelHints) -> Result<(Vec<String>, Annotations), String>,
+        call: impl Fn(&dyn Querier, &LazyContext, &LabelHints) -> Result<(Vec<String>, Annotations), String>
+            + Sync,
     ) -> Result<(Vec<String>, Annotations), String> {
         let Some(resolved) = self.get_queriers(ctx)? else {
             return Ok((Vec::new(), Annotations::new()));
@@ -895,10 +938,7 @@ impl MultiQuerier {
         hints.limit = limit as _;
         let ResolvedQueriers { ctx, limiter, queriers, .. } = resolved;
         let results = with_limiter_sync(limiter, || {
-            queriers
-                .iter()
-                .map(|querier| call(querier.as_ref(), &ctx, &hints))
-                .collect::<Vec<_>>()
+            fan_out_queriers(&queriers, |querier| call(querier, &ctx, &hints))
         });
         self.cleanup_later(queriers);
         let mut sets = Vec::with_capacity(results.len());
@@ -3595,3 +3635,184 @@ mod querier_stream_leak_tests;
 #[cfg(test)]
 #[path = "querier_wedge_tests.rs"]
 mod querier_wedge_tests;
+
+#[cfg(test)]
+mod fan_out_tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use mimir_config::{LimitsConfig, Overrides};
+    use mimir_storage::lazyquery::{
+        Annotations, Context as LazyContext, LabelHints, Querier, Queryable, SelectHints,
+    };
+    use mimir_storage::series::{ConcreteSeriesSet, SeriesSet};
+    use mimir_tsdb::matcher::LabelMatcher;
+
+    use super::*;
+
+    /// Two-party rendezvous with a deadline: a serial fan-out times out instead of deadlocking.
+    struct Rendezvous {
+        arrived: AtomicUsize,
+        met: AtomicBool,
+    }
+
+    impl Rendezvous {
+        fn new() -> Arc<Self> {
+            Arc::new(Self { arrived: AtomicUsize::new(0), met: AtomicBool::new(false) })
+        }
+
+        fn meet(&self) {
+            self.arrived.fetch_add(1, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if self.arrived.load(Ordering::SeqCst) >= 2 {
+                    self.met.store(true, Ordering::SeqCst);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Observed {
+        limiters: std::sync::Mutex<Vec<usize>>,
+        trackers: std::sync::Mutex<Vec<usize>>,
+    }
+
+    struct RvQueryable {
+        rendezvous: Arc<Rendezvous>,
+        observed: Arc<Observed>,
+    }
+
+    struct RvQuerier {
+        rendezvous: Arc<Rendezvous>,
+        observed: Arc<Observed>,
+    }
+
+    impl Queryable for RvQueryable {
+        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+            Ok(Box::new(RvQuerier {
+                rendezvous: Arc::clone(&self.rendezvous),
+                observed: Arc::clone(&self.observed),
+            }))
+        }
+    }
+
+    impl RvQuerier {
+        fn visit(&self) {
+            let limiter = mimir_proto::client::streaming::query_limiter_from_context_with_fallback();
+            self.observed.limiters.lock().unwrap().push(Arc::as_ptr(&limiter) as usize);
+            if let Ok(tracker) = mimir_proto::client::streaming::memory_consumption_tracker_from_context() {
+                self.observed.trackers.lock().unwrap().push(Arc::as_ptr(&tracker) as usize);
+            }
+            self.rendezvous.meet();
+        }
+    }
+
+    impl Querier for RvQuerier {
+        fn select(
+            &self,
+            _ctx: &LazyContext,
+            _sort_series: bool,
+            _hints: Option<&SelectHints>,
+            _matchers: &[LabelMatcher],
+        ) -> Box<dyn SeriesSet> {
+            self.visit();
+            Box::new(ConcreteSeriesSet::from_sorted_series(Vec::new()))
+        }
+
+        fn label_values(
+            &self,
+            _ctx: &LazyContext,
+            _name: &str,
+            _hints: Option<&LabelHints>,
+            _matchers: &[LabelMatcher],
+        ) -> Result<(Vec<String>, Annotations), String> {
+            self.visit();
+            Ok((Vec::new(), Annotations::new()))
+        }
+
+        fn label_names(
+            &self,
+            _ctx: &LazyContext,
+            _hints: Option<&LabelHints>,
+            _matchers: &[LabelMatcher],
+        ) -> Result<(Vec<String>, Annotations), String> {
+            self.visit();
+            Ok((Vec::new(), Annotations::new()))
+        }
+
+        fn close(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn multi(rendezvous: &Arc<Rendezvous>, observed: &Arc<Observed>) -> Box<dyn Querier> {
+        let make = || -> Arc<dyn Queryable> {
+            Arc::new(RvQueryable {
+                rendezvous: Arc::clone(rendezvous),
+                observed: Arc::clone(observed),
+            })
+        };
+        let queryable = MultiQueryable {
+            distributor: Some(make()),
+            store: make(),
+            query_metrics: Arc::new(mimir_proto::client::streaming::QueryMetrics::new(None)),
+            overrides: Overrides::new(LimitsConfig::default()),
+            query_store_after: Duration::ZERO,
+        };
+        let now = now_ms();
+        queryable.querier(now - 3_600_000, now).unwrap()
+    }
+
+    fn ctx() -> LazyContext {
+        LazyContext { tenant_id: Some("user".to_string()), ..LazyContext::default() }
+    }
+
+    fn with_tracker<R>(
+        tracker: Arc<mimir_proto::client::streaming::MemoryConsumptionTracker>,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        use futures::FutureExt;
+        mimir_proto::client::streaming::with_memory_tracker(tracker, async move { f() })
+            .now_or_never()
+            .expect("synchronous future completes on first poll")
+    }
+
+    #[test]
+    fn select_runs_queriers_concurrently_with_query_context() {
+        let rendezvous = Rendezvous::new();
+        let observed = Arc::new(Observed::default());
+        let querier = multi(&rendezvous, &observed);
+        let tracker = Arc::new(mimir_proto::client::streaming::MemoryConsumptionTracker::unlimited());
+        let tracker_ptr = Arc::as_ptr(&tracker) as usize;
+        let mut set = with_tracker(tracker, || querier.select(&ctx(), true, None, &[]));
+        while set.next() {}
+        assert!(rendezvous.met.load(Ordering::SeqCst), "queriers did not run concurrently");
+        let limiters = observed.limiters.lock().unwrap().clone();
+        assert_eq!(limiters.len(), 2);
+        assert_eq!(limiters[0], limiters[1], "spawned thread must see the same QueryLimiter");
+        let trackers = observed.trackers.lock().unwrap().clone();
+        assert_eq!(trackers, vec![tracker_ptr, tracker_ptr]);
+    }
+
+    #[test]
+    fn label_queries_run_queriers_concurrently() {
+        for names in [true, false] {
+            let rendezvous = Rendezvous::new();
+            let observed = Arc::new(Observed::default());
+            let querier = multi(&rendezvous, &observed);
+            if names {
+                querier.label_names(&ctx(), None, &[]).unwrap();
+            } else {
+                querier.label_values(&ctx(), "job", None, &[]).unwrap();
+            }
+            assert!(rendezvous.met.load(Ordering::SeqCst), "queriers did not run concurrently");
+            let limiters = observed.limiters.lock().unwrap().clone();
+            assert_eq!(limiters.len(), 2);
+            assert_eq!(limiters[0], limiters[1]);
+        }
+    }
+}
