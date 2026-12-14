@@ -728,7 +728,7 @@ impl cachedSeriesHasher {
     }
 
     pub fn with_capacity(capacity: usize) -> Self {
-        Self::from_block_cache(crate::hashcache::SeriesHashCache::new(capacity as u64).get_block_cache(""))
+        Self::from_block_cache(crate::hashcache::SeriesHashCache::new(capacity as u64).get_block_cache("", ""))
     }
 
     pub fn from_block_cache(cache: crate::hashcache::BlockSeriesHashCache) -> Self {

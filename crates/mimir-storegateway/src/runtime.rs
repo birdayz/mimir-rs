@@ -111,10 +111,13 @@ where
     let handle = tokio::runtime::Handle::try_current().ok();
     std::thread::scope(|scope| {
         for _ in 0..permits.0 {
-            scope.spawn(|| {
+            let spawned = std::thread::Builder::new().spawn_scoped(scope, || {
                 let _entered = handle.as_ref().map(|h| h.enter());
                 run();
             });
+            if spawned.is_err() {
+                break;
+            }
         }
         run();
     });

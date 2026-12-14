@@ -20,6 +20,7 @@ use mimir_storegateway::bucket_index_reader::IndexBytesHeaderReader;
 use mimir_storegateway::bucket_store_metrics::BucketStoreMetrics;
 use mimir_storegateway::bucket_stores::ERR_CONTEXT_CANCELED;
 use mimir_storegateway::hashcache::{SeriesHashCache, APPROX_BYTES_PER_ENTRY, NUM_GENERATIONS};
+use mimir_tsdb::labels::Labels;
 use ulid::Ulid;
 
 #[test]
@@ -27,14 +28,14 @@ fn hashcache_four_generation_gc_eviction_and_bounds() {
     let per_generation = 10u64;
     let cache = SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * per_generation);
     assert_eq!(per_generation, cache.max_entries_per_generation());
-    assert_eq!(1, SeriesHashCache::new(0).max_entries_per_generation());
+    assert_eq!(1, SeriesHashCache::new(1).max_entries_per_generation());
 
-    let first = cache.get_block_cache("a");
+    let first = cache.get_block_cache(TENANT, "a");
     for id in 0..per_generation {
         first.store(id, id * 7);
     }
     for round in 1..NUM_GENERATIONS as u64 {
-        let current = cache.get_block_cache("a");
+        let current = cache.get_block_cache(TENANT, "a");
         assert_eq!(
             Some(21),
             current.fetch(3),
@@ -44,51 +45,51 @@ fn hashcache_four_generation_gc_eviction_and_bounds() {
             current.store(id, id + 1);
         }
     }
-    let current = cache.get_block_cache("a");
+    let current = cache.get_block_cache(TENANT, "a");
     assert_eq!(None, current.fetch(3), "the oldest generation must be evicted");
     assert_eq!(Some(101), current.fetch(100));
     assert_eq!(Some(301), current.fetch(300));
     assert_eq!(Some(21), first.fetch(3), "an already handed out reference keeps its generations");
 
     let dup = SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * per_generation);
-    let block = dup.get_block_cache("dup");
+    let block = dup.get_block_cache(TENANT, "dup");
     for _ in 0..100 {
         block.store(5, 55);
     }
     for _ in 0..(NUM_GENERATIONS * 2) {
-        assert_eq!(Some(55), dup.get_block_cache("dup").fetch(5), "duplicate stores must not rotate generations");
+        assert_eq!(Some(55), dup.get_block_cache(TENANT, "dup").fetch(5), "duplicate stores must not rotate generations");
     }
 
     let isolated = SeriesHashCache::new(1024 * 1024);
-    let x = isolated.get_block_cache("x");
-    let y = isolated.get_block_cache("y");
+    let x = isolated.get_block_cache(TENANT, "x");
+    let y = isolated.get_block_cache(TENANT, "y");
     x.store(1, 111);
     y.store(1, 222);
     assert_eq!(Some(111), x.fetch(1));
     assert_eq!(Some(222), y.fetch(1));
     assert_eq!(None, x.fetch(2));
     let shared = Arc::new(isolated);
-    let provider = shared.get_block_cache_provider("x");
+    let provider = shared.get_block_cache_provider(TENANT, "x");
     assert_eq!(Some(111), provider.series_hash_cache().fetch(1));
 
     let bounded = SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * 100);
     let total = 10_000u64;
     for id in 0..total {
-        bounded.get_block_cache("b").store(id, id);
+        bounded.get_block_cache(TENANT, "b").store(id, id);
     }
-    let latest = bounded.get_block_cache("b");
+    let latest = bounded.get_block_cache(TENANT, "b");
     let live = (0..total).filter(|id| latest.fetch(*id).is_some()).count();
     assert!(live <= NUM_GENERATIONS * 100, "{live} entries exceed the configured bound");
     assert!(live >= 100);
     assert!(latest.fetch(total - 1).is_some());
     assert!(latest.fetch(0).is_none());
 
-    let stress = SeriesHashCache::new(1024 * 1024);
+    let stress = SeriesHashCache::new(16 * 1024 * 1024);
     std::thread::scope(|scope| {
         for worker in 0..8u64 {
             let stress = &stress;
             scope.spawn(move || {
-                let block = stress.get_block_cache("stress");
+                let block = stress.get_block_cache(TENANT, "stress");
                 for id in 0..5_000u64 {
                     let id = id * 8 + worker % 3;
                     if let Some(hash) = block.fetch(id) {
@@ -99,30 +100,107 @@ fn hashcache_four_generation_gc_eviction_and_bounds() {
             });
         }
     });
-    let block = stress.get_block_cache("stress");
+    let block = stress.get_block_cache(TENANT, "stress");
     for worker in 0..3u64 {
         for id in 0..5_000u64 {
             let id = id * 8 + worker;
             assert_eq!(Some(id.wrapping_mul(31)), block.fetch(id));
         }
     }
+}
 
-    let churn = SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * 64);
-    std::thread::scope(|scope| {
-        for worker in 0..8u64 {
-            let churn = &churn;
-            scope.spawn(move || {
-                for n in 0..2_000u64 {
-                    let id = worker * 1_000_000 + n;
-                    let block = churn.get_block_cache("churn");
-                    block.store(id, id ^ 0xabcd);
-                    if let Some(hash) = block.fetch(id) {
-                        assert_eq!(id ^ 0xabcd, hash);
-                    }
-                }
-            });
+#[test]
+fn hashcache_zero_budget_disables_caching() {
+    let cache = SeriesHashCache::new(0);
+    assert_eq!(0, cache.max_entries_per_generation());
+    let block = cache.get_block_cache(TENANT, "disabled");
+    for id in 0..100u64 {
+        block.store(id, id + 1);
+    }
+    for id in 0..100u64 {
+        assert_eq!(None, block.fetch(id));
+        assert_eq!(None, cache.get_block_cache(TENANT, "disabled").fetch(id));
+    }
+    assert_eq!(0, cache.tracked_block_count());
+}
+
+#[test]
+fn hashcache_held_handle_respects_the_admission_cap() {
+    let per_generation = 10u64;
+    let cache = SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * per_generation);
+    let held = cache.get_block_cache(TENANT, "held");
+    for id in 0..1_000u64 {
+        held.store(id, id + 1);
+    }
+    let retained = (0..1_000u64).filter(|id| held.fetch(*id).is_some()).count();
+    assert_eq!(per_generation as usize, retained);
+    held.store(0, 99);
+    assert_eq!(Some(99), held.fetch(0), "an admitted key can still be updated when the generation is full");
+}
+
+#[test]
+fn hashcache_empty_blocks_allocate_no_entries() {
+    let cache = SeriesHashCache::new(1024 * 1024);
+    for block in 0..100 {
+        let handle = cache.get_block_cache(TENANT, &format!("empty-{block}"));
+        assert_eq!(None, handle.fetch(0));
+    }
+    assert_eq!(0, cache.tracked_block_count());
+
+    cache.get_block_cache(TENANT, "used").store(1, 2);
+    assert_eq!(1, cache.tracked_block_count());
+}
+
+#[test]
+fn hashcache_keys_entries_by_tenant_and_block() {
+    let cache = SeriesHashCache::new(1024 * 1024);
+    cache.get_block_cache("tenant-a", "block").store(7, 111);
+    let b = cache.get_block_cache("tenant-b", "block");
+    assert_eq!(None, b.fetch(7));
+    b.store(7, 222);
+    assert_eq!(Some(111), cache.get_block_cache("tenant-a", "block").fetch(7));
+    assert_eq!(Some(222), cache.get_block_cache("tenant-b", "block").fetch(7));
+}
+
+#[test]
+fn hashcache_synchronized_contenders_rotate_a_full_generation_once() {
+    const WORKERS: u64 = 8;
+    let per_generation = 64u64;
+    let cache = SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * per_generation);
+    let marker = 7u64;
+    let mut filler = 1_000u64;
+
+    for round in 0..NUM_GENERATIONS as u64 {
+        let handle = cache.get_block_cache(TENANT, "race");
+        if round == 0 {
+            handle.store(marker, 4_242);
         }
-    });
+        for _ in 0..2 * per_generation {
+            handle.store(filler, filler);
+            filler += 1;
+        }
+
+        let barrier = std::sync::Barrier::new(WORKERS as usize);
+        std::thread::scope(|scope| {
+            for worker in 0..WORKERS {
+                let (cache, barrier) = (&cache, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    let block = cache.get_block_cache(TENANT, "race");
+                    let own = 1_000_000 + round * 100 + worker;
+                    block.store(own, own ^ 0xabcd);
+                    assert_eq!(Some(own ^ 0xabcd), block.fetch(own), "worker {worker} lost its own admitted key in round {round}");
+                    if round + 1 < NUM_GENERATIONS as u64 {
+                        assert_eq!(Some(4_242), block.fetch(marker), "round {round} rotated more than once");
+                    }
+                });
+            }
+        });
+
+        let fresh = cache.get_block_cache(TENANT, "race");
+        let expected = (round + 1 < NUM_GENERATIONS as u64).then_some(4_242);
+        assert_eq!(expected, fresh.fetch(marker), "marker age is wrong after round {round}");
+    }
 }
 
 struct CountingCache {
@@ -285,8 +363,18 @@ fn new_block(
     bucket: Arc<dyn BucketReader>,
     cache: Arc<dyn IndexCache>,
 ) -> Arc<BucketBlock> {
+    new_tenant_block(TENANT, meta, index, bucket, cache)
+}
+
+fn new_tenant_block(
+    tenant: &str,
+    meta: ShipperBlockMeta,
+    index: Vec<u8>,
+    bucket: Arc<dyn BucketReader>,
+    cache: Arc<dyn IndexCache>,
+) -> Arc<BucketBlock> {
     Arc::new(BucketBlock::new(
-        TENANT.to_string(),
+        tenant.to_string(),
         meta,
         bucket,
         "unused".to_string(),
@@ -555,5 +643,88 @@ fn parallel_multiblock_cancellation_aborts_promptly_without_pin_leaks() {
     }
     for block in &blocks_slow {
         block.close_and_wait().unwrap();
+    }
+}
+
+fn tenant_labels(prefix: &str, i: usize) -> Labels {
+    Labels::from_pairs([("__name__", "metric"), ("i", format!("{prefix}{i:02}").as_str())])
+}
+
+#[test]
+fn sharded_series_never_reuse_another_tenants_hashes_for_the_same_block_ulid() {
+    const SERIES: usize = 64;
+    const SHARDS: usize = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let stage = |prefix: &str| {
+        let path = dir.path().join(prefix);
+        std::fs::create_dir_all(&path).unwrap();
+        let specs = (0..SERIES)
+            .map(|i| SeriesSpec {
+                labels: tenant_labels(prefix, i),
+                samples: float_samples(0..400, 10, i as f64),
+            })
+            .collect();
+        stage_block(&path, 0, 400, specs, 20, 0)
+    };
+    let block_a = stage("a");
+    let block_b = stage("b");
+    let (meta_a, index_a, objects_a) = stage_objects(&block_a);
+    let (mut meta_b, index_b, objects_b) = stage_objects(&block_b);
+    meta_b.ulid = block_a.id;
+    let (from, to) = (block_b.id.to_string(), block_a.id.to_string());
+    let objects_b: HashMap<String, Vec<u8>> = objects_b
+        .into_iter()
+        .map(|(name, data)| (name.replacen(&from, &to, 1), data))
+        .collect();
+
+    let shared = Arc::new(SeriesHashCache::new(64 * 1024 * 1024));
+    let open = |tenant: &str, meta, index, objects| {
+        let bucket: Arc<dyn BucketReader> = Arc::new(ObjectBucketReader::new(objects));
+        let mut store = BucketStore::new(
+            tenant,
+            bucket.clone(),
+            "unused",
+            Arc::new(BucketStoreMetrics::new(None)),
+            Default::default(),
+        );
+        store.series_hash_cache = Arc::clone(&shared);
+        let block = new_tenant_block(
+            tenant,
+            meta,
+            index,
+            bucket,
+            mimir_storegateway::bucket::new_noop_index_cache(),
+        );
+        store.block_set.add(block).unwrap();
+        store
+    };
+    let tenant_a = open("tenant-a", meta_a, index_a, objects_a);
+    let tenant_b = open("tenant-b", meta_b, index_b, objects_b);
+
+    let sharded_union = |store: &BucketStore| {
+        let mut union: Vec<SeriesKey> = Vec::new();
+        for shard in 0..SHARDS {
+            let responses = store.series(&sharded_request(shard, SHARDS)).unwrap();
+            union.extend(series_keys(decode_series(&responses)));
+        }
+        union.sort_by(|a, b| a.0.cmp(&b.0));
+        union
+    };
+    let unsharded = |store: &BucketStore| {
+        series_keys(decode_series(
+            &store.series(&series_request("metric", 0, 400, false, 0)).unwrap(),
+        ))
+    };
+
+    let expected_a = unsharded(&tenant_a);
+    let expected_b = unsharded(&tenant_b);
+    assert_eq!(SERIES, expected_a.len());
+    assert_eq!(SERIES, expected_b.len());
+    assert!(expected_a.iter().all(|s| s.0[1].1.starts_with('a')));
+    assert!(expected_b.iter().all(|s| s.0[1].1.starts_with('b')));
+
+    for _ in 0..2 {
+        assert_eq!(expected_a, sharded_union(&tenant_a), "tenant-a lost or mis-sharded series");
+        assert_eq!(expected_b, sharded_union(&tenant_b), "tenant-b lost or mis-sharded series");
     }
 }

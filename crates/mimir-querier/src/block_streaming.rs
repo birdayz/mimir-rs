@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -253,6 +253,13 @@ pub trait StoreGatewayStreamClient: Send {
     }
 }
 
+#[derive(Default)]
+struct BatchState {
+    aborted: bool,
+    last_message_bytes: u64,
+    chunks_batch: VecDeque<mimir_proto::storepb::StreamingChunks>,
+}
+
 pub struct StoreGatewayStreamReader {
     ctx: StreamContext,
     client: Mutex<Option<Box<dyn StoreGatewayStreamClient>>>,
@@ -269,8 +276,7 @@ pub struct StoreGatewayStreamReader {
     series_rx: Mutex<Option<QueueReceiver<SeriesResponse>>>,
     error_tx: Mutex<Option<QueueSender<StreamError>>>,
     error_rx: Mutex<Option<QueueReceiver<StreamError>>>,
-    last_message_bytes: Mutex<Option<u64>>,
-    chunks_batch: Mutex<VecDeque<mimir_proto::storepb::StreamingChunks>>,
+    batch_state: Mutex<BatchState>,
     err: Mutex<Option<StreamError>>,
 }
 
@@ -305,8 +311,7 @@ impl StoreGatewayStreamReader {
             series_rx: Mutex::new(Some(series_rx)),
             error_tx: Mutex::new(Some(error_tx)),
             error_rx: Mutex::new(Some(error_rx)),
-            last_message_bytes: Mutex::new(None),
-            chunks_batch: Mutex::new(VecDeque::new()),
+            batch_state: Mutex::new(BatchState::default()),
             err: Mutex::new(None),
         })
     }
@@ -326,9 +331,33 @@ impl StoreGatewayStreamReader {
         }
     }
 
+    fn lock_batch(&self) -> Result<MutexGuard<'_, BatchState>, StreamError> {
+        self.batch_state
+            .lock()
+            .map_err(|_| StreamError::new("stream lock poisoned"))
+    }
+
+    fn release_charge(&self, bytes: u64) {
+        if bytes > 0 {
+            self.memory_tracker.decrease_memory_consumption_by_source(
+                bytes,
+                MemoryConsumptionSource::StoreGatewayChunks,
+            );
+        }
+    }
+
     pub fn abort(&self) {
         self.ctx.cancel();
-        self.free_buffer();
+        let bytes = {
+            let mut state = self
+                .batch_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.aborted = true;
+            state.chunks_batch.clear();
+            std::mem::take(&mut state.last_message_bytes)
+        };
+        self.release_charge(bytes);
         self.estimate_tx.lock().ok().and_then(|mut tx| tx.take());
         self.series_tx.lock().ok().and_then(|mut tx| tx.take());
         self.error_tx.lock().ok().and_then(|mut tx| tx.take());
@@ -347,37 +376,14 @@ impl StoreGatewayStreamReader {
     }
 
     pub fn free_buffer(&self) {
-        let bytes = self
-            .last_message_bytes
-            .lock()
-            .ok()
-            .and_then(|mut bytes| bytes.take());
-        if let Some(bytes) = bytes {
-            self.memory_tracker.decrease_memory_consumption_by_source(
-                bytes,
-                MemoryConsumptionSource::StoreGatewayChunks,
-            );
-        }
-    }
-
-    fn set_last_message(&self, bytes: u64) -> Result<(), StreamError> {
-        let mut last = self
-            .last_message_bytes
-            .lock()
-            .map_err(|_| StreamError::new("stream lock poisoned"))?;
-        if last.is_some() {
-            return Err(StreamError::new(
-                "must call FreeBuffer() before storing the next message - this indicates a bug",
-            ));
-        }
-        self.memory_tracker
-            .increase_memory_consumption_by_source(
-                bytes,
-                MemoryConsumptionSource::StoreGatewayChunks,
-            )
-            .map_err(StreamError::from)?;
-        *last = Some(bytes);
-        Ok(())
+        let bytes = {
+            let mut state = self
+                .batch_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut state.last_message_bytes)
+        };
+        self.release_charge(bytes);
     }
 
     /// Starts the background reader. The spawned thread owns the client and the sending halves
@@ -454,20 +460,20 @@ impl StoreGatewayStreamReader {
     }
 
     fn get_chunks_inner(&self, series_index: u64) -> Result<Vec<AggrChunk>, StreamError> {
-        let mut batch = self
-            .chunks_batch
-            .lock()
-            .map_err(|_| StreamError::new("stream lock poisoned"))?;
-        if batch.is_empty() {
-            drop(batch);
-            self.read_next_batch(series_index)?;
-            batch = self
-                .chunks_batch
-                .lock()
-                .map_err(|_| StreamError::new("stream lock poisoned"))?;
+        let mut state = self.lock_batch()?;
+        if state.aborted {
+            return Err(self.cancelled_error());
         }
-        let chunks = batch.pop_front().unwrap_or_default();
-        drop(batch);
+        if state.chunks_batch.is_empty() {
+            drop(state);
+            self.read_next_batch(series_index)?;
+            state = self.lock_batch()?;
+            if state.aborted {
+                return Err(self.cancelled_error());
+            }
+        }
+        let chunks = state.chunks_batch.pop_front().unwrap_or_default();
+        drop(state);
         if chunks.series_index != series_index {
             return Err(StreamError::new(format!(
                 "attempted to read series at index {series_index} from store-gateway chunks stream, but the stream has series with index {}",
@@ -524,13 +530,20 @@ impl StoreGatewayStreamReader {
             )));
         };
         let bytes = message.encoded_len() as u64;
-        self.set_last_message(bytes)?;
-        let mut chunks_batch = self
-            .chunks_batch
-            .lock()
-            .map_err(|_| StreamError::new("stream lock poisoned"))?;
+        let mut state = self.lock_batch()?;
+        if state.aborted || self.ctx.is_cancelled() {
+            return Err(self.cancelled_error());
+        }
+        self.release_charge(std::mem::take(&mut state.last_message_bytes));
+        self.memory_tracker
+            .increase_memory_consumption_by_source(
+                bytes,
+                MemoryConsumptionSource::StoreGatewayChunks,
+            )
+            .map_err(StreamError::from)?;
+        state.last_message_bytes = bytes;
         if let Some(series_response::Result::StreamingChunks(batch)) = message.result {
-            *chunks_batch = batch.series.into();
+            state.chunks_batch = batch.series.into();
         }
         Ok(())
     }

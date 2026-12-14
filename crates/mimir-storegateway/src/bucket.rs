@@ -1344,44 +1344,63 @@ impl BucketStore {
             check_canceled(stop)?;
             let _ = block
                 .index_reader_with_stats(postings_strategy.clone(), Arc::clone(request_stats))
-                .index_version();
-            Ok(())
+                .index_version_with_cancel(stop);
+            check_canceled(stop)
         })?;
         stats.streaming_series_index_header_load_duration += load_start.elapsed();
 
         struct BlockSeriesResult {
             block: Arc<BucketBlock>,
             series: Vec<(Labels, Vec<crate::series_refs::seriesChunkRef>)>,
-            stats: QueryStats,
+            expand_postings_duration: Duration,
             batch_load_duration: Duration,
         }
 
-        let expand_start = std::time::Instant::now();
+        struct LocalStatsGuard<'a> {
+            stats: QueryStats,
+            sink: &'a crate::stats::SafeQueryStats,
+        }
+
+        impl Drop for LocalStatsGuard<'_> {
+            fn drop(&mut self) {
+                self.sink.merge(&self.stats);
+            }
+        }
+
         let results = crate::runtime::run_bounded_parallel(blocks, is_canceled, |block, stop| {
             check_canceled(stop)?;
-            let mut local_stats = QueryStats::default();
+            let mut local = LocalStatsGuard {
+                stats: QueryStats::default(),
+                sink: request_stats,
+            };
+            let mut expand_postings_duration = Duration::ZERO;
             let mut batch_load_duration = Duration::ZERO;
             let hasher = shard.map(|_| {
                 crate::series_refs::cachedSeriesHasher::from_block_cache(
-                    series_hash_cache.get_block_cache(&block.meta.ulid.to_string()),
+                    series_hash_cache
+                        .get_block_cache(&block.user_id, &block.meta.ulid.to_string()),
                 )
             });
             let index = block
                 .index_reader_with_stats(postings_strategy.clone(), Arc::clone(request_stats));
+            let expand_start = std::time::Instant::now();
             let (postings, pending) = index
                 .expanded_postings_promise_cancelable(matchers, request_stats, stop)
                 .map_err(|err| format!("fetch series for block {}: {err}", block.meta.ulid))?;
+            expand_postings_duration += expand_start.elapsed();
             let mut series = Vec::new();
             for batch in postings.chunks(series_per_batch_limit) {
                 check_canceled(stop)?;
                 let mut batch_postings = batch.to_vec();
                 if let (Some(shard), Some(hasher)) = (shard, hasher.as_ref()) {
+                    let filter_start = std::time::Instant::now();
                     crate::series_refs::filter_postings_by_cached_shard_hash_in_place(
                         &mut batch_postings,
                         shard,
                         hasher,
-                        &mut local_stats,
+                        &mut local.stats,
                     );
+                    expand_postings_duration += filter_start.elapsed();
                     if batch_postings.is_empty() {
                         continue;
                     }
@@ -1404,7 +1423,7 @@ impl BucketStore {
                             hasher,
                             id,
                             &labels,
-                            &mut local_stats,
+                            &mut local.stats,
                         ) {
                             continue;
                         }
@@ -1419,7 +1438,7 @@ impl BucketStore {
                         block.meta.ulid,
                         req.min_time,
                         req.max_time,
-                        &mut local_stats,
+                        &mut local.stats,
                     );
                     if refs.is_empty() {
                         continue;
@@ -1430,26 +1449,25 @@ impl BucketStore {
             Ok(BlockSeriesResult {
                 block: Arc::clone(block),
                 series,
-                stats: local_stats,
+                expand_postings_duration,
                 batch_load_duration,
             })
         })?;
-        let expand_elapsed = expand_start.elapsed();
-        let max_batch_load = results
+        stats.streaming_series_expand_postings_duration += results
+            .iter()
+            .map(|res| res.expand_postings_duration)
+            .max()
+            .unwrap_or_default();
+        stats.streaming_series_batch_load_duration += results
             .iter()
             .map(|res| res.batch_load_duration)
             .max()
-            .unwrap_or_default()
-            .min(expand_elapsed);
-        stats.streaming_series_batch_load_duration += max_batch_load;
-        stats.streaming_series_expand_postings_duration +=
-            expand_elapsed.saturating_sub(max_batch_load);
+            .unwrap_or_default();
         let mut merged: BTreeMap<
             Labels,
             Vec<(Arc<BucketBlock>, Vec<crate::series_refs::seriesChunkRef>)>,
         > = BTreeMap::new();
         for res in results {
-            stats.merge(&res.stats);
             for (labels, refs) in res.series {
                 merged
                     .entry(labels)

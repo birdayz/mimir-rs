@@ -985,3 +985,129 @@ fn test_store_gateway_stream_reader_get_chunks_unblocks_on_cancellation_with_a_s
     assert!(err.is_canceled(), "{err}");
     assert!(err.to_string().contains("context deadline exceeded"), "{err}");
 }
+
+fn chunks_message(first_series: u64, count: u64) -> SeriesResponse {
+    new_streaming_chunks_response(StreamingChunksBatch {
+        series: (first_series..first_series + count)
+            .map(|idx| StreamingChunks {
+                series_index: idx,
+                chunks: vec![create_chunk(1000 + idx as i64, idx as f64)],
+            })
+            .collect(),
+    })
+}
+
+#[test]
+fn test_store_gateway_stream_reader_abort_releases_message_charge_and_rejects_reads() {
+    let message = chunks_message(0, 3);
+    let message_bytes = prost::Message::encoded_len(&message) as u64;
+    assert!(message_bytes > 0);
+    let tracker = unlimited_memory();
+    let reader = new_reader(
+        StreamContext::background(),
+        vec![new_streaming_chunks_estimate(3), message],
+        3,
+        unlimited_limiter(),
+        Arc::clone(&tracker),
+        Arc::new(AtomicBool::new(false)),
+    );
+    reader.start_buffering();
+    assert_eq!(3, reader.estimate_chunk_count());
+
+    reader.get_chunks(0).unwrap();
+    assert_eq!(message_bytes, tracker.current_estimated_memory_consumption_bytes());
+
+    reader.abort();
+    assert_eq!(0, tracker.current_estimated_memory_consumption_bytes());
+    let err = reader.get_chunks(1).unwrap_err();
+    assert!(err.is_canceled(), "unexpected error: {err}");
+    reader.free_buffer();
+    assert_eq!(0, tracker.current_estimated_memory_consumption_bytes());
+}
+
+#[test]
+fn test_store_gateway_stream_reader_drop_releases_message_charge() {
+    let message = chunks_message(0, 2);
+    let message_bytes = prost::Message::encoded_len(&message) as u64;
+    let tracker = unlimited_memory();
+    let reader = new_reader(
+        StreamContext::background(),
+        vec![new_streaming_chunks_estimate(2), message],
+        2,
+        unlimited_limiter(),
+        Arc::clone(&tracker),
+        Arc::new(AtomicBool::new(false)),
+    );
+    reader.start_buffering();
+    reader.get_chunks(0).unwrap();
+    assert_eq!(message_bytes, tracker.current_estimated_memory_consumption_bytes());
+
+    drop(reader);
+    assert_eq!(0, tracker.current_estimated_memory_consumption_bytes());
+}
+
+#[test]
+fn test_store_gateway_stream_reader_next_message_replaces_previous_charge() {
+    let first = chunks_message(0, 1);
+    let second = chunks_message(1, 1);
+    let second_bytes = prost::Message::encoded_len(&second) as u64;
+    let tracker = unlimited_memory();
+    let reader = new_reader(
+        StreamContext::background(),
+        vec![new_streaming_chunks_estimate(2), first, second],
+        2,
+        unlimited_limiter(),
+        Arc::clone(&tracker),
+        Arc::new(AtomicBool::new(false)),
+    );
+    reader.start_buffering();
+    reader.get_chunks(0).unwrap();
+    reader.get_chunks(1).unwrap();
+    assert_eq!(second_bytes, tracker.current_estimated_memory_consumption_bytes());
+
+    reader.free_buffer();
+    assert_eq!(0, tracker.current_estimated_memory_consumption_bytes());
+}
+
+#[test]
+fn test_store_gateway_stream_reader_aborted_before_read_never_charges() {
+    let tracker = unlimited_memory();
+    let reader = new_reader(
+        StreamContext::background(),
+        vec![new_streaming_chunks_estimate(2), chunks_message(0, 2)],
+        2,
+        unlimited_limiter(),
+        Arc::clone(&tracker),
+        Arc::new(AtomicBool::new(false)),
+    );
+    reader.abort();
+    reader.start_buffering();
+    let err = reader.get_chunks(0).unwrap_err();
+    assert!(err.is_canceled(), "unexpected error: {err}");
+    assert_eq!(0, tracker.current_estimated_memory_consumption_bytes());
+}
+
+#[test]
+fn test_store_gateway_stream_reader_get_chunks_moves_the_received_chunks() {
+    let chunks = vec![create_chunk(1000, 1.0), create_chunk(2000, 2.0)];
+    let ptr = chunks.as_ptr();
+    let message = new_streaming_chunks_response(StreamingChunksBatch {
+        series: vec![StreamingChunks {
+            series_index: 0,
+            chunks,
+        }],
+    });
+    let reader = new_reader(
+        StreamContext::background(),
+        vec![new_streaming_chunks_estimate(2), message],
+        1,
+        unlimited_limiter(),
+        unlimited_memory(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    reader.start_buffering();
+    assert_eq!(2, reader.estimate_chunk_count());
+    let received = reader.get_chunks(0).unwrap();
+    assert_eq!(2, received.len());
+    assert_eq!(ptr, received.as_ptr(), "get_chunks must hand out the received buffer without cloning it");
+}
