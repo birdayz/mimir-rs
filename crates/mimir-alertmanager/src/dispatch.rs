@@ -191,6 +191,9 @@ struct GroupState {
 const ACKNOWLEDGED_RESOLVED_RETENTION_SECS: i64 = 2 * 3600;
 /// Go `inhibitor.Run` GC period.
 const INHIBITOR_GC_INTERVAL: Duration = Duration::from_secs(15 * 60);
+/// Bounds the subscription batches drained per pass so due groups and
+/// cancellation are served while producers keep the channel non-empty.
+const MAX_DRAIN_BATCHES: usize = 256;
 const MAX_INSIGHT_LOG_ENTRIES: usize = 1024;
 
 /// Go `defer d.metrics.processingDuration.Observe(...)` in `processAlert`.
@@ -353,7 +356,6 @@ impl Dispatcher {
     }
     /// Go `routeAlert` for alerts delivered by the store subscription: each
     /// (alert, route) pass is timed into the processing duration summary.
-    /// The worker's periodic re-scan of the store goes through `process`.
     pub fn process_received(&self, alerts: impl IntoIterator<Item = Alert>) -> usize {
         self.process_alerts(alerts, self.processing_duration.as_deref())
     }
@@ -1082,7 +1084,7 @@ impl DispatchWorker {
         }
         {
             let mut updates = self.updates.lock().await;
-            loop {
+            for _ in 0..MAX_DRAIN_BATCHES {
                 match updates.try_recv() {
                     Ok(alerts) => batch.extend(alerts),
                     Err(TryRecvError::Lagged(_)) => resync = true,
@@ -1095,7 +1097,7 @@ impl DispatchWorker {
             self.seeded.store(true, Ordering::SeqCst);
         }
         if !batch.is_empty() {
-            self.dispatcher.process(batch.clone());
+            self.dispatcher.process_received(batch.clone());
             for alert in batch {
                 self.inhibitor.process_alert(alert);
             }
@@ -2319,29 +2321,128 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn alert_put_after_new_is_delivered_by_subscription() {
-        let alerts = Arc::new(crate::provider::mem::MemAlerts::new());
-        let silences = Arc::new(crate::silence::Silences::new(Duration::from_secs(3600)));
-        let (worker, dispatcher) =
-            build_worker(fast_root("r"), BTreeMap::new(), silences, alerts.clone());
+    struct ListCounting {
+        inner: crate::provider::mem::MemAlerts,
+        lists: std::sync::atomic::AtomicUsize,
+    }
+    impl ListCounting {
+        fn new() -> Self {
+            Self {
+                inner: crate::provider::mem::MemAlerts::new(),
+                lists: Default::default(),
+            }
+        }
+        fn lists(&self) -> usize {
+            self.lists.load(Ordering::SeqCst)
+        }
+    }
+    #[async_trait::async_trait]
+    impl crate::provider::AlertProvider for ListCounting {
+        async fn put(&self, alerts: Vec<Alert>) -> Result<(), crate::provider::Error> {
+            self.inner.put(alerts).await
+        }
+        async fn list(&self) -> Result<Vec<Alert>, crate::provider::Error> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            self.inner.list().await
+        }
+        async fn get(&self, fp: Fingerprint) -> Result<Option<Alert>, crate::provider::Error> {
+            self.inner.get(fp).await
+        }
+        async fn gc(
+            &self,
+            retention: Duration,
+        ) -> Result<crate::provider::GcResult, crate::provider::Error> {
+            self.inner.gc(retention).await
+        }
+        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<Alert>> {
+            self.inner.subscribe()
+        }
+    }
+    fn build_counting_worker(alerts: Arc<ListCounting>) -> (Arc<DispatchWorker>, Arc<Dispatcher>) {
+        let dispatcher = Arc::new(Dispatcher::new(
+            Route::new(&fast_root("r")),
+            crate::timeinterval::Intervener::default(),
+        ));
+        let worker = Arc::new(DispatchWorker::new(
+            dispatcher.clone(),
+            alerts,
+            BTreeMap::new(),
+            crate::template::Template::new("test").unwrap(),
+            String::new(),
+            Arc::new(crate::inhibit::Marker::new()),
+            Arc::new(crate::silence::Silencer::new(Arc::new(
+                crate::silence::Silences::new(Duration::from_secs(3600)),
+            ))),
+            Arc::new(crate::inhibit::Inhibitor::new(&[])),
+            crate::timeinterval::Intervener::default(),
+            Arc::new(parking_lot::RwLock::new(crate::nflog::Log::new(
+                Duration::from_secs(3600),
+            ))),
+        ));
+        (worker, dispatcher)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn subscription_event_wakes_the_worker_without_listing_the_store() {
+        let alerts = Arc::new(ListCounting::new());
+        let (worker, dispatcher) = build_counting_worker(alerts.clone());
+        worker.start_on(&tokio::runtime::Handle::current());
+        while alerts.lists() == 0 {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(alerts.lists(), 1);
+        assert_eq!(dispatcher.alert_count(), 0);
+
+        let started = tokio::time::Instant::now();
         alerts.put(vec![alert("A")]).await.unwrap();
-        worker.run_once().await;
+        for _ in 0..100 {
+            if dispatcher.alert_count() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
         assert_eq!(dispatcher.alert_count(), 1);
+        assert_eq!(tokio::time::Instant::now(), started, "woken by the event, not a tick");
+        assert_eq!(alerts.lists(), 1, "delivered without re-listing the store");
+        worker.stop();
+        while worker.is_running() {
+            tokio::task::yield_now().await;
+        }
     }
 
     #[tokio::test]
-    async fn lagged_subscription_resyncs_from_store() {
-        let alerts = Arc::new(crate::provider::mem::MemAlerts::new());
-        let silences = Arc::new(crate::silence::Silences::new(Duration::from_secs(3600)));
-        let (worker, dispatcher) =
-            build_worker(fast_root("r"), BTreeMap::new(), silences, alerts.clone());
-        worker.run_once().await;
+    async fn lagged_subscription_resyncs_with_one_store_listing() {
+        let alerts = Arc::new(ListCounting::new());
+        let (worker, dispatcher) = build_counting_worker(alerts.clone());
+        worker.tick().await;
+        assert_eq!(alerts.lists(), 1);
         for i in 0..1100 {
             alerts.put(vec![alert(&format!("A{i}"))]).await.unwrap();
         }
         worker.tick().await;
+        assert_eq!(alerts.lists(), 2);
         assert_eq!(dispatcher.alert_count(), 1100);
+        worker.tick().await;
+        assert_eq!(alerts.lists(), 2);
+    }
+
+    #[tokio::test]
+    async fn one_pass_drains_a_bounded_number_of_batches() {
+        let alerts = Arc::new(ListCounting::new());
+        let (worker, dispatcher) = build_counting_worker(alerts.clone());
+        worker.tick().await;
+        let total = MAX_DRAIN_BATCHES + 10;
+        for i in 0..total {
+            alerts.put(vec![alert(&format!("A{i}"))]).await.unwrap();
+        }
+        worker.tick().await;
+        assert_eq!(dispatcher.alert_count(), MAX_DRAIN_BATCHES);
+        worker.tick().await;
+        assert_eq!(dispatcher.alert_count(), total);
+        assert_eq!(alerts.lists(), 1);
     }
 
     #[tokio::test]

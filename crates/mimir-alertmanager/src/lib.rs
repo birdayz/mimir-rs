@@ -26,6 +26,7 @@ pub mod multitenant;
 pub mod nflog;
 pub mod notify;
 pub mod provider;
+pub mod proxy;
 pub mod rate_limited_notifier;
 pub mod silence;
 pub mod state_persister;

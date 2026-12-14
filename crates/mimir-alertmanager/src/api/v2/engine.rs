@@ -225,7 +225,6 @@ impl Engine for AlertmanagerEngine {
             .put(out.clone())
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))?;
-        self.dispatcher.process_received(out);
         if !validation_errs.is_empty() {
             return Err(ApiError::BadRequest(validation_errs.join("\n")));
         }
@@ -473,6 +472,62 @@ receivers:
             alerts[0].labels.get("alertname").map(String::as_str),
             Some("A")
         );
+    }
+    struct RejectAll;
+    impl crate::provider::mem::AlertStoreCallback for RejectAll {
+        fn pre_store(&self, _: &Alert, _: bool) -> std::result::Result<(), String> {
+            Err("too many alerts".into())
+        }
+        fn post_store(&self, _: &Alert, _: bool) {}
+        fn post_delete(&self, _: &Alert) {}
+    }
+    fn postable(name: &str) -> PostableAlert {
+        PostableAlert {
+            labels: [("alertname".to_string(), name.to_string())].into(),
+            annotations: BTreeMap::new(),
+            starts_at: Some(Utc::now() - chrono::Duration::minutes(1)),
+            ends_at: Some(Utc::now() + chrono::Duration::hours(1)),
+            generator_url: String::new(),
+        }
+    }
+    fn engine_with(p: Arc<MemAlerts>) -> (AlertmanagerEngine, Arc<Dispatcher>) {
+        let cfg = Config::load(
+            "route:
+  receiver: r
+receivers:
+- name: r
+",
+        )
+        .unwrap();
+        let d = Arc::new(Dispatcher::new(
+            crate::dispatch::Route::new(cfg.route.as_ref().unwrap()),
+            cfg.intervener(),
+        ));
+        let e = AlertmanagerEngine::new(
+            p,
+            Arc::new(Silences::new(std::time::Duration::from_secs(3600))),
+            d.clone(),
+            Arc::new(parking_lot::RwLock::new(cfg)),
+        );
+        (e, d)
+    }
+    #[tokio::test]
+    async fn post_alerts_leaves_routing_to_the_store_subscription() {
+        let p = Arc::new(MemAlerts::new());
+        let (e, d) = engine_with(p.clone());
+        e.post_alerts(vec![postable("A")]).await.unwrap();
+        assert_eq!(p.list().await.unwrap().len(), 1);
+        assert_eq!(d.alert_count(), 0);
+    }
+    #[tokio::test]
+    async fn post_alerts_rejected_by_the_store_never_reach_the_dispatcher() {
+        let p = Arc::new(MemAlerts::new());
+        p.set_callback(Arc::new(RejectAll));
+        let (e, d) = engine_with(p.clone());
+        e.post_alerts(vec![postable("A")]).await.unwrap();
+        assert!(p.list().await.unwrap().is_empty());
+        assert_eq!(d.alert_count(), 0);
+        assert!(d.groups().is_empty());
     }
     #[tokio::test]
     async fn concrete_engine_manages_silences() {

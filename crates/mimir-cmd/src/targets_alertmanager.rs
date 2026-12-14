@@ -2145,6 +2145,17 @@ mod tests {
         server.abort();
         assert_eq!(recorded.len(), 4, "{recorded:?}");
         let expected_context = "eyJ0ZW5hbnQiOiJ1c2VyLWEifQ==";
+        let mut paths: Vec<&str> = recorded.iter().map(|(line, _)| line.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            [
+                "PUT /am-bucket/alertmanager/user-a/fullstate",
+                "PUT /am-bucket/alertmanager/user-b/fullstate",
+                "PUT /am-bucket/alerts/user-a",
+                "PUT /am-bucket/alerts/user-b",
+            ]
+        );
         let mut seen = 0;
         for (line, headers) in &recorded {
             let for_a = line.contains("user-a");
@@ -2171,8 +2182,6 @@ mod tests {
             }
         }
         assert_eq!(seen, 2);
-        assert!(recorded.iter().any(|(l, _)| l.contains("alerts/user-a")));
-        assert!(recorded.iter().any(|(l, _)| l.contains("alertmanager/user-a/fullstate")));
     }
 
     #[tokio::test]

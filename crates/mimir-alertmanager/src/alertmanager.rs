@@ -328,7 +328,15 @@ impl Alertmanager {
     /// Run maintenance every `period` and once more on stop (Go runs the
     /// shutdown snapshot when a snapshot file is configured).
     pub fn start_maintenance(self: &Arc<Self>, period: Duration) {
-        self.start_alerts_gc(DEFAULT_ALERTS_GC_INTERVAL);
+        self.start_maintenance_with_gc_interval(period, DEFAULT_ALERTS_GC_INTERVAL);
+    }
+
+    fn start_maintenance_with_gc_interval(
+        self: &Arc<Self>,
+        period: Duration,
+        alerts_gc_interval: Duration,
+    ) {
+        self.start_alerts_gc(alerts_gc_interval);
         if period.is_zero() {
             return;
         }
@@ -2003,23 +2011,49 @@ mod runtime_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn alerts_gc_ticker_collects_resolved_alerts_until_stopped() {
+    async fn maintenance_collects_resolved_alerts_on_every_interval_until_stopped() {
         let am = Arc::new(alertmanager());
         am.alerts.put(vec![gc_alert("gone", true)]).await.unwrap();
-        am.start_alerts_gc(std::time::Duration::from_millis(20));
-        let mut emptied = false;
-        for _ in 0..250 {
-            if am.alerts.list().await.unwrap().is_empty() {
-                emptied = true;
-                break;
+        am.start_maintenance_with_gc_interval(MAINTENANCE_PERIOD, std::time::Duration::from_millis(300));
+        assert!(
+            !am.alerts.list().await.unwrap().is_empty(),
+            "collection waits for the first interval"
+        );
+        let wait_empty = || async {
+            for _ in 0..250 {
+                if am.alerts.list().await.unwrap().is_empty() {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(emptied, "resolved alert was never garbage collected");
+            false
+        };
+        assert!(wait_empty().await, "resolved alert was never garbage collected");
+        am.alerts.put(vec![gc_alert("gone-too", true)]).await.unwrap();
+        assert!(wait_empty().await, "successive interval did not collect");
         let stopper = am.clone();
         tokio::task::spawn_blocking(move || stopper.stop_and_wait())
             .await
             .unwrap();
+        assert!(am.alerts_gc.lock().is_none());
+        am.alerts.put(vec![gc_alert("late", true)]).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        assert_eq!(am.alerts.list().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_maintenance_starts_the_alerts_gc_at_the_default_interval() {
+        let am = Arc::new(alertmanager());
+        am.alerts.put(vec![gc_alert("gone", true)]).await.unwrap();
+        am.start_maintenance(MAINTENANCE_PERIOD);
+        assert!(am.alerts_gc.lock().is_some());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(am.alerts.list().await.unwrap().len(), 1);
+        let stopper = am.clone();
+        tokio::task::spawn_blocking(move || stopper.stop_and_wait())
+            .await
+            .unwrap();
+        assert!(am.alerts_gc.lock().is_none());
     }
 }
 

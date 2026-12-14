@@ -345,6 +345,11 @@ pub struct MultitenantAlertmanager {
     /// serialised, and a removed tenant cannot be recreated before its
     /// `stop_and_wait` returned. Other tenants are not blocked.
     tenant_fences: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    /// Orders tenant creations against store listings: a reconciliation that
+    /// listed the store at sequence `n` never removes a tenant created after.
+    creation_seq: std::sync::atomic::AtomicU64,
+    shared_replicator: std::sync::OnceLock<Arc<MultitenantReplicator>>,
+    tenant_created: Mutex<BTreeMap<String, u64>>,
     metrics: Arc<MultitenantMetrics>,
     alertmanager_metrics: Arc<crate::alertmanager_metrics::AlertmanagerMetrics>,
 }
@@ -382,6 +387,9 @@ impl MultitenantAlertmanager {
             tenants_owned: Mutex::new(0),
             tenants_mu: Mutex::new(()),
             tenant_fences: Mutex::new(BTreeMap::new()),
+            creation_seq: std::sync::atomic::AtomicU64::new(0),
+            shared_replicator: std::sync::OnceLock::new(),
+            tenant_created: Mutex::new(BTreeMap::new()),
             metrics: Arc::new(MultitenantMetrics::new()),
             alertmanager_metrics: Arc::new(crate::alertmanager_metrics::AlertmanagerMetrics::new()),
         })
@@ -481,6 +489,7 @@ impl MultitenantAlertmanager {
         Arc::new(MultitenantReplicator {
             ring: self.ring.clone(),
             clients_pool: self.clients_pool.clone(),
+            in_flight: Mutex::new(tokio::task::JoinSet::new()),
         })
     }
 
@@ -595,14 +604,35 @@ impl MultitenantAlertmanager {
                 templates,
             })
         });
+        let seq = self
+            .creation_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        self.tenant_created.lock().insert(user.clone(), seq);
         self.alertmanagers.write().insert(user, am);
     }
 
     pub fn remove_alertmanager(&self, user: &str) -> Option<Arc<Alertmanager>> {
+        self.remove_alertmanager_listed_at(user, None)
+    }
+
+    /// Remove `user` unless it was created after the store listing taken at
+    /// `listing_seq`, which cannot know about it.
+    fn remove_alertmanager_listed_at(
+        &self,
+        user: &str,
+        listing_seq: Option<u64>,
+    ) -> Option<Arc<Alertmanager>> {
         self.with_tenant_fence(user, || {
             let removed = {
                 let _tenants = self.tenants_mu.lock();
+                if let Some(seq) = listing_seq {
+                    if self.tenant_created.lock().get(user).is_some_and(|c| *c > seq) {
+                        return None;
+                    }
+                }
                 self.configs.write().remove(user);
+                self.tenant_created.lock().remove(user);
                 self.alertmanagers.write().remove(user)
             };
             if let Some(am) = &removed {
@@ -946,6 +976,13 @@ impl MultitenantAlertmanager {
     }
 
     pub fn sync_configs(&self, configs: &BTreeMap<String, AlertConfigDesc>) {
+        self.sync_configs_listed_at(
+            configs,
+            self.creation_seq.load(std::sync::atomic::Ordering::SeqCst),
+        );
+    }
+
+    fn sync_configs_listed_at(&self, configs: &BTreeMap<String, AlertConfigDesc>, listing_seq: u64) {
         let mut skipped = BTreeSet::new();
         for (user, cfg) in configs {
             if !self.should_start_am(cfg) {
@@ -969,7 +1006,7 @@ impl MultitenantAlertmanager {
             .cloned()
             .collect();
         for user in to_stop {
-            self.remove_alertmanager(&user);
+            self.remove_alertmanager_listed_at(&user, Some(listing_seq));
         }
         self.metrics.tenants_skipped.set(skipped.len() as f64);
     }
@@ -981,6 +1018,7 @@ impl MultitenantAlertmanager {
             .entry(reason.to_string())
             .or_insert(0) += 1;
         self.metrics.sync_configs_total.with_label_values(&[reason]).inc();
+        let listing_seq = self.creation_seq.load(std::sync::atomic::Ordering::SeqCst);
         let (all_users, configs) = match self.load_alertmanager_configs().await {
             Ok(v) => v,
             Err(e) => {
@@ -996,13 +1034,31 @@ impl MultitenantAlertmanager {
                 return Err(e);
             }
         };
-        self.configs_cache.write().clone_from(&configs);
-        self.sync_configs(&configs);
+        self.replace_configs_cache(&configs, listing_seq);
+        self.sync_configs_listed_at(&configs, listing_seq);
         self.delete_unused_local_user_state(&all_users)?;
         if self.cfg.enable_state_cleanup {
             self.delete_unused_remote_user_state(&all_users).await;
         }
         Ok(())
+    }
+
+    fn replace_configs_cache(
+        &self,
+        configs: &BTreeMap<String, AlertConfigDesc>,
+        listing_seq: u64,
+    ) {
+        let created = self.tenant_created.lock().clone();
+        let mut cache = self.configs_cache.write();
+        let kept: Vec<_> = cache
+            .iter()
+            .filter(|(user, _)| {
+                !configs.contains_key(*user) && created.get(*user).is_some_and(|c| *c > listing_seq)
+            })
+            .map(|(user, desc)| (user.clone(), desc.clone()))
+            .collect();
+        cache.clone_from(configs);
+        cache.extend(kept);
     }
 
     pub async fn delete_unused_remote_user_state(&self, all_users: &[String]) {
@@ -1011,7 +1067,7 @@ impl MultitenantAlertmanager {
             return;
         };
         for user in users {
-            if !keep.contains(user.as_str()) {
+            if !keep.contains(user.as_str()) && self.get(&user).is_none() {
                 let _ = self.store.delete_full_state(&user).await;
             }
         }
@@ -1170,6 +1226,8 @@ impl MultitenantAlertmanager {
             raw_config: String::new(),
             templates: Vec::new(),
         };
+        futures::executor::block_on(self.store.set_alert_config(&desc))
+            .map_err(|e| e.to_string())?;
         self.configs_cache
             .write()
             .insert(user.to_string(), desc.clone());
@@ -1555,28 +1613,28 @@ pub fn store_template_file(path: &Path, content: &str) -> Result<bool, String> {
     crate::api::store_template_file(path, content)
 }
 
-/// Ring-based replicator shared with every tenant's replicated state
-/// (Go `MultitenantAlertmanager.ReplicateStateForUser` /
+/// Ring-based replicator for one tenant's replicated state (Go
+/// `MultitenantAlertmanager.ReplicateStateForUser` /
 /// `ReadFullStateForUser`).
-const SELF_REPLICATION_SETTLE: Duration = Duration::from_millis(50);
-
 async fn send_to_peer(
     pool: Arc<dyn crate::alertmanager_client::ClientsPool>,
     addr: &str,
     user_id: &str,
     part: &Part,
 ) -> Result<(), ReplicateError> {
-    let client = pool
-        .get_client_for(addr)
+    let send = async {
+        let client = pool
+            .get_client_for(addr)
+            .await
+            .map_err(ReplicateError::Message)?;
+        client
+            .update_state(user_id, part)
+            .await
+            .map_err(ReplicateError::Message)
+    };
+    let resp = tokio::time::timeout(crate::state_replication::DEFAULT_PEER_SEND_TIMEOUT, send)
         .await
-        .map_err(ReplicateError::Message)?;
-    let resp = tokio::time::timeout(
-        crate::state_replication::DEFAULT_PEER_SEND_TIMEOUT,
-        client.update_state(user_id, part),
-    )
-    .await
-    .map_err(|_| ReplicateError::Message("context deadline exceeded".into()))?
-    .map_err(ReplicateError::Message)?;
+        .map_err(|_| ReplicateError::Message("context deadline exceeded".into()))??;
     if resp.status != crate::alertmanagerpb::UpdateStateStatus::Ok as i32 {
         let status = resp
             .status_enum()
@@ -1592,6 +1650,10 @@ async fn send_to_peer(
 pub struct MultitenantReplicator {
     ring: Arc<RwLock<Option<Arc<dyn ShardingRing>>>>,
     clients_pool: Arc<RwLock<Option<Arc<dyn crate::alertmanager_client::ClientsPool>>>>,
+    /// Peer sends that outlive the foreground call once it has its quorum, as
+    /// dskit's `DoBatch` callbacks do. Owned by the tenant: aborted on
+    /// `shutdown` or when the replicator is dropped.
+    in_flight: Mutex<tokio::task::JoinSet<()>>,
 }
 
 impl MultitenantReplicator {
@@ -1611,63 +1673,109 @@ impl MultitenantReplicator {
             .clone()
             .ok_or_else(|| ReplicateError::Message("alertmanager clients pool not configured".into()))
     }
-}
 
-#[async_trait::async_trait]
-impl Replicator for MultitenantReplicator {
-    async fn replicate_state_for_user(
-        &self,
-        user_id: &str,
-        part: &Part,
-    ) -> Result<(), ReplicateError> {
+    fn peers_of(&self, user_id: &str) -> Result<(Vec<RingInstance>, bool), ReplicateError> {
         let (instances, self_addr) = self.replicas(user_id)?;
         let instances_len = instances.len();
         let peers: Vec<_> = instances
             .into_iter()
             .filter(|i| i.addr != self_addr)
             .collect();
+        let self_in_set = peers.len() < instances_len;
+        Ok((peers, self_in_set))
+    }
+}
+
+fn log_peer_outcome(user_id: &str, peer: &str, key: &str, result: &Result<(), ReplicateError>) {
+    match result {
+        Err(ReplicateError::Rejected(e)) => {
+            tracing::error!(user = %user_id, peer = %peer, key = %key, err = %e, "state replication failed");
+        }
+        Err(e) => {
+            tracing::warn!(user = %user_id, peer = %peer, key = %key, err = ?e, "failed to replicate state to peer");
+        }
+        Ok(()) => {}
+    }
+}
+
+#[async_trait::async_trait]
+impl Replicator for MultitenantReplicator {
+    /// Go `ReplicateStateForUser`: `DoBatch` with the ignore-unhealthy
+    /// strategy needs one success; this instance counts as one, and a peer
+    /// answering with a non-OK status counts as one too.
+    async fn replicate_state_for_user(
+        &self,
+        user_id: &str,
+        part: &Part,
+    ) -> Result<(), ReplicateError> {
+        let (peers, self_in_set) = self.peers_of(user_id)?;
         if peers.is_empty() {
             return Ok(());
         }
         let pool = self.pool()?;
-        let self_in_set = peers.len() < instances_len;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<(), ReplicateError>>();
-        for peer in peers {
-            let pool = pool.clone();
-            let tx = tx.clone();
-            let user_id = user_id.to_string();
-            let part = part.clone();
-            tokio::spawn(async move {
-                let result = send_to_peer(pool, &peer.addr, &user_id, &part).await;
-                if let Err(e) = &result {
-                    tracing::warn!(user = %user_id, peer = %peer.addr, key = %part.key, err = ?e, "failed to replicate state to peer");
-                }
-                let _ = tx.send(result);
-            });
+        {
+            let mut in_flight = self.in_flight.lock();
+            while in_flight.try_join_next().is_some() {}
+            for peer in peers {
+                let pool = pool.clone();
+                let tx = tx.clone();
+                let user_id = user_id.to_string();
+                let part = part.clone();
+                in_flight.spawn(async move {
+                    let result = send_to_peer(pool, &peer.addr, &user_id, &part).await;
+                    log_peer_outcome(&user_id, &peer.addr, &part.key, &result);
+                    let _ = tx.send(result);
+                });
+            }
         }
         drop(tx);
         if self_in_set {
-            let settle = tokio::time::sleep(SELF_REPLICATION_SETTLE);
-            tokio::pin!(settle);
-            loop {
-                tokio::select! {
-                    result = rx.recv() => match result {
-                        Some(Err(e @ ReplicateError::Rejected(_))) => return Err(e),
-                        Some(Err(_)) | Some(Ok(())) => {}
-                        None => return Ok(()),
-                    },
-                    _ = &mut settle => return Ok(()),
-                }
-            }
+            return Ok(());
         }
         let mut last_err = None;
         while let Some(result) = rx.recv().await {
             match result {
-                Ok(()) => return Ok(()),
+                Ok(()) | Err(ReplicateError::Rejected(_)) => return Ok(()),
                 Err(e) => last_err = Some(e),
             }
         }
         Err(last_err.unwrap_or_else(|| ReplicateError::Message("no peers to replicate to".into())))
+    }
+
+    async fn replicate_state_for_user_to_all(
+        &self,
+        user_id: &str,
+        part: &Part,
+    ) -> Result<(), ReplicateError> {
+        use futures::StreamExt;
+        let (peers, _) = self.peers_of(user_id)?;
+        if peers.is_empty() {
+            return Ok(());
+        }
+        let pool = self.pool()?;
+        let mut sends: futures::stream::FuturesUnordered<_> = peers
+            .iter()
+            .map(|peer| {
+                let pool = pool.clone();
+                async move {
+                    let result = send_to_peer(pool, &peer.addr, user_id, part).await;
+                    log_peer_outcome(user_id, &peer.addr, &part.key, &result);
+                    result
+                }
+            })
+            .collect();
+        let mut failure = None;
+        while let Some(result) = sends.next().await {
+            if let Err(e) = result {
+                failure.get_or_insert(e);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    fn shutdown(&self) {
+        self.in_flight.lock().abort_all();
     }
 
     fn position_for_user(&self, user_id: &str) -> usize {
@@ -1762,7 +1870,21 @@ impl Replicator for MultitenantAlertmanager {
         user_id: &str,
         part: &Part,
     ) -> Result<(), ReplicateError> {
-        self.replicator().replicate_state_for_user(user_id, part).await
+        self.shared_replicator
+            .get_or_init(|| self.replicator())
+            .replicate_state_for_user(user_id, part)
+            .await
+    }
+
+    async fn replicate_state_for_user_to_all(
+        &self,
+        user_id: &str,
+        part: &Part,
+    ) -> Result<(), ReplicateError> {
+        self.shared_replicator
+            .get_or_init(|| self.replicator())
+            .replicate_state_for_user_to_all(user_id, part)
+            .await
     }
 
     fn position_for_user(&self, user_id: &str) -> usize {

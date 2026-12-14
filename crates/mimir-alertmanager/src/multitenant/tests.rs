@@ -1914,16 +1914,23 @@ async fn test_peer_merge_error_keeps_dirty_key_until_peer_accepts_snapshot() {
         assert!(std::time::Instant::now() < deadline, "peer never accepted the snapshot");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    let unknown = Part {
+        key: "unknown:user".into(),
+        data: Vec::new(),
+    };
     assert_eq!(
-        replicas[0].replicate_state_for_user("user", &Part {
-            key: "unknown:user".into(),
-            data: Vec::new(),
-        })
-        .await,
+        replicas[0].replicate_state_for_user("user", &unknown).await,
+        Ok(()),
+        "dskit DoBatch counts a peer's non-OK status as a success"
+    );
+    assert_eq!(
+        replicas[0]
+            .replicate_state_for_user_to_all("user", &unknown)
+            .await,
         Err(ReplicateError::Rejected(
             "peer 127.0.0.2 rejected state for key unknown:user: MergeError: key not found while merging".into()
         )),
-        "a non-OK UpdateState status must surface as an error"
+        "a non-OK UpdateState status must surface to the repair path"
     );
     for replica in &replicas {
         replica.stop();
@@ -2431,4 +2438,131 @@ async fn test_replicate_state_self_not_in_set_fails_when_all_peers_fail() {
         .replicate_state_for_user("user", &numbered_part(0))
         .await;
     assert_eq!(result, Err(ReplicateError::Message("connection refused".into())));
+}
+
+#[tokio::test]
+async fn test_replicate_state_self_in_set_does_not_wait_for_peers() {
+    let (replicator, _received, _temp) = scripted_replicator(
+        "127.0.0.1",
+        &[
+            ("127.0.0.2", Duration::from_secs(10), false),
+            ("127.0.0.3", Duration::ZERO, true),
+        ],
+    );
+    let started = std::time::Instant::now();
+    replicator
+        .replicate_state_for_user("user", &numbered_part(0))
+        .await
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_millis(40), "{:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn test_replicate_state_to_all_reports_any_failed_peer() {
+    let (replicator, received, _temp) = scripted_replicator(
+        "127.0.0.1",
+        &[
+            ("127.0.0.2", Duration::ZERO, false),
+            ("127.0.0.3", Duration::ZERO, true),
+        ],
+    );
+    assert_eq!(
+        replicator
+            .replicate_state_for_user_to_all("user", &numbered_part(0))
+            .await,
+        Err(ReplicateError::Message("connection refused".into()))
+    );
+    assert_eq!(received["127.0.0.2"].lock().len(), 1);
+
+    let (replicator, _received, _temp) = scripted_replicator(
+        "127.0.0.1",
+        &[
+            ("127.0.0.2", Duration::ZERO, false),
+            ("127.0.0.3", Duration::ZERO, false),
+        ],
+    );
+    assert_eq!(
+        replicator
+            .replicate_state_for_user_to_all("user", &numbered_part(0))
+            .await,
+        Ok(())
+    );
+}
+
+#[tokio::test]
+async fn test_replicator_shutdown_aborts_in_flight_peer_sends() {
+    let (replicator, received, _temp) = scripted_replicator(
+        "127.0.0.1",
+        &[("127.0.0.2", Duration::from_millis(300), false)],
+    );
+    replicator
+        .replicate_state_for_user("user", &numbered_part(0))
+        .await
+        .unwrap();
+    replicator.shutdown();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(received["127.0.0.2"].lock().is_empty(), "send outlived shutdown");
+}
+
+struct HangingPool;
+
+#[async_trait::async_trait]
+impl crate::alertmanager_client::ClientsPool for HangingPool {
+    async fn get_client_for(
+        &self,
+        _addr: &str,
+    ) -> Result<Arc<dyn crate::alertmanager_client::AlertmanagerClient>, String> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_replicate_state_peer_deadline_covers_client_acquisition() {
+    let temp = tempfile::tempdir().unwrap();
+    let am = am(temp.path().to_str().unwrap(), Arc::new(MemoryStore::default()));
+    am.set_ring(Arc::new(FakeRing {
+        addr: "127.0.0.9".into(),
+        instances: vec![ring_instance("127.0.0.2")],
+    }));
+    am.set_clients_pool(Arc::new(HangingPool));
+    let result = am
+        .replicator()
+        .replicate_state_for_user("user", &numbered_part(0))
+        .await;
+    assert_eq!(
+        result,
+        Err(ReplicateError::Message("context deadline exceeded".into()))
+    );
+}
+
+#[tokio::test]
+async fn test_sync_fallback_tenant_is_persisted_and_survives_the_next_sync() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let am = am(temp.path().to_str().unwrap(), store.clone());
+    am.set_state(ServiceState::Running);
+    assert_eq!(am.serve_http(Some("user1"), HttpRequest::default()).code, 200);
+    assert!(store.get_alert_config("user1").await.is_ok());
+    am.load_and_sync_configs(REASON_PERIODIC).await.unwrap();
+    assert!(am.get("user1").is_some());
+    assert!(am.get_tenant_directory("user1").exists());
+}
+
+#[tokio::test]
+async fn test_stale_listing_does_not_tear_down_tenant_created_after_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let am = am(temp.path().to_str().unwrap(), store.clone());
+    am.set_state(ServiceState::Running);
+    let listing_seq = am.creation_seq.load(std::sync::atomic::Ordering::SeqCst);
+    let stale_listing = BTreeMap::new();
+    am.alertmanager_from_fallback_config_async("late").await.unwrap();
+
+    am.replace_configs_cache(&stale_listing, listing_seq);
+    am.sync_configs_listed_at(&stale_listing, listing_seq);
+    assert!(am.get("late").is_some(), "stale listing removed a newer tenant");
+    assert!(am.store_get_config_sync("late").is_some());
+
+    am.sync_configs(&stale_listing);
+    assert!(am.get("late").is_none(), "a current listing still removes it");
 }

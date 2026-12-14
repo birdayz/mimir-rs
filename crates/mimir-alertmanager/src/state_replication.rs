@@ -87,6 +87,17 @@ pub trait Replicator: Send + Sync {
         user_id: &str,
         part: &Part,
     ) -> Result<(), ReplicateError>;
+    /// Like `replicate_state_for_user`, but `Ok` only once every peer
+    /// accepted `part`; used to retire a full-state repair.
+    async fn replicate_state_for_user_to_all(
+        &self,
+        user_id: &str,
+        part: &Part,
+    ) -> Result<(), ReplicateError> {
+        self.replicate_state_for_user(user_id, part).await
+    }
+    /// Abort sends still in flight for this tenant.
+    fn shutdown(&self) {}
     fn position_for_user(&self, user_id: &str) -> usize;
     /// Position of this instance in the tenant's replica set as confirmed by
     /// the ring: `None` on a ring lookup error or when this instance is no
@@ -858,6 +869,7 @@ impl ReplicatedState {
         }
         self.outbound.states.lock().clear();
         self.outbound.held.lock().clear();
+        self.replicator.shutdown();
         self.shutdown_notify.notify_waiters();
         self.outbound.dirty_notify.notify_one();
         let _ = self.outbound.tx.try_send(Envelope {
@@ -900,16 +912,24 @@ impl ReplicatedState {
         }
     }
 
-    /// Whether every peer accepted `part`.
-    async fn replicate(&self, ctx: &ServiceContext, part: &Part) -> bool {
+    /// Whether the replication succeeded; with `all_peers`, whether every
+    /// peer accepted `part`.
+    async fn replicate(&self, ctx: &ServiceContext, part: &Part, all_peers: bool) -> bool {
         self.metrics
             .replication
             .with_label_values(&[&part.key])
             .inc();
-        let replicate = tokio::time::timeout(
-            self.peer_send_timeout(),
-            self.replicator.replicate_state_for_user(&self.user_id, part),
-        );
+        let replicate = tokio::time::timeout(self.peer_send_timeout(), async {
+            if all_peers {
+                self.replicator
+                    .replicate_state_for_user_to_all(&self.user_id, part)
+                    .await
+            } else {
+                self.replicator
+                    .replicate_state_for_user(&self.user_id, part)
+                    .await
+            }
+        });
         let result = tokio::select! {
             result = replicate => Some(result.unwrap_or_else(|_| {
                 Err(ReplicateError::Message("context deadline exceeded".into()))
@@ -939,7 +959,7 @@ impl ReplicatedState {
                 return;
             };
             if !self.superseded(&part, seq) {
-                let _ = self.replicate(ctx, &part).await;
+                let _ = self.replicate(ctx, &part, false).await;
             }
         }
         if !self.outbound.held.lock().is_empty() {
@@ -967,6 +987,7 @@ impl ReplicatedState {
                             key: key.clone(),
                             data,
                         },
+                        true,
                     )
                     .await
                 }
@@ -1028,7 +1049,7 @@ impl ReplicatedState {
             }
             if let Some(Envelope { part, seq, ack }) = envelope {
                 if self.replication_factor > 1 && !self.superseded(&part, seq) {
-                    let _ = self.replicate(&ctx, &part).await;
+                    let _ = self.replicate(&ctx, &part, false).await;
                 }
                 if let Some(ack) = ack {
                     let _ = ack.send(());

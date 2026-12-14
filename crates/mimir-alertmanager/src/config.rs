@@ -3083,23 +3083,6 @@ fn normalize_receiver(r: &mut Receiver, g: &GlobalConfig) -> Result<(), String> 
         }
     }
     for s in &mut r.slack_configs {
-        if s.app_url.is_none() {
-            s.app_url = g.slack_app_url.clone();
-        }
-        if s.app_url.is_none() {
-            return Err("no global Slack App URL set".into());
-        }
-        if s.api_url.is_none() && s.api_url_file.is_empty() {
-            s.api_url = g.slack_api_url.clone();
-            s.api_url_file = g.slack_api_url_file.clone();
-        }
-        if s.api_url.is_none()
-            && s.api_url_file.is_empty()
-            && s.app_token.is_empty()
-            && s.app_token_file.is_empty()
-        {
-            return Err("no Slack API URL nor App token set either inline or in a file".into());
-        }
         if s.api_url.is_some() && !s.api_url_file.is_empty() {
             return Err("at most one of api_url & api_url_file must be configured".into());
         }
@@ -3113,6 +3096,31 @@ fn normalize_receiver(r: &mut Receiver, g: &GlobalConfig) -> Result<(), String> 
                 "at most one of api_url/api_url_file & app_token/app_token_file must be configured"
                     .into(),
             );
+        }
+        if s.app_url.is_none() {
+            s.app_url = g.slack_app_url.clone();
+        }
+        if s.app_url.is_none() {
+            return Err("no global Slack App URL set".into());
+        }
+        if s.app_token.is_empty()
+            && s.app_token_file.is_empty()
+            && s.http_config.as_ref().is_none_or(|h| h.authorization.is_none())
+            && s.api_url.is_none()
+        {
+            s.app_token = g.slack_app_token.clone();
+            s.app_token_file = g.slack_app_token_file.clone();
+        }
+        if s.api_url.is_none() && s.api_url_file.is_empty() {
+            s.api_url = g.slack_api_url.clone();
+            s.api_url_file = g.slack_api_url_file.clone();
+        }
+        if s.api_url.is_none()
+            && s.api_url_file.is_empty()
+            && s.app_token.is_empty()
+            && s.app_token_file.is_empty()
+        {
+            return Err("no Slack API URL nor App token set either inline or in a file".into());
         }
     }
     for p in &mut r.pagerduty_configs {
@@ -3387,7 +3395,24 @@ fn normalize_receiver(r: &mut Receiver, g: &GlobalConfig) -> Result<(), String> 
                 .or_insert_with(|| serde_json::Value::String((*v).to_string()));
         }
     }
-    default_http_configs(r, g)
+    default_http_configs(r, g)?;
+    for s in &mut r.slack_configs {
+        if s.app_token.is_empty() && s.app_token_file.is_empty() {
+            continue;
+        }
+        let http = s.http_config.get_or_insert_with(|| g.http_config.clone());
+        if http.authorization.is_some() {
+            return Err("http authorization can't be set when using Slack App tokens".into());
+        }
+        http.authorization = Some(Authorization {
+            r#type: "Bearer".into(),
+            credentials: s.app_token.clone(),
+            credentials_file: s.app_token_file.clone(),
+            credentials_ref: String::new(),
+        });
+        s.api_url = s.app_url.clone().map(SecretUrl::new);
+    }
+    Ok(())
 }
 
 /// Go `DefaultPagerdutyDetails`.
@@ -4098,6 +4123,73 @@ receivers:
         ] {
             load_with_http_config(http).unwrap_or_else(|e| panic!("{http}: {e}"));
         }
+    }
+
+    fn slack_config(global: &str, receiver: &str) -> Result<Config, String> {
+        Config::load(&format!(
+            "global:\n  slack_app_url: https://slack.example/app\n{global}route:\n  receiver: r\nreceivers:\n- name: r\n  slack_configs:\n  - channel: '#c'\n{receiver}"
+        ))
+    }
+
+    #[test]
+    fn slack_app_token_becomes_bearer_authorization() {
+        let cfg = slack_config("  slack_app_token: xoxb-global\n", "").unwrap();
+        let slack = &cfg.receivers[0].slack_configs[0];
+        let auth = slack.http_config.as_ref().unwrap().authorization.as_ref().unwrap();
+        assert_eq!(auth.r#type, "Bearer");
+        assert_eq!(auth.credentials.expose(), "xoxb-global");
+        assert_eq!(
+            slack.api_url.as_ref().unwrap().0.as_ref().unwrap().0.as_str(),
+            "https://slack.example/app"
+        );
+
+        let cfg = slack_config("", "    app_token_file: /tok\n").unwrap();
+        let auth = cfg.receivers[0].slack_configs[0]
+            .http_config
+            .as_ref()
+            .unwrap()
+            .authorization
+            .as_ref()
+            .unwrap();
+        assert_eq!(auth.credentials_file, "/tok");
+    }
+
+    #[test]
+    fn slack_global_api_url_does_not_block_the_global_app_token() {
+        let cfg = slack_config(
+            "  slack_app_token: xoxb-global\n  slack_api_url: https://hooks.example/x\n",
+            "",
+        )
+        .unwrap();
+        assert!(cfg.receivers[0].slack_configs[0]
+            .http_config
+            .as_ref()
+            .unwrap()
+            .authorization
+            .is_some());
+    }
+
+    #[test]
+    fn slack_app_token_conflicts_with_http_authorization() {
+        let err = slack_config(
+            "",
+            "    app_token: xoxb\n    http_config:\n      authorization:\n        credentials: other\n",
+        )
+        .unwrap_err();
+        assert_eq!(err, "http authorization can't be set when using Slack App tokens");
+        let cfg = slack_config(
+            "  slack_app_token: xoxb-global\n",
+            "    http_config:\n      authorization:\n        credentials: own\n    api_url: https://hooks.example/x\n",
+        )
+        .unwrap();
+        let auth = cfg.receivers[0].slack_configs[0]
+            .http_config
+            .as_ref()
+            .unwrap()
+            .authorization
+            .as_ref()
+            .unwrap();
+        assert_eq!(auth.credentials.expose(), "own");
     }
 
     #[test]

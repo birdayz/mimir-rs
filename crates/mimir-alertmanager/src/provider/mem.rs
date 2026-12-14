@@ -92,15 +92,15 @@ impl AlertProvider for MemAlerts {
         if self.is_stopped() {
             return Err(Error::Stopped);
         }
+        if alerts.iter().any(|a| a.labels.is_empty()) {
+            return Err(Error::Invalid("alert has no labels".into()));
+        }
         let now = Utc::now();
         let mut changed = Vec::new();
         let callback = self.callback.read().clone();
         {
             let mut inner = self.inner.write();
             for mut alert in alerts {
-                if alert.labels.is_empty() {
-                    return Err(Error::Invalid("alert has no labels".into()));
-                }
                 let fp = alert.fingerprint();
                 if alert.starts_at.timestamp() == 0 {
                     alert.starts_at = now;
@@ -129,9 +129,9 @@ impl AlertProvider for MemAlerts {
                 }
                 changed.push(alert);
             }
-        }
-        if !changed.is_empty() {
-            let _ = self.tx.send(changed);
+            if !changed.is_empty() {
+                let _ = self.tx.send(changed);
+            }
         }
         Ok(())
     }
@@ -180,6 +180,44 @@ mod tests {
         p.put(vec![alert("a")]).await.unwrap();
         assert_eq!(p.list().await.unwrap().len(), 1);
         assert_eq!(p.list().await.unwrap()[0].name(), "a");
+    }
+    #[tokio::test]
+    async fn invalid_batch_is_rejected_before_any_mutation() {
+        let p = MemAlerts::new();
+        let mut rx = p.subscribe();
+        let err = p
+            .put(vec![alert("a"), Alert::default()])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)));
+        assert!(p.list().await.unwrap().is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+    #[tokio::test]
+    async fn subscribers_see_updates_in_store_commit_order() {
+        let p = std::sync::Arc::new(MemAlerts::new());
+        let mut rx = p.subscribe();
+        let mut writers = Vec::new();
+        for t in 0..8i64 {
+            let p = p.clone();
+            writers.push(tokio::spawn(async move {
+                for i in 0..50i64 {
+                    let mut a = alert("same");
+                    a.updated_at = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap()
+                        + chrono::Duration::milliseconds(t * 1000 + i);
+                    p.put(vec![a]).await.unwrap();
+                }
+            }));
+        }
+        for w in writers {
+            w.await.unwrap();
+        }
+        let mut last = None;
+        while let Ok(batch) = rx.try_recv() {
+            last = batch.into_iter().last();
+        }
+        let stored = p.list().await.unwrap().remove(0);
+        assert_eq!(last.unwrap().updated_at, stored.updated_at);
     }
     #[tokio::test]
     async fn gc_removes_old_resolved() {
