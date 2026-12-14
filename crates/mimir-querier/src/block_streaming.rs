@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -91,6 +91,7 @@ struct ContextShared {
     condvar: std::sync::Condvar,
     notify: tokio::sync::Notify,
     children: Mutex<Vec<Weak<ContextShared>>>,
+    wakers: Mutex<Vec<Weak<dyn QueueWake>>>,
     /// Keeps ancestors alive: parents only hold weak references to their children, so a
     /// derived context must own the contexts that cancel it.
     parents: Mutex<Vec<Arc<ContextShared>>>,
@@ -103,6 +104,7 @@ impl ContextShared {
             condvar: std::sync::Condvar::new(),
             notify: tokio::sync::Notify::new(),
             children: Mutex::new(Vec::new()),
+            wakers: Mutex::new(Vec::new()),
             parents: Mutex::new(Vec::new()),
         }
     }
@@ -124,6 +126,12 @@ impl ContextShared {
         self.condvar.notify_all();
         self.notify.notify_waiters();
         if first {
+            let wakers = std::mem::take(
+                &mut *self.wakers.lock().unwrap_or_else(|err| err.into_inner()),
+            );
+            for waker in wakers.iter().filter_map(Weak::upgrade) {
+                waker.wake();
+            }
             let children = std::mem::take(
                 &mut *self.children.lock().unwrap_or_else(|err| err.into_inner()),
             );
@@ -255,13 +263,13 @@ pub struct StoreGatewayStreamReader {
     metrics: Arc<BlocksStoreQueryableMetrics>,
     log: Arc<dyn Logger>,
     started: AtomicBool,
-    estimate_tx: Mutex<Option<std::sync::mpsc::SyncSender<u64>>>,
-    estimate_rx: Mutex<Option<std::sync::mpsc::Receiver<u64>>>,
-    series_tx: Mutex<Option<std::sync::mpsc::SyncSender<SeriesResponse>>>,
-    series_rx: Mutex<Option<std::sync::mpsc::Receiver<SeriesResponse>>>,
-    error_tx: Mutex<Option<std::sync::mpsc::SyncSender<StreamError>>>,
-    error_rx: Mutex<Option<std::sync::mpsc::Receiver<StreamError>>>,
-    last_message: Mutex<Option<SeriesResponse>>,
+    estimate_tx: Mutex<Option<QueueSender<u64>>>,
+    estimate_rx: Mutex<Option<QueueReceiver<u64>>>,
+    series_tx: Mutex<Option<QueueSender<SeriesResponse>>>,
+    series_rx: Mutex<Option<QueueReceiver<SeriesResponse>>>,
+    error_tx: Mutex<Option<QueueSender<StreamError>>>,
+    error_rx: Mutex<Option<QueueReceiver<StreamError>>>,
+    last_message_bytes: Mutex<Option<u64>>,
     chunks_batch: Mutex<VecDeque<mimir_proto::storepb::StreamingChunks>>,
     err: Mutex<Option<StreamError>>,
 }
@@ -278,9 +286,9 @@ impl StoreGatewayStreamReader {
         metrics: Arc<BlocksStoreQueryableMetrics>,
         log: Option<Arc<dyn Logger>>,
     ) -> Arc<Self> {
-        let (estimate_tx, estimate_rx) = std::sync::mpsc::sync_channel(1);
-        let (series_tx, series_rx) = std::sync::mpsc::sync_channel(1);
-        let (error_tx, error_rx) = std::sync::mpsc::sync_channel(1);
+        let (estimate_tx, estimate_rx) = cancelable_queue(&ctx, 1);
+        let (series_tx, series_rx) = cancelable_queue(&ctx, SERIES_QUEUE_CAPACITY);
+        let (error_tx, error_rx) = cancelable_queue(&ctx, 1);
         Arc::new(Self {
             ctx,
             client: Mutex::new(Some(client)),
@@ -297,7 +305,7 @@ impl StoreGatewayStreamReader {
             series_rx: Mutex::new(Some(series_rx)),
             error_tx: Mutex::new(Some(error_tx)),
             error_rx: Mutex::new(Some(error_rx)),
-            last_message: Mutex::new(None),
+            last_message_bytes: Mutex::new(None),
             chunks_batch: Mutex::new(VecDeque::new()),
             err: Mutex::new(None),
         })
@@ -339,22 +347,22 @@ impl StoreGatewayStreamReader {
     }
 
     pub fn free_buffer(&self) {
-        let message = self
-            .last_message
+        let bytes = self
+            .last_message_bytes
             .lock()
             .ok()
-            .and_then(|mut message| message.take());
-        if let Some(message) = message {
+            .and_then(|mut bytes| bytes.take());
+        if let Some(bytes) = bytes {
             self.memory_tracker.decrease_memory_consumption_by_source(
-                message.encoded_len() as u64,
+                bytes,
                 MemoryConsumptionSource::StoreGatewayChunks,
             );
         }
     }
 
-    fn set_last_message(&self, message: SeriesResponse) -> Result<(), StreamError> {
+    fn set_last_message(&self, bytes: u64) -> Result<(), StreamError> {
         let mut last = self
-            .last_message
+            .last_message_bytes
             .lock()
             .map_err(|_| StreamError::new("stream lock poisoned"))?;
         if last.is_some() {
@@ -362,14 +370,13 @@ impl StoreGatewayStreamReader {
                 "must call FreeBuffer() before storing the next message - this indicates a bug",
             ));
         }
-        let bytes = message.encoded_len() as u64;
         self.memory_tracker
             .increase_memory_consumption_by_source(
                 bytes,
                 MemoryConsumptionSource::StoreGatewayChunks,
             )
             .map_err(StreamError::from)?;
-        *last = Some(message);
+        *last = Some(bytes);
         Ok(())
     }
 
@@ -418,7 +425,7 @@ impl StoreGatewayStreamReader {
         };
         match guard
             .as_ref()
-            .map(|rx| recv_with_cancel(rx, &self.ctx))
+            .map(|rx| rx.recv())
         {
             Some(RecvOutcome::Value(estimate)) => estimate as usize,
             _ => 0,
@@ -469,7 +476,7 @@ impl StoreGatewayStreamReader {
         }
         if series_index as usize == self.expected_series_count.saturating_sub(1) {
             let result = match self.error_rx.lock() {
-                Ok(rx) => match rx.as_ref().map(|rx| recv_with_cancel(rx, &self.ctx)) {
+                Ok(rx) => match rx.as_ref().map(|rx| rx.recv()) {
                     Some(RecvOutcome::Value(err)) => Some(err),
                     Some(RecvOutcome::Cancelled) => return Err(self.cancelled_error()),
                     _ => None,
@@ -489,7 +496,7 @@ impl StoreGatewayStreamReader {
     fn read_next_batch(&self, series_index: u64) -> Result<(), StreamError> {
         self.free_buffer();
         let message = match self.series_rx.lock() {
-            Ok(rx) => match rx.as_ref().map(|rx| recv_with_cancel(rx, &self.ctx)) {
+            Ok(rx) => match rx.as_ref().map(|rx| rx.recv()) {
                 Some(RecvOutcome::Value(message)) => Some(message),
                 Some(RecvOutcome::Cancelled) => return Err(self.cancelled_error()),
                 _ => None,
@@ -501,7 +508,7 @@ impl StoreGatewayStreamReader {
                 .error_rx
                 .lock()
                 .ok()
-                .and_then(|rx| rx.as_ref().and_then(|rx| rx.try_recv().ok()));
+                .and_then(|rx| rx.as_ref().and_then(|rx| rx.try_recv()));
             if let Some(err) = err {
                 if err.is_limit() {
                     return Err(err);
@@ -516,20 +523,14 @@ impl StoreGatewayStreamReader {
                 self.expected_series_count
             )));
         };
-        self.set_last_message(message)?;
-        let mut batch = self
+        let bytes = message.encoded_len() as u64;
+        self.set_last_message(bytes)?;
+        let mut chunks_batch = self
             .chunks_batch
             .lock()
             .map_err(|_| StreamError::new("stream lock poisoned"))?;
-        let last = self
-            .last_message
-            .lock()
-            .map_err(|_| StreamError::new("stream lock poisoned"))?;
-        if let Some(series) = last.as_ref().and_then(|message| match &message.result {
-            Some(series_response::Result::StreamingChunks(batch)) => Some(batch.series.clone()),
-            _ => None,
-        }) {
-            *batch = series.into();
+        if let Some(series_response::Result::StreamingChunks(batch)) = message.result {
+            *chunks_batch = batch.series.into();
         }
         Ok(())
     }
@@ -549,9 +550,9 @@ struct StreamWorker {
     stats: Arc<SafeStats>,
     metrics: Arc<BlocksStoreQueryableMetrics>,
     log: Arc<dyn Logger>,
-    estimate_tx: Option<std::sync::mpsc::SyncSender<u64>>,
-    series_tx: Option<std::sync::mpsc::SyncSender<SeriesResponse>>,
-    error_tx: Option<std::sync::mpsc::SyncSender<StreamError>>,
+    estimate_tx: Option<QueueSender<u64>>,
+    series_tx: Option<QueueSender<SeriesResponse>>,
+    error_tx: Option<QueueSender<StreamError>>,
 }
 
 impl StreamWorker {
@@ -578,7 +579,7 @@ impl StreamWorker {
         match result {
             Err(err) => {
                 if let Some(tx) = error_tx {
-                    let _ = tx.send(err);
+                    tx.send_ignoring_cancel(err);
                 }
             }
             Ok(()) => drop(error_tx),
@@ -621,7 +622,7 @@ impl StreamWorker {
                 return Ok(());
             };
             let batch = match &message.result {
-                Some(series_response::Result::StreamingChunks(batch)) => batch.clone(),
+                Some(series_response::Result::StreamingChunks(batch)) => batch,
                 _ => {
                     return Err(StreamError::new(format!(
                         "expected to receive streaming chunks, but got message of type {}",
@@ -694,7 +695,7 @@ impl StreamWorker {
         let Some(tx) = self.estimate_tx.take() else {
             return Err(StreamError::new("estimate channel closed"));
         };
-        send_with_cancel(&tx, &self.ctx, estimate).map_err(|_| {
+        tx.send(estimate).map_err(|_| {
             StreamError::canceled(format!(
                 "aborted stream because query was cancelled: {}",
                 self.ctx.cause().unwrap_or_else(|| CANCELLED.to_string())
@@ -710,7 +711,7 @@ impl StreamWorker {
             .series_tx
             .as_ref()
             .ok_or_else(|| StreamError::new("series channel closed"))?;
-        send_with_cancel(tx, &self.ctx, message).map_err(|_| self.cancelled_error())
+        tx.send(message).map_err(|_| self.cancelled_error())
     }
 
     fn cancelled_error(&self) -> StreamError {
@@ -744,42 +745,161 @@ enum RecvOutcome<T> {
     Cancelled,
 }
 
-const RECV_CANCEL_POLL: Duration = Duration::from_millis(20);
+const SERIES_QUEUE_CAPACITY: usize = 1;
 
-/// Blocks on `rx` but wakes up every tick to notice a cancelled query.
-fn recv_with_cancel<T>(rx: &std::sync::mpsc::Receiver<T>, ctx: &StreamContext) -> RecvOutcome<T> {
-    loop {
-        match rx.recv_timeout(RECV_CANCEL_POLL) {
-            Ok(value) => return RecvOutcome::Value(value),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return RecvOutcome::Closed,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if ctx.is_cancelled() {
-                    return RecvOutcome::Cancelled;
-                }
-            }
-        }
+trait QueueWake: Send + Sync {
+    fn wake(&self);
+}
+
+struct QueueState<T> {
+    items: VecDeque<T>,
+    tx_closed: bool,
+    rx_closed: bool,
+}
+
+struct QueueShared<T> {
+    ctx: StreamContext,
+    capacity: usize,
+    state: Mutex<QueueState<T>>,
+    condvar: Condvar,
+}
+
+impl<T> QueueShared<T> {
+    fn lock(&self) -> MutexGuard<'_, QueueState<T>> {
+        self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn wait<'a>(&self, guard: MutexGuard<'a, QueueState<T>>) -> MutexGuard<'a, QueueState<T>> {
+        self.condvar
+            .wait(guard)
+            .unwrap_or_else(|err| err.into_inner())
     }
 }
 
-fn send_with_cancel<T>(
-    tx: &std::sync::mpsc::SyncSender<T>,
+impl<T: Send> QueueWake for QueueShared<T> {
+    fn wake(&self) {
+        // Taking the lock orders this wake after any waiter that already checked the
+        // cancellation flag and is about to park.
+        drop(self.lock());
+        self.condvar.notify_all();
+    }
+}
+
+struct QueueSender<T> {
+    shared: Arc<QueueShared<T>>,
+}
+
+struct QueueReceiver<T> {
+    shared: Arc<QueueShared<T>>,
+}
+
+/// Bounded queue whose blocked senders and receivers wake immediately on close or on
+/// cancellation of `ctx`.
+fn cancelable_queue<T: Send + 'static>(
     ctx: &StreamContext,
-    mut value: T,
-) -> Result<(), T> {
-    loop {
-        if ctx.is_cancelled() {
-            return Err(value);
-        }
-        match tx.try_send(value) {
-            Ok(()) => return Ok(()),
-            Err(std::sync::mpsc::TrySendError::Full(returned)) => {
-                value = returned;
-                if ctx.wait_timeout(Duration::from_millis(1)) {
-                    return Err(value);
-                }
+    capacity: usize,
+) -> (QueueSender<T>, QueueReceiver<T>) {
+    let shared = Arc::new(QueueShared {
+        ctx: ctx.clone(),
+        capacity,
+        state: Mutex::new(QueueState {
+            items: VecDeque::new(),
+            tx_closed: false,
+            rx_closed: false,
+        }),
+        condvar: Condvar::new(),
+    });
+    let waker: Arc<dyn QueueWake> = shared.clone();
+    {
+        let mut wakers = ctx
+            .inner
+            .wakers
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        wakers.retain(|waker| waker.strong_count() > 0);
+        wakers.push(Arc::downgrade(&waker));
+    }
+    (
+        QueueSender {
+            shared: Arc::clone(&shared),
+        },
+        QueueReceiver { shared },
+    )
+}
+
+impl<T> QueueSender<T> {
+    fn push(&self, value: T, cancelable: bool) -> Result<(), T> {
+        let shared = &self.shared;
+        let mut state = shared.lock();
+        loop {
+            if (cancelable && shared.ctx.is_cancelled()) || state.rx_closed {
+                return Err(value);
             }
-            Err(std::sync::mpsc::TrySendError::Disconnected(returned)) => return Err(returned),
+            if state.items.len() < shared.capacity {
+                state.items.push_back(value);
+                drop(state);
+                shared.condvar.notify_all();
+                return Ok(());
+            }
+            state = shared.wait(state);
         }
+    }
+
+    /// Fails with the value if the context is cancelled or the receiver is gone.
+    fn send(&self, value: T) -> Result<(), T> {
+        self.push(value, true)
+    }
+
+    fn send_ignoring_cancel(&self, value: T) {
+        let _ = self.push(value, false);
+    }
+}
+
+impl<T> Drop for QueueSender<T> {
+    fn drop(&mut self) {
+        self.shared.lock().tx_closed = true;
+        self.shared.condvar.notify_all();
+    }
+}
+
+impl<T> QueueReceiver<T> {
+    fn recv(&self) -> RecvOutcome<T> {
+        let shared = &self.shared;
+        let mut state = shared.lock();
+        loop {
+            if let Some(value) = state.items.pop_front() {
+                drop(state);
+                shared.condvar.notify_all();
+                return RecvOutcome::Value(value);
+            }
+            if state.tx_closed {
+                return RecvOutcome::Closed;
+            }
+            if shared.ctx.is_cancelled() {
+                return RecvOutcome::Cancelled;
+            }
+            state = shared.wait(state);
+        }
+    }
+
+    fn try_recv(&self) -> Option<T> {
+        let value = self.shared.lock().items.pop_front();
+        if value.is_some() {
+            self.shared.condvar.notify_all();
+        }
+        value
+    }
+}
+
+impl<T> Drop for QueueReceiver<T> {
+    fn drop(&mut self) {
+        let items = {
+            let mut state = self.shared.lock();
+            state.rx_closed = true;
+            std::mem::take(&mut state.items)
+        };
+        self.shared.condvar.notify_all();
+        drop(items);
     }
 }
 

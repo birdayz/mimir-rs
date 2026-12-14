@@ -873,6 +873,53 @@ fn test_store_gateway_stream_reader_abort_exits_thread_promptly() {
     assert!(closed.load(Ordering::SeqCst));
 }
 
+#[test]
+fn test_store_gateway_stream_reader_streams_many_batches_without_polling_stalls() {
+    const BATCHES: usize = 20;
+    const CHUNKS_PER_SERIES: usize = 3;
+    let batches: Vec<StreamingChunksBatch> = (0..BATCHES)
+        .map(|idx| StreamingChunksBatch {
+            series: vec![StreamingChunks {
+                series_index: idx as u64,
+                chunks: (0..CHUNKS_PER_SERIES)
+                    .map(|c| create_chunk((idx * 100 + c) as i64, (idx * 100 + c) as f64))
+                    .collect(),
+            }],
+        })
+        .collect();
+    let memory = unlimited_memory();
+    let closed = Arc::new(AtomicBool::new(false));
+    let reader = new_reader(
+        StreamContext::background(),
+        messages(BATCHES as u64 * CHUNKS_PER_SERIES as u64, &batches),
+        BATCHES,
+        unlimited_limiter(),
+        Arc::clone(&memory),
+        closed,
+    );
+
+    let start = Instant::now();
+    reader.start_buffering();
+    assert_eq!(
+        reader.estimate_chunk_count(),
+        BATCHES * CHUNKS_PER_SERIES
+    );
+    for idx in 0..BATCHES {
+        let chunks = reader.get_chunks(idx as u64).unwrap();
+        assert_eq!(chunks.len(), CHUNKS_PER_SERIES);
+        for (c, chunk) in chunks.iter().enumerate() {
+            assert_eq!(chunk.min_time, (idx * 100 + c) as i64);
+        }
+    }
+    let elapsed = start.elapsed();
+    reader.free_buffer();
+    assert_eq!(memory.current_estimated_memory_consumption_bytes(), 0);
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "streaming {BATCHES} batches took {elapsed:?}"
+    );
+}
+
 struct StuckStoreGatewayClient {
     release: std::sync::mpsc::Receiver<()>,
 }
