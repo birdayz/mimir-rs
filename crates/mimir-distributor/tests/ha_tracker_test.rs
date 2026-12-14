@@ -455,6 +455,36 @@ async fn ha_tracker_with_memberlist_when_replica_desc_is_marked_deleted_then_kvs
     Ok(())
 }
 
+#[tokio::test]
+async fn hatracker_recreating_deleted_entry_sets_elected_at() -> TestResult {
+    let t = TestTracker::in_memory(limits(100, 2), None);
+    let t0 = now_ms();
+    let tombstone = desc("r1", t0, t0, t0, 3);
+    let stored = tombstone.clone();
+    mimir_ring::kv::cas_typed::<ReplicaDesc, _>(t.client.as_ref(), "tenant/cluster", move |_| {
+        Ok(Some((stored.clone(), true)))
+    })
+    .await?;
+
+    let now = t0 + 1000;
+    t.check("tenant", "cluster", "r2", now, now).await?;
+    let got = stored_desc(t.client.as_ref(), "tenant/cluster")
+        .await
+        .expect("entry exists");
+    assert_eq!(got.replica, "r2");
+    assert_eq!(got.deleted_at, 0);
+    assert_eq!(got.elected_at, now);
+    assert_eq!(got.elected_changes, 0);
+
+    let mut left = tombstone.clone();
+    merge_replica_desc(&mut left, &got);
+    assert_eq!(left, got);
+    let mut right = got.clone();
+    merge_replica_desc(&mut right, &tombstone);
+    assert_eq!(right, got);
+    Ok(())
+}
+
 // Upstream: pkg/distributor/ha_tracker_test.go::TestHATrackerCacheSyncOnStart
 #[tokio::test]
 async fn hatracker_cache_sync_on_start() -> TestResult {

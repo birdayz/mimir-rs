@@ -206,6 +206,7 @@ impl Distributor {
             && !self.cfg.ingest_storage_send_to_ingesters
             && !self.cfg.compartments_enabled
             && self.ha_dedupe.is_none()
+            && self.reactive_limiter.is_none()
             && self.usage_tracker.is_none()
             && self
                 .partition_writer
@@ -252,6 +253,15 @@ impl Distributor {
         keys: &mut Vec<u32>,
     ) -> BorrowedFastPath {
         use BorrowedFastPath::Fallback;
+
+        if self
+            .cost_attribution
+            .as_ref()
+            .and_then(|m| m.sample_tracker(user_id))
+            .is_some()
+        {
+            return Fallback;
+        }
 
         let skip_label_name = borrowed.skip_label_validation;
         let skip_label_count = borrowed.skip_label_count_validation;
@@ -666,7 +676,7 @@ impl Distributor {
             guard,
         } = prepared;
         let result = writer
-            .produce_prepared_batch(batch)
+            .produce_prepared_batch(batch, Some(self.partitions_write_timeout()))
             .await
             .map(|()| WriteResponse::default())
             .map_err(|err| self.map_partitions_write_error(err));
@@ -740,8 +750,9 @@ mod tests {
             topic: &'a str,
             tenant_id: &'a str,
             requests: Vec<PartitionWriteRequestOwned>,
+            timeout: Option<Duration>,
         ) -> futures::future::BoxFuture<'a, Result<(), BoxDynError>> {
-            self.0.write_partitions(topic, tenant_id, requests)
+            self.0.write_partitions(topic, tenant_id, requests, timeout)
         }
     }
 

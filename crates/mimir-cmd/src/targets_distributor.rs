@@ -164,6 +164,12 @@ pub(crate) fn build_distributor_config(cfg: &MimirConfig) -> Result<Config> {
     c.read_compartments = cfg.compartments.read.num_compartments.max(1) as usize;
     c.ingest_storage_send_to_ingesters = cfg.ingest_storage.migration.distributor_send_to_ingesters_enabled;
     c.ingest_storage_ignore_errors = cfg.ingest_storage.migration.ignore_ingest_storage_errors;
+    c.ingest_storage_max_wait_time = cfg
+        .ingest_storage
+        .migration
+        .ingest_storage_max_wait_time
+        .as_std()
+        .unwrap_or(Duration::ZERO);
     c.default_limits = cfg.distributor_instance_limits().unwrap_or_default();
     c.retry = RetryConfig {
         enabled: extra_bool(cfg, &["distributor", "retry_after_header", "enabled"], "distributor.retry-after-header.enabled", true),
@@ -505,7 +511,11 @@ fn build_ingester_push_request(
                 .map_err(|e| Arc::new(std::io::Error::other(e)) as BoxDynError)?,
         );
     }
-    for key in ["content-type", "content-encoding"] {
+    for key in [
+        "content-type",
+        "content-encoding",
+        mimir_proto::grpcutil::METADATA_MESSAGE_SIZE,
+    ] {
         if let Some(v) = metadata.get(key) {
             if let Ok(v) = v.to_str() {
                 req.metadata_mut().insert(
@@ -520,22 +530,69 @@ fn build_ingester_push_request(
     Ok(req)
 }
 
+fn map_ring_ctx_err(
+    err: mimir_ring::ring::replication_set_tracker::ContextError,
+) -> BoxDynError {
+    match err {
+        mimir_ring::ring::replication_set_tracker::ContextError::DeadlineExceeded => {
+            Arc::new(mimir_common::errors::ContextError::DeadlineExceeded) as BoxDynError
+        }
+        mimir_ring::ring::replication_set_tracker::ContextError::Canceled => {
+            Arc::new(mimir_common::errors::ContextError::Canceled) as BoxDynError
+        }
+    }
+}
+
 impl IngesterPushClient for GrpcIngesterPushClient {
     fn push<'a>(
         &'a self,
-        _ctx: &'a mimir_ring::ring::replication_set_tracker::RingContext,
+        ctx: &'a mimir_ring::ring::replication_set_tracker::RingContext,
         user_id: &'a str,
         req: &'a WriteRequest,
         metadata: &'a tonic::metadata::MetadataMap,
     ) -> BoxFuture<'a, Result<WriteResponse, BoxDynError>> {
         Box::pin(async move {
-            let req = build_ingester_push_request(user_id, req, metadata, &self.cluster_label)?;
+            if let Some(err) = ctx.err() {
+                return Err(map_ring_ctx_err(err));
+            }
+            let mut req =
+                build_ingester_push_request(user_id, req, metadata, &self.cluster_label)?;
+            if let Some(deadline) = ctx.value::<
+                mimir_distributor::distributor::PushDeadline,
+                mimir_distributor::distributor::PushDeadline,
+            >() {
+                let now = tokio::time::Instant::now();
+                if deadline.0 <= now {
+                    return Err(Arc::new(
+                        mimir_common::errors::ContextError::DeadlineExceeded,
+                    ) as BoxDynError);
+                }
+                req.set_timeout(deadline.0.saturating_duration_since(now));
+            }
             let mut client = self.client.clone();
-            client
-                .push(req)
-                .await
-                .map(|r| r.into_inner())
-                .map_err(|e| Arc::new(e) as BoxDynError)
+            tokio::select! {
+                _ = ctx.done() => Err(map_ring_ctx_err(
+                    ctx.err().unwrap_or(
+                        mimir_ring::ring::replication_set_tracker::ContextError::DeadlineExceeded,
+                    ),
+                )),
+                res = client.push(req) => match res {
+                    Ok(r) => Ok(r.into_inner()),
+                    Err(status)
+                        if status.code() == tonic::Code::DeadlineExceeded
+                            || (status.code() == tonic::Code::Cancelled
+                                && status.message().contains("Timeout expired")) =>
+                    {
+                        Err(Arc::new(mimir_common::errors::ContextError::DeadlineExceeded) as BoxDynError)
+                    }
+                    Err(status) => {
+                        if let Some(ctx_err) = ctx.err() {
+                            return Err(map_ring_ctx_err(ctx_err));
+                        }
+                        Err(Arc::new(status) as BoxDynError)
+                    }
+                },
+            }
         })
     }
 }
@@ -1934,6 +1991,85 @@ mod tests {
         outcome
             .config
             .unwrap_or_else(|| panic!("parse failed: {}", outcome.stderr))
+    }
+
+    #[test]
+    fn push_request_forwards_message_size_metadata() {
+        let mut md = tonic::metadata::MetadataMap::new();
+        md.insert(mimir_proto::grpcutil::METADATA_MESSAGE_SIZE, "1234".parse().unwrap());
+        let req = build_ingester_push_request("u", &WriteRequest::default(), &md, "").unwrap();
+        assert_eq!(
+            req.metadata()
+                .get(mimir_proto::grpcutil::METADATA_MESSAGE_SIZE)
+                .and_then(|v| v.to_str().ok()),
+            Some("1234")
+        );
+    }
+
+    #[test]
+    fn distributor_config_parses_ingest_storage_max_wait_time() {
+        let c = build_distributor_config(&cfg(
+            &["-target=distributor", "-ingest-storage.migration.ingest-storage-max-wait-time=7s"],
+            "",
+        ))
+        .unwrap();
+        assert_eq!(c.ingest_storage_max_wait_time, Duration::from_secs(7));
+    }
+
+    #[tokio::test]
+    async fn grpc_push_client_enforces_ring_context_deadline() {
+        use mimir_distributor::distributor::PushDeadline;
+        use mimir_ring::ring::replication_set_tracker::RingContext;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = listener.accept().await {
+                held.push(s);
+            }
+        });
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect_lazy();
+        let client = GrpcIngesterPushClient {
+            client: IngesterClient::new(crate::grpc::CustomCompressionChannel::new(
+                channel,
+                "",
+                usize::MAX,
+                usize::MAX,
+            )),
+            cluster_label: String::new(),
+        };
+        let (ctx, _cancel) = RingContext::background().with_timeout(Duration::from_millis(100));
+        let ctx = ctx.with_value::<PushDeadline, _>(PushDeadline(
+            tokio::time::Instant::now() + Duration::from_millis(100),
+        ));
+        let err = client
+            .push(&ctx, "u", &WriteRequest::default(), &tonic::metadata::MetadataMap::new())
+            .await
+            .unwrap_err();
+        assert!(
+            mimir_common::errors::error_has_context_error(
+                err.as_ref(),
+                mimir_common::errors::ContextError::DeadlineExceeded
+            ),
+            "expected DeadlineExceeded, got: {err:?}"
+        );
+
+        let expired = RingContext::background().with_value::<PushDeadline, _>(PushDeadline(
+            tokio::time::Instant::now() - Duration::from_millis(1),
+        ));
+        let err = client
+            .push(&expired, "u", &WriteRequest::default(), &tonic::metadata::MetadataMap::new())
+            .await
+            .unwrap_err();
+        assert!(
+            mimir_common::errors::error_has_context_error(
+                err.as_ref(),
+                mimir_common::errors::ContextError::DeadlineExceeded
+            ),
+            "expected DeadlineExceeded, got: {err:?}"
+        );
     }
 
     // cmdapp P1-2 / dist-am P1-3: distributor ring kv.Config defaults (collectors/ prefix,

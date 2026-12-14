@@ -1031,121 +1031,241 @@ impl RelabelLimits for Overrides {
     }
 }
 
-fn relabel_replace(
-    labels: &mut std::collections::BTreeMap<String, String>,
-    cfg: &mimir_config::MetricRelabelConfig,
-    source: &str,
-) {
-    let Some(target) = cfg
-        .target_label
-        .as_deref()
-        .filter(|target| !target.is_empty())
-    else {
-        return;
-    };
-    let replacement = cfg.replacement.as_deref().unwrap_or("");
-    labels.insert(target.to_string(), replacement.to_string());
-    let _ = source;
+type RelabelBuilder = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
+
+fn relabel_set(builder: &mut RelabelBuilder, name: &[u8], value: Vec<u8>) {
+    if value.is_empty() {
+        builder.remove(name);
+    } else {
+        builder.insert(name.to_vec(), value);
+    }
 }
 
-fn apply_relabel_configs(
+fn relabel_valid_label_name(name: &[u8], utf8: bool) -> bool {
+    if utf8 {
+        return !name.is_empty() && std::str::from_utf8(name).is_ok();
+    }
+    let Some((first, rest)) = name.split_first() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || *first == b'_')
+        && rest.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn relabel_extract_name(template: &str) -> Option<(&str, &str)> {
+    let (brace, body) = match template.strip_prefix("${") {
+        Some(rest) => (true, rest),
+        None => (false, &template[1..]),
+    };
+    let end = body
+        .char_indices()
+        .find(|(_, c)| !(c.is_alphanumeric() || *c == '_'))
+        .map_or(body.len(), |(i, _)| i);
+    if end == 0 {
+        return None;
+    }
+    let name = &body[..end];
+    let rest = &body[end..];
+    if brace {
+        Some((name, rest.strip_prefix('}')?))
+    } else {
+        Some((name, rest))
+    }
+}
+
+fn relabel_expand(
+    regex: &regex::bytes::Regex,
+    caps: &regex::bytes::Captures<'_>,
+    template: &str,
+    dst: &mut Vec<u8>,
+) {
+    let mut template = template;
+    while let Some(i) = template.find('$') {
+        dst.extend_from_slice(&template.as_bytes()[..i]);
+        template = &template[i..];
+        if template.as_bytes().get(1) == Some(&b'$') {
+            dst.push(b'$');
+            template = &template[2..];
+            continue;
+        }
+        let Some((name, rest)) = relabel_extract_name(template) else {
+            dst.push(b'$');
+            template = &template[1..];
+            continue;
+        };
+        template = rest;
+        let numeric = name.bytes().all(|b| b.is_ascii_digit());
+        let group = if numeric {
+            name.parse::<usize>().ok().filter(|n| *n < 100_000_000)
+        } else {
+            None
+        };
+        let matched = match group {
+            Some(n) => caps.get(n),
+            None if numeric => None,
+            None => regex
+                .capture_names()
+                .position(|candidate| candidate == Some(name))
+                .and_then(|n| caps.get(n)),
+        };
+        if let Some(m) = matched {
+            dst.extend_from_slice(m.as_bytes());
+        }
+    }
+    dst.extend_from_slice(template.as_bytes());
+}
+
+pub fn apply_relabel_configs(
     labels: &[LabelPair],
     tenant_id: &str,
     configs: &[mimir_config::MetricRelabelConfig],
 ) -> Option<Vec<LabelPair>> {
-    use crate::distributor::META_LABEL_TENANT_ID;
-    use std::collections::BTreeMap;
+    apply_relabel_configs_with_scheme(labels, tenant_id, configs, false)
+}
 
-    let mut builder: BTreeMap<String, String> = labels
+pub fn apply_relabel_configs_with_scheme(
+    labels: &[LabelPair],
+    tenant_id: &str,
+    configs: &[mimir_config::MetricRelabelConfig],
+    utf8_names: bool,
+) -> Option<Vec<LabelPair>> {
+    use crate::distributor::META_LABEL_TENANT_ID;
+    use md5::{Digest, Md5};
+
+    let mut builder: RelabelBuilder = labels
         .iter()
-        .filter_map(|label| {
-            Some((
-                label.name_str().ok()?.to_string(),
-                label.value_str().ok()?.to_string(),
-            ))
-        })
+        .map(|label| (label.name.to_vec(), label.value.to_vec()))
         .collect();
-    builder.insert(META_LABEL_TENANT_ID.to_string(), tenant_id.to_string());
+    builder.insert(
+        META_LABEL_TENANT_ID.as_bytes().to_vec(),
+        tenant_id.as_bytes().to_vec(),
+    );
 
     for cfg in configs {
         let action = cfg.action.as_deref().unwrap_or("replace");
         let regex_text = cfg.regex.as_deref().unwrap_or("(.*)");
-        let anchored = format!("^(?:{regex_text})$");
-        let Ok(regex) = regex::Regex::new(&anchored) else {
+        let Ok(regex) = regex::bytes::Regex::new(&format!("^(?s:{regex_text})$")) else {
             continue;
         };
-        let separator = cfg.separator.as_deref().unwrap_or(";");
-        let source = cfg
-            .source_labels
-            .iter()
-            .map(|name| builder.get(name).map(String::as_str).unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join(separator);
+        let separator = cfg.separator.as_deref().unwrap_or(";").as_bytes();
+        let replacement = cfg.replacement.as_deref().unwrap_or("$1");
+        let target_label = cfg.target_label.as_deref().unwrap_or("");
+        let mut val: Vec<u8> = Vec::new();
+        for (i, name) in cfg.source_labels.iter().enumerate() {
+            if i > 0 {
+                val.extend_from_slice(separator);
+            }
+            if let Some(v) = builder.get(name.as_bytes()) {
+                val.extend_from_slice(v);
+            }
+        }
 
         match action {
-            "replace" => {
-                if let Some(captures) = regex.captures(&source) {
-                    if let Some(target) = cfg.target_label.as_deref().filter(|t| !t.is_empty()) {
-                        let mut value = String::new();
-                        captures.expand(cfg.replacement.as_deref().unwrap_or(""), &mut value);
-                        builder.insert(target.to_string(), value);
-                    } else {
-                        relabel_replace(&mut builder, cfg, &source);
-                    }
+            "drop" => {
+                if regex.is_match(&val) {
+                    return None;
                 }
             }
             "keep" => {
-                if !regex.is_match(&source) {
+                if !regex.is_match(&val) {
                     return None;
                 }
             }
-            "drop" => {
-                if regex.is_match(&source) {
+            "dropequal" => {
+                if builder.get(target_label.as_bytes()).map_or(&[][..], Vec::as_slice) == val {
                     return None;
+                }
+            }
+            "keepequal" => {
+                if builder.get(target_label.as_bytes()).map_or(&[][..], Vec::as_slice) != val {
+                    return None;
+                }
+            }
+            "replace" => {
+                let default_regex = cfg.regex.as_deref().is_none_or(|r| r == "(.*)");
+                if val.is_empty()
+                    && default_regex
+                    && !target_label.contains('$')
+                    && !replacement.contains('$')
+                    && relabel_valid_label_name(target_label.as_bytes(), utf8_names)
+                {
+                    relabel_set(
+                        &mut builder,
+                        target_label.as_bytes(),
+                        replacement.as_bytes().to_vec(),
+                    );
+                    continue;
+                }
+                let Some(caps) = regex.captures(&val) else {
+                    continue;
+                };
+                let mut target = Vec::new();
+                relabel_expand(&regex, &caps, target_label, &mut target);
+                if !relabel_valid_label_name(&target, utf8_names) {
+                    continue;
+                }
+                let mut res = Vec::new();
+                relabel_expand(&regex, &caps, replacement, &mut res);
+                relabel_set(&mut builder, &target, res);
+            }
+            "lowercase" => {
+                let out = String::from_utf8_lossy(&val).to_lowercase().into_bytes();
+                relabel_set(&mut builder, target_label.as_bytes(), out);
+            }
+            "uppercase" => {
+                let out = String::from_utf8_lossy(&val).to_uppercase().into_bytes();
+                relabel_set(&mut builder, target_label.as_bytes(), out);
+            }
+            "hashmod" => {
+                if cfg.modulus == 0 {
+                    continue;
+                }
+                let hash = Md5::digest(&val);
+                let mut tail = [0u8; 8];
+                tail.copy_from_slice(&hash[8..16]);
+                let modulo = u64::from_be_bytes(tail) % cfg.modulus;
+                relabel_set(
+                    &mut builder,
+                    target_label.as_bytes(),
+                    modulo.to_string().into_bytes(),
+                );
+            }
+            "labelmap" => {
+                let snapshot: Vec<(Vec<u8>, Vec<u8>)> =
+                    builder.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                for (name, value) in snapshot {
+                    if !regex.is_match(&name) {
+                        continue;
+                    }
+                    let mut out = Vec::new();
+                    let mut last = 0;
+                    for caps in regex.captures_iter(&name) {
+                        let Some(whole) = caps.get(0) else { continue };
+                        out.extend_from_slice(&name[last..whole.start()]);
+                        relabel_expand(&regex, &caps, replacement, &mut out);
+                        last = whole.end();
+                    }
+                    out.extend_from_slice(&name[last..]);
+                    relabel_set(&mut builder, &out, value);
                 }
             }
             "labeldrop" => {
-                let names: Vec<String> = builder
-                    .keys()
-                    .filter(|name| regex.is_match(name))
-                    .cloned()
-                    .collect();
-                for name in names {
-                    builder.remove(&name);
-                }
+                builder.retain(|name, _| !regex.is_match(name));
             }
             "labelkeep" => {
-                let names: Vec<String> = builder
-                    .keys()
-                    .filter(|name| !regex.is_match(name))
-                    .cloned()
-                    .collect();
-                for name in names {
-                    builder.remove(&name);
-                }
-            }
-            "lowercase" | "uppercase" => {
-                if let Some(target) = cfg.target_label.as_deref().filter(|t| !t.is_empty()) {
-                    if let Some(captures) = regex.captures(&source) {
-                        let mut value = String::new();
-                        captures.expand(cfg.replacement.as_deref().unwrap_or("$1"), &mut value);
-                        value = if action == "lowercase" {
-                            value.to_lowercase()
-                        } else {
-                            value.to_uppercase()
-                        };
-                        builder.insert(target.to_string(), value);
-                    }
-                }
+                builder.retain(|name, _| regex.is_match(name));
             }
             _ => {}
         }
     }
-    builder.remove(META_LABEL_TENANT_ID);
+    builder.remove(META_LABEL_TENANT_ID.as_bytes());
     Some(
         builder
             .into_iter()
-            .map(|(name, value)| LabelPair::from_strs(name, value))
+            .map(|(name, value)| LabelPair {
+                name: name.into(),
+                value: value.into(),
+            })
             .collect(),
     )
 }

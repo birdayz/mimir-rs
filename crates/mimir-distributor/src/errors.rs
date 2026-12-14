@@ -1147,9 +1147,58 @@ pub fn wrap_ingester_push_error(
         }
         return Box::new(IngesterPushError::from_status(&status, ingester_id));
     }
-    Box::new(MessageError(format!(
-        "{FAILED_PUSHING_TO_INGESTER_MESSAGE} {ingester_id}: {err}"
-    )))
+    let message = format!("{FAILED_PUSHING_TO_INGESTER_MESSAGE} {ingester_id}: {err}");
+    for ctx in [ContextError::DeadlineExceeded, ContextError::Canceled] {
+        if mimir_common::errors::error_has_context_error(err, ctx) {
+            return Box::new(ContextCauseError { message, ctx });
+        }
+    }
+    Box::new(MessageError(message))
+}
+
+/// Keeps a `ContextError` discoverable through `source()` while carrying a pre-built message.
+#[derive(Debug)]
+pub struct ContextCauseError {
+    pub message: String,
+    pub ctx: ContextError,
+}
+
+impl fmt::Display for ContextCauseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ContextCauseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.ctx)
+    }
+}
+
+fn producer_error_is_deadline_exceeded(err: &mimir_storage::ingest::ProducerError) -> bool {
+    use mimir_storage::ingest::ProducerError;
+    matches!(err, ProducerError::DeadlineExceeded)
+        || matches!(err, ProducerError::CancelledBeforeProducing(m) | ProducerError::CancelledWhileWaiting(m) if m.contains("deadline exceeded"))
+}
+
+pub fn error_chain_has_producer_deadline_exceeded(err: &(dyn std::error::Error + 'static)) -> bool {
+    use mimir_storage::ingest::{ProducerError, WriterError};
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(p) = e.downcast_ref::<ProducerError>() {
+            if producer_error_is_deadline_exceeded(p) {
+                return true;
+            }
+        }
+        if let Some(WriterError::FailedPartitions { source, .. }) = e.downcast_ref::<WriterError>()
+        {
+            if producer_error_is_deadline_exceeded(source) {
+                return true;
+            }
+        }
+        cur = e.source();
+    }
+    false
 }
 
 pub fn wrap_ingester_push_error_opt(
@@ -1193,6 +1242,21 @@ pub fn wrap_partitions_push_error_arc(
             break;
         }
         cur = e.source();
+    }
+    if error_chain_has_producer_deadline_exceeded(err.as_ref())
+        && !mimir_common::errors::error_has_context_error(
+            err.as_ref(),
+            ContextError::DeadlineExceeded,
+        )
+    {
+        let message = err.to_string();
+        return wrap_partitions_push_error(
+            ContextCauseError {
+                message,
+                ctx: ContextError::DeadlineExceeded,
+            },
+            too_large,
+        );
     }
     wrap_partitions_push_error(ArcError(err), too_large)
 }

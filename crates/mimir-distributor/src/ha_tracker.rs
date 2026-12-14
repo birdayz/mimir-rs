@@ -687,8 +687,6 @@ impl DefaultHaTracker {
         let key = format!("{user}/{cluster}");
         let (_, _, failover_timeout, failover_sample_timeout, effective_update_timeout) =
             self.user_timeouts(user);
-        let mut elected_at = 0i64;
-        let mut elected_changes = 0i64;
         let replica_owned = replica.to_string();
         let resulting = Arc::new(Mutex::new(None::<ReplicaDesc>));
         let resulting_cb = Arc::clone(&resulting);
@@ -697,6 +695,8 @@ impl DefaultHaTracker {
             self.client.as_ref(),
             &key,
             move |current| {
+                let mut elected_at;
+                let mut elected_changes = 0i64;
                 if let Some(desc) = current {
                     if desc.deleted_at == 0 {
                         if Self::within_update_timeout(
@@ -735,6 +735,9 @@ impl DefaultHaTracker {
                             elected_at = now_ms;
                             elected_changes = desc.elected_changes + 1;
                         }
+                    } else {
+                        elected_at = now_ms;
+                        elected_changes = 0;
                     }
                 } else {
                     elected_at = now_ms;

@@ -49,6 +49,7 @@ pub struct MockPartitionWriter {
     pub fail: AtomicBool,
     pub error: Mutex<Option<Arc<dyn std::error::Error + Send + Sync>>>,
     pub max_record_size: AtomicUsize,
+    pub timeouts: Mutex<Vec<Option<std::time::Duration>>>,
 }
 
 impl MockPartitionWriter {
@@ -70,6 +71,10 @@ impl MockPartitionWriter {
         self.fail.store(fail, Ordering::SeqCst);
     }
 
+    pub fn timeouts(&self) -> Vec<Option<std::time::Duration>> {
+        self.timeouts.lock().map(|t| t.clone()).unwrap_or_default()
+    }
+
     pub fn writes(&self) -> Vec<(String, String, Vec<PartitionWriteRequestOwned>)> {
         self.writes.lock().map(|w| w.clone()).unwrap_or_default()
     }
@@ -81,7 +86,9 @@ impl PartitionWriter for MockPartitionWriter {
         topic: &'a str,
         tenant_id: &'a str,
         requests: Vec<PartitionWriteRequestOwned>,
+        timeout: Option<std::time::Duration>,
     ) -> BoxFuture<'a, Result<(), BoxDynError>> {
+        self.timeouts.lock().expect("partition timeouts").push(timeout);
         let oversized = self.max_record_size.load(Ordering::SeqCst) > 0
             && requests.iter().any(|r| {
                 r.write_request.encoded_len() > self.max_record_size.load(Ordering::SeqCst)

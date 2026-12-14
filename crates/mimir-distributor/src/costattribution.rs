@@ -1208,6 +1208,47 @@ impl SampleTracker {
         self.increment_discarded_samples(&get, value, reason, now);
     }
 
+    pub fn increment_discarded_samples_label_pairs(
+        &self,
+        labels: &[mimir_proto::cortexpb::LabelPair],
+        value: f64,
+        reason: &str,
+        now: SystemTime,
+    ) {
+        let get = |n: &str| {
+            labels
+                .iter()
+                .find(|l| l.name_str().ok() == Some(n))
+                .and_then(|l| l.value_str().ok())
+                .map(str::to_string)
+        };
+        self.increment_discarded_samples(&get, value, reason, now);
+    }
+
+    pub fn increment_received_samples_write_request(
+        &self,
+        req: &mimir_proto::cortexpb::WriteRequest,
+        now: SystemTime,
+    ) {
+        for t in &self.trackers {
+            let mut dict: HashMap<String, usize> = HashMap::new();
+            for ts in &req.timeseries {
+                let get = |n: &str| {
+                    ts.labels
+                        .iter()
+                        .find(|l| l.name_str().ok() == Some(n))
+                        .and_then(|l| l.value_str().ok())
+                        .map(str::to_string)
+                };
+                *dict.entry(fill_sample_key(&t.labels, &get)).or_default() +=
+                    ts.samples.len() + ts.histograms.len();
+            }
+            for (k, v) in dict {
+                t.update_observations(&k, now, v as f64, 0.0, None);
+            }
+        }
+    }
+
     /// Attributes received samples of a write request: `series` is `(labels, samples+histograms)`
     /// per time series (Go: `IncrementReceivedSamples`, used by the distributor).
     pub fn increment_received_samples(&self, series: &[(&[(&str, &str)], usize)], now: SystemTime) {

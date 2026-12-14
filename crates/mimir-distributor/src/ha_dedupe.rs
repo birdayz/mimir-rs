@@ -390,6 +390,25 @@ impl HaDedupe {
         group: &str,
         next: &mut (dyn FnMut(&mut WriteRequest) -> Result<(), HaDedupeError> + Send),
     ) -> Result<(), HaDedupeError> {
+        let (has_accepted, err) = self.dedupe_per_sample_split(user, req, now_ms, group).await;
+        if has_accepted {
+            next(req)?;
+        }
+        match err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// Returns whether any series were accepted, and the first rejection (or dedupe) error.
+    /// Accepted series stay in `req` so the caller can keep processing them.
+    pub async fn dedupe_per_sample_split(
+        &self,
+        user: &str,
+        req: &mut WriteRequest,
+        now_ms: i64,
+        group: &str,
+    ) -> (bool, Option<HaDedupeError>) {
         let (cluster_label, replica_label) = self.ha_labels(user);
         let use_sample_time = self.use_sample_time_for_failover(user);
         let (mut replicas, mut replica_infos) =
@@ -492,18 +511,16 @@ impl HaDedupe {
 
         if last_accepted >= 0 {
             req.timeseries.truncate(last_accepted as usize + 1);
-            next(req)?;
         } else {
             req.timeseries.clear();
         }
 
-        if let Some(err) = rejection_errors.into_iter().next() {
-            return Err(HaDedupeError::from(err));
-        }
-        if let Some(err) = dedup_errors.into_iter().next() {
-            return Err(HaDedupeError::from(err));
-        }
-        Ok(())
+        let err = rejection_errors
+            .into_iter()
+            .next()
+            .or_else(|| dedup_errors.into_iter().next())
+            .map(HaDedupeError::from);
+        (last_accepted >= 0, err)
     }
 }
 

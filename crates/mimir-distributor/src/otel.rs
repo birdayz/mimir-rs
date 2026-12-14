@@ -3198,7 +3198,91 @@ fn error_cause_to_http_status(cause: cortexpb::ErrorCause) -> u16 {
     }
 }
 
+fn error_chain_find<'a, T: std::error::Error + 'static>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a T> {
+    let mut cur = Some(err);
+    while let Some(e) = cur {
+        if let Some(found) = e.downcast_ref::<T>() {
+            return Some(found);
+        }
+        cur = e.source();
+    }
+    None
+}
+
+fn common_cause_to_cortex(cause: mimir_common::errors::ErrorCause) -> cortexpb::ErrorCause {
+    match cause {
+        mimir_common::errors::ErrorCause::Unknown => cortexpb::ErrorCause::Unknown,
+        mimir_common::errors::ErrorCause::ReplicasDidNotMatch => {
+            cortexpb::ErrorCause::ReplicasDidNotMatch
+        }
+        mimir_common::errors::ErrorCause::TooManyClusters => cortexpb::ErrorCause::TooManyClusters,
+        mimir_common::errors::ErrorCause::BadData => cortexpb::ErrorCause::BadData,
+        mimir_common::errors::ErrorCause::IngestionRateLimited => {
+            cortexpb::ErrorCause::IngestionRateLimited
+        }
+        mimir_common::errors::ErrorCause::RequestRateLimited => {
+            cortexpb::ErrorCause::RequestRateLimited
+        }
+        mimir_common::errors::ErrorCause::InstanceLimit => cortexpb::ErrorCause::InstanceLimit,
+        mimir_common::errors::ErrorCause::ServiceUnavailable => {
+            cortexpb::ErrorCause::ServiceUnavailable
+        }
+        mimir_common::errors::ErrorCause::TsdbUnavailable => cortexpb::ErrorCause::TsdbUnavailable,
+        mimir_common::errors::ErrorCause::TooBusy => cortexpb::ErrorCause::TooBusy,
+        mimir_common::errors::ErrorCause::CircuitBreakerOpen => {
+            cortexpb::ErrorCause::CircuitBreakerOpen
+        }
+        mimir_common::errors::ErrorCause::MethodNotAllowed => {
+            cortexpb::ErrorCause::MethodNotAllowed
+        }
+        mimir_common::errors::ErrorCause::TenantLimit => cortexpb::ErrorCause::TenantLimit,
+        mimir_common::errors::ErrorCause::ActiveSeriesLimited => {
+            cortexpb::ErrorCause::ActiveSeriesLimited
+        }
+    }
+}
+
+fn error_with_status_http_code(ews: &mimir_common::errors::ErrorWithStatus) -> u16 {
+    if ews.ctx_err == Some(mimir_common::errors::ContextError::Canceled) {
+        return 499;
+    }
+    if ews.ctx_err == Some(mimir_common::errors::ContextError::DeadlineExceeded) {
+        return 503;
+    }
+    if let Some(code) = ews.http_status {
+        return code;
+    }
+    if let Some(details) = ews.details {
+        return error_cause_to_http_status(common_cause_to_cortex(details.cause));
+    }
+    503
+}
+
 pub fn to_otlp_grpc_http_status(err: &(dyn std::error::Error + 'static)) -> (i32, u16, bool) {
+    if mimir_common::errors::error_has_context_error(
+        err,
+        mimir_common::errors::ContextError::Canceled,
+    ) {
+        return (1, 499, false);
+    }
+    if mimir_common::errors::error_has_context_error(
+        err,
+        mimir_common::errors::ContextError::DeadlineExceeded,
+    ) {
+        return (4, 503, false);
+    }
+    if let Some(ews) = error_chain_find::<mimir_common::errors::ErrorWithStatus>(err) {
+        let http = error_with_status_http_code(ews);
+        let soft = ews.details.map(|d| d.soft).unwrap_or(false);
+        let grpc = if let Some(details) = ews.details {
+            error_cause_to_grpc_status(common_cause_to_cortex(details.cause))
+        } else {
+            ews.grpc_code as i32
+        };
+        return (grpc, http_retryable_to_otlp_retryable(http), soft);
+    }
     if let Some(status) = err.downcast_ref::<tonic::Status>() {
         return (
             status.code() as i32,
@@ -3673,8 +3757,43 @@ where
         };
         let push_result = push(&mut push_req);
         if let Err(err) = push_result {
+            if mimir_common::errors::error_has_context_error(
+                err.as_ref(),
+                mimir_common::errors::ContextError::Canceled,
+            ) {
+                return write_error_response(
+                    response_content_type.as_deref(),
+                    499,
+                    1,
+                    "push request context canceled",
+                );
+            }
             let status = if let Some(otlp_err) = err.downcast_ref::<OtlpHttpError>() {
                 otlp_err.clone()
+            } else if let Some(ews) =
+                error_chain_find::<mimir_common::errors::ErrorWithStatus>(err.as_ref())
+            {
+                let (grpc, http, soft) = to_otlp_grpc_http_status(ews);
+                OtlpHttpError {
+                    code: http,
+                    grpc_code: grpc,
+                    message: ews.message.clone(),
+                    soft,
+                    rejected_data_points: ews.details.map(|d| d.rejected_samples).unwrap_or(0),
+                    retry_after: false,
+                }
+            } else if mimir_common::errors::error_has_context_error(
+                err.as_ref(),
+                mimir_common::errors::ContextError::DeadlineExceeded,
+            ) {
+                OtlpHttpError {
+                    code: 503,
+                    grpc_code: 4,
+                    message: err.to_string(),
+                    soft: false,
+                    rejected_data_points: 0,
+                    retry_after: false,
+                }
             } else if let Some(dist_err) = err.downcast_ref::<DistributorError>() {
                 let (grpc, http, soft) = to_otlp_grpc_http_status(dist_err);
                 OtlpHttpError {
@@ -3881,7 +4000,30 @@ where
             Err(err) => {
                 let mut response = Response::new(Vec::new());
                 let mut retry = false;
-                let status = if err.downcast_ref::<OtlpHttpError>().is_some() {
+                let status = if mimir_common::errors::error_has_context_error(
+                    err.as_ref(),
+                    mimir_common::errors::ContextError::Canceled,
+                ) {
+                    499
+                } else if error_chain_find::<InfluxReadLimitExceeded>(err.as_ref()).is_some() {
+                    413
+                } else if mimir_common::errors::error_has_context_error(
+                    err.as_ref(),
+                    mimir_common::errors::ContextError::DeadlineExceeded,
+                ) {
+                    503
+                } else if let Some(ews) =
+                    error_chain_find::<mimir_common::errors::ErrorWithStatus>(err.as_ref())
+                {
+                    error_with_status_http_code(ews)
+                } else if let Some(st) = err.downcast_ref::<tonic::Status>() {
+                    let c = st.code() as i32;
+                    if (100..=599).contains(&c) {
+                        c as u16
+                    } else {
+                        503
+                    }
+                } else if err.downcast_ref::<OtlpHttpError>().is_some() {
                     let e = err.downcast_ref::<OtlpHttpError>().cloned();
                     e.map(|e| e.code).unwrap_or(500)
                 } else if err.downcast_ref::<DistributorError>().is_some() {

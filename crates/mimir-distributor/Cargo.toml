@@ -20,6 +20,7 @@ futures = { workspace = true }
 http = "1"
 http-body-util = "0.1"
 hyper = { workspace = true }
+md-5 = { workspace = true }
 parking_lot = { workspace = true }
 prometheus = { workspace = true }
 prost = { workspace = true }
