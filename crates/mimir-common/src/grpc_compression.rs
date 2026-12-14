@@ -16,7 +16,7 @@ use tonic::Status;
 
 
 fn s2_compress_framed_into(input: &[u8], out: &mut BytesMut) -> Result<(), std::io::Error> {
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(input.len() / 2 + 32);
     mimir_proto::s2::compress_framed_into(input, &mut buf)?;
     out.extend_from_slice(&buf);
     Ok(())
@@ -38,7 +38,7 @@ pub fn compress_grpc_payload_into(
             Ok(())
         }
         "zstd" => zstd::stream::copy_encode(payload, out.writer(), 0),
-        "snappy" => mimir_proto::snappy::compress_framed_buf(payload, out),
+        "snappy" => mimir_proto::snappy::compress_framed_bytes_mut(payload, out),
         "s2" => s2_compress_framed_into(payload, out),
         _ => {
             out.put_slice(payload);
@@ -574,68 +574,111 @@ impl CompressGrpcBody {
         }
     }
 
+    fn encode_complete_frame(
+        encoding: Option<&'static str>,
+        max_send: usize,
+        frame: &[u8],
+        out_buf: &mut BytesMut,
+    ) -> Result<(), Box<Status>> {
+        let flag = frame[0];
+        let msg_len = frame.len() - 5;
+        if flag == 0 && msg_len > 0 {
+            if let Some(enc) = encoding {
+                let reserve_hint = match enc {
+                    "snappy" => 5 + mimir_proto::snappy::max_framed_compress_reserve(msg_len),
+                    _ => 5 + (msg_len / 2) + 64,
+                };
+                out_buf.reserve(reserve_hint);
+                let hdr_pos = out_buf.len();
+                out_buf.extend_from_slice(&[1, 0, 0, 0, 0]);
+                if let Err(e) = compress_grpc_payload_into(enc, &frame[5..], out_buf) {
+                    out_buf.truncate(hdr_pos);
+                    return Err(Box::new(Status::internal(format!(
+                        "compress gRPC response: {e}"
+                    ))));
+                }
+                let comp_len = out_buf.len() - (hdr_pos + 5);
+                if comp_len > max_send {
+                    out_buf.truncate(hdr_pos);
+                    return Err(Box::new(Status::resource_exhausted(format!(
+                        "trying to send message larger than max ({comp_len} vs. {max_send})"
+                    ))));
+                }
+                let comp_len_u32 = u32::try_from(comp_len).map_err(|_| {
+                    Box::new(Status::internal(
+                        "compressed gRPC response frame exceeds u32::MAX",
+                    ))
+                })?;
+                out_buf[hdr_pos + 1..hdr_pos + 5].copy_from_slice(&comp_len_u32.to_be_bytes());
+                return Ok(());
+            }
+        }
+        if msg_len > max_send {
+            return Err(Box::new(Status::resource_exhausted(format!(
+                "trying to send message larger than max ({msg_len} vs. {max_send})"
+            ))));
+        }
+        out_buf.extend_from_slice(frame);
+        Ok(())
+    }
+
+    fn drain_frames_from_slice(&mut self, data: &[u8]) -> Result<usize, Box<Status>> {
+        let mut pos = 0usize;
+        while data.len() - pos >= 5 {
+            let msg_len = u32::from_be_bytes([
+                data[pos + 1],
+                data[pos + 2],
+                data[pos + 3],
+                data[pos + 4],
+            ]) as usize;
+            let Some(frame_end) = pos.checked_add(5).and_then(|v| v.checked_add(msg_len)) else {
+                break;
+            };
+            if data.len() < frame_end {
+                break;
+            }
+            Self::encode_complete_frame(
+                self.encoding,
+                self.max_send,
+                &data[pos..frame_end],
+                &mut self.out_buf,
+            )?;
+            pos = frame_end;
+        }
+        if !self.out_buf.is_empty() {
+            self.out_queue.push_back(self.out_buf.split().freeze());
+        }
+        Ok(pos)
+    }
+
     fn drain_frames(&mut self) -> Result<(), Box<Status>> {
-        while self.buf.len() >= 5 {
-            let flag = self.buf[0];
-            let msg_len =
-                u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]) as usize;
-            let Some(frame_end) = 5usize.checked_add(msg_len) else {
+        let mut pos = 0usize;
+        while self.buf.len() - pos >= 5 {
+            let msg_len = u32::from_be_bytes([
+                self.buf[pos + 1],
+                self.buf[pos + 2],
+                self.buf[pos + 3],
+                self.buf[pos + 4],
+            ]) as usize;
+            let Some(frame_end) = pos.checked_add(5).and_then(|v| v.checked_add(msg_len)) else {
                 break;
             };
             if self.buf.len() < frame_end {
                 break;
             }
-            if flag == 0 && msg_len > 0 {
-                if let Some(enc) = self.encoding {
-                    let hdr_pos = self.out_buf.len();
-                    self.out_buf.extend_from_slice(&[1, 0, 0, 0, 0]);
-                    if let Err(e) = compress_grpc_payload_into(
-                        enc,
-                        &self.buf[5..frame_end],
-                        &mut self.out_buf,
-                    ) {
-                        self.out_buf.truncate(hdr_pos);
-                        return Err(Box::new(Status::internal(format!(
-                            "compress gRPC response: {e}"
-                        ))));
-                    }
-                    let comp_len = self.out_buf.len() - (hdr_pos + 5);
-                    if comp_len > self.max_send {
-                        self.out_buf.truncate(hdr_pos);
-                        self.buf.clear();
-                        return Err(Box::new(Status::resource_exhausted(format!(
-                            "trying to send message larger than max ({comp_len} vs. {})",
-                            self.max_send
-                        ))));
-                    }
-                    let comp_len_u32 = u32::try_from(comp_len).map_err(|_| {
-                        Box::new(Status::internal(
-                            "compressed gRPC response frame exceeds u32::MAX",
-                        ))
-                    })?;
-                    self.out_buf[hdr_pos + 1..hdr_pos + 5]
-                        .copy_from_slice(&comp_len_u32.to_be_bytes());
-                } else {
-                    if msg_len > self.max_send {
-                        self.buf.clear();
-                        return Err(Box::new(Status::resource_exhausted(format!(
-                            "trying to send message larger than max ({msg_len} vs. {})",
-                            self.max_send
-                        ))));
-                    }
-                    self.out_buf.extend_from_slice(&self.buf[..frame_end]);
-                }
-            } else {
-                if msg_len > self.max_send {
-                    self.buf.clear();
-                    return Err(Box::new(Status::resource_exhausted(format!(
-                        "trying to send message larger than max ({msg_len} vs. {})",
-                        self.max_send
-                    ))));
-                }
-                self.out_buf.extend_from_slice(&self.buf[..frame_end]);
+            if let Err(e) = Self::encode_complete_frame(
+                self.encoding,
+                self.max_send,
+                &self.buf[pos..frame_end],
+                &mut self.out_buf,
+            ) {
+                self.buf.clear();
+                return Err(e);
             }
-            self.buf.advance(frame_end);
+            pos = frame_end;
+        }
+        if pos > 0 {
+            self.buf.advance(pos);
         }
         if !self.out_buf.is_empty() {
             self.out_queue.push_back(self.out_buf.split().freeze());
@@ -671,8 +714,41 @@ impl hyper::body::Body for CompressGrpcBody {
                 Poll::Ready(Some(Ok(frame))) => {
                     if frame.is_data() {
                         if let Ok(data) = frame.into_data() {
-                            self.buf.extend_from_slice(&data);
-                            if let Err(status) = self.drain_frames() {
+                            // Zero-copy fast path: when `self.buf` is empty and incoming `data`
+                            // holds complete frame(s), pass through uncompressed frames verbatim
+                            // or compress directly from `data` without copying into `self.buf`.
+                            let drain_res = if self.buf.is_empty() && data.len() >= 5 {
+                                let msg_len = u32::from_be_bytes([
+                                    data[1], data[2], data[3], data[4],
+                                ]) as usize;
+                                if self.encoding.is_none()
+                                    && 5usize.checked_add(msg_len) == Some(data.len())
+                                {
+                                    if msg_len > self.max_send {
+                                        Err(Box::new(Status::resource_exhausted(format!(
+                                            "trying to send message larger than max ({msg_len} vs. {})",
+                                            self.max_send
+                                        ))))
+                                    } else {
+                                        self.out_queue.push_back(data);
+                                        Ok(())
+                                    }
+                                } else {
+                                    match self.drain_frames_from_slice(&data) {
+                                        Ok(consumed) => {
+                                            if consumed < data.len() {
+                                                self.buf.extend_from_slice(&data[consumed..]);
+                                            }
+                                            Ok(())
+                                        }
+                                        Err(status) => Err(status),
+                                    }
+                                }
+                            } else {
+                                self.buf.extend_from_slice(&data);
+                                self.drain_frames()
+                            };
+                            if let Err(status) = drain_res {
                                 if !self.out_buf.is_empty() {
                                     let chunk = self.out_buf.split().freeze();
                                     self.out_queue.push_back(chunk);
@@ -1218,6 +1294,75 @@ where
             }
             Ok(resp)
         })
+    }
+}
+
+#[cfg(test)]
+mod compress_grpc_body_tests {
+    use super::*;
+    use http_body_util::BodyExt as _;
+
+    struct SliceBody(std::collections::VecDeque<Bytes>);
+    impl hyper::body::Body for SliceBody {
+        type Data = Bytes;
+        type Error = Status;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            match self.0.pop_front() {
+                Some(b) => Poll::Ready(Some(Ok(hyper::body::Frame::data(b)))),
+                None => Poll::Ready(None),
+            }
+        }
+    }
+
+    fn make_raw_frame(payload: &[u8]) -> Bytes {
+        let mut b = BytesMut::with_capacity(5 + payload.len());
+        b.put_u8(0);
+        b.put_u32(payload.len() as u32);
+        b.put_slice(payload);
+        b.freeze()
+    }
+
+    #[tokio::test]
+    async fn compress_grpc_body_fast_path_handles_single_multi_split_and_passthrough() {
+        let p1 = vec![b'a'; 120_000];
+        let p2 = b"second-frame-payload".to_vec();
+        let f1 = make_raw_frame(&p1);
+        let f2 = make_raw_frame(&p2);
+
+        // 1. Single complete frame fast path (snappy)
+        let inner = tonic::body::BoxBody::new(SliceBody(vec![f1.clone()].into()));
+        let body = CompressGrpcBody::new(inner, Some("snappy"), 4 * 1024 * 1024);
+        let wire = body.collect().await.unwrap().to_bytes();
+        let decoded = mimir_proto::snappy::decode_grpc_frame(&wire).unwrap();
+        assert_eq!(&decoded[..], &p1[..]);
+
+        // 2. Two frames coalesced in one Bytes + split across boundary
+        let mut combined = BytesMut::new();
+        combined.extend_from_slice(&f1);
+        combined.extend_from_slice(&f2[..7]);
+        let part1 = combined.freeze();
+        let part2 = f2.slice(7..);
+        let inner = tonic::body::BoxBody::new(SliceBody(vec![part1, part2].into()));
+        let body = CompressGrpcBody::new(inner, Some("snappy"), 4 * 1024 * 1024);
+        let wire = body.collect().await.unwrap().to_bytes();
+        let len1 = u32::from_be_bytes([wire[1], wire[2], wire[3], wire[4]]) as usize;
+        assert_eq!(
+            &mimir_proto::snappy::decode_grpc_frame(&wire[..5 + len1]).unwrap()[..],
+            &p1[..]
+        );
+        assert_eq!(
+            &mimir_proto::snappy::decode_grpc_frame(&wire[5 + len1..]).unwrap()[..],
+            &p2[..]
+        );
+
+        // 3. Uncompressed zero-copy passthrough
+        let inner = tonic::body::BoxBody::new(SliceBody(vec![f2.clone()].into()));
+        let body = CompressGrpcBody::new(inner, None, 4 * 1024 * 1024);
+        let wire = body.collect().await.unwrap().to_bytes();
+        assert_eq!(wire, f2);
     }
 }
 

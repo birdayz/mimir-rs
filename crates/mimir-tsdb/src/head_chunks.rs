@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -924,11 +925,76 @@ impl Drop for HeadChunksWriter {
     }
 }
 
+const ACTIVE_PAGE_SHIFT: usize = 16;
+const ACTIVE_PAGE_SIZE: usize = 1 << ACTIVE_PAGE_SHIFT; // 64 KiB
+const ACTIVE_CACHE_SHARDS: usize = 16;
+const ACTIVE_CACHE_SLOTS_PER_SHARD: usize = 32; // 512 pages = 32 MiB max per active segment
+
+struct ActivePageSlot {
+    page_idx: usize,
+    data: Vec<u8>,
+}
+
+impl ActivePageSlot {
+    fn empty() -> Self {
+        Self {
+            page_idx: usize::MAX,
+            data: Vec::new(),
+        }
+    }
+}
+
+struct ActivePageShard {
+    slots: Vec<ActivePageSlot>,
+}
+
+impl ActivePageShard {
+    fn new() -> Self {
+        Self { slots: Vec::new() }
+    }
+
+    #[inline]
+    fn get(&self, page_idx: usize) -> Option<&[u8]> {
+        let slot_idx = (page_idx >> 4) & (ACTIVE_CACHE_SLOTS_PER_SHARD - 1);
+        let slot = self.slots.get(slot_idx)?;
+        if slot.page_idx == page_idx {
+            Some(&slot.data)
+        } else {
+            None
+        }
+    }
+
+    fn install(&mut self, page_idx: usize, data: Vec<u8>) {
+        if self.slots.is_empty() {
+            self.slots.resize_with(ACTIVE_CACHE_SLOTS_PER_SHARD, ActivePageSlot::empty);
+        }
+        let slot_idx = (page_idx >> 4) & (ACTIVE_CACHE_SLOTS_PER_SHARD - 1);
+        let slot = &mut self.slots[slot_idx];
+        slot.page_idx = page_idx;
+        slot.data = data;
+    }
+
+    fn invalidate_page(&mut self, page_idx: usize) {
+        let slot_idx = (page_idx >> 4) & (ACTIVE_CACHE_SLOTS_PER_SHARD - 1);
+        if let Some(slot) = self.slots.get_mut(slot_idx) {
+            if slot.page_idx == page_idx {
+                slot.page_idx = usize::MAX;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+    }
+}
+
 struct ActiveReadFile {
     #[cfg(unix)]
     file: File,
     #[cfg(not(unix))]
     file: Mutex<File>,
+    shards: [RwLock<ActivePageShard>; ACTIVE_CACHE_SHARDS],
+    max_cached_page: AtomicUsize,
 }
 
 impl ActiveReadFile {
@@ -941,6 +1007,8 @@ impl ActiveReadFile {
             file,
             #[cfg(not(unix))]
             file: Mutex::new(file),
+            shards: std::array::from_fn(|_| RwLock::new(ActivePageShard::new())),
+            max_cached_page: AtomicUsize::new(usize::MAX),
         })
     }
 
@@ -977,6 +1045,106 @@ impl ActiveReadFile {
             }
         }
         Ok(total)
+    }
+
+    #[inline]
+    fn shard_for(&self, page_idx: usize) -> &RwLock<ActivePageShard> {
+        &self.shards[page_idx & (ACTIVE_CACHE_SHARDS - 1)]
+    }
+
+    /// Loads page `page_idx` from disk. Only complete 64 KiB pages are installed into the cache
+    /// (partial trailing pages / tiny segments stay uncached and fall through to positioned I/O).
+    fn load_page(&self, page_idx: usize) -> io::Result<bool> {
+        let mut buf = vec![0u8; ACTIVE_PAGE_SIZE];
+        let page_off = (page_idx as u64) << ACTIVE_PAGE_SHIFT;
+        let n = self.read_at_all(&mut buf, page_off)?;
+        if n < ACTIVE_PAGE_SIZE {
+            self.shard_for(page_idx).write().invalidate_page(page_idx);
+            return Ok(false);
+        }
+        self.shard_for(page_idx).write().install(page_idx, buf);
+        let mut cur = self.max_cached_page.load(Ordering::Relaxed);
+        while cur == usize::MAX || page_idx > cur {
+            match self.max_cached_page.compare_exchange_weak(
+                cur,
+                page_idx,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
+        }
+        Ok(true)
+    }
+
+    fn read_cached_into(&self, off: usize, dst: &mut [u8]) -> io::Result<usize> {
+        let mut copied = 0usize;
+        while copied < dst.len() {
+            let cur_off = off + copied;
+            let page_idx = cur_off >> ACTIVE_PAGE_SHIFT;
+            let rel = cur_off & (ACTIVE_PAGE_SIZE - 1);
+            let shard = self.shard_for(page_idx);
+            let hit = {
+                let guard = shard.read();
+                if let Some(page) = guard.get(page_idx) {
+                    let avail = (page.len() - rel).min(dst.len() - copied);
+                    dst[copied..copied + avail].copy_from_slice(&page[rel..rel + avail]);
+                    copied += avail;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !hit {
+                if self.load_page(page_idx)? {
+                    let guard = shard.read();
+                    if let Some(page) = guard.get(page_idx) {
+                        let avail = (page.len() - rel).min(dst.len() - copied);
+                        dst[copied..copied + avail].copy_from_slice(&page[rel..rel + avail]);
+                        copied += avail;
+                        continue;
+                    }
+                }
+                let n = self.read_at_all(&mut dst[copied..], cur_off as u64)?;
+                copied += n;
+                break;
+            }
+        }
+        Ok(copied)
+    }
+
+    fn invalidate_page(&self, page_idx: usize) {
+        self.shard_for(page_idx).write().invalidate_page(page_idx);
+    }
+
+    fn invalidate_range(&self, start_off: usize, end_off: usize) {
+        if end_off <= start_off {
+            return;
+        }
+        let first = start_off >> ACTIVE_PAGE_SHIFT;
+        let last = (end_off - 1) >> ACTIVE_PAGE_SHIFT;
+        if last - first >= ACTIVE_CACHE_SHARDS * ACTIVE_CACHE_SLOTS_PER_SHARD {
+            self.invalidate_all();
+            return;
+        }
+        for p in first..=last {
+            self.invalidate_page(p);
+        }
+    }
+
+    fn invalidate_tail_page(&self) {
+        let max_p = self.max_cached_page.load(Ordering::Acquire);
+        if max_p != usize::MAX {
+            self.invalidate_page(max_p);
+        }
+    }
+
+    fn invalidate_all(&self) {
+        self.max_cached_page.store(usize::MAX, Ordering::Release);
+        for shard in &self.shards {
+            shard.write().clear();
+        }
     }
 }
 
@@ -1205,8 +1373,12 @@ impl HeadChunksReader {
         self.files.extend(staged_maps);
         if staged_active.is_some() {
             self.active_file = staged_active;
-        } else if self.active_file.as_ref().is_some_and(|(s, _)| Some(*s) != active_seq) {
-            self.active_file = None;
+        } else if let Some((s, ref arf)) = self.active_file {
+            if Some(s) != active_seq {
+                self.active_file = None;
+            } else {
+                arf.invalidate_tail_page();
+            }
         }
 
         Ok(())
@@ -1224,12 +1396,12 @@ impl HeadChunksReader {
         for seq in to_drop {
             self.files.remove(&seq);
         }
-        if self
-            .active_file
-            .as_ref()
-            .is_some_and(|(s, _)| *s >= min_drop_seq)
-        {
-            self.active_file = None;
+        if let Some((s, ref arf)) = self.active_file {
+            if s >= min_drop_seq {
+                self.active_file = None;
+            } else if s + 1 >= min_drop_seq {
+                arf.invalidate_all();
+            }
         }
     }
 
@@ -1237,7 +1409,13 @@ impl HeadChunksReader {
     /// refs that survive the rollback stay readable even if the segment cannot be remapped
     /// afterwards. A `seq` already on positioned reads keeps its handle and needs no new one.
     pub(crate) fn pin_segment(&self, seq: usize) -> Option<PinnedSegment> {
-        if !self.files.contains_key(&seq) || self.active_file.is_some() {
+        if let Some((active_seq, ref arf)) = self.active_file {
+            if active_seq == seq {
+                arf.invalidate_all();
+            }
+            return None;
+        }
+        if !self.files.contains_key(&seq) {
             return None;
         }
         Self::validate_active_file(&head_chunk_file_path(&self.dir, seq))
@@ -1257,7 +1435,10 @@ impl HeadChunksReader {
             }
             self.files.remove(&seq);
         }
-        if self.active_file.is_some() {
+        if let Some((active_seq, ref arf)) = self.active_file {
+            if active_seq == seq {
+                arf.invalidate_all();
+            }
             return;
         }
         if let Some(pin) = pin.filter(|p| p.seq == seq) {
@@ -2263,15 +2444,24 @@ impl ChunkDiskMapper {
 
     fn flush_buffer_locked(
         st: &mut MapperWriteState,
+        read_path_mtx: &RwLock<MapperReadState>,
         chunk_buffer: &RwLock<HashMap<ChunkDiskMapperRef, ChunkPayload>>,
     ) -> Result<(), HeadChunksError> {
         if !st.write_buf.is_empty() {
+            let old_off = st.cur_file_offset;
+            let len = st.write_buf.len();
             if let Some(ref mut f) = st.cur_file {
                 f.write_all(&st.write_buf)?;
                 f.flush()?;
-                st.cur_file_offset += st.write_buf.len();
+                st.cur_file_offset += len;
             }
             st.write_buf.clear();
+            let r = read_path_mtx.read();
+            if let Some((active_seq, ref arf)) = r.active_file {
+                if active_seq == st.cur_file_seq {
+                    arf.invalidate_range(old_off, old_off + len);
+                }
+            }
         }
         chunk_buffer.write().clear();
         Ok(())
@@ -2283,7 +2473,7 @@ impl ChunkDiskMapper {
         map_sealed: bool,
     ) -> Result<(), HeadChunksError> {
         if st.cur_file.is_some() {
-            Self::flush_buffer_locked(st, &self.chunk_buffer)?;
+            Self::flush_buffer_locked(st, &self.read_path_mtx, &self.chunk_buffer)?;
             if let Some(f) = st.cur_file.take() {
                 f.sync_all()?;
                 drop(f);
@@ -2444,17 +2634,29 @@ impl ChunkDiskMapper {
         let needed = hdr_len + data.len() + CRC_SIZE;
 
         if needed < st.write_buffer_size && st.write_buf.len() + needed > st.write_buffer_size {
-            Self::flush_buffer_locked(&mut st, &self.chunk_buffer)?;
+            Self::flush_buffer_locked(&mut st, &self.read_path_mtx, &self.chunk_buffer)?;
         }
 
         if needed >= st.write_buffer_size {
-            Self::flush_buffer_locked(&mut st, &self.chunk_buffer)?;
+            Self::flush_buffer_locked(&mut st, &self.read_path_mtx, &self.chunk_buffer)?;
+            let old_off = st.cur_file_offset;
+            let cur_seq = st.cur_file_seq;
+            let mut wrote = false;
             if let Some(ref mut f) = st.cur_file {
                 f.write_all(&meta_buf[..hdr_len])?;
                 f.write_all(data)?;
                 f.write_all(&crc.to_be_bytes())?;
                 f.flush()?;
+                wrote = true;
+            }
+            if wrote {
                 st.cur_file_offset += needed;
+                let r = self.read_path_mtx.read();
+                if let Some((active_seq, ref arf)) = r.active_file {
+                    if active_seq == cur_seq {
+                        arf.invalidate_range(old_off, old_off + needed);
+                    }
+                }
             }
         } else {
             st.write_buf.extend_from_slice(&meta_buf[..hdr_len]);
@@ -2562,7 +2764,218 @@ impl ChunkDiskMapper {
         })
     }
 
+    #[inline]
+    fn try_decode_chunk_in_page_slice(
+        bytes: &[u8],
+        page_full: bool,
+    ) -> Option<Result<EncodedChunk, bool>> {
+        // Returns:
+        // - Some(Ok(chunk)) on valid hit inside this single page
+        // - Some(Err(true)) when the valid header indicates the chunk straddles the page boundary
+        // - None when bytes are truncated/zeroed/corrupt (caller should reload page or fallback)
+        const REL_ENC: usize = SERIES_REF_SIZE + 2 * MINT_MAXT_SIZE;
+        const MIN_HDR_FOR_LEN: usize = REL_ENC + MAX_CHUNK_LENGTH_FIELD_SIZE;
+        if bytes.len() < MIN_HDR_FOR_LEN {
+            return if page_full { Some(Err(true)) } else { None };
+        }
+        let raw_enc = bytes[REL_ENC] & !OUT_OF_ORDER_MASK;
+        let encoding = Encoding::from_u8(raw_enc).ok()?;
+        let rel_len = REL_ENC + CHUNK_ENCODING_SIZE;
+        let (data_len, ulen) = {
+            let b0 = bytes[rel_len];
+            if b0 < 0x80 {
+                (b0 as usize, 1usize)
+            } else if rel_len + 1 < bytes.len() && bytes[rel_len + 1] < 0x80 {
+                (
+                    ((b0 & 0x7f) as usize) | ((bytes[rel_len + 1] as usize) << 7),
+                    2usize,
+                )
+            } else {
+                let (v, n) = decode_uvarint(
+                    &bytes[rel_len..bytes.len().min(rel_len + MAX_CHUNK_LENGTH_FIELD_SIZE)],
+                )?;
+                (usize::try_from(v).ok()?, n)
+            }
+        };
+        if data_len < 2 {
+            return None;
+        }
+        let rel_data_start = rel_len + ulen;
+        let rel_data_end = rel_data_start.checked_add(data_len)?;
+        let rel_chk_end = rel_data_end.checked_add(CRC_SIZE)?;
+        if rel_chk_end > bytes.len() {
+            return if page_full { Some(Err(true)) } else { None };
+        }
+        let expected_crc = u32::from_be_bytes([
+            bytes[rel_data_end],
+            bytes[rel_data_end + 1],
+            bytes[rel_data_end + 2],
+            bytes[rel_data_end + 3],
+        ]);
+        let actual_crc = crc32c::crc32c(&bytes[..rel_data_end]);
+        if actual_crc != expected_crc {
+            return None;
+        }
+        let chunk = EncodedChunk::from_bytes(encoding, bytes[rel_data_start..rel_data_end].to_vec())
+            .ok()?;
+        Some(Ok(chunk))
+    }
+
+    fn try_decode_chunk_across_cached_pages(
+        off: usize,
+        active_file: &ActiveReadFile,
+    ) -> Result<Option<EncodedChunk>, HeadChunksError> {
+        const STACK_READ_LEN: usize = 512;
+        const REL_ENC: usize = SERIES_REF_SIZE + 2 * MINT_MAXT_SIZE;
+        const MIN_HDR_FOR_LEN: usize = REL_ENC + MAX_CHUNK_LENGTH_FIELD_SIZE;
+        let mut stack_buf = [0u8; STACK_READ_LEN];
+        let hdr_read = active_file.read_cached_into(off, &mut stack_buf)?;
+        if hdr_read < MIN_HDR_FOR_LEN {
+            return Ok(None);
+        }
+        let raw_enc = stack_buf[REL_ENC] & !OUT_OF_ORDER_MASK;
+        let Ok(encoding) = Encoding::from_u8(raw_enc) else {
+            return Ok(None);
+        };
+        let rel_len = REL_ENC + CHUNK_ENCODING_SIZE;
+        let Some((data_len, ulen)) = decode_uvarint(
+            &stack_buf[rel_len..hdr_read.min(rel_len + MAX_CHUNK_LENGTH_FIELD_SIZE)],
+        ) else {
+            return Ok(None);
+        };
+        let Ok(data_len) = usize::try_from(data_len) else {
+            return Ok(None);
+        };
+        if data_len < 2 {
+            return Ok(None);
+        }
+        let rel_data_start = rel_len + ulen;
+        let Some(rel_data_end) = rel_data_start.checked_add(data_len) else {
+            return Ok(None);
+        };
+        let Some(rel_chk_end) = rel_data_end.checked_add(CRC_SIZE) else {
+            return Ok(None);
+        };
+        let mut heap_buf;
+        let full: &[u8] = if rel_chk_end <= hdr_read {
+            &stack_buf[..rel_chk_end]
+        } else {
+            heap_buf = vec![0u8; rel_chk_end];
+            heap_buf[..hdr_read].copy_from_slice(&stack_buf[..hdr_read]);
+            let tail_read = active_file.read_cached_into(off + hdr_read, &mut heap_buf[hdr_read..])?;
+            if hdr_read + tail_read < rel_chk_end {
+                return Ok(None);
+            }
+            &heap_buf
+        };
+        let expected_crc = u32::from_be_bytes([
+            full[rel_data_end],
+            full[rel_data_end + 1],
+            full[rel_data_end + 2],
+            full[rel_data_end + 3],
+        ]);
+        if crc32c::crc32c(&full[..rel_data_end]) != expected_crc {
+            return Ok(None);
+        }
+        Ok(EncodedChunk::from_bytes(encoding, full[rel_data_start..rel_data_end].to_vec()).ok())
+    }
+
     fn decode_chunk_from_active_file(
+        dir: &Path,
+        seq: usize,
+        off: usize,
+        active_file: &ActiveReadFile,
+    ) -> Result<EncodedChunk, HeadChunksError> {
+        let page_idx = off >> ACTIVE_PAGE_SHIFT;
+        let rel = off & (ACTIVE_PAGE_SIZE - 1);
+        let shard = active_file.shard_for(page_idx);
+
+        // Fast path: 1 shard read lock, 0 syscalls, 0 page copies.
+        let mut straddles = false;
+        let mut had_cached_page = false;
+        {
+            let guard = shard.read();
+            if let Some(page) = guard.get(page_idx) {
+                had_cached_page = true;
+                if rel < page.len() {
+                    match Self::try_decode_chunk_in_page_slice(
+                        &page[rel..],
+                        page.len() == ACTIVE_PAGE_SIZE,
+                    ) {
+                        Some(Ok(chunk)) => return Ok(chunk),
+                        Some(Err(true)) => straddles = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if straddles {
+            if let Some(chunk) = Self::try_decode_chunk_across_cached_pages(off, active_file)? {
+                return Ok(chunk);
+            }
+        } else if !had_cached_page {
+            // Cold page miss: populate 64 KiB page once, then decode from cache.
+            if active_file.load_page(page_idx)? {
+                let mut straddles_after_load = false;
+                {
+                    let guard = shard.read();
+                    if let Some(page) = guard.get(page_idx) {
+                        if rel < page.len() {
+                            match Self::try_decode_chunk_in_page_slice(
+                                &page[rel..],
+                                page.len() == ACTIVE_PAGE_SIZE,
+                            ) {
+                                Some(Ok(chunk)) => return Ok(chunk),
+                                Some(Err(true)) => straddles_after_load = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if straddles_after_load {
+                    if let Some(chunk) =
+                        Self::try_decode_chunk_across_cached_pages(off, active_file)?
+                    {
+                        return Ok(chunk);
+                    }
+                }
+            }
+        } else {
+            // Cached page failed decode (e.g., writer appended into previously-zeroed tail page):
+            // reload from disk once and retry before falling back to exact uncached error path.
+            if active_file.load_page(page_idx)? {
+                let mut straddles_after_reload = false;
+                {
+                    let guard = shard.read();
+                    if let Some(page) = guard.get(page_idx) {
+                        if rel < page.len() {
+                            match Self::try_decode_chunk_in_page_slice(
+                                &page[rel..],
+                                page.len() == ACTIVE_PAGE_SIZE,
+                            ) {
+                                Some(Ok(chunk)) => return Ok(chunk),
+                                Some(Err(true)) => straddles_after_reload = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if straddles_after_reload {
+                    active_file.invalidate_page(page_idx + 1);
+                    if let Some(chunk) =
+                        Self::try_decode_chunk_across_cached_pages(off, active_file)?
+                    {
+                        return Ok(chunk);
+                    }
+                }
+            }
+        }
+
+        Self::decode_chunk_from_active_file_uncached(dir, seq, off, active_file)
+    }
+
+    fn decode_chunk_from_active_file_uncached(
         dir: &Path,
         seq: usize,
         off: usize,
@@ -2980,7 +3393,7 @@ impl ChunkDiskMapper {
     {
         let mut st = self.write_path_mtx.lock();
         if st.cur_file.is_some() && !st.write_buf.is_empty() {
-            Self::flush_buffer_locked(&mut st, &self.chunk_buffer)?;
+            Self::flush_buffer_locked(&mut st, &self.read_path_mtx, &self.chunk_buffer)?;
         }
         let cur_file_offset = st.cur_file_offset;
         let (mmaps_snapshot, active_snapshot) = {
@@ -3554,5 +3967,69 @@ mod tests {
         });
         let got = cb_res.lock().take().expect("callback must be invoked on closed queue");
         assert!(matches!(got, Err(HeadChunksError::Closed)));
+    }
+
+    #[test]
+    fn active_file_page_cache_handles_straddling_tail_append_and_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = HeadChunksWriter::open(dir.path()).unwrap();
+        let mut refs_and_chunks = Vec::new();
+        // Write > 150 KiB so chunks span multiple 64 KiB pages and straddle page boundaries.
+        for i in 0..900u64 {
+            let mut xc = XorChunk::new();
+            {
+                let mut app = xc.appender().unwrap();
+                for s in 0..40i64 {
+                    app.append(0, (i as i64) * 1000 + s * 10, (i as f64) + (s as f64) * 0.25)
+                        .unwrap();
+                }
+            }
+            let enc = EncodedChunk::Xor(xc);
+            let r = w
+                .write_chunk(i + 1, (i as i64) * 1000, (i as i64) * 1000 + 390, &enc, false)
+                .unwrap();
+            refs_and_chunks.push((r, enc));
+        }
+        w.flush().unwrap();
+        let active_seq = w.active_file_seq();
+        assert_eq!(active_seq, Some(1));
+
+        let mut reader = HeadChunksReader::open_no_repair_with_active(dir.path(), active_seq).unwrap();
+        // Cold pass populates pages; warm pass hits page cache with zero preads.
+        for pass in 0..2 {
+            for (r, exp) in &refs_and_chunks {
+                let got = reader.chunk(*r).unwrap_or_else(|e| panic!("pass {pass} ref {r:?}: {e}"));
+                assert_eq!(&got, exp);
+            }
+        }
+
+        // Append more chunks into the already-cached tail page (WITHOUT refresh first, then WITH refresh).
+        let snap = w.take_snapshot().unwrap();
+        let tail_chunk = one_sample_chunk();
+        let tail_ref1 = w.write_chunk(9991, 10_000, 10_000, &tail_chunk, false).unwrap();
+        w.flush().unwrap();
+        // Even before refresh_in_place_with_active, stale-tail reload must fetch the newly written chunk.
+        assert_eq!(reader.chunk(tail_ref1).unwrap(), tail_chunk);
+
+        let tail_ref2 = w.write_chunk(9992, 20_000, 20_000, &tail_chunk, false).unwrap();
+        w.flush().unwrap();
+        reader.refresh_in_place_with_active(w.active_file_seq()).unwrap();
+        assert_eq!(reader.chunk(tail_ref2).unwrap(), tail_chunk);
+
+        // Rollback back to `snap`: drop_segments_from(snap.seq + 1) must invalidate cached pages
+        // so rolled-back offsets are NOT served from stale cache.
+        reader.drop_segments_from(snap.seq + 1);
+        w.rollback_snapshot(snap);
+        reader.refresh_in_place_with_active(w.active_file_seq()).unwrap();
+        assert!(
+            matches!(reader.chunk(tail_ref1), Err(HeadChunksError::Corruption { .. })),
+            "rolled-back active chunk must not be served from page cache"
+        );
+        // Earlier chunks before `snap` remain readable.
+        assert_eq!(reader.chunk(refs_and_chunks[0].0).unwrap(), refs_and_chunks[0].1);
+        assert_eq!(
+            reader.chunk(refs_and_chunks.last().unwrap().0).unwrap(),
+            refs_and_chunks.last().unwrap().1
+        );
     }
 }

@@ -395,8 +395,11 @@ impl BlockChunksReader {
         self.total_size
     }
 
-    /// Reads and CRC-verifies the chunk referenced by `chunk_ref` (`BlockChunkRef`).
-    pub fn chunk(&self, chunk_ref: u64) -> Result<EncodedChunk, BlockChunksError> {
+    /// Reads, CRC-verifies, and header-validates the chunk referenced by `chunk_ref`
+    /// (`BlockChunkRef`), borrowing its payload bytes directly from the immutable segment mmap
+    /// without allocating a `Vec<u8>`.
+    #[inline]
+    pub fn chunk_raw(&self, chunk_ref: u64) -> Result<(Encoding, &[u8]), BlockChunksError> {
         let (seg_idx_u32, offset_u32) = BlockChunkRef(chunk_ref).unpack();
         let seg_idx = seg_idx_u32 as usize;
         let chk_start = offset_u32 as usize;
@@ -405,25 +408,39 @@ impl BlockChunksReader {
             index: seg_idx,
             count: self.segments.len(),
         })?;
+        let slice: &[u8] = mmap;
 
-        if chk_start >= mmap.len() {
+        if chk_start >= slice.len() {
             return Err(BlockChunksError::Corruption {
                 index: seg_idx,
-                message: format!("chunk offset {chk_start} past segment end {}", mmap.len()),
+                message: format!("chunk offset {chk_start} past segment end {}", slice.len()),
             });
         }
 
-        let len_end = (chk_start + MAX_CHUNK_LENGTH_FIELD_SIZE).min(mmap.len());
-        let (data_len, ulen) = decode_uvarint(&mmap[chk_start..len_end]).ok_or_else(|| {
-            BlockChunksError::Corruption {
-                index: seg_idx,
-                message: "invalid chunk length uvarint".to_string(),
+        let (data_len, ulen) = {
+            let b0 = slice[chk_start];
+            if b0 < 0x80 {
+                (b0 as usize, 1usize)
+            } else if chk_start + 1 < slice.len() && slice[chk_start + 1] < 0x80 {
+                (
+                    ((b0 & 0x7f) as usize) | ((slice[chk_start + 1] as usize) << 7),
+                    2usize,
+                )
+            } else {
+                let len_end = (chk_start + MAX_CHUNK_LENGTH_FIELD_SIZE).min(slice.len());
+                let (v, n) = decode_uvarint(&slice[chk_start..len_end]).ok_or_else(|| {
+                    BlockChunksError::Corruption {
+                        index: seg_idx,
+                        message: "invalid chunk length uvarint".to_string(),
+                    }
+                })?;
+                let v = usize::try_from(v).map_err(|_| BlockChunksError::Corruption {
+                    index: seg_idx,
+                    message: "chunk data length overflow".to_string(),
+                })?;
+                (v, n)
             }
-        })?;
-        let data_len = usize::try_from(data_len).map_err(|_| BlockChunksError::Corruption {
-            index: seg_idx,
-            message: "chunk data length overflow".to_string(),
-        })?;
+        };
 
         let enc_start = chk_start + ulen;
         let data_start = enc_start + CHUNK_ENCODING_SIZE;
@@ -439,19 +456,19 @@ impl BlockChunksReader {
                 message: "chunk data length overflow".to_string(),
             }
         })?;
-        if chk_end > mmap.len() {
+        if chk_end > slice.len() {
             return Err(BlockChunksError::Corruption {
                 index: seg_idx,
                 message: format!(
                     "chunk extends past segment end (need {chk_end}, have {})",
-                    mmap.len()
+                    slice.len()
                 ),
             });
         }
 
         let expected_crc =
-            u32::from_be_bytes(mmap[data_end..chk_end].try_into().unwrap());
-        let actual_crc = crc32c::crc32c(&mmap[enc_start..data_end]);
+            u32::from_be_bytes(slice[data_end..chk_end].try_into().unwrap());
+        let actual_crc = crc32c::crc32c(&slice[enc_start..data_end]);
         if actual_crc != expected_crc {
             return Err(BlockChunksError::Corruption {
                 index: seg_idx,
@@ -461,9 +478,60 @@ impl BlockChunksReader {
             });
         }
 
-        let encoding = Encoding::from_u8(mmap[enc_start])?;
-        EncodedChunk::from_bytes(encoding, mmap[data_start..data_end].to_vec())
-            .map_err(BlockChunksError::Chunk)
+        let encoding = Encoding::from_u8(slice[enc_start])?;
+        let data = &slice[data_start..data_end];
+        let min_hdr = match encoding {
+            Encoding::Xor => 2,
+            Encoding::Xor2
+            | Encoding::Histogram
+            | Encoding::HistogramSt
+            | Encoding::FloatHistogram
+            | Encoding::FloatHistogramSt => 3,
+            Encoding::None => return Err(BlockChunksError::Chunk(ChunkError::InvalidEncoding(0))),
+        };
+        if data.len() < min_hdr {
+            return Err(BlockChunksError::Chunk(ChunkError::InvalidHeader {
+                len: data.len(),
+                min: min_hdr,
+            }));
+        }
+        Ok((encoding, data))
+    }
+
+    /// Reads and CRC-verifies the chunk referenced by `chunk_ref` (`BlockChunkRef`).
+    pub fn chunk(&self, chunk_ref: u64) -> Result<EncodedChunk, BlockChunksError> {
+        let (encoding, data) = self.chunk_raw(chunk_ref)?;
+        EncodedChunk::from_bytes(encoding, data.to_vec()).map_err(BlockChunksError::Chunk)
+    }
+}
+
+/// Returns the sample count encoded in a validated raw TSDB chunk slice without allocating an
+/// `EncodedChunk`, matching `EncodedChunk::num_samples()` identically across all encodings.
+#[inline]
+pub fn chunk_raw_num_samples(encoding: Encoding, data: &[u8]) -> usize {
+    match encoding {
+        Encoding::Xor | Encoding::Xor2 => {
+            if data.len() < 2 {
+                0
+            } else {
+                u16::from_be_bytes([data[0], data[1]]) as usize
+            }
+        }
+        Encoding::Histogram | Encoding::FloatHistogram => {
+            if data.len() < 3 {
+                0
+            } else {
+                u16::from_be_bytes([data[0], data[1]]) as usize
+            }
+        }
+        Encoding::HistogramSt | Encoding::FloatHistogramSt => {
+            if data.len() < 3 {
+                0
+            } else {
+                (u16::from_be_bytes([data[0], data[1]]) & 0x3FFF) as usize
+            }
+        }
+        Encoding::None => 0,
     }
 }
 
@@ -686,5 +754,59 @@ mod tests {
         let missing = dir.path().join("chunks");
         let err = BlockChunksReader::open(&missing).expect_err("missing chunks dir must fail");
         assert!(matches!(err, BlockChunksError::Io(ref io_err) if io_err.kind() == io::ErrorKind::NotFound));
+    }
+
+    #[test]
+    fn chunk_raw_and_num_samples_match_chunk_across_encodings_and_detect_crc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c_xor = XorChunk::new();
+        {
+            let mut app = c_xor.appender().unwrap();
+            for i in 0..80i64 {
+                app.append(0, 1000 + i * 100, (i as f64) * 1.125).unwrap();
+            }
+        }
+        let mut c_xor2 = Xor2Chunk::new();
+        {
+            let mut app = c_xor2.appender().unwrap();
+            for i in 0..10i64 {
+                app.append(500, 1000 + i * 100, i as f64).unwrap();
+            }
+        }
+        let mut metas = vec![
+            ChunkMeta {
+                ref_id: 0,
+                min_time: 1000,
+                max_time: 8900,
+                chunk: Some(EncodedChunk::Xor(c_xor)),
+            },
+            ChunkMeta {
+                ref_id: 0,
+                min_time: 1000,
+                max_time: 1900,
+                chunk: Some(EncodedChunk::Xor2(c_xor2)),
+            },
+        ];
+        let mut w = BlockChunksWriter::open(dir.path()).unwrap();
+        w.write_chunks(&mut metas).unwrap();
+        w.close().unwrap();
+
+        let reader = BlockChunksReader::open(dir.path()).unwrap();
+        for cm in &metas {
+            let owned = reader.chunk(cm.ref_id).unwrap();
+            let (raw_enc, raw_bytes) = reader.chunk_raw(cm.ref_id).unwrap();
+            assert_eq!(raw_enc, owned.encoding());
+            assert_eq!(raw_bytes, owned.as_bytes());
+            assert_eq!(chunk_raw_num_samples(raw_enc, raw_bytes), owned.num_samples());
+        }
+
+        // Flip a byte in segment 0 to verify chunk_raw enforces CRC32C identically.
+        let mut seg = fs::read(block_chunk_file_path(dir.path(), 1)).unwrap();
+        seg[16] ^= 0xff;
+        let corrupt = BlockChunksReader::from_raw_bytes(vec![seg]);
+        assert!(matches!(
+            corrupt.chunk_raw(metas[0].ref_id),
+            Err(BlockChunksError::Corruption { .. })
+        ));
     }
 }

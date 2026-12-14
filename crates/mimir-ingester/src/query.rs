@@ -39,8 +39,8 @@ use mimir_tsdb::head::{HeadReadGuard, HeadReadIsolation, HeadReadPauseHandle};
 use mimir_tsdb::labels::Labels;
 use mimir_tsdb::matcher::{LabelMatcher, MatchType};
 use mimir_tsdb::querier::{
-    BlockSelectStats, BlockSelectStatsSink, HeadQuerySnapshot, LazyStreamEvent, QueryChunkSeries,
-    SeriesStatsFilter,
+    BlockSelectStats, BlockSelectStatsSink, HeadQuerySnapshot, LazyRawStreamEvent, LazyStreamEvent,
+    QueryChunkSeries, SeriesStatsFilter,
 };
 use mimir_tsdb::search::{FuzzAlg, SearchHints, SearchOrdering, SearchResult};
 use tokio::sync::mpsc;
@@ -1716,7 +1716,7 @@ impl Ingester {
                         let mut chunk_batch = RawChunkBatch::default();
                         let mut receiver_closed = false;
 
-                        let res = cq_b.stream_prepared_chunks_lazy_with_shard_observed(
+                        let res = cq_b.stream_prepared_chunks_lazy_raw_with_shard_observed(
                             prepared,
                             &matchers,
                             true,
@@ -1728,7 +1728,7 @@ impl Ingester {
                                     receiver_closed = true;
                                     Ok(false)
                                 }
-                                LazyStreamEvent::Series(labels, chunk_count) => {
+                                LazyRawStreamEvent::Series(labels, chunk_count) => {
                                     num_series += 1;
                                     if builder
                                         .push_series_stringlabels(
@@ -1752,7 +1752,7 @@ impl Ingester {
                                     }
                                     Ok(true)
                                 }
-                                LazyStreamEvent::SeriesEnd => {
+                                LazyRawStreamEvent::SeriesEnd => {
                                     builder.set_end_of_series_stream();
                                     let bytes = builder.finish();
                                     series_in_batch = 0;
@@ -1762,21 +1762,16 @@ impl Ingester {
                                     }
                                     Ok(true)
                                 }
-                                LazyStreamEvent::SeriesChunks(series_idx, chks) => {
+                                LazyRawStreamEvent::SeriesChunks(series_idx, chks) => {
                                     let mut raw_chunks: smallvec::SmallVec<[RawChunk<'_>; 4]> =
                                         smallvec::SmallVec::with_capacity(chks.len());
-                                    for cm in &chks {
-                                        let Some(ref enc_chunk) = cm.chunk else {
-                                            return Err(mimir_tsdb::querier::QuerierError::Chunk(
-                                                mimir_tsdb::chunkenc::ChunkError::InvalidEncoding(0),
-                                            ));
-                                        };
-                                        num_samples += enc_chunk.num_samples();
+                                    for c in chks {
+                                        num_samples += c.num_samples;
                                         raw_chunks.push(RawChunk {
-                                            encoding: tsdb_encoding_to_wire(enc_chunk.encoding()),
-                                            min_timestamp_ms: cm.min_time,
-                                            max_timestamp_ms: cm.max_time,
-                                            data: enc_chunk.as_bytes(),
+                                            encoding: tsdb_encoding_to_wire(c.encoding),
+                                            min_timestamp_ms: c.min_time,
+                                            max_timestamp_ms: c.max_time,
+                                            data: c.data,
                                         });
                                     }
                                     if let Some(bytes) = chunk_batch.push(

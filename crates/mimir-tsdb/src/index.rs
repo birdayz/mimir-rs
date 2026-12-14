@@ -1019,9 +1019,9 @@ pub struct IndexReader {
     version: u8,
     toc: IndexToc,
     symbol_offsets: Vec<usize>,
-    /// Lazily populated O(1) `symbol_id -> mmap byte offset` table for queried v2/v3 indexes
-    /// up to 4 GiB and `MAX_DIRECT_SYMBOL_OFFSETS` symbols (0 B until first query).
-    direct_symbol_offsets: std::sync::OnceLock<Box<[u32]>>,
+    /// Lazily populated O(1) `symbol_id -> (str_start << 32) | str_len` table for queried v2/v3
+    /// indexes up to 4 GiB and `MAX_DIRECT_SYMBOL_OFFSETS` symbols (0 B until first query).
+    direct_symbol_spans: std::sync::OnceLock<Box<[u64]>>,
     can_build_direct_symbols: bool,
     num_symbols: usize,
     name_cache: HashMap<u32, (u32, u32)>,
@@ -1112,7 +1112,7 @@ impl IndexReader {
             version,
             toc,
             symbol_offsets,
-            direct_symbol_offsets: std::sync::OnceLock::new(),
+            direct_symbol_spans: std::sync::OnceLock::new(),
             can_build_direct_symbols,
             num_symbols,
             name_cache,
@@ -1176,8 +1176,9 @@ impl IndexReader {
             return Err(IndexError::UnknownSymbolOffset(o));
         }
         let mmap = &self.mmap;
-        let off = if let Some(direct) = self.get_direct_symbol_offsets() {
-            direct[idx] as usize
+        let (str_off, len) = if let Some(spans) = self.get_direct_symbol_spans() {
+            let packed = spans[idx];
+            ((packed >> 32) as usize, (packed as u32) as usize)
         } else {
             let mut off = self.symbol_offsets[idx / SYMBOL_FACTOR];
             let skip = idx % SYMBOL_FACTOR;
@@ -1192,41 +1193,41 @@ impl IndexReader {
                     off += hdr + len;
                 }
             }
-            off
-        };
-        let b0 = mmap[off];
-        let (len, str_off) = if b0 < 0x80 {
-            (b0 as usize, off + 1)
-        } else {
-            let mut dec = Decbuf::new(&mmap[off..]);
-            let len = dec.uvarint()?;
-            let hdr = (mmap.len() - off) - dec.len();
-            (len, off + hdr)
+            let b0 = mmap[off];
+            if b0 < 0x80 {
+                (off + 1, b0 as usize)
+            } else {
+                let mut dec = Decbuf::new(&mmap[off..]);
+                let len = dec.uvarint()?;
+                let hdr = (mmap.len() - off) - dec.len();
+                (off + hdr, len)
+            }
         };
         // SAFETY: `parse_symbols_index` validates bounds and UTF-8 for every symbol on open.
         Ok(unsafe { std::str::from_utf8_unchecked(&mmap[str_off..str_off + len]) })
     }
 
     #[inline]
-    fn get_direct_symbol_offsets(&self) -> Option<&[u32]> {
+    fn get_direct_symbol_spans(&self) -> Option<&[u64]> {
         if !self.can_build_direct_symbols {
             return None;
         }
-        Some(self.direct_symbol_offsets.get_or_init(|| {
+        Some(self.direct_symbol_spans.get_or_init(|| {
             let mut out = Vec::with_capacity(self.num_symbols);
             let mmap = &self.mmap;
             let mut off = self.symbol_offsets[0];
             for _ in 0..self.num_symbols {
-                out.push(off as u32);
                 let b0 = mmap[off];
-                if b0 < 0x80 {
-                    off += 1 + (b0 as usize);
+                let (str_off, len) = if b0 < 0x80 {
+                    (off + 1, b0 as usize)
                 } else {
                     let mut dec = Decbuf::new(&mmap[off..]);
                     let len = dec.uvarint().unwrap_or(0);
                     let hdr = (mmap.len() - off) - dec.len();
-                    off += hdr + len;
-                }
+                    (off + hdr, len)
+                };
+                out.push(((str_off as u64) << 32) | (len as u64));
+                off = str_off + len;
             }
             out.into_boxed_slice()
         }))
@@ -1317,9 +1318,24 @@ impl IndexReader {
         Ok(out)
     }
 
+    #[inline(always)]
+    fn labels_from_validated_index_bytes(bytes: Bytes) -> Labels {
+        // SAFETY: callers only pass bytes encoded from UTF-8-validated index symbols with valid
+        // `stringlabels` framing.
+        unsafe { Labels::from_valid_stringlabels_bytes_unchecked(bytes) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn labels_from_decoded_index_bytes(bytes: &[u8]) -> Labels {
+        if bytes.is_empty() {
+            return Labels::empty();
+        }
+        Self::labels_from_validated_index_bytes(Bytes::copy_from_slice(bytes))
+    }
+
     #[inline]
     fn decode_series_labels(&self, dec: &mut Decbuf<'_>) -> Result<Labels, IndexError> {
-        let num_labels = dec.uvarint()?;
+        let num_labels = fast_uvarint(dec)?;
         if num_labels == 0 {
             return Ok(Labels::empty());
         }
@@ -1327,46 +1343,80 @@ impl IndexReader {
         let mut pos = 0usize;
         let mut heap_buf: Option<Vec<u8>> = None;
 
-        let use_direct = self.can_build_direct_symbols;
-        for _ in 0..num_labels {
-            let lno = dec.uvarint32()?;
-            let lvo = dec.uvarint32()?;
-            let ln = if use_direct {
-                self.lookup_symbol(lno)?
-            } else {
-                match self.name_cache.get(&lno) {
+        if let Some(spans) = self.get_direct_symbol_spans() {
+            let mmap: &[u8] = &self.mmap;
+            for _ in 0..num_labels {
+                let lno = fast_uvarint32(dec)?;
+                let lvo = fast_uvarint32(dec)?;
+                let ln = lookup_direct_symbol_bytes(mmap, spans, lno)?;
+                let lv = lookup_direct_symbol_bytes(mmap, spans, lvo)?;
+                if ln.len() >= (1 << 24) || lv.len() >= (1 << 24) {
+                    return Err(IndexError::Corrupt(format!(
+                        "label string length exceeds max stringlabels size ({})",
+                        (1 << 24) - 1
+                    )));
+                }
+                let need = (if ln.len() < 255 { 1 } else { 4 })
+                    + ln.len()
+                    + (if lv.len() < 255 { 1 } else { 4 })
+                    + lv.len();
+
+                if let Some(ref mut hb) = heap_buf {
+                    encode_stringlabel_size(hb, ln.len());
+                    hb.extend_from_slice(ln);
+                    encode_stringlabel_size(hb, lv.len());
+                    hb.extend_from_slice(lv);
+                } else if pos + need <= stack_buf.len() {
+                    pos = write_stringlabel_slice(&mut stack_buf, pos, ln);
+                    pos = write_stringlabel_slice(&mut stack_buf, pos, lv);
+                } else {
+                    let mut hb = Vec::with_capacity((pos + need) * 2);
+                    hb.extend_from_slice(&stack_buf[..pos]);
+                    encode_stringlabel_size(&mut hb, ln.len());
+                    hb.extend_from_slice(ln);
+                    encode_stringlabel_size(&mut hb, lv.len());
+                    hb.extend_from_slice(lv);
+                    heap_buf = Some(hb);
+                }
+            }
+        } else {
+            for _ in 0..num_labels {
+                let lno = fast_uvarint32(dec)?;
+                let lvo = fast_uvarint32(dec)?;
+                let ln = match self.name_cache.get(&lno) {
                     Some(&(off, len)) => self.mmap_str(off, len),
                     None => self.lookup_symbol(lno)?,
                 }
-            };
-            let lv = self.lookup_symbol(lvo)?;
-            if ln.len() >= (1 << 24) || lv.len() >= (1 << 24) {
-                return Err(IndexError::Corrupt(format!(
-                    "label string length exceeds max stringlabels size ({})",
-                    (1 << 24) - 1
-                )));
-            }
-            let need = (if ln.len() < 255 { 1 } else { 4 })
-                + ln.len()
-                + (if lv.len() < 255 { 1 } else { 4 })
-                + lv.len();
+                .as_bytes();
+                let lv = self.lookup_symbol(lvo)?.as_bytes();
+                if ln.len() >= (1 << 24) || lv.len() >= (1 << 24) {
+                    return Err(IndexError::Corrupt(format!(
+                        "label string length exceeds max stringlabels size ({})",
+                        (1 << 24) - 1
+                    )));
+                }
+                let need = (if ln.len() < 255 { 1 } else { 4 })
+                    + ln.len()
+                    + (if lv.len() < 255 { 1 } else { 4 })
+                    + lv.len();
 
-            if let Some(ref mut hb) = heap_buf {
-                encode_stringlabel_size(hb, ln.len());
-                hb.extend_from_slice(ln.as_bytes());
-                encode_stringlabel_size(hb, lv.len());
-                hb.extend_from_slice(lv.as_bytes());
-            } else if pos + need <= stack_buf.len() {
-                pos = write_stringlabel_slice(&mut stack_buf, pos, ln.as_bytes());
-                pos = write_stringlabel_slice(&mut stack_buf, pos, lv.as_bytes());
-            } else {
-                let mut hb = Vec::with_capacity((pos + need) * 2);
-                hb.extend_from_slice(&stack_buf[..pos]);
-                encode_stringlabel_size(&mut hb, ln.len());
-                hb.extend_from_slice(ln.as_bytes());
-                encode_stringlabel_size(&mut hb, lv.len());
-                hb.extend_from_slice(lv.as_bytes());
-                heap_buf = Some(hb);
+                if let Some(ref mut hb) = heap_buf {
+                    encode_stringlabel_size(hb, ln.len());
+                    hb.extend_from_slice(ln);
+                    encode_stringlabel_size(hb, lv.len());
+                    hb.extend_from_slice(lv);
+                } else if pos + need <= stack_buf.len() {
+                    pos = write_stringlabel_slice(&mut stack_buf, pos, ln);
+                    pos = write_stringlabel_slice(&mut stack_buf, pos, lv);
+                } else {
+                    let mut hb = Vec::with_capacity((pos + need) * 2);
+                    hb.extend_from_slice(&stack_buf[..pos]);
+                    encode_stringlabel_size(&mut hb, ln.len());
+                    hb.extend_from_slice(ln);
+                    encode_stringlabel_size(&mut hb, lv.len());
+                    hb.extend_from_slice(lv);
+                    heap_buf = Some(hb);
+                }
             }
         }
 
@@ -1374,9 +1424,100 @@ impl IndexReader {
             Some(hb) => Bytes::from(hb),
             None => Bytes::copy_from_slice(&stack_buf[..pos]),
         };
-        // SAFETY: `ln` and `lv` are `&str` (validated UTF-8 at `IndexReader::open`), encoded with
-        // valid `stringlabels` framing immediately above.
-        Ok(unsafe { Labels::from_valid_stringlabels_bytes_unchecked(bytes) })
+        Ok(Self::labels_from_validated_index_bytes(bytes))
+    }
+
+    #[inline]
+    fn decode_series_labels_raw_into(
+        &self,
+        dec: &mut Decbuf<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), IndexError> {
+        out.clear();
+        let num_labels = fast_uvarint(dec)?;
+        if num_labels == 0 {
+            return Ok(());
+        }
+        if let Some(spans) = self.get_direct_symbol_spans() {
+            let mmap: &[u8] = &self.mmap;
+            for _ in 0..num_labels {
+                let lno = fast_uvarint32(dec)?;
+                let lvo = fast_uvarint32(dec)?;
+                let ln = lookup_direct_symbol_bytes(mmap, spans, lno)?;
+                let lv = lookup_direct_symbol_bytes(mmap, spans, lvo)?;
+                if ln.len() >= (1 << 24) || lv.len() >= (1 << 24) {
+                    return Err(IndexError::Corrupt(format!(
+                        "label string length exceeds max stringlabels size ({})",
+                        (1 << 24) - 1
+                    )));
+                }
+                encode_stringlabel_size(out, ln.len());
+                out.extend_from_slice(ln);
+                encode_stringlabel_size(out, lv.len());
+                out.extend_from_slice(lv);
+            }
+        } else {
+            for _ in 0..num_labels {
+                let lno = fast_uvarint32(dec)?;
+                let lvo = fast_uvarint32(dec)?;
+                let ln = match self.name_cache.get(&lno) {
+                    Some(&(off, len)) => self.mmap_str(off, len),
+                    None => self.lookup_symbol(lno)?,
+                }
+                .as_bytes();
+                let lv = self.lookup_symbol(lvo)?.as_bytes();
+                if ln.len() >= (1 << 24) || lv.len() >= (1 << 24) {
+                    return Err(IndexError::Corrupt(format!(
+                        "label string length exceeds max stringlabels size ({})",
+                        (1 << 24) - 1
+                    )));
+                }
+                encode_stringlabel_size(out, ln.len());
+                out.extend_from_slice(ln);
+                encode_stringlabel_size(out, lv.len());
+                out.extend_from_slice(lv);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn decode_series_chunks_into(
+        dec: &mut Decbuf<'_>,
+        chks: &mut Vec<ChunkMeta>,
+    ) -> Result<(), IndexError> {
+        chks.clear();
+        let num_chunks = fast_uvarint(dec)?;
+        if num_chunks == 0 {
+            return Ok(());
+        }
+        chks.reserve(num_chunks.min(dec.len()));
+        let t0 = fast_varint64(dec)?;
+        let dt0 = i64::from_ne_bytes(fast_uvarint64(dec)?.to_ne_bytes());
+        let maxt0 = t0.wrapping_add(dt0);
+        let mut ref0 = i64::from_ne_bytes(fast_uvarint64(dec)?.to_ne_bytes());
+        chks.push(ChunkMeta {
+            ref_id: u64::from_ne_bytes(ref0.to_ne_bytes()),
+            min_time: t0,
+            max_time: maxt0,
+            chunk: None,
+        });
+        let mut prev_maxt = maxt0;
+        for _ in 1..num_chunks {
+            let d_mint = i64::from_ne_bytes(fast_uvarint64(dec)?.to_ne_bytes());
+            let mint = prev_maxt.wrapping_add(d_mint);
+            let d_maxt = i64::from_ne_bytes(fast_uvarint64(dec)?.to_ne_bytes());
+            let maxt = mint.wrapping_add(d_maxt);
+            ref0 = ref0.wrapping_add(fast_varint64(dec)?);
+            prev_maxt = maxt;
+            chks.push(ChunkMeta {
+                ref_id: u64::from_ne_bytes(ref0.to_ne_bytes()),
+                min_time: mint,
+                max_time: maxt,
+                chunk: None,
+            });
+        }
+        Ok(())
     }
 
     #[inline]
@@ -1393,41 +1534,39 @@ impl IndexReader {
     /// Decodes the series entry at `ref_id` (`series_id = file_offset` in v1,
     /// `file_offset / 16` in v2/v3).
     pub fn series(&self, ref_id: u64) -> Result<(Labels, Vec<ChunkMeta>), IndexError> {
+        let mut chks = Vec::new();
+        let labels = self.series_into(ref_id, &mut chks)?;
+        Ok((labels, chks))
+    }
+
+    /// Decodes the series entry at `ref_id` into a caller-reused `chks` buffer.
+    pub fn series_into(
+        &self,
+        ref_id: u64,
+        chks: &mut Vec<ChunkMeta>,
+    ) -> Result<Labels, IndexError> {
         let offset = self.series_offset(ref_id)?;
         let payload = checked_uvarint_decbuf_at(&self.mmap, offset)?;
         let mut dec = Decbuf::new(payload);
         let labels = self.decode_series_labels(&mut dec)?;
+        Self::decode_series_chunks_into(&mut dec, chks)?;
+        Ok(labels)
+    }
 
-        let num_chunks = dec.uvarint()?;
-        let mut chks = Vec::with_capacity(num_chunks.min(dec.len()));
-        if num_chunks > 0 {
-            let t0 = dec.varint64()?;
-            let dt0 = i64::from_ne_bytes(dec.uvarint64()?.to_ne_bytes());
-            let maxt0 = t0.wrapping_add(dt0);
-            let mut ref0 = i64::from_ne_bytes(dec.uvarint64()?.to_ne_bytes());
-            chks.push(ChunkMeta {
-                ref_id: u64::from_ne_bytes(ref0.to_ne_bytes()),
-                min_time: t0,
-                max_time: maxt0,
-                chunk: None,
-            });
-            let mut prev_maxt = maxt0;
-            for _ in 1..num_chunks {
-                let d_mint = i64::from_ne_bytes(dec.uvarint64()?.to_ne_bytes());
-                let mint = prev_maxt.wrapping_add(d_mint);
-                let d_maxt = i64::from_ne_bytes(dec.uvarint64()?.to_ne_bytes());
-                let maxt = mint.wrapping_add(d_maxt);
-                ref0 = ref0.wrapping_add(dec.varint64()?);
-                prev_maxt = maxt;
-                chks.push(ChunkMeta {
-                    ref_id: u64::from_ne_bytes(ref0.to_ne_bytes()),
-                    min_time: mint,
-                    max_time: maxt,
-                    chunk: None,
-                });
-            }
-        }
-        Ok((labels, chks))
+    /// Decodes raw `stringlabels` bytes and chunk metas for `ref_id` into caller-reused buffers
+    /// without heap-allocating `Labels` or `Vec<ChunkMeta>`.
+    pub(crate) fn series_raw_labels_and_chunks_into(
+        &self,
+        ref_id: u64,
+        label_bytes: &mut Vec<u8>,
+        chks: &mut Vec<ChunkMeta>,
+    ) -> Result<(), IndexError> {
+        let offset = self.series_offset(ref_id)?;
+        let payload = checked_uvarint_decbuf_at(&self.mmap, offset)?;
+        let mut dec = Decbuf::new(payload);
+        self.decode_series_labels_raw_into(&mut dec, label_bytes)?;
+        Self::decode_series_chunks_into(&mut dec, chks)?;
+        Ok(())
     }
 
     /// Decodes only the labels for `ref_id`.
@@ -1445,45 +1584,69 @@ impl IndexReader {
         let offset = self.series_offset(ref_id)?;
         let payload = checked_uvarint_decbuf_at(&self.mmap, offset)?;
         let mut dec = Decbuf::new(payload);
-        let num_labels = dec.uvarint()?;
+        let num_labels = fast_uvarint(&mut dec)?;
         let mut stack_buf = [0u8; 1024];
         let mut pos = 0usize;
         let mut hasher: Option<xxhash_rust::xxh64::Xxh64> = None;
-        let use_direct = self.can_build_direct_symbols;
 
-        for _ in 0..num_labels {
-            let lno = dec.uvarint32()?;
-            let lvo = dec.uvarint32()?;
-            let ln = if use_direct {
-                self.lookup_symbol(lno)?
-            } else {
-                match self.name_cache.get(&lno) {
+        if let Some(spans) = self.get_direct_symbol_spans() {
+            let mmap: &[u8] = &self.mmap;
+            for _ in 0..num_labels {
+                let lno = fast_uvarint32(&mut dec)?;
+                let lvo = fast_uvarint32(&mut dec)?;
+                let nb = lookup_direct_symbol_bytes(mmap, spans, lno)?;
+                let vb = lookup_direct_symbol_bytes(mmap, spans, lvo)?;
+                if hasher.is_none() && pos + nb.len() + vb.len() + 2 >= stack_buf.len() {
+                    let mut h = xxhash_rust::xxh64::Xxh64::new(0);
+                    h.update(&stack_buf[..pos]);
+                    hasher = Some(h);
+                }
+                if let Some(ref mut h) = hasher {
+                    h.update(nb);
+                    h.update(&[0xff]);
+                    h.update(vb);
+                    h.update(&[0xff]);
+                } else {
+                    stack_buf[pos..pos + nb.len()].copy_from_slice(nb);
+                    pos += nb.len();
+                    stack_buf[pos] = 0xff;
+                    pos += 1;
+                    stack_buf[pos..pos + vb.len()].copy_from_slice(vb);
+                    pos += vb.len();
+                    stack_buf[pos] = 0xff;
+                    pos += 1;
+                }
+            }
+        } else {
+            for _ in 0..num_labels {
+                let lno = fast_uvarint32(&mut dec)?;
+                let lvo = fast_uvarint32(&mut dec)?;
+                let nb = match self.name_cache.get(&lno) {
                     Some(&(off, len)) => self.mmap_str(off, len),
                     None => self.lookup_symbol(lno)?,
                 }
-            };
-            let lv = self.lookup_symbol(lvo)?;
-            let nb = ln.as_bytes();
-            let vb = lv.as_bytes();
-            if hasher.is_none() && pos + nb.len() + vb.len() + 2 >= stack_buf.len() {
-                let mut h = xxhash_rust::xxh64::Xxh64::new(0);
-                h.update(&stack_buf[..pos]);
-                hasher = Some(h);
-            }
-            if let Some(ref mut h) = hasher {
-                h.update(nb);
-                h.update(&[0xff]);
-                h.update(vb);
-                h.update(&[0xff]);
-            } else {
-                stack_buf[pos..pos + nb.len()].copy_from_slice(nb);
-                pos += nb.len();
-                stack_buf[pos] = 0xff;
-                pos += 1;
-                stack_buf[pos..pos + vb.len()].copy_from_slice(vb);
-                pos += vb.len();
-                stack_buf[pos] = 0xff;
-                pos += 1;
+                .as_bytes();
+                let vb = self.lookup_symbol(lvo)?.as_bytes();
+                if hasher.is_none() && pos + nb.len() + vb.len() + 2 >= stack_buf.len() {
+                    let mut h = xxhash_rust::xxh64::Xxh64::new(0);
+                    h.update(&stack_buf[..pos]);
+                    hasher = Some(h);
+                }
+                if let Some(ref mut h) = hasher {
+                    h.update(nb);
+                    h.update(&[0xff]);
+                    h.update(vb);
+                    h.update(&[0xff]);
+                } else {
+                    stack_buf[pos..pos + nb.len()].copy_from_slice(nb);
+                    pos += nb.len();
+                    stack_buf[pos] = 0xff;
+                    pos += 1;
+                    stack_buf[pos..pos + vb.len()].copy_from_slice(vb);
+                    pos += vb.len();
+                    stack_buf[pos] = 0xff;
+                    pos += 1;
+                }
             }
         }
         Ok(match hasher {
@@ -2338,12 +2501,77 @@ impl ScanEmptyMatchersLookupPlanner {
     }
 }
 
+#[inline(always)]
+fn lookup_direct_symbol_bytes<'a>(
+    mmap: &'a [u8],
+    spans: &[u64],
+    o: u32,
+) -> Result<&'a [u8], IndexError> {
+    let packed = *spans
+        .get(o as usize)
+        .ok_or(IndexError::UnknownSymbolOffset(o))?;
+    let start = (packed >> 32) as usize;
+    let len = (packed as u32) as usize;
+    Ok(&mmap[start..start + len])
+}
+
+#[inline(always)]
+fn fast_uvarint64(dec: &mut Decbuf<'_>) -> Result<u64, EncodingError> {
+    let b = dec.buf;
+    if b.is_empty() {
+        return Err(EncodingError::InvalidSize);
+    }
+    let b0 = b[0];
+    if b0 < 0x80 {
+        dec.buf = &b[1..];
+        return Ok(u64::from(b0));
+    }
+    if b.len() >= 2 {
+        let b1 = b[1];
+        if b1 < 0x80 {
+            dec.buf = &b[2..];
+            return Ok(u64::from(b0 & 0x7f) | (u64::from(b1) << 7));
+        }
+        if b.len() >= 3 {
+            let b2 = b[2];
+            if b2 < 0x80 {
+                dec.buf = &b[3..];
+                return Ok(
+                    u64::from(b0 & 0x7f) | (u64::from(b1 & 0x7f) << 7) | (u64::from(b2) << 14),
+                );
+            }
+        }
+    }
+    dec.uvarint64()
+}
+
+#[inline(always)]
+fn fast_uvarint32(dec: &mut Decbuf<'_>) -> Result<u32, EncodingError> {
+    fast_uvarint64(dec).map(|v| v as u32)
+}
+
+#[inline(always)]
+fn fast_uvarint(dec: &mut Decbuf<'_>) -> Result<usize, EncodingError> {
+    fast_uvarint64(dec).map(|v| v as usize)
+}
+
+#[inline(always)]
+fn fast_varint64(dec: &mut Decbuf<'_>) -> Result<i64, EncodingError> {
+    let ux = fast_uvarint64(dec)?;
+    let x = (ux >> 1) as i64;
+    if (ux & 1) != 0 {
+        Ok(!x)
+    } else {
+        Ok(x)
+    }
+}
+
 pub fn checked_uvarint_decbuf_at(buf: &[u8], off: usize) -> Result<&[u8], IndexError> {
     if off >= buf.len() {
         return Err(IndexError::Encoding(EncodingError::InvalidSize));
     }
     let mut dec = Decbuf::new(&buf[off..]);
-    let len = dec.uvarint()?;
+    let len = fast_uvarint(&mut dec)?;
     let header_len = (buf.len() - off) - dec.len();
     let payload_start = off
         .checked_add(header_len)
@@ -3390,7 +3618,7 @@ mod tests {
 
         let r = IndexReader::open(&path).unwrap();
         assert!(
-            r.direct_symbol_offsets.get().is_none(),
+            r.direct_symbol_spans.get().is_none(),
             "direct O(1) symbol offset table must remain lazy (0 B) until first query"
         );
         let sids = r.postings("", &[""]).unwrap();
@@ -3404,7 +3632,7 @@ mod tests {
             assert_eq!(r.series_labels(*sid).unwrap(), *expected_lbls);
         }
         assert!(
-            r.direct_symbol_offsets.get().is_some(),
+            r.direct_symbol_spans.get().is_some(),
             "direct O(1) symbol offset table should be lazily populated on first query"
         );
 
@@ -3420,5 +3648,90 @@ mod tests {
             ),
             "series_stable_hash must preserve exact CRC32C corruption detection"
         );
+    }
+
+    #[test]
+    fn series_into_and_raw_labels_match_series_with_packed_symbol_spans() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILENAME);
+        let mut w = IndexWriter::new(&path).unwrap();
+        // > 200 symbols forces 2-byte symbol IDs and long values > 255 bytes exercise 4-byte len framing.
+        let long_val = "v".repeat(300);
+        let mut syms: Vec<String> = vec![
+            "__name__".to_string(),
+            "long".to_string(),
+            "metric_x".to_string(),
+            "pod".to_string(),
+            long_val.clone(),
+        ];
+        for i in 0..300 {
+            syms.push(format!("pod-{i:04}"));
+        }
+        syms.sort();
+        syms.dedup();
+        for s in &syms {
+            w.add_symbol(s).unwrap();
+        }
+        let mut expected: Vec<(Labels, Vec<ChunkMeta>)> = Vec::new();
+        for i in 0..300 {
+            let pod = format!("pod-{i:04}");
+            let lbls = if i % 50 == 0 {
+                Labels::from_pairs([
+                    ("__name__", "metric_x"),
+                    ("long", long_val.as_str()),
+                    ("pod", pod.as_str()),
+                ])
+            } else {
+                Labels::from_pairs([("__name__", "metric_x"), ("pod", pod.as_str())])
+            };
+            let chks = vec![
+                ChunkMeta {
+                    ref_id: (i as u64) * 10 + 1,
+                    min_time: 1000,
+                    max_time: 2000,
+                    chunk: None,
+                },
+                ChunkMeta {
+                    ref_id: (i as u64) * 10 + 2,
+                    min_time: 2001,
+                    max_time: 3000,
+                    chunk: None,
+                },
+            ];
+            expected.push((lbls, chks));
+        }
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        for (idx, (lbls, chks)) in expected.iter_mut().enumerate() {
+            chks[0].ref_id = (idx as u64) * 10 + 1;
+            chks[1].ref_id = (idx as u64) * 10 + 2;
+            w.add_series(idx as u64 + 1, lbls, chks).unwrap();
+        }
+        w.close().unwrap();
+
+        let r = IndexReader::open(&path).unwrap();
+        let sids = r.postings("__name__", &["metric_x"]).unwrap();
+        assert_eq!(sids.len(), expected.len());
+        let mut raw_buf = Vec::new();
+        let mut chks_buf = Vec::new();
+        for (sid, (exp_lbls, exp_chks)) in sids.iter().zip(expected.iter()) {
+            let (l1, c1) = r.series(*sid).unwrap();
+            assert_eq!(&l1, exp_lbls);
+            assert_eq!(&c1, exp_chks);
+
+            let l2 = r.series_into(*sid, &mut chks_buf).unwrap();
+            assert_eq!(&l2, exp_lbls);
+            assert_eq!(&chks_buf, exp_chks);
+
+            r.series_raw_labels_and_chunks_into(*sid, &mut raw_buf, &mut chks_buf)
+                .unwrap();
+            assert_eq!(raw_buf.as_slice(), exp_lbls.as_bytes());
+            assert_eq!(&chks_buf, exp_chks);
+            assert_eq!(
+                IndexReader::labels_from_decoded_index_bytes(&raw_buf),
+                *exp_lbls
+            );
+            assert_eq!(r.series_stable_hash(*sid).unwrap(), exp_lbls.stable_hash());
+        }
+        assert!(r.direct_symbol_spans.get().is_some());
     }
 }
