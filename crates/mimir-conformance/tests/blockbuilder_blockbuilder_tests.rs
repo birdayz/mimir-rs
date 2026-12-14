@@ -28,6 +28,7 @@ struct MockState {
     complete_calls: Vec<JobKey>,
     fail_calls: Vec<JobKey>,
     closed: bool,
+    service_ctx: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 #[derive(Clone, Default)]
@@ -55,6 +56,7 @@ impl SchedulerClientTrait for MockScheduler {
         &self,
         ctx: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<(JobKey, JobSpec), String> {
+        self.state.lock().service_ctx = Some(ctx.clone());
         loop {
             {
                 let mut state = self.state.lock();
@@ -97,6 +99,28 @@ fn test_config(data_dir: &str, bucket_dir: &str, kafka_addr: &str) -> BlockBuild
     cfg
 }
 
+fn produce_records(
+    topic: &str,
+    partition: i32,
+    tenant: &str,
+    timestamp_ms: i64,
+    req: &mimir_proto::cortexpb::WriteRequest,
+) -> Vec<mimir_storage::ingest::ProduceRecord> {
+    let serializer = mimir_storage::ingest::RecordSerializer::from_i64(0).unwrap();
+    let (records, _) = serializer
+        .to_records(topic, partition, tenant, req, 16 * 1024 * 1024)
+        .unwrap();
+    records
+        .into_iter()
+        .map(|r| mimir_storage::ingest::ProduceRecord {
+            key: Some(r.key),
+            value: Some(r.value),
+            headers: r.headers,
+            timestamp_ms: Some(timestamp_ms),
+        })
+        .collect()
+}
+
 fn produce_record(
     client: &mimir_storage::ingest::KafkaClient,
     topic: &str,
@@ -105,19 +129,7 @@ fn produce_record(
     timestamp_ms: i64,
     req: &mimir_proto::cortexpb::WriteRequest,
 ) {
-    let serializer = mimir_storage::ingest::RecordSerializer::from_i64(0).unwrap();
-    let (records, _) = serializer
-        .to_records(topic, partition, tenant, req, 16 * 1024 * 1024)
-        .unwrap();
-    let records: Vec<mimir_storage::ingest::ProduceRecord> = records
-        .into_iter()
-        .map(|r| mimir_storage::ingest::ProduceRecord {
-            key: Some(r.key),
-            value: Some(r.value),
-            headers: r.headers,
-            timestamp_ms: Some(timestamp_ms),
-        })
-        .collect();
+    let records = produce_records(topic, partition, tenant, timestamp_ms, req);
     mimir_common::block_on_for_tests(client.produce(
         topic,
         partition,
@@ -125,6 +137,29 @@ fn produce_record(
         records,
     ))
     .unwrap();
+}
+
+async fn produce_record_async(
+    client: &mimir_storage::ingest::KafkaClient,
+    tenant: &str,
+    timestamp_ms: i64,
+) {
+    let records = produce_records(
+        "ingest",
+        1,
+        tenant,
+        timestamp_ms,
+        &write_request(&[(timestamp_ms - 60_000, 1.0)]),
+    );
+    client
+        .produce(
+            "ingest",
+            1,
+            mimir_storage::ingest::KafkaCompression::None,
+            records,
+        )
+        .await
+        .unwrap();
 }
 
 fn write_request(samples: &[(i64, f64)]) -> mimir_proto::cortexpb::WriteRequest {
@@ -514,3 +549,134 @@ fn test_consume_job_rejects_compartment_spec_when_compartments_disabled() {
     assert!(err.contains("offset_ranges should not be set"), "{err}");
 }
 
+struct ShutdownJobHarness {
+    _broker: SpawnedKfakeBroker,
+    _data_dir: tempfile::TempDir,
+    bucket_dir: tempfile::TempDir,
+    producer: mimir_storage::ingest::KafkaClient,
+    scheduler: MockScheduler,
+    builder: Arc<BlockBuilder>,
+}
+
+fn shutdown_job_harness(no_progress_timeout: Duration) -> ShutdownJobHarness {
+    let broker = SpawnedKfakeBroker::spawn(&kfake_request(2, vec![]));
+    let data_dir = tempfile::tempdir().unwrap();
+    let bucket_dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(
+        &data_dir.path().to_string_lossy(),
+        &bucket_dir.path().to_string_lossy(),
+        broker.broker_addr(),
+    );
+    let producer = mimir_storage::ingest::KafkaClient::new(
+        vec![broker.broker_addr().to_string()],
+        "test-producer",
+        "",
+        Duration::from_secs(2),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let scheduler = MockScheduler::default();
+    let builder = BlockBuilder::new_with_shutdown_no_progress_timeout(
+        cfg,
+        Arc::new(Overrides::new(LimitsConfig::default())),
+        Some(&prometheus::Registry::new()),
+        Arc::new(scheduler.clone()),
+        no_progress_timeout,
+    )
+    .unwrap();
+    ShutdownJobHarness {
+        _broker: broker,
+        _data_dir: data_dir,
+        bucket_dir,
+        producer,
+        scheduler,
+        builder,
+    }
+}
+
+async fn hold_job_in_flight_then_request_stop(
+    h: &ShutdownJobHarness,
+    ctx: &ServiceContext,
+) -> tokio::task::JoinHandle<Result<(), mimir_common::services::ServiceError>> {
+    let now = chrono::Utc::now().timestamp_millis();
+    produce_record_async(&h.producer, "1", now).await;
+    start_and_await_running(ctx.clone(), h.builder.as_ref())
+        .await
+        .unwrap();
+    h.scheduler.add_job(
+        JobKey {
+            id: "in-flight".into(),
+            epoch: 1,
+        },
+        JobSpec {
+            topic: "ingest".into(),
+            partition: 1,
+            start_offset: 0,
+            end_offset: 2,
+            offset_ranges: HashMap::new(),
+        },
+    );
+    for _ in 0..500 {
+        if h.scheduler.state.lock().jobs.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(h.scheduler.complete_count(), 0);
+    assert!(h.scheduler.state.lock().fail_calls.is_empty());
+
+    let stop = {
+        let builder = h.builder.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move { stop_and_await_terminated(ctx, builder.as_ref()).await })
+    };
+    let mut service_ctx = h.scheduler.state.lock().service_ctx.clone().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        service_ctx.wait_for(|canceled| *canceled),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!stop.is_finished());
+    assert_eq!(h.scheduler.complete_count(), 0);
+    assert!(h.scheduler.state.lock().fail_calls.is_empty());
+    stop
+}
+
+#[test]
+fn test_job_in_flight_at_shutdown_completes_when_it_progresses() {
+    let h = shutdown_job_harness(Duration::from_secs(5));
+    let ctx = ServiceContext::background();
+    mimir_common::block_on_for_tests(async {
+        let stop = hold_job_in_flight_then_request_stop(&h, &ctx).await;
+        produce_record_async(&h.producer, "2", chrono::Utc::now().timestamp_millis()).await;
+        tokio::time::timeout(Duration::from_secs(30), stop)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    });
+    assert_eq!(h.scheduler.complete_count(), 1);
+    assert!(h.scheduler.state.lock().fail_calls.is_empty());
+    assert!(h.bucket_dir.path().join("1").exists());
+    assert!(h.bucket_dir.path().join("2").exists());
+}
+
+#[test]
+fn test_job_in_flight_at_shutdown_is_failed_when_its_end_is_never_reached() {
+    let h = shutdown_job_harness(Duration::from_secs(1));
+    let ctx = ServiceContext::background();
+    mimir_common::block_on_for_tests(async {
+        let stop = hold_job_in_flight_then_request_stop(&h, &ctx).await;
+        tokio::time::timeout(Duration::from_secs(30), stop)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    });
+    assert_eq!(h.scheduler.complete_count(), 0);
+    assert_eq!(h.scheduler.state.lock().fail_calls.len(), 1);
+}

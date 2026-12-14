@@ -561,3 +561,46 @@ fn test_offset_finder_offset_after_time_negative_timestamp() {
     }));
     assert!(result.is_err(), "a timestamp below -1 must panic");
 }
+
+#[test]
+fn test_offset_finder_cache_miss_fills_every_partition() {
+    let broker = SpawnedKfakeBroker::spawn(&kfake_request(2, vec![]));
+    let client = kafka_client(broker.broker_addr());
+    mimir_common::block_on_for_tests(async {
+        produce_async(&client, "ingest", 0, 1_700_000_000_000, b"v").await;
+        produce_async(&client, "ingest", 1, 1_700_000_005_000, b"v").await;
+    });
+    let finder = OffsetFinder::new(client);
+    assert!(finder.offsets.lock().is_empty());
+    let ctx = ServiceContext::background();
+    let probe_time = utc(2000, 1, 1, 0, 0, 0, 0);
+
+    let (offset, time, is_end) = mimir_common::block_on_for_tests(finder.offset_after_time(
+        &ctx,
+        "ingest",
+        0,
+        probe_time,
+    ))
+    .unwrap();
+    assert_eq!((offset, time.timestamp_millis(), is_end), (0, 1_700_000_000_000, false));
+    {
+        let cache = finder.offsets.lock();
+        let cached = cache
+            .get(&probe_time.timestamp_millis())
+            .and_then(|by_topic| by_topic.get("ingest"))
+            .expect("the miss must populate the cache for the topic");
+        let mut partitions: Vec<i32> = cached.keys().copied().collect();
+        partitions.sort_unstable();
+        assert_eq!(partitions, vec![0, 1]);
+    }
+
+    drop(broker);
+    let (offset, time, is_end) = mimir_common::block_on_for_tests(finder.offset_after_time(
+        &ctx,
+        "ingest",
+        1,
+        probe_time,
+    ))
+    .unwrap();
+    assert_eq!((offset, time.timestamp_millis(), is_end), (0, 1_700_000_005_000, false));
+}

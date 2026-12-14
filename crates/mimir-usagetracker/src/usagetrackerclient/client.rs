@@ -47,6 +47,7 @@ pub const DEFAULT_MAX_BATCH_SERIES: usize = 1_000_000;
 pub const DEFAULT_TRACK_SERIES_BATCH_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_SYNC_BATCH_DELAY: Duration = Duration::from_millis(50);
 pub const DEFAULT_GRPC_MAX_MSG_SIZE: usize = 100 * 1024 * 1024;
+const POOL_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 pub const SYNC_FLUSH_REASON_SIZE: &str = "size";
 pub const SYNC_FLUSH_REASON_LINGER: &str = "linger";
@@ -120,6 +121,30 @@ impl Default for Config {
     }
 }
 
+impl Config {
+    pub fn validate(&self) -> Result<(), String> {
+        for (flag, value) in [
+            ("batch-delay", self.batch_delay),
+            ("sync-batch-delay", self.sync_batch_delay),
+            (
+                "users-close-to-limit-poll-interval",
+                self.users_close_to_limit_poll_interval,
+            ),
+        ] {
+            if value.is_zero() {
+                return Err(format!(
+                    "-distributor.usage-tracker-client.{flag} must be greater than 0"
+                ));
+            }
+        }
+        if self.client_factory.is_none() {
+            super::grpc_client_pool::grpc_client_settings(&self.grpc.grpc)
+                .map_err(|e| format!("invalid distributor.usage-tracker-client gRPC config: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
 pub mod duration_serde {
     use std::time::Duration;
 
@@ -184,6 +209,7 @@ pub trait PartitionFlusher: Send + Sync {
 pub struct UsageTrackerClient {
     cfg: Config,
     partition_ring: Arc<MultiPartitionInstanceRing>,
+    instance_ring: Arc<dyn InstanceRingReader>,
     limits: Arc<dyn LimitsProvider>,
     users_close_to_limits_mtx: RwLock<UsersCloseToLimit>,
 
@@ -357,23 +383,19 @@ impl UsageTrackerClient {
         client_name: &str,
         cfg: Config,
         partition_ring: Arc<MultiPartitionInstanceRing>,
-        _instance_ring: Arc<dyn InstanceRingReader>,
+        instance_ring: Arc<dyn InstanceRingReader>,
         limits: Arc<dyn LimitsProvider>,
         registry: Option<&Registry>,
         rejection_observer: Arc<dyn UsageTrackerRejectionObserver>,
     ) -> Arc<Self> {
         let factory = cfg.client_factory.clone().unwrap_or_else(|| {
-            Arc::new(super::grpc_client_pool::ChannelClientFactory {
-                connect_timeout: cfg
-                    .grpc
-                    .grpc
-                    .connect_timeout
-                    .as_std()
-                    .unwrap_or(Duration::from_secs(5)),
-                max_recv_msg_size: cfg.grpc.grpc.max_recv_msg_size.max(0) as usize,
-                max_send_msg_size: cfg.grpc.grpc.max_send_msg_size.max(0) as usize,
-                request_duration: None,
-            })
+            match super::grpc_client_pool::ChannelClientFactory::new(&cfg.grpc.grpc) {
+                Ok(factory) => Arc::new(factory) as Arc<dyn UsageTrackerClientFactory>,
+                Err(err) => {
+                    error!(err = %err, "invalid usage-tracker client gRPC config");
+                    Arc::new(super::grpc_client_pool::FailingClientFactory(err))
+                }
+            }
         });
         let pool = Arc::new(new_usage_tracker_client_pool(
             factory,
@@ -395,6 +417,7 @@ impl UsageTrackerClient {
         let client = Arc::new(UsageTrackerClient {
             cfg: cfg.clone(),
             partition_ring,
+            instance_ring,
             limits,
             users_close_to_limits_mtx: RwLock::new(UsersCloseToLimit {
                 users: Vec::new(),
@@ -465,6 +488,7 @@ impl UsageTrackerClient {
     }
 
     async fn starting(&self) -> Result<(), ServiceError> {
+        self.cfg.validate().map_err(ServiceError::failure)?;
         let mut max_retries = self.cfg.users_close_to_limit_cache_startup_retries;
         if max_retries <= 0 {
             max_retries = 1;
@@ -514,25 +538,41 @@ impl UsageTrackerClient {
         };
         let mut ticker = tokio::time::interval(self.cfg.users_close_to_limit_poll_interval);
         ticker.tick().await;
+        let mut pool_check = tokio::time::interval(POOL_CHECK_INTERVAL);
+        pool_check.tick().await;
         loop {
             tokio::select! {
                 _ = ctx.canceled() => break,
                 _ = ticker.tick() => {
                     self.update_users_close_to_limit_cache().await;
                 }
+                _ = pool_check.tick() => self.remove_stale_clients(),
             }
         }
-        batch_handle.abort();
+        self.batcher.stop();
+        self.sync_batcher.stop();
+        let _ = batch_handle.await;
         if let Some(h) = sync_handle {
-            h.abort();
+            let _ = h.await;
         }
         Ok(())
     }
 
     async fn stopping(&self) -> Result<(), ServiceError> {
-        self.batcher.stop();
         self.sync_batcher.stop();
+        self.batcher.stop_and_flush(self.as_flusher()).await;
         Ok(())
+    }
+
+    /// Drops pooled clients whose instance left the ring or moved to another address.
+    pub fn remove_stale_clients(&self) {
+        self.flusher
+            .pool
+            .remove_stale_clients(self.instance_ring.as_ref());
+    }
+
+    pub fn pool_len(&self) -> usize {
+        self.flusher.pool.len()
     }
 
     fn as_flusher(&self) -> Arc<ClientFlusher> {
@@ -578,13 +618,13 @@ impl UsageTrackerClient {
         }
         let start = Instant::now();
         let mut result = self.track_series_inner(user_id, series).await;
+        if result.is_err() && self.cfg.ignore_errors {
+            result = Ok(Vec::new());
+        }
         let status = if result.is_ok() { "OK" } else { "error" };
         self.track_series_duration
             .with_label_values(&[status])
             .observe(start.elapsed().as_secs_f64());
-        if self.cfg.ignore_errors {
-            result = Ok(Vec::new());
-        }
         result
     }
 
@@ -615,11 +655,23 @@ impl UsageTrackerClient {
     }
 
     pub async fn track_series_multi(&self, users: &[UserSeries]) -> Result<Vec<Vec<u64>>, String> {
-        let mut rejected = vec![Vec::new(); users.len()];
         if users.is_empty() {
-            return Ok(rejected);
+            return Ok(Vec::new());
         }
         let start = Instant::now();
+        let result = self.track_series_multi_inner(users).await;
+        let status = if result.is_ok() { "OK" } else { "error" };
+        self.track_series_duration
+            .with_label_values(&[status])
+            .observe(start.elapsed().as_secs_f64());
+        result
+    }
+
+    async fn track_series_multi_inner(
+        &self,
+        users: &[UserSeries],
+    ) -> Result<Vec<Vec<u64>>, String> {
+        let mut rejected = vec![Vec::new(); users.len()];
         let mut pending = Vec::new();
         let batch_ring = ActivePartitionBatchRing::new(self.partition_ring.partition_ring());
         for (i, user) in users.iter().enumerate() {
@@ -627,9 +679,11 @@ impl UsageTrackerClient {
                 continue;
             }
             let keys: Vec<u32> = user.series.iter().map(|h| *h as u32).collect();
-            let partitions = batch_ring
-                .get_keys_by_partition(None, &keys)
-                .map_err(|e| e.to_string())?;
+            let partitions = match batch_ring.get_keys_by_partition(None, &keys) {
+                Ok(partitions) => partitions,
+                Err(_) if self.cfg.ignore_errors => continue,
+                Err(e) => return Err(e.to_string()),
+            };
             let mut waits = Vec::new();
             for p in partitions {
                 let partition_series: Vec<u64> =
@@ -643,30 +697,24 @@ impl UsageTrackerClient {
             pending.push((i, waits));
         }
         for (i, waits) in pending {
+            let mut user_rejected = Vec::new();
+            let mut failed = false;
             for w in waits {
-                match w.await {
-                    Ok(Ok(mut r)) => rejected[i].append(&mut r),
-                    Ok(Err(e)) => {
-                        if self.cfg.ignore_errors {
-                            return Ok(vec![Vec::new(); users.len()]);
-                        }
-                        return Err(e);
+                let outcome = match w.await {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err("usage-tracker client is stopping".to_string()),
+                };
+                match outcome {
+                    Ok(mut r) => user_rejected.append(&mut r),
+                    Err(_) if self.cfg.ignore_errors => {
+                        failed = true;
+                        break;
                     }
-                    Err(_) => {
-                        if self.cfg.ignore_errors {
-                            return Ok(vec![Vec::new(); users.len()]);
-                        }
-                        return Err("usage-tracker client is stopping".to_string());
-                    }
+                    Err(e) => return Err(e),
                 }
             }
-        }
-        self.track_series_duration
-            .with_label_values(&["OK"])
-            .observe(start.elapsed().as_secs_f64());
-        if self.cfg.ignore_rejected_series {
-            for r in &mut rejected {
-                r.clear();
+            if !failed && !self.cfg.ignore_rejected_series {
+                rejected[i] = user_rejected;
             }
         }
         Ok(rejected)
@@ -692,12 +740,7 @@ impl UsageTrackerClient {
                     .track_series(p.partition_id, user_id.to_string(), partition_series);
             if needs_flush {
                 self.batch_tracking_flushed_on_size_threshold.inc();
-                let batcher = Arc::clone(&self.batcher);
-                let flusher = self.as_flusher();
-                let partition = p.partition_id;
-                tokio::spawn(async move {
-                    batcher.flush_partition(partition, flusher).await;
-                });
+                self.batcher.spawn_flush(p.partition_id, self.as_flusher());
             }
         }
         Ok(())
@@ -926,6 +969,7 @@ struct Batcher {
     delay: Duration,
     mtx: RwLock<Vec<Option<Arc<PartitionBatcher>>>>,
     stopping: Arc<AtomicBool>,
+    inflight: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl Batcher {
@@ -935,6 +979,29 @@ impl Batcher {
             delay,
             mtx: RwLock::new(vec![None; 64]),
             stopping: Arc::new(AtomicBool::new(false)),
+            inflight: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn spawn_flush(self: &Arc<Self>, partition: i32, flusher: Arc<ClientFlusher>) {
+        let batcher = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            batcher.flush_partition(partition, flusher).await;
+        });
+        let mut inflight = self.inflight.lock();
+        inflight.retain(|h| !h.is_finished());
+        inflight.push(handle);
+    }
+
+    async fn join_inflight(&self) {
+        loop {
+            let handles = std::mem::take(&mut *self.inflight.lock());
+            if handles.is_empty() {
+                return;
+            }
+            for handle in handles {
+                let _ = handle.await;
+            }
         }
     }
 
@@ -994,6 +1061,13 @@ impl Batcher {
     fn stop(&self) {
         self.stopping.store(true, Ordering::Release);
     }
+
+    async fn stop_and_flush(&self, flusher: Arc<ClientFlusher>) {
+        self.stop();
+        let batchers: Vec<_> = self.mtx.read().iter().flatten().cloned().collect();
+        futures::future::join_all(batchers.iter().map(|b| b.flush(Arc::clone(&flusher)))).await;
+        self.join_inflight().await;
+    }
 }
 
 struct PartitionBatcher {
@@ -1022,10 +1096,10 @@ impl PartitionBatcher {
     }
 
     fn track_series(&self, user_id: String, series: Vec<u64>) -> bool {
+        let mut st = self.mtx.lock();
         if self.stopping.load(Ordering::Acquire) {
             return false;
         }
-        let mut st = self.mtx.lock();
         let len = series.len();
         st.users.push(TrackSeriesBatchUser {
             user_id,

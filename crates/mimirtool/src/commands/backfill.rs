@@ -256,7 +256,7 @@ impl BackfillCommand {
             );
             match result {
                 Ok(()) => succeeded += 1,
-                Err(err) if crate::client::client_compat::is_conflict_error(&err) => {
+                Err(err) if err.is_conflict() => {
                     logger.with_prefix(
                         crate::log::Level::Warn,
                         &[("path", block.clone())],
@@ -270,7 +270,7 @@ impl BackfillCommand {
                         crate::log::Level::Error,
                         &[("path", block.clone())],
                         "failed uploading block",
-                        &[("err", err)],
+                        &[("err", err.to_string())],
                     );
                     failed += 1;
                 }

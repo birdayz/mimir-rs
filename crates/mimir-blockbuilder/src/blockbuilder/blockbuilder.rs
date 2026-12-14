@@ -3,6 +3,7 @@
 //! Ported from github.com/grafana/mimir/pkg/blockbuilder/blockbuilder.go
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -70,6 +71,11 @@ impl<C: crate::schedulerpb::SchedulerServiceClient + Clone> SchedulerClientTrait
     }
 }
 
+/// How long an in-flight job may consume nothing after a shutdown request before it is cancelled
+/// and failed. Upstream lets the job run unbounded; this bounds a job whose end offset is never
+/// reached.
+pub const DEFAULT_SHUTDOWN_NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
+
 pub struct BlockBuilder {
     pub cfg: Arc<BlockBuilderConfig>,
     pub limits: Arc<Overrides>,
@@ -81,6 +87,8 @@ pub struct BlockBuilder {
     pub tsdb_metrics: Arc<TSDBMetrics>,
     pub pusher_consumer_metrics: mimir_storage::ingest::PusherConsumerMetrics,
     pub service: Arc<dyn Service>,
+    shutdown_no_progress_timeout: Duration,
+    job_progress: Arc<AtomicU64>,
 }
 
 impl BlockBuilder {
@@ -104,6 +112,22 @@ impl BlockBuilder {
         limits: Arc<Overrides>,
         reg: Option<&Registry>,
         scheduler_client: Arc<dyn SchedulerClientTrait>,
+    ) -> Result<Arc<Self>, String> {
+        Self::new_with_shutdown_no_progress_timeout(
+            cfg,
+            limits,
+            reg,
+            scheduler_client,
+            DEFAULT_SHUTDOWN_NO_PROGRESS_TIMEOUT,
+        )
+    }
+
+    pub fn new_with_shutdown_no_progress_timeout(
+        cfg: BlockBuilderConfig,
+        limits: Arc<Overrides>,
+        reg: Option<&Registry>,
+        scheduler_client: Arc<dyn SchedulerClientTrait>,
+        shutdown_no_progress_timeout: Duration,
     ) -> Result<Arc<Self>, String> {
         let bucket_client =
             BucketClient::new_client(&cfg.blocks_storage.bucket, "block-builder", reg)
@@ -178,6 +202,8 @@ impl BlockBuilder {
                 tsdb_metrics,
                 pusher_consumer_metrics: mimir_storage::ingest::PusherConsumerMetrics::new(None),
                 service,
+                shutdown_no_progress_timeout,
+                job_progress: Arc::new(AtomicU64::new(0)),
             }
         });
         Ok(builder)
@@ -211,6 +237,7 @@ impl BlockBuilder {
         ctx: mimir_common::services::ServiceContext,
     ) -> Result<(), ServiceError> {
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (job_cancel_tx, job_cancel_rx) = tokio::sync::watch::channel(false);
         let idle_cancel_rx = service_cancellation_channel(&ctx);
         let scheduler_client = self.scheduler_client.clone();
         let run_ctx = cancel_rx.clone();
@@ -224,7 +251,15 @@ impl BlockBuilder {
             let job = self.scheduler_client.get_job(&idle_cancel_rx).await;
             match job {
                 Ok((key, spec)) => {
-                    if let Err(err) = self.consume_job_with_ctx(&key, &spec, &cancel_rx).await {
+                    let consume = self.consume_job_with_ctx(&key, &spec, &job_cancel_rx);
+                    tokio::pin!(consume);
+                    let consumed = tokio::select! {
+                        result = &mut consume => result,
+                        _ = self.cancel_job_without_progress_after_shutdown(&ctx, &job_cancel_tx) => {
+                            consume.await
+                        }
+                    };
+                    if let Err(err) = consumed {
                         error!(job_id = %key.id, epoch = key.epoch, %err, "failed to consume job");
                         if let Err(fail_err) = self.scheduler_client.fail_job(key.clone()).await {
                             error!(job_id = %key.id, epoch = key.epoch, %fail_err, "failed to fail job");
@@ -245,6 +280,28 @@ impl BlockBuilder {
                     continue;
                 }
             }
+        }
+    }
+
+    async fn cancel_job_without_progress_after_shutdown(
+        &self,
+        ctx: &mimir_common::services::ServiceContext,
+        job_cancel_tx: &tokio::sync::watch::Sender<bool>,
+    ) {
+        ctx.canceled().await;
+        let mut seen = self.job_progress.load(Ordering::Relaxed);
+        loop {
+            tokio::time::sleep(self.shutdown_no_progress_timeout).await;
+            let now = self.job_progress.load(Ordering::Relaxed);
+            if now == seen {
+                warn!(
+                    timeout = ?self.shutdown_no_progress_timeout,
+                    "job made no progress since shutdown was requested; cancelling it"
+                );
+                let _ = job_cancel_tx.send(true);
+                return;
+            }
+            seen = now;
         }
     }
 
@@ -383,6 +440,7 @@ impl BlockBuilder {
             let start_offset = range.range.start_offset;
             let end_offset = range.range.end_offset;
             let consumer_ctx = cancel_rx.clone();
+            let progress = self.job_progress.clone();
             let handle = tokio::spawn(async move {
                 let keepalive = tx.clone();
                 let consumer = ChannelConsumer { tx };
@@ -394,6 +452,7 @@ impl BlockBuilder {
                     end_offset,
                     consumer,
                     None,
+                    &progress,
                     &consumer_ctx,
                 )
                 .await;
@@ -476,6 +535,7 @@ impl BlockBuilder {
             end_offset,
             consumer,
             Some(Arc::clone(builder)),
+            &self.job_progress,
             ctx,
         )
         .await
@@ -573,6 +633,7 @@ async fn consume_range_with_client<C: RecordConsumer>(
     end_offset: i64,
     consumer: C,
     builder: Option<Arc<TsdbBuilder>>,
+    progress: &AtomicU64,
     ctx: &tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     let client = IngestKafkaClient::from_config(&cfg, None).map_err(|e| e.to_string())?;
@@ -611,6 +672,7 @@ async fn consume_range_with_client<C: RecordConsumer>(
         let was_empty = records.is_empty();
         if !was_empty {
             consumer.consume(records, ctx).await?;
+            progress.fetch_add(1, Ordering::Relaxed);
         }
         if reached_end {
             break;
@@ -902,22 +964,27 @@ mod tests {
         assert!(reached_end);
     }
 
-    fn test_builder(scheduler: Arc<dyn SchedulerClientTrait>) -> Arc<BlockBuilder> {
+    fn test_builder(
+        scheduler: Arc<dyn SchedulerClientTrait>,
+        kafka_addr: &str,
+        no_progress_timeout: Duration,
+    ) -> Arc<BlockBuilder> {
         let data_dir = tempfile::tempdir().unwrap();
         let bucket_dir = tempfile::tempdir().unwrap();
         let mut cfg = BlockBuilderConfig {
             data_dir: data_dir.path().to_string_lossy().into_owned(),
             ..Default::default()
         };
-        cfg.kafka.address = mimir_config::StringSliceCSV(vec!["127.0.0.1:9".into()]);
+        cfg.kafka.address = mimir_config::StringSliceCSV(vec![kafka_addr.into()]);
         cfg.blocks_storage.bucket.backend_cfg.backend = "filesystem".into();
         cfg.blocks_storage.bucket.backend_cfg.filesystem.dir =
             bucket_dir.path().to_string_lossy().into_owned();
-        BlockBuilder::new_with_scheduler_client(
+        BlockBuilder::new_with_shutdown_no_progress_timeout(
             cfg,
             Arc::new(Overrides::new(mimir_config::LimitsConfig::default())),
             None,
             scheduler,
+            no_progress_timeout,
         )
         .unwrap()
     }
@@ -926,6 +993,7 @@ mod tests {
     struct AssignedJobScheduler {
         job: Arc<parking_lot::Mutex<Option<(JobKey, JobSpec)>>>,
         assigned: Arc<tokio::sync::Notify>,
+        service_ctx: Arc<parking_lot::Mutex<Option<tokio::sync::watch::Receiver<bool>>>>,
         fail_calls: Arc<std::sync::atomic::AtomicUsize>,
         complete_calls: Arc<std::sync::atomic::AtomicUsize>,
     }
@@ -939,6 +1007,7 @@ mod tests {
             ctx: &tokio::sync::watch::Receiver<bool>,
         ) -> Result<(JobKey, JobSpec), String> {
             if let Some(job) = self.job.lock().take() {
+                *self.service_ctx.lock() = Some(ctx.clone());
                 self.assigned.notify_one();
                 return Ok(job);
             }
@@ -960,20 +1029,43 @@ mod tests {
         }
     }
 
-    async fn run_assigned_job_through_shutdown(spec: JobSpec) -> Arc<AssignedJobScheduler> {
+    fn blackhole_addr() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                std::mem::forget(stream.unwrap());
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn job_stalled_in_fetch_at_shutdown_is_failed_after_no_progress_timeout() {
         let scheduler = Arc::new(AssignedJobScheduler {
             job: Arc::new(parking_lot::Mutex::new(Some((
                 JobKey {
                     id: "job".into(),
                     epoch: 1,
                 },
-                spec,
+                JobSpec {
+                    topic: "ingest".into(),
+                    partition: 0,
+                    start_offset: 0,
+                    end_offset: 1,
+                    offset_ranges: Default::default(),
+                },
             )))),
             assigned: Arc::new(tokio::sync::Notify::new()),
+            service_ctx: Arc::new(parking_lot::Mutex::new(None)),
             fail_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             complete_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
-        let builder = test_builder(scheduler.clone());
+        let builder = test_builder(
+            scheduler.clone(),
+            &blackhole_addr(),
+            Duration::from_millis(500),
+        );
         let ctx = mimir_common::services::ServiceContext::background();
         mimir_common::services::start_and_await_running(ctx.clone(), builder.as_ref())
             .await
@@ -981,48 +1073,32 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), scheduler.assigned.notified())
             .await
             .unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            mimir_common::services::stop_and_await_terminated(ctx, builder.as_ref()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        scheduler
-    }
-
-    #[tokio::test]
-    async fn job_in_flight_at_shutdown_is_completed() {
-        let scheduler = run_assigned_job_through_shutdown(JobSpec {
-            topic: "ingest".into(),
-            partition: 0,
-            start_offset: 0,
-            end_offset: 0,
-            offset_ranges: Default::default(),
-        })
-        .await;
-        assert_eq!(scheduler.complete_calls.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(scheduler.fail_calls.load(Ordering::SeqCst), 0);
-    }
+        assert_eq!(scheduler.complete_calls.load(Ordering::SeqCst), 0);
 
-    #[tokio::test]
-    async fn failed_job_at_shutdown_is_failed() {
-        let mut offset_ranges = std::collections::HashMap::new();
-        offset_ranges.insert(
-            0,
-            crate::schedulerpb::OffsetRange {
-                start_offset: 0,
-                end_offset: 1,
-            },
-        );
-        let scheduler = run_assigned_job_through_shutdown(JobSpec {
-            topic: "ingest".into(),
-            partition: 0,
-            start_offset: 0,
-            end_offset: 0,
-            offset_ranges,
-        })
-        .await;
+        let stop = {
+            let builder = builder.clone();
+            tokio::spawn(async move {
+                mimir_common::services::stop_and_await_terminated(ctx, builder.as_ref()).await
+            })
+        };
+        let mut service_ctx = scheduler.service_ctx.lock().clone().unwrap();
+        assert!(!*service_ctx.borrow());
+        tokio::time::timeout(Duration::from_secs(5), service_ctx.wait_for(|canceled| *canceled))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!stop.is_finished(), "the in-flight job gets a grace period");
+        assert_eq!(scheduler.fail_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(scheduler.complete_calls.load(Ordering::SeqCst), 0);
+
+        tokio::time::timeout(Duration::from_secs(10), stop)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(scheduler.fail_calls.load(Ordering::SeqCst), 1);
         assert_eq!(scheduler.complete_calls.load(Ordering::SeqCst), 0);
     }
@@ -1082,7 +1158,11 @@ mod tests {
     #[tokio::test]
     async fn idle_job_is_cancelled_by_service_shutdown() {
         let scheduler = Arc::new(IdleScheduler::default());
-        let builder = test_builder(scheduler.clone());
+        let builder = test_builder(
+            scheduler.clone(),
+            "127.0.0.1:9",
+            DEFAULT_SHUTDOWN_NO_PROGRESS_TIMEOUT,
+        );
         let ctx = mimir_common::services::ServiceContext::background();
         mimir_common::services::start_and_await_running(ctx.clone(), builder.as_ref())
             .await

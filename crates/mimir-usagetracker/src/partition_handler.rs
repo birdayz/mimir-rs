@@ -2,6 +2,7 @@
 //!
 //! Ported from github.com/grafana/mimir/pkg/usagetracker/partition_handler.go
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -39,6 +40,14 @@ pub struct KafkaRecord {
     pub value: Vec<u8>,
 }
 
+/// Records decoded from one fetch plus the cursor the broker says to fetch next, which moves past
+/// batches that decode to no records (e.g. transaction control batches).
+#[derive(Debug, Clone, Default)]
+pub struct FetchBatch {
+    pub records: Vec<KafkaRecord>,
+    pub next_offset: i64,
+}
+
 /// Minimal Kafka surface needed by one partition handler. Tests provide an
 /// in-memory implementation.
 #[async_trait]
@@ -58,6 +67,24 @@ pub trait PartitionBroker: Send + Sync {
         max_records: usize,
         max_wait: Duration,
     ) -> Result<Vec<KafkaRecord>, String>;
+    async fn fetch_batch(
+        &self,
+        partition: i32,
+        offset: i64,
+        max_records: usize,
+        max_wait: Duration,
+    ) -> Result<FetchBatch, String> {
+        let records = self.fetch(partition, offset, max_records, max_wait).await?;
+        let next_offset = records.last().map_or(offset, |r| r.offset + 1);
+        Ok(FetchBatch {
+            records,
+            next_offset,
+        })
+    }
+    /// Log start offset of the events partition; brokers that never truncate keep the default.
+    async fn events_start_offset(&self, _partition: i32) -> Result<i64, String> {
+        Ok(0)
+    }
     async fn snapshots_end_offset(&self, partition: i32) -> Result<i64, String> {
         self.end_offset(partition).await
     }
@@ -257,9 +284,22 @@ impl PartitionBroker for KafkaPartitionBroker {
         &self,
         partition: i32,
         offset: i64,
-        _max_records: usize,
+        max_records: usize,
         max_wait: Duration,
     ) -> Result<Vec<KafkaRecord>, String> {
+        Ok(self
+            .fetch_batch(partition, offset, max_records, max_wait)
+            .await?
+            .records)
+    }
+
+    async fn fetch_batch(
+        &self,
+        partition: i32,
+        offset: i64,
+        _max_records: usize,
+        max_wait: Duration,
+    ) -> Result<FetchBatch, String> {
         let res = self
             .events_reader
             .inner()
@@ -273,7 +313,7 @@ impl PartitionBroker for KafkaPartitionBroker {
             )
             .await
             .map_err(|e| e.to_string())?;
-        Ok(res
+        let records = res
             .records
             .into_iter()
             .map(|r| KafkaRecord {
@@ -286,7 +326,19 @@ impl PartitionBroker for KafkaPartitionBroker {
                     .collect(),
                 value: r.value.to_vec(),
             })
-            .collect())
+            .collect();
+        Ok(FetchBatch {
+            records,
+            next_offset: res.next_fetch_offset,
+        })
+    }
+
+    async fn events_start_offset(&self, partition: i32) -> Result<i64, String> {
+        self.events_reader
+            .inner()
+            .fetch_partition_start_offset(&self.events_topic, partition)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn close(&self) {
@@ -306,12 +358,12 @@ pub struct PartitionHandler {
     bucket: Arc<BucketClient>,
     registry: Option<Arc<Registry>>,
 
-    snapshots_tx: tokio::sync::mpsc::Sender<SnapshotEvent>,
-    snapshots_rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<SnapshotEvent>>,
+    snapshots_tx: tokio::sync::mpsc::Sender<(i64, SnapshotEvent)>,
+    snapshots_rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<(i64, SnapshotEvent)>>,
+    pending_snapshot_offsets: Mutex<BTreeSet<i64>>,
     pending_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
 
     ignore_snapshot_events_until: AtomicI64,
-    last_published_event_offset: AtomicI64,
     loaded_last_snapshot_timestamp: Mutex<Option<SystemTime>>,
 
     snapshot_load_failed_at_startup: Gauge,
@@ -370,8 +422,8 @@ impl PartitionHandler {
             snapshots_tx,
             snapshots_rx: tokio::sync::Mutex::new(snapshot_rx),
             pending_rx: tokio::sync::Mutex::new(pending_rx),
+            pending_snapshot_offsets: Mutex::new(BTreeSet::new()),
             ignore_snapshot_events_until: AtomicI64::new(0),
-            last_published_event_offset: AtomicI64::new(0),
             loaded_last_snapshot_timestamp: Mutex::new(None),
             snapshot_load_failed_at_startup: metrics.snapshot_load_failed_at_startup,
             event_fetch_failures: metrics.event_fetch_failures,
@@ -457,10 +509,6 @@ impl PartitionHandler {
         *self.on_consume_event.lock() = Some(f);
     }
 
-    pub fn last_published_event_offset(&self) -> i64 {
-        self.last_published_event_offset.load(Ordering::Acquire)
-    }
-
     pub fn force_update_limits(&self) {
         self.force_update_limits.notify_one();
     }
@@ -484,12 +532,16 @@ impl PartitionHandler {
         }
         if let Err(err) = self.try_load_snapshot_and_events(ctx.clone()).await {
             self.snapshot_load_failed_at_startup.set(1.0);
-            if !err.contains("snapshot loading took longer than data range it covers") {
-                return Err(ServiceError::failure(format!(
-                    "unable to load events in reasonable amount of time, if this prevents startup multiple times, consider setting -usage-tracker.skip-snapshot-loading-at-startup=true temporarily: {err}"
-                )));
+            match err {
+                StartupLoadError::Failed(err) => {
+                    return Err(ServiceError::failure(format!(
+                        "unable to load events in reasonable amount of time, if this prevents startup multiple times, consider setting -usage-tracker.skip-snapshot-loading-at-startup=true temporarily: {err}"
+                    )));
+                }
+                StartupLoadError::TimedOut => {
+                    error!("snapshot and events loading timed out at startup, starting with partial state");
+                }
             }
-            error!(err = %err, "snapshot and events loading timed out at startup, starting with partial state");
         }
         self.store.update_limits();
         let lifecycler = self.lifecycler.lock().clone();
@@ -547,7 +599,7 @@ impl PartitionHandler {
             let offset = self.last_consumed_offset();
             let fetched = tokio::select! {
                 _ = ctx.canceled() => break,
-                res = self.broker.fetch(
+                res = self.broker.fetch_batch(
                     self.partition_id,
                     offset,
                     self.cfg.max_events_fetch_size as usize,
@@ -555,12 +607,14 @@ impl PartitionHandler {
                 ) => res,
             };
             let pause = match fetched {
-                Ok(records) => {
-                    let empty = records.is_empty();
-                    for r in records {
+                Ok(batch) => {
+                    let progressed = !batch.records.is_empty() || batch.next_offset > offset;
+                    for r in batch.records {
                         self.process_record(r).await;
                     }
-                    empty.then_some(Duration::from_millis(10))
+                    self.consume_offset
+                        .fetch_max(batch.next_offset, Ordering::AcqRel);
+                    (!progressed).then_some(Duration::from_millis(10))
                 }
                 Err(e) => {
                     self.event_fetch_failures.inc();
@@ -589,22 +643,18 @@ impl PartitionHandler {
         loop {
             tokio::select! {
                 _ = ctx.canceled() => break,
-                _ = batch_tick.tick() => self.flush_created_batch(&mut batch).await,
+                _ = batch_tick.tick() => self.flush_created_batch(&ctx, &mut batch).await,
                 event = rx.recv() => match event {
                     Some(data) => {
                         batch.push(data);
                         if batch.len() >= 64 {
-                            self.flush_created_batch(&mut batch).await;
+                            self.flush_created_batch(&ctx, &mut batch).await;
                         }
                     }
                     None => break,
                 },
             }
         }
-        while let Ok(data) = rx.try_recv() {
-            batch.push(data);
-        }
-        self.flush_created_batch(&mut batch).await;
     }
 
     async fn load_snapshots_from_events(self: Arc<Self>, ctx: ServiceContext) {
@@ -613,8 +663,12 @@ impl PartitionHandler {
             tokio::select! {
                 _ = ctx.canceled() => break,
                 event = rx.recv() => match event {
-                    Some(ev) => {
-                        let _ = self.load_snapshot_event(&ctx, ev).await;
+                    Some((offset, ev)) => {
+                        tokio::select! {
+                            _ = ctx.canceled() => break,
+                            _ = self.load_snapshot_event(&ctx, ev) => {}
+                        }
+                        self.pending_snapshot_offsets.lock().remove(&offset);
                     }
                     None => break,
                 },
@@ -647,28 +701,46 @@ impl PartitionHandler {
         self.consume_offset.load(Ordering::Acquire)
     }
 
-    async fn process_record(&self, record: KafkaRecord) {
-        self.process_record_inner(record, None).await;
+    /// Highest event offset known to be reflected in the store: everything up to the consume
+    /// cursor, except shard snapshots still queued for loading. Zero means no checkpoint.
+    fn applied_event_offset(&self) -> i64 {
+        let cursor = self.consume_offset.load(Ordering::Acquire);
+        let next_unapplied = self
+            .pending_snapshot_offsets
+            .lock()
+            .first()
+            .map_or(cursor, |pending| (*pending).min(cursor));
+        (next_unapplied - 1).max(0)
     }
 
-    async fn process_record_inner(&self, record: KafkaRecord, sync_ctx: Option<&ServiceContext>) {
+    async fn process_record(&self, record: KafkaRecord) {
+        if let Err(err) = self.process_record_inner(record, None).await {
+            debug!(err = %err, "failed to process event record");
+        }
+    }
+
+    async fn process_record_inner(
+        &self,
+        record: KafkaRecord,
+        sync_ctx: Option<&ServiceContext>,
+    ) -> Result<(), String> {
         let Some(event_type) = header(&record, EVENT_TYPE_RECORD_HEADER) else {
             self.consume_offset
                 .store(record.offset + 1, Ordering::Release);
-            return;
+            return Ok(());
         };
         if sync_ctx.is_none() {
             if let Some(instance) = header(&record, INSTANCE_RECORD_HEADER) {
                 if instance == self.instance_id {
                     self.consume_offset
                         .store(record.offset + 1, Ordering::Release);
-                    return;
+                    return Ok(());
                 }
             }
         }
         match event_type.as_str() {
             EVENT_TYPE_SERIES_CREATED => self.process_series_created_record(&record),
-            EVENT_TYPE_SNAPSHOT => self.process_snapshot_record(&record, sync_ctx).await,
+            EVENT_TYPE_SNAPSHOT => self.process_snapshot_record(&record, sync_ctx).await?,
             _ => {}
         }
         self.consume_offset
@@ -676,6 +748,7 @@ impl PartitionHandler {
         if let Some(cb) = self.on_consume_event.lock().as_ref() {
             cb(&event_type);
         }
+        Ok(())
     }
 
     fn process_series_created_record(&self, record: &KafkaRecord) {
@@ -696,16 +769,20 @@ impl PartitionHandler {
         );
     }
 
-    async fn process_snapshot_record(&self, record: &KafkaRecord, sync_ctx: Option<&ServiceContext>) {
+    async fn process_snapshot_record(
+        &self,
+        record: &KafkaRecord,
+        sync_ctx: Option<&ServiceContext>,
+    ) -> Result<(), String> {
         if record.offset <= self.ignore_snapshot_events_until.load(Ordering::Acquire) {
-            return;
+            return Ok(());
         }
         let mut ev = SnapshotEvent::default();
         if ev.merge(record.value.as_slice()).is_err() {
             self.snapshot_events_total_errors
                 .with_label_values(&["unmarshal_event"])
                 .inc();
-            return;
+            return Ok(());
         }
         let event_time = UNIX_EPOCH + Duration::from_millis(ev.timestamp.max(0) as u64);
         if SystemTime::now()
@@ -713,16 +790,22 @@ impl PartitionHandler {
             .unwrap_or_default()
             > self.cfg.idle_timeout
         {
-            return;
+            return Ok(());
         }
         match sync_ctx {
-            Some(ctx) => {
-                let _ = self.load_snapshot_event(ctx, ev).await;
-            }
+            Some(ctx) => self.load_snapshot_event(ctx, ev).await.map_err(|err| {
+                format!(
+                    "failed to load shard snapshot event at offset {}: {err}",
+                    record.offset
+                )
+            }),
             None => {
-                if self.snapshots_tx.try_send(ev).is_err() {
+                self.pending_snapshot_offsets.lock().insert(record.offset);
+                if self.snapshots_tx.try_send((record.offset, ev)).is_err() {
+                    self.pending_snapshot_offsets.lock().remove(&record.offset);
                     debug!(offset = record.offset, "dropping shard snapshot event, channel is full");
                 }
+                Ok(())
             }
         }
     }
@@ -739,7 +822,11 @@ impl PartitionHandler {
         let mut retries = 0i64;
         let mut last_err = String::new();
         while !ctx.is_canceled() && (cfg.max_retries <= 0 || retries < cfg.max_retries) {
-            match self.bucket.download(filename).await {
+            let downloaded = tokio::select! {
+                _ = ctx.canceled() => break,
+                res = self.bucket.download(filename) => res,
+            };
+            match downloaded {
                 Ok(bytes) => return Ok(bytes),
                 Err(e) => {
                     error!(filename, err = %e, retries, "failed to get snapshot file from bucket");
@@ -792,11 +879,11 @@ impl PartitionHandler {
         Ok(())
     }
 
-    async fn flush_created_batch(&self, batch: &mut Vec<Vec<u8>>) {
-        if batch.is_empty() {
-            return;
-        }
+    async fn flush_created_batch(&self, ctx: &ServiceContext, batch: &mut Vec<Vec<u8>>) {
         for data in batch.drain(..) {
+            if ctx.is_canceled() {
+                return;
+            }
             let headers = vec![
                 (
                     EVENT_TYPE_RECORD_HEADER.to_string(),
@@ -807,10 +894,12 @@ impl PartitionHandler {
                     self.instance_id.as_bytes().to_vec(),
                 ),
             ];
-            match self.broker.produce(self.partition_id, headers, data).await {
-                Ok(offset) => self
-                    .last_published_event_offset
-                    .store(offset, Ordering::Release),
+            let produced = tokio::select! {
+                _ = ctx.canceled() => return,
+                res = self.broker.produce(self.partition_id, headers, data) => res,
+            };
+            match produced {
+                Ok(_) => {}
                 Err(e) => {
                     self.series_created_events_publish_failures.inc();
                     error!(err = %e, "failed to publish series created event");
@@ -828,7 +917,7 @@ impl PartitionHandler {
         let mut file = SnapshotFile::default();
         let mut file_data_len = 0usize;
         let t0 = SystemTime::now();
-        let first_snapshot_event_offset = self.last_published_event_offset.load(Ordering::Acquire);
+        let first_snapshot_event_offset = self.applied_event_offset();
         let mut last_snapshot_event_offset = 0i64;
 
         for s in 0..self.store.num_shards() {
@@ -906,16 +995,19 @@ impl PartitionHandler {
         Ok((vec![filename], offset))
     }
 
-    async fn try_load_snapshot_and_events(&self, ctx: ServiceContext) -> Result<(), String> {
-        let timeout = self.snapshot_interval();
-        let started = std::time::Instant::now();
-        let result = self.load_snapshot_and_events(&ctx).await;
-        if started.elapsed() > timeout {
-            return Err(format!(
-                "snapshot loading took longer than data range it covers: {result:?}"
-            ));
+    async fn try_load_snapshot_and_events(
+        &self,
+        ctx: ServiceContext,
+    ) -> Result<(), StartupLoadError> {
+        match tokio::time::timeout(
+            self.snapshot_interval(),
+            self.load_snapshot_and_events(&ctx),
+        )
+        .await
+        {
+            Ok(result) => result.map_err(StartupLoadError::Failed),
+            Err(_) => Err(StartupLoadError::TimedOut),
         }
-        result
     }
 
     async fn load_snapshot_and_events(&self, ctx: &ServiceContext) -> Result<(), String> {
@@ -1026,30 +1118,54 @@ impl PartitionHandler {
             }
             self.consume_offset.store(start, Ordering::Release);
         } else {
-            self.consume_offset
-                .store(events_offset + 1, Ordering::Release);
-        }
-        let mut last = -1i64;
-        while last < last_expected_offset && !ctx.is_canceled() {
-            let records = self
+            let log_start = self
                 .broker
-                .fetch(
+                .events_start_offset(self.partition_id)
+                .await
+                .map_err(|e| format!("failed to find start offset for events topic: {e}"))?;
+            let start = (events_offset + 1).max(log_start);
+            if start >= events_end {
+                self.consume_offset.store(events_end, Ordering::Release);
+                return Ok(());
+            }
+            self.consume_offset.store(start, Ordering::Release);
+        }
+        loop {
+            let cursor = self.consume_offset.load(Ordering::Acquire);
+            if cursor >= events_end {
+                return Ok(());
+            }
+            if ctx.is_canceled() {
+                return Err("canceled while loading events".to_string());
+            }
+            let batch = self
+                .broker
+                .fetch_batch(
                     self.partition_id,
-                    self.consume_offset.load(Ordering::Acquire),
+                    cursor,
                     self.cfg.max_events_fetch_size as usize,
                     Duration::from_secs(1),
                 )
                 .await?;
-            if records.is_empty() {
-                break;
+            let progressed = !batch.records.is_empty() || batch.next_offset > cursor;
+            for r in batch.records {
+                self.process_record_inner(r, Some(ctx)).await?;
             }
-            for r in records {
-                last = r.offset;
-                self.process_record_inner(r, Some(ctx)).await;
+            self.consume_offset
+                .fetch_max(batch.next_offset, Ordering::AcqRel);
+            if !progressed {
+                tokio::select! {
+                    _ = ctx.canceled() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
             }
         }
-        Ok(())
     }
+}
+
+enum StartupLoadError {
+    TimedOut,
+    Failed(String),
 }
 
 fn header(record: &KafkaRecord, name: &str) -> Option<String> {

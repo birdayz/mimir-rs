@@ -6,7 +6,8 @@ use std::io::{Cursor, Read};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use ulid::Ulid;
 
-use crate::client::client::{check_response, path_escape, MimirClient};
+use crate::client::client::{path_escape, ClientError, MimirClient};
+use crate::client::client_compat::check_response_error;
 use crate::log::Logger;
 
 mod ulid_serde {
@@ -368,7 +369,7 @@ impl MimirClient {
         bucket: &dyn BucketReader,
         block_id: Ulid,
         sleep_time: std::time::Duration,
-    ) -> Result<(), String> {
+    ) -> Result<(), ClientError> {
         self.backfill_block_with_logger(bucket, block_id, sleep_time, &Logger::default())
     }
 
@@ -378,7 +379,7 @@ impl MimirClient {
         block_id: Ulid,
         sleep_time: std::time::Duration,
         logger: &Logger,
-    ) -> Result<(), String> {
+    ) -> Result<(), ClientError> {
         self.backfill_block_impl(
             bucket,
             block_id,
@@ -395,7 +396,7 @@ impl MimirClient {
         sleep_time: std::time::Duration,
         level: crate::log::Level,
         enabled: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), ClientError> {
         self.backfill_block_impl(bucket, block_id, sleep_time, level, enabled)
     }
 
@@ -406,7 +407,7 @@ impl MimirClient {
         sleep_time: std::time::Duration,
         level: crate::log::Level,
         enabled: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), ClientError> {
         let block_meta = get_block_meta(bucket, block_id)?;
         let logger = ClientLogger::new(level, enabled, block_id);
         let logger = &logger;
@@ -431,7 +432,7 @@ impl MimirClient {
                 &format!("{block_path}/start"),
                 Some(RequestBody::Bytes(payload)),
             )
-            .map_err(|err| format!("request to start block upload failed: {err}"))?;
+            .map_err(|err| err.wrap("request to start block upload failed"))?;
         consume_response(response)?;
 
         for file in &block_meta.thanos.files {
@@ -458,10 +459,10 @@ impl MimirClient {
                     break;
                 }
                 Err(err) => {
-                    if !err.contains("too many requests") {
-                        return Err(format!("request to finish block upload failed: {err}"));
+                    if !err.to_string().contains("too many requests") {
+                        return Err(err.wrap("request to finish block upload failed"));
                     }
-                    logger.warn("will sleep and try again", &[("err", err)]);
+                    logger.warn("will sleep and try again", &[("err", err.to_string())]);
                     std::thread::sleep(sleep_time);
                 }
             }
@@ -470,7 +471,7 @@ impl MimirClient {
         loop {
             let upload_result = self
                 .get_block_upload(&format!("{block_path}/check"))
-                .map_err(|err| format!("failed to check state of block upload: {err}"))?;
+                .map_err(|err| err.wrap("failed to check state of block upload"))?;
             logger.debug(
                 "checked block upload state",
                 &[("state", upload_result.state.clone())],
@@ -480,10 +481,10 @@ impl MimirClient {
                 return Ok(());
             }
             if upload_result.state == "failed" {
-                return Err(format!(
+                return Err(ClientError::new(format!(
                     "block is invalid: block validation failed: {}",
                     upload_result.error
-                ));
+                )));
             }
             std::thread::sleep(sleep_time);
         }
@@ -496,7 +497,7 @@ impl MimirClient {
         file: &BlockFile,
         endpoint: &str,
         logger: &ClientLogger,
-    ) -> Result<(), String> {
+    ) -> Result<(), ClientError> {
         let object_name = parent_join(&block_id.to_string(), &file.rel_path);
         let (reader, _) = bucket
             .open(&object_name)
@@ -515,14 +516,14 @@ impl MimirClient {
                 &upload_path,
                 Some(RequestBody::Stream(reader, file.size_bytes.max(0) as u64)),
             )
-            .map_err(|err| format!("request to upload file {object_name:?} failed: {err}"))?;
+            .map_err(|err| err.wrap(format!("request to upload file {object_name:?} failed")))?;
         consume_response(response)
     }
 
-    fn get_block_upload(&self, path: &str) -> Result<UploadResult, String> {
+    fn get_block_upload(&self, path: &str) -> Result<UploadResult, ClientError> {
         let response = self.do_backfill_request(reqwest::Method::GET, path, None)?;
         let body = response.text().map_err(|err| err.to_string())?;
-        serde_json::from_str(&body).map_err(|err| err.to_string())
+        Ok(serde_json::from_str(&body).map_err(|err| err.to_string())?)
     }
 
     fn do_backfill_request(
@@ -530,7 +531,7 @@ impl MimirClient {
         method: reqwest::Method,
         path: &str,
         body: Option<RequestBody>,
-    ) -> Result<reqwest::blocking::Response, String> {
+    ) -> Result<reqwest::blocking::Response, ClientError> {
         let url = self.build_url(path)?;
         let response = match body {
             None => self.request(method.clone(), path, None)?,
@@ -567,12 +568,14 @@ impl MimirClient {
         let status = response.status();
         if status.as_u16() == 413 || status.as_u16() == 422 {
             let body = response.text().unwrap_or_default();
-            return Err(format!("block is invalid: {method} {url}: {body}"));
+            return Err(ClientError::new(format!(
+                "block is invalid: {method} {url}: {body}"
+            )));
         }
         if !status.is_success() {
             let body = response.text().unwrap_or_default();
-            let err = check_response(status, &body).unwrap_err();
-            return Err(format!("{method} request to {url} failed: {err}"));
+            let err = check_response_error(status, &body).unwrap_err();
+            return Err(err.wrap(format!("{method} request to {url} failed")));
         }
         Ok(response)
     }
@@ -594,10 +597,10 @@ fn query_escape(bytes: &[u8]) -> String {
     result
 }
 
-fn consume_response(response: reqwest::blocking::Response) -> Result<(), String> {
+fn consume_response(response: reqwest::blocking::Response) -> Result<(), ClientError> {
     let status = response.status();
     let body = response.text().map_err(|err| err.to_string())?;
-    check_response(status, &body)
+    check_response_error(status, &body)
 }
 
 pub fn get_block_meta_from_json(meta_json: &str) -> Result<BlockMeta, String> {

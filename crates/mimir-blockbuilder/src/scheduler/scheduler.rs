@@ -45,16 +45,23 @@ pub enum ObservationState {
     Complete,
 }
 
-/// Resets the observation state if the transition is abandoned by an error or a dropped future.
+/// Restores the queue and partition states and resets the observation state if the transition is
+/// abandoned by an error or a dropped future.
 struct TransitionGuard<'a> {
     scheduler: &'a BlockBuilderScheduler,
+    saved_states: HashMap<i32, PartitionState>,
+    saved_jobs: Option<Arc<JobQueue<JobSpec>>>,
     armed: bool,
 }
 
 impl Drop for TransitionGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
+            let mut states = self.scheduler.partition_states.lock();
+            *states = std::mem::take(&mut self.saved_states);
+            *self.scheduler.jobs.lock() = self.saved_jobs.take();
             *self.scheduler.observation_state.lock() = ObservationState::Observing;
+            drop(states);
             self.scheduler.observation_notify.notify_waiters();
         }
     }
@@ -348,10 +355,10 @@ impl BlockBuilderScheduler {
         &self,
         ctx: &mimir_common::services::ServiceContext,
     ) -> Result<(), String> {
-        {
+        let mut guard = {
             // partition_states is held so no update_job is mid-write into observations when
             // the state flips; later update_job calls see Transitioning and never write.
-            let _states = self.partition_states.lock();
+            let states = self.partition_states.lock();
             let mut state = self.observation_state.lock();
             match *state {
                 ObservationState::Complete => return Ok(()),
@@ -360,10 +367,12 @@ impl BlockBuilderScheduler {
                 }
                 ObservationState::Observing => *state = ObservationState::Transitioning,
             }
-        }
-        let mut guard = TransitionGuard {
-            scheduler: self,
-            armed: true,
+            TransitionGuard {
+                scheduler: self,
+                saved_states: states.clone(),
+                saved_jobs: self.jobs.lock().clone(),
+                armed: true,
+            }
         };
         let policy: Arc<dyn JobCreationPolicy<JobSpec>> =
             if self.read_cfg().max_jobs_per_partition > 0 {

@@ -2519,6 +2519,10 @@ impl Distributor {
         middleware.discarded_samples_per_user_series_limit =
             self.metrics.discarded_samples_per_user_series_limit.clone();
         middleware.compartment_router = self.compartment_router.clone();
+        let (_cancel_guard, cancel) = crate::distributor_middleware::PushCancellation::new();
+        if let Some(tracker) = middleware.tracker.with_cancellation(cancel) {
+            middleware.tracker = tracker;
+        }
         let (req, error) = tokio::task::spawn_blocking(move || {
             let mut request = Request::new_parsed(req, 0);
             let decision = middleware.pretrack(&mut request)?;

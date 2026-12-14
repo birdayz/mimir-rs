@@ -123,11 +123,15 @@ pub(crate) fn usage_tracker_client_config(
     let section = cfg
         .effective_section_value_unmasked("distributor")
         .map_err(|e| anyhow!("{e}"))?;
-    match section.get("usage_tracker_client") {
-        Some(value) => serde_yaml::from_value(value.clone())
-            .map_err(|e| anyhow!("can't unmarshal distributor.usage_tracker_client config: {e}")),
-        None => Ok(mimir_usagetracker::usagetrackerclient::Config::default()),
-    }
+    let client_cfg: mimir_usagetracker::usagetrackerclient::Config =
+        match section.get("usage_tracker_client") {
+            Some(value) => serde_yaml::from_value(value.clone()).map_err(|e| {
+                anyhow!("can't unmarshal distributor.usage_tracker_client config: {e}")
+            })?,
+            None => mimir_usagetracker::usagetrackerclient::Config::default(),
+        };
+    client_cfg.validate().map_err(|e| anyhow!(e))?;
+    Ok(client_cfg)
 }
 
 struct DistributorRejectionObserver {
@@ -152,6 +156,7 @@ impl mimir_usagetracker::usagetrackerclient::UsageTrackerRejectionObserver
 pub(crate) struct UsageTrackerClientAdapter {
     client: Arc<mimir_usagetracker::usagetrackerclient::UsageTrackerClient>,
     handle: Option<tokio::runtime::Handle>,
+    cancel: mimir_distributor::distributor_middleware::PushCancellation,
 }
 
 impl UsageTrackerClientAdapter {
@@ -161,16 +166,26 @@ impl UsageTrackerClientAdapter {
         Self {
             client,
             handle: tokio::runtime::Handle::try_current().ok(),
+            cancel: Default::default(),
         }
     }
 
-    fn block_on<T>(&self, fut: impl std::future::Future<Output = T>) -> Result<T, String> {
+    fn block_on<T>(
+        &self,
+        fut: impl std::future::Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
         let handle = match &self.handle {
             Some(h) => h.clone(),
             None => tokio::runtime::Handle::try_current()
                 .map_err(|e| format!("usage-tracker client has no tokio runtime: {e}"))?,
         };
-        Ok(handle.block_on(fut))
+        let cancel = self.cancel.clone();
+        handle.block_on(async move {
+            tokio::select! {
+                result = fut => result,
+                _ = cancel.cancelled() => Err("context canceled".to_string()),
+            }
+        })
     }
 }
 
@@ -179,8 +194,19 @@ impl mimir_distributor::distributor_middleware::UsageTracker for UsageTrackerCli
         self.client.can_track_async(user_id)
     }
 
+    fn with_cancellation(
+        &self,
+        cancel: mimir_distributor::distributor_middleware::PushCancellation,
+    ) -> Option<Arc<dyn mimir_distributor::distributor_middleware::UsageTracker>> {
+        Some(Arc::new(Self {
+            client: Arc::clone(&self.client),
+            handle: self.handle.clone(),
+            cancel,
+        }))
+    }
+
     fn track_series(&self, user_id: &str, series: &[u64]) -> Result<Vec<u64>, String> {
-        self.block_on(self.client.track_series(user_id, series))?
+        self.block_on(self.client.track_series(user_id, series))
     }
 
     fn track_series_multi(
@@ -194,11 +220,11 @@ impl mimir_distributor::distributor_middleware::UsageTracker for UsageTrackerCli
                 series: u.series.clone(),
             })
             .collect();
-        self.block_on(self.client.track_series_multi(&converted))?
+        self.block_on(self.client.track_series_multi(&converted))
     }
 
     fn track_series_async(&self, user_id: &str, series: &[u64]) -> Result<(), String> {
-        self.block_on(self.client.track_series_async_batch(user_id, series))?
+        self.block_on(self.client.track_series_async_batch(user_id, series))
     }
 }
 
@@ -2960,6 +2986,46 @@ usage_tracker:
         assert_eq!(c.grpc.health_check_grace_period, Duration::from_secs(3));
     }
 
+    #[test]
+    fn usage_tracker_client_config_rejects_zero_intervals() {
+        for (key, flag) in [
+            ("batch_delay", "batch-delay"),
+            ("sync_batch_delay", "sync-batch-delay"),
+            (
+                "users_close_to_limit_poll_interval",
+                "users-close-to-limit-poll-interval",
+            ),
+        ] {
+            let yaml = format!("distributor:\n  usage_tracker_client:\n    {key}: 0s\n");
+            let err = usage_tracker_client_config(&cfg(&["-target=distributor"], &yaml))
+                .err()
+                .unwrap_or_else(|| panic!("{key} = 0s must be rejected"))
+                .to_string();
+            assert_eq!(
+                err,
+                format!("-distributor.usage-tracker-client.{flag} must be greater than 0")
+            );
+        }
+    }
+
+    #[test]
+    fn usage_tracker_client_config_fails_closed_on_unusable_grpc_tls() {
+        let yaml = "distributor:
+  usage_tracker_client:
+    grpc:
+      tls_enabled: true
+      tls_ca_path: /nonexistent/usage-tracker-ca.pem
+";
+        let err = usage_tracker_client_config(&cfg(&["-target=distributor"], yaml))
+            .err()
+            .expect("unreadable CA must fail the config")
+            .to_string();
+        assert!(
+            err.contains("invalid distributor.usage-tracker-client gRPC config"),
+            "{err}"
+        );
+    }
+
     // P1-1: -usage-tracker.enabled wires the client into the distributor, disabled leaves it off.
     #[tokio::test]
     async fn init_wires_usage_tracker_client_only_when_enabled() {
@@ -3069,8 +3135,20 @@ distributor:
             }],
             ..Default::default()
         };
-        let res = module.distributor.push_request("tenant-a", req).await;
-        assert!(res.is_err(), "usage-tracker failure must reject the push");
+        module
+            .distributor
+            .set_state(DistributorServiceState::Running);
+        let err = module
+            .distributor
+            .push_request("tenant-a", req)
+            .await
+            .expect_err("usage-tracker failure must reject the push");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("failed to enforce max series limit"),
+            "push must fail inside the usage-tracker call, got: {msg}"
+        );
+        assert!(!msg.contains("panicked"), "{msg}");
     }
 
 }

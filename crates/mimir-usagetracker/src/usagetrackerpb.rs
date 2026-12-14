@@ -7,7 +7,6 @@
 use mimir_common::compartments::parse_tenant_id_with_metadata;
 use mimir_common::tenant::TenantError;
 use tonic::codegen::http;
-use tonic::transport::Channel;
 
 pub const SERVICE_NAME: &str = "usagetrackerpb.UsageTracker";
 
@@ -117,10 +116,26 @@ pub mod usage_tracker_client {
         inner: tonic::client::Grpc<T>,
     }
 
-    impl UsageTrackerClient<Channel> {
-        pub fn new(channel: Channel) -> Self {
+    impl<T> UsageTrackerClient<T>
+    where
+        T: tonic::client::GrpcService<tonic::body::BoxBody>,
+        T::Error: Into<tonic::codegen::StdError>,
+        T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
+        <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
+    {
+        pub fn new(channel: T) -> Self {
             let inner = tonic::client::Grpc::new(channel);
             Self { inner }
+        }
+
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_decoding_message_size(limit);
+            self
+        }
+
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_encoding_message_size(limit);
+            self
         }
 
         pub async fn track_series_batch(
@@ -130,7 +145,10 @@ pub mod usage_tracker_client {
             self.inner
                 .ready()
                 .await
-                .map_err(|e| tonic::Status::unknown(format!("service was not ready: {}", e)))?;
+                .map_err(|e| {
+                    let e: tonic::codegen::StdError = e.into();
+                    tonic::Status::unknown(format!("service was not ready: {}", e))
+                })?;
             let codec = tonic::codec::ProstCodec::default();
             let path = http::uri::PathAndQuery::from_static(
                 "/usagetrackerpb.UsageTracker/TrackSeriesBatch",
@@ -146,7 +164,10 @@ pub mod usage_tracker_client {
             self.inner
                 .ready()
                 .await
-                .map_err(|e| tonic::Status::unknown(format!("service was not ready: {}", e)))?;
+                .map_err(|e| {
+                    let e: tonic::codegen::StdError = e.into();
+                    tonic::Status::unknown(format!("service was not ready: {}", e))
+                })?;
             let codec = tonic::codec::ProstCodec::default();
             let path = http::uri::PathAndQuery::from_static(
                 "/usagetrackerpb.UsageTracker/GetUsersCloseToLimit",

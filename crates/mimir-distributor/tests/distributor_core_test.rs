@@ -2439,6 +2439,79 @@ async fn test_validation_rejections_merge_into_soft_ingester_error() {
     assert!(err.to_string().contains("synthetic soft ingester failure"));
 }
 
+struct CancellableBlockingTracker {
+    cancel: Option<mimir_distributor::distributor_middleware::PushCancellation>,
+    started: Arc<std::sync::atomic::AtomicBool>,
+    observed_cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl UsageTracker for CancellableBlockingTracker {
+    fn can_track_async(&self, _user_id: &str) -> bool {
+        false
+    }
+
+    fn track_series(&self, _user_id: &str, _series: &[u64]) -> Result<Vec<u64>, String> {
+        self.started.store(true, Ordering::SeqCst);
+        let Some(cancel) = &self.cancel else {
+            return Err("cancellation was not wired into the tracker".to_string());
+        };
+        while !cancel.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.observed_cancel.store(true, Ordering::SeqCst);
+        Err("context canceled".to_string())
+    }
+
+    fn track_series_multi(&self, _users: &[UserSeries]) -> Result<Vec<Vec<u64>>, String> {
+        Ok(Vec::new())
+    }
+
+    fn track_series_async(&self, _user_id: &str, _series: &[u64]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn with_cancellation(
+        &self,
+        cancel: mimir_distributor::distributor_middleware::PushCancellation,
+    ) -> Option<Arc<dyn UsageTracker>> {
+        Some(Arc::new(Self {
+            cancel: Some(cancel),
+            started: Arc::clone(&self.started),
+            observed_cancel: Arc::clone(&self.observed_cancel),
+        }))
+    }
+}
+
+#[tokio::test]
+async fn test_dropped_push_cancels_blocking_usage_tracker_call() {
+    let mut prepared = prepare(PrepConfig::default());
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    prepared[0].distributor.usage_tracker = Some(Arc::new(CancellableBlockingTracker {
+        cancel: None,
+        started: Arc::clone(&started),
+        observed_cancel: Arc::clone(&observed_cancel),
+    }));
+    let req = make_write_request(20_000, 2, 0, false, false, "cancelled");
+
+    let pushed = tokio::time::timeout(
+        Duration::from_millis(200),
+        prepared[0].distributor.push_request("user", req),
+    )
+    .await;
+    assert!(pushed.is_err(), "push must still be blocked in the tracker");
+    assert!(started.load(Ordering::SeqCst));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !observed_cancel.load(Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "tracker call kept running after the push was dropped"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn test_active_series_limit_wraps_real_downstream_write() {
     let mut prepared = prepare(PrepConfig::default());

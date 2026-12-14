@@ -839,7 +839,7 @@ impl Copier {
             .map_err(|err| anyhow!("backfill task failed: {err}"))?;
             return match result {
                 Ok(()) => Ok(()),
-                Err(err) if crate::client::client_compat::is_conflict_error(&err) => {
+                Err(err) if err.is_conflict() => {
                     Err(anyhow!("block already exists"))
                 }
                 Err(err) => Err(anyhow!(err)),

@@ -12,6 +12,6 @@ pub use client::{
     DEFAULT_USERS_CLOSE_TO_LIMIT_POLL_INTERVAL,
 };
 pub use grpc_client_pool::{
-    new_usage_tracker_client_pool, ChannelClientFactory, FnClientFactory, GrpcClientPool,
-    UsageTrackerClientFactory, UsageTrackerRpcClient,
+    grpc_client_settings, new_usage_tracker_client_pool, ChannelClientFactory, FnClientFactory,
+    GrpcClientPool, UsageTrackerClientFactory, UsageTrackerRpcClient,
 };

@@ -14,10 +14,10 @@ use mimir_proto::ringpb::{
     PartitionState,
 };
 use mimir_ring::partition_ring::{
-    MultiPartitionInstanceRing, PartitionRing, StaticPartitionRingReader,
+    InstanceRingReader, MultiPartitionInstanceRing, PartitionRing, StaticPartitionRingReader,
 };
 use mimir_ring::ring::replication_strategy::DefaultReplicationStrategy;
-use mimir_ring::ring::{Ring, RingSettings};
+use mimir_ring::ring::{Ring, RingError, RingSettings};
 use mimir_usagetracker::usagetrackerclient::client::{
     Config, LimitsProvider, UsageTrackerClient, UsageTrackerRejectionObserver, UserSeries,
 };
@@ -214,6 +214,12 @@ fn instance_ring() -> Arc<Ring> {
 }
 
 fn partition_ring() -> (Arc<MultiPartitionInstanceRing>, Vec<PartitionDesc>) {
+    partition_ring_over(instance_ring())
+}
+
+fn partition_ring_over(
+    inst: Arc<dyn InstanceRingReader>,
+) -> (Arc<MultiPartitionInstanceRing>, Vec<PartitionDesc>) {
     let mut desc = PartitionRingDesc::default();
     desc.partitions.insert(
         1,
@@ -258,7 +264,6 @@ fn partition_ring() -> (Arc<MultiPartitionInstanceRing>, Vec<PartitionDesc>) {
     let mut partitions = ring.partitions();
     partitions.sort_by_key(|p| p.id);
     let reader = Arc::new(StaticPartitionRingReader::new(ring));
-    let inst = instance_ring();
     (
         Arc::new(MultiPartitionInstanceRing::new(
             reader,
@@ -829,4 +834,443 @@ fn test_usage_tracker_batcher_partitions_growth() {
     assert_eq!(initial_len * 2, c.batcher_len());
     c.grow_batchers(initial_len as i32 * 2);
     assert_eq!(initial_len * 4, c.batcher_len());
+}
+
+fn client_over(
+    cfg: Config,
+    mocks: HashMap<String, Arc<MockRpc>>,
+    partition_ring: Arc<MultiPartitionInstanceRing>,
+    instance_ring: Arc<dyn InstanceRingReader>,
+) -> Arc<UsageTrackerClient> {
+    let mut cfg = cfg;
+    let map = Arc::new(mocks);
+    cfg.client_factory = Some(Arc::new(FnClientFactory(move |instance: &InstanceDesc| {
+        map.get(&instance.id)
+            .map(|m| Arc::clone(m) as Arc<dyn UsageTrackerRpcClient>)
+            .ok_or_else(|| format!("usage-tracker with ID {} not found", instance.id))
+    })) as Arc<dyn UsageTrackerClientFactory>);
+    UsageTrackerClient::new(
+        "test",
+        cfg,
+        partition_ring,
+        instance_ring,
+        Arc::new(MockLimits::default()),
+        None,
+        Arc::new(RejectionObserver::default()),
+    )
+}
+
+fn empty_partition_ring() -> Arc<MultiPartitionInstanceRing> {
+    let ring = PartitionRing::new(PartitionRingDesc::default()).unwrap();
+    Arc::new(MultiPartitionInstanceRing::new(
+        Arc::new(StaticPartitionRingReader::new(ring)),
+        instance_ring(),
+        Duration::from_secs(60),
+    ))
+}
+
+fn failing_partition_mocks(
+    failing_partition_zone_b: &str,
+    failing_partition_zone_a: &str,
+    other_partition_zone_b: &str,
+    rejected_user: &str,
+    rejected_hashes: Vec<u64>,
+    rejected_partition: i32,
+) -> HashMap<String, Arc<MockRpc>> {
+    let mut mocks = all_mocks(success);
+    mocks.insert(
+        failing_partition_zone_b.to_string(),
+        Arc::new(MockRpc::new(failing)),
+    );
+    mocks.insert(
+        failing_partition_zone_a.to_string(),
+        Arc::new(MockRpc::new(failing)),
+    );
+    mocks.insert(
+        other_partition_zone_b.to_string(),
+        Arc::new(MockRpc::new(rejected(
+            rejected_partition,
+            rejected_user,
+            rejected_hashes,
+        ))),
+    );
+    mocks
+}
+
+fn multi_users(partitions: &[PartitionDesc]) -> (Vec<UserSeries>, Vec<u64>, Vec<u64>) {
+    let s1 = series_for(partitions, 0, &[0, 1]);
+    let s2 = series_for(partitions, 1, &[0, 1]);
+    let users = vec![
+        UserSeries {
+            user_id: "user-1".to_string(),
+            series: s1.clone(),
+        },
+        UserSeries {
+            user_id: "user-2".to_string(),
+            series: s2.clone(),
+        },
+    ];
+    (users, s1, s2)
+}
+
+// ignore_errors applies only to failed operations; a healthy tracker's rejections are kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_ignore_errors_keeps_successful_rejections() {
+    let (_, partitions) = partition_ring();
+    let s1 = series_for(&partitions, 0, &[0, 1, 2]);
+    let mut mocks = all_mocks(success);
+    mocks.insert(
+        "usage-tracker-zone-b-1".to_string(),
+        Arc::new(MockRpc::new(rejected(1, "user-1", vec![s1[1]]))),
+    );
+    let mut cfg = test_config();
+    cfg.prefer_availability_zone = "zone-b".to_string();
+    cfg.ignore_errors = true;
+    cfg.sync_batch_delay = Duration::from_millis(20);
+    let c = make_client(
+        cfg,
+        mocks,
+        Arc::new(MockLimits::default()),
+        Arc::new(RejectionObserver::default()),
+    );
+    c.start_and_await_running().await.unwrap();
+    assert_eq!(vec![s1[1]], c.track_series("user-1", &s1).await.unwrap());
+    let users = vec![UserSeries {
+        user_id: "user-1".to_string(),
+        series: s1.clone(),
+    }];
+    assert_eq!(
+        vec![vec![s1[1]]],
+        c.track_series_multi(&users).await.unwrap()
+    );
+    c.stop_and_await_terminated().await;
+}
+
+// ignore_rejected_series drops rejections of healthy trackers but never hides failures.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_ignore_rejected_series_does_not_ignore_errors() {
+    let (_, partitions) = partition_ring();
+    let s1 = series_for(&partitions, 0, &[0, 1, 2]);
+    let (users, _, _) = multi_users(&partitions);
+    let mut cfg = test_config();
+    cfg.prefer_availability_zone = "zone-b".to_string();
+    cfg.ignore_rejected_series = true;
+    cfg.sync_batch_delay = Duration::from_millis(20);
+    let c = make_client(
+        cfg,
+        all_mocks(failing),
+        Arc::new(MockLimits::default()),
+        Arc::new(RejectionObserver::default()),
+    );
+    c.start_and_await_running().await.unwrap();
+    assert!(c.track_series("user-1", &s1).await.is_err());
+    assert!(c.track_series_multi(&users).await.is_err());
+    c.stop_and_await_terminated().await;
+}
+
+// Go waitSeriesSyncBatched: a failed entry yields no rejections while the other entries keep
+// theirs, and ignore_rejected_series applies to the successful ones only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_track_series_multi_ignore_errors_is_per_entry() {
+    let (_, partitions) = partition_ring();
+    let (users, _, s2) = multi_users(&partitions);
+    for (ignore_errors, ignore_rejected) in [(true, false), (false, false), (true, true)] {
+        let mocks = failing_partition_mocks(
+            "usage-tracker-zone-b-1",
+            "usage-tracker-zone-a-1",
+            "usage-tracker-zone-b-2",
+            "user-2",
+            s2.clone(),
+            2,
+        );
+        let mut cfg = test_config();
+        cfg.prefer_availability_zone = "zone-b".to_string();
+        cfg.ignore_errors = ignore_errors;
+        cfg.ignore_rejected_series = ignore_rejected;
+        cfg.sync_batch_delay = Duration::from_millis(20);
+        let c = make_client(
+            cfg,
+            mocks,
+            Arc::new(MockLimits::default()),
+            Arc::new(RejectionObserver::default()),
+        );
+        c.start_and_await_running().await.unwrap();
+        let got = c.track_series_multi(&users).await;
+        match (ignore_errors, ignore_rejected) {
+            (true, false) => {
+                let got = got.unwrap();
+                assert!(got[0].is_empty());
+                let mut r = got[1].clone();
+                r.sort();
+                let mut want = s2.clone();
+                want.sort();
+                assert_eq!(want, r);
+            }
+            (false, _) => assert!(got.is_err()),
+            (true, true) => assert_eq!(vec![Vec::<u64>::new(); 2], got.unwrap()),
+        }
+        c.stop_and_await_terminated().await;
+    }
+}
+
+// A ring lookup failure is an error like any other: ignore_errors applies to both entry points.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_ignore_errors_covers_ring_lookup_failures() {
+    let (_, partitions) = partition_ring();
+    let (users, _, _) = multi_users(&partitions);
+    let s1 = series_for(&partitions, 0, &[0, 1]);
+    for ignore_errors in [true, false] {
+        let mut cfg = test_config();
+        cfg.ignore_errors = ignore_errors;
+        cfg.users_close_to_limit_cache_startup_retries = 1;
+        let c = client_over(
+            cfg,
+            all_mocks(success),
+            empty_partition_ring(),
+            instance_ring(),
+        );
+        c.start_and_await_running().await.unwrap();
+        let single = c.track_series("user-1", &s1).await;
+        let multi = c.track_series_multi(&users).await;
+        if ignore_errors {
+            assert!(single.unwrap().is_empty());
+            assert_eq!(vec![Vec::<u64>::new(); 2], multi.unwrap());
+        } else {
+            assert!(single.is_err());
+            assert!(multi.is_err());
+        }
+        c.stop_and_await_terminated().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_config_rejects_zero_batch_intervals() {
+    type Setter = fn(&mut Config);
+    let cases: [(&str, Setter); 3] = [
+        ("batch-delay", |c| c.batch_delay = Duration::ZERO),
+        ("sync-batch-delay", |c| c.sync_batch_delay = Duration::ZERO),
+        ("users-close-to-limit-poll-interval", |c| {
+            c.users_close_to_limit_poll_interval = Duration::ZERO
+        }),
+    ];
+    assert!(Config::default().validate().is_ok());
+    for (flag, set) in cases {
+        let mut cfg = test_config();
+        set(&mut cfg);
+        assert_eq!(
+            Err(format!(
+                "-distributor.usage-tracker-client.{flag} must be greater than 0"
+            )),
+            cfg.validate()
+        );
+        let c = make_client(
+            cfg,
+            all_mocks(success),
+            Arc::new(MockLimits::default()),
+            Arc::new(RejectionObserver::default()),
+        );
+        let err = c.start_and_await_running().await.unwrap_err();
+        assert!(err.contains(flag), "{err}");
+    }
+}
+
+// Graceful stop sends the async batches that were accepted but not yet flushed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_stop_flushes_pending_async_batches() {
+    let mocks = all_mocks(success);
+    let mut cfg = test_config();
+    cfg.prefer_availability_zone = "zone-b".to_string();
+    cfg.batch_delay = Duration::from_secs(3600);
+    let c = make_client(
+        cfg,
+        mocks.clone(),
+        Arc::new(MockLimits::default()),
+        Arc::new(RejectionObserver::default()),
+    );
+    c.start_and_await_running().await.unwrap();
+    let (_, partitions) = partition_ring();
+    let s1 = series_for(&partitions, 0, &[0, 1, 2]);
+    let s2 = series_for(&partitions, 1, &[0, 1]);
+    c.track_series_async_batch("user-1", &s1).await.unwrap();
+    c.track_series_async_batch("user-2", &s2).await.unwrap();
+    assert_eq!(0, mocks["usage-tracker-zone-b-1"].count());
+    assert_eq!(0, mocks["usage-tracker-zone-b-2"].count());
+    c.stop_and_await_terminated().await;
+    let req = &mocks["usage-tracker-zone-b-1"].calls();
+    assert_eq!(1, req.len());
+    assert_eq!(s1, request_series(&req[0]));
+    let req = &mocks["usage-tracker-zone-b-2"].calls();
+    assert_eq!(1, req.len());
+    assert_eq!(s2, request_series(&req[0]));
+    c.track_series_async_batch("user-3", &s1).await.unwrap();
+    c.test_flush_async().await;
+    assert_eq!(1, mocks["usage-tracker-zone-b-1"].count());
+}
+
+struct GatedRpc {
+    gate: Arc<tokio::sync::Semaphore>,
+    started: Arc<AtomicUsize>,
+    completed: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl UsageTrackerRpcClient for GatedRpc {
+    async fn track_series_batch(
+        &self,
+        _request: TrackSeriesBatchRequest,
+        _timeout: Duration,
+    ) -> Result<TrackSeriesBatchResponse, String> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        let _permit = self.gate.acquire().await.unwrap();
+        self.completed.fetch_add(1, Ordering::SeqCst);
+        Ok(TrackSeriesBatchResponse::default())
+    }
+    async fn get_users_close_to_limit(
+        &self,
+        request: GetUsersCloseToLimitRequest,
+        _timeout: Duration,
+    ) -> Result<GetUsersCloseToLimitResponse, String> {
+        Ok(GetUsersCloseToLimitResponse {
+            sorted_user_ids: vec![],
+            partition: request.partition,
+        })
+    }
+    fn remote_address(&self) -> String {
+        "gated".to_string()
+    }
+}
+
+// Stop joins flushes already in flight (size-threshold flushes run detached from the ticker).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_stop_waits_for_in_flight_async_flushes() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let started = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let rpc = Arc::new(GatedRpc {
+        gate: Arc::clone(&gate),
+        started: Arc::clone(&started),
+        completed: Arc::clone(&completed),
+    });
+    let mut cfg = test_config();
+    cfg.batch_delay = Duration::from_secs(3600);
+    cfg.max_batch_series = 3;
+    cfg.client_factory = Some(Arc::new(FnClientFactory(move |_: &InstanceDesc| {
+        Ok(Arc::clone(&rpc) as Arc<dyn UsageTrackerRpcClient>)
+    })) as Arc<dyn UsageTrackerClientFactory>);
+    let (pr, partitions) = partition_ring();
+    let c = UsageTrackerClient::new(
+        "test",
+        cfg,
+        pr,
+        instance_ring(),
+        Arc::new(MockLimits::default()),
+        None,
+        Arc::new(RejectionObserver::default()),
+    );
+    c.start_and_await_running().await.unwrap();
+    let s1 = series_for(&partitions, 0, &[0, 1, 2]);
+    c.track_series_async_batch("user-1", &s1).await.unwrap();
+    for _ in 0..1000 {
+        if started.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(1, started.load(Ordering::SeqCst));
+    let stopper = Arc::clone(&c);
+    let stop = tokio::spawn(async move { stopper.stop_and_await_terminated().await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!stop.is_finished(), "stop returned with a flush in flight");
+    assert_eq!(0, completed.load(Ordering::SeqCst));
+    gate.add_permits(8);
+    stop.await.unwrap();
+    assert_eq!(1, completed.load(Ordering::SeqCst));
+}
+
+struct MutableInstances(Mutex<HashMap<String, InstanceDesc>>);
+
+impl InstanceRingReader for MutableInstances {
+    fn get_instance(&self, id: &str) -> Result<InstanceDesc, RingError> {
+        self.0
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or(RingError::InstanceNotFound)
+    }
+    fn instances_count(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+}
+
+// dskit ring/client.Pool keys clients by address: an instance that moves keeps its ID but must
+// be dialled at the new address, and the old address is reconciled away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_client_pool_follows_instance_address_changes() {
+    let ring = instance_ring();
+    let instances = Arc::new(MutableInstances(Mutex::new(
+        [
+            "usage-tracker-zone-a-1",
+            "usage-tracker-zone-a-2",
+            "usage-tracker-zone-b-1",
+            "usage-tracker-zone-b-2",
+        ]
+        .into_iter()
+        .map(|id| (id.to_string(), ring.get_instance(id).unwrap()))
+        .collect(),
+    )));
+    let (pr, partitions) = partition_ring_over(instances.clone());
+    let by_addr: HashMap<String, Arc<MockRpc>> = ["1.1.1.1", "2.2.2.2", "3.3.3.3", "4.4.4.4", "9.9.9.9"]
+        .into_iter()
+        .map(|addr| (addr.to_string(), Arc::new(MockRpc::new(success))))
+        .collect();
+    let dials = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut cfg = test_config();
+    cfg.prefer_availability_zone = "zone-b".to_string();
+    cfg.sync_batch_delay = Duration::from_millis(20);
+    let factory_map = by_addr.clone();
+    let factory_dials = Arc::clone(&dials);
+    cfg.client_factory = Some(Arc::new(FnClientFactory(move |instance: &InstanceDesc| {
+        factory_dials.lock().unwrap().push(instance.addr.clone());
+        Ok(Arc::clone(&factory_map[&instance.addr]) as Arc<dyn UsageTrackerRpcClient>)
+    })) as Arc<dyn UsageTrackerClientFactory>);
+    let c = UsageTrackerClient::new(
+        "test",
+        cfg,
+        pr,
+        instances.clone(),
+        Arc::new(MockLimits::default()),
+        None,
+        Arc::new(RejectionObserver::default()),
+    );
+    c.start_and_await_running().await.unwrap();
+    let s1 = series_for(&partitions, 0, &[0, 1, 2]);
+    c.track_series("user-1", &s1).await.unwrap();
+    assert_eq!(1, by_addr["3.3.3.3"].count());
+
+    instances
+        .0
+        .lock()
+        .unwrap()
+        .get_mut("usage-tracker-zone-b-1")
+        .unwrap()
+        .addr = "9.9.9.9".to_string();
+    c.track_series("user-1", &s1).await.unwrap();
+    assert_eq!(1, by_addr["3.3.3.3"].count());
+    assert_eq!(1, by_addr["9.9.9.9"].count());
+    assert_eq!(
+        1,
+        dials.lock().unwrap().iter().filter(|a| *a == "9.9.9.9").count()
+    );
+
+    let before = c.pool_len();
+    c.remove_stale_clients();
+    assert_eq!(before - 1, c.pool_len());
+    c.track_series("user-1", &s1).await.unwrap();
+    assert_eq!(2, by_addr["9.9.9.9"].count());
+    assert_eq!(
+        1,
+        dials.lock().unwrap().iter().filter(|a| *a == "9.9.9.9").count()
+    );
+    c.stop_and_await_terminated().await;
 }

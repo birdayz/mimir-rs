@@ -133,6 +133,10 @@ impl ClientError {
         }
     }
 
+    pub(crate) fn conflict() -> Self {
+        Self::sentinel(ClientErrorKind::Conflict, ERR_CONFLICT)
+    }
+
     fn sentinel(kind: ClientErrorKind, message: &str) -> Self {
         Self {
             message: message.to_string(),

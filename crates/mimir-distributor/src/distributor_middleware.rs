@@ -311,6 +311,42 @@ pub trait UsageTracker: Send + Sync {
     fn track_series(&self, user_id: &str, series: &[u64]) -> Result<Vec<u64>, String>;
     fn track_series_multi(&self, users: &[UserSeries]) -> Result<Vec<Vec<u64>>, String>;
     fn track_series_async(&self, user_id: &str, series: &[u64]) -> Result<(), String>;
+
+    /// Returns a tracker whose blocking calls give up once `cancel` fires, or `None` when the
+    /// implementation never blocks on remote work.
+    fn with_cancellation(&self, _cancel: PushCancellation) -> Option<Arc<dyn UsageTracker>> {
+        None
+    }
+}
+
+/// Fires when the owning [`PushCancellationGuard`] is dropped, i.e. when the push future that
+/// owns it is dropped.
+#[derive(Clone, Default)]
+pub struct PushCancellation {
+    rx: Option<tokio::sync::watch::Receiver<()>>,
+}
+
+pub struct PushCancellationGuard {
+    _tx: tokio::sync::watch::Sender<()>,
+}
+
+impl PushCancellation {
+    pub fn new() -> (PushCancellationGuard, Self) {
+        let (tx, rx) = tokio::sync::watch::channel(());
+        (PushCancellationGuard { _tx: tx }, Self { rx: Some(rx) })
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.rx.as_ref().is_some_and(|rx| rx.has_changed().is_err())
+    }
+
+    pub async fn cancelled(&self) {
+        let Some(rx) = &self.rx else {
+            return std::future::pending().await;
+        };
+        let mut rx = rx.clone();
+        while rx.changed().await.is_ok() {}
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
