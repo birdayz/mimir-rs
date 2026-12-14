@@ -39,7 +39,9 @@ use crate::chunks_block::{BlockChunksError, BlockChunksReader, BlockChunksWriter
 use crate::head::{Head, HeadAppender, HeadError, HeadOptions, DEFAULT_SAMPLES_PER_CHUNK};
 use crate::index::{IndexError, IndexReader, IndexWriter, INDEX_FILENAME};
 use crate::postings::PostingsIter;
-use crate::symbols_batch::{SymbolFlushers, SymbolsBatchError, SymbolsBatcher, SymbolsIterator};
+use crate::symbols_batch::{
+    merge_symbol_files, SymbolFlushers, SymbolsBatchError, SymbolsBatcher, SymbolsIterator,
+};
 use crate::labels::Labels;
 use crate::tombstones::{write_tombstones_file, Interval, MemTombstones, TombstoneError};
 
@@ -134,6 +136,11 @@ pub enum CompactError {
     Head(#[from] HeadError),
     #[error("compaction cancelled")]
     Cancelled,
+    #[error("{message}")]
+    Aggregate {
+        primary: Box<CompactError>,
+        message: String,
+    },
 }
 
 /// Decoded sample value used during block compaction and sample-level querying.
@@ -2878,8 +2885,103 @@ type SeriesChunkList = Vec<(ChunkMeta, Arc<[Interval]>)>;
 
 const IN_MEMORY_SYMBOLS_LIMIT: usize = 1_000_000;
 
+const MAX_OPEN_SHARD_WRITERS: usize = 32;
+const MAX_SYMBOL_MERGE_FAN_IN: usize = 64;
+
+#[derive(Clone, Copy)]
+struct SplitLimits {
+    max_open_shards: usize,
+    symbols_in_memory: usize,
+    symbol_merge_fan_in: usize,
+}
+
+impl SplitLimits {
+    const DEFAULT: Self = Self {
+        max_open_shards: MAX_OPEN_SHARD_WRITERS,
+        symbols_in_memory: IN_MEMORY_SYMBOLS_LIMIT,
+        symbol_merge_fan_in: MAX_SYMBOL_MERGE_FAN_IN,
+    };
+}
+
+#[cfg(test)]
+mod probe {
+    use super::SeriesChunkList;
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIVE_CHUNK_BYTES: Cell<usize> = const { Cell::new(0) };
+        static PEAK_CHUNK_BYTES: Cell<usize> = const { Cell::new(0) };
+        static TOTAL_CHUNK_BYTES: Cell<usize> = const { Cell::new(0) };
+        static OPEN_SHARDS: Cell<usize> = const { Cell::new(0) };
+        static PEAK_OPEN_SHARDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) struct Snapshot {
+        pub peak_chunk_bytes: usize,
+        pub total_chunk_bytes: usize,
+        pub peak_open_shards: usize,
+    }
+
+    pub(super) fn reset() {
+        for c in [&LIVE_CHUNK_BYTES, &PEAK_CHUNK_BYTES, &TOTAL_CHUNK_BYTES, &OPEN_SHARDS, &PEAK_OPEN_SHARDS] {
+            c.with(|v| v.set(0));
+        }
+    }
+
+    pub(super) fn snapshot() -> Snapshot {
+        Snapshot {
+            peak_chunk_bytes: PEAK_CHUNK_BYTES.with(Cell::get),
+            total_chunk_bytes: TOTAL_CHUNK_BYTES.with(Cell::get),
+            peak_open_shards: PEAK_OPEN_SHARDS.with(Cell::get),
+        }
+    }
+
+    pub(super) fn chunk_loaded(n: usize) {
+        let live = LIVE_CHUNK_BYTES.with(|v| {
+            v.set(v.get() + n);
+            v.get()
+        });
+        PEAK_CHUNK_BYTES.with(|p| p.set(p.get().max(live)));
+        TOTAL_CHUNK_BYTES.with(|t| t.set(t.get() + n));
+    }
+
+    pub(super) fn shard_opened() {
+        let open = OPEN_SHARDS.with(|v| {
+            v.set(v.get() + 1);
+            v.get()
+        });
+        PEAK_OPEN_SHARDS.with(|p| p.set(p.get().max(open)));
+    }
+
+    pub(super) fn shard_closed() {
+        OPEN_SHARDS.with(|v| v.set(v.get().saturating_sub(1)));
+    }
+
+    pub(super) struct ReleaseOnDrop(usize);
+
+    impl ReleaseOnDrop {
+        pub(super) fn new(chunks: &SeriesChunkList) -> Self {
+            Self(
+                chunks
+                    .iter()
+                    .map(|(cm, _)| cm.chunk.as_ref().map_or(0, |c| c.as_bytes().len()))
+                    .sum(),
+            )
+        }
+    }
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            LIVE_CHUNK_BYTES.with(|v| v.set(v.get().saturating_sub(self.0)));
+        }
+    }
+}
+
 fn symbols_batch_err(e: SymbolsBatchError) -> CompactError {
-    CompactError::Io(io::Error::other(e.to_string()))
+    match e {
+        SymbolsBatchError::Io(e) => CompactError::Io(e),
+        other => CompactError::Io(io::Error::other(other.to_string())),
+    }
 }
 
 struct LiveSeries {
@@ -2982,33 +3084,48 @@ impl<'a> MergedSeries<'a> {
         Ok(Self { cursors, heap })
     }
 
-    fn next_series(&mut self) -> Result<Option<(Labels, SeriesChunkList)>, CompactError> {
-        let Some(Reverse((labels, first))) = self.heap.pop() else {
-            return Ok(None);
-        };
-        let mut members = vec![first];
-        while self
-            .heap
-            .peek()
-            .is_some_and(|Reverse((l, _))| *l == labels)
-        {
-            if let Some(Reverse((_, bi))) = self.heap.pop() {
-                members.push(bi);
+    fn next_series(
+        &mut self,
+        owns: &dyn Fn(&Labels) -> bool,
+    ) -> Result<Option<(Labels, SeriesChunkList)>, CompactError> {
+        loop {
+            let Some(Reverse((labels, first))) = self.heap.pop() else {
+                return Ok(None);
+            };
+            let mut members = vec![first];
+            while self
+                .heap
+                .peek()
+                .is_some_and(|Reverse((l, _))| *l == labels)
+            {
+                if let Some(Reverse((_, bi))) = self.heap.pop() {
+                    members.push(bi);
+                }
+            }
+            let keep = owns(&labels);
+            let mut out: SeriesChunkList = Vec::new();
+            for bi in members {
+                let c = &mut self.cursors[bi];
+                if keep {
+                    let tombs = Arc::clone(&c.tombs);
+                    for mut cm in std::mem::take(&mut c.chks) {
+                        let chunk = c.chk_r.chunk(cm.ref_id)?;
+                        #[cfg(test)]
+                        probe::chunk_loaded(chunk.as_bytes().len());
+                        cm.chunk = Some(chunk);
+                        out.push((cm, Arc::clone(&tombs)));
+                    }
+                } else {
+                    c.chks.clear();
+                }
+                if let Some(l) = c.advance()? {
+                    self.heap.push(Reverse((l, bi)));
+                }
+            }
+            if keep {
+                return Ok(Some((labels, out)));
             }
         }
-        let mut out: SeriesChunkList = Vec::new();
-        for bi in members {
-            let c = &mut self.cursors[bi];
-            let tombs = Arc::clone(&c.tombs);
-            for mut cm in std::mem::take(&mut c.chks) {
-                cm.chunk = Some(c.chk_r.chunk(cm.ref_id)?);
-                out.push((cm, Arc::clone(&tombs)));
-            }
-            if let Some(l) = c.advance()? {
-                self.heap.push(Reverse((l, bi)));
-            }
-        }
-        Ok(Some((labels, out)))
     }
 }
 
@@ -3085,19 +3202,22 @@ fn write_merged_symbols(indexw: &mut IndexWriter, blocks: &[&Block]) -> Result<(
 }
 
 /// Ports Go `populateSymbols`: per-shard external-sort symbol batches from live series only.
+/// `shards` are the output shards `first_shard..first_shard + shards.len()` of `shard_count`.
 fn write_split_symbols(
     blocks: &[&Block],
     shards: &mut [StreamShard],
+    first_shard: usize,
+    shard_count: u64,
     mint: i64,
     maxt_inclusive: i64,
+    limits: &SplitLimits,
 ) -> Result<(), CompactError> {
-    let shard_count = shards.len() as u64;
     let flushers = SymbolFlushers::new(1);
     let mut batchers: Vec<SymbolsBatcher> = shards
         .iter()
         .map(|s| {
             SymbolsBatcher::new(
-                IN_MEMORY_SYMBOLS_LIMIT,
+                limits.symbols_in_memory,
                 s.tmp_dir.clone(),
                 Arc::clone(&flushers),
             )
@@ -3112,9 +3232,12 @@ fn write_split_symbols(
         let mut postings = idx.postings_iter("", &[""])?;
         while let Some(s) = next_live_series(&mut *postings, idx, tomb_r, mint, maxt_inclusive)? {
             let si = (s.labels.stable_hash() % shard_count) as usize;
+            let Some(local) = si.checked_sub(first_shard).filter(|l| *l < batchers.len()) else {
+                continue;
+            };
             for (k, v) in s.labels.iter() {
-                batchers[si].add_symbol(k).map_err(symbols_batch_err)?;
-                batchers[si].add_symbol(v).map_err(symbols_batch_err)?;
+                batchers[local].add_symbol(k).map_err(symbols_batch_err)?;
+                batchers[local].add_symbol(v).map_err(symbols_batch_err)?;
             }
         }
     }
@@ -3123,12 +3246,18 @@ fn write_split_symbols(
     }
     flushers.close().map_err(symbols_batch_err)?;
     for (i, batcher) in batchers.iter().enumerate() {
-        let mut it = SymbolsIterator::open(batcher.symbol_files()).map_err(symbols_batch_err)?;
+        let files = merge_symbol_files(
+            batcher.symbol_files().to_vec(),
+            limits.symbol_merge_fan_in,
+            &shards[i].tmp_dir,
+        )
+        .map_err(symbols_batch_err)?;
+        let mut it = SymbolsIterator::open(&files).map_err(symbols_batch_err)?;
         while let Some(sym) = it.next_symbol().map_err(symbols_batch_err)? {
             shards[i].indexw.add_symbol(&sym)?;
         }
         it.close().map_err(symbols_batch_err)?;
-        for f in batcher.symbol_files() {
+        for f in &files {
             fs::remove_file(f)?;
         }
     }
@@ -3142,6 +3271,7 @@ fn finalize_stream_shard(
     maxt: i64,
     compaction: &BlockMetaCompaction,
     out_of_order: bool,
+    published: &mut Vec<PathBuf>,
 ) -> Result<Option<BlockMeta>, CompactError> {
     let StreamShard {
         uid,
@@ -3195,6 +3325,7 @@ fn finalize_stream_shard(
     sync_dir(&tmp_dir.join("chunks"))?;
     sync_dir(&tmp_dir)?;
     fs::rename(&tmp_dir, &final_dir)?;
+    published.push(final_dir);
     sync_dir(dest)?;
     Ok(Some(meta))
 }
@@ -3214,10 +3345,40 @@ fn stream_compact_to_blocks(
     segment_size: usize,
     metrics: Option<&CompactorMetrics>,
 ) -> Result<Vec<Option<BlockMeta>>, CompactError> {
+    stream_compact_bounded(
+        dest,
+        blocks,
+        uids,
+        mint,
+        maxt,
+        compaction,
+        out_of_order,
+        float_encoding,
+        segment_size,
+        metrics,
+        &SplitLimits::DEFAULT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_compact_bounded(
+    dest: &Path,
+    blocks: &[&Block],
+    uids: &[Ulid],
+    mint: i64,
+    maxt: i64,
+    compaction: &BlockMetaCompaction,
+    out_of_order: bool,
+    float_encoding: Encoding,
+    segment_size: usize,
+    metrics: Option<&CompactorMetrics>,
+    limits: &SplitLimits,
+) -> Result<Vec<Option<BlockMeta>>, CompactError> {
     let tmp_dirs: Vec<PathBuf> = uids
         .iter()
         .map(|u| dest.join(format!("{u}{TMP_BLOCK_DIR_SUFFIX}")))
         .collect();
+    let mut published = Vec::new();
     let res = stream_compact_inner(
         dest,
         blocks,
@@ -3230,9 +3391,11 @@ fn stream_compact_to_blocks(
         float_encoding,
         segment_size,
         metrics,
+        limits,
+        &mut published,
     );
     if res.is_err() {
-        for t in &tmp_dirs {
+        for t in tmp_dirs.iter().chain(&published) {
             let _ = fs::remove_dir_all(t);
         }
     }
@@ -3252,6 +3415,8 @@ fn stream_compact_inner(
     float_encoding: Encoding,
     segment_size: usize,
     metrics: Option<&CompactorMetrics>,
+    limits: &SplitLimits,
+    published: &mut Vec<PathBuf>,
 ) -> Result<Vec<Option<BlockMeta>>, CompactError> {
     let shard_count = uids.len();
     let seg_sz = if segment_size == 0 {
@@ -3259,63 +3424,81 @@ fn stream_compact_inner(
     } else {
         segment_size
     };
-    let mut shards: Vec<StreamShard> = Vec::with_capacity(shard_count);
-    for (uid, tmp_dir) in uids.iter().zip(tmp_dirs) {
-        if tmp_dir.exists() {
-            fs::remove_dir_all(tmp_dir)?;
-        }
-        fs::create_dir_all(tmp_dir)?;
-        shards.push(StreamShard {
-            uid: *uid,
-            tmp_dir: tmp_dir.clone(),
-            final_dir: dest.join(uid.to_string()),
-            chunkw: BlockChunksWriter::with_segment_size(tmp_dir.join("chunks"), seg_sz)?,
-            indexw: IndexWriter::new(tmp_dir.join(INDEX_FILENAME))?,
-            stats: BlockStats::default(),
-        });
-    }
     let maxt_inclusive = maxt - 1;
-
-    if shard_count == 1 {
-        write_merged_symbols(&mut shards[0].indexw, blocks)?;
-    } else {
-        write_split_symbols(blocks, &mut shards, mint, maxt_inclusive)?;
-    }
-
     let observe_l1_chunks = compaction.level <= 1;
-    let mut merged = MergedSeries::new(blocks, mint, maxt_inclusive)?;
-    while let Some((labels, series_chunks)) = merged.next_series()? {
-        let mut trimmed =
-            trim_and_merge_chunks_per_chunk(series_chunks, mint, maxt_inclusive, float_encoding)?;
-        if trimmed.is_empty() {
-            continue;
-        }
-        let si = if shard_count == 1 {
-            0
-        } else {
-            (labels.stable_hash() % shard_count as u64) as usize
-        };
-        shards[si].append(&labels, &mut trimmed, observe_l1_chunks, metrics)?;
-    }
-    drop(merged);
-
+    let group_size = limits.max_open_shards.max(1);
     let mut out = Vec::with_capacity(shard_count);
-    let mut renamed: Vec<PathBuf> = Vec::new();
-    for shard in shards {
-        let final_dir = shard.final_dir.clone();
-        match finalize_stream_shard(shard, dest, mint, maxt, compaction, out_of_order) {
-            Ok(meta) => {
-                if meta.is_some() {
-                    renamed.push(final_dir);
-                }
-                out.push(meta);
+
+    for start in (0..shard_count).step_by(group_size) {
+        let end = (start + group_size).min(shard_count);
+        let mut shards: Vec<StreamShard> = Vec::with_capacity(end - start);
+        for (uid, tmp_dir) in uids[start..end].iter().zip(&tmp_dirs[start..end]) {
+            if tmp_dir.exists() {
+                fs::remove_dir_all(tmp_dir)?;
             }
-            Err(e) => {
-                for r in &renamed {
-                    let _ = fs::remove_dir_all(r);
-                }
-                return Err(e);
+            fs::create_dir_all(tmp_dir)?;
+            shards.push(StreamShard {
+                uid: *uid,
+                tmp_dir: tmp_dir.clone(),
+                final_dir: dest.join(uid.to_string()),
+                chunkw: BlockChunksWriter::with_segment_size(tmp_dir.join("chunks"), seg_sz)?,
+                indexw: IndexWriter::new(tmp_dir.join(INDEX_FILENAME))?,
+                stats: BlockStats::default(),
+            });
+            #[cfg(test)]
+            probe::shard_opened();
+        }
+
+        if shard_count == 1 {
+            write_merged_symbols(&mut shards[0].indexw, blocks)?;
+        } else {
+            write_split_symbols(
+                blocks,
+                &mut shards,
+                start,
+                shard_count as u64,
+                mint,
+                maxt_inclusive,
+                limits,
+            )?;
+        }
+
+        let shard_of = |labels: &Labels| {
+            if shard_count == 1 {
+                0
+            } else {
+                (labels.stable_hash() % shard_count as u64) as usize
             }
+        };
+        let owns = |labels: &Labels| (start..end).contains(&shard_of(labels));
+        let mut merged = MergedSeries::new(blocks, mint, maxt_inclusive)?;
+        while let Some((labels, series_chunks)) = merged.next_series(&owns)? {
+            #[cfg(test)]
+            let _release = probe::ReleaseOnDrop::new(&series_chunks);
+            let mut trimmed = trim_and_merge_chunks_per_chunk(
+                series_chunks,
+                mint,
+                maxt_inclusive,
+                float_encoding,
+            )?;
+            if trimmed.is_empty() {
+                continue;
+            }
+            shards[shard_of(&labels) - start].append(
+                &labels,
+                &mut trimmed,
+                observe_l1_chunks,
+                metrics,
+            )?;
+        }
+        drop(merged);
+
+        for shard in shards {
+            let meta =
+                finalize_stream_shard(shard, dest, mint, maxt, compaction, out_of_order, published);
+            #[cfg(test)]
+            probe::shard_closed();
+            out.push(meta?);
         }
     }
     Ok(out)
@@ -3494,7 +3677,10 @@ pub fn compact_blocks_with_float_encoding_and_segment_size_and_metrics(
             } else {
                 let mut all = vec![err.to_string()];
                 all.extend(failed_errs);
-                Err(CompactError::Io(io::Error::other(all.join("\n"))))
+                Err(CompactError::Aggregate {
+                    primary: Box::new(err),
+                    message: all.join("\n"),
+                })
             }
         }
     }
@@ -3636,6 +3822,16 @@ pub fn compact_blocks_with_splitting(
     blocks: &[&Block],
     shard_count: u64,
 ) -> Result<Vec<Option<Ulid>>, CompactError> {
+    compact_blocks_with_splitting_and_float_encoding(dest, blocks, shard_count, Encoding::Xor)
+}
+
+/// Like [`compact_blocks_with_splitting`], re-encoding overlapping float chunks with `float_encoding`.
+pub fn compact_blocks_with_splitting_and_float_encoding(
+    dest: &Path,
+    blocks: &[&Block],
+    shard_count: u64,
+    float_encoding: Encoding,
+) -> Result<Vec<Option<Ulid>>, CompactError> {
     if shard_count == 0 {
         return Err(CompactError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -3671,7 +3867,7 @@ pub fn compact_blocks_with_splitting(
         maxt,
         &merged.compaction,
         false,
-        Encoding::Xor,
+        float_encoding,
         0,
         None,
     )?;
@@ -4718,4 +4914,236 @@ mod tests {
         .unwrap();
         assert!(res.is_some());
     }
+
+    mod streaming_bounds {
+        use super::super::*;
+        use crate::chunkenc::XorChunk;
+        use std::collections::BTreeMap;
+
+        const SERIES: usize = 600;
+        const BLOCKS: i64 = 3;
+
+        fn labels_for(i: usize) -> Labels {
+            let name = format!("m_{i:04}");
+            let idx = i.to_string();
+            Labels::from_pairs([("__name__", name.as_str()), ("idx", idx.as_str())])
+        }
+
+        fn write_input_block(dir: &Path, k: i64) -> Block {
+            let series: Vec<CompactionSeries> = (0..SERIES)
+                .map(|i| {
+                    let mut xc = XorChunk::new();
+                    {
+                        let mut app = xc.appender().unwrap();
+                        for j in 0..10i64 {
+                            app.append(0, k * 100 + j * 10, (i as i64 + j) as f64 + k as f64)
+                                .unwrap();
+                        }
+                    }
+                    CompactionSeries {
+                        labels: labels_for(i),
+                        chunks: vec![ChunkMeta {
+                            ref_id: 0,
+                            min_time: k * 100,
+                            max_time: k * 100 + 90,
+                            chunk: Some(EncodedChunk::Xor(xc)),
+                        }],
+                        tombstones: Vec::new(),
+                    }
+                })
+                .collect();
+            let meta = write_block_from_series(
+                dir,
+                k * 100,
+                (k + 1) * 100,
+                series,
+                BlockMetaCompaction::default(),
+                false,
+                0,
+            )
+            .unwrap()
+            .unwrap();
+            Block::open(dir.join(meta.ulid.to_string())).unwrap()
+        }
+
+        fn largest_series_chunk_bytes(blocks: &[Block]) -> usize {
+            let mut per_series: BTreeMap<Labels, usize> = BTreeMap::new();
+            for b in blocks {
+                for id in b.index().postings("", &[""]).unwrap() {
+                    let (labels, chks) = b.index().series(id).unwrap();
+                    for c in chks {
+                        let len = b.chunks().chunk(c.ref_id).unwrap().as_bytes().len();
+                        *per_series.entry(labels.clone()).or_default() += len;
+                    }
+                }
+            }
+            per_series.into_values().max().unwrap()
+        }
+
+        fn assert_streamed(bound: usize) {
+            let snap = probe::snapshot();
+            assert!(snap.total_chunk_bytes > 0);
+            assert!(
+                snap.peak_chunk_bytes <= bound,
+                "peak retained chunk bytes {} exceed one series ({bound})",
+                snap.peak_chunk_bytes
+            );
+            assert!(
+                snap.total_chunk_bytes > 50 * snap.peak_chunk_bytes,
+                "total {} must dwarf the peak {}",
+                snap.total_chunk_bytes,
+                snap.peak_chunk_bytes
+            );
+        }
+
+        fn merged_compaction(blocks: &[&Block]) -> (i64, i64, BlockMetaCompaction) {
+            let metas: Vec<&BlockMeta> = blocks.iter().map(|b| b.meta()).collect();
+            let merged = compact_block_metas(Ulid::new(), &metas);
+            (merged.min_time, merged.max_time, merged.compaction)
+        }
+
+        #[test]
+        fn merge_retains_one_series_of_chunks() {
+            let dir = tempfile::tempdir().unwrap();
+            let blocks: Vec<Block> = (0..BLOCKS).map(|k| write_input_block(dir.path(), k)).collect();
+            let bound = largest_series_chunk_bytes(&blocks);
+            let refs: Vec<&Block> = blocks.iter().collect();
+            probe::reset();
+            let meta = compact_blocks(dir.path(), &refs).unwrap().unwrap();
+            assert_eq!(meta.stats.num_series as usize, SERIES);
+            assert_eq!(meta.stats.num_samples as usize, SERIES * 30);
+            assert_streamed(bound);
+        }
+
+        #[test]
+        fn single_block_write_retains_one_series_of_chunks() {
+            let dir = tempfile::tempdir().unwrap();
+            let blocks: Vec<Block> = (0..BLOCKS).map(|k| write_input_block(dir.path(), k)).collect();
+            let bound = largest_series_chunk_bytes(&blocks[..1]);
+            probe::reset();
+            let meta = write_block_from_block_with_base(
+                dir.path(),
+                &blocks[0],
+                0,
+                100,
+                None,
+                Encoding::Xor,
+                0,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(meta.stats.num_series as usize, SERIES);
+            assert_eq!(meta.stats.num_samples as usize, SERIES * 10);
+            assert_streamed(bound);
+        }
+
+        #[test]
+        fn split_bounds_open_shards_symbol_runs_and_retained_chunks() {
+            const SHARDS: usize = 20;
+            let limits = SplitLimits {
+                max_open_shards: 4,
+                symbols_in_memory: 16,
+                symbol_merge_fan_in: 2,
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let blocks: Vec<Block> = (0..BLOCKS).map(|k| write_input_block(dir.path(), k)).collect();
+            let bound = largest_series_chunk_bytes(&blocks);
+            let refs: Vec<&Block> = blocks.iter().collect();
+            let (mint, maxt, compaction) = merged_compaction(&refs);
+            let base = Ulid::new();
+            let uids: Vec<Ulid> = (0..SHARDS)
+                .map(|i| Ulid::from_parts(base.timestamp_ms(), base.random().wrapping_add(i as u128)))
+                .collect();
+            probe::reset();
+            let metas = stream_compact_bounded(
+                dir.path(),
+                &refs,
+                &uids,
+                mint,
+                maxt,
+                &compaction,
+                false,
+                Encoding::Xor,
+                0,
+                None,
+                &limits,
+            )
+            .unwrap();
+            assert_eq!(metas.len(), SHARDS);
+            assert_eq!(probe::snapshot().peak_open_shards, limits.max_open_shards);
+            assert_streamed(bound);
+
+            let mut series = 0u64;
+            let mut samples = 0u64;
+            for (shard, meta) in metas.iter().enumerate() {
+                let Some(meta) = meta else { continue };
+                let out = Block::open(dir.path().join(meta.ulid.to_string())).unwrap();
+                for id in out.index().postings("", &[""]).unwrap() {
+                    let (labels, _) = out.index().series(id).unwrap();
+                    assert_eq!(labels.stable_hash() % SHARDS as u64, shard as u64);
+                    for (k, v) in labels.iter() {
+                        assert!(out.index().symbols_iter().unwrap().any(|s| s.unwrap() == k));
+                        assert!(out.index().symbols_iter().unwrap().any(|s| s.unwrap() == v));
+                    }
+                }
+                series += meta.stats.num_series;
+                samples += meta.stats.num_samples;
+            }
+            assert_eq!(series as usize, SERIES);
+            assert_eq!(samples as usize, SERIES * 30);
+            for e in fs::read_dir(dir.path()).unwrap() {
+                let name = e.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(!name.contains(".tmp"), "leftover tmp dir {name}");
+            }
+        }
+
+        #[test]
+        fn failed_later_group_rolls_back_published_shards() {
+            const SHARDS: usize = 10;
+            let limits = SplitLimits {
+                max_open_shards: 4,
+                ..SplitLimits::DEFAULT
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let blocks: Vec<Block> = (0..BLOCKS).map(|k| write_input_block(dir.path(), k)).collect();
+            let refs: Vec<&Block> = blocks.iter().collect();
+            let (mint, maxt, compaction) = merged_compaction(&refs);
+            let base = Ulid::new();
+            let uids: Vec<Ulid> = (0..SHARDS)
+                .map(|i| Ulid::from_parts(base.timestamp_ms(), base.random().wrapping_add(i as u128)))
+                .collect();
+            let blocker = dir
+                .path()
+                .join(format!("{}{TMP_BLOCK_DIR_SUFFIX}", uids[SHARDS - 1]));
+            fs::write(&blocker, b"not a directory").unwrap();
+            let before: Vec<String> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(stream_compact_bounded(
+                dir.path(),
+                &refs,
+                &uids,
+                mint,
+                maxt,
+                &compaction,
+                false,
+                Encoding::Xor,
+                0,
+                None,
+                &limits,
+            )
+            .is_err());
+            let mut after: Vec<String> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            let mut before = before;
+            before.sort();
+            after.sort();
+            assert_eq!(after, before, "failed split must leave no output shard behind");
+        }
+    }
+
 }

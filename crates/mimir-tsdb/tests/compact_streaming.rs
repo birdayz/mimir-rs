@@ -9,7 +9,7 @@ use mimir_tsdb::chunkenc::{HistogramSpan, CounterResetHint, EncodedChunk, Encodi
 use mimir_tsdb::chunks_block::ChunkMeta;
 use mimir_tsdb::compact::{
     compact_blocks, compact_blocks_with_float_encoding, compact_blocks_with_splitting,
-    decode_chunk_samples, write_block_from_series, CompactionSeries, SampleValue,
+    compact_blocks_with_splitting_and_float_encoding, decode_chunk_samples, write_block_from_series, CompactionSeries, SampleValue,
 };
 use mimir_tsdb::labels::Labels;
 use mimir_tsdb::tombstones::{write_tombstones_file, Interval, MemTombstones};
@@ -490,4 +490,35 @@ fn streaming_merge_and_split_histograms_and_ooo_hints() {
     }
     assert_eq!(split_samples, 8);
     assert_no_leftovers(dir.path());
+}
+
+#[test]
+fn streaming_split_reencodes_overlapping_floats_with_selected_encoding() {
+    for enc in [Encoding::Xor, Encoding::Xor2] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut model = Model::new();
+        let a = make_block(dir.path(), 0..20, 0, 100, 0, 10, 10, 0.0, &[], &mut model);
+        let b = make_block(dir.path(), 0..20, 0, 100, 5, 10, 10, 1000.0, &[], &mut model);
+        let model = finish(model);
+        let blocks = open_all(dir.path(), &[a, b]);
+        let brefs: Vec<&Block> = blocks.iter().collect();
+
+        let ids = compact_blocks_with_splitting_and_float_encoding(dir.path(), &brefs, 4, enc).unwrap();
+        let mut got = Model::new();
+        let mut chunks = 0;
+        for id in ids.iter().flatten() {
+            let out = Block::open(dir.path().join(id.to_string())).unwrap();
+            read_block(&out, &mut got);
+            for ref_id in out.index().postings("", &[""]).unwrap() {
+                let (_, chks) = out.index().series(ref_id).unwrap();
+                for c in chks {
+                    assert_eq!(out.chunks().chunk(c.ref_id).unwrap().encoding(), enc);
+                    chunks += 1;
+                }
+            }
+        }
+        assert!(chunks > 0);
+        assert_eq!(got, model, "{enc:?}");
+        assert_no_leftovers(dir.path());
+    }
 }

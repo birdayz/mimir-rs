@@ -146,20 +146,77 @@ impl Drop for SymbolFlushers {
     }
 }
 
-fn write_symbols_to_file(filename: &Path, symbols: &[String]) -> Result<(), SymbolsBatchError> {
-    let f = File::create(filename)?;
-    let mut sn = snap::write::FrameEncoder::new(BufWriter::new(f));
-    for s in symbols {
+struct SymbolsFileWriter {
+    enc: snap::write::FrameEncoder<BufWriter<File>>,
+}
+
+impl SymbolsFileWriter {
+    fn create(filename: &Path) -> Result<Self, SymbolsBatchError> {
+        let f = File::create(filename)?;
+        Ok(Self {
+            enc: snap::write::FrameEncoder::new(BufWriter::new(f)),
+        })
+    }
+
+    fn write(&mut self, s: &str) -> Result<(), SymbolsBatchError> {
         let len = u32::try_from(s.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "symbol too large"))?;
-        sn.write_all(&len.to_le_bytes())?;
-        sn.write_all(s.as_bytes())?;
+        self.enc.write_all(&len.to_le_bytes())?;
+        self.enc.write_all(s.as_bytes())?;
+        Ok(())
     }
-    let mut buf = sn
-        .into_inner()
-        .map_err(|e| io::Error::other(format!("snappy finalize: {e}")))?;
-    buf.flush()?;
-    Ok(())
+
+    fn finish(self) -> Result<(), SymbolsBatchError> {
+        let mut buf = self
+            .enc
+            .into_inner()
+            .map_err(|e| io::Error::other(format!("snappy finalize: {e}")))?;
+        buf.flush()?;
+        Ok(())
+    }
+}
+
+fn write_symbols_to_file(filename: &Path, symbols: &[String]) -> Result<(), SymbolsBatchError> {
+    let mut w = SymbolsFileWriter::create(filename)?;
+    for s in symbols {
+        w.write(s)?;
+    }
+    w.finish()
+}
+
+/// Merges symbol batch files in rounds of at most `max_fan_in` inputs until no more than
+/// `max_fan_in` files remain, bounding the file descriptors a final k-way merge needs.
+pub fn merge_symbol_files(
+    mut files: Vec<PathBuf>,
+    max_fan_in: usize,
+    dir: &Path,
+) -> Result<Vec<PathBuf>, SymbolsBatchError> {
+    let max_fan_in = max_fan_in.max(2);
+    let mut round = 0usize;
+    while files.len() > max_fan_in {
+        let mut next = Vec::with_capacity(files.len().div_ceil(max_fan_in));
+        for (i, group) in files.chunks(max_fan_in).enumerate() {
+            if let [single] = group {
+                next.push(single.clone());
+                continue;
+            }
+            let out = dir.join(format!("symbols_merged_{round}_{i}"));
+            let mut it = SymbolsIterator::open(group)?;
+            let mut w = SymbolsFileWriter::create(&out)?;
+            while let Some(sym) = it.next_symbol()? {
+                w.write(&sym)?;
+            }
+            w.finish()?;
+            it.close()?;
+            for f in group {
+                fs::remove_file(f)?;
+            }
+            next.push(out);
+        }
+        files = next;
+        round += 1;
+    }
+    Ok(files)
 }
 
 /// Buffers symbols in memory up to `limit`, flushing sorted deduplicated batches to disk.

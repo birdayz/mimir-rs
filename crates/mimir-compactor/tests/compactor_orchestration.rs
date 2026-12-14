@@ -21,6 +21,9 @@ use mimir_tsdb::chunkenc::Encoding;
 use prometheus::{Counter, Registry};
 use ulid::Ulid;
 
+#[path = "support/ring_failure.rs"]
+mod ring_failure;
+
 fn id(n: u8) -> Ulid {
     let mut bytes = [0u8; 16];
     bytes[15] = n;
@@ -582,12 +585,12 @@ fn TestMultitenantCompactor_PermanentCompactionErrors() {
         .is_ok());
 }
 
-#[tokio::test]
-async fn compactor_fails_when_a_watched_ring_subservice_fails() {
-    use mimir_common::services::{
-        basic_service, start_and_await_running, stop_and_await_terminated, Service, ServiceContext,
-        ServiceError, State,
-    };
+async fn start_with_failure_kv(
+    kv: Arc<ring_failure::FailureInjectingKv>,
+    ops: Option<Arc<dyn CompactorOps>>,
+    bucket: BucketClient,
+) -> (Arc<MultitenantCompactor>, tempfile::TempDir) {
+    use mimir_common::services::{start_and_await_running, ServiceContext};
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config {
         data_dir: dir.path().to_string_lossy().into_owned(),
@@ -595,33 +598,27 @@ async fn compactor_fails_when_a_watched_ring_subservice_fails() {
     };
     cfg.sharding_ring.common.instance_id = "compactor-test-1".into();
     cfg.sharding_ring.common.instance_addr = "127.0.0.1".into();
-    let (c, _) = compactor(BucketClient::new_in_memory("test"), cfg);
-    let svc = c.service();
+    cfg.sharding_ring.common.heartbeat_period = mimir_config::GoDuration::from_millis(20);
+    let mut deps = MultitenantCompactorDeps::new(
+        bucket,
+        Arc::new(StaticMultitenantConfigProvider::default()),
+    );
+    deps.sharding_kv = Some(kv);
+    deps.compactors = ops;
+    let c = MultitenantCompactor::new(prepare_config(cfg), Arc::new(Registry::new()), deps).unwrap();
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        start_and_await_running(ServiceContext::background(), svc.as_ref()),
+        start_and_await_running(ServiceContext::background(), c.service().as_ref()),
     )
     .await
     .expect("start timed out")
     .expect("start failed");
-    assert_eq!(c.ring_subservices.read().len(), 2);
-    let watcher = c
-        .ring_subservices_watcher
-        .read()
-        .clone()
-        .expect("ring subservices must be watched");
+    (c, dir)
+}
 
-    let failing = basic_service(
-        None,
-        Some(Box::new(|_| {
-            Box::pin(async { Err(ServiceError::Failure("boom".into())) })
-        })),
-        None,
-    );
-    let failing_dyn: Arc<dyn Service> = failing.clone();
-    watcher.watch_service(&failing_dyn);
-    failing.start_async(ServiceContext::background()).await.unwrap();
-
+async fn assert_compactor_fails_with_subservice_failure(c: &Arc<MultitenantCompactor>) {
+    use mimir_common::services::{stop_and_await_terminated, Service, ServiceContext, State};
+    let svc = c.service();
     let res = tokio::time::timeout(std::time::Duration::from_secs(10), svc.await_terminated())
         .await
         .expect("compactor did not react to subservice failure");
@@ -629,8 +626,73 @@ async fn compactor_fails_when_a_watched_ring_subservice_fails() {
     assert_eq!(svc.state(), State::Failed);
     let cause = svc.failure_case().expect("failure case").to_string();
     assert!(cause.contains("compactor subservice failed"), "{cause}");
-    assert!(cause.contains("boom"), "{cause}");
+    assert!(cause.contains("service task panicked or aborted"), "{cause}");
     let _ = stop_and_await_terminated(ServiceContext::background(), svc.as_ref()).await;
+}
+
+#[tokio::test]
+async fn compactor_fails_when_the_ring_client_service_fails() {
+    let kv = ring_failure::FailureInjectingKv::new();
+    let (c, _dir) = start_with_failure_kv(kv.clone(), None, BucketClient::new_in_memory("test")).await;
+    assert_eq!(c.ring_subservices.read().len(), 2);
+    kv.fail_ring_watch
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_compactor_fails_with_subservice_failure(&c).await;
+}
+
+#[tokio::test]
+async fn compactor_fails_when_the_lifecycler_service_fails() {
+    let kv = ring_failure::FailureInjectingKv::new();
+    let (c, _dir) = start_with_failure_kv(kv.clone(), None, BucketClient::new_in_memory("test")).await;
+    kv.fail_lifecycler_cas
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_compactor_fails_with_subservice_failure(&c).await;
+}
+
+#[tokio::test]
+async fn compactor_cancels_in_flight_tenant_compaction_when_ring_service_fails() {
+    struct Hanging {
+        started: Arc<tokio::sync::Notify>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    #[async_trait::async_trait]
+    impl CompactorOps for Hanging {
+        async fn compact_user(&self, _user_id: &str) -> Result<(), CompactorError> {
+            let _flag = DropFlag(self.dropped.clone());
+            self.started.notify_one();
+            std::future::pending().await
+        }
+    }
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bucket = BucketClient::new_in_memory("test");
+    bucket
+        .upload("user-1/01AAAAAAAAAAAAAAAAAAAAAAAA/meta.json", "{}")
+        .await
+        .unwrap();
+    let kv = ring_failure::FailureInjectingKv::new();
+    let ops: Arc<dyn CompactorOps> = Arc::new(Hanging {
+        started: started.clone(),
+        dropped: dropped.clone(),
+    });
+    let (c, _dir) = start_with_failure_kv(kv.clone(), Some(ops), bucket).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), started.notified())
+        .await
+        .expect("tenant compaction did not start");
+    assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+    kv.fail_ring_watch
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_compactor_fails_with_subservice_failure(&c).await;
+    assert!(
+        dropped.load(std::sync::atomic::Ordering::SeqCst),
+        "in-flight tenant compaction must be canceled"
+    );
 }
 
 // Upstream: pkg/compactor/compactor_compartments_test.go::TestMultitenantCompactor_Compartments_RegistersInReadCompartmentRing

@@ -694,6 +694,16 @@ fn wrap_multi(e: CompactorError) -> CompactorError {
     CompactorError::Multi(vec![CompactorError::other("unrelated"), e])
 }
 
+fn wrap_aggregate(e: CompactorError) -> CompactorError {
+    match e {
+        CompactorError::Compact(primary) => CompactorError::Compact(CompactError::Aggregate {
+            message: format!("{primary}\nsetting compaction failed for block: x: disk on fire"),
+            primary: Box::new(primary),
+        }),
+        other => other,
+    }
+}
+
 fn permanent_compactor(
     dir: &Path,
     skip_unhealthy_blocks: bool,
@@ -733,7 +743,12 @@ fn test_permanent_index_error_reason_typed_and_wrapped() {
     for (mk, reason, _) in typed_index_errors() {
         assert_eq!(permanent_index_error_reason(&mk()), Some(reason.clone()));
         assert_eq!(permanent_index_error_reason(&wrap_group(mk())), Some(reason.clone()));
-        assert_eq!(permanent_index_error_reason(&wrap_multi(mk())), Some(reason));
+        assert_eq!(permanent_index_error_reason(&wrap_multi(mk())), Some(reason.clone()));
+        assert_eq!(permanent_index_error_reason(&wrap_aggregate(mk())), Some(reason.clone()));
+        assert_eq!(
+            permanent_index_error_reason(&wrap_group(wrap_aggregate(mk()))),
+            Some(reason)
+        );
     }
     assert_eq!(
         permanent_index_error_reason(&CompactorError::other("postings offset table too large")),
@@ -748,6 +763,7 @@ async fn test_handle_known_errors_permanent_index_errors_mark_older_half() {
             (|e| e) as fn(CompactorError) -> CompactorError,
             wrap_group,
             wrap_multi,
+            wrap_aggregate,
         ] {
             let dir = tempfile::tempdir().unwrap();
             let (compactor, bucket, metrics) = permanent_compactor(dir.path(), true);
@@ -773,6 +789,28 @@ async fn test_handle_known_errors_permanent_index_errors_mark_older_half() {
                 2.0
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn test_handle_known_errors_permanent_index_errors_canceled_writes_no_marks() {
+    for (mk, _, label) in typed_index_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let (compactor, bucket, metrics) = permanent_compactor(dir.path(), true);
+        let job = four_block_job();
+        let cancel = mimir_common::services::ServiceContext::background();
+        cancel.cancel();
+        let res = compactor
+            .handle_known_compaction_errors_with_cancel(&job, &mk(), &cancel)
+            .await;
+        assert!(matches!(res, Err(CompactorError::ContextCanceled)), "{res:?}");
+        for n in 1u64..=4 {
+            assert!(!bucket.exists(&format!("{}/no-compact-mark.json", id(n))).await.unwrap());
+        }
+        assert_eq!(
+            metrics.blocks_marked_for_no_compact.with_label_values(&[label]).get(),
+            0.0
+        );
     }
 }
 

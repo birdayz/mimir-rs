@@ -1392,12 +1392,22 @@ fn scheduler_mode_compactor(
     ring_based_cleanup: bool,
     data_dir: &std::path::Path,
 ) -> Arc<mimir_compactor::compactor::MultitenantCompactor> {
+    scheduler_mode_compactor_with_kv(endpoint, ring_based_cleanup, data_dir, None)
+}
+
+fn scheduler_mode_compactor_with_kv(
+    endpoint: &str,
+    ring_based_cleanup: bool,
+    data_dir: &std::path::Path,
+    kv: Option<Arc<dyn mimir_ring::kv::KvClient>>,
+) -> Arc<mimir_compactor::compactor::MultitenantCompactor> {
     let mut cfg = mimir_compactor::config::Config {
         data_dir: data_dir.to_string_lossy().into_owned(),
         ..Default::default()
     };
     cfg.sharding_ring.common.instance_id = "compactor-test-1".into();
     cfg.sharding_ring.common.instance_addr = "127.0.0.1".into();
+    cfg.sharding_ring.common.heartbeat_period = mimir_config::GoDuration::from_millis(20);
     cfg.scheduler_client = mimir_compactor::config::SchedulerClientConfig {
         enabled: true,
         enable_ring_based_cleanup: ring_based_cleanup,
@@ -1407,10 +1417,11 @@ fn scheduler_mode_compactor(
         leasing_max_backoff: mimir_config::GoDuration::from_millis(50),
         ..Default::default()
     };
-    let deps = mimir_compactor::compactor::MultitenantCompactorDeps::new(
+    let mut deps = mimir_compactor::compactor::MultitenantCompactorDeps::new(
         BucketClient::new_in_memory("test"),
         Arc::new(mimir_compactor::compactor::StaticMultitenantConfigProvider::default()),
     );
+    deps.sharding_kv = kv;
     mimir_compactor::compactor::MultitenantCompactor::new(
         cfg,
         Arc::new(prometheus::Registry::new()),
@@ -1445,6 +1456,49 @@ fn os_hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|s| s.trim().to_owned())
         .unwrap_or_else(|_| std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into()))
+}
+
+#[path = "support/ring_failure.rs"]
+mod ring_failure;
+
+#[tokio::test]
+async fn test_scheduler_mode_workers_stop_when_ring_service_fails() {
+    use mimir_common::services::{stop_and_await_terminated, Service, State};
+    for (fail_ring, fail_lifecycler) in [(true, false), (false, true)] {
+        let scheduler = MockSchedulerServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let kv = ring_failure::FailureInjectingKv::new();
+        let compactor =
+            scheduler_mode_compactor_with_kv(&scheduler.endpoint, true, dir.path(), Some(kv.clone()));
+        start_service(&compactor).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while scheduler.lease_requests().is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "workers never leased");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        kv.fail_ring_watch
+            .store(fail_ring, std::sync::atomic::Ordering::SeqCst);
+        kv.fail_lifecycler_cas
+            .store(fail_lifecycler, std::sync::atomic::Ordering::SeqCst);
+
+        let svc = compactor.service();
+        let res = tokio::time::timeout(Duration::from_secs(10), svc.await_terminated())
+            .await
+            .expect("compactor did not react to subservice failure");
+        assert!(res.is_err());
+        assert_eq!(svc.state(), State::Failed);
+        let cause = svc.failure_case().expect("failure case").to_string();
+        assert!(cause.contains("compactor subservice failed"), "{cause}");
+
+        let leased = scheduler.lease_requests().len();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            scheduler.lease_requests().len(),
+            leased,
+            "workers must stop leasing once the ring fails"
+        );
+        let _ = stop_and_await_terminated(ServiceContext::background(), svc.as_ref()).await;
+    }
 }
 
 // Upstream: pkg/compactor/executor_test.go::TestSchedulerExecutor_ServicesLifecycle

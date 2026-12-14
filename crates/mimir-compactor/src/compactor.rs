@@ -932,63 +932,77 @@ impl MultitenantCompactor {
             stop_ring_services(&lifecycler_svc, &ring_svc).await;
             return Err(err.to_string());
         }
-        let lifecycler_running = lifecycler_svc.await_running_ctx(ctx.clone()).await;
-        let ring_running = ring_svc.await_running_ctx(ctx.clone()).await;
-        if let Err(err) = lifecycler_running.and(ring_running) {
+        let ring_failures = Some(Arc::clone(&watcher));
+        let ready = async {
+            let lifecycler_running = lifecycler_svc.await_running_ctx(ctx.clone()).await;
+            let ring_running = ring_svc.await_running_ctx(ctx.clone()).await;
+            lifecycler_running
+                .and(ring_running)
+                .map_err(|err| err.to_string())?;
+            let wait_ctx = ctx.with_timeout(
+                self.cfg
+                    .sharding_ring
+                    .wait_active_instance_timeout
+                    .as_std()
+                    .unwrap_or_default(),
+            );
+            info!("waiting until compactor is ACTIVE in the ring");
+            let ring_ctx = ring_context_from_service(&wait_ctx);
+            wait_instance_state(
+                &ring_ctx,
+                ring.as_ref(),
+                lifecycler.instance_id(),
+                InstanceState::Active,
+            )
+            .await
+            .map_err(|e| format!("compactor failed to become ACTIVE in the ring: {e}"))?;
+            info!("compactor is ACTIVE in the ring");
+            let min_wait = self
+                .cfg
+                .sharding_ring
+                .wait_stability_min_duration
+                .as_std()
+                .unwrap_or_default();
+            if !min_wait.is_zero() {
+                info!("waiting until compactor ring topology is stable");
+                let max_wait = self
+                    .cfg
+                    .sharding_ring
+                    .wait_stability_max_duration
+                    .as_std()
+                    .unwrap_or_default();
+                let ring_ctx = ring_context_from_service(&ctx.with_timeout(max_wait));
+                if wait_ring_stability(
+                    &ring_ctx,
+                    ring.as_ref(),
+                    WRITE_NO_EXTEND,
+                    min_wait,
+                    max_wait,
+                )
+                .await
+                .is_err()
+                {
+                    warn!("compactor ring topology is not stable after the max waiting time, proceeding anyway");
+                } else {
+                    info!("compactor ring topology is stable");
+                }
+            }
+            Ok::<(), String>(())
+        };
+        let ready_res = tokio::select! {
+            biased;
+            msg = wait_ring_failure(&ring_failures) => {
+                Err(format!("compactor subservice failed: {msg}"))
+            }
+            res = ready => res,
+        };
+        if let Err(err) = ready_res {
             watcher.close();
             stop_ring_services(&lifecycler_svc, &ring_svc).await;
-            return Err(err.to_string());
+            return Err(err);
         }
         *self.ring_subservices.write() = vec![lifecycler_svc, ring_svc];
         *self.ring_subservices_watcher.write() = Some(watcher);
-        let wait_ctx = ctx.with_timeout(
-            self.cfg
-                .sharding_ring
-                .wait_active_instance_timeout
-                .as_std()
-                .unwrap_or_default(),
-        );
-        info!("waiting until compactor is ACTIVE in the ring");
-        let ring_ctx = ring_context_from_service(&wait_ctx);
-        wait_instance_state(
-            &ring_ctx,
-            ring.as_ref(),
-            lifecycler.instance_id(),
-            InstanceState::Active,
-        )
-        .await
-        .map_err(|e| format!("compactor failed to become ACTIVE in the ring: {e}"))?;
-        info!("compactor is ACTIVE in the ring");
-        let min_wait = self
-            .cfg
-            .sharding_ring
-            .wait_stability_min_duration
-            .as_std()
-            .unwrap_or_default();
-        if !min_wait.is_zero() {
-            info!("waiting until compactor ring topology is stable");
-            let max_wait = self
-                .cfg
-                .sharding_ring
-                .wait_stability_max_duration
-                .as_std()
-                .unwrap_or_default();
-            let ring_ctx = ring_context_from_service(&ctx.with_timeout(max_wait));
-            if wait_ring_stability(
-                &ring_ctx,
-                ring.as_ref(),
-                WRITE_NO_EXTEND,
-                min_wait,
-                max_wait,
-            )
-            .await
-            .is_err()
-            {
-                warn!("compactor ring topology is not stable after the max waiting time, proceeding anyway");
-            } else {
-                info!("compactor ring topology is stable");
-            }
-        }
         let sharding = Arc::new(ShardingStrategy::new(
             self.cfg.enabled_tenants.clone(),
             self.cfg.disabled_tenants.clone(),

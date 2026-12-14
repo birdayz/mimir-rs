@@ -119,6 +119,79 @@ fn assert_tracker_bytes(registry: &Registry, split_bytes: f64, merge_bytes: f64,
     );
 }
 
+#[derive(Default)]
+struct RecordingJobPersister {
+    written: parking_lot::Mutex<Vec<(String, Weak<dyn TrackedJob>)>>,
+}
+
+impl RecordingJobPersister {
+    fn latest(&self, id: &str) -> Weak<dyn TrackedJob> {
+        self.written
+            .lock()
+            .iter()
+            .rev()
+            .find(|(written_id, _)| written_id == id)
+            .map(|(_, weak)| weak.clone())
+            .unwrap_or_else(|| panic!("job {id} was never persisted"))
+    }
+
+    fn record(&self, job: &Arc<dyn TrackedJob>) {
+        self.written
+            .lock()
+            .push((job.id().to_owned(), Arc::downgrade(job)));
+    }
+}
+
+impl JobPersister for RecordingJobPersister {
+    fn drop(&mut self) -> Result<(), PersistenceError> {
+        Ok(())
+    }
+
+    fn drop_tenant(&self) -> Result<(), PersistenceError> {
+        Ok(())
+    }
+
+    fn write_job(&self, job: Arc<dyn TrackedJob>) -> Result<(), PersistenceError> {
+        self.record(&job);
+        Ok(())
+    }
+
+    fn delete_job(&self, _job: Arc<dyn TrackedJob>) -> Result<(), PersistenceError> {
+        Ok(())
+    }
+
+    fn write_and_delete_jobs(
+        &self,
+        writes: &[Arc<dyn TrackedJob>],
+        _deletes: &[Arc<dyn TrackedJob>],
+    ) -> Result<(), PersistenceError> {
+        for job in writes {
+            self.record(job);
+        }
+        Ok(())
+    }
+}
+
+fn new_recording_tracker(
+    clock: Arc<MockClock>,
+    max_leases: usize,
+) -> (JobTracker, Arc<RecordingJobPersister>) {
+    let registry = Registry::new();
+    let lane_policy: Arc<dyn LanePolicy> = Arc::new(SimpleLanePolicy::new());
+    let metrics = new_scheduler_metrics(Some(&registry), lane_policy.clone());
+    let persister = Arc::new(RecordingJobPersister::default());
+    let tracker = JobTracker::new(
+        persister.clone(),
+        "test",
+        clock,
+        lane_policy,
+        max_leases,
+        INFINITE_LEASES,
+        metrics.new_tracker_metrics_for_tenant("test"),
+    );
+    (tracker, persister)
+}
+
 struct ErrJobPersister;
 
 impl JobPersister for ErrJobPersister {
@@ -865,7 +938,7 @@ fn TestJobTracker_PendingJobsAreFreedOnRemoveAbandon() {
 #[test]
 fn TestJobTracker_JobsAreFreedOnCompleteWhilePlanIsLeased() {
     let clock = Arc::new(MockClock::new(at(3, 0)));
-    let (tracker, _registry) = new_test_job_tracker(clock.clone());
+    let (tracker, persister) = new_recording_tracker(clock.clone(), INFINITE_LEASES);
     create_plan(&tracker);
     let epoch = lease_plan_epoch(&tracker);
     let handles = offer_jobs(&tracker, epoch, &["job-a", "job-b"], clock.now());
@@ -878,9 +951,19 @@ fn TestJobTracker_JobsAreFreedOnCompleteWhilePlanIsLeased() {
     let (removed, _) = tracker.remove(id, *job_epoch, true).unwrap();
     assert!(removed);
     assert_eq!(weak.strong_count(), 0, "completed job leaked");
+    let completed = persister.latest(id);
+    assert!(
+        completed.strong_count() > 0,
+        "completed copy is retained while the plan is leased"
+    );
 
     let (removed, _) = tracker.remove(PLAN_JOB_ID, plan_epoch, true).unwrap();
     assert!(removed);
+    assert_eq!(
+        completed.strong_count(),
+        0,
+        "completed copy leaked after the plan was removed"
+    );
     let (_, _, weak_b) = &handles[1];
     assert!(weak_b.strong_count() > 0, "untouched pending job is still tracked");
 }
@@ -908,29 +991,20 @@ fn TestJobTracker_StalePendingJobsAreFreedWhenReplacedByOffer() {
 #[test]
 fn TestJobTracker_JobsAreFreedWhenExpiredOverMaxLeases() {
     let clock = Arc::new(MockClock::new(at(3, 0)));
-    let registry = Registry::new();
-    let lane_policy: Arc<dyn LanePolicy> = Arc::new(SimpleLanePolicy::new());
-    let metrics = new_scheduler_metrics(Some(&registry), lane_policy.clone());
-    let tracker = JobTracker::new(
-        Arc::new(NopJobPersister),
-        "test",
-        clock.clone(),
-        lane_policy,
-        1,
-        INFINITE_LEASES,
-        metrics.new_tracker_metrics_for_tenant("test"),
-    );
+    let (tracker, persister) = new_recording_tracker(clock.clone(), 1);
     create_plan(&tracker);
     let epoch = lease_plan_epoch(&tracker);
-    let handles = offer_jobs(&tracker, epoch, &["job-a"], clock.now());
+    offer_jobs(&tracker, epoch, &["job-a"], clock.now());
     let (lease, _) = tracker.lease(Lane::Compaction).unwrap();
     assert!(lease.is_some());
+    let leased = persister.latest("job-a");
+    assert!(leased.strong_count() > 0, "leased copy is tracked");
 
     clock.set(at(4, 0));
     tracker
         .maintenance(Duration::from_secs(60), true, false, Duration::from_secs(3600), Duration::ZERO)
         .unwrap();
-    assert_eq!(handles[0].2.strong_count(), 0, "expired job leaked");
+    assert_eq!(leased.strong_count(), 0, "expired leased copy leaked");
     let (lease, _) = tracker.lease(Lane::Compaction).unwrap();
     assert!(lease.is_none(), "job over max leases must be dropped");
 }
@@ -938,26 +1012,17 @@ fn TestJobTracker_JobsAreFreedWhenExpiredOverMaxLeases() {
 #[test]
 fn TestJobTracker_JobsAreFreedWhenCancelLeaseOutOfRetries() {
     let clock = Arc::new(MockClock::new(at(3, 0)));
-    let registry = Registry::new();
-    let lane_policy: Arc<dyn LanePolicy> = Arc::new(SimpleLanePolicy::new());
-    let metrics = new_scheduler_metrics(Some(&registry), lane_policy.clone());
-    let tracker = JobTracker::new(
-        Arc::new(NopJobPersister),
-        "test",
-        clock.clone(),
-        lane_policy,
-        1,
-        INFINITE_LEASES,
-        metrics.new_tracker_metrics_for_tenant("test"),
-    );
+    let (tracker, persister) = new_recording_tracker(clock.clone(), 1);
     create_plan(&tracker);
     let epoch = lease_plan_epoch(&tracker);
-    let handles = offer_jobs(&tracker, epoch, &["job-a"], clock.now());
+    offer_jobs(&tracker, epoch, &["job-a"], clock.now());
     let (lease, _) = tracker.lease(Lane::Compaction).unwrap();
     let key = lease.unwrap().key.unwrap();
+    let leased = persister.latest("job-a");
+    assert!(leased.strong_count() > 0, "leased copy is tracked");
     let (canceled, _) = tracker.cancel_lease(&key.id, key.epoch, false).unwrap();
     assert!(canceled);
-    assert_eq!(handles[0].2.strong_count(), 0, "dropped job leaked");
+    assert_eq!(leased.strong_count(), 0, "dropped leased copy leaked");
     let (lease, _) = tracker.lease(Lane::Compaction).unwrap();
     assert!(lease.is_none());
 }
