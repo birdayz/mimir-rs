@@ -313,39 +313,67 @@ const SUBRANGE_POOL_MAX_PER_SHARD: usize = 64;
 const SUBRANGE_MIN_BYTES: usize = 14_000;
 const SUBRANGE_MAX_BYTES: usize = 32_768;
 
-fn subrange_pool() -> &'static [Mutex<Vec<Vec<u8>>>; SUBRANGE_POOL_SHARDS] {
-    static POOL: OnceLock<[Mutex<Vec<Vec<u8>>>; SUBRANGE_POOL_SHARDS]> = OnceLock::new();
-    POOL.get_or_init(|| std::array::from_fn(|_| Mutex::new(Vec::new())))
+struct SubrangePool {
+    shards: [Mutex<Vec<Vec<u8>>>; SUBRANGE_POOL_SHARDS],
+    cursor: AtomicUsize,
 }
 
-fn next_pool_shard() -> usize {
-    static CURSOR: AtomicUsize = AtomicUsize::new(0);
-    CURSOR.fetch_add(1, Ordering::Relaxed) % SUBRANGE_POOL_SHARDS
+impl SubrangePool {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(Vec::new())),
+            cursor: AtomicUsize::new(0),
+        }
+    }
+
+    fn recycle(&self, buf: Vec<u8>) {
+        let cap = buf.capacity();
+        if !(SUBRANGE_MIN_BYTES..=SUBRANGE_MAX_BYTES).contains(&cap) {
+            return;
+        }
+        let start = self.cursor.fetch_add(1, Ordering::Relaxed);
+        for offset in 0..SUBRANGE_POOL_SHARDS {
+            let mut shard = self.shards[(start + offset) % SUBRANGE_POOL_SHARDS].lock();
+            if shard.len() < SUBRANGE_POOL_MAX_PER_SHARD {
+                shard.push(buf);
+                return;
+            }
+        }
+    }
+
+    fn take(&self, size: usize) -> Vec<u8> {
+        if (SUBRANGE_MIN_BYTES..=SUBRANGE_MAX_BYTES).contains(&size) {
+            let start = self.cursor.load(Ordering::Relaxed);
+            for offset in 0..SUBRANGE_POOL_SHARDS {
+                let mut shard = self.shards[(start + offset) % SUBRANGE_POOL_SHARDS].lock();
+                if let Some(pos) = shard.iter().rposition(|buf| buf.capacity() >= size) {
+                    return shard.swap_remove(pos);
+                }
+            }
+        }
+        Vec::with_capacity(size)
+    }
+
+    #[cfg(test)]
+    fn retained(&self) -> usize {
+        self.shards.iter().map(|shard| shard.lock().len()).sum()
+    }
+}
+
+fn subrange_pool() -> &'static SubrangePool {
+    static POOL: OnceLock<SubrangePool> = OnceLock::new();
+    POOL.get_or_init(SubrangePool::new)
 }
 
 /// Returns a 16 KiB-class subrange buffer to the bounded pool so jemalloc does not repeatedly
 /// unmap/re-fault 20 KiB extents and `parse_get_response` avoids zero-filling already initialized
 /// bytes.
 pub fn recycle_subrange_buf(buf: Vec<u8>) {
-    let cap = buf.capacity();
-    if (SUBRANGE_MIN_BYTES..=SUBRANGE_MAX_BYTES).contains(&cap) {
-        let mut shard = subrange_pool()[next_pool_shard()].lock();
-        if shard.len() < SUBRANGE_POOL_MAX_PER_SHARD {
-            shard.push(buf);
-        }
-    }
+    subrange_pool().recycle(buf);
 }
 
 fn take_subrange_buf(size: usize) -> Vec<u8> {
-    if (SUBRANGE_MIN_BYTES..=SUBRANGE_MAX_BYTES).contains(&size) {
-        let mut shard = subrange_pool()[next_pool_shard()].lock();
-        if let Some(buf) = shard.pop() {
-            if buf.capacity() >= size {
-                return buf;
-            }
-        }
-    }
-    Vec::with_capacity(size)
+    subrange_pool().take(size)
 }
 
 struct SubrangePooledAllocator;
@@ -1502,19 +1530,40 @@ mod subrange_pool_tests {
     use super::*;
 
     #[test]
-    fn recycle_and_take_reuses_capacity() {
-        let cap = 16_386;
-        let mut buf = vec![0xABu8; 16_384];
-        buf.reserve_exact(cap - buf.len());
-        let actual_cap = buf.capacity();
-        assert!(actual_cap >= cap);
-        for _ in 0..SUBRANGE_POOL_SHARDS {
-            recycle_subrange_buf(vec![0xCDu8; cap]);
+    fn alternating_take_and_recycle_reuses_buffers_from_an_empty_pool() {
+        let pool = SubrangePool::new();
+        let mut hits = 0;
+        for _ in 0..64 {
+            let buf = pool.take(16_384);
+            if buf.capacity() >= 16_384 && !buf.is_empty() {
+                hits += 1;
+            }
+            let mut buf = buf;
+            buf.resize(16_384, 0xCD);
+            pool.recycle(buf);
         }
-        let reused = take_subrange_buf(cap);
-        assert!(reused.capacity() >= cap);
-        assert_eq!(reused.len(), cap);
-        recycle_subrange_buf(buf);
+        assert_eq!(hits, 63);
+        assert_eq!(pool.retained(), 1);
+    }
+
+    #[test]
+    fn retention_is_bounded_by_the_per_shard_cap() {
+        let pool = SubrangePool::new();
+        let total = SUBRANGE_POOL_SHARDS * SUBRANGE_POOL_MAX_PER_SHARD;
+        for _ in 0..total * 2 {
+            pool.recycle(vec![0u8; 16_384]);
+        }
+        assert_eq!(pool.retained(), total);
+        for shard in &pool.shards {
+            assert!(shard.lock().len() <= SUBRANGE_POOL_MAX_PER_SHARD);
+        }
+    }
+
+    #[test]
+    fn out_of_class_buffers_are_not_retained() {
+        let pool = SubrangePool::new();
+        pool.recycle(Vec::with_capacity(SUBRANGE_MIN_BYTES - 1));
+        pool.recycle(Vec::with_capacity(SUBRANGE_MAX_BYTES * 2));
+        assert_eq!(pool.retained(), 0);
     }
 }
-

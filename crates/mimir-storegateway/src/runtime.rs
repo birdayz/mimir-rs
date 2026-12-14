@@ -27,15 +27,16 @@ pub(crate) fn shared_runtime() -> &'static tokio::runtime::Runtime {
 pub(crate) const MAX_PER_CALL_WORKERS: usize = 8;
 const MAX_GLOBAL_EXTRA_WORKERS: usize = 64;
 
-fn worker_pool() -> &'static rayon::ThreadPool {
-    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+fn worker_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(MAX_GLOBAL_EXTRA_WORKERS)
             .thread_name(|i| format!("sg-worker-{i}"))
             .build()
-            .unwrap_or_else(|err| panic!("failed to create store-gateway worker pool: {err}"))
+            .ok()
     })
+    .as_ref()
 }
 
 static GLOBAL_EXTRA_WORKERS: AtomicUsize = AtomicUsize::new(0);
@@ -118,24 +119,27 @@ where
         results.lock().push((i, result));
     };
     let nested = rayon::current_thread_index().is_some();
-    let permits = if nested {
-        ExtraWorkerPermits(0)
-    } else {
-        ExtraWorkerPermits::acquire(items.len().min(MAX_PER_CALL_WORKERS).saturating_sub(1))
+    let pool = if nested { None } else { worker_pool() };
+    let permits = match pool {
+        Some(_) => {
+            ExtraWorkerPermits::acquire(items.len().min(MAX_PER_CALL_WORKERS).saturating_sub(1))
+        }
+        None => ExtraWorkerPermits(0),
     };
-    if permits.0 == 0 {
-        run();
-    } else {
-        let handle = tokio::runtime::Handle::try_current().ok();
-        worker_pool().scope(|scope| {
-            for _ in 0..permits.0 {
-                scope.spawn(|_| {
-                    let _entered = handle.as_ref().map(|h| h.enter());
-                    run();
-                });
-            }
-            run();
-        });
+    match pool {
+        Some(pool) if permits.0 > 0 => {
+            let handle = tokio::runtime::Handle::try_current().ok();
+            pool.in_place_scope(|scope| {
+                for _ in 0..permits.0 {
+                    scope.spawn(|_| {
+                        let _entered = handle.as_ref().map(|h| h.enter());
+                        run();
+                    });
+                }
+                run();
+            });
+        }
+        _ => run(),
     }
     drop(permits);
     if let Some(err) = root_error.into_inner() {
@@ -144,4 +148,65 @@ where
     let mut collected = results.into_inner();
     collected.sort_by_key(|(i, _)| *i);
     collected.into_iter().map(|(_, r)| r).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn wait_until(deadline: Duration, condition: impl Fn() -> bool) -> bool {
+        let start = Instant::now();
+        while !condition() {
+            if start.elapsed() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
+    }
+
+    #[test]
+    fn the_calling_thread_participates_in_a_parallel_call() {
+        let caller = std::thread::current().id();
+        let arrived = AtomicUsize::new(0);
+        let ids = run_bounded_parallel(&[0usize, 1], &|| false, |_, _| {
+            arrived.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                wait_until(Duration::from_secs(10), || arrived.load(Ordering::SeqCst) >= 2),
+                "both items must run concurrently"
+            );
+            Ok(std::thread::current().id())
+        })
+        .unwrap();
+        assert!(ids.contains(&caller), "the caller must run one of the items");
+    }
+
+    #[test]
+    fn waiting_callers_cannot_starve_the_leader_that_would_release_them() {
+        const WAITERS: usize = 48;
+        let released = AtomicBool::new(false);
+        let running = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..WAITERS {
+                scope.spawn(|| {
+                    run_bounded_parallel(&[0usize, 1], &|| false, |_, _| {
+                        running.fetch_add(1, Ordering::SeqCst);
+                        assert!(
+                            wait_until(Duration::from_secs(30), || released.load(Ordering::SeqCst)),
+                            "waiter was never released"
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+            }
+            assert!(wait_until(Duration::from_secs(30), || running.load(Ordering::SeqCst) >= WAITERS));
+            run_bounded_parallel(&[0usize, 1], &|| false, |_, _| {
+                released.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+        });
+    }
 }

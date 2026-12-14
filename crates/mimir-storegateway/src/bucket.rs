@@ -1741,28 +1741,66 @@ impl BucketStore {
                 popped.clear();
                 extra.clear();
                 popped.push(block_idx);
+                let mut advanced = 0usize;
                 loop {
-                    let same = matches!(
-                        heap.peek(),
-                        Some(std::cmp::Reverse(entry)) if entry.lset == lset
-                    );
-                    if !same {
+                    loop {
+                        let same = matches!(
+                            heap.peek(),
+                            Some(std::cmp::Reverse(entry)) if entry.lset == lset
+                        );
+                        if !same {
+                            break;
+                        }
+                        let Some(std::cmp::Reverse(entry)) = heap.pop() else {
+                            break;
+                        };
+                        popped.push(entry.block_idx);
+                        extra.push((entry.block_idx, entry.refs));
+                    }
+                    if advanced == popped.len() {
                         break;
                     }
-                    let Some(std::cmp::Reverse(entry)) = heap.pop() else {
-                        break;
-                    };
-                    popped.push(entry.block_idx);
-                    extra.push((entry.block_idx, entry.refs));
+                    needs_refill.clear();
+                    for &idx in &popped[advanced..] {
+                        let cursor = &mut cursors[idx];
+                        if cursor.batch.is_empty() {
+                            if !cursor.exhausted() {
+                                needs_refill.push(idx);
+                            }
+                        } else {
+                            cursor.push_front(&mut heap);
+                        }
+                    }
+                    advanced = popped.len();
+                    if !needs_refill.is_empty() {
+                        refill_cursors(
+                            &mut cursors,
+                            &needs_refill,
+                            &ctx,
+                            is_canceled,
+                            stats,
+                            &mut heap,
+                        )?;
+                    }
                 }
+                let charged_refs = |idx: usize, len: usize| {
+                    if cursors[idx].postings.len() <= series_per_batch {
+                        len
+                    } else {
+                        0
+                    }
+                };
+                window_chunk_count += charged_refs(block_idx, refs.len())
+                    + extra
+                        .iter()
+                        .map(|(idx, r)| charged_refs(*idx, r.len()))
+                        .sum::<usize>();
                 if extra.is_empty() {
-                    window_chunk_count += refs.len();
                     if !req.skip_chunks {
                         spool_refs.extend_from_slice(&refs);
                     }
                 } else {
                     let merged_len = refs.len() + extra.iter().map(|(_, r)| r.len()).sum::<usize>();
-                    window_chunk_count += merged_len;
                     if !req.skip_chunks {
                         // Go `mergeSeriesChunkRefs` takes the later block first on equal
                         // (minTime, maxTime), so the parts are laid out in reverse block order
@@ -1785,21 +1823,6 @@ impl BucketStore {
                 window_labels.push(lset);
                 if total_series + window_labels.len() >= limit {
                     break;
-                }
-
-                needs_refill.clear();
-                for &idx in &popped {
-                    let cursor = &mut cursors[idx];
-                    if cursor.batch.is_empty() {
-                        if !cursor.exhausted() {
-                            needs_refill.push(idx);
-                        }
-                    } else {
-                        cursor.push_front(&mut heap);
-                    }
-                }
-                if !needs_refill.is_empty() {
-                    refill_cursors(&mut cursors, &needs_refill, &ctx, is_canceled, stats, &mut heap)?;
                 }
             }
             if window_labels.is_empty() {

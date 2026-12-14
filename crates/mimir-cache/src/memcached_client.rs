@@ -894,15 +894,13 @@ impl MemcachedClient {
         if self.config.max_get_multi_batch_size == 0
             || keys.len() <= self.config.max_get_multi_batch_size
         {
-            if let Some(gate) = &self.get_multi_gate {
-                gate.start(ctx).await.map_err(|err| {
+            let _gate_guard = match &self.get_multi_gate {
+                Some(gate) => Some(gate.start(ctx).await.map_err(|err| {
                     err.wrap(format!("failed to wait for turn. Instance: {}", self.name))
-                })?;
-            }
+                })?),
+                None => None,
+            };
             let result = self.get_multi_single(ctx, keys, opts).await;
-            if let Some(gate) = &self.get_multi_gate {
-                gate.done();
-            }
             return match result {
                 Ok(items) => Ok((vec![items], None)),
                 Err(err) => Ok((Vec::new(), Some(err))),
@@ -928,15 +926,16 @@ impl MemcachedClient {
             let opts = opts.to_vec();
             let gate = self.get_multi_gate.clone();
             futures.push(async move {
-                if let Some(gate) = gate.as_deref() {
-                    if let Err(err) = gate.start(&ctx).await {
-                        return (HashMap::new(), Some(MemcacheError::Other(err.to_string())));
-                    }
-                }
+                let _gate_guard = match gate.as_deref() {
+                    Some(gate) => match gate.start(&ctx).await {
+                        Ok(guard) => Some(guard),
+                        Err(err) => {
+                            return (HashMap::new(), Some(MemcacheError::Other(err.to_string())));
+                        }
+                    },
+                    None => None,
+                };
                 let result = self.get_multi_single(&ctx, batch_keys, &opts).await;
-                if let Some(gate) = gate.as_deref() {
-                    gate.done();
-                }
                 match result {
                     Ok(items) => (items, None),
                     Err(err) => (HashMap::new(), Some(err)),
@@ -964,15 +963,13 @@ impl MemcachedClient {
         if self.config.max_get_multi_batch_size == 0
             || keys.len() <= self.config.max_get_multi_batch_size
         {
-            if let Some(gate) = &self.get_multi_gate {
-                gate.start(ctx).await.map_err(|err| {
+            let _gate_guard = match &self.get_multi_gate {
+                Some(gate) => Some(gate.start(ctx).await.map_err(|err| {
                     err.wrap(format!("failed to wait for turn. Instance: {}", self.name))
-                })?;
-            }
+                })?),
+                None => None,
+            };
             let result = self.get_multi_values_single(ctx, keys, opts).await;
-            if let Some(gate) = &self.get_multi_gate {
-                gate.done();
-            }
             return match result {
                 Ok(items) => Ok((items, None)),
                 Err(err) => Ok((HashMap::new(), Some(err))),
@@ -998,15 +995,16 @@ impl MemcachedClient {
             let opts = opts.to_vec();
             let gate = self.get_multi_gate.clone();
             futures.push(async move {
-                if let Some(gate) = gate.as_deref() {
-                    if let Err(err) = gate.start(&ctx).await {
-                        return (HashMap::new(), Some(MemcacheError::Other(err.to_string())));
-                    }
-                }
+                let _gate_guard = match gate.as_deref() {
+                    Some(gate) => match gate.start(&ctx).await {
+                        Ok(guard) => Some(guard),
+                        Err(err) => {
+                            return (HashMap::new(), Some(MemcacheError::Other(err.to_string())));
+                        }
+                    },
+                    None => None,
+                };
                 let result = self.get_multi_values_single(&ctx, batch_keys, &opts).await;
-                if let Some(gate) = gate.as_deref() {
-                    gate.done();
-                }
                 match result {
                     Ok(items) => (items, None),
                     Err(err) => (HashMap::new(), Some(err)),
@@ -1664,16 +1662,14 @@ where
         let gate = gate.clone();
         let f = Arc::clone(&f);
         handles.push(tokio::spawn(async move {
-            if let Some(gate) = gate.as_deref() {
-                if gate.start(&CacheContext::background()).await.is_err() {
-                    return Ok(());
-                }
-            }
-            let result = f(start, end).await;
-            if let Some(gate) = gate.as_deref() {
-                gate.done();
-            }
-            result
+            let _gate_guard = match gate.as_deref() {
+                Some(gate) => match gate.start(&CacheContext::background()).await {
+                    Ok(guard) => Some(guard),
+                    Err(_) => return Ok(()),
+                },
+                None => None,
+            };
+            f(start, end).await
         }));
     }
     let mut result = Ok(());
@@ -1731,7 +1727,7 @@ impl GetMultiGate {
         })
     }
 
-    pub async fn start(&self, ctx: &CacheContext) -> Result<(), CacheError> {
+    pub async fn start(&self, ctx: &CacheContext) -> Result<GetMultiGateGuard, CacheError> {
         let start = Instant::now();
         let permit = match ctx.err() {
             Some(err) => Err(err),
@@ -1753,17 +1749,26 @@ impl GetMultiGate {
         }
         match permit {
             Ok(permit) => {
-                std::mem::forget(permit);
                 self.inflight.inc();
-                Ok(())
+                Ok(GetMultiGateGuard {
+                    inflight: self.inflight.clone(),
+                    _permit: permit,
+                })
             }
             Err(err) => Err(err),
         }
     }
+}
 
-    pub fn done(&self) {
+/// Holds one gate slot; dropping it (including on future cancellation) releases the slot.
+pub struct GetMultiGateGuard {
+    inflight: prometheus::Gauge,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for GetMultiGateGuard {
+    fn drop(&mut self) {
         self.inflight.dec();
-        self.permits.add_permits(1);
     }
 }
 
@@ -1825,6 +1830,23 @@ mod tests {
             }
         });
         addr
+    }
+
+    #[tokio::test]
+    async fn gate_slot_is_released_when_a_pending_read_is_dropped() {
+        let gate = GetMultiGate::new(1, &MetricsRegistry::new(Registry::new())).unwrap();
+        let ctx = CacheContext::background();
+        let guard = gate.start(&ctx).await.unwrap();
+        assert_eq!(gate.inflight.get(), 1.0);
+        let pending = async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        };
+        let timed_out = tokio::time::timeout(Duration::from_millis(20), pending).await;
+        assert!(timed_out.is_err());
+        assert_eq!(gate.inflight.get(), 0.0);
+        let second = tokio::time::timeout(Duration::from_millis(500), gate.start(&ctx)).await;
+        assert!(second.expect("slot must be free after the dropped read").is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
