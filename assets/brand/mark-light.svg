@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="mimir-rs">
+  <g><mask id="cut" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128"><rect width="128" height="128" fill="#fff"/><polyline points="20,80 38,80 51,60 63,71 79,42 92,55 108,55" fill="none" stroke="#000" stroke-width="10" stroke-linejoin="miter" stroke-miterlimit="10"/></mask>
+  <polygon points="124,64 94,115.96 34,115.96 4,64 34,12.04 94,12.04" fill="#b7410e" mask="url(#cut)"/></g>
+</svg>

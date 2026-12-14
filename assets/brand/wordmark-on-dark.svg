@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 569 128" width="569" height="128" role="img" aria-label="mimir-rs">
+  <mask id="cut" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128"><rect width="128" height="128" fill="#fff"/><polyline points="20,80 38,80 51,60 63,71 79,42 92,55 108,55" fill="none" stroke="#000" stroke-width="10" stroke-linejoin="miter" stroke-miterlimit="10"/></mask>
+  <polygon points="124,64 94,115.96 34,115.96 4,64 34,12.04 94,12.04" fill="#d0581f" mask="url(#cut)"/>
+  <g fill="none" stroke-linecap="butt" stroke-linejoin="miter" stroke-width="13">
+    <path d="M162.5 100V37.5M162.5 61A17 17 0 0 1 196.5 61V100M196.5 61A17 17 0 0 1 230.5 61V100M257.5 100V37.5M284.5 100V37.5M284.5 61A17 17 0 0 1 318.5 61V100M318.5 61A17 17 0 0 1 352.5 61V100M379.5 100V37.5M406.5 100V37.5M406.5 61A17 17 0 0 1 423.5 44H432.5" stroke="#f2eee8"/>
+    <path d="M446.5 70H468.5M489 100V37.5M489 61A17 17 0 0 1 506 44H515M565 44H546A12.5 12.5 0 0 0 546 69A12.5 12.5 0 0 1 546 93.5H527" stroke="#e0703a"/>
+  </g>
+  <g fill="#f2eee8"><rect x="251" y="14" width="13" height="13"/><rect x="373" y="14" width="13" height="13"/></g>
+</svg>
