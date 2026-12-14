@@ -701,7 +701,32 @@ mod tests {
         let rounds: usize = std::env::var("PERF_W2_BENCH_ROUNDS")
             .ok()
             .and_then(|s| s.parse().ok())
+            .filter(|&n| n > 0)
             .unwrap_or(1);
+
+        // Unconditional correctness verification in all build profiles (debug and release).
+        {
+            let mut r_scalar = table.reader();
+            for &o in &offsets {
+                assert_eq!(r_scalar.read(o).unwrap(), expected[o as usize]);
+            }
+            r_scalar.close().unwrap();
+
+            let mut verify_data = String::new();
+            let mut verify_bounds = Vec::new();
+            let mut r_batch = table.reader();
+            r_batch
+                .read_batch_into(&offsets, None, &mut verify_data, &mut verify_bounds)
+                .unwrap();
+            assert_eq!(verify_bounds.len(), offsets.len() + 1);
+            for (idx, &o) in offsets.iter().enumerate() {
+                assert_eq!(
+                    &verify_data[verify_bounds[idx]..verify_bounds[idx + 1]],
+                    expected[o as usize]
+                );
+            }
+            r_batch.close().unwrap();
+        }
 
         let t0 = Instant::now();
         let mut total_bytes = 0usize;
@@ -709,7 +734,6 @@ mod tests {
             let mut r = table.reader();
             for &o in &offsets {
                 let sym = r.read(o).unwrap();
-                debug_assert_eq!(sym, expected[o as usize]);
                 total_bytes += sym.len();
             }
             r.close().unwrap();
@@ -725,17 +749,17 @@ mod tests {
             r.read_batch_into(&offsets, None, &mut batch_data, &mut batch_bounds)
                 .unwrap();
             assert_eq!(batch_bounds.len(), offsets.len() + 1);
-            for (idx, &o) in offsets.iter().enumerate() {
-                debug_assert_eq!(
-                    &batch_data[batch_bounds[idx]..batch_bounds[idx + 1]],
-                    expected[o as usize]
-                );
-            }
             batch_bytes += batch_data.len();
             r.close().unwrap();
         }
         let batch_elapsed = t1.elapsed();
         assert_eq!(batch_bytes, total_bytes);
+        for (idx, &o) in offsets.iter().enumerate() {
+            assert_eq!(
+                &batch_data[batch_bounds[idx]..batch_bounds[idx + 1]],
+                expected[o as usize]
+            );
+        }
         eprintln!(
             "[BENCH symbols_v2_read] read={:.2}ms ({:.1} ns/sym) batch={:.2}ms ({:.1} ns/sym) rounds={rounds} syms={}",
             elapsed.as_secs_f64() * 1000.0,
@@ -744,6 +768,102 @@ mod tests {
             batch_elapsed.as_nanos() as f64 / (rounds * offsets.len()) as f64,
             offsets.len(),
         );
+        factory.close().unwrap();
+    }
+
+    #[test]
+    fn test_symbols_v2_read_batch_cached_continuation_and_edge_cases() {
+        use crate::indexheader::encoding::FilePoolDecbufFactory;
+        use std::collections::HashMap;
+
+        fn push_uvarint(mut v: u64, out: &mut Vec<u8>) {
+            while v >= 0x80 {
+                out.push(((v as u8) & 0x7f) | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+
+        // Build > 2*SYMBOL_FACTOR symbols including empty, multi-byte varint length (>=128), and invalid UTF-8.
+        let num_symbols = (SYMBOL_FACTOR as usize) * 4 + 17;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&(num_symbols as u32).to_be_bytes());
+
+        let long_sym = "L".repeat(200);
+        for i in 0..num_symbols {
+            let raw: Vec<u8> = match i {
+                0 => Vec::new(),                         // empty symbol
+                5 => long_sym.as_bytes().to_vec(),       // 2-byte varint length
+                11 => b"bad\xff\xfe_utf8".to_vec(),      // lossy UTF-8 conversion
+                _ => format!("sym_{i:04}_payload").into_bytes(),
+            };
+            push_uvarint(raw.len() as u64, &mut buf);
+            buf.extend_from_slice(&raw);
+        }
+        let body_len = (buf.len() - 4) as u32;
+        buf[0..4].copy_from_slice(&body_len.to_be_bytes());
+        let checksum = crc32c::crc32c(&buf[4..]);
+        buf.extend_from_slice(&checksum.to_be_bytes());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("symbols_edge.bin");
+        std::fs::write(&path, &buf).unwrap();
+        let factory = Arc::new(FilePoolDecbufFactory::from_path(&path, 4));
+        let sparse = sparse_values_from_symbols_table(factory.as_ref(), 0, true).unwrap();
+        let table = new_symbols_table_reader(INDEX_FORMAT_V2, factory.clone(), 0, sparse).unwrap();
+
+        // Populate cache with offsets both outside and inside buffered scans and at sample boundaries.
+        let mut cached = HashMap::new();
+        let mut ref_r = table.reader();
+        let mut all_expected = Vec::with_capacity(num_symbols);
+        for i in 0..num_symbols as u32 {
+            all_expected.push(ref_r.read(i).unwrap());
+        }
+        ref_r.close().unwrap();
+
+        for &c in &[0u32, 3, 11, SYMBOL_FACTOR, SYMBOL_FACTOR + 2, SYMBOL_FACTOR * 2 + 5] {
+            cached.insert(c, all_expected[c as usize].clone());
+        }
+
+        let batch1: Vec<u32> = vec![
+            0, 1, 3, 5, 11, 12,
+            SYMBOL_FACTOR - 1,
+            SYMBOL_FACTOR,
+            SYMBOL_FACTOR + 1,
+            SYMBOL_FACTOR + 2,
+        ];
+        let batch2: Vec<u32> = vec![
+            SYMBOL_FACTOR + 4,
+            SYMBOL_FACTOR * 2,
+            SYMBOL_FACTOR * 2 + 5,
+            SYMBOL_FACTOR * 3 + 1,
+            (num_symbols - 3) as u32,
+        ];
+        let follow_scalar = (num_symbols - 1) as u32;
+
+        let mut r = table.reader();
+        let mut data = String::new();
+        let mut bounds = Vec::new();
+
+        r.read_batch_into(&batch1, Some(&cached), &mut data, &mut bounds)
+            .unwrap();
+        assert_eq!(bounds.len(), batch1.len() + 1);
+        for (i, &o) in batch1.iter().enumerate() {
+            assert_eq!(&data[bounds[i]..bounds[i + 1]], all_expected[o as usize], "batch1 off {o}");
+        }
+
+        // Consecutive batch on the same reader must continue from exact cursor position.
+        r.read_batch_into(&batch2, Some(&cached), &mut data, &mut bounds)
+            .unwrap();
+        assert_eq!(bounds.len(), batch2.len() + 1);
+        for (i, &o) in batch2.iter().enumerate() {
+            assert_eq!(&data[bounds[i]..bounds[i + 1]], all_expected[o as usize], "batch2 off {o}");
+        }
+
+        // Following scalar read on the same reader must also land on the exact symbol.
+        assert_eq!(r.read(follow_scalar).unwrap(), all_expected[follow_scalar as usize]);
+        r.close().unwrap();
         factory.close().unwrap();
     }
 

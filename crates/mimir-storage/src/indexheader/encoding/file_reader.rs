@@ -130,12 +130,36 @@ impl BufReader for FileReader {
     }
 
     fn read(&mut self, n: usize) -> Result<Vec<u8>> {
+        let avail = self.len();
+        if n > avail {
+            if avail > 0 {
+                match self.buf.skip(avail) {
+                    Ok(()) => self.off += avail,
+                    Err(e) if e.is_io_eof() || e.is_eof() => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            return Err(EncodingError::InvalidSize);
+        }
         let mut b = vec![0; n];
         self.read_into(&mut b)?;
         Ok(b)
     }
 
     fn read_into(&mut self, dst: &mut [u8]) -> Result<()> {
+        let avail = self.len();
+        if dst.len() > avail {
+            if avail > 0 {
+                let (consumed, result) = self.buf.read_into_partial(&mut dst[..avail]);
+                self.off += consumed;
+                if let Err(e) = result {
+                    if !e.is_io_eof() && !e.is_eof() {
+                        return Err(e);
+                    }
+                }
+            }
+            return Err(EncodingError::InvalidSize);
+        }
         let (consumed, result) = self.buf.read_into_partial(dst);
         self.off += consumed;
         match result {

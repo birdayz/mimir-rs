@@ -445,6 +445,10 @@ struct FreeConnectionShard {
 
 const MAX_RETAINED_WRITE_BUF: usize = 64 * 1024;
 const MAX_RETAINED_LINE_BUF: usize = 4 * 1024;
+/// Matches Go's default bufio.NewReader 4 KiB buffer limit enforced by ReadSlice('\n').
+const MAX_RESPONSE_LINE_BYTES: usize = 4 * 1024;
+/// Maximum value length pre-allocated in one shot; larger values grow incrementally as bytes arrive.
+const VALUE_READ_CHUNK_BYTES: usize = 64 * 1024;
 
 struct PooledConn {
     stream: BufReader<Stream>,
@@ -877,8 +881,7 @@ impl Client {
             }
 
             let mut item = Item::default();
-            let size = if let Some(nl_pos) = stream.buffer().iter().position(|&b| b == b'\n') {
-                let line_len = nl_pos + 1;
+            let size = if let Some(line_len) = check_buffered_line(stream.buffer())? {
                 let line_slice = &stream.buffer()[..line_len];
                 if line_slice == b"END\r\n" {
                     stream.consume(line_len);
@@ -897,14 +900,8 @@ impl Client {
                 stream.consume(line_len);
                 parsed?
             } else {
-                line.clear();
                 let read = self
-                    .run_with_timeout(async {
-                        stream
-                            .read_until(b'\n', line)
-                            .await
-                            .map_err(MemcacheError::Io)
-                    })
+                    .run_with_timeout(read_bounded_line_into(stream, line))
                     .await?;
                 if read == 0 {
                     return Err(MemcacheError::Other(
@@ -925,7 +922,11 @@ impl Client {
                 }
             };
 
-            let read_size = size + 2;
+            let read_size = size.checked_add(2).ok_or_else(|| {
+                MemcacheError::Other(
+                    "memcache: corrupt get result: value size overflow".to_string(),
+                )
+            })?;
             if stream.buffer().len() >= read_size {
                 let buffered = stream.buffer();
                 if &buffered[size..read_size] != b"\r\n" {
@@ -942,32 +943,73 @@ impl Client {
                 continue;
             }
 
-            let mut buf = allocator.get(read_size);
-            let buffered_len = stream.buffer().len();
-            buf.clear();
-            if buffered_len > 0 {
-                buf.extend_from_slice(stream.buffer());
-                stream.consume(buffered_len);
-            }
-            buf.resize(read_size, 0);
-            let read_res = self
-                .run_with_timeout(async {
-                    stream
-                        .read_exact(&mut buf[buffered_len..read_size])
-                        .await
-                        .map(|_| ())
-                        .map_err(MemcacheError::Io)
-                })
-                .await;
-            if let Err(err) = read_res {
-                allocator.put(buf);
-                if err.is_timeout() {
-                    return Err(err);
+            let mut buf = if read_size <= VALUE_READ_CHUNK_BYTES {
+                let mut buf = allocator.get(read_size);
+                let buffered_len = stream.buffer().len();
+                buf.clear();
+                if buffered_len > 0 {
+                    buf.extend_from_slice(stream.buffer());
+                    stream.consume(buffered_len);
                 }
-                return Err(MemcacheError::Other(format!(
-                    "memcache: corrupt get result: failed to read line: {err}"
-                )));
-            }
+                buf.resize(read_size, 0);
+                let read_res = self
+                    .run_with_timeout(async {
+                        stream
+                            .read_exact(&mut buf[buffered_len..read_size])
+                            .await
+                            .map(|_| ())
+                            .map_err(MemcacheError::Io)
+                    })
+                    .await;
+                if let Err(err) = read_res {
+                    allocator.put(buf);
+                    if err.is_timeout() {
+                        return Err(err);
+                    }
+                    return Err(MemcacheError::Other(format!(
+                        "memcache: corrupt get result: failed to read line: {err}"
+                    )));
+                }
+                buf
+            } else {
+                // Bound untrusted allocations incrementally: only grow buf as bytes
+                // are actually delivered by the peer.
+                let initial_cap = stream.buffer().len().min(VALUE_READ_CHUNK_BYTES);
+                let mut buf = allocator.get(initial_cap);
+                buf.clear();
+                let read_res = self
+                    .run_with_timeout(async {
+                        while buf.len() < read_size {
+                            let avail = stream.fill_buf().await.map_err(MemcacheError::Io)?;
+                            if avail.is_empty() {
+                                return Err(MemcacheError::Io(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "unexpected EOF",
+                                )));
+                            }
+                            let want = (read_size - buf.len()).min(avail.len());
+                            if buf.try_reserve(want).is_err() {
+                                return Err(MemcacheError::Other(
+                                    "memcache: corrupt get result: allocation failed".to_string(),
+                                ));
+                            }
+                            buf.extend_from_slice(&avail[..want]);
+                            stream.consume(want);
+                        }
+                        Ok(())
+                    })
+                    .await;
+                if let Err(err) = read_res {
+                    allocator.put(buf);
+                    if err.is_timeout() {
+                        return Err(err);
+                    }
+                    return Err(MemcacheError::Other(format!(
+                        "memcache: corrupt get result: failed to read line: {err}"
+                    )));
+                }
+                buf
+            };
             if !buf.ends_with(b"\r\n") {
                 allocator.put(buf);
                 return Err(MemcacheError::Other(
@@ -986,26 +1028,54 @@ impl Client {
         line: &mut Vec<u8>,
     ) -> Result<(), MemcacheError> {
         loop {
-            if let Some(nl_pos) = stream.buffer().iter().position(|&b| b == b'\n') {
-                let line_len = nl_pos + 1;
-                let is_end = &stream.buffer()[..line_len] == b"END\r\n";
-                stream.consume(line_len);
-                if is_end {
+            let size = if let Some(line_len) = check_buffered_line(stream.buffer())? {
+                let line_slice = &stream.buffer()[..line_len];
+                if line_slice == b"END\r\n" {
+                    stream.consume(line_len);
                     return Ok(());
                 }
-                continue;
-            }
-            line.clear();
-            let read = stream.read_until(b'\n', line).await?;
-            if read == 0 {
-                return Err(MemcacheError::Other(
-                    "memcache GetMulti: discarding cancelled response: failed to read line: EOF"
-                        .to_string(),
-                ));
-            }
-            if line.as_slice() == b"END\r\n" {
-                return Ok(());
-            }
+                let parsed = match scan_get_response_header(line_slice) {
+                    Ok((_, _, size, _)) => Ok(size),
+                    Err(err) => {
+                        if let Some(server_err) = server_error_from_line(line_slice) {
+                            Err(server_err)
+                        } else {
+                            Err(err)
+                        }
+                    }
+                };
+                stream.consume(line_len);
+                parsed.map_err(|e| {
+                    MemcacheError::Other(format!(
+                        "memcache GetMulti: discarding cancelled response: {e}"
+                    ))
+                })?
+            } else {
+                let read = read_bounded_line_into(stream, line).await.map_err(|e| {
+                    MemcacheError::Other(format!(
+                        "memcache GetMulti: discarding cancelled response: {e}"
+                    ))
+                })?;
+                if read == 0 {
+                    return Err(MemcacheError::Other(
+                        "memcache GetMulti: discarding cancelled response: failed to read line: EOF"
+                            .to_string(),
+                    ));
+                }
+                if line.as_slice() == b"END\r\n" {
+                    return Ok(());
+                }
+                match scan_get_response_header(line) {
+                    Ok((_, _, size, _)) => size,
+                    Err(err) => {
+                        let inner = server_error_from_line(line).unwrap_or(err);
+                        return Err(MemcacheError::Other(format!(
+                            "memcache GetMulti: discarding cancelled response: {inner}"
+                        )));
+                    }
+                }
+            };
+            discard_value_and_crlf(stream, size).await?;
         }
     }
 
@@ -1033,6 +1103,25 @@ impl Client {
         }
     }
 
+    async fn get_multi_single_addr<S, F>(
+        &self,
+        ctx: &CacheContext,
+        addr: &Arc<dyn NetAddr>,
+        keys: &[S],
+        options: &MemcacheOptions,
+        mut cb: F,
+    ) -> Result<(), MemcacheError>
+    where
+        S: AsRef<str>,
+        F: FnMut(Item) + Send,
+    {
+        let res = self.get_from_addr(ctx, addr, keys, options, &mut cb).await;
+        if let Some(err) = ctx.err() {
+            return Err(MemcacheError::Other(format!("memcache GetMulti: {err}")));
+        }
+        res
+    }
+
     /// Go `Client.GetMulti`.
     pub async fn get_multi(
         &self,
@@ -1053,13 +1142,10 @@ impl Client {
                 return Ok(HashMap::new());
             }
             let mut results = HashMap::with_capacity(keys.len());
-            self.get_from_addr(ctx, &addr, keys, &options, &mut |item| {
+            self.get_multi_single_addr(ctx, &addr, keys, &options, |item| {
                 results.insert(item.key.clone(), Arc::new(item));
             })
             .await?;
-            if let Some(err) = ctx.err() {
-                return Err(MemcacheError::Other(format!("memcache GetMulti: {err}")));
-            }
             return Ok(results);
         }
         let mut key_map: HashMap<String, (Arc<dyn NetAddr>, Vec<&str>)> = HashMap::new();
@@ -1076,13 +1162,10 @@ impl Client {
         if key_map.len() == 1 {
             let (_, (addr, server_keys)) = key_map.into_iter().next().unwrap();
             let mut results = HashMap::with_capacity(server_keys.len());
-            self.get_from_addr(ctx, &addr, &server_keys, &options, &mut |item| {
+            self.get_multi_single_addr(ctx, &addr, &server_keys, &options, |item| {
                 results.insert(item.key.clone(), Arc::new(item));
             })
             .await?;
-            if let Some(err) = ctx.err() {
-                return Err(MemcacheError::Other(format!("memcache GetMulti: {err}")));
-            }
             return Ok(results);
         }
 
@@ -1151,13 +1234,10 @@ impl Client {
                 return Ok(HashMap::new());
             }
             let mut results = HashMap::with_capacity(keys.len());
-            self.get_from_addr(ctx, &addr, keys, &options, &mut |item| {
+            self.get_multi_single_addr(ctx, &addr, keys, &options, |item| {
                 results.insert(item.key, item.value);
             })
             .await?;
-            if let Some(err) = ctx.err() {
-                return Err(MemcacheError::Other(format!("memcache GetMulti: {err}")));
-            }
             return Ok(results);
         }
         let mut key_map: HashMap<String, (Arc<dyn NetAddr>, Vec<&str>)> = HashMap::new();
@@ -1174,13 +1254,10 @@ impl Client {
         if key_map.len() == 1 {
             let (_, (addr, server_keys)) = key_map.into_iter().next().unwrap();
             let mut results = HashMap::with_capacity(server_keys.len());
-            self.get_from_addr(ctx, &addr, &server_keys, &options, &mut |item| {
+            self.get_multi_single_addr(ctx, &addr, &server_keys, &options, |item| {
                 results.insert(item.key, item.value);
             })
             .await?;
-            if let Some(err) = ctx.err() {
-                return Err(MemcacheError::Other(format!("memcache GetMulti: {err}")));
-            }
             return Ok(results);
         }
 
@@ -1251,7 +1328,7 @@ impl Client {
                     stream.write_all(b"flush_all\r\n").await?;
                     stream.flush().await?;
                     let mut line = Vec::new();
-                    stream.read_until(b'\n', &mut line).await?;
+                    read_bounded_line_into(stream, &mut line).await?;
                     if line == b"OK\r\n" {
                         Ok(())
                     } else {
@@ -1296,7 +1373,7 @@ impl Client {
                     stream.write_all(command.as_bytes()).await?;
                     stream.flush().await?;
                     let mut line = Vec::new();
-                    stream.read_until(b'\n', &mut line).await?;
+                    read_bounded_line_into(stream, &mut line).await?;
                     if line == b"TOUCHED\r\n" {
                         continue;
                     }
@@ -1394,8 +1471,7 @@ impl Client {
         }
         stream.flush().await?;
         let line = &mut conn.line_buf;
-        line.clear();
-        stream.read_until(b'\n', line).await?;
+        read_bounded_line_into(stream, line).await?;
         if line.as_slice() == b"STORED\r\n" {
             return Ok(());
         }
@@ -1474,7 +1550,7 @@ impl Client {
                     stream.write_all(b"version\r\n").await?;
                     stream.flush().await?;
                     let mut line = Vec::new();
-                    stream.read_until(b'\n', &mut line).await?;
+                    read_bounded_line_into(stream, &mut line).await?;
                     if line.starts_with(b"VERSION") {
                         Ok(())
                     } else {
@@ -1517,7 +1593,7 @@ impl Client {
                 stream.write_all(command.as_bytes()).await?;
                 stream.flush().await?;
                 let mut line = Vec::new();
-                stream.read_until(b'\n', &mut line).await?;
+                read_bounded_line_into(stream, &mut line).await?;
                 if line == b"NOT_FOUND\r\n" {
                     return Err(MemcacheError::CacheMiss);
                 }
@@ -1551,7 +1627,7 @@ async fn write_expect(
     stream.write_all(command.as_bytes()).await?;
     stream.flush().await?;
     let mut line = Vec::new();
-    stream.read_until(b'\n', &mut line).await?;
+    read_bounded_line_into(stream, &mut line).await?;
     if line == b"OK\r\n" || line == expect {
         return Ok(());
     }
@@ -1591,8 +1667,90 @@ impl Drop for ConnGuard<'_> {
     }
 }
 
-/// Go `scanGetResponseLine`.
-fn scan_get_response_line(line: &[u8], item: &mut Item) -> Result<usize, MemcacheError> {
+#[inline]
+fn check_buffered_line(buf: &[u8]) -> Result<Option<usize>, MemcacheError> {
+    let scan_len = buf.len().min(MAX_RESPONSE_LINE_BYTES);
+    if let Some(nl_pos) = buf[..scan_len].iter().position(|&b| b == b'\n') {
+        return Ok(Some(nl_pos + 1));
+    }
+    if buf.len() >= MAX_RESPONSE_LINE_BYTES {
+        return Err(MemcacheError::Other(
+            "memcache: response line too long".to_string(),
+        ));
+    }
+    Ok(None)
+}
+
+async fn read_bounded_line_into(
+    stream: &mut BufReader<Stream>,
+    line: &mut Vec<u8>,
+) -> Result<usize, MemcacheError> {
+    line.clear();
+    loop {
+        let buf = stream.fill_buf().await.map_err(MemcacheError::Io)?;
+        if buf.is_empty() {
+            return Ok(line.len());
+        }
+        let remaining = MAX_RESPONSE_LINE_BYTES - line.len();
+        let scan_len = buf.len().min(remaining);
+        if let Some(nl_pos) = buf[..scan_len].iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            line.extend_from_slice(&buf[..take]);
+            stream.consume(take);
+            return Ok(line.len());
+        }
+        if buf.len() >= remaining {
+            return Err(MemcacheError::Other(
+                "memcache: response line too long".to_string(),
+            ));
+        }
+        let take = buf.len();
+        line.extend_from_slice(buf);
+        stream.consume(take);
+    }
+}
+
+async fn discard_value_and_crlf(
+    stream: &mut BufReader<Stream>,
+    size: usize,
+) -> Result<(), MemcacheError> {
+    let mut remaining = size.checked_add(2).ok_or_else(|| {
+        MemcacheError::Other(
+            "memcache GetMulti: discarding cancelled response: value size overflow".to_string(),
+        )
+    })?;
+    let mut tail = [0u8; 2];
+    while remaining > 0 {
+        let buf = stream.fill_buf().await.map_err(MemcacheError::Io)?;
+        if buf.is_empty() {
+            return Err(MemcacheError::Other(
+                "memcache GetMulti: discarding cancelled response: discarding line: unexpected EOF"
+                    .to_string(),
+            ));
+        }
+        let take = remaining.min(buf.len());
+        let chunk = &buf[..take];
+        if remaining <= 2 {
+            let dst_start = 2 - remaining;
+            tail[dst_start..dst_start + take].copy_from_slice(chunk);
+        } else if remaining - take < 2 {
+            let tail_bytes = 2 - (remaining - take);
+            tail[..tail_bytes].copy_from_slice(&chunk[take - tail_bytes..]);
+        }
+        stream.consume(take);
+        remaining -= take;
+    }
+    if &tail != b"\r\n" {
+        return Err(MemcacheError::Other(
+            "memcache GetMulti: discarding cancelled response: line is not followed by CRLF"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Go `scanGetResponseLine`: parses key, flags (u32), size (u32), and optional CAS ID (u64).
+fn scan_get_response_header(line: &[u8]) -> Result<(&str, u32, usize, u64), MemcacheError> {
     let errf = || {
         MemcacheError::Other(format!(
             "memcache: unexpected line in get response: {:?}",
@@ -1607,18 +1765,27 @@ fn scan_get_response_line(line: &[u8], item: &mut Item) -> Result<usize, Memcach
     if !found {
         return Err(errf());
     }
-    item.key = key.to_string();
     let (flags, rest, found) = cut(rest, ' ');
     if !found {
         return Err(errf());
     }
-    item.flags = flags.parse::<u32>().map_err(|_| errf())?;
+    let flags = flags.parse::<u32>().map_err(|_| errf())?;
     let (size, rest, found) = cut(rest, ' ');
-    let size = size.parse::<usize>().map_err(|_| errf())?;
+    let size_u32 = size.parse::<u32>().map_err(|_| errf())?;
+    let size = usize::try_from(size_u32).map_err(|_| errf())?;
     if !found {
-        return Ok(size);
+        return Ok((key, flags, size, 0));
     }
-    item.cas_id = rest.parse::<u64>().map_err(|_| errf())?;
+    let cas_id = rest.parse::<u64>().map_err(|_| errf())?;
+    Ok((key, flags, size, cas_id))
+}
+
+/// Go `scanGetResponseLine`.
+fn scan_get_response_line(line: &[u8], item: &mut Item) -> Result<usize, MemcacheError> {
+    let (key, flags, size, cas_id) = scan_get_response_header(line)?;
+    item.key = key.to_string();
+    item.flags = flags;
+    item.cas_id = cas_id;
     Ok(size)
 }
 
@@ -1680,8 +1847,14 @@ mod subrange_pool_tests {
 #[cfg(test)]
 mod perf_w2_memcache_tests {
     use super::*;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    fn varying_payload(seed: usize, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|pos| ((seed.wrapping_mul(31) ^ pos.wrapping_mul(17) ^ (pos >> 8).wrapping_mul(13)) & 0xff) as u8)
+            .collect()
+    }
 
     #[tokio::test]
     async fn bench_get_multi_values_loopback() {
@@ -1690,21 +1863,27 @@ mod perf_w2_memcache_tests {
 
         let num_keys = 128usize;
         let keys: Vec<String> = (0..num_keys).map(|i| format!("idx:block01:series:{i:05}")).collect();
+        let expected_cmd = Arc::new(format!("gets {}\r\n", keys.join(" ")).into_bytes());
+        let mut expected_vals: HashMap<String, Vec<u8>> = HashMap::with_capacity(num_keys);
         let mut resp_bytes = Vec::new();
         for (i, k) in keys.iter().enumerate() {
             let val_len = if i % 8 == 0 { 16_384 } else { 192 };
+            let payload = varying_payload(i + 1, val_len);
             resp_bytes.extend_from_slice(format!("VALUE {k} 0 {val_len} {i}\r\n").as_bytes());
-            resp_bytes.extend(std::iter::repeat_n((i & 0xff) as u8, val_len));
+            resp_bytes.extend_from_slice(&payload);
             resp_bytes.extend_from_slice(b"\r\n");
+            expected_vals.insert(k.clone(), payload);
         }
         resp_bytes.extend_from_slice(b"END\r\n");
         let resp_bytes = Arc::new(resp_bytes);
 
         let srv_resp = Arc::clone(&resp_bytes);
+        let srv_cmd = Arc::clone(&expected_cmd);
         let server_task = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 let _ = socket.set_nodelay(true);
                 let resp = Arc::clone(&srv_resp);
+                let want_cmd = Arc::clone(&srv_cmd);
                 tokio::spawn(async move {
                     let mut reader = tokio::io::BufReader::new(socket);
                     let mut line = Vec::new();
@@ -1713,6 +1892,13 @@ mod perf_w2_memcache_tests {
                         match reader.read_until(b'\n', &mut line).await {
                             Ok(0) | Err(_) => break,
                             Ok(_) => {
+                                if line.as_slice() != want_cmd.as_slice() {
+                                    let _ = reader
+                                        .get_mut()
+                                        .write_all(b"CLIENT_ERROR unexpected gets command\r\n")
+                                        .await;
+                                    break;
+                                }
                                 if reader.get_mut().write_all(&resp).await.is_err() {
                                     break;
                                 }
@@ -1733,12 +1919,16 @@ mod perf_w2_memcache_tests {
         let rounds: usize = std::env::var("PERF_W2_BENCH_ROUNDS")
             .ok()
             .and_then(|s| s.parse().ok())
+            .filter(|&n| n > 0)
             .unwrap_or(2);
         let ctx = CacheContext::background();
 
-        // Warm connection
+        // Warm connection and assert exact byte-for-byte key/value parity.
         let warm = client.get_multi_values(&ctx, &keys, &[]).await.unwrap();
         assert_eq!(warm.len(), num_keys);
+        for (k, exp) in &expected_vals {
+            assert_eq!(warm.get(k).map(Vec::as_slice), Some(exp.as_slice()), "warm mismatch for {k}");
+        }
 
         let t0 = Instant::now();
         let mut total_bytes = 0usize;
@@ -1746,6 +1936,7 @@ mod perf_w2_memcache_tests {
             let got = client.get_multi_values(&ctx, &keys, &[]).await.unwrap();
             assert_eq!(got.len(), num_keys);
             for (k, v) in got {
+                assert_eq!(v.as_slice(), expected_vals[&k].as_slice(), "round mismatch for {k}");
                 total_bytes += k.len() + v.len();
                 recycle_subrange_buf(v);
             }
@@ -1758,6 +1949,444 @@ mod perf_w2_memcache_tests {
             elapsed.as_secs_f64() * 1_000_000.0 / rounds as f64,
             (total_bytes as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64().max(1e-9),
         );
+        client.close();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cancel_drain_skips_binary_end_values_and_reuses_pooled_conn() {
+        for dripped in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accept_count = Arc::new(AtomicUsize::new(0));
+            let srv_accepts = Arc::clone(&accept_count);
+
+            let server_task = tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    srv_accepts.fetch_add(1, Ordering::SeqCst);
+                    let _ = socket.set_nodelay(true);
+                    tokio::spawn(async move {
+                        let mut reader = tokio::io::BufReader::new(socket);
+                        let mut line = Vec::new();
+                        loop {
+                            line.clear();
+                            match reader.read_until(b'\n', &mut line).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    if line == b"gets k1 k2 k3 k4\r\n" {
+                                        let mut resp = Vec::new();
+                                        resp.extend_from_slice(b"VALUE k1 0 2 1\r\nok\r\n");
+                                        resp.extend_from_slice(b"VALUE k2 0 3 2\r\nEND\r\n");
+                                        resp.extend_from_slice(b"VALUE k3 0 13 3\r\nfoo\r\nEND\r\nbar\r\n");
+                                        resp.extend_from_slice(b"VALUE k4 0 4 4\r\ntail\r\n");
+                                        resp.extend_from_slice(b"END\r\n");
+                                        if dripped {
+                                            // Send k1 first so client cancels before k2 arrives, then drip k2..END.
+                                            let split = b"VALUE k1 0 2 1\r\nok\r\n".len();
+                                            let _ = reader.get_mut().write_all(&resp[..split]).await;
+                                            let _ = reader.get_mut().flush().await;
+                                            for chunk in resp[split..].chunks(3) {
+                                                tokio::time::sleep(Duration::from_millis(1)).await;
+                                                if reader.get_mut().write_all(chunk).await.is_err() {
+                                                    return;
+                                                }
+                                                let _ = reader.get_mut().flush().await;
+                                            }
+                                        } else {
+                                            let _ = reader.get_mut().write_all(&resp).await;
+                                            let _ = reader.get_mut().flush().await;
+                                        }
+                                    } else if line == b"gets next_key\r\n" {
+                                        let _ = reader
+                                            .get_mut()
+                                            .write_all(b"VALUE next_key 0 10 9\r\nnext_value\r\nEND\r\n")
+                                            .await;
+                                        let _ = reader.get_mut().flush().await;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            let list = Arc::new(ServerList::new());
+            list.set_servers(&[addr.to_string()]).unwrap();
+            let mut client = Client::unstarted(list, 1);
+            client.timeout = Duration::from_secs(2);
+            client.max_idle_conns = 4;
+
+            let (ctx, cancel) = CacheContext::with_cancel();
+            let net_addr = client.selector.pick_server("k1").unwrap();
+            let mut seen = Vec::new();
+            let res = client
+                .get_from_addr(
+                    &ctx,
+                    &net_addr,
+                    &["k1", "k2", "k3", "k4"],
+                    &MemcacheOptions::default(),
+                    &mut |item| {
+                        seen.push((item.key, item.value));
+                        cancel.cancel();
+                    },
+                )
+                .await;
+            assert!(res.is_ok(), "dripped={dripped} expected clean drain, got {res:?}");
+            assert_eq!(seen, vec![("k1".to_string(), b"ok".to_vec())]);
+
+            // Connection must be pooled and cleanly framed for the next request.
+            let next = client.get("next_key", &[]).await.unwrap();
+            assert_eq!(next.key, "next_key");
+            assert_eq!(next.value, b"next_value");
+            assert_eq!(accept_count.load(Ordering::SeqCst), 1, "dripped={dripped} should reuse pooled socket");
+
+            client.close();
+            server_task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_drain_failure_drops_socket_without_pooling() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let srv_accepts = Arc::clone(&accept_count);
+
+        let server_task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let n = srv_accepts.fetch_add(1, Ordering::SeqCst);
+                let _ = socket.set_nodelay(true);
+                tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(socket);
+                    let mut line = Vec::new();
+                    if reader.read_until(b'\n', &mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if n == 0 {
+                        // First item valid, second item truncated before END -> drain must fail.
+                        let _ = reader
+                            .get_mut()
+                            .write_all(b"VALUE k1 0 2 1\r\nok\r\nVALUE k2 0 10 2\r\nshort")
+                            .await;
+                        let _ = reader.get_mut().flush().await;
+                    } else {
+                        let _ = reader
+                            .get_mut()
+                            .write_all(b"VALUE fresh 0 2 1\r\nok\r\nEND\r\n")
+                            .await;
+                        let _ = reader.get_mut().flush().await;
+                    }
+                });
+            }
+        });
+
+        let list = Arc::new(ServerList::new());
+        list.set_servers(&[addr.to_string()]).unwrap();
+        let mut client = Client::unstarted(list, 1);
+        client.timeout = Duration::from_secs(2);
+        client.max_idle_conns = 4;
+
+        let (ctx, cancel) = CacheContext::with_cancel();
+        let net_addr = client.selector.pick_server("k1").unwrap();
+        let err = client
+            .get_from_addr(
+                &ctx,
+                &net_addr,
+                &["k1", "k2"],
+                &MemcacheOptions::default(),
+                &mut |_| cancel.cancel(),
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.resumable());
+
+        // Subsequent request must open a second connection because the broken socket was dropped.
+        let got = client.get("fresh", &[]).await.unwrap();
+        assert_eq!(got.value, b"ok");
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+
+        client.close();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn bounded_response_lines_and_value_sizes_reject_without_pooling() {
+        let cases: Vec<(&str, Vec<u8>, bool)> = vec![
+            (
+                "oversized_header_buffered",
+                [vec![b'X'; MAX_RESPONSE_LINE_BYTES + 64], b"\r\n".to_vec()].concat(),
+                false,
+            ),
+            (
+                "oversized_header_refill",
+                [vec![b'Y'; MAX_RESPONSE_LINE_BYTES + 64], b"\r\n".to_vec()].concat(),
+                true,
+            ),
+            (
+                "usize_max_minus_1_overflow",
+                format!("VALUE k 0 {}\r\n", usize::MAX - 1).into_bytes(),
+                false,
+            ),
+            (
+                "u32_max_truncated_no_oom",
+                format!("VALUE k 0 {}\r\n", u32::MAX).into_bytes(),
+                false,
+            ),
+        ];
+
+        for (name, bad_payload, chunked) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accept_count = Arc::new(AtomicUsize::new(0));
+            let srv_accepts = Arc::clone(&accept_count);
+            let bad = Arc::new(bad_payload);
+
+            let server_task = tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    let n = srv_accepts.fetch_add(1, Ordering::SeqCst);
+                    let bad = Arc::clone(&bad);
+                    tokio::spawn(async move {
+                        let mut reader = tokio::io::BufReader::new(socket);
+                        let mut line = Vec::new();
+                        if reader.read_until(b'\n', &mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if n == 0 {
+                            if chunked {
+                                for chunk in bad.chunks(1024) {
+                                    if reader.get_mut().write_all(chunk).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = reader.get_mut().flush().await;
+                                    tokio::time::sleep(Duration::from_millis(1)).await;
+                                }
+                            } else {
+                                let _ = reader.get_mut().write_all(&bad).await;
+                                let _ = reader.get_mut().flush().await;
+                            }
+                        } else {
+                            let _ = reader
+                                .get_mut()
+                                .write_all(b"VALUE ok 0 2 1\r\nhi\r\nEND\r\n")
+                                .await;
+                            let _ = reader.get_mut().flush().await;
+                        }
+                    });
+                }
+            });
+
+            let list = Arc::new(ServerList::new());
+            list.set_servers(&[addr.to_string()]).unwrap();
+            let mut client = Client::unstarted(list, 1);
+            client.timeout = Duration::from_secs(2);
+            client.max_idle_conns = 4;
+
+            let err = client.get("k", &[]).await.unwrap_err();
+            assert!(!err.resumable(), "case {name}: error must not be resumable: {err:?}");
+            // Next call must dial a new connection.
+            let ok = client.get("ok", &[]).await.unwrap();
+            assert_eq!(ok.value, b"hi", "case {name}");
+            assert_eq!(accept_count.load(Ordering::SeqCst), 2, "case {name}");
+
+            client.close();
+            server_task.abort();
+        }
+
+        // Also check oversized store reply on set().
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            if let Ok((socket, _)) = listener.accept().await {
+                let mut reader = tokio::io::BufReader::new(socket);
+                let mut line = Vec::new();
+                let _ = reader.read_until(b'\n', &mut line).await;
+                let mut body = [0u8; 4];
+                let _ = reader.read_exact(&mut body).await;
+                let long_reply = [vec![b'E'; MAX_RESPONSE_LINE_BYTES + 128], b"\r\n".to_vec()].concat();
+                let _ = reader.get_mut().write_all(&long_reply).await;
+                let _ = reader.get_mut().flush().await;
+            }
+        });
+        let list = Arc::new(ServerList::new());
+        list.set_servers(&[addr.to_string()]).unwrap();
+        let mut client = Client::unstarted(list, 1);
+        client.timeout = Duration::from_secs(2);
+        let err = client
+            .set(&Item {
+                key: "k".to_string(),
+                value: b"ab".to_vec(),
+                ..Item::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(!err.resumable(), "oversized store reply must close conn: {err:?}");
+        client.close();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn set_and_cas_across_coalesced_cutoff_and_pooled_buffer_caps() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let srv_accepts = Arc::clone(&accept_count);
+
+        let store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let srv_store = Arc::clone(&store);
+        let server_task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                srv_accepts.fetch_add(1, Ordering::SeqCst);
+                let store = Arc::clone(&srv_store);
+                tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(socket);
+                    let mut line = Vec::new();
+                    loop {
+                        line.clear();
+                        match reader.read_until(b'\n', &mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let cmd = String::from_utf8_lossy(&line).trim_end().to_string();
+                                let parts: Vec<&str> = cmd.split(' ').collect();
+                                match parts.first().copied() {
+                                    Some("set") | Some("cas") => {
+                                        let key = parts[1].to_string();
+                                        let len: usize = parts[4].parse().unwrap();
+                                        let mut buf = vec![0u8; len + 2];
+                                        if reader.read_exact(&mut buf).await.is_err() {
+                                            break;
+                                        }
+                                        assert_eq!(&buf[len..], b"\r\n", "missing CRLF on {cmd}");
+                                        buf.truncate(len);
+                                        store.lock().insert(key, buf);
+                                        let _ = reader.get_mut().write_all(b"STORED\r\n").await;
+                                        let _ = reader.get_mut().flush().await;
+                                    }
+                                    Some("gets") => {
+                                        let mut out = Vec::new();
+                                        for &k in &parts[1..] {
+                                            if let Some(val) = store.lock().get(k).cloned() {
+                                                out.extend_from_slice(
+                                                    format!("VALUE {k} 0 {} 1\r\n", val.len()).as_bytes(),
+                                                );
+                                                out.extend_from_slice(&val);
+                                                out.extend_from_slice(b"\r\n");
+                                            }
+                                        }
+                                        out.extend_from_slice(b"END\r\n");
+                                        let _ = reader.get_mut().write_all(&out).await;
+                                        let _ = reader.get_mut().flush().await;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let list = Arc::new(ServerList::new());
+        list.set_servers(&[addr.to_string()]).unwrap();
+        let mut client = Client::unstarted(list, 1);
+        client.timeout = Duration::from_secs(2);
+        client.max_idle_conns = 2;
+
+        let val_64k = varying_payload(1, MAX_RETAINED_WRITE_BUF);
+        let val_64k_plus_1 = varying_payload(2, MAX_RETAINED_WRITE_BUF + 1);
+        let val_short = b"short_after_large".to_vec();
+
+        client
+            .set(&Item {
+                key: "k64k".to_string(),
+                value: val_64k.clone(),
+                ..Item::default()
+            })
+            .await
+            .unwrap();
+        client
+            .compare_and_swap(&Item {
+                key: "k64k1".to_string(),
+                value: val_64k_plus_1.clone(),
+                cas_id: 7,
+                ..Item::default()
+            })
+            .await
+            .unwrap();
+        client
+            .set(&Item {
+                key: "kshort".to_string(),
+                value: val_short.clone(),
+                ..Item::default()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(client.get("k64k", &[]).await.unwrap().value, val_64k);
+        assert_eq!(client.get("k64k1", &[]).await.unwrap().value, val_64k_plus_1);
+        assert_eq!(client.get("kshort", &[]).await.unwrap().value, val_short);
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1, "all ops must reuse one socket");
+
+        // Verify pooled buffers stay within retention caps.
+        let shard = client.pick_shard(&addr.to_string());
+        let free = shard.free.lock();
+        let conns = free.get(&addr.to_string()).unwrap();
+        assert_eq!(conns.len(), 1);
+        assert!(conns[0].write_buf.capacity() <= MAX_RETAINED_WRITE_BUF);
+        assert!(conns[0].line_buf.capacity() <= MAX_RETAINED_LINE_BUF);
+        drop(free);
+
+        client.close();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn single_addr_get_multi_gives_cancellation_precedence_over_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(socket);
+                    let mut line = Vec::new();
+                    let _ = reader.read_until(b'\n', &mut line).await;
+                    // Hold open without responding so client read times out.
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+
+        let list = Arc::new(ServerList::new());
+        list.set_servers(&[addr.to_string()]).unwrap();
+        let mut client = Client::unstarted(list, 1);
+        client.timeout = Duration::from_millis(80);
+        let client = Arc::new(client);
+
+        let keys = vec!["only_key".to_string()];
+
+        // Test get_multi single-server shortcut
+        let (ctx1, cancel1) = CacheContext::with_cancel();
+        let c1 = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            cancel1.cancel();
+        });
+        let err1 = client.get_multi(&ctx1, &keys, &[]).await.unwrap_err();
+        let _ = c1.await;
+        assert!(!err1.is_timeout(), "get_multi must report cancellation, not timeout: {err1:?}");
+        assert!(err1.to_string().contains("context canceled"), "got: {err1}");
+
+        // Test get_multi_values single-server shortcut
+        let (ctx2, cancel2) = CacheContext::with_cancel();
+        let c2 = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            cancel2.cancel();
+        });
+        let err2 = client.get_multi_values(&ctx2, &keys, &[]).await.unwrap_err();
+        let _ = c2.await;
+        assert!(!err2.is_timeout(), "get_multi_values must report cancellation, not timeout: {err2:?}");
+        assert!(err2.to_string().contains("context canceled"), "got: {err2}");
+
         client.close();
         server_task.abort();
     }

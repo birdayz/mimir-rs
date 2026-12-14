@@ -68,20 +68,15 @@ impl CompactChunkRef {
         prev_refs: &mut [Self],
         next_metas: &[mimir_tsdb::chunks_block::ChunkMeta],
     ) {
-        let (Some(last), Some(first)) = (prev_refs.last_mut(), next_metas.first()) else {
+        let Some(last) = prev_refs.last_mut() else {
             return;
         };
-        if last.segment_file != crate::series_refs::chunk_segment_file(first.ref_id) {
-            return;
-        }
-        let Some(diff) = crate::series_refs::chunk_offset(first.ref_id)
-            .checked_sub(last.seg_file_offset)
-        else {
-            return;
-        };
-        if diff > 0 && last.length > diff {
-            last.length = diff;
-        }
+        crate::series_refs::clamp_chunk_length_against_next(
+            last.segment_file,
+            last.seg_file_offset,
+            &mut last.length,
+            next_metas,
+        );
     }
 
     pub(crate) fn from_metas(
@@ -100,18 +95,7 @@ impl CompactChunkRef {
             if !meta.overlaps_closed_interval(min_t, max_t) {
                 continue;
             }
-            let mut chunk_len = crate::bucket_index_postings::ESTIMATED_MAX_CHUNK_SIZE;
-            if idx + 1 < metas.len()
-                && crate::series_refs::chunk_segment_file(metas[idx + 1].ref_id)
-                    == crate::series_refs::chunk_segment_file(meta.ref_id)
-            {
-                let diff = crate::series_refs::chunk_offset(metas[idx + 1].ref_id)
-                    .wrapping_sub(crate::series_refs::chunk_offset(meta.ref_id));
-                chunk_len = diff.min(crate::bucket_index_postings::ESTIMATED_MAX_CHUNK_SIZE);
-                stats.chunks_inferred_size_count += 1;
-            } else {
-                stats.chunks_fallback_size_count += 1;
-            }
+            let chunk_len = crate::series_refs::infer_chunk_length(metas, idx, stats);
             refs.push(Self {
                 block_idx,
                 segment_file: crate::series_refs::chunk_segment_file(meta.ref_id),
@@ -2885,9 +2869,26 @@ mod perf_w2_bucket_tests {
                 refs: Vec::new(),
             });
         }
+        // Verify HeapEntry tie-break on block_idx for identical label sets in both directions.
+        let tie_lset = entries[0].lset.clone();
+        let e_low = HeapEntry {
+            lset: tie_lset.clone(),
+            block_idx: 2,
+            refs: Vec::new(),
+        };
+        let e_high = HeapEntry {
+            lset: tie_lset,
+            block_idx: 5,
+            refs: Vec::new(),
+        };
+        assert_eq!(e_low.cmp(&e_high), std::cmp::Ordering::Less);
+        assert_eq!(e_high.cmp(&e_low), std::cmp::Ordering::Greater);
+        assert_eq!(e_low.cmp(&e_low), std::cmp::Ordering::Equal);
+
         let rounds: usize = std::env::var("PERF_W2_BENCH_ROUNDS")
             .ok()
             .and_then(|s| s.parse().ok())
+            .filter(|&n| n > 0)
             .unwrap_or(1);
 
         let t0 = Instant::now();
@@ -2908,6 +2909,77 @@ mod perf_w2_bucket_tests {
             elapsed.as_secs_f64() * 1000.0,
             elapsed.as_nanos() as f64 / cmps,
         );
+    }
+
+    #[test]
+    fn compact_chunk_ref_matches_series_chunk_ref_clamping_and_stats() {
+        use mimir_tsdb::chunks_block::ChunkMeta;
+
+        let metas = vec![
+            ChunkMeta {
+                ref_id: crate::series_refs::chunk_ref(1, 100),
+                min_time: 10,
+                max_time: 20,
+                chunk: None,
+            },
+            ChunkMeta {
+                ref_id: crate::series_refs::chunk_ref(1, 350),
+                min_time: 21,
+                max_time: 30,
+                chunk: None,
+            },
+            ChunkMeta {
+                ref_id: crate::series_refs::chunk_ref(2, 50),
+                min_time: 31,
+                max_time: 40,
+                chunk: None,
+            },
+        ];
+        let mut s_compact = QueryStats::default();
+        let mut s_ref = QueryStats::default();
+        let mut compact = CompactChunkRef::from_metas(&metas, 0, 10, 40, &mut s_compact);
+        let mut legacy = crate::series_refs::metas_to_chunk_refs(&metas, Ulid::new(), 10, 40, &mut s_ref);
+        assert_eq!(s_compact.chunks_inferred_size_count, s_ref.chunks_inferred_size_count);
+        assert_eq!(s_compact.chunks_fallback_size_count, s_ref.chunks_fallback_size_count);
+        assert_eq!(compact.len(), legacy.len());
+        for (c, l) in compact.iter().zip(legacy.iter()) {
+            assert_eq!(c.segment_file, l.segmentFile);
+            assert_eq!(c.seg_file_offset, l.segFileOffset);
+            assert_eq!(c.length, l.length);
+            assert_eq!(c.min_time, l.minTime);
+            assert_eq!(c.max_time, l.maxTime);
+        }
+
+        // Edge cases for clamp_last_length: cross-segment, backwards offset, equal offset, tighter offset.
+        for next_ref in [
+            crate::series_refs::chunk_ref(3, 80), // different segment
+            crate::series_refs::chunk_ref(2, 10), // backwards offset
+            crate::series_refs::chunk_ref(2, 50), // equal offset
+            crate::series_refs::chunk_ref(2, 90), // tighter positive diff
+        ] {
+            let next_metas = vec![ChunkMeta {
+                ref_id: next_ref,
+                min_time: 41,
+                max_time: 50,
+                chunk: None,
+            }];
+            let mut c_clone = compact.clone();
+            let mut l_clone = legacy.clone();
+            CompactChunkRef::clamp_last_length(&mut c_clone, &next_metas);
+            crate::series_refs::clamp_last_chunk_length(&mut l_clone, &next_metas);
+            assert_eq!(c_clone.last().unwrap().length, l_clone.last().unwrap().length);
+        }
+        // Final tighter clamp check on original vectors
+        let tighten = vec![ChunkMeta {
+            ref_id: crate::series_refs::chunk_ref(2, 90),
+            min_time: 41,
+            max_time: 50,
+            chunk: None,
+        }];
+        CompactChunkRef::clamp_last_length(&mut compact, &tighten);
+        crate::series_refs::clamp_last_chunk_length(&mut legacy, &tighten);
+        assert_eq!(compact.last().unwrap().length, 40);
+        assert_eq!(legacy.last().unwrap().length, 40);
     }
 }
 

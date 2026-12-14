@@ -122,6 +122,14 @@ impl BufReader for BucketReader {
     }
 
     fn read(&mut self, n: usize) -> Result<Vec<u8>> {
+        let avail = self.len();
+        if n > avail {
+            if avail > 0 {
+                let mut sink = vec![0u8; avail];
+                let _ = self.read_available(&mut sink)?;
+            }
+            return Err(EncodingError::Eof);
+        }
         let mut b = vec![0; n];
         self.read_into(&mut b)?;
         Ok(b)
@@ -334,6 +342,14 @@ impl BufReader for BucketBufReader {
     }
 
     fn read(&mut self, n: usize) -> Result<Vec<u8>> {
+        let avail = self.len();
+        if n > avail {
+            if avail > 0 {
+                self.buf.skip(avail)?;
+                self.off += avail;
+            }
+            return Err(EncodingError::InvalidSize);
+        }
         let mut b = vec![0; n];
         self.read_into(&mut b)?;
         Ok(b)

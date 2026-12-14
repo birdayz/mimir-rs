@@ -882,24 +882,56 @@ pub fn create_series_chunk_refs_set(
     set
 }
 
+#[inline]
+pub(crate) fn clamp_chunk_length_against_next(
+    segment_file: u32,
+    seg_file_offset: u32,
+    length: &mut u32,
+    next_metas: &[mimir_tsdb::chunks_block::ChunkMeta],
+) {
+    let Some(first) = next_metas.first() else {
+        return;
+    };
+    if segment_file != chunk_segment_file(first.ref_id) {
+        return;
+    }
+    let Some(diff) = chunk_offset(first.ref_id).checked_sub(seg_file_offset) else {
+        return;
+    };
+    if diff > 0 && *length > diff {
+        *length = diff;
+    }
+}
+
+#[inline]
+pub(crate) fn infer_chunk_length(
+    metas: &[mimir_tsdb::chunks_block::ChunkMeta],
+    idx: usize,
+    stats: &mut QueryStats,
+) -> u32 {
+    let meta = &metas[idx];
+    if idx + 1 < metas.len()
+        && chunk_segment_file(metas[idx + 1].ref_id) == chunk_segment_file(meta.ref_id)
+    {
+        let diff = chunk_offset(metas[idx + 1].ref_id).wrapping_sub(chunk_offset(meta.ref_id));
+        stats.chunks_inferred_size_count += 1;
+        diff.min(crate::bucket_index_postings::ESTIMATED_MAX_CHUNK_SIZE)
+    } else {
+        stats.chunks_fallback_size_count += 1;
+        crate::bucket_index_postings::ESTIMATED_MAX_CHUNK_SIZE
+    }
+}
+
 /// Go `clampLastChunkLength`: clamps the length of the last chunk of the previous series to the
 /// distance to the first chunk of the next series, when both live in the same segment file.
 pub fn clamp_last_chunk_length(
     prev_refs: &mut [seriesChunkRef],
     next_metas: &[mimir_tsdb::chunks_block::ChunkMeta],
 ) {
-    let (Some(last), Some(first)) = (prev_refs.last_mut(), next_metas.first()) else {
+    let Some(last) = prev_refs.last_mut() else {
         return;
     };
-    if last.segmentFile != chunk_segment_file(first.ref_id) {
-        return;
-    }
-    let Some(diff) = chunk_offset(first.ref_id).checked_sub(last.segFileOffset) else {
-        return;
-    };
-    if diff > 0 && last.length > diff {
-        last.length = diff;
-    }
+    clamp_chunk_length_against_next(last.segmentFile, last.segFileOffset, &mut last.length, next_metas);
 }
 
 pub fn metas_to_chunk_refs(
@@ -918,16 +950,7 @@ pub fn metas_to_chunk_refs(
         if !meta.overlaps_closed_interval(min_t, max_t) {
             continue;
         }
-        let mut chunk_len = crate::bucket_index_postings::ESTIMATED_MAX_CHUNK_SIZE;
-        if idx + 1 < metas.len()
-            && chunk_segment_file(metas[idx + 1].ref_id) == chunk_segment_file(meta.ref_id)
-        {
-            let diff = chunk_offset(metas[idx + 1].ref_id).wrapping_sub(chunk_offset(meta.ref_id));
-            chunk_len = diff.min(crate::bucket_index_postings::ESTIMATED_MAX_CHUNK_SIZE);
-            stats.chunks_inferred_size_count += 1;
-        } else {
-            stats.chunks_fallback_size_count += 1;
-        }
+        let chunk_len = infer_chunk_length(metas, idx, stats);
         refs.push(seriesChunkRef {
             blockID: block_id,
             segmentFile: chunk_segment_file(meta.ref_id),

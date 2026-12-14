@@ -545,6 +545,7 @@ mod perf_w2_hashcache_tests {
         let rounds: usize = std::env::var("PERF_W2_BENCH_ROUNDS")
             .ok()
             .and_then(|s| s.parse().ok())
+            .filter(|&n| n > 0)
             .unwrap_or(1);
 
         let mut work = Vec::with_capacity(base_postings.len());
@@ -588,6 +589,105 @@ mod perf_w2_hashcache_tests {
             gen1_elapsed.as_secs_f64() * 1000.0,
             gen1_elapsed.as_nanos() as f64 / total_ops,
         );
+    }
+
+    #[test]
+    fn rotated_old_handle_ignores_overwrite_after_single_rotation() {
+        let per_gen = 8u64;
+        let cache = SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * per_gen);
+        let old_handle = cache.get_block_cache("tenant", "blk");
+        for id in 0..per_gen {
+            old_handle.store(id, 1000 + id);
+        }
+        // Exactly one rotation: gen0 becomes frozen gen1 (still alive, not evicted).
+        let fresh_handle = cache.get_block_cache("tenant", "blk");
+        assert_eq!(fresh_handle.fetch(0), Some(1000));
+
+        // Overwrite via old handle must be ignored because its generation is frozen.
+        old_handle.store(0, 9999);
+        assert_eq!(old_handle.fetch(0), Some(1000));
+        assert_eq!(fresh_handle.fetch(0), Some(1000));
+    }
+
+    #[test]
+    fn overlapping_key_across_generations_uses_newer_hash_precedence() {
+        let per_gen = 8u64;
+        let cache = SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * per_gen);
+        let b0 = cache.get_block_cache("tenant", "blk");
+        for id in 0..per_gen {
+            b0.store(id, 100 + id);
+        }
+        // Trigger rotation; b1 writes overlapping ID 0 with a hash mapping to a different shard.
+        let b1 = cache.get_block_cache("tenant", "blk");
+        let stale_hash = 100u64; // 100 % 4 == 0, 100 % 7 == 2
+        let newer_hash = 103u64; // 103 % 4 == 3, 103 % 7 == 5
+        assert_eq!(b0.fetch(0), Some(stale_hash));
+        b1.store(0, newer_hash);
+        assert_eq!(b1.fetch(0), Some(newer_hash));
+
+        // Include duplicates of overlapping key 0, another gen1 key 1, and a cache miss 999.
+        let input = vec![0u64, 1, 0, 999];
+        for &shard_count in &[4u64, 7] {
+            for shard_index in 0..shard_count {
+                let mut got = input.clone();
+                let (reqs, hits) =
+                    b1.filter_postings_by_shard_in_place(&mut got, shard_index, shard_count);
+                assert_eq!(reqs, input.len());
+                // Overlapping key 0 appears twice + key 1 once => 3 hits total (one per occurrence, never double-counted across gens).
+                assert_eq!(hits, 3, "shard {shard_index}/{shard_count}");
+
+                let expected: Vec<u64> = input
+                    .iter()
+                    .copied()
+                    .filter(|&id| match id {
+                        0 => newer_hash % shard_count == shard_index,
+                        1 => 101 % shard_count == shard_index,
+                        _ => true,
+                    })
+                    .collect();
+                assert_eq!(got, expected, "mismatch for shard {shard_index}/{shard_count}");
+            }
+        }
+    }
+
+    #[test]
+    fn single_map_filter_exact_ids_pow2_and_non_pow2_mutable_and_rotated() {
+        let per_gen = 64u64;
+        let cache = SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * per_gen);
+        let b0 = cache.get_block_cache("tenant", "blk");
+        let mut stored = std::collections::HashMap::new();
+        for id in 0..per_gen {
+            let h = id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5;
+            b0.store(id, h);
+            stored.insert(id, h);
+        }
+        // Input with duplicates and misses.
+        let mut postings: Vec<u64> = (0..per_gen + 16).collect();
+        postings.extend([0u64, 5, 17, per_gen + 99, 5]);
+        let expected_hits = postings.iter().filter(|id| stored.contains_key(id)).count();
+
+        // Check both active mutable single map (b0) and rotated frozen single map (b_rot).
+        let b_rot = cache.get_block_cache("tenant", "blk");
+        for (label, handle) in [("mutable_gen0", &b0), ("frozen_gen1", &b_rot)] {
+            for &shard_count in &[1u64, 3, 4, 7, 16, 17] {
+                for shard_index in 0..shard_count {
+                    let mut got = postings.clone();
+                    let (reqs, hits) =
+                        handle.filter_postings_by_shard_in_place(&mut got, shard_index, shard_count);
+                    assert_eq!(reqs, postings.len(), "{label} {shard_index}/{shard_count}");
+                    assert_eq!(hits, expected_hits, "{label} {shard_index}/{shard_count}");
+                    let expected: Vec<u64> = postings
+                        .iter()
+                        .copied()
+                        .filter(|id| match stored.get(id) {
+                            Some(&h) => h % shard_count == shard_index,
+                            None => true,
+                        })
+                        .collect();
+                    assert_eq!(got, expected, "{label} {shard_index}/{shard_count}");
+                }
+            }
+        }
     }
 }
 
