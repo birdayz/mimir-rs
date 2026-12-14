@@ -789,6 +789,16 @@ impl Silencer {
         cache.insert(fp, (new_version, all));
         active.into_iter().collect()
     }
+    /// Go `Silencer.PostGC`: forget the cache entries of garbage-collected alerts.
+    pub fn gc(&self, deleted: &[crate::provider::Fingerprint]) {
+        let mut cache = self.cache.lock();
+        for fp in deleted {
+            cache.remove(&fp.0);
+        }
+    }
+    pub fn cache_len(&self) -> usize {
+        self.cache.lock().len()
+    }
 }
 
 #[cfg(test)]

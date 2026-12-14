@@ -100,20 +100,26 @@ impl Distributor {
         }
     }
 
+    fn path_without_query(path: &str) -> &str {
+        path.split_once('?').map_or(path, |(p, _)| p)
+    }
+
     pub fn is_quorum_write_path(path: &str) -> bool {
-        path.ends_with("/alerts")
+        Self::path_without_query(path).ends_with("/alerts")
     }
 
     pub fn is_unary_write_path(path: &str) -> bool {
-        path.ends_with("/silences")
+        Self::path_without_query(path).ends_with("/silences")
     }
 
     pub fn is_unary_delete_path(path: &str) -> bool {
-        path.rsplit_once('/')
+        Self::path_without_query(path)
+            .rsplit_once('/')
             .is_some_and(|(dir, _)| dir.ends_with("/silence"))
     }
 
     pub fn is_quorum_read_path(path: &str) -> Option<Arc<dyn Merger>> {
+        let path = Self::path_without_query(path);
         if path.ends_with("/v2/alerts") {
             return Some(Arc::new(V2Alerts));
         }
@@ -404,6 +410,7 @@ mod tests {
         happy: bool,
         response_body: Vec<u8>,
         received: parking_lot::Mutex<BTreeMap<String, usize>>,
+        urls: parking_lot::Mutex<Vec<String>>,
     }
 
     impl MockAlertmanager {
@@ -427,6 +434,7 @@ mod tests {
         async fn handle_request_httpgrpc(&self, req: &HttpRequest) -> Result<HttpResponse, ClientError> {
             let path = req.url.split('?').next().unwrap_or_default().to_string();
             *self.received.lock().entry(path).or_default() += 1;
+            self.urls.lock().push(req.url.clone());
             if self.happy {
                 return Ok(HttpResponse {
                     code: 200,
@@ -573,6 +581,7 @@ mod tests {
                         happy: i < c.num_happy_am,
                         response_body: c.response_body.to_vec(),
                         received: parking_lot::Mutex::new(BTreeMap::new()),
+                        urls: parking_lot::Mutex::new(Vec::new()),
                     })
                 })
                 .collect();
@@ -631,5 +640,133 @@ mod tests {
         }
         assert_eq!(shard_by_user("user"), shard_by_user("user"));
         assert_ne!(shard_by_user("user"), shard_by_user("other"));
+    }
+
+    fn query_ams(happy: &[bool], body: &[u8]) -> Vec<Arc<MockAlertmanager>> {
+        happy
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                Arc::new(MockAlertmanager {
+                    addr: format!("127.0.0.1:{:05}", 20000 + i),
+                    happy: *h,
+                    response_body: body.to_vec(),
+                    received: parking_lot::Mutex::new(BTreeMap::new()),
+                    urls: parking_lot::Mutex::new(Vec::new()),
+                })
+            })
+            .collect()
+    }
+
+    fn query_distributor(ams: &[Arc<MockAlertmanager>]) -> Distributor {
+        let ring = Arc::new(MockRing {
+            addrs: ams.iter().map(|a| a.addr.clone()).collect(),
+            rf: 3,
+        });
+        let pool = Arc::new(MockPool(
+            ams.iter().map(|a| (a.addr.clone(), Arc::clone(a))).collect(),
+        ));
+        Distributor::new(ClientConfig::default(), 100 << 20, ring, pool)
+    }
+
+    async fn run_with_query(
+        method: Method,
+        url: &str,
+        happy: &[bool],
+        body: &[u8],
+        expected_calls: usize,
+    ) -> (Response, Vec<String>) {
+        let ams = query_ams(happy, body);
+        let d = query_distributor(&ams);
+        let resp = d
+            .distribute_request(
+                Some("1"),
+                Request {
+                    method,
+                    path: url.to_string(),
+                    headers: HeaderMap::new(),
+                    body: Bytes::from_static(&[1, 2, 3, 4]),
+                },
+            )
+            .await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            let urls: Vec<String> = ams.iter().flat_map(|a| a.urls.lock().clone()).collect();
+            if urls.len() >= expected_calls {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                let urls: Vec<String> = ams.iter().flat_map(|a| a.urls.lock().clone()).collect();
+                assert_eq!(urls.len(), expected_calls, "{urls:?}");
+                return (resp, urls);
+            }
+            assert!(tokio::time::Instant::now() < deadline, "only {} calls", urls.len());
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[test]
+    fn path_classification_ignores_query_string() {
+        assert!(Distributor::is_quorum_write_path("/am/api/v2/alerts?x=y"));
+        assert!(!Distributor::is_quorum_write_path("/am/api/v2/silences?x=/alerts"));
+        assert!(Distributor::is_unary_write_path("/am/api/v2/silences?x=y"));
+        assert!(Distributor::is_unary_delete_path("/am/api/v2/silence/abc-123?x=y"));
+        assert!(Distributor::is_quorum_read_path("/am/api/v2/alerts?filter=a%3Db&active=true").is_some());
+        assert!(Distributor::is_quorum_read_path("/am/api/v2/alerts/groups?silenced=false").is_some());
+        assert!(Distributor::is_quorum_read_path("/am/api/v2/silences?filter=foo%3Dbar").is_some());
+        assert!(Distributor::is_quorum_read_path("/am/api/v2/silence/abc-123?foo=bar").is_some());
+        assert!(Distributor::is_quorum_read_path("/am/api/v2/status?x=/v2/alerts").is_none());
+    }
+
+    #[tokio::test]
+    async fn get_alerts_with_query_is_quorum_read_with_failover() {
+        let url = "/alertmanager/api/v2/alerts?filter=a%3Db&active=true";
+        let (resp, urls) = run_with_query(Method::GET, url, &[false, true, true, true], b"[]", 3).await;
+        assert_eq!(resp.status, StatusCode::OK);
+        assert!(urls.iter().all(|u| u == url), "{urls:?}");
+    }
+
+    #[tokio::test]
+    async fn get_alert_groups_with_query_is_quorum_read() {
+        let url = "/alertmanager/api/v2/alerts/groups?silenced=false";
+        let (resp, urls) = run_with_query(Method::GET, url, &[true; 5], b"[]", 3).await;
+        assert_eq!(resp.status, StatusCode::OK);
+        assert!(urls.iter().all(|u| u == url), "{urls:?}");
+    }
+
+    #[tokio::test]
+    async fn get_silences_with_query_is_quorum_read() {
+        let url = "/alertmanager/api/v2/silences?filter=foo%3Dbar";
+        let (resp, urls) = run_with_query(Method::GET, url, &[true; 5], b"[]", 3).await;
+        assert_eq!(resp.status, StatusCode::OK);
+        assert!(urls.iter().all(|u| u == url), "{urls:?}");
+    }
+
+    #[tokio::test]
+    async fn get_silence_by_id_with_query_is_quorum_read() {
+        let url = "/alertmanager/api/v2/silence/abc-123?foo=bar";
+        let body = br#"{"id":"aaa","updatedAt":"2020-01-01T00:00:00Z"}"#;
+        let (resp, urls) = run_with_query(Method::GET, url, &[true; 5], body, 3).await;
+        assert_eq!(resp.status, StatusCode::OK);
+        assert!(urls.iter().all(|u| u == url), "{urls:?}");
+    }
+
+    #[tokio::test]
+    async fn post_alerts_with_query_reaches_all_replicas() {
+        let url = "/alertmanager/api/v2/alerts?x=y";
+        let (resp, urls) = run_with_query(Method::POST, url, &[true; 5], b"", 3).await;
+        assert_eq!(resp.status, StatusCode::OK);
+        assert!(urls.iter().all(|u| u == url), "{urls:?}");
+    }
+
+    #[tokio::test]
+    async fn post_silences_and_delete_silence_with_query_are_unary() {
+        let url = "/alertmanager/api/v2/silences?x=y";
+        let (resp, urls) = run_with_query(Method::POST, url, &[true; 5], b"", 1).await;
+        assert_eq!(resp.status, StatusCode::OK);
+        assert_eq!(urls, vec![url.to_string()]);
+
+        let url = "/alertmanager/api/v2/silence/abc-123?x=y";
+        let (resp, urls) = run_with_query(Method::DELETE, url, &[true; 5], b"", 1).await;
+        assert_eq!(resp.status, StatusCode::OK);
+        assert_eq!(urls, vec![url.to_string()]);
     }
 }

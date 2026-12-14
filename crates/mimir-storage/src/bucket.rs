@@ -586,7 +586,13 @@ impl BucketClient {
         user_id: &str,
         provider: Arc<dyn TenantConfigProvider>,
     ) -> Self {
-        let mut c = self.for_user(user_id);
+        self.for_user(user_id).with_tenant_sse(user_id, provider)
+    }
+
+    /// Mimir `NewSSEBucketClient(userID, bucket, cfgProvider)`: the per-tenant S3 SSE override
+    /// without any prefix change.
+    pub fn with_tenant_sse(&self, user_id: &str, provider: Arc<dyn TenantConfigProvider>) -> Self {
+        let mut c = self.clone();
         c.tenant_sse = Some(TenantSse {
             user_id: user_id.to_string(),
             provider,

@@ -401,3 +401,76 @@ async fn test_get_user_config_states() {
         401
     );
 }
+
+#[test]
+fn test_validate_alertmanager_config_http_config_extensions() {
+    let cfg = ApiCfg::default();
+    let parse = |yaml: &str| {
+        let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        validate_alertmanager_config(&value, &cfg)
+    };
+    assert_eq!(
+        parse("basic_auth:\n  username: u\n  password: p\nproxy_url: http://p\nproxy_connect_header:\n  X-File_file:\n    - v\nhttp_headers:\n  X_file:\n    values: [a]\n    secrets: [b]\n"),
+        Ok(())
+    );
+    assert_eq!(
+        parse("basic_auth:\n  username_file: /secrets"),
+        Err(ERR_FILE_NOT_ALLOWED.into())
+    );
+    assert_eq!(
+        parse("authorization:\n  credentials_file: /secrets"),
+        Err(ERR_FILE_NOT_ALLOWED.into())
+    );
+    assert_eq!(
+        parse("http_headers:\n  X-A:\n    values: [a]\n  X-B:\n    files: [/secret]"),
+        Err(ERR_HTTP_HEADER_FILE_NOT_ALLOWED.into())
+    );
+    assert_eq!(
+        parse("oauth2:\n  tls_config:\n    key: k"),
+        Err(ERR_TLS_CONFIG_NOT_ALLOWED.into())
+    );
+}
+
+#[test]
+fn test_validate_http_config_public_covers_new_fields() {
+    let parse = |yaml: &str| -> HttpConfig { serde_yaml::from_str(yaml).unwrap() };
+    assert_eq!(
+        validate_http_config_public(&parse(
+            "basic_auth:\n  username: u\n  password: p\nhttp_headers:\n  X-A:\n    values: [a]\nproxy_url: http://p\nproxy_connect_header:\n  X-P: [v]\n"
+        )),
+        Ok(())
+    );
+    assert_eq!(
+        validate_http_config_public(&parse("basic_auth:\n  password_file: /p")),
+        Err(ERR_FILE_NOT_ALLOWED.into())
+    );
+    assert_eq!(
+        validate_http_config_public(&parse("basic_auth:\n  username_file: /u")),
+        Err(ERR_FILE_NOT_ALLOWED.into())
+    );
+    assert_eq!(
+        validate_http_config_public(&parse("http_headers:\n  X-A:\n    files: [/f]")),
+        Err(ERR_HTTP_HEADER_FILE_NOT_ALLOWED.into())
+    );
+    assert_eq!(
+        validate_http_config_public(&parse("tls_config:\n  key: k\n  cert: c")),
+        Err(ERR_TLS_CONFIG_NOT_ALLOWED.into())
+    );
+    let oauth = "oauth2:\n  client_id: i\n  token_url: http://t\n";
+    assert_eq!(
+        validate_http_config_public(&parse(&format!("{oauth}  proxy_url: http://p\n"))),
+        Err(ERR_PROXY_URL_NOT_ALLOWED.into())
+    );
+    assert_eq!(
+        validate_http_config_public(&parse(&format!("{oauth}  proxy_from_environment: true\n"))),
+        Err(ERR_PROXY_FROM_ENVIRONMENT_URL_NOT_ALLOWED.into())
+    );
+    assert_eq!(
+        validate_http_config_public(&parse(&format!("{oauth}  tls_config:\n    ca: pem\n"))),
+        Err(ERR_TLS_CONFIG_NOT_ALLOWED.into())
+    );
+    assert_eq!(
+        validate_http_config_public(&parse(&format!("{oauth}  client_certificate_key_file: /k\n"))),
+        Err(ERR_FILE_NOT_ALLOWED.into())
+    );
+}

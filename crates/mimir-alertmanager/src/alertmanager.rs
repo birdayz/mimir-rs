@@ -14,6 +14,7 @@ use crate::dispatch::{Dispatcher, Route};
 use crate::firewall::{FirewallPolicyProvider, ReceiverFirewallPolicy};
 use crate::inhibit::{Inhibitor, Marker};
 use crate::provider::mem::MemAlerts;
+use crate::provider::GcResult;
 use crate::silence::{Silencer, Silences};
 use crate::util::config_fingerprint;
 
@@ -74,6 +75,7 @@ pub struct Alertmanager {
     stopped: AtomicBool,
     tenant_data_dir: Option<std::path::PathBuf>,
     maintenance: parking_lot::Mutex<Option<Maintenance>>,
+    alerts_gc: parking_lot::Mutex<Option<Maintenance>>,
     pub metrics: Arc<crate::tenant_metrics::TenantMetrics>,
     alerts_limiter: Arc<TenantAlertsLimiter>,
     tenant_limits: parking_lot::RwLock<Option<TenantLimits>>,
@@ -133,6 +135,8 @@ struct Maintenance {
 
 /// Go `maintenancePeriod`.
 pub const MAINTENANCE_PERIOD: Duration = Duration::from_secs(15 * 60);
+/// Go `mem.NewAlerts(ctx, 30*time.Minute, ...)`.
+pub const DEFAULT_ALERTS_GC_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// Go `notificationLogSnapshot`.
 pub const NOTIFICATION_LOG_SNAPSHOT: &str = "notifications";
 /// Go `silencesSnapshot`.
@@ -206,6 +210,7 @@ impl Alertmanager {
             stopped: AtomicBool::new(false),
             tenant_data_dir: None,
             maintenance: parking_lot::Mutex::new(None),
+            alerts_gc: parking_lot::Mutex::new(None),
             metrics,
             alerts_limiter,
             tenant_limits: parking_lot::RwLock::new(None),
@@ -323,6 +328,7 @@ impl Alertmanager {
     /// Run maintenance every `period` and once more on stop (Go runs the
     /// shutdown snapshot when a snapshot file is configured).
     pub fn start_maintenance(self: &Arc<Self>, period: Duration) {
+        self.start_alerts_gc(DEFAULT_ALERTS_GC_INTERVAL);
         if period.is_zero() {
             return;
         }
@@ -359,6 +365,44 @@ impl Alertmanager {
             }
             if let Err(e) = silences {
                 tracing::error!(user = %am.user(), component = "silences", err = %e, "Creating shutdown snapshot failed");
+            }
+        });
+        *slot = Some(Maintenance { stop, task });
+    }
+
+    /// Go `Alerts.gc` plus the `PostGC` hooks: delete resolved alerts and
+    /// forget their marker and silencer state.
+    pub fn gc_alerts(&self) -> GcResult {
+        let res = self.alerts.gc_sync(Duration::ZERO);
+        if !res.deleted.is_empty() {
+            self.marker.delete(&res.deleted);
+            self.silencer.gc(&res.deleted);
+        }
+        res
+    }
+
+    /// Run `gc_alerts` every `period` until the Alertmanager stops.
+    pub fn start_alerts_gc(self: &Arc<Self>, period: Duration) {
+        if period.is_zero() {
+            return;
+        }
+        let mut slot = self.alerts_gc.lock();
+        if slot.is_some() || self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let weak = Arc::downgrade(self);
+        let stopped = stop.clone();
+        let task = self.runtime().handle().spawn(async move {
+            let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = stopped.notified() => break,
+                }
+                let Some(am) = weak.upgrade() else { return };
+                let res = am.gc_alerts();
+                tracing::debug!(user = %am.user(), deleted = res.count, "Garbage collected alerts");
             }
         });
         *slot = Some(Maintenance { stop, task });
@@ -513,7 +557,7 @@ impl Alertmanager {
         }
         let dispatcher = Arc::new(dispatcher);
         let inhibitor = Arc::new(Inhibitor::new(&conf.inhibit_rules));
-        let silencer = Arc::new(Silencer::new(self.silences.clone()));
+        let silencer = self.silencer.clone();
         let mut engine = AlertmanagerEngine::new(
             self.alerts.clone(),
             self.silences.clone(),
@@ -652,6 +696,9 @@ impl Alertmanager {
         if let Some(m) = self.maintenance.lock().as_ref() {
             m.stop.notify_one();
         }
+        if let Some(m) = self.alerts_gc.lock().as_ref() {
+            m.stop.notify_one();
+        }
         let persister = self.state_persister();
         let state = self.replicated_state();
         if persister.is_none() && state.is_none() {
@@ -675,6 +722,14 @@ impl Alertmanager {
         self.stop();
         if let Some(worker) = self.dispatch_worker.read().clone() {
             worker.wait_stopped();
+        }
+        if let Some(m) = self.alerts_gc.lock().take() {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            self.runtime().handle().spawn(async move {
+                let _ = m.task.await;
+                let _ = done_tx.send(());
+            });
+            let _ = done_rx.recv();
         }
         if let Some(m) = self.maintenance.lock().take() {
             let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -1882,6 +1937,89 @@ mod runtime_tests {
             );
         }
         am.stop_and_wait();
+    }
+
+    fn gc_alert(name: &str, resolved: bool) -> crate::provider::Alert {
+        let now = Utc::now();
+        crate::provider::Alert {
+            labels: [("alertname".to_string(), name.to_string())].into(),
+            starts_at: now - Duration::hours(1),
+            ends_at: if resolved { now - Duration::seconds(1) } else { now + Duration::hours(1) },
+            updated_at: now,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn gc_alerts_deletes_resolved_and_prunes_marker_and_silencer() {
+        let am = alertmanager();
+        let gone = gc_alert("gone", true);
+        let live = gc_alert("live", false);
+        am.alerts.put(vec![gone.clone(), live.clone()]).await.unwrap();
+        for a in [&gone, &live] {
+            am.marker.set_silenced(a.fingerprint(), vec!["s".into()]);
+            am.marker.set_inhibited(a.fingerprint(), vec!["i".into()]);
+        }
+        let now = Utc::now();
+        let mut sil = silence(
+            vec![matcher("alertname", "live")],
+            now - Duration::minutes(1),
+            now + Duration::hours(1),
+        );
+        am.silences.set_mut(&mut sil).unwrap();
+        am.silencer.mutes(&gone.labels);
+        am.silencer.mutes(&live.labels);
+        assert_eq!(am.silencer.cache_len(), 2);
+
+        let res = am.gc_alerts();
+        assert_eq!(res.deleted, vec![gone.fingerprint()]);
+        assert_eq!(am.marker.len(), (1, 1));
+        assert_eq!(am.silencer.cache_len(), 1);
+        assert_eq!(am.alerts.list().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn gc_alerts_releases_alerts_limiter_slots() {
+        let am = alertmanager();
+        am.set_alert_limits(Arc::new(|| (1, 0)));
+        am.alerts.put(vec![gc_alert("one", true)]).await.unwrap();
+        am.alerts.put(vec![gc_alert("two", false)]).await.unwrap();
+        assert_eq!(am.alerts.list().await.unwrap().len(), 1);
+        am.gc_alerts();
+        am.alerts.put(vec![gc_alert("two", false)]).await.unwrap();
+        let left = am.alerts.list().await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].name(), "two");
+    }
+
+    #[tokio::test]
+    async fn apply_config_shares_the_silencer() {
+        let am = alertmanager();
+        let config = am.config_snapshot();
+        am.apply_config(&config.config, &config.raw_config).unwrap();
+        let engine = am.api_engine().unwrap();
+        assert!(Arc::ptr_eq(engine.silencer.as_ref().unwrap(), &am.silencer));
+        am.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn alerts_gc_ticker_collects_resolved_alerts_until_stopped() {
+        let am = Arc::new(alertmanager());
+        am.alerts.put(vec![gc_alert("gone", true)]).await.unwrap();
+        am.start_alerts_gc(std::time::Duration::from_millis(20));
+        let mut emptied = false;
+        for _ in 0..250 {
+            if am.alerts.list().await.unwrap().is_empty() {
+                emptied = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(emptied, "resolved alert was never garbage collected");
+        let stopper = am.clone();
+        tokio::task::spawn_blocking(move || stopper.stop_and_wait())
+            .await
+            .unwrap();
     }
 }
 

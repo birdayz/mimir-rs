@@ -161,6 +161,19 @@ impl reqwest::dns::Resolve for FirewallResolver {
     }
 }
 
+/// Redirect policy that re-checks every hop against the live firewall policy.
+pub fn firewall_redirect_policy(provider: FirewallPolicyProvider) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        match provider().check_url(attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(err) => attempt.error(err),
+        }
+    })
+}
+
 #[derive(Clone)]
 pub struct FirewallClient {
     provider: FirewallPolicyProvider,
@@ -184,21 +197,18 @@ impl FirewallClient {
 
     pub fn with_resolver(provider: FirewallPolicyProvider, resolver: FirewallResolver) -> Result<Self> {
         let resolver = Arc::new(resolver);
-        let redirect_provider = provider.clone();
         let client = reqwest::Client::builder()
             .dns_resolver(resolver)
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                if attempt.previous().len() >= 10 {
-                    return attempt.error("too many redirects");
-                }
-                match redirect_provider().check_url(attempt.url()) {
-                    Ok(()) => attempt.follow(),
-                    Err(err) => attempt.error(err),
-                }
-            }))
+            .redirect(firewall_redirect_policy(provider.clone()))
             .build()
             .map_err(|e| NotifyError::Failed(format!("build receiver HTTP client: {e}")))?;
         Ok(Self { provider, client })
+    }
+
+    /// Wrap a client the caller built with [`FirewallResolver`] and
+    /// [`firewall_redirect_policy`] already installed.
+    pub fn from_client(provider: FirewallPolicyProvider, client: reqwest::Client) -> Self {
+        Self { provider, client }
     }
 
     pub fn policy(&self) -> ReceiverFirewallPolicy {

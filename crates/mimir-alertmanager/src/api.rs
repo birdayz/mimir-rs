@@ -492,6 +492,12 @@ fn validate_config_value(
                 if key.ends_with("_file") && !yaml_empty(value) {
                     return Err(ERR_FILE_NOT_ALLOWED.into());
                 }
+                if matches!(
+                    key,
+                    "http_headers" | "proxy_connect_header" | "endpoint_params" | "claims"
+                ) {
+                    continue;
+                }
                 if (key == "ca" || key == "cert" || key == "key")
                     && path.ends_with("tls_config")
                     && !yaml_empty(value)
@@ -617,20 +623,34 @@ fn validate_sns_configs_value(
 }
 
 pub fn validate_http_config_public(cfg: &HttpConfig) -> Result<(), String> {
+    let basic_file = cfg
+        .basic_auth
+        .as_ref()
+        .is_some_and(|b| !b.username_file.is_empty() || !b.password_file.is_empty());
+    let oauth_file = cfg.oauth2.as_ref().is_some_and(|o| {
+        !o.client_secret_file.is_empty()
+            || !o.client_certificate_key_file.is_empty()
+            || !o.tls_config.ca_file.is_empty()
+            || !o.tls_config.cert_file.is_empty()
+            || !o.tls_config.key_file.is_empty()
+    });
     if !cfg.bearer_token_file.is_empty()
         || cfg
             .authorization
             .as_ref()
             .is_some_and(|a| !a.credentials_file.is_empty())
-        || cfg
-            .oauth2
-            .as_ref()
-            .is_some_and(|o| !o.client_secret_file.is_empty())
+        || basic_file
+        || oauth_file
         || !cfg.tls_config.ca_file.is_empty()
         || !cfg.tls_config.cert_file.is_empty()
         || !cfg.tls_config.key_file.is_empty()
     {
         return Err(ERR_FILE_NOT_ALLOWED.into());
+    }
+    if let Some(headers) = &cfg.http_headers {
+        for header in headers.values() {
+            validate_http_headers_files(&header.files)?;
+        }
     }
     validate_receiver_tls_config(&cfg.tls_config)?;
     if let Some(oauth) = &cfg.oauth2 {
@@ -640,10 +660,16 @@ pub fn validate_http_config_public(cfg: &HttpConfig) -> Result<(), String> {
 }
 
 fn validate_oauth2(cfg: &OAuth2) -> Result<(), String> {
-    if !cfg.client_secret_file.is_empty() {
+    if !cfg.client_secret_file.is_empty() || !cfg.client_certificate_key_file.is_empty() {
         return Err(ERR_FILE_NOT_ALLOWED.into());
     }
-    Ok(())
+    if cfg.proxy_url.is_some() {
+        return Err(ERR_PROXY_URL_NOT_ALLOWED.into());
+    }
+    if cfg.proxy_from_environment {
+        return Err(ERR_PROXY_FROM_ENVIRONMENT_URL_NOT_ALLOWED.into());
+    }
+    validate_receiver_tls_config(&cfg.tls_config)
 }
 
 pub fn validate_http_headers_files(files: &[String]) -> Result<(), String> {
@@ -655,7 +681,13 @@ pub fn validate_http_headers_files(files: &[String]) -> Result<(), String> {
 }
 
 pub fn validate_receiver_tls_config(cfg: &TlsConfig) -> Result<(), String> {
-    if !cfg.ca_file.is_empty() || !cfg.cert_file.is_empty() || !cfg.key_file.is_empty() {
+    if !cfg.ca.is_empty()
+        || !cfg.cert.is_empty()
+        || !cfg.key.is_empty()
+        || !cfg.ca_file.is_empty()
+        || !cfg.cert_file.is_empty()
+        || !cfg.key_file.is_empty()
+    {
         Err(ERR_TLS_CONFIG_NOT_ALLOWED.into())
     } else {
         Ok(())

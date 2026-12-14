@@ -2223,3 +2223,212 @@ async fn test_persister_requires_confirmed_ring_position_zero() {
         am.stop();
     }
 }
+
+fn ring_instance(addr: &str) -> RingInstance {
+    RingInstance {
+        id: addr.into(),
+        addr: addr.into(),
+        state: RingInstanceState::Active,
+        timestamp: 0,
+    }
+}
+
+#[tokio::test]
+async fn test_fallback_tenant_stopped_when_config_deleted_from_store() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let am = am(temp.path().to_str().unwrap(), store.clone());
+    am.alertmanager_from_fallback_config_async("user").await.unwrap();
+    assert!(am.get("user").is_some());
+    am.load_and_sync_configs(REASON_PERIODIC).await.unwrap();
+    assert!(am.get("user").is_some(), "fallback tenant stored in the store must keep running");
+
+    store.delete_alert_config("user").await.unwrap();
+    am.load_and_sync_configs(REASON_PERIODIC).await.unwrap();
+    assert!(am.get("user").is_none(), "deleted fallback tenant kept running");
+    assert!(am.users().is_empty());
+}
+
+#[tokio::test]
+async fn test_fallback_tenant_stopped_when_ownership_moves_to_another_instance() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let am = am(temp.path().to_str().unwrap(), store);
+    am.set_ring(Arc::new(FakeRing {
+        addr: "127.0.0.1".into(),
+        instances: vec![ring_instance("127.0.0.1")],
+    }));
+    am.alertmanager_from_fallback_config_async("user").await.unwrap();
+    am.load_and_sync_configs(REASON_PERIODIC).await.unwrap();
+    assert!(am.get("user").is_some());
+
+    am.set_ring(Arc::new(FakeRing {
+        addr: "127.0.0.1".into(),
+        instances: vec![ring_instance("127.0.0.2")],
+    }));
+    am.load_and_sync_configs(REASON_RING_CHANGE).await.unwrap();
+    assert!(am.get("user").is_none(), "moved fallback tenant kept running");
+}
+
+struct ScriptedPeer {
+    addr: String,
+    delay: Duration,
+    fail: bool,
+    received: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::alertmanager_client::AlertmanagerClient for ScriptedPeer {
+    async fn handle_request(&self, _req: &HttpRequest) -> Result<HttpResponse, String> {
+        Err("not supported".into())
+    }
+    async fn update_state(&self, _user: &str, part: &Part) -> Result<UpdateStateResponse, String> {
+        tokio::time::sleep(self.delay).await;
+        if self.fail {
+            return Err("connection refused".into());
+        }
+        self.received.lock().push(part.key.clone());
+        Ok(UpdateStateResponse {
+            status: crate::alertmanagerpb::UpdateStateStatus::Ok as i32,
+            error: String::new(),
+        })
+    }
+    async fn read_state(
+        &self,
+        _user: &str,
+        _req: &crate::alertmanagerpb::ReadStateRequest,
+    ) -> Result<ReadStateResponse, String> {
+        Err("not supported".into())
+    }
+    fn remote_address(&self) -> &str {
+        &self.addr
+    }
+}
+
+type PeerPartsMap = BTreeMap<String, Arc<Mutex<Vec<String>>>>;
+
+fn scripted_replicator(
+    self_addr: &str,
+    peers: &[(&str, Duration, bool)],
+) -> (Arc<MultitenantReplicator>, PeerPartsMap, tempfile::TempDir) {
+    let temp = tempfile::tempdir().unwrap();
+    let am = am(temp.path().to_str().unwrap(), Arc::new(MemoryStore::default()));
+    let mut instances = Vec::new();
+    let mut clients: BTreeMap<String, Arc<dyn crate::alertmanager_client::AlertmanagerClient>> =
+        BTreeMap::new();
+    let mut received = BTreeMap::new();
+    if self_addr.starts_with("127.0.0.1") {
+        instances.push(ring_instance(self_addr));
+    }
+    for (addr, delay, fail) in peers {
+        instances.push(ring_instance(addr));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        received.insert((*addr).to_string(), log.clone());
+        clients.insert(
+            (*addr).to_string(),
+            Arc::new(ScriptedPeer {
+                addr: (*addr).into(),
+                delay: *delay,
+                fail: *fail,
+                received: log,
+            }),
+        );
+    }
+    am.set_ring(Arc::new(FakeRing {
+        addr: self_addr.into(),
+        instances,
+    }));
+    am.set_clients_pool(in_process_pool(clients));
+    (am.replicator(), received, temp)
+}
+
+fn numbered_part(i: usize) -> Part {
+    Part {
+        key: format!("sil:user:{i}"),
+        data: vec![i as u8],
+    }
+}
+
+#[tokio::test]
+async fn test_replicate_state_hung_peer_does_not_block_healthy_peer() {
+    let (replicator, received, _temp) = scripted_replicator(
+        "127.0.0.1",
+        &[
+            ("127.0.0.2", Duration::ZERO, false),
+            ("127.0.0.3", Duration::from_secs(10), false),
+        ],
+    );
+    let started = std::time::Instant::now();
+    for i in 0..5 {
+        replicator
+            .replicate_state_for_user("user", &numbered_part(i))
+            .await
+            .unwrap();
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "replication waited for the hung peer: {:?}",
+        started.elapsed()
+    );
+    let healthy = received["127.0.0.2"].clone();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while healthy.lock().len() < 5 {
+        assert!(std::time::Instant::now() < deadline, "healthy peer missed parts");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(received["127.0.0.3"].lock().is_empty());
+}
+
+#[tokio::test]
+async fn test_replicate_state_self_not_in_set_succeeds_on_first_healthy_peer() {
+    let (replicator, received, _temp) = scripted_replicator(
+        "127.0.0.9",
+        &[
+            ("127.0.0.2", Duration::ZERO, false),
+            ("127.0.0.3", Duration::from_secs(10), false),
+        ],
+    );
+    let started = std::time::Instant::now();
+    replicator
+        .replicate_state_for_user("user", &numbered_part(0))
+        .await
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    assert_eq!(received["127.0.0.2"].lock().len(), 1);
+}
+
+#[tokio::test]
+async fn test_replicate_state_self_in_set_tolerates_fast_failing_peer() {
+    let (replicator, received, _temp) = scripted_replicator(
+        "127.0.0.1",
+        &[
+            ("127.0.0.2", Duration::ZERO, false),
+            ("127.0.0.3", Duration::ZERO, true),
+        ],
+    );
+    replicator
+        .replicate_state_for_user("user", &numbered_part(0))
+        .await
+        .unwrap();
+    let healthy = received["127.0.0.2"].clone();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while healthy.lock().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "healthy peer missed part");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn test_replicate_state_self_not_in_set_fails_when_all_peers_fail() {
+    let (replicator, _received, _temp) = scripted_replicator(
+        "127.0.0.9",
+        &[
+            ("127.0.0.2", Duration::ZERO, true),
+            ("127.0.0.3", Duration::ZERO, true),
+        ],
+    );
+    let result = replicator
+        .replicate_state_for_user("user", &numbered_part(0))
+        .await;
+    assert_eq!(result, Err(ReplicateError::Message("connection refused".into())));
+}

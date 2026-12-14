@@ -996,15 +996,6 @@ impl MultitenantAlertmanager {
                 return Err(e);
             }
         };
-        let mut configs = configs;
-        {
-            let cached = self.configs_cache.read();
-            for (user, cfg) in cached.iter() {
-                if cfg.raw_config.is_empty() && !configs.contains_key(user) {
-                    configs.insert(user.clone(), cfg.clone());
-                }
-            }
-        }
         self.configs_cache.write().clone_from(&configs);
         self.sync_configs(&configs);
         self.delete_unused_local_user_state(&all_users)?;
@@ -1567,6 +1558,37 @@ pub fn store_template_file(path: &Path, content: &str) -> Result<bool, String> {
 /// Ring-based replicator shared with every tenant's replicated state
 /// (Go `MultitenantAlertmanager.ReplicateStateForUser` /
 /// `ReadFullStateForUser`).
+const SELF_REPLICATION_SETTLE: Duration = Duration::from_millis(50);
+
+async fn send_to_peer(
+    pool: Arc<dyn crate::alertmanager_client::ClientsPool>,
+    addr: &str,
+    user_id: &str,
+    part: &Part,
+) -> Result<(), ReplicateError> {
+    let client = pool
+        .get_client_for(addr)
+        .await
+        .map_err(ReplicateError::Message)?;
+    let resp = tokio::time::timeout(
+        crate::state_replication::DEFAULT_PEER_SEND_TIMEOUT,
+        client.update_state(user_id, part),
+    )
+    .await
+    .map_err(|_| ReplicateError::Message("context deadline exceeded".into()))?
+    .map_err(ReplicateError::Message)?;
+    if resp.status != crate::alertmanagerpb::UpdateStateStatus::Ok as i32 {
+        let status = resp
+            .status_enum()
+            .map_or_else(|| resp.status.to_string(), |s| format!("{s:?}"));
+        return Err(ReplicateError::Rejected(format!(
+            "peer {addr} rejected state for key {}: {status}: {}",
+            part.key, resp.error
+        )));
+    }
+    Ok(())
+}
+
 pub struct MultitenantReplicator {
     ring: Arc<RwLock<Option<Arc<dyn ShardingRing>>>>,
     clients_pool: Arc<RwLock<Option<Arc<dyn crate::alertmanager_client::ClientsPool>>>>,
@@ -1599,6 +1621,7 @@ impl Replicator for MultitenantReplicator {
         part: &Part,
     ) -> Result<(), ReplicateError> {
         let (instances, self_addr) = self.replicas(user_id)?;
+        let instances_len = instances.len();
         let peers: Vec<_> = instances
             .into_iter()
             .filter(|i| i.addr != self_addr)
@@ -1607,36 +1630,44 @@ impl Replicator for MultitenantReplicator {
             return Ok(());
         }
         let pool = self.pool()?;
-        let sends = peers.iter().map(|peer| {
+        let self_in_set = peers.len() < instances_len;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<(), ReplicateError>>();
+        for peer in peers {
             let pool = pool.clone();
-            async move {
-                let client = pool
-                    .get_client_for(&peer.addr)
-                    .await
-                    .map_err(ReplicateError::Message)?;
-                let resp = tokio::time::timeout(
-                    crate::state_replication::DEFAULT_PEER_SEND_TIMEOUT,
-                    client.update_state(user_id, part),
-                )
-                .await
-                .map_err(|_| ReplicateError::Message("context deadline exceeded".into()))?
-                .map_err(ReplicateError::Message)?;
-                if resp.status != crate::alertmanagerpb::UpdateStateStatus::Ok as i32 {
-                    let status = resp
-                        .status_enum()
-                        .map_or_else(|| resp.status.to_string(), |s| format!("{s:?}"));
-                    return Err(ReplicateError::Rejected(format!(
-                        "peer {} rejected state for key {}: {status}: {}",
-                        peer.addr, part.key, resp.error
-                    )));
+            let tx = tx.clone();
+            let user_id = user_id.to_string();
+            let part = part.clone();
+            tokio::spawn(async move {
+                let result = send_to_peer(pool, &peer.addr, &user_id, &part).await;
+                if let Err(e) = &result {
+                    tracing::warn!(user = %user_id, peer = %peer.addr, key = %part.key, err = ?e, "failed to replicate state to peer");
                 }
-                Ok::<_, ReplicateError>(())
-            }
-        });
-        for result in futures::future::join_all(sends).await {
-            result?;
+                let _ = tx.send(result);
+            });
         }
-        Ok(())
+        drop(tx);
+        if self_in_set {
+            let settle = tokio::time::sleep(SELF_REPLICATION_SETTLE);
+            tokio::pin!(settle);
+            loop {
+                tokio::select! {
+                    result = rx.recv() => match result {
+                        Some(Err(e @ ReplicateError::Rejected(_))) => return Err(e),
+                        Some(Err(_)) | Some(Ok(())) => {}
+                        None => return Ok(()),
+                    },
+                    _ = &mut settle => return Ok(()),
+                }
+            }
+        }
+        let mut last_err = None;
+        while let Some(result) = rx.recv().await {
+            match result {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| ReplicateError::Message("no peers to replicate to".into())))
     }
 
     fn position_for_user(&self, user_id: &str) -> usize {

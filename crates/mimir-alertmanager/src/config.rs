@@ -83,11 +83,19 @@ impl GoZero for HostPort {
 }
 impl GoZero for TlsConfig {
     fn is_go_zero(&self) -> bool {
-        self.ca_file.is_empty()
+        self.ca.is_empty()
+            && self.cert.is_empty()
+            && self.key.is_empty()
+            && self.ca_file.is_empty()
             && self.cert_file.is_empty()
             && self.key_file.is_empty()
+            && self.ca_ref.is_empty()
+            && self.cert_ref.is_empty()
+            && self.key_ref.is_empty()
             && self.server_name.is_empty()
             && !self.insecure_skip_verify
+            && self.min_version.is_empty()
+            && self.max_version.is_empty()
     }
 }
 impl GoZero for TracingConfig {
@@ -866,16 +874,103 @@ impl NotifierConfig {
 #[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     #[serde(default, skip_serializing_if = "omit")]
+    pub ca: String,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub cert: String,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub key: Secret,
+    #[serde(default, skip_serializing_if = "omit")]
     pub ca_file: String,
     #[serde(default, skip_serializing_if = "omit")]
     pub cert_file: String,
     #[serde(default, skip_serializing_if = "omit")]
     pub key_file: String,
     #[serde(default, skip_serializing_if = "omit")]
+    pub ca_ref: String,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub cert_ref: String,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub key_ref: String,
+    #[serde(default, skip_serializing_if = "omit")]
     pub server_name: String,
     #[serde(default)]
     pub insecure_skip_verify: bool,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub min_version: String,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub max_version: String,
 }
+
+fn non_zero_count(values: &[bool]) -> usize {
+    values.iter().filter(|v| **v).count()
+}
+
+pub const TLS_VERSIONS: &[&str] = &["TLS10", "TLS11", "TLS12", "TLS13"];
+
+impl TlsConfig {
+    /// Go `TLSConfig.Validate` plus the `TLSVersion` YAML decoding check.
+    pub fn validate(&self) -> Result<(), String> {
+        for version in [&self.min_version, &self.max_version] {
+            if !version.is_empty() && !TLS_VERSIONS.contains(&version.as_str()) {
+                return Err(format!("unknown TLS version: {version}"));
+            }
+        }
+        if non_zero_count(&[!self.ca.is_empty(), !self.ca_file.is_empty(), !self.ca_ref.is_empty()]) > 1 {
+            return Err("at most one of ca, ca_file & ca_ref must be configured".into());
+        }
+        if non_zero_count(&[
+            !self.cert.is_empty(),
+            !self.cert_file.is_empty(),
+            !self.cert_ref.is_empty(),
+        ]) > 1
+        {
+            return Err("at most one of cert, cert_file & cert_ref must be configured".into());
+        }
+        if non_zero_count(&[
+            !self.key.is_empty(),
+            !self.key_file.is_empty(),
+            !self.key_ref.is_empty(),
+        ]) > 1
+        {
+            return Err("at most one of key and key_file must be configured".into());
+        }
+        let using_cert =
+            !self.cert.is_empty() || !self.cert_file.is_empty() || !self.cert_ref.is_empty();
+        let using_key =
+            !self.key.is_empty() || !self.key_file.is_empty() || !self.key_ref.is_empty();
+        if using_cert && !using_key {
+            return Err(
+                "exactly one of key or key_file must be configured when a client certificate is configured"
+                    .into(),
+            );
+        }
+        if using_key && !using_cert {
+            return Err(
+                "exactly one of cert or cert_file must be configured when a client key is configured"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BasicAuth {
+    #[serde(default, skip_serializing_if = "omit")]
+    pub username: String,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub username_file: String,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub username_ref: String,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub password: Secret,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub password_file: String,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub password_ref: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Authorization {
@@ -885,6 +980,8 @@ pub struct Authorization {
     pub credentials: Secret,
     #[serde(default, skip_serializing_if = "omit")]
     pub credentials_file: String,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub credentials_ref: String,
 }
 fn bearer() -> String {
     "Bearer".into()
@@ -895,9 +992,13 @@ impl Default for Authorization {
             r#type: bearer(),
             credentials: Secret::default(),
             credentials_file: String::new(),
+            credentials_ref: String::new(),
         }
     }
 }
+
+pub const GRANT_TYPE_JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OAuth2 {
@@ -908,15 +1009,123 @@ pub struct OAuth2 {
     #[serde(default, skip_serializing_if = "omit")]
     pub client_secret_file: String,
     #[serde(default, skip_serializing_if = "omit")]
+    pub client_secret_ref: String,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub client_certificate_key_id: String,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub client_certificate_key: Secret,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub client_certificate_key_file: String,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub client_certificate_key_ref: String,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub grant_type: String,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub signature_algorithm: String,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub iss: String,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub audience: String,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub claims: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "omit")]
     pub scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "omit")]
     pub token_url: String,
     #[serde(default, skip_serializing_if = "omit")]
     pub endpoint_params: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub tls_config: TlsConfig,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub proxy_url: Option<Url>,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub no_proxy: String,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub proxy_from_environment: bool,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub proxy_connect_header: BTreeMap<String, Vec<Secret>>,
 }
+
+fn validate_proxy(
+    proxy_url: &Option<Url>,
+    no_proxy: &str,
+    proxy_from_environment: bool,
+    proxy_connect_header: &BTreeMap<String, Vec<Secret>>,
+) -> Result<(), String> {
+    if !proxy_connect_header.is_empty() && !proxy_from_environment && proxy_url.is_none() {
+        return Err(
+            "if proxy_connect_header is configured, proxy_url or proxy_from_environment must also be configured"
+                .into(),
+        );
+    }
+    if proxy_from_environment && proxy_url.is_some() {
+        return Err(
+            "if proxy_from_environment is configured, proxy_url must not be configured".into(),
+        );
+    }
+    if proxy_from_environment && !no_proxy.is_empty() {
+        return Err(
+            "if proxy_from_environment is configured, no_proxy must not be configured".into(),
+        );
+    }
+    if proxy_url.is_none() && !no_proxy.is_empty() {
+        return Err("if no_proxy is configured, proxy_url must also be configured".into());
+    }
+    Ok(())
+}
+
+impl OAuth2 {
+    /// Go `OAuth2.UnmarshalYAML`: only the embedded `ProxyConfig.Validate` and the TLS config
+    /// checks run here; client_id/token_url are checked by `HttpConfig::validate`.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_proxy(
+            &self.proxy_url,
+            &self.no_proxy,
+            self.proxy_from_environment,
+            &self.proxy_connect_header,
+        )?;
+        self.tls_config.validate()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpHeader {
+    #[serde(default, skip_serializing_if = "omit")]
+    pub values: Vec<String>,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub secrets: Vec<Secret>,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub files: Vec<String>,
+}
+
+/// Go `commoncfg.ReservedHeaders`, in canonical MIME form.
+pub const RESERVED_HTTP_HEADERS: &[&str] = &[
+    "Authorization",
+    "Host",
+    "Content-Encoding",
+    "Content-Length",
+    "Content-Type",
+    "User-Agent",
+    "Connection",
+    "Keep-Alive",
+    "Proxy-Authenticate",
+    "Proxy-Authorization",
+    "Www-Authenticate",
+    "Accept-Encoding",
+    "X-Prometheus-Remote-Write-Version",
+    "X-Prometheus-Remote-Read-Version",
+    "X-Prometheus-Scrape-Timeout-Seconds",
+    "X-Amz-Date",
+    "X-Amz-Security-Token",
+    "X-Amz-Content-Sha256",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpConfig {
+    #[serde(default, skip_serializing_if = "omit")]
+    pub basic_auth: Option<BasicAuth>,
     #[serde(default, skip_serializing_if = "omit")]
     pub authorization: Option<Authorization>,
     #[serde(default, skip_serializing_if = "omit")]
@@ -937,6 +1146,10 @@ pub struct HttpConfig {
     pub no_proxy: String,
     #[serde(default, skip_serializing_if = "omit")]
     pub proxy_from_environment: bool,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub proxy_connect_header: BTreeMap<String, Vec<Secret>>,
+    #[serde(default, skip_serializing_if = "omit")]
+    pub http_headers: Option<BTreeMap<String, HttpHeader>>,
 }
 fn yes() -> bool {
     true
@@ -944,6 +1157,7 @@ fn yes() -> bool {
 impl Default for HttpConfig {
     fn default() -> Self {
         Self {
+            basic_auth: None,
             authorization: None,
             oauth2: None,
             bearer_token: Secret::default(),
@@ -952,9 +1166,131 @@ impl Default for HttpConfig {
             proxy_url: None,
             no_proxy: String::new(),
             proxy_from_environment: false,
+            proxy_connect_header: BTreeMap::new(),
+            http_headers: None,
             follow_redirects: true,
             enable_http2: true,
         }
+    }
+}
+impl HttpConfig {
+    /// Go `HTTPClientConfig.Validate` (without its bearer_token -> authorization rewrite, which
+    /// the client builder performs instead).
+    pub fn validate(&self) -> Result<(), String> {
+        let has_bearer = !self.bearer_token.is_empty() || !self.bearer_token_file.is_empty();
+        if !self.bearer_token.is_empty() && !self.bearer_token_file.is_empty() {
+            return Err("at most one of bearer_token & bearer_token_file must be configured".into());
+        }
+        if (self.basic_auth.is_some() || self.oauth2.is_some()) && has_bearer {
+            return Err(
+                "at most one of basic_auth, oauth2, bearer_token & bearer_token_file must be configured"
+                    .into(),
+            );
+        }
+        if let Some(b) = &self.basic_auth {
+            if non_zero_count(&[
+                !b.username.is_empty(),
+                !b.username_file.is_empty(),
+                !b.username_ref.is_empty(),
+            ]) > 1
+            {
+                return Err(
+                    "at most one of basic_auth username, username_file & username_ref must be configured"
+                        .into(),
+                );
+            }
+            if non_zero_count(&[
+                !b.password.is_empty(),
+                !b.password_file.is_empty(),
+                !b.password_ref.is_empty(),
+            ]) > 1
+            {
+                return Err(
+                    "at most one of basic_auth password, password_file & password_ref must be configured"
+                        .into(),
+                );
+            }
+        }
+        if let Some(a) = &self.authorization {
+            if has_bearer {
+                return Err(
+                    "authorization is not compatible with bearer_token & bearer_token_file".into(),
+                );
+            }
+            if non_zero_count(&[
+                !a.credentials.is_empty(),
+                !a.credentials_file.is_empty(),
+                !a.credentials_ref.is_empty(),
+            ]) > 1
+            {
+                return Err(
+                    "at most one of authorization credentials & credentials_file must be configured"
+                        .into(),
+                );
+            }
+            if a.r#type.trim().eq_ignore_ascii_case("basic") {
+                return Err(
+                    "authorization type cannot be set to \"basic\", use \"basic_auth\" instead"
+                        .into(),
+                );
+            }
+            if self.basic_auth.is_some() || self.oauth2.is_some() {
+                return Err(
+                    "at most one of basic_auth, oauth2 & authorization must be configured".into(),
+                );
+            }
+        }
+        if let Some(o) = &self.oauth2 {
+            o.validate()?;
+            if self.basic_auth.is_some() {
+                return Err(
+                    "at most one of basic_auth, oauth2 & authorization must be configured".into(),
+                );
+            }
+            if o.client_id.is_empty() {
+                return Err("oauth2 client_id must be configured".into());
+            }
+            if o.token_url.is_empty() {
+                return Err("oauth2 token_url must be configured".into());
+            }
+            if o.grant_type == GRANT_TYPE_JWT_BEARER {
+                if non_zero_count(&[
+                    !o.client_certificate_key.is_empty(),
+                    !o.client_certificate_key_file.is_empty(),
+                    !o.client_certificate_key_ref.is_empty(),
+                ]) > 1
+                {
+                    return Err("at most one of oauth2 client_certificate_key, client_certificate_key_file & client_certificate_key_ref must be configured using grant-type=urn:ietf:params:oauth:grant-type:jwt-bearer".into());
+                }
+                if !o.signature_algorithm.is_empty()
+                    && !["RS256", "RS384", "RS512"].contains(&o.signature_algorithm.as_str())
+                {
+                    return Err("valid signature algorithms are RS256, RS384 and RS512".into());
+                }
+            } else if non_zero_count(&[
+                !o.client_secret.is_empty(),
+                !o.client_secret_file.is_empty(),
+                !o.client_secret_ref.is_empty(),
+            ]) > 1
+            {
+                return Err("at most one of oauth2 client_secret, client_secret_file & client_secret_ref must be configured using grant-type=client_credentials".into());
+            }
+        }
+        validate_proxy(
+            &self.proxy_url,
+            &self.no_proxy,
+            self.proxy_from_environment,
+            &self.proxy_connect_header,
+        )?;
+        if let Some(headers) = &self.http_headers {
+            for name in headers.keys() {
+                let canonical = canonical_mime_header_key(name);
+                if RESERVED_HTTP_HEADERS.contains(&canonical.as_str()) {
+                    return Err(format!("setting header {canonical:?} is not allowed"));
+                }
+            }
+        }
+        self.tls_config.validate()
     }
 }
 
@@ -2377,6 +2713,7 @@ impl Config {
     }
     fn normalize_and_validate(&mut self) -> Result<(), String> {
         let g = self.global.clone();
+        g.http_config.validate()?;
         if !g.slack_app_token.is_empty() && !g.slack_app_token_file.is_empty() {
             return Err(
                 "at most one of slack_app_token & slack_app_token_file must be configured".into(),
@@ -3050,8 +3387,7 @@ fn normalize_receiver(r: &mut Receiver, g: &GlobalConfig) -> Result<(), String> 
                 .or_insert_with(|| serde_json::Value::String((*v).to_string()));
         }
     }
-    default_http_configs(r, g);
-    Ok(())
+    default_http_configs(r, g)
 }
 
 /// Go `DefaultPagerdutyDetails`.
@@ -3108,12 +3444,13 @@ fn canonical_mime_header_key(s: &str) -> String {
 
 /// Go `Config.UnmarshalYAML`: a notifier without its own `http_config` gets
 /// a copy of the global one.
-fn default_http_configs(r: &mut Receiver, g: &GlobalConfig) {
+fn default_http_configs(r: &mut Receiver, g: &GlobalConfig) -> Result<(), String> {
     macro_rules! default_http {
         ($($list:ident),*) => {
             $(for c in &mut r.$list {
-                if c.http_config.is_none() {
-                    c.http_config = Some(g.http_config.clone());
+                match &c.http_config {
+                    Some(own) => own.validate()?,
+                    None => c.http_config = Some(g.http_config.clone()),
                 }
             })*
         };
@@ -3137,6 +3474,7 @@ fn default_http_configs(r: &mut Receiver, g: &GlobalConfig) {
         rocketchat_configs,
         mattermost_configs
     );
+    Ok(())
 }
 
 /// Parse an Alertmanager YAML document (compatibility entry point).
@@ -3593,5 +3931,181 @@ receivers:
         let w = &c.receivers[0].webhook_configs[0];
         assert_eq!(w.timeout, Duration::from_secs(120));
         assert!(w.payload.is_some());
+    }
+
+    fn load_with_http_config(http: &str) -> Result<Config, String> {
+        Config::load(&format!(
+            "route:\n  receiver: r\nreceivers:\n- name: r\n  webhook_configs:\n  - url: http://localhost\n    http_config:\n{http}"
+        ))
+    }
+
+    #[test]
+    fn http_config_accepts_basic_auth_http_headers_and_proxy_connect_header() {
+        let c = load_with_http_config(
+            "      basic_auth:\n        username: u\n        password: p\n      proxy_url: http://proxy:3128\n      proxy_connect_header:\n        X-Proxy:\n          - secret\n      http_headers:\n        X-Custom:\n          values: [a, b]\n          secrets: [s]\n          files: [/tmp/f]\n",
+        )
+        .unwrap();
+        let h = c.receivers[0].webhook_configs[0].http_config.as_ref().unwrap();
+        let basic = h.basic_auth.as_ref().unwrap();
+        assert_eq!(basic.username, "u");
+        assert_eq!(basic.password.expose(), "p");
+        assert_eq!(h.proxy_connect_header["X-Proxy"][0].expose(), "secret");
+        let header = &h.http_headers.as_ref().unwrap()["X-Custom"];
+        assert_eq!(header.values, ["a", "b"]);
+        assert_eq!(header.secrets[0].expose(), "s");
+        assert_eq!(header.files, ["/tmp/f"]);
+    }
+
+    #[test]
+    fn http_config_still_rejects_unknown_fields() {
+        for http in [
+            "      bogus: 1\n",
+            "      basic_auth:\n        bogus: 1\n",
+            "      http_headers:\n        X-A:\n          bogus: [1]\n",
+            "      tls_config:\n        bogus: 1\n",
+        ] {
+            let err = load_with_http_config(http).unwrap_err();
+            assert!(err.contains("unknown field"), "{http}: {err}");
+        }
+    }
+
+    #[test]
+    fn global_http_config_is_inherited_by_receivers_without_their_own() {
+        let c = Config::load(
+            "global:\n  http_config:\n    basic_auth:\n      username: u\n      password_file: /secrets/p\n    proxy_url: http://proxy:3128\n    proxy_connect_header:\n      X-P:\n        - v\n    http_headers:\n      X-G:\n        values: [g]\nroute:\n  receiver: r\nreceivers:\n- name: r\n  webhook_configs:\n  - url: http://localhost\n  - url: http://localhost\n    http_config:\n      bearer_token: own\n",
+        )
+        .unwrap();
+        let inherited = c.receivers[0].webhook_configs[0].http_config.as_ref().unwrap();
+        assert_eq!(inherited.basic_auth.as_ref().unwrap().username, "u");
+        assert_eq!(inherited.basic_auth.as_ref().unwrap().password_file, "/secrets/p");
+        assert_eq!(inherited.proxy_connect_header["X-P"][0].expose(), "v");
+        assert_eq!(inherited.http_headers.as_ref().unwrap()["X-G"].values, ["g"]);
+        let own = c.receivers[0].webhook_configs[1].http_config.as_ref().unwrap();
+        assert!(own.basic_auth.is_none());
+        assert_eq!(own.bearer_token.expose(), "own");
+    }
+
+    #[test]
+    fn http_config_validation_matches_go() {
+        let cases = [
+            (
+                "      bearer_token: a\n      bearer_token_file: /f\n",
+                "at most one of bearer_token & bearer_token_file must be configured",
+            ),
+            (
+                "      bearer_token: a\n      basic_auth:\n        username: u\n",
+                "at most one of basic_auth, oauth2, bearer_token & bearer_token_file must be configured",
+            ),
+            (
+                "      basic_auth:\n        username: u\n        username_file: /f\n",
+                "at most one of basic_auth username, username_file & username_ref must be configured",
+            ),
+            (
+                "      basic_auth:\n        password: p\n        password_ref: r\n",
+                "at most one of basic_auth password, password_file & password_ref must be configured",
+            ),
+            (
+                "      authorization:\n        credentials: c\n        credentials_file: /f\n",
+                "at most one of authorization credentials & credentials_file must be configured",
+            ),
+            (
+                "      authorization:\n        type: ' Basic '\n        credentials: c\n",
+                "authorization type cannot be set to \"basic\", use \"basic_auth\" instead",
+            ),
+            (
+                "      bearer_token: a\n      authorization:\n        credentials: c\n",
+                "authorization is not compatible with bearer_token & bearer_token_file",
+            ),
+            (
+                "      basic_auth:\n        username: u\n      authorization:\n        credentials: c\n",
+                "at most one of basic_auth, oauth2 & authorization must be configured",
+            ),
+            (
+                "      basic_auth:\n        username: u\n      oauth2:\n        client_id: i\n        token_url: http://t\n",
+                "at most one of basic_auth, oauth2 & authorization must be configured",
+            ),
+            (
+                "      oauth2:\n        token_url: http://t\n",
+                "oauth2 client_id must be configured",
+            ),
+            (
+                "      oauth2:\n        client_id: i\n",
+                "oauth2 token_url must be configured",
+            ),
+            (
+                "      oauth2:\n        client_id: i\n        token_url: http://t\n        client_secret: s\n        client_secret_file: /f\n",
+                "at most one of oauth2 client_secret, client_secret_file & client_secret_ref must be configured using grant-type=client_credentials",
+            ),
+            (
+                "      oauth2:\n        client_id: i\n        token_url: http://t\n        proxy_connect_header:\n          X-A: [b]\n",
+                "if proxy_connect_header is configured, proxy_url or proxy_from_environment must also be configured",
+            ),
+            (
+                "      proxy_connect_header:\n        X-A: [b]\n",
+                "if proxy_connect_header is configured, proxy_url or proxy_from_environment must also be configured",
+            ),
+            (
+                "      proxy_url: http://p\n      proxy_from_environment: true\n",
+                "if proxy_from_environment is configured, proxy_url must not be configured",
+            ),
+            (
+                "      proxy_from_environment: true\n      no_proxy: example.com\n",
+                "if proxy_from_environment is configured, no_proxy must not be configured",
+            ),
+            (
+                "      no_proxy: example.com\n",
+                "if no_proxy is configured, proxy_url must also be configured",
+            ),
+            (
+                "      http_headers:\n        authorization:\n          values: [x]\n",
+                "setting header \"Authorization\" is not allowed",
+            ),
+            (
+                "      http_headers:\n        content-TYPE:\n          values: [x]\n",
+                "setting header \"Content-Type\" is not allowed",
+            ),
+            (
+                "      tls_config:\n        cert: c\n",
+                "exactly one of key or key_file must be configured when a client certificate is configured",
+            ),
+            (
+                "      tls_config:\n        key_file: /k\n",
+                "exactly one of cert or cert_file must be configured when a client key is configured",
+            ),
+            (
+                "      tls_config:\n        ca: a\n        ca_file: /f\n",
+                "at most one of ca, ca_file & ca_ref must be configured",
+            ),
+            (
+                "      tls_config:\n        min_version: TLS99\n",
+                "unknown TLS version: TLS99",
+            ),
+        ];
+        for (http, expected) in cases {
+            let err = load_with_http_config(http).unwrap_err();
+            assert_eq!(err, expected, "{http}");
+        }
+    }
+
+    #[test]
+    fn http_config_valid_combinations_load() {
+        for http in [
+            "      oauth2:\n        client_id: i\n        client_secret_file: /s\n        token_url: http://t\n        scopes: [a]\n        endpoint_params:\n          k: v\n        tls_config:\n          insecure_skip_verify: true\n          min_version: TLS12\n",
+            "      proxy_from_environment: true\n      follow_redirects: false\n      enable_http2: false\n",
+            "      authorization:\n        type: Token\n        credentials_file: /c\n",
+            "      tls_config:\n        ca_file: /ca\n        cert_file: /c\n        key_file: /k\n        server_name: x\n        max_version: TLS13\n",
+            "      http_headers:\n        X-Anything:\n          values: [x]\n",
+        ] {
+            load_with_http_config(http).unwrap_or_else(|e| panic!("{http}: {e}"));
+        }
+    }
+
+    #[test]
+    fn global_http_config_is_validated() {
+        let err = Config::load(
+            "global:\n  http_config:\n    bearer_token: a\n    bearer_token_file: /f\nroute:\n  receiver: r\nreceivers:\n- name: r\n",
+        )
+        .unwrap_err();
+        assert_eq!(err, "at most one of bearer_token & bearer_token_file must be configured");
     }
 }

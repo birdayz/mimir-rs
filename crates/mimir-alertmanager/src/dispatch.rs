@@ -5,9 +5,9 @@
 //! has continue=true. If no child matches, the current route is the match.
 
 use crate::config::{Matchers, Route as ConfigRoute};
-use crate::provider::{Alert, Labels};
+use crate::provider::{Alert, Fingerprint, Labels};
 use chrono::{DateTime, TimeZone, Utc};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -183,7 +183,15 @@ struct GroupState {
     last_notify: Option<DateTime<Utc>>,
     next_flush: Option<DateTime<Utc>>,
     created: DateTime<Utc>,
+    acknowledged_resolved: BTreeMap<Fingerprint, (DateTime<Utc>, DateTime<Utc>)>,
 }
+
+/// How long a delivered resolution is remembered; the alert store drops
+/// resolved alerts at the latest after one GC period.
+const ACKNOWLEDGED_RESOLVED_RETENTION_SECS: i64 = 2 * 3600;
+/// Go `inhibitor.Run` GC period.
+const INHIBITOR_GC_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const MAX_INSIGHT_LOG_ENTRIES: usize = 1024;
 
 /// Go `defer d.metrics.processingDuration.Observe(...)` in `processAlert`.
 struct ProcessingTimer<'a> {
@@ -216,7 +224,7 @@ pub struct Dispatcher {
     pub marker: Arc<crate::inhibit::Marker>,
     pub group_limit_reached_total: prometheus::IntCounter,
     processing_duration: Option<Arc<crate::tenant_metrics::Summary>>,
-    pub insight_log: Arc<parking_lot::Mutex<Vec<String>>>,
+    pub insight_log: Arc<parking_lot::Mutex<VecDeque<String>>>,
     stopped: Arc<AtomicBool>,
     notify: Arc<tokio::sync::Notify>,
     group_mutes: parking_lot::RwLock<BTreeMap<String, Vec<String>>>,
@@ -242,7 +250,7 @@ impl Dispatcher {
             marker: Arc::new(crate::inhibit::Marker::new()),
             group_limit_reached_total,
             processing_duration: None,
-            insight_log: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            insight_log: Arc::new(parking_lot::Mutex::new(VecDeque::new())),
             stopped: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(tokio::sync::Notify::new()),
             group_mutes: parking_lot::RwLock::new(BTreeMap::new()),
@@ -331,7 +339,14 @@ impl Dispatcher {
         self.stopped.load(Ordering::SeqCst)
     }
     pub fn log_insights(&self) -> Vec<String> {
-        self.insight_log.lock().clone()
+        self.insight_log.lock().iter().cloned().collect()
+    }
+    fn push_insight(&self, line: &str) {
+        let mut log = self.insight_log.lock();
+        if log.len() >= MAX_INSIGHT_LOG_ENTRIES {
+            log.pop_front();
+        }
+        log.push_back(line.to_string());
     }
     pub fn process(&self, alerts: impl IntoIterator<Item = Alert>) -> usize {
         self.process_alerts(alerts, None)
@@ -375,14 +390,25 @@ impl Dispatcher {
                             last_notify: None,
                             next_flush: None,
                             created: Utc::now(),
+                            acknowledged_resolved: BTreeMap::new(),
                         },
                     );
-                    self.insight_log.lock().push("level=debug component=dispatcher insight=true msg=created aggregation group".into());
+                    self.push_insight(
+                        "level=debug component=dispatcher insight=true msg=created aggregation group",
+                    );
                     count += 1;
                     self.notify.notify_one();
                 }
                 if let Some(g) = groups.get_mut(&key) {
-                    g.alerts.insert(alert.fingerprint(), alert.clone());
+                    let fp = alert.fingerprint();
+                    if alert.resolved_at(now)
+                        && g.acknowledged_resolved.get(&fp)
+                            == Some(&(alert.updated_at, alert.ends_at))
+                    {
+                        continue;
+                    }
+                    g.acknowledged_resolved.remove(&fp);
+                    g.alerts.insert(fp, alert.clone());
                 }
             }
         }
@@ -539,7 +565,19 @@ impl Dispatcher {
         let Some(group) = groups.get_mut(&storage_key) else {
             return;
         };
-        group.alerts.retain(|_, a| !a.resolved_at(now));
+        let resolved: Vec<_> = group
+            .alerts
+            .iter()
+            .filter(|(_, a)| a.resolved_at(now))
+            .map(|(fp, a)| (*fp, (a.updated_at, a.ends_at)))
+            .collect();
+        for (fp, key) in resolved {
+            group.alerts.remove(&fp);
+            group.acknowledged_resolved.insert(fp, key);
+        }
+        group
+            .acknowledged_resolved
+            .retain(|_, (_, ends_at)| *ends_at > now - chrono::Duration::seconds(ACKNOWLEDGED_RESOLVED_RETENTION_SECS));
         if group.alerts.is_empty() {
             groups.remove(&storage_key);
             self.group_mutes.write().remove(&storage_key);
@@ -554,11 +592,12 @@ impl Dispatcher {
         storage_key: &str,
         delivered: &[Alert],
         now: DateTime<Utc>,
-    ) {
+    ) -> Vec<Fingerprint> {
         let mut groups = self.groups.write();
         let Some(group) = groups.get_mut(storage_key) else {
-            return;
+            return Vec::new();
         };
+        let mut removed = Vec::new();
         for alert in delivered {
             if !alert.resolved_at(now) {
                 continue;
@@ -566,12 +605,20 @@ impl Dispatcher {
             let fp = alert.fingerprint();
             if group.alerts.get(&fp) == Some(alert) {
                 group.alerts.remove(&fp);
+                group
+                    .acknowledged_resolved
+                    .insert(fp, (alert.updated_at, alert.ends_at));
+                removed.push(fp);
             }
         }
+        group
+            .acknowledged_resolved
+            .retain(|_, (_, ends_at)| *ends_at > now - chrono::Duration::seconds(ACKNOWLEDGED_RESOLVED_RETENTION_SECS));
         if group.alerts.is_empty() {
             groups.remove(storage_key);
             self.group_mutes.write().remove(storage_key);
         }
+        removed
     }
     pub fn remove_destroyed(&self, now: DateTime<Utc>) -> usize {
         let mut groups = self.groups.write();
@@ -806,7 +853,10 @@ pub struct DispatchWorker {
     started_at: parking_lot::Mutex<Option<std::time::Instant>>,
     finished_at: parking_lot::Mutex<Option<std::time::Instant>>,
     metrics: Option<Arc<crate::tenant_metrics::TenantMetrics>>,
+    updates: tokio::sync::Mutex<tokio::sync::broadcast::Receiver<Vec<Alert>>>,
+    seeded: AtomicBool,
 }
+type AlertUpdate = Result<Vec<Alert>, tokio::sync::broadcast::error::RecvError>;
 impl DispatchWorker {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -821,6 +871,7 @@ impl DispatchWorker {
         intervener: crate::timeinterval::Intervener,
         notification_log: Arc<parking_lot::RwLock<crate::nflog::Log>>,
     ) -> Self {
+        let updates = tokio::sync::Mutex::new(alerts.subscribe());
         Self {
             dispatcher,
             alerts,
@@ -843,6 +894,8 @@ impl DispatchWorker {
             started_at: parking_lot::Mutex::new(None),
             finished_at: parking_lot::Mutex::new(None),
             metrics: None,
+            updates,
+            seeded: AtomicBool::new(false),
         }
     }
 
@@ -959,16 +1012,26 @@ impl DispatchWorker {
         let mut interval = tokio::time::interval(Duration::from_millis(50));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let changed = self.dispatcher.change_notifier();
+        let mut inhibitor_gc = tokio::time::interval_at(
+            tokio::time::Instant::now() + INHIBITOR_GC_INTERVAL,
+            INHIBITOR_GC_INTERVAL,
+        );
+        inhibitor_gc.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             if self.stopped.load(Ordering::SeqCst) {
                 break;
             }
-            tokio::select! {
-                _ = interval.tick() => {}
-                _ = changed.notified() => {}
+            let update = tokio::select! {
+                _ = interval.tick() => None,
+                _ = changed.notified() => None,
+                _ = inhibitor_gc.tick() => {
+                    self.inhibitor.gc(Utc::now());
+                    None
+                }
+                update = self.next_update() => Some(update),
                 _ = self.cancelled() => break,
-            }
-            self.tick().await;
+            };
+            self.tick_with(update).await;
         }
         self.drain_in_flight(true).await;
         *self.finished_at.lock() = Some(std::time::Instant::now());
@@ -987,21 +1050,55 @@ impl DispatchWorker {
         }
     }
 
+    /// Wait for the next store update. A closed channel never resolves.
+    async fn next_update(&self) -> AlertUpdate {
+        match self.updates.lock().await.recv().await {
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                std::future::pending().await
+            }
+            other => other,
+        }
+    }
+
     async fn tick(self: &Arc<Self>) {
+        self.tick_with(None).await;
+    }
+
+    /// Go `Dispatcher.run`: alerts reach the dispatcher and the inhibitor from
+    /// the store subscription. The store is listed once at start and again
+    /// when the subscription lagged.
+    async fn tick_with(self: &Arc<Self>, update: Option<AlertUpdate>) {
+        use tokio::sync::broadcast::error::{RecvError, TryRecvError};
         if self.stopped.load(Ordering::SeqCst) {
             return;
         }
         let now = Utc::now();
-        let alerts = self.alerts.list().await.unwrap_or_default();
-        if !alerts.is_empty() {
-            self.dispatcher.process(alerts.clone());
+        let mut batch = Vec::new();
+        let mut resync = !self.seeded.load(Ordering::SeqCst);
+        match update {
+            Some(Ok(alerts)) => batch.extend(alerts),
+            Some(Err(RecvError::Lagged(_))) => resync = true,
+            Some(Err(RecvError::Closed)) | None => {}
         }
-        let active = alerts
-            .into_iter()
-            .filter(|a| !a.resolved_at(now))
-            .collect::<Vec<_>>();
-        for a in &active {
-            self.inhibitor.process_alert(a.clone());
+        {
+            let mut updates = self.updates.lock().await;
+            loop {
+                match updates.try_recv() {
+                    Ok(alerts) => batch.extend(alerts),
+                    Err(TryRecvError::Lagged(_)) => resync = true,
+                    Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+                }
+            }
+        }
+        if resync {
+            batch.extend(self.alerts.list().await.unwrap_or_default());
+            self.seeded.store(true, Ordering::SeqCst);
+        }
+        if !batch.is_empty() {
+            self.dispatcher.process(batch.clone());
+            for alert in batch {
+                self.inhibitor.process_alert(alert);
+            }
         }
         let groups = self.dispatcher.due_groups(now);
         let mut in_flight = self.in_flight.lock();
@@ -1173,8 +1270,10 @@ impl DispatchWorker {
         let succeeded = self.flush_group(&group, now, deadline).await;
         if succeeded {
             self.dispatcher.mark_notified(&group.storage_key, now);
-            self.dispatcher
+            let removed = self
+                .dispatcher
                 .acknowledge_delivered_snapshot(&group.storage_key, &snapshot, now);
+            self.marker.delete(&removed);
         }
         succeeded
     }
@@ -2060,6 +2159,219 @@ mod tests {
             assert_eq!(dispatcher.group_count(), 0, "{case}");
             assert!(calls.lock().is_empty(), "{case}");
         }
+    }
+
+    fn job_root() -> ConfigRoute {
+        let mut root = fast_root("r");
+        root.group_by = vec!["job".into()];
+        root
+    }
+
+    fn resolved_copy(a: &Alert) -> Alert {
+        let mut r = a.clone();
+        r.ends_at = Utc::now() - chrono::Duration::seconds(1);
+        r.updated_at = Utc::now();
+        r
+    }
+
+    #[test]
+    fn acknowledged_resolved_alert_is_not_reinserted_into_live_group() {
+        let dispatcher = Dispatcher::new(Route::new(&job_root()), Default::default());
+        let mut watchdog = alert("Watchdog");
+        watchdog.updated_at = Utc::now();
+        let mut a = alert("A");
+        a.updated_at = Utc::now();
+        dispatcher.process(vec![watchdog, a.clone()]);
+        assert_eq!(dispatcher.alert_count(), 2);
+        let resolved = resolved_copy(&a);
+        dispatcher.process(vec![resolved.clone()]);
+        let group = dispatcher.groups().remove(0);
+        let removed = dispatcher.acknowledge_delivered_snapshot(
+            &group.storage_key,
+            std::slice::from_ref(&resolved),
+            Utc::now(),
+        );
+        assert_eq!(removed, vec![resolved.fingerprint()]);
+        assert_eq!(dispatcher.alert_count(), 1);
+
+        dispatcher.process(vec![resolved.clone()]);
+        dispatcher.process(vec![resolved.clone()]);
+        assert_eq!(dispatcher.alert_count(), 1);
+
+        let mut refired = a.clone();
+        refired.updated_at = Utc::now() + chrono::Duration::seconds(5);
+        dispatcher.process(vec![refired]);
+        assert_eq!(dispatcher.alert_count(), 2);
+
+        let mut resolved_again = resolved_copy(&a);
+        resolved_again.updated_at = Utc::now() + chrono::Duration::seconds(10);
+        dispatcher.process(vec![resolved_again]);
+        assert_eq!(dispatcher.alert_count(), 2);
+    }
+
+    #[test]
+    fn newer_resolution_of_acknowledged_alert_is_inserted() {
+        let dispatcher = Dispatcher::new(Route::new(&job_root()), Default::default());
+        let mut a = alert("A");
+        a.updated_at = Utc::now();
+        dispatcher.process(vec![alert("Watchdog"), a.clone()]);
+        let resolved = resolved_copy(&a);
+        dispatcher.process(vec![resolved.clone()]);
+        let group = dispatcher.groups().remove(0);
+        dispatcher.acknowledge_delivered_snapshot(
+            &group.storage_key,
+            std::slice::from_ref(&resolved),
+            Utc::now(),
+        );
+        assert_eq!(dispatcher.alert_count(), 1);
+        let mut later = resolved;
+        later.updated_at = Utc::now() + chrono::Duration::seconds(30);
+        dispatcher.process(vec![later]);
+        assert_eq!(dispatcher.alert_count(), 2);
+    }
+
+    #[test]
+    fn insight_log_is_capped() {
+        let mut root = ConfigRoute::default();
+        root.receiver = "prod".into();
+        root.group_by = vec!["alertname".into()];
+        let dispatcher = Dispatcher::new(Route::new(&root), Default::default());
+        dispatcher.process(group_alerts(MAX_INSIGHT_LOG_ENTRIES + 100));
+        assert_eq!(dispatcher.log_insights().len(), MAX_INSIGHT_LOG_ENTRIES);
+    }
+
+    #[derive(Default)]
+    struct RecordingNotifier {
+        sent: parking_lot::Mutex<Vec<Vec<String>>>,
+    }
+    #[async_trait::async_trait]
+    impl crate::notify::Notifier for RecordingNotifier {
+        async fn notify(
+            &self,
+            _ctx: &crate::notify::NotifyContext,
+            alerts: &[Alert],
+        ) -> crate::notify::Result<bool> {
+            let mut names: Vec<String> = alerts.iter().map(|a| a.name().to_string()).collect();
+            names.sort();
+            self.sent.lock().push(names);
+            Ok(false)
+        }
+    }
+
+    fn worker_with_inhibitor(
+        root: ConfigRoute,
+        integrations: BTreeMap<String, Vec<crate::notify::Integration>>,
+        alerts: Arc<crate::provider::mem::MemAlerts>,
+        inhibitor: Arc<crate::inhibit::Inhibitor>,
+    ) -> (Arc<DispatchWorker>, Arc<Dispatcher>) {
+        let dispatcher = Arc::new(Dispatcher::new(
+            Route::new(&root),
+            crate::timeinterval::Intervener::default(),
+        ));
+        let silences = Arc::new(crate::silence::Silences::new(Duration::from_secs(3600)));
+        let worker = Arc::new(DispatchWorker::new(
+            dispatcher.clone(),
+            alerts,
+            integrations,
+            crate::template::Template::new("test").unwrap(),
+            String::new(),
+            Arc::new(crate::inhibit::Marker::new()),
+            Arc::new(crate::silence::Silencer::new(silences)),
+            inhibitor,
+            crate::timeinterval::Intervener::default(),
+            Arc::new(parking_lot::RwLock::new(crate::nflog::Log::new(
+                Duration::from_secs(3600),
+            ))),
+        ));
+        (worker, dispatcher)
+    }
+
+    #[tokio::test]
+    async fn resolved_alert_is_not_resent_with_later_group_notifications() {
+        let alerts = Arc::new(crate::provider::mem::MemAlerts::new());
+        let a = alert("A");
+        alerts.put(vec![alert("Watchdog"), a.clone()]).await.unwrap();
+        let notifier = Arc::new(RecordingNotifier::default());
+        let integrations = BTreeMap::from([(
+            "r".to_string(),
+            vec![crate::notify::Integration::new("test", 0, "r", true, notifier.clone())],
+        )]);
+        let silences = Arc::new(crate::silence::Silences::new(Duration::from_secs(3600)));
+        let (worker, dispatcher) = build_worker(job_root(), integrations, silences, alerts.clone());
+        worker.run_once().await;
+        assert_eq!(notifier.sent.lock().clone(), vec![vec!["A", "Watchdog"]]);
+
+        alerts.put(vec![resolved_copy(&a)]).await.unwrap();
+        worker.run_once().await;
+        assert_eq!(notifier.sent.lock().len(), 2);
+        assert_eq!(dispatcher.alert_count(), 1);
+
+        worker.run_once().await;
+        worker.run_once().await;
+        assert_eq!(dispatcher.alert_count(), 1);
+        assert_eq!(notifier.sent.lock().len(), 2);
+
+        alerts.put(vec![alert("B")]).await.unwrap();
+        worker.run_once().await;
+        assert_eq!(
+            notifier.sent.lock().last().cloned().unwrap(),
+            vec!["B", "Watchdog"]
+        );
+    }
+
+    #[tokio::test]
+    async fn alert_put_after_new_is_delivered_by_subscription() {
+        let alerts = Arc::new(crate::provider::mem::MemAlerts::new());
+        let silences = Arc::new(crate::silence::Silences::new(Duration::from_secs(3600)));
+        let (worker, dispatcher) =
+            build_worker(fast_root("r"), BTreeMap::new(), silences, alerts.clone());
+        alerts.put(vec![alert("A")]).await.unwrap();
+        worker.run_once().await;
+        assert_eq!(dispatcher.alert_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn lagged_subscription_resyncs_from_store() {
+        let alerts = Arc::new(crate::provider::mem::MemAlerts::new());
+        let silences = Arc::new(crate::silence::Silences::new(Duration::from_secs(3600)));
+        let (worker, dispatcher) =
+            build_worker(fast_root("r"), BTreeMap::new(), silences, alerts.clone());
+        worker.run_once().await;
+        for i in 0..1100 {
+            alerts.put(vec![alert(&format!("A{i}"))]).await.unwrap();
+        }
+        worker.tick().await;
+        assert_eq!(dispatcher.alert_count(), 1100);
+    }
+
+    #[tokio::test]
+    async fn resolved_source_alert_reaches_inhibitor() {
+        use crate::config::{InhibitRule, LabelMatcher, MatchType, Matchers};
+        let m = |k: &str, v: &str| Matchers(vec![LabelMatcher::new(MatchType::Equal, k, v).unwrap()]);
+        let inhibitor = Arc::new(crate::inhibit::Inhibitor::new(&[InhibitRule {
+            source_matchers: m("severity", "critical"),
+            target_matchers: m("severity", "warning"),
+            equal: vec!["job".into()],
+            ..Default::default()
+        }]));
+        let alerts = Arc::new(crate::provider::mem::MemAlerts::new());
+        let mut src = alert("S");
+        src.labels.insert("severity".into(), "critical".into());
+        alerts.put(vec![src.clone()]).await.unwrap();
+        let (worker, _) = worker_with_inhibitor(
+            fast_root("r"),
+            BTreeMap::new(),
+            alerts.clone(),
+            inhibitor.clone(),
+        );
+        worker.run_once().await;
+        let target = l(&[("alertname", "T"), ("job", "j"), ("severity", "warning")]);
+        assert!(inhibitor.mutes(&target));
+
+        alerts.put(vec![resolved_copy(&src)]).await.unwrap();
+        worker.run_once().await;
+        assert!(!inhibitor.mutes(&target));
+        assert_eq!(inhibitor.cache_len(), 1);
     }
 
     // Upstream: pkg/alertmanager/alertmanager_test.go::TestDispatcherGroupLimits

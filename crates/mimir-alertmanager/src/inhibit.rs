@@ -39,6 +39,22 @@ impl Marker {
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default()
     }
+    /// Go `MemMarker.Delete`: forget the given alerts.
+    pub fn delete(&self, fps: &[Fingerprint]) {
+        let mut silenced = self.silenced.write();
+        let mut inhibited = self.inhibited.write();
+        for fp in fps {
+            silenced.remove(fp);
+            inhibited.remove(fp);
+        }
+    }
+    /// Number of tracked (silenced, inhibited) fingerprints.
+    pub fn len(&self) -> (usize, usize) {
+        (self.silenced.read().len(), self.inhibited.read().len())
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == (0, 0)
+    }
     /// Go `AlertMarker.Status(fp).State`: unprocessed until the notify
     /// pipeline marked the alert, then suppressed while silenced or
     /// inhibited, else active.
@@ -65,6 +81,7 @@ struct Rule {
     legacy_source_re: BTreeMap<String, crate::config::Regexp>,
     legacy_target_match: BTreeMap<String, String>,
     legacy_target_re: BTreeMap<String, crate::config::Regexp>,
+    cache: parking_lot::RwLock<BTreeMap<Fingerprint, Alert>>,
 }
 impl Rule {
     fn from_config(c: &ConfigRule) -> Self {
@@ -76,6 +93,7 @@ impl Rule {
             legacy_source_re: c.source_match_re.clone(),
             legacy_target_match: c.target_match.clone(),
             legacy_target_re: c.target_match_re.clone(),
+            cache: parking_lot::RwLock::new(BTreeMap::new()),
         }
     }
     fn source_matches(&self, l: &Labels) -> bool {
@@ -98,43 +116,46 @@ fn legacy_matches(
             .all(|(k, r)| r.regex.is_match(l.get(k).map(String::as_str).unwrap_or("")))
 }
 
-/// Runtime source-alert cache for inhibition rules.
+/// Runtime inhibitor. Each rule keeps its own cache of source alerts
+/// (Go `InhibitRule.scache`).
 pub struct Inhibitor {
     rules: Vec<Rule>,
-    alerts: parking_lot::RwLock<BTreeMap<Fingerprint, Alert>>,
 }
 impl Inhibitor {
     pub fn new(rules: &[ConfigRule]) -> Self {
         Self {
             rules: rules.iter().map(Rule::from_config).collect(),
-            alerts: parking_lot::RwLock::new(BTreeMap::new()),
         }
     }
+    /// Go `Inhibitor.Run`: every alert update, resolved ones included,
+    /// replaces the cached copy in each rule whose source matchers match.
     pub fn process_alert(&self, alert: Alert) {
-        if self.rules.iter().any(|r| r.source_matches(&alert.labels)) {
-            self.alerts.write().insert(alert.fingerprint(), alert);
+        let fp = alert.fingerprint();
+        for rule in &self.rules {
+            if rule.source_matches(&alert.labels) {
+                rule.cache.write().insert(fp, alert.clone());
+            }
         }
     }
     pub fn replace_alerts(&self, alerts: impl IntoIterator<Item = Alert>) {
-        let mut guard = self.alerts.write();
-        guard.clear();
+        for rule in &self.rules {
+            rule.cache.write().clear();
+        }
         for alert in alerts {
-            if self.rules.iter().any(|r| r.source_matches(&alert.labels)) {
-                guard.insert(alert.fingerprint(), alert);
-            }
+            self.process_alert(alert);
         }
     }
     pub fn mutes(&self, labels: &Labels) -> bool {
         !self.inhibited_by(labels, Utc::now()).is_empty()
     }
     pub fn inhibited_by(&self, labels: &Labels, now: DateTime<Utc>) -> Vec<String> {
-        let alerts = self.alerts.read();
         for rule in &self.rules {
             if !rule.target_matches(labels) {
                 continue;
             }
             let source_and_target = rule.source_matches(labels);
-            for alert in alerts.values() {
+            let cache = rule.cache.read();
+            for alert in cache.values() {
                 if alert.resolved_at(now) {
                     continue;
                 }
@@ -155,8 +176,15 @@ impl Inhibitor {
     pub fn mutes_at(&self, labels: &Labels, now: DateTime<Utc>) -> bool {
         !self.inhibited_by(labels, now).is_empty()
     }
-    pub fn gc(&self) {
-        self.alerts.write().retain(|_, a| !a.resolved());
+    /// Go `inhibitor.gc` (every 15 minutes): drop resolved cache entries.
+    pub fn gc(&self, now: DateTime<Utc>) {
+        for rule in &self.rules {
+            rule.cache.write().retain(|_, a| !a.resolved_at(now));
+        }
+    }
+    /// Total number of cached source alerts across all rules.
+    pub fn cache_len(&self) -> usize {
+        self.rules.iter().map(|r| r.cache.read().len()).sum()
     }
 }
 
@@ -218,6 +246,93 @@ mod tests {
         ])));
         assert!(ih.mutes(&labels(&[("alertname", "A"), ("severity", "warning")])));
         assert!(!ih.mutes(&labels(&[("alertname", "B"), ("severity", "warning")])));
+    }
+    fn eq_matchers(pairs: &[(&str, &str)]) -> Matchers {
+        Matchers(
+            pairs
+                .iter()
+                .map(|(k, v)| LabelMatcher::new(MatchType::Equal, *k, *v).unwrap())
+                .collect(),
+        )
+    }
+    fn rule(source: &[(&str, &str)], target: &[(&str, &str)], equal: &[&str]) -> ConfigRule {
+        ConfigRule {
+            source_matchers: eq_matchers(source),
+            target_matchers: eq_matchers(target),
+            equal: equal.iter().map(|s| (*s).to_string()).collect(),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn source_alert_cached_for_one_rule_does_not_inhibit_via_another_rule() {
+        let a = rule(
+            &[("severity", "critical")],
+            &[("severity", "warning")],
+            &["alertname"],
+        );
+        let b = rule(
+            &[("alertname", "Maintenance")],
+            &[("team", "db")],
+            &["cluster"],
+        );
+        let ih = Inhibitor::new(&[a, b]);
+        ih.process_alert(alert(&labels(&[
+            ("alertname", "Maintenance"),
+            ("severity", "info"),
+        ])));
+        assert!(!ih.mutes(&labels(&[
+            ("alertname", "Maintenance"),
+            ("severity", "warning"),
+        ])));
+        assert!(ih.mutes(&labels(&[("team", "db")])));
+        assert_eq!(ih.cache_len(), 1);
+    }
+    #[test]
+    fn resolved_source_overwrites_firing_copy() {
+        let ih = Inhibitor::new(&[rule(
+            &[("severity", "critical")],
+            &[("severity", "warning")],
+            &["alertname"],
+        )]);
+        let src = alert(&labels(&[("alertname", "A"), ("severity", "critical")]));
+        let target = labels(&[("alertname", "A"), ("severity", "warning")]);
+        ih.process_alert(src.clone());
+        assert!(ih.mutes(&target));
+        let mut resolved = src;
+        resolved.ends_at = Utc::now() - chrono::Duration::seconds(1);
+        ih.process_alert(resolved);
+        assert!(!ih.mutes(&target));
+        assert_eq!(ih.cache_len(), 1);
+    }
+    #[test]
+    fn gc_drops_resolved_entries_from_every_rule_cache() {
+        let r1 = rule(&[("severity", "critical")], &[("x", "y")], &[]);
+        let r2 = rule(&[("severity", "critical")], &[("p", "q")], &[]);
+        let ih = Inhibitor::new(&[r1, r2]);
+        let mut gone = alert(&labels(&[("alertname", "gone"), ("severity", "critical")]));
+        gone.ends_at = Utc::now() - chrono::Duration::seconds(1);
+        ih.process_alert(gone);
+        ih.process_alert(alert(&labels(&[
+            ("alertname", "live"),
+            ("severity", "critical"),
+        ])));
+        assert_eq!(ih.cache_len(), 4);
+        ih.gc(Utc::now());
+        assert_eq!(ih.cache_len(), 2);
+    }
+    #[test]
+    fn marker_delete_removes_silenced_and_inhibited_entries() {
+        let m = Marker::new();
+        let (a, b) = (Fingerprint(1), Fingerprint(2));
+        m.set_silenced(a, vec!["s".into()]);
+        m.set_inhibited(a, vec!["i".into()]);
+        m.set_silenced(b, vec![]);
+        assert_eq!(m.len(), (2, 1));
+        m.delete(&[a]);
+        assert_eq!(m.len(), (1, 0));
+        assert!(m.silenced(a).is_empty());
+        m.delete(&[b]);
+        assert!(m.is_empty());
     }
     #[test]
     fn does_not_inhibit_two_sided_match() {

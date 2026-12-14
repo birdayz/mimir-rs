@@ -175,7 +175,11 @@ pub(crate) fn alertmanager_bucket_config(cfg: &MimirConfig) -> Result<mimir_conf
         .map_err(|e| anyhow!("invalid alertmanager_storage config: {e}"))
 }
 
-fn alert_store(cfg: &MimirConfig, registry: &Registry) -> Result<Arc<dyn AlertStore>> {
+fn alert_store(
+    cfg: &MimirConfig,
+    registry: &Registry,
+    cfg_provider: Arc<dyn mimir_storage::bucket::TenantConfigProvider>,
+) -> Result<Arc<dyn AlertStore>> {
     let backend = extra_str(
         cfg,
         &["alertmanager_storage", "backend"],
@@ -195,13 +199,14 @@ fn alert_store(cfg: &MimirConfig, registry: &Registry) -> Result<Arc<dyn AlertSt
         _ => {
             let bc = alertmanager_bucket_config(cfg)?;
             let bucket = BucketClient::new_client(&bc, "alertmanager", Some(registry))?;
-            Ok(Arc::new(BucketBackedAlertStore { bucket }))
+            Ok(Arc::new(BucketBackedAlertStore { bucket, cfg_provider }))
         }
     }
 }
 
 struct BucketBackedAlertStore {
     bucket: BucketClient,
+    cfg_provider: Arc<dyn mimir_storage::bucket::TenantConfigProvider>,
 }
 
 impl BucketBackedAlertStore {
@@ -286,6 +291,7 @@ impl AlertStore for BucketBackedAlertStore {
     ) -> Result<(), mimir_alertmanager::alertstore::AlertStoreError> {
         use prost::Message;
         self.bucket
+            .with_tenant_sse(&cfg.user, Arc::clone(&self.cfg_provider))
             .upload(&self.alerts_key(&cfg.user), cfg.encode_to_vec())
             .await
             .map_err(bucket_store_err)?;
@@ -356,6 +362,7 @@ impl AlertStore for BucketBackedAlertStore {
     ) -> Result<(), mimir_alertmanager::alertstore::AlertStoreError> {
         use prost::Message;
         self.bucket
+            .with_tenant_sse(user, Arc::clone(&self.cfg_provider))
             .upload(&self.state_key(user), state.encode_to_vec())
             .await
             .map_err(bucket_store_err)?;
@@ -942,7 +949,7 @@ pub(crate) fn init(
     ));
     let http_prefix = alertmanager_http_prefix(cfg)?;
     am_cfg.validate().map_err(|e| anyhow!("{e}"))?;
-    let store = alert_store(cfg, registry)?;
+    let store = alert_store(cfg, registry, Arc::new(overrides.clone()))?;
     let fallback = MultitenantAlertmanager::compute_fallback_config(&am_cfg.fallback_config_file)
         .map_err(|e| anyhow!("{e}"))?;
     let am = Arc::new(
@@ -1843,7 +1850,12 @@ mod tests {
         assert!(bc.backend_cfg.s3.insecure);
 
         // Building the store must use the S3 config (not fall back to local filesystem).
-        let _store = alert_store(&cfg, &Registry::new()).expect("s3 alert store");
+        let _store = alert_store(
+            &cfg,
+            &Registry::new(),
+            Arc::new(mimir_config::Overrides::new(Default::default())),
+        )
+        .expect("s3 alert store");
     }
 
     #[tokio::test]
@@ -2026,5 +2038,164 @@ mod tests {
             "plaintext client must fail against TLS-only alertmanager peer"
         );
         srv.abort();
+    }
+
+    struct SseProvider;
+
+    impl mimir_storage::bucket::TenantConfigProvider for SseProvider {
+        fn s3_sse_type(&self, user_id: &str) -> String {
+            match user_id {
+                "user-a" => "SSE-KMS".to_string(),
+                "user-bad" => "INVALID-SSE-TYPE".to_string(),
+                _ => String::new(),
+            }
+        }
+        fn s3_sse_kms_key_id(&self, user_id: &str) -> String {
+            if user_id == "user-a" { "kms-key-123".to_string() } else { String::new() }
+        }
+        fn s3_sse_kms_encryption_context(&self, user_id: &str) -> String {
+            if user_id == "user-a" {
+                r#"{"tenant":"user-a"}"#.to_string()
+            } else {
+                String::new()
+            }
+        }
+    }
+
+    type PutRequest = (String, BTreeMap<String, String>);
+
+    async fn spawn_mock_s3() -> (String, Arc<parking_lot::Mutex<Vec<PutRequest>>>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let puts: Arc<parking_lot::Mutex<Vec<PutRequest>>> = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&puts);
+        let app = Router::new().fallback(any(move |req: Request| {
+            let recorded = Arc::clone(&recorded);
+            async move {
+                let (parts, body) = req.into_parts();
+                let _ = axum::body::to_bytes(body, usize::MAX).await;
+                if parts.method == axum::http::Method::PUT {
+                    let headers: BTreeMap<String, String> = parts
+                        .headers
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            v.to_str()
+                                .ok()
+                                .map(|val| (k.as_str().to_ascii_lowercase(), val.to_string()))
+                        })
+                        .collect();
+                    let line = format!("PUT {}", parts.uri);
+                    recorded.lock().push((line, headers));
+                }
+                let mut resp = Response::new(Body::empty());
+                *resp.status_mut() = StatusCode::OK;
+                resp.headers_mut().insert(
+                    axum::http::header::ETAG,
+                    axum::http::HeaderValue::from_static("\"abc\""),
+                );
+                resp
+            }
+        }));
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr.to_string(), puts, handle)
+    }
+
+    #[tokio::test]
+    async fn bucket_alert_store_applies_per_tenant_sse_on_writes() {
+        let (endpoint, puts, server) = spawn_mock_s3().await;
+        let mut bc = mimir_config::BucketConfig::default();
+        bc.backend_cfg.backend = "s3".to_string();
+        bc.backend_cfg.s3.bucket_name = "am-bucket".to_string();
+        bc.backend_cfg.s3.region = "us-east-1".to_string();
+        bc.backend_cfg.s3.endpoint = endpoint;
+        bc.backend_cfg.s3.access_key_id = "test-key".to_string();
+        bc.backend_cfg.s3.secret_access_key = "test-secret".to_string();
+        bc.backend_cfg.s3.insecure = true;
+        bc.backend_cfg.s3.bucket_lookup_type = mimir_config::S3BucketLookupType::Path;
+        let registry = Registry::new();
+        let bucket = tokio::task::spawn_blocking(move || {
+            BucketClient::new_client(&bc, "alertmanager", Some(&registry))
+        })
+        .await
+        .unwrap()
+        .expect("s3 bucket client");
+        let store = BucketBackedAlertStore {
+            bucket,
+            cfg_provider: Arc::new(SseProvider),
+        };
+
+        for user in ["user-a", "user-b"] {
+            store
+                .set_alert_config(&AlertConfigDesc {
+                    user: user.to_string(),
+                    raw_config: "route: {}".to_string(),
+                    templates: Vec::new(),
+                })
+                .await
+                .unwrap();
+            store
+                .set_full_state(user, &FullStateDesc::default())
+                .await
+                .unwrap();
+        }
+
+        let recorded = puts.lock().clone();
+        server.abort();
+        assert_eq!(recorded.len(), 4, "{recorded:?}");
+        let expected_context = "eyJ0ZW5hbnQiOiJ1c2VyLWEifQ==";
+        let mut seen = 0;
+        for (line, headers) in &recorded {
+            let for_a = line.contains("user-a");
+            let for_b = line.contains("user-b");
+            assert!(for_a ^ for_b, "{line}");
+            if for_a {
+                seen += 1;
+                assert_eq!(headers.get("x-amz-server-side-encryption").map(String::as_str), Some("aws:kms"), "{line}");
+                assert_eq!(
+                    headers.get("x-amz-server-side-encryption-aws-kms-key-id").map(String::as_str),
+                    Some("kms-key-123"),
+                    "{line}"
+                );
+                assert_eq!(
+                    headers.get("x-amz-server-side-encryption-context").map(String::as_str),
+                    Some(expected_context),
+                    "{line}"
+                );
+            } else {
+                assert!(
+                    !headers.keys().any(|k| k.starts_with("x-amz-server-side-encryption")),
+                    "{line}: {headers:?}"
+                );
+            }
+        }
+        assert_eq!(seen, 2);
+        assert!(recorded.iter().any(|(l, _)| l.contains("alerts/user-a")));
+        assert!(recorded.iter().any(|(l, _)| l.contains("alertmanager/user-a/fullstate")));
+    }
+
+    #[tokio::test]
+    async fn bucket_alert_store_invalid_tenant_sse_fails_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bc = mimir_config::BucketConfig::default();
+        bc.backend_cfg.backend = "filesystem".to_string();
+        bc.backend_cfg.filesystem.dir = dir.path().to_string_lossy().into_owned();
+        let bucket = BucketClient::new_client(&bc, "alertmanager", Some(&Registry::new()))
+            .expect("filesystem bucket client");
+        let store = BucketBackedAlertStore {
+            bucket,
+            cfg_provider: Arc::new(SseProvider),
+        };
+        let cfg = AlertConfigDesc {
+            user: "user-bad".to_string(),
+            raw_config: "route: {}".to_string(),
+            templates: Vec::new(),
+        };
+        assert!(store.set_alert_config(&cfg).await.is_err());
+        assert!(store
+            .set_full_state("user-bad", &FullStateDesc::default())
+            .await
+            .is_err());
     }
 }
