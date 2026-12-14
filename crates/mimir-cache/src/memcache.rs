@@ -715,21 +715,24 @@ impl Client {
         cb: &mut (dyn FnMut(Item) + Send),
     ) -> Result<(), MemcacheError> {
         let mut guard = self.get_conn(addr).await?;
-        let result = self
-            .run_with_timeout(async {
-                let stream = &mut guard
-                    .conn
-                    .as_mut()
-                    .ok_or_else(|| {
-                        MemcacheError::Other("memcache: connection already released".to_string())
-                    })?
-                    .stream;
-                let command = format!("gets {}\r\n", keys.join(" "));
+        let result = async {
+            let stream = &mut guard
+                .conn
+                .as_mut()
+                .ok_or_else(|| {
+                    MemcacheError::Other("memcache: connection already released".to_string())
+                })?
+                .stream;
+            let command = format!("gets {}\r\n", keys.join(" "));
+            self.run_with_timeout(async {
                 stream.write_all(command.as_bytes()).await?;
                 stream.flush().await?;
-                self.parse_get_response(ctx, stream, opts, cb).await
+                Ok(())
             })
-            .await;
+            .await?;
+            self.parse_get_response(ctx, stream, opts, cb).await
+        }
+        .await;
         guard.release = result.as_ref().err().is_none_or(MemcacheError::resumable);
         result
     }
@@ -745,7 +748,16 @@ impl Client {
         let mut line = Vec::new();
         loop {
             if let Some(ctx_err) = ctx.err() {
-                return match self.try_discard_lines(stream).await {
+                let discard = match timeout(5 * self.net_timeout(), self.try_discard_lines(stream))
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(MemcacheError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "i/o timeout",
+                    ))),
+                };
+                return match discard {
                     Ok(()) => Ok(()),
                     Err(e) => Err(MemcacheError::Other(format!(
                         "memcache GetMulti: {ctx_err} {e}"
@@ -754,7 +766,14 @@ impl Client {
             }
 
             line.clear();
-            let read = stream.read_until(b'\n', &mut line).await?;
+            let read = self
+                .run_with_timeout(async {
+                    stream
+                        .read_until(b'\n', &mut line)
+                        .await
+                        .map_err(MemcacheError::Io)
+                })
+                .await?;
             if read == 0 {
                 return Err(MemcacheError::Other(
                     "memcache: corrupt get result: failed to read line: EOF".to_string(),
@@ -776,8 +795,20 @@ impl Client {
             let read_size = size + 2;
             let mut buf = allocator.get(read_size);
             buf.resize(read_size, 0);
-            if let Err(err) = stream.read_exact(&mut buf).await {
+            let read_res = self
+                .run_with_timeout(async {
+                    stream
+                        .read_exact(&mut buf)
+                        .await
+                        .map(|_| ())
+                        .map_err(MemcacheError::Io)
+                })
+                .await;
+            if let Err(err) = read_res {
                 allocator.put(buf);
+                if err.is_timeout() {
+                    return Err(err);
+                }
                 return Err(MemcacheError::Other(format!(
                     "memcache: corrupt get result: failed to read line: {err}"
                 )));

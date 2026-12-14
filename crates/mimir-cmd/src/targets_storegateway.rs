@@ -509,13 +509,21 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, tonic::Status> + Send + 'static,
 {
+    blocking_cancelable(move |_| job()).await
+}
+
+async fn blocking_cancelable<T, F>(job: F) -> Result<T, tonic::Status>
+where
+    T: Send + 'static,
+    F: FnOnce(&(dyn Fn() -> bool + Sync)) -> Result<T, tonic::Status> + Send + 'static,
+{
     let canceled = Arc::new(AtomicBool::new(false));
     let _guard = CancelOnDrop(Arc::clone(&canceled));
     tokio::task::spawn_blocking(move || {
         if canceled.load(Ordering::Acquire) {
             return Err(tonic::Status::cancelled("request canceled"));
         }
-        job()
+        job(&|| canceled.load(Ordering::Acquire))
     })
     .await
     .map_err(|err| tonic::Status::internal(err.to_string()))?
@@ -580,9 +588,9 @@ impl mimir_proto::storegatewaypb::store_gateway_server::StoreGateway for StoreGa
         let tenant = tenant_from_metadata(&request)?;
         let stores = Arc::clone(&self.gateway.stores);
         let req = request.into_inner();
-        let responses = blocking_unless_canceled(move || {
+        let responses = blocking_cancelable(move |is_canceled| {
             stores
-                .search_label_names(&tenant, &req)
+                .search_label_names_cancelable(&tenant, &req, is_canceled)
                 .map_err(|err| map_label_error(&err))
         })
         .await?;
@@ -600,9 +608,9 @@ impl mimir_proto::storegatewaypb::store_gateway_server::StoreGateway for StoreGa
         let tenant = tenant_from_metadata(&request)?;
         let stores = Arc::clone(&self.gateway.stores);
         let req = request.into_inner();
-        let responses = blocking_unless_canceled(move || {
+        let responses = blocking_cancelable(move |is_canceled| {
             stores
-                .search_label_values(&tenant, &req)
+                .search_label_values_cancelable(&tenant, &req, is_canceled)
                 .map_err(|err| map_label_error(&err))
         })
         .await?;
@@ -626,6 +634,10 @@ pub(crate) fn add_grpc_services(
         ),
     )
 }
+
+#[cfg(test)]
+#[path = "../../mimir-storegateway/tests/support/series_fixture.rs"]
+mod series_fixture;
 
 #[cfg(test)]
 mod tests {
@@ -758,5 +770,72 @@ mod tests {
             "{:?}",
             families.iter().map(|f| f.get_name().to_string()).collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn registered_route_emits_grpc_status_422_for_series_limit() {
+        use http_body_util::BodyExt;
+        use mimir_proto::prost::Message as _;
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut gateway_cfg = Config::default();
+        gateway_cfg.sharding_ring.instance_id = "test".to_string();
+        gateway_cfg.sharding_ring.instance_addr = "127.0.0.1".to_string();
+        let mut storage_cfg = mimir_config::BlocksStorageConfig::default();
+        storage_cfg.bucket_store.sync_dir = tmp.path().to_string_lossy().into_owned();
+        let gateway = new_store_gateway(
+            gateway_cfg,
+            storage_cfg,
+            Arc::new(BucketClient::new_in_memory("b")),
+            Arc::new(mimir_ring::kv::inmemory::InMemoryKv::new(ring_desc_codec())),
+            Arc::new(overrides()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut store = super::series_fixture::store_with_series(3, 16);
+        store.series_limiter_factory =
+            mimir_storegateway::limiter::new_series_limiter_factory(Arc::new(|| 1));
+        gateway
+            .stores
+            .stores
+            .write()
+            .insert("user-1".to_string(), Arc::new(store));
+        let service = gateway.service();
+        let module = StoreGatewayModule { gateway, service };
+
+        let router = add_grpc_services(&module, tonic::service::Routes::default()).into_axum_router();
+        let payload = SeriesRequest {
+            min_time: 0,
+            max_time: 1000,
+            matchers: vec![mimir_proto::storepb::LabelMatcher {
+                name: "__name__".to_string(),
+                value: "metric".to_string(),
+                ..Default::default()
+            }],
+            skip_chunks: true,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut frame = vec![0u8];
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&payload);
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/gatewaypb.StoreGateway/Series")
+            .header("content-type", "application/grpc")
+            .header(GRPC_CONTEXT_METADATA_TENANT_ID, "user-1")
+            .body(axum::body::Body::from(frame))
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        let mut wire = resp.headers().clone();
+        let collected = resp.into_body().collect().await.unwrap();
+        if let Some(trailers) = collected.trailers() {
+            wire.extend(trailers.clone());
+        }
+        assert_eq!(wire.get("grpc-status").unwrap(), "422", "{wire:?}");
+        assert!(!wire.contains_key("x-mimir-httpgrpc-raw-code"), "{wire:?}");
     }
 }

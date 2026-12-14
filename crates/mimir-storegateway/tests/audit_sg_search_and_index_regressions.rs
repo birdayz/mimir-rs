@@ -8,9 +8,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use common::{bucket_with_tenants, eq_matcher, run, stage_block, store_from_staged, SeriesSpec};
+use common::{
+    bucket_with_tenants, eq_matcher, run, stage_block, store_from_staged,
+    store_from_staged_with_cache, SeriesSpec,
+};
 use mimir_proto::storepb::{
-    label_matcher, LabelMatcher, SearchLabelNamesRequest, SearchLabelValuesRequest,
+    label_matcher, search_filter::FuzzAlg, LabelMatcher, SearchFilter, SearchLabelNamesRequest,
+    SearchLabelValuesRequest,
 };
 use mimir_storage::tsdb_blocks::bucketindex::{BucketIndexError, BucketIndexStore};
 use mimir_storage::{BucketClient, ObjectAttributes};
@@ -20,7 +24,7 @@ use mimir_storegateway::bucket_index_metadata::{
     CORRUPTED_BUCKET_INDEX, NO_BUCKET_INDEX,
 };
 use mimir_storegateway::bucket_search::collect_search_names;
-use mimir_storegateway::bucket_stores::map_label_error;
+use mimir_storegateway::bucket_stores::{map_label_error, ERR_CONTEXT_CANCELED};
 use mimir_storegateway::limiter::new_series_limiter_factory;
 use mimir_tsdb::labels::Labels;
 use parking_lot::Mutex;
@@ -158,6 +162,182 @@ fn search_requests_reject_invalid_matchers_as_invalid_argument() {
             "{err}"
         );
     }
+}
+
+fn invalid_filters() -> Vec<(SearchFilter, &'static str)> {
+    let base = SearchFilter {
+        fuzz_alg: FuzzAlg::FUZZ_ALG_SUBSEQUENCE as i32,
+        ..Default::default()
+    };
+    vec![
+        (
+            SearchFilter {
+                fuzz_threshold: 101,
+                ..base.clone()
+            },
+            "fuzz threshold 101 out of [0,100]",
+        ),
+        (
+            SearchFilter {
+                fuzz_threshold: -1,
+                ..base.clone()
+            },
+            "fuzz threshold -1 out of [0,100]",
+        ),
+        (
+            SearchFilter {
+                terms: vec!["api".to_string(), String::new()],
+                ..base
+            },
+            "search term 1 is empty",
+        ),
+        (
+            SearchFilter {
+                fuzz_alg: 42,
+                ..Default::default()
+            },
+            "unknown fuzz algorithm 42",
+        ),
+    ]
+}
+
+#[test]
+fn search_requests_reject_invalid_filters_with_and_without_candidate_blocks() {
+    let (_stage, store) = search_store();
+    for (filter, message) in invalid_filters() {
+        for (start, end) in [(0, 1000), (5000, 6000)] {
+            let mut names = names_request(vec![eq_matcher("job", "api")]);
+            names.start = start;
+            names.end = end;
+            names.filter = Some(filter.clone());
+            let err = store.search_label_names(&names).unwrap_err();
+            let status = map_label_error(&err);
+            assert_eq!(tonic::Code::InvalidArgument, status.code(), "{err}");
+            assert_eq!(message, status.message());
+
+            let mut values = values_request("pod", vec![eq_matcher("job", "api")]);
+            values.start = start;
+            values.end = end;
+            values.filter = Some(filter.clone());
+            let err = store.search_label_values(&values).unwrap_err();
+            let status = map_label_error(&err);
+            assert_eq!(tonic::Code::InvalidArgument, status.code(), "{err}");
+            assert_eq!(message, status.message());
+        }
+    }
+}
+
+fn tilde_store() -> (tempfile::TempDir, BucketStore) {
+    let stage = tempfile::tempdir().unwrap();
+    let samples = || common::float_samples(0..100, 10, 0.0);
+    let series = vec![
+        SeriesSpec {
+            labels: Labels::from_pairs([
+                ("__name__", "m"),
+                ("job", "api"),
+                ("plainonly", "x"),
+                ("pod", "plain-1"),
+            ]),
+            samples: samples(),
+        },
+        SeriesSpec {
+            labels: Labels::from_pairs([
+                ("__name__", "m"),
+                ("job", "~api"),
+                ("pod", "tilde-1"),
+                ("tildeonly", "y"),
+            ]),
+            samples: samples(),
+        },
+    ];
+    let block = stage_block(stage.path(), 0, 1000, series, 120, 0);
+    let store = store_from_staged_with_cache(
+        "user-1",
+        &[&block],
+        mimir_storegateway::bucket::new_in_memory_index_cache(),
+    );
+    (stage, store)
+}
+
+fn re_matcher(name: &str, value: &str) -> LabelMatcher {
+    LabelMatcher {
+        r#type: label_matcher::Type::LabelMatcher_RE as i32,
+        name: name.to_string(),
+        value: value.to_string(),
+    }
+}
+
+#[test]
+fn search_label_values_cache_distinguishes_colliding_matcher_keys() {
+    let (_stage, store) = tilde_store();
+    for _ in 0..2 {
+        let batches = store
+            .search_label_values(&values_request("pod", vec![eq_matcher("job", "~api")]))
+            .unwrap();
+        assert_eq!(vec!["tilde-1"], collect_search_names(&batches));
+        let batches = store
+            .search_label_values(&values_request("pod", vec![re_matcher("job", "api")]))
+            .unwrap();
+        assert_eq!(vec!["plain-1"], collect_search_names(&batches));
+    }
+}
+
+#[test]
+fn search_label_names_cache_distinguishes_colliding_matcher_keys() {
+    let (_stage, store) = tilde_store();
+    for _ in 0..2 {
+        let batches = store
+            .search_label_names(&names_request(vec![eq_matcher("job", "~api")]))
+            .unwrap();
+        assert_eq!(
+            vec!["__name__", "job", "pod", "tildeonly"],
+            collect_search_names(&batches)
+        );
+        let batches = store
+            .search_label_names(&names_request(vec![re_matcher("job", "api")]))
+            .unwrap();
+        assert_eq!(
+            vec!["__name__", "job", "plainonly", "pod"],
+            collect_search_names(&batches)
+        );
+    }
+}
+
+fn cancel_after(checks: usize) -> (Arc<std::sync::atomic::AtomicUsize>, impl Fn() -> bool + Sync) {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    (calls, move || {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= checks
+    })
+}
+
+#[test]
+fn searches_stop_when_canceled_inside_a_block() {
+    let (_stage, store) = search_store();
+    for matchers in [vec![eq_matcher("job", "api")], vec![re_matcher("job", "a.*")]] {
+        let (calls, canceled) = cancel_after(2);
+        let err = store
+            .search_label_names_cancelable(&names_request(matchers.clone()), &canceled)
+            .unwrap_err();
+        assert!(err.contains(ERR_CONTEXT_CANCELED), "{err}");
+        assert_eq!(tonic::Code::Cancelled, map_label_error(&err).code());
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+
+        let (calls, canceled) = cancel_after(2);
+        let err = store
+            .search_label_values_cancelable(&values_request("pod", matchers), &canceled)
+            .unwrap_err();
+        assert!(err.contains(ERR_CONTEXT_CANCELED), "{err}");
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+    }
+
+    let batches = store
+        .search_label_values_cancelable(
+            &values_request("pod", vec![eq_matcher("job", "api")]),
+            &|| false,
+        )
+        .unwrap();
+    assert_eq!(vec!["api-1", "api-2"], collect_search_names(&batches));
 }
 
 struct ToggleStore {

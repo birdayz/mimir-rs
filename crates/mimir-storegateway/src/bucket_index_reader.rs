@@ -537,13 +537,18 @@ impl BucketIndexReader {
     ) -> Result<(Vec<u64>, Vec<LabelMatcher>), String> {
         check_canceled(is_canceled)?;
         let key = matcher_cache_key(matchers);
-        if let Some((refs, pending)) = self.fetch_cached_expanded_postings(&key)? {
-            return Ok((refs, pending));
+        let cacheable = !matchers_key_is_ambiguous(matchers);
+        if cacheable {
+            if let Some((refs, pending)) = self.fetch_cached_expanded_postings(&key)? {
+                return Ok((refs, pending));
+            }
         }
 
         let groups = self.to_posting_groups(matchers)?;
         if groups.is_empty() {
-            self.cache_expanded_postings(&key, &[], &[]);
+            if cacheable {
+                self.cache_expanded_postings(&key, &[], &[]);
+            }
             return Ok((Vec::new(), Vec::new()));
         }
         let (selected, omitted) = self.postings_strategy.select_postings(&mut groups.clone());
@@ -554,7 +559,9 @@ impl BucketIndexReader {
         let fetched = self.fetch_postings_for_groups(&selected, is_canceled)?;
         let refs = self.combine_postings(&selected, &fetched)?;
         let refs = self.scaled_refs(refs)?;
-        self.cache_expanded_postings(&key, &refs, &pending);
+        if cacheable {
+            self.cache_expanded_postings(&key, &refs, &pending);
+        }
         Ok((refs, pending))
     }
 
@@ -576,6 +583,9 @@ impl BucketIndexReader {
         is_canceled: &CancelFn,
     ) -> Result<(Vec<u64>, Vec<LabelMatcher>), String> {
         let _ = stats;
+        if matchers_key_is_ambiguous(matchers) {
+            return self.expanded_postings_with_pending_cancelable(matchers, is_canceled);
+        }
         let key = matcher_cache_key(matchers);
         loop {
             check_canceled(is_canceled)?;
@@ -1279,6 +1289,17 @@ impl Drop for BucketIndexReader {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// The canonical matchers key is name + operator + value + NUL (pkg/storage/tsdb/indexcache),
+/// which is ambiguous when a name or value contains operator characters or NUL: such matcher
+/// sets must not share cache or in-flight entries with other matcher sets.
+pub(crate) fn matchers_key_is_ambiguous(matchers: &[LabelMatcher]) -> bool {
+    matchers.iter().any(|m| {
+        m.name.contains(['=', '!', '~', '\0'])
+            || m.value.contains('\0')
+            || m.value.starts_with(['=', '~'])
+    })
 }
 
 fn matcher_cache_key(matchers: &[LabelMatcher]) -> LabelMatchersKey {

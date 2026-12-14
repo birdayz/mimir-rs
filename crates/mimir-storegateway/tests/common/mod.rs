@@ -185,6 +185,14 @@ pub fn bucket_with_tenants(tenants: &[(&str, &[&StagedBlock])]) -> BucketClient 
 
 /// A bucket store whose blocks are served straight from memory, without any sync.
 pub fn store_from_staged(user: &str, blocks: &[&StagedBlock]) -> BucketStore {
+    store_from_staged_with_cache(user, blocks, mimir_storegateway::bucket::new_noop_index_cache())
+}
+
+pub fn store_from_staged_with_cache(
+    user: &str,
+    blocks: &[&StagedBlock],
+    index_cache: Arc<dyn mimir_storage::tsdb_blocks::indexcache::IndexCache>,
+) -> BucketStore {
     let mut objects = HashMap::new();
     let mut staged = Vec::new();
     for block in blocks {
@@ -218,7 +226,7 @@ pub fn store_from_staged(user: &str, blocks: &[&StagedBlock]) -> BucketStore {
             meta,
             bucket.clone(),
             "unused".to_string(),
-            mimir_storegateway::bucket::new_noop_index_cache(),
+            index_cache.clone(),
             Arc::new(IndexBytesHeaderReader::new(index).unwrap()),
             mimir_storegateway::partitioner::new_gap_based_partitioners(1, 1, 1, None),
         );

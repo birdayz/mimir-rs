@@ -1334,6 +1334,18 @@ impl BucketStores {
         store.search_label_names(req)
     }
 
+    pub fn search_label_names_cancelable(
+        &self,
+        user_id: &str,
+        req: &mimir_proto::storepb::SearchLabelNamesRequest,
+        is_canceled: &crate::bucket::CancelFn,
+    ) -> Result<Vec<mimir_proto::storepb::SearchResultBatch>, String> {
+        let Some(store) = self.get_store(user_id) else {
+            return Ok(Vec::new());
+        };
+        store.search_label_names_cancelable(req, is_canceled)
+    }
+
     pub fn search_label_values(
         &self,
         user_id: &str,
@@ -1343,6 +1355,18 @@ impl BucketStores {
             return Ok(Vec::new());
         };
         store.search_label_values(req)
+    }
+
+    pub fn search_label_values_cancelable(
+        &self,
+        user_id: &str,
+        req: &mimir_proto::storepb::SearchLabelValuesRequest,
+        is_canceled: &crate::bucket::CancelFn,
+    ) -> Result<Vec<mimir_proto::storepb::SearchResultBatch>, String> {
+        let Some(store) = self.get_store(user_id) else {
+            return Ok(Vec::new());
+        };
+        store.search_label_values_cancelable(req, is_canceled)
     }
 
     pub fn stats(&self) -> BucketStoreStats {

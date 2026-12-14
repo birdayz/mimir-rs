@@ -43,6 +43,15 @@ pub fn storepb_to_params(filter: Option<&SearchFilter>) -> Result<Option<SearchP
         Ok(FuzzAlg::FUZZ_ALG_SUBSTRING) => TsdbFuzzAlg::Substring,
         Err(_) => return Err(format!("unknown fuzz algorithm {}", filter.fuzz_alg)),
     };
+    if !(0..=100).contains(&filter.fuzz_threshold) {
+        return Err(format!(
+            "fuzz threshold {} out of [0,100]",
+            filter.fuzz_threshold
+        ));
+    }
+    if let Some(i) = filter.terms.iter().position(String::is_empty) {
+        return Err(format!("search term {i} is empty"));
+    }
     Ok(Some(SearchParams {
         terms: filter.terms.clone(),
         case_sensitive: !filter.case_insensitive,
@@ -288,6 +297,7 @@ pub fn block_label_names_for_search(
         &matchers,
         0,
         &limiter,
+        &|| false,
     )
 }
 
