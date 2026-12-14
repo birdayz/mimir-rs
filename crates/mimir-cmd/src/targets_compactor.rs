@@ -85,6 +85,15 @@ impl CompactorConfigProvider for OverridesCompactorConfig {
     }
 }
 
+const MIN_COMPACTOR_PARTIAL_BLOCK_DELETION_DELAY: Duration = Duration::from_secs(4 * 3600);
+
+fn partial_block_deletion_delay(delay: Duration) -> (Duration, bool) {
+    if delay > Duration::ZERO && delay < MIN_COMPACTOR_PARTIAL_BLOCK_DELETION_DELAY {
+        return (Duration::ZERO, false);
+    }
+    (delay, true)
+}
+
 impl BlocksCleanerConfigProvider for OverridesCompactorConfig {
     fn compactor_blocks_retention_period(&self, user_id: &str) -> Duration {
         duration(
@@ -100,7 +109,7 @@ impl BlocksCleanerConfigProvider for OverridesCompactorConfig {
                 .for_tenant(user_id)
                 .compactor_partial_block_deletion_delay,
         );
-        (delay, delay >= Duration::from_secs(4 * 3600))
+        partial_block_deletion_delay(delay)
     }
 }
 
@@ -639,6 +648,21 @@ fn build_sharding_kv(
     .context("creating compactor ring KV client")
 }
 
+fn block_upload_settings(compactor_cfg: &Config) -> BlockUploadSettings {
+    BlockUploadSettings {
+        block_ranges: compactor_cfg
+            .block_ranges
+            .0
+            .iter()
+            .map(|d| d.as_std().unwrap_or_default())
+            .collect(),
+        data_dir: compactor_cfg.data_dir.clone(),
+        max_validation_concurrency: compactor_cfg
+            .max_block_upload_validation_concurrency
+            .max(0),
+    }
+}
+
 pub(crate) fn init_compactor(
     cfg: &MimirConfig,
     overrides: Overrides,
@@ -696,18 +720,7 @@ pub(crate) fn init_compactor(
         BlockUploadState::new(
             bucket.clone(),
             cfg_provider.clone(),
-            BlockUploadSettings {
-                block_ranges: compactor_cfg
-                    .block_ranges
-                    .0
-                    .iter()
-                    .map(|d| d.as_std().unwrap_or_default())
-                    .collect(),
-                data_dir: compactor_cfg.data_dir.clone(),
-                max_validation_concurrency: compactor_cfg
-                    .max_block_upload_validation_concurrency
-                    .max(1),
-            },
+            block_upload_settings(&compactor_cfg),
         )
         .with_auth(cfg.multitenancy_enabled, &cfg.no_auth_tenant)
         .with_tenant_config_provider(Arc::clone(&sse_provider)),
@@ -971,6 +984,25 @@ mod tests {
 
         let cfg = cfg_from_yaml("compactor:\n  block_ranges: [30m, 6h]\n");
         assert_eq!(compactor_config(&cfg).unwrap().block_ranges.to_string(), "30m0s,6h0m0s");
+    }
+
+    #[test]
+    fn partial_block_deletion_delay_matches_go() {
+        let h = |s| Duration::from_secs(s);
+        assert_eq!(partial_block_deletion_delay(h(0)), (h(0), true));
+        assert_eq!(partial_block_deletion_delay(h(3600)), (h(0), false));
+        assert_eq!(partial_block_deletion_delay(h(3 * 3600 + 59 * 60 + 59)), (h(0), false));
+        assert_eq!(partial_block_deletion_delay(h(4 * 3600)), (h(4 * 3600), true));
+        assert_eq!(partial_block_deletion_delay(h(24 * 3600)), (h(24 * 3600), true));
+    }
+
+    #[test]
+    fn block_upload_validation_concurrency_zero_is_unlimited() {
+        for n in [0i64, 1, 3] {
+            let mut c = compactor_config(&MimirConfig::default()).unwrap();
+            c.max_block_upload_validation_concurrency = n;
+            assert_eq!(block_upload_settings(&c).max_validation_concurrency, n);
+        }
     }
 
     #[test]

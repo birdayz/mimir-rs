@@ -34,6 +34,9 @@ pub trait TrackedJob: Send + Sync {
     fn to_lease_response(&self, tenant: &str) -> LeaseJobResponse;
     fn copy_base(&self) -> Arc<dyn TrackedJob>;
     fn order(&self) -> u32;
+    fn as_compaction(&self) -> Option<&TrackedCompactionJob> {
+        None
+    }
 }
 
 pub const GO_ZERO_UNIX_SECONDS: i64 = -62_135_596_800;
@@ -213,6 +216,10 @@ impl TrackedCompactionJob {
 }
 
 impl TrackedJob for TrackedCompactionJob {
+    fn as_compaction(&self) -> Option<&TrackedCompactionJob> {
+        Some(self)
+    }
+
     fn id(&self) -> &str {
         &self.base.id
     }

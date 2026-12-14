@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mimir_common::backoff::{Backoff, BackoffConfig};
 use mimir_common::services::{
-    basic_service, ManagedBasicService, RunningFn, Service, ServiceContext, ServiceError,
+    basic_service, FailureWatcher, ManagedBasicService, RunningFn, Service, ServiceContext, ServiceError,
     StartingFn, StoppingFn,
 };
 use mimir_proto::ringpb::{InstanceDesc, InstanceState};
@@ -557,6 +557,7 @@ pub struct MultitenantCompactor {
     pub scheduler_client: RwLock<Option<Arc<dyn SchedulerClient>>>,
     pub scheduler_job_executor: RwLock<Option<Arc<dyn CompactionJobExecutor>>>,
     pub ring_subservices: RwLock<Vec<Arc<ManagedBasicService>>>,
+    pub ring_subservices_watcher: RwLock<Option<Arc<FailureWatcher>>>,
     pub blocks_cleaner_service: RwLock<Option<Arc<ManagedBasicService>>>,
     cfg_provider: Arc<dyn MultitenantConfigProvider>,
     deps: MultitenantCompactorDeps,
@@ -655,6 +656,7 @@ impl MultitenantCompactor {
                 scheduler_client: RwLock::new(None),
                 scheduler_job_executor: RwLock::new(None),
                 ring_subservices: RwLock::new(Vec::new()),
+                ring_subservices_watcher: RwLock::new(None),
                 blocks_cleaner_service: RwLock::new(None),
                 cfg_provider: deps.cfg_provider.clone(),
                 deps: MultitenantCompactorDeps {
@@ -918,19 +920,27 @@ impl MultitenantCompactor {
         .map_err(|e| e.to_string())?;
         let lifecycler_svc = lifecycler.clone().into_service();
         let ring_svc = ring.clone().into_service();
+        let watcher = Arc::new(FailureWatcher::new());
+        let lifecycler_dyn: Arc<dyn Service> = lifecycler_svc.clone();
+        let ring_dyn: Arc<dyn Service> = ring_svc.clone();
+        watcher.watch_service(&lifecycler_dyn);
+        watcher.watch_service(&ring_dyn);
         let lifecycler_started = lifecycler_svc.start_async(ctx.clone()).await;
         let ring_started = ring_svc.start_async(ctx.clone()).await;
         if let Err(err) = lifecycler_started.and(ring_started) {
+            watcher.close();
             stop_ring_services(&lifecycler_svc, &ring_svc).await;
             return Err(err.to_string());
         }
         let lifecycler_running = lifecycler_svc.await_running_ctx(ctx.clone()).await;
         let ring_running = ring_svc.await_running_ctx(ctx.clone()).await;
         if let Err(err) = lifecycler_running.and(ring_running) {
+            watcher.close();
             stop_ring_services(&lifecycler_svc, &ring_svc).await;
             return Err(err.to_string());
         }
         *self.ring_subservices.write() = vec![lifecycler_svc, ring_svc];
+        *self.ring_subservices_watcher.write() = Some(watcher);
         let wait_ctx = ctx.with_timeout(
             self.cfg
                 .sharding_ring
@@ -995,6 +1005,7 @@ impl MultitenantCompactor {
         if self.cfg.scheduler_client.enabled {
             return self.run_scheduler_executor(ctx).await;
         }
+        let ring_watcher = self.ring_subservices_watcher.read().clone();
         let mut ticker = tokio::time::interval(
             self.cfg
                 .compaction_interval
@@ -1005,13 +1016,39 @@ impl MultitenantCompactor {
         if ctx.is_canceled() {
             return Ok(());
         }
-        self.compact_users_with_ctx(&ctx).await;
+        self.run_compact_users_watching_ring(&ctx, &ring_watcher)
+            .await?;
         loop {
             tokio::select! {
                 biased;
                 _ = ctx.canceled() => return Ok(()),
-                _ = ticker.tick() => self.compact_users_with_ctx(&ctx).await,
+                msg = wait_ring_failure(&ring_watcher) => {
+                    return Err(format!("compactor subservice failed: {msg}"));
+                }
+                _ = ticker.tick() => {
+                    self.run_compact_users_watching_ring(&ctx, &ring_watcher)
+                        .await?;
+                }
             }
+        }
+    }
+
+    async fn run_compact_users_watching_ring(
+        &self,
+        ctx: &ServiceContext,
+        ring_watcher: &Option<Arc<FailureWatcher>>,
+    ) -> Result<(), String> {
+        let run_ctx = ctx.child();
+        let compact = self.compact_users_with_ctx(&run_ctx);
+        tokio::pin!(compact);
+        tokio::select! {
+            biased;
+            msg = wait_ring_failure(ring_watcher) => {
+                run_ctx.cancel();
+                compact.await;
+                Err(format!("compactor subservice failed: {msg}"))
+            }
+            _ = &mut compact => Ok(()),
         }
     }
 
@@ -1039,16 +1076,26 @@ impl MultitenantCompactor {
         // Scheduler mode compactors work on arbitrary tenants, so no metadata is
         // cached locally; also remove meta sync directories left over from standalone mode.
         self.delete_unowned_meta_sync_dirs(&BTreeSet::new());
-        scheduler_executor
-            .run_workers(
-                ctx,
-                client,
-                executor,
-                self.base_compact_dir().to_path_buf(),
-                worker_id,
-            )
-            .await
-            .map_err(|err| err.to_string())
+        let ring_watcher = self.ring_subservices_watcher.read().clone();
+        let worker_ctx = ctx.child();
+        let run = Arc::clone(&scheduler_executor).run_workers(
+            worker_ctx.clone(),
+            client,
+            executor,
+            self.base_compact_dir().to_path_buf(),
+            worker_id,
+        );
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            msg = wait_ring_failure(&ring_watcher) => {
+                worker_ctx.cancel();
+                scheduler_executor.canceled.cancel();
+                let _ = run.await;
+                Err(format!("compactor subservice failed: {msg}"))
+            }
+            res = &mut run => res.map_err(|err| err.to_string()),
+        }
     }
 
     /// Go: the ring instance ID, or os.Hostname() when the ring is not used.
@@ -1069,6 +1116,9 @@ impl MultitenantCompactor {
                 cleaner_service.as_ref(),
             )
             .await;
+        }
+        if let Some(watcher) = self.ring_subservices_watcher.write().take() {
+            watcher.close();
         }
         let subservices = {
             let mut services = self.ring_subservices.write();
@@ -1683,6 +1733,15 @@ fn new_ring_and_lifecycler(
         ));
     }
     Ok(BasicLifecycler::new(lc_cfg, name, key, kv, delegate, None))
+}
+
+async fn wait_ring_failure(watcher: &Option<Arc<FailureWatcher>>) -> String {
+    if let Some(w) = watcher {
+        if let Some(failure) = w.recv().await {
+            return failure.to_string();
+        }
+    }
+    std::future::pending().await
 }
 
 async fn stop_ring_services(

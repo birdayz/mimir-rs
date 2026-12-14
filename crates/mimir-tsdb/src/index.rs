@@ -1232,6 +1232,14 @@ impl IndexReader {
         }))
     }
 
+    /// Streams symbols in ascending lexicographical order without allocating.
+    pub fn symbols_iter(&self) -> Result<SymbolsTableIter<'_>, IndexError> {
+        let slice = checked_decbuf_at(&self.mmap, self.toc.symbols as usize)?;
+        let mut dec = Decbuf::new(slice);
+        let remaining = dec.be32()? as usize;
+        Ok(SymbolsTableIter { dec, remaining })
+    }
+
     /// Returns all symbols in ascending lexicographical order.
     pub fn symbols(&self) -> Result<Vec<String>, IndexError> {
         let slice = checked_decbuf_at(&self.mmap, self.toc.symbols as usize)?;
@@ -2096,6 +2104,24 @@ impl PostingsSource for IndexReader {
     ) -> Result<Vec<u64>, PostingsError> {
         self.postings_for_label_matching(name, pred)
             .map_err(|e| PostingsError::Index(e.to_string()))
+    }
+}
+
+/// Zero-copy iterator over an index symbol table.
+pub struct SymbolsTableIter<'a> {
+    dec: Decbuf<'a>,
+    remaining: usize,
+}
+
+impl<'a> Iterator for SymbolsTableIter<'a> {
+    type Item = Result<&'a str, IndexError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        Some(self.dec.uvarint_str().map_err(IndexError::from))
     }
 }
 

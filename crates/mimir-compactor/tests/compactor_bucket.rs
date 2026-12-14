@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use mimir_compactor::bucket_compactor::{
     block_meta_from_tsdb_dir, convert_compaction_result_to_for_each_jobs, default_group_key,
-    verify_compacted_blocks_time_ranges, BucketCompactor, BucketCompactorMetrics, MetaSyncer,
+    verify_compacted_blocks_time_ranges, CompactorError, BucketCompactor, BucketCompactorMetrics, MetaSyncer,
     NoCompactionMarkFilter, ShardAwareDeduplicateFilter, SplitAndMergePlannerAdapter,
     TsdbCompactor,
 };
@@ -16,7 +16,10 @@ use mimir_storage::shipper::{
     BlockMeta, BlockMetaCompaction, ThanosDownsample, ThanosMeta, DELETION_MARK_FILENAME,
 };
 use mimir_storage::tsdb_blocks::block::fetcher::{MetaFetcher, MetadataFilter};
+use mimir_storage::shipper::NoCompactReason;
 use mimir_storage::BucketClient;
+use mimir_tsdb::compact::CompactError;
+use mimir_tsdb::index::IndexError;
 use mimir_tsdb::block::{Block, BlockMetaCompaction as TsdbCompaction};
 use mimir_tsdb::chunkenc::{EncodedChunk, Encoding, XorChunk};
 use mimir_tsdb::chunks_block::ChunkMeta;
@@ -653,4 +656,142 @@ fn test_shard_aware_duplicate_filter_helper() {
     let filter = ShardAwareDeduplicateFilter::new();
     let mut blocks = vec![meta(id(1), 0, 10)];
     assert!(filter.find_duplicates(&mut blocks).unwrap().is_empty());
+}
+
+type IndexErrorCase = (fn() -> CompactorError, NoCompactReason, &'static str);
+
+fn typed_index_errors() -> Vec<IndexErrorCase> {
+    vec![
+        (
+            (|| CompactorError::Compact(CompactError::Index(IndexError::PostingsOffsetTableTooLarge(1))))
+                as fn() -> CompactorError,
+            NoCompactReason::PostingsOffsetTableTooLarge,
+            "postings-offset-table-too-large",
+        ),
+        (
+            (|| CompactorError::Compact(CompactError::Index(IndexError::IndexExceeds64GiB(1))))
+                as fn() -> CompactorError,
+            NoCompactReason::IndexExceeds64GiB,
+            "index-exceeds-64gib",
+        ),
+        (
+            (|| CompactorError::Compact(CompactError::Index(IndexError::SymbolTableTooLarge(1))))
+                as fn() -> CompactorError,
+            NoCompactReason::SymbolTableTooLarge,
+            "symbol-table-too-large",
+        ),
+    ]
+}
+
+fn wrap_group(e: CompactorError) -> CompactorError {
+    CompactorError::Group {
+        key: "k".into(),
+        source: Box::new(e),
+    }
+}
+
+fn wrap_multi(e: CompactorError) -> CompactorError {
+    CompactorError::Multi(vec![CompactorError::other("unrelated"), e])
+}
+
+fn permanent_compactor(
+    dir: &Path,
+    skip_unhealthy_blocks: bool,
+) -> (BucketCompactor, BucketClient, BucketCompactorMetrics) {
+    let bucket = test_bucket(dir);
+    let metrics = test_metrics();
+    let compactor = BucketCompactor::new(
+        dir.join("work"),
+        bucket.clone(),
+        Arc::new(TsdbCompactor::new(vec![10_000], Encoding::Xor, None)),
+        Arc::new(SplitAndMergePlannerAdapter::new(vec![10_000])),
+        2,
+        skip_unhealthy_blocks,
+        0,
+        4,
+        0,
+        metrics.clone(),
+        32,
+        8,
+    )
+    .unwrap();
+    (compactor, bucket, metrics)
+}
+
+fn four_block_job() -> Job {
+    let mut job = Job::new("u", "k", BTreeMap::new(), 0, false, 0, "");
+    for n in [4u64, 2, 3, 1] {
+        job.append_meta(meta(id(n), n as i64 * 10, n as i64 * 10 + 10))
+            .unwrap();
+    }
+    job
+}
+
+#[test]
+fn test_permanent_index_error_reason_typed_and_wrapped() {
+    use mimir_compactor::bucket_compactor::permanent_index_error_reason;
+    for (mk, reason, _) in typed_index_errors() {
+        assert_eq!(permanent_index_error_reason(&mk()), Some(reason.clone()));
+        assert_eq!(permanent_index_error_reason(&wrap_group(mk())), Some(reason.clone()));
+        assert_eq!(permanent_index_error_reason(&wrap_multi(mk())), Some(reason));
+    }
+    assert_eq!(
+        permanent_index_error_reason(&CompactorError::other("postings offset table too large")),
+        None
+    );
+}
+
+#[tokio::test]
+async fn test_handle_known_errors_permanent_index_errors_mark_older_half() {
+    for (mk, reason, label) in typed_index_errors() {
+        for wrap in [
+            (|e| e) as fn(CompactorError) -> CompactorError,
+            wrap_group,
+            wrap_multi,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (compactor, bucket, metrics) = permanent_compactor(dir.path(), true);
+            let job = four_block_job();
+            compactor
+                .handle_known_compaction_errors(&job, &wrap(mk()))
+                .await
+                .unwrap();
+            for n in [1u64, 2] {
+                assert!(
+                    bucket.exists(&format!("{}/no-compact-mark.json", id(n))).await.unwrap(),
+                    "{reason:?} block {n}"
+                );
+            }
+            for n in [3u64, 4] {
+                assert!(
+                    !bucket.exists(&format!("{}/no-compact-mark.json", id(n))).await.unwrap(),
+                    "{reason:?} block {n}"
+                );
+            }
+            assert_eq!(
+                metrics.blocks_marked_for_no_compact.with_label_values(&[label]).get(),
+                2.0
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_handle_known_errors_permanent_index_errors_without_skip_unhealthy() {
+    for (mk, _, label) in typed_index_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let (compactor, bucket, metrics) = permanent_compactor(dir.path(), false);
+        let job = four_block_job();
+        assert!(compactor
+            .handle_known_compaction_errors(&job, &wrap_group(mk()))
+            .await
+            .is_err());
+        for n in 1u64..=4 {
+            assert!(!bucket.exists(&format!("{}/no-compact-mark.json", id(n))).await.unwrap());
+        }
+        assert_eq!(
+            metrics.blocks_marked_for_no_compact.with_label_values(&[label]).get(),
+            0.0
+        );
+    }
 }

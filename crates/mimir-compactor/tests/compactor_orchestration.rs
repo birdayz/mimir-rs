@@ -573,11 +573,64 @@ fn TestMultitenantCompactor_PermanentCompactionErrors() {
     )
     .unwrap();
     let job = Job::new("u", "k", BTreeMap::new(), 0, false, 0, "");
-    let err = CompactorError::Other("write postings: postings offset table too large".into());
+    let err = CompactorError::Compact(mimir_tsdb::compact::CompactError::Index(
+        mimir_tsdb::index::IndexError::PostingsOffsetTableTooLarge(1),
+    ));
     let rt = tokio::runtime::Runtime::new().unwrap();
     assert!(rt
         .block_on(compactor.handle_known_compaction_errors(&job, &err))
         .is_ok());
+}
+
+#[tokio::test]
+async fn compactor_fails_when_a_watched_ring_subservice_fails() {
+    use mimir_common::services::{
+        basic_service, start_and_await_running, stop_and_await_terminated, Service, ServiceContext,
+        ServiceError, State,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config {
+        data_dir: dir.path().to_string_lossy().into_owned(),
+        ..Config::default()
+    };
+    cfg.sharding_ring.common.instance_id = "compactor-test-1".into();
+    cfg.sharding_ring.common.instance_addr = "127.0.0.1".into();
+    let (c, _) = compactor(BucketClient::new_in_memory("test"), cfg);
+    let svc = c.service();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        start_and_await_running(ServiceContext::background(), svc.as_ref()),
+    )
+    .await
+    .expect("start timed out")
+    .expect("start failed");
+    assert_eq!(c.ring_subservices.read().len(), 2);
+    let watcher = c
+        .ring_subservices_watcher
+        .read()
+        .clone()
+        .expect("ring subservices must be watched");
+
+    let failing = basic_service(
+        None,
+        Some(Box::new(|_| {
+            Box::pin(async { Err(ServiceError::Failure("boom".into())) })
+        })),
+        None,
+    );
+    let failing_dyn: Arc<dyn Service> = failing.clone();
+    watcher.watch_service(&failing_dyn);
+    failing.start_async(ServiceContext::background()).await.unwrap();
+
+    let res = tokio::time::timeout(std::time::Duration::from_secs(10), svc.await_terminated())
+        .await
+        .expect("compactor did not react to subservice failure");
+    assert!(res.is_err());
+    assert_eq!(svc.state(), State::Failed);
+    let cause = svc.failure_case().expect("failure case").to_string();
+    assert!(cause.contains("compactor subservice failed"), "{cause}");
+    assert!(cause.contains("boom"), "{cause}");
+    let _ = stop_and_await_terminated(ServiceContext::background(), svc.as_ref()).await;
 }
 
 // Upstream: pkg/compactor/compactor_compartments_test.go::TestMultitenantCompactor_Compartments_RegistersInReadCompartmentRing

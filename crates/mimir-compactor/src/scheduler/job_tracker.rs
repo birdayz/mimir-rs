@@ -70,7 +70,6 @@ pub struct OfferResult {
 #[derive(Clone)]
 enum ConcreteJob {
     Plan(Arc<TrackedPlanJob>),
-    Compaction(Arc<TrackedCompactionJob>),
     Opaque,
 }
 
@@ -81,7 +80,6 @@ struct JobTrackerState {
     incomplete_jobs: HashMap<String, Arc<dyn TrackedJob>>,
     complete_plan_time: Option<SystemTime>,
     complete_compaction_jobs: Vec<Arc<TrackedCompactionJob>>,
-    compactions: HashMap<String, Arc<TrackedCompactionJob>>,
     plan_job: Option<Arc<TrackedPlanJob>>,
 }
 
@@ -128,7 +126,6 @@ impl JobTracker {
                 incomplete_jobs: HashMap::new(),
                 complete_plan_time: None,
                 complete_compaction_jobs: Vec::new(),
-                compactions: HashMap::new(),
                 plan_job: None,
             }),
         }
@@ -170,10 +167,9 @@ impl JobTracker {
                 let copied = Arc::new(plan.copy_job());
                 return (copied.clone(), ConcreteJob::Plan(copied));
             }
-        } else if let Some(compaction) = state.compactions.get(job.id()) {
-            let copied = Arc::new(compaction.copy_job());
-            let as_tracked: Arc<dyn TrackedJob> = copied.clone();
-            return (as_tracked, ConcreteJob::Compaction(copied));
+        } else if let Some(compaction) = job.as_compaction() {
+            let copied: Arc<dyn TrackedJob> = Arc::new(compaction.copy_job());
+            return (copied, ConcreteJob::Opaque);
         }
         (job.copy_base(), ConcreteJob::Opaque)
     }
@@ -181,9 +177,6 @@ impl JobTracker {
     fn store_copy(state: &mut JobTrackerState, copied: ConcreteJob) {
         match copied {
             ConcreteJob::Plan(job) => state.plan_job = Some(job),
-            ConcreteJob::Compaction(job) => {
-                state.compactions.insert(job.id().to_owned(), job);
-            }
             ConcreteJob::Opaque => {}
         }
     }
@@ -212,7 +205,6 @@ impl JobTracker {
 
         for job in compaction_jobs {
             let job = Arc::new(job);
-            state.compactions.insert(job.id().to_owned(), job.clone());
             if job.is_leased() {
                 leased.push(job);
             } else if job.is_complete() {
@@ -319,12 +311,12 @@ impl JobTracker {
                 .map_err(|err| PersistenceError::Message(format!("failed deleting jobs: {err}")))?;
             Self::stop_tracking_complete_compaction_jobs(&mut state);
         } else if state.is_plan_job_leased && complete {
-            let (_, concrete) = Self::copy_current(&state, &job);
-            let ConcreteJob::Compaction(completed) = concrete else {
+            let Some(compaction) = job.as_compaction() else {
                 return Err(PersistenceError::Message(
                     "unexpected job type encountered".into(),
                 ));
             };
+            let completed = Arc::new(compaction.copy_job());
             completed.mark_complete(self.clock.now());
             let completed_tracked: Arc<dyn TrackedJob> = completed.clone();
             self.persister
@@ -567,7 +559,6 @@ impl JobTracker {
             self.metrics.lock().queue.complete(job.as_ref());
             Self::remove_active(&mut state, id);
             state.incomplete_jobs.remove(id);
-            state.compactions.remove(id);
         }
 
         if !interrupted {
@@ -600,8 +591,8 @@ impl JobTracker {
                 add_blocks_to_conflict_map(&mut conflicts, job.as_ref());
             }
             for job in &state.active {
-                if let Some(compaction) = state.compactions.get(job.id()) {
-                    add_blocks_to_conflict_map(&mut conflicts, compaction.as_ref());
+                if let Some(compaction) = job.as_compaction() {
+                    add_blocks_to_conflict_map(&mut conflicts, compaction);
                 }
             }
         }
@@ -673,7 +664,6 @@ impl JobTracker {
             .map(|lane| (lane, VecDeque::new()))
             .collect();
         for job in &accepted_jobs {
-            state.compactions.insert(job.id().to_owned(), job.clone());
             Self::to_pending_back(&mut state, self.lane_policy.as_ref(), job.clone());
             self.metrics.lock().queue.pending(job.as_ref());
         }

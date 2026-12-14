@@ -2,7 +2,7 @@
 
 //! Ports of pkg/compactor/scheduler/job_tracker_test.go.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 use mimir_compactor::scheduler::job::{
@@ -794,4 +794,170 @@ fn TestJobTracker_CancelLease_Interrupted() {
             case.name
         );
     }
+}
+
+fn create_plan(tracker: &JobTracker) {
+    tracker
+        .maintenance(
+            Duration::from_secs(60),
+            false,
+            true,
+            Duration::from_secs(3600),
+            Duration::ZERO,
+        )
+        .unwrap();
+}
+
+fn lease_plan_epoch(tracker: &JobTracker) -> i64 {
+    let (lease, _) = tracker.lease(Lane::Plan).unwrap();
+    lease.unwrap().key.unwrap().epoch
+}
+
+fn offer_jobs(
+    tracker: &JobTracker,
+    plan_epoch: i64,
+    ids: &[&str],
+    now: SystemTime,
+) -> Vec<(String, i64, Weak<TrackedCompactionJob>)> {
+    let jobs: Vec<Arc<TrackedCompactionJob>> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| Arc::new(new_compaction(id, i as u32, 100, now)))
+        .collect();
+    let handles = jobs
+        .iter()
+        .map(|job| (job.id().to_owned(), job.epoch(), Arc::downgrade(job)))
+        .collect();
+    let result = tracker.offer_compaction_jobs(jobs, plan_epoch).unwrap();
+    assert_eq!(result.accepted, ids.len());
+    handles
+}
+
+#[test]
+fn TestJobTracker_PendingJobsAreFreedOnRemoveComplete() {
+    let clock = Arc::new(MockClock::new(at(3, 0)));
+    let (tracker, _registry) = new_test_job_tracker(clock.clone());
+    create_plan(&tracker);
+    let epoch = lease_plan_epoch(&tracker);
+    let handles = offer_jobs(&tracker, epoch, &["job-a", "job-b"], clock.now());
+    for (id, epoch, weak) in &handles {
+        assert!(weak.strong_count() > 0, "{id} tracked while pending");
+        let (removed, _) = tracker.remove(id, *epoch, true).unwrap();
+        assert!(removed);
+        assert_eq!(weak.strong_count(), 0, "{id} leaked after complete");
+    }
+}
+
+#[test]
+fn TestJobTracker_PendingJobsAreFreedOnRemoveAbandon() {
+    let clock = Arc::new(MockClock::new(at(3, 0)));
+    let (tracker, _registry) = new_test_job_tracker(clock.clone());
+    create_plan(&tracker);
+    let epoch = lease_plan_epoch(&tracker);
+    let handles = offer_jobs(&tracker, epoch, &["job-a"], clock.now());
+    let (id, job_epoch, weak) = &handles[0];
+    assert!(weak.strong_count() > 0);
+    let (removed, _) = tracker.remove(id, *job_epoch, false).unwrap();
+    assert!(removed);
+    assert_eq!(weak.strong_count(), 0, "abandoned job leaked");
+}
+
+#[test]
+fn TestJobTracker_JobsAreFreedOnCompleteWhilePlanIsLeased() {
+    let clock = Arc::new(MockClock::new(at(3, 0)));
+    let (tracker, _registry) = new_test_job_tracker(clock.clone());
+    create_plan(&tracker);
+    let epoch = lease_plan_epoch(&tracker);
+    let handles = offer_jobs(&tracker, epoch, &["job-a", "job-b"], clock.now());
+
+    clock.set(at(6, 0));
+    create_plan(&tracker);
+    let plan_epoch = lease_plan_epoch(&tracker);
+
+    let (id, job_epoch, weak) = &handles[0];
+    let (removed, _) = tracker.remove(id, *job_epoch, true).unwrap();
+    assert!(removed);
+    assert_eq!(weak.strong_count(), 0, "completed job leaked");
+
+    let (removed, _) = tracker.remove(PLAN_JOB_ID, plan_epoch, true).unwrap();
+    assert!(removed);
+    let (_, _, weak_b) = &handles[1];
+    assert!(weak_b.strong_count() > 0, "untouched pending job is still tracked");
+}
+
+#[test]
+fn TestJobTracker_StalePendingJobsAreFreedWhenReplacedByOffer() {
+    let clock = Arc::new(MockClock::new(at(3, 0)));
+    let (tracker, _registry) = new_test_job_tracker(clock.clone());
+    create_plan(&tracker);
+    let epoch = lease_plan_epoch(&tracker);
+    let first = offer_jobs(&tracker, epoch, &["job-a", "job-b"], clock.now());
+    assert!(first.iter().all(|(_, _, weak)| weak.strong_count() > 0));
+
+    clock.set(at(6, 0));
+    create_plan(&tracker);
+    let epoch = lease_plan_epoch(&tracker);
+    let second = offer_jobs(&tracker, epoch, &["job-c"], clock.now());
+
+    for (id, _, weak) in &first {
+        assert_eq!(weak.strong_count(), 0, "stale pending {id} leaked");
+    }
+    assert!(second[0].2.strong_count() > 0);
+}
+
+#[test]
+fn TestJobTracker_JobsAreFreedWhenExpiredOverMaxLeases() {
+    let clock = Arc::new(MockClock::new(at(3, 0)));
+    let registry = Registry::new();
+    let lane_policy: Arc<dyn LanePolicy> = Arc::new(SimpleLanePolicy::new());
+    let metrics = new_scheduler_metrics(Some(&registry), lane_policy.clone());
+    let tracker = JobTracker::new(
+        Arc::new(NopJobPersister),
+        "test",
+        clock.clone(),
+        lane_policy,
+        1,
+        INFINITE_LEASES,
+        metrics.new_tracker_metrics_for_tenant("test"),
+    );
+    create_plan(&tracker);
+    let epoch = lease_plan_epoch(&tracker);
+    let handles = offer_jobs(&tracker, epoch, &["job-a"], clock.now());
+    let (lease, _) = tracker.lease(Lane::Compaction).unwrap();
+    assert!(lease.is_some());
+
+    clock.set(at(4, 0));
+    tracker
+        .maintenance(Duration::from_secs(60), true, false, Duration::from_secs(3600), Duration::ZERO)
+        .unwrap();
+    assert_eq!(handles[0].2.strong_count(), 0, "expired job leaked");
+    let (lease, _) = tracker.lease(Lane::Compaction).unwrap();
+    assert!(lease.is_none(), "job over max leases must be dropped");
+}
+
+#[test]
+fn TestJobTracker_JobsAreFreedWhenCancelLeaseOutOfRetries() {
+    let clock = Arc::new(MockClock::new(at(3, 0)));
+    let registry = Registry::new();
+    let lane_policy: Arc<dyn LanePolicy> = Arc::new(SimpleLanePolicy::new());
+    let metrics = new_scheduler_metrics(Some(&registry), lane_policy.clone());
+    let tracker = JobTracker::new(
+        Arc::new(NopJobPersister),
+        "test",
+        clock.clone(),
+        lane_policy,
+        1,
+        INFINITE_LEASES,
+        metrics.new_tracker_metrics_for_tenant("test"),
+    );
+    create_plan(&tracker);
+    let epoch = lease_plan_epoch(&tracker);
+    let handles = offer_jobs(&tracker, epoch, &["job-a"], clock.now());
+    let (lease, _) = tracker.lease(Lane::Compaction).unwrap();
+    let key = lease.unwrap().key.unwrap();
+    let (canceled, _) = tracker.cancel_lease(&key.id, key.epoch, false).unwrap();
+    assert!(canceled);
+    assert_eq!(handles[0].2.strong_count(), 0, "dropped job leaked");
+    let (lease, _) = tracker.lease(Lane::Compaction).unwrap();
+    assert!(lease.is_none());
 }

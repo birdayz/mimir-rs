@@ -177,7 +177,7 @@ impl SymbolsBatcher {
             dir: dir.into(),
             limit: limit.max(1),
             symbol_files: Vec::new(),
-            buffer: HashSet::with_capacity(limit.max(1)),
+            buffer: HashSet::with_capacity(limit.min(4096)),
             flushers,
         }
     }
@@ -201,7 +201,7 @@ impl SymbolsBatcher {
         }
         let file_path = self.dir.join(format!("symbols_{}", self.symbol_files.len()));
         self.symbol_files.push(file_path.clone());
-        let buf = std::mem::replace(&mut self.buffer, HashSet::with_capacity(self.limit));
+        let buf = std::mem::replace(&mut self.buffer, HashSet::with_capacity(self.limit.min(4096)));
         self.flushers.flush_symbols(file_path, buf)
     }
 

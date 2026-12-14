@@ -975,6 +975,18 @@ async fn TestMultitenantCompactor_FinishBlockUpload() {
             "too many block upload validations in progress, limit is 2",
         ),
         (
+            "unlimited validation concurrency when limit is 0",
+            Some("test"),
+            "01G3FZ0JWJYJC0ZM6Y9778P6KD",
+            "valid",
+            true,
+            0,
+            5,
+            true,
+            StatusCode::OK,
+            "",
+        ),
+        (
             "compactor not yet started",
             Some("test"),
             "01G3FZ0JWJYJC0ZM6Y9778P6KD",

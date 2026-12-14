@@ -781,7 +781,7 @@ impl BlocksCleaner {
                 .cfg_provider
                 .compactor_partial_block_deletion_delay(user_id);
             let mut cutoff = None;
-            if delay > Duration::ZERO {
+            if valid && delay > Duration::ZERO {
                 cutoff = Some(SystemTime::now() - delay);
             } else if !valid {
                 warn!(

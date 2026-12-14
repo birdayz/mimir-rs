@@ -883,6 +883,26 @@ async fn TestBlocksCleaner_ShouldNotRemovePartialBlocksIfConfiguredDelayIsInvali
     assert_eq!(c.metrics.partial_blocks_marked_for_deletion.get(), 0.0);
 }
 
+#[tokio::test]
+async fn blocks_cleaner_ignores_positive_delay_when_provider_marks_it_invalid() {
+    for delay in [Duration::from_nanos(1), Duration::from_secs(3600)] {
+        let (_dir, bucket, _) = temp_bucket();
+        let b1 = create_block(&bucket, "user-1", 1, 10, 20, BTreeMap::new()).await;
+        bucket
+            .for_user("user-1")
+            .delete(&format!("{b1}/{META_FILENAME}"))
+            .await
+            .expect("delete meta");
+        let provider = Arc::new(StaticCleanerConfigProvider::default());
+        provider.set_partial_block_deletion_delay("user-1", delay, false);
+        let mut c = cleaner(bucket.clone(), provider);
+        c.cfg.deletion_delay = Duration::from_secs(3600);
+        c.clean_user("user-1").await.expect("clean");
+        assert!(!exists(&bucket, &format!("user-1/{b1}/{DELETION_MARK_FILENAME}")).await);
+        assert_eq!(c.metrics.partial_blocks_marked_for_deletion.get(), 0.0);
+    }
+}
+
 // Upstream: pkg/compactor/blocks_cleaner_test.go::TestComputeCompactionJobs
 #[tokio::test]
 async fn TestComputeCompactionJobs() {
