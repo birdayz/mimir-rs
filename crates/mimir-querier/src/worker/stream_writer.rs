@@ -22,6 +22,7 @@ use super::processor::BoxError;
 pub const MAX_NOTIFY_FRONTEND_RETRIES: usize = 5;
 pub const FRONTEND_BACKOFF_MIN: Duration = Duration::from_millis(5);
 pub const FRONTEND_BACKOFF_MAX: Duration = Duration::from_millis(100);
+pub const FRONTEND_STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct StreamError(pub String);
@@ -281,24 +282,27 @@ fn frontend_client(
 pub struct TonicFrontendClient {
     channel: GrpcCompressionChannel,
     cluster_validation_label: String,
-    client: tokio::sync::Mutex<
-        mimir_proto::frontendv2pb::frontend_for_querier_client::FrontendForQuerierClient<
-            GrpcCompressionChannel,
-        >,
-    >,
+    stall_timeout: Duration,
 }
 
 impl TonicFrontendClient {
     pub fn new(channel: GrpcCompressionChannel) -> Self {
         Self {
-            client: tokio::sync::Mutex::new(frontend_client(channel.clone())),
             channel,
             cluster_validation_label: String::new(),
+            stall_timeout: FRONTEND_STREAM_STALL_TIMEOUT,
         }
     }
 
     pub fn with_cluster_validation_label(mut self, label: &str) -> Self {
         self.cluster_validation_label = label.to_string();
+        self
+    }
+
+    /// Bounds how long a result stream waits for a frontend that has stopped reading; zero
+    /// disables the bound.
+    pub fn with_stall_timeout(mut self, stall_timeout: Duration) -> Self {
+        self.stall_timeout = stall_timeout;
         self
     }
 }
@@ -332,7 +336,7 @@ impl FrontendClient for TonicFrontendClient {
         &self,
         request: QueryResultRequest,
     ) -> Result<QueryResultResponse, BoxError> {
-        let mut client = self.client.lock().await;
+        let mut client = frontend_client(self.channel.clone());
         let mut request = tonic::Request::new(request);
         inject_cluster_label(request.metadata_mut(), &self.cluster_validation_label);
         let response = client
@@ -347,7 +351,7 @@ impl FrontendClient for TonicFrontendClient {
         ctx: &WorkerContext,
         request: QueryResultRequest,
     ) -> Result<QueryResultResponse, BoxError> {
-        let mut client = self.client.lock().await;
+        let mut client = frontend_client(self.channel.clone());
         let response = client
             .query_result(self.request_for_context(ctx, request))
             .await
@@ -380,7 +384,8 @@ impl FrontendClient for TonicFrontendClient {
         });
         Ok(Arc::new(TonicFrontendResultStream {
             sender: Mutex::new(Some(tx)),
-            handle: tokio::sync::Mutex::new(Some(handle)),
+            handle: Mutex::new(Some(handle)),
+            stall_timeout: self.stall_timeout,
         }))
     }
 
@@ -389,8 +394,34 @@ impl FrontendClient for TonicFrontendClient {
 
 pub struct TonicFrontendResultStream {
     sender: Mutex<Option<tokio::sync::mpsc::Sender<QueryResultStreamRequest>>>,
-    handle:
-        tokio::sync::Mutex<Option<tokio::task::JoinHandle<Result<QueryResultResponse, BoxError>>>>,
+    handle: Mutex<Option<tokio::task::JoinHandle<Result<QueryResultResponse, BoxError>>>>,
+    stall_timeout: Duration,
+}
+
+impl TonicFrontendResultStream {
+    fn abort(&self) {
+        self.sender.lock().take();
+        if let Some(handle) = self.handle.lock().take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for TonicFrontendResultStream {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+async fn bounded<T>(
+    stall_timeout: Duration,
+    future: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    if stall_timeout.is_zero() {
+        Some(future.await)
+    } else {
+        tokio::time::timeout(stall_timeout, future).await.ok()
+    }
 }
 
 #[async_trait]
@@ -400,21 +431,35 @@ impl FrontendResultStream for TonicFrontendResultStream {
         let Some(sender) = sender else {
             return Err(Box::new(StreamError("stream closed".to_string())));
         };
-        sender
-            .send(message)
-            .await
-            .map_err(|e| Box::new(StreamError(e.to_string())) as BoxError)
+        match bounded(self.stall_timeout, sender.send(message)).await {
+            Some(result) => {
+                result.map_err(|e| Box::new(StreamError(e.to_string())) as BoxError)
+            }
+            None => {
+                self.abort();
+                Err(Box::new(StreamError(
+                    "timed out sending to query-frontend: stream stalled".to_string(),
+                )))
+            }
+        }
     }
 
     async fn close_and_recv(&self) -> Result<QueryResultResponse, BoxError> {
         self.sender.lock().take();
-        let handle = self.handle.lock().await.take();
-        let Some(handle) = handle else {
+        let handle = self.handle.lock().take();
+        let Some(mut handle) = handle else {
             return Ok(QueryResultResponse {});
         };
-        handle
-            .await
-            .map_err(|e| Box::new(StreamError(e.to_string())) as BoxError)?
+        match bounded(self.stall_timeout, &mut handle).await {
+            Some(result) => result.map_err(|e| Box::new(StreamError(e.to_string())) as BoxError)?,
+            None => {
+                handle.abort();
+                Err(Box::new(StreamError(
+                    "timed out waiting for query-frontend to acknowledge the result stream"
+                        .to_string(),
+                )))
+            }
+        }
     }
 }
 pub struct RetryPolicy;

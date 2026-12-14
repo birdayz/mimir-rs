@@ -2261,7 +2261,7 @@ pub(crate) fn init(
         server_metrics,
         Arc::new(query_extractor(label_access_control_enabled)),
         Arc::clone(&logger),
-    ));
+    ).with_query_timeout(querier_timeout(cfg)));
 
     let worker_cfg = effective_worker_config(cfg, grpc_port)?;
     let worker = if owns_ring && worker_cfg.is_scheduler_configured() {
@@ -3591,3 +3591,7 @@ mod tests;
 #[cfg(test)]
 #[path = "querier_stream_leak_tests.rs"]
 mod querier_stream_leak_tests;
+
+#[cfg(test)]
+#[path = "querier_wedge_tests.rs"]
+mod querier_wedge_tests;

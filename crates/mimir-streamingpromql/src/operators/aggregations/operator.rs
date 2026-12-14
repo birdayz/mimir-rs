@@ -139,6 +139,7 @@ impl Aggregator {
         let first_group = self.groups.len();
         let mut group_metadata: Vec<SeriesMetadata> = Vec::new();
         for (series_idx, series) in inner_series.iter().enumerate() {
+            crate::evaluator::cancellation::check_every(series_idx)?;
             key_scratch.clear();
             if !no_grouping {
                 if without {
@@ -409,6 +410,7 @@ impl InstantVectorOperator for Aggregation {
             return Err(Error::Eos);
         }
         while !self.aggregator.is_next_output_series_complete() {
+            crate::evaluator::cancellation::check()?;
             let mut data = self.inner.next_series()?;
             self.aggregator
                 .accumulate_next_inner_series(&mut data, true)?;

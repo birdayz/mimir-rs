@@ -174,6 +174,7 @@ impl RangeQuery {
         let group_idx = self.remaining_groups.remove(0);
         self.current_group = Some(group_idx);
         while self.groups[group_idx].series.len() < self.groups[group_idx].total_series {
+            crate::evaluator::cancellation::check()?;
             self.read_next_series()?;
         }
         Ok(())
@@ -456,6 +457,7 @@ impl SeriesOperator for RangeQuery {
         let mut groups: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
         self.remaining_inner_series_to_group = Vec::with_capacity(inner.len());
         for (idx, metadata) in inner.iter().enumerate() {
+            crate::evaluator::cancellation::check_every(idx)?;
             let key = group_key(&metadata.labels);
             let group_idx = *groups.entry(key).or_insert_with(|| {
                 self.groups.push(RangeQueryGroup::default());

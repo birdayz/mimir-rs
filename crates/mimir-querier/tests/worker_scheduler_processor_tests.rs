@@ -860,3 +860,119 @@ async fn test_scheduler_processor_process_queries_on_single_stream() {
     assert_eq!(loop_client.messages.lock().unwrap().len(), 1);
     assert_eq!(loop_client.messages.lock().unwrap()[0].querier_id, "");
 }
+
+struct GatedHttpHandler {
+    entered: AtomicBool,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl RequestHandler for GatedHttpHandler {
+    async fn handle(
+        &self,
+        _ctx: &WorkerContext,
+        _request: &HttpRequest,
+    ) -> Result<HttpResponse, BoxError> {
+        self.entered.store(true, Ordering::Release);
+        self.release.notified().await;
+        Ok(HttpResponse::default())
+    }
+}
+
+/// Delivers one request, then fails the scheduler stream with a non-cancellation error.
+struct FailingStreamLoopClient {
+    recvs: AtomicUsize,
+    messages: StdMutex<Vec<QuerierToScheduler>>,
+}
+
+#[async_trait]
+impl mimir_querier::worker::scheduler_processor::QuerierLoopClient for FailingStreamLoopClient {
+    async fn send(&self, message: QuerierToScheduler) -> Result<(), BoxError> {
+        self.messages.lock().unwrap().push(message);
+        Err("scheduler stream is gone".into())
+    }
+
+    async fn recv(&self) -> Result<SchedulerToQuerier, BoxError> {
+        if self.recvs.fetch_add(1, Ordering::AcqRel) == 0 {
+            return Ok(SchedulerToQuerier {
+                query_id: 1,
+                frontend_address: "frontend:1234".to_string(),
+                user_id: "user-1".to_string(),
+                payload: Some(scheduler_to_querier::Payload::HttpRequest(
+                    HttpRequest::default(),
+                )),
+                ..SchedulerToQuerier::default()
+            });
+        }
+        Err("scheduler restarted".into())
+    }
+
+    fn context(&self) -> WorkerContext {
+        WorkerContext::background()
+    }
+}
+
+// A failed scheduler stream must not pin the loop behind a query that ignores cancellation, and
+// the query's own completion log must still carry the stream error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_querier_loop_unblocks_on_cancellation_after_a_scheduler_stream_failure() {
+    let handler = Arc::new(GatedHttpHandler {
+        entered: AtomicBool::new(false),
+        release: tokio::sync::Notify::new(),
+    });
+    let log = Arc::new(RecordingLog::new());
+    let mut processor = SchedulerProcessor::new(
+        &Config::default(),
+        handler.clone(),
+        Arc::new(MockProtobufHandler),
+        log.clone(),
+        None,
+    );
+    Arc::get_mut(&mut processor).unwrap().frontend_pool = Arc::new(MockFrontendClientPool::new());
+    let ctx = WorkerContext::background();
+    let client = Arc::new(FailingStreamLoopClient {
+        recvs: AtomicUsize::new(0),
+        messages: StdMutex::new(Vec::new()),
+    });
+    let worker = processor.clone();
+    let loop_ctx = ctx.clone();
+    let loop_client = client.clone();
+    let looped = tokio::spawn(async move {
+        worker
+            .querier_loop(&loop_ctx, loop_client, "127.0.0.1", &Arc::new(AtomicBool::new(false)))
+            .await
+    });
+    while !handler.entered.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!looped.is_finished(), "the loop must wait for the in-flight query");
+
+    ctx.cancel("worker shutting down");
+    let result = tokio::time::timeout(Duration::from_secs(2), looped)
+        .await
+        .expect("the loop stayed pinned behind the in-flight query")
+        .expect("loop task");
+    assert!(result.is_err());
+
+    handler.release.notify_one();
+    let logged = async {
+        loop {
+            let lines = log.lines.lock().unwrap().clone();
+            if let Some(line) = lines
+                .iter()
+                .find(|line| line.contains("after the scheduler stream failed"))
+            {
+                return line.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let line = tokio::time::timeout(Duration::from_secs(5), logged)
+        .await
+        .expect("the query never reported the failed notification");
+    assert!(
+        line.contains("schedulerStreamError=scheduler restarted"),
+        "stream error was lost: {line}"
+    );
+}

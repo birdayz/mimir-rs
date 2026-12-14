@@ -872,3 +872,69 @@ fn test_store_gateway_stream_reader_abort_exits_thread_promptly() {
     );
     assert!(closed.load(Ordering::SeqCst));
 }
+
+struct StuckStoreGatewayClient {
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl StoreGatewayStreamClient for StuckStoreGatewayClient {
+    fn recv(&mut self) -> Result<Option<SeriesResponse>, StreamError> {
+        let _ = self.release.recv();
+        Ok(None)
+    }
+}
+
+fn stuck_reader(
+    ctx: StreamContext,
+) -> (Arc<StoreGatewayStreamReader>, std::sync::mpsc::Sender<()>) {
+    let registry = prometheus::Registry::new();
+    let metrics = Arc::new(BlocksStoreQueryableMetrics::new(
+        CompartmentsConfig::default(),
+        Some(&registry),
+    ));
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let reader = StoreGatewayStreamReader::new(
+        ctx,
+        Box::new(StuckStoreGatewayClient {
+            release: release_rx,
+        }),
+        3,
+        unlimited_limiter(),
+        unlimited_memory(),
+        Arc::new(SafeStats::default()),
+        metrics,
+        None,
+    );
+    (reader, release_tx)
+}
+
+// A store-gateway that stops answering must not pin a cancelled query in the reader.
+#[test]
+fn test_store_gateway_stream_reader_estimate_unblocks_on_cancellation_with_a_stuck_stream() {
+    let ctx = StreamContext::background();
+    let (reader, _release) = stuck_reader(ctx.clone());
+    reader.start_buffering();
+    let blocked = Arc::clone(&reader);
+    let handle = std::thread::spawn(move || blocked.estimate_chunk_count());
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!handle.is_finished());
+    ctx.cancel();
+    assert!(wait_until(Duration::from_secs(2), || handle.is_finished()));
+    assert_eq!(0, handle.join().unwrap());
+}
+
+#[test]
+fn test_store_gateway_stream_reader_get_chunks_unblocks_on_cancellation_with_a_stuck_stream() {
+    let ctx = StreamContext::background();
+    let (reader, _release) = stuck_reader(ctx.clone());
+    reader.start_buffering();
+    let blocked = Arc::clone(&reader);
+    let handle = std::thread::spawn(move || blocked.get_chunks(0));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!handle.is_finished());
+    ctx.cancel_with("context deadline exceeded");
+    assert!(wait_until(Duration::from_secs(2), || handle.is_finished()));
+    let err = handle.join().unwrap().expect_err("cancelled read must fail");
+    assert!(err.is_canceled(), "{err}");
+    assert!(err.to_string().contains("context deadline exceeded"), "{err}");
+}

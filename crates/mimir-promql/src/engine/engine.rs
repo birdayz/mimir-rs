@@ -1154,6 +1154,21 @@ impl Query {
         Ok(())
     }
 
+    fn cancel_check(&self) -> super::cancel_scope::CancelCheck {
+        let cancel = self.cancel.clone();
+        let engine_closed = self.engine_closed.clone();
+        let deadline = self.deadline();
+        Arc::new(move || {
+            if engine_closed.load(AtomicOrdering::Acquire) || cancel.load(AtomicOrdering::Acquire)
+            {
+                return Some(EngineError::QueryCanceled);
+            }
+            deadline
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                .then_some(EngineError::QueryTimeout)
+        })
+    }
+
     fn exec_inner(&self, warnings: &mut Annotations) -> Result<Value, EngineError> {
         if self.engine_closed.load(AtomicOrdering::Acquire) {
             return Err(EngineError::QueryCanceled);
@@ -1168,6 +1183,7 @@ impl Query {
         }
         self.check_deadline()?;
         self.start_tracker()?;
+        let _cancel_scope = super::cancel_scope::enter(self.cancel_check());
         let prepare_start = std::time::Instant::now();
         let (mint, maxt) = find_min_max_time(&self.statement);
         let querier = match self.queryable.querier(mint, maxt) {
@@ -1596,6 +1612,7 @@ fn populate_expr_series(
                 series.push(Box::new(StorageSeries::new(labels, samples)));
             }
             if let Some(err) = set.err() {
+                query.check_deadline()?;
                 return Err(EngineError::Storage(err));
             }
             let series: Vec<Arc<dyn StorageSeriesTrait>> =
@@ -1685,6 +1702,7 @@ fn read_all_samples(
 ) -> Result<Vec<StorageSample>, EngineError> {
     let mut out = Vec::new();
     loop {
+        super::cancel_scope::check_every(out.len())?;
         let kind = it.next();
         match kind {
             super::storage::SampleValueKind::None => break,

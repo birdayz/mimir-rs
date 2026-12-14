@@ -17,6 +17,57 @@ use crate::types::{
     PrepareParams, QuerySamples, QueryTimeRange, RangeVectorStepData, ScalarData, SeriesMetadata,
 };
 
+/// Cooperative cancellation for synchronous operator loops. Operators have no handle on the
+/// query context, so the thread evaluating a query installs a check that long-running loops poll.
+pub mod cancellation {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    use crate::types::Error;
+
+    pub type CancelCheck = Arc<dyn Fn() -> Option<Error> + Send + Sync>;
+
+    const CHECK_INTERVAL_MASK: usize = 0x3ff;
+
+    thread_local! {
+        static CURRENT: RefCell<Option<CancelCheck>> = const { RefCell::new(None) };
+    }
+
+    pub struct CancellationScope {
+        previous: Option<CancelCheck>,
+    }
+
+    impl Drop for CancellationScope {
+        fn drop(&mut self) {
+            let previous = self.previous.take();
+            CURRENT.with(|current| *current.borrow_mut() = previous);
+        }
+    }
+
+    /// Installs `check` for the current thread until the returned guard is dropped.
+    pub fn enter(check: CancelCheck) -> CancellationScope {
+        let previous = CURRENT.with(|current| current.borrow_mut().replace(check));
+        CancellationScope { previous }
+    }
+
+    pub fn check() -> Result<(), Error> {
+        let check = CURRENT.with(|current| current.borrow().clone());
+        match check.and_then(|check| check()) {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// Polls once every 1024 iterations so hot loops pay almost nothing.
+    pub fn check_every(iteration: usize) -> Result<(), Error> {
+        if iteration & CHECK_INTERVAL_MASK == 0 {
+            check()
+        } else {
+            Ok(())
+        }
+    }
+}
+
 pub struct NodeEvaluationRequest {
     pub node: Box<dyn Node>,
     pub time_range: QueryTimeRange,
@@ -136,6 +187,11 @@ impl Evaluator {
         if self.closed {
             return Err(Error::Message("query has been closed".into()));
         }
+        let cancelled = Arc::clone(&self.cancelled);
+        let deadline = self.deadline;
+        let _scope = cancellation::enter(Arc::new(move || {
+            check_cancelled(&cancelled, deadline).err()
+        }));
         self.check_cancelled()?;
         let params = PrepareParams::default();
         for request in &mut self.node_requests {

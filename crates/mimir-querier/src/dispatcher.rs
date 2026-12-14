@@ -308,11 +308,17 @@ impl mimir_streamingpromql::operators::selectors::Storage for QueryableStorage {
 /// for it are aborted even when the queriers using them are never closed.
 struct QueryCancelGuard {
     ctx: crate::block_streaming::StreamContext,
+    watcher: Option<tokio::task::JoinHandle<()>>,
 }
 
+const DEADLINE_EXCEEDED: &str = "context deadline exceeded";
+
 impl QueryCancelGuard {
-    fn new(worker_ctx: &WorkerContext) -> Self {
+    /// A zero `timeout` disables the deadline. When it fires the stream context is cancelled
+    /// with "context deadline exceeded", which `storage_error` classifies as a timeout.
+    fn new(worker_ctx: &WorkerContext, timeout: std::time::Duration) -> Self {
         let ctx = crate::block_streaming::StreamContext::background();
+        let mut watcher = None;
         if worker_ctx.is_canceled() {
             ctx.cancel_with(
                 worker_ctx
@@ -322,7 +328,14 @@ impl QueryCancelGuard {
         } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let worker_ctx = worker_ctx.clone();
             let stream_ctx = ctx.clone();
-            handle.spawn(async move {
+            watcher = Some(handle.spawn(async move {
+                let deadline = async {
+                    if timeout.is_zero() {
+                        std::future::pending::<()>().await
+                    } else {
+                        tokio::time::sleep(timeout).await
+                    }
+                };
                 tokio::select! {
                     _ = worker_ctx.canceled() => {
                         stream_ctx.cancel_with(
@@ -331,18 +344,34 @@ impl QueryCancelGuard {
                                 .unwrap_or_else(|| "context canceled".to_string()),
                         );
                     }
+                    _ = deadline => stream_ctx.cancel_with(DEADLINE_EXCEEDED),
                     _ = stream_ctx.cancelled() => {}
                 }
-            });
+            }));
         }
-        Self { ctx }
+        Self { ctx, watcher }
     }
 }
 
 impl Drop for QueryCancelGuard {
     fn drop(&mut self) {
         self.ctx.cancel();
+        if let Some(watcher) = self.watcher.take() {
+            watcher.abort();
+        }
     }
+}
+
+fn cancellation_error(ctx: &crate::block_streaming::StreamContext) -> Option<Error> {
+    if !ctx.is_cancelled() {
+        return None;
+    }
+    let cause = ctx.cause().unwrap_or_else(|| "context canceled".to_string());
+    Some(if cause.to_ascii_lowercase().contains("deadline exceeded") {
+        storage_error(DEADLINE_EXCEEDED)
+    } else {
+        storage_error(&format!("context canceled: {cause}"))
+    })
 }
 
 struct QueryableStorageQuerier {
@@ -532,6 +561,8 @@ fn storage_error(err: &str) -> Error {
         || lower.contains("error_cause_too_busy")
     {
         "timeout"
+    } else if lower.contains("query was cancelled") {
+        "canceled"
     } else if lower.contains("(err-mimir-max-")
         || lower.contains("exceeded the maximum")
         || lower.contains("the query hit the max")
@@ -833,6 +864,7 @@ pub struct Dispatcher {
     server_metrics: Arc<ServerMetrics>,
     time_now: Arc<dyn Fn() -> SystemTime + Send + Sync>,
     default_lookback_delta: std::time::Duration,
+    query_timeout: std::time::Duration,
 }
 
 impl Dispatcher {
@@ -853,7 +885,14 @@ impl Dispatcher {
             server_metrics,
             time_now: Arc::new(SystemTime::now),
             default_lookback_delta: std::time::Duration::from_secs(300),
+            query_timeout: std::time::Duration::from_secs(120),
         }
+    }
+
+    /// `querier.timeout`: bounds each EvaluateQueryRequest; zero disables it.
+    pub fn with_query_timeout(mut self, query_timeout: std::time::Duration) -> Self {
+        self.query_timeout = query_timeout;
+        self
     }
 
     pub fn with_default_lookback_delta(mut self, lookback_delta: std::time::Duration) -> Self {
@@ -922,7 +961,7 @@ impl Dispatcher {
             };
             writer.tenant_id = tenant_id.to_string();
 
-            let query_cancel = QueryCancelGuard::new(ctx);
+            let query_cancel = QueryCancelGuard::new(ctx, self.query_timeout);
             let propagated = crate::query_context::with_query_cancellation(
                 &propagated,
                 query_cancel.ctx.clone(),
@@ -931,7 +970,7 @@ impl Dispatcher {
             match message_name.as_str() {
                 EVALUATE_QUERY_REQUEST_MESSAGE_NAME => {
                     let body = req.map(|req| req.value.as_slice()).unwrap_or_default();
-                    self.evaluate_query(ctx, &propagated, body, writer);
+                    self.evaluate_query(ctx, &propagated, &query_cancel.ctx, body, writer);
                 }
                 _ => {
                     let type_url = req.map(|req| req.type_url.as_str()).unwrap_or_default();
@@ -949,6 +988,7 @@ impl Dispatcher {
         &self,
         ctx: &WorkerContext,
         propagated: &Context,
+        cancel: &crate::block_streaming::StreamContext,
         body: &[u8],
         resp: &mut QueryResponseWriter,
     ) {
@@ -1109,7 +1149,7 @@ impl Dispatcher {
             stats: ctx.stats(),
             node_indices_by_request: req.nodes.iter().map(|node| node.node_index).collect(),
         };
-        if let Err(err) = evaluate_requests(&mut evaluator, &mut observer) {
+        if let Err(err) = evaluate_requests(&mut evaluator, &mut observer, cancel) {
             if let Some((typ, message)) = split_storage_error(&err.to_string()) {
                 observer.writer.write_typed_error(typ, message);
             } else {
@@ -1736,19 +1776,34 @@ impl NodeWork {
     }
 }
 
+fn check_query_cancelled(cancel: &crate::block_streaming::StreamContext) -> Result<(), Error> {
+    match cancellation_error(cancel) {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 fn evaluate_requests(
     evaluator: &mut Evaluator,
     observer: &mut dyn EvaluationObserver,
+    cancel: &crate::block_streaming::StreamContext,
 ) -> Result<(), Error> {
+    let scope_cancel = cancel.clone();
+    let _scope = mimir_streamingpromql::evaluator::cancellation::enter(Arc::new(move || {
+        cancellation_error(&scope_cancel)
+    }));
+    check_query_cancelled(cancel)?;
     let mut requests = std::mem::take(&mut evaluator.node_requests);
     let mut work = Vec::with_capacity(requests.len());
     for request in &mut requests {
+        check_query_cancelled(cancel)?;
         request
             .operator
             .as_operator()
             .prepare(&PrepareParams::default(), Arc::clone(&request.tracker))?;
     }
     for request in &mut requests {
+        check_query_cancelled(cancel)?;
         request.operator.as_operator().after_prepare()?;
     }
     for request in requests {
@@ -1797,6 +1852,7 @@ fn evaluate_requests(
     while !remaining.is_empty() {
         let mut next_remaining = Vec::with_capacity(remaining.len());
         for index in remaining {
+            check_query_cancelled(cancel)?;
             let more = work[index].perform_work(observer)?;
             if more || !work[index].is_done() {
                 next_remaining.push(index);

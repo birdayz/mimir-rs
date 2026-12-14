@@ -1111,3 +1111,193 @@ fn test_dispatcher_storage_error_type_by_error_id() {
         assert_eq!(expected as i32, error.r#type, "{storage_error}");
     }
 }
+
+struct StalledQueryable {
+    entered: Arc<std::sync::atomic::AtomicUsize>,
+    exited: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl mimir_storage::lazyquery::Queryable for StalledQueryable {
+    fn querier(
+        &self,
+        _mint: i64,
+        _maxt: i64,
+    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, String> {
+        Ok(Box::new(StalledQuerier {
+            entered: Arc::clone(&self.entered),
+            exited: Arc::clone(&self.exited),
+        }))
+    }
+}
+
+/// Models a store-gateway stream that never delivers: it only returns once the query's
+/// cancellation fires, like the real stream reader does.
+struct StalledQuerier {
+    entered: Arc<std::sync::atomic::AtomicUsize>,
+    exited: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl mimir_storage::lazyquery::Querier for StalledQuerier {
+    fn select(
+        &self,
+        ctx: &mimir_storage::lazyquery::Context,
+        _sort_series: bool,
+        _hints: Option<&mimir_storage::lazyquery::SelectHints>,
+        _matchers: &[mimir_tsdb::matcher::LabelMatcher],
+    ) -> Box<dyn mimir_storage::series::SeriesSet> {
+        use std::sync::atomic::Ordering;
+        struct ErrSeriesSet(String);
+        impl mimir_storage::series::SeriesSet for ErrSeriesSet {
+            fn next(&mut self) -> bool {
+                false
+            }
+            fn at(&mut self) -> Option<Arc<dyn mimir_storage::series::Series>> {
+                None
+            }
+            fn err(&self) -> Option<String> {
+                Some(self.0.clone())
+            }
+            fn warnings(&self) -> mimir_storage::series::Annotations {
+                mimir_storage::series::Annotations::new()
+            }
+        }
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        let cancel = mimir_querier::query_context::query_cancellation(&ctx.propagation)
+            .expect("the dispatcher attaches the query cancellation");
+        let started = std::time::Instant::now();
+        while !cancel.is_cancelled() && started.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.exited.fetch_add(1, Ordering::SeqCst);
+        Box::new(ErrSeriesSet(match cancel.cause() {
+            Some(cause) => format!("aborted stream because query was cancelled: {cause}"),
+            None => "stalled stream was never cancelled".to_string(),
+        }))
+    }
+
+    fn label_values(
+        &self,
+        _ctx: &mimir_storage::lazyquery::Context,
+        _name: &str,
+        _hints: Option<&mimir_storage::lazyquery::LabelHints>,
+        _matchers: &[mimir_tsdb::matcher::LabelMatcher],
+    ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
+        Err("unsupported".to_string())
+    }
+
+    fn label_names(
+        &self,
+        _ctx: &mimir_storage::lazyquery::Context,
+        _hints: Option<&mimir_storage::lazyquery::LabelHints>,
+        _matchers: &[mimir_tsdb::matcher::LabelMatcher],
+    ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
+        Err("unsupported".to_string())
+    }
+
+    fn close(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct StalledRun {
+    messages: Vec<QueryResultStreamRequest>,
+    elapsed: Duration,
+    entered: usize,
+    exited: usize,
+}
+
+async fn run_stalled_query(
+    query_timeout: Option<Duration>,
+    cancel_worker_after: Option<Duration>,
+) -> StalledRun {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (engine, planner, _) = test_engine();
+    let req = query_request(
+        &planner,
+        "my_series",
+        QueryTimeRange::new_instant(0),
+        false,
+        true,
+        1,
+        &[&[]],
+    );
+    let entered = Arc::new(AtomicUsize::new(0));
+    let exited = Arc::new(AtomicUsize::new(0));
+    let (_registry, request_metrics, server_metrics) = new_metrics();
+    let stream = Arc::new(MockStream::new(Registry::new()));
+    let mut dispatcher = Dispatcher::new(
+        Some(Arc::new(engine)),
+        Some(Arc::new(StalledQueryable {
+            entered: Arc::clone(&entered),
+            exited: Arc::clone(&exited),
+        })),
+        request_metrics,
+        server_metrics,
+        Arc::new(NoopExtractor),
+        Arc::new(NopLogger),
+    );
+    if let Some(timeout) = query_timeout {
+        dispatcher = dispatcher.with_query_timeout(timeout);
+    }
+    let worker_ctx = tenant_context("tenant-1");
+    if let Some(after) = cancel_worker_after {
+        let worker_ctx = worker_ctx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            worker_ctx.cancel("query cancelled by the frontend");
+        });
+    }
+    let started = std::time::Instant::now();
+    let handler_stream = stream.clone();
+    let handler = tokio::task::spawn_blocking(move || {
+        dispatcher.handle_protobuf(&worker_ctx, Some(&req), None, handler_stream);
+    });
+    tokio::time::timeout(Duration::from_secs(10), handler)
+        .await
+        .expect("the evaluation must unwind instead of wedging")
+        .expect("handler");
+    StalledRun {
+        messages: stream.messages(),
+        elapsed: started.elapsed(),
+        entered: entered.load(Ordering::SeqCst),
+        exited: exited.load(Ordering::SeqCst),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_dispatcher_query_timeout_aborts_a_stalled_storage_stream() {
+    let run = run_stalled_query(Some(Duration::from_millis(150)), None).await;
+    assert_eq!(1, run.entered);
+    assert_eq!(run.entered, run.exited, "a storage stream is still stuck");
+    assert!(run.elapsed >= Duration::from_millis(100), "{:?}", run.elapsed);
+    assert!(run.elapsed < Duration::from_secs(5), "{:?}", run.elapsed);
+    assert_eq!(1, run.messages.len(), "{:#?}", run.messages);
+    let Some(Data::Error(error)) = &run.messages[0].data else {
+        panic!("expected a timeout error, got {:#?}", run.messages);
+    };
+    assert_eq!(QueryErrorType::Timeout as i32, error.r#type, "{error:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_dispatcher_worker_cancellation_aborts_a_stalled_storage_stream() {
+    let run = run_stalled_query(Some(Duration::from_secs(60)), Some(Duration::from_millis(100))).await;
+    assert_eq!(1, run.entered);
+    assert_eq!(run.entered, run.exited, "a storage stream is still stuck");
+    assert!(run.elapsed < Duration::from_secs(5), "{:?}", run.elapsed);
+    assert_eq!(1, run.messages.len(), "{:#?}", run.messages);
+    let Some(Data::Error(error)) = &run.messages[0].data else {
+        panic!("expected a canceled error, got {:#?}", run.messages);
+    };
+    assert_eq!(QueryErrorType::Canceled as i32, error.r#type, "{error:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_dispatcher_zero_query_timeout_disables_the_deadline() {
+    let run = run_stalled_query(Some(Duration::ZERO), Some(Duration::from_millis(300))).await;
+    assert_eq!(run.entered, run.exited);
+    assert!(run.elapsed >= Duration::from_millis(250), "{:?}", run.elapsed);
+    let Some(Data::Error(error)) = &run.messages[0].data else {
+        panic!("expected a canceled error, got {:#?}", run.messages);
+    };
+    assert_eq!(QueryErrorType::Canceled as i32, error.r#type, "{error:?}");
+}

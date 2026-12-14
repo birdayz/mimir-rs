@@ -5,6 +5,7 @@
 //! upstream storage package while data values use mimir-tsdb types.
 
 pub mod annotations;
+mod cancel_scope;
 pub mod durations;
 #[allow(clippy::module_inception)]
 pub mod engine;

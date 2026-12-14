@@ -613,8 +613,8 @@ pub(crate) async fn serve_query_http_with_context(
         }
     };
     let max_body_bytes = httpgrpc_max_response_bytes(&module.config);
-    let response = route_query_request_with_context(module, req, worker_ctx).await;
-    into_httpgrpc_response(response, max_body_bytes).await
+    let response = route_query_request_with_context(module, req, worker_ctx.clone()).await;
+    into_httpgrpc_response(response, max_body_bytes, worker_ctx.as_ref()).await
 }
 
 /// Upper bound for a unary httpgrpc response body: the querier worker's query-frontend client send
@@ -632,8 +632,13 @@ fn httpgrpc_max_response_bytes(cfg: &mimir_config::MimirConfig) -> usize {
 }
 
 /// Buffers `response` into a unary httpgrpc response. A body exceeding `max_body_bytes` becomes an
-/// HTTP 413 and a body that fails mid-stream an HTTP 500, never a 200 with a truncated body.
-async fn into_httpgrpc_response(response: Response, max_body_bytes: usize) -> HttpResponse {
+/// HTTP 413 and a body that fails mid-stream an HTTP 500, never a 200 with a truncated body. A body
+/// that stalls is abandoned with the canceled-query response as soon as `worker_ctx` is cancelled.
+async fn into_httpgrpc_response(
+    response: Response,
+    max_body_bytes: usize,
+    worker_ctx: Option<&WorkerContext>,
+) -> HttpResponse {
     let mut out_headers: Vec<HttpGrpcHeader> = Vec::new();
     for (name, value) in response.headers() {
         if let Ok(value) = value.to_str() {
@@ -657,7 +662,21 @@ async fn into_httpgrpc_response(response: Response, max_body_bytes: usize) -> Ht
     let mut body = response.into_body();
     let mut buf: Vec<u8> = Vec::new();
     loop {
-        match http_body_util::BodyExt::frame(&mut body).await {
+        let frame = match worker_ctx {
+            Some(worker_ctx) => tokio::select! {
+                biased;
+                _ = worker_ctx.canceled() => {
+                    drop(body);
+                    let canceled =
+                        ApiError::new(ErrorType::Canceled, "query was canceled in query execution")
+                            .response();
+                    return Box::pin(into_httpgrpc_response(canceled, max_body_bytes, None)).await;
+                }
+                frame = http_body_util::BodyExt::frame(&mut body) => frame,
+            },
+            None => http_body_util::BodyExt::frame(&mut body).await,
+        };
+        match frame {
             None => break,
             Some(Err(err)) => {
                 return text_response(

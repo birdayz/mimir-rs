@@ -300,6 +300,7 @@ impl SeriesOperator for InstantQuery {
         }
         let mut output_count = 0usize;
         for (idx, metadata) in inner.iter().enumerate() {
+            crate::evaluator::cancellation::check()?;
             let data = self.inner.next_series()?;
             if !data.histograms.is_empty() {
                 self.emit_ignored_histograms_annotation();

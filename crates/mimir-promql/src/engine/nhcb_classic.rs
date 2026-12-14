@@ -211,7 +211,10 @@ impl NhcbToClassicSeriesSet {
         let mut cache = ClassicSeriesCache::default();
         let mut iter = nhcb_series.iterator();
         let labels = nhcb_series.labels();
+        let mut decoded = 0usize;
         loop {
+            super::cancel_scope::check_every(decoded).map_err(|err| err.to_string())?;
+            decoded += 1;
             let kind = iter.next();
             if kind == SampleValueKind::None {
                 break;

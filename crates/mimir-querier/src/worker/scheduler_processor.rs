@@ -166,6 +166,11 @@ impl Default for QueryCompletion {
     }
 }
 
+struct SchedulerStreamFailure {
+    canceled: bool,
+    text: String,
+}
+
 #[async_trait]
 pub trait QuerierLoopClient: Send + Sync {
     async fn send(&self, message: QuerierToScheduler) -> Result<(), BoxError>;
@@ -279,7 +284,8 @@ impl SchedulerProcessor {
         let loop_ctx = exec_ctx.child();
         let mut query_complete = QueryCompletion::new();
         query_complete.complete();
-        let scheduler_stream_error: Arc<Mutex<Option<BoxError>>> = Arc::new(Mutex::new(None));
+        let scheduler_stream_error: Arc<Mutex<Option<SchedulerStreamFailure>>> =
+            Arc::new(Mutex::new(None));
         let have_scheduler_stream_error = Arc::new(AtomicBool::new(false));
         let have_scheduler_stream_error_notify = Arc::new(tokio::sync::Notify::new());
         loop {
@@ -287,19 +293,20 @@ impl SchedulerProcessor {
                 Ok(request) => request,
                 Err(err) => {
                     let canceled = super::util::is_stream_canceled_error(err.as_ref());
-                    *scheduler_stream_error.lock() = Some(err);
+                    *scheduler_stream_error.lock() = Some(SchedulerStreamFailure {
+                        canceled,
+                        text: format_grpc_error(err.as_ref()),
+                    });
                     have_scheduler_stream_error.store(true, Ordering::Release);
                     have_scheduler_stream_error_notify.notify_waiters();
                     if canceled {
                         loop_ctx.cancel("query cancelled");
                     } else {
-                        query_complete.wait().await;
+                        tokio::select! {
+                            _ = query_complete.wait() => {}
+                            _ = exec_ctx.canceled() => loop_ctx.cancel("query cancelled"),
+                        }
                     }
-                    let err = scheduler_stream_error.lock().take().unwrap_or_else(|| {
-                        Box::new(super::stream_writer::StreamError(
-                            "scheduler stream error".to_string(),
-                        ))
-                    });
                     return Err(err);
                 }
             };
@@ -342,7 +349,7 @@ async fn handle_request(
     request: SchedulerToQuerier,
     inflight: Arc<AtomicBool>,
     completion: QueryCompletion,
-    scheduler_stream_error: Arc<Mutex<Option<BoxError>>>,
+    scheduler_stream_error: Arc<Mutex<Option<SchedulerStreamFailure>>>,
     have_scheduler_stream_error: Arc<AtomicBool>,
     have_notify: Arc<tokio::sync::Notify>,
     address: String,
@@ -452,14 +459,10 @@ async fn handle_request(
                 ],
             );
         } else {
-            let stream_error = scheduler_stream_error.lock();
-            let canceled = stream_error
+            let (canceled, stream_error_text) = scheduler_stream_error
+                .lock()
                 .as_ref()
-                .map(|err| super::util::is_stream_canceled_error(err.as_ref()))
-                .unwrap_or(false);
-            let stream_error_text = stream_error
-                .as_ref()
-                .map(|err| format_grpc_error(err.as_ref()))
+                .map(|failure| (failure.canceled, failure.text.clone()))
                 .unwrap_or_default();
             if canceled {
                 log_debug(

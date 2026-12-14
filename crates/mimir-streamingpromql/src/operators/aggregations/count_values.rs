@@ -165,8 +165,10 @@ impl SeriesOperator for CountValues {
         let mut inner = self.inner.series_metadata(matchers, self.tracker.clone())?;
         let mut accumulator: BTreeMap<Vec<u8>, CountValuesSeries> = BTreeMap::new();
         for metadata in &inner {
+            crate::evaluator::cancellation::check()?;
             let data = self.inner.next_series()?;
-            for point in &data.floats {
+            for (idx, point) in data.floats.iter().enumerate() {
+                crate::evaluator::cancellation::check_every(idx)?;
                 let value = Self::format_float_value(point.f);
                 self.increment_count(metadata, point.t, &value, &mut accumulator)?;
             }

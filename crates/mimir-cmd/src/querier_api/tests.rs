@@ -1,8 +1,10 @@
 //! Regression tests for the querier HTTP API against the upstream Go behaviour.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Body;
+use futures::StreamExt as _;
 use axum::extract::Request;
 use axum::http::HeaderMap;
 use mimir_config::{LimitsConfig, MimirConfig, Overrides};
@@ -333,7 +335,7 @@ async fn httpgrpc_stream_error_after_headers_is_a_500_not_an_empty_200() {
     let response = response(200, Some("application/json"), Body::from_stream(futures::stream::iter(chunks)));
     assert_eq!(response.status(), 200);
 
-    let out = into_httpgrpc_response(response, 1024).await;
+    let out = into_httpgrpc_response(response, 1024, None).await;
     let body = String::from_utf8_lossy(&out.body).into_owned();
     assert_eq!(out.code, 500, "{body}");
     assert!(body.contains("series set failed mid-stream"), "{body}");
@@ -342,10 +344,10 @@ async fn httpgrpc_stream_error_after_headers_is_a_500_not_an_empty_200() {
 
 #[tokio::test]
 async fn httpgrpc_response_over_the_size_limit_is_a_413() {
-    let ok = into_httpgrpc_response(response(200, Some("text/plain"), "0123456789"), 10).await;
+    let ok = into_httpgrpc_response(response(200, Some("text/plain"), "0123456789"), 10, None).await;
     assert_eq!((ok.code, ok.body.len()), (200, 10));
 
-    let over = into_httpgrpc_response(response(200, Some("text/plain"), "0123456789!"), 10).await;
+    let over = into_httpgrpc_response(response(200, Some("text/plain"), "0123456789!"), 10, None).await;
     assert_eq!(over.code, 413);
     assert!(String::from_utf8_lossy(&over.body).contains("response larger than the max message size"));
     assert!(over.headers.is_empty(), "{:?}", over.headers);
@@ -375,7 +377,7 @@ async fn configured_httpgrpc_limit_is_honored() {
     assert_eq!(limit, 256 * 1024 * 1024);
 
     let body = vec![b'x'; 140 * 1024 * 1024];
-    let out = into_httpgrpc_response(response(200, Some("text/plain"), body), limit).await;
+    let out = into_httpgrpc_response(response(200, Some("text/plain"), body), limit, None).await;
     assert_eq!((out.code, out.body.len()), (200, 140 * 1024 * 1024));
 }
 
@@ -385,7 +387,7 @@ async fn worker_response_over_the_server_send_limit_is_served_under_the_worker_l
     cfg.server.grpc_server_max_send_msg_size = 8 * 1024 * 1024;
     let limit = httpgrpc_max_response_bytes(&cfg);
     let body = vec![b'x'; 10 * 1024 * 1024];
-    let out = into_httpgrpc_response(response(200, Some("text/plain"), body), limit).await;
+    let out = into_httpgrpc_response(response(200, Some("text/plain"), body), limit, None).await;
     assert_eq!((out.code, out.body.len()), (200, 10 * 1024 * 1024));
 }
 
@@ -2128,4 +2130,41 @@ fn envelope_tail_matches_success_envelope() {
     let mut out = String::from("{\"status\":\"success\",\"data\":[1]");
     json::write_envelope_tail(&mut out, &w, &i);
     assert_eq!(out, json::success_envelope("[1]", &w, &i));
+}
+
+#[tokio::test]
+async fn httpgrpc_response_with_a_stalled_body_returns_promptly_when_the_worker_is_cancelled() {
+    let stalled = futures::stream::once(async {
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"{\"status\":\"succ"))
+    })
+    .chain(futures::stream::pending());
+    let response = response(200, Some("application/json"), Body::from_stream(stalled));
+    let worker_ctx = WorkerContext::background();
+    let canceller = worker_ctx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        canceller.cancel("context canceled");
+    });
+    let started = std::time::Instant::now();
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        into_httpgrpc_response(response, 1024, Some(&worker_ctx)),
+    )
+    .await
+    .expect("a stalled body wedged the worker after cancellation");
+    assert!(started.elapsed() >= Duration::from_millis(80), "{:?}", started.elapsed());
+    assert_eq!(out.code, 499, "{}", String::from_utf8_lossy(&out.body));
+    assert!(String::from_utf8_lossy(&out.body).contains("canceled"));
+}
+
+#[tokio::test]
+async fn httpgrpc_response_body_is_unaffected_by_an_uncancelled_worker_context() {
+    let worker_ctx = WorkerContext::background();
+    let out = into_httpgrpc_response(
+        response(200, Some("text/plain"), "0123456789"),
+        1024,
+        Some(&worker_ctx),
+    )
+    .await;
+    assert_eq!((out.code, out.body.len()), (200, 10));
 }

@@ -402,15 +402,34 @@ impl StoreGatewayStreamReader {
             series_tx,
             error_tx,
         };
-        thread::spawn(move || worker.run());
+        // The worker blocks on async gRPC reads; entering the caller's runtime lets it drive
+        // them on that runtime instead of building one per frame.
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        thread::spawn(move || {
+            let _entered = runtime.as_ref().map(|runtime| runtime.enter());
+            worker.run()
+        });
     }
 
     pub fn estimate_chunk_count(&self) -> usize {
-        self.estimate_rx
-            .lock()
-            .ok()
-            .and_then(|rx| rx.as_ref().and_then(|rx| rx.recv().ok()))
-            .unwrap_or(0) as usize
+        let guard = self.estimate_rx.lock();
+        let Ok(guard) = guard else {
+            return 0;
+        };
+        match guard
+            .as_ref()
+            .map(|rx| recv_with_cancel(rx, &self.ctx))
+        {
+            Some(RecvOutcome::Value(estimate)) => estimate as usize,
+            _ => 0,
+        }
+    }
+
+    fn cancelled_error(&self) -> StreamError {
+        StreamError::canceled(format!(
+            "aborted stream because query was cancelled: {}",
+            self.ctx.cause().unwrap_or_else(|| CANCELLED.to_string())
+        ))
     }
 
     pub fn get_chunks(&self, series_index: u64) -> Result<Vec<AggrChunk>, StreamError> {
@@ -449,11 +468,14 @@ impl StoreGatewayStreamReader {
             )));
         }
         if series_index as usize == self.expected_series_count.saturating_sub(1) {
-            let result = self
-                .error_rx
-                .lock()
-                .ok()
-                .and_then(|rx| rx.as_ref().and_then(|rx| rx.recv().ok()));
+            let result = match self.error_rx.lock() {
+                Ok(rx) => match rx.as_ref().map(|rx| recv_with_cancel(rx, &self.ctx)) {
+                    Some(RecvOutcome::Value(err)) => Some(err),
+                    Some(RecvOutcome::Cancelled) => return Err(self.cancelled_error()),
+                    _ => None,
+                },
+                Err(_) => None,
+            };
             if let Some(err) = result {
                 return Err(StreamError {
                     message: format!("attempted to read series at index {series_index} from store-gateway chunks stream, but the stream has failed: {err}"),
@@ -466,11 +488,14 @@ impl StoreGatewayStreamReader {
 
     fn read_next_batch(&self, series_index: u64) -> Result<(), StreamError> {
         self.free_buffer();
-        let message = self
-            .series_rx
-            .lock()
-            .ok()
-            .and_then(|rx| rx.as_ref().and_then(|rx| rx.recv().ok()));
+        let message = match self.series_rx.lock() {
+            Ok(rx) => match rx.as_ref().map(|rx| recv_with_cancel(rx, &self.ctx)) {
+                Some(RecvOutcome::Value(message)) => Some(message),
+                Some(RecvOutcome::Cancelled) => return Err(self.cancelled_error()),
+                _ => None,
+            },
+            Err(_) => None,
+        };
         let Some(message) = message else {
             let err = self
                 .error_rx
@@ -710,6 +735,29 @@ fn message_type(message: &SeriesResponse) -> &'static str {
         }
         Some(series_response::Result::ResponseHints(_)) => "*storepb.SeriesResponse_Hints",
         None => "<nil>",
+    }
+}
+
+enum RecvOutcome<T> {
+    Value(T),
+    Closed,
+    Cancelled,
+}
+
+const RECV_CANCEL_POLL: Duration = Duration::from_millis(20);
+
+/// Blocks on `rx` but wakes up every tick to notice a cancelled query.
+fn recv_with_cancel<T>(rx: &std::sync::mpsc::Receiver<T>, ctx: &StreamContext) -> RecvOutcome<T> {
+    loop {
+        match rx.recv_timeout(RECV_CANCEL_POLL) {
+            Ok(value) => return RecvOutcome::Value(value),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return RecvOutcome::Closed,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if ctx.is_cancelled() {
+                    return RecvOutcome::Cancelled;
+                }
+            }
+        }
     }
 }
 
