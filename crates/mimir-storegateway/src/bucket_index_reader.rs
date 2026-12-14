@@ -19,7 +19,7 @@ use mimir_tsdb::labels::{Label, Labels};
 use mimir_tsdb::matcher::{LabelMatcher, MatchType};
 use mimir_tsdb::postings::{ListPostings, PostingsSource};
 
-use crate::bucket::{check_canceled, BucketBlock, CancelFn};
+use crate::bucket::{check_canceled, BucketBlock, CancelFn, ExpandedPostingsPromise};
 use crate::bucket_index_postings::{
     all_postings_key, to_raw_posting_group, PostingGroup, PostingsSelectionStrategy,
     RawPostingGroup,
@@ -84,6 +84,28 @@ fn run_parts<I: Sync, T: Send>(
     let mut collected = results.into_inner();
     collected.sort_by_key(|(i, _)| *i);
     collected.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Removes the leader's promise from the block and wakes waiters even if the leader unwinds.
+struct PromiseLeaderGuard<'a> {
+    block: &'a BucketBlock,
+    key: &'a str,
+    entry: &'a Arc<ExpandedPostingsPromise>,
+}
+
+impl Drop for PromiseLeaderGuard<'_> {
+    fn drop(&mut self) {
+        let mut promises = self.block.expanded_postings_promises.lock();
+        if promises
+            .get(self.key)
+            .is_some_and(|e| Arc::ptr_eq(e, self.entry))
+        {
+            promises.remove(self.key);
+        }
+        drop(promises);
+        self.entry
+            .complete(Err("expanded postings promise abandoned".to_string()));
+    }
 }
 
 /// Closes the wrapped symbols reader when dropped.
@@ -537,6 +559,7 @@ impl BucketIndexReader {
 
         let groups = self.to_posting_groups(matchers)?;
         if groups.is_empty() {
+            self.cache_expanded_postings(&key, &[], &[]);
             return Ok((Vec::new(), Vec::new()));
         }
         let (selected, omitted) = self.postings_strategy.select_postings(&mut groups.clone());
@@ -572,38 +595,46 @@ impl BucketIndexReader {
         let key = matcher_cache_key(matchers);
         loop {
             check_canceled(is_canceled)?;
-            let entry = self
-                .block
-                .expanded_postings_promises
-                .lock()
-                .entry(key.clone())
-                .or_insert_with(|| Arc::new(std::sync::OnceLock::new()))
-                .clone();
-            let mut leader = false;
-            let (refs, pending, _cached, err) = entry.get_or_init(|| {
-                leader = true;
-                match self.expanded_postings_with_pending_cancelable(matchers, is_canceled) {
-                    Ok((refs, pending)) => (refs, pending, false, None),
-                    Err(err) => (Vec::new(), Vec::new(), false, Some(err)),
-                }
-            });
-            if leader || err.is_some() {
+            let (entry, leader) = {
                 let mut promises = self.block.expanded_postings_promises.lock();
-                if promises.get(&key).is_some_and(|e| Arc::ptr_eq(e, &entry)) {
-                    promises.remove(&key);
+                match promises.get(&key) {
+                    Some(existing) => (existing.clone(), false),
+                    None => {
+                        let created = Arc::new(ExpandedPostingsPromise::default());
+                        promises.insert(key.clone(), created.clone());
+                        (created, true)
+                    }
                 }
+            };
+            if leader {
+                let release = PromiseLeaderGuard {
+                    block: &self.block,
+                    key: &key,
+                    entry: &entry,
+                };
+                let result = self.expanded_postings_with_pending_cancelable(matchers, is_canceled);
+                {
+                    let mut promises = self.block.expanded_postings_promises.lock();
+                    if promises
+                        .get(&key)
+                        .is_some_and(|e| Arc::ptr_eq(e, &entry))
+                    {
+                        promises.remove(&key);
+                    }
+                }
+                entry.complete(result.clone());
+                drop(release);
+                return result;
             }
-            return match err {
-                None => Ok((refs.clone(), pending.clone())),
+            return match entry.wait(is_canceled) {
                 // The leader's own request was canceled; this caller's was not, so retry.
-                Some(err)
-                    if !leader
-                        && err.contains(crate::bucket_stores::ERR_CONTEXT_CANCELED)
+                Err(err)
+                    if err.contains(crate::bucket_stores::ERR_CONTEXT_CANCELED)
                         && !is_canceled() =>
                 {
                     continue;
                 }
-                Some(err) => Err(err.clone()),
+                other => other,
             };
         }
     }
@@ -1185,6 +1216,29 @@ impl BucketIndexReader {
         )
         .map_err(|e| e.to_string())?;
         Ok(offsets.into_iter().map(|o| o.label_value).collect())
+    }
+
+    /// Go: `indexHeaderReader.LabelValuesOffsets(ctx, name, prefix, nil)`.
+    pub fn label_values_postings_offsets(
+        &self,
+        label_name: &str,
+        prefix: &str,
+    ) -> Result<Vec<PostingListOffset>, String> {
+        Self::block_on(
+            self.block
+                .index_header_reader
+                .label_values_offsets(label_name, prefix, None),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// Go: `indexHeaderReader.PostingsOffset`; `None` when the value is not in the block.
+    pub fn exact_postings_offset(&self, name: &str, value: &str) -> Result<Option<Range>, String> {
+        match self.postings_offset(name, value) {
+            Ok(off) => Ok(Some(off)),
+            Err(err) if err == "not found" => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     pub fn series_labels(&self, id: SeriesRef) -> Result<Labels, String> {

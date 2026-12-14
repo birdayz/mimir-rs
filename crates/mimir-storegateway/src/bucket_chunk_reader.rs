@@ -10,7 +10,7 @@ use mimir_proto::storepb::chunk::Encoding as ProtoEncoding;
 use mimir_proto::storepb::{AggrChunk, Chunk};
 use ulid::Ulid;
 
-use crate::bucket::BucketReader;
+use crate::bucket::{check_canceled, BucketReader, CancelFn};
 use crate::stats::{QueryStats, SafeQueryStats};
 
 /// Go: maxChunkDataLen.
@@ -107,6 +107,16 @@ impl BucketChunkReader {
         result: &mut [SeriesChunks],
         stats: &SafeQueryStats,
     ) -> Result<(), String> {
+        self.load_with_cancel(result, stats, &|| false)
+    }
+
+    pub fn load_with_cancel(
+        &mut self,
+        result: &mut [SeriesChunks],
+        stats: &SafeQueryStats,
+        is_canceled: &CancelFn,
+    ) -> Result<(), String> {
+        check_canceled(is_canceled)?;
         let mut local = QueryStats::default();
         let mut to_load = std::mem::take(&mut self.to_load);
         for (seq, loads) in to_load.iter_mut().enumerate() {
@@ -125,6 +135,7 @@ impl BucketChunkReader {
                 }),
             };
             for part in parts {
+                check_canceled(is_canceled)?;
                 self.load_chunks(
                     seq,
                     &part,
@@ -132,6 +143,7 @@ impl BucketChunkReader {
                     result,
                     &mut local,
                 )?;
+                check_canceled(is_canceled)?;
             }
         }
         self.to_load = to_load;

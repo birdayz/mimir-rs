@@ -1385,7 +1385,6 @@ impl Cache for MemcachedClient {
                     ],
                 );
             }
-            return HashMap::new();
         }
         hits
     }

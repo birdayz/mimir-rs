@@ -216,3 +216,41 @@ async fn test_memcached_client_get_multi_with_error() {
     assert!(err.unwrap().is_memcache(&backend_err));
     assert_eq!(2, res.len());
 }
+
+// Upstream: github.com/grafana/dskit/cache/memcached_client.go::GetMulti returns the hits of the
+// successful batches even when another batch failed.
+#[tokio::test]
+async fn test_memcached_client_get_multi_keeps_hits_of_successful_batches() {
+    let backend_err = MemcacheError::Other("connection failed".to_string());
+    let backend = Arc::new(SelectiveErrorBackend {
+        inner: MockBackend::new(),
+        fail_on_calls: HashMap::from([(2, backend_err)]),
+        call_count: parking_lot::Mutex::new(0),
+    });
+    let mut cfg = test_config();
+    cfg.max_get_multi_batch_size = 1;
+    let client = MemcachedClient::new_client(
+        None,
+        backend.clone(),
+        mock_selector(),
+        cfg,
+        None,
+        "test",
+        None,
+    )
+    .unwrap();
+    for (key, value) in [("foo", "bar"), ("baz", "qux"), ("abc", "def")] {
+        backend.inner.values.lock().insert(
+            key.to_string(),
+            Item {
+                key: key.to_string(),
+                value: value.as_bytes().to_vec(),
+                ..Item::default()
+            },
+        );
+    }
+    let hits = client
+        .get_multi(&ctx(), &strings(&["foo", "baz", "abc"]), &[])
+        .await;
+    assert_eq!(2, hits.len());
+}

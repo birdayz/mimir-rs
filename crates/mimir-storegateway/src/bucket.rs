@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mimir_proto::storepb::{AggrChunk, Chunk};
+use mimir_storage::indexheader::index::PostingListOffset;
 use mimir_storage::indexheader::{Reader as IndexHeaderReaderTrait, ReaderPool};
 use mimir_storage::shipper::BlockMeta;
 use mimir_storage::sharding::remove_shard_from_matchers;
@@ -40,6 +41,18 @@ pub const TARGET_QUERY_STREAM_BATCH_MESSAGE_SIZE: usize = 1024 * 1024;
 /// Go `fallbackStreamingBatchSize`.
 pub const FALLBACK_STREAMING_BATCH_SIZE: usize = 256;
 
+macro_rules! send_timed {
+    ($stats:expr, $send:ident, $message:expr) => {{
+        let encode_start = std::time::Instant::now();
+        let message = $message;
+        $stats.streaming_series_encode_response_duration += encode_start.elapsed();
+        let send_start = std::time::Instant::now();
+        let result = $send(message);
+        $stats.streaming_series_send_response_duration += send_start.elapsed();
+        result
+    }};
+}
+
 struct MergedSeries {
     labels: Labels,
     parts: Vec<(Arc<BucketBlock>, Vec<crate::series_refs::seriesChunkRef>)>,
@@ -67,6 +80,7 @@ fn reserve_batch(
 fn load_chunks_batched(
     set: &[MergedSeries],
     request_stats: &Arc<crate::stats::SafeQueryStats>,
+    is_canceled: &CancelFn,
 ) -> Result<Vec<Vec<AggrChunk>>, String> {
     struct BlockLoad {
         out: Vec<crate::bucket_chunk_reader::SeriesChunks>,
@@ -102,7 +116,8 @@ fn load_chunks_batched(
 
     let mut per_series: Vec<Vec<(usize, Vec<AggrChunk>)>> = vec![Vec::new(); set.len()];
     for load in loads.values_mut() {
-        load.reader.load(&mut load.out, request_stats)?;
+        check_canceled(is_canceled)?;
+        load.reader.load_with_cancel(&mut load.out, request_stats, is_canceled)?;
         for ((series_idx, part_idx), sc) in load.slots.iter().zip(std::mem::take(&mut load.out)) {
             per_series[*series_idx].push((*part_idx, sc.chunks));
         }
@@ -470,6 +485,39 @@ pub(crate) fn check_canceled(is_canceled: &CancelFn) -> Result<(), String> {
     }
 }
 
+pub type ExpandedPostingsResult = Result<(Vec<u64>, Vec<LabelMatcher>), String>;
+
+/// Go `expandedPostingsPromise`: the first caller computes, concurrent callers wait for the
+/// result but stop waiting as soon as their own request is canceled.
+#[derive(Default)]
+pub struct ExpandedPostingsPromise {
+    state: parking_lot::Mutex<Option<ExpandedPostingsResult>>,
+    done: parking_lot::Condvar,
+}
+
+impl ExpandedPostingsPromise {
+    const WAIT_SLICE: std::time::Duration = std::time::Duration::from_millis(25);
+
+    pub fn complete(&self, result: ExpandedPostingsResult) {
+        let mut state = self.state.lock();
+        if state.is_none() {
+            *state = Some(result);
+        }
+        self.done.notify_all();
+    }
+
+    pub fn wait(&self, is_canceled: &CancelFn) -> ExpandedPostingsResult {
+        let mut state = self.state.lock();
+        loop {
+            if let Some(result) = state.as_ref() {
+                return result.clone();
+            }
+            check_canceled(is_canceled)?;
+            self.done.wait_for(&mut state, Self::WAIT_SLICE);
+        }
+    }
+}
+
 pub struct BucketBlock {
     pub user_id: String,
     pub meta: BlockMeta,
@@ -492,12 +540,7 @@ pub struct BucketBlock {
     pub close_state: Arc<(parking_lot::Mutex<BlockCloseState>, parking_lot::Condvar)>,
     pub queried: Arc<AtomicBool>,
     pub expanded_postings_promises: Arc<
-        parking_lot::Mutex<
-            HashMap<
-                String,
-                Arc<std::sync::OnceLock<(Vec<u64>, Vec<LabelMatcher>, bool, Option<String>)>>,
-            >,
-        >,
+        parking_lot::Mutex<HashMap<String, Arc<ExpandedPostingsPromise>>>,
     >,
 }
 
@@ -1116,7 +1159,7 @@ impl BucketStore {
                 .entry(crate::stats::new_block_queried_meta(
                     block.meta.thanos.source.clone(),
                     block.meta.compaction.level,
-                    block.meta.out_of_order,
+                    block.meta.is_out_of_order(),
                 ))
                 .or_insert(0) += 1;
             let mut block_names = block_label_names_with_matchers(
@@ -1266,17 +1309,29 @@ impl BucketStore {
                 .entry(crate::stats::new_block_queried_meta(
                     block.meta.thanos.source.clone(),
                     block.meta.compaction.level,
-                    block.meta.out_of_order,
+                    block.meta.is_out_of_order(),
                 ))
                 .or_insert(0) += 1;
         }
         stats.blocks_queried = blocks.len();
-        send(new_hints_series_response(hints))?;
+        send_timed!(stats, send, new_hints_series_response(hints))?;
 
         // Labels phase. Go merges the per-block iterators, applies the request limit and
         // then charges the series and chunks limiters once per merged batch, so a series
         // present in multiple blocks is returned once and charged once.
+        for block in blocks {
+            check_canceled(is_canceled)?;
+            if block.has_index_header {
+                let load_start = std::time::Instant::now();
+                let _ = block
+                    .index_reader_with_stats(self.postings_strategy.clone(), Arc::clone(request_stats))
+                    .index_version();
+                stats.streaming_series_index_header_load_duration += load_start.elapsed();
+            }
+        }
+
         let expand_start = std::time::Instant::now();
+        let batch_load_before = stats.streaming_series_batch_load_duration;
         let mut merged: BTreeMap<Labels, Vec<(Arc<BucketBlock>, Vec<crate::series_refs::seriesChunkRef>)>> =
             BTreeMap::new();
         for block in blocks {
@@ -1291,12 +1346,14 @@ impl BucketStore {
                 .map_err(|err| format!("fetch series for block {}: {err}", block.meta.ulid))?;
             for batch in postings.chunks(self.max_series_per_batch.max(1)) {
                 check_canceled(is_canceled)?;
+                let load_start = std::time::Instant::now();
                 let entries = index
                     .preload_series_entries_with_cancel(batch, is_canceled)
                     .map_err(|err| format!("fetch series for block {}: {err}", block.meta.ulid))?;
                 let decoded = index
                     .series_batch_from_entries(batch, &entries)
                     .map_err(|err| format!("fetch series for block {}: {err}", block.meta.ulid))?;
+                stats.streaming_series_batch_load_duration += load_start.elapsed();
                 for (id, (labels, chunk_metas)) in batch.iter().copied().zip(decoded) {
                 if !labels.matches(matchers)
                     || !pending.iter().all(|m| labels.matches(std::slice::from_ref(m)))
@@ -1325,7 +1382,9 @@ impl BucketStore {
                 }
             }
         }
-        stats.streaming_series_expand_postings_duration += expand_start.elapsed();
+        stats.streaming_series_expand_postings_duration += expand_start
+            .elapsed()
+            .saturating_sub(stats.streaming_series_batch_load_duration - batch_load_before);
 
         let limit = if req.limit > 0 {
             req.limit as usize
@@ -1378,22 +1437,34 @@ impl BucketStore {
                         .collect(),
                 });
                 if series_batch.len() == batch_size {
-                    send(new_streaming_series_response(StreamingSeriesBatch {
-                        series: std::mem::take(&mut series_batch),
-                        is_end_of_series_stream: false,
-                    }))?;
+                    send_timed!(
+                        stats,
+                        send,
+                        new_streaming_series_response(StreamingSeriesBatch {
+                            series: std::mem::take(&mut series_batch),
+                            is_end_of_series_stream: false,
+                        })
+                    )?;
                 }
             }
         }
         // Go sends stats before the end-of-series-stream message, which carries the remainder.
         let index_stats = request_stats.export();
-        send(new_stats_response(
-            index_stats.postings_touched_size_sum + index_stats.series_processed_size_sum,
-        ))?;
-        send(new_streaming_series_response(StreamingSeriesBatch {
-            series: series_batch,
-            is_end_of_series_stream: true,
-        }))?;
+        send_timed!(
+            stats,
+            send,
+            new_stats_response(
+                index_stats.postings_touched_size_sum + index_stats.series_processed_size_sum,
+            )
+        )?;
+        send_timed!(
+            stats,
+            send,
+            new_streaming_series_response(StreamingSeriesBatch {
+                series: series_batch,
+                is_end_of_series_stream: true,
+            })
+        )?;
 
         let total_series = merged_series.len();
         if total_series == 0 || req.skip_chunks {
@@ -1416,14 +1487,18 @@ impl BucketStore {
         for set in merged_series.chunks(series_per_batch) {
             check_canceled(is_canceled)?;
             reserve_batch(set, &series_limiter, &chunks_limiter)?;
-            let loaded = load_chunks_batched(set, request_stats)?;
+            let load_start = std::time::Instant::now();
+            let loaded = load_chunks_batched(set, request_stats, is_canceled);
+            stats.streaming_series_batch_load_duration += load_start.elapsed();
+            stats.streaming_series_batch_count += 1;
+            let loaded = loaded?;
             if loaded.is_empty() {
                 continue;
             }
             if !sent_estimate {
                 let chunks_in_batch: usize = loaded.iter().map(Vec::len).sum();
                 let estimate = (total_series * chunks_in_batch / loaded.len()) as u64;
-                send(new_streaming_chunks_estimate(estimate))?;
+                send_timed!(stats, send, new_streaming_chunks_estimate(estimate))?;
                 sent_estimate = true;
             }
             for chunks in loaded {
@@ -1442,25 +1517,29 @@ impl BucketStore {
                 if batch_size_bytes > self.streaming_chunks_batch_max_bytes
                     || chunks_batch.len() >= batch_size
                 {
-                    send(new_streaming_chunks_response(
-                        mimir_proto::storepb::StreamingChunksBatch {
+                    send_timed!(
+                        stats,
+                        send,
+                        new_streaming_chunks_response(mimir_proto::storepb::StreamingChunksBatch {
                             series: std::mem::take(&mut chunks_batch),
-                        },
-                    ))?;
+                        })
+                    )?;
                     batch_size_bytes = 0;
                 }
             }
             if !chunks_batch.is_empty() {
-                send(new_streaming_chunks_response(
-                    mimir_proto::storepb::StreamingChunksBatch {
+                send_timed!(
+                    stats,
+                    send,
+                    new_streaming_chunks_response(mimir_proto::storepb::StreamingChunksBatch {
                         series: std::mem::take(&mut chunks_batch),
-                    },
-                ))?;
+                    })
+                )?;
                 batch_size_bytes = 0;
             }
         }
         if !sent_estimate {
-            send(new_streaming_chunks_estimate(0))?;
+            send_timed!(stats, send, new_streaming_chunks_estimate(0))?;
         }
         stats.merged_series_count += series_count;
         stats.merged_chunks_count += chunks_count;
@@ -1568,7 +1647,7 @@ impl BucketStore {
                 .entry(crate::stats::new_block_queried_meta(
                     block.meta.thanos.source.clone(),
                     block.meta.compaction.level,
-                    block.meta.out_of_order,
+                    block.meta.is_out_of_order(),
                 ))
                 .or_insert(0) += 1;
             let mut block_values = block_label_values(
@@ -1631,35 +1710,30 @@ fn block_label_names_with_matchers(
 
     let (postings, pending) = index.expanded_postings_with_pending(matchers)?;
     let mut names = std::collections::BTreeSet::new();
-    let batch_size = series_per_batch.max(1);
-    let mut batch_count = 0usize;
-    for id in postings {
-        let (labels, chunks) = index.series(id)?;
-        // Go's noChunkRefs strategy skips series with no chunks at all.
-        if chunks.is_empty()
-            || !labels.matches(matchers)
-            || !pending
+    for_each_series_batch_without_chunks(
+        block,
+        &index,
+        &postings,
+        series_per_batch,
+        &pending,
+        &mut |batch| {
+            let matched = batch
                 .iter()
-                .all(|matcher| labels.matches(std::slice::from_ref(matcher)))
-        {
-            continue;
-        }
-        batch_count += 1;
-        if batch_count >= batch_size {
-            series_limiter
-                .reserve(batch_count as u64)
-                .map_err(|err| err.to_string())?;
-            batch_count = 0;
-        }
-        for (name, _) in labels.iter() {
-            names.insert(name.to_string());
-        }
-    }
-    if batch_count > 0 {
-        series_limiter
-            .reserve(batch_count as u64)
-            .map_err(|err| err.to_string())?;
-    }
+                .filter(|labels| labels.matches(matchers))
+                .collect::<Vec<_>>();
+            if !matched.is_empty() {
+                series_limiter
+                    .reserve(matched.len() as u64)
+                    .map_err(|err| err.to_string())?;
+            }
+            for labels in matched {
+                for (name, _) in labels.iter() {
+                    names.insert(name.to_string());
+                }
+            }
+            Ok(())
+        },
+    )?;
     let names: Vec<String> = names.into_iter().collect();
     store_cached_label_names(block, matchers, &names);
     Ok(names)
@@ -1743,39 +1817,263 @@ pub fn block_label_values(
     label_name: &str,
     matchers: &[LabelMatcher],
 ) -> Result<Vec<String>, String> {
-    let _ = max_series_per_batch;
     if let Some(values) = fetch_cached_label_values(block, label_name, matchers) {
         return Ok(values);
     }
-    let index = block.index_reader(strategy.clone());
     if matchers.is_empty() {
+        let index = block.index_reader(strategy.clone());
         let values = index.label_values(label_name)?;
         store_cached_label_values(block, label_name, matchers, &values);
         return Ok(values);
     }
 
-    let (postings, pending) = index.expanded_postings_with_pending(matchers)?;
-    let mut values = std::collections::BTreeSet::new();
-    for id in postings {
-        let (labels, chunks) = index.series(id)?;
-        // Go's noChunkRefs strategy skips series with no chunks at all.
-        if chunks.is_empty()
-            || !labels.matches(matchers)
-            || !pending
-                .iter()
-                .all(|matcher| labels.matches(std::slice::from_ref(matcher)))
-        {
-            continue;
-        }
-        let value = labels.get(label_name);
-        if !value.is_empty() {
-            values.insert(value.to_string());
-        }
+    let mut all_values: Vec<PostingListOffset> = Vec::new();
+    let mut strategy = strategy.clone();
+    if block.has_index_header {
+        let probe = block.index_reader(strategy.clone());
+        let (match_str, is_exact) = exact_match_or_prefix_for_label_name(label_name, matchers);
+        all_values = if is_exact {
+            match probe.exact_postings_offset(label_name, &match_str)? {
+                Some(off) => vec![PostingListOffset {
+                    label_value: match_str,
+                    off,
+                }],
+                None => {
+                    store_cached_label_values(block, label_name, matchers, &[]);
+                    return Ok(Vec::new());
+                }
+            }
+        } else {
+            probe.label_values_postings_offsets(label_name, &match_str)?
+        };
+        drop(probe);
+        strategy = Arc::new(LabelValuesStrategy {
+            matchers_strategy: strategy,
+            all_label_values: all_values.clone(),
+        });
     }
-    let values: Vec<String> = values.into_iter().collect();
+
+    let index = block.index_reader(strategy.clone());
+    let (postings, pending) = index.expanded_postings_promise(matchers, &index.stats)?;
+    let prefer_series = !block.has_index_header
+        || !pending.is_empty()
+        || (postings.len() as i64) * crate::bucket_index_postings::ESTIMATED_SERIES_P99_SIZE
+            < crate::bucket_index_postings::postings_lists_total_size(&all_values);
+
+    let values: Vec<String> = if prefer_series {
+        let mut values = std::collections::BTreeSet::new();
+        for_each_series_batch_without_chunks(
+            block,
+            &index,
+            &postings,
+            max_series_per_batch,
+            &pending,
+            &mut |batch| {
+                for labels in batch {
+                    if !labels.matches(matchers) {
+                        continue;
+                    }
+                    let value = labels.get(label_name);
+                    if !value.is_empty() {
+                        values.insert(value.to_string());
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        values.into_iter().collect()
+    } else {
+        let keys_offsets: Vec<crate::bucket_index_reader::LabelPostingOffset> = all_values
+            .iter()
+            .map(|v| {
+                crate::bucket_index_reader::LabelPostingOffset::new(
+                    Label::new(label_name, v.label_value.clone()),
+                    v.off,
+                )
+            })
+            .collect();
+        let fetched = index.fetch_postings_index_v2(&keys_offsets, &index.stats)?;
+        let wanted: std::collections::HashSet<u64> = postings.iter().copied().collect();
+        all_values
+            .iter()
+            .zip(fetched)
+            .filter(|(_, refs)| refs.iter().any(|r| wanted.contains(r)))
+            .map(|(v, _)| v.label_value.clone())
+            .collect()
+    };
     store_cached_label_values(block, label_name, matchers, &values);
     Ok(values)
 }
+
+/// Go: exactMatchOrPrefixForLabelName.
+fn exact_match_or_prefix_for_label_name(
+    label_name: &str,
+    matchers: &[LabelMatcher],
+) -> (String, bool) {
+    use mimir_tsdb::matcher::MatchType;
+    let mut match_string = String::new();
+    for m in matchers {
+        if m.name != label_name {
+            continue;
+        }
+        match m.match_type {
+            MatchType::Equal if !m.value.is_empty() => return (m.value.clone(), true),
+            MatchType::RegexMatch => {
+                let prefix = m.prefix();
+                if prefix.len() > match_string.len() {
+                    match_string = prefix.to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+    (match_string, false)
+}
+
+/// Go: labelValuesPostingsStrategy.
+struct LabelValuesStrategy {
+    matchers_strategy: Arc<dyn PostingsSelectionStrategy>,
+    all_label_values: Vec<PostingListOffset>,
+}
+
+impl PostingsSelectionStrategy for LabelValuesStrategy {
+    fn name(&self) -> String {
+        format!("lv-{}", self.matchers_strategy.name())
+    }
+
+    fn select_postings(
+        &self,
+        matchers_groups: &mut [PostingGroup],
+    ) -> (Vec<PostingGroup>, Vec<PostingGroup>) {
+        use crate::bucket_index_postings::{
+            num_series_in_smallest_intersecting_posting_group, posting_groups_total_size,
+            postings_lists_total_size, ESTIMATED_SERIES_P99_SIZE,
+        };
+        let (partial, omitted) = self.matchers_strategy.select_postings(matchers_groups);
+        let max_possible_series_size =
+            num_series_in_smallest_intersecting_posting_group(&partial) * ESTIMATED_SERIES_P99_SIZE;
+        let complete_matchers_size = posting_groups_total_size(matchers_groups);
+        let complete_plus_label_values =
+            complete_matchers_size + postings_lists_total_size(&self.all_label_values);
+        let complete_plus_series = complete_matchers_size + max_possible_series_size;
+        let partial_plus_series = posting_groups_total_size(&partial) + max_possible_series_size;
+        if complete_plus_series.min(complete_plus_label_values) < partial_plus_series {
+            return (matchers_groups.to_vec(), Vec::new());
+        }
+        (partial, omitted)
+    }
+}
+
+/// Go: loadingSeriesChunkRefsSetIterator with the `noChunkRefs` strategy over the entire block,
+/// including the series-for-postings cache. Series without any chunk are skipped.
+fn for_each_series_batch_without_chunks(
+    block: &BucketBlock,
+    index: &crate::bucket_index_reader::BucketIndexReader,
+    postings: &[u64],
+    series_per_batch: usize,
+    pending: &[LabelMatcher],
+    on_batch: &mut dyn FnMut(&[Labels]) -> Result<(), String>,
+) -> Result<(), String> {
+    for batch in postings.chunks(series_per_batch.max(1)) {
+        let key = mimir_storage::tsdb_blocks::indexcache::CanonicalPostingsKey(batch);
+        let mut postings_iter = mimir_tsdb::postings::ListPostings::new(batch.to_vec());
+        let encoded =
+            crate::postings_codec::diff_varint_snappy_encode(&mut postings_iter, batch.len())
+                .map_err(|err| format!("encode postings for series cache key: {err}"))?;
+        let mut series = fetch_cached_series_for_postings(block, &key, &encoded);
+        if series.is_none() {
+            let entries = index.preload_series_entries_with_cancel(batch, &|| false)?;
+            let decoded = index.series_batch_from_entries(batch, &entries)?;
+            let loaded: Vec<Labels> = decoded
+                .into_iter()
+                .filter(|(_, chunks)| !chunks.is_empty())
+                .map(|(labels, _)| labels)
+                .collect();
+            store_cached_series_for_postings(block, &key, &encoded, &loaded);
+            series = Some(loaded);
+        }
+        let series: Vec<Labels> = series
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|labels| pending.iter().all(|m| labels.matches(std::slice::from_ref(m))))
+            .collect();
+        if series.is_empty() {
+            continue;
+        }
+        on_batch(&series)?;
+    }
+    Ok(())
+}
+
+/// Go: fetchCachedSeriesForPostings.
+fn fetch_cached_series_for_postings(
+    block: &BucketBlock,
+    key: &str,
+    encoded_postings: &[u8],
+) -> Option<Vec<Labels>> {
+    let (data, ok) = block.index_cache.FetchSeriesForPostings(
+        &(),
+        &block.user_id,
+        block.meta.ulid,
+        None,
+        key.to_string(),
+    );
+    let data = data.filter(|_| ok)?;
+    let raw = snap::raw::Decoder::new().decompress_vec(&data).ok()?;
+    let entry = <mimir_proto::storepb::CachedSeries as prost::Message>::decode(raw.as_slice()).ok()?;
+    if entry.diff_encoded_postings != encoded_postings {
+        return None;
+    }
+    entry
+        .series
+        .into_iter()
+        .map(|metric| {
+            metric
+                .labels
+                .into_iter()
+                .map(|pair| {
+                    Some(Label::new(
+                        String::from_utf8(pair.name.to_vec()).ok()?,
+                        String::from_utf8(pair.value.to_vec()).ok()?,
+                    ))
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(Labels::from_labels)
+        })
+        .collect()
+}
+
+/// Go: storeCachedSeriesForPostings.
+fn store_cached_series_for_postings(
+    block: &BucketBlock,
+    key: &str,
+    encoded_postings: &[u8],
+    series: &[Labels],
+) {
+    let entry = mimir_proto::storepb::CachedSeries {
+        series: series
+            .iter()
+            .map(|labels| mimir_proto::cortexpb::Metric {
+                labels: labels
+                    .iter()
+                    .map(|(name, value)| mimir_proto::cortexpb::LabelPair::from_strs(name, value))
+                    .collect(),
+            })
+            .collect(),
+        diff_encoded_postings: encoded_postings.to_vec(),
+    };
+    let raw = prost::Message::encode_to_vec(&entry);
+    if let Ok(data) = snap::raw::Encoder::new().compress_vec(&raw) {
+        block.index_cache.StoreSeriesForPostings(
+            &block.user_id,
+            block.meta.ulid,
+            None,
+            key.to_string(),
+            data,
+        );
+    }
+}
+
 struct GateDone<'a>(&'a Arc<dyn crate::bucket_stores::Gate>);
 
 impl Drop for GateDone<'_> {
