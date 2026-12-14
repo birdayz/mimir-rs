@@ -205,7 +205,6 @@ impl Distributor {
         self.cfg.ingest_storage_enabled
             && !self.cfg.ingest_storage_send_to_ingesters
             && !self.cfg.compartments_enabled
-            && self.ha_dedupe.is_none()
             && self.reactive_limiter.is_none()
             && self.usage_tracker.is_none()
             && self
@@ -259,6 +258,13 @@ impl Distributor {
             .as_ref()
             .and_then(|m| m.sample_tracker(user_id))
             .is_some()
+        {
+            return Fallback;
+        }
+        if self
+            .ha_dedupe
+            .as_ref()
+            .is_some_and(|dedupe| dedupe.accept_ha_samples(user_id))
         {
             return Fallback;
         }

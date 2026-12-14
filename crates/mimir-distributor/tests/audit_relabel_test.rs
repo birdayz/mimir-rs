@@ -1,7 +1,5 @@
 use mimir_config::MetricRelabelConfig;
-use mimir_distributor::distributor_middleware::{
-    apply_relabel_configs, apply_relabel_configs_with_scheme,
-};
+use mimir_distributor::distributor_middleware::apply_relabel_configs;
 use mimir_proto::cortexpb::LabelPair;
 
 fn lbls(pairs: &[(&str, &str)]) -> Vec<LabelPair> {
@@ -16,7 +14,7 @@ fn cfg(action: &str) -> MetricRelabelConfig {
 }
 
 fn run(pairs: &[(&str, &str)], c: MetricRelabelConfig) -> Option<Vec<(String, String)>> {
-    apply_relabel_configs(&lbls(pairs), "t1", &[c]).map(|v| {
+    apply_relabel_configs(&lbls(pairs), "t1", &[c], false).map(|v| {
         v.into_iter()
             .map(|l| {
                 (
@@ -70,9 +68,18 @@ fn replace_invalid_target_is_skipped() {
         ..cfg("replace")
     };
     assert_eq!(run(&[("a", "bad-name")], c.clone()), kv(&[("a", "bad-name")]));
-    let out =
-        apply_relabel_configs_with_scheme(&lbls(&[("a", "bad-name")]), "t1", &[c], true).unwrap();
-    assert_eq!(out.len(), 2);
+    let out = apply_relabel_configs(&lbls(&[("a", "bad-name")]), "t1", &[c], true).unwrap();
+    let names: Vec<_> = out
+        .iter()
+        .map(|l| (l.name.to_vec(), l.value.to_vec()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            (b"a".to_vec(), b"bad-name".to_vec()),
+            (b"bad-name".to_vec(), b"x".to_vec())
+        ]
+    );
 }
 
 #[test]
@@ -233,9 +240,179 @@ fn non_utf8_labels_survive() {
         replacement: Some("$1".into()),
         ..cfg("replace")
     };
-    let out = apply_relabel_configs(&input, "t1", &[c]).unwrap();
+    let out = apply_relabel_configs(&input, "t1", &[c], false).unwrap();
     assert_eq!(out.len(), 3);
     assert!(out
         .iter()
         .any(|l| &l.name[..] == b"bad\xff" && &l.value[..] == b"v\xfe"));
+}
+
+fn raw(name: &'static [u8], value: &'static [u8]) -> LabelPair {
+    LabelPair {
+        name: bytes::Bytes::from_static(name),
+        value: bytes::Bytes::from_static(value),
+    }
+}
+
+fn run_raw(input: Vec<LabelPair>, c: MetricRelabelConfig) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    apply_relabel_configs(&input, "t1", &[c], false)
+        .map(|v| v.into_iter().map(|l| (l.name.to_vec(), l.value.to_vec())).collect())
+}
+
+#[test]
+fn perl_classes_are_ascii_only_like_go() {
+    let drop_digits = MetricRelabelConfig {
+        source_labels: srcs(&["a"]),
+        regex: Some("\\d+".into()),
+        ..cfg("drop")
+    };
+    assert!(run(&[("a", "123")], drop_digits.clone()).is_none());
+    assert!(
+        run(&[("a", "\u{0663}\u{0664}")], drop_digits).is_some(),
+        "Arabic-Indic digits are not \\d in Go"
+    );
+
+    let keep_word = MetricRelabelConfig {
+        source_labels: srcs(&["a"]),
+        regex: Some("\\w+".into()),
+        ..cfg("keep")
+    };
+    assert!(run(&[("a", "abc_1")], keep_word.clone()).is_some());
+    assert!(run(&[("a", "\u{00e9}")], keep_word).is_none());
+
+    let keep_not_space = MetricRelabelConfig {
+        source_labels: srcs(&["a"]),
+        regex: Some("\\S+".into()),
+        ..cfg("keep")
+    };
+    assert!(run(&[("a", "x")], keep_not_space.clone()).is_some());
+    assert!(run(&[("a", "x y")], keep_not_space).is_none());
+
+    let class = MetricRelabelConfig {
+        source_labels: srcs(&["a"]),
+        regex: Some("[\\d\\s]+".into()),
+        ..cfg("keep")
+    };
+    assert!(run(&[("a", "1 2")], class.clone()).is_some());
+    assert!(run(&[("a", "\u{0663}")], class).is_none());
+
+    let boundary = MetricRelabelConfig {
+        source_labels: srcs(&["a"]),
+        regex: Some(".*\\bfoo\\b.*".into()),
+        ..cfg("keep")
+    };
+    assert!(run(&[("a", "x foo y")], boundary.clone()).is_some());
+    assert!(run(&[("a", "\u{00e9}foo")], boundary).is_some(), "\\b is ASCII-only in Go");
+}
+
+#[test]
+fn invalid_utf8_bytes_match_as_replacement_runes_like_go() {
+    let keep = MetricRelabelConfig {
+        source_labels: srcs(&["a"]),
+        regex: Some("(.*)".into()),
+        ..cfg("keep")
+    };
+    assert!(run_raw(vec![raw(b"a", b"x\xffy")], keep).is_some());
+
+    let keep_exact = MetricRelabelConfig {
+        source_labels: srcs(&["a"]),
+        regex: Some("x.y".into()),
+        ..cfg("keep")
+    };
+    assert!(run_raw(vec![raw(b"a", b"x\xffy")], keep_exact).is_some());
+
+    let drop_negated = MetricRelabelConfig {
+        source_labels: srcs(&["a"]),
+        regex: Some("[^a]+".into()),
+        ..cfg("drop")
+    };
+    assert!(run_raw(vec![raw(b"a", b"\xff\xfe")], drop_negated).is_none());
+}
+
+#[test]
+fn captures_expand_original_bytes_across_invalid_input() {
+    let c = MetricRelabelConfig {
+        source_labels: srcs(&["a"]),
+        regex: Some("(.)(.)(.)".into()),
+        target_label: Some("b".into()),
+        replacement: Some("$3|$2|$1".into()),
+        ..cfg("replace")
+    };
+    let out = run_raw(vec![raw(b"a", b"x\xffy")], c).unwrap();
+    assert_eq!(
+        out,
+        vec![
+            (b"a".to_vec(), b"x\xffy".to_vec()),
+            (b"b".to_vec(), b"y|\xff|x".to_vec())
+        ]
+    );
+
+    let multi = MetricRelabelConfig {
+        source_labels: srcs(&["a"]),
+        regex: Some("(.*)".into()),
+        target_label: Some("b".into()),
+        replacement: Some("[$1]".into()),
+        ..cfg("replace")
+    };
+    let out = run_raw(vec![raw(b"a", b"\xe2\x82")], multi).unwrap();
+    assert_eq!(out[1], (b"b".to_vec(), b"[\xe2\x82]".to_vec()));
+}
+
+#[test]
+fn leading_zero_group_reference_is_a_name_not_a_number() {
+    let c = MetricRelabelConfig {
+        source_labels: srcs(&["a"]),
+        regex: Some("(.*)".into()),
+        target_label: Some("b".into()),
+        replacement: Some("x${01}y${1}".into()),
+        ..cfg("replace")
+    };
+    assert_eq!(run(&[("a", "foo")], c), kv(&[("a", "foo"), ("b", "xyfoo")]));
+}
+
+#[test]
+fn case_actions_use_go_simple_rune_mapping() {
+    let up = MetricRelabelConfig {
+        source_labels: srcs(&["a"]),
+        target_label: Some("u".into()),
+        ..cfg("uppercase")
+    };
+    assert_eq!(
+        run(&[("a", "stra\u{00df}e")], up.clone()),
+        kv(&[("a", "stra\u{00df}e"), ("u", "STRA\u{00df}E")])
+    );
+    assert_eq!(
+        run(&[("a", "\u{1f80}")], up),
+        kv(&[("a", "\u{1f80}"), ("u", "\u{1f88}")])
+    );
+    let low = MetricRelabelConfig {
+        source_labels: srcs(&["a"]),
+        target_label: Some("l".into()),
+        ..cfg("lowercase")
+    };
+    assert_eq!(
+        run(&[("a", "\u{130}X")], low),
+        kv(&[("a", "\u{130}X"), ("l", "ix")])
+    );
+    let invalid = MetricRelabelConfig {
+        source_labels: srcs(&["a"]),
+        target_label: Some("l".into()),
+        ..cfg("lowercase")
+    };
+    let out = run_raw(vec![raw(b"a", b"A\xff")], invalid).unwrap();
+    assert_eq!(out[1], (b"l".to_vec(), "a\u{fffd}".as_bytes().to_vec()));
+}
+
+#[test]
+fn invalid_action_parameters_are_rejected_at_load() {
+    let err = serde_yaml::from_str::<MetricRelabelConfig>(
+        "action: hashmod\ntarget_label: h\nsource_labels: [a]\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("non-zero modulus"), "{err}");
+    serde_yaml::from_str::<MetricRelabelConfig>(
+        "action: hashmod\nmodulus: 2\ntarget_label: h\nsource_labels: [a]\n",
+    )
+    .unwrap();
 }

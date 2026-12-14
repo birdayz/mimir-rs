@@ -1075,7 +1075,7 @@ fn status_from_error(err: &(dyn std::error::Error + 'static)) -> Option<Status> 
 /// Extracts an HTTP status code encoded in a gRPC status. Upstream dskit accepts
 /// gRPC status codes in the HTTP range (100-599), which is how httpgrpc errors
 /// carry their original HTTP status.
-fn status_http_code(status: &Status) -> Option<i32> {
+pub(crate) fn status_http_code(status: &Status) -> Option<i32> {
     if let Some(resp) = grpcutilpb::extract_http_response(status) {
         if is_http_status_code(resp.code) {
             return Some(resp.code);
@@ -1099,6 +1099,25 @@ fn status_http_code(status: &Status) -> Option<i32> {
         }
     }
     None
+}
+
+/// Finds the first `tonic::Status` anywhere in the error chain.
+pub(crate) fn tonic_status_in_chain<'a>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a Status> {
+    let mut cur = Some(err);
+    while let Some(e) = cur {
+        if let Some(status) = e.downcast_ref::<Status>() {
+            return Some(status);
+        }
+        cur = e.source();
+    }
+    None
+}
+
+/// Go: `util.IsHTTPStatusCode(st.Code())` after `grpcutil.ErrorToStatus`; plain gRPC codes map to 503.
+pub(crate) fn http_status_or_unavailable(status: &Status) -> u16 {
+    status_http_code(status).map_or(503, |code| code as u16)
 }
 
 fn http_status_code_from_error(err: &(dyn std::error::Error + 'static)) -> Option<i32> {

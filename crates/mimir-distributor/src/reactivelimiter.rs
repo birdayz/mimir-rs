@@ -174,6 +174,13 @@ fn to_common_config(cfg: &ReactiveLimiterConfig) -> CommonReactiveLimiterConfig 
     }
 }
 
+pub fn validate_config(cfg: &ReactiveLimiterConfig) -> Result<(), String> {
+    if !cfg.enabled {
+        return Ok(());
+    }
+    to_common_config(cfg).validate()
+}
+
 /// Builds and registers the distributor reactive limiter, returning `None`
 /// when disabled.
 pub fn new_distributor_reactive_limiter(

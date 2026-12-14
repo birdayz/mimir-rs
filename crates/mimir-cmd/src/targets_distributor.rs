@@ -803,7 +803,7 @@ pub(crate) fn init(
     if let Some(ca) = &cost_attribution {
         builder.cost_attribution = Some(Arc::clone(ca));
     }
-    let mut distributor = builder.build();
+    let mut distributor = builder.try_build().map_err(|e| anyhow!(e))?;
 
     let ring_cfg = distributor_ring_config(cfg)?;
     let (distributor_ring, distributor_lifecycler) = if can_join_ring {
@@ -2016,22 +2016,67 @@ mod tests {
         assert_eq!(c.ingest_storage_max_wait_time, Duration::from_secs(7));
     }
 
-    #[tokio::test]
-    async fn grpc_push_client_enforces_ring_context_deadline() {
-        use mimir_distributor::distributor::PushDeadline;
-        use mimir_ring::ring::replication_set_tracker::RingContext;
+    #[derive(Clone)]
+    enum FakeReply {
+        Status(tonic::Code, &'static str),
+        Hang,
+    }
+
+    async fn spawn_fake_ingester(
+        reply: FakeReply,
+    ) -> (std::net::SocketAddr, Arc<parking_lot::Mutex<Vec<http::HeaderMap>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen_by_server = Arc::clone(&seen);
         tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((s, _)) = listener.accept().await {
-                held.push(s);
+            while let Ok((stream, _)) = listener.accept().await {
+                let seen = Arc::clone(&seen_by_server);
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(
+                        move |req: http::Request<hyper::body::Incoming>| {
+                            let seen = Arc::clone(&seen);
+                            let reply = reply.clone();
+                            async move {
+                                seen.lock().push(req.headers().clone());
+                                match reply {
+                                    FakeReply::Hang => {
+                                        std::future::pending::<
+                                            Result<
+                                                http::Response<http_body_util::Empty<bytes::Bytes>>,
+                                                std::convert::Infallible,
+                                            >,
+                                        >()
+                                        .await
+                                    }
+                                    FakeReply::Status(code, message) => Ok(http::Response::builder()
+                                        .status(200)
+                                        .header("content-type", "application/grpc")
+                                        .header("grpc-status", (code as i32).to_string())
+                                        .header("grpc-message", message)
+                                        .body(http_body_util::Empty::<bytes::Bytes>::new())
+                                        .unwrap()),
+                                }
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http2::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                    .await;
+                });
             }
         });
+        (addr, seen)
+    }
+
+    fn grpc_client_for(addr: std::net::SocketAddr) -> GrpcIngesterPushClient {
         let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
             .unwrap()
             .connect_lazy();
-        let client = GrpcIngesterPushClient {
+        GrpcIngesterPushClient {
             client: IngesterClient::new(crate::grpc::CustomCompressionChannel::new(
                 channel,
                 "",
@@ -2039,30 +2084,130 @@ mod tests {
                 usize::MAX,
             )),
             cluster_label: String::new(),
-        };
-        let (ctx, _cancel) = RingContext::background().with_timeout(Duration::from_millis(100));
-        let ctx = ctx.with_value::<PushDeadline, _>(PushDeadline(
-            tokio::time::Instant::now() + Duration::from_millis(100),
-        ));
-        let err = client
-            .push(&ctx, "u", &WriteRequest::default(), &tonic::metadata::MetadataMap::new())
-            .await
-            .unwrap_err();
-        assert!(
-            mimir_common::errors::error_has_context_error(
-                err.as_ref(),
-                mimir_common::errors::ContextError::DeadlineExceeded
-            ),
-            "expected DeadlineExceeded, got: {err:?}"
-        );
+        }
+    }
 
+    fn parse_grpc_timeout(value: &http::HeaderValue) -> Duration {
+        let raw = value.to_str().unwrap();
+        let (digits, unit) = raw.split_at(raw.len() - 1);
+        let n: u64 = digits.parse().unwrap();
+        match unit {
+            "H" => Duration::from_secs(n * 3600),
+            "M" => Duration::from_secs(n * 60),
+            "S" => Duration::from_secs(n),
+            "m" => Duration::from_millis(n),
+            "u" => Duration::from_micros(n),
+            "n" => Duration::from_nanos(n),
+            other => panic!("unknown grpc-timeout unit {other}"),
+        }
+    }
+
+    async fn push_with(
+        client: &GrpcIngesterPushClient,
+        ctx: &mimir_ring::ring::replication_set_tracker::RingContext,
+    ) -> BoxDynError {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            client.push(
+                ctx,
+                "u",
+                &WriteRequest::default(),
+                &tonic::metadata::MetadataMap::new(),
+            ),
+        )
+        .await
+        .expect("push must return on its own")
+        .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn grpc_push_client_sends_grpc_timeout_derived_from_push_deadline() {
+        use mimir_distributor::distributor::PushDeadline;
+        use mimir_ring::ring::replication_set_tracker::RingContext;
+        let (addr, seen) =
+            spawn_fake_ingester(FakeReply::Status(tonic::Code::Unavailable, "down")).await;
+        let client = grpc_client_for(addr);
+        let ctx = RingContext::background().with_value::<PushDeadline, _>(PushDeadline(
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        ));
+        let err = push_with(&client, &ctx).await;
+        let status = err.downcast_ref::<tonic::Status>().expect("peer status propagates");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        let headers = seen.lock();
+        assert_eq!(headers.len(), 1);
+        let timeout = parse_grpc_timeout(
+            headers[0].get("grpc-timeout").expect("grpc-timeout header must be set"),
+        );
+        assert!(
+            timeout > Duration::from_secs(20) && timeout <= Duration::from_secs(30),
+            "grpc-timeout {timeout:?} must reflect the remaining push deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn grpc_push_client_maps_peer_deadline_statuses() {
+        use mimir_distributor::distributor::PushDeadline;
+        use mimir_ring::ring::replication_set_tracker::RingContext;
+        for (code, message) in [
+            (tonic::Code::DeadlineExceeded, "deadline"),
+            (tonic::Code::Cancelled, "Timeout expired"),
+        ] {
+            let (addr, _seen) = spawn_fake_ingester(FakeReply::Status(code, message)).await;
+            let client = grpc_client_for(addr);
+            let ctx = RingContext::background().with_value::<PushDeadline, _>(PushDeadline(
+                tokio::time::Instant::now() + Duration::from_secs(30),
+            ));
+            let err = push_with(&client, &ctx).await;
+            assert!(
+                mimir_common::errors::error_has_context_error(
+                    err.as_ref(),
+                    mimir_common::errors::ContextError::DeadlineExceeded
+                ),
+                "{code:?}/{message}: expected DeadlineExceeded, got: {err:?}"
+            );
+        }
+
+        let (addr, _seen) =
+            spawn_fake_ingester(FakeReply::Status(tonic::Code::Cancelled, "other")).await;
+        let client = grpc_client_for(addr);
+        let ctx = RingContext::background().with_value::<PushDeadline, _>(PushDeadline(
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        ));
+        let err = push_with(&client, &ctx).await;
+        let status = err.downcast_ref::<tonic::Status>().expect("plain cancelled status");
+        assert_eq!(status.code(), tonic::Code::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn grpc_push_client_expired_deadline_never_reaches_the_peer() {
+        use mimir_distributor::distributor::PushDeadline;
+        use mimir_ring::ring::replication_set_tracker::RingContext;
+        let (addr, seen) =
+            spawn_fake_ingester(FakeReply::Status(tonic::Code::Unavailable, "down")).await;
+        let client = grpc_client_for(addr);
         let expired = RingContext::background().with_value::<PushDeadline, _>(PushDeadline(
             tokio::time::Instant::now() - Duration::from_millis(1),
         ));
-        let err = client
-            .push(&expired, "u", &WriteRequest::default(), &tonic::metadata::MetadataMap::new())
-            .await
-            .unwrap_err();
+        let err = push_with(&client, &expired).await;
+        assert!(mimir_common::errors::error_has_context_error(
+            err.as_ref(),
+            mimir_common::errors::ContextError::DeadlineExceeded
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(seen.lock().is_empty(), "expired deadline must not send a request");
+    }
+
+    #[tokio::test]
+    async fn grpc_push_client_cancels_an_in_flight_call_on_context_expiry() {
+        use mimir_distributor::distributor::PushDeadline;
+        use mimir_ring::ring::replication_set_tracker::RingContext;
+        let (addr, _seen) = spawn_fake_ingester(FakeReply::Hang).await;
+        let client = grpc_client_for(addr);
+        let (ctx, _cancel) = RingContext::background().with_timeout(Duration::from_millis(100));
+        let ctx = ctx.with_value::<PushDeadline, _>(PushDeadline(
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        ));
+        let err = push_with(&client, &ctx).await;
         assert!(
             mimir_common::errors::error_has_context_error(
                 err.as_ref(),

@@ -180,3 +180,78 @@ fn influx_error_with_status_maps_to_http_status() {
     let r = run_influx(Box::new(ctx_ews(ContextError::DeadlineExceeded)));
     assert_eq!(r.status(), 503);
 }
+
+fn httpgrpc(code: u16) -> PushErr {
+    mimir_distributor::errors::httpgrpc_error(code, bytes::Bytes::from_static(b"nope"))
+}
+
+#[derive(Debug)]
+struct Outer(std::sync::Arc<dyn std::error::Error + Send + Sync>);
+
+impl std::fmt::Display for Outer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "outer: {}", self.0)
+    }
+}
+
+impl std::error::Error for Outer {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.0)
+    }
+}
+
+fn wrapped_httpgrpc(code: u16) -> PushErr {
+    let inner: std::sync::Arc<dyn std::error::Error + Send + Sync> =
+        std::sync::Arc::from(httpgrpc(code));
+    Box::new(Outer(mimir_distributor::errors::wrap_push_error(
+        "push failed",
+        inner,
+    )))
+}
+
+#[test]
+fn influx_httpgrpc_status_keeps_its_http_code() {
+    for build in [httpgrpc as fn(u16) -> PushErr, wrapped_httpgrpc] {
+        let r = run_influx(build(400));
+        assert_eq!(r.status(), 400);
+        assert!(r.headers().get("Retry-After").is_none());
+
+        let r = run_influx(build(413));
+        assert_eq!(r.status(), 413);
+
+        let r = run_influx(build(429));
+        assert_eq!(r.status(), 429);
+        assert!(r.headers().get("Retry-After").is_some());
+
+        let r = run_influx(build(500));
+        assert_eq!(r.status(), 500);
+        assert!(r.headers().get("Retry-After").is_some());
+    }
+}
+
+#[test]
+fn influx_plain_grpc_status_is_unavailable() {
+    let r = run_influx(Box::new(tonic::Status::invalid_argument("plain")));
+    assert_eq!(r.status(), 503);
+    assert!(r.headers().get("Retry-After").is_some());
+}
+
+#[test]
+fn otlp_httpgrpc_status_keeps_its_http_code() {
+    for build in [httpgrpc as fn(u16) -> PushErr, wrapped_httpgrpc] {
+        let r = run_otlp(build(400));
+        assert_eq!(r.status(), 400);
+        assert!(r.headers().get("Retry-After").is_none());
+
+        let r = run_otlp(build(429));
+        assert_eq!(r.status(), 429);
+        assert!(r.headers().get("Retry-After").is_some());
+    }
+}
+
+#[test]
+fn otlp_plain_grpc_status_is_unavailable() {
+    let r = run_otlp(Box::new(tonic::Status::invalid_argument("plain")));
+    assert_eq!(r.status(), 503);
+    assert!(r.headers().get("Retry-After").is_some());
+}

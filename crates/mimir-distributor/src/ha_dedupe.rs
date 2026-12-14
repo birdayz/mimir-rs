@@ -8,9 +8,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mimir_config::Overrides;
 use mimir_proto::cortexpb::{TimeSeries, WriteRequest};
-use prometheus::{CounterVec, Opts, Registry};
+use prometheus::Registry;
 
 use crate::costattribution::Manager;
+use crate::distributor::DistributorMetrics;
 use crate::errors::HaDedupeError;
 use crate::ha_tracker::{check_sample, HaTracker, HaTrackerError};
 
@@ -234,9 +235,7 @@ pub fn remove_ha_replica_labels(
 pub struct HaDedupe {
     pub limits: std::sync::Arc<Overrides>,
     pub tracker: std::sync::Arc<dyn HaTracker>,
-    pub deduped_samples: CounterVec,
-    pub non_ha_samples: CounterVec,
-    pub discarded_samples_too_many_ha_clusters: CounterVec,
+    pub metrics: std::sync::Arc<DistributorMetrics>,
     pub cost_attribution: Option<std::sync::Arc<Manager>>,
 }
 
@@ -247,34 +246,24 @@ impl HaDedupe {
         cost_attribution: Option<std::sync::Arc<Manager>>,
         reg: Option<&Registry>,
     ) -> Self {
-        let counter = |name: &str, help: &str, labels: &[&str]| {
-            let counter = CounterVec::new(Opts::new(name, help), labels)
-                .or_else(|_| CounterVec::new(Opts::new("invalid_counter", "invalid"), labels))
-                .or_else(|_| CounterVec::new(Opts::new("fallback", "fallback"), &[]))
-                .unwrap_or_else(|err| panic!("valid fallback counter: {err}"));
-            if let Some(reg) = reg {
-                let _ = reg.register(Box::new(counter.clone()));
-            }
-            counter
-        };
+        Self::with_metrics(
+            limits,
+            tracker,
+            cost_attribution,
+            std::sync::Arc::new(DistributorMetrics::new(reg)),
+        )
+    }
+
+    pub fn with_metrics(
+        limits: std::sync::Arc<Overrides>,
+        tracker: std::sync::Arc<dyn HaTracker>,
+        cost_attribution: Option<std::sync::Arc<Manager>>,
+        metrics: std::sync::Arc<DistributorMetrics>,
+    ) -> Self {
         Self {
             limits,
             tracker,
-            deduped_samples: counter(
-                "cortex_distributor_deduped_samples_total",
-                "The total number of HA samples deduplicated.",
-                &["user", "cluster"],
-            ),
-            non_ha_samples: counter(
-                "cortex_distributor_non_ha_samples_received_total",
-                "The total number of non-HA samples received.",
-                &["user"],
-            ),
-            discarded_samples_too_many_ha_clusters: counter(
-                "cortex_distributor_samples_discarded_too_many_ha_clusters_total",
-                "The total number of samples discarded due to too many HA clusters.",
-                &["user", "group"],
-            ),
+            metrics,
             cost_attribution,
         }
     }
@@ -345,22 +334,28 @@ impl HaDedupe {
                             .retain(|label| label.name_str().ok() != Some(replica_label.as_str()));
                     }
                 } else {
-                    self.non_ha_samples
-                        .with_label_values(&[user])
-                        .inc_by(num_samples as f64);
+                    DistributorMetrics::inc(
+                        &self.metrics.non_ha_samples,
+                        &[user],
+                        num_samples as f64,
+                    );
                 }
                 next(req)
             }
             Err(err) => {
                 if let HaTrackerError::ReplicasDidNotMatch(_) = err {
-                    self.deduped_samples
-                        .with_label_values(&[user, &cluster])
-                        .inc_by(num_samples as f64);
+                    DistributorMetrics::inc(
+                        &self.metrics.deduped_samples,
+                        &[user, &cluster],
+                        num_samples as f64,
+                    );
                 }
                 if let HaTrackerError::TooManyClusters(_) = err {
-                    self.discarded_samples_too_many_ha_clusters
-                        .with_label_values(&[user, group])
-                        .inc_by(num_samples as f64);
+                    DistributorMetrics::inc(
+                        &self.metrics.discarded_samples_too_many_ha_clusters,
+                        &[user, group],
+                        num_samples as f64,
+                    );
                     if let Some(manager) = &self.cost_attribution {
                         if let Some(tracker) = manager.sample_tracker(user) {
                             let labels = label_pairs(&first.labels);
@@ -472,16 +467,16 @@ impl HaDedupe {
         let now = SystemTime::now();
         for (replica, info) in &replica_infos {
             if replica_state_equals(info.state, REPLICA_DEDUPED) && info.sample_count > 0 {
-                self.deduped_samples
-                    .with_label_values(&[user, &replica.cluster])
-                    .inc_by(info.sample_count as f64);
+                DistributorMetrics::inc(
+                    &self.metrics.deduped_samples,
+                    &[user, &replica.cluster],
+                    info.sample_count as f64,
+                );
             }
         }
         if let Some(count) = samples_per_state.get(&REPLICA_NOT_HA).copied() {
             if count > 0 {
-                self.non_ha_samples
-                    .with_label_values(&[user])
-                    .inc_by(count as f64);
+                DistributorMetrics::inc(&self.metrics.non_ha_samples, &[user], count as f64);
             }
         }
         if let Some(count) = samples_per_state
@@ -503,9 +498,11 @@ impl HaDedupe {
                         );
                     }
                 }
-                self.discarded_samples_too_many_ha_clusters
-                    .with_label_values(&[user, group])
-                    .inc_by(count as f64);
+                DistributorMetrics::inc(
+                    &self.metrics.discarded_samples_too_many_ha_clusters,
+                    &[user, group],
+                    count as f64,
+                );
             }
         }
 

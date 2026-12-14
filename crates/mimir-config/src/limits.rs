@@ -377,7 +377,20 @@ impl<'de> Deserialize<'de> for MetricRelabelConfig {
             }
             out.action = Some(lower);
         }
+        out.validate().map_err(serde::de::Error::custom)?;
         Ok(out)
+    }
+}
+
+impl MetricRelabelConfig {
+    /// Go divides by the modulus at push time (`model/relabel/relabel.go` hashmod), so a zero
+    /// modulus is rejected up front (`relabel.Config.Validate`, relabel.go:131). The remaining
+    /// `Validate` checks are not enforced by Mimir and existing configs rely on that.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.action.as_deref() == Some("hashmod") && self.modulus == 0 {
+            return Err("relabel configuration for hashmod requires non-zero modulus".to_string());
+        }
+        Ok(())
     }
 }
 

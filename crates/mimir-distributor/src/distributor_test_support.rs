@@ -1008,6 +1008,7 @@ pub struct PrepConfig {
     pub replication_factor: usize,
     pub limits: LimitsConfig,
     pub enable_tracker: bool,
+    pub ha_tracker: Option<Arc<dyn crate::ha_tracker::HaTracker>>,
 }
 
 impl Default for PrepConfig {
@@ -1020,6 +1021,7 @@ impl Default for PrepConfig {
             limits: LimitsConfig::default(),
             configure: None,
             enable_tracker: false,
+            ha_tracker: None,
         }
     }
 }
@@ -1086,6 +1088,7 @@ pub fn prepare(cfg: PrepConfig) -> Vec<Prepared> {
         }),
     );
     builder.reg = Some(registry.clone());
+    builder.ha_tracker = cfg.ha_tracker.clone();
     builder.query_ring = Some(query_ring);
     builder.query_client_pool = Some(Arc::new(MockQueryPool {
         ingesters: ingesters.clone(),

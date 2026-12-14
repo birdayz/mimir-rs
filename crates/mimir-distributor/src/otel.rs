@@ -3283,16 +3283,11 @@ pub fn to_otlp_grpc_http_status(err: &(dyn std::error::Error + 'static)) -> (i32
         };
         return (grpc, http_retryable_to_otlp_retryable(http), soft);
     }
-    if let Some(status) = err.downcast_ref::<tonic::Status>() {
+    if let Some(status) = crate::errors::tonic_status_in_chain(err) {
+        let http = crate::errors::http_status_or_unavailable(status);
         return (
-            status.code() as i32,
-            http_retryable_to_otlp_retryable(
-                if status.code() as i32 >= 100 && status.code() as i32 <= 599 {
-                    status.code() as i32 as u16
-                } else {
-                    503
-                },
-            ),
+            crate::errors::status_http_code(status).unwrap_or(status.code() as i32),
+            http_retryable_to_otlp_retryable(http),
             false,
         );
     }
@@ -3804,16 +3799,13 @@ where
                     rejected_data_points: dist_err.rejected_samples,
                     retry_after: false,
                 }
-            } else if let Some(status) = err.downcast_ref::<tonic::Status>() {
+            } else if let Some(status) = crate::errors::tonic_status_in_chain(err.as_ref()) {
                 OtlpHttpError {
                     code: http_retryable_to_otlp_retryable(
-                        if status.code() as i32 >= 100 && status.code() as i32 <= 599 {
-                            status.code() as i32 as u16
-                        } else {
-                            503
-                        },
+                        crate::errors::http_status_or_unavailable(status),
                     ),
-                    grpc_code: status.code() as i32,
+                    grpc_code: crate::errors::status_http_code(status)
+                        .unwrap_or(status.code() as i32),
                     message: status.message().to_string(),
                     soft: false,
                     rejected_data_points: 0,
@@ -4016,13 +4008,8 @@ where
                     error_chain_find::<mimir_common::errors::ErrorWithStatus>(err.as_ref())
                 {
                     error_with_status_http_code(ews)
-                } else if let Some(st) = err.downcast_ref::<tonic::Status>() {
-                    let c = st.code() as i32;
-                    if (100..=599).contains(&c) {
-                        c as u16
-                    } else {
-                        503
-                    }
+                } else if let Some(st) = crate::errors::tonic_status_in_chain(err.as_ref()) {
+                    crate::errors::http_status_or_unavailable(st)
                 } else if err.downcast_ref::<OtlpHttpError>().is_some() {
                     let e = err.downcast_ref::<OtlpHttpError>().cloned();
                     e.map(|e| e.code).unwrap_or(500)
