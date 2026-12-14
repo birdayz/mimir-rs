@@ -5,6 +5,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -895,6 +897,8 @@ pub struct SeriesLabelsDeduplicator {
     state: Mutex<DeduplicatorState>,
     custom_hash_func: Option<LabelsHashFunc>,
     metrics: SeriesDeduplicatorMetrics,
+    #[cfg(test)]
+    label_build_count: AtomicUsize,
 }
 
 impl SeriesLabelsDeduplicator {
@@ -903,6 +907,8 @@ impl SeriesLabelsDeduplicator {
             state: Mutex::new(DeduplicatorState::default()),
             custom_hash_func: None,
             metrics,
+            #[cfg(test)]
+            label_build_count: AtomicUsize::new(0),
         }
     }
 
@@ -914,7 +920,14 @@ impl SeriesLabelsDeduplicator {
             state: Mutex::new(DeduplicatorState::default()),
             custom_hash_func: Some(hash_func),
             metrics,
+            #[cfg(test)]
+            label_build_count: AtomicUsize::new(0),
         }
+    }
+
+    #[cfg(test)]
+    fn label_build_count(&self) -> usize {
+        self.label_build_count.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -942,30 +955,34 @@ impl SeriesLabelsDeduplicator {
                 return Ok((existing.clone(), fingerprint));
             }
         } else {
-            let shared = SharedPromLabels::new(build(input));
+            let labels = build(input);
+            tracker.increase_memory_consumption_for_labels(&labels)?;
+            let shared = SharedPromLabels::new(labels);
             st.unique_series.insert(fingerprint, shared.clone());
-            return match tracker.increase_memory_consumption_for_labels(shared.as_prom_labels()) {
-                Ok(()) => Ok((shared, fingerprint)),
-                Err(e) => Err(e),
-            };
+            return Ok((shared, fingerprint));
         }
 
+        if let Some(conflicts) = st.conflict_series.as_ref() {
+            if let Some(bucket) = conflicts.get(&fingerprint) {
+                for existing in bucket.iter() {
+                    if equals(existing.as_prom_labels(), &input) {
+                        self.metrics.series_labels_deduplicated.inc();
+                        return Ok((existing.clone(), fingerprint));
+                    }
+                }
+            }
+        }
+        let labels = build(input);
+        tracker.increase_memory_consumption_for_labels(&labels)?;
+        let shared = SharedPromLabels::new(labels);
         let conflicts = st
             .conflict_series
             .get_or_insert_with(|| HashMap::with_hasher(FastU64BuildHasher));
-        let bucket = conflicts.entry(fingerprint).or_default();
-        for existing in bucket.iter() {
-            if equals(existing.as_prom_labels(), &input) {
-                self.metrics.series_labels_deduplicated.inc();
-                return Ok((existing.clone(), fingerprint));
-            }
-        }
-        let shared = SharedPromLabels::new(build(input));
-        bucket.push(shared.clone());
-        match tracker.increase_memory_consumption_for_labels(shared.as_prom_labels()) {
-            Ok(()) => Ok((shared, fingerprint)),
-            Err(e) => Err(e),
-        }
+        conflicts
+            .entry(fingerprint)
+            .or_default()
+            .push(shared.clone());
+        Ok((shared, fingerprint))
     }
 
     pub fn deduplicate_shared(
@@ -995,6 +1012,8 @@ impl SeriesLabelsDeduplicator {
         tracker: &MemoryConsumptionTracker,
     ) -> Result<(SharedPromLabels, u64), LimitError> {
         if self.custom_hash_func.is_some() || !are_label_pairs_sorted_by_name(pairs) {
+            #[cfg(test)]
+            self.label_build_count.fetch_add(1, Ordering::Relaxed);
             return self.deduplicate_shared(from_label_pairs_to_labels(pairs), tracker);
         }
         let fingerprint = hash_label_pairs(pairs);
@@ -1002,7 +1021,11 @@ impl SeriesLabelsDeduplicator {
             fingerprint,
             pairs,
             |existing, cand| prom_labels_eq_pairs(existing, cand),
-            from_label_pairs_to_labels,
+            |cand| {
+                #[cfg(test)]
+                self.label_build_count.fetch_add(1, Ordering::Relaxed);
+                from_label_pairs_to_labels(cand)
+            },
             tracker,
         )
     }
@@ -1013,6 +1036,8 @@ impl SeriesLabelsDeduplicator {
         tracker: &MemoryConsumptionTracker,
     ) -> Result<(SharedPromLabels, u64), LimitError> {
         if self.custom_hash_func.is_some() || !are_label_adapters_sorted_by_name(adapters) {
+            #[cfg(test)]
+            self.label_build_count.fetch_add(1, Ordering::Relaxed);
             return self
                 .deduplicate_shared(from_label_adapters_to_labels_with_copy(adapters), tracker);
         }
@@ -1021,7 +1046,11 @@ impl SeriesLabelsDeduplicator {
             fingerprint,
             adapters,
             |existing, cand| prom_labels_eq_adapters(existing, cand),
-            from_label_adapters_to_labels_with_copy,
+            |cand| {
+                #[cfg(test)]
+                self.label_build_count.fetch_add(1, Ordering::Relaxed);
+                from_label_adapters_to_labels_with_copy(cand)
+            },
             tracker,
         )
     }
@@ -1686,19 +1715,93 @@ mod dedup_shared_tests {
         let mem_after_first = tracker.current_estimated_memory_consumption_bytes();
         assert!(mem_after_first > 0);
         assert_eq!(h1, first.hash());
+        assert_eq!(dedup.label_build_count(), 1);
 
         let (second, h2) = dedup.deduplicate_label_pairs_shared(&pairs, &tracker).unwrap();
         assert!(SharedPromLabels::ptr_eq(&first, &second));
         assert_eq!(h1, h2);
         assert_eq!(tracker.current_estimated_memory_consumption_bytes(), mem_after_first);
+        assert_eq!(dedup.label_build_count(), 1, "primed sorted pair hit must not invoke label builder");
 
         let (third, h3) = dedup.deduplicate_adapters_shared(&adapters, &tracker).unwrap();
         assert!(SharedPromLabels::ptr_eq(&first, &third));
         assert_eq!(h1, h3);
         assert_eq!(tracker.current_estimated_memory_consumption_bytes(), mem_after_first);
+        assert_eq!(dedup.label_build_count(), 1, "primed sorted adapter hit must not invoke label builder");
         assert_eq!(dedup.unique_series_len(), 1);
         assert_eq!(metrics.series_labels_total.get() as u64, 3);
         assert_eq!(metrics.series_labels_deduplicated.get() as u64, 2);
+
+        // Also verify priming via adapters and hitting via both adapters and pairs.
+        let dedup2 = SeriesLabelsDeduplicator::new(SeriesDeduplicatorMetrics::new(None));
+        let (a_first, _) = dedup2.deduplicate_adapters_shared(&adapters, &tracker).unwrap();
+        assert_eq!(dedup2.label_build_count(), 1);
+        let (a_second, _) = dedup2.deduplicate_adapters_shared(&adapters, &tracker).unwrap();
+        let (p_third, _) = dedup2.deduplicate_label_pairs_shared(&pairs, &tracker).unwrap();
+        assert!(SharedPromLabels::ptr_eq(&a_first, &a_second));
+        assert!(SharedPromLabels::ptr_eq(&a_first, &p_third));
+        assert_eq!(dedup2.label_build_count(), 1, "primed sorted hits must invoke zero builders");
+    }
+
+    #[test]
+    fn rejected_insertion_is_not_published_as_uncharged_hit_normal_and_collision() {
+        // 1. Ordinary miss rejected by tracker must not be published into unique_series.
+        let p1 = vec![
+            cortexpb::LabelPair::from_strs("__name__", "up"),
+            cortexpb::LabelPair::from_strs("job", "api"),
+        ];
+        let p1_size = from_label_pairs_to_labels(&p1).byte_size() as u64;
+        let dedup = SeriesLabelsDeduplicator::new(SeriesDeduplicatorMetrics::new(None));
+        let tight = MemoryConsumptionTracker::new_with_details(p1_size - 1, None, "test", None);
+        assert!(dedup.deduplicate_label_pairs_shared(&p1, &tight).is_err());
+        assert_eq!(dedup.unique_series_len(), 0);
+        assert_eq!(dedup.series_count(), 0);
+        assert_eq!(tight.current_estimated_memory_consumption_bytes(), 0);
+        // Second lookup of the exact same labels must still be rejected, never an uncharged hit.
+        assert!(dedup.deduplicate_label_pairs_shared(&p1, &tight).is_err());
+        assert_eq!(dedup.unique_series_len(), 0);
+        assert_eq!(tight.current_estimated_memory_consumption_bytes(), 0);
+
+        // 2. Hash-collision miss rejected by tracker must not be published into conflict_series.
+        let p2 = vec![
+            cortexpb::LabelPair::from_strs("__name__", "down"),
+            cortexpb::LabelPair::from_strs("job", "api"),
+        ];
+        let p2_size = from_label_pairs_to_labels(&p2).byte_size() as u64;
+        let dedup_col = SeriesLabelsDeduplicator::with_hash_func(
+            SeriesDeduplicatorMetrics::new(None),
+            Box::new(|_| 42),
+        );
+        let col_tracker = MemoryConsumptionTracker::new_with_details(
+            p1_size + p2_size - 1,
+            None,
+            "test-collision",
+            None,
+        );
+        assert!(dedup_col.deduplicate_label_pairs_shared(&p1, &col_tracker).is_ok());
+        assert_eq!(col_tracker.current_estimated_memory_consumption_bytes(), p1_size);
+        assert!(dedup_col.deduplicate_label_pairs_shared(&p2, &col_tracker).is_err());
+        assert_eq!(dedup_col.conflict_bucket_len(42), 0);
+        assert_eq!(dedup_col.series_count(), 1);
+        assert_eq!(col_tracker.current_estimated_memory_consumption_bytes(), p1_size);
+        // Second lookup of colliding labels must still fail.
+        assert!(dedup_col.deduplicate_label_pairs_shared(&p2, &col_tracker).is_err());
+        assert_eq!(dedup_col.conflict_bucket_len(42), 0);
+        assert_eq!(dedup_col.series_count(), 1);
+        assert_eq!(col_tracker.current_estimated_memory_consumption_bytes(), p1_size);
+
+        // 3. Exact budget boundary for empty-valued label (a="" -> 3 encoded bytes).
+        let empty_pair = vec![cortexpb::LabelPair::from_strs("a", "")];
+        let dedup_empty = SeriesLabelsDeduplicator::new(SeriesDeduplicatorMetrics::new(None));
+        let two_bytes = MemoryConsumptionTracker::new_with_details(2, None, "test-empty-2", None);
+        assert!(dedup_empty.deduplicate_label_pairs_shared(&empty_pair, &two_bytes).is_err());
+        assert_eq!(dedup_empty.series_count(), 0);
+        let three_bytes = MemoryConsumptionTracker::new_with_details(3, None, "test-empty-3", None);
+        let (shared, _) = dedup_empty
+            .deduplicate_label_pairs_shared(&empty_pair, &three_bytes)
+            .expect("3-byte budget must accept 3-byte empty-valued label");
+        assert_eq!(shared.try_stringlabels_bytes().unwrap().len(), 3);
+        assert_eq!(three_bytes.current_estimated_memory_consumption_bytes(), 3);
     }
 
     #[test]

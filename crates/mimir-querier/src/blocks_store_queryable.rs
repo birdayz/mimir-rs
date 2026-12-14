@@ -2843,6 +2843,8 @@ fn flatten_store_tasks_owned(
 
 trait StorePoolTask: Send + 'static {
     fn is_alive(&self) -> bool;
+    fn remaining_unclaimed(&self) -> usize;
+    fn clone_task(&self) -> Box<dyn StorePoolTask>;
     fn run(self: Box<Self>);
 }
 
@@ -2863,6 +2865,22 @@ where
             .is_some_and(|b| !b.closed.load(Ordering::Acquire))
     }
 
+    fn remaining_unclaimed(&self) -> usize {
+        self.0.upgrade().map_or(0, |b| {
+            if b.closed.load(Ordering::Acquire) || b.req_cancel.is_cancelled() {
+                0
+            } else {
+                b.tasks
+                    .len()
+                    .saturating_sub(b.next_task.load(Ordering::Acquire))
+            }
+        })
+    }
+
+    fn clone_task(&self) -> Box<dyn StorePoolTask> {
+        Box::new(WeakStoreTask(std::sync::Weak::clone(&self.0)))
+    }
+
     fn run(self: Box<Self>) {
         if let Some(b) = self.0.upgrade() {
             b.tickets_popped.fetch_add(1, Ordering::AcqRel);
@@ -2873,6 +2891,7 @@ where
 
 struct StoreTaskPoolState {
     queue: std::collections::VecDeque<Box<dyn StorePoolTask>>,
+    waitlist: std::collections::VecDeque<Box<dyn StorePoolTask>>,
     idle_workers: usize,
     spawned_workers: usize,
     shutdown: bool,
@@ -2891,6 +2910,7 @@ impl Drop for StoreTaskPool {
         let mut st = mu.lock();
         st.shutdown = true;
         st.queue.clear();
+        st.waitlist.clear();
         cv.notify_all();
     }
 }
@@ -2901,6 +2921,7 @@ impl StoreTaskPool {
             state: Arc::new((
                 parking_lot::Mutex::new(StoreTaskPoolState {
                     queue: std::collections::VecDeque::new(),
+                    waitlist: std::collections::VecDeque::new(),
                     idle_workers: 0,
                     spawned_workers: 0,
                     shutdown: false,
@@ -2934,43 +2955,54 @@ impl StoreTaskPool {
         self.state.0.lock().queue.len()
     }
 
+    #[cfg(test)]
+    fn waitlist_len(&self) -> usize {
+        self.state.0.lock().waitlist.len()
+    }
+
     fn prune_closed(&self) {
         let (mu, _) = &*self.state;
         let mut st = mu.lock();
         st.queue.retain(|t| t.is_alive());
+        st.waitlist.retain(|t| t.remaining_unclaimed() > 0);
     }
 
     fn submit_batch(
         &self,
         max_helpers: usize,
         mut make_task: impl FnMut() -> Box<dyn StorePoolTask>,
-    ) -> usize {
+    ) -> (usize, bool) {
         if max_helpers == 0 || self.max_workers == 0 {
-            return 0;
+            return (0, false);
         }
         let (mu, cv) = &*self.state;
-        let (admit, to_spawn) = {
+        let (admit, waitlisted, to_spawn) = {
             let mut st = mu.lock();
             if !st.queue.is_empty() {
                 st.queue.retain(|t| t.is_alive());
             }
+            if !st.waitlist.is_empty() {
+                st.waitlist.retain(|t| t.remaining_unclaimed() > 0);
+            }
             let queue_room = self.max_workers.saturating_sub(st.queue.len());
             let admit = max_helpers.min(queue_room);
-            if admit == 0 {
-                return 0;
-            }
             for _ in 0..admit {
                 st.queue.push_back(make_task());
             }
-            let wake = admit.min(st.idle_workers);
+            let waitlisted = admit < max_helpers;
+            if waitlisted {
+                st.waitlist.push_back(make_task());
+            }
+            let wake = (admit + usize::from(waitlisted)).min(st.idle_workers);
             for _ in 0..wake {
                 cv.notify_one();
             }
-            let deficit = st.queue.len().saturating_sub(st.idle_workers);
+            let pending_demand = st.queue.len() + usize::from(!st.waitlist.is_empty());
+            let deficit = pending_demand.saturating_sub(st.idle_workers);
             let avail = self.max_workers.saturating_sub(st.spawned_workers);
             let spawn_n = deficit.min(avail);
             st.spawned_workers += spawn_n;
-            (admit, spawn_n)
+            (admit, waitlisted, spawn_n)
         };
         for i in 0..to_spawn {
             let shared = Arc::clone(&self.state);
@@ -2990,6 +3022,23 @@ impl StoreTaskPool {
                                 let mut st = mu.lock();
                                 loop {
                                     if let Some(job) = st.queue.pop_front() {
+                                        break job;
+                                    }
+                                    let mut from_waitlist = None;
+                                    while let Some(entry) = st.waitlist.pop_front() {
+                                        let rem = entry.remaining_unclaimed();
+                                        if rem > 0 {
+                                            if rem > 1 {
+                                                st.waitlist.push_back(entry.clone_task());
+                                                if st.idle_workers > 0 {
+                                                    cv.notify_one();
+                                                }
+                                            }
+                                            from_waitlist = Some(entry);
+                                            break;
+                                        }
+                                    }
+                                    if let Some(job) = from_waitlist {
                                         break job;
                                     }
                                     if st.shutdown {
@@ -3014,7 +3063,7 @@ impl StoreTaskPool {
                 break;
             }
         }
-        admit
+        (admit, waitlisted)
     }
 }
 
@@ -3030,6 +3079,7 @@ struct StoreTaskBatch<T, Failure, Run> {
     in_flight: AtomicUsize,
     tickets_admitted: AtomicUsize,
     tickets_popped: AtomicUsize,
+    waitlisted: std::sync::atomic::AtomicBool,
     closed: std::sync::atomic::AtomicBool,
     done_mu: parking_lot::Mutex<()>,
     done_cv: parking_lot::Condvar,
@@ -3188,6 +3238,7 @@ where
         in_flight: AtomicUsize::new(0),
         tickets_admitted: AtomicUsize::new(0),
         tickets_popped: AtomicUsize::new(0),
+        waitlisted: std::sync::atomic::AtomicBool::new(false),
         closed: std::sync::atomic::AtomicBool::new(false),
         done_mu: parking_lot::Mutex::new(()),
         done_cv: parking_lot::Condvar::new(),
@@ -3196,10 +3247,11 @@ where
         slots,
     });
 
-    let admitted = pool.submit_batch(helpers, || {
+    let (admitted, waitlisted) = pool.submit_batch(helpers, || {
         Box::new(WeakStoreTask(Arc::downgrade(&batch))) as Box<dyn StorePoolTask>
     });
     batch.tickets_admitted.store(admitted, Ordering::Release);
+    batch.waitlisted.store(waitlisted, Ordering::Release);
 
     struct CallerCleanupGuard<'a, T, F, R>
     where
@@ -3232,6 +3284,7 @@ where
             self.batch.wait_in_flight();
             if self.batch.tickets_popped.load(Ordering::Acquire)
                 < self.batch.tickets_admitted.load(Ordering::Acquire)
+                || self.batch.waitlisted.load(Ordering::Acquire)
             {
                 self.pool.prune_closed();
             }
@@ -4140,12 +4193,15 @@ mod fan_out_tests {
         {
             let pool = Arc::new(StoreTaskPool::new(1));
             let (worker_busy_tx, worker_busy_rx) = std::sync::mpsc::sync_channel::<()>(1);
-            let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (task0_release_tx, task0_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (worker_release_tx, worker_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
             let pool_blocker = Arc::clone(&pool);
             let ctx_blocker = ctx.clone();
             let client_blocker = Arc::clone(&client);
             let blocker = std::thread::spawn(move || {
-                let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+                let caller_tid = std::thread::current().id();
+                let task0_release_rx = Arc::new(std::sync::Mutex::new(task0_release_rx));
+                let worker_release_rx = Arc::new(std::sync::Mutex::new(worker_release_rx));
                 let tasks: Vec<(Arc<dyn BlocksStoreClient>, Vec<Ulid>)> = (0..2)
                     .map(|i| (Arc::clone(&client_blocker), vec![Ulid::from_parts(i as u64, 0)]))
                     .collect();
@@ -4155,12 +4211,27 @@ mod fan_out_tests {
                     tasks,
                     |_: &usize| None,
                     move |_, _, block_ids| {
-                        if block_ids[0].timestamp_ms() == 1 {
-                            let _ = worker_busy_tx.send(());
-                            let _ = release_rx
+                        if block_ids[0].timestamp_ms() == 0 {
+                            assert_eq!(std::thread::current().id(), caller_tid);
+                            task0_release_rx
                                 .lock()
                                 .unwrap()
-                                .recv_timeout(std::time::Duration::from_secs(5));
+                                .recv_timeout(std::time::Duration::from_secs(5))
+                                .expect("blocker task 0 must stay parked until explicitly released");
+                        } else {
+                            assert_ne!(
+                                std::thread::current().id(),
+                                caller_tid,
+                                "blocker task 1 must run on sole store worker, not caller"
+                            );
+                            worker_busy_tx
+                                .send(())
+                                .expect("signal sole store worker busy");
+                            worker_release_rx
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(std::time::Duration::from_secs(5))
+                                .expect("sole store worker must stay parked until explicitly released");
                         }
                         0usize
                     },
@@ -4168,7 +4239,7 @@ mod fan_out_tests {
             });
             worker_busy_rx
                 .recv_timeout(std::time::Duration::from_secs(5))
-                .expect("sole store worker must enter blocking task");
+                .expect("sole store worker must enter blocking task 1");
 
             let tracked_ctx = BlocksStoreQueryContext::for_tenant("saturated-user");
             let tracked_dedup = Arc::clone(&tracked_ctx.deduplicator);
@@ -4188,13 +4259,180 @@ mod fan_out_tests {
                 "closed store query must not remain queued while pool is saturated"
             );
             assert_eq!(
+                pool.waitlist_len(),
+                0,
+                "closed store query must not remain waitlisted while pool is saturated"
+            );
+            assert_eq!(
                 Arc::strong_count(&tracked_dedup),
                 1,
                 "completed store query deduplicator must be dropped immediately under saturation"
             );
 
-            let _ = release_tx.send(());
+            worker_release_tx
+                .send(())
+                .expect("release sole store worker");
+            task0_release_tx
+                .send(())
+                .expect("release blocker task 0");
             blocker.join().unwrap();
+        }
+
+        // F7: Full live ticket queue must not strand a sibling store failure behind a stalled store 0.
+        {
+            let pool = Arc::new(StoreTaskPool::new(1));
+
+            // 1. Occupy the sole worker on blocker batch A (task 1 on worker, task 0 parked on caller).
+            let (a1_busy_tx, a1_busy_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (a0_rel_tx, a0_rel_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (a1_rel_tx, a1_rel_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let pool_a = Arc::clone(&pool);
+            let ctx_a = ctx.clone();
+            let client_a = Arc::clone(&client);
+            let blocker_a = std::thread::spawn(move || {
+                let caller_tid = std::thread::current().id();
+                let a0_rel_rx = Arc::new(std::sync::Mutex::new(a0_rel_rx));
+                let a1_rel_rx = Arc::new(std::sync::Mutex::new(a1_rel_rx));
+                let tasks: Vec<(Arc<dyn BlocksStoreClient>, Vec<Ulid>)> = (0..2)
+                    .map(|i| (Arc::clone(&client_a), vec![Ulid::from_parts(i as u64, 0)]))
+                    .collect();
+                let _ = run_store_tasks_on_pool(
+                    &pool_a,
+                    &ctx_a,
+                    tasks,
+                    |_: &usize| None,
+                    move |_, _, block_ids| {
+                        if block_ids[0].timestamp_ms() == 0 {
+                            a0_rel_rx
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(std::time::Duration::from_secs(5))
+                                .expect("blocker A task 0 release");
+                        } else {
+                            assert_ne!(std::thread::current().id(), caller_tid);
+                            a1_busy_tx.send(()).expect("signal A1 busy");
+                            a1_rel_rx
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(std::time::Duration::from_secs(5))
+                                .expect("blocker A task 1 release");
+                        }
+                        0usize
+                    },
+                );
+            });
+            a1_busy_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("worker must enter blocker A task 1");
+
+            // 2. Fill the sole active queue slot with a live ticket from filler batch B.
+            let (b0_entered_tx, b0_entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (b0_rel_tx, b0_rel_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let pool_b = Arc::clone(&pool);
+            let ctx_b = ctx.clone();
+            let client_b = Arc::clone(&client);
+            let filler_b = std::thread::spawn(move || {
+                let b0_rel_rx = Arc::new(std::sync::Mutex::new(b0_rel_rx));
+                let tasks: Vec<(Arc<dyn BlocksStoreClient>, Vec<Ulid>)> = (0..2)
+                    .map(|i| (Arc::clone(&client_b), vec![Ulid::from_parts(i as u64, 0)]))
+                    .collect();
+                let _ = run_store_tasks_on_pool(
+                    &pool_b,
+                    &ctx_b,
+                    tasks,
+                    |_: &usize| None,
+                    move |_, _, block_ids| {
+                        if block_ids[0].timestamp_ms() == 0 {
+                            b0_entered_tx.send(()).expect("signal B0 entered");
+                            b0_rel_rx
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(std::time::Duration::from_secs(5))
+                                .expect("filler B task 0 release");
+                        }
+                        0usize
+                    },
+                );
+            });
+            b0_entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("filler B must enter task 0 with live ticket queued");
+            assert_eq!(pool.queue_len(), 1, "active queue must be completely full");
+
+            // 3. Submit target 2-store batch C while the active queue is full:
+            //    store 0 waits for cancellation; store 1 returns a non-retriable error.
+            let (c0_entered_tx, c0_entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (c_done_tx, c_done_rx) = std::sync::mpsc::sync_channel::<(Vec<Result<(), String>>, Option<usize>, bool, bool)>(1);
+            let pool_c = Arc::clone(&pool);
+            let ctx_c = ctx.clone();
+            let client_c = Arc::clone(&client);
+            let target_c = std::thread::spawn(move || {
+                let caller_tid = std::thread::current().id();
+                let c0_saw_cancel = Arc::new(AtomicBool::new(false));
+                let c1_ran_on_worker = Arc::new(AtomicBool::new(false));
+                let c0_saw_cancel_cl = Arc::clone(&c0_saw_cancel);
+                let c1_ran_on_worker_cl = Arc::clone(&c1_ran_on_worker);
+                let tasks: Vec<(Arc<dyn BlocksStoreClient>, Vec<Ulid>)> = (0..2)
+                    .map(|i| (Arc::clone(&client_c), vec![Ulid::from_parts(i as u64, 0)]))
+                    .collect();
+                let (outs, failed) = run_store_tasks_on_pool(
+                    &pool_c,
+                    &ctx_c,
+                    tasks,
+                    |res: &Result<(), String>| res.as_ref().err().cloned(),
+                    move |req_ctx, _, block_ids| {
+                        if block_ids[0].timestamp_ms() == 0 {
+                            c0_entered_tx.send(()).expect("signal C0 entered");
+                            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                            while !req_ctx.cancellation.is_cancelled() {
+                                assert!(
+                                    std::time::Instant::now() < deadline,
+                                    "store 0 was never cancelled by sibling store 1"
+                                );
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                            }
+                            c0_saw_cancel_cl.store(true, Ordering::SeqCst);
+                            Ok(())
+                        } else {
+                            if std::thread::current().id() != caller_tid {
+                                c1_ran_on_worker_cl.store(true, Ordering::SeqCst);
+                            }
+                            Err("store 1 non-retriable error".to_string())
+                        }
+                    },
+                );
+                let _ = c_done_tx.send((
+                    outs,
+                    failed,
+                    c0_saw_cancel.load(Ordering::SeqCst),
+                    c1_ran_on_worker.load(Ordering::SeqCst),
+                ));
+            });
+            c0_entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("target C must block in store 0");
+            assert_eq!(pool.queue_len(), 1);
+            assert_eq!(pool.waitlist_len(), 1, "target C must be discoverable on waitlist");
+
+            // 4. Release blocker A so the worker finishes A1, drains B1, discovers C on the waitlist,
+            //    runs store 1, cancels store 0, and returns store 1's error.
+            a1_rel_tx.send(()).expect("release A1");
+            a0_rel_tx.send(()).expect("release A0");
+
+            let (outs, failed, c0_saw_cancel, c1_ran_on_worker) = c_done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("waitlisted batch C must complete once worker capacity returns");
+            assert!(c0_saw_cancel, "store 0 must observe cancellation from store 1");
+            assert!(c1_ran_on_worker, "store 1 must execute on pool worker");
+            assert_eq!(failed, Some(1));
+            assert_eq!(outs[1], Err("store 1 non-retriable error".to_string()));
+
+            b0_rel_tx.send(()).expect("release B0");
+            target_c.join().unwrap();
+            blocker_a.join().unwrap();
+            filler_b.join().unwrap();
+            assert_eq!(pool.queue_len(), 0);
+            assert_eq!(pool.waitlist_len(), 0);
         }
 
         // F10/F26: Failed spawn must roll back all unattempted worker reservations so capacity recovers.

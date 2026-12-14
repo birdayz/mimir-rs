@@ -925,4 +925,265 @@ mod next_float_batch_tests {
             }
         }
     }
+
+    #[test]
+    fn batch_iterators_handoff_and_reuse_boxed_iterators_for_non_overlapping_and_merge() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use mimir_storage::chunk::ChunkError;
+
+        #[derive(Debug)]
+        struct TrackingResetIter {
+            inner: Box<dyn ChunkIterator>,
+            accepted: Arc<AtomicUsize>,
+            rejected: Arc<AtomicUsize>,
+        }
+
+        impl ChunkIterator for TrackingResetIter {
+            fn scan(&mut self) -> ValueType {
+                self.inner.scan()
+            }
+            fn find_at_or_after(&mut self, time: i64) -> ValueType {
+                self.inner.find_at_or_after(time)
+            }
+            fn value(&self) -> SamplePair {
+                self.inner.value()
+            }
+            fn at_histogram(&mut self) -> (i64, mimir_tsdb::chunkenc::Histogram) {
+                self.inner.at_histogram()
+            }
+            fn at_float_histogram(&mut self) -> (i64, mimir_tsdb::chunkenc::FloatHistogram) {
+                self.inner.at_float_histogram()
+            }
+            fn at_histogram_ref(&self) -> Option<(i64, &mimir_tsdb::chunkenc::Histogram)> {
+                self.inner.at_histogram_ref()
+            }
+            fn at_float_histogram_ref(&self) -> Option<(i64, &mimir_tsdb::chunkenc::FloatHistogram)> {
+                self.inner.at_float_histogram_ref()
+            }
+            fn timestamp(&self) -> i64 {
+                self.inner.timestamp()
+            }
+            fn at_st(&self) -> i64 {
+                self.inner.at_st()
+            }
+            fn batch(&mut self, size: usize, value_type: ValueType) -> Batch {
+                self.inner.batch(size, value_type)
+            }
+            fn err(&self) -> Option<ChunkError> {
+                self.inner.err()
+            }
+            fn fill_float_samples(&mut self, dst: &mut [(i64, f64)], stop_after_t: i64) -> usize {
+                self.inner.fill_float_samples(dst, stop_after_t)
+            }
+            fn reset_chunk(&mut self, chunk: &Arc<mimir_tsdb::chunkenc::EncodedChunk>) -> bool {
+                let ok = self.inner.reset_chunk(chunk);
+                if ok {
+                    self.accepted.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.rejected.fetch_add(1, Ordering::Relaxed);
+                }
+                ok
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct ReuseCounters {
+            total_calls: AtomicUsize,
+            some_reuse_calls: AtomicUsize,
+            same_box_reused: AtomicUsize,
+            reset_accepted: Arc<AtomicUsize>,
+            reset_rejected: Arc<AtomicUsize>,
+        }
+
+        #[derive(Debug)]
+        struct RecordingEncodedChunk {
+            inner: Box<dyn EncodedChunk>,
+            counters: Arc<ReuseCounters>,
+        }
+
+        impl EncodedChunk for RecordingEncodedChunk {
+            fn add(&mut self, sample: SamplePair) -> Result<Option<Box<dyn EncodedChunk>>, ChunkError> {
+                self.inner.add(sample)
+            }
+            fn add_histogram(
+                &mut self,
+                timestamp: i64,
+                histogram: &mimir_tsdb::chunkenc::Histogram,
+            ) -> Result<Option<Box<dyn EncodedChunk>>, ChunkError> {
+                self.inner.add_histogram(timestamp, histogram)
+            }
+            fn add_float_histogram(
+                &mut self,
+                timestamp: i64,
+                histogram: &mimir_tsdb::chunkenc::FloatHistogram,
+            ) -> Result<Option<Box<dyn EncodedChunk>>, ChunkError> {
+                self.inner.add_float_histogram(timestamp, histogram)
+            }
+            fn new_iterator(&self, reuse: Option<Box<dyn ChunkIterator>>) -> Box<dyn ChunkIterator> {
+                self.counters.total_calls.fetch_add(1, Ordering::Relaxed);
+                let prev_addr = reuse.as_ref().map(|it| {
+                    self.counters.some_reuse_calls.fetch_add(1, Ordering::Relaxed);
+                    &**it as *const dyn ChunkIterator as *const () as usize
+                });
+                let accepted_before = self.counters.reset_accepted.load(Ordering::Relaxed);
+                let out = self.inner.new_iterator(reuse);
+                let accepted_after = self.counters.reset_accepted.load(Ordering::Relaxed);
+                if let Some(prev) = prev_addr {
+                    if accepted_after > accepted_before {
+                        let next_addr = &*out as *const dyn ChunkIterator as *const () as usize;
+                        if next_addr == prev {
+                            self.counters.same_box_reused.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return out;
+                    }
+                }
+                Box::new(TrackingResetIter {
+                    inner: out,
+                    accepted: Arc::clone(&self.counters.reset_accepted),
+                    rejected: Arc::clone(&self.counters.reset_rejected),
+                })
+            }
+            fn marshal(&self) -> Result<Vec<u8>, ChunkError> {
+                self.inner.marshal()
+            }
+            fn unmarshal_from_buf(&mut self, buf: &[u8]) -> Result<(), ChunkError> {
+                self.inner.unmarshal_from_buf(buf)
+            }
+            fn encoding(&self) -> Encoding {
+                self.inner.encoding()
+            }
+            fn len(&self) -> usize {
+                self.inner.len()
+            }
+            fn as_bytes(&self) -> &[u8] {
+                self.inner.as_bytes()
+            }
+            fn clone_box(&self) -> Box<dyn EncodedChunk> {
+                Box::new(Self {
+                    inner: self.inner.clone_box(),
+                    counters: Arc::clone(&self.counters),
+                })
+            }
+        }
+
+        let wrap = |slice: ChunkSlice, counters: &Arc<ReuseCounters>| -> ChunkSlice {
+            ChunkSlice::new(
+                slice.from,
+                slice.through,
+                Box::new(RecordingEncodedChunk {
+                    inner: slice.data,
+                    counters: Arc::clone(counters),
+                }),
+            )
+        };
+
+        // 1. NonOverlappingIterator full scan across 3 compatible float chunks.
+        {
+            let counters = Arc::new(ReuseCounters::default());
+            let chunks = vec![
+                wrap(float_chunk(0, 5), &counters),
+                wrap(float_chunk(10_000, 5), &counters),
+                wrap(float_chunk(20_000, 5), &counters),
+            ];
+            let mut it = BatchIterator::new(Labels::default(), &chunks);
+            let mut got = Vec::new();
+            while it.next() == ValueType::Float {
+                got.push(it.at());
+            }
+            assert!(it.err().is_none());
+            assert_eq!(got.len(), 15);
+            assert_eq!(counters.total_calls.load(Ordering::Relaxed), 3);
+            assert_eq!(counters.some_reuse_calls.load(Ordering::Relaxed), 2);
+            assert_eq!(counters.reset_accepted.load(Ordering::Relaxed), 2);
+            assert_eq!(counters.same_box_reused.load(Ordering::Relaxed), 2);
+            assert_eq!(counters.reset_rejected.load(Ordering::Relaxed), 0);
+        }
+
+        // 2. NonOverlappingIterator seek across 3 compatible float chunks.
+        {
+            let counters = Arc::new(ReuseCounters::default());
+            let chunks = vec![
+                wrap(float_chunk(0, 5), &counters),
+                wrap(float_chunk(10_000, 5), &counters),
+                wrap(float_chunk(20_000, 5), &counters),
+            ];
+            let mut it = BatchIterator::new(Labels::default(), &chunks);
+            assert_eq!(it.seek(2_000), ValueType::Float);
+            assert_eq!(it.at().0, 2_000);
+            assert_eq!(it.seek(12_000), ValueType::Float);
+            assert_eq!(it.at().0, 12_000);
+            assert_eq!(it.seek(22_000), ValueType::Float);
+            assert_eq!(it.at().0, 22_000);
+            assert_eq!(counters.total_calls.load(Ordering::Relaxed), 3);
+            assert_eq!(counters.some_reuse_calls.load(Ordering::Relaxed), 2);
+            assert_eq!(counters.reset_accepted.load(Ordering::Relaxed), 2);
+            assert_eq!(counters.same_box_reused.load(Ordering::Relaxed), 2);
+        }
+
+        // 3. NonOverlappingIterator encoding change (float -> histogram -> histogram) falls back
+        //    cleanly on mismatch and reuses again on the subsequent compatible chunk.
+        {
+            let counters = Arc::new(ReuseCounters::default());
+            let chunks = vec![
+                wrap(float_chunk(0, 3), &counters),
+                wrap(histogram_chunk(10_000, 3), &counters),
+                wrap(histogram_chunk(20_000, 3), &counters),
+            ];
+            let mut it = BatchIterator::new(Labels::default(), &chunks);
+            let mut types = Vec::new();
+            loop {
+                let vt = it.next();
+                if vt == ValueType::None {
+                    break;
+                }
+                types.push((vt, it.at_t()));
+            }
+            assert!(it.err().is_none());
+            assert_eq!(
+                types,
+                vec![
+                    (ValueType::Float, 0),
+                    (ValueType::Float, 1_000),
+                    (ValueType::Float, 2_000),
+                    (ValueType::Histogram, 10_000),
+                    (ValueType::Histogram, 11_000),
+                    (ValueType::Histogram, 12_000),
+                    (ValueType::Histogram, 20_000),
+                    (ValueType::Histogram, 21_000),
+                    (ValueType::Histogram, 22_000),
+                ]
+            );
+            assert_eq!(counters.total_calls.load(Ordering::Relaxed), 3);
+            assert_eq!(counters.some_reuse_calls.load(Ordering::Relaxed), 2);
+            assert_eq!(counters.reset_rejected.load(Ordering::Relaxed), 1);
+            assert_eq!(counters.reset_accepted.load(Ordering::Relaxed), 1);
+            assert_eq!(counters.same_box_reused.load(Ordering::Relaxed), 1);
+        }
+
+        // 4. MergeIterator (overlapping chunks) hands off Some(reuse) across groups/chunks.
+        {
+            let counters = Arc::new(ReuseCounters::default());
+            let chunks = vec![
+                wrap(float_chunk(0, 5), &counters),      // [0..4000]
+                wrap(float_chunk(2_000, 5), &counters),  // [2000..6000] overlaps chunk 0
+                wrap(float_chunk(10_000, 5), &counters), // [10000..14000]
+            ];
+            let mut it = BatchIterator::new(Labels::default(), &chunks);
+            let mut ts = Vec::new();
+            while it.next() == ValueType::Float {
+                ts.push(it.at().0);
+            }
+            assert!(it.err().is_none());
+            assert_eq!(
+                ts,
+                vec![0, 1_000, 2_000, 3_000, 4_000, 5_000, 6_000, 10_000, 11_000, 12_000, 13_000, 14_000]
+            );
+            assert_eq!(counters.total_calls.load(Ordering::Relaxed), 3);
+            assert_eq!(counters.some_reuse_calls.load(Ordering::Relaxed), 2);
+            assert_eq!(counters.reset_accepted.load(Ordering::Relaxed), 2);
+            assert_eq!(counters.same_box_reused.load(Ordering::Relaxed), 2);
+            assert_eq!(counters.reset_rejected.load(Ordering::Relaxed), 0);
+        }
+    }
 }

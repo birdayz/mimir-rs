@@ -1280,10 +1280,11 @@ fn reduce_int_side_wide(
     if spans.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let mut it = chunkenc::histogram_meta::BucketIterator::new(spans);
     let mut new_spans: Vec<chunkenc::HistogramSpan> = Vec::new();
     let mut new_deltas: Vec<i64> = Vec::new();
 
+    let mut orig_idx = 0i64;
+    let mut bucket_i = 0usize;
     let mut cur_abs = 0i64;
     let mut prev_new_idx: Option<i64> = None;
     let mut prev_new_abs = 0i64;
@@ -1291,38 +1292,46 @@ fn reduce_int_side_wide(
     let mut acc_idx: Option<i64> = None;
     let mut acc_count = 0i64;
 
-    for &d in buckets {
-        let Some(orig_idx) = it.next_idx() else {
-            return Err(TsdbChunkError::InvalidChunk);
-        };
-        cur_abs = cur_abs.wrapping_add(d);
-        let shifted = if shift >= 64 {
-            if orig_idx <= 0 { -1 } else { 0 }
-        } else {
-            (orig_idx - 1) >> shift
-        };
-        let target_idx = shifted + 1;
-        match acc_idx {
-            Some(idx) if idx == target_idx => {
-                acc_count = acc_count.wrapping_add(cur_abs);
+    for span in spans {
+        orig_idx += i64::from(span.offset);
+        for _ in 0..span.length {
+            let Some(&d) = buckets.get(bucket_i) else {
+                return Err(TsdbChunkError::InvalidChunk);
+            };
+            bucket_i += 1;
+            cur_abs = cur_abs.wrapping_add(d);
+            let shifted = if shift >= 64 {
+                if orig_idx <= 0 { -1 } else { 0 }
+            } else {
+                (orig_idx - 1) >> shift
+            };
+            let target_idx = shifted + 1;
+            match acc_idx {
+                Some(idx) if idx == target_idx => {
+                    acc_count = acc_count.wrapping_add(cur_abs);
+                }
+                Some(idx) => {
+                    flush_int_bucket_wide(
+                        idx,
+                        acc_count,
+                        &mut prev_new_idx,
+                        &mut prev_new_abs,
+                        &mut new_spans,
+                        &mut new_deltas,
+                    );
+                    acc_idx = Some(target_idx);
+                    acc_count = cur_abs;
+                }
+                None => {
+                    acc_idx = Some(target_idx);
+                    acc_count = cur_abs;
+                }
             }
-            Some(idx) => {
-                flush_int_bucket_wide(
-                    idx,
-                    acc_count,
-                    &mut prev_new_idx,
-                    &mut prev_new_abs,
-                    &mut new_spans,
-                    &mut new_deltas,
-                );
-                acc_idx = Some(target_idx);
-                acc_count = cur_abs;
-            }
-            None => {
-                acc_idx = Some(target_idx);
-                acc_count = cur_abs;
-            }
+            orig_idx += 1;
         }
+    }
+    if bucket_i != buckets.len() {
+        return Err(TsdbChunkError::InvalidChunk);
     }
     if let Some(idx) = acc_idx {
         flush_int_bucket_wide(
@@ -1394,44 +1403,53 @@ fn reduce_float_side_wide(
     if spans.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let mut it = chunkenc::histogram_meta::BucketIterator::new(spans);
     let mut new_spans: Vec<chunkenc::HistogramSpan> = Vec::new();
     let mut new_counts: Vec<f64> = Vec::new();
 
+    let mut orig_idx = 0i64;
+    let mut bucket_i = 0usize;
     let mut prev_new_idx: Option<i64> = None;
     let mut acc_idx: Option<i64> = None;
     let mut acc_count = 0.0f64;
 
-    for &val in buckets {
-        let Some(orig_idx) = it.next_idx() else {
-            return Err(TsdbChunkError::InvalidChunk);
-        };
-        let shifted = if shift >= 64 {
-            if orig_idx <= 0 { -1 } else { 0 }
-        } else {
-            (orig_idx - 1) >> shift
-        };
-        let target_idx = shifted + 1;
-        match acc_idx {
-            Some(idx) if idx == target_idx => {
-                acc_count += val;
+    for span in spans {
+        orig_idx += i64::from(span.offset);
+        for _ in 0..span.length {
+            let Some(&val) = buckets.get(bucket_i) else {
+                return Err(TsdbChunkError::InvalidChunk);
+            };
+            bucket_i += 1;
+            let shifted = if shift >= 64 {
+                if orig_idx <= 0 { -1 } else { 0 }
+            } else {
+                (orig_idx - 1) >> shift
+            };
+            let target_idx = shifted + 1;
+            match acc_idx {
+                Some(idx) if idx == target_idx => {
+                    acc_count += val;
+                }
+                Some(idx) => {
+                    flush_float_bucket_wide(
+                        idx,
+                        acc_count,
+                        &mut prev_new_idx,
+                        &mut new_spans,
+                        &mut new_counts,
+                    );
+                    acc_idx = Some(target_idx);
+                    acc_count = val;
+                }
+                None => {
+                    acc_idx = Some(target_idx);
+                    acc_count = val;
+                }
             }
-            Some(idx) => {
-                flush_float_bucket_wide(
-                    idx,
-                    acc_count,
-                    &mut prev_new_idx,
-                    &mut new_spans,
-                    &mut new_counts,
-                );
-                acc_idx = Some(target_idx);
-                acc_count = val;
-            }
-            None => {
-                acc_idx = Some(target_idx);
-                acc_count = val;
-            }
+            orig_idx += 1;
         }
+    }
+    if bucket_i != buckets.len() {
+        return Err(TsdbChunkError::InvalidChunk);
     }
     if let Some(idx) = acc_idx {
         flush_float_bucket_wide(
@@ -4226,6 +4244,249 @@ mod streaming_xor_tests {
             assert!(it.err().is_none());
             while it.scan() == ValueType::FloatHistogram {}
             assert_eq!(it.err(), Some(expected_err));
+        }
+    }
+
+    #[test]
+    fn reserved_schema_40_wide_span_gap_keeps_distinct_buckets_0_and_1_across_all_4_encodings() {
+        // F8: Spans (offset=-2, length=1) and (offset=i32::MAX, length=1) describe bucket indices
+        // -2 and 2147483646. Reducing schema 40 -> 8 (shift=32) must map them to buckets 0 and 1,
+        // never wrapping i32::MAX + 1 into a negative bucket index.
+        let wide_spans = vec![
+            chunkenc::HistogramSpan { offset: -2, length: 1 },
+            chunkenc::HistogramSpan { offset: i32::MAX, length: 1 },
+        ];
+        let h_int = Histogram {
+            schema: 40,
+            zero_threshold: 0.001,
+            zero_count: 1,
+            count: 18,
+            sum: 42.5,
+            positive_spans: wide_spans.clone(),
+            positive_buckets: vec![5, 7], // abs counts: 5 at -2 -> bucket 0, 12 at 2147483646 -> bucket 1
+            negative_spans: wide_spans.clone(),
+            negative_buckets: vec![3, 4], // abs counts: 3 at -2 -> bucket 0, 7 at 2147483646 -> bucket 1
+            ..Default::default()
+        };
+        let h_float = FloatHistogram {
+            schema: 40,
+            zero_threshold: 0.001,
+            zero_count: 1.5,
+            count: 18.5,
+            sum: 42.5,
+            positive_spans: wide_spans.clone(),
+            positive_buckets: vec![5.0, 12.0],
+            negative_spans: wide_spans,
+            negative_buckets: vec![3.0, 7.0],
+            ..Default::default()
+        };
+        let expected_spans = vec![chunkenc::HistogramSpan { offset: 0, length: 2 }];
+
+        let int_chunks = [
+            build_hist_chunk(&[(1000, h_int.clone())], chunkenc::CounterResetHeader::NotCounterReset),
+            build_hist_st_chunk(&[(500, 1000, h_int)], chunkenc::CounterResetHeader::NotCounterReset),
+        ];
+        for chunk in int_chunks {
+            let mut strm = new_streaming_iterator(chunk, None);
+            assert_eq!(strm.scan(), ValueType::Histogram);
+            let (t, sh) = strm.at_histogram();
+            assert_eq!(t, 1000);
+            assert_eq!(sh.schema, chunkenc::EXPONENTIAL_SCHEMA_MAX);
+            assert_eq!(sh.positive_spans, expected_spans);
+            assert_eq!(sh.positive_buckets, vec![5, 7]);
+            assert_eq!(sh.negative_spans, expected_spans);
+            assert_eq!(sh.negative_buckets, vec![3, 4]);
+            assert!(strm.err().is_none());
+        }
+
+        let float_chunks = [
+            build_fhist_chunk(&[(1000, h_float.clone())], chunkenc::CounterResetHeader::NotCounterReset),
+            build_fhist_st_chunk(&[(500, 1000, h_float)], chunkenc::CounterResetHeader::NotCounterReset),
+        ];
+        for chunk in float_chunks {
+            let mut strm = new_streaming_iterator(chunk, None);
+            assert_eq!(strm.scan(), ValueType::FloatHistogram);
+            let (t, sh) = strm.at_float_histogram();
+            assert_eq!(t, 1000);
+            assert_eq!(sh.schema, chunkenc::EXPONENTIAL_SCHEMA_MAX);
+            assert_eq!(sh.positive_spans, expected_spans);
+            assert_eq!(sh.positive_buckets, vec![5.0, 12.0]);
+            assert_eq!(sh.negative_spans, expected_spans);
+            assert_eq!(sh.negative_buckets, vec![3.0, 7.0]);
+            assert!(strm.err().is_none());
+        }
+    }
+
+    #[test]
+    fn streaming_iterator_reset_chunk_reuses_same_box_and_falls_back_on_encoding_change() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct TrackingResetIterator {
+            inner: Box<dyn Iterator>,
+            accepted: Arc<AtomicUsize>,
+            rejected: Arc<AtomicUsize>,
+        }
+
+        impl Iterator for TrackingResetIterator {
+            fn scan(&mut self) -> ValueType {
+                self.inner.scan()
+            }
+            fn find_at_or_after(&mut self, time: i64) -> ValueType {
+                self.inner.find_at_or_after(time)
+            }
+            fn value(&self) -> SamplePair {
+                self.inner.value()
+            }
+            fn at_histogram(&mut self) -> (i64, Histogram) {
+                self.inner.at_histogram()
+            }
+            fn at_float_histogram(&mut self) -> (i64, FloatHistogram) {
+                self.inner.at_float_histogram()
+            }
+            fn at_histogram_ref(&self) -> Option<(i64, &Histogram)> {
+                self.inner.at_histogram_ref()
+            }
+            fn at_float_histogram_ref(&self) -> Option<(i64, &FloatHistogram)> {
+                self.inner.at_float_histogram_ref()
+            }
+            fn timestamp(&self) -> i64 {
+                self.inner.timestamp()
+            }
+            fn at_st(&self) -> i64 {
+                self.inner.at_st()
+            }
+            fn batch(&mut self, size: usize, value_type: ValueType) -> Batch {
+                self.inner.batch(size, value_type)
+            }
+            fn err(&self) -> Option<ChunkError> {
+                self.inner.err()
+            }
+            fn fill_float_samples(&mut self, dst: &mut [(i64, f64)], stop_after_t: i64) -> usize {
+                self.inner.fill_float_samples(dst, stop_after_t)
+            }
+            fn reset_chunk(&mut self, chunk: &Arc<chunkenc::EncodedChunk>) -> bool {
+                let ok = self.inner.reset_chunk(chunk);
+                if ok {
+                    self.accepted.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.rejected.fetch_add(1, Ordering::Relaxed);
+                }
+                ok
+            }
+        }
+
+        let build_xor = |samples: &[(i64, f64)]| -> Arc<chunkenc::EncodedChunk> {
+            let mut c = chunkenc::XorChunk::new();
+            {
+                let mut app = c.appender().unwrap();
+                for &(t, v) in samples {
+                    app.append(0, t, v).unwrap();
+                }
+            }
+            Arc::new(chunkenc::EncodedChunk::Xor(c))
+        };
+
+        let xor_a = build_xor(&[(1000, 1.0), (2000, 2.0)]);
+        let xor_b = build_xor(&[(3000, 3.0), (4000, 4.0)]);
+        let xor2_a = build_xor2(&[(500, 1000, 10.0), (500, 2000, 20.0)]);
+        let xor2_b = build_xor2(&[(600, 3000, 30.0), (600, 4000, 40.0)]);
+        let hist_a = build_hist_chunk(
+            &[(1000, sample_int_hist(0, 1, false)), (2000, sample_int_hist(1, 1, false))],
+            chunkenc::CounterResetHeader::NotCounterReset,
+        );
+        let hist_st_b = build_hist_st_chunk(
+            &[(500, 3000, sample_int_hist(2, 1, false)), (500, 4000, sample_int_hist(3, 1, false))],
+            chunkenc::CounterResetHeader::NotCounterReset,
+        );
+        let fhist_a = build_fhist_chunk(
+            &[(1000, sample_float_hist(0, 1, false)), (2000, sample_float_hist(1, 1, false))],
+            chunkenc::CounterResetHeader::NotCounterReset,
+        );
+        let fhist_st_b = build_fhist_st_chunk(
+            &[(500, 3000, sample_float_hist(2, 1, false)), (500, 4000, sample_float_hist(3, 1, false))],
+            chunkenc::CounterResetHeader::NotCounterReset,
+        );
+
+        // 1. Compatible pairs across all 4 streaming iterator families must accept reset_chunk
+        //    and return the exact same boxed iterator allocation.
+        for (first_chunk, second_chunk) in [
+            (Arc::clone(&xor_a), Arc::clone(&xor_b)),
+            (Arc::clone(&xor2_a), Arc::clone(&xor2_b)),
+            (Arc::clone(&hist_a), Arc::clone(&hist_st_b)),
+            (Arc::clone(&fhist_a), Arc::clone(&fhist_st_b)),
+        ] {
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let rejected = Arc::new(AtomicUsize::new(0));
+            let wrapped: Box<dyn Iterator> = Box::new(TrackingResetIterator {
+                inner: new_streaming_iterator(Arc::clone(&first_chunk), None),
+                accepted: Arc::clone(&accepted),
+                rejected: Arc::clone(&rejected),
+            });
+            let addr_before = &*wrapped as *const dyn Iterator as *const () as usize;
+
+            let mut reused = new_streaming_iterator(Arc::clone(&second_chunk), Some(wrapped));
+            let addr_after = &*reused as *const dyn Iterator as *const () as usize;
+            assert_eq!(accepted.load(Ordering::Relaxed), 1, "compatible chunk must accept reset_chunk");
+            assert_eq!(rejected.load(Ordering::Relaxed), 0);
+            assert_eq!(addr_after, addr_before, "compatible reset must reuse the exact same Box");
+
+            let mut dec = new_decoded_iterator(&second_chunk);
+            loop {
+                let sv = reused.scan();
+                let dv = dec.scan();
+                assert_eq!(sv, dv);
+                if sv == ValueType::None {
+                    break;
+                }
+                assert_eq!(reused.timestamp(), dec.timestamp());
+                assert_eq!(reused.at_st(), dec.at_st());
+                match sv {
+                    ValueType::Float => assert_eq!(reused.value(), dec.value()),
+                    ValueType::Histogram => {
+                        assert_eq!(hist_bits(&reused.at_histogram().1), hist_bits(&dec.at_histogram().1));
+                    }
+                    ValueType::FloatHistogram => {
+                        assert_eq!(
+                            fhist_bits(&reused.at_float_histogram().1),
+                            fhist_bits(&dec.at_float_histogram().1)
+                        );
+                    }
+                    ValueType::None => unreachable!(),
+                }
+            }
+        }
+
+        // 2. Incompatible encoding changes must reject reset_chunk and fall back cleanly.
+        for (first_chunk, other_chunk) in [
+            (Arc::clone(&xor_a), Arc::clone(&xor2_a)),
+            (Arc::clone(&xor2_a), Arc::clone(&hist_a)),
+            (Arc::clone(&hist_a), Arc::clone(&fhist_a)),
+            (Arc::clone(&fhist_a), Arc::clone(&xor_a)),
+        ] {
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let rejected = Arc::new(AtomicUsize::new(0));
+            let wrapped: Box<dyn Iterator> = Box::new(TrackingResetIterator {
+                inner: new_streaming_iterator(Arc::clone(&first_chunk), None),
+                accepted: Arc::clone(&accepted),
+                rejected: Arc::clone(&rejected),
+            });
+
+            let mut fallback = new_streaming_iterator(Arc::clone(&other_chunk), Some(wrapped));
+            assert_eq!(accepted.load(Ordering::Relaxed), 0);
+            assert_eq!(rejected.load(Ordering::Relaxed), 1, "encoding change must reject reset_chunk");
+
+            let mut dec = new_decoded_iterator(&other_chunk);
+            loop {
+                let sv = fallback.scan();
+                let dv = dec.scan();
+                assert_eq!(sv, dv);
+                if sv == ValueType::None {
+                    break;
+                }
+                assert_eq!(fallback.timestamp(), dec.timestamp());
+                assert_eq!(fallback.at_st(), dec.at_st());
+            }
         }
     }
 }

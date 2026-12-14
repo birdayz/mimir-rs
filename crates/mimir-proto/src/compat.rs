@@ -182,13 +182,14 @@ impl PromLabels {
 
     /// Returns the Prometheus `stringlabels` flat-buffer byte size (`labels.Labels.ByteSize()`).
     pub fn byte_size(&self) -> usize {
-        fn size_len(len: usize) -> usize {
-            if len < 255 { 1 } else { 4 }
-        }
         self.labels
             .iter()
-            .filter(|l| !l.value.is_empty())
-            .map(|l| size_len(l.name.len()) + l.name.len() + size_len(l.value.len()) + l.value.len())
+            .map(|l| {
+                stringlabel_size_len(l.name.len())
+                    + l.name.len()
+                    + stringlabel_size_len(l.value.len())
+                    + l.value.len()
+            })
             .sum()
     }
 
@@ -1763,5 +1764,27 @@ mod shared_labels_tests {
         assert!(oversized.try_encode_stringlabels_bytes().is_err());
         let oversized_shared = SharedPromLabels::new(oversized);
         assert!(oversized_shared.try_stringlabels_bytes().is_err());
+    }
+
+    #[test]
+    fn byte_size_matches_encoded_stringlabels_len_including_empty_values() {
+        let single_empty = PromLabels::from_strings(&["a", ""]);
+        let single_shared = SharedPromLabels::new(single_empty.clone());
+        let single_encoded = single_shared.try_stringlabels_bytes().unwrap();
+        assert_eq!(single_encoded.len(), 3);
+        assert_eq!(single_empty.byte_size(), single_encoded.len());
+
+        let long_name = "k".repeat(255);
+        let cases = [
+            PromLabels::default(),
+            single_empty,
+            PromLabels::from_strings(&["__name__", "up", "empty", "", "job", "api"]),
+            PromLabels::from_strings(&[&long_name, "", "z", &"v".repeat(255)]),
+        ];
+        for labels in cases {
+            let shared = SharedPromLabels::new(labels.clone());
+            let encoded = shared.try_stringlabels_bytes().unwrap();
+            assert_eq!(labels.byte_size(), encoded.len());
+        }
     }
 }

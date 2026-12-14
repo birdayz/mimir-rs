@@ -23,9 +23,9 @@ use mimir_proto::client::streaming::{
     SeriesChunksStreamReader, SeriesLabelsDeduplicator, StreamError,
 };
 use mimir_proto::compat::{
-    compare_label_adapters, from_label_adapters_to_key_string, from_label_pairs_to_labels,
-    hash_label_pairs, metric_metadata_metric_type_to_metric_type, prom_labels_eq_pairs,
-    LabelAdapter, ModelMetricType, PromLabels, SharedPromLabels,
+    are_label_pairs_sorted_by_name, compare_label_adapters, from_label_adapters_to_key_string,
+    from_label_pairs_to_labels, hash_label_pairs, metric_metadata_metric_type_to_metric_type,
+    prom_labels_eq_pairs, LabelAdapter, ModelMetricType, PromLabels, SharedPromLabels,
 };
 use mimir_proto::cortexpb::{self, TimeSeries};
 use mimir_proto::ingesterpb::{
@@ -341,43 +341,89 @@ impl ActiveSeriesMerger {
             } else {
                 resp.bucket_count.get(i).copied().unwrap_or(0)
             };
-            let hash = hash_label_pairs(&metric.labels);
-            match self.series.get_mut(&hash) {
-                None => {
-                    let labels = from_label_pairs_to_labels(&metric.labels);
-                    self.size += labels.byte_size();
-                    if self.size > self.max_size {
-                        return Err(QueryError::response_too_large());
-                    }
-                    self.series.insert(
-                        hash,
-                        ActiveSeriesEntry {
-                            first: LabelsWithBucketCount {
-                                labels,
-                                bucket_count,
-                            },
-                            collisions: Vec::new(),
-                        },
-                    );
-                }
-                Some(entry) => {
-                    let mut present = prom_labels_eq_pairs(&entry.first.labels, &metric.labels);
-                    for collision in &entry.collisions {
-                        if present {
-                            break;
-                        }
-                        present = prom_labels_eq_pairs(&collision.labels, &metric.labels);
-                    }
-                    if !present {
+            if are_label_pairs_sorted_by_name(&metric.labels) {
+                let hash = hash_label_pairs(&metric.labels);
+                match self.series.get_mut(&hash) {
+                    None => {
                         let labels = from_label_pairs_to_labels(&metric.labels);
-                        self.size += labels.byte_size();
-                        if self.size > self.max_size {
+                        let sz = labels.byte_size();
+                        if self.size + sz > self.max_size {
                             return Err(QueryError::response_too_large());
                         }
-                        entry.collisions.push(LabelsWithBucketCount {
-                            labels,
-                            bucket_count,
-                        });
+                        self.size += sz;
+                        self.series.insert(
+                            hash,
+                            ActiveSeriesEntry {
+                                first: LabelsWithBucketCount {
+                                    labels,
+                                    bucket_count,
+                                },
+                                collisions: Vec::new(),
+                            },
+                        );
+                    }
+                    Some(entry) => {
+                        let mut present = prom_labels_eq_pairs(&entry.first.labels, &metric.labels);
+                        for collision in &entry.collisions {
+                            if present {
+                                break;
+                            }
+                            present = prom_labels_eq_pairs(&collision.labels, &metric.labels);
+                        }
+                        if !present {
+                            let labels = from_label_pairs_to_labels(&metric.labels);
+                            let sz = labels.byte_size();
+                            if self.size + sz > self.max_size {
+                                return Err(QueryError::response_too_large());
+                            }
+                            self.size += sz;
+                            entry.collisions.push(LabelsWithBucketCount {
+                                labels,
+                                bucket_count,
+                            });
+                        }
+                    }
+                }
+            } else {
+                let labels = from_label_pairs_to_labels(&metric.labels);
+                let hash = labels.hash();
+                match self.series.get_mut(&hash) {
+                    None => {
+                        let sz = labels.byte_size();
+                        if self.size + sz > self.max_size {
+                            return Err(QueryError::response_too_large());
+                        }
+                        self.size += sz;
+                        self.series.insert(
+                            hash,
+                            ActiveSeriesEntry {
+                                first: LabelsWithBucketCount {
+                                    labels,
+                                    bucket_count,
+                                },
+                                collisions: Vec::new(),
+                            },
+                        );
+                    }
+                    Some(entry) => {
+                        let mut present = entry.first.labels == labels;
+                        for collision in &entry.collisions {
+                            if present {
+                                break;
+                            }
+                            present = collision.labels == labels;
+                        }
+                        if !present {
+                            let sz = labels.byte_size();
+                            if self.size + sz > self.max_size {
+                                return Err(QueryError::response_too_large());
+                            }
+                            self.size += sz;
+                            entry.collisions.push(LabelsWithBucketCount {
+                                labels,
+                                bucket_count,
+                            });
+                        }
                     }
                 }
             }
@@ -3032,5 +3078,57 @@ mod stream_lifecycle_tests {
         assert_eq!(results.len(), 2);
         assert!(wait_for(&dropped, Duration::from_millis(200)).await, "stalled stream not dropped");
         assert!(start.elapsed() < Duration::from_millis(400));
+    }
+
+    #[test]
+    fn active_series_merger_deduplicates_identical_unsorted_replicas() {
+        let unsorted_metric = cortexpb::Metric {
+            labels: vec![
+                cortexpb::LabelPair::from_strs("job", "api"),
+                cortexpb::LabelPair::from_strs("__name__", "up"),
+            ],
+        };
+        let expected = PromLabels::from_strings(&["__name__", "up", "job", "api"]);
+        let single_series_bytes = expected.byte_size();
+
+        let resp = ActiveSeriesResponse {
+            metric: vec![unsorted_metric],
+            bucket_count: vec![5],
+        };
+
+        // Exact one-series budget must accept both identical unsorted replicas without double-charging.
+        let mut merger = ActiveSeriesMerger::new(single_series_bytes, true);
+        merger.add(&resp).expect("first unsorted replica must fit");
+        merger.add(&resp).expect("duplicate unsorted replica must deduplicate");
+        let (series, fetched) = merger.result();
+        assert_eq!(fetched, 1);
+        assert_eq!(series, vec![expected]);
+
+        // Native-histogram bucket aggregation must also count 1 series, not 2.
+        let mut hist_merger = ActiveSeriesMerger::new(single_series_bytes, false);
+        hist_merger.add(&resp).expect("first unsorted replica must fit");
+        hist_merger.add(&resp).expect("duplicate unsorted replica must deduplicate");
+        let (metrics, hist_fetched) = hist_merger.metric_result();
+        assert_eq!(hist_fetched, 1);
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].metric, "up");
+        assert_eq!(metrics[0].series_count, 1);
+        assert_eq!(metrics[0].bucket_count, 5);
+        assert_eq!(metrics[0].min_bucket_count, 5);
+        assert_eq!(metrics[0].max_bucket_count, 5);
+
+        // Empty-valued label must be charged its exact encoded stringlabels bytes.
+        let empty_val_resp = ActiveSeriesResponse {
+            metric: vec![cortexpb::Metric {
+                labels: vec![cortexpb::LabelPair::from_strs("a", "")],
+            }],
+            bucket_count: vec![],
+        };
+        let empty_size = PromLabels::from_strings(&["a", ""]).byte_size();
+        assert_eq!(empty_size, 3);
+        let mut too_small = ActiveSeriesMerger::new(empty_size - 1, true);
+        assert!(too_small.add(&empty_val_resp).is_err());
+        let mut exact = ActiveSeriesMerger::new(empty_size, true);
+        exact.add(&empty_val_resp).expect("exact budget for empty-valued label must fit");
     }
 }

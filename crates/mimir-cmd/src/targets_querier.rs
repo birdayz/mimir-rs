@@ -4476,22 +4476,43 @@ mod fan_out_tests {
         {
             let pool = Arc::new(QuerierFanOutPool::new(1));
             let (worker_busy_tx, worker_busy_rx) = std::sync::mpsc::sync_channel::<()>(1);
-            let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (task0_release_tx, task0_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (worker_release_tx, worker_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
             let pool_blocker = Arc::clone(&pool);
             let blocker = std::thread::spawn(move || {
-                let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+                let caller_tid = std::thread::current().id();
+                let task0_release_rx = Arc::new(std::sync::Mutex::new(task0_release_rx));
+                let worker_release_rx = Arc::new(std::sync::Mutex::new(worker_release_rx));
                 let _ = fan_out_queriers_on_pool(&pool_blocker, make_qs(2), move |q| {
                     let id = q.label_names(&ctx(), None, &[]).unwrap().0[0].clone();
-                    if id == "1" {
-                        let _ = worker_busy_tx.send(());
-                        let _ = release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5));
+                    if id == "0" {
+                        assert_eq!(std::thread::current().id(), caller_tid);
+                        task0_release_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .expect("blocker task 0 must stay parked until explicitly released");
+                    } else {
+                        assert_ne!(
+                            std::thread::current().id(),
+                            caller_tid,
+                            "blocker task 1 must run on sole pool worker, not caller"
+                        );
+                        worker_busy_tx
+                            .send(())
+                            .expect("signal sole worker busy");
+                        worker_release_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .expect("sole worker must stay parked until explicitly released");
                     }
                     id
                 });
             });
             worker_busy_rx
                 .recv_timeout(std::time::Duration::from_secs(5))
-                .expect("sole worker must enter blocking task");
+                .expect("sole worker must enter blocking task 1");
 
             // While the sole worker is blocked, run completed queries with tracked memory trackers.
             let tracked = Arc::new(mimir_proto::client::streaming::MemoryConsumptionTracker::unlimited());
@@ -4508,7 +4529,12 @@ mod fan_out_tests {
                 "completed query context snapshot must be dropped immediately under saturation"
             );
 
-            let _ = release_tx.send(());
+            worker_release_tx
+                .send(())
+                .expect("release sole worker");
+            task0_release_tx
+                .send(())
+                .expect("release blocker task 0");
             blocker.join().unwrap();
         }
 
