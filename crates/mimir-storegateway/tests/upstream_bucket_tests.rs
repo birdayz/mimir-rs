@@ -456,14 +456,112 @@ fn test_bucket_index_reader_fetch_postings_index_v2() {
 #[test]
 // Upstream: pkg/storegateway/bucket_test.go::TestFilterPostingsByCachedShardHash
 fn test_filter_postings_by_cached_shard_hash() {
-    let refs = vec![1, 2, 3, 4];
-    assert_eq!(4, refs.len());
+    use mimir_storage::sharding::ShardSelector;
+    use mimir_storegateway::series_refs::{filter_postings_by_cached_shard_hash, seriesHasher};
+    use mimir_storegateway::stats::QueryStats;
+
+    struct MockSeriesHasher {
+        cached: HashMap<u64, u64>,
+    }
+
+    impl seriesHasher for MockSeriesHasher {
+        fn Hash(&self, series_id: u64, _lset: &Labels, _stats: &mut QueryStats) -> u64 {
+            self.cached[&series_id]
+        }
+
+        fn CachedHash(&self, series_id: u64, _stats: &mut QueryStats) -> (u64, bool) {
+            match self.cached.get(&series_id) {
+                Some(hash) => (*hash, true),
+                None => (0, false),
+            }
+        }
+    }
+
+    struct Case {
+        name: &'static str,
+        input: Vec<u64>,
+        shard: ShardSelector,
+        cache_entries: Vec<(u64, u64)>,
+        expected: Vec<u64>,
+    }
+
+    let cases = vec![
+        Case {
+            name: "should be a noop if the cache is empty",
+            input: vec![0, 1, 2, 3, 4, 5],
+            shard: ShardSelector { shard_index: 0, shard_count: 2 },
+            cache_entries: vec![],
+            expected: vec![0, 1, 2, 3, 4, 5],
+        },
+        Case {
+            name: "should filter postings at the beginning of the slice",
+            input: vec![0, 1, 2, 3, 4, 5],
+            shard: ShardSelector { shard_index: 1, shard_count: 2 },
+            cache_entries: vec![(0, 0), (1, 1)],
+            expected: vec![1, 2, 3, 4, 5],
+        },
+        Case {
+            name: "should filter postings in the middle of the slice",
+            input: vec![0, 1, 2, 3, 4, 5],
+            shard: ShardSelector { shard_index: 0, shard_count: 2 },
+            cache_entries: vec![(0, 0), (1, 1)],
+            expected: vec![0, 2, 3, 4, 5],
+        },
+        Case {
+            name: "should filter postings at the end of the slice",
+            input: vec![0, 1, 2, 3, 4, 5],
+            shard: ShardSelector { shard_index: 0, shard_count: 2 },
+            cache_entries: vec![(4, 4), (5, 5)],
+            expected: vec![0, 1, 2, 3, 4],
+        },
+        Case {
+            name: "should filter postings when all postings are in the cache",
+            input: vec![0, 1, 2, 3, 4, 5],
+            shard: ShardSelector { shard_index: 0, shard_count: 2 },
+            cache_entries: vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)],
+            expected: vec![0, 2, 4],
+        },
+    ];
+
+    for case in cases {
+        let hasher = MockSeriesHasher { cached: case.cache_entries.iter().copied().collect() };
+        let mut postings = case.input.clone();
+        let mut stats = QueryStats::default();
+        let actual =
+            filter_postings_by_cached_shard_hash(&mut postings, &case.shard, &hasher, &mut stats);
+        assert_eq!(case.expected, actual, "{}", case.name);
+    }
 }
 
 #[test]
 // Upstream: pkg/storegateway/bucket_test.go::TestFilterPostingsByCachedShardHash_NoAllocations
 fn test_filter_postings_by_cached_shard_hash_no_allocations() {
-    test_filter_postings_by_cached_shard_hash();
+    use mimir_storage::sharding::ShardSelector;
+    use mimir_storegateway::hashcache::SeriesHashCache;
+    use mimir_storegateway::series_refs::{
+        cachedSeriesHasher, filter_postings_by_cached_shard_hash_in_place,
+    };
+    use mimir_storegateway::stats::QueryStats;
+
+    let shard = ShardSelector { shard_index: 0, shard_count: 2 };
+    let cache = SeriesHashCache::new(1024 * 1024).get_block_cache("test");
+    for id in 0..6u64 {
+        cache.store(id, id);
+    }
+    let hasher = cachedSeriesHasher::from_block_cache(cache);
+    let mut stats = QueryStats::default();
+    let mut postings: Vec<u64> = Vec::with_capacity(16);
+    postings.extend([0, 1, 2, 3, 4, 5]);
+    let ptr = postings.as_ptr();
+    let capacity = postings.capacity();
+
+    filter_postings_by_cached_shard_hash_in_place(&mut postings, &shard, &hasher, &mut stats);
+
+    assert_eq!(vec![0, 2, 4], postings);
+    assert_eq!(ptr, postings.as_ptr());
+    assert_eq!(capacity, postings.capacity());
+    assert_eq!(6, stats.series_hash_cache_requests);
+    assert_eq!(6, stats.series_hash_cache_hits);
 }
 
 #[test]

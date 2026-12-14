@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -35,55 +35,15 @@ const SERIES_BYTE_ALIGN: u64 = 16;
 /// Go `tsdb.MaxSeriesSize`: estimated worst case for a series size in the index.
 const MAX_SERIES_SIZE: u64 = 17 * 1024;
 const MAX_VARINT_LEN64: u64 = 10;
-/// Upper bound of concurrent range reads issued for one postings/series fetch.
-const MAX_PARALLEL_RANGE_READS: usize = 8;
 
-/// Runs `work` over `items` with a bounded number of scoped worker threads, checking
-/// `is_canceled` before every item. Results come back in item order; the first error wins.
+/// Runs `work` over `items` through the shared bounded worker pool, checking `is_canceled`
+/// before every item. Results come back in item order; the first error wins.
 fn run_parts<I: Sync, T: Send>(
     items: &[I],
     is_canceled: &CancelFn,
     work: &(dyn Fn(&I) -> Result<T, String> + Sync),
 ) -> Result<Vec<T>, String> {
-    if items.is_empty() {
-        return Ok(Vec::new());
-    }
-    if items.len() == 1 {
-        check_canceled(is_canceled)?;
-        return Ok(vec![work(&items[0])?]);
-    }
-    let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let results: parking_lot::Mutex<Vec<(usize, Result<T, String>)>> =
-        parking_lot::Mutex::new(Vec::with_capacity(items.len()));
-    let handle = tokio::runtime::Handle::try_current().ok();
-    std::thread::scope(|scope| {
-        for _ in 0..items.len().min(MAX_PARALLEL_RANGE_READS) {
-            scope.spawn(|| {
-                let _entered = handle.as_ref().map(|h| h.enter());
-                loop {
-                    if failed.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let i = next.fetch_add(1, Ordering::SeqCst);
-                    if i >= items.len() {
-                        break;
-                    }
-                    let result = match check_canceled(is_canceled) {
-                        Ok(()) => work(&items[i]),
-                        Err(err) => Err(err),
-                    };
-                    if result.is_err() {
-                        failed.store(true, Ordering::Release);
-                    }
-                    results.lock().push((i, result));
-                }
-            });
-        }
-    });
-    let mut collected = results.into_inner();
-    collected.sort_by_key(|(i, _)| *i);
-    collected.into_iter().map(|(_, r)| r).collect()
+    crate::runtime::run_bounded_parallel(items, is_canceled, |item, _stop| work(item))
 }
 
 /// Removes the leader's promise from the block and wakes waiters even if the leader unwinds.

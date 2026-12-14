@@ -23,6 +23,7 @@ pub mod gateway_ring;
 pub mod gateway_ring_http;
 pub mod gateway_tenants_http;
 pub mod gate_metrics;
+pub mod hashcache;
 pub mod io;
 pub mod limiter;
 pub mod metadata_fetcher_filters;

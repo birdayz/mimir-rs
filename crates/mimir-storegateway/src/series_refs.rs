@@ -5,7 +5,6 @@
 #![allow(non_upper_case_globals)]
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 
 use mimir_storage::sharding::ShardSelector;
 use mimir_tsdb::labels::{Labels, ScratchBuilder, METRIC_NAME};
@@ -712,18 +711,32 @@ pub trait seriesHasher {
     fn CachedHash(&self, series_id: SeriesId, stats: &mut QueryStats) -> (u64, bool);
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct cachedSeriesHasher {
-    cache: std::sync::Arc<parking_lot::Mutex<HashMap<SeriesId, u64>>>,
+    cache: Option<crate::hashcache::BlockSeriesHashCache>,
+}
+
+impl Default for cachedSeriesHasher {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl cachedSeriesHasher {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_capacity(1024 * 1024)
     }
 
-    pub fn with_capacity(_capacity: usize) -> Self {
-        Self::default()
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self::from_block_cache(crate::hashcache::SeriesHashCache::new(capacity as u64).get_block_cache(""))
+    }
+
+    pub fn from_block_cache(cache: crate::hashcache::BlockSeriesHashCache) -> Self {
+        Self { cache: Some(cache) }
+    }
+
+    pub fn none() -> Self {
+        Self { cache: None }
     }
 }
 
@@ -733,14 +746,15 @@ impl seriesHasher for cachedSeriesHasher {
             return hash;
         }
         let hash = lset.stable_hash();
-        let _ = &hash;
-        self.cache.lock().insert(series_id, hash);
+        if let Some(cache) = &self.cache {
+            cache.store(series_id, hash);
+        }
         hash
     }
 
     fn CachedHash(&self, series_id: SeriesId, stats: &mut QueryStats) -> (u64, bool) {
         stats.series_hash_cache_requests += 1;
-        let found = self.cache.lock().get(&series_id).copied();
+        let found = self.cache.as_ref().and_then(|cache| cache.fetch(series_id));
         if let Some(hash) = found {
             stats.series_hash_cache_hits += 1;
             (hash, true)
@@ -772,6 +786,16 @@ pub fn filter_postings_by_cached_shard_hash(
     hasher: &dyn seriesHasher,
     stats: &mut QueryStats,
 ) -> Vec<SeriesId> {
+    filter_postings_by_cached_shard_hash_in_place(postings, shard, hasher, stats);
+    postings.clone()
+}
+
+pub fn filter_postings_by_cached_shard_hash_in_place(
+    postings: &mut Vec<SeriesId>,
+    shard: &ShardSelector,
+    hasher: &dyn seriesHasher,
+    stats: &mut QueryStats,
+) {
     let mut write_idx = 0;
     for read_idx in 0..postings.len() {
         let series_id = postings[read_idx];
@@ -782,7 +806,6 @@ pub fn filter_postings_by_cached_shard_hash(
         }
     }
     postings.truncate(write_idx);
-    postings.clone()
 }
 
 pub fn create_series_chunk_refs_set(

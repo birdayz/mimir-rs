@@ -171,7 +171,7 @@ use crate::sharding_strategy::ShardingMetadataFilter;
 use crate::sharding_strategy::ShardingStrategy;
 
 pub const GRPC_CONTEXT_METADATA_TENANT_ID: &str = "__org_id__";
-const SERIES_STREAM_BUFFER: usize = 2;
+const SERIES_STREAM_BUFFER: usize = 16;
 
 /// Blocks on a full response channel but gives up as soon as the store-gateway shuts down, so a
 /// client that stopped reading cannot pin block readers and stall `BucketStores::close_all`.
@@ -625,6 +625,7 @@ pub struct BucketStores {
     /// Go `IndexHeader.EagerLoadingPersistInterval`.
     pub eager_loading_persist_interval: Duration,
     pub bucket_store_config: mimir_config::BucketStoreConfig,
+    pub series_hash_cache: Arc<crate::hashcache::SeriesHashCache>,
     pub registry: Option<prometheus::Registry>,
     pub query_gate: Arc<dyn Gate>,
     pub lazy_loading_gate: Arc<dyn Gate>,
@@ -740,6 +741,9 @@ impl BucketStores {
             sync_backoff_max: Duration::from_secs(10),
             sync_backoff_retries: 3,
             eager_loading_persist_interval: Duration::from_secs(60),
+            series_hash_cache: Arc::new(crate::hashcache::SeriesHashCache::new(
+                defaults.series_hash_cache_max_size_bytes,
+            )),
             bucket_store_config: defaults,
             registry: registry.cloned(),
             query_gate,
@@ -804,6 +808,9 @@ impl BucketStores {
         self.caching_bucket =
             crate::caches::new_store_caching_bucket(&self.bucket, &self.cache_bucket_id, &cfg, &cache_registries)?;
         cache_registries.register(registry.as_ref())?;
+        self.series_hash_cache = Arc::new(crate::hashcache::SeriesHashCache::new(
+            cfg.series_hash_cache_max_size_bytes,
+        ));
         self.bucket_store_config = cfg;
         Ok(self)
     }
@@ -996,6 +1003,7 @@ impl BucketStores {
             Arc::clone(&self.bucket_store_metrics),
             Default::default(),
         );
+        bucket_store.series_hash_cache = Arc::clone(&self.series_hash_cache);
         let limits_for_chunks = Arc::clone(&self.limits);
         let user_for_chunks = user_id.to_string();
         bucket_store.chunks_limiter_factory = crate::limiter::new_chunks_limiter_factory(
