@@ -202,6 +202,7 @@ pub struct TripperwareBuilder {
     pub codec: Codec,
     pub cache: Option<Arc<dyn Cache>>,
     pub cardinality_cache: Option<Arc<dyn Cache>>,
+    logger: Option<Arc<dyn mimir_common::logging::Logger>>,
     metadata_metrics: Option<(ResultsCacheMetrics, ResultsCacheMetrics)>,
     pub cache_key_generator: Arc<dyn CacheKeyGenerator>,
     pub blocked_queries: BlockedQueriesFn,
@@ -234,6 +235,7 @@ impl TripperwareBuilder {
             codec,
             cache: None,
             cardinality_cache: None,
+            logger: None,
             metadata_metrics: None,
             cache_key_generator,
             blocked_queries: Arc::new(|_| Vec::new()),
@@ -288,6 +290,11 @@ impl TripperwareBuilder {
 
     pub fn with_cache(mut self, cache: Option<Arc<dyn Cache>>) -> Self {
         self.cache = cache;
+        self
+    }
+
+    pub fn with_logger(mut self, logger: Arc<dyn mimir_common::logging::Logger>) -> Self {
+        self.logger = Some(logger);
         self
     }
 
@@ -368,7 +375,14 @@ impl TripperwareBuilder {
 
     pub fn build(self) -> Tripperware {
         Arc::new(move |next| {
-            let builder = self.clone_for_wrap();
+            let mut builder = self.clone_for_wrap();
+            let version = super::results_cache::RESULTS_CACHE_VERSION as u64;
+            builder.cache = builder.cache.take().map(|c| {
+                Arc::new(mimir_cache::Versioned::new(c, version, builder.logger.clone())) as Arc<dyn Cache>
+            });
+            builder.cardinality_cache = builder.cardinality_cache.take().map(|c| {
+                Arc::new(mimir_cache::Versioned::new(c, version, builder.logger.clone())) as Arc<dyn Cache>
+            });
             let metrics = builder.instrument_metrics.clone();
             let codec = builder.codec.clone();
             let limits = builder.limits.clone();
@@ -662,6 +676,7 @@ impl TripperwareBuilder {
             codec: self.codec.clone(),
             cache: self.cache.clone(),
             cardinality_cache: self.cardinality_cache.clone(),
+            logger: self.logger.clone(),
             metadata_metrics: self.metadata_metrics.clone(),
             cache_key_generator: self.cache_key_generator.clone(),
             blocked_queries: self.blocked_queries.clone(),

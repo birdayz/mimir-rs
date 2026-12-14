@@ -2031,3 +2031,29 @@ fn querier_ring_interface_names_ipv6_and_federation_concurrency_reach_config() {
         16
     );
 }
+
+#[test]
+fn status_query_error_keeps_http_in_grpc_code_and_never_retries_422() {
+    for message in [
+        "the query exceeded the maximum number of chunks (err-mimir-max-chunks-per-query)",
+        "limit exceeded",
+    ] {
+        let status = mimir_proto::grpcutilpb::status_with_http_response(
+            &mimir_proto::httpgrpcpb::HttpResponse {
+                code: 422,
+                ..Default::default()
+            },
+            message,
+        );
+        let err = status_query_error(&status);
+        assert_eq!(
+            err.message(),
+            format!("rpc error: code = Code(422) desc = {message}")
+        );
+        assert!(!mimir_querier::blocks_store_queryable::should_retry(&err));
+    }
+    let canceled = status_query_error(&tonic::Status::new(tonic::Code::Cancelled, "stop"));
+    assert!(canceled.is_canceled());
+    let unavailable = status_query_error(&tonic::Status::new(tonic::Code::Unavailable, "down"));
+    assert!(mimir_querier::blocks_store_queryable::should_retry(&unavailable));
+}

@@ -279,6 +279,10 @@ pub struct StatsContext {
 }
 
 impl StatsContext {
+    pub fn from_option(stats: Option<Arc<SafeStats>>) -> Self {
+        Self { stats }
+    }
+
     pub fn stats(&self) -> Option<Arc<SafeStats>> {
         self.stats.clone()
     }

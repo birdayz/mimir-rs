@@ -1582,6 +1582,7 @@ fn build_tripperware(
         .map_err(|err| anyhow!("query-frontend init: {err}"))?
         .with_cache(cache)
         .with_cardinality_cache(cardinality_cache)
+        .with_logger(Arc::clone(&logger))
         .with_blocked_queries(Arc::new({
             let overrides = overrides.clone();
             move |tenant| {

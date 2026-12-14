@@ -437,3 +437,37 @@ fn test_distributor_querier_select_mixed_histograms_and_float_samples() {
     );
     assert!(!set.next());
 }
+
+#[test]
+fn test_distributor_querier_uses_per_query_stats_from_propagation() {
+    let mut distributor = empty_distributor();
+    distributor.stream.streaming_series = vec![
+        StreamingSeries {
+            labels: PromLabels::from_strings(&["__name__", "one"]),
+            sources: Vec::new(),
+        },
+        StreamingSeries {
+            labels: PromLabels::from_strings(&["__name__", "two"]),
+            sources: Vec::new(),
+        },
+    ];
+    let (queryable, _) = queryable(distributor, Duration::ZERO);
+    let querier = queryable.querier(0, 10_000).unwrap();
+    let per_query_stats = Arc::new(SafeStats::default());
+    let mut qctx = ctx();
+    qctx.propagation =
+        mimir_querier::query_context::with_query_stats(&qctx.propagation, Arc::clone(&per_query_stats));
+    let mut set = querier.select(
+        &qctx,
+        true,
+        Some(&hints(0, 10_000, "")),
+        &[matcher("__name__", "one")],
+    );
+    let mut count = 0;
+    while set.next() {
+        count += 1;
+    }
+    assert_eq!(count, 2);
+    assert_eq!(per_query_stats.load_fetched_series(), 2);
+    assert_eq!(queryable.query_stats().load_fetched_series(), 0);
+}

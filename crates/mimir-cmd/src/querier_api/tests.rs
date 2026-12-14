@@ -2168,3 +2168,186 @@ async fn httpgrpc_response_body_is_unaffected_by_an_uncancelled_worker_context()
     .await;
     assert_eq!((out.code, out.body.len()), (200, 10));
 }
+
+struct InstrumentedQueryable {
+    inner: Arc<dyn Queryable>,
+    charge_bytes: u64,
+}
+
+struct InstrumentedQuerier {
+    inner: Box<dyn Querier>,
+    charge_bytes: u64,
+}
+
+impl Queryable for InstrumentedQueryable {
+    fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn Querier>, String> {
+        Ok(Box::new(InstrumentedQuerier {
+            inner: self.inner.querier(mint, maxt)?,
+            charge_bytes: self.charge_bytes,
+        }))
+    }
+}
+
+impl Querier for InstrumentedQuerier {
+    fn select(&self, ctx: &LazyContext, sort: bool, hints: Option<&SelectHints>, matchers: &[LabelMatcher]) -> Box<dyn SeriesSet> {
+        if let Some(stats) = mimir_querier::query_context::query_stats(&ctx.propagation) {
+            stats.add_fetched_series(2);
+            stats.add_fetched_chunks(2);
+            stats.add_fetched_chunk_bytes(128);
+        }
+        if self.charge_bytes > 0 {
+            match mimir_proto::client::streaming::memory_consumption_tracker_from_context() {
+                Ok(tracker) => {
+                    if let Err(err) = tracker.increase_memory_consumption_by_source(
+                        self.charge_bytes,
+                        mimir_proto::client::streaming::MemoryConsumptionSource::Labels,
+                    ) {
+                        return Box::new(ErrSet(err.to_string()));
+                    }
+                }
+                Err(err) => return Box::new(ErrSet(err.to_string())),
+            }
+        }
+        self.inner.select(ctx, sort, hints, matchers)
+    }
+
+    fn label_values(&self, ctx: &LazyContext, name: &str, hints: Option<&LabelHints>, matchers: &[LabelMatcher]) -> Result<(Vec<String>, Annotations), String> {
+        self.inner.label_values(ctx, name, hints, matchers)
+    }
+
+    fn label_names(&self, ctx: &LazyContext, hints: Option<&LabelHints>, matchers: &[LabelMatcher]) -> Result<(Vec<String>, Annotations), String> {
+        self.inner.label_names(ctx, hints, matchers)
+    }
+
+    fn close(&self) -> Result<(), String> {
+        self.inner.close()
+    }
+}
+
+fn instrumented_harness(engine: &str, charge_bytes: u64) -> Harness {
+    let seen = Arc::new(Seen::default());
+    let fake: Arc<dyn Queryable> = Arc::new(InstrumentedQueryable {
+        inner: Arc::new(FakeQueryable {
+            series: vec![
+                series(&["__name__", "audit_counter", "job", "demo"], &[(1_000, 13.0)]),
+                series(&["__name__", "audit_counter", "job", "other"], &[(1_000, 7.0)]),
+            ],
+            seen: Arc::clone(&seen),
+            select_err: None,
+        }),
+        charge_bytes,
+    });
+    harness_from(MimirConfig::default(), LimitsConfig::default(), engine, fake, seen, false, false)
+}
+
+fn http_request(method: &str, url: &str, headers: &[(&str, &str)], body: Vec<u8>) -> HttpRequest {
+    HttpRequest {
+        method: method.to_string(),
+        url: url.to_string(),
+        headers: headers
+            .iter()
+            .map(|(key, value)| HttpGrpcHeader {
+                key: key.to_string(),
+                values: vec![value.to_string()],
+            })
+            .collect(),
+        body: body.into(),
+    }
+}
+
+async fn serve_with_stats(h: &Harness, request: HttpRequest) -> (HttpResponse, Arc<mimir_querier::stats::SafeStats>) {
+    let stats = Arc::new(mimir_querier::stats::SafeStats::default());
+    let worker_ctx = WorkerContext::background().with_stats(Arc::clone(&stats));
+    let response = serve_query_http_with_context(Arc::clone(&h.module), &request, Some(worker_ctx)).await;
+    (response, stats)
+}
+
+fn assert_query_stats(stats: &mimir_querier::stats::SafeStats, context: &str) {
+    assert!(stats.load_wall_time() > Duration::ZERO, "{context}: wall time");
+    assert!(stats.load_samples_processed() > 0, "{context}: samples processed");
+    assert!(stats.load_fetched_series() > 0, "{context}: fetched series");
+    assert!(stats.load_fetched_chunks() > 0, "{context}: fetched chunks");
+    assert!(stats.load_fetched_chunk_bytes() > 0, "{context}: fetched chunk bytes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_query_stats_reach_storage_and_renderer_on_both_engines() {
+    for engine in ["mimir", "prometheus"] {
+        let h = instrumented_harness(engine, 0);
+        let (response, stats) = serve_with_stats(
+            &h,
+            http_request(
+                "GET",
+                "/prometheus/api/v1/query?query=audit_counter&time=21",
+                &[("X-Scope-OrgID", "t")],
+                Vec::new(),
+            ),
+        )
+        .await;
+        assert_eq!(response.code, 200, "{engine}: {}", String::from_utf8_lossy(&response.body));
+        assert_query_stats(&stats, engine);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_remote_read_stats_reach_storage_and_wall_time() {
+    let h = instrumented_harness("mimir", 0);
+    for response_type in [0, 1] {
+        let (response, stats) = serve_with_stats(
+            &h,
+            http_request(
+                "POST",
+                "/prometheus/api/v1/read",
+                &[("X-Scope-OrgID", "t"), ("Content-Type", "application/x-protobuf")],
+                read_request(vec![response_type]),
+            ),
+        )
+        .await;
+        assert_eq!(response.code, 200, "{}", String::from_utf8_lossy(&response.body));
+        assert!(stats.load_wall_time() > Duration::ZERO, "wall time");
+        assert!(stats.load_fetched_series() > 0, "fetched series");
+        assert!(stats.load_fetched_chunks() > 0, "fetched chunks");
+        assert!(stats.load_fetched_chunk_bytes() > 0, "fetched chunk bytes");
+        assert!(stats.load_physical_samples_read() > 0, "physical samples read");
+        assert!(stats.load_equivalent_samples_read() > 0, "equivalent samples read");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mqe_query_memory_tracker_is_charged_by_storage_selects() {
+    let rejected = prometheus::CounterVec::new(
+        prometheus::Opts::new("cortex_querier_queries_rejected_total", "rejected queries"),
+        &["reason"],
+    )
+    .unwrap();
+    let reason = mimir_proto::client::streaming::REJECT_REASON_MAX_ESTIMATED_QUERY_MEMORY_CONSUMPTION;
+    let counter = rejected.with_label_values(&[reason]);
+    let factory = mimir_proto::client::streaming::InflightMemoryConsumptionTracker::new(None, Some(counter.clone()));
+    let base = instrumented_harness("mimir", 1_000_000);
+    let mut streaming_opts = mimir_streamingpromql::EngineOptions::default();
+    streaming_opts.lookback_delta_ms = 300_000;
+    let streaming = mimir_streamingpromql::Engine::new(
+        streaming_opts,
+        mimir_streamingpromql::QueryLimits {
+            max_estimated_memory_consumption_per_query: 1_000,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_memory_tracker_factory(factory);
+    let mut module = (*base.module).clone();
+    module.streaming_engine = Arc::new(streaming);
+    let h = Harness {
+        module: Arc::new(module),
+        seen: base.seen,
+        registry: base.registry,
+    };
+    let resp = worker(&h, "GET", "/prometheus/api/v1/query?query=audit_counter&time=21", Some("t")).await;
+    assert_eq!(resp.status, 422, "{}", resp.text());
+    assert!(
+        resp.text().contains("err-mimir-max-estimated-memory-consumption-per-query"),
+        "{}",
+        resp.text()
+    );
+    assert!(counter.get() >= 1.0, "rejection counter not incremented");
+}

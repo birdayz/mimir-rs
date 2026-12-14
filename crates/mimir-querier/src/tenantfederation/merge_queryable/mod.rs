@@ -40,23 +40,51 @@ where
         return jobs.iter().map(f).collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let slots: Vec<parking_lot::Mutex<Option<T>>> =
+    type Slot<T> = Option<(
+        T,
+        Option<crate::error_translate_queryable::ErrorClassification>,
+    )>;
+    let slots: Vec<parking_lot::Mutex<Slot<T>>> =
         jobs.iter().map(|_| parking_lot::Mutex::new(None)).collect();
+    let query_ctx = mimir_proto::client::streaming::QueryContextSnapshot::capture();
+    let runtime = tokio::runtime::Handle::try_current().ok();
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if i >= jobs.len() {
-                    break;
-                }
-                *slots[i].lock() = Some(f(&jobs[i]));
+            let next = &next;
+            let slots = &slots;
+            let f = &f;
+            let query_ctx = &query_ctx;
+            let runtime = runtime.clone();
+            scope.spawn(move || {
+                let _entered = runtime.as_ref().map(tokio::runtime::Handle::enter);
+                query_ctx.sync_scope(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if i >= jobs.len() {
+                        break;
+                    }
+                    let result = f(&jobs[i]);
+                    let classification =
+                        crate::error_translate_queryable::take_last_error_classification();
+                    *slots[i].lock() = Some((result, classification));
+                })
             });
         }
     });
-    slots
+    let mut first_classification = None;
+    let results = slots
         .into_iter()
-        .map(|slot| slot.into_inner().expect("every job ran"))
-        .collect()
+        .map(|slot| {
+            let (result, classification) = slot.into_inner().expect("every job ran");
+            if first_classification.is_none() {
+                first_classification = classification;
+            }
+            result
+        })
+        .collect();
+    if let Some(class) = first_classification {
+        crate::error_translate_queryable::restore_last_error_classification(Some(class));
+    }
+    results
 }
 
 #[allow(clippy::too_many_arguments)]

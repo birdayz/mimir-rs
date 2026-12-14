@@ -3195,7 +3195,7 @@ fn status_query_error(status: &tonic::Status) -> QueryError {
     if status.code() == tonic::Code::Cancelled {
         canceled_query_error(status.to_string())
     } else {
-        QueryError::new(status.to_string())
+        QueryError::from_status(status.clone())
     }
 }
 

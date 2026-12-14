@@ -947,6 +947,13 @@ where
     MEMORY_TRACKER_CTX.scope(tracker, fut).await
 }
 
+pub fn with_memory_tracker_sync<R>(
+    tracker: Arc<MemoryConsumptionTracker>,
+    f: impl FnOnce() -> R,
+) -> R {
+    MEMORY_TRACKER_CTX.sync_scope(tracker, f)
+}
+
 pub fn memory_consumption_tracker_from_context(
 ) -> Result<Arc<MemoryConsumptionTracker>, &'static str> {
     MEMORY_TRACKER_CTX

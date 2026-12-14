@@ -360,15 +360,20 @@ async fn dispatch(
         }
     }
     let form = Form::parse(&parts.method, &parts.headers, crate::grpc::raw_query(&parts), &body);
+    let stats = worker_ctx.as_ref().and_then(WorkerContext::stats);
+    let mut propagation = mimir_querier::query_context::with_query_cancellation(
+        &crate::targets_querier::query_propagation_with(
+            &parts.headers,
+            module.label_access_control_enabled,
+        ),
+        stream_ctx.clone(),
+    );
+    if let Some(stats) = &stats {
+        propagation = mimir_querier::query_context::with_query_stats(&propagation, Arc::clone(stats));
+    }
     let api_request = Arc::new(ApiRequest {
         method: parts.method.clone(),
-        propagation: mimir_querier::query_context::with_query_cancellation(
-            &crate::targets_querier::query_propagation_with(
-                &parts.headers,
-                module.label_access_control_enabled,
-            ),
-            stream_ctx.clone(),
-        ),
+        propagation,
         headers: parts.headers.clone(),
         form,
         body,
@@ -402,6 +407,7 @@ async fn dispatch(
         metrics: route.instrumented.then_some(metrics),
         inflight,
         recorded: false,
+        stats,
         _cancel_on_drop: cancel_on_drop,
     });
     Response::from_parts(response_parts, body)
@@ -428,6 +434,7 @@ struct InstrumentedBody {
     metrics: Option<Arc<mimir_querier::dispatcher::RequestMetrics>>,
     inflight: Option<prometheus::Gauge>,
     recorded: bool,
+    stats: Option<Arc<mimir_querier::stats::SafeStats>>,
     _cancel_on_drop: CancelStreamOnDrop,
 }
 
@@ -437,6 +444,9 @@ impl InstrumentedBody {
             return;
         }
         self.recorded = true;
+        if let Some(stats) = &self.stats {
+            stats.add_wall_time(self.start.elapsed());
+        }
         if let Some(metrics) = &self.metrics {
             if let Some(metric) = &metrics.sent_message_size {
                 metric

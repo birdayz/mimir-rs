@@ -382,7 +382,7 @@ impl<D: Distributor + Send + Sync + 'static> Querier for DistributorQuerier<D> {
             Ok(result) => result,
             Err(err) => return err_series_set(err.to_string()),
         };
-        self.streaming_select(result)
+        self.streaming_select(ctx, result)
     }
 
     fn label_values(
@@ -748,7 +748,13 @@ fn block_on_get_chunks(
 }
 
 impl<D> DistributorQuerier<D> {
-    fn streaming_select(&self, result: CombinedQueryStreamResponse) -> Box<dyn SeriesSet> {
+    fn streaming_select(
+        &self,
+        ctx: &Context,
+        result: CombinedQueryStreamResponse,
+    ) -> Box<dyn SeriesSet> {
+        let query_stats = crate::query_context::query_stats(&ctx.propagation)
+            .unwrap_or_else(|| Arc::clone(&self.query_stats));
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.closed {
@@ -769,9 +775,10 @@ impl<D> DistributorQuerier<D> {
                 .stream_readers
                 .extend(result.stream_readers.iter().cloned());
         }
+        query_stats.add_fetched_series(result.streaming_series.len() as u64);
         let context = Arc::new(StreamingChunkSeriesContext {
             query_metrics: Arc::clone(&self.query_metrics),
-            query_stats: Arc::clone(&self.query_stats),
+            query_stats,
         });
         let mut series: Vec<Arc<dyn Series>> = Vec::with_capacity(result.streaming_series.len());
         let last = result.streaming_series.len().saturating_sub(1);

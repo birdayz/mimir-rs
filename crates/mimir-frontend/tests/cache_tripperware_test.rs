@@ -98,7 +98,7 @@ fn cardinality_estimates_use_dedicated_cache_or_results_fallback() {
         assert_eq!(used.count_fetch_calls(), 4);
         assert_eq!(used.count_store_calls(), 2);
         for (key, value) in used.get_items() {
-            assert!(key.starts_with("QS:"));
+            assert!(key.starts_with("1@QS:"));
             let entry = QueryStatistics::decode(value.data.as_slice()).unwrap();
             assert_eq!(
                 (entry.user_id.as_str(), entry.estimated_series_count),
@@ -346,5 +346,83 @@ fn error_cache_on_range_and_instant_uses_request_tenants_ttl_and_options() {
             .insert("cache-control", "no-store".parse().unwrap());
         rt.round_trip(&r).unwrap_err();
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+}
+
+#[test]
+fn middleware_cache_keys_are_versioned_exactly_once() {
+    let assert_versioned = |cache: &InstrumentedMockCache| {
+        let items = cache.get_items();
+        assert!(!items.is_empty());
+        for key in items.keys() {
+            assert!(key.starts_with("1@"), "unversioned key {key}");
+            assert!(!key.starts_with("1@1@"), "double-versioned key {key}");
+        }
+    };
+
+    let results = Arc::new(InstrumentedMockCache::new());
+    let rt = builder(results.clone(), true).build()(Arc::new(|r: &Request<Vec<u8>>| {
+        Ok(if r.uri().path().ends_with("labels") {
+            json(r#"{"status":"success","data":["job"]}"#)
+        } else if r.uri().path().ends_with("query_range") {
+            json(MATRIX)
+        } else {
+            json("{}")
+        })
+    }));
+    let card = format!("{CARD}?limit=1");
+    for uri in [RANGE, "/api/v1/labels?limit=1", card.as_str()] {
+        rt.round_trip(&request(uri)).unwrap();
+    }
+    assert_versioned(&results);
+
+    let errors = Arc::new(InstrumentedMockCache::new());
+    let mut b = builder(errors.clone(), true);
+    b.config.cache_errors = true;
+    let rt = b.build()(Arc::new(|_: &Request<Vec<u8>>| {
+        Err(MiddlewareError::from_api(APIError::new(
+            APIErrorType::Exec,
+            "query failed",
+        )))
+    }));
+    rt.round_trip(&request(RANGE)).unwrap_err();
+    assert_versioned(&errors);
+
+    for dedicated in [true, false] {
+        let results = Arc::new(InstrumentedMockCache::new());
+        let estimates = Arc::new(InstrumentedMockCache::new());
+        let mut b = builder(results.clone(), false).with_cardinality_cache(
+            dedicated.then(|| estimates.clone() as Arc<dyn mimir_cache::Cache>),
+        );
+        b.config.sharded_queries = true;
+        b.config.target_series_per_shard = 10;
+        let rt = b.build()(Arc::new(|r: &Request<Vec<u8>>| {
+            r.extensions()
+                .get::<mimir_proto::statspb::SafeStats>()
+                .unwrap()
+                .add_fetched_series(42);
+            Ok(json(MATRIX))
+        }));
+        rt.round_trip(&request("/api/v1/query?query=up&time=300"))
+            .unwrap();
+        assert_versioned(if dedicated { &estimates } else { &results });
+    }
+
+    let limiter_cache = Arc::new(InstrumentedMockCache::new());
+    let rt = builder(limiter_cache.clone(), false)
+        .with_limited_queries(Arc::new(|_| {
+            vec![mimir_frontend::querymiddleware::query_limiter::LimitedQuery {
+                query: "up".to_string(),
+                allowed_frequency: Duration::from_secs(60),
+                reason: "too frequent".to_string(),
+                id: "rule-1".to_string(),
+            }]
+        }))
+        .build()(Arc::new(|_: &Request<Vec<u8>>| Ok(json(MATRIX))));
+    rt.round_trip(&request(RANGE)).unwrap();
+    let limiter_items = limiter_cache.get_items();
+    assert!(!limiter_items.is_empty());
+    for key in limiter_items.keys() {
+        assert!(key.starts_with("1@QL:"), "expected 1@QL: prefix, got {key}");
     }
 }

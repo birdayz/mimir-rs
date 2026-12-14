@@ -809,12 +809,17 @@ impl Engine {
             None,
         );
         let post_processing_context = query_context.clone();
-        let materialize_result = self.materialize_root(
-            root.as_ref(),
-            parameters,
+        let materialize_result = mimir_proto::client::streaming::with_memory_tracker_sync(
             Arc::clone(&memory_tracker),
-            storage,
-            query_context,
+            || {
+                self.materialize_root(
+                    root.as_ref(),
+                    parameters,
+                    Arc::clone(&memory_tracker),
+                    storage,
+                    query_context,
+                )
+            },
         );
         if let Err(error) = &materialize_result {
             self.memory_tracker_factory.deregister(&memory_tracker);

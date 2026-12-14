@@ -617,6 +617,12 @@ fn evaluate_classic(
         q.cancel_token(),
     );
     let mut res = block_on(with_query_context(async { q.exec() }));
+    mimir_querier::stats_renderer::stats_renderer(
+        &mimir_querier::stats::StatsContext::from_option(
+            mimir_querier::query_context::query_stats(&request.propagation),
+        ),
+        Some(&q.stats()),
+    );
     q.close();
     if let Some(err) = res.error.as_ref() {
         return Err(classic_exec_error(err));
@@ -670,7 +676,11 @@ fn evaluate_streaming_with_fallback(
         Vec::new(),
     );
     let query_context: mimir_streamingpromql::planning::QueryContext = Arc::new(
-        mimir_querier::query_context::TenantQueryContext::new(tenant, &request.propagation, None),
+        mimir_querier::query_context::TenantQueryContext::new(
+            tenant,
+            &request.propagation,
+            mimir_querier::query_context::query_stats(&request.propagation),
+        ),
     );
     let built = if range {
         module.streaming_engine.new_range_query_with_context_typed(
@@ -730,6 +740,15 @@ fn evaluate_streaming_with_fallback(
             );
         }
     }
+    mimir_querier::stats_renderer::stats_renderer(
+        &mimir_querier::stats::StatsContext::from_option(
+            mimir_querier::query_context::query_stats(&request.propagation),
+        ),
+        Some(&mimir_promql::engine::QueryStats {
+            total_samples: res.stats.samples.total_samples,
+            ..Default::default()
+        }),
+    );
     if let Some(err) = res.error {
         if let Some(cancel) = mimir_querier::query_context::query_cancellation(&request.propagation) {
             if cancel.is_cancelled() {

@@ -26,6 +26,22 @@ pub fn query_cancellation(ctx: &mimir_common::propagation::Context) -> Option<St
         .cloned()
 }
 
+pub const QUERY_STATS_CONTEXT_KEY: &str = "querier.stats";
+
+struct QueryStatsKey;
+
+pub fn with_query_stats(
+    ctx: &mimir_common::propagation::Context,
+    stats: Arc<SafeStats>,
+) -> mimir_common::propagation::Context {
+    ctx.with_typed_value::<QueryStatsKey, Arc<SafeStats>>(QUERY_STATS_CONTEXT_KEY, stats)
+}
+
+pub fn query_stats(ctx: &mimir_common::propagation::Context) -> Option<Arc<SafeStats>> {
+    ctx.typed_value::<QueryStatsKey, Arc<SafeStats>>(QUERY_STATS_CONTEXT_KEY)
+        .cloned()
+}
+
 pub struct TenantQueryContext {
     org_id: String,
     label_policy_hash: String,

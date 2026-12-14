@@ -326,9 +326,15 @@ impl QueryError {
             Code::DeadlineExceeded => QueryErrorKind::DeadlineExceeded,
             _ => QueryErrorKind::Other,
         };
+        let code = if status.details().is_empty() {
+            status.code() as i32
+        } else {
+            mimir_proto::grpcutilpb::decode_status_details(&status)
+                .map_or(status.code() as i32, |decoded| decoded.code)
+        };
         let message = format!(
             "rpc error: code = Code({}) desc = {}",
-            status.code() as i32,
+            code,
             status.message()
         );
         Self {
@@ -939,6 +945,9 @@ impl BlocksStoreQuerier {
         };
         query_ctx.query_limiter =
             mimir_proto::client::streaming::query_limiter_from_context_with_fallback();
+        if let Some(stats) = crate::query_context::query_stats(&ctx.propagation) {
+            query_ctx.stats = stats;
+        }
         query_ctx
     }
 }
@@ -990,6 +999,9 @@ impl mimir_storage::lazyquery::Querier for BlocksStoreQuerier {
         }
         query_ctx.query_limiter =
             mimir_proto::client::streaming::query_limiter_from_context_with_fallback();
+        if let Some(stats) = crate::query_context::query_stats(&ctx.propagation) {
+            query_ctx.stats = stats;
+        }
         if let Ok(deduplicator) =
             mimir_proto::client::streaming::series_labels_deduplicator_from_context()
         {
@@ -1012,6 +1024,9 @@ impl mimir_storage::lazyquery::Querier for BlocksStoreQuerier {
         };
         query_ctx.query_limiter =
             mimir_proto::client::streaming::query_limiter_from_context_with_fallback();
+        if let Some(stats) = crate::query_context::query_stats(&ctx.propagation) {
+            query_ctx.stats = stats;
+        }
         if let Ok(deduplicator) =
             mimir_proto::client::streaming::series_labels_deduplicator_from_context()
         {
@@ -1034,6 +1049,9 @@ impl mimir_storage::lazyquery::Querier for BlocksStoreQuerier {
         };
         query_ctx.query_limiter =
             mimir_proto::client::streaming::query_limiter_from_context_with_fallback();
+        if let Some(stats) = crate::query_context::query_stats(&ctx.propagation) {
+            query_ctx.stats = stats;
+        }
         if let Ok(deduplicator) =
             mimir_proto::client::streaming::series_labels_deduplicator_from_context()
         {

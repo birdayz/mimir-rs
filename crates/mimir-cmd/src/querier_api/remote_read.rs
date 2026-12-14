@@ -217,7 +217,7 @@ pub(crate) fn handle_remote_read(module: &Arc<QuerierModule>, tenant: &str, requ
             &queryable,
             MAX_REMOTE_READ_FRAME_BYTES,
             concurrency,
-            None,
+            mimir_querier::query_context::query_stats(&request.propagation),
         );
         (response, query_ctx)
     }));

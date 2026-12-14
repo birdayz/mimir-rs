@@ -1189,6 +1189,10 @@ fn materialize_context(
     memory_tracker: Arc<mimir_streamingpromql::MemoryConsumptionTracker>,
     stats: Option<Arc<SafeStats>>,
 ) -> Result<MaterializeContext, Error> {
+    let propagated = match &stats {
+        Some(stats) => crate::query_context::with_query_stats(&propagated, Arc::clone(stats)),
+        None => propagated,
+    };
     let query_context = tenant_id.as_ref().map(|tenant_id| {
         Arc::new(crate::query_context::TenantQueryContext::new(
             tenant_id.clone(),

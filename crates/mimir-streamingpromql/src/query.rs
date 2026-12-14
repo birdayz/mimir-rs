@@ -146,7 +146,8 @@ impl Query {
                 .insert(&self.original_expression, "evaluation", self.time_range)
                 .ok()
         });
-        match evaluator.evaluate(&mut observer) {
+        let evaluation_tracker = Arc::clone(&self.memory_tracker);
+        mimir_proto::client::streaming::with_memory_tracker_sync(evaluation_tracker, || match evaluator.evaluate(&mut observer) {
             Ok(()) => {
                 let finish_result = if self.enable_delayed_name_removal
                     && self.time_range.is_instant
@@ -184,7 +185,7 @@ impl Query {
                 }
                 observer.release();
             }
-        }
+        });
         release_series_metadata(&mut observer.series_metadata, &self.memory_tracker);
         if let (Some(tracker), Some(id)) = (&self.active_query_tracker, evaluation_tracker_id) {
             tracker.delete(id);
