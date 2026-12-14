@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error as StdError;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -2726,6 +2727,7 @@ fn run_store_tasks<T: Send>(
     let first_failed: Mutex<Option<usize>> = Mutex::new(None);
     let snapshot = mimir_proto::client::streaming::QueryContextSnapshot::capture();
     let rt_handle = tokio::runtime::Handle::try_current().ok();
+    let next_task = AtomicUsize::new(1);
     let exec = |idx: usize| -> T {
         let (client, block_ids) = tasks[idx];
         let out = run(&req_ctx, client, block_ids);
@@ -2740,31 +2742,73 @@ fn run_store_tasks<T: Send>(
         }
         out
     };
-    let outs = std::thread::scope(|scope| {
-        let handles: Vec<_> = (1..tasks.len())
-            .map(|idx| {
-                let exec = &exec;
-                let snapshot = &snapshot;
-                let rt_handle = &rt_handle;
-                scope.spawn(move || {
-                    let _entered = rt_handle.as_ref().map(|h| h.enter());
-                    snapshot.sync_scope(|| exec(idx))
-                })
-            })
-            .collect();
-        let mut outs = Vec::with_capacity(tasks.len());
-        outs.push(exec(0));
-        for handle in handles {
-            outs.push(
-                handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-            );
+    let claim = || -> Option<usize> {
+        if req_cancel.is_cancelled() {
+            return None;
         }
-        outs
+        let idx = next_task.fetch_add(1, Ordering::AcqRel);
+        (idx < tasks.len()).then_some(idx)
+    };
+    let helpers = (tasks.len() - 1).min(MAX_STORE_TASK_HELPERS);
+    let slots: Vec<Mutex<Option<T>>> = (0..tasks.len()).map(|_| Mutex::new(None)).collect();
+    let store = |idx: usize, out: T| {
+        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
+    };
+    std::thread::scope(|scope| {
+        let cancel = &req_cancel;
+        let _unwind_guard = CancelOnUnwind(cancel);
+        let mut handles = Vec::with_capacity(helpers);
+        for _ in 0..helpers {
+            let (exec, claim, store) = (&exec, &claim, &store);
+            let snapshot = &snapshot;
+            let rt_handle = &rt_handle;
+            let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _guard = CancelOnUnwind(cancel);
+                let _entered = rt_handle.as_ref().map(|h| h.enter());
+                snapshot.sync_scope(|| {
+                    while let Some(idx) = claim() {
+                        store(idx, exec(idx));
+                    }
+                })
+            });
+            match spawned {
+                Ok(handle) => handles.push(handle),
+                Err(_) => break,
+            }
+        }
+        store(0, exec(0));
+        while let Some(idx) = claim() {
+            store(idx, exec(idx));
+        }
+        for handle in handles {
+            if let Err(panic) = handle.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
     });
+    let outs: Vec<T> = slots
+        .into_iter()
+        .enumerate()
+        .map(|(idx, slot)| {
+            slot.into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(|| exec(idx))
+        })
+        .collect();
     let first_failed = *first_failed.lock().unwrap_or_else(|e| e.into_inner());
     (outs, first_failed)
+}
+
+const MAX_STORE_TASK_HELPERS: usize = 15;
+
+struct CancelOnUnwind<'a>(&'a crate::block_streaming::StreamContext);
+
+impl Drop for CancelOnUnwind<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.cancel_with("store-gateway request panicked");
+        }
+    }
 }
 
 fn merge_labels_results(
@@ -3214,19 +3258,30 @@ mod fan_out_tests {
     struct Rendezvous {
         arrived: AtomicUsize,
         met: AtomicBool,
+        timed_out: AtomicBool,
     }
 
     impl Rendezvous {
         fn new() -> Arc<Self> {
-            Arc::new(Self { arrived: AtomicUsize::new(0), met: AtomicBool::new(false) })
+            Arc::new(Self {
+                arrived: AtomicUsize::new(0),
+                met: AtomicBool::new(false),
+                timed_out: AtomicBool::new(false),
+            })
         }
 
         fn meet(&self) {
             self.arrived.fetch_add(1, Ordering::SeqCst);
-            wait_until(|| self.arrived.load(Ordering::SeqCst) >= 2);
-            if self.arrived.load(Ordering::SeqCst) >= 2 {
+            if wait_until(|| self.arrived.load(Ordering::SeqCst) >= 2) {
                 self.met.store(true, Ordering::SeqCst);
+            } else {
+                self.timed_out.store(true, Ordering::SeqCst);
             }
+        }
+
+        fn assert_concurrent(&self, what: &str) {
+            assert!(!self.timed_out.load(Ordering::SeqCst), "{what}: a participant timed out");
+            assert!(self.met.load(Ordering::SeqCst), "{what}");
         }
     }
 
@@ -3400,7 +3455,7 @@ mod fan_out_tests {
             }))
         };
         let result = fetch_series(&two(make(), make())).unwrap_or_else(|e| panic!("{e}"));
-        assert!(rendezvous.met.load(Ordering::SeqCst), "store-gateways did not run concurrently");
+        rendezvous.assert_concurrent("store-gateways did not run concurrently");
         assert!(result.sets.is_empty());
     }
 
@@ -3463,13 +3518,13 @@ mod fan_out_tests {
         querier()
             .fetch_label_names_from_store(&ctx, &clients, 0, 1000, "user", 0, &[], None)
             .unwrap_or_else(|e| panic!("{e}"));
-        assert!(rendezvous.met.load(Ordering::SeqCst), "label names not concurrent");
+        rendezvous.assert_concurrent("label names not concurrent");
 
         let rendezvous = Rendezvous::new();
         let clients = two(MockClient::labels(&rendezvous), MockClient::labels(&rendezvous));
         querier()
             .fetch_label_values_from_store(&ctx, &clients, "job", 0, 1000, "user", 0, &[], None)
             .unwrap_or_else(|e| panic!("{e}"));
-        assert!(rendezvous.met.load(Ordering::SeqCst), "label values not concurrent");
+        rendezvous.assert_concurrent("label values not concurrent");
     }
 }

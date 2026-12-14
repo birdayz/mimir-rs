@@ -38,7 +38,7 @@ serde_json = { workspace = true }
 snap = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-tokio-stream = { workspace = true }
+tokio-stream = { workspace = true, features = ["net"] }
 tonic = { workspace = true, features = ["tls-native-roots"] }
 tracing = { workspace = true }
 ulid = { workspace = true }

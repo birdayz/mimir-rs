@@ -3655,11 +3655,16 @@ mod fan_out_tests {
     struct Rendezvous {
         arrived: AtomicUsize,
         met: AtomicBool,
+        timed_out: AtomicBool,
     }
 
     impl Rendezvous {
         fn new() -> Arc<Self> {
-            Arc::new(Self { arrived: AtomicUsize::new(0), met: AtomicBool::new(false) })
+            Arc::new(Self {
+                arrived: AtomicUsize::new(0),
+                met: AtomicBool::new(false),
+                timed_out: AtomicBool::new(false),
+            })
         }
 
         fn meet(&self) {
@@ -3672,6 +3677,12 @@ mod fan_out_tests {
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
+            self.timed_out.store(true, Ordering::SeqCst);
+        }
+
+        fn assert_concurrent(&self) {
+            assert!(!self.timed_out.load(Ordering::SeqCst), "a querier timed out at the rendezvous");
+            assert!(self.met.load(Ordering::SeqCst), "queriers did not run concurrently");
         }
     }
 
@@ -3790,7 +3801,7 @@ mod fan_out_tests {
         let tracker_ptr = Arc::as_ptr(&tracker) as usize;
         let mut set = with_tracker(tracker, || querier.select(&ctx(), true, None, &[]));
         while set.next() {}
-        assert!(rendezvous.met.load(Ordering::SeqCst), "queriers did not run concurrently");
+        rendezvous.assert_concurrent();
         let limiters = observed.limiters.lock().unwrap().clone();
         assert_eq!(limiters.len(), 2);
         assert_eq!(limiters[0], limiters[1], "spawned thread must see the same QueryLimiter");
@@ -3809,7 +3820,7 @@ mod fan_out_tests {
             } else {
                 querier.label_values(&ctx(), "job", None, &[]).unwrap();
             }
-            assert!(rendezvous.met.load(Ordering::SeqCst), "queriers did not run concurrently");
+            rendezvous.assert_concurrent();
             let limiters = observed.limiters.lock().unwrap().clone();
             assert_eq!(limiters.len(), 2);
             assert_eq!(limiters[0], limiters[1]);

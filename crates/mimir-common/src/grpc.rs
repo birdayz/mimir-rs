@@ -23,11 +23,12 @@ pub fn effective_http2_window_sizes(configured_stream: u64, configured_connectio
     let conn = if configured_connection > DEFAULT_HTTP2_INITIAL_WINDOW_SIZE as u64 {
         configured_connection.min(MAX_HTTP2_WINDOW_SIZE as u64) as u32
     } else {
-        (EFFECTIVE_DEFAULT_CONNECTION_WINDOW_SIZE as u64)
+        ((EFFECTIVE_DEFAULT_CONNECTION_WINDOW_SIZE as u64)
             .max((stream as u64).saturating_mul(64))
-            .min(1 << 30) as u32
+            .min(1 << 30) as u32)
+            .max(stream)
     };
-    (stream, conn.max(stream))
+    (stream, conn)
 }
 
 pub const ERR_CLOSE_AND_EXHAUST_TIMED_OUT: &str =
@@ -270,10 +271,10 @@ mod window_tests {
     }
 
     #[test]
-    fn connection_is_at_least_stream() {
+    fn explicit_connection_smaller_than_stream_is_kept() {
         assert_eq!(
             effective_http2_window_sizes(4 * MIB, MIB),
-            ((4 * MIB) as u32, (4 * MIB) as u32)
+            ((4 * MIB) as u32, MIB as u32)
         );
     }
 

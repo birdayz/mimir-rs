@@ -7,6 +7,7 @@
     clippy::result_large_err
 )]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -495,6 +496,31 @@ fn tenant_from_metadata<T>(request: &tonic::Request<T>) -> Result<String, tonic:
     Ok(tenant)
 }
 
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+async fn blocking_unless_canceled<T, F>(job: F) -> Result<T, tonic::Status>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, tonic::Status> + Send + 'static,
+{
+    let canceled = Arc::new(AtomicBool::new(false));
+    let _guard = CancelOnDrop(Arc::clone(&canceled));
+    tokio::task::spawn_blocking(move || {
+        if canceled.load(Ordering::Acquire) {
+            return Err(tonic::Status::cancelled("request canceled"));
+        }
+        job()
+    })
+    .await
+    .map_err(|err| tonic::Status::internal(err.to_string()))?
+}
+
 type SearchStream = std::pin::Pin<
     Box<dyn tokio_stream::Stream<Item = Result<SearchResultBatch, tonic::Status>> + Send + 'static>,
 >;
@@ -508,11 +534,13 @@ impl mimir_proto::storegatewaypb::store_gateway_server::StoreGateway for StoreGa
         let tenant = tenant_from_metadata(&request)?;
         let stores = Arc::clone(&self.gateway.stores);
         let req = request.into_inner();
-        tokio::task::spawn_blocking(move || stores.label_names(&tenant, &req))
-            .await
-            .map_err(|err| tonic::Status::internal(err.to_string()))?
-            .map(tonic::Response::new)
-            .map_err(|err| map_label_error(&err))
+        blocking_unless_canceled(move || {
+            stores
+                .label_names(&tenant, &req)
+                .map_err(|err| map_label_error(&err))
+        })
+        .await
+        .map(tonic::Response::new)
     }
 
     async fn label_values(
@@ -522,11 +550,13 @@ impl mimir_proto::storegatewaypb::store_gateway_server::StoreGateway for StoreGa
         let tenant = tenant_from_metadata(&request)?;
         let stores = Arc::clone(&self.gateway.stores);
         let req = request.into_inner();
-        tokio::task::spawn_blocking(move || stores.label_values(&tenant, &req))
-            .await
-            .map_err(|err| tonic::Status::internal(err.to_string()))?
-            .map(tonic::Response::new)
-            .map_err(|err| map_label_error(&err))
+        blocking_unless_canceled(move || {
+            stores
+                .label_values(&tenant, &req)
+                .map_err(|err| map_label_error(&err))
+        })
+        .await
+        .map(tonic::Response::new)
     }
 
     type SeriesStream = SeriesResponseStream;
@@ -550,10 +580,12 @@ impl mimir_proto::storegatewaypb::store_gateway_server::StoreGateway for StoreGa
         let tenant = tenant_from_metadata(&request)?;
         let stores = Arc::clone(&self.gateway.stores);
         let req = request.into_inner();
-        let responses = tokio::task::spawn_blocking(move || stores.search_label_names(&tenant, &req))
-            .await
-            .map_err(|err| tonic::Status::internal(err.to_string()))?
-            .map_err(|err| map_label_error(&err))?;
+        let responses = blocking_unless_canceled(move || {
+            stores
+                .search_label_names(&tenant, &req)
+                .map_err(|err| map_label_error(&err))
+        })
+        .await?;
         Ok(tonic::Response::new(Box::pin(tokio_stream::iter(
             responses.into_iter().map(Ok),
         ))))
@@ -568,10 +600,12 @@ impl mimir_proto::storegatewaypb::store_gateway_server::StoreGateway for StoreGa
         let tenant = tenant_from_metadata(&request)?;
         let stores = Arc::clone(&self.gateway.stores);
         let req = request.into_inner();
-        let responses = tokio::task::spawn_blocking(move || stores.search_label_values(&tenant, &req))
-            .await
-            .map_err(|err| tonic::Status::internal(err.to_string()))?
-            .map_err(|err| map_label_error(&err))?;
+        let responses = blocking_unless_canceled(move || {
+            stores
+                .search_label_values(&tenant, &req)
+                .map_err(|err| map_label_error(&err))
+        })
+        .await?;
         Ok(tonic::Response::new(Box::pin(tokio_stream::iter(
             responses.into_iter().map(Ok),
         ))))

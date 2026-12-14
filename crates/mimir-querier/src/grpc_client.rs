@@ -96,6 +96,10 @@ mod tests {
         endpoint("127.0.0.1:1", &cfg).expect("endpoint with zero keepalive");
     }
 
+    const FRAMES_PER_STREAM: usize = 5;
+    const FRAME_BYTES: usize = 64 * 1024;
+    const PARKED_STREAMS: usize = 24;
+
     #[derive(Clone)]
     struct BigStream;
 
@@ -117,8 +121,8 @@ mod tests {
 
         fn call(&mut self, _: http::Request<tonic::body::BoxBody>) -> Self::Future {
             use http_body_util::BodyExt;
-            let mut frames: Vec<Result<http_body::Frame<bytes::Bytes>, std::convert::Infallible>> = (0..5)
-                .map(|_| Ok(http_body::Frame::data(bytes::Bytes::from(vec![7u8; 64 * 1024]))))
+            let mut frames: Vec<Result<http_body::Frame<bytes::Bytes>, std::convert::Infallible>> = (0..FRAMES_PER_STREAM)
+                .map(|_| Ok(http_body::Frame::data(bytes::Bytes::from(vec![7u8; FRAME_BYTES]))))
                 .collect();
             let mut trailers = http::HeaderMap::new();
             trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
@@ -139,19 +143,23 @@ mod tests {
         use http_body_util::BodyExt;
         use tower::{Service, ServiceExt};
 
-        let addr = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-            l.local_addr().expect("addr")
-        };
+        const {
+            assert!(
+                PARKED_STREAMS * FRAMES_PER_STREAM * FRAME_BYTES > 6 * 1024 * 1024,
+                "parked streams must exceed the old 5 MiB connection window"
+            );
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
         let server = tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(BigStream)
-                .serve(addr),
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
         );
         let chan = channel(&addr.to_string(), &Config::default()).expect("channel");
 
         let mut parked = Vec::new();
-        for _ in 0..15 {
+        for _ in 0..PARKED_STREAMS {
             let mut c = chan.clone();
             let req = http::Request::builder()
                 .method("POST")
@@ -179,9 +187,9 @@ mod tests {
         let resp = c.ready().await.expect("ready").call(req).await.expect("call");
         let collected = tokio::time::timeout(Duration::from_secs(2), resp.into_body().collect())
             .await
-            .expect("stream 16 starved by unread streams")
+            .expect("stream after parked streams starved by unread streams")
             .expect("collect");
-        assert!(collected.to_bytes().len() >= 300 * 1024);
+        assert!(collected.to_bytes().len() >= FRAMES_PER_STREAM * FRAME_BYTES);
         drop(parked);
         server.abort();
     }
