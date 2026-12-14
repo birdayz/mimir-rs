@@ -27,7 +27,7 @@ use crate::head::{
 };
 use crate::head_chunks::ChunkDiskMapperRef;
 use crate::isolation::{IsolationState, IsolationStateInfo};
-use crate::index::{IndexError, IndexReader};
+use crate::index::IndexError;
 use crate::labels::{decode_stringlabel_size, Labels};
 use crate::matcher::LabelMatcher;
 use crate::postings::PostingsError;
@@ -1233,23 +1233,44 @@ impl<'a> TsdbQuerier<'a> {
                 blocks: &[Arc<Block>],
                 block_chks: &[LazyBlockChunkRef],
                 unordered: bool,
-            ) -> Result<bool, QuerierError> {
-                let mut out = Vec::with_capacity(head_chks.len() + block_chks.len());
-                out.extend(head_chks);
+            ) -> Result<DirectEmit, QuerierError> {
+                let mut gens: SmallVec<[u64; 8]> = SmallVec::with_capacity(block_chks.len());
+                let mut loaded: SmallVec<[ChunkMeta; 8]> =
+                    SmallVec::with_capacity(block_chks.len());
                 for bc in block_chks {
                     let blk = &blocks[bc.block_idx as usize];
+                    let g = blk.tombstone_gen();
+                    if (g & 1) != 0 || blk.tombstones().has_any() {
+                        return Ok(DirectEmit::Fallback(head_chks));
+                    }
+                    gens.push(g);
                     let enc = blk.chunks().chunk(bc.chunk_ref)?;
-                    out.push(ChunkMeta {
+                    loaded.push(ChunkMeta {
                         ref_id: bc.chunk_ref,
                         min_time: bc.min_time,
                         max_time: bc.max_time,
                         chunk: Some(enc),
                     });
+                    #[cfg(test)]
+                    invoke_direct_chunk_load_hook(gens.len() - 1);
                 }
+                for (bc, &g) in block_chks.iter().zip(gens.iter()) {
+                    let blk = &blocks[bc.block_idx as usize];
+                    if blk.tombstone_gen() != g || blk.tombstones().has_any() {
+                        return Ok(DirectEmit::Fallback(head_chks));
+                    }
+                }
+                let mut out = Vec::with_capacity(head_chks.len() + loaded.len());
+                out.extend(head_chks);
+                out.extend(loaded);
                 if !unordered && out.len() > 1 {
                     out.sort_unstable_by(crate::chunks_block::less_by_min_time_and_min_ref);
                 }
-                (self.0)(LazyStreamEvent::SeriesChunks(series_idx, out))
+                if (self.0)(LazyStreamEvent::SeriesChunks(series_idx, out))? {
+                    Ok(DirectEmit::Continue)
+                } else {
+                    Ok(DirectEmit::Stop)
+                }
             }
         }
         self.stream_prepared_chunks_lazy_core(
@@ -1323,7 +1344,8 @@ impl<'a> TsdbQuerier<'a> {
                 blocks: &[Arc<Block>],
                 block_chks: &[LazyBlockChunkRef],
                 unordered: bool,
-            ) -> Result<bool, QuerierError> {
+            ) -> Result<DirectEmit, QuerierError> {
+                let mut gens: SmallVec<[u64; 8]> = SmallVec::with_capacity(block_chks.len());
                 if unordered || head_chks.is_empty() && block_chks.len() <= 1 {
                     let mut raw: SmallVec<[BorrowedRawChunk<'_>; 8]> =
                         SmallVec::with_capacity(head_chks.len() + block_chks.len());
@@ -1341,6 +1363,12 @@ impl<'a> TsdbQuerier<'a> {
                     }
                     for bc in block_chks {
                         let blk = &blocks[bc.block_idx as usize];
+                        let g = blk.tombstone_gen();
+                        if (g & 1) != 0 || blk.tombstones().has_any() {
+                            drop(raw);
+                            return Ok(DirectEmit::Fallback(head_chks));
+                        }
+                        gens.push(g);
                         let (encoding, data) = blk.chunks().chunk_raw(bc.chunk_ref)?;
                         raw.push(BorrowedRawChunk {
                             encoding,
@@ -1349,8 +1377,21 @@ impl<'a> TsdbQuerier<'a> {
                             num_samples: chunk_raw_num_samples(encoding, data),
                             data,
                         });
+                        #[cfg(test)]
+                        invoke_direct_chunk_load_hook(gens.len() - 1);
                     }
-                    return (self.0)(LazyRawStreamEvent::SeriesChunks(series_idx, &raw));
+                    for (bc, &g) in block_chks.iter().zip(gens.iter()) {
+                        let blk = &blocks[bc.block_idx as usize];
+                        if blk.tombstone_gen() != g || blk.tombstones().has_any() {
+                            drop(raw);
+                            return Ok(DirectEmit::Fallback(head_chks));
+                        }
+                    }
+                    return if (self.0)(LazyRawStreamEvent::SeriesChunks(series_idx, &raw))? {
+                        Ok(DirectEmit::Continue)
+                    } else {
+                        Ok(DirectEmit::Stop)
+                    };
                 }
                 let mut keyed: SmallVec<[(i64, u64, BorrowedRawChunk<'_>); 8]> =
                     SmallVec::with_capacity(head_chks.len() + block_chks.len());
@@ -1372,6 +1413,12 @@ impl<'a> TsdbQuerier<'a> {
                 }
                 for bc in block_chks {
                     let blk = &blocks[bc.block_idx as usize];
+                    let g = blk.tombstone_gen();
+                    if (g & 1) != 0 || blk.tombstones().has_any() {
+                        drop(keyed);
+                        return Ok(DirectEmit::Fallback(head_chks));
+                    }
+                    gens.push(g);
                     let (encoding, data) = blk.chunks().chunk_raw(bc.chunk_ref)?;
                     keyed.push((
                         bc.min_time,
@@ -1384,6 +1431,15 @@ impl<'a> TsdbQuerier<'a> {
                             data,
                         },
                     ));
+                    #[cfg(test)]
+                    invoke_direct_chunk_load_hook(gens.len() - 1);
+                }
+                for (bc, &g) in block_chks.iter().zip(gens.iter()) {
+                    let blk = &blocks[bc.block_idx as usize];
+                    if blk.tombstone_gen() != g || blk.tombstones().has_any() {
+                        drop(keyed);
+                        return Ok(DirectEmit::Fallback(head_chks));
+                    }
                 }
                 if keyed.len() > 1 {
                     keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -1393,7 +1449,11 @@ impl<'a> TsdbQuerier<'a> {
                 for (_, _, c) in keyed {
                     raw.push(c);
                 }
-                (self.0)(LazyRawStreamEvent::SeriesChunks(series_idx, &raw))
+                if (self.0)(LazyRawStreamEvent::SeriesChunks(series_idx, &raw))? {
+                    Ok(DirectEmit::Continue)
+                } else {
+                    Ok(DirectEmit::Stop)
+                }
             }
         }
         self.stream_prepared_chunks_lazy_core(
@@ -1717,7 +1777,8 @@ impl<'a> TsdbQuerier<'a> {
             let (blk, refs) = &prepared.block_refs[0];
             let idx = blk.index();
             let tombr = blk.tombstones();
-            let blk_has_any_tombs = tombr.has_any();
+            let scan_start_tomb_gen = blk.tombstone_gen();
+            let scan_start_has_any = tombr.has_any();
             let blocks = [Arc::clone(blk)];
             let mut stats = BlockSelectStats {
                 selected_postings: refs.len() as u64,
@@ -1739,16 +1800,58 @@ impl<'a> TsdbQuerier<'a> {
             };
             enum SingleBlockChks {
                 Lazy(SmallVec<[LazyBlockChunkRef; 4]>),
-                Precomputed(Vec<ChunkMeta>),
+                NeedsMaterialize(SmallVec<[LazyBlockChunkRef; 4]>),
             }
             struct SingleBlockEntry {
                 labels: Labels,
                 chks: SingleBlockChks,
                 chunk_count: u32,
             }
+            let materialize_single_block =
+                |bcs: &[LazyBlockChunkRef]| -> Result<Vec<ChunkMeta>, QuerierError> {
+                    let mut block_items: Vec<(ChunkMeta, Vec<Interval>)> =
+                        Vec::with_capacity(bcs.len());
+                    for bc in bcs {
+                        let tombs = if bc.has_tombstones || tombr.has_any() {
+                            tombr.get(bc.series_ref)
+                        } else {
+                            Vec::new()
+                        };
+                        if !tombs.is_empty()
+                            && tombs
+                                .iter()
+                                .any(|iv| iv.is_subrange(bc.min_time, bc.max_time))
+                        {
+                            continue;
+                        }
+                        let enc = blk.chunks().chunk(bc.chunk_ref)?;
+                        block_items.push((
+                            ChunkMeta {
+                                ref_id: bc.chunk_ref,
+                                min_time: bc.min_time,
+                                max_time: bc.max_time,
+                                chunk: Some(enc),
+                            },
+                            tombs,
+                        ));
+                    }
+                    if unordered {
+                        merge_or_collect(block_items, true)
+                    } else {
+                        let mut all_chks = Vec::with_capacity(block_items.len());
+                        for (cm, ts) in block_items {
+                            if let Some(c) = reencode_chunk_without_tombstones(cm, &ts)? {
+                                all_chks.push(c);
+                            }
+                        }
+                        Ok(compact_chunk_series_merge(all_chks, float_enc)?)
+                    }
+                };
+
             let mut entries: Vec<SingleBlockEntry> = Vec::with_capacity(est_cap);
             let mut chks_buf: Vec<ChunkMeta> = Vec::new();
             let mut already_sorted = true;
+            let mut has_needs_materialize = false;
 
             for (pos_i, &r) in refs.iter().enumerate() {
                 if let Some((shard_idx, shard_count)) = shard {
@@ -1766,7 +1869,7 @@ impl<'a> TsdbQuerier<'a> {
                         continue;
                     }
                 }
-                let tombs = if blk_has_any_tombs {
+                let tombs = if tombr.has_any() {
                     tombr.get(r)
                 } else {
                     Vec::new()
@@ -1800,41 +1903,13 @@ impl<'a> TsdbQuerier<'a> {
                 if local_chks.is_empty() {
                     continue;
                 }
-                stats.series += 1;
                 let non_overlapping = local_chks.len() <= 1
                     || local_chks.windows(2).all(|w| w[1].min_time > w[0].max_time);
                 let (chunk_count, chks) = if !partial_tomb && (unordered || non_overlapping) {
                     (local_chks.len() as u32, SingleBlockChks::Lazy(local_chks))
                 } else {
-                    let mut block_items: Vec<(ChunkMeta, Vec<Interval>)> =
-                        Vec::with_capacity(local_chks.len());
-                    for bc in &local_chks {
-                        let enc = blk.chunks().chunk(bc.chunk_ref)?;
-                        block_items.push((
-                            ChunkMeta {
-                                ref_id: bc.chunk_ref,
-                                min_time: bc.min_time,
-                                max_time: bc.max_time,
-                                chunk: Some(enc),
-                            },
-                            tombs.clone(),
-                        ));
-                    }
-                    let merged = if unordered {
-                        merge_or_collect(block_items, true)?
-                    } else {
-                        let mut all_chks = Vec::with_capacity(block_items.len());
-                        for (cm, ts) in block_items {
-                            if let Some(c) = reencode_chunk_without_tombstones(cm, &ts)? {
-                                all_chks.push(c);
-                            }
-                        }
-                        compact_chunk_series_merge(all_chks, float_enc)?
-                    };
-                    if merged.is_empty() {
-                        continue;
-                    }
-                    (merged.len() as u32, SingleBlockChks::Precomputed(merged))
+                    has_needs_materialize = true;
+                    (0u32, SingleBlockChks::NeedsMaterialize(local_chks))
                 };
                 if sort_series && already_sorted {
                     if let Some(prev) = entries.last() {
@@ -1849,6 +1924,34 @@ impl<'a> TsdbQuerier<'a> {
                     chunk_count,
                 });
             }
+
+            // Post-scan count & revalidation pass: runs AFTER all postings are scanned so
+            // concurrent `Block::delete` mutations during the scan are observed before `on_series`
+            // is emitted, and never retains rewritten chunk payloads across series in RAM.
+            let concurrent_delete = blk.tombstone_gen() != scan_start_tomb_gen
+                || (!scan_start_has_any && tombr.has_any());
+            if has_needs_materialize || concurrent_delete {
+                let mut kept = Vec::with_capacity(entries.len());
+                for mut entry in entries {
+                    let must_recount =
+                        concurrent_delete || matches!(entry.chks, SingleBlockChks::NeedsMaterialize(_));
+                    if must_recount {
+                        let bcs = match entry.chks {
+                            SingleBlockChks::Lazy(b) | SingleBlockChks::NeedsMaterialize(b) => b,
+                        };
+                        let merged = materialize_single_block(&bcs)?;
+                        if merged.is_empty() {
+                            continue;
+                        }
+                        entry.chunk_count = merged.len() as u32;
+                        drop(merged);
+                        entry.chks = SingleBlockChks::NeedsMaterialize(bcs);
+                    }
+                    kept.push(entry);
+                }
+                entries = kept;
+            }
+            stats.series = entries.len() as u64;
             self.record_select_stats(None, &[stats], &empty_block_min_times);
 
             let order: Option<Vec<u32>> = if sort_series && !already_sorted && entries.len() > 1 {
@@ -1883,53 +1986,31 @@ impl<'a> TsdbQuerier<'a> {
                 let e_idx = order.as_ref().map_or(series_idx, |o| o[series_idx] as usize);
                 let chks = std::mem::replace(
                     &mut entries[e_idx].chks,
-                    SingleBlockChks::Precomputed(Vec::new()),
+                    SingleBlockChks::NeedsMaterialize(SmallVec::new()),
                 );
                 let cont = match chks {
-                    SingleBlockChks::Precomputed(c) => sink.on_owned_chunks(series_idx, c)?,
+                    SingleBlockChks::NeedsMaterialize(bcs) => {
+                        let merged = materialize_single_block(&bcs)?;
+                        sink.on_owned_chunks(series_idx, merged)?
+                    }
                     SingleBlockChks::Lazy(bcs) => {
-                        if !blk.tombstones().has_any() {
-                            sink.on_direct_block_chunks(
+                        if !tombr.has_any() && (blk.tombstone_gen() & 1) == 0 {
+                            match sink.on_direct_block_chunks(
                                 series_idx,
                                 Vec::new(),
                                 &blocks,
                                 &bcs,
                                 unordered,
-                            )?
-                        } else {
-                            let mut block_items: Vec<(ChunkMeta, Vec<Interval>)> =
-                                Vec::with_capacity(bcs.len());
-                            for bc in &bcs {
-                                let tombs = blk.tombstones().get(bc.series_ref);
-                                if !tombs.is_empty()
-                                    && tombs
-                                        .iter()
-                                        .any(|iv| iv.is_subrange(bc.min_time, bc.max_time))
-                                {
-                                    continue;
+                            )? {
+                                DirectEmit::Continue => true,
+                                DirectEmit::Stop => false,
+                                DirectEmit::Fallback(_) => {
+                                    let merged = materialize_single_block(&bcs)?;
+                                    sink.on_owned_chunks(series_idx, merged)?
                                 }
-                                let enc = blk.chunks().chunk(bc.chunk_ref)?;
-                                block_items.push((
-                                    ChunkMeta {
-                                        ref_id: bc.chunk_ref,
-                                        min_time: bc.min_time,
-                                        max_time: bc.max_time,
-                                        chunk: Some(enc),
-                                    },
-                                    tombs,
-                                ));
                             }
-                            let merged = if unordered {
-                                merge_or_collect(block_items, true)?
-                            } else {
-                                let mut all_chks = Vec::with_capacity(block_items.len());
-                                for (cm, ts) in block_items {
-                                    if let Some(c) = reencode_chunk_without_tombstones(cm, &ts)? {
-                                        all_chks.push(c);
-                                    }
-                                }
-                                compact_chunk_series_merge(all_chks, float_enc)?
-                            };
+                        } else {
+                            let merged = materialize_single_block(&bcs)?;
                             sink.on_owned_chunks(series_idx, merged)?
                         }
                     }
@@ -2088,10 +2169,11 @@ impl<'a> TsdbQuerier<'a> {
                         continue;
                     }
                 }
-                idx.series_raw_labels_and_chunks_into(r, &mut label_buf, &mut chks_buf)?;
+                let validated_lbls =
+                    idx.series_raw_labels_and_chunks_into(r, &mut label_buf, &mut chks_buf)?;
                 let mut filtered_labels: Option<Labels> = None;
                 if let Some(pred) = series_filter {
-                    let lbls = IndexReader::labels_from_decoded_index_bytes(&label_buf);
+                    let lbls = validated_lbls.to_labels();
                     if !pred(&lbls) {
                         continue;
                     }
@@ -2130,7 +2212,7 @@ impl<'a> TsdbQuerier<'a> {
                 }
                 if !local_chks.is_empty() {
                     stats.series += 1;
-                    let raw_bytes = label_buf.as_slice();
+                    let raw_bytes = validated_lbls.as_bytes();
                     let lbl_hash = xxhash_rust::xxh3::xxh3_64(raw_bytes);
                     match per_series.entry(
                         lbl_hash,
@@ -2149,9 +2231,8 @@ impl<'a> TsdbQuerier<'a> {
                             }
                         }
                         hashbrown::hash_table::Entry::Vacant(vac) => {
-                            let labels = filtered_labels.unwrap_or_else(|| {
-                                IndexReader::labels_from_decoded_index_bytes(raw_bytes)
-                            });
+                            let labels =
+                                filtered_labels.unwrap_or_else(|| validated_lbls.to_labels());
                             vac.insert((
                                 labels,
                                 MultiMeta {
@@ -2557,13 +2638,20 @@ impl<'a> TsdbQuerier<'a> {
                         if block_chks.is_empty() {
                             sink.on_owned_chunks(series_idx, head_chks)?
                         } else if can_emit_direct(&head_chks, &block_chks) {
-                            sink.on_direct_block_chunks(
+                            match sink.on_direct_block_chunks(
                                 series_idx,
                                 head_chks,
                                 &blocks,
                                 &block_chks,
                                 unordered,
-                            )?
+                            )? {
+                                DirectEmit::Continue => true,
+                                DirectEmit::Stop => false,
+                                DirectEmit::Fallback(hc) => {
+                                    let chks = combine_head_and_blocks(hc, &block_chks)?;
+                                    sink.on_owned_chunks(series_idx, chks)?
+                                }
+                            }
                         } else {
                             let chks = combine_head_and_blocks(head_chks, &block_chks)?;
                             sink.on_owned_chunks(series_idx, chks)?
@@ -2588,13 +2676,20 @@ impl<'a> TsdbQuerier<'a> {
                         if block_chks.is_empty() {
                             sink.on_owned_chunks(series_idx, hc)?
                         } else if can_emit_direct(&hc, &block_chks) {
-                            sink.on_direct_block_chunks(
+                            match sink.on_direct_block_chunks(
                                 series_idx,
                                 hc,
                                 &blocks,
                                 &block_chks,
                                 unordered,
-                            )?
+                            )? {
+                                DirectEmit::Continue => true,
+                                DirectEmit::Stop => false,
+                                DirectEmit::Fallback(hc) => {
+                                    let chks = combine_head_and_blocks(hc, &block_chks)?;
+                                    sink.on_owned_chunks(series_idx, chks)?
+                                }
+                            }
                         } else {
                             let chks = combine_head_and_blocks(hc, &block_chks)?;
                             sink.on_owned_chunks(series_idx, chks)?
@@ -2623,13 +2718,20 @@ impl<'a> TsdbQuerier<'a> {
                         if block_chks.is_empty() {
                             sink.on_owned_chunks(series_idx, hc)?
                         } else if can_emit_direct(&hc, &block_chks) {
-                            sink.on_direct_block_chunks(
+                            match sink.on_direct_block_chunks(
                                 series_idx,
                                 hc,
                                 &blocks,
                                 &block_chks,
                                 unordered,
-                            )?
+                            )? {
+                                DirectEmit::Continue => true,
+                                DirectEmit::Stop => false,
+                                DirectEmit::Fallback(hc) => {
+                                    let chks = combine_head_and_blocks(hc, &block_chks)?;
+                                    sink.on_owned_chunks(series_idx, chks)?
+                                }
+                            }
                         } else {
                             let chks = combine_head_and_blocks(hc, &block_chks)?;
                             sink.on_owned_chunks(series_idx, chks)?
@@ -3276,6 +3378,30 @@ fn pack_24_be(buf: &[u8; 24]) -> [u64; 3] {
     ]
 }
 
+enum DirectEmit {
+    Continue,
+    Stop,
+    Fallback(Vec<ChunkMeta>),
+}
+
+#[cfg(test)]
+type DirectChunkLoadHook = Box<dyn FnMut(usize)>;
+
+#[cfg(test)]
+thread_local! {
+    static DIRECT_CHUNK_LOAD_HOOK: std::cell::RefCell<Option<DirectChunkLoadHook>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn invoke_direct_chunk_load_hook(chunk_idx: usize) {
+    DIRECT_CHUNK_LOAD_HOOK.with(|cell| {
+        if let Some(ref mut f) = *cell.borrow_mut() {
+            f(chunk_idx);
+        }
+    });
+}
+
 trait LazyChunkSink {
     fn on_series(&mut self, labels: &Labels, chunk_count: u32) -> Result<bool, QuerierError>;
     fn on_series_end(&mut self) -> Result<bool, QuerierError>;
@@ -3291,7 +3417,7 @@ trait LazyChunkSink {
         blocks: &[Arc<Block>],
         block_chks: &[LazyBlockChunkRef],
         unordered: bool,
-    ) -> Result<bool, QuerierError>;
+    ) -> Result<DirectEmit, QuerierError>;
 }
 
 #[inline(always)]
@@ -4047,6 +4173,90 @@ mod sort_tests {
             .map(|e| make_entry(e.labels.clone()))
             .collect();
         big_expected.sort_unstable_by(|a, b| a.labels.cmp(&b.labels));
+
+        // F25: Call `sort_label_indices` directly above PARALLEL_SORT_THRESHOLD so the serial
+        // fallback cannot silently pass.
+        let perm = sort_label_indices(&big_actual, LazySeriesEntry::entry_labels)
+            .expect("uniform large input must use parallel fast path (Some)");
+        assert_eq!(perm.len(), big_actual.len());
+        for (idx, (&orig_i, e)) in perm.iter().zip(big_expected.iter()).enumerate() {
+            assert_eq!(
+                big_actual[orig_i as usize].labels, e.labels,
+                "direct parallel uniform mismatch at {idx}"
+            );
+        }
+
+        // Single-worker schema change (only worker 3 gets an extra label): must still return Some
+        // and match exact Labels::cmp order.
+        let mut schema_change = big_actual.iter().map(|e| make_entry(e.labels.clone())).collect::<Vec<_>>();
+        let w3_idx = (3 * total) / 4 + 7;
+        schema_change[w3_idx] = make_entry(Labels::from_pairs([
+            ("__name__", "container_cpu_usage_seconds_total"),
+            ("cluster", "prod-eu"),
+            ("container", "app"),
+            ("env", "prod"),
+            ("extra", "only-in-worker-3"),
+            ("namespace", "ns-0"),
+            ("pod", "pod-0001-suffix-0"),
+            ("series", "000000"),
+        ]));
+        let mut schema_exp = schema_change.iter().map(|e| make_entry(e.labels.clone())).collect::<Vec<_>>();
+        schema_exp.sort_unstable_by(|a, b| a.labels.cmp(&b.labels));
+        let perm_sc = sort_label_indices(&schema_change, LazySeriesEntry::entry_labels)
+            .expect("heterogeneous schema without NUL must still return Some");
+        for (idx, (&orig_i, e)) in perm_sc.iter().zip(schema_exp.iter()).enumerate() {
+            assert_eq!(schema_change[orig_i as usize].labels, e.labels, "schema_change mismatch at {idx}");
+        }
+
+        // Single-worker varying column (worker 2 changes `cluster` which is constant in workers 0/1/3).
+        let mut vary_col = big_actual.iter().map(|e| make_entry(e.labels.clone())).collect::<Vec<_>>();
+        let w2_idx = total / 2 + 11;
+        vary_col[w2_idx] = make_entry(Labels::from_pairs([
+            ("__name__", "container_cpu_usage_seconds_total"),
+            ("cluster", "prod-us"),
+            ("container", "app"),
+            ("env", "prod"),
+            ("namespace", "ns-0"),
+            ("pod", "pod-0000-suffix-0"),
+            ("series", "000000"),
+        ]));
+        let mut vary_exp = vary_col.iter().map(|e| make_entry(e.labels.clone())).collect::<Vec<_>>();
+        vary_exp.sort_unstable_by(|a, b| a.labels.cmp(&b.labels));
+        let perm_vc = sort_label_indices(&vary_col, LazySeriesEntry::entry_labels)
+            .expect("single-worker varying column must return Some");
+        for (idx, (&orig_i, e)) in perm_vc.iter().zip(vary_exp.iter()).enumerate() {
+            assert_eq!(vary_col[orig_i as usize].labels, e.labels, "vary_col mismatch at {idx}");
+        }
+
+        // Single-worker embedded NUL (only worker 3 contains a NUL byte): `sort_label_indices`
+        // MUST return None so `sort_lazy_entries` falls back to exact `Labels::cmp`.
+        let mut nul_case = big_actual.iter().map(|e| make_entry(e.labels.clone())).collect::<Vec<_>>();
+        let mut raw_nul_worker = Vec::new();
+        for (k, v) in [
+            ("__name__", "container_cpu_usage_seconds_total"),
+            ("cluster", "prod-eu"),
+            ("container", "app"),
+            ("env", "prod"),
+            ("namespace", "ns-0"),
+            ("pod", "pod\0w3"),
+            ("series", "000000"),
+        ] {
+            raw_nul_worker.push(k.len() as u8);
+            raw_nul_worker.extend_from_slice(k.as_bytes());
+            raw_nul_worker.push(v.len() as u8);
+            raw_nul_worker.extend_from_slice(v.as_bytes());
+        }
+        nul_case[w3_idx] = make_entry(Labels::from_raw_stringlabels_bytes(Bytes::from(raw_nul_worker)));
+        assert!(
+            sort_label_indices(&nul_case, LazySeriesEntry::entry_labels).is_none(),
+            "embedded NUL in worker 3 must force fallback (None)"
+        );
+        let mut nul_exp = nul_case.iter().map(|e| make_entry(e.labels.clone())).collect::<Vec<_>>();
+        nul_exp.sort_unstable_by(|a, b| a.labels.cmp(&b.labels));
+        sort_lazy_entries(&mut nul_case);
+        for (idx, (a, e)) in nul_case.iter().zip(nul_exp.iter()).enumerate() {
+            assert_eq!(a.labels, e.labels, "nul fallback mismatch at {idx}");
+        }
 
         sort_lazy_entries(&mut big_actual);
         for (idx, (a, e)) in big_actual.iter().zip(big_expected.iter()).enumerate() {
@@ -5140,23 +5350,89 @@ mod wave4_tests {
         let matchers = [LabelMatcher::new(MatchType::Equal, "__name__", "raw_parity").unwrap()];
         // 1) Single-block only, 2) Head-only, 3) Multi-source (2 blocks + Head), 4) Two blocks only.
         let ranges = [
-            (0i64, 5_000i64),
-            (19_000_000, 21_000_000),
-            (0, 21_000_000),
-            (0, 14_000_000),
+            (0i64, 5_000i64, false, 1usize, 40usize),
+            (19_000_000, 21_000_000, true, 0, 40),
+            (0, 21_000_000, true, 2, 50),
+            (0, 14_000_000, false, 2, 40),
         ];
-        for (mint, maxt) in ranges {
+
+        // Retain block 0 and its series -> chunk_ref map to prove borrowed mmap pointer identity
+        // on the no-tombstone single-block raw stream (F12).
+        let block0 = Arc::clone(&db.blocks()[0]);
+        let mut block0_chunk_refs: std::collections::HashMap<Labels, Vec<u64>> =
+            std::collections::HashMap::new();
+        for &sid in block0.postings_for_matchers(&matchers).unwrap().iter() {
+            let (lbls, chks) = block0.index().series(sid).unwrap();
+            block0_chunk_refs.insert(lbls, chks.into_iter().map(|c| c.ref_id).collect());
+        }
+        assert_eq!(block0_chunk_refs.len(), 40);
+
+        for (mint, maxt, exp_has_head, exp_block_cnt, exp_total_unsharded) in ranges {
             for unordered in [false, true] {
+                let cq_oracle = if unordered {
+                    db.unordered_chunk_querier(mint, maxt)
+                } else {
+                    db.chunk_querier(mint, maxt)
+                };
+                // Independent eager oracle (F13): select_chunks_with_mode does NOT use the lazy
+                // single-block selector.
+                let eager_all = cq_oracle.inner.select_chunks_with_mode(true, &matchers, unordered).unwrap();
+                assert_eq!(
+                    eager_all.len(),
+                    exp_total_unsharded,
+                    "unexpected eager series count for ({mint},{maxt})"
+                );
+
                 for shard in [None, Some((0, 3)), Some((1, 3)), Some((2, 3))] {
+                    type ChunkTuple = (Encoding, i64, i64, usize, Vec<u8>);
+                    let expected_series: Vec<(Labels, u32)> = eager_all
+                        .iter()
+                        .filter(|s| match shard {
+                            Some((idx, cnt)) => s.labels.stable_hash() % cnt == idx,
+                            None => true,
+                        })
+                        .map(|s| (s.labels.clone(), s.chunks.len() as u32))
+                        .collect();
+                    let expected_chunks: Vec<(usize, Vec<ChunkTuple>)> = eager_all
+                        .iter()
+                        .filter(|s| match shard {
+                            Some((idx, cnt)) => s.labels.stable_hash() % cnt == idx,
+                            None => true,
+                        })
+                        .enumerate()
+                        .map(|(i, s)| {
+                            let v = s
+                                .chunks
+                                .iter()
+                                .map(|c| {
+                                    let enc = c.chunk.as_ref().unwrap();
+                                    (
+                                        enc.encoding(),
+                                        c.min_time,
+                                        c.max_time,
+                                        enc.num_samples(),
+                                        enc.as_bytes().to_vec(),
+                                    )
+                                })
+                                .collect();
+                            (i, v)
+                        })
+                        .collect();
+                    assert!(!expected_series.is_empty(), "non-empty shard expected");
+
                     let cq = if unordered {
                         db.unordered_chunk_querier(mint, maxt)
                     } else {
                         db.chunk_querier(mint, maxt)
                     };
                     let prep_a = cq.prepare_select(&matchers).unwrap();
+                    assert_eq!(prep_a.head_refs.is_some(), exp_has_head);
+                    assert_eq!(prep_a.block_refs.len(), exp_block_cnt);
+
                     let mut owned_series = Vec::new();
-                    type ChunkTuple = (Encoding, i64, i64, usize, Vec<u8>);
                     let mut owned_chunks: Vec<(usize, Vec<ChunkTuple>)> = Vec::new();
+                    let mut owned_saw_end = false;
+                    let mut owned_end_count = 0usize;
                     cq.stream_prepared_chunks_lazy_with_shard_observed(
                         prep_a,
                         &matchers,
@@ -5167,10 +5443,17 @@ mod wave4_tests {
                         |ev| {
                             match ev {
                                 LazyStreamEvent::Series(l, cnt) => {
-                                    owned_series.push((l.clone(), cnt))
+                                    assert!(!owned_saw_end, "Series after SeriesEnd");
+                                    owned_series.push((l.clone(), cnt));
                                 }
-                                LazyStreamEvent::SeriesEnd => {}
+                                LazyStreamEvent::SeriesEnd => {
+                                    assert!(!owned_saw_end, "duplicate SeriesEnd");
+                                    owned_saw_end = true;
+                                    owned_end_count += 1;
+                                }
                                 LazyStreamEvent::SeriesChunks(idx, chks) => {
+                                    assert!(owned_saw_end, "SeriesChunks before SeriesEnd");
+                                    assert_eq!(idx, owned_chunks.len());
                                     let v = chks
                                         .into_iter()
                                         .map(|c| {
@@ -5191,10 +5474,18 @@ mod wave4_tests {
                         },
                     )
                     .unwrap();
+                    assert_eq!(owned_end_count, 1);
 
                     let prep_b = cq.prepare_select(&matchers).unwrap();
+                    assert_eq!(prep_b.head_refs.is_some(), exp_has_head);
+                    assert_eq!(prep_b.block_refs.len(), exp_block_cnt);
+
+                    let check_mmap_borrow = !exp_has_head && exp_block_cnt == 1;
                     let mut raw_series = Vec::new();
                     let mut raw_chunks: Vec<(usize, Vec<ChunkTuple>)> = Vec::new();
+                    let mut raw_saw_end = false;
+                    let mut raw_end_count = 0usize;
+                    let mut borrowed_mmap_checks = 0usize;
                     cq.stream_prepared_chunks_lazy_raw_with_shard_observed(
                         prep_b,
                         &matchers,
@@ -5205,10 +5496,34 @@ mod wave4_tests {
                         |ev| {
                             match ev {
                                 LazyRawStreamEvent::Series(l, cnt) => {
-                                    raw_series.push((l.clone(), cnt))
+                                    assert!(!raw_saw_end, "raw Series after SeriesEnd");
+                                    raw_series.push((l.clone(), cnt));
                                 }
-                                LazyRawStreamEvent::SeriesEnd => {}
+                                LazyRawStreamEvent::SeriesEnd => {
+                                    assert!(!raw_saw_end, "duplicate raw SeriesEnd");
+                                    raw_saw_end = true;
+                                    raw_end_count += 1;
+                                }
                                 LazyRawStreamEvent::SeriesChunks(idx, chks) => {
+                                    assert!(raw_saw_end, "raw SeriesChunks before SeriesEnd");
+                                    assert_eq!(idx, raw_chunks.len());
+                                    if check_mmap_borrow {
+                                        let lbls = &raw_series[idx].0;
+                                        let exp_refs = &block0_chunk_refs[lbls];
+                                        assert_eq!(chks.len(), exp_refs.len());
+                                        for (c, &cref) in chks.iter().zip(exp_refs.iter()) {
+                                            let (exp_enc, exp_slice) =
+                                                block0.chunks().chunk_raw(cref).unwrap();
+                                            assert_eq!(c.encoding, exp_enc);
+                                            assert_eq!(
+                                                c.data.as_ptr(),
+                                                exp_slice.as_ptr(),
+                                                "F12: raw stream must borrow directly from retained block mmap"
+                                            );
+                                            assert_eq!(c.data.len(), exp_slice.len());
+                                            borrowed_mmap_checks += 1;
+                                        }
+                                    }
                                     let v = chks
                                         .iter()
                                         .map(|c| {
@@ -5228,15 +5543,353 @@ mod wave4_tests {
                         },
                     )
                     .unwrap();
+                    assert_eq!(raw_end_count, 1);
+                    if check_mmap_borrow {
+                        assert!(borrowed_mmap_checks >= expected_series.len());
+                    }
 
-                    assert_eq!(raw_series, owned_series, "series mismatch for ({mint},{maxt}) unordered={unordered} shard={shard:?}");
-                    assert_eq!(raw_chunks, owned_chunks, "chunks mismatch for ({mint},{maxt}) unordered={unordered} shard={shard:?}");
-                    // Verify strictly ascending Labels::cmp order.
+                    assert_eq!(owned_series, expected_series, "owned vs eager series ({mint},{maxt})");
+                    assert_eq!(owned_chunks, expected_chunks, "owned vs eager chunks ({mint},{maxt})");
+                    assert_eq!(raw_series, expected_series, "raw vs eager series ({mint},{maxt})");
+                    assert_eq!(raw_chunks, expected_chunks, "raw vs eager chunks ({mint},{maxt})");
                     for w in raw_series.windows(2) {
                         assert!(w[0].0 < w[1].0);
                     }
                 }
             }
+        }
+
+        // F26: returning Ok(false) on SeriesEnd must stop streaming with ZERO SeriesChunks callbacks.
+        let cq_stop = db.chunk_querier(0, 5_000);
+        let prep_stop = cq_stop.prepare_select(&matchers).unwrap();
+        let mut saw_end = false;
+        let mut saw_chunks_after_stop = false;
+        cq_stop
+            .stream_prepared_chunks_lazy_raw_with_shard_observed(
+                prep_stop,
+                &matchers,
+                true,
+                None,
+                None,
+                |_| {},
+                |ev| match ev {
+                    LazyRawStreamEvent::Series(_, _) => Ok(true),
+                    LazyRawStreamEvent::SeriesEnd => {
+                        saw_end = true;
+                        Ok(false)
+                    }
+                    LazyRawStreamEvent::SeriesChunks(_, _) => {
+                        saw_chunks_after_stop = true;
+                        Ok(true)
+                    }
+                },
+            )
+            .unwrap();
+        assert!(saw_end);
+        assert!(!saw_chunks_after_stop, "no SeriesChunks callbacks may fire after Ok(false) on SeriesEnd");
+
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn single_block_and_direct_block_fast_paths_respect_concurrent_tombstone_deletes() {
+        // Astra F11 regression covering BOTH concurrency races:
+        // (1) Partial tombstone on series A, then Block::delete covers the rest of A while Pass 1
+        //     is scanning series B. A must NOT emit deleted samples.
+        // (2) Clean block with series having 2 non-overlapping chunks [c1, c2]; Block::delete
+        //     deletes c2 while c1 is being loaded inside `on_direct_block_chunks`. c2 must NOT
+        //     be emitted (must fall back to per-chunk tombstone filtering).
+        let m_all = [LabelMatcher::new(MatchType::Equal, "__name__", "del_race").unwrap()];
+        let m_a = [LabelMatcher::new(MatchType::Equal, "pod", "a").unwrap()];
+
+        // Race 1: partially delete A ([1000, 2000]), then delete the rest of A ([1000, 5000])
+        // inside `series_filter` while Pass 1 is scanning B!
+        for unordered in [false, true] {
+            let sub = tempfile::tempdir().unwrap();
+            let sub_db = crate::db::Tsdb::open(sub.path(), crate::db::TsdbOptions::default()).unwrap();
+            {
+                let mut app = sub_db.appender();
+                for step in 0..5i64 {
+                    app.append_float(None, &[("__name__", "del_race"), ("pod", "a")], 1_000 + step * 1_000, step as f64)
+                        .unwrap();
+                    app.append_float(None, &[("__name__", "del_race"), ("pod", "b")], 1_000 + step * 1_000, 100.0 + step as f64)
+                        .unwrap();
+                }
+                app.commit().unwrap();
+                sub_db.compact_head_range(0, 7_199_999).unwrap().unwrap();
+            }
+            let sub_blk = Arc::clone(&sub_db.blocks()[0]);
+            sub_blk.delete(1_000, 2_000, &m_a).unwrap();
+
+            let cq = if unordered {
+                sub_db.unordered_chunk_querier(0, 10_000)
+            } else {
+                sub_db.chunk_querier(0, 10_000)
+            };
+            let prep = cq.prepare_select(&m_all).unwrap();
+            assert!(prep.head_refs.is_none() && prep.block_refs.len() == 1);
+
+            let deleted_a = std::sync::atomic::AtomicBool::new(false);
+            let sub_blk_c = Arc::clone(&sub_blk);
+            let m_a_c = m_a.clone();
+            let filter = move |lbls: &Labels| -> bool {
+                if lbls.get("pod") == "b" && !deleted_a.swap(true, AtomicOrdering::SeqCst) {
+                    sub_blk_c.delete(1_000, 5_000, &m_a_c).unwrap();
+                }
+                true
+            };
+
+            let mut emitted_pods = Vec::new();
+            let mut emitted_chunk_counts = Vec::new();
+            cq.stream_prepared_chunks_lazy_raw_with_shard_observed(
+                prep,
+                &m_all,
+                true,
+                None,
+                Some(&filter),
+                |_| {},
+                |ev| {
+                    match ev {
+                        LazyRawStreamEvent::Series(l, _) => {
+                            emitted_pods.push(l.get("pod").to_string());
+                        }
+                        LazyRawStreamEvent::SeriesEnd => {}
+                        LazyRawStreamEvent::SeriesChunks(_, chks) => {
+                            emitted_chunk_counts.push(chks.len());
+                        }
+                    }
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                emitted_pods,
+                vec!["b".to_string()],
+                "deleted series A must not be emitted when deleted while scanning B (unordered={unordered})"
+            );
+            assert_eq!(emitted_chunk_counts, vec![1]);
+            sub_db.close().unwrap();
+        }
+
+        // Race 2: delete chunk 2 while chunk 1 is being loaded inside `on_direct_block_chunks`
+        // (raw AND owned sinks, ordered AND unordered).
+        struct HookReset;
+        impl Drop for HookReset {
+            fn drop(&mut self) {
+                DIRECT_CHUNK_LOAD_HOOK.with(|c| *c.borrow_mut() = None);
+            }
+        }
+        for (raw_mode, unordered) in [(true, false), (true, true), (false, false), (false, true)] {
+            let sub = tempfile::tempdir().unwrap();
+            let sub_db = crate::db::Tsdb::open(sub.path(), crate::db::TsdbOptions::default()).unwrap();
+            {
+                let mut app = sub_db.appender();
+                // Write > 120 samples so series `a` splits across at least 2 chunks in 1 block.
+                for step in 0..160i64 {
+                    app.append_float(
+                        None,
+                        &[("__name__", "two_chk"), ("pod", "a")],
+                        1_000 + step * 1_000,
+                        step as f64,
+                    )
+                    .unwrap();
+                }
+                app.commit().unwrap();
+                sub_db.compact_head_range(0, 7_199_999).unwrap().unwrap();
+            }
+            let sub_blk = Arc::clone(&sub_db.blocks()[0]);
+            let m_two = [LabelMatcher::new(MatchType::Equal, "__name__", "two_chk").unwrap()];
+            let sid = sub_blk.postings_for_matchers(&m_two).unwrap()[0];
+            let (_, block_chks) = sub_blk.index().series(sid).unwrap();
+            assert!(block_chks.len() >= 2, "fixture must produce >= 2 chunks per series");
+            let c2_mint = block_chks[1].min_time;
+            let c2_maxt = block_chks[1].max_time;
+
+            let _reset = HookReset;
+            let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fired_c = Arc::clone(&fired);
+            let blk_c = Arc::clone(&sub_blk);
+            let m_two_c = m_two.clone();
+            DIRECT_CHUNK_LOAD_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |chunk_idx| {
+                    if chunk_idx == 0 && !fired_c.swap(true, AtomicOrdering::SeqCst) {
+                        blk_c.delete(c2_mint, c2_maxt, &m_two_c).unwrap();
+                    }
+                }));
+            });
+
+            let cq = if unordered {
+                sub_db.unordered_chunk_querier(0, 1_000_000)
+            } else {
+                sub_db.chunk_querier(0, 1_000_000)
+            };
+            let prep = cq.prepare_select(&m_two).unwrap();
+            assert!(prep.head_refs.is_none() && prep.block_refs.len() == 1);
+
+            let mut emitted_ranges: Vec<(i64, i64)> = Vec::new();
+            if raw_mode {
+                cq.stream_prepared_chunks_lazy_raw_with_shard_observed(
+                    prep,
+                    &m_two,
+                    true,
+                    None,
+                    None,
+                    |_| {},
+                    |ev| {
+                        if let LazyRawStreamEvent::SeriesChunks(_, chks) = ev {
+                            for c in chks {
+                                emitted_ranges.push((c.min_time, c.max_time));
+                            }
+                        }
+                        Ok(true)
+                    },
+                )
+                .unwrap();
+            } else {
+                cq.stream_prepared_chunks_lazy_with_shard_observed(
+                    prep,
+                    &m_two,
+                    true,
+                    None,
+                    None,
+                    |_| {},
+                    |ev| {
+                        if let LazyStreamEvent::SeriesChunks(_, chks) = ev {
+                            for c in chks {
+                                emitted_ranges.push((c.min_time, c.max_time));
+                            }
+                        }
+                        Ok(true)
+                    },
+                )
+                .unwrap();
+            }
+            assert!(fired.load(AtomicOrdering::SeqCst), "hook must have fired on direct chunk 0");
+            assert!(
+                emitted_ranges.iter().all(|&(lo, hi)| hi < c2_mint || lo > c2_maxt),
+                "deleted chunk [{c2_mint},{c2_maxt}] must NOT be emitted (raw={raw_mode} unordered={unordered}): {emitted_ranges:?}"
+            );
+            assert_eq!(emitted_ranges.len(), block_chks.len() - 1);
+            drop(_reset);
+            sub_db.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn raw_stream_histogram_st_and_tombstones_match_eager_select_with_sharding() {
+        // F27: verify raw stream matches independent eager select_chunks on HistogramSt &
+        // FloatHistogramSt chunks (exercising ST header sample-count masking), partial tombstones,
+        // and sharded queries.
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Tsdb::open(dir.path(), crate::db::TsdbOptions::default()).unwrap();
+        {
+            let mut app = db.appender();
+            for s in 0..12usize {
+                let pod = format!("hpod-{s:02}");
+                for step in 0..5i64 {
+                    let h = crate::chunkenc::Histogram {
+                        schema: 0,
+                        zero_threshold: 0.001,
+                        zero_count: (step + 1) as u64,
+                        count: (step + 3) as u64,
+                        sum: (s as f64) + (step as f64) * 1.5,
+                        positive_spans: vec![crate::chunkenc::HistogramSpan { offset: 0, length: 1 }],
+                        positive_buckets: vec![2],
+                        ..crate::chunkenc::Histogram::default()
+                    };
+                    if s % 2 == 0 {
+                        app.append_histogram_with_st_reject_ooo(
+                            None,
+                            &[("__name__", "hist_raw_parity"), ("pod", pod.as_str())],
+                            500,
+                            1_000 + step * 1_000,
+                            h,
+                        )
+                        .unwrap();
+                    } else {
+                        app.append_float_histogram_with_st_reject_ooo(
+                            None,
+                            &[("__name__", "hist_raw_parity"), ("pod", pod.as_str())],
+                            500,
+                            1_000 + step * 1_000,
+                            h.to_float(),
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            app.commit().unwrap();
+            db.compact_head_range(0, 7_199_999).unwrap().unwrap();
+        }
+        // Apply a partial tombstone to pod "hpod-00" and full tombstone to "hpod-01".
+        let blk = Arc::clone(&db.blocks()[0]);
+        blk.delete(
+            1_000,
+            2_000,
+            &[LabelMatcher::new(MatchType::Equal, "pod", "hpod-00").unwrap()],
+        )
+        .unwrap();
+        blk.delete(
+            0,
+            10_000,
+            &[LabelMatcher::new(MatchType::Equal, "pod", "hpod-01").unwrap()],
+        )
+        .unwrap();
+
+        let matchers = [LabelMatcher::new(MatchType::Equal, "__name__", "hist_raw_parity").unwrap()];
+        type HistChunkTuple = (Encoding, i64, i64, usize, Vec<u8>);
+        for shard in [None, Some((0, 2)), Some((1, 2))] {
+            let cq = db.chunk_querier(0, 10_000);
+            let eager = cq.inner.select_chunks_with_mode(true, &matchers, false).unwrap();
+            let expected: Vec<(Labels, Vec<HistChunkTuple>)> = eager
+                .into_iter()
+                .filter(|s| match shard {
+                    Some((idx, cnt)) => s.labels.stable_hash() % cnt == idx,
+                    None => true,
+                })
+                .map(|s| {
+                    let chks = s
+                        .chunks
+                        .into_iter()
+                        .map(|c| {
+                            let enc = c.chunk.unwrap();
+                            (enc.encoding(), c.min_time, c.max_time, enc.num_samples(), enc.into_bytes())
+                        })
+                        .collect();
+                    (s.labels, chks)
+                })
+                .collect();
+            assert!(!expected.is_empty());
+
+            let prep = cq.prepare_select(&matchers).unwrap();
+            assert!(prep.head_refs.is_none() && prep.block_refs.len() == 1);
+            let mut got_series = Vec::new();
+            let mut got_chunks: Vec<Vec<HistChunkTuple>> = Vec::new();
+            cq.stream_prepared_chunks_lazy_raw_with_shard_observed(
+                prep,
+                &matchers,
+                true,
+                shard,
+                None,
+                |_| {},
+                |ev| {
+                    match ev {
+                        LazyRawStreamEvent::Series(l, _) => got_series.push(l.clone()),
+                        LazyRawStreamEvent::SeriesEnd => {}
+                        LazyRawStreamEvent::SeriesChunks(_, chks) => {
+                            got_chunks.push(
+                                chks.iter()
+                                    .map(|c| (c.encoding, c.min_time, c.max_time, c.num_samples, c.data.to_vec()))
+                                    .collect(),
+                            );
+                        }
+                    }
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            let actual: Vec<_> = got_series.into_iter().zip(got_chunks).collect();
+            assert_eq!(actual, expected, "histogram ST + tombstone raw stream mismatch for shard={shard:?}");
         }
         db.close().unwrap();
     }

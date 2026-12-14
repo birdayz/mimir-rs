@@ -1009,8 +1009,32 @@ impl SeriesHashCache {
 }
 
 /// Memory-mapped or byte-slice reader for Prometheus TSDB Index v1/v2/v3 files.
-/// Upper bound on symbol count for lazily building a direct `Box<[u32]>` offset table (<= 512 KiB).
-const MAX_DIRECT_SYMBOL_OFFSETS: usize = 131_072;
+/// Upper bound in bytes for lazily building a direct `Box<[u64]>` packed-span table (<= 512 KiB).
+const MAX_DIRECT_SYMBOL_TABLE_BYTES: usize = 512 * 1024;
+const MAX_DIRECT_SYMBOL_OFFSETS: usize = MAX_DIRECT_SYMBOL_TABLE_BYTES / std::mem::size_of::<u64>();
+
+/// Borrowed, UTF-8- and framing-validated `stringlabels` byte buffer produced by
+/// [`IndexReader::series_raw_labels_and_chunks_into`].
+///
+/// The private inner field ensures only `index.rs` (after validating symbol UTF-8 and length
+/// framing) can construct this type, making [`Self::to_labels`] sound for all crate callers.
+#[derive(Clone, Copy)]
+pub(crate) struct ValidatedIndexLabelBytes<'a>(&'a [u8]);
+
+impl<'a> ValidatedIndexLabelBytes<'a> {
+    #[inline(always)]
+    pub(crate) fn as_bytes(self) -> &'a [u8] {
+        self.0
+    }
+
+    #[inline(always)]
+    pub(crate) fn to_labels(self) -> Labels {
+        if self.0.is_empty() {
+            return Labels::empty();
+        }
+        IndexReader::labels_from_validated_index_bytes(Bytes::copy_from_slice(self.0))
+    }
+}
 
 /// Memory-mapped Prometheus TSDB block index reader (format v1/v2/v3).
 #[derive(Debug)]
@@ -1325,14 +1349,6 @@ impl IndexReader {
         unsafe { Labels::from_valid_stringlabels_bytes_unchecked(bytes) }
     }
 
-    #[inline(always)]
-    pub(crate) fn labels_from_decoded_index_bytes(bytes: &[u8]) -> Labels {
-        if bytes.is_empty() {
-            return Labels::empty();
-        }
-        Self::labels_from_validated_index_bytes(Bytes::copy_from_slice(bytes))
-    }
-
     #[inline]
     fn decode_series_labels(&self, dec: &mut Decbuf<'_>) -> Result<Labels, IndexError> {
         let num_labels = fast_uvarint(dec)?;
@@ -1555,18 +1571,18 @@ impl IndexReader {
 
     /// Decodes raw `stringlabels` bytes and chunk metas for `ref_id` into caller-reused buffers
     /// without heap-allocating `Labels` or `Vec<ChunkMeta>`.
-    pub(crate) fn series_raw_labels_and_chunks_into(
+    pub(crate) fn series_raw_labels_and_chunks_into<'a>(
         &self,
         ref_id: u64,
-        label_bytes: &mut Vec<u8>,
+        label_bytes: &'a mut Vec<u8>,
         chks: &mut Vec<ChunkMeta>,
-    ) -> Result<(), IndexError> {
+    ) -> Result<ValidatedIndexLabelBytes<'a>, IndexError> {
         let offset = self.series_offset(ref_id)?;
         let payload = checked_uvarint_decbuf_at(&self.mmap, offset)?;
         let mut dec = Decbuf::new(payload);
         self.decode_series_labels_raw_into(&mut dec, label_bytes)?;
         Self::decode_series_chunks_into(&mut dec, chks)?;
-        Ok(())
+        Ok(ValidatedIndexLabelBytes(label_bytes.as_slice()))
     }
 
     /// Decodes only the labels for `ref_id`.
@@ -3451,6 +3467,28 @@ mod tests {
         assert_eq!(c2[1].ref_id, 33);
 
         assert_eq!(r.series_labels(all[2]).unwrap(), l3);
+
+        // V1 fallback raw-label decoder parity (V1 uses byte offsets, no direct symbol spans).
+        assert!(r.direct_symbol_spans.get().is_none());
+        let mut v1_raw_buf = Vec::with_capacity(256);
+        let mut v1_chks_buf = Vec::with_capacity(4);
+        let v1_raw_ptr = v1_raw_buf.as_ptr();
+        let v1_chks_ptr = v1_chks_buf.as_ptr();
+        for (&sid, (exp_l, exp_refs)) in all.iter().zip([
+            (&l1, vec![11u64]),
+            (&l2, vec![22u64, 33u64]),
+            (&l3, vec![44u64]),
+        ]) {
+            let validated = r
+                .series_raw_labels_and_chunks_into(sid, &mut v1_raw_buf, &mut v1_chks_buf)
+                .unwrap();
+            assert_eq!(validated.as_bytes(), exp_l.as_bytes());
+            assert_eq!(validated.to_labels(), *exp_l);
+            let got_refs: Vec<u64> = v1_chks_buf.iter().map(|c| c.ref_id).collect();
+            assert_eq!(got_refs, exp_refs);
+            assert_eq!(v1_raw_buf.as_ptr(), v1_raw_ptr);
+            assert_eq!(v1_chks_buf.as_ptr(), v1_chks_ptr);
+        }
         assert_eq!(
             r.label_names_for(&[all[0]]).unwrap(),
             vec!["__name__", "env", "job"]
@@ -3711,8 +3749,16 @@ mod tests {
         let r = IndexReader::open(&path).unwrap();
         let sids = r.postings("__name__", &["metric_x"]).unwrap();
         assert_eq!(sids.len(), expected.len());
-        let mut raw_buf = Vec::new();
-        let mut chks_buf = Vec::new();
+        // Preallocate sufficient capacity and verify every decode reuses the exact backing buffers.
+        let max_lbl_len = expected.iter().map(|(l, _)| l.as_bytes().len()).max().unwrap();
+        let max_chks_len = expected.iter().map(|(_, c)| c.len()).max().unwrap();
+        let mut raw_buf = Vec::with_capacity(max_lbl_len + 64);
+        let mut chks_buf = Vec::with_capacity(max_chks_len + 4);
+        let raw_ptr = raw_buf.as_ptr();
+        let raw_cap = raw_buf.capacity();
+        let chks_ptr = chks_buf.as_ptr();
+        let chks_cap = chks_buf.capacity();
+
         for (sid, (exp_lbls, exp_chks)) in sids.iter().zip(expected.iter()) {
             let (l1, c1) = r.series(*sid).unwrap();
             assert_eq!(&l1, exp_lbls);
@@ -3721,15 +3767,19 @@ mod tests {
             let l2 = r.series_into(*sid, &mut chks_buf).unwrap();
             assert_eq!(&l2, exp_lbls);
             assert_eq!(&chks_buf, exp_chks);
+            assert_eq!(chks_buf.as_ptr(), chks_ptr, "series_into reallocated chks_buf");
+            assert_eq!(chks_buf.capacity(), chks_cap);
 
-            r.series_raw_labels_and_chunks_into(*sid, &mut raw_buf, &mut chks_buf)
+            let validated = r
+                .series_raw_labels_and_chunks_into(*sid, &mut raw_buf, &mut chks_buf)
                 .unwrap();
-            assert_eq!(raw_buf.as_slice(), exp_lbls.as_bytes());
+            assert_eq!(validated.as_bytes(), exp_lbls.as_bytes());
+            assert_eq!(validated.to_labels(), *exp_lbls);
             assert_eq!(&chks_buf, exp_chks);
-            assert_eq!(
-                IndexReader::labels_from_decoded_index_bytes(&raw_buf),
-                *exp_lbls
-            );
+            assert_eq!(raw_buf.as_ptr(), raw_ptr, "raw decode reallocated raw_buf");
+            assert_eq!(raw_buf.capacity(), raw_cap);
+            assert_eq!(chks_buf.as_ptr(), chks_ptr, "raw decode reallocated chks_buf");
+            assert_eq!(chks_buf.capacity(), chks_cap);
             assert_eq!(r.series_stable_hash(*sid).unwrap(), exp_lbls.stable_hash());
         }
         assert!(r.direct_symbol_spans.get().is_some());

@@ -773,31 +773,97 @@ mod tests {
                 app.append(500, 1000 + i * 100, i as f64).unwrap();
             }
         }
+
+        let make_hist = |k: i64| Histogram {
+            counter_reset_hint: crate::chunkenc::CounterResetHint::GaugeType,
+            schema: 0,
+            zero_threshold: 0.001,
+            zero_count: (k + 1) as u64,
+            count: (k + 3) as u64,
+            sum: (k as f64) * 2.5 + 1.0,
+            positive_spans: vec![crate::chunkenc::HistogramSpan { offset: 0, length: 1 }],
+            positive_buckets: vec![2],
+            ..Histogram::default()
+        };
+        let make_fhist = |k: i64| FloatHistogram {
+            counter_reset_hint: crate::chunkenc::CounterResetHint::GaugeType,
+            schema: 0,
+            zero_threshold: 0.001,
+            zero_count: (k + 1) as f64,
+            count: (k + 3) as f64,
+            sum: (k as f64) * 2.5 + 1.0,
+            positive_spans: vec![crate::chunkenc::HistogramSpan { offset: 0, length: 1 }],
+            positive_buckets: vec![2.0],
+            ..FloatHistogram::default()
+        };
+
+        let hist_samples: Vec<BlockSample> = (0..5i64)
+            .map(|k| BlockSample { st: 0, t: 1000 + k * 100, value: BlockSampleValue::Histogram(make_hist(k)) })
+            .collect();
+        let hist_st_samples: Vec<BlockSample> = (0..6i64)
+            .map(|k| BlockSample { st: 500, t: 1000 + k * 100, value: BlockSampleValue::Histogram(make_hist(k)) })
+            .collect();
+        let fhist_samples: Vec<BlockSample> = (0..4i64)
+            .map(|k| BlockSample { st: 0, t: 1000 + k * 100, value: BlockSampleValue::FloatHistogram(make_fhist(k)) })
+            .collect();
+        let fhist_st_samples: Vec<BlockSample> = (0..7i64)
+            .map(|k| BlockSample { st: 500, t: 1000 + k * 100, value: BlockSampleValue::FloatHistogram(make_fhist(k)) })
+            .collect();
+
+        let cm_hist = chunk_from_samples(&hist_samples).unwrap();
+        let cm_hist_st = chunk_from_samples(&hist_st_samples).unwrap();
+        let cm_fhist = chunk_from_samples(&fhist_samples).unwrap();
+        let cm_fhist_st = chunk_from_samples(&fhist_st_samples).unwrap();
+
+        // Verify ST histogram encodings actually carry nonzero top-2 header bits so the 0x3FFF
+        // mask in `chunk_raw_num_samples` is actively exercised.
+        assert_ne!(
+            u16::from_be_bytes([
+                cm_hist_st.chunk.as_ref().unwrap().as_bytes()[0],
+                cm_hist_st.chunk.as_ref().unwrap().as_bytes()[1],
+            ]) & !0x3FFF,
+            0,
+            "HistogramSt fixture must set nonzero ST header flags"
+        );
+        assert_ne!(
+            u16::from_be_bytes([
+                cm_fhist_st.chunk.as_ref().unwrap().as_bytes()[0],
+                cm_fhist_st.chunk.as_ref().unwrap().as_bytes()[1],
+            ]) & !0x3FFF,
+            0,
+            "FloatHistogramSt fixture must set nonzero ST header flags"
+        );
+
+        let expected: Vec<(Encoding, Vec<u8>, usize)> = vec![
+            (Encoding::Xor, c_xor.as_bytes().to_vec(), 80),
+            (Encoding::Xor2, c_xor2.as_bytes().to_vec(), 10),
+            (Encoding::Histogram, cm_hist.chunk.as_ref().unwrap().as_bytes().to_vec(), 5),
+            (Encoding::HistogramSt, cm_hist_st.chunk.as_ref().unwrap().as_bytes().to_vec(), 6),
+            (Encoding::FloatHistogram, cm_fhist.chunk.as_ref().unwrap().as_bytes().to_vec(), 4),
+            (Encoding::FloatHistogramSt, cm_fhist_st.chunk.as_ref().unwrap().as_bytes().to_vec(), 7),
+        ];
+
         let mut metas = vec![
-            ChunkMeta {
-                ref_id: 0,
-                min_time: 1000,
-                max_time: 8900,
-                chunk: Some(EncodedChunk::Xor(c_xor)),
-            },
-            ChunkMeta {
-                ref_id: 0,
-                min_time: 1000,
-                max_time: 1900,
-                chunk: Some(EncodedChunk::Xor2(c_xor2)),
-            },
+            ChunkMeta { ref_id: 0, min_time: 1000, max_time: 8900, chunk: Some(EncodedChunk::Xor(c_xor)) },
+            ChunkMeta { ref_id: 0, min_time: 1000, max_time: 1900, chunk: Some(EncodedChunk::Xor2(c_xor2)) },
+            cm_hist,
+            cm_hist_st,
+            cm_fhist,
+            cm_fhist_st,
         ];
         let mut w = BlockChunksWriter::open(dir.path()).unwrap();
         w.write_chunks(&mut metas).unwrap();
         w.close().unwrap();
 
         let reader = BlockChunksReader::open(dir.path()).unwrap();
-        for cm in &metas {
-            let owned = reader.chunk(cm.ref_id).unwrap();
+        for (cm, (exp_enc, exp_bytes, exp_count)) in metas.iter().zip(expected.iter()) {
             let (raw_enc, raw_bytes) = reader.chunk_raw(cm.ref_id).unwrap();
-            assert_eq!(raw_enc, owned.encoding());
-            assert_eq!(raw_bytes, owned.as_bytes());
-            assert_eq!(chunk_raw_num_samples(raw_enc, raw_bytes), owned.num_samples());
+            assert_eq!(raw_enc, *exp_enc);
+            assert_eq!(raw_bytes, exp_bytes.as_slice());
+            assert_eq!(chunk_raw_num_samples(raw_enc, raw_bytes), *exp_count);
+            let owned = reader.chunk(cm.ref_id).unwrap();
+            assert_eq!(owned.encoding(), *exp_enc);
+            assert_eq!(owned.num_samples(), *exp_count);
         }
 
         // Flip a byte in segment 0 to verify chunk_raw enforces CRC32C identically.
@@ -807,6 +873,50 @@ mod tests {
         assert!(matches!(
             corrupt.chunk_raw(metas[0].ref_id),
             Err(BlockChunksError::Corruption { .. })
+        ));
+
+        // Helper to build a CRC32C-valid single-chunk segment for raw header validation checks.
+        let make_crc_valid_seg = |enc_byte: u8, payload: &[u8]| -> (BlockChunksReader, u64) {
+            let mut seg = Vec::new();
+            seg.extend_from_slice(&MAGIC_CHUNKS.to_be_bytes());
+            seg.push(CHUNKS_FORMAT_V1);
+            seg.extend_from_slice(&[0u8; 3]);
+            let off = seg.len() as u64;
+            let mut len_buf = [0u8; 10];
+            let n = put_uvarint(&mut len_buf, payload.len() as u64);
+            seg.extend_from_slice(&len_buf[..n]);
+            let crc_start = seg.len();
+            seg.push(enc_byte);
+            seg.extend_from_slice(payload);
+            let crc = crc32c::crc32c(&seg[crc_start..]);
+            seg.extend_from_slice(&crc.to_be_bytes());
+            (BlockChunksReader::from_raw_bytes(vec![seg]), BlockChunkRef::new(0, off as u32).as_u64())
+        };
+
+        // CRC-valid short XOR header (1 byte < min 2) -> InvalidHeader { len: 1, min: 2 }.
+        let (r_short_xor, ref_short_xor) = make_crc_valid_seg(Encoding::Xor.as_u8(), &[0u8]);
+        assert!(matches!(
+            r_short_xor.chunk_raw(ref_short_xor),
+            Err(BlockChunksError::Chunk(ChunkError::InvalidHeader { len: 1, min: 2 }))
+        ));
+
+        // CRC-valid short 3-byte-format header (Histogram with 2 bytes < min 3) -> InvalidHeader { len: 2, min: 3 }.
+        let (r_short_hist, ref_short_hist) = make_crc_valid_seg(Encoding::Histogram.as_u8(), &[0u8, 1]);
+        assert!(matches!(
+            r_short_hist.chunk_raw(ref_short_hist),
+            Err(BlockChunksError::Chunk(ChunkError::InvalidHeader { len: 2, min: 3 }))
+        ));
+
+        // CRC-valid invalid encoding byte (0 = None, 99 = unknown) -> InvalidEncoding.
+        let (r_none, ref_none) = make_crc_valid_seg(0, &[0u8, 1, 2]);
+        assert!(matches!(
+            r_none.chunk_raw(ref_none),
+            Err(BlockChunksError::Chunk(ChunkError::InvalidEncoding(0)))
+        ));
+        let (r_bad_enc, ref_bad_enc) = make_crc_valid_seg(99, &[0u8, 1, 2]);
+        assert!(matches!(
+            r_bad_enc.chunk_raw(ref_bad_enc),
+            Err(BlockChunksError::Chunk(ChunkError::InvalidEncoding(99)))
         ));
     }
 }

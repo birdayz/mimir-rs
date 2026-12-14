@@ -591,13 +591,43 @@ impl CompressGrpcBody {
                 out_buf.reserve(reserve_hint);
                 let hdr_pos = out_buf.len();
                 out_buf.extend_from_slice(&[1, 0, 0, 0, 0]);
-                if let Err(e) = compress_grpc_payload_into(enc, &frame[5..], out_buf) {
-                    out_buf.truncate(hdr_pos);
-                    return Err(Box::new(Status::internal(format!(
-                        "compress gRPC response: {e}"
-                    ))));
+                let probe_skipped = if enc == "snappy" {
+                    match mimir_proto::snappy::compress_framed_bytes_mut_adaptive(
+                        &frame[5..],
+                        out_buf,
+                    ) {
+                        Ok(skipped) => skipped,
+                        Err(e) => {
+                            out_buf.truncate(hdr_pos);
+                            return Err(Box::new(Status::internal(format!(
+                                "compress gRPC response: {e}"
+                            ))));
+                        }
+                    }
+                } else {
+                    if let Err(e) = compress_grpc_payload_into(enc, &frame[5..], out_buf) {
+                        out_buf.truncate(hdr_pos);
+                        return Err(Box::new(Status::internal(format!(
+                            "compress gRPC response: {e}"
+                        ))));
+                    }
+                    false
+                };
+                let mut comp_len = out_buf.len() - (hdr_pos + 5);
+                if comp_len > max_send && probe_skipped {
+                    // Retry with Go's exact whole-block Snappy decision before rejecting on
+                    // `max_send` so a probe skip never turns a valid RPC into RESOURCE_EXHAUSTED.
+                    out_buf.truncate(hdr_pos + 5);
+                    if let Err(e) =
+                        mimir_proto::snappy::compress_framed_bytes_mut(&frame[5..], out_buf)
+                    {
+                        out_buf.truncate(hdr_pos);
+                        return Err(Box::new(Status::internal(format!(
+                            "compress gRPC response: {e}"
+                        ))));
+                    }
+                    comp_len = out_buf.len() - (hdr_pos + 5);
                 }
-                let comp_len = out_buf.len() - (hdr_pos + 5);
                 if comp_len > max_send {
                     out_buf.truncate(hdr_pos);
                     return Err(Box::new(Status::resource_exhausted(format!(
@@ -1332,37 +1362,115 @@ mod compress_grpc_body_tests {
         let f1 = make_raw_frame(&p1);
         let f2 = make_raw_frame(&p2);
 
-        // 1. Single complete frame fast path (snappy)
+        // 1. Single complete frame fast path (snappy): staging buffer must stay capacity 0
+        // and output envelope must have compressed flag 1.
         let inner = tonic::body::BoxBody::new(SliceBody(vec![f1.clone()].into()));
-        let body = CompressGrpcBody::new(inner, Some("snappy"), 4 * 1024 * 1024);
-        let wire = body.collect().await.unwrap().to_bytes();
+        let mut body = CompressGrpcBody::new(inner, Some("snappy"), 4 * 1024 * 1024);
+        let frame = body.frame().await.unwrap().unwrap();
+        assert_eq!(
+            body.buf.capacity(),
+            0,
+            "complete compressed frame must compress directly from input slice without staging"
+        );
+        let wire = frame.into_data().unwrap();
+        assert!(body.frame().await.is_none());
+        assert_eq!(wire[0], 1, "snappy output frame must set compressed flag 1");
+        let len1 = u32::from_be_bytes([wire[1], wire[2], wire[3], wire[4]]) as usize;
+        assert_eq!(5 + len1, wire.len());
         let decoded = mimir_proto::snappy::decode_grpc_frame(&wire).unwrap();
         assert_eq!(&decoded[..], &p1[..]);
 
-        // 2. Two frames coalesced in one Bytes + split across boundary
+        // 2. Two complete frames + partial third coalesced in one Bytes, followed by remainder:
+        // verify every output envelope has flag 1, decodes cleanly, and cursor ends at wire.len().
+        let p3 = b"third-split-frame-payload".to_vec();
+        let f3 = make_raw_frame(&p3);
         let mut combined = BytesMut::new();
         combined.extend_from_slice(&f1);
-        combined.extend_from_slice(&f2[..7]);
+        combined.extend_from_slice(&f2);
+        combined.extend_from_slice(&f3[..7]);
         let part1 = combined.freeze();
-        let part2 = f2.slice(7..);
+        let part2 = f3.slice(7..);
         let inner = tonic::body::BoxBody::new(SliceBody(vec![part1, part2].into()));
         let body = CompressGrpcBody::new(inner, Some("snappy"), 4 * 1024 * 1024);
         let wire = body.collect().await.unwrap().to_bytes();
-        let len1 = u32::from_be_bytes([wire[1], wire[2], wire[3], wire[4]]) as usize;
-        assert_eq!(
-            &mimir_proto::snappy::decode_grpc_frame(&wire[..5 + len1]).unwrap()[..],
-            &p1[..]
-        );
-        assert_eq!(
-            &mimir_proto::snappy::decode_grpc_frame(&wire[5 + len1..]).unwrap()[..],
-            &p2[..]
-        );
+        let mut cursor = 0usize;
+        for expected in [&p1[..], &p2[..], &p3[..]] {
+            assert!(cursor + 5 <= wire.len(), "truncated gRPC envelope at {cursor}");
+            assert_eq!(wire[cursor], 1, "expected compressed flag 1 at offset {cursor}");
+            let flen = u32::from_be_bytes([
+                wire[cursor + 1],
+                wire[cursor + 2],
+                wire[cursor + 3],
+                wire[cursor + 4],
+            ]) as usize;
+            let end = cursor + 5 + flen;
+            assert!(end <= wire.len(), "frame exceeds wire length: {end} > {}", wire.len());
+            let dec = mimir_proto::snappy::decode_grpc_frame(&wire[cursor..end]).unwrap();
+            assert_eq!(&dec[..], expected);
+            cursor = end;
+        }
+        assert_eq!(cursor, wire.len(), "unexpected trailing wire bytes");
 
-        // 3. Uncompressed zero-copy passthrough
+        // 3. Uncompressed zero-copy passthrough: pointer identity must match retained input Bytes.
+        let f2_ptr = f2.as_ptr();
         let inner = tonic::body::BoxBody::new(SliceBody(vec![f2.clone()].into()));
-        let body = CompressGrpcBody::new(inner, None, 4 * 1024 * 1024);
-        let wire = body.collect().await.unwrap().to_bytes();
-        assert_eq!(wire, f2);
+        let mut body = CompressGrpcBody::new(inner, None, 4 * 1024 * 1024);
+        let frame = body.frame().await.unwrap().unwrap();
+        let out_bytes = frame.into_data().unwrap();
+        assert_eq!(
+            out_bytes.as_ptr(),
+            f2_ptr,
+            "uncompressed passthrough must forward input Bytes zero-copy"
+        );
+        assert_eq!(out_bytes, f2);
+        assert_eq!(body.buf.capacity(), 0);
+        assert!(body.frame().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn compress_grpc_body_snappy_retries_exact_encode_before_max_send_rejection() {
+        let mut state: u64 = 0xfeed_face_cafe_beef;
+        let mut next_rand = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state & 0xff) as u8
+        };
+        // Adversarial 128 KiB payload: block 0 incompressible, block 1 zeros except incompressible
+        // 2 KiB windows at offsets 0 and 32 KiB. Adaptive probing emits 131,098 bytes (> 100 KiB),
+        // whereas Go's whole-block Snappy decision compresses block 1 well under 100 KiB.
+        let mut payload = vec![0u8; 128 * 1024];
+        for b in &mut payload[..65_536] {
+            *b = next_rand();
+        }
+        for b in &mut payload[65_536..65_536 + 2048] {
+            *b = next_rand();
+        }
+        for b in &mut payload[65_536 + 32_768..65_536 + 32_768 + 2048] {
+            *b = next_rand();
+        }
+        let max_send = 100 * 1024;
+        let frame = make_raw_frame(&payload);
+
+        // Request body mode (returns Err(Status) on limit exceeded): must SUCCEED via exact retry.
+        let inner = tonic::body::BoxBody::new(SliceBody(vec![frame.clone()].into()));
+        let body = CompressGrpcBody::new_request(inner, Some("snappy"), max_send);
+        let wire = body.collect().await.expect("exact retry must fit 100 KiB limit").to_bytes();
+        assert_eq!(wire[0], 1);
+        let comp_len = u32::from_be_bytes([wire[1], wire[2], wire[3], wire[4]]) as usize;
+        assert_eq!(5 + comp_len, wire.len());
+        assert!(comp_len <= max_send);
+        assert_eq!(&mimir_proto::snappy::decode_grpc_frame(&wire).unwrap()[..], &payload[..]);
+
+        // Truly incompressible 128 KiB payload still returns RESOURCE_EXHAUSTED at 100 KiB limit.
+        let mut incompressible = vec![0u8; 128 * 1024];
+        for b in &mut incompressible {
+            *b = next_rand();
+        }
+        let inner = tonic::body::BoxBody::new(SliceBody(vec![make_raw_frame(&incompressible)].into()));
+        let body = CompressGrpcBody::new_request(inner, Some("snappy"), max_send);
+        let err = body.collect().await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
     }
 }
 

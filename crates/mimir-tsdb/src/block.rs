@@ -588,6 +588,10 @@ pub struct Block {
     index: IndexReader,
     chunks: BlockChunksReader,
     tombstones: MemTombstones,
+    /// Seqlock-style generation bumped before (odd = delete in progress) and after (even =
+    /// committed) every `Block::delete` tombstone mutation so streaming readers detect concurrent
+    /// deletes without acquiring `delete_mtx`.
+    tombstone_gen: AtomicU64,
     total_size: AtomicU64,
     delete_mtx: Mutex<()>,
     postings_cache: Arc<PostingsForMatchersCache>,
@@ -597,6 +601,8 @@ pub struct Block {
     readers: Arc<BlockReaders>,
     lookup_planner: OnceLock<Arc<dyn Any + Send + Sync>>,
     shard_hash_cache: OnceLock<RwLock<BlockShardHashMap>>,
+    #[cfg(test)]
+    shard_hash_computations: AtomicU64,
 }
 
 impl Block {
@@ -647,6 +653,7 @@ impl Block {
             index,
             chunks,
             tombstones,
+            tombstone_gen: AtomicU64::new(0),
             total_size: AtomicU64::new(total_size),
             delete_mtx: Mutex::new(()),
             postings_cache,
@@ -656,6 +663,8 @@ impl Block {
             readers: Arc::new(BlockReaders::default()),
             lookup_planner: OnceLock::new(),
             shard_hash_cache: OnceLock::new(),
+            #[cfg(test)]
+            shard_hash_computations: AtomicU64::new(0),
         })
     }
 
@@ -808,6 +817,8 @@ impl Block {
         if let Some(&h) = cache.read().get(&ref_id) {
             return Ok(h);
         }
+        #[cfg(test)]
+        self.shard_hash_computations.fetch_add(1, Ordering::Relaxed);
         let h = self.index.series_stable_hash(ref_id)?;
         let mut w = cache.write();
         if w.len() < MAX_BLOCK_SHARD_HASH_CACHE_ENTRIES {
@@ -847,6 +858,8 @@ impl Block {
         }
         if !misses.is_empty() {
             for &(pos, ref_id) in &misses {
+                #[cfg(test)]
+                self.shard_hash_computations.fetch_add(1, Ordering::Relaxed);
                 hashes[pos] = self.index.series_stable_hash(ref_id)?;
             }
             let mut w = cache.write();
@@ -912,6 +925,11 @@ impl Block {
     }
 
     #[inline]
+    pub(crate) fn tombstone_gen(&self) -> u64 {
+        self.tombstone_gen.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub fn size(&self) -> u64 {
         self.total_size.load(Ordering::Acquire)
     }
@@ -926,12 +944,31 @@ impl Block {
     ) -> Result<(), BlockError> {
         let _guard = self.delete_mtx.lock();
         let refs = postings_for_matchers(&self.index, matchers)?;
+        struct TombstoneGenGuard<'a> {
+            gen: &'a AtomicU64,
+            active: bool,
+        }
+        impl Drop for TombstoneGenGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.gen.fetch_add(1, Ordering::Release);
+                }
+            }
+        }
+        let mut gen_guard = TombstoneGenGuard {
+            gen: &self.tombstone_gen,
+            active: false,
+        };
         for r in refs {
             let (_, chks) = self.index.series(r)?;
             if chks.is_empty() {
                 continue;
             }
             if chks.iter().any(|c| c.overlaps_closed_interval(mint, maxt)) {
+                if !gen_guard.active {
+                    self.tombstone_gen.fetch_add(1, Ordering::AcqRel);
+                    gen_guard.active = true;
+                }
                 let first_min = chks[0].min_time;
                 let last_max = chks[chks.len() - 1].max_time;
                 let tmin = mint.max(first_min);
@@ -939,6 +976,7 @@ impl Block {
                 self.tombstones.add_interval(r, Interval { mint: tmin, maxt: tmax });
             }
         }
+        drop(gen_guard);
         let tomb_n = write_tombstones_file(&self.dir, &self.tombstones)?;
         let mut m = self.meta.clone();
         m.stats.num_tombstones = self.tombstones.total();
@@ -1212,29 +1250,86 @@ mod tests {
         // Lazily unallocated until first sharded query.
         assert!(blk.shard_hash_cache.get().is_none());
 
+        assert_eq!(refs.len(), 64);
+        assert_eq!(blk.shard_hash_computations.load(Ordering::Relaxed), 0);
+
+        // Slot 1 populates refs[..40]: must compute exactly 40 hashes.
         let slot1 = crate::postings_cache::ShardHashSlot::default();
         let h1 = blk
-            .resolve_shard_hashes_in_slot(&refs, Some(&slot1))
+            .resolve_shard_hashes_in_slot(&refs[..40], Some(&slot1))
             .unwrap()
             .unwrap();
-        assert_eq!(blk.shard_hash_cache.get().unwrap().read().len(), refs.len());
+        assert_eq!(blk.shard_hash_cache.get().unwrap().read().len(), 40);
+        assert_eq!(blk.shard_hash_computations.load(Ordering::Relaxed), 40);
 
-        // Distinct slot (different matcher query / evicted postings entry) hits the block cache.
+        // Slot 2 has partial overlap refs[20..64] (20 hits + 24 misses): must compute ONLY 24 hashes.
         let slot2 = crate::postings_cache::ShardHashSlot::default();
         let h2 = blk
-            .resolve_shard_hashes_in_slot(&refs, Some(&slot2))
+            .resolve_shard_hashes_in_slot(&refs[20..], Some(&slot2))
             .unwrap()
             .unwrap();
-        assert_eq!(&*h1, &*h2);
-        for (&r, &h) in refs.iter().zip(h1.iter()) {
+        assert_eq!(&h1[20..40], &h2[..20]);
+        assert_eq!(blk.shard_hash_cache.get().unwrap().read().len(), 64);
+        assert_eq!(blk.shard_hash_computations.load(Ordering::Relaxed), 64);
+
+        // Slot 3 covers all 64 refs: ZERO new underlying index hash computations.
+        let slot3 = crate::postings_cache::ShardHashSlot::default();
+        let h3 = blk
+            .resolve_shard_hashes_in_slot(&refs, Some(&slot3))
+            .unwrap()
+            .unwrap();
+        assert_eq!(&h3[..40], &*h1);
+        assert_eq!(&h3[20..], &*h2);
+        assert_eq!(blk.shard_hash_computations.load(Ordering::Relaxed), 64);
+
+        // Non-slot cached lookups must ALSO do ZERO new index hash computations.
+        for (&r, &h) in refs.iter().zip(h3.iter()) {
             assert_eq!(blk.series_stable_hash_cached(r).unwrap(), h);
             assert_eq!(h, blk.index().series_labels(r).unwrap().stable_hash());
         }
+        assert_eq!(blk.shard_hash_computations.load(Ordering::Relaxed), 64);
 
         // Invalid ref must return error and must not poison the cache.
         let bad_slot = crate::postings_cache::ShardHashSlot::default();
         assert!(blk.resolve_shard_hashes_in_slot(&[u64::MAX / 32], Some(&bad_slot)).is_err());
         assert!(blk.series_stable_hash_cached(u64::MAX / 32).is_err());
         assert_eq!(blk.shard_hash_cache.get().unwrap().read().len(), refs.len());
+
+        // Enforce MAX_BLOCK_SHARD_HASH_CACHE_ENTRIES bound on BOTH insertion paths when only
+        // 1 cache slot remains.
+        {
+            let mut w = blk.shard_hash_cache.get().unwrap().write();
+            w.clear();
+            w.reserve(MAX_BLOCK_SHARD_HASH_CACHE_ENTRIES);
+            for i in 0..(MAX_BLOCK_SHARD_HASH_CACHE_ENTRIES - 1) {
+                w.insert(0x8000_0000_0000_0000u64 | (i as u64), i as u64);
+            }
+        }
+        let cap_slot = crate::postings_cache::ShardHashSlot::default();
+        let capped_h = blk
+            .resolve_shard_hashes_in_slot(&refs[..4], Some(&cap_slot))
+            .unwrap()
+            .unwrap();
+        assert_eq!(&*capped_h, &h3[..4]);
+        assert_eq!(
+            blk.shard_hash_cache.get().unwrap().read().len(),
+            MAX_BLOCK_SHARD_HASH_CACHE_ENTRIES
+        );
+
+        // Same cap check for non-slot insertion path (`series_stable_hash_cached`).
+        {
+            let mut w = blk.shard_hash_cache.get().unwrap().write();
+            w.clear();
+            for i in 0..(MAX_BLOCK_SHARD_HASH_CACHE_ENTRIES - 1) {
+                w.insert(0x8000_0000_0000_0000u64 | (i as u64), i as u64);
+            }
+        }
+        for i in 0..4 {
+            assert_eq!(blk.series_stable_hash_cached(refs[i]).unwrap(), h3[i]);
+        }
+        assert_eq!(
+            blk.shard_hash_cache.get().unwrap().read().len(),
+            MAX_BLOCK_SHARD_HASH_CACHE_ENTRIES
+        );
     }
 }
