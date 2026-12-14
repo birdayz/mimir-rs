@@ -18,6 +18,15 @@ pub fn check_response(status: reqwest::StatusCode, body: &str) -> Result<(), Str
     }
 }
 
+/// Go `errors.Is(err, ErrConflict)` on the string errors produced by the backfill client, which
+/// wraps `ERR_CONFLICT` as `<context>: <err>`.
+pub fn is_conflict_error(err: &str) -> bool {
+    err == ERR_CONFLICT
+        || err
+            .strip_suffix(ERR_CONFLICT)
+            .is_some_and(|prefix| prefix.ends_with(": "))
+}
+
 pub fn go_quote_body(body: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::from("\"");
@@ -53,4 +62,20 @@ pub fn build_request_url(base: &str, path: &str) -> Result<url::Url, String> {
     endpoint.set_path(&joined);
     endpoint.set_query(target.query());
     Ok(endpoint)
+}
+
+#[cfg(test)]
+mod conflict_tests {
+    use super::*;
+
+    #[test]
+    fn is_conflict_error_matches_wrapped_conflicts() {
+        assert!(is_conflict_error(ERR_CONFLICT));
+        assert!(is_conflict_error(&format!(
+            "request to start block upload failed: POST request to http://x/start failed: {ERR_CONFLICT}"
+        )));
+        assert!(!is_conflict_error("request to start block upload failed: boom"));
+        assert!(!is_conflict_error(&format!("not{ERR_CONFLICT}")));
+        assert!(!is_conflict_error(ERR_TOO_MANY_REQUESTS));
+    }
 }

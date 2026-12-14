@@ -2340,7 +2340,7 @@ impl Distributor {
         }
         self.ingestion_rate.add(total as i64);
 
-        let (req, max_series_error) = self.apply_max_series_limit(user_id, req)?;
+        let (req, max_series_error) = self.apply_max_series_limit(user_id, req).await?;
         if let Some(err) = &max_series_error {
             if req.timeseries.is_empty() {
                 return Err(self.handle_push_error(err));
@@ -2502,7 +2502,7 @@ impl Distributor {
         }
     }
 
-    fn apply_max_series_limit(
+    async fn apply_max_series_limit(
         &self,
         user_id: &str,
         req: WriteRequest,
@@ -2518,14 +2518,19 @@ impl Distributor {
         middleware.async_usage_tracker_calls = self.metrics.async_usage_tracker_calls.clone();
         middleware.discarded_samples_per_user_series_limit =
             self.metrics.discarded_samples_per_user_series_limit.clone();
-        let mut request = Request::new_parsed(req, 0);
-        let decision = middleware
-            .pretrack(&mut request)
-            .map_err(|err| self.handle_push_error(err.as_ref()))?;
-        Ok((
-            request.take_request().unwrap_or_default(),
-            decision.error,
-        ))
+        middleware.compartment_router = self.compartment_router.clone();
+        let (req, error) = tokio::task::spawn_blocking(move || {
+            let mut request = Request::new_parsed(req, 0);
+            let decision = middleware.pretrack(&mut request)?;
+            Ok::<_, crate::errors::PushError>((
+                request.take_request().unwrap_or_default(),
+                decision.error,
+            ))
+        })
+        .await
+        .map_err(|err| self.handle_push_error(&MessageError(err.to_string())))?
+        .map_err(|err| self.handle_push_error(err.as_ref()))?;
+        Ok((req, error))
     }
 
     fn update_cost_attribution(

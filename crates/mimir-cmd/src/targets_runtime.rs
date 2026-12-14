@@ -209,9 +209,12 @@ fn build_usage_tracker(
     with_tracker: bool,
 ) -> Result<(UsageTrackerModule, Arc<mimir_ring::partition_ring::PartitionRingEditor>)> {
     let ut_cfg = targets_usage_tracker::build_config_checked(cfg)?;
-    ut_cfg
-        .validate_for_usage_tracker()
-        .map_err(|e| anyhow!("{e}"))?;
+    if with_tracker {
+        ut_cfg.validate_for_usage_tracker()
+    } else {
+        ut_cfg.validate_for_client()
+    }
+    .map_err(|e| anyhow!("{e}"))?;
     let (instance_ring, instance_ring_service, instance_kv) =
         targets_usage_tracker::init_instance_ring(
             cfg,
@@ -237,6 +240,7 @@ fn build_usage_tracker(
             Arc::clone(&_partition_kv),
             Arc::clone(&instance_kv),
             Arc::clone(&partition_watcher),
+            Arc::new(wc.overrides.clone()),
             wc.registry,
         )?)
     } else {
@@ -251,6 +255,7 @@ fn build_usage_tracker(
             service,
             heartbeat_timeout: ut_cfg.instance_ring.heartbeat_timeout,
             instance_ring,
+            partition_ring,
             instance_ring_service,
             partition_ring_watcher: partition_watcher,
             partition_ring_service,
@@ -331,6 +336,7 @@ pub(crate) async fn build(wc: WaveConfig<'_>) -> Result<WaveTargets> {
             cfg,
             wc.overrides.clone(),
             access,
+            usage_tracker.as_ref(),
             wc.memberlist.clone(),
             wc.runtime_config.clone(),
             wc.ingester_cost_attribution,
@@ -1014,6 +1020,15 @@ mod tests {
         assert_eq!(usage_tracker_wiring(&with(&["store-gateway"], true)), (false, false));
         assert_eq!(usage_tracker_wiring(&with(&["usage-tracker"], true)), (true, true));
         assert_eq!(usage_tracker_wiring(&with(&["all"], true)), (true, false));
+    }
+
+    // P0-4: distributors validate the usage-tracker config as a client only; the Kafka topics of
+    // the usage-tracker itself are not required there.
+    #[test]
+    fn distributor_usage_tracker_config_passes_client_validation() {
+        let c = with(&["distributor"], true);
+        let ut = targets_usage_tracker::build_config_checked(&c).unwrap();
+        ut.validate_for_client().expect("client validation");
     }
 
     fn parse_cfg(args: &[&str], yaml: &str) -> MimirConfig {

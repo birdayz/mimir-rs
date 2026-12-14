@@ -100,6 +100,24 @@ fn test_tracker(
     zone: &str,
     configure: impl FnOnce(&mut Config),
 ) -> Arc<UsageTracker> {
+    test_tracker_with_overrides(
+        fixture,
+        instance_id,
+        zone,
+        Arc::new(mimir_config::Overrides::new(
+            mimir_config::LimitsConfig::default(),
+        )),
+        configure,
+    )
+}
+
+fn test_tracker_with_overrides(
+    fixture: &Fixture,
+    instance_id: &str,
+    zone: &str,
+    overrides: Arc<mimir_config::Overrides>,
+    configure: impl FnOnce(&mut Config),
+) -> Arc<UsageTracker> {
     let mut cfg = Config {
         partitions: i64::from(PARTITIONS),
         ..Config::default()
@@ -134,6 +152,7 @@ fn test_tracker(
         watcher,
         Arc::clone(&fixture.bucket),
         broker_factory,
+        overrides,
         None,
     )
     .unwrap()
@@ -286,4 +305,44 @@ async fn test_usage_tracker_partition_assignment() {
         }
         assert_eq!(PARTITIONS, total);
     }
+}
+
+// P0-4: the tracker takes its series limits from the overrides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_usage_tracker_enforces_overrides_limits() {
+    let f = fixture();
+    register_instance(&f.instance_kv, "usage-tracker-zone-a-0", "zone-a", 1).await;
+    let limits = mimir_config::LimitsConfig {
+        max_global_series_per_user: 64,
+        ..mimir_config::LimitsConfig::default()
+    };
+    let overrides = Arc::new(mimir_config::Overrides::new(limits));
+    let a0 = test_tracker_with_overrides(&f, "usage-tracker-zone-a-0", "zone-a", overrides, |cfg| {
+        cfg.partitions = 4;
+        cfg.max_partitions_to_create_per_reconcile = 4;
+    });
+    assert_eq!(16, a0.local_series_limit("tenant-1"));
+    a0.start_and_await_running().await.unwrap();
+    a0.reconcile_partitions().await.unwrap();
+
+    let partition = a0.running_partition(0).unwrap();
+    let mut over: Vec<u64> = (1..=20).collect();
+    let rejected = partition
+        .store()
+        .track_series("tenant-1", &mut over, SystemTime::now())
+        .unwrap();
+    assert!(!rejected.is_empty());
+
+    let mut near: Vec<u64> = (1..=15).collect();
+    assert!(partition
+        .store()
+        .track_series("tenant-2", &mut near, SystemTime::now())
+        .unwrap()
+        .is_empty());
+    partition.store().update_limits();
+    assert!(partition
+        .store()
+        .get_sorted_users_close_to_limit()
+        .contains(&"tenant-2".to_string()));
+    a0.stop_and_await_terminated().await;
 }

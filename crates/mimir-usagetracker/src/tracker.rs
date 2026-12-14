@@ -60,6 +60,7 @@ pub struct UsageTracker {
     pub new_shard: Factory,
     pub snapshots_bucket: Arc<mimir_storage::bucket::BucketClient>,
     pub broker_factory: Arc<dyn Fn(i32) -> Arc<dyn PartitionBroker> + Send + Sync>,
+    pub overrides: Arc<mimir_config::Overrides>,
     pub registerer: Option<Arc<Registry>>,
     pub snapshots_cleanups_total: Option<Counter>,
     pub snapshots_cleanups_failed: Option<Counter>,
@@ -141,6 +142,7 @@ impl UsageTracker {
         partition_watcher: Arc<PartitionRingWatcher>,
         snapshots_bucket: Arc<mimir_storage::bucket::BucketClient>,
         broker_factory: Arc<dyn Fn(i32) -> Arc<dyn PartitionBroker> + Send + Sync>,
+        overrides: Arc<mimir_config::Overrides>,
         registerer: Option<Arc<Registry>>,
     ) -> Result<Arc<Self>, String> {
         let instance_id_string = cfg.instance_ring.instance_id.clone();
@@ -223,6 +225,7 @@ impl UsageTracker {
             new_shard,
             snapshots_bucket,
             broker_factory,
+            overrides,
             registerer,
             snapshots_cleanups_total,
             snapshots_cleanups_failed,
@@ -458,13 +461,13 @@ impl UsageTracker {
     }
 
     pub fn local_series_limit(&self, user_id: &str) -> u64 {
-        let limit = self.local_series_limit_override(user_id);
+        let limit = self.local_series_limit_override(user_id).max(0);
         let partitions = self.cfg.partitions.max(1) as f64;
         (limit as f64 / partitions) as u64
     }
 
-    fn local_series_limit_override(&self, _user_id: &str) -> i64 {
-        0
+    fn local_series_limit_override(&self, user_id: &str) -> i64 {
+        self.overrides.max_active_or_global_series_per_user(user_id)
     }
 
     pub async fn reconcile_partitions(self: &Arc<Self>) -> Result<(), String> {
@@ -855,13 +858,12 @@ fn state_name(state: InstanceState) -> &'static str {
 }
 
 impl Limiter for UsageTracker {
-    fn local_series_limit(&self, _user_id: &str) -> u64 {
-        // Limit is supplied by the overrides implementation in production.
-        0
+    fn local_series_limit(&self, user_id: &str) -> u64 {
+        UsageTracker::local_series_limit(self, user_id)
     }
 
     fn zones_count(&self) -> u64 {
-        self.instance_ring.zones_count() as u64
+        (self.instance_ring.zones_count() as u64).max(1)
     }
 }
 

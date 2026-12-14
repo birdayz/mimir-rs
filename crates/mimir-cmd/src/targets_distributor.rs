@@ -69,6 +69,7 @@ use mimir_ring::ring::{Ring, RingSettings};
 use prometheus::Registry;
 
 use crate::modules::ModuleStates;
+use crate::targets_usage_tracker::UsageTrackerModule;
 use crate::targets::{
     add_module, effective_value, extra_bool, extra_duration, extra_i64, extra_str,
     kv_store_config, module_failure_listener, start_service, timer_service,
@@ -99,6 +100,8 @@ pub(crate) struct DistributorModule {
     /// Ingest-storage Kafka writer service, started as a distributor subservice (Go:
     /// ingestStorageWriter is appended to subservices in distributor.New).
     pub ingest_storage_writer: Option<Arc<dyn Service>>,
+    /// Go `d.usageTrackerClient`, appended to the distributor subservices in distributor.New.
+    pub usage_tracker_client: Option<Arc<dyn Service>>,
     pub http: DistributorHttpConfig,
 }
 
@@ -111,6 +114,92 @@ pub(crate) struct DistributorHttpConfig {
     pub influx_endpoint_enabled: bool,
     pub skip_label_name_validation_header: bool,
     pub skip_label_count_validation_header: bool,
+}
+
+/// Effective `distributor.usage_tracker_client` config (`-distributor.usage-tracker-client.*`).
+pub(crate) fn usage_tracker_client_config(
+    cfg: &MimirConfig,
+) -> Result<mimir_usagetracker::usagetrackerclient::Config> {
+    let section = cfg
+        .effective_section_value_unmasked("distributor")
+        .map_err(|e| anyhow!("{e}"))?;
+    match section.get("usage_tracker_client") {
+        Some(value) => serde_yaml::from_value(value.clone())
+            .map_err(|e| anyhow!("can't unmarshal distributor.usage_tracker_client config: {e}")),
+        None => Ok(mimir_usagetracker::usagetrackerclient::Config::default()),
+    }
+}
+
+struct DistributorRejectionObserver {
+    counter: Option<prometheus::CounterVec>,
+}
+
+impl mimir_usagetracker::usagetrackerclient::UsageTrackerRejectionObserver
+    for DistributorRejectionObserver
+{
+    fn observe_async_usage_tracker_rejection(&self, user_id: &str) {
+        if let Some(counter) = &self.counter {
+            mimir_distributor::distributor_middleware::observe_async_usage_tracker_rejection(
+                counter, user_id,
+            );
+        }
+    }
+}
+
+/// Bridges the async `UsageTrackerClient` to the sync `distributor_middleware::UsageTracker`.
+/// The distributor calls it from `spawn_blocking`, where `Handle::block_on` is safe on both
+/// multi-thread and current-thread runtimes.
+pub(crate) struct UsageTrackerClientAdapter {
+    client: Arc<mimir_usagetracker::usagetrackerclient::UsageTrackerClient>,
+    handle: Option<tokio::runtime::Handle>,
+}
+
+impl UsageTrackerClientAdapter {
+    pub(crate) fn new(
+        client: Arc<mimir_usagetracker::usagetrackerclient::UsageTrackerClient>,
+    ) -> Self {
+        Self {
+            client,
+            handle: tokio::runtime::Handle::try_current().ok(),
+        }
+    }
+
+    fn block_on<T>(&self, fut: impl std::future::Future<Output = T>) -> Result<T, String> {
+        let handle = match &self.handle {
+            Some(h) => h.clone(),
+            None => tokio::runtime::Handle::try_current()
+                .map_err(|e| format!("usage-tracker client has no tokio runtime: {e}"))?,
+        };
+        Ok(handle.block_on(fut))
+    }
+}
+
+impl mimir_distributor::distributor_middleware::UsageTracker for UsageTrackerClientAdapter {
+    fn can_track_async(&self, user_id: &str) -> bool {
+        self.client.can_track_async(user_id)
+    }
+
+    fn track_series(&self, user_id: &str, series: &[u64]) -> Result<Vec<u64>, String> {
+        self.block_on(self.client.track_series(user_id, series))?
+    }
+
+    fn track_series_multi(
+        &self,
+        users: &[mimir_distributor::compartments::UserSeries],
+    ) -> Result<Vec<Vec<u64>>, String> {
+        let converted: Vec<mimir_usagetracker::usagetrackerclient::UserSeries> = users
+            .iter()
+            .map(|u| mimir_usagetracker::usagetrackerclient::UserSeries {
+                user_id: u.user_id.clone(),
+                series: u.series.clone(),
+            })
+            .collect();
+        self.block_on(self.client.track_series_multi(&converted))?
+    }
+
+    fn track_series_async(&self, user_id: &str, series: &[u64]) -> Result<(), String> {
+        self.block_on(self.client.track_series_async_batch(user_id, series))?
+    }
 }
 
 pub(crate) struct IngesterRingAccess {
@@ -720,6 +809,7 @@ pub(crate) fn init(
     cfg: &MimirConfig,
     overrides: Overrides,
     ring_access: IngesterRingAccess,
+    usage_tracker: Option<&UsageTrackerModule>,
     memberlist: Option<Arc<MemberlistKv>>,
     runtime_config: Option<Arc<mimir_config::RuntimeConfigManager>>,
     cost_attribution_metrics_registered_elsewhere: bool,
@@ -804,6 +894,34 @@ pub(crate) fn init(
         builder.cost_attribution = Some(Arc::clone(ca));
     }
     let mut distributor = builder.try_build().map_err(|e| anyhow!(e))?;
+
+    let usage_tracker_client = if extra_bool(
+        cfg,
+        &["usage_tracker", "enabled"],
+        "usage-tracker.enabled",
+        false,
+    ) {
+        let ut = usage_tracker
+            .ok_or_else(|| anyhow!("usage-tracker partition ring is required"))?;
+        let client = mimir_usagetracker::usagetrackerclient::UsageTrackerClient::new(
+            "distributor",
+            usage_tracker_client_config(cfg)?,
+            Arc::clone(&ut.partition_ring),
+            Arc::clone(&ut.instance_ring) as Arc<dyn mimir_ring::partition_ring::InstanceRingReader>,
+            Arc::clone(&limits) as Arc<dyn mimir_usagetracker::usagetrackerclient::client::LimitsProvider>,
+            Some(registry),
+            Arc::new(DistributorRejectionObserver {
+                counter: distributor
+                    .metrics
+                    .async_usage_tracker_calls_with_rejected_series
+                    .clone(),
+            }),
+        );
+        distributor.usage_tracker = Some(Arc::new(UsageTrackerClientAdapter::new(Arc::clone(&client))));
+        Some(Arc::clone(client.service()))
+    } else {
+        None
+    };
 
     let ring_cfg = distributor_ring_config(cfg)?;
     let (distributor_ring, distributor_lifecycler) = if can_join_ring {
@@ -940,6 +1058,7 @@ pub(crate) fn init(
         ha_tracker,
         ha_tracker_service,
         ingest_storage_writer: ingest_storage_writer.service,
+        usage_tracker_client,
         http: DistributorHttpConfig {
             multitenancy_enabled: cfg.multitenancy_enabled,
             tenant_federation_enabled,
@@ -1162,7 +1281,8 @@ pub(crate) async fn start(
         let svc: Arc<dyn Service> = ca.clone();
         start_service(logger, "cost-attribution-service", &svc).await?;
     }
-    let subservices: [(&str, Option<Arc<dyn Service>>); 4] = [
+    let subservices: [(&str, Option<Arc<dyn Service>>); 5] = [
+        ("usage-tracker-client", module.usage_tracker_client.clone()),
         (
             "distributor-lifecycler",
             module.distributor_lifecycler_service.clone().map(|s| s as Arc<dyn Service>),
@@ -1200,7 +1320,7 @@ pub(crate) async fn stop(module: &DistributorModule, logger: &dyn Logger) {
         &(module.service.clone() as Arc<dyn Service>),
     )
     .await;
-    let subservices: [(&str, Option<Arc<dyn Service>>); 5] = [
+    let subservices: [(&str, Option<Arc<dyn Service>>); 6] = [
         ("ingest-storage-writer", module.ingest_storage_writer.clone()),
         (
             "ha-tracker",
@@ -1214,6 +1334,7 @@ pub(crate) async fn stop(module: &DistributorModule, logger: &dyn Logger) {
             "distributor-lifecycler",
             module.distributor_lifecycler_service.clone().map(|s| s as Arc<dyn Service>),
         ),
+        ("usage-tracker-client", module.usage_tracker_client.clone()),
         (
             "cost-attribution-service",
             module.cost_attribution_service.clone().map(|s| s as Arc<dyn Service>),
@@ -2616,6 +2737,7 @@ distributor:
             test_inmemory_ingester_ring(),
             None,
             None,
+            None,
             false,
             Arc::clone(&logger),
             &Registry::new(),
@@ -2658,6 +2780,7 @@ distributor:
             &c,
             Overrides::new(c.limits.clone()),
             test_inmemory_ingester_ring(),
+            None,
             None,
             Some(rt_mgr),
             false,
@@ -2711,6 +2834,7 @@ distributor:
             test_inmemory_ingester_ring(),
             None,
             None,
+            None,
             false,
             logger,
             &Registry::new(),
@@ -2751,6 +2875,204 @@ distributor:
             err.message()
         );
     }
+
+    const UT_YAML: &str = "ingester:
+  ring:
+    kvstore:
+      store: inmemory
+distributor:
+  ring:
+    instance_addr: 127.0.0.1
+    kvstore:
+      store: inmemory
+usage_tracker:
+  enabled: true
+  instance_ring:
+    kvstore:
+      store: inmemory
+  partition_ring:
+    kvstore:
+      store: inmemory
+";
+
+    fn test_usage_tracker_module(c: &MimirConfig) -> UsageTrackerModule {
+        let ut_cfg = crate::targets_usage_tracker::build_config_checked(c).unwrap();
+        let reg = Registry::new();
+        let (instance_ring, instance_ring_service, _kv) =
+            crate::targets_usage_tracker::init_instance_ring(c, &ut_cfg, None, &reg, None).unwrap();
+        let (partition_ring, watcher, partition_ring_service, _kv, _editor) =
+            crate::targets_usage_tracker::init_partition_ring(
+                c,
+                &ut_cfg,
+                Arc::clone(&instance_ring),
+                None,
+                &reg,
+                None,
+            )
+            .unwrap();
+        UsageTrackerModule {
+            tracker: None,
+            service: None,
+            heartbeat_timeout: ut_cfg.instance_ring.heartbeat_timeout,
+            instance_ring,
+            partition_ring,
+            instance_ring_service,
+            partition_ring_watcher: watcher,
+            partition_ring_service,
+        }
+    }
+
+    fn test_logger() -> Arc<dyn Logger> {
+        Arc::new(mimir_common::logging::LogSink::new(
+            mimir_common::logging::LogFormat::Logfmt,
+            mimir_common::logging::LogLevel::Error,
+            Box::new(std::io::sink()),
+        ))
+    }
+
+    // P1-1: distributor.usage_tracker_client parses from YAML (incl. nested grpc) and flags.
+    #[test]
+    fn usage_tracker_client_config_parses_yaml_and_flags() {
+        let c = usage_tracker_client_config(&cfg(&["-target=distributor"], "")).unwrap();
+        assert!(!c.ignore_errors);
+        assert_eq!(c.reusable_workers, 500);
+        assert_eq!(c.requests_hedging_delay, Duration::from_millis(100));
+
+        let c = usage_tracker_client_config(&cfg(
+            &[
+                "-target=distributor",
+                "-distributor.usage-tracker-client.ignore-errors=true",
+            ],
+            "distributor:
+  usage_tracker_client:
+    reusable_workers: 7
+    requests_hedging_delay: 250ms
+    grpc:
+      max_recv_msg_size: 1234
+      health_check_grace_period: 3s
+",
+        ))
+        .unwrap();
+        assert!(c.ignore_errors);
+        assert_eq!(c.reusable_workers, 7);
+        assert_eq!(c.requests_hedging_delay, Duration::from_millis(250));
+        assert_eq!(c.grpc.grpc.max_recv_msg_size, 1234);
+        assert_eq!(c.grpc.health_check_grace_period, Duration::from_secs(3));
+    }
+
+    // P1-1: -usage-tracker.enabled wires the client into the distributor, disabled leaves it off.
+    #[tokio::test]
+    async fn init_wires_usage_tracker_client_only_when_enabled() {
+        let c = cfg(&["-target=distributor"], UT_YAML);
+        let ut = test_usage_tracker_module(&c);
+        let module = init(
+            &c,
+            Overrides::new(c.limits.clone()),
+            test_inmemory_ingester_ring(),
+            Some(&ut),
+            None,
+            None,
+            false,
+            test_logger(),
+            &Registry::new(),
+            9095,
+        )
+        .expect("distributor init");
+        assert!(module.distributor.usage_tracker.is_some());
+        assert!(module.usage_tracker_client.is_some());
+
+        let c = cfg(
+            &["-target=distributor"],
+            "ingester:
+  ring:
+    kvstore:
+      store: inmemory
+distributor:
+  ring:
+    instance_addr: 127.0.0.1
+    kvstore:
+      store: inmemory
+",
+        );
+        let module = init(
+            &c,
+            Overrides::new(c.limits.clone()),
+            test_inmemory_ingester_ring(),
+            None,
+            None,
+            None,
+            false,
+            test_logger(),
+            &Registry::new(),
+            9095,
+        )
+        .expect("distributor init");
+        assert!(module.distributor.usage_tracker.is_none());
+        assert!(module.usage_tracker_client.is_none());
+    }
+
+    // Go: "usage-tracker partition ring is required".
+    #[tokio::test]
+    async fn init_requires_usage_tracker_module_when_enabled() {
+        let c = cfg(&["-target=distributor"], UT_YAML);
+        let err = init(
+            &c,
+            Overrides::new(c.limits.clone()),
+            test_inmemory_ingester_ring(),
+            None,
+            None,
+            None,
+            false,
+            test_logger(),
+            &Registry::new(),
+            9095,
+        )
+        .err()
+        .expect("must fail without the usage-tracker module");
+        assert!(err.to_string().contains("usage-tracker partition ring is required"), "{err}");
+    }
+
+    // P1-1: Distributor::push reaches the wired client from a current_thread runtime without
+    // panicking, and a failing client (empty partition ring) rejects the push.
+    #[tokio::test(flavor = "current_thread")]
+    async fn push_invokes_usage_tracker_client_on_current_thread_runtime() {
+        let c = cfg(&["-target=distributor"], UT_YAML);
+        let ut = test_usage_tracker_module(&c);
+        let module = init(
+            &c,
+            Overrides::new(c.limits.clone()),
+            test_inmemory_ingester_ring(),
+            Some(&ut),
+            None,
+            None,
+            false,
+            test_logger(),
+            &Registry::new(),
+            9095,
+        )
+        .expect("distributor init");
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let req = WriteRequest {
+            timeseries: vec![mimir_proto::cortexpb::TimeSeries {
+                labels: vec![mimir_proto::cortexpb::LabelPair {
+                    name: bytes::Bytes::from_static(b"__name__"),
+                    value: bytes::Bytes::from_static(b"ut_metric"),
+                }],
+                samples: vec![mimir_proto::cortexpb::Sample {
+                    value: 1.0,
+                    timestamp_ms: now_ms,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let res = module.distributor.push_request("tenant-a", req).await;
+        assert!(res.is_err(), "usage-tracker failure must reject the push");
+    }
+
 }
 
 #[cfg(test)]
@@ -2826,4 +3148,5 @@ mod reactive_limiter_tests {
         let ring = distributor_ring_config(&cfg).unwrap();
         assert_eq!(ring.heartbeat_period, Duration::ZERO);
     }
+
 }

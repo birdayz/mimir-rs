@@ -35,5 +35,6 @@ pub use partition_state::{
 pub use scheduler::{
     fetch_committed_offsets, limit_per_partition_job_creation_policy, list_end_offsets,
     list_offsets_after_millis, list_start_offsets, new_scheduler, BlockBuilderScheduler,
-    SchedulerAdminClient, ERR_PARTITION_NOT_INITIALIZED,
+    ObservationState, SchedulerAdminClient, ERR_OBSERVATION_TRANSITIONING,
+    ERR_PARTITION_NOT_INITIALIZED,
 };

@@ -256,7 +256,7 @@ impl BackfillCommand {
             );
             match result {
                 Ok(()) => succeeded += 1,
-                Err(err) if err == "conflict with current state of target resource" => {
+                Err(err) if crate::client::client_compat::is_conflict_error(&err) => {
                     logger.with_prefix(
                         crate::log::Level::Warn,
                         &[("path", block.clone())],

@@ -224,13 +224,7 @@ impl BlockBuilder {
             let job = self.scheduler_client.get_job(&idle_cancel_rx).await;
             match job {
                 Ok((key, spec)) => {
-                    let job_ctx = idle_cancel_rx.clone();
-                    if let Err(err) = self.consume_job_with_ctx(&key, &spec, &job_ctx).await {
-                        if ctx.is_canceled() {
-                            let _ = cancel_tx.send(true);
-                            let _ = run_handle.await;
-                            return Ok(());
-                        }
+                    if let Err(err) = self.consume_job_with_ctx(&key, &spec, &cancel_rx).await {
                         error!(job_id = %key.id, epoch = key.epoch, %err, "failed to consume job");
                         if let Err(fail_err) = self.scheduler_client.fail_job(key.clone()).await {
                             error!(job_id = %key.id, epoch = key.epoch, %fail_err, "failed to fail job");
@@ -534,7 +528,10 @@ fn consume_records(
     for record in records {
         let decoded = match decode_fetched_record(&record, &mut scratch) {
             Ok(d) => d,
-            Err(err) => return Err(format!("decode record: {err}")),
+            Err(err) => {
+                error!(offset = record.offset, err = %err, "failed to parse write request; skipping");
+                continue;
+            }
         };
         builder.push_borrowed_to_storage(decoded.tenant, &decoded.write_request)?;
     }
@@ -930,6 +927,7 @@ mod tests {
         job: Arc<parking_lot::Mutex<Option<(JobKey, JobSpec)>>>,
         assigned: Arc<tokio::sync::Notify>,
         fail_calls: Arc<std::sync::atomic::AtomicUsize>,
+        complete_calls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     #[async_trait::async_trait]
@@ -953,6 +951,7 @@ mod tests {
             Err("context canceled".into())
         }
         async fn complete_job(&self, _key: JobKey) -> Result<(), String> {
+            self.complete_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
         async fn fail_job(&self, _key: JobKey) -> Result<(), String> {
@@ -961,67 +960,123 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn assigned_job_is_cancelled_by_service_shutdown() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap();
-        let kafka_addr = listener.local_addr().unwrap().to_string();
-        tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((stream, _)) = listener.accept().await {
-                held.push(stream);
-            }
-        });
+    async fn run_assigned_job_through_shutdown(spec: JobSpec) -> Arc<AssignedJobScheduler> {
         let scheduler = Arc::new(AssignedJobScheduler {
             job: Arc::new(parking_lot::Mutex::new(Some((
                 JobKey {
                     id: "job".into(),
                     epoch: 1,
                 },
-                JobSpec {
-                    topic: "ingest".into(),
-                    partition: 0,
-                    start_offset: 0,
-                    end_offset: 1,
-                    offset_ranges: Default::default(),
-                },
+                spec,
             )))),
             assigned: Arc::new(tokio::sync::Notify::new()),
             fail_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            complete_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
-        let data_dir = tempfile::tempdir().unwrap();
-        let bucket_dir = tempfile::tempdir().unwrap();
-        let mut cfg = BlockBuilderConfig {
-            data_dir: data_dir.path().to_string_lossy().into_owned(),
-            ..Default::default()
-        };
-        cfg.kafka.address = mimir_config::StringSliceCSV(vec![kafka_addr]);
-        cfg.blocks_storage.bucket.backend_cfg.backend = "filesystem".into();
-        cfg.blocks_storage.bucket.backend_cfg.filesystem.dir =
-            bucket_dir.path().to_string_lossy().into_owned();
-        let builder = BlockBuilder::new_with_scheduler_client(
-            cfg,
-            Arc::new(Overrides::new(mimir_config::LimitsConfig::default())),
-            None,
-            scheduler.clone(),
-        )
-        .unwrap();
+        let builder = test_builder(scheduler.clone());
         let ctx = mimir_common::services::ServiceContext::background();
         mimir_common::services::start_and_await_running(ctx.clone(), builder.as_ref())
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), scheduler.assigned.notified())
+        tokio::time::timeout(Duration::from_secs(5), scheduler.assigned.notified())
             .await
             .unwrap();
         tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(5),
             mimir_common::services::stop_and_await_terminated(ctx, builder.as_ref()),
         )
         .await
         .unwrap()
         .unwrap();
+        scheduler
+    }
+
+    #[tokio::test]
+    async fn job_in_flight_at_shutdown_is_completed() {
+        let scheduler = run_assigned_job_through_shutdown(JobSpec {
+            topic: "ingest".into(),
+            partition: 0,
+            start_offset: 0,
+            end_offset: 0,
+            offset_ranges: Default::default(),
+        })
+        .await;
+        assert_eq!(scheduler.complete_calls.load(Ordering::SeqCst), 1);
         assert_eq!(scheduler.fail_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn failed_job_at_shutdown_is_failed() {
+        let mut offset_ranges = std::collections::HashMap::new();
+        offset_ranges.insert(
+            0,
+            crate::schedulerpb::OffsetRange {
+                start_offset: 0,
+                end_offset: 1,
+            },
+        );
+        let scheduler = run_assigned_job_through_shutdown(JobSpec {
+            topic: "ingest".into(),
+            partition: 0,
+            start_offset: 0,
+            end_offset: 0,
+            offset_ranges,
+        })
+        .await;
+        assert_eq!(scheduler.fail_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(scheduler.complete_calls.load(Ordering::SeqCst), 0);
+    }
+
+    fn write_record(tenant: &str, name: &str, offset: i64) -> FetchedRecord {
+        use mimir_proto::cortexpb::{LabelPair, Sample, TimeSeries, WriteRequest};
+        use mimir_proto::prost::Message;
+        let req = WriteRequest {
+            timeseries: vec![TimeSeries {
+                labels: vec![LabelPair::from_strs("__name__", name)],
+                samples: vec![Sample {
+                    value: 1.0,
+                    timestamp_ms: 2 * 3_600_000 + 100 + offset,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        FetchedRecord {
+            offset,
+            timestamp_ms: offset,
+            key: bytes::Bytes::from(tenant.to_string()),
+            value: bytes::Bytes::from(req.encode_to_vec()),
+            headers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn consume_records_skips_undecodable_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BlockBuilderConfig {
+            data_dir: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let builder = Arc::new(new_tsdb_builder(
+            0,
+            Arc::new(cfg),
+            Arc::new(Overrides::new(mimir_config::LimitsConfig::default())),
+            TsdbBuilderMetrics::default(),
+        ));
+        let mut corrupt = write_record("tenant", "corrupt", 1);
+        corrupt.headers.push((
+            "Version".to_string(),
+            bytes::Bytes::from(99u32.to_be_bytes().to_vec()),
+        ));
+        let records = vec![
+            write_record("tenant", "before", 0),
+            corrupt,
+            write_record("tenant", "after", 2),
+        ];
+        consume_records(&builder, records).unwrap();
+        let metas = builder.compact_and_upload(|_, _, _| Ok(())).unwrap();
+        let samples: u64 = metas.iter().map(|m| m.stats.num_samples).sum();
+        assert_eq!(samples, 2);
     }
 
     #[tokio::test]

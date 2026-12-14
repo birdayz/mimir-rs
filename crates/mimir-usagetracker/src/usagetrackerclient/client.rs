@@ -146,6 +146,12 @@ pub trait LimitsProvider: Send + Sync {
     fn max_active_or_global_series_per_user(&self, user_id: &str) -> i64;
 }
 
+impl LimitsProvider for mimir_config::Overrides {
+    fn max_active_or_global_series_per_user(&self, user_id: &str) -> i64 {
+        mimir_config::Overrides::max_active_or_global_series_per_user(self, user_id)
+    }
+}
+
 pub trait UsageTrackerRejectionObserver: Send + Sync {
     fn observe_async_usage_tracker_rejection(&self, user_id: &str);
 }
@@ -452,7 +458,7 @@ impl UsageTrackerClient {
         client
     }
 
-    fn service(&self) -> &Arc<dyn Service> {
+    pub fn service(&self) -> &Arc<dyn Service> {
         self.service
             .get()
             .unwrap_or_else(|| unreachable!("service initialized in new"))

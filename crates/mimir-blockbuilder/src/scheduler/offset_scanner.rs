@@ -80,38 +80,52 @@ impl OffsetStore for OffsetFinder {
         t: DateTime<Utc>,
     ) -> Result<(i64, DateTime<Utc>, bool), String> {
         let key = t.timestamp_millis();
-        let cached = self.offsets.lock().get(&key).cloned();
-        let offs = match cached {
-            Some(o) => o,
+        let cached = self
+            .offsets
+            .lock()
+            .get(&key)
+            .and_then(|o| o.get(topic))
+            .cloned();
+        let part_map = match cached {
+            Some(p) => p,
             None => {
-                let mut result = self
+                let partitions = self
                     .client
-                    .list_offset_with_timestamp(topic, partition, key)
+                    .list_topic_partition_ids(topic)
                     .await
                     .map_err(|e| e.to_string())?;
-                // kadm's ListOffsetsAfterMilli re-requests the end offset when the
-                // broker returns offset -1 for a timestamp lookup (no record at or
-                // after the requested time), then reports timestamp -1.
-                if key != -1 && result.offset == -1 {
-                    let end = self
+                let mut part_map = HashMap::new();
+                for p in partitions {
+                    let mut result = self
                         .client
-                        .list_offset_with_timestamp(topic, partition, -1)
+                        .list_offset_with_timestamp(topic, p, key)
                         .await
                         .map_err(|e| e.to_string())?;
-                    result = mimir_storage::ingest::ListedOffset {
-                        offset: end.offset,
-                        timestamp: -1,
-                    };
+                    // kadm's ListOffsetsAfterMilli re-requests the end offset when the
+                    // broker returns offset -1 for a timestamp lookup (no record at or
+                    // after the requested time), then reports timestamp -1.
+                    if key != -1 && result.offset == -1 {
+                        let end = self
+                            .client
+                            .list_offset_with_timestamp(topic, p, -1)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        result = mimir_storage::ingest::ListedOffset {
+                            offset: end.offset,
+                            timestamp: -1,
+                        };
+                    }
+                    part_map.insert(p, (result.offset, result.timestamp));
                 }
-                let mut m = HashMap::new();
-                m.entry(topic.to_string())
-                    .or_insert_with(HashMap::new)
-                    .insert(partition, (result.offset, result.timestamp));
-                self.offsets.lock().insert(key, m.clone());
-                m
+                self.offsets
+                    .lock()
+                    .entry(key)
+                    .or_default()
+                    .insert(topic.to_string(), part_map.clone());
+                part_map
             }
         };
-        let Some((offset, timestamp)) = offs.get(topic).and_then(|p| p.get(&partition)) else {
+        let Some((offset, timestamp)) = part_map.get(&partition) else {
             return Err(format!(
                 "failed to get offset for partition {partition} at time {t}: not present"
             ));
@@ -265,4 +279,54 @@ pub fn new_scheduler_metrics_for_test() -> Arc<SchedulerMetrics> {
     Arc::new(crate::scheduler::metrics::new_scheduler_metrics(
         None, false, 1,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finder() -> OffsetFinder {
+        let client = KafkaClient::new(
+            vec!["127.0.0.1:9".to_string()],
+            "test",
+            "",
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        OffsetFinder::new(Arc::new(client))
+    }
+
+    #[tokio::test]
+    async fn cached_topic_offsets_serve_every_partition() {
+        let finder = finder();
+        let t = DateTime::<Utc>::from_timestamp_millis(10_000).unwrap();
+        let mut partitions = HashMap::new();
+        partitions.insert(0, (5, 9_000));
+        partitions.insert(1, (7, -1));
+        let mut by_topic = HashMap::new();
+        by_topic.insert("ingest".to_string(), partitions);
+        finder.set_offsets_for_test(t, by_topic);
+        let ctx = ServiceContext::background();
+
+        let (offset, time, is_end) = finder
+            .offset_after_time(&ctx, "ingest", 0, t)
+            .await
+            .unwrap();
+        assert_eq!((offset, is_end), (5, false));
+        assert_eq!(time.timestamp_millis(), 9_000);
+
+        let (offset, time, is_end) = finder
+            .offset_after_time(&ctx, "ingest", 1, t)
+            .await
+            .unwrap();
+        assert_eq!((offset, is_end), (7, true));
+        assert_eq!(time, DateTime::<Utc>::UNIX_EPOCH);
+
+        let err = finder
+            .offset_after_time(&ctx, "ingest", 2, t)
+            .await
+            .unwrap_err();
+        assert!(err.contains("not present"), "{err}");
+    }
 }

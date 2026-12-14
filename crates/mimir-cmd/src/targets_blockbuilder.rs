@@ -368,7 +368,7 @@ impl mimir_proto::blockbuilderschedulerpb::block_builder_scheduler_server::Block
         };
         let key = req.key.unwrap_or_default();
         self.scheduler
-            .update_job(
+            .update_job_wait(
                 mimir_blockbuilder::schedulerpb::JobKey {
                     id: key.id,
                     epoch: key.epoch,
@@ -377,6 +377,7 @@ impl mimir_proto::blockbuilderschedulerpb::block_builder_scheduler_server::Block
                 req.complete,
                 local_spec,
             )
+            .await
             .map_err(tonic::Status::internal)?;
         Ok(tonic::Response::new(
             mimir_proto::blockbuilderschedulerpb::UpdateJobResponse {},

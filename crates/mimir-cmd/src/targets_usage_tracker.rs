@@ -53,6 +53,7 @@ pub(crate) struct UsageTrackerModule {
     pub service: Option<Arc<dyn Service>>,
     pub heartbeat_timeout: Duration,
     pub instance_ring: Arc<mimir_ring::ring::Ring>,
+    pub partition_ring: Arc<MultiPartitionInstanceRing>,
     pub instance_ring_service: Arc<ManagedBasicService>,
     pub partition_ring_watcher: Arc<PartitionRingWatcher>,
     pub partition_ring_service: Arc<ManagedBasicService>,
@@ -144,6 +145,7 @@ pub(crate) fn init_partition_ring(
     Ok((Arc::new(multi), watcher, watcher_service, watcher_kv, editor))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn init_tracker(
     ut_cfg: &Config,
     instance_ring: Arc<mimir_ring::ring::Ring>,
@@ -151,6 +153,7 @@ pub(crate) fn init_tracker(
     partition_kv: Arc<dyn KvClient>,
     instance_kv: Arc<dyn KvClient>,
     partition_watcher: Arc<PartitionRingWatcher>,
+    overrides: Arc<mimir_config::Overrides>,
     registry: &Registry,
 ) -> Result<Arc<UsageTracker>> {
     let snapshots_bucket = Arc::new(
@@ -212,6 +215,7 @@ pub(crate) fn init_tracker(
         partition_watcher,
         snapshots_bucket,
         broker_factory,
+        overrides,
         Some(Arc::new(registry.clone())),
     )
     .map_err(|e| anyhow!("{e}"))
