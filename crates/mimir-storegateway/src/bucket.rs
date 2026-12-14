@@ -24,8 +24,7 @@ use ulid::Ulid;
 use crate::bucket_index_metadata::{BucketIndexBlockMetadataFetcher, BucketIndexMetadata};
 use crate::bucket_index_postings::{PostingGroup, PostingsSelectionStrategy, RawPostingGroup};
 use crate::bucket_search::{
-    apply_per_block_search_hints, block_label_names_for_search, block_label_values_for_search,
-    storepb_to_ordering, storepb_to_params, VecSearchResultSet,
+    apply_per_block_search_hints, storepb_to_ordering, storepb_to_params, VecSearchResultSet,
 };
 use crate::bucket_store_metrics::BucketStoreMetrics;
 use crate::limiter::{ChunksLimiter, ChunksLimiterFactory, SeriesLimiter, SeriesLimiterFactory};
@@ -1640,20 +1639,37 @@ impl BucketStore {
         &self,
         req: &mimir_proto::storepb::SearchLabelNamesRequest,
     ) -> Result<Vec<mimir_proto::storepb::SearchResultBatch>, String> {
+        let matchers = crate::bucket_stores::matchers_to_tsdb(&req.matchers).map_err(|err| {
+            crate::bucket_stores::invalid_argument_error(format!(
+                "translate request matchers: {err}"
+            ))
+        })?;
         let block_matchers =
             crate::bucket_search::search_request_block_matchers(req.request_hints.as_ref())?;
-        let params = storepb_to_params(req.filter.as_ref())?;
+        let params = storepb_to_params(req.filter.as_ref())
+            .map_err(crate::bucket_stores::invalid_argument_error)?;
         let order = storepb_to_ordering(req.ordering);
+        let series_limiter = (self.series_limiter_factory)(
+            self.metrics.queries_dropped.with_label_values(&["series"]),
+        );
         let pins = self
             .block_set
             .filter_pinned(req.start, req.end, &block_matchers);
         let blocks: Vec<Arc<BucketBlock>> = pins.iter().map(|p| Arc::clone(p.block())).collect();
         let mut sets = Vec::new();
         for block in &blocks {
-            let values = block_label_names_for_search(block, req)?;
-            sets.push(apply_per_block_search_hints(
-                &values, &params, order, req.limit,
-            )?);
+            let values = block_label_names_with_matchers(
+                block.as_ref(),
+                &self.postings_strategy,
+                &matchers,
+                self.max_series_per_batch,
+                &series_limiter,
+            )
+            .map_err(|err| format!("block {}: {err}", block.meta.ulid))?;
+            sets.push(
+                apply_per_block_search_hints(&values, &params, order, req.limit)
+                    .map_err(|err| format!("block {}: {err}", block.meta.ulid))?,
+            );
         }
         let merged = crate::bucket_search::merge_search_results(sets, order, req.limit);
         let ids: Vec<Ulid> = blocks.iter().map(|b| b.meta.ulid).collect();
@@ -1675,9 +1691,15 @@ impl BucketStore {
         &self,
         req: &mimir_proto::storepb::SearchLabelValuesRequest,
     ) -> Result<Vec<mimir_proto::storepb::SearchResultBatch>, String> {
+        let matchers = crate::bucket_stores::matchers_to_tsdb(&req.matchers).map_err(|err| {
+            crate::bucket_stores::invalid_argument_error(format!(
+                "translate request matchers: {err}"
+            ))
+        })?;
         let block_matchers =
             crate::bucket_search::search_values_request_block_matchers(req.request_hints.as_ref())?;
-        let params = storepb_to_params(req.filter.as_ref())?;
+        let params = storepb_to_params(req.filter.as_ref())
+            .map_err(crate::bucket_stores::invalid_argument_error)?;
         let order = storepb_to_ordering(req.ordering);
         let pins = self
             .block_set
@@ -1685,10 +1707,18 @@ impl BucketStore {
         let blocks: Vec<Arc<BucketBlock>> = pins.iter().map(|p| Arc::clone(p.block())).collect();
         let mut sets = Vec::new();
         for block in &blocks {
-            let values = block_label_values_for_search(block, req)?;
-            sets.push(apply_per_block_search_hints(
-                &values, &params, order, req.limit,
-            )?);
+            let values = block_label_values(
+                block.as_ref(),
+                &self.postings_strategy,
+                self.max_series_per_batch,
+                &req.label,
+                &matchers,
+            )
+            .map_err(|err| format!("block {}: {err}", block.meta.ulid))?;
+            sets.push(
+                apply_per_block_search_hints(&values, &params, order, req.limit)
+                    .map_err(|err| format!("block {}: {err}", block.meta.ulid))?,
+            );
         }
         let merged = crate::bucket_search::merge_search_results(sets, order, req.limit);
         let ids: Vec<Ulid> = blocks.iter().map(|b| b.meta.ulid).collect();
@@ -1781,7 +1811,7 @@ pub fn block_label_names(
     block_label_names_with_matchers(block, strategy, &[], 0, &limiter)
 }
 
-fn block_label_names_with_matchers(
+pub(crate) fn block_label_names_with_matchers(
     block: &BucketBlock,
     strategy: &Arc<dyn PostingsSelectionStrategy>,
     matchers: &[LabelMatcher],

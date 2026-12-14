@@ -1051,6 +1051,12 @@ fn rewrite_httpgrpc_status_header(headers: &mut HeaderMap) {
             if let Ok(val) = HeaderValue::from_str(&http_resp.code.to_string()) {
                 headers.insert(Status::GRPC_STATUS, val);
             }
+        } else if let Ok(rpc_status) = mimir_proto::grpcutilpb::decode_status_details(&status) {
+            if rpc_status.code > 16 {
+                if let Ok(val) = HeaderValue::from_str(&rpc_status.code.to_string()) {
+                    headers.insert(Status::GRPC_STATUS, val);
+                }
+            }
         }
     }
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use mimir_storage::tsdb_blocks::bucketindex::BlockDeletionMarks;
 use mimir_storage::tsdb_blocks::bucketindex::{
-    read_index_with_bucket, Block, BlockDeletionMark, Index,
+    read_index_with_bucket, Block, BlockDeletionMark, BucketIndexError, Index,
 };
 use mimir_storage::{BlockMeta, DeletionMark};
 use prometheus::{GaugeVec, Registry};
@@ -62,10 +62,8 @@ impl BucketIndexLoader {
         self.index.lock().clone()
     }
 
-    pub async fn fetch_index(&self) -> Result<Index, String> {
-        let idx = read_index_with_bucket(Arc::clone(&self.bucket), &self.user_id)
-            .await
-            .map_err(|e| e.to_string())?;
+    pub async fn fetch_index(&self) -> Result<Index, BucketIndexError> {
+        let idx = read_index_with_bucket(Arc::clone(&self.bucket), &self.user_id).await?;
         *self.index.lock() = Some(idx.clone());
         Ok(idx)
     }
@@ -219,32 +217,36 @@ impl BucketIndexBlockMetadataFetcher {
         let mut partials = Vec::new();
         let idx = match self.loader.fetch_index().await {
             Ok(idx) => idx,
+            Err(BucketIndexError::IndexNotFound) => {
+                self.metrics
+                    .synced
+                    .with_label_values(&[NO_BUCKET_INDEX])
+                    .set(1.0);
+                self.metrics
+                    .sync_duration
+                    .observe(start.elapsed().as_secs_f64());
+                return Ok((metas, partials));
+            }
+            Err(BucketIndexError::IndexCorrupted(_)) => {
+                self.metrics
+                    .synced
+                    .with_label_values(&[CORRUPTED_BUCKET_INDEX])
+                    .set(1.0);
+                self.metrics
+                    .sync_duration
+                    .observe(start.elapsed().as_secs_f64());
+                return Ok((metas, partials));
+            }
             Err(err) => {
-                if err.contains("not found") {
-                    self.metrics
-                        .synced
-                        .with_label_values(&[NO_BUCKET_INDEX])
-                        .set(1.0);
-                    self.metrics
-                        .sync_duration
-                        .observe(start.elapsed().as_secs_f64());
-                    return Ok((metas, partials));
-                }
-                if err.contains("corrupted") || err.contains("gzip") || err.contains("json") {
-                    self.metrics
-                        .synced
-                        .with_label_values(&[CORRUPTED_BUCKET_INDEX])
-                        .set(1.0);
-                    self.metrics
-                        .sync_duration
-                        .observe(start.elapsed().as_secs_f64());
-                    return Ok((metas, partials));
-                }
+                self.metrics
+                    .synced
+                    .with_label_values(&[mimir_storage::tsdb_blocks::block::fetcher::FAILED_META])
+                    .set(1.0);
                 self.metrics.sync_failures.inc();
                 self.metrics
                     .sync_duration
                     .observe(start.elapsed().as_secs_f64());
-                return Err(err);
+                return Err(format!("read bucket index: {err}"));
             }
         };
 

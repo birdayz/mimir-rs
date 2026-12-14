@@ -617,11 +617,13 @@ pub(crate) fn add_grpc_services(
     routes: tonic::service::Routes,
 ) -> tonic::service::Routes {
     routes.add_service(
-        mimir_proto::storegatewaypb::store_gateway_server::StoreGatewayServer::new(
-            store_gateway_server(module),
-        )
-        .max_decoding_message_size(usize::MAX)
-        .max_encoding_message_size(usize::MAX),
+        crate::grpc::HttpGrpcStatusFixService::new(
+            mimir_proto::storegatewaypb::store_gateway_server::StoreGatewayServer::new(
+                store_gateway_server(module),
+            )
+            .max_decoding_message_size(usize::MAX)
+            .max_encoding_message_size(usize::MAX),
+        ),
     )
 }
 

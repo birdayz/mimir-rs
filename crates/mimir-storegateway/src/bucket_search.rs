@@ -248,7 +248,11 @@ pub fn search_request_block_matchers(
     request_hints: Option<&mimir_proto::storepb::SearchLabelNamesRequestHints>,
 ) -> Result<Vec<mimir_tsdb::matcher::LabelMatcher>, String> {
     match request_hints {
-        Some(hints) => crate::bucket_stores::matchers_to_tsdb(&hints.block_matchers),
+        Some(hints) => crate::bucket_stores::matchers_to_tsdb(&hints.block_matchers).map_err(|err| {
+            crate::bucket_stores::invalid_argument_error(format!(
+                "translate request hints labels matchers: {err}"
+            ))
+        }),
         None => Ok(Vec::new()),
     }
 }
@@ -257,29 +261,50 @@ pub fn search_values_request_block_matchers(
     request_hints: Option<&mimir_proto::storepb::SearchLabelValuesRequestHints>,
 ) -> Result<Vec<mimir_tsdb::matcher::LabelMatcher>, String> {
     match request_hints {
-        Some(hints) => crate::bucket_stores::matchers_to_tsdb(&hints.block_matchers),
+        Some(hints) => crate::bucket_stores::matchers_to_tsdb(&hints.block_matchers).map_err(|err| {
+            crate::bucket_stores::invalid_argument_error(format!(
+                "translate request hints labels matchers: {err}"
+            ))
+        }),
         None => Ok(Vec::new()),
     }
 }
 
 pub fn block_label_names_for_search(
     block: &BucketBlock,
-    _request: &SearchLabelNamesRequest,
+    request: &SearchLabelNamesRequest,
 ) -> Result<Vec<String>, String> {
-    let index = block.index_reader(block_search_strategy());
-    let names = index.label_names()?;
-    drop(index);
-    Ok(names)
+    let matchers = crate::bucket_stores::matchers_to_tsdb(&request.matchers).map_err(|err| {
+        crate::bucket_stores::invalid_argument_error(format!("translate request matchers: {err}"))
+    })?;
+    let limiter: Arc<dyn crate::limiter::SeriesLimiter> = Arc::new(crate::limiter::Limiter::new(
+        0,
+        crate::must(prometheus::Counter::new("series", "test"), "series metric"),
+        None,
+    ));
+    crate::bucket::block_label_names_with_matchers(
+        block,
+        &block_search_strategy(),
+        &matchers,
+        0,
+        &limiter,
+    )
 }
 
 pub fn block_label_values_for_search(
     block: &BucketBlock,
     request: &SearchLabelValuesRequest,
 ) -> Result<Vec<String>, String> {
-    let index = block.index_reader(block_search_strategy());
-    let values = index.label_values(&request.label)?;
-    drop(index);
-    Ok(values)
+    let matchers = crate::bucket_stores::matchers_to_tsdb(&request.matchers).map_err(|err| {
+        crate::bucket_stores::invalid_argument_error(format!("translate request matchers: {err}"))
+    })?;
+    crate::bucket::block_label_values(
+        block,
+        &block_search_strategy(),
+        0,
+        &request.label,
+        &matchers,
+    )
 }
 
 fn block_search_strategy() -> Arc<dyn crate::bucket_index_postings::PostingsSelectionStrategy> {
