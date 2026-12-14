@@ -1260,37 +1260,34 @@ impl ActiveReadFile {
         &self.shards[page_idx & (ACTIVE_CACHE_SHARDS - 1)]
     }
 
-    /// Loads page `page_idx` from disk. Only complete 64 KiB pages strictly within the writer's
-    /// published `flushed_watermark` (at a stable `rollback_gen`) are admitted into the cache;
-    /// partial or unflushed tail pages return `Ok(false)` without allocating or reading 64 KiB.
+    /// Loads page `page_idx` from disk. Only complete 64 KiB pages strictly within a coordinated
+    /// in-process writer's published `flushed_watermark` (at a stable `rollback_gen`) are admitted
+    /// into the cache; uncoordinated cross-process active files and partial/unflushed tail pages
+    /// return `Ok(false)` without allocating or reading 64 KiB.
     fn load_page(&self, page_idx: usize) -> io::Result<bool> {
+        let Some(ref coord) = self.coord else {
+            return Ok(false);
+        };
         let page_off = (page_idx as u64) << ACTIVE_PAGE_SHIFT;
         let Some(page_end) = page_off.checked_add(ACTIVE_PAGE_SIZE as u64) else {
             return Ok(false);
         };
-        let gen_before = if let Some(ref coord) = self.coord {
-            let g = coord.rollback_gen.load(Ordering::Acquire);
-            let wm = coord.flushed_watermark.load(Ordering::Acquire);
-            if page_end > wm {
-                return Ok(false);
-            }
-            g
-        } else {
-            0
-        };
+        let gen_before = coord.rollback_gen.load(Ordering::Acquire);
+        let wm = coord.flushed_watermark.load(Ordering::Acquire);
+        if page_end > wm {
+            return Ok(false);
+        }
         let mut buf = vec![0u8; ACTIVE_PAGE_SIZE];
         let n = self.read_at_all(&mut buf, page_off)?;
         if n < ACTIVE_PAGE_SIZE {
             self.shard_for(page_idx).write().invalidate_page(page_idx);
             return Ok(false);
         }
-        if let Some(ref coord) = self.coord {
-            if coord.rollback_gen.load(Ordering::Acquire) != gen_before
-                || page_end > coord.flushed_watermark.load(Ordering::Acquire)
-            {
-                self.shard_for(page_idx).write().invalidate_page(page_idx);
-                return Ok(false);
-            }
+        if coord.rollback_gen.load(Ordering::Acquire) != gen_before
+            || page_end > coord.flushed_watermark.load(Ordering::Acquire)
+        {
+            self.shard_for(page_idx).write().invalidate_page(page_idx);
+            return Ok(false);
         }
         self.shard_for(page_idx).write().install(page_idx, gen_before, buf);
         let mut cur = self.max_cached_page.load(Ordering::Relaxed);
@@ -4354,32 +4351,58 @@ mod tests {
         w.flush().unwrap();
         assert!(w.file_offset >= (tail_page + 1) * ACTIVE_PAGE_SIZE);
 
-        // Warm `tail_ref1`'s full page and verify residency via 0 disk preads on second read.
+        // Warm `tail_ref1`'s full page in TWO independent active readers (F6/F20/F21):
+        // `reader` receives the explicit `drop_segments_from` hook while `reader2` does NOT,
+        // proving the writer's `rollback_gen` bump invalidates independent readers immediately.
+        let reader2 = HeadChunksReader::open_no_repair_with_active(dir.path(), active_seq).unwrap();
         assert_eq!(reader.chunk(tail_ref1).unwrap(), tail_chunk_a);
         let reads_before_res = active_reads(&reader);
         assert_eq!(reader.chunk(tail_ref1).unwrap(), tail_chunk_a);
         assert_eq!(
             active_reads(&reader),
             reads_before_res,
-            "tail_ref1's full page must be resident before rollback"
+            "tail_ref1's full page must be resident in reader before rollback"
         );
+        assert_eq!(reader2.chunk(tail_ref1).unwrap(), tail_chunk_a);
+        let reads_before_res2 = active_reads(&reader2);
+        assert_eq!(reader2.chunk(tail_ref1).unwrap(), tail_chunk_a);
+        assert_eq!(
+            active_reads(&reader2),
+            reads_before_res2,
+            "tail_ref1's full page must be resident in reader2 before rollback"
+        );
+        assert!(reader2.active_file.as_ref().unwrap().1.live_cached_pages() > 0);
 
-        // Drop hook must clear cached pages immediately (even before writer rollback or refresh).
+        // Drop hook clears `reader`'s cached pages immediately while `reader2` retains its cached page.
         reader.drop_segments_from(snap.seq + 1);
         assert_eq!(
             reader.active_file.as_ref().unwrap().1.live_cached_pages(),
             0,
             "drop_segments_from must immediately clear active page cache"
         );
+        assert!(
+            reader2.active_file.as_ref().unwrap().1.live_cached_pages() > 0,
+            "reader2 must still hold its cached page before writer rollback"
+        );
         w.rollback_snapshot(snap);
 
-        // BEFORE calling refresh_in_place_with_active: rolled-back ref must NOT serve stale cache.
+        // BEFORE calling refresh on either reader: writer's rollback_gen bump must invalidate
+        // `reader2` immediately and BOTH readers must reject the rolled-back ref.
+        assert_eq!(
+            reader2.active_file.as_ref().unwrap().1.live_cached_pages(),
+            0,
+            "writer rollback_gen bump must immediately invalidate independent active reader cache"
+        );
         assert!(
             matches!(reader.chunk(tail_ref1), Err(HeadChunksError::Corruption { .. })),
-            "rolled-back active chunk must not be served from cache before refresh"
+            "rolled-back active chunk must not be served from cache before refresh (reader)"
+        );
+        assert!(
+            matches!(reader2.chunk(tail_ref1), Err(HeadChunksError::Corruption { .. })),
+            "rolled-back active chunk must not be served from cache before refresh (reader2)"
         );
 
-        // Rewrite a DIFFERENT payload at the exact same offset and verify BEFORE refresh.
+        // Rewrite a DIFFERENT payload at the exact same offset and verify on BOTH readers BEFORE refresh.
         let mut xc_rep = XorChunk::new();
         {
             let mut app = xc_rep.appender().unwrap();
@@ -4396,7 +4419,12 @@ mod tests {
         assert_eq!(
             reader.chunk(reused_ref).unwrap(),
             replacement_chunk,
-            "reused offset must return replacement payload even before refresh"
+            "reused offset must return replacement payload even before refresh (reader)"
+        );
+        assert_eq!(
+            reader2.chunk(reused_ref).unwrap(),
+            replacement_chunk,
+            "reused offset must return replacement payload even before refresh (reader2)"
         );
 
         reader.refresh_in_place_with_active(w.active_file_seq()).unwrap();
@@ -4537,5 +4565,78 @@ mod tests {
             matches!(err, HeadChunksError::Corruption { .. }),
             "expected Corruption, got {err:?}"
         );
+    }
+
+    #[test]
+    fn uncoordinated_active_reader_never_caches_pages_and_sees_external_offset_reuse() {
+        // Astra F4 regression: an active reader opened without an in-process writer coordinate
+        // (e.g. a second process) must NEVER admit pages into the active page cache, so an
+        // external writer rolling back and reusing the exact same offset is always observed.
+        let dir = tempfile::tempdir().unwrap();
+        let make_chunk = |val: f64| -> EncodedChunk {
+            let mut xc = XorChunk::new();
+            {
+                let mut app = xc.appender().unwrap();
+                app.append(0, 10_000, val).unwrap();
+                app.append(0, 20_000, val + 1.0).unwrap();
+            }
+            EncodedChunk::Xor(xc)
+        };
+        let chunk_a = make_chunk(42.0);
+        let chunk_b = make_chunk(99.0);
+        assert_ne!(chunk_a, chunk_b);
+
+        let target_ref = {
+            let mut w = HeadChunksWriter::open(dir.path()).unwrap();
+            let first_ref = w.write_chunk(1, 10_000, 20_000, &chunk_a, false).unwrap();
+            let mut seq_i = 2u64;
+            while w.offset < ACTIVE_PAGE_SIZE + 4096 {
+                w.write_chunk(seq_i, 10_000, 20_000, &chunk_a, false).unwrap();
+                seq_i += 1;
+            }
+            w.flush().unwrap();
+            first_ref
+            // Dropping `w` removes its ActiveSegmentCoord from the in-process registry.
+        };
+
+        // Open active reader with NO in-process writer coordinate (simulating a second process).
+        let reader = HeadChunksReader::open_no_repair_with_active(dir.path(), Some(1)).unwrap();
+        let af = &reader.active_file.as_ref().unwrap().1;
+        assert!(af.coord.is_none(), "reader must be uncoordinated after writer drop");
+
+        assert_eq!(reader.chunk(target_ref).unwrap(), chunk_a);
+        assert_eq!(
+            af.live_cached_pages(),
+            0,
+            "uncoordinated active reader must never admit pages into cache"
+        );
+
+        // Simulate an external process rolling back and rewriting a different record at the exact
+        // same offset on full page 0 (keeping the segment >= 64 KiB).
+        let repl_dir = tempfile::tempdir().unwrap();
+        let repl_bytes = {
+            let mut rw = HeadChunksWriter::open(repl_dir.path()).unwrap();
+            let r_ref = rw.write_chunk(1, 10_000, 20_000, &chunk_b, false).unwrap();
+            assert_eq!(r_ref, target_ref);
+            let rec_end = rw.offset;
+            rw.flush().unwrap();
+            let raw = fs::read(head_chunk_file_path(repl_dir.path(), 1)).unwrap();
+            raw[HEAD_CHUNK_FILE_HEADER_SIZE..rec_end].to_vec()
+        };
+        {
+            let seg_path = head_chunk_file_path(dir.path(), 1);
+            let mut f = OpenOptions::new().write(true).open(&seg_path).unwrap();
+            f.seek(SeekFrom::Start(target_ref.unpack().1 as u64)).unwrap();
+            f.write_all(&repl_bytes).unwrap();
+            f.flush().unwrap();
+        }
+
+        // WITHOUT refresh: uncoordinated active reader must observe chunk_b, never stale chunk_a.
+        assert_eq!(
+            reader.chunk(target_ref).unwrap(),
+            chunk_b,
+            "uncoordinated active reader must observe external same-offset replacement without refresh"
+        );
+        assert_eq!(af.live_cached_pages(), 0);
     }
 }

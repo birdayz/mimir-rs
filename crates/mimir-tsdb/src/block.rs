@@ -588,10 +588,6 @@ pub struct Block {
     index: IndexReader,
     chunks: BlockChunksReader,
     tombstones: MemTombstones,
-    /// Seqlock-style generation bumped before (odd = delete in progress) and after (even =
-    /// committed) every `Block::delete` tombstone mutation so streaming readers detect concurrent
-    /// deletes without acquiring `delete_mtx`.
-    tombstone_gen: AtomicU64,
     total_size: AtomicU64,
     delete_mtx: Mutex<()>,
     postings_cache: Arc<PostingsForMatchersCache>,
@@ -653,7 +649,6 @@ impl Block {
             index,
             chunks,
             tombstones,
-            tombstone_gen: AtomicU64::new(0),
             total_size: AtomicU64::new(total_size),
             delete_mtx: Mutex::new(()),
             postings_cache,
@@ -925,11 +920,6 @@ impl Block {
     }
 
     #[inline]
-    pub(crate) fn tombstone_gen(&self) -> u64 {
-        self.tombstone_gen.load(Ordering::Acquire)
-    }
-
-    #[inline]
     pub fn size(&self) -> u64 {
         self.total_size.load(Ordering::Acquire)
     }
@@ -944,31 +934,12 @@ impl Block {
     ) -> Result<(), BlockError> {
         let _guard = self.delete_mtx.lock();
         let refs = postings_for_matchers(&self.index, matchers)?;
-        struct TombstoneGenGuard<'a> {
-            gen: &'a AtomicU64,
-            active: bool,
-        }
-        impl Drop for TombstoneGenGuard<'_> {
-            fn drop(&mut self) {
-                if self.active {
-                    self.gen.fetch_add(1, Ordering::Release);
-                }
-            }
-        }
-        let mut gen_guard = TombstoneGenGuard {
-            gen: &self.tombstone_gen,
-            active: false,
-        };
         for r in refs {
             let (_, chks) = self.index.series(r)?;
             if chks.is_empty() {
                 continue;
             }
             if chks.iter().any(|c| c.overlaps_closed_interval(mint, maxt)) {
-                if !gen_guard.active {
-                    self.tombstone_gen.fetch_add(1, Ordering::AcqRel);
-                    gen_guard.active = true;
-                }
                 let first_min = chks[0].min_time;
                 let last_max = chks[chks.len() - 1].max_time;
                 let tmin = mint.max(first_min);
@@ -976,7 +947,6 @@ impl Block {
                 self.tombstones.add_interval(r, Interval { mint: tmin, maxt: tmax });
             }
         }
-        drop(gen_guard);
         let tomb_n = write_tombstones_file(&self.dir, &self.tombstones)?;
         let mut m = self.meta.clone();
         m.stats.num_tombstones = self.tombstones.total();
@@ -1253,8 +1223,20 @@ mod tests {
         assert_eq!(refs.len(), 64);
         assert_eq!(blk.shard_hash_computations.load(Ordering::Relaxed), 0);
 
+        let fresh_slot = || -> crate::postings_cache::ShardHashSlot {
+            let cache = crate::postings_cache::PostingsForMatchersCache::new(
+                crate::postings_cache::PostingsForMatchersCacheConfig::default(),
+            );
+            let sm = [LabelMatcher::new(crate::matcher::MatchType::Equal, "__name__", "slot").unwrap()];
+            cache
+                .get_or_compute_with_shard_slot_for_source(1, &sm, true, || Ok::<Vec<u64>, ()>(vec![1]))
+                .unwrap()
+                .1
+                .unwrap()
+        };
+
         // Slot 1 populates refs[..40]: must compute exactly 40 hashes.
-        let slot1 = crate::postings_cache::ShardHashSlot::default();
+        let slot1 = fresh_slot();
         let h1 = blk
             .resolve_shard_hashes_in_slot(&refs[..40], Some(&slot1))
             .unwrap()
@@ -1263,7 +1245,7 @@ mod tests {
         assert_eq!(blk.shard_hash_computations.load(Ordering::Relaxed), 40);
 
         // Slot 2 has partial overlap refs[20..64] (20 hits + 24 misses): must compute ONLY 24 hashes.
-        let slot2 = crate::postings_cache::ShardHashSlot::default();
+        let slot2 = fresh_slot();
         let h2 = blk
             .resolve_shard_hashes_in_slot(&refs[20..], Some(&slot2))
             .unwrap()
@@ -1273,7 +1255,7 @@ mod tests {
         assert_eq!(blk.shard_hash_computations.load(Ordering::Relaxed), 64);
 
         // Slot 3 covers all 64 refs: ZERO new underlying index hash computations.
-        let slot3 = crate::postings_cache::ShardHashSlot::default();
+        let slot3 = fresh_slot();
         let h3 = blk
             .resolve_shard_hashes_in_slot(&refs, Some(&slot3))
             .unwrap()
@@ -1289,9 +1271,15 @@ mod tests {
         }
         assert_eq!(blk.shard_hash_computations.load(Ordering::Relaxed), 64);
 
-        // Invalid ref must return error and must not poison the cache.
-        let bad_slot = crate::postings_cache::ShardHashSlot::default();
+        // Invalid ref must return error and must not poison the cache or slot (F14).
+        let bad_slot = fresh_slot();
+        let comp_before_bad = blk.shard_hash_computations.load(Ordering::Relaxed);
         assert!(blk.resolve_shard_hashes_in_slot(&[u64::MAX / 32], Some(&bad_slot)).is_err());
+        assert!(bad_slot.lock().is_none(), "failed lookup must leave slot uninitialized");
+        assert_eq!(blk.shard_hash_computations.load(Ordering::Relaxed), comp_before_bad + 1);
+        assert!(blk.resolve_shard_hashes_in_slot(&[u64::MAX / 32], Some(&bad_slot)).is_err());
+        assert!(bad_slot.lock().is_none(), "repeated failed lookup must leave slot uninitialized");
+        assert_eq!(blk.shard_hash_computations.load(Ordering::Relaxed), comp_before_bad + 2);
         assert!(blk.series_stable_hash_cached(u64::MAX / 32).is_err());
         assert_eq!(blk.shard_hash_cache.get().unwrap().read().len(), refs.len());
 
@@ -1305,7 +1293,7 @@ mod tests {
                 w.insert(0x8000_0000_0000_0000u64 | (i as u64), i as u64);
             }
         }
-        let cap_slot = crate::postings_cache::ShardHashSlot::default();
+        let cap_slot = fresh_slot();
         let capped_h = blk
             .resolve_shard_hashes_in_slot(&refs[..4], Some(&cap_slot))
             .unwrap()
