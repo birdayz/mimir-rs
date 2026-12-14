@@ -225,7 +225,7 @@ impl SeriesIterator {
             self.current_stats = Some(stats.clone());
             // Keep the full histogram for counter reset detection: bucket-only
             // resets are invisible once the buckets are stripped.
-            let mut last = source.as_ref().clone();
+            let mut last = Arc::unwrap_or_clone(source);
             last.counter_reset_hint = stats.counter_reset_hint;
             self.last_stats = Some(last);
             self.last_is_current = true;

@@ -8,8 +8,7 @@ use mimir_tsdb::chunkenc::{self, Encoding as TsdbEncoding, FloatHistogram, Histo
 
 use super::encoding::Encoding;
 use super::iterator::{
-    new_decoded_iterator, ChunkError, EncodedChunk, ErrorIterator, Iterator, SamplePair,
-    StreamingXorIterator,
+    new_streaming_iterator, ChunkError, EncodedChunk, ErrorIterator, Iterator, SamplePair,
 };
 
 type TsdbChunk = chunkenc::EncodedChunk;
@@ -133,14 +132,10 @@ macro_rules! impl_wrapper {
             }
 
             fn new_iterator(&self, reuse: Option<Box<dyn Iterator>>) -> Box<dyn Iterator> {
-                let _ = reuse;
                 let Some(chunk) = &self.chunk else {
                     return Box::new(ErrorIterator::new("Prometheus chunk is not set"));
                 };
-                if let TsdbChunk::Xor(_) = &**chunk {
-                    return Box::new(StreamingXorIterator::new(Arc::clone(chunk)));
-                }
-                new_decoded_iterator(chunk)
+                new_streaming_iterator(Arc::clone(chunk), reuse)
             }
 
             fn marshal(&self) -> Result<Vec<u8>, ChunkError> {

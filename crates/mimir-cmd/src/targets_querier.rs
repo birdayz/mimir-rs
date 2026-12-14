@@ -373,6 +373,26 @@ impl QuerierDistributor for DistributorAdapter {
             matchers,
         ))
     }
+
+    fn query_stream_shared(
+        &self,
+        ctx: &LazyContext,
+        _query_metrics: &mimir_proto::client::streaming::QueryMetrics,
+        from: i64,
+        to: i64,
+        matchers: &[PromLabelMatcher],
+    ) -> std::result::Result<
+        mimir_distributor::query::SharedCombinedQueryStreamResponse,
+        mimir_distributor::query::QueryError,
+    > {
+        block_on(self.distributor.query.query_stream_shared(
+            &Self::ctx(ctx),
+            &Self::metrics(),
+            from,
+            to,
+            matchers,
+        ))
+    }
     fn metrics_for_label_matchers(
         &self,
         ctx: &LazyContext,
@@ -687,48 +707,277 @@ fn with_limiter_sync<R>(
         .expect("synchronous future completes on first poll")
 }
 
-/// Port of the goroutine fan-out in `multiQuerier.Select`/`LabelValues`/`LabelNames`: the first
-/// querier runs on the calling thread, the rest on scoped threads, results in querier order.
-/// Must run inside `with_limiter_sync` so the snapshot carries the scoped `QueryLimiter`.
-fn fan_out_queriers<T: Send>(
-    queriers: &[Box<dyn Querier>],
-    call: impl Fn(&dyn Querier) -> T + Sync,
-) -> Vec<T> {
-    if queriers.len() <= 1 {
-        return queriers.iter().map(|q| call(q.as_ref())).collect();
-    }
-    let snapshot = mimir_proto::client::streaming::QueryContextSnapshot::capture();
-    let rt_handle = tokio::runtime::Handle::try_current().ok();
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = queriers[1..]
-            .iter()
-            .map(|q| {
-                let snapshot = &snapshot;
-                let rt_handle = &rt_handle;
-                let call = &call;
-                scope.spawn(move || {
-                    let _entered = rt_handle.as_ref().map(|h| h.enter());
-                    let out = snapshot.sync_scope(|| call(q.as_ref()));
-                    (out, mimir_querier::error_translate_queryable::take_last_error_classification())
-                })
-            })
-            .collect();
-        let first = call(queriers[0].as_ref());
-        let mut classification = mimir_querier::error_translate_queryable::take_last_error_classification();
-        let mut out = Vec::with_capacity(queriers.len());
-        out.push(first);
-        for handle in handles {
-            let (value, spawned) = handle
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            if classification.is_none() {
-                classification = spawned;
+type FanOutJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct QuerierFanOutPoolState {
+    queue: std::collections::VecDeque<FanOutJob>,
+    idle_workers: usize,
+    spawned_workers: usize,
+}
+
+struct QuerierFanOutPool {
+    state: Arc<(parking_lot::Mutex<QuerierFanOutPoolState>, parking_lot::Condvar)>,
+    max_workers: usize,
+}
+
+impl QuerierFanOutPool {
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<QuerierFanOutPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(8);
+            let max_workers = (cpus * 4).clamp(32, 128);
+            Self {
+                state: Arc::new((
+                    parking_lot::Mutex::new(QuerierFanOutPoolState {
+                        queue: std::collections::VecDeque::new(),
+                        idle_workers: 0,
+                        spawned_workers: 0,
+                    }),
+                    parking_lot::Condvar::new(),
+                )),
+                max_workers,
             }
-            out.push(value);
+        })
+    }
+
+    fn submit_batch(&self, jobs: impl ExactSizeIterator<Item = FanOutJob>) {
+        let count = jobs.len();
+        if count == 0 {
+            return;
         }
-        mimir_querier::error_translate_queryable::restore_last_error_classification(classification);
-        out
-    })
+        let (mu, cv) = &*self.state;
+        let to_spawn = {
+            let mut st = mu.lock();
+            st.queue.extend(jobs);
+            let wake = count.min(st.idle_workers);
+            for _ in 0..wake {
+                cv.notify_one();
+            }
+            let deficit = count.saturating_sub(st.idle_workers);
+            let avail = self.max_workers.saturating_sub(st.spawned_workers);
+            let spawn_n = deficit.min(avail);
+            st.spawned_workers += spawn_n;
+            spawn_n
+        };
+        for _ in 0..to_spawn {
+            let shared = Arc::clone(&self.state);
+            let res = std::thread::Builder::new()
+                .name("mimir-querier-fanout".to_string())
+                .spawn(move || {
+                    let (mu, cv) = &*shared;
+                    loop {
+                        let job = {
+                            let mut st = mu.lock();
+                            loop {
+                                if let Some(job) = st.queue.pop_front() {
+                                    break job;
+                                }
+                                st.idle_workers += 1;
+                                cv.wait(&mut st);
+                                st.idle_workers -= 1;
+                            }
+                        };
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
+                });
+            if res.is_err() {
+                let mut st = mu.lock();
+                st.spawned_workers = st.spawned_workers.saturating_sub(1);
+                break;
+            }
+        }
+    }
+}
+
+type FanOutOutputItem<T> = (
+    Box<dyn Querier>,
+    T,
+    Option<mimir_querier::error_translate_queryable::ErrorClassification>,
+);
+
+struct FanOutBatch<T, F> {
+    inputs: Vec<parking_lot::Mutex<Option<Box<dyn Querier>>>>,
+    outputs: Vec<parking_lot::Mutex<Option<FanOutOutputItem<T>>>>,
+    call: F,
+    snapshot: mimir_proto::client::streaming::QueryContextSnapshot,
+    rt_handle: Option<tokio::runtime::Handle>,
+    next_task: std::sync::atomic::AtomicUsize,
+    in_flight: std::sync::atomic::AtomicUsize,
+    closed: std::sync::atomic::AtomicBool,
+    done_mu: parking_lot::Mutex<()>,
+    done_cv: parking_lot::Condvar,
+    first_panic: parking_lot::Mutex<Option<Box<dyn std::any::Any + Send>>>,
+}
+
+impl<T, F> FanOutBatch<T, F>
+where
+    T: Send + 'static,
+    F: Fn(&dyn Querier) -> T + Send + Sync + 'static,
+{
+    fn finish_in_flight(&self) {
+        if self.in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            let _g = self.done_mu.lock();
+            self.done_cv.notify_all();
+        }
+    }
+
+    fn try_claim(&self) -> Option<usize> {
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        self.in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            self.finish_in_flight();
+            return None;
+        }
+        let idx = self.next_task.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if idx < self.inputs.len() {
+            Some(idx)
+        } else {
+            self.finish_in_flight();
+            None
+        }
+    }
+
+    fn run_one(&self, idx: usize) {
+        let Some(q) = self.inputs[idx].lock().take() else {
+            return;
+        };
+        let out = (self.call)(q.as_ref());
+        let cls = mimir_querier::error_translate_queryable::take_last_error_classification();
+        *self.outputs[idx].lock() = Some((q, out, cls));
+    }
+
+    fn run_worker(&self) {
+        let _entered = self.rt_handle.as_ref().map(|h| h.enter());
+        self.snapshot.sync_scope(|| {
+            while let Some(idx) = self.try_claim() {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.run_one(idx);
+                }));
+                if let Err(panic) = res {
+                    let mut guard = self.first_panic.lock();
+                    if guard.is_none() {
+                        *guard = Some(panic);
+                    }
+                    self.finish_in_flight();
+                    break;
+                }
+                self.finish_in_flight();
+            }
+        });
+    }
+
+    fn wait_in_flight(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        if self.in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            return;
+        }
+        let mut guard = self.done_mu.lock();
+        while self.in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            self.done_cv.wait(&mut guard);
+        }
+    }
+}
+
+/// Port of the goroutine fan-out in `multiQuerier.Select`/`LabelValues`/`LabelNames`: the first
+/// querier runs on the calling thread, the rest on a bounded reusable worker pool with caller
+/// fallback so nested calls can never deadlock, returning results and queriers in original order.
+/// Must run inside `with_limiter_sync` so the snapshot carries the scoped `QueryLimiter`.
+fn fan_out_queriers<T, F>(
+    mut queriers: Vec<Box<dyn Querier>>,
+    call: F,
+) -> (Vec<T>, Vec<Box<dyn Querier>>)
+where
+    T: Send + 'static,
+    F: Fn(&dyn Querier) -> T + Send + Sync + 'static,
+{
+    if queriers.len() <= 1 {
+        let out: Vec<T> = queriers.iter().map(|q| call(q.as_ref())).collect();
+        return (out, queriers);
+    }
+    let total = queriers.len();
+    let first_q = queriers.remove(0);
+    let inputs: Vec<parking_lot::Mutex<Option<Box<dyn Querier>>>> = queriers
+        .into_iter()
+        .map(|q| parking_lot::Mutex::new(Some(q)))
+        .collect();
+    let rest_len = inputs.len();
+    let outputs = (0..rest_len).map(|_| parking_lot::Mutex::new(None)).collect();
+    let batch = Arc::new(FanOutBatch {
+        inputs,
+        outputs,
+        call,
+        snapshot: mimir_proto::client::streaming::QueryContextSnapshot::capture(),
+        rt_handle: tokio::runtime::Handle::try_current().ok(),
+        next_task: std::sync::atomic::AtomicUsize::new(0),
+        in_flight: std::sync::atomic::AtomicUsize::new(0),
+        closed: std::sync::atomic::AtomicBool::new(false),
+        done_mu: parking_lot::Mutex::new(()),
+        done_cv: parking_lot::Condvar::new(),
+        first_panic: parking_lot::Mutex::new(None),
+    });
+
+    QuerierFanOutPool::global().submit_batch((0..rest_len).map(|_| {
+        let b = Arc::clone(&batch);
+        Box::new(move || b.run_worker()) as FanOutJob
+    }));
+
+    struct FanOutWaitGuard<'a, T, F>(&'a FanOutBatch<T, F>)
+    where
+        T: Send + 'static,
+        F: Fn(&dyn Querier) -> T + Send + Sync + 'static;
+
+    impl<T, F> Drop for FanOutWaitGuard<'_, T, F>
+    where
+        T: Send + 'static,
+        F: Fn(&dyn Querier) -> T + Send + Sync + 'static,
+    {
+        fn drop(&mut self) {
+            self.0.wait_in_flight();
+        }
+    }
+
+    let (first_out, mut classification) = {
+        let _guard = FanOutWaitGuard(&batch);
+        let first_out = (batch.call)(first_q.as_ref());
+        let first_cls =
+            mimir_querier::error_translate_queryable::take_last_error_classification();
+        while let Some(idx) = batch.try_claim() {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                batch.run_one(idx);
+            }));
+            batch.finish_in_flight();
+            if let Err(panic) = res {
+                std::panic::resume_unwind(panic);
+            }
+        }
+        (first_out, first_cls)
+    };
+
+    if let Some(panic) = batch.first_panic.lock().take() {
+        std::panic::resume_unwind(panic);
+    }
+
+    let mut outs = Vec::with_capacity(total);
+    let mut restored_queriers = Vec::with_capacity(total);
+    outs.push(first_out);
+    restored_queriers.push(first_q);
+    for slot in &batch.outputs {
+        let (q, val, cls) = slot
+            .lock()
+            .take()
+            .expect("every querier task must complete");
+        if classification.is_none() {
+            classification = cls;
+        }
+        outs.push(val);
+        restored_queriers.push(q);
+    }
+    mimir_querier::error_translate_queryable::restore_last_error_classification(classification);
+    (outs, restored_queriers)
 }
 
 struct ErrSeriesSet(String);
@@ -913,14 +1162,18 @@ impl MultiQuerier {
         }
         sp.limit = new_limit;
         let ResolvedQueriers { ctx, limiter, queriers, .. } = resolved;
-        let set = with_limiter_sync(limiter, || {
-            let mut sets: Vec<Box<dyn SeriesSet>> =
-                fan_out_queriers(&queriers, |querier| querier.select(&ctx, true, Some(&sp), matchers));
-            match sets.len() {
+        let matchers_owned = matchers.to_vec();
+        let (set, queriers) = with_limiter_sync(limiter, || {
+            let (mut sets, queriers): (Vec<Box<dyn SeriesSet>>, _) =
+                fan_out_queriers(queriers, move |querier| {
+                    querier.select(&ctx, true, Some(&sp), &matchers_owned)
+                });
+            let set = match sets.len() {
                 0 => empty_series_set(),
                 1 => sets.pop().unwrap_or_else(empty_series_set),
                 _ => Box::new(MergedSeriesSet::new(sets, Annotations::new())) as Box<dyn SeriesSet>,
-            }
+            };
+            (set, queriers)
         });
         self.cleanup_later(queriers);
         if new_limit > 0 && new_limit != limit {
@@ -942,7 +1195,9 @@ impl MultiQuerier {
         max_limit: impl Fn(&mimir_config::LimitsConfig) -> i64,
         flag: &str,
         call: impl Fn(&dyn Querier, &LazyContext, &LabelHints) -> Result<(Vec<String>, Annotations), String>
-            + Sync,
+            + Send
+            + Sync
+            + 'static,
     ) -> Result<(Vec<String>, Annotations), String> {
         let Some(resolved) = self.get_queriers(ctx)? else {
             return Ok((Vec::new(), Annotations::new()));
@@ -956,8 +1211,8 @@ impl MultiQuerier {
         }
         hints.limit = limit as _;
         let ResolvedQueriers { ctx, limiter, queriers, .. } = resolved;
-        let results = with_limiter_sync(limiter, || {
-            fan_out_queriers(&queriers, |querier| call(querier, &ctx, &hints))
+        let (results, queriers) = with_limiter_sync(limiter, || {
+            fan_out_queriers(queriers, move |querier| call(querier, &ctx, &hints))
         });
         self.cleanup_later(queriers);
         let mut sets = Vec::with_capacity(results.len());
@@ -1095,12 +1350,14 @@ impl Querier for MultiQuerier {
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
     ) -> Result<(Vec<String>, Annotations), String> {
+        let name = name.to_string();
+        let matchers = matchers.to_vec();
         self.label_query(
             ctx,
             hints,
             |l| l.max_label_values_limit,
             "querier.max-label-values-limit",
-            |querier, ctx, hints| querier.label_values(ctx, name, Some(hints), matchers),
+            move |querier, ctx, hints| querier.label_values(ctx, &name, Some(hints), &matchers),
         )
     }
 
@@ -1110,12 +1367,13 @@ impl Querier for MultiQuerier {
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
     ) -> Result<(Vec<String>, Annotations), String> {
+        let matchers = matchers.to_vec();
         self.label_query(
             ctx,
             hints,
             |l| l.max_label_names_limit,
             "querier.max-label-names-limit",
-            |querier, ctx, hints| querier.label_names(ctx, Some(hints), matchers),
+            move |querier, ctx, hints| querier.label_names(ctx, Some(hints), &matchers),
         )
     }
 
@@ -3916,5 +4174,126 @@ mod fan_out_tests {
             assert_eq!(limiters.len(), 2);
             assert_eq!(limiters[0], limiters[1]);
         }
+    }
+
+    #[test]
+    fn fan_out_queriers_nested_ordering_and_panic_recovery() {
+        struct IdQuerier(usize);
+        impl Querier for IdQuerier {
+            fn select(
+                &self,
+                _ctx: &LazyContext,
+                _sort_series: bool,
+                _hints: Option<&SelectHints>,
+                _matchers: &[LabelMatcher],
+            ) -> Box<dyn SeriesSet> {
+                empty_series_set()
+            }
+            fn label_values(
+                &self,
+                _ctx: &LazyContext,
+                _name: &str,
+                _hints: Option<&LabelHints>,
+                _matchers: &[LabelMatcher],
+            ) -> Result<(Vec<String>, Annotations), String> {
+                Ok((vec![self.0.to_string()], Annotations::new()))
+            }
+            fn label_names(
+                &self,
+                _ctx: &LazyContext,
+                _hints: Option<&LabelHints>,
+                _matchers: &[LabelMatcher],
+            ) -> Result<(Vec<String>, Annotations), String> {
+                Ok((vec![self.0.to_string()], Annotations::new()))
+            }
+            fn close(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        fn make_qs(n: usize) -> Vec<Box<dyn Querier>> {
+            (0..n).map(|i| Box::new(IdQuerier(i)) as Box<dyn Querier>).collect()
+        }
+
+        // Nested fan_out_queriers must never deadlock and must preserve exact querier order.
+        let (outs, restored) = fan_out_queriers(make_qs(6), |q| {
+            let id = q.label_names(&ctx(), None, &[]).unwrap().0[0].clone();
+            let (inner, _) = fan_out_queriers(make_qs(4), |iq| {
+                iq.label_names(&ctx(), None, &[]).unwrap().0[0].clone()
+            });
+            format!("{id}:{}", inner.join(","))
+        });
+        assert_eq!(restored.len(), 6);
+        for (i, out) in outs.iter().enumerate() {
+            assert_eq!(out, &format!("{i}:0,1,2,3"));
+            assert_eq!(restored[i].label_names(&ctx(), None, &[]).unwrap().0, vec![i.to_string()]);
+        }
+
+        // Panic in a worker must propagate without breaking the pool.
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = fan_out_queriers(make_qs(4), |q| {
+                let id = q.label_names(&ctx(), None, &[]).unwrap().0[0].clone();
+                if id == "2" {
+                    panic!("simulated fanout panic");
+                }
+                id
+            });
+        }));
+        assert!(panic_res.is_err());
+
+        let (after, _) = fan_out_queriers(make_qs(3), |q| {
+            q.label_names(&ctx(), None, &[]).unwrap().0[0].clone()
+        });
+        assert_eq!(after, vec!["0", "1", "2"]);
+    }
+
+    #[test]
+    fn bench_fan_out_queriers_scoped_spawn_vs_pool() {
+        struct NoopQuerier;
+        impl Querier for NoopQuerier {
+            fn select(&self, _: &LazyContext, _: bool, _: Option<&SelectHints>, _: &[LabelMatcher]) -> Box<dyn SeriesSet> {
+                empty_series_set()
+            }
+            fn label_values(&self, _: &LazyContext, _: &str, _: Option<&LabelHints>, _: &[LabelMatcher]) -> Result<(Vec<String>, Annotations), String> {
+                Ok((Vec::new(), Annotations::new()))
+            }
+            fn label_names(&self, _: &LazyContext, _: Option<&LabelHints>, _: &[LabelMatcher]) -> Result<(Vec<String>, Annotations), String> {
+                Ok((Vec::new(), Annotations::new()))
+            }
+            fn close(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let iters = 300usize;
+        let qs_ref: Vec<Box<dyn Querier>> = (0..3).map(|_| Box::new(NoopQuerier) as Box<dyn Querier>).collect();
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = qs_ref[1..].iter().map(|q| scope.spawn(move || q.label_names(&ctx(), None, &[]).is_ok())).collect();
+                let _ = qs_ref[0].label_names(&ctx(), None, &[]).is_ok();
+                for h in handles {
+                    assert!(h.join().unwrap());
+                }
+            });
+        }
+        let old_dur = t0.elapsed();
+
+        let mut qs_pool: Vec<Box<dyn Querier>> = (0..3).map(|_| Box::new(NoopQuerier) as Box<dyn Querier>).collect();
+        // Warm up pool workers once before timing.
+        let (_, warmed) = fan_out_queriers(qs_pool, |q| q.label_names(&ctx(), None, &[]).is_ok());
+        qs_pool = warmed;
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            let (outs, back) = fan_out_queriers(qs_pool, |q| q.label_names(&ctx(), None, &[]).is_ok());
+            assert_eq!(outs, vec![true, true, true]);
+            qs_pool = back;
+        }
+        let new_dur = t1.elapsed();
+        eprintln!(
+            "BENCH fan_out_queriers (3 queriers x {iters}): scoped_spawn={:?} pooled={:?} speedup={:.2}x",
+            old_dur,
+            new_dur,
+            old_dur.as_secs_f64() / new_dur.as_secs_f64().max(1e-9)
+        );
     }
 }

@@ -6,7 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use mimir_distributor::query::{CombinedQueryStreamResponse, QueryError, StreamingSeriesSource};
+use mimir_distributor::query::{
+    CombinedQueryStreamResponse, QueryError, SharedCombinedQueryStreamResponse,
+    SharedStreamingSeries, StreamingSeriesSource,
+};
 use mimir_proto::client::compat::{PromLabelMatcher, PromMatchType};
 use mimir_proto::client::mimir_util::accumulate_chunks;
 use mimir_proto::client::streaming::{
@@ -70,6 +73,28 @@ pub trait Distributor {
         to: i64,
         matchers: &[PromLabelMatcher],
     ) -> Result<CombinedQueryStreamResponse, QueryError>;
+
+    fn query_stream_shared(
+        &self,
+        ctx: &Context,
+        query_metrics: &QueryMetrics,
+        from: i64,
+        to: i64,
+        matchers: &[PromLabelMatcher],
+    ) -> Result<SharedCombinedQueryStreamResponse, QueryError> {
+        let resp = self.query_stream(ctx, query_metrics, from, to, matchers)?;
+        Ok(SharedCombinedQueryStreamResponse {
+            streaming_series: resp
+                .streaming_series
+                .into_iter()
+                .map(|s| SharedStreamingSeries {
+                    labels: mimir_proto::compat::SharedPromLabels::new(s.labels),
+                    sources: s.sources,
+                })
+                .collect(),
+            stream_readers: resp.stream_readers,
+        })
+    }
 
     fn metrics_for_label_matchers(
         &self,
@@ -225,12 +250,7 @@ fn err_series_set(err: impl Into<String>) -> Box<dyn SeriesSet> {
 }
 
 fn labels_from_prom(labels: &PromLabels) -> Labels {
-    Labels::from_sorted_pairs(
-        labels
-            .labels
-            .iter()
-            .map(|label| (label.name.as_str(), label.value.as_str())),
-    )
+    Labels::from_raw_stringlabels_bytes(labels.encode_stringlabels_bytes())
 }
 
 fn label_matcher_to_prom(matcher: &LabelMatcher) -> Result<PromLabelMatcher, String> {
@@ -372,7 +392,7 @@ impl<D: Distributor + Send + Sync + 'static> Querier for DistributorQuerier<D> {
                 Err(err) => err_series_set(err.to_string()),
             };
         }
-        let result = match self.distributor.query_stream(
+        let result = match self.distributor.query_stream_shared(
             ctx,
             &self.query_metrics,
             min_t,
@@ -751,7 +771,7 @@ impl<D> DistributorQuerier<D> {
     fn streaming_select(
         &self,
         ctx: &Context,
-        result: CombinedQueryStreamResponse,
+        result: SharedCombinedQueryStreamResponse,
     ) -> Box<dyn SeriesSet> {
         let query_stats = crate::query_context::query_stats(&ctx.propagation)
             .unwrap_or_else(|| Arc::clone(&self.query_stats));
@@ -784,7 +804,7 @@ impl<D> DistributorQuerier<D> {
         let last = result.streaming_series.len().saturating_sub(1);
         for (idx, streaming) in result.streaming_series.into_iter().enumerate() {
             series.push(Arc::new(StreamingChunkSeries {
-                labels: labels_from_prom(&streaming.labels),
+                labels: Labels::from_raw_stringlabels_bytes(streaming.labels.stringlabels_bytes()),
                 sources: streaming.sources,
                 context: Arc::clone(&context),
                 already_created: std::sync::atomic::AtomicBool::new(false),

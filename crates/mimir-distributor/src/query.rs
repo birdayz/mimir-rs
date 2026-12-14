@@ -23,9 +23,9 @@ use mimir_proto::client::streaming::{
     SeriesChunksStreamReader, SeriesLabelsDeduplicator, StreamError,
 };
 use mimir_proto::compat::{
-    compare_label_adapters, from_label_adapters_to_key_string,
-    from_label_adapters_to_labels_with_copy, metric_metadata_metric_type_to_metric_type,
-    LabelAdapter, ModelMetricType, PromLabels,
+    compare_label_adapters, from_label_adapters_to_key_string, from_label_pairs_to_labels,
+    hash_label_pairs, metric_metadata_metric_type_to_metric_type, prom_labels_eq_pairs,
+    LabelAdapter, ModelMetricType, PromLabels, SharedPromLabels,
 };
 use mimir_proto::cortexpb::{self, TimeSeries};
 use mimir_proto::ingesterpb::{
@@ -33,7 +33,7 @@ use mimir_proto::ingesterpb::{
     LabelNamesAndValuesRequest, LabelNamesAndValuesResponse, LabelNamesRequest, LabelNamesResponse,
     LabelValuesCardinalityRequest, LabelValuesCardinalityResponse, LabelValuesRequest,
     LabelValuesResponse, MetricsForLabelMatchersRequest, MetricsForLabelMatchersResponse,
-    MetricsMetadataRequest, MetricsMetadataResponse, QueryRequest, QueryStreamResponse,
+    MetricsMetadataRequest, MetricsMetadataResponse, QueryRequest,
     UserStatsRequest, UserStatsResponse, UsersStatsResponse,
 };
 use mimir_proto::ringpb::{InstanceDesc, InstanceState};
@@ -336,17 +336,15 @@ impl ActiveSeriesMerger {
 
     fn add(&mut self, resp: &ActiveSeriesResponse) -> Result<(), QueryError> {
         for (i, metric) in resp.metric.iter().enumerate() {
-            let adapters: Vec<LabelAdapter> =
-                metric.labels.iter().map(LabelAdapter::from).collect();
-            let labels = from_label_adapters_to_labels_with_copy(&adapters);
             let bucket_count = if self.ignore_bucket_count {
                 0
             } else {
                 resp.bucket_count.get(i).copied().unwrap_or(0)
             };
-            let hash = labels.hash();
+            let hash = hash_label_pairs(&metric.labels);
             match self.series.get_mut(&hash) {
                 None => {
+                    let labels = from_label_pairs_to_labels(&metric.labels);
                     self.size += labels.byte_size();
                     if self.size > self.max_size {
                         return Err(QueryError::response_too_large());
@@ -363,14 +361,15 @@ impl ActiveSeriesMerger {
                     );
                 }
                 Some(entry) => {
-                    let mut present = entry.first.labels == labels;
+                    let mut present = prom_labels_eq_pairs(&entry.first.labels, &metric.labels);
                     for collision in &entry.collisions {
                         if present {
                             break;
                         }
-                        present = collision.labels == labels;
+                        present = prom_labels_eq_pairs(&collision.labels, &metric.labels);
                     }
                     if !present {
+                        let labels = from_label_pairs_to_labels(&metric.labels);
                         self.size += labels.byte_size();
                         if self.size > self.max_size {
                             return Err(QueryError::response_too_large());
@@ -1248,6 +1247,30 @@ impl DistributorQuery {
         to: i64,
         matchers: &[PromLabelMatcher],
     ) -> Result<CombinedQueryStreamResponse, QueryError> {
+        let shared = self
+            .query_stream_shared(ctx, query_metrics, from, to, matchers)
+            .await?;
+        Ok(CombinedQueryStreamResponse {
+            streaming_series: shared
+                .streaming_series
+                .into_iter()
+                .map(|s| StreamingSeries {
+                    labels: s.labels.as_prom_labels().clone(),
+                    sources: s.sources,
+                })
+                .collect(),
+            stream_readers: shared.stream_readers,
+        })
+    }
+
+    pub async fn query_stream_shared(
+        &self,
+        ctx: &QueryContext,
+        query_metrics: &QueryMetrics,
+        from: i64,
+        to: i64,
+        matchers: &[PromLabelMatcher],
+    ) -> Result<SharedCombinedQueryStreamResponse, QueryError> {
         let mut req = to_query_request(from, to, matchers).map_err(QueryError::message)?;
         req.streaming_chunks_batch_size =
             self.config.streaming_chunks_per_ingester_series_buffer_size;
@@ -1263,7 +1286,7 @@ impl DistributorQuery {
         query_metrics: &QueryMetrics,
         replication_sets: Vec<ReplicationSet>,
         req: QueryRequest,
-    ) -> Result<CombinedQueryStreamResponse, QueryError> {
+    ) -> Result<SharedCombinedQueryStreamResponse, QueryError> {
         let query_limiter = query_limiter_from_context_with_fallback();
         let memory_tracker =
             mimir_proto::client::streaming::memory_consumption_tracker_from_context()
@@ -1284,7 +1307,7 @@ impl DistributorQuery {
             move |rctx: RingContext,
                   ing: InstanceDesc,
                   cancel: CancelCauseFunc|
-                  -> BoxFuture<'static, Result<IngesterQueryResult, BoxDynError>> {
+                  -> BoxFuture<'static, Result<SharedIngesterQueryResult, BoxDynError>> {
                 let pool = Arc::clone(&pool);
                 let query_limiter = Arc::clone(&query_limiter);
                 let memory_tracker = Arc::clone(&memory_tracker);
@@ -1318,7 +1341,7 @@ impl DistributorQuery {
             &replication_sets,
             &cfg,
             wrapped,
-            |res: IngesterQueryResult| {
+            |res: SharedIngesterQueryResult| {
                 if let Some(reader) = res.streaming_series.stream_reader {
                     if let Ok(mut r) = reader.try_lock() {
                         r.abort();
@@ -1337,12 +1360,12 @@ impl DistributorQuery {
             reader.lock().await.start_buffering();
         }
 
-        let streaming_series = merge_series_chunk_streams(
+        let streaming_series = merge_shared_series_chunk_streams(
             &results,
             self.estimated_ingesters_per_series(&replication_sets),
         );
         query_metrics.add_fetched_series(streaming_series.len() as u64);
-        Ok(CombinedQueryStreamResponse {
+        Ok(SharedCombinedQueryStreamResponse {
             streaming_series,
             stream_readers,
         })
@@ -1532,9 +1555,8 @@ impl DistributorQuery {
                 if metrics.len() >= result_limit {
                     break 'resps;
                 }
-                let adapters: Vec<LabelAdapter> = m.labels.iter().map(LabelAdapter::from).collect();
-                let labels = from_label_adapters_to_labels_with_copy(&adapters);
-                metrics.insert(labels.hash(), labels);
+                let h = hash_label_pairs(&m.labels);
+                metrics.insert(h, from_label_pairs_to_labels(&m.labels));
             }
         }
 
@@ -2135,8 +2157,19 @@ pub struct StreamingSeries {
     pub sources: Vec<StreamingSeriesSource>,
 }
 
+#[derive(Clone)]
+pub struct SharedStreamingSeries {
+    pub labels: SharedPromLabels,
+    pub sources: Vec<StreamingSeriesSource>,
+}
+
 pub struct CombinedQueryStreamResponse {
     pub streaming_series: Vec<StreamingSeries>,
+    pub stream_readers: Vec<Arc<Mutex<SeriesChunksStreamReader>>>,
+}
+
+pub struct SharedCombinedQueryStreamResponse {
+    pub streaming_series: Vec<SharedStreamingSeries>,
     pub stream_readers: Vec<Arc<Mutex<SeriesChunksStreamReader>>>,
 }
 
@@ -2147,6 +2180,15 @@ pub struct IngesterQueryResult {
 pub struct SeriesChunksStream {
     pub stream_reader: Option<Arc<Mutex<SeriesChunksStreamReader>>>,
     pub series: Vec<PromLabels>,
+}
+
+struct SharedIngesterQueryResult {
+    streaming_series: SharedSeriesChunksStream,
+}
+
+struct SharedSeriesChunksStream {
+    stream_reader: Option<Arc<Mutex<SeriesChunksStreamReader>>>,
+    series: Vec<SharedPromLabels>,
 }
 
 struct QueryOneIngesterStreamArgs {
@@ -2163,7 +2205,7 @@ struct QueryOneIngesterStreamArgs {
 
 async fn query_one_ingester_stream(
     args: QueryOneIngesterStreamArgs,
-) -> Result<IngesterQueryResult, QueryError> {
+) -> Result<SharedIngesterQueryResult, QueryError> {
     let QueryOneIngesterStreamArgs {
         ctx,
         user_id,
@@ -2180,8 +2222,7 @@ async fn query_one_ingester_stream(
         res = client.query_stream(&ctx, &user_id, &req) => res?,
         _ = ctx.done() => return Err(QueryError::canceled()),
     };
-    let mut streaming_series_batches: Vec<Vec<PromLabels>> = Vec::new();
-    let mut streaming_series_count = 0usize;
+    let mut series: Vec<SharedPromLabels> = Vec::new();
 
     loop {
         let recv = tokio::select! {
@@ -2195,8 +2236,8 @@ async fn query_one_ingester_stream(
         let resp = match recv {
             Ok(Some(resp)) => resp,
             Ok(None) => {
-                return Ok(IngesterQueryResult {
-                    streaming_series: SeriesChunksStream {
+                return Ok(SharedIngesterQueryResult {
+                    streaming_series: SharedSeriesChunksStream {
                         stream_reader: None,
                         series: Vec::new(),
                     },
@@ -2205,36 +2246,30 @@ async fn query_one_ingester_stream(
             Err(e) => return Err(QueryError::from(e)),
         };
 
-        let mut labels_batch = Vec::new();
-        for s in &resp.streaming_series {
-            let adapters: Vec<LabelAdapter> = s.labels.iter().map(LabelAdapter::from).collect();
-            let labels = from_label_adapters_to_labels_with_copy(&adapters);
-            let unique = deduplicator
-                .deduplicate(labels, &memory_tracker)
-                .map_err(|e| QueryError::limit(e.0))?;
-            query_limiter
-                .add_series(&unique)
-                .map_err(|e| QueryError::limit(e.0))?;
-            query_limiter
-                .add_chunks(s.chunk_count.max(0) as usize)
-                .map_err(|e| QueryError::limit(e.0))?;
-            query_limiter
-                .add_estimated_chunks(s.chunk_count.max(0) as usize)
-                .map_err(|e| QueryError::limit(e.0))?;
-            labels_batch.push(unique);
-        }
-        if !labels_batch.is_empty() {
-            streaming_series_count += labels_batch.len();
-            streaming_series_batches.push(labels_batch);
+        if !resp.streaming_series.is_empty() {
+            series.reserve(resp.streaming_series.len());
+            for s in &resp.streaming_series {
+                let (unique, fingerprint) = deduplicator
+                    .deduplicate_label_pairs_shared(&s.labels, &memory_tracker)
+                    .map_err(|e| QueryError::limit(e.0))?;
+                query_limiter
+                    .add_series_hash(fingerprint)
+                    .map_err(|e| QueryError::limit(e.0))?;
+                let chunks = s.chunk_count.max(0) as usize;
+                query_limiter
+                    .add_chunks(chunks)
+                    .map_err(|e| QueryError::limit(e.0))?;
+                query_limiter
+                    .add_estimated_chunks(chunks)
+                    .map_err(|e| QueryError::limit(e.0))?;
+                series.push(unique);
+            }
         }
         if resp.is_end_of_series_stream {
-            let mut series = Vec::with_capacity(streaming_series_count);
-            for batch in streaming_series_batches {
-                series.extend(batch);
-            }
+            let streaming_series_count = series.len();
             if streaming_series_count == 0 {
-                return Ok(IngesterQueryResult {
-                    streaming_series: SeriesChunksStream {
+                return Ok(SharedIngesterQueryResult {
+                    streaming_series: SharedSeriesChunksStream {
                         stream_reader: None,
                         series,
                     },
@@ -2266,8 +2301,8 @@ async fn query_one_ingester_stream(
                 memory_tracker,
                 cleanup,
             );
-            return Ok(IngesterQueryResult {
-                streaming_series: SeriesChunksStream {
+            return Ok(SharedIngesterQueryResult {
+                streaming_series: SharedSeriesChunksStream {
                     stream_reader: Some(Arc::new(Mutex::new(reader))),
                     series,
                 },
@@ -2306,24 +2341,85 @@ pub fn merge_series_chunk_streams(
     results: &[IngesterQueryResult],
     estimated_ingesters_per_series: usize,
 ) -> Vec<StreamingSeries> {
-    let mut tree = match SeriesChunkStreamsTree::new(results) {
+    let leaves: Vec<(&Arc<Mutex<SeriesChunksStreamReader>>, &[PromLabels])> = results
+        .iter()
+        .filter_map(|r| {
+            r.streaming_series
+                .stream_reader
+                .as_ref()
+                .map(|reader| (reader, r.streaming_series.series.as_slice()))
+        })
+        .collect();
+    merge_series_chunk_stream_leaves(
+        &leaves,
+        estimated_ingesters_per_series,
+        |existing: &StreamingSeries, cand: &PromLabels| compare_prom_labels(&existing.labels, cand) == 0,
+        |cand, sources| StreamingSeries {
+            labels: cand.clone(),
+            sources,
+        },
+        |s| &mut s.sources,
+    )
+}
+
+fn merge_shared_series_chunk_streams(
+    results: &[SharedIngesterQueryResult],
+    estimated_ingesters_per_series: usize,
+) -> Vec<SharedStreamingSeries> {
+    let leaves: Vec<(&Arc<Mutex<SeriesChunksStreamReader>>, &[SharedPromLabels])> = results
+        .iter()
+        .filter_map(|r| {
+            r.streaming_series
+                .stream_reader
+                .as_ref()
+                .map(|reader| (reader, r.streaming_series.series.as_slice()))
+        })
+        .collect();
+    merge_series_chunk_stream_leaves(
+        &leaves,
+        estimated_ingesters_per_series,
+        |existing: &SharedStreamingSeries, cand: &SharedPromLabels| {
+            SharedPromLabels::ptr_eq(&existing.labels, cand)
+                || compare_prom_labels(existing.labels.as_prom_labels(), cand.as_prom_labels()) == 0
+        },
+        |cand, sources| SharedStreamingSeries {
+            labels: cand.clone(),
+            sources,
+        },
+        |s| &mut s.sources,
+    )
+}
+
+fn merge_series_chunk_stream_leaves<'a, L: AsRef<PromLabels>, Out>(
+    leaves: &[(&'a Arc<Mutex<SeriesChunksStreamReader>>, &'a [L])],
+    estimated_ingesters_per_series: usize,
+    same_labels: impl Fn(&Out, &L) -> bool,
+    make_out: impl Fn(&L, Vec<StreamingSeriesSource>) -> Out,
+    sources_mut: impl Fn(&mut Out) -> &mut Vec<StreamingSeriesSource>,
+) -> Vec<Out> {
+    let mut tree = match SeriesChunkStreamsTree::new(leaves) {
         Some(t) => t,
         None => return Vec::new(),
     };
-    let mut all_series: Vec<StreamingSeries> = Vec::new();
+    let estimated_cap = leaves.iter().map(|(_, s)| s.len()).max().unwrap_or(0);
+    let mut all_series: Vec<Out> = Vec::with_capacity(estimated_cap);
     while tree.next() {
-        let (ingester, labels, series_index) = tree.winner();
-        let last = all_series.len().wrapping_sub(1);
-        if all_series.is_empty() || compare_prom_labels(&all_series[last].labels, &labels) != 0 {
+        let Some((reader, labels, series_index)) = tree.winner() else {
+            break;
+        };
+        let is_same = all_series
+            .last()
+            .is_some_and(|last| same_labels(last, labels));
+        if !is_same {
             let mut sources = Vec::with_capacity(estimated_ingesters_per_series.max(1));
             sources.push(StreamingSeriesSource {
-                stream_reader: ingester.stream_reader,
+                stream_reader: Arc::clone(reader),
                 series_index,
             });
-            all_series.push(StreamingSeries { labels, sources });
-        } else {
-            all_series[last].sources.push(StreamingSeriesSource {
-                stream_reader: ingester.stream_reader,
+            all_series.push(make_out(labels, sources));
+        } else if let Some(last) = all_series.last_mut() {
+            sources_mut(last).push(StreamingSeriesSource {
+                stream_reader: Arc::clone(reader),
                 series_index,
             });
         }
@@ -2331,267 +2427,176 @@ pub fn merge_series_chunk_streams(
     all_series
 }
 
-struct SeriesChunkStreamsTree {
-    nodes: Vec<TreeNode>,
+struct SeriesChunkStreamsTree<'a, L> {
+    n_ingesters: usize,
+    internal: Vec<isize>,
+    leaves: Vec<SeriesChunksStreamLeaf<'a, L>>,
 }
 
-struct TreeNode {
-    index: isize,
-    value: PromLabels,
-    ingester: Option<SeriesChunksStreamLeaf>,
+struct SeriesChunksStreamLeaf<'a, L> {
+    stream_reader: &'a Arc<Mutex<SeriesChunksStreamReader>>,
+    series: &'a [L],
     next_series_index: usize,
+    exhausted: bool,
 }
 
-struct SeriesChunksStreamLeaf {
-    stream_reader: Arc<Mutex<SeriesChunksStreamReader>>,
-    series: Vec<PromLabels>,
-}
-
-impl SeriesChunkStreamsTree {
-    fn new(results: &[IngesterQueryResult]) -> Option<Self> {
-        let n_ingesters = results
-            .iter()
-            .filter(|r| r.streaming_series.stream_reader.is_some())
-            .count();
+impl<'a, L: AsRef<PromLabels>> SeriesChunkStreamsTree<'a, L> {
+    fn new(input: &[(&'a Arc<Mutex<SeriesChunksStreamReader>>, &'a [L])]) -> Option<Self> {
+        let n_ingesters = input.len();
         if n_ingesters == 0 {
             return None;
         }
-        let mut nodes: Vec<TreeNode> = (0..n_ingesters * 2)
-            .map(|_| TreeNode {
-                index: -1,
-                value: PromLabels::default(),
-                ingester: None,
+        let mut leaves: Vec<SeriesChunksStreamLeaf<'a, L>> = input
+            .iter()
+            .map(|&(stream_reader, series)| SeriesChunksStreamLeaf {
+                stream_reader,
+                series,
                 next_series_index: 0,
+                exhausted: false,
             })
             .collect();
-        let mut i = 0usize;
-        for r in results {
-            if let Some(reader) = &r.streaming_series.stream_reader {
-                let idx = i + n_ingesters;
-                if let Some(node) = nodes.get_mut(idx) {
-                    node.ingester = Some(SeriesChunksStreamLeaf {
-                        stream_reader: Arc::clone(reader),
-                        series: r.streaming_series.series.clone(),
-                    });
-                }
-                i += 1;
-            }
+        for leaf in &mut leaves {
+            Self::move_next_leaf(leaf);
         }
-        for leaf in n_ingesters..n_ingesters * 2 {
-            Self::move_next(&mut nodes, leaf);
-        }
-        if let Some(node) = nodes.first_mut() {
-            node.index = -1;
-        }
-        Some(Self { nodes })
+        let internal = vec![-1; n_ingesters];
+        Some(Self {
+            n_ingesters,
+            internal,
+            leaves,
+        })
     }
 
-    fn move_next(nodes: &mut [TreeNode], index: usize) -> bool {
-        let Some(node) = nodes.get_mut(index) else {
-            return false;
-        };
-        node.next_series_index += 1;
-        let Some(ing) = node.ingester.as_ref() else {
-            node.value = PromLabels::default();
-            node.index = -1;
-            return false;
-        };
-        if node.next_series_index > ing.series.len() {
-            node.value = PromLabels::default();
-            node.index = -1;
+    #[inline]
+    fn move_next_leaf(leaf: &mut SeriesChunksStreamLeaf<'a, L>) -> bool {
+        leaf.next_series_index += 1;
+        if leaf.next_series_index > leaf.series.len() {
+            leaf.exhausted = true;
             return false;
         }
-        node.value = ing
-            .series
-            .get(node.next_series_index - 1)
-            .cloned()
-            .unwrap_or_default();
-        // Go leaves the leaf's index at its zero value until the leaf is
-        // exhausted (moveNext only sets index = -1 in that case).
-        node.index = 0;
+        leaf.exhausted = false;
         true
     }
 
-    fn winner(&self) -> (SeriesChunksStreamLeaf, PromLabels, u64) {
-        if let Some(root) = self.nodes.first() {
-            if root.index >= 0 {
-                if let Some(node) = self.nodes.get(root.index as usize) {
-                    if let Some(ing) = node.ingester.as_ref() {
-                        return (
-                            SeriesChunksStreamLeaf {
-                                stream_reader: Arc::clone(&ing.stream_reader),
-                                series: Vec::new(),
-                            },
-                            node.value.clone(),
-                            node.next_series_index.saturating_sub(1) as u64,
-                        );
-                    }
-                }
-            }
+    #[inline]
+    fn leaf_value(&self, node_idx: usize) -> Option<&'a PromLabels> {
+        let leaf = self.leaves.get(node_idx.checked_sub(self.n_ingesters)?)?;
+        if leaf.exhausted || leaf.next_series_index == 0 {
+            return None;
         }
-        (
-            SeriesChunksStreamLeaf {
-                stream_reader: Arc::new(Mutex::new(unreachable_reader())),
-                series: Vec::new(),
-            },
-            PromLabels::default(),
-            0,
-        )
+        let v = leaf.series.get(leaf.next_series_index - 1)?.as_ref();
+        if v.labels.is_empty() {
+            None
+        } else {
+            Some(v)
+        }
     }
 
-    fn next(&mut self) -> bool {
-        if self.nodes.is_empty() {
-            return false;
+    #[inline]
+    fn less_opt(a: Option<&PromLabels>, b: Option<&PromLabels>) -> bool {
+        match (a, b) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(a), Some(b)) => compare_prom_labels(a, b) < 0,
         }
-        if self.nodes.first().map(|n| n.index) == Some(-1) {
-            self.initialize();
-            return self
-                .nodes
-                .first()
-                .and_then(|n| self.nodes.get(n.index.max(0) as usize))
-                .map(|n| n.index != -1)
-                .unwrap_or(false);
+    }
+
+    fn winner(&self) -> Option<(&'a Arc<Mutex<SeriesChunksStreamReader>>, &'a L, u64)> {
+        let root_idx = *self.internal.first()?;
+        if root_idx < 0 {
+            return None;
         }
-        let Some(root_idx) = self.nodes.first().map(|n| n.index) else {
+        let leaf_pos = (root_idx as usize).checked_sub(self.n_ingesters)?;
+        let leaf = self.leaves.get(leaf_pos)?;
+        if leaf.exhausted || leaf.next_series_index == 0 {
+            return None;
+        }
+        let idx = leaf.next_series_index - 1;
+        let labels = leaf.series.get(idx)?;
+        Some((leaf.stream_reader, labels, idx as u64))
+    }
+
+    fn is_winner_active(&self) -> bool {
+        let Some(&root_idx) = self.internal.first() else {
             return false;
         };
         if root_idx < 0 {
             return false;
         }
-        let root_idx = root_idx as usize;
-        if self.nodes.get(root_idx).map(|n| n.index) == Some(-1) {
+        let Some(leaf_pos) = (root_idx as usize).checked_sub(self.n_ingesters) else {
+            return false;
+        };
+        self.leaves.get(leaf_pos).is_some_and(|l| !l.exhausted)
+    }
+
+    fn next(&mut self) -> bool {
+        if self.n_ingesters == 0 {
             return false;
         }
-        Self::move_next(&mut self.nodes, root_idx);
+        if self.internal[0] == -1 {
+            self.initialize();
+            return self.is_winner_active();
+        }
+        let root_idx = self.internal[0];
+        if root_idx < 0 {
+            return false;
+        }
+        let root_idx = root_idx as usize;
+        let Some(leaf_pos) = root_idx.checked_sub(self.n_ingesters) else {
+            return false;
+        };
+        if self.leaves.get(leaf_pos).is_none_or(|l| l.exhausted) {
+            return false;
+        }
+        Self::move_next_leaf(&mut self.leaves[leaf_pos]);
         self.replay_games(root_idx);
-        self.nodes
-            .first()
-            .and_then(|n| self.nodes.get(n.index.max(0) as usize))
-            .map(|n| n.index != -1)
-            .unwrap_or(false)
+        self.is_winner_active()
     }
 
     fn initialize(&mut self) {
-        let len = self.nodes.len();
+        let len = self.n_ingesters * 2;
         let mut winners = vec![0usize; len];
-        for (i, slot) in winners.iter_mut().enumerate().take(len).skip(len / 2) {
+        for (i, slot) in winners.iter_mut().enumerate().take(len).skip(self.n_ingesters) {
             *slot = i;
         }
         let mut i = len.saturating_sub(2);
         while i > 0 {
             let (loser, winner) = self.play_game(winners[i], winners[i + 1]);
             let p = i / 2;
-            let loser_value = self
-                .nodes
-                .get(loser)
-                .map(|n| n.value.clone())
-                .unwrap_or_default();
-            if let Some(node) = self.nodes.get_mut(p) {
-                node.index = loser as isize;
-                node.value = loser_value;
-            }
-            if let Some(slot) = winners.get_mut(p) {
-                *slot = winner;
-            }
+            self.internal[p] = loser as isize;
+            winners[p] = winner;
             i = i.saturating_sub(2);
         }
-        let w = winners.get(1).copied().unwrap_or(0);
-        let winner_value = self
-            .nodes
-            .get(w)
-            .map(|n| n.value.clone())
-            .unwrap_or_default();
-        if let Some(root) = self.nodes.get_mut(0) {
-            root.index = w as isize;
-            root.value = winner_value;
-        }
+        self.internal[0] = winners[1] as isize;
     }
 
     fn replay_games(&mut self, mut pos: usize) {
         let mut n = pos / 2;
         while n != 0 {
-            let node_n_value = self
-                .nodes
-                .get(n)
-                .map(|x| x.value.clone())
-                .unwrap_or_default();
-            let node_pos_value = self
-                .nodes
-                .get(pos)
-                .map(|x| x.value.clone())
-                .unwrap_or_default();
-            if Self::less(&node_n_value, &node_pos_value) {
-                let old_loser = self.nodes.get(n).map(|x| x.index).unwrap_or(-1);
-                if let Some(node) = self.nodes.get_mut(n) {
-                    node.index = pos as isize;
-                    node.value = node_pos_value;
-                }
-                pos = old_loser.max(0) as usize;
+            let loser_idx = self.internal[n];
+            let node_n_val = if loser_idx >= 0 {
+                self.leaf_value(loser_idx as usize)
+            } else {
+                None
+            };
+            let pos_val = self.leaf_value(pos);
+            if Self::less_opt(node_n_val, pos_val) {
+                self.internal[n] = pos as isize;
+                pos = loser_idx.max(0) as usize;
             }
             n /= 2;
         }
-        let pos_value = self
-            .nodes
-            .get(pos)
-            .map(|n| n.value.clone())
-            .unwrap_or_default();
-        if let Some(root) = self.nodes.get_mut(0) {
-            root.index = pos as isize;
-            root.value = pos_value;
-        }
+        self.internal[0] = pos as isize;
     }
 
     fn play_game(&self, a: usize, b: usize) -> (usize, usize) {
-        let av = self
-            .nodes
-            .get(a)
-            .map(|n| &n.value)
-            .cloned()
-            .unwrap_or_default();
-        let bv = self
-            .nodes
-            .get(b)
-            .map(|n| &n.value)
-            .cloned()
-            .unwrap_or_default();
-        if Self::less(&av, &bv) {
+        let av = self.leaf_value(a);
+        let bv = self.leaf_value(b);
+        if Self::less_opt(av, bv) {
             (b, a)
         } else {
             (a, b)
         }
     }
-
-    fn less(a: &PromLabels, b: &PromLabels) -> bool {
-        if a.labels.is_empty() {
-            return false;
-        }
-        if b.labels.is_empty() {
-            return true;
-        }
-        compare_prom_labels(a, b) < 0
-    }
-}
-
-fn unreachable_reader() -> SeriesChunksStreamReader {
-    let (_tx, rx) = watch::channel(false);
-    SeriesChunksStreamReader::new(
-        rx,
-        Box::new(EmptyQueryStream),
-        "",
-        0,
-        Arc::new(QueryLimiter::new(0, 0, 0, 0)),
-        Arc::new(MemoryConsumptionTracker::unlimited()),
-        Arc::new(|| {}),
-    )
-}
-
-struct EmptyQueryStream;
-#[mimir_proto::tonic::async_trait]
-impl QueryStreamClient for EmptyQueryStream {
-    async fn recv(&mut self) -> Result<Option<QueryStreamResponse>, StreamError> {
-        Ok(None)
-    }
-    fn close_send(&mut self) {}
 }
 
 // ----------------------------------------------------------------------
@@ -3000,7 +3005,7 @@ mod stream_lifecycle_tests {
         let f = move |rctx: RingContext,
                       ing: InstanceDesc,
                       cancel: CancelCauseFunc|
-              -> BoxFuture<'static, Result<IngesterQueryResult, BoxDynError>> {
+              -> BoxFuture<'static, Result<SharedIngesterQueryResult, BoxDynError>> {
             let client: Arc<dyn IngesterQueryClient> = Arc::new(TestClient {
                 stalled_dropped: (ing.id == "ing-2").then(|| Arc::clone(&stalled_dropped)),
             });
@@ -3018,7 +3023,7 @@ mod stream_lifecycle_tests {
             std::slice::from_ref(&set),
             &DoUntilQuorumConfig::default(),
             f,
-            |_res: IngesterQueryResult| {},
+            |_res: SharedIngesterQueryResult| {},
         )
         .await
         .map_err(QueryError::from_boxed)

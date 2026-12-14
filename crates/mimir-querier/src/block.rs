@@ -117,25 +117,19 @@ fn adapt_store_chunks(
                 encoding: chunk.raw.r#type,
             });
         };
-        let storage_encoding = chunk::Encoding::from_u8(encoding as u8).ok_or_else(|| {
-            BlockChunkError::UnknownEncoding {
+        if chunk::Encoding::from_u8(encoding as u8).is_none() {
+            return Err(BlockChunkError::UnknownEncoding {
                 labels: lbls.clone(),
                 encoding: chunk.raw.r#type,
-            }
-        })?;
-        let mut encoded =
-            storage_encoding
-                .new_for_encoding()
-                .map_err(|err| BlockChunkError::NewChunk {
+            });
+        }
+        let encoded =
+            chunk::prometheus_chunk::new_from_encoding_id_and_bytes(encoding as u8, &chunk.raw.data).map_err(
+                |err| BlockChunkError::UnmarshalChunk {
                     labels: lbls.clone(),
                     reason: err.to_string(),
-                })?;
-        encoded.unmarshal_from_buf(&chunk.raw.data).map_err(|err| {
-            BlockChunkError::UnmarshalChunk {
-                labels: lbls.clone(),
-                reason: err.to_string(),
-            }
-        })?;
+                },
+            )?;
         adapted.push(crate::batch::ChunkSlice::new(
             chunk.min_time,
             chunk.max_time,

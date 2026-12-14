@@ -138,9 +138,12 @@ impl Sample {
     }
 }
 
-fn decode_chunk(chunk: &ChunkSlice) -> Result<Vec<Sample>, String> {
-    let mut iter = chunk.data.new_iterator(None);
-    let mut out = Vec::new();
+fn decode_chunk_into(
+    chunk: &ChunkSlice,
+    reuse: &mut Option<Box<dyn ChunkIterator>>,
+    out: &mut Vec<Sample>,
+) -> Result<(), String> {
+    let mut iter = chunk.data.new_iterator(reuse.take());
     loop {
         match iter.scan() {
             ValueType::None => break,
@@ -173,7 +176,8 @@ fn decode_chunk(chunk: &ChunkSlice) -> Result<Vec<Sample>, String> {
     if let Some(err) = iter.err() {
         return Err(err.to_string());
     }
-    Ok(out)
+    *reuse = Some(iter);
+    Ok(())
 }
 
 pub fn partition_chunks(chunks: &mut [ChunkSlice]) -> Vec<Vec<ChunkSlice>> {
@@ -221,15 +225,13 @@ impl MergeIterator {
         };
         let groups = partition_chunks(&mut chunks);
         let mut decoded_groups: Vec<Vec<Sample>> = Vec::with_capacity(groups.len());
+        let mut reuse_iter: Option<Box<dyn ChunkIterator>> = None;
         for group in &groups {
             let mut values = Vec::new();
             for chunk in group {
-                match decode_chunk(chunk) {
-                    Ok(chunk_samples) => values.extend(chunk_samples),
-                    Err(err) => {
-                        merged.err = Some(err);
-                        return merged;
-                    }
+                if let Err(err) = decode_chunk_into(chunk, &mut reuse_iter, &mut values) {
+                    merged.err = Some(err);
+                    return merged;
                 }
             }
             values.sort_by_key(Sample::timestamp);
@@ -278,6 +280,7 @@ struct NonOverlappingIterator {
     chunks: Vec<ChunkSlice>,
     next_chunk_idx: usize,
     cur_iter: Option<Box<dyn ChunkIterator>>,
+    reuse_iter: Option<Box<dyn ChunkIterator>>,
     cur_chunk_through: i64,
     cur_type: ValueType,
     fallback_hist: Option<(i64, Box<mimir_tsdb::chunkenc::Histogram>)>,
@@ -291,6 +294,7 @@ impl NonOverlappingIterator {
             chunks,
             next_chunk_idx: 0,
             cur_iter: None,
+            reuse_iter: None,
             cur_chunk_through: i64::MIN,
             cur_type: ValueType::None,
             fallback_hist: None,
@@ -335,7 +339,7 @@ impl NonOverlappingIterator {
                     continue;
                 }
             }
-            let iter = chunk.data.new_iterator(None);
+            let iter = chunk.data.new_iterator(self.reuse_iter.take());
             if let Some(err) = iter.err() {
                 self.err = Some(err.to_string());
                 self.cur_iter = None;
@@ -370,7 +374,7 @@ impl NonOverlappingIterator {
                     self.cur_type = ValueType::None;
                     return ValueType::None;
                 }
-                self.cur_iter = None;
+                self.reuse_iter = self.cur_iter.take();
             }
             if !self.open_next_chunk(None) {
                 return ValueType::None;
@@ -436,7 +440,7 @@ impl NonOverlappingIterator {
                         return ValueType::None;
                     }
                 }
-                self.cur_iter = None;
+                self.reuse_iter = self.cur_iter.take();
             }
             if !self.open_next_chunk(Some(timestamp)) {
                 return ValueType::None;

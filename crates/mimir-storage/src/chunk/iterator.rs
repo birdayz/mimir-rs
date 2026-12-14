@@ -271,6 +271,11 @@ pub trait Iterator: std::fmt::Debug + Send {
         let _ = (dst, stop_after_t);
         0
     }
+
+    #[doc(hidden)]
+    fn reset_chunk(&mut self, _chunk: &std::sync::Arc<chunkenc::EncodedChunk>) -> bool {
+        false
+    }
 }
 
 /// Decoded iterator shared by all six Prometheus chunk wrappers.
@@ -1120,6 +1125,1573 @@ impl Iterator for StreamingXorIterator {
     fn err(&self) -> Option<ChunkError> {
         self.st.err.clone()
     }
+
+    fn reset_chunk(&mut self, chunk: &std::sync::Arc<chunkenc::EncodedChunk>) -> bool {
+        if !matches!(&**chunk, chunkenc::EncodedChunk::Xor(_)) {
+            return false;
+        }
+        self.chunk = std::sync::Arc::clone(chunk);
+        self.st.rewind(&self.chunk);
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct BitCursor {
+    byte_pos: usize,
+    bit_skip: u8,
+}
+
+impl BitCursor {
+    #[inline]
+    fn reset(&mut self) {
+        self.byte_pos = 0;
+        self.bit_skip = 0;
+    }
+
+    #[inline]
+    fn reader<'a>(
+        &self,
+        payload: &'a [u8],
+    ) -> Result<chunkenc::bstream::BitReader<'a>, TsdbChunkError> {
+        let slice = payload.get(self.byte_pos..).unwrap_or(&[]);
+        let mut br = chunkenc::bstream::BitReader::new(slice);
+        if self.bit_skip != 0 {
+            br.read_bits(self.bit_skip)?;
+        }
+        Ok(br)
+    }
+
+    #[inline]
+    fn save(&mut self, br: &chunkenc::bstream::BitReader<'_>) {
+        let (consumed_bytes, free_bits) = br.consumed_bytes_and_free_bits();
+        let total_bits = self.byte_pos * 8 + consumed_bytes * 8 - usize::from(free_bits);
+        self.byte_pos = total_bits / 8;
+        self.bit_skip = (total_bits % 8) as u8;
+    }
+}
+
+#[inline]
+fn xor_read_bits(
+    br: &mut chunkenc::bstream::BitReader<'_>,
+    value: &mut f64,
+    leading: &mut u8,
+    trailing: &mut u8,
+) -> Result<(), TsdbChunkError> {
+    if !br.read_bit()? {
+        return Ok(());
+    }
+    let (new_trailing, mbits) = if !br.read_bit()? {
+        let Some(mb) = 64u8
+            .checked_sub(*leading)
+            .and_then(|r| r.checked_sub(*trailing))
+        else {
+            return Err(TsdbChunkError::InvalidChunk);
+        };
+        if mb == 0 {
+            return Err(TsdbChunkError::InvalidChunk);
+        }
+        (*trailing, mb)
+    } else {
+        let nl = br.read_bits(5)? as u8;
+        let mut mb = br.read_bits(6)? as u8;
+        if mb == 0 {
+            mb = 64;
+        }
+        let Some(nt) = 64u8.checked_sub(nl).and_then(|r| r.checked_sub(mb)) else {
+            return Err(TsdbChunkError::InvalidChunk);
+        };
+        *leading = nl;
+        *trailing = nt;
+        (nt, mb)
+    };
+    let bits = br.read_bits(mbits)?;
+    *value = f64::from_bits(value.to_bits() ^ (bits << new_trailing));
+    Ok(())
+}
+
+#[inline]
+fn counter_reset_hint_from_header(
+    crh: chunkenc::CounterResetHeader,
+    num_read: u16,
+) -> HistogramCounterResetHint {
+    if crh == chunkenc::CounterResetHeader::GaugeType {
+        HistogramCounterResetHint::GaugeType
+    } else if num_read > 1 {
+        HistogramCounterResetHint::NotCounterReset
+    } else {
+        HistogramCounterResetHint::UnknownCounterReset
+    }
+}
+
+#[inline]
+fn checked_count_spans(spans: &[chunkenc::HistogramSpan]) -> Option<usize> {
+    spans
+        .iter()
+        .try_fold(0usize, |acc, s| acc.checked_add(s.length as usize))
+}
+
+fn validate_spans_for_reduce(
+    spans: &[chunkenc::HistogramSpan],
+    num_buckets: usize,
+) -> Result<(), TsdbChunkError> {
+    let mut end_idx: i64 = 0;
+    for (n, span) in spans.iter().enumerate() {
+        if n > 0 && span.offset < 0 {
+            return Err(TsdbChunkError::InvalidChunk);
+        }
+        if n == 0 && span.offset == i32::MIN {
+            return Err(TsdbChunkError::InvalidChunk);
+        }
+        end_idx = end_idx
+            .saturating_add(i64::from(span.offset))
+            .saturating_add(i64::from(span.length));
+        if end_idx.saturating_sub(1) > i64::from(i32::MAX) {
+            return Err(TsdbChunkError::InvalidChunk);
+        }
+    }
+    if checked_count_spans(spans) != Some(num_buckets) {
+        return Err(TsdbChunkError::InvalidChunk);
+    }
+    Ok(())
+}
+
+fn stale_histogram_ref() -> &'static Histogram {
+    static STALE: std::sync::OnceLock<Histogram> = std::sync::OnceLock::new();
+    STALE.get_or_init(|| Histogram {
+        sum: chunkenc::stale_nan(),
+        ..Default::default()
+    })
+}
+
+fn stale_float_histogram_ref() -> &'static FloatHistogram {
+    static STALE: std::sync::OnceLock<FloatHistogram> = std::sync::OnceLock::new();
+    STALE.get_or_init(|| FloatHistogram {
+        sum: chunkenc::stale_nan(),
+        ..Default::default()
+    })
+}
+
+const XOR2_HEADER_SIZE: usize = 3;
+
+#[derive(Debug, Default)]
+struct Xor2State {
+    byte_pos: usize,
+    bit_buf: u64,
+    valid_bits: u8,
+    num_total: u16,
+    num_read: u16,
+    first_st_known: bool,
+    first_st_change_on: u8,
+    leading: u8,
+    trailing: u8,
+    st: i64,
+    t: i64,
+    val: f64,
+    t_delta: u64,
+    st_diff: i64,
+    baseline_v: f64,
+    has_current: bool,
+    err: Option<ChunkError>,
+}
+
+impl Xor2State {
+    fn rewind(&mut self, b: &[u8]) {
+        self.byte_pos = XOR2_HEADER_SIZE;
+        self.bit_buf = 0;
+        self.valid_bits = 0;
+        self.num_read = 0;
+        self.leading = 0;
+        self.trailing = 0;
+        self.st = 0;
+        self.t = 0;
+        self.val = 0.0;
+        self.t_delta = 0;
+        self.st_diff = 0;
+        self.baseline_v = 0.0;
+        self.has_current = false;
+        self.err = None;
+        if b.len() < XOR2_HEADER_SIZE {
+            self.num_total = 0;
+            self.first_st_known = false;
+            self.first_st_change_on = 0;
+        } else {
+            self.num_total = u16::from_be_bytes([b[0], b[1]]);
+            let (known, change_on) = chunkenc::st::read_st_header(&b[2..]);
+            self.first_st_known = known;
+            self.first_st_change_on = change_on;
+        }
+    }
+
+    #[inline(always)]
+    fn read_bit(&mut self, data: &[u8]) -> Result<bool, TsdbChunkError> {
+        if self.valid_bits == 0 {
+            refill_inline(data, &mut self.byte_pos, &mut self.bit_buf, &mut self.valid_bits);
+            if self.valid_bits == 0 {
+                return Err(TsdbChunkError::UnexpectedEof);
+            }
+        }
+        let b = (self.bit_buf >> 63) != 0;
+        self.bit_buf <<= 1;
+        self.valid_bits -= 1;
+        Ok(b)
+    }
+
+    #[inline(always)]
+    fn read_bits(&mut self, data: &[u8], nbits: u8) -> Result<u64, TsdbChunkError> {
+        if nbits == 0 {
+            return Ok(0);
+        }
+        if nbits > 32 {
+            let hi = self.read_bits(data, nbits - 32)?;
+            let lo = self.read_bits(data, 32)?;
+            return Ok((hi << 32) | lo);
+        }
+        take_bits(
+            data,
+            &mut self.byte_pos,
+            &mut self.bit_buf,
+            &mut self.valid_bits,
+            nbits,
+        )
+        .ok_or(TsdbChunkError::UnexpectedEof)
+    }
+
+    fn read_uvarint(&mut self, data: &[u8]) -> Result<u64, TsdbChunkError> {
+        let mut x = 0u64;
+        let mut s = 0u32;
+        for _ in 0..10 {
+            let byt = self.read_bits(data, 8)? as u8;
+            if byt < 0x80 {
+                if s >= 64 || (s == 63 && byt > 1) {
+                    return Err(TsdbChunkError::UnexpectedEof);
+                }
+                return Ok(x | (u64::from(byt) << s));
+            }
+            x |= u64::from(byt & 0x7f) << s;
+            s += 7;
+        }
+        Err(TsdbChunkError::UnexpectedEof)
+    }
+
+    fn read_varint(&mut self, data: &[u8]) -> Result<i64, TsdbChunkError> {
+        let ux = self.read_uvarint(data)?;
+        let x = (ux >> 1) as i64;
+        Ok(if (ux & 1) != 0 { !x } else { x })
+    }
+
+    fn read_varbit_int(&mut self, data: &[u8]) -> Result<i64, TsdbChunkError> {
+        let mut d: u8 = 0;
+        for _ in 0..8 {
+            d <<= 1;
+            if !self.read_bit(data)? {
+                break;
+            }
+            d |= 1;
+        }
+        let sz: u8 = match d {
+            0b0 => return Ok(0),
+            0b10 => 3,
+            0b110 => 6,
+            0b1110 => 9,
+            0b11110 => 12,
+            0b111110 => 18,
+            0b1111110 => 25,
+            0b11111110 => 56,
+            0b11111111 => return Ok(self.read_bits(data, 64)? as i64),
+            other => return Err(TsdbChunkError::InvalidVarbitPattern(other)),
+        };
+        let mut bits = self.read_bits(data, sz)?;
+        if bits > (1u64 << (sz - 1)) {
+            bits = bits.wrapping_sub(1u64 << sz);
+        }
+        Ok(bits as i64)
+    }
+
+    #[inline(always)]
+    fn read_xor2_control(&mut self, data: &[u8]) -> Result<u8, TsdbChunkError> {
+        if !self.read_bit(data)? {
+            return Ok(0);
+        }
+        if !self.read_bit(data)? {
+            return Ok(1);
+        }
+        if !self.read_bit(data)? {
+            return Ok(2);
+        }
+        if !self.read_bit(data)? {
+            return Ok(3);
+        }
+        if !self.read_bit(data)? {
+            Ok(4)
+        } else {
+            Ok(5)
+        }
+    }
+
+    #[inline(always)]
+    fn read_dod(&mut self, data: &[u8], w: u8) -> Result<(), TsdbChunkError> {
+        let mut b = self.read_bits(data, w)?;
+        if w < 64 && b >= (1u64 << (w - 1)) {
+            b = b.wrapping_sub(1u64 << w);
+        }
+        self.t_delta = (self.t_delta as i64).wrapping_add(b as i64) as u64;
+        self.t = self.t.wrapping_add(self.t_delta as i64);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn decode_new_leading_trailing(&mut self, data: &[u8]) -> Result<(), TsdbChunkError> {
+        let nl = self.read_bits(data, 5)? as u8;
+        let mut sigbits = self.read_bits(data, 6)? as u8;
+        if sigbits == 0 {
+            sigbits = 64;
+        }
+        let Some(nt) = 64u8.checked_sub(nl).and_then(|r| r.checked_sub(sigbits)) else {
+            return Err(TsdbChunkError::InvalidChunk);
+        };
+        self.leading = nl;
+        self.trailing = nt;
+        let value_bits = self.read_bits(data, sigbits)?;
+        let vbits = self.baseline_v.to_bits() ^ (value_bits << self.trailing);
+        self.val = f64::from_bits(vbits);
+        self.baseline_v = self.val;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn decode_value(&mut self, data: &[u8]) -> Result<(), TsdbChunkError> {
+        if !self.read_bit(data)? {
+            self.val = self.baseline_v;
+            return Ok(());
+        }
+        if !self.read_bit(data)? {
+            let Some(sz) = 64u8
+                .checked_sub(self.leading)
+                .and_then(|r| r.checked_sub(self.trailing))
+            else {
+                return Err(TsdbChunkError::InvalidChunk);
+            };
+            if sz == 0 {
+                return Err(TsdbChunkError::InvalidChunk);
+            }
+            let value_bits = self.read_bits(data, sz)?;
+            let vbits = self.baseline_v.to_bits() ^ (value_bits << self.trailing);
+            self.val = f64::from_bits(vbits);
+            self.baseline_v = self.val;
+            return Ok(());
+        }
+        if !self.read_bit(data)? {
+            return self.decode_new_leading_trailing(data);
+        }
+        self.val = chunkenc::stale_nan();
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn decode_value_known_non_zero(&mut self, data: &[u8]) -> Result<(), TsdbChunkError> {
+        if !self.read_bit(data)? {
+            let Some(sz) = 64u8
+                .checked_sub(self.leading)
+                .and_then(|r| r.checked_sub(self.trailing))
+            else {
+                return Err(TsdbChunkError::InvalidChunk);
+            };
+            if sz == 0 {
+                return Err(TsdbChunkError::InvalidChunk);
+            }
+            let value_bits = self.read_bits(data, sz)?;
+            let vbits = self.baseline_v.to_bits() ^ (value_bits << self.trailing);
+            self.val = f64::from_bits(vbits);
+            self.baseline_v = self.val;
+            return Ok(());
+        }
+        self.decode_new_leading_trailing(data)
+    }
+
+    #[inline]
+    fn decode_next(&mut self, data: &[u8]) -> Result<bool, TsdbChunkError> {
+        if self.num_read == self.num_total {
+            return Ok(false);
+        }
+        if self.num_read == 0 {
+            let t = self.read_varint(data)?;
+            let v_bits = self.read_bits(data, 64)?;
+            self.t = t;
+            self.val = f64::from_bits(v_bits);
+            if !chunkenc::is_stale_nan(self.val) {
+                self.baseline_v = self.val;
+            }
+            if self.first_st_known {
+                let st_diff = self.read_varint(data)?;
+                self.st = t.wrapping_sub(st_diff);
+            }
+            self.num_read += 1;
+            self.has_current = true;
+            return Ok(true);
+        }
+        if self.num_read == 1 {
+            let t_delta = self.read_uvarint(data)?;
+            let prev_t = self.t;
+            self.t_delta = t_delta;
+            self.t = self.t.wrapping_add(t_delta as i64);
+            self.decode_value(data)?;
+            if self.first_st_change_on == 1 {
+                let sdod = self.read_varbit_int(data)?;
+                self.st_diff = sdod;
+                self.st = prev_t.wrapping_sub(sdod);
+            }
+            self.num_read += 1;
+            self.has_current = true;
+            return Ok(true);
+        }
+
+        let prev_t = self.t;
+        let saved_num_read = self.num_read;
+        let ctrl = self.read_xor2_control(data)?;
+        match ctrl {
+            0 => {
+                self.t = self.t.wrapping_add(self.t_delta as i64);
+                self.val = self.baseline_v;
+            }
+            1 => {
+                self.t = self.t.wrapping_add(self.t_delta as i64);
+                self.decode_value_known_non_zero(data)?;
+            }
+            2 => {
+                self.read_dod(data, 13)?;
+                self.decode_value(data)?;
+            }
+            3 => {
+                self.read_dod(data, 20)?;
+                self.decode_value(data)?;
+            }
+            4 => {
+                self.read_dod(data, 64)?;
+                self.decode_value(data)?;
+            }
+            _ => {
+                self.t = self.t.wrapping_add(self.t_delta as i64);
+                self.val = chunkenc::stale_nan();
+            }
+        }
+        if self.first_st_change_on > 0 && saved_num_read >= u16::from(self.first_st_change_on) {
+            let sdod = self.read_varbit_int(data)?;
+            if saved_num_read == u16::from(self.first_st_change_on) {
+                self.st_diff = sdod;
+            } else {
+                self.st_diff = self.st_diff.wrapping_add(sdod);
+            }
+            self.st = prev_t.wrapping_sub(self.st_diff);
+        }
+        self.num_read += 1;
+        self.has_current = true;
+        Ok(true)
+    }
+
+    #[inline]
+    fn advance_one(&mut self, data: &[u8]) -> bool {
+        if self.err.is_some() || self.num_read == self.num_total {
+            return false;
+        }
+        match self.decode_next(data) {
+            Ok(v) => v,
+            Err(e) => {
+                self.err = Some(ChunkError::from(e));
+                false
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct StreamingXor2Iterator {
+    chunk: std::sync::Arc<chunkenc::EncodedChunk>,
+    st: Xor2State,
+}
+
+impl StreamingXor2Iterator {
+    pub fn new(chunk: std::sync::Arc<chunkenc::EncodedChunk>) -> Self {
+        let mut st = Xor2State::default();
+        st.rewind(chunk.as_bytes());
+        Self { chunk, st }
+    }
+}
+
+impl Iterator for StreamingXor2Iterator {
+    fn scan(&mut self) -> ValueType {
+        if self.st.advance_one(self.chunk.as_bytes()) {
+            ValueType::Float
+        } else {
+            ValueType::None
+        }
+    }
+
+    fn find_at_or_after(&mut self, time: i64) -> ValueType {
+        if self.st.err.is_some() {
+            return ValueType::None;
+        }
+        if self.st.has_current {
+            if self.st.t == time {
+                return ValueType::Float;
+            }
+            if self.st.t > time {
+                self.st.rewind(self.chunk.as_bytes());
+            }
+        }
+        let data = self.chunk.as_bytes();
+        while self.st.advance_one(data) {
+            if self.st.t >= time {
+                return ValueType::Float;
+            }
+        }
+        ValueType::None
+    }
+
+    fn fill_float_samples(&mut self, dst: &mut [(i64, f64)], stop_after_t: i64) -> usize {
+        if dst.is_empty() || self.st.err.is_some() {
+            return 0;
+        }
+        let data = self.chunk.as_bytes();
+        let mut n = 0;
+        while n < dst.len() && self.st.advance_one(data) {
+            dst[n] = (self.st.t, self.st.val);
+            n += 1;
+            if self.st.t >= stop_after_t {
+                break;
+            }
+        }
+        n
+    }
+
+    fn value(&self) -> SamplePair {
+        if !self.st.has_current {
+            return SamplePair {
+                timestamp: 0,
+                value: 0.0,
+            };
+        }
+        SamplePair {
+            timestamp: self.st.t,
+            value: self.st.val,
+        }
+    }
+
+    fn at_histogram(&mut self) -> (i64, Histogram) {
+        panic!("cannot call xorIterator.AtHistogram");
+    }
+
+    fn at_float_histogram(&mut self) -> (i64, FloatHistogram) {
+        panic!("no float histogram");
+    }
+
+    fn timestamp(&self) -> i64 {
+        if self.st.has_current { self.st.t } else { 0 }
+    }
+
+    fn at_st(&self) -> i64 {
+        if self.st.has_current { self.st.st } else { 0 }
+    }
+
+    fn batch(&mut self, size: usize, value_type: ValueType) -> Batch {
+        let mut batch = Batch {
+            value_type,
+            index: 0,
+            ..Default::default()
+        };
+        if size == 0 || value_type == ValueType::None || self.st.err.is_some() {
+            return batch;
+        }
+        assert!(
+            matches!(
+                value_type,
+                ValueType::Float | ValueType::Histogram | ValueType::FloatHistogram
+            ),
+            "invalid chunk encoding {value_type:?}"
+        );
+        if !self.st.has_current {
+            return batch;
+        }
+        assert!(
+            value_type == ValueType::Float,
+            "chunk encoding expected to be consistent in chunk start {:?} now {:?}",
+            value_type,
+            ValueType::Float
+        );
+        let data = self.chunk.as_bytes();
+        loop {
+            batch.timestamps[batch.length] = self.st.t;
+            batch.values[batch.length] = self.st.val;
+            batch.length += 1;
+            if batch.length >= size || !self.st.advance_one(data) {
+                break;
+            }
+        }
+        batch
+    }
+
+    fn err(&self) -> Option<ChunkError> {
+        self.st.err.clone()
+    }
+
+    fn reset_chunk(&mut self, chunk: &std::sync::Arc<chunkenc::EncodedChunk>) -> bool {
+        if !matches!(&**chunk, chunkenc::EncodedChunk::Xor2(_)) {
+            return false;
+        }
+        self.chunk = std::sync::Arc::clone(chunk);
+        self.st.rewind(self.chunk.as_bytes());
+        true
+    }
+}
+
+const HISTOGRAM_HEADER_SIZE: usize = 3;
+
+#[derive(Debug)]
+struct HistogramState {
+    cursor: BitCursor,
+    num_total: u16,
+    num_read: u16,
+    counter_reset_header: chunkenc::CounterResetHeader,
+    has_st: bool,
+    st_dec: chunkenc::st::StDecoder,
+    t: i64,
+    t_delta: i64,
+    cnt_delta: i64,
+    z_cnt_delta: i64,
+    leading: u8,
+    trailing: u8,
+    p_buckets_delta: Vec<i64>,
+    n_buckets_delta: Vec<i64>,
+    current: Histogram,
+    needs_reduce: bool,
+    reduced: Option<Histogram>,
+    has_current: bool,
+    err: Option<ChunkError>,
+}
+
+impl Default for HistogramState {
+    fn default() -> Self {
+        Self {
+            cursor: BitCursor::default(),
+            num_total: 0,
+            num_read: 0,
+            counter_reset_header: chunkenc::CounterResetHeader::UnknownCounterReset,
+            has_st: false,
+            st_dec: chunkenc::st::StDecoder::default(),
+            t: i64::MIN,
+            t_delta: 0,
+            cnt_delta: 0,
+            z_cnt_delta: 0,
+            leading: 0,
+            trailing: 0,
+            p_buckets_delta: Vec::new(),
+            n_buckets_delta: Vec::new(),
+            current: Histogram::default(),
+            needs_reduce: false,
+            reduced: None,
+            has_current: false,
+            err: None,
+        }
+    }
+}
+
+impl HistogramState {
+    fn rewind(&mut self, chunk: &chunkenc::EncodedChunk) {
+        let b = chunk.as_bytes();
+        self.cursor.reset();
+        self.num_read = 0;
+        self.t = i64::MIN;
+        self.t_delta = 0;
+        self.cnt_delta = 0;
+        self.z_cnt_delta = 0;
+        self.leading = 0;
+        self.trailing = 0;
+        self.p_buckets_delta.clear();
+        self.n_buckets_delta.clear();
+        self.current.schema = 0;
+        self.current.zero_threshold = 0.0;
+        self.current.zero_count = 0;
+        self.current.count = 0;
+        self.current.sum = 0.0;
+        self.current.counter_reset_hint = HistogramCounterResetHint::UnknownCounterReset;
+        self.current.positive_spans.clear();
+        self.current.negative_spans.clear();
+        self.current.positive_buckets.clear();
+        self.current.negative_buckets.clear();
+        self.current.custom_values.clear();
+        self.needs_reduce = false;
+        self.reduced = None;
+        self.has_current = false;
+        self.err = None;
+        self.has_st = matches!(chunk, chunkenc::EncodedChunk::HistogramSt(_));
+        if b.len() < HISTOGRAM_HEADER_SIZE {
+            self.num_total = 0;
+            self.counter_reset_header = chunkenc::CounterResetHeader::UnknownCounterReset;
+            self.st_dec = chunkenc::st::StDecoder::default();
+        } else if self.has_st {
+            self.num_total =
+                u16::from_be_bytes([b[0], b[1]]) & chunkenc::st::HISTOGRAM_ST_SAMPLE_COUNT_MASK;
+            self.counter_reset_header = chunkenc::CounterResetHeader::from_header_byte(b[0]);
+            let (first_st_known, first_st_change_on) = chunkenc::st::read_st_header(&b[2..]);
+            self.st_dec = chunkenc::st::StDecoder {
+                st: 0,
+                st_diff: 0,
+                first_st_change_on,
+                first_st_known,
+            };
+        } else {
+            self.num_total = u16::from_be_bytes([b[0], b[1]]);
+            self.counter_reset_header = chunkenc::CounterResetHeader::from_header_byte(b[2]);
+            self.st_dec = chunkenc::st::StDecoder::default();
+        }
+    }
+
+    fn materialize_reduced_if_needed(&mut self) {
+        if !self.needs_reduce || !self.has_current || chunkenc::is_stale_nan(self.current.sum) {
+            return;
+        }
+        let mut h = self.current.clone();
+        let _ = h.reduce_resolution(chunkenc::EXPONENTIAL_SCHEMA_MAX);
+        self.reduced = Some(h);
+    }
+
+    fn decode_next_br(&mut self, br: &mut chunkenc::bstream::BitReader<'_>) -> Result<bool, TsdbChunkError> {
+        if self.num_read == self.num_total {
+            return Ok(false);
+        }
+        let prev_t = self.t;
+        if self.num_read == 0 {
+            let layout = chunkenc::histogram_meta::read_histogram_chunk_layout(br)?;
+            if !chunkenc::histogram_model::is_known_schema(layout.schema) {
+                return Err(TsdbChunkError::UnknownSchema(layout.schema));
+            }
+            let (Some(num_p), Some(num_n)) = (
+                checked_count_spans(&layout.positive_spans),
+                checked_count_spans(&layout.negative_spans),
+            ) else {
+                return Err(TsdbChunkError::InvalidChunk);
+            };
+            let Some(total_buckets) = num_p.checked_add(num_n) else {
+                return Err(TsdbChunkError::InvalidChunk);
+            };
+            if total_buckets > br.remaining_bits() || total_buckets > 1_000_000 {
+                return Err(TsdbChunkError::InvalidChunk);
+            }
+
+            self.current.schema = layout.schema;
+            self.current.zero_threshold = layout.zero_threshold;
+            self.current.positive_spans = layout.positive_spans;
+            self.current.negative_spans = layout.negative_spans;
+            self.current.custom_values = layout.custom_values;
+            self.needs_reduce = layout.schema > chunkenc::EXPONENTIAL_SCHEMA_MAX
+                && layout.schema <= chunkenc::EXPONENTIAL_SCHEMA_MAX_RESERVED;
+
+            self.current.positive_buckets.clear();
+            self.current.positive_buckets.resize(num_p, 0);
+            self.p_buckets_delta.clear();
+            self.p_buckets_delta.resize(num_p, 0);
+            self.current.negative_buckets.clear();
+            self.current.negative_buckets.resize(num_n, 0);
+            self.n_buckets_delta.clear();
+            self.n_buckets_delta.resize(num_n, 0);
+
+            self.t = chunkenc::varbit::read_varbit_int(br)?;
+            self.current.count = chunkenc::varbit::read_varbit_uint(br)?;
+            self.current.zero_count = chunkenc::varbit::read_varbit_uint(br)?;
+            self.current.sum = f64::from_bits(br.read_bits(64)?);
+
+            for slot in &mut self.current.positive_buckets {
+                *slot = chunkenc::varbit::read_varbit_int(br)?;
+            }
+            for slot in &mut self.current.negative_buckets {
+                *slot = chunkenc::varbit::read_varbit_int(br)?;
+            }
+            if self.needs_reduce {
+                validate_spans_for_reduce(
+                    &self.current.positive_spans,
+                    self.current.positive_buckets.len(),
+                )?;
+                validate_spans_for_reduce(
+                    &self.current.negative_spans,
+                    self.current.negative_buckets.len(),
+                )?;
+            }
+
+            self.num_read += 1;
+            self.current.counter_reset_hint =
+                counter_reset_hint_from_header(self.counter_reset_header, self.num_read);
+            if self.has_st {
+                self.st_dec.decode(br, self.num_read, self.t, prev_t)?;
+            }
+            self.has_current = true;
+            return Ok(true);
+        }
+
+        let t_dod = chunkenc::varbit::read_varbit_int(br)?;
+        self.t_delta = self.t_delta.wrapping_add(t_dod);
+        self.t = self.t.wrapping_add(self.t_delta);
+
+        let cnt_dod = chunkenc::varbit::read_varbit_int(br)?;
+        self.cnt_delta = self.cnt_delta.wrapping_add(cnt_dod);
+        self.current.count = (self.current.count as i64).wrapping_add(self.cnt_delta) as u64;
+
+        let z_cnt_dod = chunkenc::varbit::read_varbit_int(br)?;
+        self.z_cnt_delta = self.z_cnt_delta.wrapping_add(z_cnt_dod);
+        self.current.zero_count =
+            (self.current.zero_count as i64).wrapping_add(self.z_cnt_delta) as u64;
+
+        xor_read_bits(br, &mut self.current.sum, &mut self.leading, &mut self.trailing)?;
+
+        if !chunkenc::is_stale_nan(self.current.sum) {
+            for i in 0..self.current.positive_buckets.len() {
+                let dod = chunkenc::varbit::read_varbit_int(br)?;
+                self.p_buckets_delta[i] = self.p_buckets_delta[i].wrapping_add(dod);
+                self.current.positive_buckets[i] =
+                    self.current.positive_buckets[i].wrapping_add(self.p_buckets_delta[i]);
+            }
+            for i in 0..self.current.negative_buckets.len() {
+                let dod = chunkenc::varbit::read_varbit_int(br)?;
+                self.n_buckets_delta[i] = self.n_buckets_delta[i].wrapping_add(dod);
+                self.current.negative_buckets[i] =
+                    self.current.negative_buckets[i].wrapping_add(self.n_buckets_delta[i]);
+            }
+        }
+
+        self.num_read += 1;
+        self.current.counter_reset_hint =
+            counter_reset_hint_from_header(self.counter_reset_header, self.num_read);
+        if self.has_st {
+            self.st_dec.decode(br, self.num_read, self.t, prev_t)?;
+        }
+        self.has_current = true;
+        Ok(true)
+    }
+
+    fn advance_one(&mut self, payload: &[u8]) -> bool {
+        if self.err.is_some() || self.num_read == self.num_total {
+            return false;
+        }
+        let mut br = match self.cursor.reader(payload) {
+            Ok(br) => br,
+            Err(e) => {
+                self.err = Some(ChunkError::from(e));
+                return false;
+            }
+        };
+        let res = self.decode_next_br(&mut br);
+        self.cursor.save(&br);
+        match res {
+            Ok(true) => {
+                self.materialize_reduced_if_needed();
+                true
+            }
+            Ok(false) => false,
+            Err(e) => {
+                self.err = Some(ChunkError::from(e));
+                false
+            }
+        }
+    }
+
+    fn at_histogram_ref(&self) -> Option<(i64, &Histogram)> {
+        if !self.has_current {
+            return None;
+        }
+        if chunkenc::is_stale_nan(self.current.sum) {
+            return Some((self.t, stale_histogram_ref()));
+        }
+        if self.needs_reduce {
+            return self.reduced.as_ref().map(|h| (self.t, h));
+        }
+        Some((self.t, &self.current))
+    }
+}
+
+#[derive(Debug)]
+pub struct StreamingHistogramIterator {
+    chunk: std::sync::Arc<chunkenc::EncodedChunk>,
+    st: HistogramState,
+}
+
+impl StreamingHistogramIterator {
+    pub fn new(chunk: std::sync::Arc<chunkenc::EncodedChunk>) -> Self {
+        let mut st = HistogramState::default();
+        st.rewind(&chunk);
+        Self { chunk, st }
+    }
+}
+
+impl Iterator for StreamingHistogramIterator {
+    fn scan(&mut self) -> ValueType {
+        let payload = self.chunk.as_bytes().get(HISTOGRAM_HEADER_SIZE..).unwrap_or(&[]);
+        if self.st.advance_one(payload) {
+            ValueType::Histogram
+        } else {
+            ValueType::None
+        }
+    }
+
+    fn find_at_or_after(&mut self, time: i64) -> ValueType {
+        if self.st.err.is_some() {
+            return ValueType::None;
+        }
+        if self.st.has_current {
+            if self.st.t == time {
+                return ValueType::Histogram;
+            }
+            if self.st.t > time {
+                self.st.rewind(&self.chunk);
+            }
+        }
+        if self.st.num_read == self.st.num_total {
+            return ValueType::None;
+        }
+        let payload = self.chunk.as_bytes().get(HISTOGRAM_HEADER_SIZE..).unwrap_or(&[]);
+        let mut br = match self.st.cursor.reader(payload) {
+            Ok(br) => br,
+            Err(e) => {
+                self.st.err = Some(ChunkError::from(e));
+                return ValueType::None;
+            }
+        };
+        let mut found = false;
+        loop {
+            match self.st.decode_next_br(&mut br) {
+                Ok(true) => {
+                    if self.st.t >= time {
+                        found = true;
+                        break;
+                    }
+                }
+                Ok(false) => break,
+                Err(e) => {
+                    self.st.err = Some(ChunkError::from(e));
+                    break;
+                }
+            }
+        }
+        self.st.cursor.save(&br);
+        if found {
+            self.st.materialize_reduced_if_needed();
+            ValueType::Histogram
+        } else {
+            ValueType::None
+        }
+    }
+
+    fn value(&self) -> SamplePair {
+        if !self.st.has_current {
+            return SamplePair {
+                timestamp: 0,
+                value: 0.0,
+            };
+        }
+        panic!("no float value");
+    }
+
+    fn at_histogram(&mut self) -> (i64, Histogram) {
+        let Some((t, h)) = self.st.at_histogram_ref() else {
+            panic!("cannot call xorIterator.AtHistogram");
+        };
+        (t, h.clone())
+    }
+
+    fn at_float_histogram(&mut self) -> (i64, FloatHistogram) {
+        let Some((t, h)) = self.st.at_histogram_ref() else {
+            panic!("no float histogram");
+        };
+        if chunkenc::is_stale_nan(h.sum) {
+            (
+                t,
+                FloatHistogram {
+                    sum: chunkenc::stale_nan(),
+                    ..Default::default()
+                },
+            )
+        } else {
+            (t, h.to_float())
+        }
+    }
+
+    fn at_histogram_ref(&self) -> Option<(i64, &Histogram)> {
+        self.st.at_histogram_ref()
+    }
+
+    fn timestamp(&self) -> i64 {
+        if self.st.has_current { self.st.t } else { 0 }
+    }
+
+    fn at_st(&self) -> i64 {
+        if self.st.has_current && self.st.has_st {
+            self.st.st_dec.st
+        } else {
+            0
+        }
+    }
+
+    fn batch(&mut self, size: usize, value_type: ValueType) -> Batch {
+        let mut batch = Batch {
+            value_type,
+            index: 0,
+            ..Default::default()
+        };
+        if size == 0 || value_type == ValueType::None || self.st.err.is_some() {
+            return batch;
+        }
+        assert!(
+            matches!(
+                value_type,
+                ValueType::Float | ValueType::Histogram | ValueType::FloatHistogram
+            ),
+            "invalid chunk encoding {value_type:?}"
+        );
+        if !self.st.has_current {
+            return batch;
+        }
+        assert!(
+            value_type == ValueType::Histogram,
+            "chunk encoding expected to be consistent in chunk start {:?} now {:?}",
+            value_type,
+            ValueType::Histogram
+        );
+        let payload = self.chunk.as_bytes().get(HISTOGRAM_HEADER_SIZE..).unwrap_or(&[]);
+        let mut br = match self.st.cursor.reader(payload) {
+            Ok(br) => br,
+            Err(e) => {
+                self.st.err = Some(ChunkError::from(e));
+                return batch;
+            }
+        };
+        loop {
+            self.st.materialize_reduced_if_needed();
+            if let Some((t, h)) = self.st.at_histogram_ref() {
+                batch.timestamps[batch.length] = t;
+                batch.histogram_values.push(h.clone());
+                batch.length += 1;
+            }
+            if batch.length >= size {
+                break;
+            }
+            match self.st.decode_next_br(&mut br) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    self.st.err = Some(ChunkError::from(e));
+                    break;
+                }
+            }
+        }
+        self.st.cursor.save(&br);
+        batch
+    }
+
+    fn err(&self) -> Option<ChunkError> {
+        self.st.err.clone()
+    }
+
+    fn reset_chunk(&mut self, chunk: &std::sync::Arc<chunkenc::EncodedChunk>) -> bool {
+        if !matches!(
+            &**chunk,
+            chunkenc::EncodedChunk::Histogram(_) | chunkenc::EncodedChunk::HistogramSt(_)
+        ) {
+            return false;
+        }
+        self.chunk = std::sync::Arc::clone(chunk);
+        self.st.rewind(&self.chunk);
+        true
+    }
+}
+
+#[derive(Debug)]
+struct FloatHistogramState {
+    cursor: BitCursor,
+    num_total: u16,
+    num_read: u16,
+    counter_reset_header: chunkenc::CounterResetHeader,
+    has_st: bool,
+    st_dec: chunkenc::st::StDecoder,
+    t: i64,
+    t_delta: i64,
+    sum_leading: u8,
+    sum_trailing: u8,
+    cnt_leading: u8,
+    cnt_trailing: u8,
+    z_cnt_leading: u8,
+    z_cnt_trailing: u8,
+    p_buckets_leading: Vec<u8>,
+    p_buckets_trailing: Vec<u8>,
+    n_buckets_leading: Vec<u8>,
+    n_buckets_trailing: Vec<u8>,
+    current: FloatHistogram,
+    needs_reduce: bool,
+    reduced: Option<FloatHistogram>,
+    has_current: bool,
+    err: Option<ChunkError>,
+}
+
+impl Default for FloatHistogramState {
+    fn default() -> Self {
+        Self {
+            cursor: BitCursor::default(),
+            num_total: 0,
+            num_read: 0,
+            counter_reset_header: chunkenc::CounterResetHeader::UnknownCounterReset,
+            has_st: false,
+            st_dec: chunkenc::st::StDecoder::default(),
+            t: i64::MIN,
+            t_delta: 0,
+            sum_leading: 0,
+            sum_trailing: 0,
+            cnt_leading: 0,
+            cnt_trailing: 0,
+            z_cnt_leading: 0,
+            z_cnt_trailing: 0,
+            p_buckets_leading: Vec::new(),
+            p_buckets_trailing: Vec::new(),
+            n_buckets_leading: Vec::new(),
+            n_buckets_trailing: Vec::new(),
+            current: FloatHistogram::default(),
+            needs_reduce: false,
+            reduced: None,
+            has_current: false,
+            err: None,
+        }
+    }
+}
+
+impl FloatHistogramState {
+    fn rewind(&mut self, chunk: &chunkenc::EncodedChunk) {
+        let b = chunk.as_bytes();
+        self.cursor.reset();
+        self.num_read = 0;
+        self.t = i64::MIN;
+        self.t_delta = 0;
+        self.sum_leading = 0;
+        self.sum_trailing = 0;
+        self.cnt_leading = 0;
+        self.cnt_trailing = 0;
+        self.z_cnt_leading = 0;
+        self.z_cnt_trailing = 0;
+        self.p_buckets_leading.clear();
+        self.p_buckets_trailing.clear();
+        self.n_buckets_leading.clear();
+        self.n_buckets_trailing.clear();
+        self.current.schema = 0;
+        self.current.zero_threshold = 0.0;
+        self.current.zero_count = 0.0;
+        self.current.count = 0.0;
+        self.current.sum = 0.0;
+        self.current.counter_reset_hint = HistogramCounterResetHint::UnknownCounterReset;
+        self.current.positive_spans.clear();
+        self.current.negative_spans.clear();
+        self.current.positive_buckets.clear();
+        self.current.negative_buckets.clear();
+        self.current.custom_values.clear();
+        self.needs_reduce = false;
+        self.reduced = None;
+        self.has_current = false;
+        self.err = None;
+        self.has_st = matches!(chunk, chunkenc::EncodedChunk::FloatHistogramSt(_));
+        if b.len() < HISTOGRAM_HEADER_SIZE {
+            self.num_total = 0;
+            self.counter_reset_header = chunkenc::CounterResetHeader::UnknownCounterReset;
+            self.st_dec = chunkenc::st::StDecoder::default();
+        } else if self.has_st {
+            self.num_total =
+                u16::from_be_bytes([b[0], b[1]]) & chunkenc::st::HISTOGRAM_ST_SAMPLE_COUNT_MASK;
+            self.counter_reset_header = chunkenc::CounterResetHeader::from_header_byte(b[0]);
+            let (first_st_known, first_st_change_on) = chunkenc::st::read_st_header(&b[2..]);
+            self.st_dec = chunkenc::st::StDecoder {
+                st: 0,
+                st_diff: 0,
+                first_st_change_on,
+                first_st_known,
+            };
+        } else {
+            self.num_total = u16::from_be_bytes([b[0], b[1]]);
+            self.counter_reset_header = chunkenc::CounterResetHeader::from_header_byte(b[2]);
+            self.st_dec = chunkenc::st::StDecoder::default();
+        }
+    }
+
+    fn materialize_reduced_if_needed(&mut self) {
+        if !self.needs_reduce || !self.has_current || chunkenc::is_stale_nan(self.current.sum) {
+            return;
+        }
+        let mut h = self.current.clone();
+        let _ = h.reduce_resolution(chunkenc::EXPONENTIAL_SCHEMA_MAX);
+        self.reduced = Some(h);
+    }
+
+    fn decode_next_br(&mut self, br: &mut chunkenc::bstream::BitReader<'_>) -> Result<bool, TsdbChunkError> {
+        if self.num_read == self.num_total {
+            return Ok(false);
+        }
+        let prev_t = self.t;
+        if self.num_read == 0 {
+            let layout = chunkenc::histogram_meta::read_histogram_chunk_layout(br)?;
+            if !chunkenc::histogram_model::is_known_schema(layout.schema) {
+                return Err(TsdbChunkError::UnknownSchema(layout.schema));
+            }
+            let (Some(num_p), Some(num_n)) = (
+                checked_count_spans(&layout.positive_spans),
+                checked_count_spans(&layout.negative_spans),
+            ) else {
+                return Err(TsdbChunkError::InvalidChunk);
+            };
+            let Some(total_buckets) = num_p.checked_add(num_n) else {
+                return Err(TsdbChunkError::InvalidChunk);
+            };
+            if total_buckets > br.remaining_bits() / 64 || total_buckets > 1_000_000 {
+                return Err(TsdbChunkError::InvalidChunk);
+            }
+
+            self.current.schema = layout.schema;
+            self.current.zero_threshold = layout.zero_threshold;
+            self.current.positive_spans = layout.positive_spans;
+            self.current.negative_spans = layout.negative_spans;
+            self.current.custom_values = layout.custom_values;
+            self.needs_reduce = layout.schema > chunkenc::EXPONENTIAL_SCHEMA_MAX
+                && layout.schema <= chunkenc::EXPONENTIAL_SCHEMA_MAX_RESERVED;
+
+            self.current.positive_buckets.clear();
+            self.current.positive_buckets.resize(num_p, 0.0);
+            self.p_buckets_leading.clear();
+            self.p_buckets_leading.resize(num_p, 0);
+            self.p_buckets_trailing.clear();
+            self.p_buckets_trailing.resize(num_p, 0);
+            self.current.negative_buckets.clear();
+            self.current.negative_buckets.resize(num_n, 0.0);
+            self.n_buckets_leading.clear();
+            self.n_buckets_leading.resize(num_n, 0);
+            self.n_buckets_trailing.clear();
+            self.n_buckets_trailing.resize(num_n, 0);
+
+            self.t = chunkenc::varbit::read_varbit_int(br)?;
+            self.current.count = f64::from_bits(br.read_bits(64)?);
+            self.current.zero_count = f64::from_bits(br.read_bits(64)?);
+            self.current.sum = f64::from_bits(br.read_bits(64)?);
+
+            for slot in &mut self.current.positive_buckets {
+                *slot = f64::from_bits(br.read_bits(64)?);
+            }
+            for slot in &mut self.current.negative_buckets {
+                *slot = f64::from_bits(br.read_bits(64)?);
+            }
+            if self.needs_reduce {
+                validate_spans_for_reduce(
+                    &self.current.positive_spans,
+                    self.current.positive_buckets.len(),
+                )?;
+                validate_spans_for_reduce(
+                    &self.current.negative_spans,
+                    self.current.negative_buckets.len(),
+                )?;
+            }
+
+            self.num_read += 1;
+            self.current.counter_reset_hint =
+                counter_reset_hint_from_header(self.counter_reset_header, self.num_read);
+            if self.has_st {
+                self.st_dec.decode(br, self.num_read, self.t, prev_t)?;
+            }
+            self.has_current = true;
+            return Ok(true);
+        }
+
+        let t_dod = chunkenc::varbit::read_varbit_int(br)?;
+        self.t_delta = self.t_delta.wrapping_add(t_dod);
+        self.t = self.t.wrapping_add(self.t_delta);
+
+        xor_read_bits(
+            br,
+            &mut self.current.count,
+            &mut self.cnt_leading,
+            &mut self.cnt_trailing,
+        )?;
+        xor_read_bits(
+            br,
+            &mut self.current.zero_count,
+            &mut self.z_cnt_leading,
+            &mut self.z_cnt_trailing,
+        )?;
+        xor_read_bits(
+            br,
+            &mut self.current.sum,
+            &mut self.sum_leading,
+            &mut self.sum_trailing,
+        )?;
+
+        if !chunkenc::is_stale_nan(self.current.sum) {
+            for i in 0..self.current.positive_buckets.len() {
+                xor_read_bits(
+                    br,
+                    &mut self.current.positive_buckets[i],
+                    &mut self.p_buckets_leading[i],
+                    &mut self.p_buckets_trailing[i],
+                )?;
+            }
+            for i in 0..self.current.negative_buckets.len() {
+                xor_read_bits(
+                    br,
+                    &mut self.current.negative_buckets[i],
+                    &mut self.n_buckets_leading[i],
+                    &mut self.n_buckets_trailing[i],
+                )?;
+            }
+        }
+
+        self.num_read += 1;
+        self.current.counter_reset_hint =
+            counter_reset_hint_from_header(self.counter_reset_header, self.num_read);
+        if self.has_st {
+            self.st_dec.decode(br, self.num_read, self.t, prev_t)?;
+        }
+        self.has_current = true;
+        Ok(true)
+    }
+
+    fn advance_one(&mut self, payload: &[u8]) -> bool {
+        if self.err.is_some() || self.num_read == self.num_total {
+            return false;
+        }
+        let mut br = match self.cursor.reader(payload) {
+            Ok(br) => br,
+            Err(e) => {
+                self.err = Some(ChunkError::from(e));
+                return false;
+            }
+        };
+        let res = self.decode_next_br(&mut br);
+        self.cursor.save(&br);
+        match res {
+            Ok(true) => {
+                self.materialize_reduced_if_needed();
+                true
+            }
+            Ok(false) => false,
+            Err(e) => {
+                self.err = Some(ChunkError::from(e));
+                false
+            }
+        }
+    }
+
+    fn at_float_histogram_ref(&self) -> Option<(i64, &FloatHistogram)> {
+        if !self.has_current {
+            return None;
+        }
+        if chunkenc::is_stale_nan(self.current.sum) {
+            return Some((self.t, stale_float_histogram_ref()));
+        }
+        if self.needs_reduce {
+            return self.reduced.as_ref().map(|h| (self.t, h));
+        }
+        Some((self.t, &self.current))
+    }
+}
+
+#[derive(Debug)]
+pub struct StreamingFloatHistogramIterator {
+    chunk: std::sync::Arc<chunkenc::EncodedChunk>,
+    st: FloatHistogramState,
+}
+
+impl StreamingFloatHistogramIterator {
+    pub fn new(chunk: std::sync::Arc<chunkenc::EncodedChunk>) -> Self {
+        let mut st = FloatHistogramState::default();
+        st.rewind(&chunk);
+        Self { chunk, st }
+    }
+}
+
+impl Iterator for StreamingFloatHistogramIterator {
+    fn scan(&mut self) -> ValueType {
+        let payload = self.chunk.as_bytes().get(HISTOGRAM_HEADER_SIZE..).unwrap_or(&[]);
+        if self.st.advance_one(payload) {
+            ValueType::FloatHistogram
+        } else {
+            ValueType::None
+        }
+    }
+
+    fn find_at_or_after(&mut self, time: i64) -> ValueType {
+        if self.st.err.is_some() {
+            return ValueType::None;
+        }
+        if self.st.has_current {
+            if self.st.t == time {
+                return ValueType::FloatHistogram;
+            }
+            if self.st.t > time {
+                self.st.rewind(&self.chunk);
+            }
+        }
+        if self.st.num_read == self.st.num_total {
+            return ValueType::None;
+        }
+        let payload = self.chunk.as_bytes().get(HISTOGRAM_HEADER_SIZE..).unwrap_or(&[]);
+        let mut br = match self.st.cursor.reader(payload) {
+            Ok(br) => br,
+            Err(e) => {
+                self.st.err = Some(ChunkError::from(e));
+                return ValueType::None;
+            }
+        };
+        let mut found = false;
+        loop {
+            match self.st.decode_next_br(&mut br) {
+                Ok(true) => {
+                    if self.st.t >= time {
+                        found = true;
+                        break;
+                    }
+                }
+                Ok(false) => break,
+                Err(e) => {
+                    self.st.err = Some(ChunkError::from(e));
+                    break;
+                }
+            }
+        }
+        self.st.cursor.save(&br);
+        if found {
+            self.st.materialize_reduced_if_needed();
+            ValueType::FloatHistogram
+        } else {
+            ValueType::None
+        }
+    }
+
+    fn value(&self) -> SamplePair {
+        if !self.st.has_current {
+            return SamplePair {
+                timestamp: 0,
+                value: 0.0,
+            };
+        }
+        panic!("no float value");
+    }
+
+    fn at_histogram(&mut self) -> (i64, Histogram) {
+        panic!("cannot call xorIterator.AtHistogram");
+    }
+
+    fn at_float_histogram(&mut self) -> (i64, FloatHistogram) {
+        let Some((t, h)) = self.st.at_float_histogram_ref() else {
+            panic!("no float histogram");
+        };
+        (t, h.clone())
+    }
+
+    fn at_float_histogram_ref(&self) -> Option<(i64, &FloatHistogram)> {
+        self.st.at_float_histogram_ref()
+    }
+
+    fn timestamp(&self) -> i64 {
+        if self.st.has_current { self.st.t } else { 0 }
+    }
+
+    fn at_st(&self) -> i64 {
+        if self.st.has_current && self.st.has_st {
+            self.st.st_dec.st
+        } else {
+            0
+        }
+    }
+
+    fn batch(&mut self, size: usize, value_type: ValueType) -> Batch {
+        let mut batch = Batch {
+            value_type,
+            index: 0,
+            ..Default::default()
+        };
+        if size == 0 || value_type == ValueType::None || self.st.err.is_some() {
+            return batch;
+        }
+        assert!(
+            matches!(
+                value_type,
+                ValueType::Float | ValueType::Histogram | ValueType::FloatHistogram
+            ),
+            "invalid chunk encoding {value_type:?}"
+        );
+        if !self.st.has_current {
+            return batch;
+        }
+        assert!(
+            value_type == ValueType::FloatHistogram,
+            "chunk encoding expected to be consistent in chunk start {:?} now {:?}",
+            value_type,
+            ValueType::FloatHistogram
+        );
+        let payload = self.chunk.as_bytes().get(HISTOGRAM_HEADER_SIZE..).unwrap_or(&[]);
+        let mut br = match self.st.cursor.reader(payload) {
+            Ok(br) => br,
+            Err(e) => {
+                self.st.err = Some(ChunkError::from(e));
+                return batch;
+            }
+        };
+        loop {
+            self.st.materialize_reduced_if_needed();
+            if let Some((t, h)) = self.st.at_float_histogram_ref() {
+                batch.timestamps[batch.length] = t;
+                batch.float_histogram_values.push(h.clone());
+                batch.length += 1;
+            }
+            if batch.length >= size {
+                break;
+            }
+            match self.st.decode_next_br(&mut br) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    self.st.err = Some(ChunkError::from(e));
+                    break;
+                }
+            }
+        }
+        self.st.cursor.save(&br);
+        batch
+    }
+
+    fn err(&self) -> Option<ChunkError> {
+        self.st.err.clone()
+    }
+
+    fn reset_chunk(&mut self, chunk: &std::sync::Arc<chunkenc::EncodedChunk>) -> bool {
+        if !matches!(
+            &**chunk,
+            chunkenc::EncodedChunk::FloatHistogram(_) | chunkenc::EncodedChunk::FloatHistogramSt(_)
+        ) {
+            return false;
+        }
+        self.chunk = std::sync::Arc::clone(chunk);
+        self.st.rewind(&self.chunk);
+        true
+    }
+}
+
+pub(crate) fn new_streaming_iterator(
+    chunk: std::sync::Arc<chunkenc::EncodedChunk>,
+    reuse: Option<Box<dyn Iterator>>,
+) -> Box<dyn Iterator> {
+    if let Some(mut it) = reuse {
+        if it.reset_chunk(&chunk) {
+            return it;
+        }
+    }
+    match &*chunk {
+        chunkenc::EncodedChunk::Xor(_) => Box::new(StreamingXorIterator::new(chunk)),
+        chunkenc::EncodedChunk::Xor2(_) => Box::new(StreamingXor2Iterator::new(chunk)),
+        chunkenc::EncodedChunk::Histogram(_) | chunkenc::EncodedChunk::HistogramSt(_) => {
+            Box::new(StreamingHistogramIterator::new(chunk))
+        }
+        chunkenc::EncodedChunk::FloatHistogram(_) | chunkenc::EncodedChunk::FloatHistogramSt(_) => {
+            Box::new(StreamingFloatHistogramIterator::new(chunk))
+        }
+    }
 }
 
 /// Error iterator matching Go `chunk.ErrorIterator`.
@@ -1234,6 +2806,7 @@ pub(crate) fn decoded_iterator(chunk: &chunkenc::EncodedChunk) -> Box<dyn Iterat
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn new_decoded_iterator(chunk: &chunkenc::EncodedChunk) -> Box<dyn Iterator> {
     decoded_iterator(chunk)
 }
@@ -1518,5 +3091,574 @@ mod streaming_xor_tests {
             new_from_encoding_id_and_bytes(99, &[]).unwrap_err().to_string(),
             "unknown chunk encoding: 99"
         );
+    }
+
+    fn build_xor2(samples: &[(i64, i64, f64)]) -> Arc<chunkenc::EncodedChunk> {
+        let mut c = chunkenc::Xor2Chunk::new();
+        {
+            let mut app = c.appender().unwrap();
+            for &(st, t, v) in samples {
+                app.append(st, t, v).unwrap();
+            }
+        }
+        Arc::new(chunkenc::EncodedChunk::Xor2(c))
+    }
+
+    fn sample_int_hist(i: i64, schema: i32, stale: bool) -> Histogram {
+        if stale {
+            return Histogram {
+                schema,
+                sum: chunkenc::stale_nan(),
+                ..Default::default()
+            };
+        }
+        if schema == chunkenc::CUSTOM_BUCKETS_SCHEMA {
+            return Histogram {
+                schema,
+                count: (i as u64 + 1) * 5,
+                sum: (i as f64 + 1.0) * 12.5,
+                positive_spans: vec![chunkenc::HistogramSpan { offset: 0, length: 3 }],
+                positive_buckets: vec![i + 1, 2, 1],
+                custom_values: vec![0.1, 0.5, 1.0],
+                ..Default::default()
+            };
+        }
+        Histogram {
+            schema,
+            zero_threshold: 0.001,
+            zero_count: (i as u64 + 1) * 2,
+            count: (i as u64 + 1) * 10,
+            sum: (i as f64 + 1.0) * 42.25,
+            positive_spans: vec![chunkenc::HistogramSpan { offset: 0, length: 3 }],
+            positive_buckets: vec![i + 2, 1, 3],
+            negative_spans: vec![chunkenc::HistogramSpan { offset: 0, length: 2 }],
+            negative_buckets: vec![i + 1, 0],
+            ..Default::default()
+        }
+    }
+
+    fn sample_float_hist(i: i64, schema: i32, stale: bool) -> FloatHistogram {
+        if stale {
+            return FloatHistogram {
+                schema,
+                sum: chunkenc::stale_nan(),
+                ..Default::default()
+            };
+        }
+        if schema == chunkenc::CUSTOM_BUCKETS_SCHEMA {
+            return FloatHistogram {
+                schema,
+                count: (i as f64 + 1.0) * 5.5,
+                sum: (i as f64 + 1.0) * 12.75,
+                positive_spans: vec![chunkenc::HistogramSpan { offset: 0, length: 3 }],
+                positive_buckets: vec![(i as f64) + 1.5, 2.25, 1.75],
+                custom_values: vec![0.1, 0.5, 1.0],
+                ..Default::default()
+            };
+        }
+        FloatHistogram {
+            schema,
+            zero_threshold: 0.001,
+            zero_count: (i as f64 + 1.0) * 2.5,
+            count: (i as f64 + 1.0) * 10.5,
+            sum: (i as f64 + 1.0) * 42.125,
+            positive_spans: vec![chunkenc::HistogramSpan { offset: 0, length: 3 }],
+            positive_buckets: vec![(i as f64) + 2.5, 1.25, 3.0],
+            negative_spans: vec![chunkenc::HistogramSpan { offset: 0, length: 2 }],
+            negative_buckets: vec![(i as f64) + 1.0, 0.5],
+            ..Default::default()
+        }
+    }
+
+    fn build_hist_chunk(
+        samples: &[(i64, Histogram)],
+        cr: chunkenc::CounterResetHeader,
+    ) -> Arc<chunkenc::EncodedChunk> {
+        let mut c = chunkenc::HistogramChunk::new();
+        {
+            let mut app = c.appender().unwrap();
+            for (t, h) in samples {
+                app.append_histogram(None, 0, *t, h, true).unwrap();
+            }
+            app.set_counter_reset_header(cr);
+        }
+        Arc::new(chunkenc::EncodedChunk::Histogram(c))
+    }
+
+    fn build_hist_st_chunk(
+        samples: &[(i64, i64, Histogram)],
+        cr: chunkenc::CounterResetHeader,
+    ) -> Arc<chunkenc::EncodedChunk> {
+        let mut c = chunkenc::HistogramStChunk::new();
+        {
+            let mut app = c.appender().unwrap();
+            for (st, t, h) in samples {
+                app.append_histogram(None, *st, *t, h, true).unwrap();
+            }
+            app.set_counter_reset_header(cr);
+        }
+        Arc::new(chunkenc::EncodedChunk::HistogramSt(c))
+    }
+
+    fn build_fhist_chunk(
+        samples: &[(i64, FloatHistogram)],
+        cr: chunkenc::CounterResetHeader,
+    ) -> Arc<chunkenc::EncodedChunk> {
+        let mut c = chunkenc::FloatHistogramChunk::new();
+        {
+            let mut app = c.appender().unwrap();
+            for (t, h) in samples {
+                app.append_float_histogram(None, 0, *t, h, true).unwrap();
+            }
+            app.set_counter_reset_header(cr);
+        }
+        Arc::new(chunkenc::EncodedChunk::FloatHistogram(c))
+    }
+
+    fn build_fhist_st_chunk(
+        samples: &[(i64, i64, FloatHistogram)],
+        cr: chunkenc::CounterResetHeader,
+    ) -> Arc<chunkenc::EncodedChunk> {
+        let mut c = chunkenc::FloatHistogramStChunk::new();
+        {
+            let mut app = c.appender().unwrap();
+            for (st, t, h) in samples {
+                app.append_float_histogram(None, *st, *t, h, true).unwrap();
+            }
+            app.set_counter_reset_header(cr);
+        }
+        Arc::new(chunkenc::EncodedChunk::FloatHistogramSt(c))
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct HistBits {
+        hint: i32,
+        schema: i32,
+        zt: u64,
+        zc: u64,
+        cnt: u64,
+        sum: u64,
+        ps: Vec<(i32, u32)>,
+        ns: Vec<(i32, u32)>,
+        pb: Vec<i64>,
+        nb: Vec<i64>,
+        cv: Vec<u64>,
+    }
+
+    fn hist_bits(h: &Histogram) -> HistBits {
+        HistBits {
+            hint: h.counter_reset_hint as i32,
+            schema: h.schema,
+            zt: h.zero_threshold.to_bits(),
+            zc: h.zero_count,
+            cnt: h.count,
+            sum: h.sum.to_bits(),
+            ps: h.positive_spans.iter().map(|s| (s.offset, s.length)).collect(),
+            ns: h.negative_spans.iter().map(|s| (s.offset, s.length)).collect(),
+            pb: h.positive_buckets.clone(),
+            nb: h.negative_buckets.clone(),
+            cv: h.custom_values.iter().map(|v| v.to_bits()).collect(),
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct FHistBits {
+        hint: i32,
+        schema: i32,
+        zt: u64,
+        zc: u64,
+        cnt: u64,
+        sum: u64,
+        ps: Vec<(i32, u32)>,
+        ns: Vec<(i32, u32)>,
+        pb: Vec<u64>,
+        nb: Vec<u64>,
+        cv: Vec<u64>,
+    }
+
+    fn fhist_bits(h: &FloatHistogram) -> FHistBits {
+        FHistBits {
+            hint: h.counter_reset_hint as i32,
+            schema: h.schema,
+            zt: h.zero_threshold.to_bits(),
+            zc: h.zero_count.to_bits(),
+            cnt: h.count.to_bits(),
+            sum: h.sum.to_bits(),
+            ps: h.positive_spans.iter().map(|s| (s.offset, s.length)).collect(),
+            ns: h.negative_spans.iter().map(|s| (s.offset, s.length)).collect(),
+            pb: h.positive_buckets.iter().map(|v| v.to_bits()).collect(),
+            nb: h.negative_buckets.iter().map(|v| v.to_bits()).collect(),
+            cv: h.custom_values.iter().map(|v| v.to_bits()).collect(),
+        }
+    }
+
+    #[test]
+    fn streaming_xor2_matches_decoded_across_scan_seek_batch_fill_and_truncation() {
+        let datasets: Vec<Vec<(i64, i64, f64)>> = vec![
+            vec![],
+            vec![(0, 1000, 1.5)],
+            vec![(500, 1000, 1.5), (500, 2000, 2.5)],
+            vec![(500, 1000, 1.5), (1500, 2000, 2.5), (1500, 3000, f64::from_bits(STALE_NAN)), (2500, 4000, 4.5)],
+            (0..120)
+                .map(|i| {
+                    let st = if i < 20 { 1_700_000_000_000 } else { 1_700_000_000_000 + (i / 15) * 10_000 };
+                    let t = 1_700_000_000_000 + i * 15_000 + if i % 11 == 0 { 5000 } else { 0 };
+                    let v = if i % 17 == 5 { f64::from_bits(STALE_NAN) } else { (i as f64) * 1.375 };
+                    (st, t, v)
+                })
+                .collect(),
+        ];
+
+        for samples in &datasets {
+            let chunk = build_xor2(samples);
+            let mut dec = new_decoded_iterator(&chunk);
+            let mut strm = new_streaming_iterator(Arc::clone(&chunk), None);
+
+            loop {
+                let dv = dec.scan();
+                let sv = strm.scan();
+                assert_eq!(sv, dv);
+                if dv == ValueType::None {
+                    break;
+                }
+                assert_eq!(strm.value().timestamp, dec.value().timestamp);
+                assert_eq!(strm.value().value.to_bits(), dec.value().value.to_bits());
+                assert_eq!(strm.at_st(), dec.at_st());
+            }
+            assert_eq!(strm.err(), dec.err());
+
+            // Seek forward, exact, backward (rewind), and past EOF.
+            let mut dec = new_decoded_iterator(&chunk);
+            let mut strm = new_streaming_iterator(Arc::clone(&chunk), None);
+            let mut seek_targets = vec![i64::MIN, 0, i64::MAX];
+            if !samples.is_empty() {
+                seek_targets.push(samples[samples.len() / 2].1);
+                seek_targets.push(samples[0].1);
+                seek_targets.push(samples[samples.len() - 1].1);
+                seek_targets.push(samples[samples.len() - 1].1 + 1);
+                seek_targets.push(samples[0].1 - 1);
+            }
+            for t in seek_targets {
+                let dv = dec.find_at_or_after(t);
+                let sv = strm.find_at_or_after(t);
+                assert_eq!(sv, dv, "seek t={t}");
+                if dv == ValueType::Float {
+                    assert_eq!(strm.value().timestamp, dec.value().timestamp);
+                    assert_eq!(strm.value().value.to_bits(), dec.value().value.to_bits());
+                    assert_eq!(strm.at_st(), dec.at_st());
+                }
+            }
+
+            // fill_float_samples parity
+            let mut strm = new_streaming_iterator(Arc::clone(&chunk), None);
+            let mut got = Vec::new();
+            let mut buf = [(0i64, 0f64); 7];
+            loop {
+                let n = strm.fill_float_samples(&mut buf, i64::MAX);
+                if n == 0 {
+                    break;
+                }
+                for &(t, v) in &buf[..n] {
+                    got.push((t, v.to_bits()));
+                }
+            }
+            let want: Vec<(i64, u64)> = samples.iter().map(|&(_, t, v)| (t, v.to_bits())).collect();
+            assert_eq!(got, want);
+            assert!(strm.err().is_none());
+
+            // batch parity
+            let mut dec = new_decoded_iterator(&chunk);
+            let mut strm = new_streaming_iterator(Arc::clone(&chunk), None);
+            let dv = dec.scan();
+            let sv = strm.scan();
+            assert_eq!(sv, dv);
+            if dv == ValueType::Float {
+                let db = dec.batch(BATCH_SIZE, ValueType::Float);
+                let sb = strm.batch(BATCH_SIZE, ValueType::Float);
+                assert_eq!(sb.length, db.length);
+                assert_eq!(&sb.timestamps[..sb.length], &db.timestamps[..db.length]);
+                for i in 0..sb.length {
+                    assert_eq!(sb.values[i].to_bits(), db.values[i].to_bits());
+                }
+            }
+        }
+
+        // Byte-by-byte truncation parity.
+        let full = build_xor2(&(0..25).map(|i| (1000 + i * 10, 2000 + i * 1000, i as f64 * 0.5)).collect::<Vec<_>>());
+        let raw = full.as_bytes();
+        for cut in 0..raw.len() {
+            let trunc = Arc::new(chunkenc::EncodedChunk::Xor2(chunkenc::Xor2Chunk::from_bytes(
+                raw[..cut].to_vec(),
+            )));
+            let mut dec = new_decoded_iterator(&trunc);
+            let mut strm = new_streaming_iterator(Arc::clone(&trunc), None);
+            while strm.scan() == ValueType::Float {}
+            while dec.scan() == ValueType::Float {}
+            assert_eq!(strm.err().is_some(), dec.err().is_some(), "xor2 cut={cut}");
+        }
+    }
+
+    #[test]
+    fn streaming_histograms_match_decoded_bit_for_bit_across_all_4_variants() {
+        let headers = [
+            chunkenc::CounterResetHeader::UnknownCounterReset,
+            chunkenc::CounterResetHeader::CounterReset,
+            chunkenc::CounterResetHeader::NotCounterReset,
+            chunkenc::CounterResetHeader::GaugeType,
+        ];
+        let schemas = [-2, 0, 3, 8, chunkenc::CUSTOM_BUCKETS_SCHEMA];
+
+        let mut chunks: Vec<Arc<chunkenc::EncodedChunk>> = vec![
+            build_hist_chunk(&[], chunkenc::CounterResetHeader::UnknownCounterReset),
+            build_hist_st_chunk(&[], chunkenc::CounterResetHeader::UnknownCounterReset),
+            build_fhist_chunk(&[], chunkenc::CounterResetHeader::UnknownCounterReset),
+            build_fhist_st_chunk(&[], chunkenc::CounterResetHeader::UnknownCounterReset),
+        ];
+
+        for &cr in &headers {
+            for &schema in &schemas {
+                let int_samples: Vec<(i64, Histogram)> = (0..20)
+                    .map(|i| (10_000 + i * 15_000, sample_int_hist(i, schema, i == 19)))
+                    .collect();
+                chunks.push(build_hist_chunk(&int_samples, cr));
+
+                let int_st_samples: Vec<(i64, i64, Histogram)> = (0..20)
+                    .map(|i| {
+                        let st = if i < 5 { 5_000 } else { 5_000 + (i / 5) * 1000 };
+                        (st, 10_000 + i * 15_000, sample_int_hist(i, schema, i == 19))
+                    })
+                    .collect();
+                chunks.push(build_hist_st_chunk(&int_st_samples, cr));
+
+                let float_samples: Vec<(i64, FloatHistogram)> = (0..20)
+                    .map(|i| (10_000 + i * 15_000, sample_float_hist(i, schema, i == 19)))
+                    .collect();
+                chunks.push(build_fhist_chunk(&float_samples, cr));
+
+                let float_st_samples: Vec<(i64, i64, FloatHistogram)> = (0..20)
+                    .map(|i| {
+                        let st = if i < 5 { 5_000 } else { 5_000 + (i / 5) * 1000 };
+                        (st, 10_000 + i * 15_000, sample_float_hist(i, schema, i == 19))
+                    })
+                    .collect();
+                chunks.push(build_fhist_st_chunk(&float_st_samples, cr));
+            }
+        }
+
+        let mut reuse_iter: Option<Box<dyn Iterator>> = None;
+        for chunk in &chunks {
+            // Exercise both fresh and reused iterator paths!
+            for pass in 0..2 {
+                let mut dec = new_decoded_iterator(chunk);
+                let mut strm = if pass == 0 {
+                    new_streaming_iterator(Arc::clone(chunk), None)
+                } else {
+                    new_streaming_iterator(Arc::clone(chunk), reuse_iter.take())
+                };
+                let mut timestamps = Vec::new();
+                loop {
+                    let dv = dec.scan();
+                    let sv = strm.scan();
+                    assert_eq!(sv, dv);
+                    if dv == ValueType::None {
+                        break;
+                    }
+                    assert_eq!(strm.timestamp(), dec.timestamp());
+                    assert_eq!(strm.at_st(), dec.at_st());
+                    timestamps.push(strm.timestamp());
+                    match dv {
+                        ValueType::Histogram => {
+                            let (dt, dh) = dec.at_histogram();
+                            let (st_ref, sh_ref) = strm.at_histogram_ref().expect("ref");
+                            assert_eq!(st_ref, dt);
+                            assert_eq!(hist_bits(sh_ref), hist_bits(&dh));
+                            let (st_fh, sfh) = strm.at_float_histogram();
+                            let (dt_fh, dfh) = dec.at_float_histogram();
+                            assert_eq!(st_fh, dt_fh);
+                            assert_eq!(fhist_bits(&sfh), fhist_bits(&dfh));
+                        }
+                        ValueType::FloatHistogram => {
+                            let (dt, dh) = dec.at_float_histogram();
+                            let (st_ref, sh_ref) = strm.at_float_histogram_ref().expect("ref");
+                            assert_eq!(st_ref, dt);
+                            assert_eq!(fhist_bits(sh_ref), fhist_bits(&dh));
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                assert_eq!(strm.err(), dec.err());
+
+                // Seek forward, exact, backward (rewind), and past EOF.
+                let mut dec = new_decoded_iterator(chunk);
+                let mut strm = new_streaming_iterator(Arc::clone(chunk), Some(strm));
+                let targets = if timestamps.is_empty() {
+                    vec![0, 100]
+                } else {
+                    vec![
+                        timestamps[timestamps.len() / 2],
+                        timestamps[0],
+                        timestamps[timestamps.len() - 1],
+                        timestamps[timestamps.len() - 1] + 1,
+                        timestamps[0] - 1,
+                    ]
+                };
+                for t in targets {
+                    let dv = dec.find_at_or_after(t);
+                    let sv = strm.find_at_or_after(t);
+                    assert_eq!(sv, dv);
+                    assert_eq!(strm.at_st(), dec.at_st());
+                    if dv == ValueType::Histogram {
+                        assert_eq!(hist_bits(&strm.at_histogram().1), hist_bits(&dec.at_histogram().1));
+                    } else if dv == ValueType::FloatHistogram {
+                        assert_eq!(
+                            fhist_bits(&strm.at_float_histogram().1),
+                            fhist_bits(&dec.at_float_histogram().1)
+                        );
+                    }
+                }
+
+                // Batch parity.
+                let mut dec = new_decoded_iterator(chunk);
+                let mut strm = new_streaming_iterator(Arc::clone(chunk), Some(strm));
+                let dv = dec.scan();
+                let sv = strm.scan();
+                assert_eq!(sv, dv);
+                if dv != ValueType::None {
+                    let db = dec.batch(5, dv);
+                    let sb = strm.batch(5, sv);
+                    assert_eq!(sb.length, db.length);
+                    assert_eq!(&sb.timestamps[..sb.length], &db.timestamps[..db.length]);
+                    assert_eq!(sb.histogram_values.len(), db.histogram_values.len());
+                    for (a, b) in sb.histogram_values.iter().zip(db.histogram_values.iter()) {
+                        assert_eq!(hist_bits(a), hist_bits(b));
+                    }
+                    assert_eq!(sb.float_histogram_values.len(), db.float_histogram_values.len());
+                    for (a, b) in sb.float_histogram_values.iter().zip(db.float_histogram_values.iter()) {
+                        assert_eq!(fhist_bits(a), fhist_bits(b));
+                    }
+                }
+                if pass == 1 {
+                    reuse_iter = Some(strm);
+                }
+            }
+        }
+
+        // Byte-by-byte truncation parity for all 4 histogram chunk encodings.
+        let full_h = build_hist_chunk(
+            &(0..10).map(|i| (10_000 + i * 1000, sample_int_hist(i, 0, false))).collect::<Vec<_>>(),
+            chunkenc::CounterResetHeader::NotCounterReset,
+        );
+        let full_hst = build_hist_st_chunk(
+            &(0..10).map(|i| (5_000 + i * 10, 10_000 + i * 1000, sample_int_hist(i, 0, false))).collect::<Vec<_>>(),
+            chunkenc::CounterResetHeader::NotCounterReset,
+        );
+        let full_fh = build_fhist_chunk(
+            &(0..10).map(|i| (10_000 + i * 1000, sample_float_hist(i, 0, false))).collect::<Vec<_>>(),
+            chunkenc::CounterResetHeader::NotCounterReset,
+        );
+        let full_fhst = build_fhist_st_chunk(
+            &(0..10).map(|i| (5_000 + i * 10, 10_000 + i * 1000, sample_float_hist(i, 0, false))).collect::<Vec<_>>(),
+            chunkenc::CounterResetHeader::NotCounterReset,
+        );
+        for (kind, full) in [("h", full_h), ("hst", full_hst), ("fh", full_fh), ("fhst", full_fhst)] {
+            let raw = full.as_bytes();
+            for cut in 0..raw.len() {
+                let bytes = raw[..cut].to_vec();
+                let trunc = Arc::new(match kind {
+                    "h" => chunkenc::EncodedChunk::Histogram(chunkenc::HistogramChunk::from_bytes(bytes)),
+                    "hst" => chunkenc::EncodedChunk::HistogramSt(chunkenc::HistogramStChunk::from_bytes(bytes)),
+                    "fh" => chunkenc::EncodedChunk::FloatHistogram(chunkenc::FloatHistogramChunk::from_bytes(bytes)),
+                    _ => chunkenc::EncodedChunk::FloatHistogramSt(chunkenc::FloatHistogramStChunk::from_bytes(bytes)),
+                });
+                let mut dec = new_decoded_iterator(&trunc);
+                let mut strm = new_streaming_iterator(Arc::clone(&trunc), None);
+                while strm.scan() != ValueType::None {}
+                while dec.scan() != ValueType::None {}
+                assert_eq!(strm.err().is_some(), dec.err().is_some(), "{kind} cut={cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn bench_streaming_vs_decoded_iterators() {
+        let xor2 = build_xor2(
+            &(0..120)
+                .map(|i| (1_700_000_000_000, 1_700_000_000_000 + i * 15_000, i as f64 * 1.25))
+                .collect::<Vec<_>>(),
+        );
+        let hist = build_hist_chunk(
+            &(0..120)
+                .map(|i| (1_700_000_000_000 + i * 15_000, sample_int_hist(i, 3, false)))
+                .collect::<Vec<_>>(),
+            chunkenc::CounterResetHeader::NotCounterReset,
+        );
+        let fhist = build_fhist_chunk(
+            &(0..120)
+                .map(|i| (1_700_000_000_000 + i * 15_000, sample_float_hist(i, 3, false)))
+                .collect::<Vec<_>>(),
+            chunkenc::CounterResetHeader::NotCounterReset,
+        );
+        let target_t = 1_700_000_000_000 + 10 * 15_000;
+        let iters = 200usize;
+
+        for (label, chunk) in [("xor2", xor2), ("histogram", hist), ("float_histogram", fhist)] {
+            // Instant query seek to sample 10 of 120: eager decoded vs lazy streaming + reuse
+            let t0 = std::time::Instant::now();
+            let mut acc_old = 0i64;
+            for _ in 0..iters {
+                let mut it = new_decoded_iterator(&chunk);
+                if it.find_at_or_after(target_t) != ValueType::None {
+                    acc_old ^= it.timestamp();
+                }
+            }
+            let old_seek = t0.elapsed();
+
+            let t1 = std::time::Instant::now();
+            let mut acc_new = 0i64;
+            let mut reuse: Option<Box<dyn Iterator>> = None;
+            for _ in 0..iters {
+                let mut it = new_streaming_iterator(Arc::clone(&chunk), reuse.take());
+                if it.find_at_or_after(target_t) != ValueType::None {
+                    acc_new ^= it.timestamp();
+                }
+                reuse = Some(it);
+            }
+            let new_seek = t1.elapsed();
+            assert_eq!(acc_old, acc_new);
+
+            // Full scan of all 120 samples: eager decoded vs lazy streaming + reuse
+            let t2 = std::time::Instant::now();
+            let mut scan_old = 0usize;
+            for _ in 0..iters {
+                let mut it = new_decoded_iterator(&chunk);
+                while it.scan() != ValueType::None {
+                    scan_old += 1;
+                }
+            }
+            let old_scan = t2.elapsed();
+
+            let t3 = std::time::Instant::now();
+            let mut scan_new = 0usize;
+            let mut reuse2: Option<Box<dyn Iterator>> = None;
+            for _ in 0..iters {
+                let mut it = new_streaming_iterator(Arc::clone(&chunk), reuse2.take());
+                while it.scan() != ValueType::None {
+                    scan_new += 1;
+                }
+                reuse2 = Some(it);
+            }
+            let new_scan = t3.elapsed();
+            assert_eq!(scan_old, scan_new);
+
+            eprintln!(
+                "BENCH chunk_iter[{label}] seek@10/120: old={:?} new={:?} ({:.2}x) | full_scan: old={:?} new={:?} ({:.2}x)",
+                old_seek,
+                new_seek,
+                old_seek.as_secs_f64() / new_seek.as_secs_f64().max(1e-9),
+                old_scan,
+                new_scan,
+                old_scan.as_secs_f64() / new_scan.as_secs_f64().max(1e-9),
+            );
+        }
     }
 }

@@ -851,14 +851,6 @@ impl Drop for BlocksStoreQuerier {
     }
 }
 
-fn tsdb_labels_from_adapters(adapters: &[mimir_proto::compat::LabelAdapter]) -> Labels {
-    let pairs = adapters
-        .iter()
-        .map(|label| (label.name.as_str(), label.value.as_str()))
-        .collect::<Vec<_>>();
-    Labels::from_pairs(pairs)
-}
-
 fn convert_block_hints_to_ulids(
     hints: &[mimir_proto::storepb::Block],
 ) -> Result<Vec<Ulid>, QueryError> {
@@ -1340,15 +1332,6 @@ impl BlocksStoreQuerier {
     }
 }
 
-fn labels_to_prom(labels: &Labels) -> mimir_proto::compat::PromLabels {
-    mimir_proto::compat::PromLabels::from_strings(
-        &labels
-            .iter()
-            .flat_map(|(name, value)| [name, value])
-            .collect::<Vec<_>>(),
-    )
-}
-
 #[derive(Clone)]
 enum BufferedSample {
     Float {
@@ -1559,6 +1542,9 @@ impl BufferedSeries {
 impl Series for BufferedSeries {
     fn labels(&self) -> Labels {
         self.labels.clone()
+    }
+    fn labels_ref(&self) -> Option<&Labels> {
+        Some(&self.labels)
     }
     fn iterator(&self) -> Box<dyn SeriesIterator> {
         self.iterator()
@@ -2503,40 +2489,39 @@ impl BlocksStoreQuerier {
         index_meta: Option<&Metadata>,
     ) -> Result<LabelsResult, QueryError> {
         let tasks = flatten_store_tasks(clients);
+        if tasks.len() <= 1 {
+            let outs: Vec<Result<LabelsResult, QueryError>> = tasks
+                .iter()
+                .map(|(client, block_ids)| {
+                    run_label_names_task(
+                        ctx, client, block_ids, min_t, max_t, tenant_id, limit, matchers,
+                        index_meta,
+                    )
+                })
+                .collect();
+            let first_failed = outs.iter().position(Result::is_err);
+            return merge_labels_results(outs, first_failed);
+        }
+        let owned_tasks = flatten_store_tasks_owned(clients);
+        let tenant_id = tenant_id.to_string();
+        let matchers = matchers.to_vec();
+        let index_meta = index_meta.cloned();
         let (outs, first_failed) = run_store_tasks(
             ctx,
-            &tasks,
+            owned_tasks,
             |out: &Result<LabelsResult, QueryError>| out.as_ref().err().map(ToString::to_string),
-            |ctx, client, block_ids| -> Result<LabelsResult, QueryError> {
-                let mut result = LabelsResult {
-                    sets: Vec::new(),
-                    queried_blocks: Vec::new(),
-                    warnings: Annotations::new(),
-                };
-                let request =
-                    create_label_names_request(min_t, max_t, block_ids, limit, matchers.to_vec())?;
-                let response = match client.label_names(
-                    request,
-                    store_gateway_request_context(ctx, tenant_id, index_meta),
-                ) {
-                    Ok(response) => response,
-                    Err(err) if should_retry(&err) => return Ok(result),
-                    Err(err) => {
-                        return Err(QueryError::new(format!(
-                            "non-retriable error while fetching label names from store: {err}"
-                        )))
-                    }
-                };
-                if let Some(hints) = response.response_hints {
-                    result
-                        .queried_blocks
-                        .extend(convert_block_hints_to_ulids(&hints.queried_blocks)?);
-                }
-                result.sets.push(response.names);
-                for warning in response.warnings {
-                    result.warnings.add(warning);
-                }
-                Ok(result)
+            move |ctx, client, block_ids| {
+                run_label_names_task(
+                    ctx,
+                    client,
+                    block_ids,
+                    min_t,
+                    max_t,
+                    &tenant_id,
+                    limit,
+                    &matchers,
+                    index_meta.as_ref(),
+                )
             },
         );
         merge_labels_results(outs, first_failed)
@@ -2555,48 +2540,41 @@ impl BlocksStoreQuerier {
         index_meta: Option<&Metadata>,
     ) -> Result<LabelsResult, QueryError> {
         let tasks = flatten_store_tasks(clients);
+        if tasks.len() <= 1 {
+            let outs: Vec<Result<LabelsResult, QueryError>> = tasks
+                .iter()
+                .map(|(client, block_ids)| {
+                    run_label_values_task(
+                        ctx, client, block_ids, name, min_t, max_t, tenant_id, limit, matchers,
+                        index_meta,
+                    )
+                })
+                .collect();
+            let first_failed = outs.iter().position(Result::is_err);
+            return merge_labels_results(outs, first_failed);
+        }
+        let owned_tasks = flatten_store_tasks_owned(clients);
+        let name = name.to_string();
+        let tenant_id = tenant_id.to_string();
+        let matchers = matchers.to_vec();
+        let index_meta = index_meta.cloned();
         let (outs, first_failed) = run_store_tasks(
             ctx,
-            &tasks,
+            owned_tasks,
             |out: &Result<LabelsResult, QueryError>| out.as_ref().err().map(ToString::to_string),
-            |ctx, client, block_ids| -> Result<LabelsResult, QueryError> {
-                let mut result = LabelsResult {
-                    sets: Vec::new(),
-                    queried_blocks: Vec::new(),
-                    warnings: Annotations::new(),
-                };
-                let request = create_label_values_request(
+            move |ctx, client, block_ids| {
+                run_label_values_task(
+                    ctx,
+                    client,
+                    block_ids,
+                    &name,
                     min_t,
                     max_t,
-                    name,
-                    block_ids,
+                    &tenant_id,
                     limit,
-                    matchers.to_vec(),
-                )?;
-                let response = match client.label_values(
-                    request,
-                    store_gateway_request_context(ctx, tenant_id, index_meta),
-                ) {
-                    Ok(response) => response,
-                    Err(err) if should_retry(&err) => return Ok(result),
-                    Err(err) => {
-                        return Err(QueryError::new(format!(
-                            "non-retriable error while fetching label values from store: {err}"
-                        )))
-                    }
-                };
-                if let Some(hints) = response.response_hints {
-                    result
-                        .queried_blocks
-                        .extend(convert_block_hints_to_ulids(&hints.queried_blocks)?);
-                }
-                let mut values = response.values;
-                values.sort();
-                result.sets.push(values);
-                for warning in response.warnings {
-                    result.warnings.add(warning);
-                }
-                Ok(result)
+                    &matchers,
+                    index_meta.as_ref(),
+                )
             },
         );
         merge_labels_results(outs, first_failed)
@@ -2648,36 +2626,78 @@ impl BlocksStoreQuerier {
         matchers: &[LabelMatcher],
         index_meta: Option<&Metadata>,
     ) -> Result<(), QueryError> {
-        let params = SeriesTaskParams {
-            hints,
-            min_t,
-            max_t,
-            tenant_id,
-            matchers,
-            index_meta,
-            skip_chunks: hints.is_some_and(|hints| hints.func == "series"),
-            streaming_chunks_batch_size: self.streaming_chunks_batch_size,
-            streaming_metrics: &self.metrics.streaming,
-        };
+        let skip_chunks = hints.is_some_and(|hints| hints.func == "series");
         let tasks = flatten_store_tasks(clients);
-        let (mut outs, first_failed) = run_store_tasks(
-            ctx,
-            &tasks,
-            |out: &SeriesTaskOut| out.err.as_ref().map(ToString::to_string),
-            |ctx, client, block_ids| {
-                let mut result = SeriesResult {
-                    sets: Vec::new(),
-                    queried_blocks: Vec::new(),
-                    warnings: Annotations::new(),
-                    stream_readers: Vec::new(),
-                    chunk_estimates: Vec::new(),
-                    chunks_received: 0,
-                    chunks_received_at_error: 0,
-                };
-                let err = fetch_series_task(&mut result, ctx, client, block_ids, &params).err();
-                SeriesTaskOut { result, err }
-            },
-        );
+        let (mut outs, first_failed) = if tasks.len() <= 1 {
+            let params = SeriesTaskParams {
+                hints,
+                min_t,
+                max_t,
+                tenant_id,
+                matchers,
+                index_meta,
+                skip_chunks,
+                streaming_chunks_batch_size: self.streaming_chunks_batch_size,
+                streaming_metrics: &self.metrics.streaming,
+            };
+            let outs: Vec<SeriesTaskOut> = tasks
+                .iter()
+                .map(|(client, block_ids)| {
+                    let mut result = SeriesResult {
+                        sets: Vec::new(),
+                        queried_blocks: Vec::new(),
+                        warnings: Annotations::new(),
+                        stream_readers: Vec::new(),
+                        chunk_estimates: Vec::new(),
+                        chunks_received: 0,
+                        chunks_received_at_error: 0,
+                    };
+                    let err =
+                        fetch_series_task(&mut result, ctx, client, block_ids, &params).err();
+                    SeriesTaskOut { result, err }
+                })
+                .collect();
+            let first_failed = outs.iter().position(|out| out.err.is_some());
+            (outs, first_failed)
+        } else {
+            let owned_tasks = flatten_store_tasks_owned(clients);
+            let hints = hints.cloned();
+            let tenant_id = tenant_id.to_string();
+            let matchers = matchers.to_vec();
+            let index_meta = index_meta.cloned();
+            let streaming_chunks_batch_size = self.streaming_chunks_batch_size;
+            let streaming_metrics = Arc::clone(&self.metrics.streaming);
+            run_store_tasks(
+                ctx,
+                owned_tasks,
+                |out: &SeriesTaskOut| out.err.as_ref().map(ToString::to_string),
+                move |ctx, client, block_ids| {
+                    let params = SeriesTaskParams {
+                        hints: hints.as_ref(),
+                        min_t,
+                        max_t,
+                        tenant_id: &tenant_id,
+                        matchers: &matchers,
+                        index_meta: index_meta.as_ref(),
+                        skip_chunks,
+                        streaming_chunks_batch_size,
+                        streaming_metrics: &streaming_metrics,
+                    };
+                    let mut result = SeriesResult {
+                        sets: Vec::new(),
+                        queried_blocks: Vec::new(),
+                        warnings: Annotations::new(),
+                        stream_readers: Vec::new(),
+                        chunk_estimates: Vec::new(),
+                        chunks_received: 0,
+                        chunks_received_at_error: 0,
+                    };
+                    let err =
+                        fetch_series_task(&mut result, ctx, client, block_ids, &params).err();
+                    SeriesTaskOut { result, err }
+                },
+            )
+        };
         for out in &outs {
             result.chunks_received_at_error += out.result.chunks_received_at_error;
         }
@@ -2707,6 +2727,94 @@ impl BlocksStoreQuerier {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_label_names_task(
+    ctx: &BlocksStoreQueryContext,
+    client: &Arc<dyn BlocksStoreClient>,
+    block_ids: &[Ulid],
+    min_t: i64,
+    max_t: i64,
+    tenant_id: &str,
+    limit: usize,
+    matchers: &[LabelMatcher],
+    index_meta: Option<&Metadata>,
+) -> Result<LabelsResult, QueryError> {
+    let mut result = LabelsResult {
+        sets: Vec::new(),
+        queried_blocks: Vec::new(),
+        warnings: Annotations::new(),
+    };
+    let request = create_label_names_request(min_t, max_t, block_ids, limit, matchers.to_vec())?;
+    let response = match client.label_names(
+        request,
+        store_gateway_request_context(ctx, tenant_id, index_meta),
+    ) {
+        Ok(response) => response,
+        Err(err) if should_retry(&err) => return Ok(result),
+        Err(err) => {
+            return Err(QueryError::new(format!(
+                "non-retriable error while fetching label names from store: {err}"
+            )))
+        }
+    };
+    if let Some(hints) = response.response_hints {
+        result
+            .queried_blocks
+            .extend(convert_block_hints_to_ulids(&hints.queried_blocks)?);
+    }
+    result.sets.push(response.names);
+    for warning in response.warnings {
+        result.warnings.add(warning);
+    }
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_label_values_task(
+    ctx: &BlocksStoreQueryContext,
+    client: &Arc<dyn BlocksStoreClient>,
+    block_ids: &[Ulid],
+    name: &str,
+    min_t: i64,
+    max_t: i64,
+    tenant_id: &str,
+    limit: usize,
+    matchers: &[LabelMatcher],
+    index_meta: Option<&Metadata>,
+) -> Result<LabelsResult, QueryError> {
+    let mut result = LabelsResult {
+        sets: Vec::new(),
+        queried_blocks: Vec::new(),
+        warnings: Annotations::new(),
+    };
+    let request =
+        create_label_values_request(min_t, max_t, name, block_ids, limit, matchers.to_vec())?;
+    let response = match client.label_values(
+        request,
+        store_gateway_request_context(ctx, tenant_id, index_meta),
+    ) {
+        Ok(response) => response,
+        Err(err) if should_retry(&err) => return Ok(result),
+        Err(err) => {
+            return Err(QueryError::new(format!(
+                "non-retriable error while fetching label values from store: {err}"
+            )))
+        }
+    };
+    if let Some(hints) = response.response_hints {
+        result
+            .queried_blocks
+            .extend(convert_block_hints_to_ulids(&hints.queried_blocks)?);
+    }
+    let mut values = response.values;
+    values.sort();
+    result.sets.push(values);
+    for warning in response.warnings {
+        result.warnings.add(warning);
+    }
+    Ok(result)
+}
+
 fn flatten_store_tasks(
     clients: &[(Arc<dyn BlocksStoreClient>, Vec<Vec<Ulid>>)],
 ) -> Vec<(&Arc<dyn BlocksStoreClient>, &[Ulid])> {
@@ -2720,17 +2828,225 @@ fn flatten_store_tasks(
         .collect()
 }
 
+fn flatten_store_tasks_owned(
+    clients: &[(Arc<dyn BlocksStoreClient>, Vec<Vec<Ulid>>)],
+) -> Vec<(Arc<dyn BlocksStoreClient>, Vec<Ulid>)> {
+    clients
+        .iter()
+        .flat_map(|(client, partitions)| {
+            partitions
+                .iter()
+                .map(move |block_ids| (Arc::clone(client), block_ids.clone()))
+        })
+        .collect()
+}
+
+type PoolJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct StoreTaskPoolState {
+    queue: std::collections::VecDeque<PoolJob>,
+    idle_workers: usize,
+    spawned_workers: usize,
+}
+
+struct StoreTaskPool {
+    state: Arc<(parking_lot::Mutex<StoreTaskPoolState>, parking_lot::Condvar)>,
+    max_workers: usize,
+}
+
+impl StoreTaskPool {
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<StoreTaskPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(8);
+            let max_workers = (cpus * 4).clamp(32, 128);
+            Self {
+                state: Arc::new((
+                    parking_lot::Mutex::new(StoreTaskPoolState {
+                        queue: std::collections::VecDeque::new(),
+                        idle_workers: 0,
+                        spawned_workers: 0,
+                    }),
+                    parking_lot::Condvar::new(),
+                )),
+                max_workers,
+            }
+        })
+    }
+
+    fn submit_batch(&self, jobs: impl ExactSizeIterator<Item = PoolJob>) {
+        let count = jobs.len();
+        if count == 0 {
+            return;
+        }
+        let (mu, cv) = &*self.state;
+        let to_spawn = {
+            let mut st = mu.lock();
+            st.queue.extend(jobs);
+            let wake = count.min(st.idle_workers);
+            for _ in 0..wake {
+                cv.notify_one();
+            }
+            let deficit = count.saturating_sub(st.idle_workers);
+            let avail = self.max_workers.saturating_sub(st.spawned_workers);
+            let spawn_n = deficit.min(avail);
+            st.spawned_workers += spawn_n;
+            spawn_n
+        };
+        for _ in 0..to_spawn {
+            let shared = Arc::clone(&self.state);
+            let res = std::thread::Builder::new()
+                .name("mimir-store-task".to_string())
+                .spawn(move || {
+                    let (mu, cv) = &*shared;
+                    loop {
+                        let job = {
+                            let mut st = mu.lock();
+                            loop {
+                                if let Some(job) = st.queue.pop_front() {
+                                    break job;
+                                }
+                                st.idle_workers += 1;
+                                cv.wait(&mut st);
+                                st.idle_workers -= 1;
+                            }
+                        };
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
+                });
+            if res.is_err() {
+                let mut st = mu.lock();
+                st.spawned_workers = st.spawned_workers.saturating_sub(1);
+                break;
+            }
+        }
+    }
+}
+
+struct StoreTaskBatch<T, Failure, Run> {
+    req_ctx: BlocksStoreQueryContext,
+    req_cancel: crate::block_streaming::StreamContext,
+    tasks: Vec<(Arc<dyn BlocksStoreClient>, Vec<Ulid>)>,
+    failure: Failure,
+    run: Run,
+    snapshot: mimir_proto::client::streaming::QueryContextSnapshot,
+    rt_handle: Option<tokio::runtime::Handle>,
+    next_task: AtomicUsize,
+    in_flight: AtomicUsize,
+    closed: std::sync::atomic::AtomicBool,
+    done_mu: parking_lot::Mutex<()>,
+    done_cv: parking_lot::Condvar,
+    first_failed: parking_lot::Mutex<Option<usize>>,
+    first_panic: parking_lot::Mutex<Option<Box<dyn std::any::Any + Send>>>,
+    slots: Vec<parking_lot::Mutex<Option<T>>>,
+}
+
+impl<T, Failure, Run> StoreTaskBatch<T, Failure, Run>
+where
+    T: Send + 'static,
+    Failure: Fn(&T) -> Option<String> + Send + Sync + 'static,
+    Run: Fn(&BlocksStoreQueryContext, &Arc<dyn BlocksStoreClient>, &[Ulid]) -> T
+        + Send
+        + Sync
+        + 'static,
+{
+    fn finish_in_flight(&self) {
+        if self.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let _g = self.done_mu.lock();
+            self.done_cv.notify_all();
+        }
+    }
+
+    fn try_claim(&self) -> Option<usize> {
+        if self.closed.load(Ordering::SeqCst) || self.req_cancel.is_cancelled() {
+            return None;
+        }
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        if self.closed.load(Ordering::SeqCst) || self.req_cancel.is_cancelled() {
+            self.finish_in_flight();
+            return None;
+        }
+        let idx = self.next_task.fetch_add(1, Ordering::AcqRel);
+        if idx < self.tasks.len() {
+            Some(idx)
+        } else {
+            self.finish_in_flight();
+            None
+        }
+    }
+
+    fn exec(&self, idx: usize) -> T {
+        let (client, block_ids) = &self.tasks[idx];
+        let out = (self.run)(&self.req_ctx, client, block_ids);
+        if let Some(cause) = (self.failure)(&out) {
+            {
+                let mut guard = self.first_failed.lock();
+                if guard.is_none() {
+                    *guard = Some(idx);
+                }
+            }
+            self.req_cancel.cancel_with(cause);
+        }
+        out
+    }
+
+    fn store(&self, idx: usize, out: T) {
+        *self.slots[idx].lock() = Some(out);
+    }
+
+    fn run_worker(&self) {
+        let _entered = self.rt_handle.as_ref().map(|h| h.enter());
+        self.snapshot.sync_scope(|| {
+            while let Some(idx) = self.try_claim() {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let out = self.exec(idx);
+                    self.store(idx, out);
+                }));
+                if let Err(panic) = res {
+                    self.req_cancel.cancel_with("store-gateway request panicked");
+                    let mut guard = self.first_panic.lock();
+                    if guard.is_none() {
+                        *guard = Some(panic);
+                    }
+                    self.finish_in_flight();
+                    break;
+                }
+                self.finish_in_flight();
+            }
+        });
+    }
+
+    fn wait_in_flight(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if self.in_flight.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let mut guard = self.done_mu.lock();
+        while self.in_flight.load(Ordering::SeqCst) > 0 {
+            self.done_cv.wait(&mut guard);
+        }
+    }
+}
+
 /// Port of the per-store-gateway goroutines in `fetchSeriesFromStores`/`fetchLabelNamesFromStore`/
-/// `fetchLabelValuesFromStore`. The first task runs on the calling thread, the rest on scoped
-/// threads. Like upstream, the shared request context is only cancelled when a call fails (never
-/// on success) because returned stream readers derive their cancellation from it. Returns the
-/// outputs in task order plus the index of the task that failed first.
-fn run_store_tasks<T: Send>(
+/// `fetchLabelValuesFromStore`. Uses a bounded reusable worker pool while the calling thread
+/// executes task 0 and drains any remaining unclaimed tasks, so nested calls can never deadlock.
+fn run_store_tasks<T, Failure, Run>(
     ctx: &BlocksStoreQueryContext,
-    tasks: &[(&Arc<dyn BlocksStoreClient>, &[Ulid])],
-    failure: impl Fn(&T) -> Option<String> + Sync,
-    run: impl Fn(&BlocksStoreQueryContext, &Arc<dyn BlocksStoreClient>, &[Ulid]) -> T + Sync,
-) -> (Vec<T>, Option<usize>) {
+    tasks: Vec<(Arc<dyn BlocksStoreClient>, Vec<Ulid>)>,
+    failure: Failure,
+    run: Run,
+) -> (Vec<T>, Option<usize>)
+where
+    T: Send + 'static,
+    Failure: Fn(&T) -> Option<String> + Send + Sync + 'static,
+    Run: Fn(&BlocksStoreQueryContext, &Arc<dyn BlocksStoreClient>, &[Ulid]) -> T
+        + Send
+        + Sync
+        + 'static,
+{
     if tasks.len() <= 1 {
         let outs: Vec<T> = tasks
             .iter()
@@ -2742,92 +3058,92 @@ fn run_store_tasks<T: Send>(
     let req_cancel = ctx.cancellation.child();
     let mut req_ctx = ctx.clone();
     req_ctx.cancellation = req_cancel.clone();
-    let first_failed: Mutex<Option<usize>> = Mutex::new(None);
-    let snapshot = mimir_proto::client::streaming::QueryContextSnapshot::capture();
-    let rt_handle = tokio::runtime::Handle::try_current().ok();
-    let next_task = AtomicUsize::new(1);
-    let exec = |idx: usize| -> T {
-        let (client, block_ids) = tasks[idx];
-        let out = run(&req_ctx, client, block_ids);
-        if let Some(cause) = failure(&out) {
-            {
-                let mut guard = first_failed.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.is_none() {
-                    *guard = Some(idx);
-                }
+    let task_count = tasks.len();
+    let helpers = (task_count - 1).min(MAX_STORE_TASK_HELPERS);
+    let slots = (0..task_count)
+        .map(|_| parking_lot::Mutex::new(None))
+        .collect();
+    let batch = Arc::new(StoreTaskBatch {
+        req_ctx,
+        req_cancel: req_cancel.clone(),
+        tasks,
+        failure,
+        run,
+        snapshot: mimir_proto::client::streaming::QueryContextSnapshot::capture(),
+        rt_handle: tokio::runtime::Handle::try_current().ok(),
+        next_task: AtomicUsize::new(1),
+        in_flight: AtomicUsize::new(0),
+        closed: std::sync::atomic::AtomicBool::new(false),
+        done_mu: parking_lot::Mutex::new(()),
+        done_cv: parking_lot::Condvar::new(),
+        first_failed: parking_lot::Mutex::new(None),
+        first_panic: parking_lot::Mutex::new(None),
+        slots,
+    });
+
+    StoreTaskPool::global().submit_batch((0..helpers).map(|_| {
+        let b = Arc::clone(&batch);
+        Box::new(move || b.run_worker()) as PoolJob
+    }));
+
+    struct CallerCleanupGuard<'a, T, F, R>(&'a StoreTaskBatch<T, F, R>)
+    where
+        T: Send + 'static,
+        F: Fn(&T) -> Option<String> + Send + Sync + 'static,
+        R: Fn(&BlocksStoreQueryContext, &Arc<dyn BlocksStoreClient>, &[Ulid]) -> T
+            + Send
+            + Sync
+            + 'static;
+
+    impl<T, F, R> Drop for CallerCleanupGuard<'_, T, F, R>
+    where
+        T: Send + 'static,
+        F: Fn(&T) -> Option<String> + Send + Sync + 'static,
+        R: Fn(&BlocksStoreQueryContext, &Arc<dyn BlocksStoreClient>, &[Ulid]) -> T
+            + Send
+            + Sync
+            + 'static,
+    {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.req_cancel.cancel_with("store-gateway request panicked");
             }
-            req_cancel.cancel_with(cause);
+            self.0.wait_in_flight();
         }
-        out
-    };
-    let claim = || -> Option<usize> {
-        if req_cancel.is_cancelled() {
-            return None;
-        }
-        let idx = next_task.fetch_add(1, Ordering::AcqRel);
-        (idx < tasks.len()).then_some(idx)
-    };
-    let helpers = (tasks.len() - 1).min(MAX_STORE_TASK_HELPERS);
-    let slots: Vec<Mutex<Option<T>>> = (0..tasks.len()).map(|_| Mutex::new(None)).collect();
-    let store = |idx: usize, out: T| {
-        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
-    };
-    std::thread::scope(|scope| {
-        let cancel = &req_cancel;
-        let _unwind_guard = CancelOnUnwind(cancel);
-        let mut handles = Vec::with_capacity(helpers);
-        for _ in 0..helpers {
-            let (exec, claim, store) = (&exec, &claim, &store);
-            let snapshot = &snapshot;
-            let rt_handle = &rt_handle;
-            let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
-                let _guard = CancelOnUnwind(cancel);
-                let _entered = rt_handle.as_ref().map(|h| h.enter());
-                snapshot.sync_scope(|| {
-                    while let Some(idx) = claim() {
-                        store(idx, exec(idx));
-                    }
-                })
-            });
-            match spawned {
-                Ok(handle) => handles.push(handle),
-                Err(_) => break,
-            }
-        }
-        store(0, exec(0));
-        while let Some(idx) = claim() {
-            store(idx, exec(idx));
-        }
-        for handle in handles {
-            if let Err(panic) = handle.join() {
+    }
+
+    {
+        let _guard = CallerCleanupGuard(&batch);
+        let out0 = batch.exec(0);
+        batch.store(0, out0);
+        while let Some(idx) = batch.try_claim() {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let out = batch.exec(idx);
+                batch.store(idx, out);
+            }));
+            batch.finish_in_flight();
+            if let Err(panic) = res {
+                batch.req_cancel.cancel_with("store-gateway request panicked");
                 std::panic::resume_unwind(panic);
             }
         }
-    });
-    let outs: Vec<T> = slots
-        .into_iter()
-        .enumerate()
-        .map(|(idx, slot)| {
-            slot.into_inner()
-                .unwrap_or_else(|e| e.into_inner())
-                .unwrap_or_else(|| exec(idx))
+    }
+
+    if let Some(panic) = batch.first_panic.lock().take() {
+        std::panic::resume_unwind(panic);
+    }
+
+    let outs: Vec<T> = (0..task_count)
+        .map(|idx| {
+            let existing = batch.slots[idx].lock().take();
+            existing.unwrap_or_else(|| batch.exec(idx))
         })
         .collect();
-    let first_failed = *first_failed.lock().unwrap_or_else(|e| e.into_inner());
+    let first_failed = *batch.first_failed.lock();
     (outs, first_failed)
 }
 
 const MAX_STORE_TASK_HELPERS: usize = 15;
-
-struct CancelOnUnwind<'a>(&'a crate::block_streaming::StreamContext);
-
-impl Drop for CancelOnUnwind<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.0.cancel_with("store-gateway request panicked");
-        }
-    }
-}
 
 fn merge_labels_results(
     outs: Vec<Result<LabelsResult, QueryError>>,
@@ -3003,15 +3319,22 @@ fn receive_series(
             }
             Some(mimir_proto::storepb::series_response::Result::StreamingSeries(batch)) => {
                 for item in batch.series {
-                    let labels = tsdb_labels_from_adapters(&item.labels);
-                    let labels = ctx
-                        .deduplicator
-                        .deduplicate(labels_to_prom(&labels), &ctx.memory_tracker)
-                        .map_err(QueryError::from)?;
+                    let (shared, fingerprint) =
+                        if mimir_proto::compat::are_label_names_sorted_and_unique(&item.labels) {
+                            ctx.deduplicator
+                                .deduplicate_adapters_shared(&item.labels, &ctx.memory_tracker)
+                                .map_err(QueryError::from)?
+                        } else {
+                            let mut sorted = item.labels;
+                            sorted.sort_by(|a, b| a.name.cmp(&b.name));
+                            ctx.deduplicator
+                                .deduplicate_adapters_shared(&sorted, &ctx.memory_tracker)
+                                .map_err(QueryError::from)?
+                        };
                     ctx.query_limiter
-                        .add_series(&labels)
+                        .add_series_hash(fingerprint)
                         .map_err(QueryError::from)?;
-                    let labels = labels_from_prom_labels(&labels);
+                    let labels = Labels::from_raw_stringlabels_bytes(shared.stringlabels_bytes());
                     series.push(BufferedSeries {
                         labels,
                         samples: Vec::new(),
@@ -3150,15 +3473,6 @@ fn now_ms() -> i64 {
         .unwrap_or_default()
         .as_millis()
         .min(i64::MAX as u128) as i64
-}
-
-fn labels_from_prom_labels(labels: &mimir_proto::compat::PromLabels) -> Labels {
-    Labels::from_sorted_pairs(
-        labels
-            .labels
-            .iter()
-            .map(|label| (label.name.as_str(), label.value.as_str())),
-    )
 }
 
 struct StoreGatewaySeriesStream {
@@ -3544,5 +3858,63 @@ mod fan_out_tests {
             .fetch_label_values_from_store(&ctx, &clients, "job", 0, 1000, "user", 0, &[], None)
             .unwrap_or_else(|e| panic!("{e}"));
         rendezvous.assert_concurrent("label values not concurrent");
+    }
+
+    #[test]
+    fn run_store_tasks_nested_fanout_and_worker_panic_never_deadlock_or_poison_pool() {
+        let ctx = BlocksStoreQueryContext::for_tenant("user");
+        let client: Arc<dyn BlocksStoreClient> = MockClient::labels(&Rendezvous::new());
+        let make_tasks = |n: usize| -> Vec<(Arc<dyn BlocksStoreClient>, Vec<Ulid>)> {
+            (0..n).map(|_| (Arc::clone(&client), Vec::new())).collect()
+        };
+
+        // Nested fan-out inside run_store_tasks must never deadlock even with high fan-out.
+        let (outer_outs, outer_failed) = run_store_tasks(
+            &ctx,
+            make_tasks(8),
+            |_: &usize| None,
+            |inner_ctx, inner_client, _| {
+                let inner_tasks: Vec<(Arc<dyn BlocksStoreClient>, Vec<Ulid>)> =
+                    (0..6).map(|_| (Arc::clone(inner_client), Vec::new())).collect();
+                let (inner_outs, inner_failed) = run_store_tasks(
+                    inner_ctx,
+                    inner_tasks,
+                    |_: &usize| None,
+                    |_, _, _| 1usize,
+                );
+                assert!(inner_failed.is_none());
+                inner_outs.into_iter().sum()
+            },
+        );
+        assert!(outer_failed.is_none());
+        assert_eq!(outer_outs, vec![6; 8]);
+
+        // Worker panic must propagate via resume_unwind without poisoning the pool for later calls.
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let counter = Arc::new(AtomicUsize::new(0));
+            let _ = run_store_tasks(
+                &ctx,
+                make_tasks(4),
+                |_: &usize| None,
+                move |_, _, _| {
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    if n == 1 {
+                        panic!("simulated store worker panic");
+                    }
+                    n
+                },
+            );
+        }));
+        assert!(panic_res.is_err());
+
+        // Pool must still serve subsequent batches normally.
+        let (after_outs, after_failed) = run_store_tasks(
+            &ctx,
+            make_tasks(4),
+            |_: &usize| None,
+            |_, _, _| 42usize,
+        );
+        assert!(after_failed.is_none());
+        assert_eq!(after_outs, vec![42; 4]);
     }
 }
