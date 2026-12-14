@@ -133,10 +133,12 @@ impl BufReader for FileReader {
         let avail = self.len();
         if n > avail {
             if avail > 0 {
-                match self.buf.skip(avail) {
-                    Ok(()) => self.off += avail,
-                    Err(e) if e.is_io_eof() || e.is_eof() => {}
-                    Err(e) => return Err(e),
+                let (consumed, result) = self.buf.skip_partial(avail);
+                self.off += consumed;
+                if let Err(e) = result {
+                    if !e.is_io_eof() && !e.is_eof() {
+                        return Err(e);
+                    }
                 }
             }
             return Err(EncodingError::InvalidSize);

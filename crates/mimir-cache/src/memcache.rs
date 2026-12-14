@@ -1689,7 +1689,13 @@ async fn read_bounded_line_into(
     loop {
         let buf = stream.fill_buf().await.map_err(MemcacheError::Io)?;
         if buf.is_empty() {
-            return Ok(line.len());
+            if line.is_empty() {
+                return Ok(0);
+            }
+            return Err(MemcacheError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF reading memcache response line",
+            )));
         }
         let remaining = MAX_RESPONSE_LINE_BYTES - line.len();
         let scan_len = buf.len().min(remaining);

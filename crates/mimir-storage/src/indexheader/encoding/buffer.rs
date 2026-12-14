@@ -125,18 +125,32 @@ impl<S: ReadSource> FillBuffer<S> {
         n
     }
 
-    pub(crate) fn skip(&mut self, mut n: usize) -> Result<()> {
+    pub(crate) fn skip(&mut self, n: usize) -> Result<()> {
+        self.skip_partial(n).1
+    }
+
+    pub(crate) fn skip_partial(&mut self, mut n: usize) -> (usize, Result<()>) {
+        let requested = n;
         while n > 0 {
-            if self.buffered() == 0 && !self.fill_more()? {
-                return Err(EncodingError::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "EOF while skipping",
-                )));
+            if self.buffered() == 0 {
+                match self.fill_more() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return (
+                            requested - n,
+                            Err(EncodingError::Io(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "EOF while skipping",
+                            ))),
+                        );
+                    }
+                    Err(e) => return (requested - n, Err(e)),
+                }
             }
             let consumed = self.consume(n);
             n -= consumed;
         }
-        Ok(())
+        (requested, Ok(()))
     }
 
     pub(crate) fn read_into_partial(&mut self, mut dst: &mut [u8]) -> (usize, Result<()>) {

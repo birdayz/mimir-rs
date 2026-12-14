@@ -373,8 +373,13 @@ impl BufReader for BucketBufReader {
         let avail = self.len();
         if n > avail {
             if avail > 0 {
-                self.buf.skip(avail)?;
-                self.off += avail;
+                let (consumed, result) = self.buf.skip_partial(avail);
+                self.off += consumed;
+                if let Err(e) = result {
+                    if !e.is_io_eof() && !e.is_eof() {
+                        return Err(e);
+                    }
+                }
             }
             return Err(EncodingError::InvalidSize);
         }
