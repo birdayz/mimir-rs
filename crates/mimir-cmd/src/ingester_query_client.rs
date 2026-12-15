@@ -1178,7 +1178,10 @@ mod tests {
             .and_then(|s| s.downcast_ref::<tonic::Status>())
             .expect("status kept");
         assert_eq!(status.code(), tonic::Code::ResourceExhausted);
-        assert_eq!(err.to_string(), "too busy");
+        assert_eq!(
+            err.to_string(),
+            "rpc error: code = ResourceExhausted desc = too busy"
+        );
     }
 
     #[test]
