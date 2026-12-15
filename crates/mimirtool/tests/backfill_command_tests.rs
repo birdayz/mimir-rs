@@ -199,16 +199,42 @@ fn backfill_validation_error_with_conflict_text_is_a_failure() {
     assert!(err.to_string().contains("blocks failed to upload 1 block(s)"), "{err}");
 }
 
+fn parse_logfmt_field(line: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    let rest = line.split_once(&prefix)?.1;
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = quoted.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    if let Some(esc) = chars.next() {
+                        out.push(esc);
+                    }
+                }
+                '"' => return Some(out),
+                _ => out.push(ch),
+            }
+        }
+        Some(out)
+    } else {
+        Some(rest.split_whitespace().next().unwrap_or("").to_string())
+    }
+}
+
 #[test]
 fn backfill_cli_logs_original_path_argument() {
     let block_id = Ulid::from_parts(4000, 0);
     let temp = tempfile::tempdir().unwrap();
-    let block_dir = temp.path().join(block_id.to_string());
+    // Include a space in the parent directory so logfmt quotes the path value, and a trailing
+    // slash on the CLI argument to verify filepath.Clean parity with upstream backfill.go.
+    let block_dir = temp.path().join("with space").join(block_id.to_string());
     write_block(&block_dir, block_id);
-    let block_dir_arg = block_dir.display().to_string();
+    let block_dir_clean = block_dir.display().to_string();
+    let block_dir_arg = format!("{block_dir_clean}/");
 
-    // start, files(index), files(chunks/000001), finish, check
-    let server = TestServer::start(5);
+    // start, files(index), finish, check
+    let server = TestServer::start(4);
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_mimirtool"))
         .args([
             "backfill",
@@ -229,31 +255,24 @@ fn backfill_cli_logs_original_path_argument() {
         output.status
     );
 
-    let expected_prefix = format!("path={block_dir_arg} block={block_id}");
-    let start_line = stderr
-        .lines()
-        .find(|line| line.contains(r#"msg="making request to start block upload""#))
-        .unwrap_or_else(|| panic!("missing start upload log in stderr: {stderr}"));
-    assert!(
-        start_line.contains(&expected_prefix),
-        "expected {expected_prefix:?} in start upload log: {start_line}"
-    );
-
-    let file_line = stderr
-        .lines()
-        .find(|line| line.contains(r#"msg="uploading block file""#))
-        .unwrap_or_else(|| panic!("missing upload file log in stderr: {stderr}"));
-    assert!(
-        file_line.contains(&expected_prefix),
-        "expected {expected_prefix:?} in upload file log: {file_line}"
-    );
-
-    let done_line = stderr
-        .lines()
-        .find(|line| line.contains(r#"msg="block uploaded successfully""#))
-        .unwrap_or_else(|| panic!("missing upload complete log in stderr: {stderr}"));
-    assert!(
-        done_line.contains(&expected_prefix),
-        "expected {expected_prefix:?} in upload complete log: {done_line}"
-    );
+    for expected_msg in [
+        r#"msg="making request to start block upload""#,
+        r#"msg="uploading block file""#,
+        r#"msg="block uploaded successfully""#,
+    ] {
+        let line = stderr
+            .lines()
+            .find(|line| line.contains(expected_msg))
+            .unwrap_or_else(|| panic!("missing {expected_msg} log in stderr: {stderr}"));
+        assert_eq!(
+            parse_logfmt_field(line, "path").as_deref(),
+            Some(block_dir_clean.as_str()),
+            "expected cleaned path {block_dir_clean:?} in log: {line}"
+        );
+        assert_eq!(
+            parse_logfmt_field(line, "block").as_deref(),
+            Some(block_id.to_string().as_str()),
+            "expected block {block_id} in log: {line}"
+        );
+    }
 }

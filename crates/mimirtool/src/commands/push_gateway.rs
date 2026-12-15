@@ -201,24 +201,33 @@ const PROCESS_METRICS: &[(&str, &str, prometheus::proto::MetricType)] = &[
     ),
 ];
 
+#[cfg(any(target_os = "linux", test))]
+const MAX_PROC_NETSTAT_BYTES: u64 = 1024 * 1024;
+
+#[cfg(any(target_os = "linux", test))]
+const MAX_PROC_NETSTAT_LINE_BYTES: usize = 64 * 1024;
+
 /// Parses /proc/self/net/netstat matching github.com/prometheus/procfs parseProcNetstat
 /// and client_golang process_collector_procfsenabled.go (IpExt InOctets / OutOctets).
+#[cfg(any(target_os = "linux", test))]
 fn parse_proc_netstat_ipext_octets(content: &str) -> Option<(f64, f64)> {
     let mut lines = content.lines();
     let mut in_octets = 0.0f64;
     let mut out_octets = 0.0f64;
-    let mut parsed_any = false;
     while let Some(header_line) = lines.next() {
-        let value_line = lines.next()?;
+        if header_line.len() > MAX_PROC_NETSTAT_LINE_BYTES {
+            return None;
+        }
+        let value_line = lines.next().unwrap_or("");
+        if value_line.len() > MAX_PROC_NETSTAT_LINE_BYTES {
+            return None;
+        }
         let name_parts: Vec<&str> = header_line.split(' ').collect();
         let value_parts: Vec<&str> = value_line.split(' ').collect();
         if name_parts.len() != value_parts.len() || name_parts.is_empty() {
             return None;
         }
         let protocol = name_parts[0].trim_end_matches(':');
-        if value_parts[0].trim_end_matches(':') != protocol {
-            return None;
-        }
         for i in 1..name_parts.len() {
             let value = value_parts[i].parse::<f64>().ok()?;
             if protocol == "IpExt" {
@@ -229,9 +238,17 @@ fn parse_proc_netstat_ipext_octets(content: &str) -> Option<(f64, f64)> {
                 }
             }
         }
-        parsed_any = true;
     }
-    parsed_any.then_some((in_octets, out_octets))
+    Some((in_octets, out_octets))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_bounded_proc_netstat(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(MAX_PROC_NETSTAT_BYTES).read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 impl DefaultProcessCollector {
@@ -321,7 +338,7 @@ impl DefaultProcessCollector {
             }
         }
         #[cfg(target_os = "linux")]
-        if let Ok(netstat) = std::fs::read_to_string("/proc/self/net/netstat") {
+        if let Ok(netstat) = read_bounded_proc_netstat(std::path::Path::new("/proc/self/net/netstat")) {
             if let Some((in_octets, out_octets)) = parse_proc_netstat_ipext_octets(&netstat) {
                 values.insert("process_network_receive_bytes_total", in_octets);
                 values.insert("process_network_transmit_bytes_total", out_octets);
@@ -591,6 +608,18 @@ IpExt: 0 123456 654321 0
             Some((123_456.0, 654_321.0))
         );
 
+        // Clean empty file matches Go procfs (returns zero octets, not None).
+        assert_eq!(parse_proc_netstat_ipext_octets(""), Some((0.0, 0.0)));
+
+        // Mismatched value-line protocol prefix still parses like Go procfs.
+        let mismatched_prefix = "IpExt: InOctets OutOctets
+Other: 111 222
+";
+        assert_eq!(
+            parse_proc_netstat_ipext_octets(mismatched_prefix),
+            Some((111.0, 222.0))
+        );
+
         let missing_ipext = "TcpExt: SyncookiesSent
 TcpExt: 0
 ";
@@ -605,32 +634,49 @@ IpExt: 123
     #[test]
     fn initial_put_decodes_delimited_protobuf_process_families() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
+        let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop_flag);
         let server = std::thread::spawn(move || {
             let mut captured = Vec::new();
-            // 1 initial PUT from start(), 1 final POST from stop()
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = Vec::new();
-                let mut buffer = [0u8; 4096];
-                loop {
-                    let read = stream.read(&mut buffer).unwrap();
-                    request.extend_from_slice(&buffer[..read]);
-                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&request[..end]).to_lowercase();
-                        let length: usize = head
-                            .lines()
-                            .find_map(|line| line.strip_prefix("content-length:"))
-                            .map(|value| value.trim().parse().unwrap())
-                            .unwrap_or(0);
-                        if request.len() >= end + 4 + length {
-                            stream
-                                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nConnection: close\r\n\r\n")
-                                .unwrap();
-                            captured.push((head, request[end + 4..end + 4 + length].to_vec()));
-                            break;
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !stop_bg.load(std::sync::atomic::Ordering::SeqCst)
+                && std::time::Instant::now() < deadline
+            {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut request = Vec::new();
+                        let mut buffer = [0u8; 4096];
+                        loop {
+                            let read = match stream.read(&mut buffer) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => n,
+                            };
+                            request.extend_from_slice(&buffer[..read]);
+                            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head = String::from_utf8_lossy(&request[..end]).to_lowercase();
+                                let length: usize = head
+                                    .lines()
+                                    .find_map(|line| line.strip_prefix("content-length:"))
+                                    .map(|value| value.trim().parse().unwrap())
+                                    .unwrap_or(0);
+                                if request.len() >= end + 4 + length {
+                                    let _ = stream.write_all(
+                                        b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nConnection: close\r\n\r\n",
+                                    );
+                                    captured.push((head, request[end + 4..end + 4 + length].to_vec()));
+                                    break;
+                                }
+                            }
                         }
                     }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
                 }
             }
             captured
@@ -642,6 +688,7 @@ IpExt: 123
             .with_flag("push-gateway.interval", "60s");
         start(&ctx).unwrap();
         stop(&ctx);
+        stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
 
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 2);
@@ -658,7 +705,6 @@ IpExt: 123
             families.iter().map(|f| (f.name.as_str(), f)).collect();
 
         // Prometheus MetricType enum: COUNTER = 0, GAUGE = 1
-        const COUNTER: u64 = 0;
         const GAUGE: u64 = 1;
 
         let start_time = by_name
@@ -669,17 +715,22 @@ IpExt: 123
 
         #[cfg(target_os = "linux")]
         {
-            for (name, expected_type) in [
-                ("process_cpu_seconds_total", COUNTER),
-                ("process_open_fds", GAUGE),
-                ("process_max_fds", GAUGE),
-                ("process_virtual_memory_bytes", GAUGE),
-                ("process_virtual_memory_max_bytes", GAUGE),
-                ("process_resident_memory_bytes", GAUGE),
-                ("process_start_time_seconds", GAUGE),
-                ("process_network_receive_bytes_total", COUNTER),
-                ("process_network_transmit_bytes_total", COUNTER),
-            ] {
+            const COUNTER: u64 = 0;
+            let expected: &[(&str, u64, &str)] = &[
+                ("process_cpu_seconds_total", COUNTER, "/proc/self/stat"),
+                ("process_open_fds", GAUGE, "/proc/self/fd"),
+                ("process_max_fds", GAUGE, "/proc/self/limits"),
+                ("process_virtual_memory_bytes", GAUGE, "/proc/self/stat"),
+                ("process_virtual_memory_max_bytes", GAUGE, "/proc/self/limits"),
+                ("process_resident_memory_bytes", GAUGE, "/proc/self/status"),
+                ("process_start_time_seconds", GAUGE, "/proc/self/stat"),
+                ("process_network_receive_bytes_total", COUNTER, "/proc/self/net/netstat"),
+                ("process_network_transmit_bytes_total", COUNTER, "/proc/self/net/netstat"),
+            ];
+            for &(name, expected_type, proc_path) in expected {
+                if !std::path::Path::new(proc_path).exists() {
+                    continue;
+                }
                 let mf = by_name
                     .get(name)
                     .unwrap_or_else(|| panic!("missing {name} in decoded PUT body: {families:?}"));
