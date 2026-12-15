@@ -722,6 +722,7 @@ pub(crate) fn init_compactor(
             cfg_provider.clone(),
             block_upload_settings(&compactor_cfg),
         )
+        .with_active_validations(compactor.block_upload_validations())
         .with_auth(cfg.multitenancy_enabled, &cfg.no_auth_tenant)
         .with_tenant_config_provider(Arc::clone(&sse_provider)),
     );

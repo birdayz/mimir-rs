@@ -533,38 +533,256 @@ async fn metrics_port_pprof_is_not_a_silent_fake() {
     server.stop().await;
 }
 
-#[tokio::test]
-async fn metrics_include_grpc_concurrent_streams_by_conn_max_and_canonical_xff() {
-    let (preferred, preferred_seen) = spawn_backend().await;
-    let reg = Arc::new(prometheus::Registry::new());
-    let mut proxy = start(config(&[preferred], true), Some(reg.clone())).await;
-    let addr = proxy.http_addr().unwrap_or_else(|| panic!("addr"));
-    let c = client();
+fn metric_gauge_value(reg: &prometheus::Registry, name: &str) -> Option<f64> {
+    reg.gather()
+        .into_iter()
+        .find(|mf| mf.get_name() == name)
+        .and_then(|mf| mf.get_metric().first().map(|m| m.get_gauge().get_value()))
+}
 
-    let r = c
-        .get(format!("http://{addr}/custom/passthrough?foo=bar"))
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(r.status().as_u16(), 200);
+fn grpc_inflight_value(reg: &prometheus::Registry) -> f64 {
+    reg.gather()
+        .into_iter()
+        .find(|mf| mf.get_name() == "cortex_querytee_inflight_requests")
+        .and_then(|mf| {
+            mf.get_metric().iter().find_map(|m| {
+                let is_grpc = m
+                    .get_label()
+                    .iter()
+                    .any(|lp| lp.get_name() == "method" && lp.get_value() == "gRPC");
+                is_grpc.then(|| m.get_gauge().get_value())
+            })
+        })
+        .unwrap_or(0.0)
+}
+
+#[tokio::test]
+async fn x_forwarded_for_canonicalizes_ipv4_mapped_ipv6_peer_with_and_without_chain() {
+    let (preferred, preferred_seen) = spawn_backend().await;
+    let target = mimir_query_tee::server::PassthroughTarget {
+        endpoint: preferred.parse().expect("backend url"),
+        client: client(),
+    };
+    let mapped_peer = std::net::IpAddr::V6(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+    assert_eq!(mapped_peer.to_string(), "::ffff:127.0.0.1");
+
+    // Without preexisting X-Forwarded-For header
+    let req1 = http::Request::builder()
+        .method("GET")
+        .uri("/custom/mapped-only")
+        .body(Body::empty())
+        .unwrap();
+    let resp1 = mimir_query_tee::server::reverse_proxy(&target, req1, Some(mapped_peer)).await;
+    assert_eq!(resp1.status().as_u16(), 200);
+
+    // With preexisting X-Forwarded-For chain
+    let req2 = http::Request::builder()
+        .method("GET")
+        .uri("/custom/mapped-chain")
+        .header("x-forwarded-for", "10.0.0.1, 10.0.0.2")
+        .body(Body::empty())
+        .unwrap();
+    let resp2 = mimir_query_tee::server::reverse_proxy(&target, req2, Some(mapped_peer)).await;
+    assert_eq!(resp2.status().as_u16(), 200);
+
     {
         let seen = preferred_seen.lock().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(seen.len(), 2);
         assert_eq!(
             seen[0]
                 .headers
                 .get("x-forwarded-for")
                 .and_then(|v| v.to_str().ok()),
-            Some("127.0.0.1")
+            Some("127.0.0.1"),
+            "mapped IPv6 peer ::ffff:127.0.0.1 must canonicalize to 127.0.0.1"
+        );
+        assert_eq!(
+            seen[1]
+                .headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok()),
+            Some("10.0.0.1, 10.0.0.2, 127.0.0.1"),
+            "mapped IPv6 peer must append canonical 127.0.0.1 to existing XFF chain"
         );
     }
 
-    let families = reg.gather();
-    let gauge = families
-        .iter()
-        .find(|mf| mf.get_name() == "grpc_concurrent_streams_by_conn_max")
-        .expect("grpc_concurrent_streams_by_conn_max metric must be registered");
-    assert_eq!(gauge.get_metric().len(), 1);
-    assert_eq!(gauge.get_metric()[0].get_gauge().get_value(), 0.0);
+    // Also exercise a real dual-stack [::] listener dialed over IPv4 when supported by host OS.
+    if let Ok(probe) = tokio::net::TcpListener::bind(("::", 0)).await {
+        drop(probe);
+        let mut dual_cfg = config(&[preferred], true);
+        dual_cfg.deprecated_server_http_service_address = String::new();
+        let mut proxy = start(dual_cfg, None).await;
+        let port = proxy.http_addr().expect("dual addr").port();
+        let r = client()
+            .get(format!("http://127.0.0.1:{port}/custom/dual-stack"))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(r.status().as_u16(), 200);
+        {
+            let seen = preferred_seen.lock().unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(
+                seen.last()
+                    .and_then(|s| s.headers.get("x-forwarded-for"))
+                    .and_then(|v| v.to_str().ok()),
+                Some("127.0.0.1")
+            );
+        }
+        proxy.stop().await;
+    }
+}
 
+#[tokio::test]
+async fn grpc_concurrent_streams_by_conn_max_tracks_per_conn_max_cancellation_and_flags() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let arrived = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let arrived_notify = Arc::new(tokio::sync::Notify::new());
+
+    let app = Router::new().fallback(any({
+        let gate = Arc::clone(&gate);
+        let arrived = Arc::clone(&arrived);
+        let arrived_notify = Arc::clone(&arrived_notify);
+        move |_req: AxumRequest| {
+            let gate = Arc::clone(&gate);
+            let arrived = Arc::clone(&arrived);
+            let arrived_notify = Arc::clone(&arrived_notify);
+            async move {
+                arrived.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                arrived_notify.notify_waiters();
+                gate.notified().await;
+                Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap_or_else(|_| Response::new(Body::empty()))
+            }
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_url = format!("http://{}", listener.local_addr().unwrap());
+    let backend_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let reg = Arc::new(prometheus::Registry::new());
+    let mut proxy = start(config(std::slice::from_ref(&backend_url), true), Some(reg.clone())).await;
+    let grpc_addr = proxy.grpc_addr().expect("grpc addr");
+    assert_eq!(
+        metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max"),
+        Some(0.0)
+    );
+
+    let endpoint = format!("http://{grpc_addr}");
+    let ch1 = tonic::transport::Endpoint::from_shared(endpoint.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let ch2 = tonic::transport::Endpoint::from_shared(endpoint)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+
+    let wait_arrived = |target: usize| {
+        let arrived = Arc::clone(&arrived);
+        let arrived_notify = Arc::clone(&arrived_notify);
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while arrived.load(std::sync::atomic::Ordering::SeqCst) < target {
+                assert!(Instant::now() < deadline, "timed out waiting for {target} backend arrivals");
+                let _ = tokio::time::timeout(Duration::from_millis(50), arrived_notify.notified()).await;
+            }
+        }
+    };
+
+    let make_req = || HttpRequest {
+        method: "GET".to_string(),
+        url: "/custom/blocked".to_string(),
+        headers: Vec::new(),
+        body: Default::default(),
+    };
+
+    // 1 stream on conn 1 + 1 stream on conn 2 => max per conn is 1, total inflight is 2.
+    let mut c1_a = HttpClient::new(ch1.clone());
+    let mut c2_a = HttpClient::new(ch2.clone());
+    let h1 = tokio::spawn(async move { c1_a.handle(make_req()).await });
+    let h2 = tokio::spawn(async move { c2_a.handle(make_req()).await });
+    wait_arrived(2).await;
+    assert_eq!(
+        metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max"),
+        Some(1.0),
+        "1 stream on each of 2 connections must report max=1, not sum=2"
+    );
+    assert_eq!(grpc_inflight_value(&reg), 2.0);
+
+    // Add a 2nd concurrent stream on conn 1 => conn 1 has 2, conn 2 has 1 => max is 2, inflight is 3.
+    let mut c1_b = HttpClient::new(ch1.clone());
+    let h3 = tokio::spawn(async move { c1_b.handle(make_req()).await });
+    wait_arrived(3).await;
+    assert_eq!(
+        metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max"),
+        Some(2.0),
+        "2 streams on conn 1 + 1 on conn 2 must report max=2"
+    );
+    assert_eq!(grpc_inflight_value(&reg), 3.0);
+
+    // Cancel one stream on conn 1 mid-flight => RAII guard must decrement both gauges without leaking.
+    h3.abort();
+    let _ = h3.await;
+    let cancel_deadline = Instant::now() + Duration::from_secs(5);
+    while metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max") != Some(1.0)
+        || grpc_inflight_value(&reg) != 2.0
+    {
+        assert!(
+            Instant::now() < cancel_deadline,
+            "cancelled stream leaked counts: max={:?}, inflight={}",
+            metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max"),
+            grpc_inflight_value(&reg)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Release remaining streams and verify drain to 0.
+    gate.notify_waiters();
+    assert_eq!(h1.await.unwrap().unwrap().into_inner().code, 200);
+    assert_eq!(h2.await.unwrap().unwrap().into_inner().code, 200);
+    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    while metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max") != Some(0.0)
+        || grpc_inflight_value(&reg) != 0.0
+    {
+        assert!(
+            Instant::now() < drain_deadline,
+            "drained streams did not return to 0: max={:?}, inflight={}",
+            metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max"),
+            grpc_inflight_value(&reg)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     proxy.stop().await;
+
+    // Verify metric is NOT registered when either config flag is disabled.
+    let mut cfg_no_stats = config(std::slice::from_ref(&backend_url), true);
+    cfg_no_stats.server.server.grpc_server_stats_tracking_enabled = false;
+    let reg_no_stats = Arc::new(prometheus::Registry::new());
+    let mut p_no_stats = start(cfg_no_stats, Some(reg_no_stats.clone())).await;
+    assert_eq!(
+        metric_gauge_value(&reg_no_stats, "grpc_concurrent_streams_by_conn_max"),
+        None,
+        "metric must be absent when grpc_server_stats_tracking_enabled=false"
+    );
+    p_no_stats.stop().await;
+
+    let mut cfg_no_max = config(&[backend_url], true);
+    cfg_no_max.server.server.grpc_collect_max_streams_by_conn = false;
+    let reg_no_max = Arc::new(prometheus::Registry::new());
+    let mut p_no_max = start(cfg_no_max, Some(reg_no_max.clone())).await;
+    assert_eq!(
+        metric_gauge_value(&reg_no_max, "grpc_concurrent_streams_by_conn_max"),
+        None,
+        "metric must be absent when grpc_collect_max_streams_by_conn=false"
+    );
+    p_no_max.stop().await;
+
+    backend_task.abort();
 }

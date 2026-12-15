@@ -1943,8 +1943,19 @@ fn accepts_json(headers: &HeaderMap) -> bool {
         .is_some_and(|accept| accept.contains("application/json"))
 }
 
-fn ruler_now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+fn format_ruler_time_json(now: &chrono::DateTime<chrono::FixedOffset>) -> String {
+    mimir_ring::kv::memberlist::gofmt::format_rfc3339_nano(now)
+}
+
+fn format_ruler_time_html(now: &chrono::DateTime<chrono::FixedOffset>) -> String {
+    use std::sync::OnceLock;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let start = *START.get_or_init(std::time::Instant::now);
+    let elapsed = start.elapsed().as_secs_f64();
+    format!(
+        "{} m=+{elapsed:.9}",
+        mimir_ring::kv::memberlist::gofmt::format_go_time_string(now)
+    )
 }
 
 fn plain_text_response(status: StatusCode, body: String) -> Response<Body> {
@@ -1953,6 +1964,15 @@ fn plain_text_response(status: StatusCode, body: String) -> Response<Body> {
     response.headers_mut().insert(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+}
+
+fn go_http_error_response(status: StatusCode, body: String) -> Response<Body> {
+    let mut response = plain_text_response(status, body);
+    response.headers_mut().insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
     );
     response
 }
@@ -1982,6 +2002,15 @@ async fn handle_ruler_tenants(
     store: Arc<dyn RuleStore>,
     headers: &HeaderMap,
 ) -> Response<Body> {
+    let now = chrono::Local::now().fixed_offset();
+    handle_ruler_tenants_at(store, headers, &now).await
+}
+
+async fn handle_ruler_tenants_at(
+    store: Arc<dyn RuleStore>,
+    headers: &HeaderMap,
+    now: &chrono::DateTime<chrono::FixedOffset>,
+) -> Response<Body> {
     let users = match store
         .list_all_users(Options {
             disable_cache: true,
@@ -1990,16 +2019,18 @@ async fn handle_ruler_tenants(
     {
         Ok(users) => users,
         Err(err) => {
-            return plain_text_response(
+            return go_http_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("failed to list ruler users: {err}\n"),
             );
         }
     };
-    let now = ruler_now_rfc3339();
     if accepts_json(headers) {
         let mut obj = serde_json::Map::new();
-        obj.insert("now".to_string(), serde_json::Value::String(now));
+        obj.insert(
+            "now".to_string(),
+            serde_json::Value::String(format_ruler_time_json(now)),
+        );
         if !users.is_empty() {
             obj.insert(
                 "tenants".to_string(),
@@ -2008,9 +2039,10 @@ async fn handle_ruler_tenants(
         }
         return json_ok_response(&serde_json::Value::Object(obj));
     }
+    let now_html = format_ruler_time_html(now);
     let mut out = format!(
         "<!DOCTYPE html>\n<html>\n<head>\n    <meta charset=\"UTF-8\">\n    <title>Ruler: bucket tenants</title>\n</head>\n<body>\n<h1>Ruler: bucket tenants</h1>\n<p>Current time: {}</p>\n<table border=\"1\" cellpadding=\"5\" style=\"border-collapse: collapse\">\n    <thead>\n    <tr>\n        <th>Tenant</th>\n    </tr>\n    </thead>\n    <tbody style=\"font-family: monospace;\">\n",
-        ruler_html_escape(&now)
+        ruler_html_escape(&now_html)
     );
     for tenant in &users {
         let escaped = ruler_html_escape(tenant);
@@ -2027,6 +2059,16 @@ async fn handle_ruler_tenant_rule_groups(
     headers: &HeaderMap,
     tenant: &str,
 ) -> Response<Body> {
+    let now = chrono::Local::now().fixed_offset();
+    handle_ruler_tenant_rule_groups_at(store, headers, tenant, &now).await
+}
+
+async fn handle_ruler_tenant_rule_groups_at(
+    store: Arc<dyn RuleStore>,
+    headers: &HeaderMap,
+    tenant: &str,
+    now: &chrono::DateTime<chrono::FixedOffset>,
+) -> Response<Body> {
     if tenant.is_empty() {
         return plain_text_response(StatusCode::OK, "Tenant ID can't be empty".to_string());
     }
@@ -2042,24 +2084,24 @@ async fn handle_ruler_tenant_rule_groups(
     {
         Ok(groups) => groups,
         Err(err) => {
-            return plain_text_response(
+            return go_http_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("failed to list user rule groups: {err}\n"),
             );
         }
     };
-    let now = ruler_now_rfc3339();
     if accepts_json(headers) {
         let payload = serde_json::json!({
-            "now": now,
+            "now": format_ruler_time_json(now),
             "tenant": tenant,
         });
         return json_ok_response(&payload);
     }
+    let now_html = format_ruler_time_html(now);
     let escaped_tenant = ruler_html_escape(tenant);
     let mut out = format!(
         "<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/html\">\n<head>\n    <meta charset=\"UTF-8\">\n    <title>Ruler: bucket tenant rule groups</title>\n</head>\n<body>\n<h1>Ruler: bucket tenant rule groups</h1>\n<p>Current time: {}</p>\n<p>Showing rule groups for tenant: <strong>{escaped_tenant}</strong></p>\n<table border=\"1\" cellpadding=\"5\" style=\"border-collapse: collapse\">\n    <thead>\n    <tr>\n        <th>Namespace</th>\n        <th>Name</th>\n    </tr>\n    </thead>\n    <tbody style=\"font-family: monospace;\">\n",
-        ruler_html_escape(&now)
+        ruler_html_escape(&now_html)
     );
     for group in &groups {
         let ns = ruler_html_escape(&group.namespace);
@@ -2520,13 +2562,35 @@ mod tests {
         assert!(!is_ruler_subservice("store-queryable"));
     }
 
+    fn parse_grpc_timeout(raw: &str) -> Duration {
+        let (digits, unit) = raw.split_at(raw.len() - 1);
+        let n: u64 = digits.parse().expect("valid grpc-timeout integer");
+        match unit {
+            "H" => Duration::from_secs(n * 3600),
+            "M" => Duration::from_secs(n * 60),
+            "S" => Duration::from_secs(n),
+            "m" => Duration::from_millis(n),
+            "u" => Duration::from_micros(n),
+            "n" => Duration::from_nanos(n),
+            other => panic!("unexpected grpc-timeout unit {other:?} in {raw:?}"),
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ruler_sends_rule_detail_headers_content_length_and_grpc_timeout_over_httpgrpc() {
         use mimir_proto::httpgrpcpb::http_server::{Http, HttpServer};
         use mimir_proto::httpgrpcpb::{Header as HttpGrpcHeader, HttpRequest, HttpResponse};
+        use mimir_proto::prost::Message as _;
 
-        type CapturedHttpGrpc =
-            Arc<parking_lot::Mutex<Vec<(BTreeMap<String, String>, Option<String>)>>>;
+        #[derive(Clone, Debug)]
+        struct CapturedCall {
+            url: String,
+            headers: BTreeMap<String, String>,
+            body_len: usize,
+            grpc_timeout: Option<String>,
+        }
+
+        type CapturedHttpGrpc = Arc<parking_lot::Mutex<Vec<CapturedCall>>>;
 
         #[derive(Clone, Default)]
         struct CaptureHttpGrpc {
@@ -2545,12 +2609,35 @@ mod tests {
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string);
                 let inner = request.into_inner();
+                let url = inner.url.clone();
+                let body_len = inner.body.len();
                 let headers: BTreeMap<String, String> = inner
                     .headers
                     .into_iter()
                     .filter_map(|h| h.values.into_iter().next().map(|v| (h.key, v)))
                     .collect();
-                self.captured.lock().push((headers, grpc_timeout));
+                self.captured.lock().push(CapturedCall {
+                    url: url.clone(),
+                    headers,
+                    body_len,
+                    grpc_timeout,
+                });
+                if url.ends_with("/api/v1/read") {
+                    let read_resp = mimir_ruler::query_utils::remote_querier::prompb::ReadResponse {
+                        results: vec![mimir_ruler::query_utils::remote_querier::prompb::QueryResult::default()],
+                    };
+                    let compressed = snap::raw::Encoder::new()
+                        .compress_vec(&read_resp.encode_to_vec())
+                        .unwrap();
+                    return Ok(tonic::Response::new(HttpResponse {
+                        code: 200,
+                        headers: vec![HttpGrpcHeader {
+                            key: "Content-Type".to_string(),
+                            values: vec!["application/x-protobuf".to_string()],
+                        }],
+                        body: compressed.into(),
+                    }));
+                }
                 Ok(tonic::Response::new(HttpResponse {
                     code: 200,
                     headers: vec![HttpGrpcHeader {
@@ -2578,47 +2665,171 @@ mod tests {
             }
         });
 
-        let qf = QueryFrontendConfig {
+        // Distinct non-default querier timeout (37s vs default 120s) to verify grpc-timeout propagation.
+        let cfg_37s = cfg_from_yaml("querier:
+  timeout: 37s
+");
+        let qf_enabled = QueryFrontendConfig {
             address: addr.to_string(),
             query_result_response_format: "json".to_string(),
             enable_rule_detail_headers: true,
             ..Default::default()
         };
-        let queryable = RemoteRuleQueryable::new(&MimirConfig::default(), &qf).unwrap();
-        let ctx = mimir_ruler::query_utils::QueryContext::default()
+        let queryable = RemoteRuleQueryable::new(&cfg_37s, &qf_enabled).unwrap();
+
+        // 1. Instant query with UTF-8 rule name, UTF-8 group name, and escaped UTF-8 namespace.
+        let utf8_ctx = mimir_ruler::query_utils::QueryContext::default()
             .with_rule_group(mimir_ruler::query_utils::RuleGroupOrigin {
-                file: "/rules/tenant-a/ns-b".to_string(),
-                name: "grp-b-alert".to_string(),
+                file: "/rules/tenant-a/%E5%90%8D%E5%89%8D%E7%A9%BA%E9%96%93".to_string(),
+                name: "グループ-β".to_string(),
             })
             .with_rule_detail(mimir_ruler::query_utils::RuleDetail::new(
-                "WtbImmediateAlert",
+                "日本語ルール",
                 "alerting",
             ));
         let res = queryable
-            .instant_query_for_tenant_with_context(&ctx, "tenant-a", &[], "up", 1_700_000_000_000)
+            .instant_query_for_tenant_with_context(
+                &utf8_ctx,
+                "tenant-a",
+                &[],
+                "up",
+                1_700_000_000_000,
+            )
             .await
             .unwrap();
         assert_eq!(res.samples.len(), 1);
 
+        // 2. Instant query with overlength UTF-8 rule name (must truncate cleanly to 127 bytes).
+        let overlong_name = format!("a{}", "ü".repeat(200));
+        let expected_truncated = format!("a{}", "ü".repeat(63));
+        assert_eq!(expected_truncated.len(), 127);
+        let overlong_ctx = mimir_ruler::query_utils::QueryContext::default()
+            .with_rule_detail(mimir_ruler::query_utils::RuleDetail::new(
+                overlong_name,
+                "recording",
+            ));
+        queryable
+            .instant_query_for_tenant_with_context(
+                &overlong_ctx,
+                "tenant-a",
+                &[],
+                "up",
+                1_700_000_000_000,
+            )
+            .await
+            .unwrap();
+
+        // 3. Remote read (/api/v1/read) with rule-detail headers ENABLED: must NOT send inner Content-Length.
+        let querier_enabled = queryable.build_querier("tenant-a".to_string()).unwrap();
+        let read_ctx_enabled = utf8_ctx.clone();
+        tokio::task::spawn_blocking(move || {
+            querier_enabled
+                .read_with_context(
+                    &mimir_ruler::query_utils::remote_querier::prompb::Query::default(),
+                    false,
+                    None,
+                    Some(&read_ctx_enabled),
+                )
+                .unwrap()
+        })
+        .await
+        .unwrap();
+
+        // 4. Remote read (/api/v1/read) with rule-detail headers DISABLED: must NOT send rule headers or Content-Length.
+        let qf_disabled = QueryFrontendConfig {
+            address: addr.to_string(),
+            query_result_response_format: "json".to_string(),
+            enable_rule_detail_headers: false,
+            ..Default::default()
+        };
+        let queryable_disabled = RemoteRuleQueryable::new(&cfg_37s, &qf_disabled).unwrap();
+        let querier_disabled = queryable_disabled
+            .build_querier("tenant-a".to_string())
+            .unwrap();
+        let read_ctx_disabled = utf8_ctx.clone();
+        tokio::task::spawn_blocking(move || {
+            querier_disabled
+                .read_with_context(
+                    &mimir_ruler::query_utils::remote_querier::prompb::Query::default(),
+                    false,
+                    None,
+                    Some(&read_ctx_disabled),
+                )
+                .unwrap()
+        })
+        .await
+        .unwrap();
+
         let calls = capture.captured.lock();
-        assert_eq!(calls.len(), 1);
-        let (headers, grpc_timeout) = &calls[0];
-        assert_eq!(headers.get("X-Rule-Source").map(String::as_str), Some("mimir-ruler"));
-        assert_eq!(headers.get("X-Rule-Namespace").map(String::as_str), Some("ns-b"));
-        assert_eq!(headers.get("X-Rule-Group").map(String::as_str), Some("grp-b-alert"));
-        assert_eq!(headers.get("X-Rule-Name").map(String::as_str), Some("WtbImmediateAlert"));
-        assert_eq!(headers.get("X-Rule-Type").map(String::as_str), Some("alerting"));
-        assert!(
-            headers
-                .get("Content-Length")
-                .and_then(|v| v.parse::<usize>().ok())
-                .is_some_and(|n| n > 0),
-            "expected positive inner Content-Length header, got {headers:?}"
+        assert_eq!(calls.len(), 4);
+
+        // Verify call 0: UTF-8 instant query headers, exact Content-Length, and 37s grpc-timeout budget.
+        let c0 = &calls[0];
+        assert!(c0.url.ends_with("/api/v1/query"), "unexpected url {}", c0.url);
+        assert_eq!(c0.headers.get("X-Rule-Source").map(String::as_str), Some("mimir-ruler"));
+        assert_eq!(c0.headers.get("X-Rule-Namespace").map(String::as_str), Some("名前空間"));
+        assert_eq!(c0.headers.get("X-Rule-Group").map(String::as_str), Some("グループ-β"));
+        assert_eq!(c0.headers.get("X-Rule-Name").map(String::as_str), Some("日本語ルール"));
+        assert_eq!(c0.headers.get("X-Rule-Type").map(String::as_str), Some("alerting"));
+        assert_eq!(
+            c0.headers.get("Content-Length").map(String::as_str),
+            Some(c0.body_len.to_string().as_str()),
+            "inner Content-Length must equal exact form body length"
+        );
+        let timeout_dur = parse_grpc_timeout(
+            c0.grpc_timeout
+                .as_deref()
+                .expect("expected grpc-timeout metadata header"),
         );
         assert!(
-            grpc_timeout.is_some(),
-            "expected grpc-timeout metadata header on httpgrpc call"
+            timeout_dur >= Duration::from_secs(34) && timeout_dur <= Duration::from_secs(38),
+            "expected grpc-timeout close to configured 37s budget, got {timeout_dur:?} ({:?})",
+            c0.grpc_timeout
         );
+
+        // Verify call 1: overlength UTF-8 rule name truncated cleanly.
+        let c1 = &calls[1];
+        assert_eq!(
+            c1.headers.get("X-Rule-Name").map(String::as_str),
+            Some(expected_truncated.as_str())
+        );
+        assert_eq!(
+            c1.headers.get("Content-Length").map(String::as_str),
+            Some(c1.body_len.to_string().as_str())
+        );
+
+        // Verify call 2: /api/v1/read enabled — NO inner Content-Length, UTF-8 rule headers present.
+        let c2 = &calls[2];
+        assert!(c2.url.ends_with("/api/v1/read"), "unexpected url {}", c2.url);
+        assert!(
+            !c2.headers.contains_key("Content-Length"),
+            "remote read must not include explicit inner Content-Length header: {:?}",
+            c2.headers
+        );
+        assert_eq!(c2.headers.get("X-Rule-Name").map(String::as_str), Some("日本語ルール"));
+        assert_eq!(c2.headers.get("X-Rule-Namespace").map(String::as_str), Some("名前空間"));
+        assert_eq!(c2.headers.get("X-Rule-Group").map(String::as_str), Some("グループ-β"));
+        assert_eq!(c2.headers.get("X-Rule-Source").map(String::as_str), Some("mimir-ruler"));
+        assert_eq!(c2.headers.get("X-Rule-Type").map(String::as_str), Some("alerting"));
+
+        // Verify call 3: /api/v1/read disabled — NO inner Content-Length, NO rule headers.
+        let c3 = &calls[3];
+        assert!(c3.url.ends_with("/api/v1/read"), "unexpected url {}", c3.url);
+        assert!(!c3.headers.contains_key("Content-Length"));
+        for forbidden in [
+            "X-Rule-Name",
+            "X-Rule-Type",
+            "X-Rule-Source",
+            "X-Rule-Namespace",
+            "X-Rule-Group",
+        ] {
+            assert!(
+                !c3.headers.contains_key(forbidden),
+                "disabled rule-detail headers must omit {forbidden}: {:?}",
+                c3.headers
+            );
+        }
+
         srv.abort();
     }
 
@@ -2844,11 +3055,15 @@ mod tests {
         use tower::ServiceExt as _;
 
         let dir = tempfile::tempdir().unwrap();
+        let storage_dir = dir.path().join("storage");
+        let rule_dir = dir.path().join("mapped");
+        std::fs::create_dir_all(&storage_dir).unwrap();
         let cfg = cfg_from_yaml(&format!(
             "api:
   prometheus_http_prefix: /prom
 ruler:
   enable_api: true
+  rule_path: {}
   ring:
     instance_id: \"\"
     instance_addr: \"\"
@@ -2859,7 +3074,8 @@ ruler_storage:
   filesystem:
     dir: {}
 ",
-            dir.path().display()
+            rule_dir.display(),
+            storage_dir.display()
         ));
         let overrides = Overrides::new(mimir_config::LimitsConfig::default());
         let registry = Registry::new();
@@ -3024,11 +3240,15 @@ rules:
         use tower::ServiceExt as _;
 
         let dir = tempfile::tempdir().unwrap();
+        let storage_dir = dir.path().join("storage");
+        let rule_dir = dir.path().join("mapped");
+        std::fs::create_dir_all(&storage_dir).unwrap();
         let cfg = cfg_from_yaml(&format!(
             "tenant_federation:
   enabled: true
 ruler:
   enable_api: true
+  rule_path: {}
   tenant_federation:
     enabled: true
   ring:
@@ -3041,7 +3261,8 @@ ruler_storage:
   filesystem:
     dir: {}
 ",
-            dir.path().display()
+            rule_dir.display(),
+            storage_dir.display()
         ));
         let overrides = Overrides::new(mimir_config::LimitsConfig::default());
         let registry = Registry::new();
@@ -3247,5 +3468,253 @@ rules:
         assert!(rg_json["now"].is_string());
         assert_eq!(rg_json["tenant"].as_str(), Some("tenant-a"));
         assert!(rg_json.get("groups").is_none());
+    }
+
+    #[tokio::test]
+    async fn ruler_admin_handlers_bypass_cache_format_times_escape_html_and_propagate_errors() {
+        use mimir_proto::rulespb::RuleGroupDesc;
+        use mimir_ruler::rulestore::RuleStoreError;
+
+        #[derive(Clone)]
+        struct RecordingStore {
+            users: Result<Vec<String>, String>,
+            groups: Result<Vec<RuleGroupDesc>, String>,
+            recorded_user_opts: Arc<parking_lot::Mutex<Vec<Options>>>,
+            recorded_group_opts: Arc<parking_lot::Mutex<Vec<(String, String, Options)>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl RuleStore for RecordingStore {
+            async fn list_all_users(&self, opts: Options) -> Result<Vec<String>, RuleStoreError> {
+                self.recorded_user_opts.lock().push(opts);
+                self.users.clone().map_err(RuleStoreError::Other)
+            }
+            async fn list_rule_groups_for_user_and_namespace(
+                &self,
+                user: &str,
+                namespace: &str,
+                opts: Options,
+            ) -> Result<Vec<RuleGroupDesc>, RuleStoreError> {
+                self.recorded_group_opts.lock().push((
+                    user.to_string(),
+                    namespace.to_string(),
+                    opts,
+                ));
+                self.groups.clone().map_err(RuleStoreError::Other)
+            }
+            async fn load_rule_groups(
+                &self,
+                _groups: &mut HashMap<String, Vec<RuleGroupDesc>>,
+                _opts: Options,
+            ) -> Result<Vec<RuleGroupDesc>, RuleStoreError> {
+                Ok(Vec::new())
+            }
+            async fn get_rule_group(
+                &self,
+                _user: &str,
+                _namespace: &str,
+                _group: &str,
+                _opts: Options,
+            ) -> Result<RuleGroupDesc, RuleStoreError> {
+                Err(RuleStoreError::GroupNotFound)
+            }
+            async fn set_rule_group(
+                &self,
+                _user: &str,
+                _namespace: &str,
+                _group: &RuleGroupDesc,
+            ) -> Result<(), RuleStoreError> {
+                Ok(())
+            }
+            async fn delete_rule_group(
+                &self,
+                _user: &str,
+                _namespace: &str,
+                _group: &str,
+            ) -> Result<(), RuleStoreError> {
+                Ok(())
+            }
+            async fn delete_namespace(
+                &self,
+                _user: &str,
+                _namespace: &str,
+            ) -> Result<(), RuleStoreError> {
+                Ok(())
+            }
+        }
+
+        // Fixed-offset timestamp with trailing fractional zeros to pin Go JSON vs HTML time format.
+        let fixed_now = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05.120000000+02:00")
+            .unwrap();
+        let json_headers = {
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::ACCEPT,
+                axum::http::HeaderValue::from_static("application/json"),
+            );
+            h
+        };
+        let html_headers = HeaderMap::new();
+
+        // 1. Empty store: tenants omitted in JSON (omitempty), disable_cache=true recorded.
+        let empty_store = Arc::new(RecordingStore {
+            users: Ok(Vec::new()),
+            groups: Ok(Vec::new()),
+            recorded_user_opts: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            recorded_group_opts: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        });
+        let resp = handle_ruler_tenants_at(empty_store.clone(), &json_headers, &fixed_now).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body, serde_json::json!({ "now": "2026-01-02T03:04:05.12+02:00" }));
+        assert_eq!(
+            empty_store.recorded_user_opts.lock().as_slice(),
+            &[Options { disable_cache: true }]
+        );
+
+        // 2. HTML escaping + Go time.Time.String() format vs JSON RFC3339Nano format.
+        let special_store = Arc::new(RecordingStore {
+            users: Ok(vec![r#"tenant<1>&"x""#.to_string()]),
+            groups: Ok(vec![RuleGroupDesc {
+                name: r#"grp"b&c'"#.to_string(),
+                namespace: "ns<a>".to_string(),
+                ..Default::default()
+            }]),
+            recorded_user_opts: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            recorded_group_opts: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        });
+        let tenants_html =
+            handle_ruler_tenants_at(special_store.clone(), &html_headers, &fixed_now).await;
+        assert_eq!(tenants_html.status(), StatusCode::OK);
+        let tenants_html_body = String::from_utf8(
+            axum::body::to_bytes(tenants_html.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            tenants_html_body.contains("<p>Current time: 2026-01-02 03:04:05.12 +0200 +0200 m=+"),
+            "HTML must use Go time.Time.String() format, got: {tenants_html_body}"
+        );
+        assert!(tenants_html_body.contains(
+            r#"<td><a href="tenant/tenant&lt;1&gt;&amp;&#34;x&#34;/rule_groups">tenant&lt;1&gt;&amp;&#34;x&#34;</a></td>"#
+        ));
+
+        let rg_html = handle_ruler_tenant_rule_groups_at(
+            special_store.clone(),
+            &html_headers,
+            r#"tenant<1>&"x""#,
+            &fixed_now,
+        )
+        .await;
+        assert_eq!(rg_html.status(), StatusCode::OK);
+        let rg_html_body = String::from_utf8(
+            axum::body::to_bytes(rg_html.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(rg_html_body.contains("<p>Current time: 2026-01-02 03:04:05.12 +0200 +0200 m=+"));
+        assert!(rg_html_body.contains("<strong>tenant&lt;1&gt;&amp;&#34;x&#34;</strong>"));
+        assert!(rg_html_body.contains("<td>ns&lt;a&gt;</td>"));
+        assert!(rg_html_body.contains("<td>grp&#34;b&amp;c&#39;</td>"));
+        assert_eq!(
+            special_store.recorded_group_opts.lock().as_slice(),
+            &[(
+                r#"tenant<1>&"x""#.to_string(),
+                String::new(),
+                Options { disable_cache: true }
+            )]
+        );
+
+        let rg_json_resp = handle_ruler_tenant_rule_groups_at(
+            special_store.clone(),
+            &json_headers,
+            "tenant-a",
+            &fixed_now,
+        )
+        .await;
+        let rg_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(rg_json_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            rg_json,
+            serde_json::json!({
+                "now": "2026-01-02T03:04:05.12+02:00",
+                "tenant": "tenant-a",
+            })
+        );
+
+        // 3. Store errors return 500 text/plain with X-Content-Type-Options: nosniff (Go http.Error).
+        let err_store = Arc::new(RecordingStore {
+            users: Err("boom-users".to_string()),
+            groups: Err("boom-groups".to_string()),
+            recorded_user_opts: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            recorded_group_opts: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        });
+        let err_users = handle_ruler_tenants_at(err_store.clone(), &html_headers, &fixed_now).await;
+        assert_eq!(err_users.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            err_users
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            err_users
+                .headers()
+                .get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        let err_users_body = String::from_utf8(
+            axum::body::to_bytes(err_users.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(err_users_body, "failed to list ruler users: boom-users
+");
+
+        let err_groups =
+            handle_ruler_tenant_rule_groups_at(err_store, &html_headers, "tenant-a", &fixed_now)
+                .await;
+        assert_eq!(err_groups.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            err_groups
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            err_groups
+                .headers()
+                .get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        let err_groups_body = String::from_utf8(
+            axum::body::to_bytes(err_groups.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(
+            err_groups_body,
+            "failed to list user rule groups: boom-groups
+"
+        );
     }
 }

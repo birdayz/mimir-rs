@@ -68,47 +68,40 @@ fn decode_json_result(
                 .ok_or_else(|| "vector result is not an array".to_string())?;
             let mut samples = Vec::with_capacity(values.len());
             for value in values {
-                let metric = value
-                    .get("metric")
-                    .and_then(|v| v.as_object())
-                    .map(|map| {
-                        let mut pairs: Vec<(&str, &str)> = map
-                            .iter()
-                            .map(|(name, value)| {
-                                (name.as_str(), value.as_str().unwrap_or_default())
-                            })
-                            .collect();
+                let obj = value
+                    .as_object()
+                    .ok_or_else(|| "vector element must be a JSON object".to_string())?;
+                let metric = match obj.get("metric") {
+                    None | Some(serde_json::Value::Null) => Labels::empty(),
+                    Some(serde_json::Value::Object(map)) => {
+                        let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(map.len());
+                        for (name, v) in map {
+                            let s = v
+                                .as_str()
+                                .ok_or_else(|| format!("metric label {name:?} must be a string"))?;
+                            pairs.push((name.as_str(), s));
+                        }
                         pairs.sort_by(|a, b| a.0.cmp(b.0));
                         Labels::from_sorted_slice(&pairs)
-                    })
-                    .unwrap_or_else(Labels::empty);
-                // Match Go model.Sample.UnmarshalJSON + jsonDecoder.vectorToPromQLVector:
-                // when "histogram" is present with a non-null histogram object, Go uses the
-                // histogram's timestamp and leaves Sample.Value as 0.
-                let (timestamp, sample_value) = if let Some(hist) =
-                    value.get("histogram").filter(|v| !v.is_null())
-                {
-                    let arr = hist
-                        .as_array()
-                        .ok_or_else(|| "histogram sample pair is not an array".to_string())?;
-                    if arr.len() != 2 {
-                        return Err(
-                            "histogram sample pair must contain timestamp and histogram"
-                                .to_string(),
-                        );
                     }
-                    if !arr[1].is_null() {
-                        if !arr[1].is_object() {
-                            return Err("histogram sample value must be an object".to_string());
-                        }
-                        (parse_json_timestamp(&arr[0])?, 0.0)
-                    } else if let Some(pair) = value.get("value").filter(|v| !v.is_null()) {
-                        parse_json_sample_pair(pair)?
-                    } else {
-                        (0, 0.0)
-                    }
-                } else if let Some(pair) = value.get("value").filter(|v| !v.is_null()) {
-                    parse_json_sample_pair(pair)?
+                    Some(_) => return Err("metric field must be a JSON object".to_string()),
+                };
+                // Match Go model.Sample.UnmarshalJSON: unmarshal BOTH "value" and "histogram"
+                // when present and non-null before selecting one.
+                let decoded_value = match obj.get("value") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(pair) => Some(parse_json_sample_pair(pair)?),
+                };
+                let decoded_histogram_ts = match obj.get("histogram") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(pair) => Some(parse_json_histogram_pair(pair)?),
+                };
+                // Match Go jsonDecoder.vectorToPromQLVector: for a validly decoded histogram
+                // sample, Go uses the histogram timestamp and leaves Sample.Value as 0.
+                let (timestamp, sample_value) = if let Some(hist_ts) = decoded_histogram_ts {
+                    (hist_ts, 0.0)
+                } else if let Some((ts, val)) = decoded_value {
+                    (ts, val)
                 } else {
                     (0, 0.0)
                 };
@@ -126,6 +119,68 @@ fn decode_json_result(
             "rule result is not a vector or scalar: \"{other}\""
         )),
     }
+}
+
+fn parse_json_float_string(value: &serde_json::Value) -> Result<f64, String> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| "float value must be a quoted string".to_string())?;
+    match text {
+        "NaN" => Ok(f64::NAN),
+        "+Inf" | "Inf" => Ok(f64::INFINITY),
+        "-Inf" => Ok(f64::NEG_INFINITY),
+        _ => text
+            .parse::<f64>()
+            .map_err(|_| format!("invalid float string: {text}")),
+    }
+}
+
+fn parse_json_histogram_pair(value: &serde_json::Value) -> Result<i64, String> {
+    let arr = value
+        .as_array()
+        .ok_or_else(|| "histogram sample pair is not an array".to_string())?;
+    if arr.len() != 2 {
+        return Err(format!("wrong number of fields: {} != 2", arr.len()));
+    }
+    let timestamp = parse_json_timestamp(&arr[0])?;
+    if arr[1].is_null() {
+        return Err("histogram is null".to_string());
+    }
+    let hist = arr[1]
+        .as_object()
+        .ok_or_else(|| "histogram sample value must be an object".to_string())?;
+    if let Some(count) = hist.get("count").filter(|v| !v.is_null()) {
+        let _ = parse_json_float_string(count)?;
+    }
+    if let Some(sum) = hist.get("sum").filter(|v| !v.is_null()) {
+        let _ = parse_json_float_string(sum)?;
+    }
+    if let Some(buckets) = hist.get("buckets").filter(|v| !v.is_null()) {
+        let buckets = buckets
+            .as_array()
+            .ok_or_else(|| "histogram buckets must be an array".to_string())?;
+        for bucket in buckets {
+            if bucket.is_null() {
+                continue;
+            }
+            let fields = bucket
+                .as_array()
+                .ok_or_else(|| "histogram bucket must be an array".to_string())?;
+            if fields.len() != 4 {
+                return Err(format!("wrong number of fields: {} != 4", fields.len()));
+            }
+            let boundary = fields[0]
+                .as_i64()
+                .ok_or_else(|| "histogram bucket boundary must be an integer".to_string())?;
+            if i32::try_from(boundary).is_err() {
+                return Err("histogram bucket boundary out of i32 range".to_string());
+            }
+            let _ = parse_json_float_string(&fields[1])?;
+            let _ = parse_json_float_string(&fields[2])?;
+            let _ = parse_json_float_string(&fields[3])?;
+        }
+    }
+    Ok(timestamp)
 }
 
 fn parse_json_sample_pair(value: &serde_json::Value) -> Result<(i64, f64), String> {

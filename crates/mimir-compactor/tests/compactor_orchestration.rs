@@ -289,26 +289,114 @@ fn TestMultitenantCompactor_ShouldNotCompactBlocksMarkedForDeletion() {
 // Upstream: pkg/compactor/compactor_test.go::TestMultitenantCompactor_ShouldNotCompactBlocksMarkedForNoCompaction
 #[test]
 fn TestMultitenantCompactor_ShouldNotCompactBlocksMarkedForNoCompaction() {
+    use mimir_common::services::ServiceContext;
+    use mimir_compactor::bucket_compactor::{block_meta_from_tsdb_dir, upload_block_dir};
+    use mimir_compactor::config::DurationList;
+    use mimir_config::GoDuration;
+    use mimir_tsdb::block::BlockMetaCompaction as TsdbCompaction;
+    use mimir_tsdb::chunkenc::{EncodedChunk, XorChunk};
+    use mimir_tsdb::chunks_block::ChunkMeta;
+    use mimir_tsdb::compact::{write_block_from_series, CompactionSeries};
+    use mimir_tsdb::labels::Labels;
+
+    let dir = tempfile::tempdir().unwrap();
+    let prepare = dir.path().join("prepare");
+    std::fs::create_dir_all(&prepare).unwrap();
+
+    let make_block = |mint: i64, maxt: i64| -> Ulid {
+        let mut chunk = XorChunk::new();
+        {
+            let mut app = chunk.appender().unwrap();
+            app.append(0, mint, 1.0).unwrap();
+            app.append(0, maxt - 1, 2.0).unwrap();
+        }
+        write_block_from_series(
+            &prepare,
+            mint,
+            maxt,
+            vec![CompactionSeries {
+                labels: Labels::from_pairs([("__name__", "metric_a"), ("job", "test")]),
+                chunks: vec![ChunkMeta {
+                    ref_id: 0,
+                    min_time: mint,
+                    max_time: maxt - 1,
+                    chunk: Some(EncodedChunk::Xor(chunk)),
+                }],
+                tombstones: Vec::new(),
+            }],
+            TsdbCompaction {
+                level: 1,
+                ..Default::default()
+            },
+            false,
+            0,
+        )
+        .unwrap()
+        .unwrap()
+        .ulid
+    };
+
     let bucket = BucketClient::new_in_memory("test");
-    let id = id(1);
+    let user_bucket = bucket.for_user("user-1");
+    let id_a = make_block(0, 1_000);
+    let id_b = make_block(1_000, 2_000);
+    let id_marked = make_block(2_000, 3_000);
+
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        bucket
+        for bid in [id_a, id_b, id_marked] {
+            let bdir = prepare.join(bid.to_string());
+            let bmeta = block_meta_from_tsdb_dir(&bdir).unwrap();
+            upload_block_dir(&user_bucket, &bdir, &bmeta, &ServiceContext::background())
+                .await
+                .unwrap();
+        }
+        // Global no-compact marker excludes id_marked while id_a and id_b compact together.
+        user_bucket
             .upload(
-                &format!("user-1/{id}/meta.json"),
-                serde_json::to_vec(&meta(id, 0, 1000)).unwrap(),
+                &format!("markers/{id_marked}-no-compact-mark.json"),
+                br#"{"id":"01","no_compact_time":1,"version":1}"#.to_vec(),
             )
             .await
             .unwrap();
-        bucket
-            .upload(&format!("user-1/{id}/no-compact-mark.json"), "{}")
-            .await
-            .unwrap();
     });
-    let (c, _) = compactor(bucket, Config::default());
-    rt.block_on(c.compact_users());
-    assert_eq!(c.metrics.tenants_skipped.get(), 0.0);
-    assert_eq!(c.metrics.runs_started.get(), 1.0);
+
+    let cfg = prepare_config(Config {
+        data_dir: dir.path().join("data").to_string_lossy().into_owned(),
+        first_level_compaction_wait_period: GoDuration::from_millis(0),
+        block_ranges: DurationList(vec![GoDuration::from_millis(4_000)]),
+        ..Default::default()
+    });
+    let deps = MultitenantCompactorDeps::new(
+        bucket.clone(),
+        Arc::new(StaticMultitenantConfigProvider::default()),
+    );
+    let c = MultitenantCompactor::new(cfg, Arc::new(Registry::new()), deps).unwrap();
+    rt.block_on(c.compact_user("user-1")).unwrap();
+
+    rt.block_on(async {
+        assert!(
+            user_bucket
+                .exists(&format!("markers/{id_a}-deletion-mark.json"))
+                .await
+                .unwrap(),
+            "unmarked block id_a must be compacted and marked for deletion"
+        );
+        assert!(
+            user_bucket
+                .exists(&format!("markers/{id_b}-deletion-mark.json"))
+                .await
+                .unwrap(),
+            "unmarked block id_b must be compacted and marked for deletion"
+        );
+        assert!(
+            !user_bucket
+                .exists(&format!("markers/{id_marked}-deletion-mark.json"))
+                .await
+                .unwrap(),
+            "no-compact marked block id_marked must NOT be compacted or marked for deletion"
+        );
+    });
 }
 
 // Upstream: pkg/compactor/compactor_test.go::TestMultitenantCompactor_ShouldNotCompactBlocksForUsersMarkedForDeletion

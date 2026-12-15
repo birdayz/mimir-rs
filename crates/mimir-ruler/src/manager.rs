@@ -898,6 +898,7 @@ pub struct DefaultMultiTenantManager {
     pub query_stats: Arc<dyn RuleQueryStatsRecorder>,
     pub eval_metrics: Option<crate::query::RuleEvalMetrics>,
     pub user_managers: RwLock<HashMap<String, TenantManager>>,
+    tenant_removals: RwLock<HashMap<String, u64>>,
     pub notifiers: RwLock<HashSet<String>>,
     pub alert_notifier: RwLock<Option<Arc<dyn crate::notifier::AlertNotifier>>>,
     pub manager_metrics: ManagerMetrics,
@@ -935,6 +936,7 @@ impl DefaultMultiTenantManager {
             query_stats,
             eval_metrics: registry.map(|registry| crate::query::RuleEvalMetrics::new(Some(registry))),
             user_managers: RwLock::new(HashMap::new()),
+            tenant_removals: RwLock::new(HashMap::new()),
             notifiers: RwLock::new(HashSet::new()),
             alert_notifier: RwLock::new(None),
             manager_metrics: ManagerMetrics::new(registry),
@@ -948,9 +950,16 @@ impl DefaultMultiTenantManager {
         *self.alert_notifier.write() = notifier;
     }
 
+    fn bump_tenant_removal(&self, user: &str) {
+        let mut removals = self.tenant_removals.write();
+        let entry = removals.entry(user.to_string()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
     pub fn stop_user_manager(&self, user: &str) {
         let removed = {
             let mut managers = self.user_managers.write();
+            self.bump_tenant_removal(user);
             let removed = managers.remove(user);
             self.manager_metrics
                 .managers_total
@@ -976,6 +985,7 @@ impl DefaultMultiTenantManager {
                 .collect();
             let mut removed = Vec::with_capacity(users_to_remove.len());
             for user in users_to_remove {
+                self.bump_tenant_removal(&user);
                 if let Some(manager) = managers.remove(&user) {
                     removed.push((user, manager));
                 }
@@ -1001,6 +1011,7 @@ impl DefaultMultiTenantManager {
             let mut managers = self.user_managers.write();
             let mut out = Vec::with_capacity(removed.len());
             for user in removed {
+                self.bump_tenant_removal(&user);
                 let manager = managers.remove(&user);
                 out.push((user, manager));
             }
@@ -1101,43 +1112,93 @@ impl DefaultMultiTenantManager {
             groups.iter().map(FormattedRuleGroup::from_proto).collect();
         match self.mapper.map_rules(user, &formatted) {
             Ok((updated, _files)) => {
-                let mut managers = self.user_managers.write();
-                let manager = match managers.entry(user.to_string()) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        let created = TenantManager::new(user.to_string());
-                        self.manager_metrics
-                            .add_user_registry(user, Arc::clone(&created.registry));
-                        entry.insert(created)
+                let default_offset = self.limits.ruler_evaluation_delay(user);
+                let (unchanged, start_removal_gen) = {
+                    let mut managers = self.user_managers.write();
+                    let removal_gen = self.tenant_removals.read().get(user).copied().unwrap_or(0);
+                    if let Some(manager) = managers.get_mut(user) {
+                        for group in &mut manager.groups {
+                            group.default_query_offset = default_offset;
+                        }
+                        let unchanged = !updated
+                            && manager.config_updates_total > 0
+                            && manager.last_reload_successful;
+                        (unchanged, removal_gen)
+                    } else {
+                        (false, removal_gen)
                     }
                 };
-                let default_offset = self.limits.ruler_evaluation_delay(user);
-                for group in &mut manager.groups {
-                    group.default_query_offset = default_offset;
-                }
-                if !updated && manager.config_updates_total > 0 && manager.last_reload_successful {
+                if unchanged {
                     return;
                 }
-                self.update_groups(manager, user, groups);
-                if let Some(notifier) = self.alert_notifier.read().clone() {
-                    notifier.ensure_tenant(user);
-                    self.notifiers.write().insert(user.to_string());
+
+                // Prepare notifier (including any TLS CA file I/O) outside user_managers locks so
+                // slow setup for one tenant never stalls unrelated tenants' rule lookups, and
+                // propagate errors before installing a manager (matching Go pkg/ruler/manager.go).
+                let notifier = self.alert_notifier.read().clone();
+                if let Some(ref notifier) = notifier {
+                    if let Err(error) = notifier.ensure_tenant(user) {
+                        if let Some(manager) = self.user_managers.write().get_mut(user) {
+                            manager.last_reload_successful = false;
+                        }
+                        self.manager_metrics
+                            .last_reload_successful
+                            .with_label_values(&[user])
+                            .set(0.0);
+                        tracing::error!(%error, user, "unable to create rule manager notifier");
+                        return;
+                    }
                 }
-                manager.last_reload_successful = true;
-                manager.last_reload_successful_timestamp = Some(Instant::now());
-                manager.config_updates_total += 1;
-                self.manager_metrics
-                    .last_reload_successful
-                    .with_label_values(&[user])
-                    .set(1.0);
-                self.manager_metrics
-                    .last_reload_successful_timestamp
-                    .with_label_values(&[user])
-                    .set(current_unix_seconds());
-                self.manager_metrics
-                    .config_updates_total
-                    .with_label_values(&[user])
-                    .inc();
+
+                let superseded_by_removal = {
+                    let mut managers = self.user_managers.write();
+                    let current_removal_gen =
+                        self.tenant_removals.read().get(user).copied().unwrap_or(0);
+                    if current_removal_gen != start_removal_gen {
+                        true
+                    } else {
+                        let manager = match managers.entry(user.to_string()) {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => {
+                                let created = TenantManager::new(user.to_string());
+                                self.manager_metrics
+                                    .add_user_registry(user, Arc::clone(&created.registry));
+                                entry.insert(created)
+                            }
+                        };
+                        for group in &mut manager.groups {
+                            group.default_query_offset = default_offset;
+                        }
+                        self.update_groups(manager, user, groups);
+                        if notifier.is_some() {
+                            self.notifiers.write().insert(user.to_string());
+                        }
+                        manager.last_reload_successful = true;
+                        manager.last_reload_successful_timestamp = Some(Instant::now());
+                        manager.config_updates_total += 1;
+                        self.manager_metrics
+                            .managers_total
+                            .set(managers.len() as f64);
+                        self.manager_metrics
+                            .last_reload_successful
+                            .with_label_values(&[user])
+                            .set(1.0);
+                        self.manager_metrics
+                            .last_reload_successful_timestamp
+                            .with_label_values(&[user])
+                            .set(current_unix_seconds());
+                        self.manager_metrics
+                            .config_updates_total
+                            .with_label_values(&[user])
+                            .inc();
+                        false
+                    }
+                };
+                if superseded_by_removal {
+                    if let Some(notifier) = notifier {
+                        notifier.remove_tenant(user);
+                    }
+                }
             }
             Err(error) => {
                 if let Some(manager) = self.user_managers.write().get_mut(user) {

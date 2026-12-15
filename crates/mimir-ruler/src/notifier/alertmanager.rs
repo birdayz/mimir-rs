@@ -31,7 +31,9 @@ pub trait AlertNotifier: Send + Sync {
 
     /// Ensures the tenant's notifier and service-discovery metrics are initialized
     /// when rule groups are loaded for the tenant (Go: getOrCreateNotifier).
-    fn ensure_tenant(&self, _user: &str) {}
+    fn ensure_tenant(&self, _user: &str) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Drops per-tenant notifier state and cancels its background send loops.
     fn remove_tenant(&self, _user: &str) {}
@@ -859,6 +861,7 @@ struct TenantNotifier {
     basic_auth: Option<(String, String)>,
     oauth2: Option<Arc<OAuth2TokenManager>>,
     resolved: Mutex<HashMap<usize, (Instant, Vec<String>)>>,
+    known_urls: Mutex<HashSet<String>>,
     loops: Mutex<TenantLoops>,
 }
 
@@ -915,7 +918,7 @@ pub struct AlertmanagerNotifier {
     external_url: String,
     metrics: NotifierMetrics,
     clients: Mutex<HashMap<HttpClientCacheKey, Weak<reqwest::Client>>>,
-    tenants: Mutex<TenantsState>,
+    tenants: Arc<Mutex<TenantsState>>,
     dns: Arc<mimir_ring::dns::Provider>,
     dns_override: Option<DnsResolveFn>,
     active_loops: Arc<AtomicUsize>,
@@ -976,7 +979,7 @@ impl AlertmanagerNotifier {
             external_url,
             metrics: NotifierMetrics::new(registry),
             clients: Mutex::new(HashMap::new()),
-            tenants: Mutex::new(TenantsState::default()),
+            tenants: Arc::new(Mutex::new(TenantsState::default())),
             dns: Arc::new(dns),
             dns_override: None,
             active_loops: Arc::new(AtomicUsize::new(0)),
@@ -1141,6 +1144,7 @@ impl AlertmanagerNotifier {
                 basic_auth,
                 oauth2,
                 resolved: Mutex::new(HashMap::new()),
+                known_urls: Mutex::new(HashSet::new()),
                 loops: Mutex::new(TenantLoops {
                     closed: false,
                     loops: HashMap::new(),
@@ -1162,18 +1166,21 @@ impl AlertmanagerNotifier {
                     let gen = state.generations.entry(user.to_string()).or_default();
                     gen.version = gen.version.wrapping_add(1);
                     let previous = state.entries.insert(user.to_string(), Arc::clone(&tenant));
-                    if let Some(previous) = &previous {
+                    let drained = if let Some(previous) = &previous {
                         let drained = previous.drain_all_loops();
                         if !drained.is_empty() {
                             let list = state.draining_loops.entry(user.to_string()).or_default();
                             list.retain(loop_is_live);
-                            list.extend(drained);
+                            list.extend(drained.clone());
                         }
-                    }
-                    Ok(previous)
+                        drained
+                    } else {
+                        Vec::new()
+                    };
+                    Ok((previous, drained))
                 }
             };
-            let previous = match commit_outcome {
+            let (previous, drained_loops) = match commit_outcome {
                 Ok(committed) => committed,
                 Err(None) => {
                     tenant.cancel_all_loops();
@@ -1196,10 +1203,7 @@ impl AlertmanagerNotifier {
                     continue;
                 }
             };
-            self.metrics
-                .queue_capacity
-                .with_label_values(&[user])
-                .set(self.opts.queue_capacity as f64);
+            self.on_tenant_config_applied(user, &tenant, previous.as_deref(), drained_loops);
             if let Some(previous) = previous {
                 drop(previous);
                 self.evict_unused_clients();
@@ -1211,7 +1215,207 @@ impl AlertmanagerNotifier {
         ))
     }
 
-    async fn urls(&self, tenant: &TenantNotifier) -> Vec<(usize, String)> {
+    fn now_unix_secs() -> f64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0)
+    }
+
+    fn retire_url_metrics(&self, user: &str, urls: impl IntoIterator<Item = String>) {
+        for url in urls {
+            let _ = self.metrics.latency_histogram.remove_label_values(&[user, &url]);
+            let _ = self.metrics.queue_length.remove_label_values(&[user, &url]);
+            let _ = self.metrics.sent.remove_label_values(&[user, &url]);
+            let _ = self.metrics.errors.remove_label_values(&[user, &url]);
+            let _ = self.metrics.dropped.remove_label_values(&[user, &url]);
+        }
+    }
+
+    fn retire_config_metrics(&self, user: &str, indices: impl IntoIterator<Item = usize>) {
+        for i in indices {
+            let cfg_label = format!("config-{i}");
+            let _ = self
+                .metrics
+                .sd_discovered_targets
+                .remove_label_values(&[&cfg_label, "notify", user]);
+            let _ = self
+                .metrics
+                .sd_last_update_timestamp
+                .remove_label_values(&[&cfg_label, "notify", user]);
+        }
+    }
+
+    fn retire_tenant_metrics(&self, user: &str, tenant: &TenantNotifier) {
+        self.retire_config_metrics(user, 0..tenant.targets.len());
+        let urls: Vec<String> = tenant.known_urls.lock().drain().collect();
+        self.retire_url_metrics(user, urls);
+        let _ = self.metrics.queue_capacity.remove_label_values(&[user]);
+        let _ = self
+            .metrics
+            .alertmanagers_discovered
+            .remove_label_values(&[user]);
+        let _ = self
+            .metrics
+            .sd_failed_configs
+            .remove_label_values(&["notify", user]);
+        let _ = self
+            .metrics
+            .sd_received_updates
+            .remove_label_values(&["notify", user]);
+        let _ = self
+            .metrics
+            .sd_updates_delayed
+            .remove_label_values(&["notify", user]);
+        let _ = self
+            .metrics
+            .sd_updates
+            .remove_label_values(&["notify", user]);
+    }
+
+    /// Drives notifier and service-discovery metrics from a real config application event
+    /// (first creation or config replacement), never from unchanged rule-only reloads.
+    fn on_tenant_config_applied(
+        &self,
+        user: &str,
+        tenant: &TenantNotifier,
+        previous: Option<&TenantNotifier>,
+        drained_loops: Vec<Arc<SendLoop>>,
+    ) {
+        self.metrics
+            .queue_capacity
+            .with_label_values(&[user])
+            .set(self.opts.queue_capacity as f64);
+        self.metrics
+            .sd_failed_configs
+            .with_label_values(&["notify", user])
+            .set(0.0);
+        let _ = self
+            .metrics
+            .sd_received_updates
+            .with_label_values(&["notify", user]);
+        let _ = self
+            .metrics
+            .sd_updates_delayed
+            .with_label_values(&["notify", user]);
+        let _ = self
+            .metrics
+            .sd_updates
+            .with_label_values(&["notify", user]);
+
+        let now_secs = Self::now_unix_secs();
+        let mut new_static_urls = HashSet::new();
+        let mut static_count = 0usize;
+        for (i, target) in tenant.targets.iter().enumerate() {
+            let cfg_label = format!("config-{i}");
+            if target.qtype.is_empty() {
+                let url = target.url_for(&target.host);
+                static_count += 1;
+                new_static_urls.insert(url.clone());
+                tenant.known_urls.lock().insert(url.clone());
+                self.metrics
+                    .queue_length
+                    .with_label_values(&[user, &url])
+                    .set(0.0);
+                let _ = self.metrics.sent.with_label_values(&[user, &url]);
+                let _ = self.metrics.errors.with_label_values(&[user, &url]);
+                let _ = self.metrics.dropped.with_label_values(&[user, &url]);
+                self.metrics
+                    .sd_received_updates
+                    .with_label_values(&["notify", user])
+                    .inc();
+                self.metrics
+                    .sd_updates
+                    .with_label_values(&["notify", user])
+                    .inc();
+                self.metrics
+                    .sd_discovered_targets
+                    .with_label_values(&[&cfg_label, "notify", user])
+                    .set(1.0);
+                self.metrics
+                    .sd_last_update_timestamp
+                    .with_label_values(&[&cfg_label, "notify", user])
+                    .set(now_secs);
+            } else {
+                self.metrics
+                    .sd_discovered_targets
+                    .with_label_values(&[&cfg_label, "notify", user])
+                    .set(0.0);
+            }
+        }
+        self.metrics
+            .alertmanagers_discovered
+            .with_label_values(&[user])
+            .set(static_count as f64);
+
+        if let Some(prev) = previous {
+            if prev.targets.len() > tenant.targets.len() {
+                self.retire_config_metrics(user, tenant.targets.len()..prev.targets.len());
+            }
+            // If an existing config index switched from static to DNS, clear its stale static timestamp.
+            for (i, target) in tenant.targets.iter().enumerate() {
+                if !target.qtype.is_empty() && prev.targets.get(i).is_some_and(|p| p.qtype.is_empty()) {
+                    let cfg_label = format!("config-{i}");
+                    let _ = self
+                        .metrics
+                        .sd_last_update_timestamp
+                        .remove_label_values(&[&cfg_label, "notify", user]);
+                }
+            }
+            let obsolete_urls: Vec<String> = prev
+                .known_urls
+                .lock()
+                .iter()
+                .filter(|u| !new_static_urls.contains(*u))
+                .cloned()
+                .collect();
+            if !obsolete_urls.is_empty() {
+                let active_draining: Vec<Arc<SendLoop>> = drained_loops
+                    .into_iter()
+                    .filter(|l| obsolete_urls.contains(&l.url) && loop_is_live(l))
+                    .collect();
+                if active_draining.is_empty() {
+                    self.retire_url_metrics(user, obsolete_urls);
+                } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let metrics = self.metrics.clone();
+                    let tenants = Arc::clone(&self.tenants);
+                    let user_owned = user.to_string();
+                    handle.spawn(async move {
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        while Instant::now() < deadline
+                            && active_draining.iter().any(loop_is_live)
+                        {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        let current_urls: HashSet<String> = tenants
+                            .lock()
+                            .entries
+                            .get(&user_owned)
+                            .map(|t| t.known_urls.lock().clone())
+                            .unwrap_or_default();
+                        for url in obsolete_urls {
+                            if !current_urls.contains(&url) {
+                                let _ = metrics
+                                    .latency_histogram
+                                    .remove_label_values(&[&user_owned, &url]);
+                                let _ = metrics
+                                    .queue_length
+                                    .remove_label_values(&[&user_owned, &url]);
+                                let _ = metrics.sent.remove_label_values(&[&user_owned, &url]);
+                                let _ = metrics.errors.remove_label_values(&[&user_owned, &url]);
+                                let _ =
+                                    metrics.dropped.remove_label_values(&[&user_owned, &url]);
+                            }
+                        }
+                    });
+                } else {
+                    self.retire_url_metrics(user, obsolete_urls);
+                }
+            }
+        }
+    }
+
+    async fn urls(&self, user: &str, tenant: &TenantNotifier) -> Vec<(usize, String)> {
         let mut out = Vec::new();
         for (i, target) in tenant.targets.iter().enumerate() {
             if target.qtype.is_empty() {
@@ -1243,6 +1447,23 @@ impl AlertmanagerNotifier {
                                 .resolved
                                 .lock()
                                 .insert(i, (Instant::now(), hosts.clone()));
+                            let cfg_label = format!("config-{i}");
+                            self.metrics
+                                .sd_received_updates
+                                .with_label_values(&["notify", user])
+                                .inc();
+                            self.metrics
+                                .sd_updates
+                                .with_label_values(&["notify", user])
+                                .inc();
+                            self.metrics
+                                .sd_discovered_targets
+                                .with_label_values(&[&cfg_label, "notify", user])
+                                .set(hosts.len() as f64);
+                            self.metrics
+                                .sd_last_update_timestamp
+                                .with_label_values(&[&cfg_label, "notify", user])
+                                .set(Self::now_unix_secs());
                             hosts
                         }
                         Err(err) => {
@@ -1264,21 +1485,32 @@ impl AlertmanagerNotifier {
         out
     }
 
-    fn prune_stale_loops(&self, tenant: &TenantNotifier, active_urls: &HashSet<&str>) {
-        let mut state = tenant.loops.lock();
-        if state.closed {
-            return;
-        }
-        let stale: Vec<String> = state
-            .loops
-            .keys()
-            .filter(|url| !active_urls.contains(url.as_str()))
-            .cloned()
-            .collect();
-        for url in stale {
-            if let Some(l) = state.loops.remove(&url) {
-                l.cancel();
+    fn prune_stale_loops(&self, user: &str, tenant: &TenantNotifier, active_urls: &HashSet<&str>) {
+        let stale: Vec<String> = {
+            let mut state = tenant.loops.lock();
+            if state.closed {
+                return;
             }
+            let stale: Vec<String> = state
+                .loops
+                .keys()
+                .filter(|url| !active_urls.contains(url.as_str()))
+                .cloned()
+                .collect();
+            for url in &stale {
+                if let Some(l) = state.loops.remove(url) {
+                    l.cancel();
+                }
+            }
+            stale
+        };
+        if !stale.is_empty() {
+            let mut known = tenant.known_urls.lock();
+            for url in &stale {
+                known.remove(url);
+            }
+            drop(known);
+            self.retire_url_metrics(user, stale);
         }
     }
 
@@ -1305,6 +1537,7 @@ impl AlertmanagerNotifier {
                     stop_tx,
                     handle: Mutex::new(None),
                 });
+                tenant.known_urls.lock().insert(url.to_string());
                 self.metrics
                     .queue_length
                     .with_label_values(&[user, url])
@@ -1391,9 +1624,9 @@ impl AlertmanagerNotifier {
             }) else {
                 return;
             };
-            let urls = self.urls(&tenant).await;
+            let urls = self.urls(user, &tenant).await;
             let active_urls: HashSet<&str> = urls.iter().map(|(_, u)| u.as_str()).collect();
-            self.prune_stale_loops(&tenant, &active_urls);
+            self.prune_stale_loops(user, &tenant, &active_urls);
             self.metrics
                 .alertmanagers_discovered
                 .with_label_values(&[user])
@@ -1456,63 +1689,19 @@ impl AlertmanagerNotifier {
         }
     }
 
-    /// Initializes per-tenant notifier and service-discovery metrics matching Go's
-    /// `getOrCreateNotifier` -> `newRulerNotifier` when rules are synced for `user`.
-    pub fn ensure_tenant(&self, user: &str) {
-        self.metrics
-            .queue_capacity
-            .with_label_values(&[user])
-            .set(self.opts.queue_capacity as f64);
-        self.metrics
-            .sd_failed_configs
-            .with_label_values(&["notify", user])
-            .set(0.0);
-        let _ = self.metrics.sd_received_updates.with_label_values(&["notify", user]);
-        let _ = self.metrics.sd_updates_delayed.with_label_values(&["notify", user]);
-        let _ = self.metrics.sd_updates.with_label_values(&["notify", user]);
-
+    /// Initializes or refreshes the tenant's notifier config matching Go's
+    /// `getOrCreateNotifier` -> `newRulerNotifier`. Propagates config/TLS setup errors
+    /// and never overwrites discovery timestamps/counts when the notifier config is unchanged.
+    pub fn ensure_tenant(&self, user: &str) -> Result<(), String> {
         let pinned_removals = {
             let state = self.tenants.lock();
             if state.shutdown {
-                return;
+                return Ok(());
             }
             state.generations.get(user).map(|g| g.removals).unwrap_or(0)
         };
-        let Ok(Some(tenant)) = self.tenant_with_pinned_removals(user, pinned_removals) else {
-            self.metrics
-                .alertmanagers_discovered
-                .with_label_values(&[user])
-                .set(0.0);
-            return;
-        };
-        let mut static_count = 0usize;
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
-        for (i, target) in tenant.targets.iter().enumerate() {
-            let cfg_label = format!("config-{i}");
-            if target.qtype.is_empty() {
-                let url = target.url_for(&target.host);
-                static_count += 1;
-                self.metrics.queue_length.with_label_values(&[user, &url]);
-                self.metrics.sent.with_label_values(&[user, &url]);
-                self.metrics.errors.with_label_values(&[user, &url]);
-                self.metrics.dropped.with_label_values(&[user, &url]);
-                self.metrics
-                    .sd_discovered_targets
-                    .with_label_values(&[&cfg_label, "notify", user])
-                    .set(1.0);
-                self.metrics
-                    .sd_last_update_timestamp
-                    .with_label_values(&[&cfg_label, "notify", user])
-                    .set(now_secs);
-            }
-        }
-        self.metrics
-            .alertmanagers_discovered
-            .with_label_values(&[user])
-            .set(static_count as f64);
+        let _ = self.tenant_with_pinned_removals(user, pinned_removals)?;
+        Ok(())
     }
 
     /// Drops the tenant's notifier and cancels its background send loops.
@@ -1532,6 +1721,7 @@ impl AlertmanagerNotifier {
         }
         if let Some(tenant) = removed {
             tenant.cancel_all_loops();
+            self.retire_tenant_metrics(user, &tenant);
             drop(tenant);
             self.evict_unused_clients();
         }
@@ -1594,8 +1784,8 @@ impl AlertNotifier for SharedNotifier {
         self.0.send_notifier_alerts(user, converted).await;
     }
 
-    fn ensure_tenant(&self, user: &str) {
-        self.0.ensure_tenant(user);
+    fn ensure_tenant(&self, user: &str) -> Result<(), String> {
+        self.0.ensure_tenant(user)
     }
 
     fn remove_tenant(&self, user: &str) {

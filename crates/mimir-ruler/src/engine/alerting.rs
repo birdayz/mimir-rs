@@ -118,7 +118,6 @@ impl From<AlertState> for RuleState {
 #[derive(Clone, Debug)]
 pub struct AlertingRule {
     name: String,
-    query: String,
     vector_string: String,
     hold_duration: Duration,
     keep_firing_for: Duration,
@@ -147,7 +146,6 @@ impl AlertingRule {
         };
         Self {
             name,
-            query,
             vector_string,
             hold_duration: Duration::from_nanos(hold_duration_ns.max(0) as u64),
             keep_firing_for: Duration::from_nanos(keep_firing_for_ns.max(0) as u64),
@@ -374,7 +372,7 @@ impl Rule for AlertingRule {
         &self.name
     }
     fn query(&self) -> &str {
-        &self.query
+        &self.vector_string
     }
     fn labels(&self) -> &Labels {
         &self.labels
@@ -448,7 +446,7 @@ impl Rule for AlertingRule {
         let query_ts = ctx.timestamp_ms - ctx.query_offset_ms;
         let result = match ctx
             .queryable
-            .instant_query_with_context(&ctx.query_context, &self.query, query_ts)
+            .instant_query_with_context(&ctx.query_context, &self.vector_string, query_ts)
             .await
         {
             Ok(result) => result,

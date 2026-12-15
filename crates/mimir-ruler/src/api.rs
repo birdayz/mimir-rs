@@ -1021,16 +1021,102 @@ pub fn next_token(namespace: &str, group: &str) -> String {
     base64::engine::general_purpose::URL_SAFE.encode(format!("{namespace}/{group}"))
 }
 
-pub fn token_greater_than_or_equal(a: &str, b: &str) -> bool {
-    if b.is_empty() {
-        return true;
+/// Decodes URL-safe padded base64 returning the exact prefix of decoded bytes
+/// produced by Go's `encoding/base64.URLEncoding.DecodeString` even when an
+/// error is encountered (matching Go `pkg/ruler/ruler.go:1442-1447`).
+fn go_url_base64_decode_partial(input: &str) -> Vec<u8> {
+    fn decode_char(b: u8) -> u8 {
+        match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => 0xff,
+        }
     }
-    let Ok(decoded_a) = base64::engine::general_purpose::URL_SAFE.decode(a) else {
-        return false;
-    };
-    let Ok(decoded_b) = base64::engine::general_purpose::URL_SAFE.decode(b) else {
-        return false;
-    };
+
+    let src = input.as_bytes();
+    let mut dst = Vec::with_capacity(src.len() / 4 * 3 + 3);
+    let mut si = 0usize;
+    while si < src.len() {
+        let mut dbuf = [0u8; 4];
+        let mut dlen = 4usize;
+        let mut j = 0usize;
+        let mut had_err = false;
+        while j < 4 {
+            if si == src.len() {
+                if j == 0 {
+                    return dst;
+                }
+                // URLEncoding uses StdPadding ('='), so unpadded short tail errors with 0 bytes.
+                return dst;
+            }
+            let ch = src[si];
+            si += 1;
+            let val = decode_char(ch);
+            if val != 0xff {
+                dbuf[j] = val;
+                j += 1;
+                continue;
+            }
+            if ch == b'\n' || ch == b'\r' {
+                continue;
+            }
+            if ch != b'=' {
+                return dst;
+            }
+            match j {
+                0 | 1 => return dst,
+                2 => {
+                    while si < src.len() && (src[si] == b'\n' || src[si] == b'\r') {
+                        si += 1;
+                    }
+                    if si == src.len() || src[si] != b'=' {
+                        return dst;
+                    }
+                    si += 1;
+                }
+                _ => {}
+            }
+            while si < src.len() && (src[si] == b'\n' || src[si] == b'\r') {
+                si += 1;
+            }
+            if si < src.len() {
+                had_err = true;
+            }
+            dlen = j;
+            break;
+        }
+        let val = (u32::from(dbuf[0]) << 18)
+            | (u32::from(dbuf[1]) << 12)
+            | (u32::from(dbuf[2]) << 6)
+            | u32::from(dbuf[3]);
+        match dlen {
+            4 => {
+                dst.push((val >> 16) as u8);
+                dst.push((val >> 8) as u8);
+                dst.push(val as u8);
+            }
+            3 => {
+                dst.push((val >> 16) as u8);
+                dst.push((val >> 8) as u8);
+            }
+            2 => {
+                dst.push((val >> 16) as u8);
+            }
+            _ => {}
+        }
+        if had_err {
+            return dst;
+        }
+    }
+    dst
+}
+
+pub fn token_greater_than_or_equal(a: &str, b: &str) -> bool {
+    let decoded_a = go_url_base64_decode_partial(a);
+    let decoded_b = go_url_base64_decode_partial(b);
     decoded_a.as_slice() >= decoded_b.as_slice()
 }
 

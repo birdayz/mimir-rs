@@ -739,12 +739,30 @@ impl Ruler {
         configs = filter_rule_groups_by_enabled(&configs, self.limits.as_ref());
         configs = apply_rule_group_limits(&configs, self.limits.as_ref(), &self.cfg);
         if user_ids.is_empty() {
-            self.manager.sync_full_rule_groups(&configs);
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let manager = Arc::clone(&self.manager);
+                tokio::task::spawn_blocking(move || {
+                    manager.sync_full_rule_groups(&configs);
+                })
+                .await
+                .map_err(|e| format!("rule sync task panicked: {e}"))?;
+            } else {
+                self.manager.sync_full_rule_groups(&configs);
+            }
         } else {
             for user in user_ids {
                 configs.entry(user.clone()).or_default();
             }
-            self.manager.sync_partial_rule_groups(&configs);
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let manager = Arc::clone(&self.manager);
+                tokio::task::spawn_blocking(move || {
+                    manager.sync_partial_rule_groups(&configs);
+                })
+                .await
+                .map_err(|e| format!("rule sync task panicked: {e}"))?;
+            } else {
+                self.manager.sync_partial_rule_groups(&configs);
+            }
         }
         self.scheduler.notify_sync();
         let elapsed = start.elapsed().as_secs_f64();

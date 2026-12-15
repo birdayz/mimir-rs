@@ -447,7 +447,6 @@ impl<T: HttpRoundTripper> RemoteQuerier<T> {
         headers.insert("Content-Encoding".into(), "snappy".into());
         headers.insert("Accept-Encoding".into(), "snappy".into());
         headers.insert("Content-Type".into(), "application/x-protobuf".into());
-        headers.insert("Content-Length".into(), body.len().to_string());
         headers.insert("User-Agent".into(), user_agent());
         headers.insert("X-Prometheus-Remote-Read-Version".into(), "0.1.0".into());
         if let Some(org) = org_id {

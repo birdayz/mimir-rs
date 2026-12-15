@@ -1102,7 +1102,7 @@ fn render_html(c: &BlocksPageContents) -> String {
     let _ = write!(
         out,
         "<p>Showing blocks for tenant: <strong>{}</strong></p>",
-        c.tenant
+        html_escape(&c.tenant)
     );
     let _ = write!(
         out,
@@ -1118,19 +1118,27 @@ fn render_html(c: &BlocksPageContents) -> String {
     let _ = write!(
         out,
         "<input id=\"block-id\" name=\"block_id\" type=\"text\" size=\"28\" value=\"{}\">",
-        c.options.block_id
+        html_escape(&c.options.block_id)
     );
-    let _ = write!(out, "<input id=\"created-after\" name=\"created_after\" type=\"text\" size=\"38\" value=\"{}\">", c.options.created_after.input);
-    let _ = write!(out, "<input id=\"created-before\" name=\"created_before\" type=\"text\" size=\"38\" value=\"{}\">", c.options.created_before.input);
+    let _ = write!(
+        out,
+        "<input id=\"created-after\" name=\"created_after\" type=\"text\" size=\"38\" value=\"{}\">",
+        html_escape(&c.options.created_after.input)
+    );
+    let _ = write!(
+        out,
+        "<input id=\"created-before\" name=\"created_before\" type=\"text\" size=\"38\" value=\"{}\">",
+        html_escape(&c.options.created_before.input)
+    );
     let _ = write!(
         out,
         "<input id=\"min-time\" name=\"min_time\" type=\"text\" size=\"38\" value=\"{}\">",
-        c.options.min_time.input
+        html_escape(&c.options.min_time.input)
     );
     let _ = write!(
         out,
         "<input id=\"max-time\" name=\"max_time\" type=\"text\" size=\"38\" value=\"{}\">",
-        c.options.max_time.input
+        html_escape(&c.options.max_time.input)
     );
     let _ = write!(
         out,
@@ -1158,7 +1166,7 @@ fn render_html(c: &BlocksPageContents) -> String {
         check(c.options.show_deleted)
     );
     out.push_str("</form>\n");
-    let _ = writeln!(out, "<p>\n    {}\n", c.source_text);
+    let _ = writeln!(out, "<p>\n    {}\n", html_escape(&c.source_text));
     if c.blocks_read > 0 {
         let _ = writeln!(out, "    Read {} block meta files.\n", c.blocks_read);
     }
@@ -1190,10 +1198,10 @@ fn render_html(c: &BlocksPageContents) -> String {
                     out,
                     "<a href=\"{}\">{}</a>",
                     html_escape(&link.url),
-                    link.label
+                    html_escape(&link.label)
                 );
             } else {
-                out.push_str(&link.label);
+                out.push_str(&html_escape(&link.label));
             }
         }
         out.push('\n');
@@ -1204,13 +1212,13 @@ fn render_html(c: &BlocksPageContents) -> String {
             out.push('|');
         }
         if link.current {
-            let _ = write!(out, "<strong>{}</strong>", link.label);
+            let _ = write!(out, "<strong>{}</strong>", html_escape(&link.label));
         } else {
             let _ = write!(
                 out,
                 "<a href=\"{}\">{}</a>",
                 html_escape(&link.url),
-                link.label
+                html_escape(&link.label)
             );
         }
     }
@@ -1247,7 +1255,7 @@ fn render_html(c: &BlocksPageContents) -> String {
         out.push_str("</tr></thead>\n<tbody>\n");
         for b in &c.formatted_blocks {
             out.push_str("<tr>\n");
-            let _ = writeln!(out, "<td>{}</td>\n", b.ulid);
+            let _ = writeln!(out, "<td>{}</td>\n", html_escape(&b.ulid));
             if c.options.split_count > 0 {
                 let _ = writeln!(out, "<td>{}</td>\n", b.split_id.unwrap_or_default());
             }
@@ -1267,16 +1275,22 @@ fn render_html(c: &BlocksPageContents) -> String {
             if c.has_details {
                 let _ = writeln!(out, "<td>{}</td><td>{}</td>\n", b.num_samples, b.num_chunks);
             }
-            let _ = writeln!(out, "<td>{}</td>\n", b.labels);
+            let _ = writeln!(out, "<td>{}</td>\n", html_escape(&b.labels));
             let _ = writeln!(out, "<td>{}</td>", if b.out_of_order { "Yes" } else { "" });
             if c.has_no_compact_marks {
-                let _ = writeln!(out, "<td>{}</td>\n", b.no_compact_details.join("<br>"));
+                let escaped_details: Vec<String> =
+                    b.no_compact_details.iter().map(|s| html_escape(s)).collect();
+                let _ = writeln!(out, "<td>{}</td>\n", escaped_details.join("<br>"));
             }
             if c.options.show_sources {
-                let _ = writeln!(out, "<td>{}</td>\n", b.sources.join("<br>"));
+                let escaped_sources: Vec<String> =
+                    b.sources.iter().map(|s| html_escape(s)).collect();
+                let _ = writeln!(out, "<td>{}</td>\n", escaped_sources.join("<br>"));
             }
             if c.options.show_parents {
-                let _ = writeln!(out, "<td>{}</td>\n", b.parents.join("<br>"));
+                let escaped_parents: Vec<String> =
+                    b.parents.iter().map(|s| html_escape(s)).collect();
+                let _ = writeln!(out, "<td>{}</td>\n", escaped_parents.join("<br>"));
             }
             out.push_str("</tr>\n");
         }
@@ -1308,14 +1322,13 @@ fn _btree_map_marker() -> BTreeMap<String, String> {
 mod html_attribute_tests {
     use super::*;
 
-    #[test]
-    fn tenant_blocks_html_inputs_have_well_formed_attributes() {
-        let contents = BlocksPageContents {
+    fn sample_contents(options: BlocksPageOptions) -> BlocksPageContents {
+        BlocksPageContents {
             now: SystemTime::UNIX_EPOCH,
             tenant: "tenant-a".to_string(),
             rich_metas: Vec::new(),
             formatted_blocks: Vec::new(),
-            options: BlocksPageOptions::default(),
+            options,
             source_text: "Loaded from bucket index.".to_string(),
             has_details: false,
             has_no_compact_marks: false,
@@ -1331,21 +1344,88 @@ mod html_attribute_tests {
             total_pages: 1,
             page_links: Vec::new(),
             page_size_links: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn tenant_blocks_html_inputs_have_well_formed_attributes() {
+        let mut opts = BlocksPageOptions {
+            block_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string(),
+            ..Default::default()
         };
-        let html = render_html(&contents);
+        opts.created_after.input = "now-3h".to_string();
+        opts.created_before.input = "now-1h".to_string();
+        opts.min_time.input = "2026-01-01T00:00:00Z".to_string();
+        opts.max_time.input = "2026-01-02T00:00:00Z".to_string();
+        let html = render_html(&sample_contents(opts));
         assert!(
             html.contains(r#"<input type="hidden" name="page_size" value="100">"#),
             "page_size hidden input missing closing '>': {html}"
         );
-        assert!(
-            !html.contains(r#"value="""">"#) && !html.contains(r#"""">"#),
-            "stray double quote in input attribute: {html}"
-        );
-        for id in ["block-id", "created-after", "created-before", "min-time", "max-time"] {
+        for expected_tag in [
+            r#"<input id="block-id" name="block_id" type="text" size="28" value="01ARZ3NDEKTSV4RRFFQ69G5FAV">"#,
+            r#"<input id="created-after" name="created_after" type="text" size="38" value="now-3h">"#,
+            r#"<input id="created-before" name="created_before" type="text" size="38" value="now-1h">"#,
+            r#"<input id="min-time" name="min_time" type="text" size="38" value="2026-01-01T00:00:00Z">"#,
+            r#"<input id="max-time" name="max_time" type="text" size="38" value="2026-01-02T00:00:00Z">"#,
+        ] {
             assert!(
-                html.contains(&format!(r#"id="{id}""#)) && html.contains(r#"value="">"#),
-                "expected well-formed input for {id}: {html}"
+                html.contains(expected_tag),
+                "expected exact input tag {expected_tag} in: {html}"
             );
         }
+    }
+
+    #[test]
+    fn tenant_blocks_html_escapes_user_inputs_and_dynamic_cells() {
+        let mut opts = BlocksPageOptions {
+            block_id: r#"01ABC" onclick="alert(1)" <x>&'"#.to_string(),
+            ..Default::default()
+        };
+        opts.created_after.input = r#""onfocus="x"#.to_string();
+        let mut contents = sample_contents(opts);
+        contents.tenant = r#"tenant<script>&"'"#.to_string();
+        contents.has_no_compact_marks = true;
+        contents.formatted_blocks.push(FormattedBlockData {
+            ulid: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string(),
+            ulid_time: "2026-01-01T00:00:00Z".to_string(),
+            split_id: None,
+            min_time: "2026-01-01T00:00:00Z".to_string(),
+            max_time: "2026-01-01T02:00:00Z".to_string(),
+            duration: "2h".to_string(),
+            deleted_time: String::new(),
+            compaction_level: 1,
+            block_size: "1 KiB".to_string(),
+            num_series: 1,
+            num_samples: 10,
+            num_chunks: 1,
+            labels: r#"{env="prod<tag>&'q"}"#.to_string(),
+            out_of_order: false,
+            no_compact_details: vec![
+                "Time: 2026-01-01T00:00:00Z".to_string(),
+                r#"Reason: <b>bad</b> & "quoted""#.to_string(),
+            ],
+            sources: Vec::new(),
+            parents: Vec::new(),
+        });
+        let html = render_html(&contents);
+        assert!(
+            html.contains(
+                r#"<input id="block-id" name="block_id" type="text" size="28" value="01ABC&#34; onclick=&#34;alert(1)&#34; &lt;x&gt;&amp;&#39;">"#
+            ),
+            "block_id attribute not escaped: {html}"
+        );
+        assert!(
+            html.contains(
+                r#"<input id="created-after" name="created_after" type="text" size="38" value="&#34;onfocus=&#34;x">"#
+            ),
+            "created_after attribute not escaped: {html}"
+        );
+        assert!(!html.contains(r#"onclick="alert(1)""#));
+        assert!(html.contains("<strong>tenant&lt;script&gt;&amp;&#34;&#39;</strong>"));
+        assert!(html.contains(r#"<td>{env=&#34;prod&lt;tag&gt;&amp;&#39;q&#34;}</td>"#));
+        assert!(html.contains(
+            "<td>Time: 2026-01-01T00:00:00Z<br>Reason: &lt;b&gt;bad&lt;/b&gt; &amp; &#34;quoted&#34;</td>"
+        ));
     }
 }

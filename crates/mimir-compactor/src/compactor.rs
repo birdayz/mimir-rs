@@ -371,6 +371,30 @@ impl MultitenantCompactorDeps {
     }
 }
 
+struct AtomicGaugeCollector {
+    desc: prometheus::core::Desc,
+    value: Arc<std::sync::atomic::AtomicI64>,
+}
+
+impl prometheus::core::Collector for AtomicGaugeCollector {
+    fn desc(&self) -> Vec<&prometheus::core::Desc> {
+        vec![&self.desc]
+    }
+
+    fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+        let mut gauge = prometheus::proto::Gauge::default();
+        gauge.set_value(self.value.load(std::sync::atomic::Ordering::SeqCst) as f64);
+        let mut metric = prometheus::proto::Metric::default();
+        metric.set_gauge(gauge);
+        let mut mf = prometheus::proto::MetricFamily::default();
+        mf.set_name(self.desc.fq_name.clone());
+        mf.set_help(self.desc.help.clone());
+        mf.set_field_type(prometheus::proto::MetricType::GAUGE);
+        mf.set_metric(vec![metric].into());
+        vec![mf]
+    }
+}
+
 pub struct MultitenantCompactorMetrics {
     pub runs_started: Counter,
     pub runs_completed: Counter,
@@ -384,7 +408,7 @@ pub struct MultitenantCompactorMetrics {
     pub run_interval: Gauge,
     pub disk_out_of_space_errors: Gauge,
     pub blocks_marked_for_deletion: Counter,
-    pub block_upload_validations_in_progress: Gauge,
+    pub block_upload_validations: Arc<std::sync::atomic::AtomicI64>,
     pub bucket_compactor: BucketCompactorMetrics,
     pub syncer: AggregatedSyncerMetrics,
     pub info: Gauge,
@@ -392,6 +416,7 @@ pub struct MultitenantCompactorMetrics {
 
 impl MultitenantCompactorMetrics {
     pub fn register(reg: &Registry, cfg: &Config) -> Self {
+        let block_upload_validations = Arc::new(std::sync::atomic::AtomicI64::new(0));
         let runs_failed = |reason: &str| {
             Counter::with_opts(
                 prometheus::Opts::new(
@@ -455,10 +480,7 @@ impl MultitenantCompactorMetrics {
                 tracing::error!(%err, "failed to create compactor metric");
                 std::process::abort()
             }),
-            block_upload_validations_in_progress: gauge(
-                "cortex_block_upload_validations_in_progress",
-                "Number of block upload validations currently running.",
-            ),
+            block_upload_validations: Arc::clone(&block_upload_validations),
             bucket_compactor: BucketCompactorMetrics::new(
                 Counter::with_opts(
                     prometheus::Opts::new(
@@ -510,7 +532,19 @@ impl MultitenantCompactorMetrics {
             Box::new(metrics.run_interval.clone()),
             Box::new(metrics.disk_out_of_space_errors.clone()),
             Box::new(metrics.blocks_marked_for_deletion.clone()),
-            Box::new(metrics.block_upload_validations_in_progress.clone()),
+            Box::new(AtomicGaugeCollector {
+                desc: prometheus::core::Desc::new(
+                    "cortex_block_upload_validations_in_progress".to_string(),
+                    "Number of block upload validations currently running.".to_string(),
+                    Vec::new(),
+                    HashMap::new(),
+                )
+                .unwrap_or_else(|err| {
+                    tracing::error!(%err, "failed to create block upload validations desc");
+                    std::process::abort()
+                }),
+                value: Arc::clone(&block_upload_validations),
+            }),
             Box::new(metrics.info.clone()),
         ] {
             let _ = reg.register(c);
@@ -582,6 +616,10 @@ pub struct MultitenantCompactor {
 }
 
 impl MultitenantCompactor {
+    pub fn block_upload_validations(&self) -> Arc<std::sync::atomic::AtomicI64> {
+        Arc::clone(&self.metrics.block_upload_validations)
+    }
+
     pub fn new(
         cfg: Config,
         registry: Arc<Registry>,

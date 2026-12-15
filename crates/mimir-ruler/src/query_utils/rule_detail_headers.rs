@@ -21,14 +21,10 @@ pub const RULE_DETAIL_HEADERS: [&str; 5] = [
     RULE_GROUP_HEADER,
 ];
 
-pub fn set_rule_detail_header(
-    headers: &mut HeaderMap,
-    name: &'static str,
-    value: &str,
-) -> Result<(), String> {
+pub fn sanitize_rule_detail_header_value(value: &str) -> Option<String> {
     let mut cleaned: String = value
         .chars()
-        .filter(|ch| *ch >= ' ' && *ch != '')
+        .filter(|ch| *ch >= ' ' && *ch != '\x7f')
         .collect();
     if cleaned.len() > MAX_RULE_DETAIL_HEADER_VALUE_LEN {
         let mut end = MAX_RULE_DETAIL_HEADER_VALUE_LEN;
@@ -38,12 +34,24 @@ pub fn set_rule_detail_header(
         cleaned.truncate(end);
     }
     if cleaned.is_empty() {
-        return Ok(());
+        None
+    } else {
+        Some(cleaned)
     }
+}
+
+pub fn set_rule_detail_header(
+    headers: &mut HeaderMap,
+    name: &'static str,
+    value: &str,
+) -> Result<(), String> {
+    let Some(cleaned) = sanitize_rule_detail_header_value(value) else {
+        return Ok(());
+    };
     let name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| e.to_string())?;
     headers.insert(
         name,
-        HeaderValue::from_str(&cleaned).map_err(|e| e.to_string())?,
+        HeaderValue::from_bytes(cleaned.as_bytes()).map_err(|e| e.to_string())?,
     );
     Ok(())
 }
@@ -72,14 +80,22 @@ pub fn inject_rule_detail_headers(
     ctx: &crate::query_utils::QueryContext,
     headers: &mut std::collections::BTreeMap<String, String>,
 ) -> Result<(), String> {
-    let mut map = HeaderMap::new();
-    with_rule_detail_middleware(&ctx.rule_detail, ctx.rule_group.as_ref(), &mut map)?;
-    for name in RULE_DETAIL_HEADERS {
-        if let Some(value) = map.get(name) {
-            if let Ok(value) = value.to_str() {
-                headers.insert(name.to_string(), value.to_string());
-            }
+    if ctx.rule_detail.name.is_empty() {
+        return Ok(());
+    }
+    let mut put = |name: &'static str, value: &str| {
+        if let Some(cleaned) = sanitize_rule_detail_header_value(value) {
+            headers.insert(name.to_string(), cleaned);
         }
+    };
+    put(RULE_NAME_HEADER, &ctx.rule_detail.name);
+    put(RULE_TYPE_HEADER, &ctx.rule_detail.kind);
+    put(RULE_SOURCE_HEADER, RULE_SOURCE_MIMIR_RULER);
+    if let Some(group) = ctx.rule_group.as_ref() {
+        if let Some(namespace) = group.namespace_from_rule_file() {
+            put(RULE_NAMESPACE_HEADER, &namespace);
+        }
+        put(RULE_GROUP_HEADER, &group.name);
     }
     Ok(())
 }
@@ -126,11 +142,37 @@ mod tests {
         assert_eq!(headers[RULE_NAME_HEADER], "HighX-Injected: yes");
         assert_eq!(headers[RULE_GROUP_HEADER], "servicex");
         let long_name = format!("a{}", "ü".repeat(200));
-        let rule = RuleDetail::new(long_name, "recording");
+        let expected_truncated = format!("a{}", "ü".repeat(63));
+        assert_eq!(expected_truncated.len(), 127);
+        let rule = RuleDetail::new(long_name.clone(), "recording");
         let mut headers = HeaderMap::new();
         assert!(with_rule_detail_middleware(&rule, None, &mut headers).is_ok());
-        let value = headers[RULE_NAME_HEADER].to_str().unwrap_or_default();
-        assert!(value.len() <= MAX_RULE_DETAIL_HEADER_VALUE_LEN);
-        assert!(value.is_char_boundary(value.len()));
+        let value = std::str::from_utf8(headers[RULE_NAME_HEADER].as_bytes())
+            .expect("header value must remain valid UTF-8");
+        assert_eq!(value, expected_truncated);
+
+        // Also verify inject_rule_detail_headers preserves non-ASCII UTF-8 rule/group/namespace.
+        let ctx = crate::query_utils::QueryContext::default()
+            .with_rule_detail(RuleDetail::new("日本語ルール", "alerting"))
+            .with_rule_group(RuleGroupOrigin {
+                file: "/data/ruler/user-1/%E5%90%8D%E5%89%8D%E7%A9%BA%E9%96%93".into(),
+                name: "グループ-α".into(),
+            });
+        let mut map = std::collections::BTreeMap::new();
+        inject_rule_detail_headers(&ctx, &mut map).unwrap();
+        assert_eq!(map.get(RULE_NAME_HEADER).map(String::as_str), Some("日本語ルール"));
+        assert_eq!(map.get(RULE_TYPE_HEADER).map(String::as_str), Some("alerting"));
+        assert_eq!(map.get(RULE_SOURCE_HEADER).map(String::as_str), Some(RULE_SOURCE_MIMIR_RULER));
+        assert_eq!(map.get(RULE_NAMESPACE_HEADER).map(String::as_str), Some("名前空間"));
+        assert_eq!(map.get(RULE_GROUP_HEADER).map(String::as_str), Some("グループ-α"));
+
+        let overlong_ctx = crate::query_utils::QueryContext::default()
+            .with_rule_detail(RuleDetail::new(long_name, "recording"));
+        let mut overlong_map = std::collections::BTreeMap::new();
+        inject_rule_detail_headers(&overlong_ctx, &mut overlong_map).unwrap();
+        assert_eq!(
+            overlong_map.get(RULE_NAME_HEADER).map(String::as_str),
+            Some(expected_truncated.as_str())
+        );
     }
 }

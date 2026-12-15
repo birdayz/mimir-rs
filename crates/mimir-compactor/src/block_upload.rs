@@ -199,6 +199,11 @@ impl BlockUploadState {
         self
     }
 
+    pub fn with_active_validations(mut self, active_validations: Arc<AtomicI64>) -> Self {
+        self.active_validations = active_validations;
+        self
+    }
+
     pub fn with_ready(mut self, ready: bool) -> Self {
         self.ready = ready;
         self
@@ -664,6 +669,29 @@ impl BlockUploadState {
     pub fn set_validations(&self, value: i64) {
         self.active_validations.store(value, Ordering::SeqCst);
     }
+
+    pub fn acquire_validation_guard(&self) -> (ValidationGuard, i64) {
+        ValidationGuard::acquire(Arc::clone(&self.active_validations))
+    }
+}
+
+/// RAII guard for `active_validations` ensuring decrements happen on early return,
+/// task cancellation, or panic.
+pub struct ValidationGuard {
+    active_validations: Arc<AtomicI64>,
+}
+
+impl ValidationGuard {
+    pub fn acquire(active_validations: Arc<AtomicI64>) -> (Self, i64) {
+        let current = active_validations.fetch_add(1, Ordering::SeqCst) + 1;
+        (Self { active_validations }, current)
+    }
+}
+
+impl Drop for ValidationGuard {
+    fn drop(&mut self) {
+        self.active_validations.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn log_size_error(err: &mimir_storage::tsdb_blocks::block::validation::BlockValidationError) {
@@ -1082,11 +1110,10 @@ pub async fn finish_block_upload_handler(
         .cfg_provider
         .compactor_block_upload_validation_enabled(&tenant_id)
     {
-        let current = state.inc_validations();
+        let (validation_guard, current) = state.acquire_validation_guard();
         if state.settings.max_validation_concurrency > 0
             && current > state.settings.max_validation_concurrency
         {
-            state.dec_validations();
             return HttpError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 format!(
@@ -1097,11 +1124,11 @@ pub async fn finish_block_upload_handler(
             .into_response();
         }
         if let Err(_err) = state.upload_validation(&user_bucket, block_id, "").await {
-            state.dec_validations();
             return HttpError::internal_server_error().into_response();
         }
         let state_clone = Arc::clone(&state);
         tokio::spawn(async move {
+            let _validation_guard = validation_guard;
             let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
             let heartbeat_bucket = user_bucket.clone();
             let heartbeat_state = Arc::clone(&state_clone);
@@ -1125,7 +1152,6 @@ pub async fn finish_block_upload_handler(
                     validation_result
                 })
                 .await;
-            state_clone.dec_validations();
         });
     } else if let Err(_err) = state
         .mark_block_complete(&user_bucket, &tenant_id, block_id, &meta)

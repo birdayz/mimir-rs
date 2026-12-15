@@ -449,6 +449,7 @@ mod indexheader_component_label_tests {
         let metrics = BucketStoreMetrics::new(Some(&reg));
         metrics.index_header_reader_metrics.lazy_reader.load_count.inc();
         metrics.index_header_reader_metrics.stream_reader.file_pool.open_count.inc();
+        metrics.index_header_reader_metrics.on_disk_version.inc(2);
 
         let families = reg.gather();
         let expected = [
@@ -461,6 +462,7 @@ mod indexheader_component_label_tests {
             "cortex_bucket_store_indexheader_lazy_load_total",
             "cortex_bucket_store_indexheader_lazy_unload_failed_total",
             "cortex_bucket_store_indexheader_lazy_unload_total",
+            "cortex_bucket_store_indexheader_on_disk",
         ];
         for name in expected {
             let family = families
@@ -483,5 +485,36 @@ mod indexheader_component_label_tests {
                 );
             }
         }
+
+        let lazy_load = families
+            .iter()
+            .find(|mf| mf.get_name() == "cortex_bucket_store_indexheader_lazy_load_total")
+            .unwrap();
+        assert_eq!(lazy_load.get_metric()[0].get_counter().get_value(), 1.0);
+
+        let unpooled_open = families
+            .iter()
+            .find(|mf| mf.get_name() == "cortex_bucket_store_indexheader_file_handle_unpooled_open_total")
+            .unwrap();
+        assert_eq!(unpooled_open.get_metric()[0].get_counter().get_value(), 1.0);
+
+        let on_disk = families
+            .iter()
+            .find(|mf| mf.get_name() == "cortex_bucket_store_indexheader_on_disk")
+            .unwrap();
+        let v2 = on_disk
+            .get_metric()
+            .iter()
+            .find(|m| {
+                m.get_label()
+                    .iter()
+                    .any(|lp| lp.get_name() == "version" && lp.get_value() == "2")
+            })
+            .expect("missing version=2 sample on cortex_bucket_store_indexheader_on_disk");
+        assert!(v2
+            .get_label()
+            .iter()
+            .any(|lp| lp.get_name() == "component" && lp.get_value() == "store-gateway"));
+        assert_eq!(v2.get_gauge().get_value(), 1.0);
     }
 }

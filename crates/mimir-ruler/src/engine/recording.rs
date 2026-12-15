@@ -15,7 +15,6 @@ pub const ERR_DUPLICATE_RECORDING_LABEL_SET: &str =
 #[derive(Clone, Debug)]
 pub struct RecordingRule {
     name: String,
-    raw_query: String,
     vector_string: String,
     labels: Labels,
     health: RuleHealth,
@@ -32,7 +31,6 @@ impl RecordingRule {
         };
         Self {
             name,
-            raw_query: query,
             vector_string,
             labels,
             health: RuleHealth::Unknown,
@@ -100,7 +98,7 @@ impl Rule for RecordingRule {
             .queryable
             .instant_query_with_context(
                 &ctx.query_context,
-                &self.raw_query,
+                &self.vector_string,
                 ctx.timestamp_ms - ctx.query_offset_ms,
             )
             .await

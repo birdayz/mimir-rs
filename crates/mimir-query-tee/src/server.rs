@@ -30,7 +30,7 @@ use crate::endpoint::{http_error, ProxyEndpoint, ResponseParts};
 use crate::router::{
     clean_path, go_escaped_path, make_label_value, Dispatch, Handler, ServerRouter,
 };
-use crate::server_metrics::ServerMetrics;
+use crate::server_metrics::{ServerMetrics, StreamTracker};
 use crate::trace::{ActiveSpan, TraceOptions};
 
 pub const HTTPGRPC_HANDLE_METHOD: &str = "/httpgrpc.HTTP/Handle";
@@ -401,7 +401,7 @@ fn single_joining_slash(a: &str, b: &str) -> String {
     }
 }
 
-async fn reverse_proxy(
+pub async fn reverse_proxy(
     target: &PassthroughTarget,
     req: Request<Body>,
     remote: Option<IpAddr>,
@@ -602,15 +602,28 @@ impl HttpBody for CountingBody {
     }
 }
 
+static NEXT_GRPC_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug)]
+pub struct GrpcConnInfo {
+    pub conn_id: u64,
+    pub tcp: tonic::transport::server::TcpConnectInfo,
+}
+
 pub struct CountedIo {
     inner: TcpStream,
     gauge: Gauge,
+    conn_id: u64,
 }
 
 impl CountedIo {
     pub fn new(inner: TcpStream, gauge: Gauge) -> Self {
         gauge.inc();
-        Self { inner, gauge }
+        Self {
+            inner,
+            gauge,
+            conn_id: NEXT_GRPC_CONN_ID.fetch_add(1, Ordering::Relaxed),
+        }
     }
 }
 
@@ -657,9 +670,12 @@ impl AsyncWrite for CountedIo {
 }
 
 impl tonic::transport::server::Connected for CountedIo {
-    type ConnectInfo = <TcpStream as tonic::transport::server::Connected>::ConnectInfo;
+    type ConnectInfo = GrpcConnInfo;
     fn connect_info(&self) -> Self::ConnectInfo {
-        self.inner.connect_info()
+        GrpcConnInfo {
+            conn_id: self.conn_id,
+            tcp: self.inner.connect_info(),
+        }
     }
 }
 
@@ -751,23 +767,54 @@ pub struct GrpcService {
     pub stats_tracking: bool,
 }
 
+struct GrpcInflightGuard {
+    inflight: Option<Gauge>,
+    stream: Option<(Arc<StreamTracker>, u64)>,
+}
+
+impl Drop for GrpcInflightGuard {
+    fn drop(&mut self) {
+        if let Some((tracker, conn_id)) = self.stream.take() {
+            tracker.close_stream(conn_id);
+        }
+        if let Some(inflight) = self.inflight.take() {
+            inflight.dec();
+        }
+    }
+}
+
 #[tonic::async_trait]
 impl Http for GrpcService {
     async fn handle(
         &self,
         request: TonicRequest<HttpRequest>,
     ) -> Result<TonicResponse<HttpResponse>, Status> {
+        let conn_id = request
+            .extensions()
+            .get::<GrpcConnInfo>()
+            .map(|info| info.conn_id);
         let request = request.into_inner();
         let m = &self.metrics;
         let labels = ["gRPC", HTTPGRPC_HANDLE_METHOD];
         let start = Instant::now();
-        if self.stats_tracking {
-            m.inflight_requests.with_label_values(&labels).inc();
-            m.grpc_concurrent_streams_by_conn_max.inc();
+        let guard = if self.stats_tracking {
+            let inflight = m.inflight_requests.with_label_values(&labels);
+            inflight.inc();
+            let stream = m.grpc_stream_tracker.as_ref().map(|tracker| {
+                let id = conn_id.unwrap_or(0);
+                tracker.open_stream(id);
+                (Arc::clone(tracker), id)
+            });
             m.received_message_size
                 .with_label_values(&labels)
                 .observe(request.encoded_len() as f64);
-        }
+            Some(GrpcInflightGuard {
+                inflight: Some(inflight),
+                stream,
+            })
+        } else {
+            None
+        };
         let result = self.state.handle_grpc(request).await;
         if self.stats_tracking {
             if let Ok(resp) = &result {
@@ -775,9 +822,8 @@ impl Http for GrpcService {
                     .with_label_values(&labels)
                     .observe(resp.encoded_len() as f64);
             }
-            m.grpc_concurrent_streams_by_conn_max.dec();
-            m.inflight_requests.with_label_values(&labels).dec();
         }
+        drop(guard);
         let status_label = match &result {
             Ok(_) => "OK".to_string(),
             Err(status) => mimir_proto::grpcutilpb::extract_http_response(status.as_ref())

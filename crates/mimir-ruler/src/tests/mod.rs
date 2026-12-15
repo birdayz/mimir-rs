@@ -22,3 +22,4 @@ mod rulespb_tests;
 mod store_tests;
 mod sync_queue_tests;
 mod utility_tests;
+mod wave2_fix_tests;
