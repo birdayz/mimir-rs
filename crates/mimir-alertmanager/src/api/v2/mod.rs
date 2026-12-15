@@ -294,124 +294,154 @@ fn validate_uuid_path(id: &str) -> Option<Response> {
     None
 }
 
-fn is_mime_token_char(b: u8) -> bool {
-    b > 0x20
-        && b < 0x7f
-        && !matches!(
-            b,
-            b'(' | b')'
-                | b'<'
-                | b'>'
-                | b'@'
-                | b','
-                | b';'
-                | b':'
-                | b'\\'
-                | b'"'
-                | b'/'
-                | b'['
-                | b']'
-                | b'?'
-                | b'='
-        )
+fn is_mime_tspecial(b: u8) -> bool {
+    matches!(
+        b,
+        b'(' | b')'
+            | b'<'
+            | b'>'
+            | b'@'
+            | b','
+            | b';'
+            | b':'
+            | b'\\'
+            | b'"'
+            | b'/'
+            | b'['
+            | b']'
+            | b'?'
+            | b'='
+    )
 }
 
-/// Go `mime.ParseMediaType`: validate full media type and all semicolon-separated
-/// parameters, returning normalized lowercase `type/subtype` or Go's parse error.
+fn is_mime_token_char(b: u8) -> bool {
+    b > 0x20 && b < 0x7f && !is_mime_tspecial(b)
+}
+
+fn consume_mime_token(s: &str) -> (&str, &str) {
+    let len = s.bytes().take_while(|&b| is_mime_token_char(b)).count();
+    (&s[..len], &s[len..])
+}
+
+fn consume_mime_value(s: &str) -> Option<(String, &str)> {
+    if s.is_empty() {
+        return None;
+    }
+    if !s.starts_with('"') {
+        let (tok, rest) = consume_mime_token(s);
+        if tok.is_empty() {
+            return None;
+        }
+        return Some((tok.to_string(), rest));
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 1usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            let val = String::from_utf8(out)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            return Some((val, &s[i + 1..]));
+        }
+        if b == b'\\' && i + 1 < bytes.len() && is_mime_tspecial(bytes[i + 1]) {
+            out.push(bytes[i + 1]);
+            i += 2;
+            continue;
+        }
+        if b == b'\r' || b == b'\n' {
+            return None;
+        }
+        out.push(b);
+        i += 1;
+    }
+    None
+}
+
+fn consume_media_param(v: &str) -> Option<(String, String, &str)> {
+    let rest = v.trim_start_matches(char::is_whitespace);
+    let rest = rest.strip_prefix(';')?;
+    let rest = rest.trim_start_matches(char::is_whitespace);
+    let (param, rest) = consume_mime_token(rest);
+    if param.is_empty() {
+        return None;
+    }
+    let key = param.to_ascii_lowercase();
+    let rest = rest.trim_start_matches(char::is_whitespace);
+    let rest = rest.strip_prefix('=')?;
+    let rest = rest.trim_start_matches(char::is_whitespace);
+    let (value, rest) = consume_mime_value(rest)?;
+    Some((key, value, rest))
+}
+
+fn check_media_type_disposition(s: &str) -> std::result::Result<(), &'static str> {
+    let (typ, rest) = consume_mime_token(s);
+    if typ.is_empty() {
+        return Err("mime: no media type");
+    }
+    if rest.is_empty() {
+        return Ok(());
+    }
+    let Some(after_slash) = rest.strip_prefix('/') else {
+        return Err("mime: expected slash after first token");
+    };
+    let (subtype, rest) = consume_mime_token(after_slash);
+    if subtype.is_empty() {
+        return Err("mime: expected token after slash");
+    }
+    if !rest.is_empty() {
+        return Err("mime: unexpected content after media subtype");
+    }
+    Ok(())
+}
+
+/// Go `mime/mediatype.go:ParseMediaType`: exact token, slash-adjacency,
+/// whitespace-around-equals, trailing-semicolon, and equal-duplicate rules.
 fn parse_media_type(v: &str) -> std::result::Result<String, &'static str> {
     let (base, mut rest) = match v.find(';') {
         Some(idx) => (&v[..idx], &v[idx..]),
         None => (v, ""),
     };
-    let base_trimmed = base.trim();
-    if base_trimmed.is_empty() {
-        return Err("mime: no media type");
-    }
-    let Some((major_raw, minor_raw)) = base_trimmed.split_once('/') else {
-        if base_trimmed.bytes().all(is_mime_token_char) {
-            return Err("mime: expected slash after first token");
-        }
-        return Err("mime: expected slash after first token");
-    };
-    let major = major_raw.trim();
-    let minor = minor_raw.trim();
-    if major.is_empty() || !major.bytes().all(is_mime_token_char) {
-        return Err("mime: expected token after slash");
-    }
-    if minor.is_empty() || !minor.bytes().all(is_mime_token_char) {
-        return Err("mime: expected token after slash");
-    }
-    let mut seen_params = std::collections::BTreeSet::new();
+    let mediatype = base.to_lowercase().trim().to_string();
+    check_media_type_disposition(&mediatype)?;
+
+    let mut params: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut continuations: std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, String>,
+    > = std::collections::HashMap::new();
+
     while !rest.is_empty() {
-        rest = rest.strip_prefix(';').unwrap_or(rest);
-        rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+        rest = rest.trim_start_matches(char::is_whitespace);
         if rest.is_empty() {
             break;
         }
-        let key_len = rest
-            .bytes()
-            .take_while(|&b| is_mime_token_char(b))
-            .count();
-        if key_len == 0 {
-            return Err("mime: invalid media parameter");
-        }
-        let key = rest[..key_len].to_ascii_lowercase();
-        rest = &rest[key_len..];
-        let Some(after_eq) = rest.strip_prefix('=') else {
+        let Some((key, value, next_rest)) = consume_media_param(rest) else {
+            if rest.trim() == ";" {
+                break;
+            }
             return Err("mime: invalid media parameter");
         };
-        rest = after_eq;
-        if let Some(after_quote) = rest.strip_prefix('"') {
-            let bytes = after_quote.as_bytes();
-            let mut i = 0usize;
-            let mut closed = false;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    if i + 1 >= bytes.len() {
-                        return Err("mime: invalid media parameter");
-                    }
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    closed = true;
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            if !closed {
-                return Err("mime: invalid media parameter");
-            }
-            rest = &after_quote[i..];
+        let target = if let Some((base_name, _)) = key.split_once('*') {
+            continuations.entry(base_name.to_string()).or_default()
         } else {
-            let val_len = rest
-                .bytes()
-                .take_while(|&b| is_mime_token_char(b))
-                .count();
-            if val_len == 0 {
-                return Err("mime: invalid media parameter");
+            &mut params
+        };
+        if let Some(existing) = target.get(&key) {
+            if existing != &value {
+                return Err("mime: duplicate parameter name");
             }
-            rest = &rest[val_len..];
         }
-        if !seen_params.insert(key) {
-            return Err("mime: duplicate parameter name");
-        }
-        rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
-        if !rest.is_empty() && !rest.starts_with(';') {
-            return Err("mime: invalid media parameter");
-        }
+        target.insert(key, value);
+        rest = next_rest;
     }
-    Ok(format!(
-        "{}/{}",
-        major.to_ascii_lowercase(),
-        minor.to_ascii_lowercase()
-    ))
+    Ok(mediatype)
 }
 
-/// Go `go-openapi/runtime/headers.go:ContentType` + `middleware/validation.go`:
-/// parse the complete Content-Type header (400 on parse failure) before matching
-/// against `application/json` (415 on well-formed unsupported type).
+/// Go `go-openapi/runtime/headers.go:ContentType` + `middleware/validation.go`
+/// (`mediatype.MatchFirst` / `mediatype.Parse`): parse the complete Content-Type
+/// header, require a valid `type/subtype` (400 on either stage's parse failure),
+/// then match against `application/json` (415 on well-formed unsupported type).
 fn check_json_content_type_header(headers: &axum::http::HeaderMap) -> Option<Response> {
     let orig = headers
         .get(axum::http::header::CONTENT_TYPE)
@@ -432,6 +462,18 @@ fn check_json_content_type_header(headers: &axum::http::HeaderMap) -> Option<Res
             ));
         }
     };
+    match media_type.find('/') {
+        Some(slash) if slash > 0 && slash + 1 < media_type.len() => {}
+        _ => {
+            return Some(openapi_error(
+                StatusCode::BAD_REQUEST,
+                400,
+                format!(
+                    "parsing Content-Type header from {media_type:?} failed, because mediatype: malformed: {media_type:?} has no subtype"
+                ),
+            ));
+        }
+    }
     if media_type != "application/json" {
         return Some(openapi_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -619,88 +661,201 @@ fn format_go_json_error(body: &[u8], err: &serde_json::Error) -> String {
     err.to_string()
 }
 
-fn has_valid_percent_escapes(s: &str) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GoUrlEncoding {
+    Path,
+    Host,
+    Zone,
+    UserPassword,
+}
+
+fn unhex_byte(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Go `net/url/url.go:shouldEscape` for `encodeHost` / `encodeZone`.
+fn should_escape_host(c: u8) -> bool {
+    if c.is_ascii_alphanumeric() {
+        return false;
+    }
+    !matches!(
+        c,
+        b'!' | b'$'
+            | b'&'
+            | b'\''
+            | b'('
+            | b')'
+            | b'*'
+            | b'+'
+            | b','
+            | b';'
+            | b'='
+            | b':'
+            | b'['
+            | b']'
+            | b'<'
+            | b'>'
+            | b'"'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'~'
+    )
+}
+
+/// Go `net/url/url.go:unescape` validation pass.
+fn valid_go_unescape(s: &str, mode: GoUrlEncoding) -> bool {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len()
-                || !bytes[i + 1].is_ascii_hexdigit()
-                || !bytes[i + 2].is_ascii_hexdigit()
-            {
-                return false;
+        match bytes[i] {
+            b'%' => {
+                let (Some(h1), Some(h2)) = (
+                    bytes.get(i + 1).copied().and_then(unhex_byte),
+                    bytes.get(i + 2).copied().and_then(unhex_byte),
+                ) else {
+                    return false;
+                };
+                let is_pct25 = &bytes[i..i + 3] == b"%25";
+                if mode == GoUrlEncoding::Host && h1 < 8 && !is_pct25 {
+                    return false;
+                }
+                if mode == GoUrlEncoding::Zone {
+                    let v = (h1 << 4) | h2;
+                    if !is_pct25 && v != b' ' && should_escape_host(v) {
+                        return false;
+                    }
+                }
+                i += 3;
             }
-            i += 3;
-        } else {
-            i += 1;
+            b'+' => i += 1,
+            b => {
+                if matches!(mode, GoUrlEncoding::Host | GoUrlEncoding::Zone)
+                    && b < 0x80
+                    && should_escape_host(b)
+                {
+                    return false;
+                }
+                i += 1;
+            }
         }
     }
     true
 }
 
-/// Go `net/url/url.go:getScheme`.
-fn split_uri_scheme(s: &str) -> Option<(&str, &str)> {
+/// Go `net/url/url.go:validUserinfo`.
+fn valid_go_userinfo(s: &str) -> bool {
+    s.chars().all(|r| {
+        r.is_ascii_alphanumeric()
+            || matches!(
+                r,
+                '-' | '.'
+                    | '_'
+                    | ':'
+                    | '~'
+                    | '!'
+                    | '$'
+                    | '&'
+                    | '\''
+                    | '('
+                    | ')'
+                    | '*'
+                    | '+'
+                    | ','
+                    | ';'
+                    | '='
+                    | '%'
+                    | '@'
+            )
+    })
+}
+
+/// Go `net/url/url.go:validOptionalPort`.
+fn valid_go_optional_port(port: &str) -> bool {
+    if port.is_empty() {
+        return true;
+    }
+    let Some(digits) = port.strip_prefix(':') else {
+        return false;
+    };
+    digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Go `net/url/url.go:getScheme`. Returns `Err(())` on leading `:` ("missing protocol scheme").
+fn split_uri_scheme(s: &str) -> std::result::Result<(Option<&str>, &str), ()> {
     let bytes = s.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
         if b.is_ascii_alphabetic() {
             continue;
         }
-        if i > 0 && (b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.')) {
+        if b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.') {
+            if i == 0 {
+                return Ok((None, s));
+            }
             continue;
         }
-        if b == b':' && i > 0 {
-            return Some((&s[..i], &s[i + 1..]));
+        if b == b':' {
+            if i == 0 {
+                return Err(());
+            }
+            return Ok((Some(&s[..i]), &s[i + 1..]));
         }
-        return None;
+        return Ok((None, s));
     }
-    None
+    Ok((None, s))
 }
 
-fn valid_go_authority(authority: &str) -> bool {
-    let (userinfo, host) = match authority.rfind('@') {
-        Some(idx) => (Some(&authority[..idx]), &authority[idx + 1..]),
-        None => (None, authority),
-    };
-    if let Some(ui) = userinfo {
-        if !has_valid_percent_escapes(ui) {
-            return false;
-        }
-    }
+/// Go `net/url/url.go:parseHost`.
+fn valid_go_host(host: &str) -> bool {
     if host.starts_with('[') {
-        let Some(end_bracket) = host.find(']') else {
+        let Some(i) = host.rfind(']') else {
             return false;
         };
-        let rest = &host[end_bracket + 1..];
-        if let Some(port) = rest.strip_prefix(':') {
-            if !port.bytes().all(|b| b.is_ascii_digit()) {
-                return false;
-            }
-        } else if !rest.is_empty() {
+        if !valid_go_optional_port(&host[i + 1..]) {
             return false;
         }
-        let inner = &host[1..end_bracket];
-        if let Some((_, zone)) = inner.split_once("%25") {
-            return has_valid_percent_escapes(zone);
+        if let Some(zone) = host[..i].find("%25") {
+            return valid_go_unescape(&host[..zone], GoUrlEncoding::Host)
+                && valid_go_unescape(&host[zone..i], GoUrlEncoding::Zone)
+                && valid_go_unescape(&host[i..], GoUrlEncoding::Host);
         }
-        return !inner.contains('%');
+        return valid_go_unescape(host, GoUrlEncoding::Host);
     }
-    if let Some(colon) = host.rfind(':') {
-        let port = &host[colon + 1..];
-        if !port.bytes().all(|b| b.is_ascii_digit()) {
+    if let Some(i) = host.rfind(':') {
+        if !valid_go_optional_port(&host[i..]) {
             return false;
         }
-        let hostname = &host[..colon];
-        if hostname.contains(':') {
-            return false;
-        }
-        return has_valid_percent_escapes(hostname);
     }
-    has_valid_percent_escapes(host)
+    valid_go_unescape(host, GoUrlEncoding::Host)
+}
+
+/// Go `net/url/url.go:parseAuthority`.
+fn valid_go_authority(authority: &str) -> bool {
+    let Some(i) = authority.rfind('@') else {
+        return valid_go_host(authority);
+    };
+    if !valid_go_host(&authority[i + 1..]) {
+        return false;
+    }
+    let userinfo = &authority[..i];
+    if !valid_go_userinfo(userinfo) {
+        return false;
+    }
+    if let Some((username, password)) = userinfo.split_once(':') {
+        valid_go_unescape(username, GoUrlEncoding::UserPassword)
+            && valid_go_unescape(password, GoUrlEncoding::UserPassword)
+    } else {
+        valid_go_unescape(userinfo, GoUrlEncoding::UserPassword)
+    }
 }
 
 /// Go `go-openapi/strfmt/default.go:isRequestURI`: strip optional `#fragment`
-/// and validate via Go `net/url.ParseRequestURI` component semantics (`*`,
-/// unescaped raw query, opaque URIs, rooted paths, and authority/path escapes).
+/// and validate via Go `net/url.ParseRequestURI` (`parse(raw, viaRequest=true)`).
 fn is_request_uri(raw: &str) -> bool {
     let raw = match raw.find('#') {
         Some(idx) => &raw[..idx],
@@ -712,33 +867,27 @@ fn is_request_uri(raw: &str) -> bool {
     if raw == "*" {
         return true;
     }
-    // Go net/url.parse splits RawQuery before path/authority unescaping.
-    let (before_query, _) = raw.split_once('?').unwrap_or((raw, ""));
-    if let Some((_scheme, rest)) = split_uri_scheme(before_query) {
+    let Ok((scheme, rest)) = split_uri_scheme(raw) else {
+        return false;
+    };
+    let (mut rest, _) = rest.split_once('?').unwrap_or((rest, ""));
+    if !rest.starts_with('/') {
+        return scheme.is_some();
+    }
+    // Go net/url/url.go:553 with viaRequest=true: only parse authority when a scheme is present.
+    if scheme.is_some() {
         if let Some(after_slashes) = rest.strip_prefix("//") {
             let (authority, path) = match after_slashes.find('/') {
                 Some(idx) => (&after_slashes[..idx], &after_slashes[idx..]),
                 None => (after_slashes, ""),
             };
-            return valid_go_authority(authority) && has_valid_percent_escapes(path);
+            if !valid_go_authority(authority) {
+                return false;
+            }
+            rest = path;
         }
-        if rest.starts_with('/') {
-            return has_valid_percent_escapes(rest);
-        }
-        // Opaque URI (e.g. "mailto:user@example.com", "urn:isbn:123"): valid in Go.
-        return true;
     }
-    if !before_query.starts_with('/') {
-        return false;
-    }
-    if let Some(after_slashes) = before_query.strip_prefix("//") {
-        let (authority, path) = match after_slashes.find('/') {
-            Some(idx) => (&after_slashes[..idx], &after_slashes[idx..]),
-            None => (after_slashes, ""),
-        };
-        return valid_go_authority(authority) && has_valid_percent_escapes(path);
-    }
-    has_valid_percent_escapes(before_query)
+    valid_go_unescape(rest, GoUrlEncoding::Path)
 }
 
 fn go_unmarshal_type_err(got: &str, field: &str, go_type: &str) -> String {
@@ -1965,9 +2114,39 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE, "{uri} oversized text/plain");
         }
-        // Valid application/json with parameters -> accepted.
-        let (st, _, _) = post_raw("/api/v2/alerts", Some("application/json; charset=utf-8"), "[]").await;
-        assert_eq!(st, StatusCode::OK);
+        // F1: Go mime/mediatype.go spacing, duplicate params, and bare-token validation.
+        for ct in [
+            "application/json; charset=utf-8",
+            "application/json; charset = utf-8",
+            "application/json; charset=utf-8; charset=utf-8",
+            r#"application/json; charset="utf-8"; charset=utf-8"#,
+        ] {
+            let (st, _, raw) = post_raw("/api/v2/alerts", Some(ct), "[]").await;
+            assert_eq!(st, StatusCode::OK, "expected 200 for {ct:?}, got {raw}");
+        }
+        let (st, _, raw) = post_raw("/api/v2/alerts", Some("application /json"), "[]").await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "space before slash must fail: {raw}");
+        assert_eq!(
+            raw,
+            r#"{"code":400,"message":"parsing Content-Type header from \"application /json\" failed, because mime: expected slash after first token"}"#
+        );
+        let (st, _, raw) = post_raw(
+            "/api/v2/alerts",
+            Some("application/json; charset=utf-8; charset=latin1"),
+            "[]",
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "conflicting duplicate param must fail: {raw}");
+        assert_eq!(
+            raw,
+            r#"{"code":400,"message":"parsing Content-Type header from \"application/json; charset=utf-8; charset=latin1\" failed, because mime: duplicate parameter name"}"#
+        );
+        let (st, _, raw) = post_raw("/api/v2/alerts", Some("text"), "[]").await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "bare token has no subtype -> 400: {raw}");
+        assert_eq!(
+            raw,
+            r#"{"code":400,"message":"parsing Content-Type header from \"text\" failed, because mediatype: malformed: \"text\" has no subtype"}"#
+        );
 
         // 3. Empty / JSON-whitespace-only -> 422 code 602; form-feed & truncated -> 400 (F5, F30, F35).
         for (uri, field) in [("/api/v2/alerts", "alerts"), ("/api/v2/silences", "silence")] {
@@ -2014,11 +2193,29 @@ mod tests {
             raw,
             r#"{"code":601,"message":"1.generatorURL in body must be of type uri: \"bad\u0026\u003curl\u003e\""}"#
         );
-        // Valid Go request URIs: '*', rooted path with unescaped '%' in query, fragment, opaque URI.
-        for valid_uri in ["*", "/graph?g0.expr=%ZZ", "https://host#@frag", "mailto:ops@example.com"] {
+        // F2: Go net/url.ParseRequestURI acceptance (including schemeless rooted //path) & host rejection.
+        for valid_uri in [
+            "*",
+            "/graph?g0.expr=%ZZ",
+            "//service:tag/path",
+            "https://host#@frag",
+            "https://[fe80::1%25en0]:8080/path",
+            "mailto:ops@example.com",
+        ] {
             let body = format!(r#"[{{"labels":{{"alertname":"A"}},"generatorURL":{valid_uri:?}}}]"#);
             let (st, _, raw) = post_raw("/api/v2/alerts", Some("application/json"), &body).await;
             assert_eq!(st, StatusCode::OK, "expected valid URI {valid_uri:?}, got {raw}");
+        }
+        for bad_uri in [
+            "http://bad host/path",
+            "http://%41/path",
+            "http://bad user@host/path",
+            ":missing-scheme",
+        ] {
+            let body = format!(r#"[{{"labels":{{"alertname":"A"}},"generatorURL":{bad_uri:?}}}]"#);
+            let (st, _, raw) = post_raw("/api/v2/alerts", Some("application/json"), &body).await;
+            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "expected 422 for {bad_uri:?}, got {raw}");
+            assert!(raw.contains(r#""code":601"#), "expected code 601 for {bad_uri:?}, got {raw}");
         }
 
         // 5. Typed-bind errors -> exact Go 400 parse error bodies on BOTH routes (F30, F31, F40).

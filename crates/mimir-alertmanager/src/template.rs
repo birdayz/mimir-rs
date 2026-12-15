@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, TimeZone, Timelike, Utc};
 use regex::Regex;
@@ -269,6 +270,60 @@ impl TemplateTime {
 }
 
 #[derive(Debug, Clone)]
+struct GoSlice<T> {
+    backing: Arc<[T]>,
+    start: usize,
+    len: usize,
+    cap: usize,
+}
+
+impl<T> GoSlice<T> {
+    fn from_vec(v: Vec<T>) -> Self {
+        let len = v.len();
+        Self {
+            backing: Arc::from(v),
+            start: 0,
+            len,
+            cap: len,
+        }
+    }
+
+    fn as_slice(&self) -> &[T] {
+        &self.backing[self.start..self.start + self.len]
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn cap(&self) -> usize {
+        self.cap
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn slice2(&self, low: usize, high: usize) -> Self {
+        Self {
+            backing: Arc::clone(&self.backing),
+            start: self.start + low,
+            len: high - low,
+            cap: self.cap - low,
+        }
+    }
+
+    fn slice3(&self, low: usize, high: usize, max: usize) -> Self {
+        Self {
+            backing: Arc::clone(&self.backing),
+            start: self.start + low,
+            len: high - low,
+            cap: max - low,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 enum Value {
     Nil,
     Bool(bool),
@@ -276,17 +331,26 @@ enum Value {
     Float(f64),
     String(String),
     SafeHtml(String),
+    RawString { bytes: Vec<u8>, safe_html: bool },
     Time(TemplateTime),
     KV(KV),
     Pair(Pair),
-    Pairs(Pairs),
-    Strings(Strings),
+    Pairs(GoSlice<Pair>),
+    Strings(GoSlice<String>),
     Alert(Alert),
-    Alerts(Alerts),
+    Alerts(GoSlice<Alert>),
     Data(Box<Data>),
 }
 
 impl Value {
+    fn string_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Value::String(v) | Value::SafeHtml(v) => Some(v.as_bytes()),
+            Value::RawString { bytes, .. } => Some(bytes.as_slice()),
+            _ => None,
+        }
+    }
+
     fn truthy(&self) -> bool {
         match self {
             Value::Nil => false,
@@ -294,11 +358,12 @@ impl Value {
             Value::Int(v) => *v != 0,
             Value::Float(v) => *v != 0.0,
             Value::String(v) | Value::SafeHtml(v) => !v.is_empty(),
+            Value::RawString { bytes, .. } => !bytes.is_empty(),
             Value::Time(_) => true,
             Value::KV(v) => !v.is_empty(),
             Value::Pair(_) | Value::Alert(_) | Value::Data(_) => true,
-            Value::Pairs(v) => !v.0.is_empty(),
-            Value::Strings(v) => !v.0.is_empty(),
+            Value::Pairs(v) => !v.is_empty(),
+            Value::Strings(v) => !v.is_empty(),
             Value::Alerts(v) => !v.is_empty(),
         }
     }
@@ -309,7 +374,7 @@ impl Value {
             Value::Bool(_) => "bool",
             Value::Int(_) => "int",
             Value::Float(_) => "float",
-            Value::String(_) | Value::SafeHtml(_) => "string",
+            Value::String(_) | Value::SafeHtml(_) | Value::RawString { .. } => "string",
             Value::Time(_) => "time",
             Value::KV(_) => "KV",
             Value::Pair(_) => "Pair",
@@ -329,21 +394,28 @@ impl Value {
             Value::Float(v) => v.to_string(),
             Value::String(v) => v.clone(),
             Value::SafeHtml(v) => return v.clone(),
+            Value::RawString { bytes, safe_html } => {
+                let decoded = String::from_utf8_lossy(bytes).into_owned();
+                if *safe_html {
+                    return decoded;
+                }
+                decoded
+            }
             Value::Time(v) => v.go_string(),
             Value::KV(v) => v.to_string(),
             Value::Pair(v) => format!("{}={}", v.name, v.value),
-            Value::Pairs(v) => v.to_string(),
-            Value::Strings(v) => v.to_string(),
+            Value::Pairs(v) => Pairs(v.as_slice().to_vec()).to_string(),
+            Value::Strings(v) => Strings(v.as_slice().to_vec()).to_string(),
             Value::Alert(v) => format!(
                 "Labels:{}\nAnnotations:{}\nSource:{}",
                 v.labels, v.annotations, v.generator_url
             ),
-            Value::Alerts(v) => {
-                v.0.iter()
-                    .map(|a| Value::Alert(a.clone()).render(false))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            }
+            Value::Alerts(v) => v
+                .as_slice()
+                .iter()
+                .map(|a| Value::Alert(a.clone()).render(false))
+                .collect::<Vec<_>>()
+                .join("\n"),
             Value::Data(v) => format!("{}{}", v.status, v.receiver),
         };
         if html {
@@ -374,7 +446,7 @@ impl Value {
             Value::Data(d) => match name {
                 "Receiver" => Some(Value::String(d.receiver.clone())),
                 "Status" => Some(Value::String(d.status.clone())),
-                "Alerts" => Some(Value::Alerts(d.alerts.clone())),
+                "Alerts" => Some(Value::Alerts(GoSlice::from_vec(d.alerts.0.clone()))),
                 "NotificationReason" => Some(Value::String(d.notification_reason.clone())),
                 "GroupLabels" => Some(Value::KV(d.group_labels.clone())),
                 "CommonLabels" => Some(Value::KV(d.common_labels.clone())),
@@ -383,37 +455,53 @@ impl Value {
                 "ExternalURL" => Some(Value::String(d.external_url.clone())),
                 _ => None,
             },
-            Value::Pairs(pairs) => match name {
-                "Names" => Some(Value::Strings(pairs.names())),
-                "Values" => Some(Value::Strings(pairs.values())),
-                _ => None,
-            },
-            Value::Alerts(alerts) => match name {
-                "Firing" => Some(Value::Alerts(alerts.firing())),
-                "Resolved" => Some(Value::Alerts(alerts.resolved())),
-                _ => None,
-            },
+            Value::Pairs(pairs) => {
+                let p = Pairs(pairs.as_slice().to_vec());
+                match name {
+                    "Names" => Some(Value::Strings(GoSlice::from_vec(p.names().0))),
+                    "Values" => Some(Value::Strings(GoSlice::from_vec(p.values().0))),
+                    _ => None,
+                }
+            }
+            Value::Alerts(alerts) => {
+                let a = Alerts(alerts.as_slice().to_vec());
+                match name {
+                    "Firing" => Some(Value::Alerts(GoSlice::from_vec(a.firing().0))),
+                    "Resolved" => Some(Value::Alerts(GoSlice::from_vec(a.resolved().0))),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
 
     fn call(&self, method: &str, args: &[Value]) -> Result<Value, String> {
         match (self, method) {
-            (Value::KV(kv), "SortedPairs") => Ok(Value::Pairs(kv.sorted_pairs())),
-            (Value::KV(kv), "Names") => Ok(Value::Strings(kv.names())),
-            (Value::KV(kv), "Values") => Ok(Value::Strings(kv.values())),
+            (Value::KV(kv), "SortedPairs") => {
+                Ok(Value::Pairs(GoSlice::from_vec(kv.sorted_pairs().0)))
+            }
+            (Value::KV(kv), "Names") => Ok(Value::Strings(GoSlice::from_vec(kv.names().0))),
+            (Value::KV(kv), "Values") => Ok(Value::Strings(GoSlice::from_vec(kv.values().0))),
             (Value::KV(kv), "Remove") => {
                 let keys = args.first().map(value_to_strings).unwrap_or_default();
                 Ok(Value::KV(kv.remove(&keys)))
             }
-            (Value::Pairs(pairs), "Names") => Ok(Value::Strings(pairs.names())),
-            (Value::Pairs(pairs), "Values") => Ok(Value::Strings(pairs.values())),
+            (Value::Pairs(pairs), "Names") => Ok(Value::Strings(GoSlice::from_vec(
+                Pairs(pairs.as_slice().to_vec()).names().0,
+            ))),
+            (Value::Pairs(pairs), "Values") => Ok(Value::Strings(GoSlice::from_vec(
+                Pairs(pairs.as_slice().to_vec()).values().0,
+            ))),
             (Value::Strings(values), "Join") => {
                 let sep = args.first().map(|v| v.render(false)).unwrap_or_default();
-                Ok(Value::String(values.join(&sep)))
+                Ok(Value::String(values.as_slice().join(&sep)))
             }
-            (Value::Alerts(alerts), "Firing") => Ok(Value::Alerts(alerts.firing())),
-            (Value::Alerts(alerts), "Resolved") => Ok(Value::Alerts(alerts.resolved())),
+            (Value::Alerts(alerts), "Firing") => Ok(Value::Alerts(GoSlice::from_vec(
+                Alerts(alerts.as_slice().to_vec()).firing().0,
+            ))),
+            (Value::Alerts(alerts), "Resolved") => Ok(Value::Alerts(GoSlice::from_vec(
+                Alerts(alerts.as_slice().to_vec()).resolved().0,
+            ))),
             _ => Err(format!(
                 "can't evaluate method {method} on {}",
                 self.type_name()
@@ -424,9 +512,10 @@ impl Value {
 
 fn value_to_strings(value: &Value) -> Vec<String> {
     match value {
-        Value::Strings(v) => v.0.clone(),
+        Value::Strings(v) => v.as_slice().to_vec(),
         Value::String(v) => vec![v.clone()],
-        Value::Pairs(v) => v.names().0,
+        Value::RawString { bytes, .. } => vec![String::from_utf8_lossy(bytes).into_owned()],
+        Value::Pairs(v) => Pairs(v.as_slice().to_vec()).names().0,
         Value::KV(v) => v.0.keys().cloned().collect(),
         _ => Vec::new(),
     }
@@ -1426,12 +1515,38 @@ struct ParsedTemplate {
     defines: HashMap<String, Vec<SpannedNode>>,
 }
 
-/// Split the first keyword from an action and compute the exact starting line
-/// of the remainder (so multiline actions report the offending token's line).
+fn is_go_ident_char(ch: char) -> bool {
+    ch == '_' || ch.is_alphanumeric()
+}
+
+/// Go `text/template/parse/lex.go:atTerminator`.
+fn is_go_ident_terminator(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '.' | ',' | '|' | ':' | ')' | '(')
+}
+
+/// Split the first Go-lexed keyword token from an action (honoring Go's
+/// identifier terminators such as `(` and `.`, not just whitespace) and compute
+/// the exact starting line of the remainder.
 fn split_keyword_and_rest(action: &str, start_line: usize) -> (&str, &str, usize) {
-    let kw_end = action
-        .find(char::is_whitespace)
-        .unwrap_or(action.len());
+    let mut chars = action.char_indices().peekable();
+    let mut kw_end = 0usize;
+    if let Some(&(_, first)) = chars.peek() {
+        if first == '_' || first.is_alphabetic() {
+            while let Some(&(idx, ch)) = chars.peek() {
+                if is_go_ident_char(ch) {
+                    kw_end = idx + ch.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if let Some(&(_, next_ch)) = chars.peek() {
+                if !is_go_ident_terminator(next_ch) {
+                    return ("", action, start_line);
+                }
+            }
+        }
+    }
     let keyword = &action[..kw_end];
     let after_kw = &action[kw_end..];
     let mut rest_line = start_line;
@@ -1574,8 +1689,8 @@ impl Parser {
         }
         let mut nodes = Vec::new();
         loop {
-            if let Some((action, _)) = self.peek_action()? {
-                let keyword = action.split_whitespace().next().unwrap_or("");
+            if let Some((action, line)) = self.peek_action()? {
+                let (keyword, _, _) = split_keyword_and_rest(&action, line);
                 if stops.contains(&keyword) {
                     break;
                 }
@@ -1832,11 +1947,23 @@ impl Parser {
                     let body = self.parse_nodes(&["else", "end"], false);
                     self.range_depth -= 1;
                     let body = body?;
-                    let else_body = if self.peek_action()?.is_some_and(|(a, _)| a == "else") {
-                        let _ = self.next_token()?;
-                        Some(self.parse_nodes(&["end"], false)?)
-                    } else {
-                        None
+                    let else_body = match self.peek_action()? {
+                        Some((a, else_line)) => {
+                            let (kw1, after1, _) = split_keyword_and_rest(&a, else_line);
+                            if kw1 == "else" {
+                                if !after1.is_empty() {
+                                    return Err(ParseErr::new(
+                                        else_line,
+                                        format!("unexpected {a:?} in range"),
+                                    ));
+                                }
+                                let _ = self.next_token()?;
+                                Some(self.parse_nodes(&["end"], false)?)
+                            } else {
+                                None
+                            }
+                        }
+                        None => None,
                     };
                     self.expect_end()?;
                     Ok(vec![SpannedNode {
@@ -2042,6 +2169,7 @@ enum Flow {
 /// Shared per-render route label resolver matching Go
 /// template/template.go:routeLabelResolver (cycle detection + memoization).
 struct RouteLabelResolver {
+    data: Value,
     raw: BTreeMap<String, String>,
     rendered: bool,
     memo: HashMap<String, String>,
@@ -2052,6 +2180,7 @@ struct RouteLabelResolver {
 impl RouteLabelResolver {
     fn from_data(data: &Data) -> Self {
         Self {
+            data: Value::Data(Box::new(data.clone())),
             raw: data.route_labels.0.clone(),
             rendered: data.route_labels_rendered,
             memo: HashMap::new(),
@@ -2154,7 +2283,7 @@ impl<'a> RenderContext<'a> {
             Expr::Int(v) => Ok(Value::Int(*v)),
             Expr::Float(v) => Ok(Value::Float(*v)),
             Expr::String(v) => Ok(Value::String(v.clone())),
-            Expr::Name(name, _) => self.call_function(name, &[]),
+            Expr::Name(name, _) => self.call_function(name, &[], depth + 1),
             Expr::Dot(segments) => self.eval_path(&self.dot.clone(), segments),
             Expr::Var(segments, _) => {
                 let Some((first, rest)) = segments.split_first() else {
@@ -2196,7 +2325,7 @@ impl<'a> RenderContext<'a> {
                     return Ok(last);
                 }
                 let args = self.eval_args(args, depth + 1)?;
-                self.call_function(name, &args)
+                self.call_function(name, &args, depth + 1)
             }
             Expr::Pipeline(stages) => {
                 let Some((first, rest)) = stages.split_first() else {
@@ -2221,7 +2350,7 @@ impl<'a> RenderContext<'a> {
             return Err("template nesting depth exceeded".into());
         }
         match stage {
-            Expr::Name(name, _) => self.call_function(name, &[piped]),
+            Expr::Name(name, _) => self.call_function(name, &[piped], depth + 1),
             Expr::Call(name, args, _) => {
                 if name == "and" {
                     for arg in args {
@@ -2243,7 +2372,7 @@ impl<'a> RenderContext<'a> {
                 }
                 let mut vals = self.eval_args(args, depth + 1)?;
                 vals.push(piped);
-                self.call_function(name, &vals)
+                self.call_function(name, &vals, depth + 1)
             }
             Expr::Dot(segments) if !segments.is_empty() => {
                 let (method, prefix) = segments.split_last().unwrap();
@@ -2297,7 +2426,7 @@ impl<'a> RenderContext<'a> {
         Ok(value)
     }
 
-    fn call_function(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
+    fn call_function(&mut self, name: &str, args: &[Value], depth: usize) -> Result<Value, String> {
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Nil);
         let s = |i: usize| arg(i).render(false);
         match name {
@@ -2330,12 +2459,18 @@ impl<'a> RenderContext<'a> {
                     re.replace_all(&s(2), s(1).as_str()).into_owned(),
                 ))
             }
-            "stringSlice" => Ok(Value::Strings(Strings(
+            "stringSlice" => Ok(Value::Strings(GoSlice::from_vec(
                 args.iter().map(|v| v.render(false)).collect(),
             ))),
-            "urlquery" => Ok(Value::String(
-                url::form_urlencoded::byte_serialize(s(0).as_bytes()).collect(),
-            )),
+            "urlquery" => {
+                let first = arg(0);
+                let encoded: String = if let Some(raw) = first.string_bytes() {
+                    url::form_urlencoded::byte_serialize(raw).collect()
+                } else {
+                    url::form_urlencoded::byte_serialize(first.render(false).as_bytes()).collect()
+                };
+                Ok(Value::String(encoded))
+            }
             "html" => Ok(Value::String(escape_html(&s(0)))),
             "js" => Ok(Value::String(escape_js(&s(0)))),
             "eq" => {
@@ -2352,26 +2487,32 @@ impl<'a> RenderContext<'a> {
             "not" => Ok(Value::Bool(!arg(0).truthy())),
             "len" => Ok(Value::Int(match arg(0) {
                 Value::String(v) | Value::SafeHtml(v) => v.len() as i64,
+                Value::RawString { bytes, .. } => bytes.len() as i64,
                 Value::KV(v) => v.len() as i64,
                 Value::Pair(_) | Value::Alert(_) => 1,
-                Value::Pairs(v) => v.0.len() as i64,
-                Value::Strings(v) => v.0.len() as i64,
-                Value::Alerts(v) => v.0.len() as i64,
+                Value::Pairs(v) => v.len() as i64,
+                Value::Strings(v) => v.len() as i64,
+                Value::Alerts(v) => v.len() as i64,
                 _ => 0,
             })),
             "slice" => {
-                // F16/F56: match Go text/template/funcs.go:242-286: preserve UTF-8 string
-                // bytes, forbid 3-index string slices, and validate index count/bounds/cap.
+                // Go text/template/funcs.go:252-293: preserve raw string bytes without UTF-8
+                // normalization, forbid 3-index string slices, validate against cap, and preserve
+                // backing range & capacity across 2-index and 3-index subslices.
                 if args.is_empty() {
                     return Err("wrong number of args for slice: want at least 1 got 0".into());
                 }
                 let target = arg(0);
-                let is_string = matches!(&target, Value::String(_) | Value::SafeHtml(_));
-                let len = match &target {
-                    Value::String(v) | Value::SafeHtml(v) => v.len(),
-                    Value::Strings(v) => v.0.len(),
-                    Value::Alerts(v) => v.0.len(),
-                    Value::Pairs(v) => v.0.len(),
+                let is_string = matches!(
+                    &target,
+                    Value::String(_) | Value::SafeHtml(_) | Value::RawString { .. }
+                );
+                let (len, cap) = match &target {
+                    Value::String(v) | Value::SafeHtml(v) => (v.len(), v.len()),
+                    Value::RawString { bytes, .. } => (bytes.len(), bytes.len()),
+                    Value::Strings(v) => (v.len(), v.cap()),
+                    Value::Alerts(v) => (v.len(), v.cap()),
+                    Value::Pairs(v) => (v.len(), v.cap()),
                     _ => return Err(format!("can't slice item of type {}", target.type_name())),
                 };
                 let idx_args = &args[1..];
@@ -2383,7 +2524,13 @@ impl<'a> RenderContext<'a> {
                 }
                 let parse_idx = |v: &Value| -> Result<usize, String> {
                     match v {
-                        Value::Int(n) if *n >= 0 => Ok(*n as usize),
+                        Value::Int(n) if *n >= 0 => {
+                            let u = *n as usize;
+                            if u > cap {
+                                return Err(format!("slice index out of range: {u}"));
+                            }
+                            Ok(u)
+                        }
                         Value::Int(n) => Err(format!("invalid slice index: {n}")),
                         _ => Err("cannot index slice/array with non-integer".into()),
                     }
@@ -2398,30 +2545,45 @@ impl<'a> RenderContext<'a> {
                 } else {
                     len
                 };
-                let max = if let Some(v) = idx_args.get(2) {
-                    parse_idx(v)?
-                } else {
-                    len
-                };
-                if low > high || high > max || max > len {
-                    return Err(format!("invalid slice index: {low} > {high} > {max}"));
+                if low > high {
+                    return Err(format!("invalid slice index: {low} > {high}"));
                 }
+                let third_max = if let Some(v) = idx_args.get(2) {
+                    let max = parse_idx(v)?;
+                    if high > max {
+                        return Err(format!("invalid slice index: {high} > {max}"));
+                    }
+                    Some(max)
+                } else {
+                    None
+                };
+                let slice_bytes = |raw: &[u8], safe_html: bool| -> Value {
+                    let sliced = raw[low..high].to_vec();
+                    match String::from_utf8(sliced) {
+                        Ok(s) if safe_html => Value::SafeHtml(s),
+                        Ok(s) => Value::String(s),
+                        Err(e) => Value::RawString {
+                            bytes: e.into_bytes(),
+                            safe_html,
+                        },
+                    }
+                };
                 match target {
-                    Value::String(v) => {
-                        let sliced = &v.as_bytes()[low..high];
-                        let out = String::from_utf8(sliced.to_vec())
-                            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-                        Ok(Value::String(out))
-                    }
-                    Value::SafeHtml(v) => {
-                        let sliced = &v.as_bytes()[low..high];
-                        let out = String::from_utf8(sliced.to_vec())
-                            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-                        Ok(Value::SafeHtml(out))
-                    }
-                    Value::Strings(v) => Ok(Value::Strings(Strings(v.0[low..high].to_vec()))),
-                    Value::Alerts(v) => Ok(Value::Alerts(Alerts(v.0[low..high].to_vec()))),
-                    Value::Pairs(v) => Ok(Value::Pairs(Pairs(v.0[low..high].to_vec()))),
+                    Value::String(v) => Ok(slice_bytes(v.as_bytes(), false)),
+                    Value::SafeHtml(v) => Ok(slice_bytes(v.as_bytes(), true)),
+                    Value::RawString { bytes, safe_html } => Ok(slice_bytes(&bytes, safe_html)),
+                    Value::Strings(v) => Ok(Value::Strings(match third_max {
+                        Some(max) => v.slice3(low, high, max),
+                        None => v.slice2(low, high),
+                    })),
+                    Value::Alerts(v) => Ok(Value::Alerts(match third_max {
+                        Some(max) => v.slice3(low, high, max),
+                        None => v.slice2(low, high),
+                    })),
+                    Value::Pairs(v) => Ok(Value::Pairs(match third_max {
+                        Some(max) => v.slice3(low, high, max),
+                        None => v.slice2(low, high),
+                    })),
                     _ => unreachable!(),
                 }
             }
@@ -2435,8 +2597,8 @@ impl<'a> RenderContext<'a> {
                             .cloned()
                             .map(Value::String)
                             .unwrap_or(Value::Nil),
-                        (Value::Alerts(alerts), Value::Int(i)) => alerts
-                            .0
+                        (Value::Alerts(alerts), Value::Int(i)) if *i >= 0 => alerts
+                            .as_slice()
                             .get(*i as usize)
                             .cloned()
                             .map(Value::Alert)
@@ -2447,8 +2609,8 @@ impl<'a> RenderContext<'a> {
                             .cloned()
                             .map(Value::String)
                             .unwrap_or(Value::Nil),
-                        (Value::Pairs(pairs), Value::Int(i)) => pairs
-                            .0
+                        (Value::Pairs(pairs), Value::Int(i)) if *i >= 0 => pairs
+                            .as_slice()
                             .get(*i as usize)
                             .cloned()
                             .map(Value::Pair)
@@ -2458,15 +2620,18 @@ impl<'a> RenderContext<'a> {
                             "Value" => Value::String(pair.value.clone()),
                             _ => Value::Nil,
                         },
-                        (Value::Strings(values), Value::Int(i)) => values
-                            .0
+                        (Value::Strings(values), Value::Int(i)) if *i >= 0 => values
+                            .as_slice()
                             .get(*i as usize)
                             .cloned()
                             .map(Value::String)
                             .unwrap_or(Value::Nil),
-                        (Value::String(text), Value::Int(i)) => text
-                            .as_bytes()
-                            .get(*i as usize)
+                        (
+                            Value::String(_) | Value::SafeHtml(_) | Value::RawString { .. },
+                            Value::Int(i),
+                        ) if *i >= 0 => value
+                            .string_bytes()
+                            .and_then(|b| b.get(*i as usize))
                             .map(|b| Value::Int(i64::from(*b)))
                             .unwrap_or(Value::Nil),
                         _ => Value::Nil,
@@ -2517,15 +2682,10 @@ impl<'a> RenderContext<'a> {
                 };
                 let tz_name = s(0);
                 let location = crate::timeinterval::Location::load(&tz_name)?;
-                let converted = location.convert(time);
-                let label = if tz_name.is_empty() || tz_name == "UTC" {
-                    Some("UTC".to_string())
-                } else {
-                    Some(tz_name)
-                };
+                let (converted, abbr) = location.convert_with_name(time);
                 Ok(Value::Time(TemplateTime {
                     dt: converted,
-                    tz_name: label,
+                    tz_name: Some(abbr),
                 }))
             }
             "now" => Ok(Value::Time(TemplateTime::from_utc(Utc::now()))),
@@ -2555,30 +2715,38 @@ impl<'a> RenderContext<'a> {
             )),
             "base64encode" => {
                 use base64::Engine;
-                Ok(Value::String(
-                    base64::engine::general_purpose::URL_SAFE.encode(s(0)),
-                ))
+                let first = arg(0);
+                let encoded = if let Some(raw) = first.string_bytes() {
+                    base64::engine::general_purpose::URL_SAFE.encode(raw)
+                } else {
+                    base64::engine::general_purpose::URL_SAFE.encode(first.render(false))
+                };
+                Ok(Value::String(encoded))
             }
             "base64decode" => {
                 use base64::Engine;
                 let bytes = base64::engine::general_purpose::URL_SAFE
                     .decode(s(0))
                     .map_err(|e| e.to_string())?;
-                String::from_utf8(bytes)
-                    .map(Value::String)
-                    .map_err(|e| e.to_string())
+                match String::from_utf8(bytes) {
+                    Ok(s) => Ok(Value::String(s)),
+                    Err(e) => Ok(Value::RawString {
+                        bytes: e.into_bytes(),
+                        safe_html: false,
+                    }),
+                }
             }
-            "list" => Ok(Value::Strings(Strings(
+            "list" => Ok(Value::Strings(GoSlice::from_vec(
                 args.iter().map(|v| v.render(false)).collect(),
             ))),
             "append" => {
                 let mut values = match arg(0) {
-                    Value::Strings(v) => v.0,
+                    Value::Strings(v) => v.as_slice().to_vec(),
                     Value::String(v) => vec![v],
                     _ => Vec::new(),
                 };
                 values.extend(args.iter().skip(1).map(|v| v.render(false)));
-                Ok(Value::Strings(Strings(values)))
+                Ok(Value::Strings(GoSlice::from_vec(values)))
             }
             "dict" => {
                 if !args.len().is_multiple_of(2) {
@@ -2590,14 +2758,15 @@ impl<'a> RenderContext<'a> {
                 }
                 Ok(Value::KV(KV(map)))
             }
-            "routeLabels" => self.resolve_route_label(&s(0)).map(Value::String),
+            "routeLabels" => self.resolve_route_label(&s(0), depth).map(Value::String),
             other => Err(format!("function {other:?} not defined")),
         }
     }
 
-    /// F23: Resolve a route label using the shared per-render resolver (cycle
-    /// detection, memoization, and shared remaining depth budget).
-    fn resolve_route_label(&mut self, name: &str) -> Result<String, String> {
+    /// Resolve a route label using the shared per-render resolver (cycle
+    /// detection, memoization, top-level notification Data root, and active
+    /// expression + block depth budget).
+    fn resolve_route_label(&mut self, name: &str, depth: usize) -> Result<String, String> {
         let Some(raw) = self.route_resolver.raw.get(name).cloned() else {
             return Ok(String::new());
         };
@@ -2612,16 +2781,17 @@ impl<'a> RenderContext<'a> {
             chain.push(name.to_string());
             return Err(format!("route label cycle detected: {}", chain.join(" -> ")));
         }
-        if self.depth >= self.max_depth {
+        if depth >= self.max_depth {
             return Err("template nesting depth exceeded".into());
         }
         self.route_resolver.in_progress.insert(name.to_string());
         self.route_resolver.stack.push(name.to_string());
+        let top_data = self.route_resolver.data.clone();
         let res = self.template.execute_inline_with_resolver(
             &raw,
-            self.root.clone(),
+            top_data,
             self.html,
-            self.depth + 1,
+            depth + 1,
             self.max_depth,
             self.route_resolver,
         );
@@ -2854,20 +3024,23 @@ impl<'a> RenderContext<'a> {
 fn value_to_iterable(value: Value) -> Vec<(Value, Value)> {
     match value {
         Value::Alerts(alerts) => alerts
-            .0
-            .into_iter()
+            .as_slice()
+            .iter()
+            .cloned()
             .enumerate()
             .map(|(i, a)| (Value::Int(i as i64), Value::Alert(a)))
             .collect(),
         Value::Pairs(pairs) => pairs
-            .0
-            .into_iter()
+            .as_slice()
+            .iter()
+            .cloned()
             .enumerate()
             .map(|(i, p)| (Value::Int(i as i64), Value::Pair(p)))
             .collect(),
         Value::Strings(values) => values
-            .0
-            .into_iter()
+            .as_slice()
+            .iter()
+            .cloned()
             .enumerate()
             .map(|(i, s)| (Value::Int(i as i64), Value::String(s)))
             .collect(),
@@ -3120,8 +3293,10 @@ pub fn validate_template_source(filename: &str, source: &str) -> Result<(), Stri
 }
 
 fn values_equal(a: &Value, b: &Value) -> bool {
+    if let (Some(ab), Some(bb)) = (a.string_bytes(), b.string_bytes()) {
+        return ab == bb;
+    }
     match (a, b) {
-        (Value::String(a) | Value::SafeHtml(a), Value::String(b) | Value::SafeHtml(b)) => a == b,
         (Value::Int(a), Value::Int(b)) => a == b,
         (Value::Float(a), Value::Float(b)) => a == b,
         (Value::Int(a), Value::Float(b)) | (Value::Float(b), Value::Int(a)) => (*a as f64) == *b,
@@ -3132,6 +3307,9 @@ fn values_equal(a: &Value, b: &Value) -> bool {
 }
 
 fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
+    if let (Some(ab), Some(bb)) = (a.string_bytes(), b.string_bytes()) {
+        return ab.cmp(bb);
+    }
     match (a, b) {
         (Value::Int(a), Value::Int(b)) => a.cmp(b),
         (Value::Int(a), Value::Float(b)) => (*a as f64)
@@ -3206,16 +3384,20 @@ fn value_to_json(value: &Value) -> serde_json::Value {
             .map(serde_json::Value::Number)
             .unwrap_or(serde_json::Value::Null),
         Value::String(v) | Value::SafeHtml(v) => serde_json::Value::String(v.clone()),
+        Value::RawString { bytes, .. } => {
+            serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned())
+        }
         Value::Time(v) => serde_json::Value::String(crate::util::go_time_json(&v.utc())),
         Value::KV(v) => serde_json::to_value(&v.0).unwrap_or(serde_json::Value::Null),
         Value::Pair(v) => serde_json::json!({v.name.clone(): v.value}),
         Value::Pairs(v) => serde_json::to_value(
-            v.0.iter()
+            v.as_slice()
+                .iter()
                 .map(|p| (p.name.clone(), p.value.clone()))
                 .collect::<BTreeMap<_, _>>(),
         )
         .unwrap_or(serde_json::Value::Null),
-        Value::Strings(v) => serde_json::to_value(&v.0).unwrap_or(serde_json::Value::Null),
+        Value::Strings(v) => serde_json::to_value(v.as_slice()).unwrap_or(serde_json::Value::Null),
         Value::Alert(v) => serde_json::json!({
             "status": v.status,
             "labels": v.labels.0,
@@ -3226,14 +3408,15 @@ fn value_to_json(value: &Value) -> serde_json::Value {
             "fingerprint": v.fingerprint,
         }),
         Value::Alerts(v) => serde_json::Value::Array(
-            v.0.iter()
+            v.as_slice()
+                .iter()
                 .map(|a| value_to_json(&Value::Alert(a.clone())))
                 .collect(),
         ),
         Value::Data(v) => serde_json::json!({
             "receiver": v.receiver,
             "status": v.status,
-            "alerts": value_to_json(&Value::Alerts(v.alerts.clone())),
+            "alerts": value_to_json(&Value::Alerts(GoSlice::from_vec(v.alerts.0.clone()))),
             "groupLabels": v.group_labels.0,
             "commonLabels": v.common_labels.0,
             "commonAnnotations": v.common_annotations.0,
@@ -3312,6 +3495,8 @@ enum GoTimeChunk<'a> {
     NumMonth,       // 1
     LongWeekDay,    // Monday
     WeekDay,        // Mon
+    ZeroYearDay,    // 002
+    UnderYearDay,   // __2
     ZeroDay,        // 02
     UnderDay,       // _2
     Day,            // 2
@@ -3385,6 +3570,13 @@ fn tokenize_go_layout<'a>(layout: &'a str) -> Vec<GoTimeChunk<'a>> {
             Some((GoTimeChunk::NumShortTz, 3))
         } else if rest.starts_with("15") {
             Some((GoTimeChunk::Hour24, 2))
+        } else if rest.starts_with("002") {
+            Some((GoTimeChunk::ZeroYearDay, 3))
+        } else if rest.starts_with("__2") {
+            Some((GoTimeChunk::UnderYearDay, 3))
+        } else if rest.starts_with("_2006") {
+            // Go time/format.go:235: _2006 is literal '_' followed by 2006.
+            None
         } else if rest.starts_with("01") {
             Some((GoTimeChunk::ZeroMonth, 2))
         } else if rest.starts_with("02") {
@@ -3490,6 +3682,8 @@ fn format_go_layout(t: &TemplateTime, layout: &str) -> String {
             GoTimeChunk::NumMonth => out.push_str(&dt.month().to_string()),
             GoTimeChunk::LongWeekDay => out.push_str(&dt.format("%A").to_string()),
             GoTimeChunk::WeekDay => out.push_str(&dt.format("%a").to_string()),
+            GoTimeChunk::ZeroYearDay => out.push_str(&format!("{:03}", dt.ordinal())),
+            GoTimeChunk::UnderYearDay => out.push_str(&format!("{:3}", dt.ordinal())),
             GoTimeChunk::ZeroDay => out.push_str(&format!("{:02}", dt.day())),
             GoTimeChunk::UnderDay => out.push_str(&format!("{:2}", dt.day())),
             GoTimeChunk::Day => out.push_str(&dt.day().to_string()),
@@ -3569,6 +3763,16 @@ fn format_go_layout(t: &TemplateTime, layout: &str) -> String {
     out
 }
 
+fn parse_go_nanos(after_sep: &str, digits: usize) -> u32 {
+    let mut scale = 100_000_000u32;
+    let mut ns = 0u32;
+    for &d in &after_sep.as_bytes()[..digits.min(9)] {
+        ns += u32::from(d - b'0') * scale;
+        scale /= 10;
+    }
+    ns
+}
+
 fn parse_n_digits(s: &str, min: usize, max: usize) -> Option<(u32, &str)> {
     let b = s.as_bytes();
     let count = b.iter().take(max).take_while(|c| c.is_ascii_digit()).count();
@@ -3639,8 +3843,9 @@ fn parse_go_layout(layout: &str, value: &str) -> Result<TemplateTime, String> {
 
     // Go time/format.go:995-998 omitted-component defaults.
     let mut year: i32 = 0;
-    let mut month: u32 = 1;
-    let mut day: u32 = 1;
+    let mut month: Option<u32> = None;
+    let mut day: Option<u32> = None;
+    let mut yday: Option<u32> = None;
     let mut hour: u32 = 0;
     let mut min: u32 = 0;
     let mut sec: u32 = 0;
@@ -3689,7 +3894,7 @@ fn parse_go_layout(layout: &str, value: &str) -> Result<TemplateTime, String> {
                             .map(|_| (i as u32 + 1, &rem[name.len()..]))
                     })
                     .ok_or_else(err)?;
-                month = m;
+                month = Some(m);
                 rem = r;
             }
             GoTimeChunk::Month => {
@@ -3702,7 +3907,7 @@ fn parse_go_layout(layout: &str, value: &str) -> Result<TemplateTime, String> {
                             .map(|_| (i as u32 + 1, &rem[name.len()..]))
                     })
                     .ok_or_else(err)?;
-                month = m;
+                month = Some(m);
                 rem = r;
             }
             GoTimeChunk::ZeroMonth => {
@@ -3710,7 +3915,7 @@ fn parse_go_layout(layout: &str, value: &str) -> Result<TemplateTime, String> {
                 if !(1..=12).contains(&v) {
                     return Err(err());
                 }
-                month = v;
+                month = Some(v);
                 rem = r;
             }
             GoTimeChunk::NumMonth => {
@@ -3718,7 +3923,7 @@ fn parse_go_layout(layout: &str, value: &str) -> Result<TemplateTime, String> {
                 if !(1..=12).contains(&v) {
                     return Err(err());
                 }
-                month = v;
+                month = Some(v);
                 rem = r;
             }
             GoTimeChunk::LongWeekDay => {
@@ -3743,12 +3948,28 @@ fn parse_go_layout(layout: &str, value: &str) -> Result<TemplateTime, String> {
                     .ok_or_else(err)?;
                 rem = r;
             }
+            GoTimeChunk::ZeroYearDay => {
+                let (v, r) = parse_n_digits(rem, 3, 3).ok_or_else(err)?;
+                yday = Some(v);
+                rem = r;
+            }
+            GoTimeChunk::UnderYearDay => {
+                if rem.len() >= 2 && rem.starts_with(' ') {
+                    rem = &rem[1..];
+                    if rem.len() >= 2 && rem.starts_with(' ') {
+                        rem = &rem[1..];
+                    }
+                }
+                let (v, r) = parse_n_digits(rem, 1, 3).ok_or_else(err)?;
+                yday = Some(v);
+                rem = r;
+            }
             GoTimeChunk::ZeroDay => {
                 let (v, r) = parse_n_digits(rem, 2, 2).ok_or_else(err)?;
                 if !(1..=31).contains(&v) {
                     return Err(err());
                 }
-                day = v;
+                day = Some(v);
                 rem = r;
             }
             GoTimeChunk::UnderDay => {
@@ -3757,7 +3978,7 @@ fn parse_go_layout(layout: &str, value: &str) -> Result<TemplateTime, String> {
                 if !(1..=31).contains(&v) {
                     return Err(err());
                 }
-                day = v;
+                day = Some(v);
                 rem = r;
             }
             GoTimeChunk::Day => {
@@ -3765,7 +3986,7 @@ fn parse_go_layout(layout: &str, value: &str) -> Result<TemplateTime, String> {
                 if !(1..=31).contains(&v) {
                     return Err(err());
                 }
-                day = v;
+                day = Some(v);
                 rem = r;
             }
             GoTimeChunk::Hour24 => {
@@ -3818,25 +4039,22 @@ fn parse_go_layout(layout: &str, value: &str) -> Result<TemplateTime, String> {
                 }
                 sec = v;
                 rem = r;
-                // Go time/format.go: stdZeroSecond/stdSecond also accepts optional fractional
-                // seconds when the next chunk is NOT an explicit FracZero/FracNine.
+                // Go time/format.go:1150-1165: stdZeroSecond/stdSecond accepts optional '.' or ','
+                // fractional seconds of any digit count (truncated to nanoseconds) when the next
+                // chunk is NOT an explicit FracZero/FracNine.
                 let next_is_frac = matches!(
                     chunks.get(idx + 1),
                     Some(GoTimeChunk::FracZero(..) | GoTimeChunk::FracNine(..))
                 );
-                if !next_is_frac && (rem.starts_with('.') || rem.starts_with(',')) {
+                if !next_is_frac
+                    && rem.len() >= 2
+                    && matches!(rem.as_bytes()[0], b'.' | b',')
+                    && rem.as_bytes()[1].is_ascii_digit()
+                {
                     let after_sep = &rem[1..];
                     let digits = after_sep.bytes().take_while(u8::is_ascii_digit).count();
-                    if (1..=9).contains(&digits) {
-                        let mut scale = 100_000_000u32;
-                        let mut ns = 0u32;
-                        for &d in &after_sep.as_bytes()[..digits] {
-                            ns += u32::from(d - b'0') * scale;
-                            scale /= 10;
-                        }
-                        nsec = ns;
-                        rem = &after_sep[digits..];
-                    }
+                    nsec = parse_go_nanos(after_sep, digits);
+                    rem = &after_sep[digits..];
                 }
             }
             GoTimeChunk::PM => {
@@ -3861,39 +4079,30 @@ fn parse_go_layout(layout: &str, value: &str) -> Result<TemplateTime, String> {
                     return Err(err());
                 }
             }
-            GoTimeChunk::FracZero(n, sep) => {
-                rem = rem.strip_prefix(*sep).ok_or_else(err)?;
-                let n = usize::from(*n);
-                if rem.len() < n || !rem.as_bytes()[..n].iter().all(u8::is_ascii_digit) {
+            GoTimeChunk::FracZero(n, _sep) => {
+                // Go time/format.go:1270-1279: requires exact n digits, accepts '.' or ','.
+                if !matches!(rem.as_bytes().first(), Some(b'.' | b',')) {
                     return Err(err());
                 }
-                let mut scale = 100_000_000u32;
-                let mut ns = 0u32;
-                for &d in &rem.as_bytes()[..n] {
-                    ns += u32::from(d - b'0') * scale;
-                    scale /= 10;
+                let after_sep = &rem[1..];
+                let n = usize::from(*n);
+                if after_sep.len() < n || !after_sep.as_bytes()[..n].iter().all(u8::is_ascii_digit)
+                {
+                    return Err(err());
                 }
-                nsec = ns;
-                rem = &rem[n..];
+                nsec = parse_go_nanos(after_sep, n);
+                rem = &after_sep[n..];
             }
-            GoTimeChunk::FracNine(n, sep) => {
-                if let Some(after_sep) = rem.strip_prefix(*sep) {
-                    let max = usize::from(*n);
-                    let digits = after_sep
-                        .bytes()
-                        .take(max)
-                        .take_while(u8::is_ascii_digit)
-                        .count();
-                    if digits == 0 {
-                        return Err(err());
-                    }
-                    let mut scale = 100_000_000u32;
-                    let mut ns = 0u32;
-                    for &d in &after_sep.as_bytes()[..digits] {
-                        ns += u32::from(d - b'0') * scale;
-                        scale /= 10;
-                    }
-                    nsec = ns;
+            GoTimeChunk::FracNine(_n, _sep) => {
+                // Go time/format.go:1281-1293: accepts '.' or ',' and consumes any number of
+                // fractional digits (even more than the layout's 9-count), truncating to nanos.
+                if rem.len() >= 2
+                    && matches!(rem.as_bytes()[0], b'.' | b',')
+                    && rem.as_bytes()[1].is_ascii_digit()
+                {
+                    let after_sep = &rem[1..];
+                    let digits = after_sep.bytes().take_while(u8::is_ascii_digit).count();
+                    nsec = parse_go_nanos(after_sep, digits);
                     rem = &after_sep[digits..];
                 }
             }
@@ -3999,7 +4208,23 @@ fn parse_go_layout(layout: &str, value: &str) -> Result<TemplateTime, String> {
             };
         }
     }
-    let date = NaiveDate::from_ymd_opt(year, month, day).ok_or_else(err)?;
+    let (final_month, final_day) = if let Some(yd) = yday {
+        let ordinal_date = NaiveDate::from_yo_opt(year, yd).ok_or_else(err)?;
+        if let Some(m) = month {
+            if ordinal_date.month() != m {
+                return Err(err());
+            }
+        }
+        if let Some(d) = day {
+            if ordinal_date.day() != d {
+                return Err(err());
+            }
+        }
+        (ordinal_date.month(), ordinal_date.day())
+    } else {
+        (month.unwrap_or(1), day.unwrap_or(1))
+    };
+    let date = NaiveDate::from_ymd_opt(year, final_month, final_day).ok_or_else(err)?;
     let ndt = date.and_hms_nano_opt(hour, min, sec, nsec).ok_or_else(err)?;
     let offset = FixedOffset::east_opt(offset_secs).ok_or_else(err)?;
     let dt = offset.from_local_datetime(&ndt).single().ok_or_else(err)?;
@@ -4224,7 +4449,7 @@ impl Template {
         let empty = HashMap::new();
         let root = Value::Data(Box::new(data.clone()));
         let mut ctx = RenderContext::new(self, &empty, root, false, 0, MAX_PARSE_DEPTH, &mut resolver);
-        ctx.resolve_route_label(name)
+        ctx.resolve_route_label(name, 0)
     }
 }
 
@@ -4856,14 +5081,67 @@ mod tests {
                 .unwrap(),
             "14:30:05.250 +02:00"
         );
+        // F13: tz uses Go time.LoadLocation (rejects numeric offsets) and preserves active zone abbreviation across DST.
+        assert!(template
+            .execute_text_string(
+                r#"{{ date "15:04 -07:00" (tz "+02:00" (mustToDate "2006-01-02T15:04:05Z07:00" "2024-05-06T12:00:00Z")) }}"#,
+                &data
+            )
+            .is_err());
         assert_eq!(
             template
                 .execute_text_string(
-                    r#"{{ date "15:04 -07:00" (tz "+02:00" (mustToDate "2006-01-02T15:04:05Z07:00" "2024-05-06T12:00:00Z")) }}"#,
+                    r#"{{ date "15:04 MST -07:00" (tz "America/New_York" (mustToDate "2006-01-02T15:04:05Z07:00" "2024-01-15T12:00:00Z")) }}"#,
                     &data
                 )
                 .unwrap(),
-            "14:00 +02:00"
+            "07:00 EST -05:00"
+        );
+        assert_eq!(
+            template
+                .execute_text_string(
+                    r#"{{ date "15:04 MST -07:00" (tz "America/New_York" (mustToDate "2006-01-02T15:04:05Z07:00" "2024-07-15T12:00:00Z")) }}"#,
+                    &data
+                )
+                .unwrap(),
+            "08:00 EDT -04:00"
+        );
+        // F18: Go ordinal-day tokens (002 / __2) and variable fractional precision independent of layout width.
+        assert_eq!(
+            template
+                .execute_text_string(
+                    r#"{{ date "2006-01-02 002 __2" (mustToDate "2006-002" "2024-060") }}"#,
+                    &data
+                )
+                .unwrap(),
+            "2024-02-29 060  60"
+        );
+        assert_eq!(
+            template
+                .execute_text_string(
+                    r#"{{ date "2006-01-02" (mustToDate "2006-__2" "2024-  5") }}"#,
+                    &data
+                )
+                .unwrap(),
+            "2024-01-05"
+        );
+        assert_eq!(
+            template
+                .execute_text_string(
+                    r#"{{ date "15:04:05.000000" (mustToDate "15:04:05.999" "10:20:30.123456") }}"#,
+                    &data
+                )
+                .unwrap(),
+            "10:20:30.123456"
+        );
+        assert_eq!(
+            template
+                .execute_text_string(
+                    r#"{{ date "15:04:05.000000000" (mustToDate "15:04:05" "10:20:30,123456789999") }}"#,
+                    &data
+                )
+                .unwrap(),
+            "10:20:30.123456789"
         );
         assert!(template
             .execute_text_string(r#"{{ mustToDate "2006-01-02" "not-a-date" }}"#, &data)
@@ -4875,18 +5153,60 @@ mod tests {
             "0001"
         );
 
-        // F16/F56/F66: slice preserves UTF-8 bytes, checks element identity, rejects 3-index string slice & invalid bounds.
+        // F11/F12: byte-preserving intermediate string slices + capacity-preserving 2/3-index collection slices.
         assert_eq!(
             template
                 .execute_text_string(r#"{{ slice "é" 0 2 }}"#, &data)
                 .unwrap(),
             "é"
         );
+        assert_eq!(
+            template
+                .execute_text_string(r#"{{ len (slice "é" 0 1) }}"#, &data)
+                .unwrap(),
+            "1"
+        );
+        assert_eq!(
+            template
+                .execute_text_string(r#"{{ index (slice "é" 0 1) 0 }}"#, &data)
+                .unwrap(),
+            "195"
+        );
+        assert_eq!(
+            template
+                .execute_text_string(r#"{{ base64encode (slice "é" 0 1) }}"#, &data)
+                .unwrap(),
+            "ww=="
+        );
         assert!(template
             .execute_text_string(r#"{{ slice "abc" 0 1 2 }}"#, &data)
             .is_err());
         assert!(template
             .execute_text_string(r#"{{ slice .Alerts 0 3 2 }}"#, &data)
+            .is_err());
+        assert_eq!(
+            template
+                .execute_text_string(
+                    r#"{{ len (slice (slice .Alerts 0 1 3) 0 3) }}"#,
+                    &data
+                )
+                .unwrap(),
+            "3"
+        );
+        assert_eq!(
+            template
+                .execute_text_string(
+                    r#"{{ range (slice (slice .Alerts 1 2) 0 2) }}{{ .Labels.alertname }}{{ end }}"#,
+                    &data
+                )
+                .unwrap(),
+            "BC"
+        );
+        assert!(template
+            .execute_text_string(
+                r#"{{ slice (slice .Alerts 0 1 2) 0 3 }}"#,
+                &data
+            )
             .is_err());
         assert_eq!(
             template
@@ -4905,6 +5225,60 @@ mod tests {
                 )
                 .unwrap(),
             "BC"
+        );
+        // F10: parenthesized control pipelines (if/else if/with/else with/range) pass admission and render.
+        for src in [
+            r#"{{if(eq .Status "firing")}}yes{{end}}"#,
+            r#"{{if(eq .Status "resolved")}}no{{else if(eq .Status "firing")}}yes{{end}}"#,
+            r#"{{with(.CommonLabels)}}ok{{end}}"#,
+            r#"{{with(index .CommonLabels "missing")}}no{{else with(.CommonLabels)}}ok{{end}}"#,
+            r#"{{range(.Alerts)}}{{.Labels.alertname}}{{end}}"#,
+        ] {
+            validate_template_source("paren.tmpl", src).unwrap_or_else(|e| panic!("admission failed for {src}: {e}"));
+        }
+        assert_eq!(
+            template
+                .execute_text_string(
+                    r#"{{if(eq .Status "resolved")}}no{{else if(eq .Status "firing")}}yes{{end}}|{{range(.Alerts)}}{{.Labels.alertname}}{{end}}"#,
+                    &data
+                )
+                .unwrap(),
+            "yes|ABCD"
+        );
+        // F14: combined expression nesting + acyclic route-label chain enforces shared depth limit.
+        let mut chain_data = data.clone();
+        chain_data.route_labels = KV(BTreeMap::from([
+            ("l1".into(), r#"{{ print (print (routeLabels "l2")) }}"#.into()),
+            ("l2".into(), r#"{{ print (print (routeLabels "l3")) }}"#.into()),
+            ("l3".into(), "leaf".into()),
+        ]));
+        chain_data.route_labels_rendered = false;
+        let mut r_tight = RouteLabelResolver::from_data(&chain_data);
+        assert!(template
+            .execute_inline_with_resolver(
+                r#"{{ print (print (routeLabels "l1")) }}"#,
+                Value::Data(Box::new(chain_data.clone())),
+                false,
+                0,
+                6,
+                &mut r_tight,
+            )
+            .is_err());
+        // F15: route labels evaluated inside a named template invoked with a non-Data argument
+        // must still render against top-level notification Data, not the named template's dot.
+        let mut root_data = data.clone();
+        root_data.receiver = "pagerduty".into();
+        root_data.common_labels = KV(BTreeMap::from([("Receiver".into(), "wrong".into())]));
+        root_data.route_labels = KV(BTreeMap::from([("owner".into(), "{{ .Receiver }}".into())]));
+        root_data.route_labels_rendered = false;
+        assert_eq!(
+            template
+                .execute_text_string(
+                    r#"{{ define "sub" }}{{ routeLabels "owner" }}{{ end }}{{ template "sub" .CommonLabels }}|{{ routeLabels "owner" }}"#,
+                    &root_data
+                )
+                .unwrap(),
+            "pagerduty|pagerduty"
         );
 
         // F23: cyclic route labels return a cycle error instead of overflowing the stack.

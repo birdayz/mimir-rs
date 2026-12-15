@@ -20,31 +20,53 @@ pub struct Location {
 #[derive(Debug, Clone)]
 enum LocationKind {
     Utc,
-    Fixed(FixedOffset),
+    Fixed(FixedOffset, String),
     Zone(ZoneInfo),
 }
 
 impl Location {
-    /// Resolve a location name using the same names accepted by Go's tzdata.
+    /// Resolve a location name using Go \`time.LoadLocation\` semantics.
     pub fn load(name: &str) -> Result<Self, String> {
+        if name.contains("..") || name.starts_with('/') || name.starts_with('\\') {
+            return Err(format!("unknown time zone {name}"));
+        }
         match name {
-            "" | "UTC" | "Etc/UTC" | "Etc/GMT" | "GMT" | "Zulu" => Ok(Self {
-                name: name.into(),
+            "" | "UTC" => Ok(Self {
+                name: if name.is_empty() {
+                    "UTC".into()
+                } else {
+                    name.into()
+                },
                 kind: LocationKind::Utc,
             }),
-            "Local" => Ok(Self {
-                name: name.into(),
-                kind: LocationKind::Fixed(local_offset()),
-            }),
-            _ if name.starts_with('+') || name.starts_with('-') => {
-                parse_offset(name).map(|o| Self {
-                    name: name.into(),
-                    kind: LocationKind::Fixed(o),
+            "Local" => {
+                if let Ok(bytes) = fs::read("/etc/localtime") {
+                    if let Ok(z) = ZoneInfo::parse(&bytes) {
+                        return Ok(Self {
+                            name: "Local".into(),
+                            kind: LocationKind::Zone(z),
+                        });
+                    }
+                }
+                Ok(Self {
+                    name: "Local".into(),
+                    kind: LocationKind::Fixed(local_offset(), "Local".into()),
                 })
             }
             _ => {
-                for base in ["/usr/share/zoneinfo", "/usr/lib/zoneinfo", "/etc/zoneinfo"] {
-                    let p = Path::new(base).join(name);
+                let mut bases: Vec<String> = Vec::with_capacity(4);
+                if let Ok(tzdir) = std::env::var("TZDIR") {
+                    if !tzdir.is_empty() {
+                        bases.push(tzdir);
+                    }
+                }
+                bases.extend(
+                    ["/usr/share/zoneinfo", "/usr/lib/zoneinfo", "/etc/zoneinfo"]
+                        .into_iter()
+                        .map(String::from),
+                );
+                for base in bases {
+                    let p = Path::new(&base).join(name);
                     if p.is_file() {
                         let bytes = fs::read(&p)
                             .map_err(|e| format!("unable to read timezone {name}: {e}"))?;
@@ -56,18 +78,37 @@ impl Location {
                             .map_err(|e| format!("unable to parse timezone {name}: {e}"));
                     }
                 }
-                Err(format!("unknown time zone {name}"))
+                match name {
+                    "Etc/UTC" | "Zulu" => Ok(Self {
+                        name: name.into(),
+                        kind: LocationKind::Utc,
+                    }),
+                    "Etc/GMT" | "GMT" => Ok(Self {
+                        name: name.into(),
+                        kind: LocationKind::Fixed(Utc.fix(), "GMT".into()),
+                    }),
+                    _ => Err(format!("unknown time zone {name}")),
+                }
+            }
+        }
+    }
+
+    /// Convert a UTC timestamp into this location, returning both the converted
+    /// timestamp and the active zone abbreviation (e.g. \`EST\` / \`EDT\`, \`UTC\`).
+    pub fn convert_with_name(&self, t: DateTime<Utc>) -> (DateTime<FixedOffset>, String) {
+        match &self.kind {
+            LocationKind::Utc => (t.with_timezone(&Utc).fixed_offset(), "UTC".into()),
+            LocationKind::Fixed(o, abbr) => (t.with_timezone(o), abbr.clone()),
+            LocationKind::Zone(z) => {
+                let (off, abbr) = z.zone_at(t.timestamp());
+                (t.with_timezone(&off), abbr)
             }
         }
     }
 
     /// Convert a UTC timestamp into this location.
     pub fn convert(&self, t: DateTime<Utc>) -> DateTime<FixedOffset> {
-        match &self.kind {
-            LocationKind::Utc => t.with_timezone(&Utc).fixed_offset(),
-            LocationKind::Fixed(o) => t.with_timezone(o),
-            LocationKind::Zone(z) => t.with_timezone(&z.offset_at(t.timestamp())),
-        }
+        self.convert_with_name(t).0
     }
 }
 
@@ -89,21 +130,6 @@ impl<'de> Deserialize<'de> for Location {
 }
 fn local_offset() -> FixedOffset {
     Utc::now().with_timezone(&chrono::Local).offset().fix()
-}
-fn parse_offset(s: &str) -> Result<FixedOffset, String> {
-    let sign = if s.starts_with('-') { -1 } else { 1 };
-    let raw = s[1..].replace(':', "");
-    if raw.len() != 4 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("invalid UTC offset {s}"));
-    }
-    let h: i32 = raw[..2]
-        .parse()
-        .map_err(|_| format!("invalid UTC offset {s}"))?;
-    let m: i32 = raw[2..]
-        .parse()
-        .map_err(|_| format!("invalid UTC offset {s}"))?;
-    FixedOffset::east_opt(sign * (h * 3600 + m * 60))
-        .ok_or_else(|| format!("invalid UTC offset {s}"))
 }
 
 /// Inclusive integer range used by calendar interval fields.
@@ -500,10 +526,16 @@ impl Intervener {
 }
 
 #[derive(Debug, Clone)]
+struct ZoneType {
+    offset: FixedOffset,
+    name: String,
+}
+
+#[derive(Debug, Clone)]
 struct ZoneInfo {
     transitions: Vec<i64>,
     indices: Vec<usize>,
-    types: Vec<FixedOffset>,
+    types: Vec<ZoneType>,
 }
 impl ZoneInfo {
     fn parse(data: &[u8]) -> Result<Self, String> {
@@ -533,31 +565,42 @@ impl ZoneInfo {
             return Err("tzfile has no local time types".into());
         }
         let version = *data.get(4).ok_or_else(|| "truncated tzfile".to_string())?;
-        let (data_start, timecnt_actual, typecnt_actual) = if version == b'2'
-            || version == b'3'
-            || version == b'4'
-        {
+        let is_v2 = matches!(version, b'2' | b'3' | b'4');
+        let (data_start, timecnt_actual, typecnt_actual, charcnt_actual) = if is_v2 {
             let h1 =
                 44 + timecnt * 4 + timecnt + typecnt * 6 + charcnt + leap * 8 + ttisstd + ttisgmt;
-            let (a, b, c, d, e, f) = header(data, h1)?;
-            let _ = (a, b, d, f);
-            (h1 + 44, c, e)
+            let (_isut2, _isstd2, _leap2, timecnt2, typecnt2, charcnt2) = header(data, h1)?;
+            (h1 + 44, timecnt2, typecnt2, charcnt2)
         } else {
-            (44, timecnt, typecnt)
+            (44, timecnt, typecnt, charcnt)
         };
         let mut o = data_start;
         let mut trans = Vec::with_capacity(timecnt_actual);
-        for _ in 0..timecnt_actual {
-            let x = data
-                .get(o..o + 8)
-                .ok_or_else(|| "truncated tzfile transitions".to_string())?;
-            trans.push(i64::from_be_bytes([
-                x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7],
-            ]));
-            o += 8;
+        if is_v2 {
+            for _ in 0..timecnt_actual {
+                let x = data
+                    .get(o..o + 8)
+                    .ok_or_else(|| "truncated tzfile transitions".to_string())?;
+                trans.push(i64::from_be_bytes([
+                    x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7],
+                ]));
+                o += 8;
+            }
+        } else {
+            for _ in 0..timecnt_actual {
+                let x = data
+                    .get(o..o + 4)
+                    .ok_or_else(|| "truncated tzfile transitions".to_string())?;
+                trans.push(i64::from(i32::from_be_bytes([x[0], x[1], x[2], x[3]])));
+                o += 4;
+            }
         }
         let idx_start = o;
         o += timecnt_actual;
+        let abbrevs_start = o + typecnt_actual * 6;
+        let abbrevs = data
+            .get(abbrevs_start..abbrevs_start + charcnt_actual)
+            .ok_or_else(|| "truncated tzfile abbreviations".to_string())?;
         let mut types = Vec::with_capacity(typecnt_actual);
         for i in 0..typecnt_actual {
             let p = o + i * 6;
@@ -567,7 +610,18 @@ impl ZoneInfo {
             let secs = i32::from_be_bytes([x[0], x[1], x[2], x[3]]);
             let off =
                 FixedOffset::east_opt(secs).ok_or_else(|| "invalid tzfile offset".to_string())?;
-            types.push(off);
+            let desig_idx = x[5] as usize;
+            let abbr = abbrevs
+                .get(desig_idx..)
+                .map(|tail| {
+                    let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+                    String::from_utf8_lossy(&tail[..end]).into_owned()
+                })
+                .unwrap_or_default();
+            types.push(ZoneType {
+                offset: off,
+                name: abbr,
+            });
         }
         let indices = data
             .get(idx_start..idx_start + timecnt_actual)
@@ -581,10 +635,14 @@ impl ZoneInfo {
             types,
         })
     }
-    fn offset_at(&self, ts: i64) -> FixedOffset {
-        let utc = Utc.fix();
+    fn zone_at(&self, ts: i64) -> (FixedOffset, String) {
+        let utc = (Utc.fix(), "UTC".to_string());
         if self.transitions.is_empty() {
-            return self.types.first().copied().unwrap_or(utc);
+            return self
+                .types
+                .first()
+                .map(|t| (t.offset, t.name.clone()))
+                .unwrap_or(utc);
         }
         let idx = match self.transitions.binary_search(&ts) {
             Ok(i) => i,
@@ -592,7 +650,10 @@ impl ZoneInfo {
             Err(i) => i - 1,
         };
         let ty = self.indices.get(idx).copied().unwrap_or(0);
-        self.types.get(ty).copied().unwrap_or(utc)
+        self.types
+            .get(ty)
+            .map(|t| (t.offset, t.name.clone()))
+            .unwrap_or(utc)
     }
 }
 

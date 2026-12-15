@@ -90,17 +90,40 @@ pub fn parse_strfmt_datetime(s: &str) -> Result<DateTime<Utc>, String> {
     let hour: u32 = time_part[0..2].parse().unwrap_or(99);
     let min: u32 = time_part[3..5].parse().unwrap_or(99);
     let after_hm = &time_part[5..];
+    // Go time/format.go:1150-1165, 1494-1517: after seconds, accept optional '.' or ','
+    // followed by 1+ digits, consuming all digits and truncating to nanoseconds.
+    fn parse_optional_frac(input: &str) -> (u32, usize, &str) {
+        let ib = input.as_bytes();
+        if ib.len() >= 2 && matches!(ib[0], b'.' | b',') && ib[1].is_ascii_digit() {
+            let after_sep = &input[1..];
+            let digits = after_sep.bytes().take_while(u8::is_ascii_digit).count();
+            let mut scale = 100_000_000u32;
+            let mut ns = 0u32;
+            for &d in &after_sep.as_bytes()[..digits.min(9)] {
+                ns += u32::from(d - b'0') * scale;
+                scale /= 10;
+            }
+            (ns, digits, &after_sep[digits..])
+        } else {
+            (0, 0, input)
+        }
+    }
+
     if sep == b' ' {
         // ISO8601TimeUniversalSortableDateTimePattern ("2006-01-02 15:04:05")
-        if after_hm.len() != 3
+        if after_hm.len() < 3
             || after_hm.as_bytes()[0] != b':'
             || !after_hm.as_bytes()[1..3].iter().all(u8::is_ascii_digit)
         {
             return Err(go_date_only_parse_error(s));
         }
         let sec: u32 = after_hm[1..3].parse().unwrap_or(99);
+        let (nanos, _, rem) = parse_optional_frac(&after_hm[3..]);
+        if !rem.is_empty() {
+            return Err(go_date_only_parse_error(s));
+        }
         return date
-            .and_hms_opt(hour, min, sec)
+            .and_hms_nano_opt(hour, min, sec, nanos)
             .map(|ndt| ndt.and_utc())
             .ok_or_else(|| go_date_only_parse_error(s));
     }
@@ -119,35 +142,13 @@ pub fn parse_strfmt_datetime(s: &str) -> Result<DateTime<Utc>, String> {
         return Err(go_date_only_parse_error(s));
     }
     let sec: u32 = after_hm[1..3].parse().unwrap_or(99);
-    let mut rem = &after_hm[3..];
+    let (nanos, frac_len, rem) = parse_optional_frac(&after_hm[3..]);
     if rem.is_empty() {
-        // ISO8601LocalTime ("2006-01-02T15:04:05")
+        // ISO8601LocalTime ("2006-01-02T15:04:05") in UTC, with Go's implicit fractional seconds.
         return date
-            .and_hms_opt(hour, min, sec)
+            .and_hms_nano_opt(hour, min, sec, nanos)
             .map(|ndt| ndt.and_utc())
             .ok_or_else(|| go_date_only_parse_error(s));
-    }
-    let mut frac_len = 0usize;
-    let mut nanos = 0u32;
-    if let Some(after_dot) = rem.strip_prefix('.') {
-        let digits = after_dot
-            .bytes()
-            .take_while(u8::is_ascii_digit)
-            .count();
-        if digits == 0 || digits > 9 {
-            return Err(go_date_only_parse_error(s));
-        }
-        let mut scale = 100_000_000u32;
-        for &d in &after_dot.as_bytes()[..digits] {
-            nanos += u32::from(d - b'0') * scale;
-            scale /= 10;
-        }
-        frac_len = digits;
-        rem = &after_dot[digits..];
-    }
-    if rem.is_empty() {
-        // Go ISO8601LocalTime does not have fractional seconds; reject bare frac without tz.
-        return Err(go_date_only_parse_error(s));
     }
     let offset_secs: i32 = if rem == "Z" {
         0
@@ -620,6 +621,27 @@ mod tests {
         assert_eq!(
             parse_strfmt_datetime("2030-05-01T10:20:30").unwrap(),
             Utc.with_ymd_and_hms(2030, 5, 1, 10, 20, 30).unwrap()
+        );
+        // F3: Go implicit fractional seconds on local T/space layouts, comma separator, and >9 digits.
+        assert_eq!(
+            parse_strfmt_datetime("2030-05-01T10:20:30.125").unwrap(),
+            Utc.with_ymd_and_hms(2030, 5, 1, 10, 20, 30).unwrap()
+                + chrono::Duration::milliseconds(125)
+        );
+        assert_eq!(
+            parse_strfmt_datetime("2030-05-01 10:20:30,25").unwrap(),
+            Utc.with_ymd_and_hms(2030, 5, 1, 10, 20, 30).unwrap()
+                + chrono::Duration::milliseconds(250)
+        );
+        assert_eq!(
+            parse_strfmt_datetime("2030-05-01T10:20:30.123456789999").unwrap(),
+            Utc.with_ymd_and_hms(2030, 5, 1, 10, 20, 30).unwrap()
+                + chrono::Duration::nanoseconds(123_456_789)
+        );
+        assert_eq!(
+            parse_strfmt_datetime("2030-05-01T10:20:30,123456789999Z").unwrap(),
+            Utc.with_ymd_and_hms(2030, 5, 1, 10, 20, 30).unwrap()
+                + chrono::Duration::nanoseconds(123_456_789)
         );
         // Offset conversion to UTC
         assert_eq!(
