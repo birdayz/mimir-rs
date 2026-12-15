@@ -3086,6 +3086,7 @@ struct StoreTaskBatch<T, Failure, Run> {
     failure: Failure,
     run: Run,
     snapshot: mimir_proto::client::streaming::QueryContextSnapshot,
+    trace_ctx: Option<mimir_common::tracing::TraceContext>,
     rt_handle: Option<tokio::runtime::Handle>,
     next_task: AtomicUsize,
     in_flight: AtomicUsize,
@@ -3155,24 +3156,30 @@ where
 
     fn run_worker(&self) {
         let _entered = self.rt_handle.as_ref().map(|h| h.enter());
-        self.snapshot.sync_scope(|| {
-            while let Some(idx) = self.try_claim() {
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let out = self.exec(idx);
-                    self.store(idx, out);
-                }));
-                if let Err(panic) = res {
-                    self.req_cancel.cancel_with("store-gateway request panicked");
-                    let mut guard = self.first_panic.lock();
-                    if guard.is_none() {
-                        *guard = Some(panic);
+        let run_tasks = || {
+            self.snapshot.sync_scope(|| {
+                while let Some(idx) = self.try_claim() {
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let out = self.exec(idx);
+                        self.store(idx, out);
+                    }));
+                    if let Err(panic) = res {
+                        self.req_cancel.cancel_with("store-gateway request panicked");
+                        let mut guard = self.first_panic.lock();
+                        if guard.is_none() {
+                            *guard = Some(panic);
+                        }
+                        self.finish_in_flight();
+                        break;
                     }
                     self.finish_in_flight();
-                    break;
                 }
-                self.finish_in_flight();
-            }
-        });
+            });
+        };
+        match self.trace_ctx.clone() {
+            Some(tc) => mimir_common::tracing::with_sync_trace_context(tc, run_tasks),
+            None => run_tasks(),
+        }
     }
 
     fn wait_in_flight(&self) {
@@ -3245,6 +3252,7 @@ where
         failure,
         run,
         snapshot: mimir_proto::client::streaming::QueryContextSnapshot::capture(),
+        trace_ctx: mimir_common::tracing::current_propagation_context(),
         rt_handle: tokio::runtime::Handle::try_current().ok(),
         next_task: AtomicUsize::new(1),
         in_flight: AtomicUsize::new(0),
@@ -4614,5 +4622,77 @@ mod fan_out_tests {
                 (30, 18, not_reset as i32),
             ]
         );
+    }
+
+    #[test]
+    fn run_store_tasks_propagates_trace_context_and_baggage_to_worker_pool_without_leaking() {
+        let pool = StoreTaskPool::new(1);
+        let ctx = BlocksStoreQueryContext::for_tenant("user");
+        let client: Arc<dyn BlocksStoreClient> = MockClient::labels(&Rendezvous::new());
+        let caller_tid = std::thread::current().id();
+        let expected_tc = mimir_common::tracing::TraceContext {
+            trace_id: [0x12; 16],
+            span_id: [0x34; 8],
+            sampled: true,
+            trace_flags: 0x01,
+            remote: false,
+            jaeger_debug_id: None,
+            tracestate: Some("vendor=v1".to_string()),
+            baggage: Some("tenant=user,env=prod".to_string()),
+        };
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let worker_saw_other_thread = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tasks: Vec<(Arc<dyn BlocksStoreClient>, Vec<Ulid>)> = (0..2)
+            .map(|i| (Arc::clone(&client), vec![Ulid::from_parts(i as u64, 0)]))
+            .collect();
+        let b_in = Arc::clone(&barrier);
+        let w_in = Arc::clone(&worker_saw_other_thread);
+
+        let (captured, failed) = mimir_common::tracing::with_sync_trace_context(
+            expected_tc.clone(),
+            || {
+                run_store_tasks_on_pool(
+                    &pool,
+                    &ctx,
+                    tasks,
+                    |_: &Option<mimir_common::tracing::TraceContext>| None,
+                    move |_req_ctx, _client, block_ids| {
+                        if block_ids[0].timestamp_ms() == 1 {
+                            assert_ne!(
+                                std::thread::current().id(),
+                                caller_tid,
+                                "task 1 must execute on mimir-store-task worker thread"
+                            );
+                            w_in.store(true, Ordering::SeqCst);
+                        }
+                        b_in.wait();
+                        mimir_common::tracing::current_trace_context()
+                    },
+                )
+            },
+        );
+        assert!(failed.is_none());
+        assert!(worker_saw_other_thread.load(Ordering::SeqCst));
+        assert_eq!(captured, vec![Some(expected_tc.clone()), Some(expected_tc)]);
+
+        // Reusing the same worker thread without an active trace must not leak the previous batch's trace.
+        let barrier2 = Arc::new(std::sync::Barrier::new(2));
+        let tasks2: Vec<(Arc<dyn BlocksStoreClient>, Vec<Ulid>)> = (0..2)
+            .map(|i| (Arc::clone(&client), vec![Ulid::from_parts(i as u64, 0)]))
+            .collect();
+        let b2_in = Arc::clone(&barrier2);
+        let (captured2, failed2) = run_store_tasks_on_pool(
+            &pool,
+            &ctx,
+            tasks2,
+            |_: &Option<mimir_common::tracing::TraceContext>| None,
+            move |_req_ctx, _client, _block_ids| {
+                b2_in.wait();
+                mimir_common::tracing::current_trace_context()
+            },
+        );
+        assert!(failed2.is_none());
+        assert_eq!(captured2, vec![None, None]);
     }
 }

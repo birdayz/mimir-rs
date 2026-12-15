@@ -356,6 +356,9 @@ async fn dispatch(
 ) -> Response {
     let start = Instant::now();
     let stream_ctx = StreamContext::background();
+    if let Some(deadline) = worker_ctx.as_ref().and_then(WorkerContext::deadline) {
+        stream_ctx.set_deadline(deadline);
+    }
     let cancel_on_drop = CancelStreamOnDrop(stream_ctx.clone());
     let (parts, body) = request.into_parts();
     let body = axum::body::to_bytes(body, usize::MAX).await.unwrap_or_default();
@@ -543,7 +546,13 @@ async fn blocking<F>(f: F) -> Response
 where
     F: FnOnce() -> Response + Send + 'static,
 {
-    match tokio::task::spawn_blocking(f).await {
+    let trace_ctx = mimir_common::tracing::current_propagation_context();
+    match tokio::task::spawn_blocking(move || match trace_ctx {
+        Some(tc) => mimir_common::tracing::with_sync_trace_context(tc, f),
+        None => f(),
+    })
+    .await
+    {
         Ok(response) => response,
         Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
         Err(_) => ApiError::new(ErrorType::Canceled, "query was canceled in query execution").response(),

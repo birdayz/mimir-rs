@@ -26,7 +26,7 @@ use crate::stats::SafeStats;
 
 pub const NO_CHUNKS_ERROR: &str = "no chunks";
 const CANCELLED: &str = "context canceled";
-const DEADLINE_EXCEEDED: &str = "context deadline exceeded";
+pub const DEADLINE_EXCEEDED: &str = "context deadline exceeded";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamErrorKind {
@@ -86,6 +86,7 @@ struct ContextState {
     canceled: bool,
     cause: Option<String>,
     deadline: Option<std::time::Instant>,
+    deadline_cause: Option<String>,
 }
 
 struct ContextShared {
@@ -116,15 +117,25 @@ impl ContextShared {
     }
 
     fn check_deadline(&self) {
-        let expired = {
+        let expired_cause = {
             let state = self.lock_state();
-            !state.canceled
+            if !state.canceled
                 && state
                     .deadline
                     .is_some_and(|dl| std::time::Instant::now() >= dl)
+            {
+                Some(
+                    state
+                        .deadline_cause
+                        .clone()
+                        .unwrap_or_else(|| DEADLINE_EXCEEDED.to_string()),
+                )
+            } else {
+                None
+            }
         };
-        if expired {
-            self.cancel(DEADLINE_EXCEEDED.to_string());
+        if let Some(cause) = expired_cause {
+            self.cancel(cause);
         }
     }
 
@@ -1021,14 +1032,24 @@ impl StreamContext {
     /// Tightens this context's deadline to the earliest of its current deadline and `deadline`,
     /// arming expiration for waiters.
     pub fn set_deadline(&self, deadline: std::time::Instant) {
+        self.set_deadline_inner(deadline, None);
+    }
+
+    pub fn set_deadline_with_cause(&self, deadline: std::time::Instant, cause: impl Into<String>) {
+        self.set_deadline_inner(deadline, Some(cause.into()));
+    }
+
+    fn set_deadline_inner(&self, deadline: std::time::Instant, cause: Option<String>) {
         let effective = {
             let mut state = self.inner.lock_state();
-            let effective = match state.deadline {
+            match state.deadline {
                 Some(existing) if existing < deadline => existing,
-                _ => deadline,
-            };
-            state.deadline = Some(effective);
-            effective
+                _ => {
+                    state.deadline = Some(deadline);
+                    state.deadline_cause = cause;
+                    deadline
+                }
+            }
         };
         self.inner.check_deadline();
         if !self.is_cancelled() {
@@ -1072,8 +1093,12 @@ impl StreamContext {
     }
 
     pub fn attach_child(&self, child: &StreamContext) {
-        if let Some(parent_dl) = self.deadline() {
-            child.set_deadline(parent_dl);
+        let parent_deadline = {
+            let state = self.inner.lock_state();
+            state.deadline.map(|dl| (dl, state.deadline_cause.clone()))
+        };
+        if let Some((parent_dl, parent_cause)) = parent_deadline {
+            child.set_deadline_inner(parent_dl, parent_cause);
         }
         {
             let mut children = self

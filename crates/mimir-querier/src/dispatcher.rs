@@ -339,6 +339,8 @@ impl QueryCancelToken {
 
     fn is_local_timeout(&self) -> bool {
         matches!(self.cause.get(), Some(CancelCause::LocalTimeout))
+            || (self.cause.get().is_none()
+                && self.ctx.cause().as_deref() == Some(LOCAL_QUERY_TIMEOUT))
     }
 }
 
@@ -355,6 +357,17 @@ impl QueryCancelGuard {
     /// Internal error without rewriting inherited deadlines or storage timeouts.
     fn new(worker_ctx: &WorkerContext, timeout: std::time::Duration) -> Self {
         let token = QueryCancelToken::background();
+        let local_deadline = (!timeout.is_zero()).then(|| std::time::Instant::now() + timeout);
+        let parent_deadline = worker_ctx.deadline();
+        let effective_deadline = match (parent_deadline, local_deadline) {
+            (Some(parent), Some(local)) => Some(parent.min(local)),
+            (parent, local) => parent.or(local),
+        };
+        let local_is_effective = match (parent_deadline, local_deadline) {
+            (Some(parent), Some(local)) => local < parent,
+            (None, Some(_)) => true,
+            _ => false,
+        };
         let mut watcher = None;
         if worker_ctx.is_canceled() {
             token.cancel_parent(
@@ -362,32 +375,47 @@ impl QueryCancelGuard {
                     .cause()
                     .unwrap_or_else(|| "context canceled".to_string()),
             );
-        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let worker_ctx = worker_ctx.clone();
-            let watch_token = token.clone();
-            watcher = Some(handle.spawn(async move {
-                let deadline = async {
-                    if timeout.is_zero() {
-                        std::future::pending::<()>().await
-                    } else {
-                        tokio::time::sleep(timeout).await
-                    }
-                };
-                tokio::select! {
-                    biased;
-                    _ = worker_ctx.canceled() => {
-                        watch_token.cancel_parent(
-                            worker_ctx
-                                .cause()
-                                .unwrap_or_else(|| "context canceled".to_string()),
-                        );
-                    }
-                    _ = watch_token.ctx.cancelled() => {}
-                    _ = deadline => {
-                        watch_token.cancel_local_timeout();
-                    }
+            if let Some(effective_dl) = effective_deadline {
+                token.ctx.set_deadline(effective_dl);
+            }
+        } else {
+            if let Some(effective_dl) = effective_deadline {
+                if local_is_effective {
+                    token
+                        .ctx
+                        .set_deadline_with_cause(effective_dl, LOCAL_QUERY_TIMEOUT);
+                } else {
+                    token.ctx.set_deadline(effective_dl);
                 }
-            }));
+            }
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let worker_ctx = worker_ctx.clone();
+                let watch_token = token.clone();
+                watcher = Some(handle.spawn(async move {
+                    let deadline = async {
+                        match local_deadline {
+                            Some(dl) => {
+                                tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = worker_ctx.canceled() => {
+                            watch_token.cancel_parent(
+                                worker_ctx
+                                    .cause()
+                                    .unwrap_or_else(|| "context canceled".to_string()),
+                            );
+                        }
+                        _ = watch_token.ctx.cancelled() => {}
+                        _ = deadline => {
+                            watch_token.cancel_local_timeout();
+                        }
+                    }
+                }));
+            }
         }
         Self { token, watcher }
     }
@@ -1998,5 +2026,62 @@ mod timeout_classification_tests {
         let busy = storage_error("ingester is too busy").to_string();
         let (busy_typ, _) = split_storage_error(&busy).expect("marker");
         assert_eq!(busy_typ, QueryErrorType::Timeout);
+    }
+
+    #[tokio::test]
+    async fn query_cancel_guard_seeds_stream_deadline_from_min_of_worker_and_local_timeout() {
+        use std::time::{Duration, Instant};
+
+        // Unbounded worker + zero query_timeout -> no deadline.
+        let unbounded = WorkerContext::background();
+        let guard_none = QueryCancelGuard::new(&unbounded, Duration::ZERO);
+        assert!(guard_none.token.ctx.deadline().is_none());
+        drop(guard_none);
+
+        // Local query_timeout only -> seeded to ~now + timeout.
+        let before = Instant::now();
+        let guard_local = QueryCancelGuard::new(&unbounded, Duration::from_secs(5));
+        let dl = guard_local.token.ctx.deadline().expect("local deadline seeded");
+        assert!(dl >= before + Duration::from_secs(4));
+        assert!(dl <= Instant::now() + Duration::from_secs(6));
+        drop(guard_local);
+
+        // Worker deadline shorter than local timeout -> worker deadline wins.
+        let short_worker_dl = Instant::now() + Duration::from_secs(2);
+        let bounded_short = WorkerContext::background().with_deadline(short_worker_dl);
+        let guard_worker = QueryCancelGuard::new(&bounded_short, Duration::from_secs(30));
+        assert_eq!(guard_worker.token.ctx.deadline(), Some(short_worker_dl));
+        drop(guard_worker);
+
+        // Local timeout shorter than worker deadline -> local timeout wins.
+        let long_worker_dl = Instant::now() + Duration::from_secs(60);
+        let bounded_long = WorkerContext::background().with_deadline(long_worker_dl);
+        let guard_min = QueryCancelGuard::new(&bounded_long, Duration::from_secs(3));
+        let min_dl = guard_min.token.ctx.deadline().expect("min deadline seeded");
+        assert!(min_dl < long_worker_dl);
+        assert!(min_dl <= Instant::now() + Duration::from_secs(4));
+        drop(guard_min);
+
+        // Local timeout expiration still classifies as Internal LOCAL_QUERY_TIMEOUT.
+        let guard_expire_local = QueryCancelGuard::new(&unbounded, Duration::from_millis(20));
+        guard_expire_local.token.ctx.cancelled().await;
+        assert!(guard_expire_local.token.is_local_timeout());
+        let err = cancellation_error(&guard_expire_local.token).expect("local timeout error");
+        let err_str = err.to_string();
+        let (typ, msg) = split_storage_error(&err_str).expect("storage error marker");
+        assert_eq!(typ, QueryErrorType::Internal);
+        assert_eq!(msg, LOCAL_QUERY_TIMEOUT);
+        drop(guard_expire_local);
+
+        // Inherited worker deadline expiration classifies as Timeout, NOT Internal.
+        let expire_worker = WorkerContext::background().with_timeout(Duration::from_millis(20));
+        let guard_expire_parent = QueryCancelGuard::new(&expire_worker, Duration::from_secs(30));
+        guard_expire_parent.token.ctx.cancelled().await;
+        assert!(!guard_expire_parent.token.is_local_timeout());
+        let err = cancellation_error(&guard_expire_parent.token).expect("parent timeout error");
+        let err_str = err.to_string();
+        let (typ, msg) = split_storage_error(&err_str).expect("storage error marker");
+        assert_eq!(typ, QueryErrorType::Timeout);
+        assert_eq!(msg, "context deadline exceeded");
     }
 }

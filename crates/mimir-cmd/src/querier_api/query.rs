@@ -91,7 +91,10 @@ fn effective_timeout(param_nanos: Option<i64>, configured: Duration) -> Option<D
 
 /// The error of a query whose request context was cancelled: by its timeout or otherwise.
 fn cancelled_error(cancel: &mimir_querier::block_streaming::StreamContext) -> ApiError {
-    if cancel.cause().as_deref() == Some(QUERY_TIMED_OUT_CAUSE) {
+    if matches!(
+        cancel.cause().as_deref(),
+        Some(QUERY_TIMED_OUT_CAUSE) | Some(mimir_querier::block_streaming::DEADLINE_EXCEEDED)
+    ) {
         return ApiError::new(ErrorType::Timeout, "query timed out in query execution");
     }
     ApiError::new(ErrorType::Canceled, "query was canceled in query execution")
@@ -179,15 +182,25 @@ pub(crate) async fn handle_query(
         query_timeout(&request).ok().filter(|timeout| *timeout > 0),
         module.query_timeout,
     );
+    if let Some(timeout) = timeout {
+        cancel.set_deadline(std::time::Instant::now() + timeout);
+    }
     let module = Arc::clone(module);
     let tenant = tenant.to_string();
     let stream_ctx = cancel.clone();
+    let trace_ctx = mimir_common::tracing::current_propagation_context();
     let work = tokio::task::spawn_blocking(move || {
-        // A query that was cancelled while it waited for a blocking-pool thread must not start.
-        if stream_ctx.is_cancelled() {
-            return cancelled_error(&stream_ctx).response();
+        let run = || {
+            // A query that was cancelled while it waited for a blocking-pool thread must not start.
+            if stream_ctx.is_cancelled() {
+                return cancelled_error(&stream_ctx).response();
+            }
+            handle_query_blocking(&module, &tenant, &request, range)
+        };
+        match trace_ctx {
+            Some(tc) => mimir_common::tracing::with_sync_trace_context(tc, run),
+            None => run(),
         }
-        handle_query_blocking(&module, &tenant, &request, range)
     });
     let joined = match timeout {
         Some(timeout) => match tokio::time::timeout(timeout, work).await {
@@ -627,6 +640,12 @@ fn evaluate_classic(
     );
     q.close();
     if let Some(err) = res.error.as_ref() {
+        if let Some(cancel) = mimir_querier::query_context::query_cancellation(&request.propagation) {
+            if cancel.is_cancelled() {
+                clear_error_classification();
+                return Err(cancelled_error(&cancel));
+            }
+        }
         return Err(classic_exec_error(err));
     }
     let (warnings, infos) = res.warnings.as_strings(query, 0, 0);
@@ -756,6 +775,7 @@ fn evaluate_streaming_with_fallback(
     if let Some(err) = res.error {
         if let Some(cancel) = mimir_querier::query_context::query_cancellation(&request.propagation) {
             if cancel.is_cancelled() {
+                clear_error_classification();
                 return Err(cancelled_error(&cancel));
             }
         }

@@ -226,23 +226,32 @@ pub(crate) fn handle_remote_read(module: &Arc<QuerierModule>, tenant: &str, requ
         return http_error(result.status, message.strip_suffix('\n').unwrap_or(&message));
     }
     let body = if let Some(stream_body) = result.body_stream.take() {
+        let trace_ctx = mimir_common::tracing::current_propagation_context();
         let stream = futures::stream::try_unfold(
-            (stream_body, query_ctx),
-            |(mut body, query_ctx)| async move {
-                let (res, body, query_ctx) = tokio::task::spawn_blocking(move || {
+            (stream_body, query_ctx, trace_ctx),
+            |(mut body, query_ctx, trace_ctx)| async move {
+                let active_trace = trace_ctx
+                    .clone()
+                    .or_else(mimir_common::tracing::current_propagation_context);
+                let (res, body, query_ctx, trace_ctx) = tokio::task::spawn_blocking(move || {
                     let mut buf = vec![0u8; 64 * 1024];
-                    let res = query_ctx.sync_scope(|| body.read(&mut buf));
+                    let res = match active_trace {
+                        Some(tc) => mimir_common::tracing::with_sync_trace_context(tc, || {
+                            query_ctx.sync_scope(|| body.read(&mut buf))
+                        }),
+                        None => query_ctx.sync_scope(|| body.read(&mut buf)),
+                    };
                     let chunk = res.map(|n| {
                         buf.truncate(n);
                         Bytes::from(buf)
                     });
-                    (chunk, body, query_ctx)
+                    (chunk, body, query_ctx, trace_ctx)
                 })
                 .await
                 .map_err(|err| std::io::Error::other(err.to_string()))?;
                 match res {
                     Ok(chunk) if chunk.is_empty() => Ok(None),
-                    Ok(chunk) => Ok(Some((chunk, (body, query_ctx)))),
+                    Ok(chunk) => Ok(Some((chunk, (body, query_ctx, trace_ctx)))),
                     Err(err) => Err(err),
                 }
             },
