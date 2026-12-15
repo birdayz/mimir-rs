@@ -194,10 +194,14 @@ impl Engine for AlertmanagerEngine {
         for p in &alerts {
             let mut a = crate::api::v2::models::postable_to_provider(p);
             a.updated_at = now;
-            if a.starts_at.timestamp() == 0 {
-                a.starts_at = if p.ends_at.is_some() { a.ends_at } else { now };
+            if crate::util::is_go_zero_time(a.starts_at) {
+                a.starts_at = if !crate::util::is_go_zero_time(a.ends_at) {
+                    a.ends_at
+                } else {
+                    now
+                };
             }
-            if a.ends_at.timestamp() == 0 {
+            if crate::util::is_go_zero_time(a.ends_at) {
                 a.timeout = true;
                 a.ends_at = now
                     + chrono::Duration::from_std(resolve)
@@ -677,6 +681,85 @@ receivers:
 
         let stored = p_strict.list().await.unwrap();
         assert_eq!(stored.len(), 2);
+        // F26: verify exact persisted UTF-8 label and annotation keys/values.
+        let lbl_alert = stored
+            .iter()
+            .find(|a| a.labels.get("alertname").map(String::as_str) == Some("Utf8LabelAlert"))
+            .expect("Utf8LabelAlert persisted");
+        assert_eq!(
+            lbl_alert.labels.get("sérvice.🚀").map(String::as_str),
+            Some("payments")
+        );
+        let ann_alert = stored
+            .iter()
+            .find(|a| a.labels.get("alertname").map(String::as_str) == Some("Utf8AnnAlert"))
+            .expect("Utf8AnnAlert persisted");
+        assert_eq!(
+            ann_alert.annotations.get("nōte.🚀").map(String::as_str),
+            Some("ok")
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_unix_epoch_ends_at_stays_resolved_and_not_firing() {
+        // F6/F7: explicit endsAt of "" or "1970-01-01" parses to Unix epoch and must
+        // NOT be replaced with now + resolve_timeout.
+        let p = Arc::new(MemAlerts::new());
+        let (e, _d) = engine_with(p.clone());
+        let epoch_from_empty = crate::api::v2::models::parse_strfmt_datetime("").unwrap();
+        let epoch_from_date = crate::api::v2::models::parse_strfmt_datetime("1970-01-01").unwrap();
+        assert_eq!(epoch_from_empty, DateTime::<Utc>::UNIX_EPOCH);
+        assert_eq!(epoch_from_date, DateTime::<Utc>::UNIX_EPOCH);
+
+        e.post_alerts(vec![
+            PostableAlert {
+                labels: BTreeMap::from([("alertname".into(), "EpochEmpty".into())]),
+                annotations: BTreeMap::new(),
+                starts_at: None,
+                ends_at: Some(epoch_from_empty),
+                generator_url: String::new(),
+            },
+            PostableAlert {
+                labels: BTreeMap::from([("alertname".into(), "EpochDate".into())]),
+                annotations: BTreeMap::new(),
+                starts_at: Some(epoch_from_date),
+                ends_at: Some(epoch_from_date),
+                generator_url: String::new(),
+            },
+            PostableAlert {
+                labels: BTreeMap::from([("alertname".into(), "OmittedEnds".into())]),
+                annotations: BTreeMap::new(),
+                starts_at: None,
+                ends_at: None,
+                generator_url: String::new(),
+            },
+        ])
+        .await
+        .unwrap();
+
+        let stored = p.list().await.unwrap();
+        assert_eq!(stored.len(), 3);
+        let a_empty = stored
+            .iter()
+            .find(|a| a.labels.get("alertname").map(String::as_str) == Some("EpochEmpty"))
+            .unwrap();
+        assert_eq!(a_empty.ends_at, DateTime::<Utc>::UNIX_EPOCH);
+        assert_eq!(a_empty.starts_at, DateTime::<Utc>::UNIX_EPOCH);
+        assert!(a_empty.resolved());
+
+        let a_date = stored
+            .iter()
+            .find(|a| a.labels.get("alertname").map(String::as_str) == Some("EpochDate"))
+            .unwrap();
+        assert_eq!(a_date.ends_at, DateTime::<Utc>::UNIX_EPOCH);
+        assert!(a_date.resolved());
+
+        let a_omitted = stored
+            .iter()
+            .find(|a| a.labels.get("alertname").map(String::as_str) == Some("OmittedEnds"))
+            .unwrap();
+        assert!(!a_omitted.resolved());
+        assert!(a_omitted.ends_at > Utc::now());
     }
 
     #[tokio::test]
@@ -690,9 +773,11 @@ route:
   group_by: [alertname]
   routes:
   - receiver: z-wh
+    group_by: [grp_a]
     continue: true
     matchers: [env="prod"]
   - receiver: a-wh
+    group_by: [grp_z]
     continue: true
     matchers: [env="prod"]
   - receiver: dup-wh
@@ -712,6 +797,8 @@ receivers:
         let mut a1 = Alert::default();
         a1.labels.insert("alertname".into(), "ProdAlert".into());
         a1.labels.insert("env".into(), "prod".into());
+        a1.labels.insert("grp_a".into(), "first".into());
+        a1.labels.insert("grp_z".into(), "second".into());
         a1.starts_at = Utc::now() - chrono::Duration::minutes(1);
         a1.ends_at = Utc::now() + chrono::Duration::hours(1);
 
@@ -760,6 +847,10 @@ receivers:
             .filter(|g| g.alerts.iter().any(|a| a.labels.get("alertname").map(String::as_str) == Some("ProdAlert")))
             .collect();
         assert_eq!(prod_groups.len(), 2);
+        // F27: dispatcher group order has z-wh (grp_a) before a-wh (grp_z), proving
+        // per-fingerprint receiver sorting actually reorders ["z-wh", "a-wh"] -> ["a-wh", "z-wh"].
+        assert_eq!(prod_groups[0].receiver.name, "z-wh");
+        assert_eq!(prod_groups[1].receiver.name, "a-wh");
         for g in prod_groups {
             let names: Vec<&str> = g.alerts[0].receivers.iter().map(|r| r.name.as_str()).collect();
             assert_eq!(names, vec!["a-wh", "z-wh"]);

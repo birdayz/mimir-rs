@@ -96,6 +96,15 @@ async fn test_am_config_validation_api() {
         "error validating Alertmanager config: template: multi.tmpl:3: function \"unknownFunc\" not defined"
     );
 
+    // F20/F63: earlier semantic error must beat later syntax error in config admission.
+    let competing = "alertmanager_config: |\n  route:\n    receiver: r\n  receivers:\n  - name: r\ntemplate_files:\n  \"order.tmpl\": \"{{ earlyBad }} {{ if .Unclosed\"\n";
+    let resp = set_user_config(&store, Some("testing"), competing.as_bytes(), &limits, &cfg).await;
+    assert_eq!(resp.status, 400);
+    assert_eq!(
+        String::from_utf8_lossy(&resp.body).trim(),
+        "error validating Alertmanager config: template: order.tmpl:1: function \"earlyBad\" not defined"
+    );
+
     let route = "alertmanager_config: |\n  route:\n    receiver: r\n  receivers:\n  - name: r\n";
     for (files, templates, want) in [
         ("\"/absolute/filepath\": \"t\"", "", r#"invalid template name "/absolute/filepath": the template name cannot contain any path"#),

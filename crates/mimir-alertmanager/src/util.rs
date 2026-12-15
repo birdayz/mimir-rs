@@ -218,6 +218,12 @@ pub fn go_zero_time() -> DateTime<Utc> {
         .unwrap_or(DateTime::<Utc>::MIN_UTC)
 }
 
+/// True iff `t` equals Go's zero `time.Time` (0001-01-01T00:00:00Z),
+/// distinct from the Unix epoch (1970-01-01T00:00:00Z).
+pub fn is_go_zero_time(t: DateTime<Utc>) -> bool {
+    t == go_zero_time()
+}
+
 pub fn format_time_millis(t: &DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Millis, false)
 }

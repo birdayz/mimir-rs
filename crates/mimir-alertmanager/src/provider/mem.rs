@@ -102,13 +102,13 @@ impl AlertProvider for MemAlerts {
             let mut inner = self.inner.write();
             for mut alert in alerts {
                 let fp = alert.fingerprint();
-                if alert.starts_at.timestamp() == 0 {
+                if crate::util::is_go_zero_time(alert.starts_at) {
                     alert.starts_at = now;
                 }
-                if alert.ends_at.timestamp() == 0 {
+                if crate::util::is_go_zero_time(alert.ends_at) {
                     alert.ends_at = now + chrono::Duration::minutes(5);
                 }
-                if alert.updated_at.timestamp() == 0 {
+                if crate::util::is_go_zero_time(alert.updated_at) {
                     alert.updated_at = now;
                 }
                 let existing = inner.alerts.contains_key(&fp);

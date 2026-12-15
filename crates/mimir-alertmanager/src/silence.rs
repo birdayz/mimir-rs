@@ -567,11 +567,12 @@ pub fn postprocess(s: &mut Silence) {
         }
         s.matchers.clear();
     }
-    if s.comment.is_empty() {
-        if let Some(c) = s.comments.first() {
-            s.comment = c.comment.clone();
-            s.created_by = c.author.clone();
-        }
+    // Go silence/silence.go:1244-1248,1347-1351: upgrade legacy comments list
+    // unconditionally and clear the deprecated repeated field.
+    if let Some(c) = s.comments.first() {
+        s.comment = c.comment.clone();
+        s.created_by = c.author.clone();
+        s.comments.clear();
     }
 }
 pub fn validate(s: &Silence) -> Result<()> {
@@ -935,6 +936,69 @@ mod tests {
         let (loaded, _) = s2.query(&Query::default());
         assert_eq!(loaded[0].matcher_sets.len(), 2);
         assert!(loaded[0].matchers.is_empty());
+
+        // F51/F52/F54: raw legacy-only MeshSilence (field 2 matchers, no field 8 matcher_sets,
+        // AND deprecated comments list alongside non-empty scalar comment/created_by) must
+        // promote field 2 into matcher_sets[0], clear matchers, overwrite scalar comment/created_by
+        // from comments[0], clear comments, and match labels properly.
+        let legacy_sil = Silence {
+            id: "legacy-1".into(),
+            matchers: vec![Matcher {
+                r#type: MatcherType::Equal as i32,
+                name: "env".into(),
+                pattern: "legacy-prod".into(),
+            }],
+            matcher_sets: vec![],
+            starts_at: Some(ts(now)),
+            ends_at: Some(ts(now + chrono::Duration::hours(1))),
+            updated_at: Some(ts(now)),
+            created_by: "stale-scalar-author".into(),
+            comment: "stale-scalar-comment".into(),
+            comments: vec![Comment {
+                author: "legacy-author".into(),
+                comment: "legacy-comment".into(),
+                timestamp: Some(ts(now)),
+            }],
+            ..Default::default()
+        };
+        let legacy_mesh = MeshSilence {
+            silence: Some(legacy_sil),
+            expires_at: Some(ts(now + chrono::Duration::hours(2))),
+        };
+        let mut raw_legacy = Vec::new();
+        legacy_mesh.encode_length_delimited(&mut raw_legacy).unwrap();
+
+        let s_snap = Silences::new(Duration::from_secs(3600));
+        s_snap.load_snapshot(raw_legacy.as_slice()).unwrap();
+        let (snap_sils, _) = s_snap.query(&Query::default());
+        assert_eq!(snap_sils.len(), 1);
+        assert_eq!(snap_sils[0].matcher_sets.len(), 1);
+        assert_eq!(snap_sils[0].matcher_sets[0].matchers[0].name, "env");
+        assert_eq!(snap_sils[0].matcher_sets[0].matchers[0].pattern, "legacy-prod");
+        assert!(snap_sils[0].matchers.is_empty());
+        assert_eq!(snap_sils[0].created_by, "legacy-author");
+        assert_eq!(snap_sils[0].comment, "legacy-comment");
+        assert!(snap_sils[0].comments.is_empty());
+        let sil_snap = Silencer::new(Arc::new(s_snap));
+        assert_eq!(
+            sil_snap.mutes_at(&BTreeMap::from([("env".into(), "legacy-prod".into())]), now),
+            vec!["legacy-1".to_string()]
+        );
+
+        let s_merge = Silences::new(Duration::from_secs(3600));
+        s_merge.merge(&raw_legacy).unwrap();
+        let (merged_sils, _) = s_merge.query(&Query::default());
+        assert_eq!(merged_sils.len(), 1);
+        assert_eq!(merged_sils[0].created_by, "legacy-author");
+        assert_eq!(merged_sils[0].comment, "legacy-comment");
+        assert!(merged_sils[0].comments.is_empty());
+        assert!(merged_sils[0].matchers.is_empty());
+        assert_eq!(merged_sils[0].matcher_sets.len(), 1);
+        // Re-marshalled bytes must NOT carry the deprecated comments list.
+        let re_bytes = s_merge.marshal_binary().unwrap();
+        let mut re_slice = re_bytes.as_slice();
+        let re_decoded = MeshSilence::decode_length_delimited(&mut re_slice).unwrap();
+        assert!(re_decoded.silence.unwrap().comments.is_empty());
     }
     #[test]
     fn rejects_all_empty_matchers() {

@@ -76,13 +76,14 @@ pub struct Alert {
 }
 impl Default for Alert {
     fn default() -> Self {
+        let zero = crate::util::go_zero_time();
         Self {
             labels: Labels::new(),
             annotations: Annotations::new(),
-            starts_at: DateTime::<Utc>::UNIX_EPOCH,
-            ends_at: DateTime::<Utc>::UNIX_EPOCH,
+            starts_at: zero,
+            ends_at: zero,
             generator_url: String::new(),
-            updated_at: DateTime::<Utc>::UNIX_EPOCH,
+            updated_at: zero,
             timeout: false,
         }
     }

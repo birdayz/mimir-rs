@@ -1,44 +1,201 @@
 //! API v2 JSON models with Alertmanager's exact field names.
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 
-/// Go `go-openapi/strfmt.ParseDateTime`: supports RFC3339/Nano/Millis/Micro
-/// (with or without colon in timezone offset), ISO8601 local/reduced-precision
-/// variants, sortable datetime, and date-only (`YYYY-MM-DD`) as midnight UTC.
+/// Format Go's `time.ParseInLocation("2006-01-02", s, time.UTC)` error, which
+/// `go-openapi/strfmt.ParseDateTime` returns as `lastError` when all layouts fail.
+fn go_date_only_parse_error(s: &str) -> String {
+    let b = s.as_bytes();
+    if b.len() < 4 || !b[..4].iter().all(u8::is_ascii_digit) {
+        return format!("parsing time {s:?} as \"2006-01-02\": cannot parse {s:?} as \"2006\"");
+    }
+    let year: i32 = s[..4].parse().unwrap_or(0);
+    let rest = &s[4..];
+    if !rest.starts_with('-') {
+        return format!("parsing time {s:?} as \"2006-01-02\": cannot parse {rest:?} as \"-\"");
+    }
+    let rest = &rest[1..];
+    if rest.len() < 2 || !rest.as_bytes()[..2].iter().all(u8::is_ascii_digit) {
+        return format!("parsing time {s:?} as \"2006-01-02\": cannot parse {rest:?} as \"01\"");
+    }
+    let month: u32 = rest[..2].parse().unwrap_or(0);
+    let rest = &rest[2..];
+    if !rest.starts_with('-') {
+        return format!("parsing time {s:?} as \"2006-01-02\": cannot parse {rest:?} as \"-\"");
+    }
+    let rest = &rest[1..];
+    if rest.len() < 2 || !rest.as_bytes()[..2].iter().all(u8::is_ascii_digit) {
+        return format!("parsing time {s:?} as \"2006-01-02\": cannot parse {rest:?} as \"02\"");
+    }
+    let day: u32 = rest[..2].parse().unwrap_or(0);
+    let tail = &rest[2..];
+    if !(1..=12).contains(&month) {
+        return format!("parsing time {s:?}: month out of range");
+    }
+    if chrono::NaiveDate::from_ymd_opt(year, month, day).is_none() {
+        return format!("parsing time {s:?}: day out of range");
+    }
+    if !tail.is_empty() {
+        return format!("parsing time {s:?} as \"2006-01-02\": extra text: {tail:?}");
+    }
+    format!("parsing time {s:?} as \"2006-01-02\": cannot parse {s:?} as \"2006\"")
+}
+
+/// Go `go-openapi/strfmt.ParseDateTime`: matches the exact 11 layouts in
+/// `strfmt.DateTimeFormats` (including colonless offsets ONLY for exact 3-digit
+/// millisecond and 6-digit microsecond fractional layouts).
 pub fn parse_strfmt_datetime(s: &str) -> Result<DateTime<Utc>, String> {
     if s.is_empty() {
         return Ok(DateTime::<Utc>::UNIX_EPOCH);
     }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Ok(dt.with_timezone(&Utc));
+    let b = s.as_bytes();
+    if b.len() < 10
+        || !b[..4].iter().all(u8::is_ascii_digit)
+        || b[4] != b'-'
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || b[7] != b'-'
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return Err(go_date_only_parse_error(s));
     }
-    for fmt in [
-        "%Y-%m-%dT%H:%M:%S%.f%z",
-        "%Y-%m-%dT%H:%M:%S%z",
-    ] {
-        if let Ok(dt) = DateTime::parse_from_str(s, fmt) {
-            return Ok(dt.with_timezone(&Utc));
+    let year: i32 = s[..4].parse().map_err(|_| go_date_only_parse_error(s))?;
+    let month: u32 = s[5..7].parse().map_err(|_| go_date_only_parse_error(s))?;
+    let day: u32 = s[8..10].parse().map_err(|_| go_date_only_parse_error(s))?;
+    let Some(date) = chrono::NaiveDate::from_ymd_opt(year, month, day) else {
+        return Err(go_date_only_parse_error(s));
+    };
+    let tail = &s[10..];
+    if tail.is_empty() {
+        // ISO8601TimeUniversalSortableDateTimePatternShortForm ("2006-01-02")
+        return date
+            .and_hms_opt(0, 0, 0)
+            .map(|ndt| ndt.and_utc())
+            .ok_or_else(|| go_date_only_parse_error(s));
+    }
+    let sep = tail.as_bytes()[0];
+    if sep != b'T' && sep != b' ' {
+        return Err(go_date_only_parse_error(s));
+    }
+    let time_part = &tail[1..];
+    let tb = time_part.as_bytes();
+    if tb.len() < 5
+        || !tb[0..2].iter().all(u8::is_ascii_digit)
+        || tb[2] != b':'
+        || !tb[3..5].iter().all(u8::is_ascii_digit)
+    {
+        return Err(go_date_only_parse_error(s));
+    }
+    let hour: u32 = time_part[0..2].parse().unwrap_or(99);
+    let min: u32 = time_part[3..5].parse().unwrap_or(99);
+    let after_hm = &time_part[5..];
+    if sep == b' ' {
+        // ISO8601TimeUniversalSortableDateTimePattern ("2006-01-02 15:04:05")
+        if after_hm.len() != 3
+            || after_hm.as_bytes()[0] != b':'
+            || !after_hm.as_bytes()[1..3].iter().all(u8::is_ascii_digit)
+        {
+            return Err(go_date_only_parse_error(s));
         }
+        let sec: u32 = after_hm[1..3].parse().unwrap_or(99);
+        return date
+            .and_hms_opt(hour, min, sec)
+            .map(|ndt| ndt.and_utc())
+            .ok_or_else(|| go_date_only_parse_error(s));
     }
-    for fmt in [
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%dT%H:%MZ",
-        "%Y-%m-%dT%H:%M",
-        "%Y-%m-%d %H:%M:%S",
-    ] {
-        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
-            return Ok(ndt.and_utc());
+    // sep == b'T'
+    if after_hm.is_empty() || after_hm == "Z" {
+        // ISO8601TimeWithReducedPrecisionLocaltime / ISO8601TimeWithReducedPrecision
+        return date
+            .and_hms_opt(hour, min, 0)
+            .map(|ndt| ndt.and_utc())
+            .ok_or_else(|| go_date_only_parse_error(s));
+    }
+    if after_hm.len() < 3
+        || after_hm.as_bytes()[0] != b':'
+        || !after_hm.as_bytes()[1..3].iter().all(u8::is_ascii_digit)
+    {
+        return Err(go_date_only_parse_error(s));
+    }
+    let sec: u32 = after_hm[1..3].parse().unwrap_or(99);
+    let mut rem = &after_hm[3..];
+    if rem.is_empty() {
+        // ISO8601LocalTime ("2006-01-02T15:04:05")
+        return date
+            .and_hms_opt(hour, min, sec)
+            .map(|ndt| ndt.and_utc())
+            .ok_or_else(|| go_date_only_parse_error(s));
+    }
+    let mut frac_len = 0usize;
+    let mut nanos = 0u32;
+    if let Some(after_dot) = rem.strip_prefix('.') {
+        let digits = after_dot
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
+        if digits == 0 || digits > 9 {
+            return Err(go_date_only_parse_error(s));
         }
-    }
-    if let Ok(nd) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        if let Some(ndt) = nd.and_hms_opt(0, 0, 0) {
-            return Ok(ndt.and_utc());
+        let mut scale = 100_000_000u32;
+        for &d in &after_dot.as_bytes()[..digits] {
+            nanos += u32::from(d - b'0') * scale;
+            scale /= 10;
         }
+        frac_len = digits;
+        rem = &after_dot[digits..];
     }
-    Err(format!("parsing time {s:?}: cannot parse as date-time"))
+    if rem.is_empty() {
+        // Go ISO8601LocalTime does not have fractional seconds; reject bare frac without tz.
+        return Err(go_date_only_parse_error(s));
+    }
+    let offset_secs: i32 = if rem == "Z" {
+        0
+    } else {
+        let rb = rem.as_bytes();
+        let sign = match rb.first() {
+            Some(b'+') => 1i32,
+            Some(b'-') => -1i32,
+            _ => return Err(go_date_only_parse_error(s)),
+        };
+        if rb.len() == 6
+            && rb[3] == b':'
+            && rb[1..3].iter().all(u8::is_ascii_digit)
+            && rb[4..6].iter().all(u8::is_ascii_digit)
+        {
+            let oh: i32 = rem[1..3].parse().unwrap_or(99);
+            let om: i32 = rem[4..6].parse().unwrap_or(99);
+            if oh > 23 || om > 59 {
+                return Err(go_date_only_parse_error(s));
+            }
+            sign * (oh * 3600 + om * 60)
+        } else if rb.len() == 5
+            && (frac_len == 3 || frac_len == 6)
+            && rb[1..5].iter().all(u8::is_ascii_digit)
+        {
+            // Colonless offsets are ONLY accepted by RFC3339MillisNoColon (.000Z0700)
+            // and RFC3339MicroNoColon (.000000Z0700) in strfmt.DateTimeFormats.
+            let oh: i32 = rem[1..3].parse().unwrap_or(99);
+            let om: i32 = rem[3..5].parse().unwrap_or(99);
+            if oh > 23 || om > 59 {
+                return Err(go_date_only_parse_error(s));
+            }
+            sign * (oh * 3600 + om * 60)
+        } else {
+            return Err(go_date_only_parse_error(s));
+        }
+    };
+    let Some(ndt) = date.and_hms_nano_opt(hour, min, sec, nanos) else {
+        return Err(go_date_only_parse_error(s));
+    };
+    let Some(offset) = chrono::FixedOffset::east_opt(offset_secs) else {
+        return Err(go_date_only_parse_error(s));
+    };
+    offset
+        .from_local_datetime(&ndt)
+        .single()
+        .map(|dt| dt.with_timezone(&Utc))
+        .ok_or_else(|| go_date_only_parse_error(s))
 }
 
 pub mod time_format {
@@ -372,13 +529,15 @@ pub fn sort_silences(sils: &mut [GettableSilence]) {
     });
 }
 
-/// Convert a postable API alert into the provider representation.
+/// Convert a postable API alert into the provider representation, preserving
+/// omitted timestamps as Go zero time (year 1) so explicit Unix epoch values
+/// are never mistaken for missing timestamps.
 pub fn postable_to_provider(alert: &PostableAlert) -> crate::provider::Alert {
     crate::provider::Alert {
         labels: alert.labels.clone(),
         annotations: alert.annotations.clone(),
-        starts_at: alert.starts_at.unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
-        ends_at: alert.ends_at.unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
+        starts_at: alert.starts_at.unwrap_or_else(crate::util::go_zero_time),
+        ends_at: alert.ends_at.unwrap_or_else(crate::util::go_zero_time),
         generator_url: alert.generator_url.clone(),
         updated_at: Utc::now(),
         timeout: false,
@@ -437,5 +596,77 @@ mod tests {
         assert!(v.get("createdBy").is_some());
         assert!(v.get("isRegex").is_none());
         assert_eq!(v["matchers"][0]["isRegex"], false);
+    }
+    #[test]
+    fn strfmt_datetime_exact_layouts_and_colonless_offset_boundaries() {
+        // F42/F43: match go-openapi/strfmt.DateTimeFormats exactly.
+        assert_eq!(parse_strfmt_datetime("").unwrap(), DateTime::<Utc>::UNIX_EPOCH);
+        assert_eq!(
+            parse_strfmt_datetime("2030-05-01").unwrap(),
+            Utc.with_ymd_and_hms(2030, 5, 1, 0, 0, 0).unwrap()
+        );
+        assert_eq!(
+            parse_strfmt_datetime("2030-05-01 10:20:30").unwrap(),
+            Utc.with_ymd_and_hms(2030, 5, 1, 10, 20, 30).unwrap()
+        );
+        assert_eq!(
+            parse_strfmt_datetime("2030-05-01T10:20").unwrap(),
+            Utc.with_ymd_and_hms(2030, 5, 1, 10, 20, 0).unwrap()
+        );
+        assert_eq!(
+            parse_strfmt_datetime("2030-05-01T10:20Z").unwrap(),
+            Utc.with_ymd_and_hms(2030, 5, 1, 10, 20, 0).unwrap()
+        );
+        assert_eq!(
+            parse_strfmt_datetime("2030-05-01T10:20:30").unwrap(),
+            Utc.with_ymd_and_hms(2030, 5, 1, 10, 20, 30).unwrap()
+        );
+        // Offset conversion to UTC
+        assert_eq!(
+            parse_strfmt_datetime("2030-05-01T10:20:30+02:30").unwrap(),
+            Utc.with_ymd_and_hms(2030, 5, 1, 7, 50, 30).unwrap()
+        );
+        // Colonless offset accepted ONLY for exact 3-digit millis and 6-digit micros
+        assert_eq!(
+            parse_strfmt_datetime("2030-05-01T10:20:30.123+0230").unwrap(),
+            Utc.with_ymd_and_hms(2030, 5, 1, 7, 50, 30)
+                .unwrap()
+                + chrono::Duration::milliseconds(123)
+        );
+        assert_eq!(
+            parse_strfmt_datetime("2030-05-01T10:20:30.123456-0100").unwrap(),
+            Utc.with_ymd_and_hms(2030, 5, 1, 11, 20, 30)
+                .unwrap()
+                + chrono::Duration::microseconds(123456)
+        );
+        // Colonless offset REJECTED when no fraction or non-3/6 fraction digits
+        for bad in [
+            "2030-05-01T10:20:30+0230",
+            "2030-05-01T10:20:30.1+0230",
+            "2030-05-01T10:20:30.12+0230",
+            "2030-05-01T10:20:30.1234+0230",
+            "2030-05-01T10:20:30.123456789+0230",
+        ] {
+            let err = parse_strfmt_datetime(bad).unwrap_err();
+            assert!(
+                err.contains(r#"as "2006-01-02""#),
+                "expected rejection for {bad}: {err}"
+            );
+        }
+    }
+    #[test]
+    fn matcher_direct_deserializer_handles_omitted_null_and_false_is_equal() {
+        // F70: exercise Matcher's deserialize_is_equal directly.
+        let omitted: Matcher =
+            serde_json::from_str(r#"{"name":"a","value":"b","isRegex":false}"#).unwrap();
+        assert!(omitted.is_equal);
+        let null_eq: Matcher =
+            serde_json::from_str(r#"{"name":"a","value":"b","isRegex":false,"isEqual":null}"#)
+                .unwrap();
+        assert!(null_eq.is_equal);
+        let false_eq: Matcher =
+            serde_json::from_str(r#"{"name":"a","value":"b","isRegex":false,"isEqual":false}"#)
+                .unwrap();
+        assert!(!false_eq.is_equal);
     }
 }
