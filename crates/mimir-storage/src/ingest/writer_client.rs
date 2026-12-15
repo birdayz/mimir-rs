@@ -287,7 +287,7 @@ struct CoalescedPartitionEntry {
     topic: String,
     partition: i32,
     items: Vec<QueuedItem>,
-    order_guard: PartitionOrderGuard,
+    earliest_enqueue: Instant,
 }
 
 type ProduceFuture = std::pin::Pin<
@@ -792,112 +792,88 @@ impl KafkaWriterClient {
 
             let mut first_permit_opt = Some(first_permit);
             if groups.len() > 1 {
-                // Warm metadata once for any unwarmed topics so partitions sharing a leader
-                // broker coalesce into a single multi-partition ProduceRequest RPC.
-                let mut unwarmed_topics: Vec<String> = Vec::new();
-                {
-                    let warmed = this_strong.warmed_topics.lock();
-                    for (topic, _) in groups.keys() {
-                        if !warmed.contains(topic) && !unwarmed_topics.iter().any(|t| t == topic) {
-                            unwarmed_topics.push(topic.clone());
-                        }
+                // Never await cold metadata on dispatch_loop and never acquire PartitionOrderGuard
+                // before holding a send permit. Hold FIFO ownership via pq.worker_active = true,
+                // dispatch warm broker groups immediately, and resolve cold topics off-loop with
+                // close and per-partition deadline awareness.
+                let mut warm_broker_order: Vec<i32> = Vec::new();
+                let mut warm_by_broker: HashMap<i32, Vec<CoalescedPartitionEntry>> =
+                    HashMap::new();
+                let mut cold_topic_order: Vec<String> = Vec::new();
+                let mut cold_by_topic: HashMap<String, Vec<CoalescedPartitionEntry>> =
+                    HashMap::new();
+                let mut fallback_groups: Vec<((String, i32), Vec<QueuedItem>)> = Vec::new();
+
+                for ((topic, partition), items) in groups {
+                    let pq_idle = {
+                        let pqs = this_strong.partition_queues.lock();
+                        pqs.get(&(topic.clone(), partition))
+                            .is_none_or(|pq| !pq.worker_active && pq.batches.is_empty())
+                    };
+                    if !pq_idle {
+                        fallback_groups.push(((topic, partition), items));
+                        continue;
                     }
-                }
-                if !unwarmed_topics.is_empty() {
-                    let earliest = groups
-                        .values()
-                        .flatten()
+                    let mut sub_batches = this_strong.split_partition_sub_batches(items);
+                    if sub_batches.is_empty() {
+                        continue;
+                    }
+                    let first_sub = sub_batches.remove(0);
+                    let earliest_enqueue = first_sub
+                        .iter()
                         .map(|i| i.enqueued_at)
                         .min()
                         .unwrap_or_else(Instant::now);
-                    let remaining = this_strong.write_timeout.saturating_sub(earliest.elapsed());
-                    if !remaining.is_zero() {
-                        let refs: Vec<&str> = unwarmed_topics.iter().map(String::as_str).collect();
-                        if matches!(
-                            tokio::time::timeout(
-                                remaining,
-                                this_strong.inner.refresh_metadata(&refs),
-                            )
-                            .await,
-                            Ok(Ok(()))
-                        ) {
-                            let mut warmed = this_strong.warmed_topics.lock();
-                            for t in unwarmed_topics {
-                                warmed.insert(t);
-                            }
-                        }
-                    }
-                }
-
-                let mut coalesce_entries: Vec<CoalescedPartitionEntry> = Vec::new();
-                let mut fallback_groups: Vec<((String, i32), Vec<QueuedItem>)> = Vec::new();
-                for ((topic, partition), items) in groups {
-                    let pqs = this_strong.partition_queues.lock();
-                    let pq_idle = pqs
-                        .get(&(topic.clone(), partition))
-                        .is_none_or(|pq| !pq.worker_active && pq.batches.is_empty());
-                    if pq_idle {
-                        if let Ok(order_guard) = this_strong.try_begin_order(&(topic.clone(), partition)) {
-                            drop(pqs);
-                            let mut sub_batches = this_strong.split_partition_sub_batches(items);
-                            if sub_batches.is_empty() {
-                                drop(order_guard);
-                                continue;
-                            }
-                            let first_sub = sub_batches.remove(0);
-                            let mut pqs = this_strong.partition_queues.lock();
-                            let pq = pqs.entry((topic.clone(), partition)).or_default();
-                            pq.worker_active = true;
+                    {
+                        let mut pqs = this_strong.partition_queues.lock();
+                        let pq = pqs.entry((topic.clone(), partition)).or_default();
+                        if pq.worker_active || !pq.batches.is_empty() {
+                            pq.batches.push_back(first_sub);
                             for rem in sub_batches {
                                 pq.batches.push_back(rem);
                             }
-                            drop(pqs);
-                            coalesce_entries.push(CoalescedPartitionEntry {
-                                topic,
-                                partition,
-                                items: first_sub,
-                                order_guard,
-                            });
                             continue;
                         }
+                        pq.worker_active = true;
+                        for rem in sub_batches {
+                            pq.batches.push_back(rem);
+                        }
                     }
-                    drop(pqs);
-                    fallback_groups.push(((topic, partition), items));
-                }
-
-                // Group coalescable entries by leader broker node_id.
-                let mut broker_order: Vec<Option<i32>> = Vec::new();
-                let mut by_broker: HashMap<Option<i32>, Vec<CoalescedPartitionEntry>> =
-                    HashMap::new();
-                for entry in coalesce_entries {
-                    let leader = this_strong
+                    let entry = CoalescedPartitionEntry {
+                        topic: topic.clone(),
+                        partition,
+                        items: first_sub,
+                        earliest_enqueue,
+                    };
+                    if let Some(leader) = this_strong
                         .inner
-                        .cached_partition_leader_node(&entry.topic, entry.partition);
-                    if !by_broker.contains_key(&leader) {
-                        broker_order.push(leader);
+                        .cached_partition_leader_node(&topic, partition)
+                    {
+                        if !warm_by_broker.contains_key(&leader) {
+                            warm_broker_order.push(leader);
+                        }
+                        warm_by_broker.entry(leader).or_default().push(entry);
+                    } else {
+                        if !cold_by_topic.contains_key(&topic) {
+                            cold_topic_order.push(topic.clone());
+                        }
+                        cold_by_topic.entry(topic).or_default().push(entry);
                     }
-                    by_broker.entry(leader).or_default().push(entry);
                 }
 
-                for leader in broker_order {
-                    let mut entries = by_broker.remove(&leader).unwrap_or_default();
+                for leader in warm_broker_order {
+                    let mut entries = warm_by_broker.remove(&leader).unwrap_or_default();
                     if entries.is_empty() {
                         continue;
                     }
                     if entries.len() == 1 {
                         let entry = entries.pop().unwrap();
                         let initial_permit = first_permit_opt.take();
-                        let sem = Arc::clone(&inflight_sem);
-                        let weak_this = Arc::downgrade(&this_strong);
-                        tokio::spawn(async move {
-                            Self::run_single_coalesced_entry(
-                                weak_this,
-                                sem,
-                                entry,
-                                initial_permit,
-                            )
-                            .await;
-                        });
+                        this_strong.spawn_entry_on_partition_worker(
+                            &inflight_sem,
+                            entry,
+                            initial_permit,
+                        );
                     } else {
                         let initial_permit = first_permit_opt.take();
                         let sem = Arc::clone(&inflight_sem);
@@ -906,6 +882,36 @@ impl KafkaWriterClient {
                             Self::run_coalesced_broker_group(
                                 weak_this,
                                 sem,
+                                entries,
+                                initial_permit,
+                            )
+                            .await;
+                        });
+                    }
+                }
+
+                for topic in cold_topic_order {
+                    let mut entries = cold_by_topic.remove(&topic).unwrap_or_default();
+                    if entries.is_empty() {
+                        continue;
+                    }
+                    if entries.len() == 1 {
+                        let entry = entries.pop().unwrap();
+                        let initial_permit = first_permit_opt.take();
+                        this_strong.spawn_entry_on_partition_worker(
+                            &inflight_sem,
+                            entry,
+                            initial_permit,
+                        );
+                    } else {
+                        let initial_permit = first_permit_opt.take();
+                        let sem = Arc::clone(&inflight_sem);
+                        let weak_this = Arc::downgrade(&this_strong);
+                        tokio::spawn(async move {
+                            Self::run_cold_topic_coalesced(
+                                weak_this,
+                                sem,
+                                topic,
                                 entries,
                                 initial_permit,
                             )
@@ -1007,150 +1013,257 @@ impl KafkaWriterClient {
         }
     }
 
-    async fn run_single_coalesced_entry(
+    fn spawn_entry_on_partition_worker(
+        self: &Arc<Self>,
+        sem: &Arc<Semaphore>,
+        entry: CoalescedPartitionEntry,
+        initial_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) {
+        let key = (entry.topic.clone(), entry.partition);
+        {
+            let mut pqs = self.partition_queues.lock();
+            let pq = pqs.entry(key).or_default();
+            pq.batches.push_front(entry.items);
+            pq.worker_active = true;
+        }
+        let weak_this = Arc::downgrade(self);
+        let sem = Arc::clone(sem);
+        tokio::spawn(async move {
+            Self::run_partition_worker(weak_this, sem, entry.topic, entry.partition, initial_permit)
+                .await;
+        });
+    }
+
+    fn expire_overdue_coalesced_entries(
+        self: &Arc<Self>,
+        sem: &Arc<Semaphore>,
+        entries: Vec<CoalescedPartitionEntry>,
+    ) -> Vec<CoalescedPartitionEntry> {
+        let mut live = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if entry.earliest_enqueue.elapsed() >= self.write_timeout {
+                let topic = entry.topic;
+                let partition = entry.partition;
+                self.drain_partition_with_err(&topic, partition, ProducerError::RecordTimeout);
+                self.release_or_continue_partition_worker(sem, topic, partition);
+                self.fail_items_with_err(entry.items, ProducerError::RecordTimeout);
+            } else {
+                live.push(entry);
+            }
+        }
+        live
+    }
+
+    fn fail_coalesced_entries_closed(
+        self: &Arc<Self>,
+        sem: &Arc<Semaphore>,
+        entries: Vec<CoalescedPartitionEntry>,
+    ) {
+        for entry in entries {
+            self.release_or_continue_partition_worker(sem, entry.topic, entry.partition);
+            self.fail_items_with_err(entry.items, ProducerError::Closed);
+        }
+    }
+
+    fn is_retriable_kafka_err(err: &KafkaClientError) -> bool {
+        match err {
+            KafkaClientError::Broker(ResponseError::MessageTooLarge) => false,
+            KafkaClientError::Broker(resp_err) => {
+                super::kgo_retry::is_retriable_response_error(*resp_err)
+            }
+            KafkaClientError::Io(_)
+            | KafkaClientError::RequestTimeout(_)
+            | KafkaClientError::ConnectTimeout { .. }
+            | KafkaClientError::ChosenBrokerDead
+            | KafkaClientError::ConnectionClosed
+            | KafkaClientError::UnknownController(_)
+            | KafkaClientError::UnknownBroker
+            | KafkaClientError::UnexpectedResponse(_) => true,
+            KafkaClientError::Dial(d) => matches!(
+                d.kind,
+                super::kgo_retry::DialErrorKind::TimedOut
+                    | super::kgo_retry::DialErrorKind::DnsTemporary
+            ),
+            KafkaClientError::Sasl(_)
+            | KafkaClientError::Config(_)
+            | KafkaClientError::FirstReadEof(_)
+            | KafkaClientError::NoSeedBrokers
+            | KafkaClientError::Protocol(_) => false,
+        }
+    }
+
+    /// Resolves metadata for a cold topic off `dispatch_loop` so warm partitions never block on
+    /// cold metadata and `close()` immediately fails locally held items.
+    async fn run_cold_topic_coalesced(
         weak_this: Weak<Self>,
         sem: Arc<Semaphore>,
-        entry: CoalescedPartitionEntry,
+        topic: String,
+        mut entries: Vec<CoalescedPartitionEntry>,
         mut initial_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) {
         let Some(this) = weak_this.upgrade() else {
             return;
         };
-        let CoalescedPartitionEntry {
-            topic,
-            partition,
-            items: sub_batch,
-            order_guard,
-        } = entry;
-        if this.closed.load(Ordering::SeqCst) {
-            this.release_or_continue_partition_worker(&sem, topic, partition);
-            this.fail_items_with_err(sub_batch, ProducerError::Closed);
-            drop(order_guard);
+        let mut close_rx = this.close_tx.subscribe();
+        let topic_slice = [topic.as_str()];
+        let meta_fut = this.inner.refresh_metadata(&topic_slice);
+        tokio::pin!(meta_fut);
+
+        loop {
+            if this.closed.load(Ordering::SeqCst) || *close_rx.borrow() {
+                this.fail_coalesced_entries_closed(&sem, entries);
+                drop(initial_permit);
+                return;
+            }
+            entries = this.expire_overdue_coalesced_entries(&sem, entries);
+            if entries.is_empty() {
+                drop(initial_permit);
+                return;
+            }
+            let next_deadline = entries
+                .iter()
+                .map(|e| e.earliest_enqueue + this.write_timeout)
+                .min()
+                .unwrap();
+            tokio::select! {
+                biased;
+                res = &mut meta_fut => {
+                    if res.is_ok() {
+                        this.warmed_topics.lock().insert(topic.clone());
+                    }
+                    break;
+                }
+                () = async { let _ = close_rx.wait_for(|c| *c).await; } => {
+                    this.fail_coalesced_entries_closed(&sem, entries);
+                    drop(initial_permit);
+                    return;
+                }
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(next_deadline)) => {}
+            }
+        }
+
+        if this.closed.load(Ordering::SeqCst) || *close_rx.borrow() {
+            this.fail_coalesced_entries_closed(&sem, entries);
             drop(initial_permit);
             return;
         }
-        let earliest_enqueue = sub_batch
-            .iter()
-            .map(|i| i.enqueued_at)
-            .min()
-            .unwrap_or_else(Instant::now);
-        let permit = match initial_permit.take() {
-            Some(p) => p,
-            None => {
-                let deadline = earliest_enqueue + this.write_timeout;
-                tokio::select! {
-                    res = sem.clone().acquire_owned() => match res {
-                        Ok(p) => p,
-                        Err(_) => {
-                            this.release_or_continue_partition_worker(&sem, topic, partition);
-                            this.fail_items_with_err(sub_batch, ProducerError::Closed);
-                            drop(order_guard);
-                            return;
-                        }
-                    },
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
-                        this.release_or_continue_partition_worker(&sem, topic, partition);
-                        this.fail_items_with_err(sub_batch, ProducerError::RecordTimeout);
-                        drop(order_guard);
-                        return;
-                    }
-                }
+        entries = this.expire_overdue_coalesced_entries(&sem, entries);
+        if entries.is_empty() {
+            drop(initial_permit);
+            return;
+        }
+
+        let mut broker_order: Vec<Option<i32>> = Vec::new();
+        let mut by_broker: HashMap<Option<i32>, Vec<CoalescedPartitionEntry>> = HashMap::new();
+        for entry in entries {
+            let leader = this
+                .inner
+                .cached_partition_leader_node(&entry.topic, entry.partition);
+            if !by_broker.contains_key(&leader) {
+                broker_order.push(leader);
             }
-        };
-        let records: Vec<ProduceRecord> = sub_batch
-            .iter()
-            .map(|i| ProduceRecord {
-                key: Some(i.record.key.clone()),
-                value: Some(i.record.value.clone()),
-                headers: i.record.headers.clone(),
-                timestamp_ms: i.record.timestamp_ms,
-            })
-            .collect();
-        let submitted = this
-            .submit_single_partition_batch_fifo(&topic, partition, records, earliest_enqueue)
-            .await;
-        this.release_or_continue_partition_worker(&sem, topic.clone(), partition);
-        this.finish_single_partition_batch(
-            &topic,
-            partition,
-            sub_batch,
-            earliest_enqueue,
-            submitted,
-            &order_guard,
-        )
-        .await;
-        drop(order_guard);
-        drop(permit);
+            by_broker.entry(leader).or_default().push(entry);
+        }
+
+        for leader in broker_order {
+            let mut group = by_broker.remove(&leader).unwrap_or_default();
+            if group.is_empty() {
+                continue;
+            }
+            if group.len() == 1 {
+                let entry = group.pop().unwrap();
+                let permit = initial_permit.take();
+                this.spawn_entry_on_partition_worker(&sem, entry, permit);
+            } else {
+                let permit = initial_permit.take();
+                let sem_c = Arc::clone(&sem);
+                let weak = Arc::downgrade(&this);
+                tokio::spawn(async move {
+                    Self::run_coalesced_broker_group(weak, sem_c, group, permit).await;
+                });
+            }
+        }
+        drop(initial_permit);
     }
 
     async fn run_coalesced_broker_group(
         weak_this: Weak<Self>,
         sem: Arc<Semaphore>,
-        entries: Vec<CoalescedPartitionEntry>,
+        mut entries: Vec<CoalescedPartitionEntry>,
         mut initial_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) {
         let Some(this) = weak_this.upgrade() else {
             return;
         };
-        if this.closed.load(Ordering::SeqCst) {
-            for entry in entries {
-                this.release_or_continue_partition_worker(&sem, entry.topic, entry.partition);
-                this.fail_items_with_err(entry.items, ProducerError::Closed);
-                drop(entry.order_guard);
-            }
-            drop(initial_permit);
-            return;
-        }
-        let earliest_enqueue = entries
-            .iter()
-            .flat_map(|e| e.items.iter().map(|i| i.enqueued_at))
-            .min()
-            .unwrap_or_else(Instant::now);
+        let mut close_rx = this.close_tx.subscribe();
+
+        // Acquire the send permit BEFORE taking any PartitionOrderGuard so a parked group cannot
+        // hold an order slot past an earlier batch's retry gate, expiring ONLY overdue partitions.
         let permit = match initial_permit.take() {
             Some(p) => p,
-            None => {
-                let deadline = earliest_enqueue + this.write_timeout;
+            None => loop {
+                if this.closed.load(Ordering::SeqCst) || *close_rx.borrow() {
+                    this.fail_coalesced_entries_closed(&sem, entries);
+                    return;
+                }
+                entries = this.expire_overdue_coalesced_entries(&sem, entries);
+                if entries.is_empty() {
+                    return;
+                }
+                let next_deadline = entries
+                    .iter()
+                    .map(|e| e.earliest_enqueue + this.write_timeout)
+                    .min()
+                    .unwrap();
                 tokio::select! {
+                    biased;
                     res = sem.clone().acquire_owned() => match res {
-                        Ok(p) => p,
+                        Ok(p) => break p,
                         Err(_) => {
-                            for entry in entries {
-                                this.release_or_continue_partition_worker(&sem, entry.topic, entry.partition);
-                                this.fail_items_with_err(entry.items, ProducerError::Closed);
-                                drop(entry.order_guard);
-                            }
+                            this.fail_coalesced_entries_closed(&sem, entries);
                             return;
                         }
                     },
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
-                        for entry in entries {
-                            this.release_or_continue_partition_worker(&sem, entry.topic, entry.partition);
-                            this.fail_items_with_err(entry.items, ProducerError::RecordTimeout);
-                            drop(entry.order_guard);
-                        }
+                    () = async { let _ = close_rx.wait_for(|c| *c).await; } => {
+                        this.fail_coalesced_entries_closed(&sem, entries);
                         return;
                     }
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(next_deadline)) => {}
                 }
-            }
+            },
         };
 
-        let remaining = this.write_timeout.saturating_sub(earliest_enqueue.elapsed());
-        if remaining.is_zero() {
-            for entry in entries {
-                let topic = entry.topic;
-                let partition = entry.partition;
-                this.release_or_continue_partition_worker(&sem, topic.clone(), partition);
-                this.drain_partition_with_err(&topic, partition, ProducerError::RecordTimeout);
-                this.fail_items_with_err(entry.items, ProducerError::RecordTimeout);
-                drop(entry.order_guard);
-            }
+        if this.closed.load(Ordering::SeqCst) || *close_rx.borrow() {
+            this.fail_coalesced_entries_closed(&sem, entries);
+            drop(permit);
+            return;
+        }
+        entries = this.expire_overdue_coalesced_entries(&sem, entries);
+        if entries.is_empty() {
             drop(permit);
             return;
         }
 
-        let batches: Vec<PartitionProduceBatch> = entries
+        // Now that we hold the send permit, register each partition's order slot. Any partition
+        // whose retry gate is currently closed is pushed back to the front of its FIFO queue so
+        // its partition worker waits behind the retrying earlier batch without blocking siblings.
+        let mut ready: Vec<(CoalescedPartitionEntry, PartitionOrderGuard)> =
+            Vec::with_capacity(entries.len());
+        for entry in entries {
+            let key = (entry.topic.clone(), entry.partition);
+            match this.try_begin_order(&key) {
+                Ok(order_guard) => ready.push((entry, order_guard)),
+                Err(_) => this.spawn_entry_on_partition_worker(&sem, entry, None),
+            }
+        }
+        if ready.is_empty() {
+            drop(permit);
+            return;
+        }
+
+        let batches: Vec<PartitionProduceBatch> = ready
             .iter()
-            .map(|e| PartitionProduceBatch {
+            .map(|(e, _)| PartitionProduceBatch {
                 topic: e.topic.clone(),
                 partition: e.partition,
                 compression: this.compression,
@@ -1166,21 +1279,27 @@ impl KafkaWriterClient {
                     .collect(),
             })
             .collect();
+        let deadlines: Vec<Option<tokio::time::Instant>> = ready
+            .iter()
+            .map(|(e, _)| Some(tokio::time::Instant::from_std(e.earliest_enqueue + this.write_timeout)))
+            .collect();
 
         let inner = Arc::clone(&this.inner);
+        let produce_close_rx = this.close_tx.subscribe();
         let (written_tx, mut written_rx) = tokio::sync::oneshot::channel::<()>();
         let mut produce_fut = Box::pin(async move {
-            tokio::time::timeout(
-                remaining,
-                inner.produce_multi_with_write_ack(batches, Some(written_tx)),
-            )
-            .await
+            inner
+                .produce_multi_with_deadlines(
+                    batches,
+                    deadlines,
+                    Some(produce_close_rx),
+                    Some(written_tx),
+                )
+                .await
         });
-        let mut close_rx = this.close_tx.subscribe();
         enum MultiAttempt {
-            Completed(Result<Vec<Result<i64, KafkaClientError>>, tokio::time::error::Elapsed>),
+            Completed(Vec<Result<i64, KafkaClientError>>),
             InFlight,
-            Closed,
         }
         let stage = tokio::select! {
             biased;
@@ -1189,112 +1308,118 @@ impl KafkaWriterClient {
                 Ok(()) => MultiAttempt::InFlight,
                 Err(_) => MultiAttempt::Completed((&mut produce_fut).await),
             },
-            () = async { let _ = close_rx.wait_for(|closed| *closed).await; } => MultiAttempt::Closed,
         };
 
         // Wire write for this coalesced frame has flushed (or finished); allow queued follow-up
         // batches for every participating partition to proceed in FIFO order.
-        for entry in &entries {
+        for (entry, _) in &ready {
             this.release_or_continue_partition_worker(&sem, entry.topic.clone(), entry.partition);
         }
 
-        let final_res = match stage {
-            MultiAttempt::Completed(res) => Some(res),
-            MultiAttempt::InFlight => tokio::select! {
-                biased;
-                res = produce_fut => Some(res),
-                () = async { let _ = close_rx.wait_for(|closed| *closed).await; } => None,
-            },
-            MultiAttempt::Closed => None,
+        let outcomes = match stage {
+            MultiAttempt::Completed(res) => res,
+            MultiAttempt::InFlight => produce_fut.await,
         };
 
-        match final_res {
-            None => {
-                for entry in entries {
-                    this.fail_items_with_err(entry.items, ProducerError::Closed);
-                    drop(entry.order_guard);
+        // Finish every terminal outcome immediately inline (no permit waits, no spawned tasks),
+        // and mark every retriable partition's retry gate BEFORE spawning retries that share this
+        // group's existing permit (avoiding permit-vs-order deadlocks).
+        let is_closed = this.closed.load(Ordering::SeqCst) || *close_rx.borrow();
+        let mut retriable: Vec<(CoalescedPartitionEntry, PartitionOrderGuard, KafkaClientError)> =
+            Vec::new();
+
+        for ((entry, order_guard), outcome) in ready.into_iter().zip(outcomes) {
+            match outcome {
+                Ok(base_offset) => {
+                    for (idx, mut item) in entry.items.into_iter().enumerate() {
+                        let bytes = Self::record_buf_bytes(&item.record);
+                        this.buffered_bytes.fetch_sub(bytes, Ordering::SeqCst);
+                        this.buffered_records.fetch_sub(1, Ordering::SeqCst);
+                        this.update_buffered_gauges();
+                        item.record.offset = base_offset + idx as i64;
+                        (item.on_done)(item.record, Ok(base_offset + idx as i64));
+                    }
+                    drop(order_guard);
                 }
-                drop(permit);
-            }
-            Some(Err(_elapsed)) => {
-                let mut group_permit = Some(permit);
-                for entry in entries {
-                    let entry_earliest = entry
+                Err(_) if is_closed => {
+                    this.fail_items_with_err(entry.items, ProducerError::Closed);
+                    drop(order_guard);
+                }
+                Err(KafkaClientError::Broker(ResponseError::MessageTooLarge)) => {
+                    let uncomp: usize = entry
                         .items
                         .iter()
-                        .map(|i| i.enqueued_at)
-                        .min()
-                        .unwrap_or(earliest_enqueue);
-                    let this_spawn = Arc::clone(&this);
-                    let sem_spawn = Arc::clone(&sem);
-                    let reused_permit = group_permit.take();
-                    tokio::spawn(async move {
-                        let _p = match reused_permit {
-                            Some(p) => Some(p),
-                            None => sem_spawn.acquire_owned().await.ok(),
-                        };
-                        this_spawn
-                            .finish_single_partition_batch(
-                                &entry.topic,
-                                entry.partition,
-                                entry.items,
-                                entry_earliest,
-                                SubmittedProduceAttempt::TimedOut,
-                                &entry.order_guard,
-                            )
-                            .await;
-                        drop(entry.order_guard);
-                    });
+                        .map(|i| i.record.key.len() + i.record.value.len())
+                        .sum();
+                    this.fail_items_with_err(
+                        entry.items,
+                        ProducerError::MessageTooLargeDetail {
+                            uncompressed_bytes: uncomp,
+                            compressed_bytes: Some(uncomp),
+                        },
+                    );
+                    drop(order_guard);
                 }
-                drop(group_permit);
-            }
-            Some(Ok(outcomes)) => {
-                let mut group_permit = Some(permit);
-                for (entry, outcome) in entries.into_iter().zip(outcomes) {
-                    match outcome {
-                        Ok(base_offset) => {
-                            for (idx, mut item) in entry.items.into_iter().enumerate() {
-                                let bytes = Self::record_buf_bytes(&item.record);
-                                this.buffered_bytes.fetch_sub(bytes, Ordering::SeqCst);
-                                this.buffered_records.fetch_sub(1, Ordering::SeqCst);
-                                this.update_buffered_gauges();
-                                item.record.offset = base_offset + idx as i64;
-                                (item.on_done)(item.record, Ok(base_offset + idx as i64));
-                            }
-                            drop(entry.order_guard);
-                        }
-                        Err(err) => {
-                            let entry_earliest = entry
-                                .items
-                                .iter()
-                                .map(|i| i.enqueued_at)
-                                .min()
-                                .unwrap_or(earliest_enqueue);
-                            let this_spawn = Arc::clone(&this);
-                            let sem_spawn = Arc::clone(&sem);
-                            let reused_permit = group_permit.take();
-                            tokio::spawn(async move {
-                                let _p = match reused_permit {
-                                    Some(p) => Some(p),
-                                    None => sem_spawn.acquire_owned().await.ok(),
-                                };
-                                this_spawn
-                                    .finish_single_partition_batch(
-                                        &entry.topic,
-                                        entry.partition,
-                                        entry.items,
-                                        entry_earliest,
-                                        SubmittedProduceAttempt::Completed(Ok(Err(err))),
-                                        &entry.order_guard,
-                                    )
-                                    .await;
-                                drop(entry.order_guard);
-                            });
-                        }
+                Err(KafkaClientError::Broker(ResponseError::UnknownTopicOrPartition)) => {
+                    let unknown_limit = this.write_timeout.min(Duration::from_secs(2));
+                    if entry.earliest_enqueue.elapsed() >= unknown_limit {
+                        this.fail_items_with_err(
+                            entry.items,
+                            ProducerError::Broker(ResponseError::UnknownTopicOrPartition),
+                        );
+                        drop(order_guard);
+                    } else {
+                        order_guard.mark_retrying();
+                        retriable.push((
+                            entry,
+                            order_guard,
+                            KafkaClientError::Broker(ResponseError::UnknownTopicOrPartition),
+                        ));
                     }
                 }
-                drop(group_permit);
+                Err(_err) if entry.earliest_enqueue.elapsed() >= this.write_timeout => {
+                    this.drain_partition_with_err(
+                        &entry.topic,
+                        entry.partition,
+                        ProducerError::RecordTimeout,
+                    );
+                    this.fail_items_with_err(entry.items, ProducerError::RecordTimeout);
+                    drop(order_guard);
+                }
+                Err(err) if !Self::is_retriable_kafka_err(&err) => {
+                    this.fail_items_with_err(entry.items, err.into());
+                    drop(order_guard);
+                }
+                Err(err) => {
+                    order_guard.mark_retrying();
+                    retriable.push((entry, order_guard, err));
+                }
             }
+        }
+
+        if retriable.is_empty() {
+            drop(permit);
+            return;
+        }
+
+        let shared_permit = Arc::new(permit);
+        for (entry, order_guard, err) in retriable {
+            let this_spawn = Arc::clone(&this);
+            let permit_hold = Arc::clone(&shared_permit);
+            tokio::spawn(async move {
+                this_spawn
+                    .finish_single_partition_batch(
+                        &entry.topic,
+                        entry.partition,
+                        entry.items,
+                        entry.earliest_enqueue,
+                        SubmittedProduceAttempt::Completed(Ok(Err(err))),
+                        &order_guard,
+                    )
+                    .await;
+                drop(order_guard);
+                drop(permit_hold);
+            });
         }
     }
 
@@ -2718,19 +2843,155 @@ mod tests {
 
     #[tokio::test]
     async fn w23_csc_01_dispatch_loop_does_not_deadlock_when_batch_spans_more_partitions_than_max_inflight() {
-        let stall = Arc::new(AtomicBool::new(false));
-        let produced = Arc::new(SyncMutex::new(Vec::new()));
-        let (addr, srv) = spawn_multi_partition_mock_kafka(8, stall, Arc::clone(&produced)).await;
+        // Spawn 4 distinct leader brokers (2 partitions each -> 4 leader groups) with
+        // max_inflight = 2, and gate Produce replies until 2 distinct broker groups are in flight,
+        // proving real permit contention where the remaining 2 broker groups must wait and then
+        // complete without deadlocking.
+        let mut listeners = Vec::new();
+        let mut addrs = Vec::new();
+        for _ in 0..4 {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs.push(l.local_addr().unwrap());
+            listeners.push(l);
+        }
+        let addrs_arc = Arc::new(addrs.clone());
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let active_brokers = Arc::new(AtomicUsize::new(0));
+        let max_concurrent_brokers = Arc::new(AtomicUsize::new(0));
+        let total_produce_brokers = Arc::new(AtomicUsize::new(0));
+        let mut srvs = Vec::new();
+
+        for (broker_idx, listener) in listeners.into_iter().enumerate() {
+            let all_addrs = Arc::clone(&addrs_arc);
+            let rx_base = release_rx.clone();
+            let active = Arc::clone(&active_brokers);
+            let max_c = Arc::clone(&max_concurrent_brokers);
+            let total = Arc::clone(&total_produce_brokers);
+            srvs.push(tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let all_addrs = Arc::clone(&all_addrs);
+                    let mut rx = rx_base.clone();
+                    let active = Arc::clone(&active);
+                    let max_c = Arc::clone(&max_c);
+                    let total = Arc::clone(&total);
+                    tokio::spawn(async move {
+                        let (mut rd, mut wr) = sock.into_split();
+                        loop {
+                            let mut len_buf = [0u8; 4];
+                            if rd.read_exact(&mut len_buf).await.is_err() {
+                                break;
+                            }
+                            let len = u32::from_be_bytes(len_buf) as usize;
+                            let mut payload = vec![0u8; len];
+                            if rd.read_exact(&mut payload).await.is_err() {
+                                break;
+                            }
+                            let mut buf = Bytes::from(payload);
+                            let key_i16 = i16::from_be_bytes([buf[0], buf[1]]);
+                            let ver = i16::from_be_bytes([buf[2], buf[3]]);
+                            let api_key = ApiKey::try_from(key_i16).unwrap();
+                            let req_hdr = RequestHeader::decode(
+                                &mut buf,
+                                api_key.request_header_version(ver),
+                            )
+                            .unwrap();
+                            let mut out = BytesMut::new();
+                            out.put_u32(0);
+                            let resp_hdr_ver = if api_key == ApiKey::ApiVersions {
+                                0
+                            } else {
+                                api_key.response_header_version(ver)
+                            };
+                            let mut resp_hdr = ResponseHeader::default();
+                            resp_hdr.correlation_id = req_hdr.correlation_id;
+                            resp_hdr.encode(&mut out, resp_hdr_ver).unwrap();
+
+                            match api_key {
+                                ApiKey::ApiVersions => {
+                                    let mut r = ApiVersionsResponse::default();
+                                    for (k, mn, mx) in [
+                                        (ApiKey::ApiVersions as i16, 0, 3),
+                                        (ApiKey::Metadata as i16, 0, 12),
+                                        (ApiKey::Produce as i16, 3, 9),
+                                    ] {
+                                        let mut av = ApiVersion::default();
+                                        av.api_key = k;
+                                        av.min_version = mn;
+                                        av.max_version = mx;
+                                        r.api_keys.push(av);
+                                    }
+                                    r.encode(&mut out, ver).unwrap();
+                                }
+                                ApiKey::Metadata => {
+                                    let mut resp = MetadataResponse::default();
+                                    for (nid, a) in all_addrs.iter().enumerate() {
+                                        let mut b = MetadataResponseBroker::default();
+                                        b.node_id = BrokerId(nid as i32);
+                                        b.host = StrBytes::from_static_str("127.0.0.1");
+                                        b.port = a.port() as i32;
+                                        resp.brokers.push(b);
+                                    }
+                                    resp.controller_id = BrokerId(0);
+                                    let mut mt = MetadataResponseTopic::default();
+                                    mt.name = Some(TopicName(StrBytes::from_static_str("ingest")));
+                                    for pid in 0..8i32 {
+                                        let mut mp = MetadataResponsePartition::default();
+                                        mp.partition_index = pid;
+                                        mp.leader_id = BrokerId(pid / 2);
+                                        mt.partitions.push(mp);
+                                    }
+                                    resp.topics.push(mt);
+                                    resp.encode(&mut out, ver).unwrap();
+                                }
+                                ApiKey::Produce => {
+                                    let req = ProduceRequest::decode(&mut buf, ver).unwrap();
+                                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                                    max_c.fetch_max(cur, Ordering::SeqCst);
+                                    total.fetch_add(1, Ordering::SeqCst);
+                                    let _ = rx.wait_for(|v| *v).await;
+                                    active.fetch_sub(1, Ordering::SeqCst);
+
+                                    let mut resp = ProduceResponse::default();
+                                    for rt in &req.topic_data {
+                                        let mut tr = TopicProduceResponse::default();
+                                        tr.name = rt.name.clone();
+                                        for rp in &rt.partition_data {
+                                            assert_eq!(rp.index / 2, broker_idx as i32);
+                                            let mut pr = PartitionProduceResponse::default();
+                                            pr.index = rp.index;
+                                            pr.error_code = 0;
+                                            pr.base_offset = 100 + rp.index as i64;
+                                            tr.partition_responses.push(pr);
+                                        }
+                                        resp.responses.push(tr);
+                                    }
+                                    resp.encode(&mut out, ver).unwrap();
+                                }
+                                _ => {}
+                            }
+                            let frame_len = (out.len() - 4) as u32;
+                            out[0..4].copy_from_slice(&frame_len.to_be_bytes());
+                            if wr.write_all(&out).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            }));
+        }
 
         let mut cfg = KafkaConfig {
-            address: StringSliceCSV(vec![addr.to_string()]),
+            address: StringSliceCSV(vec![addrs[0].to_string()]),
             topic: "ingest".to_string(),
-            write_timeout: GoDuration::from_secs(3),
+            write_timeout: GoDuration::from_secs(5),
             ..Default::default()
         };
         cfg.dial_timeout = GoDuration::from_secs(2);
 
-        // max_inflight = 2 while a single 50ms linger batch spans 8 partitions.
+        // max_inflight = 2 while a single linger batch spans 4 distinct leader brokers (8 partitions).
         let client = KafkaWriterClient::new(
             &cfg,
             2,
@@ -2741,6 +3002,8 @@ mod tests {
             },
         )
         .unwrap();
+        // Pre-warm metadata so all 4 broker groups are formed in one linger drain.
+        client.inner.refresh_metadata(&["ingest"]).await.unwrap();
 
         let mut futs = Vec::new();
         for p in 0..8 {
@@ -2758,18 +3021,37 @@ mod tests {
             }));
         }
 
-        let results = tokio::time::timeout(Duration::from_secs(3), futures::future::join_all(futs))
+        // Wait until exactly 2 broker groups hit the network, proving permit contention holds back
+        // the remaining 2 broker groups until permits are released.
+        let started = Instant::now();
+        while total_produce_brokers.load(Ordering::SeqCst) < 2 {
+            assert!(started.elapsed() < Duration::from_secs(3), "expected 2 broker groups in flight");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            total_produce_brokers.load(Ordering::SeqCst),
+            2,
+            "with max_inflight=2 and 4 leaders, remaining 2 broker groups must wait for permits"
+        );
+        release_tx.send(true).unwrap();
+
+        let results = tokio::time::timeout(Duration::from_secs(4), futures::future::join_all(futs))
             .await
-            .expect("8-partition linger batch with max_inflight=2 must not deadlock");
+            .expect("4-leader / 8-partition linger batch with max_inflight=2 must not deadlock");
         for r in results {
             let (p, off) = r.unwrap().expect("produce must succeed");
             assert_eq!(off, 100 + p as i64);
         }
+        assert_eq!(total_produce_brokers.load(Ordering::SeqCst), 4);
+        assert!(max_concurrent_brokers.load(Ordering::SeqCst) <= 2);
         assert_eq!(client.buffered_produce_bytes(), 0);
         assert_eq!(client.buffered_produce_records(), 0);
 
         client.close();
-        srv.abort();
+        for srv in srvs {
+            srv.abort();
+        }
     }
 
     // franz-go (idempotency disabled) keeps several Produce requests in flight for one partition:
@@ -4498,190 +4780,4 @@ mod tests {
         srv.abort();
     }
 
-    #[tokio::test]
-    async fn multi_write_sync_coalesces_same_broker_partitions_and_isolates_partition_retry() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let produce_rpcs: Arc<SyncMutex<Vec<Vec<i32>>>> = Arc::new(SyncMutex::new(Vec::new()));
-        let fail_p2_once = Arc::new(AtomicBool::new(true));
-        let next_offsets: Arc<SyncMutex<HashMap<i32, i64>>> = Arc::new(SyncMutex::new(HashMap::new()));
-
-        let rpcs_srv = Arc::clone(&produce_rpcs);
-        let fail_srv = Arc::clone(&fail_p2_once);
-        let offs_srv = Arc::clone(&next_offsets);
-        let srv = tokio::spawn(async move {
-            loop {
-                let Ok((sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let rpcs = Arc::clone(&rpcs_srv);
-                let fail_p2 = Arc::clone(&fail_srv);
-                let offs = Arc::clone(&offs_srv);
-                tokio::spawn(async move {
-                    let (mut rd, mut wr) = sock.into_split();
-                    loop {
-                        let mut len_buf = [0u8; 4];
-                        if rd.read_exact(&mut len_buf).await.is_err() {
-                            break;
-                        }
-                        let len = u32::from_be_bytes(len_buf) as usize;
-                        let mut payload = vec![0u8; len];
-                        if rd.read_exact(&mut payload).await.is_err() {
-                            break;
-                        }
-                        let mut buf = Bytes::from(payload);
-                        let key_i16 = i16::from_be_bytes([buf[0], buf[1]]);
-                        let ver = i16::from_be_bytes([buf[2], buf[3]]);
-                        let api_key = ApiKey::try_from(key_i16).unwrap();
-                        let req_hdr =
-                            RequestHeader::decode(&mut buf, api_key.request_header_version(ver))
-                                .unwrap();
-                        let mut out = BytesMut::new();
-                        out.put_u32(0);
-                        let resp_hdr_ver = if api_key == ApiKey::ApiVersions {
-                            0
-                        } else {
-                            api_key.response_header_version(ver)
-                        };
-                        let mut resp_hdr = ResponseHeader::default();
-                        resp_hdr.correlation_id = req_hdr.correlation_id;
-                        resp_hdr.encode(&mut out, resp_hdr_ver).unwrap();
-
-                        match api_key {
-                            ApiKey::ApiVersions => {
-                                let mut r = ApiVersionsResponse::default();
-                                for (k, mn, mx) in [
-                                    (ApiKey::ApiVersions as i16, 0, 3),
-                                    (ApiKey::Metadata as i16, 0, 12),
-                                    (ApiKey::Produce as i16, 3, 9),
-                                ] {
-                                    let mut av = ApiVersion::default();
-                                    av.api_key = k;
-                                    av.min_version = mn;
-                                    av.max_version = mx;
-                                    r.api_keys.push(av);
-                                }
-                                r.encode(&mut out, ver).unwrap();
-                            }
-                            ApiKey::Metadata => {
-                                let mut b = MetadataResponseBroker::default();
-                                b.node_id = BrokerId(0);
-                                b.host = StrBytes::from_static_str("127.0.0.1");
-                                b.port = addr.port() as i32;
-                                let mut t = MetadataResponseTopic::default();
-                                t.name = Some(TopicName(StrBytes::from_static_str("coalesce-t")));
-                                for pid in 0..4 {
-                                    let mut p = MetadataResponsePartition::default();
-                                    p.partition_index = pid;
-                                    p.leader_id = BrokerId(0);
-                                    t.partitions.push(p);
-                                }
-                                let mut r = MetadataResponse::default();
-                                r.brokers = vec![b];
-                                r.topics = vec![t];
-                                r.encode(&mut out, ver).unwrap();
-                            }
-                            ApiKey::Produce => {
-                                let req = ProduceRequest::decode(&mut buf, ver).unwrap();
-                                let mut seen_pids = Vec::new();
-                                let mut resp = ProduceResponse::default();
-                                for rt in &req.topic_data {
-                                    let mut tr = TopicProduceResponse::default();
-                                    tr.name = rt.name.clone();
-                                    for rp in &rt.partition_data {
-                                        seen_pids.push(rp.index);
-                                        let mut pr = PartitionProduceResponse::default();
-                                        pr.index = rp.index;
-                                        if rp.index == 2 && fail_p2.swap(false, Ordering::SeqCst) {
-                                            pr.error_code =
-                                                ResponseError::NotLeaderOrFollower.code();
-                                            pr.base_offset = -1;
-                                        } else {
-                                            let mut map = offs.lock();
-                                            let base = map
-                                                .entry(rp.index)
-                                                .or_insert((rp.index as i64) * 100);
-                                            pr.base_offset = *base;
-                                            *base += 1;
-                                        }
-                                        tr.partition_responses.push(pr);
-                                    }
-                                    resp.responses.push(tr);
-                                }
-                                seen_pids.sort();
-                                rpcs.lock().push(seen_pids);
-                                resp.encode(&mut out, ver).unwrap();
-                            }
-                            _ => break,
-                        }
-                        let body_len = (out.len() - 4) as u32;
-                        out[..4].copy_from_slice(&body_len.to_be_bytes());
-                        if wr.write_all(&out).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
-        });
-
-        let cfg = KafkaConfig {
-            address: mimir_config::StringSliceCSV(vec![addr.to_string()]),
-            topic: "coalesce-t".to_string(),
-            producer_compression: "none".to_string(),
-            ..Default::default()
-        };
-        let producer = KafkaProducer::from_config(
-            &cfg,
-            4,
-            None,
-            KafkaWriterClientOptions {
-                disable_default_topic: true,
-                disable_linger: true,
-            },
-        )
-        .unwrap();
-
-        // First call: partition 2 fails once with NotLeaderOrFollower, then retries alone.
-        let make_records = || {
-            (0..4)
-                .map(|pid| WriterRecord {
-                    topic: "coalesce-t".to_string(),
-                    partition: pid,
-                    key: Bytes::from(format!("k-{pid}")),
-                    value: Bytes::from(format!("v-{pid}")),
-                    ..Default::default()
-                })
-                .collect::<Vec<_>>()
-        };
-        let res1 = producer
-            .produce_sync(&ProduceContext::background(), make_records())
-            .await;
-        assert_eq!(res1.len(), 4);
-        for r in &res1 {
-            assert!(r.err.is_none(), "unexpected error on pid {}: {:?}", r.record.partition, r.err);
-            assert_eq!(r.record.offset, (r.record.partition as i64) * 100);
-        }
-        // Exactly 2 Produce RPCs: [0,1,2,3] coalesced + [2] retry.
-        {
-            let rpcs = produce_rpcs.lock();
-            assert_eq!(*rpcs, vec![vec![0, 1, 2, 3], vec![2]]);
-        }
-
-        // Second call: all 4 partitions succeed in 1 single multi-partition ProduceRequest RPC.
-        produce_rpcs.lock().clear();
-        let res2 = producer
-            .produce_sync(&ProduceContext::background(), make_records())
-            .await;
-        assert_eq!(res2.len(), 4);
-        for r in &res2 {
-            assert!(r.err.is_none(), "unexpected error on pid {}: {:?}", r.record.partition, r.err);
-            assert_eq!(r.record.offset, (r.record.partition as i64) * 100 + 1);
-        }
-        assert_eq!(*produce_rpcs.lock(), vec![vec![0, 1, 2, 3]]);
-
-        producer.close();
-        srv.abort();
-    }
 }
-
-

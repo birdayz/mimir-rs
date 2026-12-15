@@ -83,19 +83,54 @@ mod tests {
         ApiKey, ApiVersionsResponse, BrokerId, MetadataResponse, RequestHeader, ResponseHeader,
     };
     use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use prometheus::{Encoder, TextEncoder};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    fn sample_value(
+        families: &[prometheus::proto::MetricFamily],
+        name: &str,
+        expected_labels: &[(&str, &str)],
+    ) -> Option<f64> {
+        for fam in families {
+            if fam.get_name() != name {
+                continue;
+            }
+            for m in fam.get_metric() {
+                let matches = expected_labels.iter().all(|(k, v)| {
+                    m.get_label()
+                        .iter()
+                        .any(|lp| lp.get_name() == *k && lp.get_value() == *v)
+                });
+                if matches {
+                    if m.has_counter() {
+                        return Some(m.get_counter().get_value());
+                    }
+                    if m.has_gauge() {
+                        return Some(m.get_gauge().get_value());
+                    }
+                }
+            }
+        }
+        None
+    }
 
     #[tokio::test]
     async fn reader_client_metrics_use_kprom_underscore_and_node_id() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let srv_read_bytes = Arc::new(AtomicUsize::new(0));
+        let srv_written_bytes = Arc::new(AtomicUsize::new(0));
+        let read_c = Arc::clone(&srv_read_bytes);
+        let write_c = Arc::clone(&srv_written_bytes);
         let srv = tokio::spawn(async move {
             loop {
                 let Ok((sock, _)) = listener.accept().await else {
                     break;
                 };
+                let read_c = Arc::clone(&read_c);
+                let write_c = Arc::clone(&write_c);
                 tokio::spawn(async move {
                     let (mut rd, mut wr) = sock.into_split();
                     loop {
@@ -156,6 +191,10 @@ mod tests {
                         if wr.write_all(&out).await.is_err() {
                             break;
                         }
+                        if api_key != ApiKey::ApiVersions {
+                            read_c.fetch_add(4 + len, Ordering::SeqCst);
+                            write_c.fetch_add(out.len(), Ordering::SeqCst);
+                        }
                     }
                 });
             }
@@ -176,26 +215,48 @@ mod tests {
         client.close().await;
         srv.abort();
 
+        let families = reg.gather();
         let mut rendered = Vec::new();
-        TextEncoder::new()
-            .encode(&reg.gather(), &mut rendered)
-            .unwrap();
+        TextEncoder::new().encode(&families, &mut rendered).unwrap();
         let text = String::from_utf8(rendered).unwrap();
-        assert!(
-            text.contains("cortex_ingest_storage_reader_connects_total{component=\"query-frontend\",node_id="),
-            "expected underscored connects_total with node_id, got:\n{text}"
+        assert_eq!(
+            sample_value(
+                &families,
+                "cortex_ingest_storage_reader_connects_total",
+                &[("component", "query-frontend"), ("node_id", "seed_0")],
+            ),
+            Some(1.0),
+            "expected connects_total=1 for seed_0:\n{text}"
         );
-        assert!(
-            text.contains("cortex_ingest_storage_reader_read_bytes_total{component=\"query-frontend\",node_id="),
-            "expected underscored read_bytes_total with node_id, got:\n{text}"
+        let expected_client_written = srv_read_bytes.load(Ordering::SeqCst) as f64;
+        let expected_client_read = srv_written_bytes.load(Ordering::SeqCst) as f64;
+        assert!(expected_client_written > 0.0 && expected_client_read > 0.0);
+        assert_eq!(
+            sample_value(
+                &families,
+                "cortex_ingest_storage_reader_write_bytes_total",
+                &[("component", "query-frontend"), ("node_id", "seed_0")],
+            ),
+            Some(expected_client_written),
+            "client write_bytes_total must match exact bytes read by mock broker:\n{text}"
         );
-        assert!(
-            text.contains("cortex_ingest_storage_reader_write_bytes_total{component=\"query-frontend\",node_id="),
-            "expected underscored write_bytes_total with node_id, got:\n{text}"
+        assert_eq!(
+            sample_value(
+                &families,
+                "cortex_ingest_storage_reader_read_bytes_total",
+                &[("component", "query-frontend"), ("node_id", "seed_0")],
+            ),
+            Some(expected_client_read),
+            "client read_bytes_total must match exact bytes written by mock broker:\n{text}"
         );
-        assert!(
-            text.contains("cortex_ingest_storage_reader_buffered_fetch_bytes{component=\"query-frontend\"} 0"),
-            "expected underscored buffered_fetch_bytes, got:\n{text}"
+        assert_eq!(
+            sample_value(
+                &families,
+                "cortex_ingest_storage_reader_buffered_fetch_bytes",
+                &[("component", "query-frontend")],
+            ),
+            Some(0.0),
+            "expected underscored buffered_fetch_bytes=0:\n{text}"
         );
         assert!(
             !text.contains("cortex_ingest_storage_readerconnects_total"),

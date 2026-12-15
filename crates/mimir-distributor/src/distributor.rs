@@ -350,11 +350,23 @@ pub trait IngesterPushClient: Send + Sync {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct IngesterClientMetrics {
+    pub request_duration: Option<HistogramVec>,
+    pub transferred_bytes: Option<CounterVec>,
+}
+
 pub trait IngesterPushPool: Send + Sync {
     fn get_client_for_instance<'a>(
         &'a self,
         instance: &'a mimir_proto::ringpb::InstanceDesc,
     ) -> futures::future::BoxFuture<'a, Result<Arc<dyn IngesterPushClient>, BoxDynError>>;
+
+    /// Attaches `cortex_ingester_client_*` metrics to a transport-backed push pool.
+    /// Returns `true` when the pool records duration & wire bytes itself.
+    fn attach_client_metrics(&self, _metrics: IngesterClientMetrics) -> bool {
+        false
+    }
 }
 
 /// Absolute deadline of the per-ingester push, carried in the `RingContext` so push clients
@@ -1466,6 +1478,7 @@ pub struct Distributor {
     pub limits: Arc<Overrides>,
     pub ingesters_ring: Arc<dyn PushRing>,
     pub ingester_pool: Arc<dyn IngesterPushPool>,
+    pub ingester_pool_instrumented: bool,
     pub distributors_ring: Option<Arc<dyn ReadLifecycler>>,
     pub healthy_instances_count: Arc<AtomicU32>,
     pub healthy_instances_in_zone_count: Arc<AtomicU32>,
@@ -1674,9 +1687,28 @@ impl DistributorBuilder {
         let query_ring = self
             .query_ring
             .unwrap_or_else(|| Arc::new(QueryRingFromPush::new(Arc::clone(&self.ring))));
-        let query_pool = self
+        let client_metrics = IngesterClientMetrics {
+            request_duration: metrics.ingester_client_request_duration.clone(),
+            transferred_bytes: metrics.ingester_client_transferred_bytes.clone(),
+        };
+        let ingester_pool_instrumented = self.pool.attach_client_metrics(client_metrics.clone());
+        let raw_query_pool = self
             .query_client_pool
             .unwrap_or_else(|| Arc::new(EmptyQueryClientPool));
+        let query_pool_instrumented = raw_query_pool.attach_client_metrics(client_metrics);
+        let query_pool: Arc<dyn crate::query::IngesterClientPool> =
+            if !query_pool_instrumented {
+                if let Some(hist) = &metrics.ingester_client_request_duration {
+                    Arc::new(crate::query::InstrumentedQueryClientPool::new(
+                        raw_query_pool,
+                        hist.clone(),
+                    ))
+                } else {
+                    raw_query_pool
+                }
+            } else {
+                raw_query_pool
+            };
         let mut query = DistributorQuery::new(
             QueryConfig {
                 ingest_storage_enabled: self.cfg.ingest_storage_enabled,
@@ -1731,6 +1763,7 @@ impl DistributorBuilder {
             limits: self.limits,
             ingesters_ring: self.ring,
             ingester_pool: self.pool,
+            ingester_pool_instrumented,
             distributors_ring: self.distributors_ring,
             healthy_instances_count: healthy,
             healthy_instances_in_zone_count: healthy_zone,
@@ -2086,8 +2119,29 @@ impl Distributor {
         user_id: &str,
         req: WriteRequest,
     ) -> (Result<WriteResponse, ErrorWithStatus>, RequestState) {
-        self.push_request_with_initial_state(user_id, req, RequestState::default())
+        let uncompressed_body_size = take_push_uncompressed_body_size().unwrap_or(0);
+        let initial_state = RequestState {
+            uncompressed_body_size,
+            ..Default::default()
+        };
+        self.push_request_with_initial_state(user_id, req, initial_state)
             .await
+    }
+
+    /// Pushes an `OtlpPushRequest` (used by OTLP and Influx HTTP handlers), preserving its
+    /// original decompressed request body length for `cortex_distributor_received_bytes_total`.
+    pub async fn push_otlp_request(
+        &self,
+        user_id: &str,
+        req: &crate::otel::OtlpPushRequest,
+    ) -> Result<WriteResponse, ErrorWithStatus> {
+        let initial_state = RequestState {
+            uncompressed_body_size: req.uncompressed_body_size,
+            ..Default::default()
+        };
+        self.push_request_with_initial_state(user_id, req.write_request(), initial_state)
+            .await
+            .0
     }
 
     pub async fn push_request_with_initial_state(
@@ -2821,8 +2875,11 @@ impl Distributor {
         remote_deadline: LazyDeadline,
     ) -> Result<(), BoxDynError> {
         let pool = Arc::clone(&self.ingester_pool);
-        let req_duration = self.metrics.ingester_client_request_duration.clone();
-        let transferred_bytes = self.metrics.ingester_client_transferred_bytes.clone();
+        let req_duration = if self.ingester_pool_instrumented {
+            None
+        } else {
+            self.metrics.ingester_client_request_duration.clone()
+        };
         let user_id = user_id.to_string();
         let batch_ring = DoBatchRingAdapter(ring.as_ref());
         do_batch(
@@ -2839,7 +2896,6 @@ impl Distributor {
                 };
                 let pool = Arc::clone(&pool);
                 let req_duration = req_duration.clone();
-                let transferred_bytes = transferred_bytes.clone();
                 let remote_deadline = remote_deadline.clone();
                 let user_id = user_id.clone();
                 let serialized_size = write_request_slice_size(
@@ -2879,13 +2935,7 @@ impl Distributor {
                         hist.with_label_values(&["/cortex.Ingester/Push", status_code.as_str()])
                             .observe(started.elapsed().as_secs_f64());
                     }
-                    if let Some(counter) = &transferred_bytes {
-                        if serialized_size > 0 {
-                            counter
-                                .with_label_values(&[instance.zone.as_str()])
-                                .inc_by(serialized_size as f64);
-                        }
-                    }
+
                     match result {
                         Ok(_) => Ok(()),
                         Err(err) => {
@@ -3405,12 +3455,44 @@ pub struct ValidationOutcome {
     pub no_data_error: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
 
-fn ingester_client_status_label(err: Option<&(dyn std::error::Error + 'static)>) -> String {
+thread_local! {
+    static PENDING_PUSH_UNCOMPRESSED_BODY_SIZE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct PushBodySizeGuard(Option<usize>);
+
+impl Drop for PushBodySizeGuard {
+    fn drop(&mut self) {
+        PENDING_PUSH_UNCOMPRESSED_BODY_SIZE.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Propagates the original decompressed HTTP body size from synchronous OTLP/Influx handlers
+/// into `Distributor::push_request` so `cortex_distributor_received_bytes_total` counts the
+/// decoded input body bytes rather than the converted `WriteRequest` size.
+pub(crate) fn with_push_uncompressed_body_size<R>(size: usize, f: impl FnOnce() -> R) -> R {
+    let prev = PENDING_PUSH_UNCOMPRESSED_BODY_SIZE.with(|cell| cell.replace(Some(size)));
+    let _guard = PushBodySizeGuard(prev);
+    f()
+}
+
+fn take_push_uncompressed_body_size() -> Option<usize> {
+    PENDING_PUSH_UNCOMPRESSED_BODY_SIZE.with(|cell| cell.take())
+}
+
+pub fn ingester_client_status_label(err: Option<&(dyn std::error::Error + 'static)>) -> String {
     let Some(err) = err else {
         return "OK".to_string();
     };
     if is_context_canceled(err) {
         return "Canceled".to_string();
+    }
+    if mimir_common::errors::error_has_context_error(
+        err,
+        mimir_common::errors::ContextError::DeadlineExceeded,
+    ) {
+        return "DeadlineExceeded".to_string();
     }
     if let Some(status) = crate::errors::tonic_status_in_chain(err) {
         if let Some(http_code) = crate::errors::status_http_code(status) {

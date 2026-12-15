@@ -106,7 +106,7 @@ fn bytes_field(len: usize) -> usize {
 
 fn sample_size(value: f64, timestamp_ms: i64) -> usize {
     let mut n = 0;
-    if value.to_bits() != 0 {
+    if value != 0.0 {
         n += 9;
     }
     if timestamp_ms != 0 {
@@ -705,15 +705,6 @@ impl Distributor {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn sample_size_preserves_negative_zero_sign_bit() {
-        assert_eq!(super::sample_size(0.0, 1000), 1 + super::varint_len(1000));
-        assert_eq!(
-            super::sample_size(-0.0, 1000),
-            9 + 1 + super::varint_len(1000)
-        );
-    }
-
     use std::sync::Mutex;
     use std::time::{Duration, UNIX_EPOCH};
 

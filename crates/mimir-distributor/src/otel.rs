@@ -2436,20 +2436,20 @@ fn build_metric_name(
             // Match upstream otlptranslator MetricNamer.buildMetricName: trims happen top-to-bottom
             // while suffix appends are deferred (LIFO: main_unit, per_unit, _total, _ratio).
             let append_ratio = if unit == "1" && kind == MetricKind::Gauge {
-                result = trim_suffix_and_delimiter(&result, "ratio");
+                result = trim_suffix_and_delimiter(&result, "ratio")?;
                 true
             } else {
                 false
             };
             let append_total = if kind == MetricKind::MonotonicCounter {
-                result = trim_suffix_and_delimiter(&result, "total");
+                result = trim_suffix_and_delimiter(&result, "total")?;
                 true
             } else {
                 false
             };
             let (main_unit, per_unit) = build_unit_suffixes(unit);
             let append_per_unit = if !per_unit.is_empty() {
-                result = trim_suffix_and_delimiter(&result, &per_unit);
+                result = trim_suffix_and_delimiter(&result, &per_unit)?;
                 true
             } else {
                 false
@@ -2543,12 +2543,19 @@ fn build_metric_name(
     Ok(normalized)
 }
 
-fn trim_suffix_and_delimiter(name: &str, suffix: &str) -> String {
-    if name.ends_with(suffix) && name.len() > suffix.len() + 1 {
-        name[..name.len() - suffix.len() - 1].to_string()
-    } else {
-        name.to_string()
+fn trim_suffix_and_delimiter(name: &str, suffix: &str) -> Result<String, String> {
+    if let Some(prefix) = name.strip_suffix(suffix) {
+        if prefix.len() > 1 {
+            let cut = prefix.len() - 1;
+            if !prefix.is_char_boundary(cut) {
+                return Err(format!(
+                    "trimming suffix {suffix:?} from metric {name:?} produced invalid UTF-8"
+                ));
+            }
+            return Ok(prefix[..cut].to_string());
+        }
     }
+    Ok(name.to_string())
 }
 
 fn is_valid_metric_char(c: char) -> bool {
@@ -3783,7 +3790,10 @@ where
             name_validation_scheme_override: scheme_override,
             ..OtlpPushRequest::default()
         };
-        let push_result = push(&mut push_req);
+        let push_result = crate::distributor::with_push_uncompressed_body_size(
+            push_req.uncompressed_body_size,
+            || push(&mut push_req),
+        );
         if let Err(err) = push_result {
             if mimir_common::errors::error_has_context_error(
                 err.as_ref(),
@@ -4035,7 +4045,10 @@ where
             uncompressed_body_size: decoded_len,
             ..OtlpPushRequest::default()
         };
-        match push(&mut push_req) {
+        match crate::distributor::with_push_uncompressed_body_size(
+            push_req.uncompressed_body_size,
+            || push(&mut push_req),
+        ) {
             Ok(()) => {
                 let mut response = Response::builder()
                     .status(204)

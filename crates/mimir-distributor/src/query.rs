@@ -195,7 +195,7 @@ impl fmt::Display for QueryError {
     }
 }
 
-pub(crate) fn grpc_code_name(code: tonic::Code) -> &'static str {
+pub fn grpc_code_name(code: tonic::Code) -> &'static str {
     match code {
         tonic::Code::Ok => "OK",
         tonic::Code::Cancelled => "Canceled",
@@ -1047,6 +1047,396 @@ pub trait IngesterClientPool: Send + Sync {
         &'a self,
         instance: &'a InstanceDesc,
     ) -> BoxFuture<'a, Result<Arc<dyn IngesterQueryClient>, QueryError>>;
+
+    /// Attaches `cortex_ingester_client_*` metrics to a transport-backed pool.
+    /// Returns `true` when the pool instruments unary and streaming RPCs itself (so `Distributor`
+    /// does not wrap it and double-count observations).
+    fn attach_client_metrics(
+        &self,
+        _metrics: crate::distributor::IngesterClientMetrics,
+    ) -> bool {
+        false
+    }
+}
+
+struct StreamDurationObserver {
+    hist: prometheus::HistogramVec,
+    operation: &'static str,
+    started: std::time::Instant,
+    finished: bool,
+}
+
+impl StreamDurationObserver {
+    fn new(hist: prometheus::HistogramVec, operation: &'static str, started: std::time::Instant) -> Self {
+        Self {
+            hist,
+            operation,
+            started,
+            finished: false,
+        }
+    }
+
+    fn finish(&mut self, err: Option<&(dyn std::error::Error + 'static)>) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let status = crate::distributor::ingester_client_status_label(err);
+        self.hist
+            .with_label_values(&[self.operation, status.as_str()])
+            .observe(self.started.elapsed().as_secs_f64());
+    }
+
+    fn finish_with_label(&mut self, status: &str) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.hist
+            .with_label_values(&[self.operation, status])
+            .observe(self.started.elapsed().as_secs_f64());
+    }
+}
+
+impl Drop for StreamDurationObserver {
+    fn drop(&mut self) {
+        self.finish_with_label("Canceled");
+    }
+}
+
+struct InstrumentedQueryStream {
+    inner: Box<dyn QueryStreamClient>,
+    observer: StreamDurationObserver,
+}
+
+#[tonic::async_trait]
+impl QueryStreamClient for InstrumentedQueryStream {
+    async fn recv(&mut self) -> Result<Option<ingesterpb::QueryStreamResponse>, StreamError> {
+        let res = self.inner.recv().await;
+        match &res {
+            Ok(Some(_)) => {}
+            Ok(None) => self.observer.finish(None),
+            Err(StreamError::Canceled(_)) => self.observer.finish_with_label("Canceled"),
+            Err(err) => self.observer.finish(Some(err)),
+        }
+        res
+    }
+
+    fn close_send(&mut self) {
+        self.inner.close_send();
+    }
+}
+
+struct InstrumentedResponseStream<T> {
+    inner: Box<dyn ResponseStream<T>>,
+    observer: StreamDurationObserver,
+}
+
+impl<T: Send + 'static> ResponseStream<T> for InstrumentedResponseStream<T> {
+    fn recv<'a>(&'a mut self) -> BoxFuture<'a, Result<Option<T>, QueryError>> {
+        Box::pin(async move {
+            let res = self.inner.recv().await;
+            match &res {
+                Ok(Some(_)) => {}
+                Ok(None) => self.observer.finish(None),
+                Err(err) => self.observer.finish(Some(err)),
+            }
+            res
+        })
+    }
+}
+
+struct InstrumentedIngesterQueryClient {
+    inner: Arc<dyn IngesterQueryClient>,
+    request_duration: prometheus::HistogramVec,
+}
+
+impl InstrumentedIngesterQueryClient {
+    fn observe_unary<T>(&self, op: &'static str, started: std::time::Instant, res: &Result<T, QueryError>) {
+        let status = crate::distributor::ingester_client_status_label(
+            res.as_ref().err().map(|e| e as &(dyn std::error::Error + 'static)),
+        );
+        self.request_duration
+            .with_label_values(&[op, status.as_str()])
+            .observe(started.elapsed().as_secs_f64());
+    }
+}
+
+impl IngesterQueryClient for InstrumentedIngesterQueryClient {
+    fn query_stream<'a>(
+        &'a self,
+        ctx: &'a RingContext,
+        user_id: &'a str,
+        req: &'a QueryRequest,
+    ) -> BoxFuture<'a, Result<Box<dyn QueryStreamClient>, QueryError>> {
+        let started = std::time::Instant::now();
+        let hist = self.request_duration.clone();
+        Box::pin(async move {
+            match self.inner.query_stream(ctx, user_id, req).await {
+                Ok(stream) => Ok(Box::new(InstrumentedQueryStream {
+                    inner: stream,
+                    observer: StreamDurationObserver::new(hist, "/cortex.Ingester/QueryStream", started),
+                }) as Box<dyn QueryStreamClient>),
+                Err(err) => {
+                    let status = crate::distributor::ingester_client_status_label(Some(&err));
+                    hist.with_label_values(&["/cortex.Ingester/QueryStream", status.as_str()])
+                        .observe(started.elapsed().as_secs_f64());
+                    Err(err)
+                }
+            }
+        })
+    }
+
+    fn query_exemplars<'a>(
+        &'a self,
+        ctx: &'a RingContext,
+        user_id: &'a str,
+        req: &'a ingesterpb::ExemplarQueryRequest,
+    ) -> BoxFuture<'a, Result<ExemplarQueryResponse, QueryError>> {
+        let started = std::time::Instant::now();
+        Box::pin(async move {
+            let res = self.inner.query_exemplars(ctx, user_id, req).await;
+            self.observe_unary("/cortex.Ingester/QueryExemplars", started, &res);
+            res
+        })
+    }
+
+    fn label_values<'a>(
+        &'a self,
+        ctx: &'a RingContext,
+        user_id: &'a str,
+        req: &'a LabelValuesRequest,
+    ) -> BoxFuture<'a, Result<LabelValuesResponse, QueryError>> {
+        let started = std::time::Instant::now();
+        Box::pin(async move {
+            let res = self.inner.label_values(ctx, user_id, req).await;
+            self.observe_unary("/cortex.Ingester/LabelValues", started, &res);
+            res
+        })
+    }
+
+    fn label_names<'a>(
+        &'a self,
+        ctx: &'a RingContext,
+        user_id: &'a str,
+        req: &'a LabelNamesRequest,
+    ) -> BoxFuture<'a, Result<LabelNamesResponse, QueryError>> {
+        let started = std::time::Instant::now();
+        Box::pin(async move {
+            let res = self.inner.label_names(ctx, user_id, req).await;
+            self.observe_unary("/cortex.Ingester/LabelNames", started, &res);
+            res
+        })
+    }
+
+    fn metrics_for_label_matchers<'a>(
+        &'a self,
+        ctx: &'a RingContext,
+        user_id: &'a str,
+        req: &'a MetricsForLabelMatchersRequest,
+    ) -> BoxFuture<'a, Result<MetricsForLabelMatchersResponse, QueryError>> {
+        let started = std::time::Instant::now();
+        Box::pin(async move {
+            let res = self.inner.metrics_for_label_matchers(ctx, user_id, req).await;
+            self.observe_unary("/cortex.Ingester/MetricsForLabelMatchers", started, &res);
+            res
+        })
+    }
+
+    fn metrics_metadata<'a>(
+        &'a self,
+        ctx: &'a RingContext,
+        user_id: &'a str,
+        req: &'a MetricsMetadataRequest,
+    ) -> BoxFuture<'a, Result<MetricsMetadataResponse, QueryError>> {
+        let started = std::time::Instant::now();
+        Box::pin(async move {
+            let res = self.inner.metrics_metadata(ctx, user_id, req).await;
+            self.observe_unary("/cortex.Ingester/MetricsMetadata", started, &res);
+            res
+        })
+    }
+
+    fn label_names_and_values<'a>(
+        &'a self,
+        ctx: &'a RingContext,
+        user_id: &'a str,
+        req: &'a LabelNamesAndValuesRequest,
+    ) -> BoxFuture<'a, Result<Box<dyn ResponseStream<LabelNamesAndValuesResponse>>, QueryError>> {
+        let started = std::time::Instant::now();
+        let hist = self.request_duration.clone();
+        Box::pin(async move {
+            match self.inner.label_names_and_values(ctx, user_id, req).await {
+                Ok(stream) => Ok(Box::new(InstrumentedResponseStream {
+                    inner: stream,
+                    observer: StreamDurationObserver::new(hist, "/cortex.Ingester/LabelNamesAndValues", started),
+                }) as Box<dyn ResponseStream<_>>),
+                Err(err) => {
+                    let status = crate::distributor::ingester_client_status_label(Some(&err));
+                    hist.with_label_values(&["/cortex.Ingester/LabelNamesAndValues", status.as_str()])
+                        .observe(started.elapsed().as_secs_f64());
+                    Err(err)
+                }
+            }
+        })
+    }
+
+    fn label_values_cardinality<'a>(
+        &'a self,
+        ctx: &'a RingContext,
+        user_id: &'a str,
+        req: &'a LabelValuesCardinalityRequest,
+    ) -> BoxFuture<'a, Result<Box<dyn ResponseStream<LabelValuesCardinalityResponse>>, QueryError>> {
+        let started = std::time::Instant::now();
+        let hist = self.request_duration.clone();
+        Box::pin(async move {
+            match self.inner.label_values_cardinality(ctx, user_id, req).await {
+                Ok(stream) => Ok(Box::new(InstrumentedResponseStream {
+                    inner: stream,
+                    observer: StreamDurationObserver::new(hist, "/cortex.Ingester/LabelValuesCardinality", started),
+                }) as Box<dyn ResponseStream<_>>),
+                Err(err) => {
+                    let status = crate::distributor::ingester_client_status_label(Some(&err));
+                    hist.with_label_values(&["/cortex.Ingester/LabelValuesCardinality", status.as_str()])
+                        .observe(started.elapsed().as_secs_f64());
+                    Err(err)
+                }
+            }
+        })
+    }
+
+    fn active_series<'a>(
+        &'a self,
+        ctx: &'a RingContext,
+        user_id: &'a str,
+        req: &'a ActiveSeriesRequest,
+    ) -> BoxFuture<'a, Result<Box<dyn ResponseStream<ActiveSeriesResponse>>, QueryError>> {
+        let started = std::time::Instant::now();
+        let hist = self.request_duration.clone();
+        Box::pin(async move {
+            match self.inner.active_series(ctx, user_id, req).await {
+                Ok(stream) => Ok(Box::new(InstrumentedResponseStream {
+                    inner: stream,
+                    observer: StreamDurationObserver::new(hist, "/cortex.Ingester/ActiveSeries", started),
+                }) as Box<dyn ResponseStream<_>>),
+                Err(err) => {
+                    let status = crate::distributor::ingester_client_status_label(Some(&err));
+                    hist.with_label_values(&["/cortex.Ingester/ActiveSeries", status.as_str()])
+                        .observe(started.elapsed().as_secs_f64());
+                    Err(err)
+                }
+            }
+        })
+    }
+
+    fn search_label_names<'a>(
+        &'a self,
+        ctx: &'a RingContext,
+        user_id: &'a str,
+        req: &'a ingesterpb::SearchLabelNamesRequest,
+    ) -> BoxFuture<'a, Result<Box<dyn ResponseStream<ingesterpb::SearchResultBatch>>, QueryError>> {
+        let started = std::time::Instant::now();
+        let hist = self.request_duration.clone();
+        Box::pin(async move {
+            match self.inner.search_label_names(ctx, user_id, req).await {
+                Ok(stream) => Ok(Box::new(InstrumentedResponseStream {
+                    inner: stream,
+                    observer: StreamDurationObserver::new(hist, "/cortex.Ingester/SearchLabelNames", started),
+                }) as Box<dyn ResponseStream<_>>),
+                Err(err) => {
+                    let status = crate::distributor::ingester_client_status_label(Some(&err));
+                    hist.with_label_values(&["/cortex.Ingester/SearchLabelNames", status.as_str()])
+                        .observe(started.elapsed().as_secs_f64());
+                    Err(err)
+                }
+            }
+        })
+    }
+
+    fn search_label_values<'a>(
+        &'a self,
+        ctx: &'a RingContext,
+        user_id: &'a str,
+        req: &'a ingesterpb::SearchLabelValuesRequest,
+    ) -> BoxFuture<'a, Result<Box<dyn ResponseStream<ingesterpb::SearchResultBatch>>, QueryError>> {
+        let started = std::time::Instant::now();
+        let hist = self.request_duration.clone();
+        Box::pin(async move {
+            match self.inner.search_label_values(ctx, user_id, req).await {
+                Ok(stream) => Ok(Box::new(InstrumentedResponseStream {
+                    inner: stream,
+                    observer: StreamDurationObserver::new(hist, "/cortex.Ingester/SearchLabelValues", started),
+                }) as Box<dyn ResponseStream<_>>),
+                Err(err) => {
+                    let status = crate::distributor::ingester_client_status_label(Some(&err));
+                    hist.with_label_values(&["/cortex.Ingester/SearchLabelValues", status.as_str()])
+                        .observe(started.elapsed().as_secs_f64());
+                    Err(err)
+                }
+            }
+        })
+    }
+
+    fn user_stats<'a>(
+        &'a self,
+        ctx: &'a RingContext,
+        user_id: &'a str,
+        req: &'a UserStatsRequest,
+    ) -> BoxFuture<'a, Result<UserStatsResponse, QueryError>> {
+        let started = std::time::Instant::now();
+        Box::pin(async move {
+            let res = self.inner.user_stats(ctx, user_id, req).await;
+            self.observe_unary("/cortex.Ingester/UserStats", started, &res);
+            res
+        })
+    }
+
+    fn all_user_stats<'a>(
+        &'a self,
+        ctx: &'a RingContext,
+        user_id: &'a str,
+        req: &'a UserStatsRequest,
+    ) -> BoxFuture<'a, Result<UsersStatsResponse, QueryError>> {
+        let started = std::time::Instant::now();
+        Box::pin(async move {
+            let res = self.inner.all_user_stats(ctx, user_id, req).await;
+            self.observe_unary("/cortex.Ingester/AllUserStats", started, &res);
+            res
+        })
+    }
+}
+
+pub(crate) struct InstrumentedQueryClientPool {
+    inner: Arc<dyn IngesterClientPool>,
+    request_duration: prometheus::HistogramVec,
+}
+
+impl InstrumentedQueryClientPool {
+    pub(crate) fn new(
+        inner: Arc<dyn IngesterClientPool>,
+        request_duration: prometheus::HistogramVec,
+    ) -> Self {
+        Self {
+            inner,
+            request_duration,
+        }
+    }
+}
+
+impl IngesterClientPool for InstrumentedQueryClientPool {
+    fn get_client_for_instance<'a>(
+        &'a self,
+        instance: &'a InstanceDesc,
+    ) -> BoxFuture<'a, Result<Arc<dyn IngesterQueryClient>, QueryError>> {
+        let hist = self.request_duration.clone();
+        Box::pin(async move {
+            let client = self.inner.get_client_for_instance(instance).await?;
+            Ok(Arc::new(InstrumentedIngesterQueryClient {
+                inner: client,
+                request_duration: hist,
+            }) as Arc<dyn IngesterQueryClient>)
+        })
+    }
 }
 
 pub struct FnClientPool<F> {

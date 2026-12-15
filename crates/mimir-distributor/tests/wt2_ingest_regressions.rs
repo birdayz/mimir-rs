@@ -1,25 +1,96 @@
-//! Regression tests for PR #96 (WT2 OTLP, InfluxDB, -0.0, Distributor Metrics, QueryError).
+//! Regression tests for OTLP translation/errors, InfluxDB source & received bytes,
+//! negative-zero admission & Kafka record encoding, distributor/ingester-client metrics,
+//! chunked remote-write compression ratio, and QueryError formatting.
+//!
+//! Ported from:
+//! - github.com/grafana/mimir/pkg/distributor/otel.go
+//! - github.com/grafana/mimir/pkg/distributor/otel_test.go
+//! - github.com/grafana/mimir/pkg/distributor/influx.go
+//! - github.com/grafana/mimir/pkg/distributor/influx_test.go
+//! - github.com/grafana/mimir/pkg/distributor/distributor.go
+//! - github.com/grafana/mimir/pkg/distributor/push.go
+//! - github.com/grafana/mimir/pkg/ingester/client/client.go
+//! - github.com/grafana/mimir/pkg/ingester/client/metrics.go
+//! - github.com/grafana/mimir/pkg/mimirpb/mimir.pb.go
+//! - vendor/github.com/prometheus/otlptranslator/metric_namer.go
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use mimir_distributor::distributor_test_support::{make_write_request, prepare, PrepConfig};
+use mimir_distributor::distributor::{PartitionWriteRequestOwned, PartitionWriter};
+use mimir_distributor::partition_writer::KafkaPartitionWriter;
+use mimir_distributor::distributor_test_support::{
+    make_write_request, prepare, prepare_default_limits, prepare_with_partition, PrepConfig,
+};
 use mimir_distributor::http_server::{router, HttpPushHandler};
 use mimir_distributor::otel::{
     self, influx_handler, otlp_handler, InfluxHandlerConfig, NameValidationScheme,
     OtlpHandlerConfig, OtlpLimits, OtlpPushRequest, RetryConfig, TranslationStrategy,
 };
-use mimir_distributor::query::QueryError;
+use mimir_distributor::query::{QueryContext, QueryError};
 use mimir_proto::cortexpb;
+use mimir_proto::zerocopy::from_write_request_to_rw2;
+use mimir_ring::ring::replication_set_tracker::BoxDynError;
+use mimir_storage::ingest::{
+    KafkaProducer, KafkaProducerClient, ProducerError, RecordSerializer, RecordVersion, Writer,
+    WriterOptions, WriterRecord,
+};
 use prometheus::{Encoder, Registry, TextEncoder};
 use prost::Message as _;
 use tower::ServiceExt;
+
+const FIXED_NOW_MS: i64 = 1_700_000_000_000;
+const FIXED_NOW_NS: u64 = 1_700_000_000_000_000_000;
 
 fn render_metrics(reg: &Registry) -> String {
     let mut buf = Vec::new();
     TextEncoder::new().encode(&reg.gather(), &mut buf).unwrap();
     String::from_utf8(buf).unwrap()
+}
+
+fn counter_value(reg: &Registry, name: &str, labels: &[(&str, &str)]) -> Option<f64> {
+    for fam in reg.gather() {
+        if fam.get_name() != name {
+            continue;
+        }
+        for m in fam.get_metric() {
+            let matched = labels.iter().all(|(k, v)| {
+                m.get_label()
+                    .iter()
+                    .any(|lp| lp.get_name() == *k && lp.get_value() == *v)
+            });
+            if matched && m.has_counter() {
+                return Some(m.get_counter().get_value());
+            }
+        }
+    }
+    None
+}
+
+fn histogram_count_and_sum(
+    reg: &Registry,
+    name: &str,
+    labels: &[(&str, &str)],
+) -> Option<(u64, f64)> {
+    for fam in reg.gather() {
+        if fam.get_name() != name {
+            continue;
+        }
+        for m in fam.get_metric() {
+            let matched = labels.iter().all(|(k, v)| {
+                m.get_label()
+                    .iter()
+                    .any(|lp| lp.get_name() == *k && lp.get_value() == *v)
+            });
+            if matched && m.has_histogram() {
+                let h = m.get_histogram();
+                return Some((h.get_sample_count(), h.get_sample_sum()));
+            }
+        }
+    }
+    None
 }
 
 fn make_otlp_number_metric(
@@ -37,7 +108,7 @@ fn make_otlp_number_metric(
                     value: Some(otel::otlp::AnyValueValue::StringValue("ex_v".to_string())),
                 }),
             }],
-            time_unix_nano: 1_797_333_636_000_000_000,
+            time_unix_nano: FIXED_NOW_NS,
             span_id: vec![0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18],
             trace_id: vec![
                 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
@@ -60,8 +131,8 @@ fn make_otlp_number_metric(
         .unwrap_or_default();
     let dp = otel::otlp::NumberDataPoint {
         attributes,
-        start_time_unix_nano: 1_797_333_573_000_000_000,
-        time_unix_nano: 1_797_333_636_000_000_000,
+        start_time_unix_nano: FIXED_NOW_NS - 60_000_000_000,
+        time_unix_nano: FIXED_NOW_NS,
         exemplars,
         flags: 0,
         value: Some(otel::otlp::NumberValue::AsDouble(42.5)),
@@ -100,33 +171,49 @@ fn wrap_metrics(metrics: Vec<otel::otlp::Metric>) -> otel::otlp::MetricsData {
     }
 }
 
+/// F6 + F43: Verifies LIFO suffix defer order, idempotence on already-canonical names,
+/// valid UTF-8 with ASCII delimiter, and non-panicking HTTP 400 when Go 1-byte delimiter
+/// trimming would slice inside a multi-byte UTF-8 character at every trim site.
 #[test]
-fn otlp_no_utf8_escaping_with_suffixes_preserves_go_defer_order() {
+fn otlp_no_utf8_escaping_with_suffixes_preserves_go_defer_order_and_utf8_safety() {
     let md = wrap_metrics(vec![
         make_otlp_number_metric("wt2.otlp.sum.cum.mono.utf8pb", "By", true, false, None),
         make_otlp_number_metric("net.io.rate", "By/s", true, false, None),
+        make_otlp_number_metric(
+            "disk.io.rate_bytes_per_second_total",
+            "By/s",
+            true,
+            false,
+            None,
+        ),
         make_otlp_number_metric("cpu.util", "1", false, false, None),
         make_otlp_number_metric("mem.used", "By", false, false, None),
+        make_otlp_number_metric("xé_per_second_total", "By/s", true, false, None),
+        make_otlp_number_metric("xé_total", "", true, false, None),
+        make_otlp_number_metric("xé_ratio", "1", false, false, None),
     ]);
     let captured: Arc<Mutex<Option<cortexpb::WriteRequest>>> = Arc::new(Mutex::new(None));
     let cap_clone = Arc::clone(&captured);
-    let handler = otlp_handler(
-        OtlpHandlerConfig {
-            tenant_id: "tenant-utf8".to_string(),
-            limits: OtlpLimits {
-                suffixes_enabled: true,
-                name_validation_scheme: NameValidationScheme::Utf8,
-                translation_strategy: TranslationStrategy::NoUTF8EscapingWithSuffixes,
-                ..OtlpLimits::default()
+    let make_handler = |cap: Arc<Mutex<Option<cortexpb::WriteRequest>>>| {
+        otlp_handler(
+            OtlpHandlerConfig {
+                tenant_id: "tenant-utf8".to_string(),
+                limits: OtlpLimits {
+                    suffixes_enabled: true,
+                    name_validation_scheme: NameValidationScheme::Utf8,
+                    translation_strategy: TranslationStrategy::NoUTF8EscapingWithSuffixes,
+                    ..OtlpLimits::default()
+                },
+                ..OtlpHandlerConfig::default()
             },
-            ..OtlpHandlerConfig::default()
-        },
-        move |req: &mut OtlpPushRequest| {
-            *cap_clone.lock().unwrap() = Some(req.write_request());
-            Ok(())
-        },
-    );
-    let resp = handler(
+            move |req: &mut OtlpPushRequest| {
+                *cap.lock().unwrap() = Some(req.write_request());
+                Ok(())
+            },
+        )
+    };
+
+    let resp = make_handler(cap_clone)(
         http::Request::builder()
             .method("POST")
             .uri("/otlp/v1/metrics")
@@ -146,29 +233,47 @@ fn otlp_no_utf8_escaping_with_suffixes_preserves_go_defer_order() {
                 .and_then(|l| l.value_str().ok().map(str::to_owned))
         })
         .collect();
-    assert_eq!(
-        names,
-        vec![
-            "wt2.otlp.sum.cum.mono.utf8pb_bytes_total",
-            "net.io.rate_bytes_per_second_total",
-            "cpu.util_ratio",
-            "mem.used_bytes",
-        ]
-    );
+    let expected = vec![
+        "wt2.otlp.sum.cum.mono.utf8pb_bytes_total",
+        "net.io.rate_bytes_per_second_total",
+        "disk.io.rate_bytes_per_second_total",
+        "cpu.util_ratio",
+        "mem.used_bytes",
+        "xé_bytes_per_second_total",
+        "xé_total",
+        "xé_ratio",
+    ];
+    assert_eq!(names, expected);
     let meta_names: Vec<&str> = wr
         .metadata
         .iter()
         .map(|m| m.metric_family_name.as_str())
         .collect();
-    assert_eq!(
-        meta_names,
-        vec![
-            "wt2.otlp.sum.cum.mono.utf8pb_bytes_total",
-            "net.io.rate_bytes_per_second_total",
-            "cpu.util_ratio",
-            "mem.used_bytes",
-        ]
-    );
+    assert_eq!(meta_names, expected);
+
+    for (bad_name, unit, is_counter) in [
+        ("xéper_second_total", "By/s", true),
+        ("xétotal", "", true),
+        ("xératio", "1", false),
+    ] {
+        let cap = Arc::new(Mutex::new(None));
+        let bad_md = wrap_metrics(vec![make_otlp_number_metric(
+            bad_name, unit, is_counter, false, None,
+        )]);
+        let bad_resp = make_handler(cap)(
+            http::Request::builder()
+                .method("POST")
+                .uri("/otlp/v1/metrics")
+                .header("content-type", otel::PB_CONTENT_TYPE)
+                .body(bad_md.encode_to_vec())
+                .unwrap(),
+        );
+        assert_eq!(
+            bad_resp.status(),
+            400,
+            "invalid UTF-8 trim boundary for {bad_name} ({unit}) must return 400 without panicking"
+        );
+    }
 }
 
 #[test]
@@ -209,9 +314,10 @@ fn otlp_gauge_strips_exemplars_while_sum_keeps_them() {
         .timeseries
         .iter()
         .find(|ts| {
-            ts.labels
-                .iter()
-                .any(|l| l.name_str() == Ok("__name__") && l.value_str() == Ok("wt2_otlp_gauge_milliseconds"))
+            ts.labels.iter().any(|l| {
+                l.name_str() == Ok("__name__")
+                    && l.value_str() == Ok("wt2_otlp_gauge_milliseconds")
+            })
         })
         .expect("gauge series");
     assert!(
@@ -223,144 +329,204 @@ fn otlp_gauge_strips_exemplars_while_sum_keeps_them() {
         .timeseries
         .iter()
         .find(|ts| {
-            ts.labels
-                .iter()
-                .any(|l| l.name_str() == Ok("__name__") && l.value_str() == Ok("wt2_otlp_sum_bytes_total"))
+            ts.labels.iter().any(|l| {
+                l.name_str() == Ok("__name__") && l.value_str() == Ok("wt2_otlp_sum_bytes_total")
+            })
         })
         .expect("sum series");
     assert_eq!(sum.exemplars.len(), 1, "sum must preserve exemplars");
 }
 
+/// F33 + F34 + F35 + F44: Deterministic clock, BOTH mixed and all-invalid batches in BOTH
+/// protobuf and JSON, exact ingested series verification, and exact 200-char Go %.200s status.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn otlp_label_value_too_long_rewrites_to_otel_400_on_partial_and_full_batches() {
-    let mut prep_cfg = PrepConfig::default();
-    prep_cfg.limits.max_label_value_length = 16;
-    let prepared = prepare(prep_cfg);
-    let dist = Arc::new(prepared[0].distributor.clone());
+    let long_val = "v".repeat(240);
+    let expected_val_trunc = "v".repeat(200);
+    let full_series = format!("wt2_bad{{tag=\"{long_val}\"}}");
+    let expected_series_trunc: String = full_series.chars().take(200).collect();
+    let expected_msg = format!(
+        "received a metric whose attribute value length of 240 exceeds the limit of 16, attribute: 'tag', value: '{expected_val_trunc}' (truncated) metric: '{expected_series_trunc}'. See: https://grafana.com/docs/grafana-cloud/send-data/otlp/otlp-format-considerations/#metrics-ingestion-limits"
+    );
+
     let rt = tokio::runtime::Handle::current();
 
-    // Partial batch: 1 valid + 1 too-long attribute value -> Go returns HTTP 400 (not 200 partial_success).
-    let partial_md = wrap_metrics(vec![
-        make_otlp_number_metric("wt2_ok", "", false, false, Some("ok")),
-        make_otlp_number_metric(
-            "wt2_bad",
-            "",
-            false,
-            false,
-            Some("this_value_is_definitely_longer_than_sixteen_chars"),
-        ),
-    ]);
-    for content_type in [otel::PB_CONTENT_TYPE, otel::JSON_CONTENT_TYPE] {
-        let d = Arc::clone(&dist);
-        let h = rt.clone();
-        let handler = otlp_handler(
-            OtlpHandlerConfig {
-                tenant_id: "tenant-otlp-partial".to_string(),
-                ..OtlpHandlerConfig::default()
-            },
-            move |req: &mut OtlpPushRequest| {
-                let wr = req.write_request();
-                tokio::task::block_in_place(|| {
-                    h.block_on(d.push_request("tenant-otlp-partial", wr))
-                })
-                .map(|_| ())
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
-            },
-        );
-        let body = if content_type == otel::JSON_CONTENT_TYPE {
-            serde_json::json!({
-                "resourceMetrics": [{
-                    "scopeMetrics": [{
-                        "metrics": [
-                            {
-                                "name": "wt2_ok",
-                                "gauge": {
-                                    "dataPoints": [{
-                                        "timeUnixNano": "1797333636000000000",
-                                        "asDouble": 1.0,
-                                        "attributes": [{"key": "tag", "value": {"stringValue": "ok"}}]
-                                    }]
-                                }
-                            },
-                            {
-                                "name": "wt2_bad",
-                                "gauge": {
-                                    "dataPoints": [{
-                                        "timeUnixNano": "1797333636000000000",
-                                        "asDouble": 2.0,
-                                        "attributes": [{"key": "tag", "value": {"stringValue": "this_value_is_definitely_longer_than_sixteen_chars"}}]
-                                    }]
-                                }
-                            }
-                        ]
+    for is_mixed in [true, false] {
+        for content_type in [otel::PB_CONTENT_TYPE, otel::JSON_CONTENT_TYPE] {
+            let mut prep_cfg = PrepConfig::default();
+            prep_cfg.limits.max_label_value_length = 16;
+            let mut prepared = prepare(prep_cfg).remove(0);
+            prepared.distributor.now =
+                Arc::new(|| UNIX_EPOCH + Duration::from_millis(FIXED_NOW_MS as u64));
+            let dist = Arc::new(prepared.distributor);
+            let ingester = Arc::clone(&prepared.ingesters[0]);
+
+            let d = Arc::clone(&dist);
+            let h = rt.clone();
+            let handler = otlp_handler(
+                OtlpHandlerConfig {
+                    tenant_id: "tenant-otlp-val".to_string(),
+                    ..OtlpHandlerConfig::default()
+                },
+                move |req: &mut OtlpPushRequest| {
+                    let wr = req.write_request();
+                    tokio::task::block_in_place(|| h.block_on(d.push_request("tenant-otlp-val", wr)))
+                        .map(|_| ())
+                        .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+                },
+            );
+
+            let body = if content_type == otel::JSON_CONTENT_TYPE {
+                let mut metrics_json = Vec::new();
+                if is_mixed {
+                    metrics_json.push(serde_json::json!({
+                        "name": "wt2_ok",
+                        "gauge": {
+                            "dataPoints": [{
+                                "timeUnixNano": FIXED_NOW_NS.to_string(),
+                                "asDouble": 1.0,
+                                "attributes": [{"key": "tag", "value": {"stringValue": "ok"}}]
+                            }]
+                        }
+                    }));
+                }
+                metrics_json.push(serde_json::json!({
+                    "name": "wt2_bad",
+                    "gauge": {
+                        "dataPoints": [{
+                            "timeUnixNano": FIXED_NOW_NS.to_string(),
+                            "asDouble": 2.0,
+                            "attributes": [{"key": "tag", "value": {"stringValue": long_val}}]
+                        }]
+                    }
+                }));
+                serde_json::json!({
+                    "resourceMetrics": [{
+                        "scopeMetrics": [{ "metrics": metrics_json }]
                     }]
-                }]
-            })
-            .to_string()
-            .into_bytes()
-        } else {
-            partial_md.encode_to_vec()
-        };
-        let resp = handler(
-            http::Request::builder()
-                .method("POST")
-                .uri("/otlp/v1/metrics")
-                .header("content-type", content_type)
-                .body(body)
-                .unwrap(),
-        );
-        assert_eq!(resp.status(), 400, "partial label-value-too-long must be HTTP 400 for {content_type}");
-        if content_type == otel::JSON_CONTENT_TYPE {
-            let v: serde_json::Value = serde_json::from_slice(resp.body()).unwrap();
-            assert_eq!(v["code"], 3);
-            let msg = v["message"].as_str().unwrap();
-            assert!(
-                msg.starts_with("received a metric whose attribute value length of 50 exceeds the limit of 16, attribute: 'tag'"),
-                "unexpected JSON error message: {msg}"
+                })
+                .to_string()
+                .into_bytes()
+            } else {
+                let mut metrics = Vec::new();
+                if is_mixed {
+                    metrics.push(make_otlp_number_metric(
+                        "wt2_ok",
+                        "",
+                        false,
+                        false,
+                        Some("ok"),
+                    ));
+                }
+                metrics.push(make_otlp_number_metric(
+                    "wt2_bad",
+                    "",
+                    false,
+                    false,
+                    Some(&long_val),
+                ));
+                wrap_metrics(metrics).encode_to_vec()
+            };
+
+            let resp = handler(
+                http::Request::builder()
+                    .method("POST")
+                    .uri("/otlp/v1/metrics")
+                    .header("content-type", content_type)
+                    .body(body)
+                    .unwrap(),
             );
-            assert!(
-                msg.ends_with("See: https://grafana.com/docs/grafana-cloud/send-data/otlp/otlp-format-considerations/#metrics-ingestion-limits"),
-                "missing Grafana OTLP docs URL: {msg}"
+            assert_eq!(
+                resp.status(),
+                400,
+                "label-value-too-long must be HTTP 400 (mixed={is_mixed}, ct={content_type})"
             );
-        } else {
-            let st = mimir_proto::grpcutilpb::google_rpc::Status::decode(resp.body().as_slice()).unwrap();
-            assert_eq!(st.code, 3);
-            assert!(
-                st.message.starts_with("received a metric whose attribute value length of 50 exceeds the limit of 16, attribute: 'tag'"),
-                "unexpected protobuf error message: {}",
-                st.message
-            );
-            assert!(st.message.contains("metric: '"));
-            assert!(!st.message.contains("err-mimir-label-value-too-long"));
+            if content_type == otel::JSON_CONTENT_TYPE {
+                let v: serde_json::Value = serde_json::from_slice(resp.body()).unwrap();
+                assert_eq!(v["code"], 3);
+                assert_eq!(v["message"].as_str().unwrap(), expected_msg);
+            } else {
+                let st =
+                    mimir_proto::grpcutilpb::google_rpc::Status::decode(resp.body().as_slice())
+                        .unwrap();
+                assert_eq!(st.code, 3);
+                assert_eq!(st.message, expected_msg);
+            }
+
+            let stored = ingester.timeseries.read().unwrap();
+            if is_mixed {
+                assert_eq!(stored.len(), 1, "valid series must be ingested in mixed batch");
+                let ts = stored.values().next().unwrap();
+                assert!(ts
+                    .labels
+                    .iter()
+                    .any(|l| l.name_str() == Ok("__name__") && l.value_str() == Ok("wt2_ok")));
+            } else {
+                assert_eq!(stored.len(), 0, "all-invalid batch must ingest 0 series");
+            }
         }
     }
 }
 
+/// F36 + F45: Covers both-populated, count-only, message-only, Some(empty), and None.
 #[test]
 fn otlp_json_partial_success_matches_go_encoding_json_schema() {
-    let resp = otel::otlp::ExportMetricsServiceResponse {
+    let both = otel::otlp::ExportMetricsServiceResponse {
         partial_success: Some(otel::otlp::ExportMetricsPartialSuccess {
             rejected_data_points: 2,
             error_message: "too old".to_string(),
         }),
     };
-    let (bytes, is_json) = otel::marshal_export_response(Some(otel::JSON_CONTENT_TYPE), &resp);
+    let (bytes, is_json) = otel::marshal_export_response(Some(otel::JSON_CONTENT_TYPE), &both);
     assert!(is_json);
     assert_eq!(
         String::from_utf8(bytes).unwrap(),
         r#"{"partial_success":{"rejected_data_points":2,"error_message":"too old"}}"#
     );
 
-    // Empty partial_success omits zero/empty fields (Go omitempty).
-    let empty_resp = otel::otlp::ExportMetricsServiceResponse {
+    let count_only = otel::otlp::ExportMetricsServiceResponse {
+        partial_success: Some(otel::otlp::ExportMetricsPartialSuccess {
+            rejected_data_points: 3,
+            error_message: String::new(),
+        }),
+    };
+    let (bytes, _) = otel::marshal_export_response(Some(otel::JSON_CONTENT_TYPE), &count_only);
+    assert_eq!(
+        String::from_utf8(bytes).unwrap(),
+        r#"{"partial_success":{"rejected_data_points":3}}"#
+    );
+
+    let message_only = otel::otlp::ExportMetricsServiceResponse {
+        partial_success: Some(otel::otlp::ExportMetricsPartialSuccess {
+            rejected_data_points: 0,
+            error_message: "partial warning".to_string(),
+        }),
+    };
+    let (bytes, _) = otel::marshal_export_response(Some(otel::JSON_CONTENT_TYPE), &message_only);
+    assert_eq!(
+        String::from_utf8(bytes).unwrap(),
+        r#"{"partial_success":{"error_message":"partial warning"}}"#
+    );
+
+    let some_empty = otel::otlp::ExportMetricsServiceResponse {
+        partial_success: Some(otel::otlp::ExportMetricsPartialSuccess {
+            rejected_data_points: 0,
+            error_message: String::new(),
+        }),
+    };
+    let (bytes, _) = otel::marshal_export_response(Some(otel::JSON_CONTENT_TYPE), &some_empty);
+    assert_eq!(String::from_utf8(bytes).unwrap(), r#"{"partial_success":{}}"#);
+
+    let none_resp = otel::otlp::ExportMetricsServiceResponse {
         partial_success: None,
     };
-    let (empty_bytes, _) = otel::marshal_export_response(Some(otel::JSON_CONTENT_TYPE), &empty_resp);
+    let (empty_bytes, _) = otel::marshal_export_response(Some(otel::JSON_CONTENT_TYPE), &none_resp);
     assert_eq!(String::from_utf8(empty_bytes).unwrap(), "{}");
 }
 
+/// F46: Verifies WriteRequest.source = API on BOTH valid AND malformed Influx line protocol.
 #[test]
-fn influx_line_protocol_sets_write_request_source_to_api() {
+fn influx_line_protocol_sets_write_request_source_to_api_on_valid_and_malformed_input() {
     let captured: Arc<Mutex<Option<cortexpb::WriteRequest>>> = Arc::new(Mutex::new(None));
     let cap_clone = Arc::clone(&captured);
     let handler = influx_handler(
@@ -374,98 +540,496 @@ fn influx_line_protocol_sets_write_request_source_to_api() {
             Ok(())
         },
     );
+
     let resp = handler(
         http::Request::builder()
             .method("POST")
             .uri("/api/v1/push/influx/write?precision=s")
-            .body(b"cpu,host=a value=1.5 1700000000
-".to_vec())
+            .body(b"cpu,host=a value=1.5 1700000000\n".to_vec())
             .unwrap(),
     );
     assert_eq!(resp.status(), 204);
     let wr = captured.lock().unwrap().take().expect("captured influx push");
+    assert_eq!(wr.source, cortexpb::write_request::SourceEnum::Api as i32);
+
+    let bad_resp = handler(
+        http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/push/influx/write?precision=s")
+            .body(b"not_valid_influx_line_without_fields\n".to_vec())
+            .unwrap(),
+    );
+    assert_eq!(bad_resp.status(), 400);
+    let bad_wr = captured
+        .lock()
+        .unwrap()
+        .take()
+        .expect("captured malformed influx callback");
     assert_eq!(
-        wr.source,
+        bad_wr.source,
         cortexpb::write_request::SourceEnum::Api as i32,
-        "Influx push must set WriteRequest.source = API (0), got {}",
-        wr.source
+        "malformed Influx push callback must also set WriteRequest.source = API (0)"
     );
 }
 
+/// F1 + F26 + F27 + F31/F32 (borrowed): Hand-encoded fixed64 -0.0 must use Go numeric-zero
+/// admission sizing on BOTH borrowed and owned paths at the exact Go inflight byte limit,
+/// emitted Kafka record bytes (v0/v1/v2) match the pinned serializer, and chunked borrowed
+/// push skips compression_ratio.
 #[tokio::test]
-async fn distributor_metrics_no_empty_user_discarded_and_emits_operational_metrics() {
-    let prepared = prepare(PrepConfig::default());
-    let reg = &prepared[0].registry;
+async fn negative_zero_admission_matches_go_limit_on_borrowed_and_owned_paths_and_kafka_records() {
+    struct CapturingBroker(Arc<Mutex<Vec<WriterRecord>>>);
+    impl KafkaProducerClient for CapturingBroker {
+        fn produce(
+            &self,
+            mut record: WriterRecord,
+            on_done: Box<dyn FnOnce(WriterRecord, Result<i64, ProducerError>) + Send>,
+        ) {
+            record.offset = 1;
+            self.0.lock().unwrap().push(record.clone());
+            on_done(record, Ok(1));
+        }
+        fn buffered_produce_bytes(&self) -> i64 {
+            0
+        }
+        fn buffered_produce_records(&self) -> i64 {
+            0
+        }
+        fn close(&self) {}
+    }
 
-    // Before any pushes: zero bogus user="" cortex_discarded_* series.
+    struct OwnedOnlyWriter(KafkaPartitionWriter);
+    impl PartitionWriter for OwnedOnlyWriter {
+        fn write_partitions<'a>(
+            &'a self,
+            topic: &'a str,
+            tenant_id: &'a str,
+            requests: Vec<PartitionWriteRequestOwned>,
+            timeout: Option<Duration>,
+        ) -> futures::future::BoxFuture<'a, Result<(), BoxDynError>> {
+            self.0.write_partitions(topic, tenant_id, requests, timeout)
+        }
+    }
+
+    let mut sample_bytes = Vec::new();
+    sample_bytes.push(0x09);
+    sample_bytes.extend_from_slice(&(-0.0f64).to_bits().to_le_bytes());
+    prost::encoding::int64::encode(2, &FIXED_NOW_MS, &mut sample_bytes);
+
+    let mut ts_bytes = Vec::new();
+    let name_lp = cortexpb::LabelPair::from_static("__name__", "neg_zero_metric");
+    prost::encoding::message::encode(1, &name_lp, &mut ts_bytes);
+    prost::encoding::bytes::encode(2, &sample_bytes, &mut ts_bytes);
+
+    let mut neg_zero_raw = Vec::new();
+    prost::encoding::bytes::encode(1, &ts_bytes, &mut neg_zero_raw);
+
+    let pos_zero_wr = cortexpb::WriteRequest {
+        timeseries: vec![cortexpb::TimeSeries {
+            labels: vec![name_lp.clone()],
+            samples: vec![cortexpb::Sample {
+                value: 0.0,
+                timestamp_ms: FIXED_NOW_MS,
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let neg_zero_wr = cortexpb::WriteRequest::decode(neg_zero_raw.as_slice()).unwrap();
+    assert_eq!(
+        neg_zero_wr.timeseries[0].samples[0].value.to_bits(),
+        (-0.0f64).to_bits()
+    );
+    let exact_go_limit = pos_zero_wr.encoded_len() as i64;
+    assert_eq!(neg_zero_raw.len() as i64, exact_go_limit + 9);
+
+    let compressed = snap::raw::Encoder::new()
+        .compress_vec(&neg_zero_raw)
+        .unwrap();
+
+    for use_borrowed in [true, false] {
+        for (limit, expect_ok) in [(exact_go_limit, true), (exact_go_limit - 1, false)] {
+            let prep_cfg = PrepConfig {
+                limits: prepare_default_limits(),
+                configure: Some(Box::new(move |cfg| {
+                    cfg.default_limits.max_inflight_push_requests_bytes = limit;
+                })),
+                ..Default::default()
+            };
+            let mut prepared = prepare_with_partition(prep_cfg, 4, 1, true).remove(0);
+            prepared.distributor.cfg.ingest_storage_send_to_ingesters = false;
+            prepared.distributor.now =
+                Arc::new(|| UNIX_EPOCH + Duration::from_millis(FIXED_NOW_MS as u64));
+            let records = Arc::new(Mutex::new(Vec::new()));
+            let producer =
+                KafkaProducer::new(Arc::new(CapturingBroker(Arc::clone(&records))), 0, None);
+            let kafka_cfg = mimir_config::KafkaConfig {
+                address: mimir_config::StringSliceCSV(vec!["127.0.0.1:9".into()]),
+                topic: "ingest".into(),
+                ..Default::default()
+            };
+            let writer = Writer::new(kafka_cfg, None, WriterOptions::default())
+                .unwrap()
+                .with_producer(producer);
+            let kafka = KafkaPartitionWriter::new(Arc::new(writer));
+            prepared.distributor.partition_writer = Some(if use_borrowed {
+                Arc::new(kafka)
+            } else {
+                Arc::new(OwnedOnlyWriter(kafka))
+            });
+            assert_eq!(
+                prepared.distributor.can_use_borrowed_kafka_fast_path(),
+                use_borrowed
+            );
+
+            let handler = HttpPushHandler {
+                distributor: Arc::new(prepared.distributor.clone()),
+                metrics: Arc::new(prepared.distributor.push_metrics.clone()),
+                retry: mimir_distributor::push::RetryConfig::default(),
+                max_request_size: 1024 * 1024,
+                allow_skip_label_name_validation: false,
+                allow_skip_label_count_validation: false,
+            };
+            // Send without Content-Length on the admitted borrowed case to also verify chunked
+            // borrowed transfer omits compression_ratio (F31/F32).
+            let mut req_builder = Request::builder()
+                .method("POST")
+                .uri("/api/v1/push")
+                .header("x-scope-orgid", "tenant-nz")
+                .header("content-type", "application/x-protobuf");
+            if !(use_borrowed && expect_ok) {
+                req_builder = req_builder.header("content-length", compressed.len().to_string());
+            }
+            let http_req = req_builder.body(Body::from(compressed.clone())).unwrap();
+            let resp = router(handler).oneshot(http_req).await.unwrap();
+            if expect_ok {
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::OK,
+                    "borrowed={use_borrowed} must admit -0.0 at exact Go byte limit {exact_go_limit}"
+                );
+                assert_eq!(records.lock().unwrap().len(), 1);
+                if use_borrowed {
+                    assert_eq!(
+                        histogram_count_and_sum(
+                            &prepared.registry,
+                            "cortex_distributor_request_body_compression_ratio",
+                            &[("handler", "push")],
+                        ),
+                        None,
+                        "chunked borrowed push without Content-Length must not record compression_ratio"
+                    );
+                    assert_eq!(
+                        histogram_count_and_sum(
+                            &prepared.registry,
+                            "cortex_distributor_uncompressed_request_body_size_bytes",
+                            &[("user", "tenant-nz"), ("handler", "push")],
+                        ),
+                        Some((1, neg_zero_raw.len() as f64))
+                    );
+                }
+            } else {
+                assert_ne!(
+                    resp.status(),
+                    StatusCode::OK,
+                    "borrowed={use_borrowed} must reject at exact Go byte limit - 1"
+                );
+            }
+        }
+    }
+
+    for version in [RecordVersion::V0, RecordVersion::V1, RecordVersion::V2] {
+        let ser = RecordSerializer::new(version);
+        let (pos_recs, _) = ser
+            .to_records("ingest", 0, "tenant-nz", &pos_zero_wr, 1024 * 1024)
+            .unwrap();
+        let (neg_recs, _) = ser
+            .to_records("ingest", 0, "tenant-nz", &neg_zero_wr, 1024 * 1024)
+            .unwrap();
+        assert_eq!(
+            neg_recs[0].value, pos_recs[0].value,
+            "pinned serializer omits value for both +0.0 and -0.0 on {version:?}"
+        );
+    }
+}
+
+/// F2 + F3 + F7 + F28 + F29 + F31 + F32 + F37: Verifies exact numeric deltas for
+/// received_bytes_total (RW1, RW2, OTLP JSON with whitespace, Influx line protocol via
+/// production blocking_push pattern), chunked transfer skipping compression_ratio,
+/// and ingester-client duration across Push + read RPCs (LabelNames) + errors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn distributor_metrics_exact_deltas_for_rw1_rw2_chunked_otlp_influx_and_read_rpcs() {
+    let mut prepared = prepare(PrepConfig::default()).remove(0);
+    prepared.distributor.now = Arc::new(|| UNIX_EPOCH + Duration::from_millis(FIXED_NOW_MS as u64));
+    let reg = &prepared.registry;
+
     let before = render_metrics(reg);
-    assert!(
-        !before.contains("cortex_discarded_samples_total{"),
-        "must not pre-initialize empty-user cortex_discarded_samples_total:
-{before}"
-    );
-    assert!(
-        !before.contains("cortex_discarded_requests_total{"),
-        "must not pre-initialize empty-user cortex_discarded_requests_total:
-{before}"
-    );
-    assert!(
-        !before.contains("cortex_discarded_exemplars_total{"),
-        "must not pre-initialize empty-user cortex_discarded_exemplars_total:
-{before}"
-    );
-    assert!(
-        !before.contains("cortex_discarded_metadata_total{"),
-        "must not pre-initialize empty-user cortex_discarded_metadata_total:
-{before}"
-    );
+    for forbidden in [
+        "cortex_discarded_samples_total{",
+        "cortex_discarded_requests_total{",
+        "cortex_discarded_exemplars_total{",
+        "cortex_discarded_metadata_total{",
+    ] {
+        assert!(!before.contains(forbidden), "unexpected {forbidden} before push:\n{before}");
+    }
 
-    // Send a live RW1 HTTP push through HttpPushHandler using distributor's registered PushMetrics.
-    let handler = HttpPushHandler {
-        distributor: Arc::new(prepared[0].distributor.clone()),
-        metrics: Arc::new(prepared[0].distributor.push_metrics.clone()),
+    let dist = Arc::new(prepared.distributor.clone());
+    let make_http = || HttpPushHandler {
+        distributor: Arc::clone(&dist),
+        metrics: Arc::new(dist.push_metrics.clone()),
         retry: mimir_distributor::push::RetryConfig::default(),
         max_request_size: 1024 * 1024,
         allow_skip_label_name_validation: false,
         allow_skip_label_count_validation: false,
     };
-    let req = make_write_request(1_000, 1, 0, false, false, "metric_ops");
-    let raw = req.encode_to_vec();
-    let compressed = snap::raw::Encoder::new().compress_vec(&raw).unwrap();
-    let http_req = Request::builder()
-        .method("POST")
-        .uri("/api/v1/push")
-        .header("x-scope-orgid", "tenant-ops")
-        .header("content-type", "application/x-protobuf")
-        .header("content-length", compressed.len().to_string())
-        .body(Body::from(compressed))
-        .unwrap();
-    let resp = router(handler).oneshot(http_req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
 
-    let after = render_metrics(reg);
-    for expected in [
-        r#"cortex_distributor_received_bytes_total{user="tenant-ops"}"#,
-        r#"cortex_distributor_uncompressed_request_body_size_bytes"#,
-        r#"cortex_distributor_request_body_compression_ratio"#,
-        r#"cortex_ingester_client_request_duration_seconds_count{operation="/cortex.Ingester/Push",status_code="OK"}"#,
-        r#"cortex_ingester_client_transferred_bytes_total{ingester_zone=""}"#,
-    ] {
-        assert!(
-            after.contains(expected),
-            "expected metric {expected} after live RW1 push; got:
-{after}"
-        );
-    }
+    // 1. RW1 with Content-Length -> exact received_bytes, uncompressed size, and compression ratio.
+    let rw1_req = make_write_request(FIXED_NOW_MS, 2, 0, false, false, "metric_rw1");
+    let rw1_raw = rw1_req.encode_to_vec();
+    let rw1_comp = snap::raw::Encoder::new().compress_vec(&rw1_raw).unwrap();
+    let resp = router(make_http())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/push")
+                .header("x-scope-orgid", "tenant-rw1")
+                .header("content-type", "application/x-protobuf")
+                .header("content-length", rw1_comp.len().to_string())
+                .body(Body::from(rw1_comp.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        counter_value(
+            reg,
+            "cortex_distributor_received_bytes_total",
+            &[("user", "tenant-rw1")]
+        ),
+        Some(rw1_raw.len() as f64)
+    );
+    assert_eq!(
+        histogram_count_and_sum(
+            reg,
+            "cortex_distributor_uncompressed_request_body_size_bytes",
+            &[("user", "tenant-rw1"), ("handler", "push")],
+        ),
+        Some((1, rw1_raw.len() as f64))
+    );
+    let (ratio_cnt, ratio_sum) = histogram_count_and_sum(
+        reg,
+        "cortex_distributor_request_body_compression_ratio",
+        &[("handler", "push")],
+    )
+    .expect("ratio histogram");
+    assert_eq!(ratio_cnt, 1);
+    let expected_ratio = rw1_raw.len() as f64 / rw1_comp.len() as f64;
+    assert!((ratio_sum - expected_ratio).abs() < 1e-9);
+
+    // 2. RW2 input where RW2 wire length differs from converted RW1 encoded_len -> received_bytes
+    //    must count the original uncompressed RW2 wire bytes, not the converted RW1 size (F37).
+    let rw2_src = make_write_request(FIXED_NOW_MS, 4, 0, false, false, "metric_rw2");
+    let rw2_msg = from_write_request_to_rw2(&rw2_src, 0, None).unwrap();
+    let rw2_raw = rw2_msg.encode_to_vec();
+    assert_ne!(rw2_raw.len(), rw2_src.encoded_len(), "RW2 wire size must differ from RW1 size");
+    let rw2_comp = snap::raw::Encoder::new().compress_vec(&rw2_raw).unwrap();
+    let resp_rw2 = router(make_http())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/push")
+                .header("x-scope-orgid", "tenant-rw2")
+                .header(
+                    "content-type",
+                    "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                )
+                .header("content-length", rw2_comp.len().to_string())
+                .body(Body::from(rw2_comp.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_rw2.status(), StatusCode::OK);
+    assert_eq!(
+        counter_value(
+            reg,
+            "cortex_distributor_received_bytes_total",
+            &[("user", "tenant-rw2")]
+        ),
+        Some(rw2_raw.len() as f64),
+        "RW2 received_bytes_total must equal original RW2 uncompressed wire length"
+    );
+
+    // 3. Chunked RW1 (NO Content-Length header, F31/F32) -> increments uncompressed histogram
+    //    WITHOUT incrementing compression_ratio!
+    let (ratio_cnt_before_chunked, _) = histogram_count_and_sum(
+        reg,
+        "cortex_distributor_request_body_compression_ratio",
+        &[("handler", "push")],
+    )
+    .expect("ratio histogram");
+    let resp_chunked = router(make_http())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/push")
+                .header("x-scope-orgid", "tenant-chunked")
+                .header("content-type", "application/x-protobuf")
+                .body(Body::from(rw1_comp.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_chunked.status(), StatusCode::OK);
+    assert_eq!(
+        histogram_count_and_sum(
+            reg,
+            "cortex_distributor_uncompressed_request_body_size_bytes",
+            &[("user", "tenant-chunked"), ("handler", "push")],
+        ),
+        Some((1, rw1_raw.len() as f64))
+    );
+    let (ratio_cnt_after_chunked, _) = histogram_count_and_sum(
+        reg,
+        "cortex_distributor_request_body_compression_ratio",
+        &[("handler", "push")],
+    )
+    .expect("ratio histogram");
+    assert_eq!(
+        ratio_cnt_after_chunked, ratio_cnt_before_chunked,
+        "chunked remote write without Content-Length must NOT observe compression_ratio"
+    );
+
+    // 4. OTLP JSON with extra whitespace via production blocking_push pattern -> received_bytes
+    //    must equal original decompressed JSON body bytes (F2/F7/F28).
+    let otlp_json = serde_json::json!({
+        "resourceMetrics": [{
+            "scopeMetrics": [{
+                "metrics": [{
+                    "name": "otlp_ws_metric",
+                    "gauge": {
+                        "dataPoints": [{
+                            "timeUnixNano": FIXED_NOW_NS.to_string(),
+                            "asDouble": 7.5
+                        }]
+                    }
+                }]
+            }]
+        }]
+    });
+    let padded_otlp_body = format!("{}   \n\t   ", serde_json::to_string_pretty(&otlp_json).unwrap());
+    let rt = tokio::runtime::Handle::current();
+    let d_otlp = Arc::clone(&dist);
+    let h_otlp = rt.clone();
+    let otlp_h = otlp_handler(
+        OtlpHandlerConfig {
+            tenant_id: "tenant-otlp-bytes".to_string(),
+            ..OtlpHandlerConfig::default()
+        },
+        move |req: &mut OtlpPushRequest| {
+            let wr = req.write_request();
+            tokio::task::block_in_place(|| h_otlp.block_on(d_otlp.push_request("tenant-otlp-bytes", wr)))
+                .map(|_| ())
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+        },
+    );
+    let otlp_resp = otlp_h(
+        http::Request::builder()
+            .method("POST")
+            .uri("/otlp/v1/metrics")
+            .header("content-type", otel::JSON_CONTENT_TYPE)
+            .body(padded_otlp_body.as_bytes().to_vec())
+            .unwrap(),
+    );
+    assert_eq!(otlp_resp.status(), 200);
+    assert_eq!(
+        counter_value(
+            reg,
+            "cortex_distributor_received_bytes_total",
+            &[("user", "tenant-otlp-bytes")]
+        ),
+        Some(padded_otlp_body.len() as f64),
+        "OTLP received_bytes_total must equal original decompressed JSON body length"
+    );
+
+    // 5. Influx line protocol via production blocking_push pattern -> received_bytes == line len.
+    let influx_body = format!("cpu,host=alpha value=3.25 {}\n", FIXED_NOW_MS / 1000);
+    let d_inf = Arc::clone(&dist);
+    let h_inf = rt.clone();
+    let inf_h = influx_handler(
+        InfluxHandlerConfig {
+            tenant_id: "tenant-influx-bytes".to_string(),
+            ..InfluxHandlerConfig::default()
+        },
+        move |req: &mut OtlpPushRequest| {
+            let wr = req.write_request();
+            tokio::task::block_in_place(|| h_inf.block_on(d_inf.push_request("tenant-influx-bytes", wr)))
+                .map(|_| ())
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+        },
+    );
+    let inf_resp = inf_h(
+        http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/push/influx/write?precision=s")
+            .body(influx_body.as_bytes().to_vec())
+            .unwrap(),
+    );
+    assert_eq!(inf_resp.status(), 204);
+    assert_eq!(
+        counter_value(
+            reg,
+            "cortex_distributor_received_bytes_total",
+            &[("user", "tenant-influx-bytes")]
+        ),
+        Some(influx_body.len() as f64),
+        "Influx received_bytes_total must equal original decompressed line-protocol length"
+    );
+
+    // 6. Read RPCs (LabelNames) AND Push duration histograms on Distributor (F3).
+    let q_ctx = QueryContext::new("tenant-rw1");
+    let _ = dist
+        .query
+        .label_names(&q_ctx, 0, FIXED_NOW_MS + 1000, None, &[])
+        .await
+        .unwrap();
+    let (push_cnt, _) = histogram_count_and_sum(
+        reg,
+        "cortex_ingester_client_request_duration_seconds",
+        &[("operation", "/cortex.Ingester/Push"), ("status_code", "OK")],
+    )
+    .expect("Push duration histogram");
+    assert_eq!(push_cnt, 5);
+    let (ln_cnt, _) = histogram_count_and_sum(
+        reg,
+        "cortex_ingester_client_request_duration_seconds",
+        &[("operation", "/cortex.Ingester/LabelNames"), ("status_code", "OK")],
+    )
+    .expect("LabelNames duration histogram");
+    assert_eq!(ln_cnt, 1);
+
+    // Failed ingester RPC records non-OK status_code label (not hardcoded OK).
+    prepared.ingesters[0].set_happy(false);
+    let _ = dist
+        .query
+        .label_names(&q_ctx, 0, FIXED_NOW_MS + 1000, None, &[])
+        .await;
+    let after_err = render_metrics(reg);
     assert!(
-        !after.contains(r#"user="""#),
-        "must not contain empty-user discarded series after push:
-{after}"
+        after_err.contains(r#"cortex_ingester_client_request_duration_seconds_count{operation="/cortex.Ingester/LabelNames",status_code="Unknown"} 1"#)
+            || after_err.contains(r#"cortex_ingester_client_request_duration_seconds_count{operation="/cortex.Ingester/LabelNames",status_code="Unavailable"} 1"#),
+        "expected non-OK status_code on failed LabelNames RPC:\n{after_err}"
+    );
+    assert!(
+        !after_err.contains(r#"user="""#),
+        "must not contain empty-user discarded series:\n{after_err}"
     );
 }
 
+/// F47: Exercises standard tonic codes AND the HTTP-over-gRPC Code(<HTTP status>) branch.
 #[test]
-fn query_error_status_formats_with_go_rpc_error_prefix() {
+fn query_error_status_formats_with_go_rpc_error_prefix_including_http_over_grpc_code() {
     let err = QueryError::from(tonic::Status::unavailable(
         "dial tcp 127.0.0.1:25012: connect: connection refused",
     ));
@@ -478,5 +1042,20 @@ fn query_error_status_formats_with_go_rpc_error_prefix() {
     assert_eq!(
         busy.to_string(),
         "rpc error: code = ResourceExhausted desc = too busy"
+    );
+
+    let http_429_resp = mimir_proto::httpgrpcpb::HttpResponse {
+        code: 429,
+        headers: vec![],
+        body: b"ingestion rate limit exceeded".to_vec().into(),
+    };
+    let status_429 = mimir_proto::grpcutilpb::status_with_http_response(
+        &http_429_resp,
+        "ingestion rate limit exceeded",
+    );
+    let err_429 = QueryError::from(status_429);
+    assert_eq!(
+        err_429.to_string(),
+        "rpc error: code = Code(429) desc = ingestion rate limit exceeded"
     );
 }

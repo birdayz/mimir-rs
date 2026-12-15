@@ -374,7 +374,7 @@ impl IngestWriter {
                 }
                 break;
             }
-            let remaining = self.write_timeout.saturating_sub(elapsed);
+            let deadline = tokio::time::Instant::from_std(start + self.write_timeout);
             let batches: Vec<PartitionProduceBatch> = pending
                 .iter()
                 .map(|p| PartitionProduceBatch {
@@ -384,24 +384,10 @@ impl IngestWriter {
                     records: p.recs.clone(),
                 })
                 .collect();
-            let batch_res =
-                tokio::time::timeout(remaining, self.client.produce_multi(batches)).await;
-            let outcomes = match batch_res {
-                Ok(v) => v,
-                Err(_) => {
-                    for p in pending.drain(..) {
-                        results.push(Err((
-                            p.pid,
-                            WriterError::Kafka(
-                                p.last_err.unwrap_or(KafkaClientError::RequestTimeout(
-                                    self.write_timeout,
-                                )),
-                            ),
-                        )));
-                    }
-                    break;
-                }
-            };
+            let outcomes = self
+                .client
+                .produce_multi_with_deadline(batches, Some(deadline))
+                .await;
 
             let mut next_pending = Vec::new();
             let mut need_unknown_refresh = false;
@@ -1076,6 +1062,9 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let p0_attempts = Arc::new(AtomicUsize::new(0));
         let p0_srv = Arc::clone(&p0_attempts);
+        let produce_frames: Arc<parking_lot::Mutex<Vec<Vec<i32>>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let frames_srv = Arc::clone(&produce_frames);
 
         let srv = tokio::spawn(async move {
             loop {
@@ -1083,6 +1072,7 @@ mod tests {
                     break;
                 };
                 let p0_c = Arc::clone(&p0_srv);
+                let frames_c = Arc::clone(&frames_srv);
                 tokio::spawn(async move {
                     let (mut rd, mut wr) = sock.into_split();
                     loop {
@@ -1149,11 +1139,13 @@ mod tests {
                             }
                             ApiKey::Produce => {
                                 let req = ProduceRequest::decode(&mut buf, ver).unwrap();
+                                let mut frame_pids = Vec::new();
                                 let mut resp = ProduceResponse::default();
                                 for rt in &req.topic_data {
                                     let mut tr = TopicProduceResponse::default();
                                     tr.name = rt.name.clone();
                                     for rp in &rt.partition_data {
+                                        frame_pids.push(rp.index);
                                         let mut pr = PartitionProduceResponse::default();
                                         pr.index = rp.index;
                                         if rp.index == 0 {
@@ -1176,6 +1168,8 @@ mod tests {
                                     }
                                     resp.responses.push(tr);
                                 }
+                                frame_pids.sort();
+                                frames_c.lock().push(frame_pids);
                                 resp.encode(&mut out, ver).unwrap();
                             }
                             _ => {}
@@ -1231,6 +1225,11 @@ mod tests {
         res.sort_by_key(|(pid, _)| *pid);
         assert_eq!(res, vec![(0, 10), (1, 20)]);
         assert_eq!(p0_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *produce_frames.lock(),
+            vec![vec![0, 1], vec![0]],
+            "IngestWriter::multi_write_sync must coalesce [0, 1] initially and retry only [0]"
+        );
 
         let err = writer
             .write_sync("ingest-w", 2, "user-1", &sample_req)

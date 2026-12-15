@@ -12,8 +12,8 @@
 //! - github.com/grafana/mimir/pkg/storage/ingest/writer_client.go
 //! - github.com/grafana/mimir/pkg/storage/ingest/DESIGN.md
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -61,6 +61,10 @@ use super::util::KafkaClientExtendedMetrics;
 
 pub const KAFKA_OFFSET_START: i64 = -2;
 pub const KAFKA_OFFSET_END: i64 = -1;
+
+/// Default maximum encoded Kafka ProduceRequest wire size (100 MiB), matching upstream
+/// `franz-go` `maxBrokerWriteBytes: 100 << 20` (Kafka `socket.request.max.bytes`).
+pub const DEFAULT_MAX_BROKER_WRITE_BYTES: usize = 100 << 20;
 
 /// Maximum Kafka TCP response frame length (`256 MiB`), preventing 1 GiB upfront allocations on
 /// corrupt or hostile 4-byte headers (upstream `franz-go` defaults `maxBrokerReadBytes` to 100 MiB).
@@ -1291,6 +1295,7 @@ pub struct KafkaClient {
     /// kprom client hooks (`kgo.WithHooks(metrics)`), set once by the client's owner.
     kprom: OnceLock<Arc<KpromMetrics>>,
     extended_metrics: Option<KafkaClientExtendedMetrics>,
+    max_broker_write_bytes: AtomicUsize,
     closed: AtomicBool,
     close_epoch: std::sync::atomic::AtomicU64,
 }
@@ -1331,6 +1336,7 @@ impl KafkaClient {
             any_broker: parking_lot::Mutex::new(AnyBrokerRotation::default()),
             kprom: OnceLock::new(),
             extended_metrics: None,
+            max_broker_write_bytes: AtomicUsize::new(DEFAULT_MAX_BROKER_WRITE_BYTES),
             closed: AtomicBool::new(false),
             close_epoch: std::sync::atomic::AtomicU64::new(0),
         })
@@ -1369,6 +1375,15 @@ impl KafkaClient {
 
     pub fn extended_metrics(&self) -> Option<&KafkaClientExtendedMetrics> {
         self.extended_metrics.as_ref()
+    }
+
+    pub fn max_broker_write_bytes(&self) -> usize {
+        self.max_broker_write_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn set_max_broker_write_bytes(&self, bytes: usize) {
+        self.max_broker_write_bytes
+            .store(bytes.max(1), Ordering::Relaxed);
     }
 
     /// Verifies broker reachability and SASL authentication by fetching cluster metadata.
@@ -2093,6 +2108,7 @@ impl KafkaClient {
             .await?;
 
         let mut md = self.metadata.write();
+        let mut first_err: Option<ResponseError> = None;
         for t in resp.topics {
             let Some(name) = t.name else {
                 continue;
@@ -2117,7 +2133,10 @@ impl KafkaClient {
                 for key in keys {
                     md.partition_load_errors.insert(key, err);
                 }
-                return Err(KafkaClientError::Broker(err));
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                continue;
             }
             md.topic_ids
                 .insert(topic_name.clone(), *t.topic_id.as_bytes());
@@ -2138,6 +2157,9 @@ impl KafkaClient {
             }
             pids.sort();
             md.topic_partitions.insert(topic_name, pids);
+        }
+        if let Some(err) = first_err {
+            return Err(KafkaClientError::Broker(err));
         }
         Ok(())
     }
@@ -2751,14 +2773,28 @@ impl KafkaClient {
         }
     }
 
-    /// Produces batches for multiple `(topic, partition)` targets, coalescing all partitions
-    /// led by the same broker into a single multi-partition `ProduceRequest` RPC per broker.
+    /// Produces batches for multiple `(topic, partition)` targets, coalescing partitions led by
+    /// the same broker into size-bounded (`max_broker_write_bytes`, default 100 MiB) multi-partition
+    /// `ProduceRequest` RPCs with at most one batch per `(topic, partition)` per request.
     /// Returns one `Result<base_offset, KafkaClientError>` per input batch in input order.
     pub async fn produce_multi(
         &self,
         batches: Vec<PartitionProduceBatch>,
     ) -> Vec<Result<i64, KafkaClientError>> {
-        self.produce_multi_with_write_ack(batches, None).await
+        self.produce_multi_with_deadlines(batches, Vec::new(), None, None)
+            .await
+    }
+
+    /// Like [`Self::produce_multi`], with a shared deadline so already-acknowledged partitions
+    /// retain their offsets even when another broker or internal retry exceeds the deadline.
+    pub async fn produce_multi_with_deadline(
+        &self,
+        batches: Vec<PartitionProduceBatch>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Vec<Result<i64, KafkaClientError>> {
+        let deadlines = vec![deadline; batches.len()];
+        self.produce_multi_with_deadlines(batches, deadlines, None, None)
+            .await
     }
 
     /// Like [`Self::produce_multi`], but fires `on_written` once the wire frame for a
@@ -2768,6 +2804,28 @@ impl KafkaClient {
         batches: Vec<PartitionProduceBatch>,
         on_written: Option<oneshot::Sender<()>>,
     ) -> Vec<Result<i64, KafkaClientError>> {
+        self.produce_multi_with_deadlines(batches, Vec::new(), None, on_written)
+            .await
+    }
+
+    /// Deadline- and close-aware multi-partition produce:
+    /// - Resolves missing topics independently so one failing/slow topic never blocks or fails
+    ///   batches whose leaders are already cached.
+    /// - Splits per-broker groups to stay within `max_broker_write_bytes` (default 100 MiB)
+    ///   including Kafka request wire overhead, and places at most one batch per `(topic, partition)`
+    ///   in each `ProduceRequest` frame (sending duplicate keys in consecutive ordered frames).
+    /// - Retains every settled partition outcome immediately as each broker responds, expiring
+    ///   only unresolved batches whose own deadline has elapsed.
+    pub async fn produce_multi_with_deadlines(
+        &self,
+        batches: Vec<PartitionProduceBatch>,
+        deadlines: Vec<Option<tokio::time::Instant>>,
+        mut close_rx: Option<tokio::sync::watch::Receiver<bool>>,
+        on_written: Option<oneshot::Sender<()>>,
+    ) -> Vec<Result<i64, KafkaClientError>> {
+        use futures::future::BoxFuture;
+        use futures::stream::{FuturesUnordered, StreamExt};
+
         if batches.is_empty() {
             return Vec::new();
         }
@@ -2787,16 +2845,129 @@ impl KafkaClient {
             num_records: usize,
             uncompressed_bytes: usize,
             compressed_len: usize,
+            deadline: Option<tokio::time::Instant>,
+        }
+
+        fn build_produce_request(
+            frame: &[EncodedPartitionBatch],
+            timeout_ms: i32,
+        ) -> ProduceRequest {
+            let mut topic_order: Vec<String> = Vec::new();
+            let mut by_topic: HashMap<String, Vec<PartitionProduceData>> = HashMap::new();
+            for b in frame {
+                if !by_topic.contains_key(&b.topic) {
+                    topic_order.push(b.topic.clone());
+                }
+                let mut pp = PartitionProduceData::default();
+                pp.index = b.partition;
+                pp.records = Some(b.payload.clone());
+                by_topic.entry(b.topic.clone()).or_default().push(pp);
+            }
+            let topic_data: Vec<TopicProduceData> = topic_order
+                .into_iter()
+                .map(|tname| {
+                    let mut tp = TopicProduceData::default();
+                    tp.name = TopicName(StrBytes::from_string(tname.clone()));
+                    tp.partition_data = by_topic.remove(&tname).unwrap_or_default();
+                    tp
+                })
+                .collect();
+            let mut req = ProduceRequest::default();
+            req.transactional_id = None;
+            req.acks = -1;
+            req.timeout_ms = timeout_ms;
+            req.topic_data = topic_data;
+            req
+        }
+
+        fn pack_broker_frames(
+            client_id: &str,
+            max_broker_write_bytes: usize,
+            timeout_ms: i32,
+            ver: i16,
+            group: Vec<EncodedPartitionBatch>,
+        ) -> Vec<Vec<EncodedPartitionBatch>> {
+            let mut header = RequestHeader::default();
+            header.request_api_key = ApiKey::Produce as i16;
+            header.request_api_version = ver;
+            header.correlation_id = 0;
+            header.client_id = Some(StrBytes::from_string(client_id.to_string()));
+            let header_wire_len = 4
+                + header
+                    .compute_size(ProduceRequest::header_version(ver))
+                    .unwrap_or(32);
+
+            let mut frames: Vec<Vec<EncodedPartitionBatch>> = Vec::new();
+            let mut current: Vec<EncodedPartitionBatch> = Vec::new();
+            let mut seen_keys: HashSet<(String, i32)> = HashSet::new();
+
+            for b in group {
+                let key = (b.topic.clone(), b.partition);
+                if !current.is_empty() && seen_keys.contains(&key) {
+                    frames.push(std::mem::take(&mut current));
+                    seen_keys.clear();
+                }
+                current.push(b);
+                if current.len() > 1 {
+                    let req = build_produce_request(&current, timeout_ms);
+                    let wire_len = header_wire_len
+                        .saturating_add(req.compute_size(ver).unwrap_or(usize::MAX));
+                    if wire_len > max_broker_write_bytes {
+                        let overflow = current.pop().expect("non-empty frame");
+                        let overflow_key = (overflow.topic.clone(), overflow.partition);
+                        frames.push(std::mem::take(&mut current));
+                        seen_keys.clear();
+                        seen_keys.insert(overflow_key);
+                        current.push(overflow);
+                        continue;
+                    }
+                }
+                seen_keys.insert(key);
+            }
+            if !current.is_empty() {
+                frames.push(current);
+            }
+            frames
+        }
+
+        enum MultiTaskOutput {
+            MetadataResolved {
+                batches: Vec<EncodedPartitionBatch>,
+                res: Result<(), KafkaClientError>,
+            },
+            FrameCompleted {
+                conn: Option<Arc<BrokerConn>>,
+                ver: i16,
+                frame: Vec<EncodedPartitionBatch>,
+                remaining_frames: Vec<Vec<EncodedPartitionBatch>>,
+                group_ack: Option<WriteAck>,
+                res: Result<ProduceResponse, KafkaClientError>,
+            },
         }
 
         let mut outcomes: Vec<Option<Result<i64, KafkaClientError>>> =
             (0..total).map(|_| None).collect();
+        let mut live_deadlines: HashMap<usize, Option<tokio::time::Instant>> = HashMap::new();
         let mut encoded: Vec<EncodedPartitionBatch> = Vec::with_capacity(total);
+        let now = tokio::time::Instant::now();
+        let is_closed_now = close_rx.as_ref().is_some_and(|rx| *rx.borrow());
 
         for (orig_idx, batch) in batches.into_iter().enumerate() {
             if batch.records.is_empty() {
                 outcomes[orig_idx] = Some(Ok(0));
                 continue;
+            }
+            if is_closed_now {
+                outcomes[orig_idx] = Some(Err(KafkaClientError::ConnectionClosed));
+                continue;
+            }
+            let deadline = deadlines.get(orig_idx).copied().flatten();
+            if let Some(dl) = deadline {
+                if dl <= now {
+                    outcomes[orig_idx] =
+                        Some(Err(KafkaClientError::RequestTimeout(self.produce_timeout)));
+                    continue;
+                }
             }
             let num_records = batch.records.len();
             let uncompressed_bytes: usize = batch
@@ -2809,6 +2980,7 @@ impl KafkaClient {
             match encode_produce_batch_v2(&batch.records, batch.compression.to_protocol(), now_ms) {
                 Ok(payload) => {
                     let compressed_len = payload.len();
+                    live_deadlines.insert(orig_idx, deadline);
                     encoded.push(EncodedPartitionBatch {
                         orig_idx,
                         topic: batch.topic,
@@ -2817,6 +2989,7 @@ impl KafkaClient {
                         num_records,
                         uncompressed_bytes,
                         compressed_len,
+                        deadline,
                     });
                 }
                 Err(err) => {
@@ -2829,173 +3002,420 @@ impl KafkaClient {
             return outcomes.into_iter().map(|o| o.unwrap_or(Ok(0))).collect();
         }
 
-        // Refresh metadata once for any topics with uncached partition leaders.
-        let mut missing_topics: Vec<String> = Vec::new();
-        for b in &encoded {
-            if self.cached_partition_leader_node(&b.topic, b.partition).is_none()
-                && !missing_topics.iter().any(|t| t == &b.topic)
-            {
-                missing_topics.push(b.topic.clone());
-            }
-        }
-        if !missing_topics.is_empty() {
-            let topic_refs: Vec<&str> = missing_topics.iter().map(String::as_str).collect();
-            if let Err(err) = self.refresh_metadata(&topic_refs).await {
-                for b in encoded {
-                    outcomes[b.orig_idx] = Some(Err(Self::clone_client_error(&err)));
+        let timeout_ms = self.produce_timeout.as_millis().min(i32::MAX as u128) as i32;
+        let max_broker_write_bytes = self.max_broker_write_bytes();
+        let default_read_timeout = self.produce_timeout + self.request_timeout;
+
+        let make_broker_task = |leader: Option<i32>,
+                                group: Vec<EncodedPartitionBatch>,
+                                group_ack: Option<WriteAck>|
+         -> BoxFuture<'_, MultiTaskOutput> {
+            Box::pin(async move {
+                let conn = match leader {
+                    Some(node_id) => self.conn_for_node(node_id, ConnKind::Produce).await,
+                    None => self.any_conn_kind(ConnKind::Produce).await,
+                };
+                let conn = match conn {
+                    Ok(c) => c,
+                    Err(err) => {
+                        return MultiTaskOutput::FrameCompleted {
+                            conn: None,
+                            ver: 0,
+                            frame: group,
+                            remaining_frames: Vec::new(),
+                            group_ack: None,
+                            res: Err(err),
+                        };
+                    }
+                };
+                let ver = conn.pick_version(ApiKey::Produce, 3, 9);
+                let mut frames = pack_broker_frames(
+                    &self.client_id,
+                    max_broker_write_bytes,
+                    timeout_ms,
+                    ver,
+                    group,
+                );
+                let frame = frames.remove(0);
+                let frame_ack = if frames.is_empty() {
+                    group_ack.clone()
+                } else {
+                    None
+                };
+                let req = build_produce_request(&frame, timeout_ms);
+                let read_timeout = frame
+                    .iter()
+                    .filter_map(|b| b.deadline)
+                    .max()
+                    .map(|dl| {
+                        dl.saturating_duration_since(tokio::time::Instant::now())
+                            .min(default_read_timeout)
+                    })
+                    .unwrap_or(default_read_timeout);
+                let res = self
+                    .send_on_acked(&conn, ApiKey::Produce, ver, &req, read_timeout, frame_ack)
+                    .await;
+                MultiTaskOutput::FrameCompleted {
+                    conn: Some(conn),
+                    ver,
+                    frame,
+                    remaining_frames: frames,
+                    group_ack,
+                    res,
                 }
-                return outcomes.into_iter().map(|o| o.unwrap_or(Ok(0))).collect();
-            }
-        }
+            })
+        };
+
+        let make_next_frame_task = |conn: Arc<BrokerConn>,
+                                    ver: i16,
+                                    frame: Vec<EncodedPartitionBatch>,
+                                    remaining_frames: Vec<Vec<EncodedPartitionBatch>>,
+                                    group_ack: Option<WriteAck>|
+         -> BoxFuture<'_, MultiTaskOutput> {
+            Box::pin(async move {
+                let frame_ack = if remaining_frames.is_empty() {
+                    group_ack.clone()
+                } else {
+                    None
+                };
+                let req = build_produce_request(&frame, timeout_ms);
+                let read_timeout = frame
+                    .iter()
+                    .filter_map(|b| b.deadline)
+                    .max()
+                    .map(|dl| {
+                        dl.saturating_duration_since(tokio::time::Instant::now())
+                            .min(default_read_timeout)
+                    })
+                    .unwrap_or(default_read_timeout);
+                let res = self
+                    .send_on_acked(&conn, ApiKey::Produce, ver, &req, read_timeout, frame_ack)
+                    .await;
+                MultiTaskOutput::FrameCompleted {
+                    conn: Some(conn),
+                    ver,
+                    frame,
+                    remaining_frames,
+                    group_ack,
+                    res,
+                }
+            })
+        };
 
         let mut pending: Vec<EncodedPartitionBatch> = encoded;
         for attempt in 0..2 {
-            if pending.is_empty() {
+            if pending.is_empty() || live_deadlines.is_empty() {
                 break;
             }
-            let mut broker_order: Vec<Option<i32>> = Vec::new();
-            let mut by_broker: HashMap<Option<i32>, Vec<EncodedPartitionBatch>> = HashMap::new();
-            for b in std::mem::take(&mut pending) {
-                let leader = self.cached_partition_leader_node(&b.topic, b.partition);
-                if !by_broker.contains_key(&leader) {
-                    broker_order.push(leader);
+            let mut tasks: FuturesUnordered<BoxFuture<'_, MultiTaskOutput>> =
+                FuturesUnordered::new();
+
+            if attempt == 0 {
+                // Separate batches that already have cached leaders from those whose topic
+                // metadata is cold, so a missing/unauthorized topic never delays or fails ready
+                // batches.
+                let mut ready: Vec<EncodedPartitionBatch> = Vec::new();
+                let mut missing_order: Vec<String> = Vec::new();
+                let mut missing_by_topic: HashMap<String, Vec<EncodedPartitionBatch>> =
+                    HashMap::new();
+                for b in std::mem::take(&mut pending) {
+                    if self.cached_partition_leader_node(&b.topic, b.partition).is_some() {
+                        ready.push(b);
+                    } else {
+                        if !missing_by_topic.contains_key(&b.topic) {
+                            missing_order.push(b.topic.clone());
+                        }
+                        missing_by_topic.entry(b.topic.clone()).or_default().push(b);
+                    }
                 }
-                by_broker.entry(leader).or_default().push(b);
+
+                let mut broker_order: Vec<Option<i32>> = Vec::new();
+                let mut by_broker: HashMap<Option<i32>, Vec<EncodedPartitionBatch>> =
+                    HashMap::new();
+                for b in ready {
+                    let leader = self.cached_partition_leader_node(&b.topic, b.partition);
+                    if !by_broker.contains_key(&leader) {
+                        broker_order.push(leader);
+                    }
+                    by_broker.entry(leader).or_default().push(b);
+                }
+                let single_group = broker_order.len() == 1 && missing_order.is_empty();
+                for leader in broker_order {
+                    let group = by_broker.remove(&leader).unwrap_or_default();
+                    let group_ack = if single_group { ack.clone() } else { None };
+                    tasks.push(make_broker_task(leader, group, group_ack));
+                }
+
+                for topic in missing_order {
+                    let tbatches = missing_by_topic.remove(&topic).unwrap_or_default();
+                    tasks.push(Box::pin(async move {
+                        let res = self.refresh_metadata(&[topic.as_str()]).await;
+                        MultiTaskOutput::MetadataResolved {
+                            batches: tbatches,
+                            res,
+                        }
+                    }));
+                }
+            } else {
+                // Attempt 1: resolve metadata independently per retry topic, then dispatch each
+                // topic's still-live batches to their newly discovered leaders.
+                let mut retry_order: Vec<String> = Vec::new();
+                let mut retry_by_topic: HashMap<String, Vec<EncodedPartitionBatch>> =
+                    HashMap::new();
+                for b in std::mem::take(&mut pending) {
+                    if outcomes[b.orig_idx].is_some() {
+                        continue;
+                    }
+                    if !retry_by_topic.contains_key(&b.topic) {
+                        retry_order.push(b.topic.clone());
+                    }
+                    retry_by_topic.entry(b.topic.clone()).or_default().push(b);
+                }
+                for topic in retry_order {
+                    let tbatches = retry_by_topic.remove(&topic).unwrap_or_default();
+                    tasks.push(Box::pin(async move {
+                        let res = self.refresh_metadata(&[topic.as_str()]).await;
+                        MultiTaskOutput::MetadataResolved {
+                            batches: tbatches,
+                            res,
+                        }
+                    }));
+                }
             }
 
-            let single_group = broker_order.len() == 1;
-            let futs = broker_order.into_iter().map(|leader| {
-                let group = by_broker.remove(&leader).unwrap_or_default();
-                let group_ack = if single_group { ack.clone() } else { None };
-                async move {
-                    let conn = match leader {
-                        Some(node_id) => self.conn_for_node(node_id, ConnKind::Produce).await,
-                        None => self.any_conn_kind(ConnKind::Produce).await,
-                    };
-                    let conn = match conn {
-                        Ok(c) => c,
-                        Err(err) => {
-                            return (group, Err(err), None);
-                        }
-                    };
-                    let ver = conn.pick_version(ApiKey::Produce, 3, 9);
-                    let mut topic_order: Vec<String> = Vec::new();
-                    let mut by_topic: HashMap<String, Vec<PartitionProduceData>> = HashMap::new();
-                    for b in &group {
-                        if !by_topic.contains_key(&b.topic) {
-                            topic_order.push(b.topic.clone());
-                        }
-                        let mut pp = PartitionProduceData::default();
-                        pp.index = b.partition;
-                        pp.records = Some(b.payload.clone());
-                        by_topic.entry(b.topic.clone()).or_default().push(pp);
+            let mut closed_triggered = false;
+            while !tasks.is_empty() {
+                // Expire any individual unresolved batches whose own deadline has elapsed,
+                // keeping still-live batches and already-settled outcomes intact.
+                let now = tokio::time::Instant::now();
+                let expired: Vec<usize> = live_deadlines
+                    .iter()
+                    .filter_map(|(&idx, dl)| dl.filter(|&d| d <= now).map(|_| idx))
+                    .collect();
+                for idx in expired {
+                    live_deadlines.remove(&idx);
+                    if outcomes[idx].is_none() {
+                        outcomes[idx] =
+                            Some(Err(KafkaClientError::RequestTimeout(self.produce_timeout)));
                     }
-                    let topic_data: Vec<TopicProduceData> = topic_order
-                        .into_iter()
-                        .map(|tname| {
-                            let mut tp = TopicProduceData::default();
-                            tp.name = TopicName(StrBytes::from_string(tname.clone()));
-                            tp.partition_data = by_topic.remove(&tname).unwrap_or_default();
-                            tp
-                        })
-                        .collect();
-                    let mut req = ProduceRequest::default();
-                    req.transactional_id = None;
-                    req.acks = -1;
-                    req.timeout_ms =
-                        self.produce_timeout.as_millis().min(i32::MAX as u128) as i32;
-                    req.topic_data = topic_data;
-
-                    let read_timeout = self.produce_timeout + self.request_timeout;
-                    let res: Result<ProduceResponse, KafkaClientError> = self
-                        .send_on_acked(&conn, ApiKey::Produce, ver, &req, read_timeout, group_ack)
-                        .await;
-                    (group, res, Some(conn))
                 }
-            });
+                if live_deadlines.is_empty() {
+                    break;
+                }
+                if close_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                    closed_triggered = true;
+                    break;
+                }
 
-            let group_results = futures::future::join_all(futs).await;
-            let mut retry_topics: Vec<String> = Vec::new();
-            for (group, res, conn_opt) in group_results {
-                match res {
-                    Ok(resp) => {
-                        if let Some(ref m) = self.extended_metrics {
-                            m.kafka_request_throttled_seconds
-                                .observe((resp.throttle_time_ms.max(0) as f64) / 1000.0);
+                let next_deadline = live_deadlines.values().flatten().copied().min();
+                let next_output = match (next_deadline, close_rx.as_mut()) {
+                    (Some(dl), Some(rx)) => {
+                        tokio::select! {
+                            biased;
+                            out = tasks.next() => out,
+                            () = async { let _ = rx.wait_for(|c| *c).await; } => {
+                                closed_triggered = true;
+                                None
+                            }
+                            _ = tokio::time::sleep_until(dl) => continue,
                         }
-                        let mut resp_map: HashMap<(String, i32), Result<i64, ResponseError>> =
-                            HashMap::new();
-                        for rt in resp.responses {
-                            let tname = rt.name.0.as_str().to_owned();
-                            for rp in rt.partition_responses {
-                                let val = match rp.error_code.err() {
-                                    Some(err) => Err(err),
-                                    None => Ok(rp.base_offset),
-                                };
-                                resp_map.insert((tname.clone(), rp.index), val);
+                    }
+                    (Some(dl), None) => {
+                        tokio::select! {
+                            biased;
+                            out = tasks.next() => out,
+                            _ = tokio::time::sleep_until(dl) => continue,
+                        }
+                    }
+                    (None, Some(rx)) => {
+                        tokio::select! {
+                            biased;
+                            out = tasks.next() => out,
+                            () = async { let _ = rx.wait_for(|c| *c).await; } => {
+                                closed_triggered = true;
+                                None
                             }
                         }
-                        for b in group {
-                            match resp_map.remove(&(b.topic.clone(), b.partition)) {
-                                Some(Ok(base_offset)) => {
-                                    if let Some(ref m) = self.extended_metrics {
-                                        m.produce_records_total.inc_by(b.num_records as f64);
-                                        m.produce_batches_total.inc();
-                                        m.produce_bytes_total
-                                            .inc_by(b.uncompressed_bytes as f64);
-                                        m.produce_compressed_bytes_total
-                                            .inc_by(b.compressed_len as f64);
+                    }
+                    (None, None) => tasks.next().await,
+                };
+
+                if closed_triggered {
+                    break;
+                }
+                let Some(output) = next_output else {
+                    break;
+                };
+
+                match output {
+                    MultiTaskOutput::MetadataResolved { batches, res } => {
+                        let live: Vec<EncodedPartitionBatch> = batches
+                            .into_iter()
+                            .filter(|b| outcomes[b.orig_idx].is_none())
+                            .collect();
+                        if live.is_empty() {
+                            continue;
+                        }
+                        match res {
+                            Ok(()) => {
+                                let mut broker_order: Vec<Option<i32>> = Vec::new();
+                                let mut by_broker: HashMap<Option<i32>, Vec<EncodedPartitionBatch>> =
+                                    HashMap::new();
+                                for b in live {
+                                    let leader =
+                                        self.cached_partition_leader_node(&b.topic, b.partition);
+                                    if !by_broker.contains_key(&leader) {
+                                        broker_order.push(leader);
                                     }
-                                    outcomes[b.orig_idx] = Some(Ok(base_offset));
+                                    by_broker.entry(leader).or_default().push(b);
                                 }
-                                Some(Err(code)) => {
-                                    let err = KafkaClientError::Broker(code);
-                                    if attempt == 0 && is_leader_or_io_error(&err) {
-                                        self.invalidate_partition_leader(&b.topic, b.partition);
-                                        if !retry_topics.iter().any(|t| t == &b.topic) {
-                                            retry_topics.push(b.topic.clone());
+                                let single_group =
+                                    attempt == 0 && broker_order.len() == 1 && tasks.is_empty();
+                                for leader in broker_order {
+                                    let group = by_broker.remove(&leader).unwrap_or_default();
+                                    let group_ack = if single_group { ack.clone() } else { None };
+                                    tasks.push(make_broker_task(leader, group, group_ack));
+                                }
+                            }
+                            Err(err) => {
+                                for b in live {
+                                    live_deadlines.remove(&b.orig_idx);
+                                    outcomes[b.orig_idx] =
+                                        Some(Err(Self::clone_client_error(&err)));
+                                }
+                            }
+                        }
+                    }
+                    MultiTaskOutput::FrameCompleted {
+                        conn,
+                        ver,
+                        frame,
+                        mut remaining_frames,
+                        group_ack,
+                        res,
+                    } => match res {
+                        Ok(resp) => {
+                            if let Some(ref m) = self.extended_metrics {
+                                m.kafka_request_throttled_seconds
+                                    .observe((resp.throttle_time_ms.max(0) as f64) / 1000.0);
+                            }
+                            let mut resp_map: HashMap<(String, i32), Result<i64, ResponseError>> =
+                                HashMap::new();
+                            for rt in resp.responses {
+                                let tname = rt.name.0.as_str().to_owned();
+                                for rp in rt.partition_responses {
+                                    let val = match rp.error_code.err() {
+                                        Some(err) => Err(err),
+                                        None => Ok(rp.base_offset),
+                                    };
+                                    resp_map.insert((tname.clone(), rp.index), val);
+                                }
+                            }
+                            for b in frame {
+                                if outcomes[b.orig_idx].is_some() {
+                                    continue;
+                                }
+                                match resp_map.remove(&(b.topic.clone(), b.partition)) {
+                                    Some(Ok(base_offset)) => {
+                                        if let Some(ref m) = self.extended_metrics {
+                                            m.produce_records_total.inc_by(b.num_records as f64);
+                                            m.produce_batches_total.inc();
+                                            m.produce_bytes_total
+                                                .inc_by(b.uncompressed_bytes as f64);
+                                            m.produce_compressed_bytes_total
+                                                .inc_by(b.compressed_len as f64);
                                         }
-                                        pending.push(b);
-                                    } else {
-                                        outcomes[b.orig_idx] = Some(Err(err));
+                                        live_deadlines.remove(&b.orig_idx);
+                                        outcomes[b.orig_idx] = Some(Ok(base_offset));
+                                    }
+                                    Some(Err(code)) => {
+                                        let err = KafkaClientError::Broker(code);
+                                        if attempt == 0 && is_leader_or_io_error(&err) {
+                                            self.invalidate_partition_leader(&b.topic, b.partition);
+                                            pending.push(b);
+                                        } else {
+                                            live_deadlines.remove(&b.orig_idx);
+                                            outcomes[b.orig_idx] = Some(Err(err));
+                                        }
+                                    }
+                                    None => {
+                                        live_deadlines.remove(&b.orig_idx);
+                                        outcomes[b.orig_idx] = Some(Err(
+                                            KafkaClientError::UnexpectedResponse(format!(
+                                                "missing partition {} in ProduceResponse for {}",
+                                                b.partition, b.topic
+                                            )),
+                                        ));
                                     }
                                 }
-                                None => {
-                                    outcomes[b.orig_idx] = Some(Err(
-                                        KafkaClientError::UnexpectedResponse(format!(
-                                            "missing partition {} in ProduceResponse for {}",
-                                            b.partition, b.topic
-                                        )),
-                                    ));
+                            }
+                            if let Some(conn) = conn {
+                                while !remaining_frames.is_empty() {
+                                    let next_frame: Vec<EncodedPartitionBatch> = remaining_frames
+                                        .remove(0)
+                                        .into_iter()
+                                        .filter(|b| outcomes[b.orig_idx].is_none())
+                                        .collect();
+                                    if !next_frame.is_empty() {
+                                        tasks.push(make_next_frame_task(
+                                            conn,
+                                            ver,
+                                            next_frame,
+                                            remaining_frames,
+                                            group_ack,
+                                        ));
+                                        break;
+                                    }
                                 }
                             }
                         }
-                    }
-                    Err(err) => {
-                        if is_transport_error(&err) {
-                            if let Some(conn) = conn_opt {
-                                self.drop_conn(&conn).await;
-                            }
-                        }
-                        if attempt == 0 && is_leader_or_io_error(&err) {
-                            for b in group {
-                                self.invalidate_partition_leader(&b.topic, b.partition);
-                                if !retry_topics.iter().any(|t| t == &b.topic) {
-                                    retry_topics.push(b.topic.clone());
+                        Err(err) => {
+                            if is_transport_error(&err) {
+                                if let Some(conn) = conn {
+                                    self.drop_conn(&conn).await;
                                 }
-                                pending.push(b);
                             }
-                        } else {
-                            for b in group {
-                                outcomes[b.orig_idx] = Some(Err(Self::clone_client_error(&err)));
+                            let all_unsent = frame
+                                .into_iter()
+                                .chain(remaining_frames.into_iter().flatten());
+                            if attempt == 0 && is_leader_or_io_error(&err) {
+                                for b in all_unsent {
+                                    if outcomes[b.orig_idx].is_some() {
+                                        continue;
+                                    }
+                                    self.invalidate_partition_leader(&b.topic, b.partition);
+                                    pending.push(b);
+                                }
+                            } else {
+                                for b in all_unsent {
+                                    if outcomes[b.orig_idx].is_some() {
+                                        continue;
+                                    }
+                                    live_deadlines.remove(&b.orig_idx);
+                                    outcomes[b.orig_idx] =
+                                        Some(Err(Self::clone_client_error(&err)));
+                                }
                             }
                         }
-                    }
+                    },
                 }
             }
-            if !pending.is_empty() && !retry_topics.is_empty() {
-                let refs: Vec<&str> = retry_topics.iter().map(String::as_str).collect();
-                let _ = self.refresh_metadata(&refs).await;
+
+            if closed_triggered {
+                for (idx, _) in live_deadlines.drain() {
+                    if outcomes[idx].is_none() {
+                        outcomes[idx] = Some(Err(KafkaClientError::ConnectionClosed));
+                    }
+                }
+                break;
+            }
+        }
+
+        // Any still-unresolved batch after both attempts (e.g., deadline expired between attempts)
+        // gets a timeout error without discarding already-settled offsets.
+        for (idx, _) in live_deadlines.drain() {
+            if outcomes[idx].is_none() {
+                outcomes[idx] = Some(Err(KafkaClientError::RequestTimeout(self.produce_timeout)));
             }
         }
 

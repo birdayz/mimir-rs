@@ -106,7 +106,7 @@ impl HttpPushHandler {
         };
         let user_id = mimir_common::tenant::extract_org_id_from_http_headers(headers)
             .unwrap_or_default();
-        let compressed_size = content_length.unwrap_or(body.len()) as i64;
+        let compressed_size = content_length.map(|n| n as i64).unwrap_or(-1);
         let (result, state) = if self.distributor.can_use_borrowed_kafka_fast_path() {
             match self.borrowed_fast_step(headers, &body, compressed_size, is_rw2, &user_id) {
                 FastStep::Rejected(response) => return rejected(*response),
