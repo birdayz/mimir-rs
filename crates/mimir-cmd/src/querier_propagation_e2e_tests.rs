@@ -790,15 +790,37 @@ async fn production_wire_ingester_pool_and_store_gateway_e2e_propagate_headers_a
         "uber-trace-id {ing_uber} must match child span {}",
         ing_wire_tp.span_id_hex()
     );
-    assert!(
-        exported_spans.lock().iter().any(|s| {
-            s.name == "cortex.Ingester/QueryStream"
-                && s.trace_id == req_tc.trace_id
-                && s.span_id == ing_wire_tp.span_id
-                && s.parent_span_id == Some(req_tc.span_id)
-        }),
-        "WireInstrumentedIngesterQueryPool must export IngesterClientSpan with request parent_span_id"
-    );
+    {
+        let spans = exported_spans.lock();
+        let matching: Vec<_> = spans
+            .iter()
+            .filter(|s| {
+                s.name == "cortex.Ingester/QueryStream"
+                    && s.trace_id == req_tc.trace_id
+                    && s.span_id == ing_wire_tp.span_id
+                    && s.parent_span_id == Some(req_tc.span_id)
+            })
+            .collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "WireInstrumentedIngesterQueryPool must export exactly one QueryStream CLIENT span"
+        );
+        let span = matching[0];
+        assert_eq!(span.kind, 3, "QueryStream span must be SPAN_KIND_CLIENT");
+        assert!(!span.status_error, "clean empty QueryStream must NOT export error status");
+        assert!(
+            span.attributes.iter().any(|a| {
+                a.key == "rpc.response.status_code"
+                    && matches!(
+                        &a.value,
+                        mimir_common::tracing::SpanAttrValue::String(v) if v == "OK"
+                    )
+            }),
+            "clean empty QueryStream span must record rpc.response.status_code == OK, got: {:?}",
+            span.attributes
+        );
+    }
 
     // Verify ACTUAL outbound gRPC headers received by loopback StoreGatewayServer!
     let sg_md = {
@@ -951,15 +973,86 @@ async fn production_wire_ingester_pool_and_store_gateway_e2e_propagate_headers_a
     .expect("valid MQE traceparent");
     assert_eq!(mqe_wire_tp.trace_id, mqe_tc.trace_id);
     assert_ne!(mqe_wire_tp.span_id, mqe_tc.span_id);
-    assert!(
-        exported_spans.lock().iter().any(|s| {
-            s.name == "cortex.Ingester/QueryStream"
-                && s.trace_id == mqe_tc.trace_id
-                && s.span_id == mqe_wire_tp.span_id
-                && s.parent_span_id == Some(mqe_tc.span_id)
-        }),
-        "MQE query through WireInstrumentedIngesterQueryPool must export child span with worker trace parent"
-    );
+    {
+        let spans = exported_spans.lock();
+        let matching: Vec<_> = spans
+            .iter()
+            .filter(|s| {
+                s.name == "cortex.Ingester/QueryStream"
+                    && s.trace_id == mqe_tc.trace_id
+                    && s.span_id == mqe_wire_tp.span_id
+                    && s.parent_span_id == Some(mqe_tc.span_id)
+            })
+            .collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "MQE QueryStream must export exactly one CLIENT span with worker trace parent"
+        );
+        let span = matching[0];
+        assert_eq!(span.kind, 3, "MQE QueryStream span must be SPAN_KIND_CLIENT");
+        assert!(!span.status_error, "clean empty MQE QueryStream must NOT export error status");
+        assert!(
+            span.attributes.iter().any(|a| {
+                a.key == "rpc.response.status_code"
+                    && matches!(
+                        &a.value,
+                        mimir_common::tracing::SpanAttrValue::String(v) if v == "OK"
+                    )
+            }),
+            "clean empty MQE QueryStream span must record rpc.response.status_code == OK, got: {:?}",
+            span.attributes
+        );
+    }
+
+    // Separate abandoned-before-EOS case: opening a QueryStream and dropping it without reading
+    // EOS/EOF must still export a CANCELLED error CLIENT span.
+    exported_spans.lock().clear();
+    let drop_tc = TraceContext {
+        trace_id: [0x99; 16],
+        span_id: [0x88; 8],
+        sampled: true,
+        trace_flags: 0x01,
+        ..TraceContext::default()
+    };
+    {
+        let stream = mimir_common::tracing::with_trace_context(
+            drop_tc.clone(),
+            wire_client.query_stream(
+                &RingContext::background(),
+                "tenant-drop",
+                &IngesterQueryRequest::default(),
+            ),
+        )
+        .await
+        .expect("query_stream open must succeed");
+        drop(stream);
+    }
+    {
+        let spans = exported_spans.lock();
+        let matching: Vec<_> = spans
+            .iter()
+            .filter(|s| {
+                s.name == "cortex.Ingester/QueryStream"
+                    && s.trace_id == drop_tc.trace_id
+                    && s.parent_span_id == Some(drop_tc.span_id)
+            })
+            .collect();
+        assert_eq!(matching.len(), 1, "dropped-before-EOS QueryStream must export one CLIENT span");
+        assert_eq!(matching[0].kind, 3);
+        assert!(matching[0].status_error, "dropped-before-EOS QueryStream must export error status");
+        assert!(
+            matching[0].attributes.iter().any(|a| {
+                a.key == "rpc.response.status_code"
+                    && matches!(
+                        &a.value,
+                        mimir_common::tracing::SpanAttrValue::String(v) if v == "CANCELLED"
+                    )
+            }),
+            "dropped-before-EOS QueryStream must record CANCELLED, got: {:?}",
+            matching[0].attributes
+        );
+    }
 
     // Cleanup background servers & ring service.
     {

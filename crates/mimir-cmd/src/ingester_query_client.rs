@@ -277,6 +277,7 @@ pub(crate) struct TracedQueryStreamClient {
     inner: tonic::codec::Streaming<ingesterpb::QueryStreamResponse>,
     ctx: RingContext,
     span: Option<IngesterClientSpan>,
+    saw_any_series: bool,
 }
 
 impl TracedQueryStreamClient {
@@ -285,7 +286,18 @@ impl TracedQueryStreamClient {
         ctx: RingContext,
         span: Option<IngesterClientSpan>,
     ) -> Self {
-        Self { inner, ctx, span }
+        Self {
+            inner,
+            ctx,
+            span,
+            saw_any_series: false,
+        }
+    }
+
+    pub(crate) fn finish_ok(&mut self) {
+        if let Some(span) = self.span.take() {
+            span.finish(0);
+        }
     }
 }
 
@@ -307,7 +319,15 @@ impl QueryStreamClient for TracedQueryStreamClient {
             res = self.inner.message() => res,
         };
         match next {
-            Ok(Some(msg)) => Ok(Some(msg)),
+            Ok(Some(msg)) => {
+                if !msg.streaming_series.is_empty() || !msg.streaming_series_chunks.is_empty() {
+                    self.saw_any_series = true;
+                }
+                if msg.is_end_of_series_stream && !self.saw_any_series {
+                    self.finish_ok();
+                }
+                Ok(Some(msg))
+            }
             Ok(None) => {
                 if let Some(span) = self.span.take() {
                     span.finish(0);
@@ -465,11 +485,11 @@ impl IngesterQueryClient for GrpcIngesterQueryClient {
                 "/cortex.Ingester/QueryStream",
             )?;
             match until_done(ctx, client.query_stream(request)).await {
-                Ok(r) => Ok(Box::new(TracedQueryStreamClient {
-                    inner: r.into_inner(),
-                    ctx: ctx.clone(),
+                Ok(r) => Ok(Box::new(TracedQueryStreamClient::new(
+                    r.into_inner(),
+                    ctx.clone(),
                     span,
-                }) as Box<dyn QueryStreamClient>),
+                )) as Box<dyn QueryStreamClient>),
                 Err(err) => {
                     if let Some(span) = span {
                         span.finish(query_error_grpc_code(&err, ctx));

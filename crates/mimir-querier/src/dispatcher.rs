@@ -356,7 +356,7 @@ impl QueryCancelGuard {
             (parent, local) => parent.or(local),
         };
         let local_is_effective = match (parent_deadline, local_deadline) {
-            (Some(parent), Some(local)) => local < parent,
+            (Some(parent), Some(local)) => local <= parent,
             (None, Some(_)) => true,
             _ => false,
         };
@@ -396,15 +396,23 @@ impl QueryCancelGuard {
                     };
                     tokio::select! {
                         biased;
-                        _ = worker_ctx.canceled() => {
-                            watch_token.cancel_parent(
-                                worker_ctx
-                                    .cause()
-                                    .unwrap_or_else(|| "context canceled".to_string()),
-                            );
-                        }
                         _ = deadline => {
                             watch_token.cancel_local_timeout();
+                        }
+                        _ = worker_ctx.canceled() => {
+                            if local_is_effective
+                                && worker_ctx.is_deadline_exceeded()
+                                && local_deadline
+                                    .is_some_and(|dl| crate::block_streaming::now_instant() >= dl)
+                            {
+                                watch_token.cancel_local_timeout();
+                            } else {
+                                watch_token.cancel_parent(
+                                    worker_ctx
+                                        .cause()
+                                        .unwrap_or_else(|| "context canceled".to_string()),
+                                );
+                            }
                         }
                         _ = watch_token.ctx.cancelled() => {}
                     }
@@ -2089,5 +2097,40 @@ mod timeout_classification_tests {
         let (typ, msg) = split_storage_error(&err_str).expect("storage error marker");
         assert_eq!(typ, QueryErrorType::Timeout);
         assert_eq!(msg, "context deadline exceeded");
+        drop(guard_expire_parent);
+
+        // Both deadlines already expired before the watcher ever runs:
+        // earlier local deadline MUST win as Internal LOCAL_QUERY_TIMEOUT.
+        let later_worker = WorkerContext::background().with_timeout(Duration::from_millis(30));
+        let guard_both_local = QueryCancelGuard::new(&later_worker, Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(45));
+        guard_both_local.token.ctx.cancelled().await;
+        assert!(
+            guard_both_local.token.is_local_timeout(),
+            "earlier local deadline must win when both deadlines expire before watcher poll"
+        );
+        let err = cancellation_error(&guard_both_local.token).expect("local timeout error");
+        let err_str = err.to_string();
+        let (typ, msg) = split_storage_error(&err_str).expect("storage error marker");
+        assert_eq!(typ, QueryErrorType::Internal);
+        assert_eq!(msg, LOCAL_QUERY_TIMEOUT);
+        drop(guard_both_local);
+
+        // Both deadlines already expired before the watcher ever runs:
+        // earlier worker deadline MUST win as Timeout.
+        let earlier_worker = WorkerContext::background().with_timeout(Duration::from_millis(10));
+        let guard_both_worker = QueryCancelGuard::new(&earlier_worker, Duration::from_millis(30));
+        std::thread::sleep(Duration::from_millis(45));
+        guard_both_worker.token.ctx.cancelled().await;
+        assert!(
+            !guard_both_worker.token.is_local_timeout(),
+            "earlier worker deadline must win when both deadlines expire before watcher poll"
+        );
+        let err = cancellation_error(&guard_both_worker.token).expect("worker timeout error");
+        let err_str = err.to_string();
+        let (typ, msg) = split_storage_error(&err_str).expect("storage error marker");
+        assert_eq!(typ, QueryErrorType::Timeout);
+        assert_eq!(msg, "context deadline exceeded");
+        drop(guard_both_worker);
     }
 }

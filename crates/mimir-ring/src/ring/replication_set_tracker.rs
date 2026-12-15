@@ -94,10 +94,16 @@ impl std::error::Error for ErrResultNotNeeded {}
 
 type OnCancelHook = Box<dyn FnOnce(Option<BoxDynError>) + Send + Sync>;
 
+#[derive(Default)]
+struct CancelPayload {
+    canceled: bool,
+    base_err: Option<ContextError>,
+    cause: Option<BoxDynError>,
+}
+
 struct CancelState {
     canceled: AtomicBool,
-    base_err: Mutex<Option<ContextError>>,
-    cause: Mutex<Option<BoxDynError>>,
+    payload: Mutex<CancelPayload>,
     deadline: Option<tokio::time::Instant>,
     deadline_cause: Option<BoxDynError>,
     notify: Notify,
@@ -116,31 +122,19 @@ impl fmt::Debug for CancelState {
 }
 
 impl CancelState {
+    fn snapshot_payload(&self) -> (Option<ContextError>, Option<BoxDynError>) {
+        let p = self.payload.lock();
+        (p.base_err.clone(), p.cause.clone())
+    }
+
     fn check_deadline_expired(&self) {
         if let Some(dl) = self.deadline {
-            if tokio::time::Instant::now() >= dl && !self.canceled.swap(true, Ordering::AcqRel) {
-                {
-                    let mut be = self.base_err.lock();
-                    if be.is_none() {
-                        *be = Some(ContextError::DeadlineExceeded);
-                    }
-                }
-                {
-                    let mut c = self.cause.lock();
-                    if c.is_none() {
-                        *c = Some(
-                            self.deadline_cause
-                                .clone()
-                                .unwrap_or_else(|| Arc::new(ContextError::DeadlineExceeded)),
-                        );
-                    }
-                }
-                let cur_cause = self.cause.lock().clone();
-                if let Some(cb) = self.on_cancel.lock().take() {
-                    cb(cur_cause);
-                }
-                self.notify.notify_waiters();
-                self.propagate_cancel();
+            if tokio::time::Instant::now() >= dl && !self.canceled.load(Ordering::Acquire) {
+                let cause = self
+                    .deadline_cause
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(ContextError::DeadlineExceeded));
+                self.cancel_with(Some(ContextError::DeadlineExceeded), Some(cause));
             }
         }
     }
@@ -150,8 +144,7 @@ impl CancelState {
             let mut g = self.children.lock();
             std::mem::take(&mut *g)
         };
-        let parent_base = self.base_err.lock().clone();
-        let parent_cause = self.cause.lock().clone();
+        let (parent_base, parent_cause) = self.snapshot_payload();
         for weak in children {
             if let Some(child) = weak.upgrade() {
                 child.cancel_with(parent_base.clone(), parent_cause.clone());
@@ -160,33 +153,33 @@ impl CancelState {
     }
 
     fn cancel_with(&self, base: Option<ContextError>, cause: Option<BoxDynError>) {
-        if !self.canceled.swap(true, Ordering::AcqRel) {
-            {
-                let mut be = self.base_err.lock();
-                if be.is_none() {
-                    *be = Some(base.unwrap_or(ContextError::Canceled));
-                }
+        let committed_cause = {
+            let mut p = self.payload.lock();
+            if p.canceled {
+                return;
             }
-            {
-                let mut c = self.cause.lock();
-                if c.is_none() {
-                    *c = Some(cause.unwrap_or_else(|| Arc::new(ContextError::Canceled)));
-                }
-            }
-            let cur_cause = self.cause.lock().clone();
-            if let Some(cb) = self.on_cancel.lock().take() {
-                cb(cur_cause);
-            }
-            self.notify.notify_waiters();
-            self.propagate_cancel();
+            p.base_err = Some(base.unwrap_or(ContextError::Canceled));
+            let c = cause.unwrap_or_else(|| Arc::new(ContextError::Canceled));
+            p.cause = Some(Arc::clone(&c));
+            p.canceled = true;
+            // Publish done AFTER base_err and cause are stored so any observer seeing
+            // canceled == true immediately sees the exact cause.
+            self.canceled.store(true, Ordering::Release);
+            c
+        };
+        if let Some(cb) = self.on_cancel.lock().take() {
+            cb(Some(committed_cause));
         }
+        self.notify.notify_waiters();
+        self.propagate_cancel();
     }
 
     fn is_done(&self) -> bool {
         if let Some(p) = &self.parent {
             p.check_deadline_expired();
             if p.canceled.load(Ordering::Acquire) {
-                self.cancel_with(p.base_err.lock().clone(), p.cause.lock().clone());
+                let (base, cause) = p.snapshot_payload();
+                self.cancel_with(base, cause);
             }
         }
         self.check_deadline_expired();
@@ -223,8 +216,7 @@ impl RingContext {
         Self {
             state: Arc::new(CancelState {
                 canceled: AtomicBool::new(false),
-                base_err: Mutex::new(None),
-                cause: Mutex::new(None),
+                payload: Mutex::new(CancelPayload::default()),
                 deadline: None,
                 deadline_cause: None,
                 notify: Notify::new(),
@@ -257,8 +249,7 @@ impl RingContext {
     ) -> (Self, CancelCauseFunc) {
         let child_state = Arc::new(CancelState {
             canceled: AtomicBool::new(false),
-            base_err: Mutex::new(None),
-            cause: Mutex::new(None),
+            payload: Mutex::new(CancelPayload::default()),
             deadline: self.state.deadline,
             deadline_cause: self.state.deadline_cause.clone(),
             notify: Notify::new(),
@@ -279,10 +270,8 @@ impl RingContext {
             }
         }
         if parent_done {
-            child_state.cancel_with(
-                self.state.base_err.lock().clone(),
-                self.state.cause.lock().clone(),
-            );
+            let (base, cause) = self.state.snapshot_payload();
+            child_state.cancel_with(base, cause);
         }
         let cancel = CancelCauseFunc {
             state: Arc::clone(&child_state),
@@ -327,8 +316,7 @@ impl RingContext {
         };
         let child_state = Arc::new(CancelState {
             canceled: AtomicBool::new(false),
-            base_err: Mutex::new(None),
-            cause: Mutex::new(None),
+            payload: Mutex::new(CancelPayload::default()),
             deadline: Some(effective_dl),
             deadline_cause: effective_cause,
             notify: Notify::new(),
@@ -347,10 +335,8 @@ impl RingContext {
             }
         }
         if parent_done {
-            child_state.cancel_with(
-                self.state.base_err.lock().clone(),
-                self.state.cause.lock().clone(),
-            );
+            let (base, cause) = self.state.snapshot_payload();
+            child_state.cancel_with(base, cause);
         }
         child_state.check_deadline_expired();
         let cancel = CancelCauseFunc {
@@ -379,7 +365,12 @@ impl RingContext {
 
     pub fn err(&self) -> Option<ContextError> {
         if self.state.is_done() {
-            self.state.base_err.lock().clone().or(Some(ContextError::Canceled))
+            self.state
+                .payload
+                .lock()
+                .base_err
+                .clone()
+                .or(Some(ContextError::Canceled))
         } else {
             None
         }
@@ -388,8 +379,9 @@ impl RingContext {
     pub fn cause(&self) -> Option<BoxDynError> {
         if self.state.is_done() {
             self.state
-                .cause
+                .payload
                 .lock()
+                .cause
                 .clone()
                 .or_else(|| Some(Arc::new(ContextError::Canceled)))
         } else {
@@ -1071,4 +1063,49 @@ impl InflightInstanceTracker {
 pub fn unique_zone_count(instances: &[InstanceDesc]) -> usize {
     let zones: HashSet<&str> = instances.iter().map(|i| i.zone.as_str()).collect();
     zones.len()
+}
+
+#[cfg(test)]
+mod cancel_publish_order_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ring_context_publishes_cause_before_done_is_observable() {
+        for _ in 0..100 {
+            let custom: BoxDynError = Arc::new(CancellationError::new(
+                "context deadline exceeded: query timed out",
+            ));
+            let (ctx, _cancel) = RingContext::background()
+                .with_timeout_cause(Duration::from_millis(1), Arc::clone(&custom));
+            let barrier = Arc::new(std::sync::Barrier::new(5));
+            let mut handles = Vec::with_capacity(4);
+            for _ in 0..4 {
+                let c = ctx.clone();
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    while !c.is_canceled() {
+                        std::hint::spin_loop();
+                    }
+                    assert_eq!(c.err(), Some(ContextError::DeadlineExceeded));
+                    let cause_msg = c.cause().expect("cause must be set").to_string();
+                    assert!(
+                        cause_msg.contains("query timed out"),
+                        "observer saw fallback cause instead of deadline cause: {cause_msg}"
+                    );
+                    let (child, _cc) = c.with_cancel();
+                    assert!(child.is_canceled());
+                    assert_eq!(child.err(), Some(ContextError::DeadlineExceeded));
+                    assert!(
+                        child.cause().unwrap().to_string().contains("query timed out"),
+                        "derived child must inherit exact deadline cause"
+                    );
+                }));
+            }
+            barrier.wait();
+            for h in handles {
+                h.join().unwrap();
+            }
+        }
+    }
 }

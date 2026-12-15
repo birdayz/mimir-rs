@@ -101,6 +101,7 @@ struct ContextState {
     deadline_cause: Option<String>,
     deadline_origin: u8,
     deadline_timer: Option<tokio::task::AbortHandle>,
+    deadline_runtime: Option<tokio::runtime::Handle>,
 }
 
 struct ContextShared {
@@ -131,22 +132,25 @@ impl ContextShared {
     }
 
     fn check_deadline(&self) {
-        let expired = {
-            let state = self.lock_state();
+        let committed = {
+            let mut state = self.lock_state();
             if !state.canceled && state.deadline.is_some_and(|dl| now_instant() >= dl) {
-                Some((
-                    state
-                        .deadline_cause
-                        .clone()
-                        .unwrap_or_else(|| DEADLINE_EXCEEDED.to_string()),
-                    state.deadline_origin,
-                ))
+                let cause = state
+                    .deadline_cause
+                    .clone()
+                    .unwrap_or_else(|| DEADLINE_EXCEEDED.to_string());
+                let origin = state.deadline_origin;
+                state.cause = Some(cause.clone());
+                state.cancel_origin = origin;
+                state.canceled = true;
+                state.deadline_runtime = None;
+                Some((cause, origin, state.deadline_timer.take()))
             } else {
                 None
             }
         };
-        if let Some((cause, origin)) = expired {
-            self.cancel_inner(cause, origin);
+        if let Some((cause, origin, timer)) = committed {
+            self.finish_cancel(true, cause, origin, timer);
         }
     }
 
@@ -162,9 +166,20 @@ impl ContextShared {
                 state.cause = Some(cause.clone());
                 state.cancel_origin = origin;
                 state.canceled = true;
+                state.deadline_runtime = None;
             }
             (first, state.deadline_timer.take())
         };
+        self.finish_cancel(first, cause, origin, timer);
+    }
+
+    fn finish_cancel(
+        &self,
+        first: bool,
+        cause: String,
+        origin: u8,
+        timer: Option<tokio::task::AbortHandle>,
+    ) {
         if let Some(timer) = timer {
             timer.abort();
         }
@@ -1082,7 +1097,6 @@ impl StreamContext {
         origin: u8,
     ) {
         let mut expired_now = None;
-        let mut old_timer = None;
         let mut arm_dl = None;
         {
             let mut state = self.inner.lock_state();
@@ -1112,13 +1126,9 @@ impl StreamContext {
                         state.deadline_origin,
                     ));
                 } else {
-                    old_timer = state.deadline_timer.take();
                     arm_dl = Some(deadline);
                 }
             }
-        }
-        if let Some(timer) = old_timer {
-            timer.abort();
         }
         if let Some((cause, origin)) = expired_now {
             self.inner.cancel_inner(cause, origin);
@@ -1126,11 +1136,22 @@ impl StreamContext {
         }
         if let Some(dl) = arm_dl {
             self.arm_deadline_timer(dl);
+            self.inner.notify.notify_waiters();
         }
     }
 
     fn arm_deadline_timer(&self, deadline: std::time::Instant) {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let handle = match tokio::runtime::Handle::try_current() {
+            Ok(h) => {
+                let mut state = self.inner.lock_state();
+                if !state.canceled {
+                    state.deadline_runtime = Some(h.clone());
+                }
+                Some(h)
+            }
+            Err(_) => self.inner.lock_state().deadline_runtime.clone(),
+        };
+        if let Some(handle) = handle {
             let weak = Arc::downgrade(&self.inner);
             let jh = handle.spawn(async move {
                 if weak.upgrade().is_none_or(|inner| inner.lock_state().canceled) {
@@ -1432,5 +1453,57 @@ mod stream_context_deadline_tests {
         assert!(child2.is_cancelled());
         assert_eq!(child2.cause().as_deref(), Some("child tighter cause"));
         assert_eq!(child2.cancel_origin(), Some(3));
+    }
+
+    #[tokio::test]
+    async fn tightening_deadline_off_runtime_still_wakes_parked_waiter() {
+        // Case 1: Initially unbounded waiter parked on Notify -> deadline armed on-runtime ->
+        // tightened to an earlier deadline from a plain OS thread (no Tokio runtime).
+        let ctx = StreamContext::background();
+        let waiter_ctx = ctx.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_ctx.cancelled().await;
+        });
+        tokio::task::yield_now().await;
+
+        ctx.set_deadline(now_instant() + Duration::from_secs(60));
+        let off_rt_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            off_rt_ctx.set_deadline(std::time::Instant::now() + Duration::from_millis(25));
+        })
+        .join()
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("parked waiter must wake at tightened off-runtime deadline")
+            .unwrap();
+        assert!(ctx.is_cancelled());
+        assert_eq!(ctx.cause().as_deref(), Some(DEADLINE_EXCEEDED));
+
+        // Case 2: Unbounded waiter parked on Notify -> deadline set directly from plain OS thread
+        // with no prior runtime handle captured.
+        let ctx2 = StreamContext::background();
+        let waiter_ctx2 = ctx2.clone();
+        let waiter2 = tokio::spawn(async move {
+            waiter_ctx2.cancelled().await;
+        });
+        tokio::task::yield_now().await;
+
+        let off_rt_ctx2 = ctx2.clone();
+        std::thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            off_rt_ctx2.set_deadline(std::time::Instant::now() + Duration::from_millis(25));
+        })
+        .join()
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), waiter2)
+            .await
+            .expect("parked waiter must re-arm when deadline is set off-runtime")
+            .unwrap();
+        assert!(ctx2.is_cancelled());
+        assert_eq!(ctx2.cause().as_deref(), Some(DEADLINE_EXCEEDED));
     }
 }

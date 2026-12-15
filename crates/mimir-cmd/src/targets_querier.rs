@@ -476,7 +476,7 @@ where
 }
 
 struct WireQueryStreamClient {
-    inner: Box<dyn mimir_proto::client::streaming::QueryStreamClient>,
+    inner: crate::ingester_query_client::TracedQueryStreamClient,
     saw_any_series: bool,
     empty_eos_ok: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -497,6 +497,7 @@ impl mimir_proto::client::streaming::QueryStreamClient for WireQueryStreamClient
             if msg.is_end_of_series_stream && !self.saw_any_series {
                 self.empty_eos_ok
                     .store(true, std::sync::atomic::Ordering::Release);
+                self.inner.finish_ok();
             }
         }
         Ok(res)
@@ -752,7 +753,7 @@ impl mimir_distributor::query::IngesterQueryClient for WireInstrumentedIngesterQ
                         span,
                     );
                     Ok(Box::new(WireQueryStreamClient {
-                        inner: Box::new(traced),
+                        inner: traced,
                         saw_any_series: false,
                         empty_eos_ok: rpc_ctx.empty_eos_ok,
                     })

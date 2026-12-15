@@ -232,7 +232,7 @@ async fn remote_read_xor_and_samples_propagate_worker_deadline_and_never_adopt_p
     struct RrProbe {
         select_prop: Option<TraceContext>,
         select_dl: Option<Instant>,
-        next_prop: Option<TraceContext>,
+        next_props: Vec<Option<TraceContext>>,
     }
 
     struct OneIter(bool);
@@ -284,7 +284,10 @@ async fn remote_read_xor_and_samples_propagate_worker_deadline_and_never_adopt_p
     }
     impl SeriesSet for CaptureSet {
         fn next(&mut self) -> bool {
-            self.probe.lock().next_prop = mimir_common::tracing::current_propagation_context();
+            self.probe
+                .lock()
+                .next_props
+                .push(mimir_common::tracing::current_propagation_context());
             if self.emitted {
                 false
             } else {
@@ -406,6 +409,18 @@ async fn remote_read_xor_and_samples_propagate_worker_deadline_and_never_adopt_p
     )
     .await;
     assert_eq!(resp_a.status(), 200);
+    assert_eq!(
+        resp_a
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some(mimir_querier::api::CONTENT_TYPE_REMOTE_READ_STREAMED_CHUNKS),
+        "XOR remote read must return streamed STREAMED_XOR_CHUNKS content type"
+    );
+    assert!(
+        probe.lock().next_props.is_empty(),
+        "streamed XOR response must not iterate SeriesSet before body polling"
+    );
     let bytes_a = mimir_common::tracing::with_trace_context(
         tc_b.clone(),
         axum::body::to_bytes(resp_a.into_body(), usize::MAX),
@@ -415,7 +430,12 @@ async fn remote_read_xor_and_samples_propagate_worker_deadline_and_never_adopt_p
     assert!(!bytes_a.is_empty());
     assert_eq!(probe.lock().select_dl, Some(worker_dl), "XOR remote read must receive WorkerContext deadline at Select");
     assert_eq!(probe.lock().select_prop.as_ref(), Some(&tc_a), "XOR remote read must see Trace A at Select");
-    assert_eq!(probe.lock().next_prop.as_ref(), Some(&tc_a), "XOR body poll under poller B must retain Trace A");
+    assert!(!probe.lock().next_props.is_empty(), "XOR body poll must iterate SeriesSet");
+    assert!(
+        probe.lock().next_props.iter().all(|p| p.as_ref() == Some(&tc_a)),
+        "every XOR body poll under poller B must retain Trace A, got: {:?}",
+        probe.lock().next_props
+    );
 
     // (b) Untraced XOR remote read polled under unrelated poller B MUST remain untraced (F14 / F15)!
     *probe.lock() = RrProbe::default();
@@ -426,6 +446,18 @@ async fn remote_read_xor_and_samples_propagate_worker_deadline_and_never_adopt_p
     )
     .await;
     assert_eq!(resp_none.status(), 200);
+    assert_eq!(
+        resp_none
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some(mimir_querier::api::CONTENT_TYPE_REMOTE_READ_STREAMED_CHUNKS),
+        "untraced XOR remote read must return streamed STREAMED_XOR_CHUNKS content type"
+    );
+    assert!(
+        probe.lock().next_props.is_empty(),
+        "untraced streamed XOR response must not iterate SeriesSet before body polling"
+    );
     let bytes_none = mimir_common::tracing::with_trace_context(
         tc_b.clone(),
         axum::body::to_bytes(resp_none.into_body(), usize::MAX),
@@ -434,10 +466,50 @@ async fn remote_read_xor_and_samples_propagate_worker_deadline_and_never_adopt_p
     .unwrap();
     assert!(!bytes_none.is_empty());
     assert_eq!(probe.lock().select_prop, None);
+    assert!(!probe.lock().next_props.is_empty(), "untraced XOR body poll must iterate SeriesSet");
+    assert!(
+        probe.lock().next_props.iter().all(Option::is_none),
+        "untraced XOR response polled inside unrelated trace/baggage scope must NEVER adopt poller baggage, got: {:?}",
+        probe.lock().next_props
+    );
+
+    // (b2) Baggage-only XOR remote read polled under unrelated poller B MUST retain request baggage only!
+    let tc_xor_baggage = TraceContext {
+        baggage: Some("xor=baggage-only".to_string()),
+        ..TraceContext::default()
+    };
+    *probe.lock() = RrProbe::default();
+    let resp_bag = mimir_common::tracing::with_trace_context(
+        tc_xor_baggage.clone(),
+        super::querier_api::route_query_request_with_context(
+            Arc::clone(&module),
+            make_rr_req(vec![1]),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(resp_bag.status(), 200);
     assert_eq!(
-        probe.lock().next_prop,
-        None,
-        "untraced XOR response polled inside unrelated trace/baggage scope must NEVER adopt poller baggage"
+        resp_bag
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some(mimir_querier::api::CONTENT_TYPE_REMOTE_READ_STREAMED_CHUNKS),
+    );
+    assert!(probe.lock().next_props.is_empty());
+    let bytes_bag = mimir_common::tracing::with_trace_context(
+        tc_b.clone(),
+        axum::body::to_bytes(resp_bag.into_body(), usize::MAX),
+    )
+    .await
+    .unwrap();
+    assert!(!bytes_bag.is_empty());
+    assert_eq!(probe.lock().select_prop.as_ref(), Some(&tc_xor_baggage));
+    assert!(!probe.lock().next_props.is_empty());
+    assert!(
+        probe.lock().next_props.iter().all(|p| p.as_ref() == Some(&tc_xor_baggage)),
+        "baggage-only XOR body poll under poller B must retain request baggage without adopting poller B, got: {:?}",
+        probe.lock().next_props
     );
 
     // (c) Default SAMPLES remote read (empty accepted_response_types) with traced AND baggage-only + worker deadline.
@@ -460,6 +532,17 @@ async fn remote_read_xor_and_samples_propagate_worker_deadline_and_never_adopt_p
         )
         .await;
         assert_eq!(resp_samples.status(), 200);
+        assert_eq!(
+            resp_samples
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/x-protobuf"),
+        );
+        assert!(
+            !probe.lock().next_props.is_empty(),
+            "buffered SAMPLES response iterates SeriesSet during dispatch"
+        );
         let bytes = axum::body::to_bytes(resp_samples.into_body(), usize::MAX)
             .await
             .unwrap();
