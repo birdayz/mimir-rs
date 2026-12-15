@@ -537,10 +537,6 @@ fn parse_message_size_header(headers: &http::HeaderMap) -> i64 {
 
 fn unavailable_tap_response(e: IngesterError) -> http::Response<tonic::body::BoxBody> {
     let mut resp = Status::unavailable(e.to_string()).into_http();
-    resp.headers_mut().insert(
-        "grpc-accept-encoding",
-        http::HeaderValue::from_static(GRPC_ACCEPT_ENCODING_VALUE),
-    );
     resp.extensions_mut().insert(TapRejected);
     resp
 }
@@ -1158,7 +1154,6 @@ fn custom_grpc_encoding(headers: &http::HeaderMap) -> Option<CustomGrpcEncoding>
 }
 
 const MAX_TLS_SCRATCH_CAP: usize = 2 * 1024 * 1024;
-const GRPC_ACCEPT_ENCODING_VALUE: &str = "snappy,s2,gzip,identity";
 
 thread_local! {
     static RAW_BODY_SCRATCH: std::cell::RefCell<Option<BytesMut>> =
@@ -1526,12 +1521,7 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for IngesterZeroCopySer
                         if let Some(ref slot) = push_tap_slot {
                             drop(slot.lock().take());
                         }
-                        let mut resp = status.into_http();
-                        resp.headers_mut().insert(
-                            "grpc-accept-encoding",
-                            http::HeaderValue::from_static(GRPC_ACCEPT_ENCODING_VALUE),
-                        );
-                        return Ok(resp);
+                        return Ok(status.into_http());
                     }
                 }
             } else {
@@ -1592,7 +1582,7 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for IngesterZeroCopySer
             // — and returns a normal `Status::unavailable` (WITHOUT `TapRejected`) so
             // `RpcGuard` records `cortex_request_duration_seconds{status_code="Unavailable"}`,
             // `GRPCServerLog`, and OTel spans.
-            let mut resp = if is_push {
+            let resp = if is_push {
                 struct RawPushSvc {
                     ingester: Arc<Ingester>,
                     tap_slot: Option<Arc<parking_lot::Mutex<Option<crate::push::PushTapPermit>>>>,
@@ -2200,10 +2190,6 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for IngesterZeroCopySer
                 inner.call(req).await?
             };
 
-            resp.headers_mut().insert(
-                "grpc-accept-encoding",
-                http::HeaderValue::from_static(GRPC_ACCEPT_ENCODING_VALUE),
-            );
             Ok(resp)
         })
     }
@@ -2866,11 +2852,9 @@ mod tests {
 
         let db = ing.get_tsdb("tenant-snappy").expect("tenant tsdb created");
         assert_eq!(db.db.head().num_series(), 1);
-        assert_eq!(
-            resp.headers()
-                .get("grpc-accept-encoding")
-                .and_then(|v| v.to_str().ok()),
-            Some("snappy,s2,gzip,identity")
+        assert!(
+            resp.headers().get("grpc-accept-encoding").is_none(),
+            "normal gRPC responses must omit grpc-accept-encoding (matching grpc-go)"
         );
 
         // Also verify QueryStream & LabelValues with grpc-encoding: snappy (and multi-chunk body)
@@ -2921,12 +2905,9 @@ mod tests {
             .accept_compressed(CompressionEncoding::Zstd);
         let q_resp = svc2.oneshot(q_http).await.unwrap();
         assert_eq!(q_resp.status(), http::StatusCode::OK);
-        assert_eq!(
-            q_resp
-                .headers()
-                .get("grpc-accept-encoding")
-                .and_then(|v| v.to_str().ok()),
-            Some("snappy,s2,gzip,identity")
+        assert!(
+            q_resp.headers().get("grpc-accept-encoding").is_none(),
+            "normal gRPC responses must omit grpc-accept-encoding (matching grpc-go)"
         );
         if let Some(gs) = q_resp.headers().get("grpc-status") {
             assert_eq!(gs, "0", "unexpected QueryStream grpc-status: {gs:?}");
@@ -2955,12 +2936,9 @@ mod tests {
             .accept_compressed(CompressionEncoding::Zstd);
         let lv_resp = svc3.oneshot(lv_http).await.unwrap();
         assert_eq!(lv_resp.status(), http::StatusCode::OK);
-        assert_eq!(
-            lv_resp
-                .headers()
-                .get("grpc-accept-encoding")
-                .and_then(|v| v.to_str().ok()),
-            Some("snappy,s2,gzip,identity")
+        assert!(
+            lv_resp.headers().get("grpc-accept-encoding").is_none(),
+            "normal gRPC responses must omit grpc-accept-encoding (matching grpc-go)"
         );
     }
 
@@ -3150,11 +3128,9 @@ mod tests {
                 format!("grpc: received message after decompression larger than max {max_decode_len}"),
                 "encoding={enc}"
             );
-            assert_eq!(
-                resp.headers()
-                    .get("grpc-accept-encoding")
-                    .and_then(|v| v.to_str().ok()),
-                Some("snappy,s2,gzip,identity")
+            assert!(
+                resp.headers().get("grpc-accept-encoding").is_none(),
+                "error gRPC responses must omit grpc-accept-encoding (matching grpc-go)"
             );
         }
     }

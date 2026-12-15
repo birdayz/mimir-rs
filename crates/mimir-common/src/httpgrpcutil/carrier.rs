@@ -11,6 +11,25 @@ fn trace_context_key() -> ContextKey<TraceContext> {
     ContextKey::new("tracing.TraceContext")
 }
 
+/// Injects `trace_context` headers into an `httpgrpc::HttpRequest` in configured
+/// `PropagatorSet` order, matching Go's `otel.GetTextMapPropagator().Inject(ctx, (*HttpgrpcHeadersCarrier)(req))`.
+pub fn inject_into_httpgrpc_request(
+    request: &mut HttpRequest,
+    trace_context: &TraceContext,
+    propagators: &PropagatorSet,
+) {
+    for (key, value) in trace_context.inject_headers(propagators) {
+        if let Some(existing) = request.headers.iter_mut().find(|h| h.key == key) {
+            existing.values = vec![value];
+        } else {
+            request.headers.push(Header {
+                key: key.to_string(),
+                values: vec![value],
+            });
+        }
+    }
+}
+
 /// Extracts TraceContext from an httpgrpc request using exact key, first non-empty value
 /// semantics matching Go's `HttpgrpcHeadersCarrier.Get`.
 pub fn extract_from_httpgrpc_request(

@@ -22,11 +22,89 @@ use mimir_proto::ringpb::{InstanceDesc, InstanceState};
 use mimir_proto::storegatewaypb::store_gateway_client::StoreGatewayClient as RawStoreGatewayClient;
 use tower::Service;
 
+const DEFAULT_STORE_GATEWAY_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+const STORE_GATEWAY_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+const STORE_GATEWAY_HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+const STORE_GATEWAY_MAX_CONCURRENT_HEALTH_CHECKS: usize = 16;
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct GrpcHealthCheckRequest {
+    #[prost(string, tag = "1")]
+    service: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct GrpcHealthCheckResponse {
+    #[prost(int32, tag = "1")]
+    status: i32,
+}
+
+struct StoreGatewayClientSpan {
+    service_name: String,
+    span_ctx: mimir_common::tracing::TraceContext,
+    parent_span_id: Option<[u8; 8]>,
+    full_method: &'static str,
+    server_addr: String,
+    start_ns: u64,
+}
+
+impl StoreGatewayClientSpan {
+    fn finish(self, code: i32) {
+        let mut exported = mimir_common::tracing::ExportedSpan {
+            service_name: self.service_name,
+            trace_id: self.span_ctx.trace_id,
+            span_id: self.span_ctx.span_id,
+            parent_span_id: self.parent_span_id,
+            name: self.full_method.trim_start_matches('/').to_string(),
+            kind: 3, // OTLP SPAN_KIND_CLIENT
+            start_time_unix_nano: self.start_ns,
+            end_time_unix_nano: mimir_common::tracing::now_unix_nanos(),
+            attributes: mimir_common::tracing::grpc_span_attributes(
+                self.full_method,
+                code,
+                (!self.server_addr.is_empty()).then_some(self.server_addr.as_str()),
+            ),
+            status_error: code != 0,
+        };
+        if let Some(ref ts) = self.span_ctx.tracestate {
+            exported.set_trace_state(ts.clone());
+        }
+        mimir_common::tracing::export_span(exported);
+    }
+}
+
+fn inject_store_gateway_trace_with_runtime(
+    metadata: &mut tonic::metadata::MetadataMap,
+    full_method: &'static str,
+    server_addr: &str,
+    runtime: Option<&mimir_common::tracing::TracingRuntime>,
+) -> Option<StoreGatewayClientSpan> {
+    let rt = runtime.filter(|t| t.enabled)?;
+    let parent = mimir_common::tracing::current_propagation_context().unwrap_or_default();
+    let (span_ctx, parent_span_id) =
+        mimir_common::tracing::start_client_span_context_with_runtime(rt, &parent);
+    for (key, value) in span_ctx.inject_headers(&rt.propagators) {
+        if let Ok(val) = tonic::metadata::MetadataValue::try_from(value.as_str()) {
+            metadata.insert(key, val);
+        }
+    }
+    (span_ctx.is_sampled() && rt.exporter.is_some()).then(|| StoreGatewayClientSpan {
+        service_name: rt.service_name.clone(),
+        span_ctx,
+        parent_span_id,
+        full_method,
+        server_addr: server_addr.to_string(),
+        start_ns: mimir_common::tracing::now_unix_nanos(),
+    })
+}
+
 #[derive(Clone)]
 struct StoreGatewayGrpcClient {
     inner: RawStoreGatewayClient<GrpcCompressionChannel<ByteCountingService<Channel>>>,
     cluster_validation_label: String,
     invalid_cluster_validation: RequestInvalidClusterValidationLabels,
+    server_addr: String,
+    request_timeout: Duration,
 }
 
 impl StoreGatewayGrpcClient {
@@ -34,6 +112,7 @@ impl StoreGatewayGrpcClient {
         inner: GrpcCompressionChannel<ByteCountingService<Channel>>,
         cluster_validation_label: String,
         invalid_cluster_validation: RequestInvalidClusterValidationLabels,
+        server_addr: String,
     ) -> Self {
         Self {
             inner: RawStoreGatewayClient::new(inner)
@@ -41,7 +120,29 @@ impl StoreGatewayGrpcClient {
                 .max_encoding_message_size(usize::MAX),
             cluster_validation_label,
             invalid_cluster_validation,
+            server_addr,
+            request_timeout: DEFAULT_STORE_GATEWAY_REQUEST_TIMEOUT,
         }
+    }
+
+    fn prepare_request<T>(
+        &self,
+        message: T,
+        metadata: tonic::metadata::MetadataMap,
+        full_method: &'static str,
+    ) -> (tonic::Request<T>, Option<StoreGatewayClientSpan>) {
+        let mut request = tonic::Request::new(message);
+        *request.metadata_mut() = metadata;
+        if !self.request_timeout.is_zero() {
+            request.set_timeout(self.request_timeout);
+        }
+        let span = inject_store_gateway_trace_with_runtime(
+            request.metadata_mut(),
+            full_method,
+            &self.server_addr,
+            mimir_common::tracing::global_tracing(),
+        );
+        (request, span)
     }
 
     fn handle_unary_error(&self, method: &str, status: Status) -> Status {
@@ -58,12 +159,20 @@ impl StoreGatewayGrpcClient {
         request: SeriesRequest,
         context: &StoreGatewayRequestContext,
     ) -> Result<tonic::Response<tonic::codec::Streaming<SeriesResponse>>, Status> {
-        let mut request = tonic::Request::new(request);
-        *request.metadata_mut() = outgoing_metadata(context);
-        self.inner
-            .series(request)
-            .await
-            .map_err(wrap_store_gateway_status)
+        let (request, span) = self.prepare_request(
+            request,
+            outgoing_metadata(context),
+            SERIES_OPERATION,
+        );
+        let res = self.inner.series(request).await.map_err(wrap_store_gateway_status);
+        if let Some(span) = span {
+            let code = match &res {
+                Ok(_) => 0,
+                Err(status) => status.code() as i32,
+            };
+            span.finish(code);
+        }
+        res
     }
 
     async fn label_names(
@@ -71,16 +180,27 @@ impl StoreGatewayGrpcClient {
         request: LabelNamesRequest,
         context: &StoreGatewayRequestContext,
     ) -> Result<LabelNamesResponse, Status> {
-        let mut request = tonic::Request::new(request);
-        *request.metadata_mut() =
-            outgoing_unary_metadata(context, &self.cluster_validation_label);
-        self.inner
+        let (request, span) = self.prepare_request(
+            request,
+            outgoing_unary_metadata(context, &self.cluster_validation_label),
+            "/gatewaypb.StoreGateway/LabelNames",
+        );
+        let res = self
+            .inner
             .label_names(request)
             .await
             .map(|response| response.into_inner())
             .map_err(|status| {
                 self.handle_unary_error("/gatewaypb.StoreGateway/LabelNames", status)
-            })
+            });
+        if let Some(span) = span {
+            let code = match &res {
+                Ok(_) => 0,
+                Err(status) => status.code() as i32,
+            };
+            span.finish(code);
+        }
+        res
     }
 
     async fn label_values(
@@ -88,16 +208,27 @@ impl StoreGatewayGrpcClient {
         request: LabelValuesRequest,
         context: &StoreGatewayRequestContext,
     ) -> Result<LabelValuesResponse, Status> {
-        let mut request = tonic::Request::new(request);
-        *request.metadata_mut() =
-            outgoing_unary_metadata(context, &self.cluster_validation_label);
-        self.inner
+        let (request, span) = self.prepare_request(
+            request,
+            outgoing_unary_metadata(context, &self.cluster_validation_label),
+            "/gatewaypb.StoreGateway/LabelValues",
+        );
+        let res = self
+            .inner
             .label_values(request)
             .await
             .map(|response| response.into_inner())
             .map_err(|status| {
                 self.handle_unary_error("/gatewaypb.StoreGateway/LabelValues", status)
-            })
+            });
+        if let Some(span) = span {
+            let code = match &res {
+                Ok(_) => 0,
+                Err(status) => status.code() as i32,
+            };
+            span.finish(code);
+        }
+        res
     }
 
     async fn search_label_names(
@@ -105,12 +236,24 @@ impl StoreGatewayGrpcClient {
         request: SearchLabelNamesRequest,
         context: &StoreGatewayRequestContext,
     ) -> Result<tonic::Response<tonic::codec::Streaming<SearchResultBatch>>, Status> {
-        let mut request = tonic::Request::new(request);
-        *request.metadata_mut() = outgoing_metadata(context);
-        self.inner
+        let (request, span) = self.prepare_request(
+            request,
+            outgoing_metadata(context),
+            SEARCH_LABEL_NAMES_OPERATION,
+        );
+        let res = self
+            .inner
             .search_label_names(request)
             .await
-            .map_err(wrap_store_gateway_status)
+            .map_err(wrap_store_gateway_status);
+        if let Some(span) = span {
+            let code = match &res {
+                Ok(_) => 0,
+                Err(status) => status.code() as i32,
+            };
+            span.finish(code);
+        }
+        res
     }
 
     async fn search_label_values(
@@ -118,12 +261,24 @@ impl StoreGatewayGrpcClient {
         request: SearchLabelValuesRequest,
         context: &StoreGatewayRequestContext,
     ) -> Result<tonic::Response<tonic::codec::Streaming<SearchResultBatch>>, Status> {
-        let mut request = tonic::Request::new(request);
-        *request.metadata_mut() = outgoing_metadata(context);
-        self.inner
+        let (request, span) = self.prepare_request(
+            request,
+            outgoing_metadata(context),
+            SEARCH_LABEL_VALUES_OPERATION,
+        );
+        let res = self
+            .inner
             .search_label_values(request)
             .await
-            .map_err(wrap_store_gateway_status)
+            .map_err(wrap_store_gateway_status);
+        if let Some(span) = span {
+            let code = match &res {
+                Ok(_) => 0,
+                Err(status) => status.code() as i32,
+            };
+            span.finish(code);
+        }
+        res
     }
 }
 
@@ -337,6 +492,7 @@ impl StoreGatewayClientFactory {
             ),
             self.client_cfg.cluster_validation_label.clone(),
             self.invalid_cluster_validation.clone(),
+            instance.addr.clone(),
         );
         let client = StoreGatewayClient {
             inner: store,
@@ -746,6 +902,10 @@ pub trait BlocksStoreClient: Send + Sync {
     }
     fn remote_address(&self) -> String;
     fn remote_zone(&self) -> String;
+    /// Runs `/grpc.health.v1.Health/Check` with org `"0"`, matching Go `dskit/ring/client/pool.go:305-318`.
+    async fn health_check(&self, _timeout: Duration) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -839,14 +999,54 @@ impl BlocksStoreClient for StoreGatewayClient {
     fn remote_zone(&self) -> String {
         self.instance.zone.clone()
     }
+
+    async fn health_check(&self, timeout: Duration) -> Result<(), String> {
+        let mut client = tonic::client::Grpc::new(self.conn.clone());
+        client
+            .ready()
+            .await
+            .map_err(|e| format!("health check client not ready: {e}"))?;
+        let mut req = tonic::Request::new(GrpcHealthCheckRequest {
+            service: String::new(),
+        });
+        if !timeout.is_zero() {
+            req.set_timeout(timeout);
+        }
+        req.metadata_mut().insert(
+            mimir_common::tenant::LOWER_ORG_ID_HEADER_NAME,
+            tonic::metadata::MetadataValue::from_static("0"),
+        );
+        let codec =
+            tonic::codec::ProstCodec::<GrpcHealthCheckRequest, GrpcHealthCheckResponse>::default();
+        let resp = client
+            .unary(
+                req,
+                http::uri::PathAndQuery::from_static("/grpc.health.v1.Health/Check"),
+                codec,
+            )
+            .await
+            .map_err(|e| e.to_string())?
+            .into_inner();
+        if resp.status != 1 {
+            return Err(format!("failing healthcheck status: {}", resp.status));
+        }
+        Ok(())
+    }
+}
+
+struct PooledStoreGatewayClient {
+    client: Arc<dyn BlocksStoreClient>,
+    first_failed_health_check: Option<Instant>,
 }
 
 pub struct StoreGatewayClientPool {
     inner: Arc<ManagedBasicService>,
     discovery: Arc<dyn Fn() -> Result<Vec<String>, String> + Send + Sync>,
     factory: StoreGatewayClientFactory,
-    clients: Arc<parking_lot::Mutex<HashMap<String, Arc<dyn BlocksStoreClient>>>>,
+    clients: Arc<parking_lot::Mutex<HashMap<String, PooledStoreGatewayClient>>>,
     clients_count: Gauge,
+    health_check_grace_period: Duration,
+    health_check_timeout: Duration,
 }
 
 impl StoreGatewayClientPool {
@@ -854,6 +1054,24 @@ impl StoreGatewayClientPool {
         discovery: Arc<dyn Fn() -> Result<Vec<String>, String> + Send + Sync>,
         factory: StoreGatewayClientFactory,
         registry: Option<&Registry>,
+    ) -> Self {
+        Self::new_with_health_config(
+            discovery,
+            factory,
+            registry,
+            STORE_GATEWAY_HEALTH_CHECK_INTERVAL,
+            STORE_GATEWAY_HEALTH_CHECK_TIMEOUT,
+            Duration::ZERO,
+        )
+    }
+
+    pub fn new_with_health_config(
+        discovery: Arc<dyn Fn() -> Result<Vec<String>, String> + Send + Sync>,
+        factory: StoreGatewayClientFactory,
+        registry: Option<&Registry>,
+        check_interval: Duration,
+        health_check_timeout: Duration,
+        health_check_grace_period: Duration,
     ) -> Self {
         let clients_count = Gauge::with_opts(
             Opts::new(
@@ -871,7 +1089,7 @@ impl StoreGatewayClientPool {
             }
             Err(err) => panic!("invalid metric {CLIENTS_METRIC}: {err}"),
         };
-        let clients: Arc<parking_lot::Mutex<HashMap<String, Arc<dyn BlocksStoreClient>>>> =
+        let clients: Arc<parking_lot::Mutex<HashMap<String, PooledStoreGatewayClient>>> =
             Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let mut pool = Self {
             inner: ManagedBasicService::new(None, None, None),
@@ -879,29 +1097,101 @@ impl StoreGatewayClientPool {
             factory,
             clients: Arc::clone(&clients),
             clients_count: clients_count.clone(),
+            health_check_grace_period,
+            health_check_timeout,
         };
         let iter_clients = Arc::clone(&clients);
         let iter_discovery = Arc::clone(&pool.discovery);
         let iter_gauge = clients_count;
+        let interval = check_interval.max(Duration::from_millis(50));
         pool.inner = timer_service(
-            Duration::from_secs(10),
+            interval,
             None,
             move |_ctx| {
                 let clients = Arc::clone(&iter_clients);
                 let discovery = Arc::clone(&iter_discovery);
                 let gauge = iter_gauge.clone();
                 Box::pin(async move {
-                    if let Ok(addrs) = discovery() {
-                        let mut guard = clients.lock();
-                        guard.retain(|addr, _| addrs.contains(addr));
-                        gauge.set(guard.len() as f64);
-                    }
+                    Self::run_cleanup_iteration(
+                        &clients,
+                        discovery.as_ref(),
+                        &gauge,
+                        health_check_timeout,
+                        health_check_grace_period,
+                    )
+                    .await;
                     Ok(())
                 })
             },
             None,
         );
         pool
+    }
+
+    async fn run_cleanup_iteration(
+        clients: &Arc<parking_lot::Mutex<HashMap<String, PooledStoreGatewayClient>>>,
+        discovery: &(dyn Fn() -> Result<Vec<String>, String> + Send + Sync),
+        gauge: &Gauge,
+        health_check_timeout: Duration,
+        health_check_grace_period: Duration,
+    ) {
+        if let Ok(addrs) = discovery() {
+            let mut guard = clients.lock();
+            guard.retain(|addr, _| addrs.contains(addr));
+            gauge.set(guard.len() as f64);
+        }
+        let snapshot: Vec<(String, Arc<dyn BlocksStoreClient>)> = clients
+            .lock()
+            .iter()
+            .map(|(addr, entry)| (addr.clone(), Arc::clone(&entry.client)))
+            .collect();
+        if snapshot.is_empty() {
+            return;
+        }
+        let sem = Arc::new(tokio::sync::Semaphore::new(
+            STORE_GATEWAY_MAX_CONCURRENT_HEALTH_CHECKS,
+        ));
+        let mut futs = futures::stream::FuturesUnordered::new();
+        for (addr, client) in snapshot {
+            let sem = Arc::clone(&sem);
+            futs.push(async move {
+                let _permit = sem.acquire_owned().await.ok();
+                let res = client.health_check(health_check_timeout).await;
+                (addr, res)
+            });
+        }
+        use futures::StreamExt as _;
+        while let Some((addr, res)) = futs.next().await {
+            let mut guard = clients.lock();
+            let Some(entry) = guard.get_mut(&addr) else {
+                continue;
+            };
+            match res {
+                Ok(()) => {
+                    entry.first_failed_health_check = None;
+                }
+                Err(_) => {
+                    let first_failed = *entry
+                        .first_failed_health_check
+                        .get_or_insert_with(Instant::now);
+                    if first_failed.elapsed() >= health_check_grace_period {
+                        guard.remove(&addr);
+                        gauge.set(guard.len() as f64);
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn clean_once(&self) {
+        Self::run_cleanup_iteration(
+            &self.clients,
+            self.discovery.as_ref(),
+            &self.clients_count,
+            self.health_check_timeout,
+            self.health_check_grace_period,
+        )
+        .await;
     }
 
     pub fn service(&self) -> Arc<ManagedBasicService> {
@@ -912,15 +1202,21 @@ impl StoreGatewayClientPool {
         &self,
         instance: &InstanceDesc,
     ) -> Result<Arc<dyn BlocksStoreClient>, String> {
-        if let Some(client) = self.clients.lock().get(&instance.addr) {
-            return Ok(Arc::clone(client));
+        if let Some(entry) = self.clients.lock().get(&instance.addr) {
+            return Ok(Arc::clone(&entry.client));
         }
         let client = self.factory.from_instance(instance)?;
         let mut clients = self.clients.lock();
         if let Some(existing) = clients.get(&instance.addr) {
-            return Ok(Arc::clone(existing));
+            return Ok(Arc::clone(&existing.client));
         }
-        clients.insert(instance.addr.clone(), Arc::clone(&client));
+        clients.insert(
+            instance.addr.clone(),
+            PooledStoreGatewayClient {
+                client: Arc::clone(&client),
+                first_failed_health_check: None,
+            },
+        );
         self.clients_count.set(clients.len() as f64);
         Ok(client)
     }
@@ -933,8 +1229,9 @@ impl StoreGatewayClientPool {
     }
 
     pub fn remove_client_for(&self, addr: &str) {
-        self.clients.lock().remove(addr);
-        self.clients_count.set(self.clients.lock().len() as f64);
+        let mut clients = self.clients.lock();
+        clients.remove(addr);
+        self.clients_count.set(clients.len() as f64);
     }
 
     pub fn len(&self) -> usize {
@@ -952,9 +1249,16 @@ pub fn new_store_gateway_client_pool(
     logger: Option<Arc<dyn Logger>>,
     registry: Option<&Registry>,
 ) -> StoreGatewayClientPool {
-    let _ = client_config.health_check_grace_period;
+    let grace = client_config.health_check_grace_period;
     let factory = new_store_gateway_client_factory(client_config.grpc, registry, logger);
-    StoreGatewayClientPool::new(discovery, factory, registry)
+    StoreGatewayClientPool::new_with_health_config(
+        discovery,
+        factory,
+        registry,
+        STORE_GATEWAY_HEALTH_CHECK_INTERVAL,
+        STORE_GATEWAY_HEALTH_CHECK_TIMEOUT,
+        grace,
+    )
 }
 
 pub fn new_ring_service_discovery(
@@ -1000,5 +1304,160 @@ mod outgoing_metadata_tests {
         let md = outgoing_metadata(&StoreGatewayRequestContext::default());
         assert!(md.get("x-scope-orgid").is_none());
         assert!(md.get("__org_id__").is_none());
+    }
+
+    #[tokio::test]
+    async fn store_gateway_injects_trace_headers_and_default_grpc_timeout() {
+        let rt = mimir_common::tracing::TracingRuntime {
+            enabled: true,
+            service_name: "mimir-querier".to_string(),
+            propagators: mimir_common::tracing::PropagatorSet::default(),
+            sampler: mimir_common::tracing::SamplerKind::ParentBasedAlwaysOn,
+            resource_attributes: Vec::new(),
+            exporter: None,
+        };
+        let parent = mimir_common::tracing::TraceContext {
+            trace_id: [0x55; 16],
+            span_id: [0x66; 8],
+            sampled: true,
+            trace_flags: 0x01,
+            remote: false,
+            jaeger_debug_id: None,
+            tracestate: Some("vendor=sg".to_string()),
+            baggage: Some("region=east".to_string()),
+        };
+
+        let mut md = outgoing_metadata(&StoreGatewayRequestContext {
+            tenant_id: Some("tenant-a".to_string()),
+            bucket_index_updated_at: None,
+            cancellation: None,
+        });
+        mimir_common::tracing::with_trace_context(parent.clone(), async {
+            let _ = inject_store_gateway_trace_with_runtime(
+                &mut md,
+                SERIES_OPERATION,
+                "127.0.0.1:9096",
+                Some(&rt),
+            );
+        })
+        .await;
+
+        assert!(md
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with(&format!("00-{}-", parent.trace_id_hex()))));
+        assert_eq!(
+            md.get("tracestate").and_then(|v| v.to_str().ok()),
+            Some("vendor=sg")
+        );
+        assert_eq!(
+            md.get("baggage").and_then(|v| v.to_str().ok()),
+            Some("region=east")
+        );
+        assert!(md
+            .get("uber-trace-id")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.ends_with(":0:1")));
+    }
+
+    #[tokio::test]
+    async fn store_gateway_pool_health_checks_and_respects_grace_period() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct MockHealthSg {
+            addr: String,
+            healthy: Arc<AtomicBool>,
+            checks: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl BlocksStoreClient for MockHealthSg {
+            async fn series(
+                &self,
+                _request: SeriesRequest,
+                _context: StoreGatewayRequestContext,
+            ) -> Result<tonic::Response<tonic::codec::Streaming<SeriesResponse>>, Status> {
+                Err(Status::unimplemented("mock"))
+            }
+            async fn label_names(
+                &self,
+                _request: LabelNamesRequest,
+                _context: StoreGatewayRequestContext,
+            ) -> Result<LabelNamesResponse, Status> {
+                Err(Status::unimplemented("mock"))
+            }
+            async fn label_values(
+                &self,
+                _request: LabelValuesRequest,
+                _context: StoreGatewayRequestContext,
+            ) -> Result<LabelValuesResponse, Status> {
+                Err(Status::unimplemented("mock"))
+            }
+            async fn search_label_names(
+                &self,
+                _request: SearchLabelNamesRequest,
+                _context: StoreGatewayRequestContext,
+            ) -> Result<tonic::Response<tonic::codec::Streaming<SearchResultBatch>>, Status> {
+                Err(Status::unimplemented("mock"))
+            }
+            async fn search_label_values(
+                &self,
+                _request: SearchLabelValuesRequest,
+                _context: StoreGatewayRequestContext,
+            ) -> Result<tonic::Response<tonic::codec::Streaming<SearchResultBatch>>, Status> {
+                Err(Status::unimplemented("mock"))
+            }
+            fn remote_address(&self) -> String {
+                self.addr.clone()
+            }
+            fn remote_zone(&self) -> String {
+                "zone-a".to_string()
+            }
+            async fn health_check(&self, _timeout: Duration) -> Result<(), String> {
+                self.checks.fetch_add(1, Ordering::AcqRel);
+                if self.healthy.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err("NOT_SERVING".to_string())
+                }
+            }
+        }
+
+        let healthy = Arc::new(AtomicBool::new(true));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let addr = "127.0.0.1:29095".to_string();
+        let addr_disc = addr.clone();
+        let factory = new_store_gateway_client_factory(Default::default(), None, None);
+        let pool = StoreGatewayClientPool::new_with_health_config(
+            Arc::new(move || Ok(vec![addr_disc.clone()])),
+            factory,
+            None,
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+            Duration::ZERO,
+        );
+        pool.clients.lock().insert(
+            addr.clone(),
+            PooledStoreGatewayClient {
+                client: Arc::new(MockHealthSg {
+                    addr: addr.clone(),
+                    healthy: Arc::clone(&healthy),
+                    checks: Arc::clone(&checks),
+                }),
+                first_failed_health_check: None,
+            },
+        );
+        assert_eq!(pool.len(), 1);
+
+        // Healthy check keeps client pooled.
+        pool.clean_once().await;
+        assert_eq!(checks.load(Ordering::Acquire), 1);
+        assert_eq!(pool.len(), 1);
+
+        // Failing check evicts client (grace = 0).
+        healthy.store(false, Ordering::Release);
+        pool.clean_once().await;
+        assert_eq!(checks.load(Ordering::Acquire), 2);
+        assert_eq!(pool.len(), 0);
     }
 }

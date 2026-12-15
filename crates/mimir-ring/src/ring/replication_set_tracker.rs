@@ -390,6 +390,10 @@ impl RingContext {
         self.state.is_done()
     }
 
+    pub fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.state.deadline
+    }
+
     pub async fn done(&self) {
         loop {
             if self.state.is_done() {

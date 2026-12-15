@@ -643,7 +643,7 @@ async fn s2_05_create_new_traces_links_http_semconv_overflow_event_and_grpc_semc
             && matches!(&a.value, SpanAttrValue::StringArray(v) if v.len() == 5)
     }));
 
-    // 2. gRPC server span semconv attributes (rpc.system, rpc.service, rpc.method, rpc.grpc.status_code).
+    // 2. gRPC server span semconv v1.43 attributes (otelgrpc v0.72: rpc.system.name, full rpc.method, rpc.response.status_code, server.address/port, trace_state).
     spans.lock().clear();
     let srv_cfg = ServerConfig {
         http_listen_address: "127.0.0.1".to_string(),
@@ -676,6 +676,9 @@ async fn s2_05_create_new_traces_links_http_semconv_overflow_event_and_grpc_semc
             .parse()
             .unwrap(),
     );
+    check_req
+        .metadata_mut()
+        .insert("tracestate", "vendor=grpc-test".parse().unwrap());
     let mut g = tonic::client::Grpc::new(ch);
     g.ready().await.unwrap();
     let _: tonic::Response<mimir_cmd::grpc::HealthCheckResponse> = g
@@ -700,9 +703,16 @@ async fn s2_05_create_new_traces_links_http_semconv_overflow_event_and_grpc_semc
         assert!(Instant::now() < deadline, "timed out waiting for gRPC span");
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    assert!(has_str(&grpc_span, "rpc.system", "grpc"));
-    assert!(has_str(&grpc_span, "rpc.service", "grpc.health.v1.Health"));
-    assert!(has_str(&grpc_span, "rpc.method", "Check"));
-    assert!(has_int(&grpc_span, "rpc.grpc.status_code", 0));
+    assert!(has_str(&grpc_span, "rpc.system.name", "grpc"));
+    assert!(has_str(&grpc_span, "rpc.method", "grpc.health.v1.Health/Check"));
+    assert!(has_str(&grpc_span, "rpc.response.status_code", "OK"));
+    assert!(has_str(&grpc_span, "server.address", &grpc_addr.ip().to_string()));
+    assert!(has_int(&grpc_span, "server.port", i64::from(grpc_addr.port())));
+    assert_eq!(grpc_span.trace_state(), Some("vendor=grpc-test"));
+    let otlp_json = mimir_cmd::app::span_to_otlp_json_with_resource(&grpc_span, &[]);
+    assert_eq!(
+        otlp_json["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["traceState"],
+        "vendor=grpc-test"
+    );
     running.shutdown().await;
 }

@@ -23,6 +23,59 @@ pub const MAX_NOTIFY_FRONTEND_RETRIES: usize = 5;
 pub const FRONTEND_BACKOFF_MIN: Duration = Duration::from_millis(5);
 pub const FRONTEND_BACKOFF_MAX: Duration = Duration::from_millis(100);
 pub const FRONTEND_STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_FRONTEND_RPC_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct GrpcClientSpan {
+    service_name: String,
+    span_ctx: mimir_common::tracing::TraceContext,
+    parent_span_id: Option<[u8; 8]>,
+    full_method: &'static str,
+    start_ns: u64,
+}
+
+impl GrpcClientSpan {
+    fn finish(self, code: i32) {
+        let mut exported = mimir_common::tracing::ExportedSpan {
+            service_name: self.service_name,
+            trace_id: self.span_ctx.trace_id,
+            span_id: self.span_ctx.span_id,
+            parent_span_id: self.parent_span_id,
+            name: self.full_method.trim_start_matches('/').to_string(),
+            kind: 3, // OTLP SPAN_KIND_CLIENT
+            start_time_unix_nano: self.start_ns,
+            end_time_unix_nano: mimir_common::tracing::now_unix_nanos(),
+            attributes: mimir_common::tracing::grpc_span_attributes(self.full_method, code, None),
+            status_error: code != 0,
+        };
+        if let Some(ref ts) = self.span_ctx.tracestate {
+            exported.set_trace_state(ts.clone());
+        }
+        mimir_common::tracing::export_span(exported);
+    }
+}
+
+fn inject_grpc_client_trace(
+    metadata: &mut tonic::metadata::MetadataMap,
+    parent: Option<&mimir_common::tracing::TraceContext>,
+    full_method: &'static str,
+) -> Option<GrpcClientSpan> {
+    let rt = mimir_common::tracing::global_tracing().filter(|t| t.enabled)?;
+    let parent_tc = parent.cloned().unwrap_or_default();
+    let (span_ctx, parent_span_id) =
+        mimir_common::tracing::start_client_span_context_with_runtime(rt, &parent_tc);
+    for (key, value) in span_ctx.inject_headers(&rt.propagators) {
+        if let Ok(val) = tonic::metadata::MetadataValue::try_from(value.as_str()) {
+            metadata.insert(key, val);
+        }
+    }
+    (span_ctx.is_sampled() && rt.exporter.is_some()).then(|| GrpcClientSpan {
+        service_name: rt.service_name.clone(),
+        span_ctx,
+        parent_span_id,
+        full_method,
+        start_ns: mimir_common::tracing::now_unix_nanos(),
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct StreamError(pub String);
@@ -317,7 +370,12 @@ fn inject_cluster_label(metadata: &mut tonic::metadata::MetadataMap, label: &str
 }
 
 impl TonicFrontendClient {
-    fn request_for_context<T>(&self, ctx: &WorkerContext, message: T) -> tonic::Request<T> {
+    fn request_for_context<T>(
+        &self,
+        ctx: &WorkerContext,
+        message: T,
+        full_method: &'static str,
+    ) -> (tonic::Request<T>, Option<GrpcClientSpan>) {
         let mut request = tonic::Request::new(message);
         inject_cluster_label(request.metadata_mut(), &self.cluster_validation_label);
         if let Some(org_id) = ctx.org_id() {
@@ -326,7 +384,21 @@ impl TonicFrontendClient {
                 org_id,
             );
         }
-        request
+        let timeout = ctx
+            .remaining_timeout()
+            .unwrap_or(DEFAULT_FRONTEND_RPC_TIMEOUT)
+            .max(Duration::from_millis(1));
+        request.set_timeout(timeout);
+        let parent_trace = ctx
+            .trace_context()
+            .cloned()
+            .or_else(mimir_common::tracing::current_propagation_context);
+        let span = inject_grpc_client_trace(
+            request.metadata_mut(),
+            parent_trace.as_ref(),
+            full_method,
+        );
+        (request, span)
     }
 }
 
@@ -339,10 +411,22 @@ impl FrontendClient for TonicFrontendClient {
         let mut client = frontend_client(self.channel.clone());
         let mut request = tonic::Request::new(request);
         inject_cluster_label(request.metadata_mut(), &self.cluster_validation_label);
-        let response = client
-            .query_result(request)
-            .await
-            .map_err(|e| Box::new(e) as BoxError)?;
+        request.set_timeout(DEFAULT_FRONTEND_RPC_TIMEOUT);
+        let parent_trace = mimir_common::tracing::current_propagation_context();
+        let span = inject_grpc_client_trace(
+            request.metadata_mut(),
+            parent_trace.as_ref(),
+            "/frontendv2pb.FrontendForQuerier/QueryResult",
+        );
+        let res = client.query_result(request).await;
+        if let Some(span) = span {
+            let code = match &res {
+                Ok(_) => 0,
+                Err(status) => status.code() as i32,
+            };
+            span.finish(code);
+        }
+        let response = res.map_err(|e| Box::new(e) as BoxError)?;
         Ok(response.into_inner())
     }
 
@@ -352,10 +436,20 @@ impl FrontendClient for TonicFrontendClient {
         request: QueryResultRequest,
     ) -> Result<QueryResultResponse, BoxError> {
         let mut client = frontend_client(self.channel.clone());
-        let response = client
-            .query_result(self.request_for_context(ctx, request))
-            .await
-            .map_err(|e| Box::new(e) as BoxError)?;
+        let (request, span) = self.request_for_context(
+            ctx,
+            request,
+            "/frontendv2pb.FrontendForQuerier/QueryResult",
+        );
+        let res = client.query_result(request).await;
+        if let Some(span) = span {
+            let code = match &res {
+                Ok(_) => 0,
+                Err(status) => status.code() as i32,
+            };
+            span.finish(code);
+        }
+        let response = res.map_err(|e| Box::new(e) as BoxError)?;
         Ok(response.into_inner())
     }
 
@@ -367,6 +461,15 @@ impl FrontendClient for TonicFrontendClient {
         let mut client = frontend_client(self.channel.clone());
         let request_ctx = ctx.clone();
         let label = self.cluster_validation_label.clone();
+        // Capture task-local trace before tokio::spawn (task-locals do not cross spawn).
+        let parent_trace = ctx
+            .trace_context()
+            .cloned()
+            .or_else(mimir_common::tracing::current_propagation_context);
+        let timeout = ctx
+            .remaining_timeout()
+            .unwrap_or(DEFAULT_FRONTEND_RPC_TIMEOUT)
+            .max(Duration::from_millis(1));
         let handle = tokio::spawn(async move {
             let mut request =
                 tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(rx));
@@ -377,10 +480,26 @@ impl FrontendClient for TonicFrontendClient {
                     org_id,
                 );
             }
-            tokio::select! {
-                result = client.query_result_stream(request) => result.map(|r| r.into_inner()).map_err(|e| Box::new(e) as BoxError),
-                _ = request_ctx.canceled() => Err(Box::new(tonic::Status::cancelled("context canceled")) as BoxError),
+            request.set_timeout(timeout);
+            let span = inject_grpc_client_trace(
+                request.metadata_mut(),
+                parent_trace.as_ref(),
+                "/frontendv2pb.FrontendForQuerier/QueryResultStream",
+            );
+            let outcome = tokio::select! {
+                result = client.query_result_stream(request) => result,
+                _ = request_ctx.canceled() => Err(tonic::Status::cancelled("context canceled")),
+            };
+            if let Some(span) = span {
+                let code = match &outcome {
+                    Ok(_) => 0,
+                    Err(status) => status.code() as i32,
+                };
+                span.finish(code);
             }
+            outcome
+                .map(|r| r.into_inner())
+                .map_err(|e| Box::new(e) as BoxError)
         });
         Ok(Arc::new(TonicFrontendResultStream {
             sender: Mutex::new(Some(tx)),
@@ -510,9 +629,17 @@ mod cluster_label_tests {
     #[tokio::test]
     async fn request_for_context_carries_x_cluster_when_label_set() {
         let ctx = WorkerContext::background();
-        let request = client("cluster-a").request_for_context(&ctx, ());
+        let (request, _) = client("cluster-a").request_for_context(
+            &ctx,
+            (),
+            "/frontendv2pb.FrontendForQuerier/QueryResult",
+        );
         assert_eq!(request.metadata().get("x-cluster").unwrap(), "cluster-a");
-        let request = client("").request_for_context(&ctx, ());
+        let (request, _) = client("").request_for_context(
+            &ctx,
+            (),
+            "/frontendv2pb.FrontendForQuerier/QueryResult",
+        );
         assert!(request.metadata().get("x-cluster").is_none());
     }
 
@@ -586,5 +713,47 @@ mod abort_on_drop_tests {
             .await
             .expect("task aborted")
             .expect("drop signal");
+    }
+
+    #[tokio::test]
+    async fn frontend_request_sets_grpc_timeout_and_propagates_worker_context_trace() {
+        let cfg = mimir_proto::grpcclient::Config::default();
+        let channel = crate::grpc_client::channel("127.0.0.1:1", &cfg).unwrap();
+        let client = TonicFrontendClient::new(GrpcCompressionChannel::new(channel, "", 1 << 20, 1 << 20))
+            .with_cluster_validation_label("prod");
+        let tc = mimir_common::tracing::TraceContext {
+            trace_id: [0x77; 16],
+            span_id: [0x88; 8],
+            sampled: true,
+            trace_flags: 0x01,
+            remote: false,
+            jaeger_debug_id: None,
+            tracestate: Some("vendor=fe".to_string()),
+            baggage: Some("region=west".to_string()),
+        };
+        let ctx = WorkerContext::background()
+            .with_org_id("tenant-a")
+            .with_timeout(Duration::from_secs(30))
+            .with_trace_context(tc.clone())
+            .without_cancel();
+
+        let (req, _) = client.request_for_context(
+            &ctx,
+            QueryResultRequest::default(),
+            "/frontendv2pb.FrontendForQuerier/QueryResult",
+        );
+        assert!(
+            req.metadata().get("grpc-timeout").is_some(),
+            "QueryResult must emit grpc-timeout preserved across without_cancel()"
+        );
+        assert_eq!(
+            req.metadata().get("x-scope-orgid").and_then(|v| v.to_str().ok()),
+            Some("tenant-a")
+        );
+        assert_eq!(
+            req.metadata().get("x-cluster").and_then(|v| v.to_str().ok()),
+            Some("prod")
+        );
+        assert_eq!(ctx.trace_context(), Some(&tc));
     }
 }

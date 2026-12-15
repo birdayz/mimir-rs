@@ -17,6 +17,8 @@ struct ContextValues {
     org_id: Option<String>,
     root_query_id: Option<String>,
     stats: Option<Arc<SafeStats>>,
+    trace_context: Option<mimir_common::tracing::TraceContext>,
+    deadline: Option<Instant>,
 }
 
 struct CancelState {
@@ -135,6 +137,29 @@ impl WorkerContext {
         next
     }
 
+    pub fn with_trace_context(&self, trace_context: mimir_common::tracing::TraceContext) -> Self {
+        let mut next = self.clone();
+        let mut values = (*self.values).clone();
+        values.trace_context = Some(trace_context);
+        next.values = Arc::new(values);
+        next
+    }
+
+    pub fn with_deadline(&self, deadline: Instant) -> Self {
+        let mut next = self.clone();
+        let mut values = (*self.values).clone();
+        values.deadline = Some(match values.deadline {
+            Some(existing) if existing < deadline => existing,
+            _ => deadline,
+        });
+        next.values = Arc::new(values);
+        next
+    }
+
+    pub fn with_timeout(&self, timeout: Duration) -> Self {
+        self.with_deadline(Instant::now() + timeout)
+    }
+
     pub fn org_id(&self) -> Option<&str> {
         self.values.org_id.as_deref()
     }
@@ -143,6 +168,17 @@ impl WorkerContext {
     }
     pub fn stats(&self) -> Option<Arc<SafeStats>> {
         self.values.stats.clone()
+    }
+    pub fn trace_context(&self) -> Option<&mimir_common::tracing::TraceContext> {
+        self.values.trace_context.as_ref()
+    }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.values.deadline
+    }
+    pub fn remaining_timeout(&self) -> Option<Duration> {
+        self.values
+            .deadline
+            .map(|dl| dl.saturating_duration_since(Instant::now()))
     }
 
     pub fn cancel(&self, cause: impl Into<String>) {

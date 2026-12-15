@@ -601,14 +601,52 @@ fn now_ms() -> i64 {
 pub(crate) struct GrpcIngesterPushClient {
     client: IngesterClient<crate::grpc::CustomCompressionChannel>,
     cluster_label: String,
+    addr: String,
 }
 
-fn build_ingester_push_request(
+struct PushClientSpan {
+    service_name: String,
+    span_ctx: mimir_common::tracing::TraceContext,
+    parent_span_id: Option<[u8; 8]>,
+    server_addr: String,
+    start_ns: u64,
+}
+
+impl PushClientSpan {
+    fn finish(self, code: i32) {
+        if let Some(rt) = mimir_common::tracing::global_tracing() {
+            let mut exported = mimir_common::tracing::ExportedSpan {
+                service_name: self.service_name,
+                trace_id: self.span_ctx.trace_id,
+                span_id: self.span_ctx.span_id,
+                parent_span_id: self.parent_span_id,
+                name: "cortex.Ingester/Push".to_string(),
+                kind: 3, // OTLP SPAN_KIND_CLIENT
+                start_time_unix_nano: self.start_ns,
+                end_time_unix_nano: mimir_common::tracing::now_unix_nanos(),
+                attributes: mimir_common::tracing::grpc_span_attributes(
+                    "/cortex.Ingester/Push",
+                    code,
+                    (!self.server_addr.is_empty()).then_some(self.server_addr.as_str()),
+                ),
+                status_error: code != 0,
+            };
+            if let Some(ref ts) = self.span_ctx.tracestate {
+                exported.set_trace_state(ts.clone());
+            }
+            mimir_common::tracing::export_span_with_runtime(rt, exported);
+        }
+    }
+}
+
+fn build_ingester_push_request_with_tracing(
     user_id: &str,
     req: &WriteRequest,
     metadata: &tonic::metadata::MetadataMap,
     cluster_label: &str,
-) -> Result<tonic::Request<WriteRequest>, BoxDynError> {
+    server_addr: &str,
+    runtime: Option<&mimir_common::tracing::TracingRuntime>,
+) -> Result<(tonic::Request<WriteRequest>, Option<PushClientSpan>), BoxDynError> {
     let mut req = tonic::Request::new(req.clone());
     if !user_id.is_empty() {
         req.metadata_mut().insert(
@@ -642,7 +680,57 @@ fn build_ingester_push_request(
             }
         }
     }
-    Ok(req)
+    let span = if let Some(rt) = runtime.filter(|t| t.enabled) {
+        let parent = mimir_common::tracing::current_propagation_context().unwrap_or_default();
+        let (span_ctx, parent_span_id) =
+            mimir_common::tracing::start_client_span_context_with_runtime(rt, &parent);
+        for (key, value) in span_ctx.inject_headers(&rt.propagators) {
+            if let Ok(val) = tonic::metadata::MetadataValue::try_from(value.as_str()) {
+                req.metadata_mut().insert(key, val);
+            }
+        }
+        (span_ctx.is_sampled() && rt.exporter.is_some()).then(|| PushClientSpan {
+            service_name: rt.service_name.clone(),
+            span_ctx,
+            parent_span_id,
+            server_addr: server_addr.to_string(),
+            start_ns: mimir_common::tracing::now_unix_nanos(),
+        })
+    } else {
+        None
+    };
+    Ok((req, span))
+}
+
+#[cfg(test)]
+fn build_ingester_push_request(
+    user_id: &str,
+    req: &WriteRequest,
+    metadata: &tonic::metadata::MetadataMap,
+    cluster_label: &str,
+) -> Result<tonic::Request<WriteRequest>, BoxDynError> {
+    build_ingester_push_request_with_tracing(
+        user_id,
+        req,
+        metadata,
+        cluster_label,
+        "",
+        mimir_common::tracing::global_tracing(),
+    )
+    .map(|(req, _)| req)
+}
+
+fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !s.is_empty() && parts.last().map(String::as_str) != Some(s.as_str()) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    parts.join(": ")
 }
 
 fn map_ring_ctx_err(
@@ -670,8 +758,14 @@ impl IngesterPushClient for GrpcIngesterPushClient {
             if let Some(err) = ctx.err() {
                 return Err(map_ring_ctx_err(err));
             }
-            let mut req =
-                build_ingester_push_request(user_id, req, metadata, &self.cluster_label)?;
+            let (mut req, span) = build_ingester_push_request_with_tracing(
+                user_id,
+                req,
+                metadata,
+                &self.cluster_label,
+                &self.addr,
+                mimir_common::tracing::global_tracing(),
+            )?;
             if let Some(deadline) = ctx.value::<
                 mimir_distributor::distributor::PushDeadline,
                 mimir_distributor::distributor::PushDeadline,
@@ -685,38 +779,55 @@ impl IngesterPushClient for GrpcIngesterPushClient {
                 req.set_timeout(deadline.0.saturating_duration_since(now));
             }
             let mut client = self.client.clone();
-            tokio::select! {
-                _ = ctx.done() => Err(map_ring_ctx_err(
-                    ctx.err().unwrap_or(
+            let outcome = tokio::select! {
+                _ = ctx.done() => {
+                    let err = ctx.err().unwrap_or(
                         mimir_ring::ring::replication_set_tracker::ContextError::DeadlineExceeded,
-                    ),
-                )),
+                    );
+                    let code = match err {
+                        mimir_ring::ring::replication_set_tracker::ContextError::DeadlineExceeded => 4,
+                        mimir_ring::ring::replication_set_tracker::ContextError::Canceled => 1,
+                    };
+                    (Err(map_ring_ctx_err(err)), code)
+                }
                 res = client.push(req) => match res {
-                    Ok(r) => Ok(r.into_inner()),
+                    Ok(r) => (Ok(r.into_inner()), 0),
                     Err(status)
                         if status.code() == tonic::Code::DeadlineExceeded
                             || (status.code() == tonic::Code::Cancelled
                                 && status.message().contains("Timeout expired")) =>
                     {
-                        Err(Arc::new(mimir_common::errors::ContextError::DeadlineExceeded) as BoxDynError)
+                        (Err(Arc::new(mimir_common::errors::ContextError::DeadlineExceeded) as BoxDynError), 4)
                     }
                     Err(status) => {
+                        let code = status.code() as i32;
                         if let Some(ctx_err) = ctx.err() {
-                            return Err(map_ring_ctx_err(ctx_err));
+                            (Err(map_ring_ctx_err(ctx_err)), code)
+                        } else {
+                            (Err(Arc::new(status) as BoxDynError), code)
                         }
-                        Err(Arc::new(status) as BoxDynError)
                     }
                 },
+            };
+            if let Some(span) = span {
+                span.finish(outcome.1);
             }
+            outcome.0
         })
     }
+}
+
+struct PooledPushClient {
+    client: Arc<dyn IngesterPushClient>,
+    channel: tonic::transport::Channel,
+    first_failed_health_check: Option<std::time::Instant>,
 }
 
 pub(crate) struct GrpcIngesterPushPool {
     pub user_id: String,
     client_config: mimir_common::grpc::GrpcClientSettings,
     cluster_label: String,
-    clients: parking_lot::Mutex<HashMap<String, Arc<dyn IngesterPushClient>>>,
+    clients: Arc<parking_lot::Mutex<HashMap<String, PooledPushClient>>>,
 }
 
 impl GrpcIngesterPushPool {
@@ -730,7 +841,84 @@ impl GrpcIngesterPushPool {
             user_id,
             client_config: grpc_client_settings(&ingester_client_cfg),
             cluster_label,
-            clients: parking_lot::Mutex::new(HashMap::new()),
+            clients: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.clients.lock().len()
+    }
+
+    pub(crate) async fn run_cleanup_iteration(
+        &self,
+        discovery: &(dyn Fn() -> Result<Vec<String>, String> + Send + Sync),
+        cfg: &crate::ingester_query_client::IngesterPoolHealthConfig,
+        logger: &dyn Logger,
+    ) {
+        if let Ok(active_addrs) = discovery() {
+            let mut guard = self.clients.lock();
+            guard.retain(|addr, _| {
+                if active_addrs.iter().any(|a| a == addr) {
+                    true
+                } else {
+                    logger.log(
+                        mimir_common::logging::LogLevel::Info,
+                        &[("msg", "removing stale client"), ("addr", addr.as_str())],
+                    );
+                    false
+                }
+            });
+        }
+        if !cfg.health_check_enabled {
+            return;
+        }
+        let snapshot: Vec<(String, tonic::transport::Channel)> = self
+            .clients
+            .lock()
+            .iter()
+            .map(|(addr, entry)| (addr.clone(), entry.channel.clone()))
+            .collect();
+        if snapshot.is_empty() {
+            return;
+        }
+        let sem = Arc::new(tokio::sync::Semaphore::new(16));
+        let mut futs = futures::stream::FuturesUnordered::new();
+        for (addr, channel) in snapshot {
+            let sem = Arc::clone(&sem);
+            let timeout = cfg.health_check_timeout;
+            futs.push(async move {
+                let _permit = sem.acquire_owned().await.ok();
+                let res = crate::ingester_query_client::grpc_health_check(channel, timeout).await;
+                (addr, res)
+            });
+        }
+        while let Some((addr, res)) = futs.next().await {
+            let mut guard = self.clients.lock();
+            let Some(entry) = guard.get_mut(&addr) else {
+                continue;
+            };
+            match res {
+                Ok(()) => {
+                    entry.first_failed_health_check = None;
+                }
+                Err(err) => {
+                    let first_failed = *entry
+                        .first_failed_health_check
+                        .get_or_insert_with(std::time::Instant::now);
+                    if first_failed.elapsed() >= cfg.health_check_grace_period {
+                        logger.log(
+                            mimir_common::logging::LogLevel::Warn,
+                            &[
+                                ("msg", "removing ingester failing healthcheck"),
+                                ("addr", addr.as_str()),
+                                ("reason", err.as_str()),
+                            ],
+                        );
+                        guard.remove(&addr);
+                    }
+                }
+            }
         }
     }
 }
@@ -768,23 +956,28 @@ impl IngesterPushPool for GrpcIngesterPushPool {
         instance: &'a mimir_proto::ringpb::InstanceDesc,
     ) -> BoxFuture<'a, Result<Arc<dyn IngesterPushClient>, BoxDynError>> {
         let addr = instance.addr.clone();
+        let instance_id = instance.id.clone();
         let user_id = self.user_id.clone();
         let client_config = self.client_config.clone();
         let cluster_label = self.cluster_label.clone();
-        let existing = self.clients.lock().get(&addr).cloned();
+        let existing = self.clients.lock().get(&addr).map(|e| Arc::clone(&e.client));
         Box::pin(async move {
             if let Some(c) = existing {
                 return Ok(c);
             }
-            let endpoint = client_config
-                .connect(&addr)
-                .map_err(|e| Arc::new(std::io::Error::other(e)) as BoxDynError)?;
-            let channel = endpoint
-                .connect()
-                .await
-                .map_err(|e| Arc::new(e) as BoxDynError)?;
+            let endpoint = client_config.connect(&addr).map_err(|e| {
+                Arc::new(std::io::Error::other(format!(
+                    "failed pushing to ingester {instance_id}: {e}"
+                ))) as BoxDynError
+            })?;
+            let raw_channel = endpoint.connect().await.map_err(|e| {
+                Arc::new(std::io::Error::other(format!(
+                    "failed pushing to ingester {instance_id}: {}",
+                    format_error_chain(&e)
+                ))) as BoxDynError
+            })?;
             let channel = crate::grpc::CustomCompressionChannel::new(
-                channel,
+                raw_channel.clone(),
                 &client_config.grpc_compression,
                 client_config.max_recv_msg_size,
                 client_config.max_send_msg_size,
@@ -795,8 +988,16 @@ impl IngesterPushPool for GrpcIngesterPushPool {
             let client: Arc<dyn IngesterPushClient> = Arc::new(GrpcIngesterPushClient {
                 client,
                 cluster_label,
+                addr: addr.clone(),
             });
-            self.clients.lock().insert(addr, Arc::clone(&client));
+            self.clients.lock().insert(
+                addr,
+                PooledPushClient {
+                    client: Arc::clone(&client),
+                    channel: raw_channel,
+                    first_failed_health_check: None,
+                },
+            );
             let _ = user_id;
             Ok(client)
         })
@@ -878,10 +1079,11 @@ pub(crate) fn init(
         None
     };
 
-    let ingester_pool: Arc<dyn IngesterPushPool> = Arc::new(GrpcIngesterPushPool::new(
+    let push_pool = Arc::new(GrpcIngesterPushPool::new(
         cfg.ingester_client.clone(),
         String::new(),
     ));
+    let ingester_pool: Arc<dyn IngesterPushPool> = Arc::clone(&push_pool) as Arc<dyn IngesterPushPool>;
 
     let (cost_attribution, cost_attribution_registry, cost_attribution_service) =
         match build_cost_attribution(
@@ -909,10 +1111,18 @@ pub(crate) fn init(
     builder.query_partition_rings = build_query_partition_rings(cfg, &ring_access)?;
     builder.compartment_router = compartment_router;
     builder.query_ring = Some(Arc::new(MimirQueryRing::new(Arc::clone(&ring_access.ring))));
-    builder.query_client_pool = Some(Arc::new(
+    let querier_timeout = extra_duration(
+        cfg,
+        &["querier", "timeout"],
+        "querier.timeout",
+        Duration::from_secs(120),
+    );
+    let query_pool = Arc::new(
         crate::ingester_query_client::GrpcIngesterQueryPool::new(&cfg.ingester_client)
-            .map_err(|e| anyhow!("invalid ingester client config: {e}"))?,
-    ));
+            .map_err(|e| anyhow!("invalid ingester client config: {e}"))?
+            .with_default_timeout(querier_timeout),
+    );
+    builder.query_client_pool = Some(Arc::clone(&query_pool) as Arc<dyn mimir_distributor::query::IngesterClientPool>);
     if let Some(ha) = &ha_tracker {
         builder.ha_tracker = Some(Arc::clone(ha) as Arc<dyn HaTracker>);
     }
@@ -1028,17 +1238,74 @@ pub(crate) fn init(
         },
         {
             let d = Arc::clone(&distributor);
+            let pool_cfg = crate::ingester_query_client::IngesterPoolHealthConfig {
+                check_interval: extra_duration(
+                    cfg,
+                    &["distributor", "pool", "client_cleanup_period"],
+                    "distributor.client-cleanup-period",
+                    Duration::from_secs(15),
+                ),
+                health_check_enabled: extra_bool(
+                    cfg,
+                    &["distributor", "pool", "health_check_ingesters"],
+                    "distributor.health-check-ingesters",
+                    true,
+                ),
+                health_check_timeout: d.cfg.remote_timeout,
+                health_check_grace_period: extra_duration(
+                    cfg,
+                    &["distributor", "pool", "ingester_health_check_grace_period"],
+                    "distributor.ingester-health-check-grace-period",
+                    Duration::ZERO,
+                ),
+            };
+            let push_pool = Arc::clone(&push_pool);
+            let query_pool = Arc::clone(&query_pool);
+            let ingester_ring = Arc::clone(&ring_access.ring);
+            let pool_logger = Arc::clone(&logger);
             Some(Box::new(move |ctx: ServiceContext| {
                 let d = Arc::clone(&d);
+                let pool_cfg = pool_cfg.clone();
+                let push_pool = Arc::clone(&push_pool);
+                let query_pool = Arc::clone(&query_pool);
+                let discovery_ring = Arc::clone(&ingester_ring);
+                let pool_logger = Arc::clone(&pool_logger);
                 Box::pin(async move {
+                    let cleanup_period = pool_cfg.check_interval.max(Duration::from_millis(50));
                     let mut ticker = tokio::time::interval(INSTANCE_INGESTION_RATE_TICK_INTERVAL);
                     ticker.tick().await;
+                    let mut pool_ticker = tokio::time::interval(cleanup_period);
+                    pool_ticker.tick().await;
                     loop {
                         tokio::select! {
                             _ = ctx.canceled() => return Ok(()),
                             _ = ticker.tick() => {
                                 d.ingestion_rate.tick();
                                 set_instance_limit_gauges(&d);
+                            }
+                            _ = pool_ticker.tick() => {
+                                let ring_ref = Arc::clone(&discovery_ring);
+                                let disc = move || -> Result<Vec<String>, String> {
+                                    match ring_ref.get_all_healthy(
+                                        mimir_ring::ring::replication_strategy::REPORTING,
+                                    ) {
+                                        Ok(set) => Ok(set
+                                            .instances
+                                            .into_iter()
+                                            .map(|i| i.addr)
+                                            .collect()),
+                                        Err(mimir_ring::ring::RingError::EmptyRing) => {
+                                            Ok(Vec::new())
+                                        }
+                                        Err(err) => Err(err.to_string()),
+                                    }
+                                };
+                                push_pool
+                                    .run_cleanup_iteration(&disc, &pool_cfg, pool_logger.as_ref())
+                                    .await;
+                                query_pool
+                                    .run_cleanup_once(&disc, &pool_cfg, pool_logger.as_ref())
+                                    .await;
                             }
                         }
                     }
@@ -1522,11 +1789,6 @@ fn authenticate(http: &DistributorHttpConfig, headers: &HeaderMap) -> Option<Res
             ),
         ));
     }
-    // pkg/distributor/distributor.go:2378: writes only accept a single tenant ID even when
-    // tenant federation is enabled for reads.
-    if let Err(e) = mimir_common::tenant::parse_single_tenant_id(&org_id) {
-        return Some(go_http_error(StatusCode::BAD_REQUEST, &e.to_string()));
-    }
     None
 }
 
@@ -1628,16 +1890,38 @@ async fn handle_push(
     req: Request,
 ) -> Response {
     let (mut parts, body) = req.into_parts();
-    match extract_single_write_tenant(&parts.headers) {
-        Ok(tenant) if !tenant.is_empty() => {
-            if let Ok(val) = axum::http::HeaderValue::from_str(&tenant) {
-                parts
-                    .headers
-                    .insert(mimir_common::tenant::LOWER_ORG_ID_HEADER_NAME, val);
+    // Match Go pkg/distributor/distributor.go:2305,2378 + pkg/distributor/push.go:253-268:
+    // tenant validation middleware allows federated org IDs when tenant_federation.enabled=true,
+    // and distributor push fails tenant.TenantID(ctx) with plain user.ErrTooManyOrgIDs ->
+    // HTTP 500 + Retry-After header + "multiple org IDs present\n".
+    match mimir_common::tenant::extract_org_id_from_http_headers(&parts.headers) {
+        Ok(org_id) => match mimir_common::tenant::parse_single_tenant_id(&org_id) {
+            Ok(tenant) if !tenant.is_empty() => {
+                if let Ok(val) = axum::http::HeaderValue::from_str(&tenant) {
+                    parts
+                        .headers
+                        .insert(mimir_common::tenant::LOWER_ORG_ID_HEADER_NAME, val);
+                }
             }
-        }
-        Ok(_) => {}
-        Err(resp) => return resp,
+            Ok(_) => {}
+            Err(e) => {
+                let mut resp = go_http_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+                let retry_attempt = parts
+                    .headers
+                    .get("retry-attempt")
+                    .and_then(|v| v.to_str().ok());
+                mimir_distributor::push::add_error_headers(
+                    resp.headers_mut(),
+                    &e,
+                    retry_attempt,
+                    StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                    &handler.retry,
+                );
+                return resp;
+            }
+        },
+        Err(mimir_common::tenant::TenantError::NoOrgID) => {}
+        Err(e) => return go_http_error(StatusCode::BAD_REQUEST, &e.to_string()),
     }
     if let Some(len) = content_length(&parts.headers).filter(|len| *len > max) {
         return max_write_message_size_response(len, 0, max);
@@ -2231,6 +2515,7 @@ mod tests {
                 usize::MAX,
             )),
             cluster_label: String::new(),
+            addr: addr.to_string(),
         }
     }
 
@@ -2870,8 +3155,28 @@ distributor:
         assert!(module.http.tenant_federation_enabled);
 
         let app = router(&module);
+        let push_req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/push")
+            .header("X-Scope-OrgID", "tenant-a|tenant-b")
+            .body(Body::empty())
+            .unwrap();
+        let push_resp = app.clone().oneshot(push_req).await.unwrap();
+        assert_eq!(
+            push_resp.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "expected 500 on /api/v1/push for federated org ID (matching Go distributor.go:2305,2378)"
+        );
+        assert!(
+            push_resp.headers().get("retry-after").is_some(),
+            "expected Retry-After header on 500 federated push error"
+        );
+        let push_body = axum::body::to_bytes(push_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(push_body.as_ref(), b"multiple org IDs present\n");
+
         for path in [
-            "/api/v1/push",
             "/otlp/v1/metrics",
             "/api/v1/push/influx/write",
         ] {
@@ -3225,6 +3530,159 @@ mod reactive_limiter_tests {
         .unwrap();
         let ring = distributor_ring_config(&cfg).unwrap();
         assert_eq!(ring.heartbeat_period, Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn ingester_push_request_injects_trace_and_baggage_headers() {
+        let rt = mimir_common::tracing::TracingRuntime {
+            enabled: true,
+            service_name: "mimir-distributor".to_string(),
+            propagators: mimir_common::tracing::PropagatorSet::default(),
+            sampler: mimir_common::tracing::SamplerKind::ParentBasedAlwaysOn,
+            resource_attributes: Vec::new(),
+            exporter: None,
+        };
+        let parent = mimir_common::tracing::TraceContext {
+            trace_id: [0x12; 16],
+            span_id: [0x34; 8],
+            sampled: true,
+            trace_flags: 0x01,
+            remote: false,
+            jaeger_debug_id: None,
+            tracestate: Some("vendor=p5".to_string()),
+            baggage: Some("region=west".to_string()),
+        };
+        let (req, _) = mimir_common::tracing::with_trace_context(parent.clone(), async {
+            build_ingester_push_request_with_tracing(
+                "tenant-a",
+                &WriteRequest::default(),
+                &tonic::metadata::MetadataMap::new(),
+                "prod",
+                "127.0.0.1:9095",
+                Some(&rt),
+            )
+            .unwrap()
+        })
+        .await;
+        let md = req.metadata();
+        assert_eq!(
+            md.get("x-scope-orgid").and_then(|v| v.to_str().ok()),
+            Some("tenant-a")
+        );
+        assert!(md
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with(&format!("00-{}-", parent.trace_id_hex()))));
+        assert_eq!(
+            md.get("tracestate").and_then(|v| v.to_str().ok()),
+            Some("vendor=p5")
+        );
+        assert_eq!(
+            md.get("baggage").and_then(|v| v.to_str().ok()),
+            Some("region=west")
+        );
+        assert!(md
+            .get("uber-trace-id")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with(&format!("{}:", parent.trace_id_hex())) && v.ends_with(":0:1")));
+    }
+
+    #[tokio::test]
+    async fn push_pool_connect_error_includes_ingester_id_and_underlying_cause() {
+        // Bind and immediately drop a listener so the port refuses connections immediately.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let pool = GrpcIngesterPushPool::new(
+            mimir_config::IngesterClientConfig::default(),
+            String::new(),
+        );
+        let inst = mimir_proto::ringpb::InstanceDesc {
+            id: "ing-sec-0".to_string(),
+            addr: dead_addr.to_string(),
+            ..Default::default()
+        };
+        let err = match pool.get_client_for_instance(&inst).await {
+            Ok(_) => panic!("connect to closed port must fail"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("failed pushing to ingester ing-sec-0: "),
+            "connect failure must include ingester id wrapper, got: {msg}"
+        );
+        assert!(
+            msg.len() > "failed pushing to ingester ing-sec-0: transport error".len(),
+            "connect failure must include underlying cause chain beyond bare 'transport error', got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn push_pool_health_checks_and_evicts_unhealthy_and_stale_ingesters() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let serving_srv = Arc::clone(&serving);
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let checks_srv = Arc::clone(&checks);
+
+        let states = crate::modules::ModuleStates::new();
+        states.add("ingester", Arc::new(move || {
+            checks_srv.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if serving_srv.load(std::sync::atomic::Ordering::Acquire) {
+                mimir_common::services::State::Running
+            } else {
+                mimir_common::services::State::Failed
+            }
+        }));
+        let health_svc = crate::grpc::HealthService::new(
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            states,
+        );
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let srv = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(health_svc)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let pool = GrpcIngesterPushPool::new(
+            mimir_config::IngesterClientConfig::default(),
+            String::new(),
+        );
+        let inst = mimir_proto::ringpb::InstanceDesc {
+            id: "ing-push-hc".to_string(),
+            addr: addr.to_string(),
+            ..Default::default()
+        };
+        let _client = pool.get_client_for_instance(&inst).await.unwrap();
+        assert_eq!(pool.len(), 1);
+
+        let logger = mimir_common::logging::LogSink::new(
+            mimir_common::logging::LogFormat::Logfmt,
+            mimir_common::logging::LogLevel::Error,
+            Box::new(std::io::sink()),
+        );
+        let cfg = crate::ingester_query_client::IngesterPoolHealthConfig {
+            check_interval: Duration::from_millis(50),
+            health_check_enabled: true,
+            health_check_timeout: Duration::from_secs(2),
+            health_check_grace_period: Duration::ZERO,
+        };
+        let addr_str = addr.to_string();
+        let disc = move || Ok(vec![addr_str.clone()]);
+
+        pool.run_cleanup_iteration(&disc, &cfg, &logger).await;
+        assert!(checks.load(std::sync::atomic::Ordering::Acquire) >= 1);
+        assert_eq!(pool.len(), 1);
+
+        serving.store(false, std::sync::atomic::Ordering::Release);
+        pool.run_cleanup_iteration(&disc, &cfg, &logger).await;
+        assert_eq!(pool.len(), 0);
+
+        srv.abort();
     }
 
 }

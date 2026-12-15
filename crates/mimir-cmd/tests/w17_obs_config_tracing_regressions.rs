@@ -755,8 +755,8 @@ async fn w17_obs_07_traceparent_httpgrpc_and_otel_jaeger_parity() {
         .into_inner();
     assert_eq!(resp.code, 200);
 
-    // Also test jaeger-debug-id propagation on uber-trace-id debug flag (0x02).
-    let dbg_resp = bridge
+    // uber-trace-id flags=3 (wire debug bit) must NOT fabricate a jaeger-debug-id span attribute.
+    let f3_resp = bridge
         .handle(tonic::Request::new(HttpRequest {
             method: "GET".to_string(),
             url: "/ready".to_string(),
@@ -764,6 +764,28 @@ async fn w17_obs_07_traceparent_httpgrpc_and_otel_jaeger_parity() {
                 key: "uber-trace-id".to_string(),
                 values: vec!["70e8b02d28e4337b:70e8b02d28e4337c:0:3".to_string()],
             }],
+            body: Bytes::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(f3_resp.code, 200);
+
+    // Literal Jaeger-Debug-Id header stamps the jaeger-debug-id span attribute.
+    let dbg_resp = bridge
+        .handle(tonic::Request::new(HttpRequest {
+            method: "GET".to_string(),
+            url: "/ready".to_string(),
+            headers: vec![
+                HttpGrpcHeader {
+                    key: "traceparent".to_string(),
+                    values: vec![format!("00-{parent_tid}-{parent_sid}-00")],
+                },
+                HttpGrpcHeader {
+                    key: "Jaeger-Debug-Id".to_string(),
+                    values: vec!["w17-dbg-1".to_string()],
+                },
+            ],
             body: Bytes::new(),
         }))
         .await
@@ -786,7 +808,7 @@ async fn w17_obs_07_traceparent_httpgrpc_and_otel_jaeger_parity() {
     assert_eq!(notfound_err.code(), tonic::Code::NotFound);
 
     let recorded = spans.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    assert_eq!(recorded.len(), 3, "expected 3 exported spans");
+    assert_eq!(recorded.len(), 4, "expected 4 exported spans");
 
     let s0 = &recorded[0];
     assert_eq!(
@@ -807,14 +829,21 @@ async fn w17_obs_07_traceparent_httpgrpc_and_otel_jaeger_parity() {
 
     let s1 = &recorded[1];
     assert!(
-        has_attr(s1, "jaeger-debug-id", "1"),
-        "expected jaeger-debug-id span attribute, got: {:?}",
+        !s1.attributes.iter().any(|a| a.key == "jaeger-debug-id"),
+        "uber-trace-id flags=3 must not fabricate jaeger-debug-id attribute, got: {:?}",
         s1.attributes
     );
 
     let s2 = &recorded[2];
-    assert_eq!(s2.name, "HTTP GET - notfound");
-    assert!(has_attr(s2, "http.route", "notfound"));
+    assert!(
+        has_attr(s2, "jaeger-debug-id", "w17-dbg-1"),
+        "expected literal Jaeger-Debug-Id span attribute, got: {:?}",
+        s2.attributes
+    );
+
+    let s3 = &recorded[3];
+    assert_eq!(s3.name, "HTTP GET - notfound");
+    assert!(has_attr(s3, "http.route", "notfound"));
 
     // 3. JAEGER_TAGS resource attributes & default OTLP endpoint when OTEL_TRACES_EXPORTER=otlp.
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

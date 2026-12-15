@@ -36,9 +36,8 @@ use mimir_common::grpc_deadline;
 use mimir_common::grpc_log::{GrpcErrorLog, GrpcErrorLogEntry};
 use mimir_common::logging::{LogLevel, LogValue, Logger};
 use mimir_common::tracing::{
-    export_span, extract_from_http_headers, global_tracing, now_unix_nanos,
-    start_server_span_context, with_trace_context, ExportedSpan, SpanAttrValue, SpanAttribute,
-    TraceContext,
+    export_span, extract_from_http_headers, global_tracing, grpc_span_attributes, now_unix_nanos,
+    start_server_span_context, with_trace_context, ExportedSpan, SpanAttribute, TraceContext,
 };
 use mimir_common::native_histogram::Histogram;
 use mimir_config::GoDuration;
@@ -106,6 +105,7 @@ const STREAMING_METHODS: &[&str] = &[
 
 struct Conn {
     id: u64,
+    local_addr: Option<SocketAddr>,
     active: AtomicUsize,
     idle_since: Mutex<Instant>,
     idle_notify: Notify,
@@ -475,6 +475,7 @@ pub async fn serve_with_shutdown_timeout(
                         },
                     };
                     let remote = accepted.remote_addr;
+                    let local = accepted.stream.local_addr().ok();
                     let _guard = accepted.guard;
                     let io = PrefixedIo::new(accepted.prefix, accepted.stream);
                     if let Some(tls) = cfg.tls.clone() {
@@ -488,9 +489,9 @@ pub async fn serve_with_shutdown_timeout(
                                 _ => return,
                             },
                         };
-                        serve_conn(tls_stream, remote, cfg, routes, cache, shutdown, graceful_shutdown_timeout).await;
+                        serve_conn(tls_stream, remote, local, cfg, routes, cache, shutdown, graceful_shutdown_timeout).await;
                     } else {
-                        serve_conn(io, remote, cfg, routes, cache, shutdown, graceful_shutdown_timeout).await;
+                        serve_conn(io, remote, local, cfg, routes, cache, shutdown, graceful_shutdown_timeout).await;
                     }
                 });
             }
@@ -516,9 +517,11 @@ fn jittered(d: Duration) -> Duration {
     Duration::from_nanos((d.as_nanos() as i64 + j).max(0) as u64)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_conn<T>(
     mut io: T,
     remote: SocketAddr,
+    local: Option<SocketAddr>,
     cfg: GrpcServerConfig,
     routes: tonic::service::Routes,
     cache: Arc<GrpcMetricsCache>,
@@ -559,6 +562,7 @@ async fn serve_conn<T>(
 
     let conn_state = Arc::new(Conn {
         id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
+        local_addr: local,
         active: AtomicUsize::new(0),
         idle_since: Mutex::new(Instant::now()),
         idle_notify: Notify::new(),
@@ -796,31 +800,11 @@ impl RpcGuard {
             if let Some(rt) = global_tracing() {
                 if rt.exporter.is_some() {
                     let trimmed = self.method.trim_start_matches('/');
-                    let (rpc_service, rpc_method) = trimmed
-                        .split_once('/')
-                        .unwrap_or(("", trimmed));
-                    let mut attributes = vec![SpanAttribute {
-                        key: "rpc.system".to_string(),
-                        value: SpanAttrValue::String("grpc".to_string()),
-                    }];
-                    if !rpc_service.is_empty() {
-                        attributes.push(SpanAttribute {
-                            key: "rpc.service".to_string(),
-                            value: SpanAttrValue::String(rpc_service.to_string()),
-                        });
-                    }
-                    if !rpc_method.is_empty() {
-                        attributes.push(SpanAttribute {
-                            key: "rpc.method".to_string(),
-                            value: SpanAttrValue::String(rpc_method.to_string()),
-                        });
-                    }
-                    attributes.push(SpanAttribute {
-                        key: "rpc.grpc.status_code".to_string(),
-                        value: SpanAttrValue::Int(i64::from(code)),
-                    });
+                    let local_addr_str = self.conn.local_addr.map(|a| a.to_string());
+                    let mut attributes =
+                        grpc_span_attributes(&self.method, code, local_addr_str.as_deref());
                     attributes.extend(self.span_attributes.0.lock().iter().cloned());
-                    export_span(ExportedSpan {
+                    let mut exported = ExportedSpan {
                         service_name: rt.service_name.clone(),
                         trace_id: self.span_ctx.trace_id,
                         span_id: self.span_ctx.span_id,
@@ -831,7 +815,11 @@ impl RpcGuard {
                         end_time_unix_nano: now_unix_nanos(),
                         attributes,
                         status_error: is_grpc_server_span_error(code),
-                    });
+                    };
+                    if let Some(ref ts) = self.span_ctx.tracestate {
+                        exported.set_trace_state(ts.clone());
+                    }
+                    export_span(exported);
                 }
             }
         }
@@ -1136,7 +1124,7 @@ where
         done: false,
     };
     req.extensions_mut().insert(tonic::transport::server::TcpConnectInfo {
-        local_addr: None,
+        local_addr: guard.conn.local_addr,
         remote_addr: Some(remote),
     });
     req.extensions_mut().insert(error_log);
@@ -1515,6 +1503,7 @@ mod tests {
             reg,
             conn: Arc::new(Conn {
                 id: 1,
+                local_addr: None,
                 active: AtomicUsize::new(0),
                 idle_since: Mutex::new(Instant::now()),
                 idle_notify: Notify::new(),
@@ -1847,6 +1836,7 @@ mod tests {
         ));
         let conn = Arc::new(Conn {
             id: 7,
+            local_addr: None,
             active: AtomicUsize::new(0),
             idle_since: Mutex::new(Instant::now()),
             idle_notify: Notify::new(),

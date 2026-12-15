@@ -126,25 +126,34 @@ impl ReplicationSet {
         let max_errors = self.max_errors;
         let max_unavail_zones = self.max_unavailable_zones;
 
+        let parent_trace = mimir_common::tracing::current_propagation_context();
         for (i, inst) in self.instances.iter().cloned().enumerate() {
             let ic = child_ctx.clone();
             let tx_c = tx.clone();
             let f_c = Arc::clone(&f);
             let force_start = Arc::clone(&force_start);
+            let trace_ctx = parent_trace.clone();
             tokio::spawn(async move {
-                if !delay.is_zero()
-                    && max_unavail_zones == 0
-                    && i >= num_instances.saturating_sub(max_errors)
-                {
-                    tokio::select! {
-                        biased;
-                        _ = ic.done() => return,
-                        Ok(permit) = force_start.acquire() => permit.forget(),
-                        _ = tokio::time::sleep(delay) => {}
+                let run = async move {
+                    if !delay.is_zero()
+                        && max_unavail_zones == 0
+                        && i >= num_instances.saturating_sub(max_errors)
+                    {
+                        tokio::select! {
+                            biased;
+                            _ = ic.done() => return,
+                            Ok(permit) = force_start.acquire() => permit.forget(),
+                            _ = tokio::time::sleep(delay) => {}
+                        }
                     }
+                    let res = f_c(ic, inst).await;
+                    let _ = tx_c.send((i, res)).await;
+                };
+                if let Some(tc) = trace_ctx {
+                    mimir_common::tracing::with_trace_context(tc, run).await;
+                } else {
+                    run.await;
                 }
-                let res = f_c(ic, inst).await;
-                let _ = tx_c.send((i, res)).await;
             });
         }
         drop(tx);
@@ -322,18 +331,27 @@ where
     }
 
     let f = Arc::new(f);
+    let parent_trace = mimir_common::tracing::current_propagation_context();
     for (idx, inst) in r.instances.iter().cloned().enumerate() {
         let (inst_ctx, inst_cancel) = context_tracker.context_for(idx);
         let rt = Arc::clone(&result_tracker);
         let tx = results_tx.clone();
         let f_c = Arc::clone(&f);
+        let trace_ctx = parent_trace.clone();
         tokio::spawn(async move {
-            if let Err(err) = rt.await_start(&inst_ctx, idx).await {
-                let _ = tx.send((idx, Err(err))).await;
-                return;
+            let run = async move {
+                if let Err(err) = rt.await_start(&inst_ctx, idx).await {
+                    let _ = tx.send((idx, Err(err))).await;
+                    return;
+                }
+                let res = f_c(inst_ctx, inst, inst_cancel).await;
+                let _ = tx.send((idx, res)).await;
+            };
+            if let Some(tc) = trace_ctx {
+                mimir_common::tracing::with_trace_context(tc, run).await;
+            } else {
+                run.await;
             }
-            let res = f_c(inst_ctx, inst, inst_cancel).await;
-            let _ = tx.send((idx, res)).await;
         });
     }
     drop(results_tx);
@@ -664,4 +682,45 @@ fn has_replication_set_changed_excluding(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod trace_propagation_tests {
+    use super::*;
+    use mimir_proto::ringpb::{InstanceDesc, InstanceState};
+
+    #[tokio::test]
+    async fn replication_set_do_propagates_trace_context_into_spawned_tasks() {
+        let rs = ReplicationSet {
+            instances: vec![InstanceDesc {
+                id: "ing-1".to_string(),
+                addr: "127.0.0.1:9095".to_string(),
+                state: InstanceState::Active as i32,
+                ..Default::default()
+            }],
+            max_errors: 0,
+            max_unavailable_zones: 0,
+            zone_awareness_enabled: false,
+            partition_id: 0,
+        };
+        let expected = mimir_common::tracing::TraceContext {
+            trace_id: [0xcc; 16],
+            span_id: [0xdd; 8],
+            sampled: true,
+            trace_flags: 0x01,
+            remote: false,
+            jaeger_debug_id: None,
+            tracestate: Some("vendor=rs".to_string()),
+            baggage: Some("region=west".to_string()),
+        };
+        let observed = mimir_common::tracing::with_trace_context(expected.clone(), async {
+            rs.do_with_delay(&RingContext::background(), Duration::ZERO, |_ctx, _inst| async {
+                Ok(mimir_common::tracing::current_propagation_context())
+            })
+            .await
+            .unwrap()
+        })
+        .await;
+        assert_eq!(observed, vec![Some(expected)]);
+    }
 }

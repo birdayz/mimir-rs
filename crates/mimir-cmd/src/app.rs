@@ -1862,6 +1862,13 @@ pub fn span_to_otlp_json_with_resource(
         "attributes": attrs,
         "status": { "code": if span.status_error { 2 } else { 0 } },
     });
+    if let Some(ts) = span.trace_state() {
+        if !ts.is_empty() {
+            if let Some(obj) = span_obj.as_object_mut() {
+                obj.insert("traceState".to_string(), serde_json::json!(ts));
+            }
+        }
+    }
     if let Some(pid) = span.parent_span_id {
         if let Some(obj) = span_obj.as_object_mut() {
             obj.insert("parentSpanId".to_string(), serde_json::json!(hex_bytes(&pid)));

@@ -53,13 +53,34 @@ pub fn ensure_rust_mimir_release_built() -> Result<PathBuf> {
     Ok(bin)
 }
 
-/// Ensures `target/go-oracle` (and `target/go-mimir`) exist, running `scripts/build-go-oracle.sh` if missing.
+fn go_oracle_is_fresh(oracle: &Path) -> bool {
+    let Ok(oracle_mtime) = oracle.metadata().and_then(|m| m.modified()) else {
+        return false;
+    };
+    let oracle_dir = workspace_root().join("tests").join("go-oracle");
+    let Ok(entries) = std::fs::read_dir(oracle_dir) else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("go") {
+            if let Ok(src_mtime) = path.metadata().and_then(|m| m.modified()) {
+                if src_mtime > oracle_mtime {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Ensures `target/go-oracle` (and `target/go-mimir`) exist and are up to date with `tests/go-oracle/*.go`.
 pub fn ensure_go_oracle_built() -> Result<PathBuf> {
     static BUILT: OnceLock<std::result::Result<PathBuf, String>> = OnceLock::new();
     match BUILT.get_or_init(|| {
         let oracle = go_oracle_bin();
         let mimir = go_mimir_bin();
-        if oracle.exists() && mimir.exists() {
+        if oracle.exists() && mimir.exists() && go_oracle_is_fresh(&oracle) {
             return Ok(oracle);
         }
 

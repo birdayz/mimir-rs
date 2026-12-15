@@ -6,6 +6,7 @@
 //! - github.com/grafana/dskit/tracing/otel_jaeger.go
 //! - go.opentelemetry.io/contrib/propagators/jaeger/jaeger_propagator.go
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -15,8 +16,27 @@ use rand::RngCore;
 
 use crate::logging::{LogLevel, Logger};
 
+/// Internal bit stored in `TraceContext.trace_flags` for the Jaeger wire debug flag
+/// (`uber-trace-id` flags bit `0x02`), kept strictly separate from W3C `trace_flags` (`0x03`)
+/// and from `dskit`'s `Jaeger-Debug-Id` header (`jaeger_debug_id`).
+pub const TRACE_FLAG_JAEGER_DEBUG: u8 = 0x80;
+
 tokio::task_local! {
     static CURRENT_TRACE: TraceContext;
+}
+
+thread_local! {
+    static SYNC_TRACE: RefCell<Option<TraceContext>> = const { RefCell::new(None) };
+}
+
+struct SyncTraceGuard(Option<TraceContext>);
+
+impl Drop for SyncTraceGuard {
+    fn drop(&mut self) {
+        SYNC_TRACE.with(|cell| {
+            *cell.borrow_mut() = self.0.take();
+        });
+    }
 }
 
 /// Extracted or active OpenTelemetry / Jaeger span context.
@@ -53,8 +73,20 @@ impl TraceContext {
         hex_encode(&self.span_id)
     }
 
+    pub fn jaeger_debug_flag(&self) -> bool {
+        (self.trace_flags & TRACE_FLAG_JAEGER_DEBUG) != 0
+    }
+
+    pub fn set_jaeger_debug_flag(&mut self, debug: bool) {
+        if debug {
+            self.trace_flags |= TRACE_FLAG_JAEGER_DEBUG;
+        } else {
+            self.trace_flags &= !TRACE_FLAG_JAEGER_DEBUG;
+        }
+    }
+
     pub fn to_traceparent(&self) -> String {
-        let mut flags = self.trace_flags;
+        let mut flags = self.trace_flags & 0x03;
         if self.sampled {
             flags |= 0x01;
         } else {
@@ -63,13 +95,47 @@ impl TraceContext {
         format!("00-{}-{}-{flags:02x}", self.trace_id_hex(), self.span_id_hex())
     }
 
+    /// Formats `uber-trace-id` matching `go.opentelemetry.io/contrib/propagators/jaeger`:
+    /// `debugFromContext(ctx)` emits flags `3` even when `sampled == false`, whereas
+    /// `Jaeger-Debug-Id` (`jaeger_debug_id`) never sets flags `3`.
     pub fn to_uber_trace_id(&self) -> String {
-        let flags = match (self.sampled, self.jaeger_debug_id.is_some()) {
-            (true, true) => "3",
-            (true, false) => "1",
-            (false, _) => "0",
+        let flags = if self.jaeger_debug_flag() {
+            "3"
+        } else if self.sampled {
+            "1"
+        } else {
+            "0"
         };
         format!("{}:{}:0:{flags}", self.trace_id_hex(), self.span_id_hex())
+    }
+
+    /// Returns outbound propagation header pairs in configured `PropagatorSet` order,
+    /// matching Go's `propagation.NewCompositeTextMapPropagator`.
+    pub fn inject_headers(&self, propagators: &PropagatorSet) -> Vec<(&'static str, String)> {
+        let mut headers = Vec::with_capacity(4);
+        for kind in propagators.ordered() {
+            match kind {
+                PropagatorKind::TraceContext => {
+                    if self.is_valid() {
+                        if let Some(ts) = self.tracestate.as_deref().filter(|s| !s.is_empty()) {
+                            headers.push(("tracestate", ts.to_string()));
+                        }
+                        headers.push(("traceparent", self.to_traceparent()));
+                    }
+                }
+                PropagatorKind::Baggage => {
+                    if let Some(bag) = self.baggage.as_deref().filter(|s| !s.is_empty()) {
+                        headers.push(("baggage", bag.to_string()));
+                    }
+                }
+                PropagatorKind::Jaeger => {
+                    if self.is_valid() {
+                        headers.push(("uber-trace-id", self.to_uber_trace_id()));
+                    }
+                }
+            }
+        }
+        headers
     }
 
     /// dskit/tracing.ExtractTraceID.
@@ -92,12 +158,29 @@ pub async fn with_trace_context<F: Future>(ctx: TraceContext, fut: F) -> F::Outp
     CURRENT_TRACE.scope(ctx, fut).await
 }
 
-/// Returns the task-local TraceContext if valid.
-pub fn current_trace_context() -> Option<TraceContext> {
+/// Runs `f` synchronously with `ctx` bound as a thread-local fallback TraceContext
+/// (used across `spawn_blocking` / worker-thread boundaries where Tokio task-locals do not cross).
+pub fn with_sync_trace_context<R>(ctx: TraceContext, f: impl FnOnce() -> R) -> R {
+    let prev = SYNC_TRACE.with(|cell| cell.borrow_mut().replace(ctx));
+    let _guard = SyncTraceGuard(prev);
+    f()
+}
+
+fn current_raw_trace_context() -> Option<TraceContext> {
     CURRENT_TRACE
         .try_with(|c| c.clone())
         .ok()
-        .filter(TraceContext::is_valid)
+        .or_else(|| SYNC_TRACE.with(|cell| cell.borrow().clone()))
+}
+
+/// Returns the current TraceContext if it carries a valid trace/span ID.
+pub fn current_trace_context() -> Option<TraceContext> {
+    current_raw_trace_context().filter(TraceContext::is_valid)
+}
+
+/// Returns the current TraceContext if it carries any propagation data (valid span or baggage).
+pub fn current_propagation_context() -> Option<TraceContext> {
+    current_raw_trace_context().filter(TraceContext::has_propagation_data)
 }
 
 /// Returns the current valid trace ID if any (tracing.ExtractTraceID).
@@ -120,6 +203,7 @@ pub struct SpanAttribute {
 
 pub const INTERNAL_SPAN_LINKS_KEY: &str = "__mimir_span_links";
 pub const INTERNAL_SPAN_EVENTS_KEY: &str = "__mimir_span_events";
+pub const INTERNAL_SPAN_TRACE_STATE_KEY: &str = "__mimir_span_trace_state";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpanLink {
@@ -220,12 +304,45 @@ impl ExportedSpan {
         &[]
     }
 
+    pub fn set_trace_state(&mut self, trace_state: impl Into<String>) {
+        let trace_state = trace_state.into();
+        if trace_state.is_empty() {
+            return;
+        }
+        if let Some(attr) = self
+            .attributes
+            .iter_mut()
+            .find(|a| a.key == INTERNAL_SPAN_TRACE_STATE_KEY)
+        {
+            attr.value = SpanAttrValue::String(trace_state);
+        } else {
+            self.attributes.push(SpanAttribute {
+                key: INTERNAL_SPAN_TRACE_STATE_KEY.to_string(),
+                value: SpanAttrValue::String(trace_state),
+            });
+        }
+    }
+
+    pub fn trace_state(&self) -> Option<&str> {
+        for attr in &self.attributes {
+            if attr.key == INTERNAL_SPAN_TRACE_STATE_KEY {
+                if let SpanAttrValue::String(ref s) = attr.value {
+                    if !s.is_empty() {
+                        return Some(s.as_str());
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn regular_attributes(&self) -> impl Iterator<Item = &SpanAttribute> {
         self.attributes.iter().filter(|a| {
-            !matches!(
-                a.value,
-                SpanAttrValue::Links(_) | SpanAttrValue::Events(_)
-            )
+            a.key != INTERNAL_SPAN_TRACE_STATE_KEY
+                && !matches!(
+                    a.value,
+                    SpanAttrValue::Links(_) | SpanAttrValue::Events(_)
+                )
         })
     }
 }
@@ -241,9 +358,29 @@ pub enum SamplerKind {
     ParentBasedAlwaysOn,
     ParentBasedAlwaysOff,
     ParentBasedTraceIdRatio(u64),
+    /// Legacy `JAEGER_ENDPOINT` / `JAEGER_AGENT_HOST` samplers: match Go
+    /// `dskit/tracing/otel_jaeger.go:253-293` (no `JaegerDebuggingSampler` wrapper).
+    JaegerLegacyAlwaysOn,
+    JaegerLegacyAlwaysOff,
+    JaegerLegacyTraceIdRatio(u64),
+    JaegerLegacyParentBasedAlwaysOn,
+    JaegerLegacyParentBasedAlwaysOff,
+    JaegerLegacyParentBasedTraceIdRatio(u64),
 }
 
 impl SamplerKind {
+    pub fn jaeger_debugging_enabled(self) -> bool {
+        !matches!(
+            self,
+            SamplerKind::JaegerLegacyAlwaysOn
+                | SamplerKind::JaegerLegacyAlwaysOff
+                | SamplerKind::JaegerLegacyTraceIdRatio(_)
+                | SamplerKind::JaegerLegacyParentBasedAlwaysOn
+                | SamplerKind::JaegerLegacyParentBasedAlwaysOff
+                | SamplerKind::JaegerLegacyParentBasedTraceIdRatio(_)
+        )
+    }
+
     fn ratio_from_f64(r: f64) -> u64 {
         if !(r.is_finite()) || r <= 0.0 {
             0
@@ -255,7 +392,7 @@ impl SamplerKind {
     }
 
     fn should_sample(self, parent: &TraceContext, trace_id: &[u8; 16]) -> bool {
-        if parent.jaeger_debug_id.is_some() {
+        if self.jaeger_debugging_enabled() && parent.jaeger_debug_id.is_some() {
             return true;
         }
         let ratio_sample = |threshold: u64| -> bool {
@@ -269,24 +406,27 @@ impl SamplerKind {
             val <= threshold
         };
         match self {
-            SamplerKind::AlwaysOn => true,
-            SamplerKind::AlwaysOff => false,
-            SamplerKind::TraceIdRatio(t) => ratio_sample(t),
-            SamplerKind::ParentBasedAlwaysOn => {
+            SamplerKind::AlwaysOn | SamplerKind::JaegerLegacyAlwaysOn => true,
+            SamplerKind::AlwaysOff | SamplerKind::JaegerLegacyAlwaysOff => false,
+            SamplerKind::TraceIdRatio(t) | SamplerKind::JaegerLegacyTraceIdRatio(t) => {
+                ratio_sample(t)
+            }
+            SamplerKind::ParentBasedAlwaysOn | SamplerKind::JaegerLegacyParentBasedAlwaysOn => {
                 if parent.is_valid() {
                     parent.sampled
                 } else {
                     true
                 }
             }
-            SamplerKind::ParentBasedAlwaysOff => {
+            SamplerKind::ParentBasedAlwaysOff | SamplerKind::JaegerLegacyParentBasedAlwaysOff => {
                 if parent.is_valid() {
                     parent.sampled
                 } else {
                     false
                 }
             }
-            SamplerKind::ParentBasedTraceIdRatio(t) => {
+            SamplerKind::ParentBasedTraceIdRatio(t)
+            | SamplerKind::JaegerLegacyParentBasedTraceIdRatio(t) => {
                 if parent.is_valid() {
                     parent.sampled
                 } else {
@@ -695,16 +835,16 @@ fn parse_jaeger_config_from_env() -> Result<(SamplerKind, Vec<SpanAttribute>), S
         _ => false,
     };
     let base = match stype.as_str() {
-        "" => SamplerKind::AlwaysOn,
+        "" => SamplerKind::JaegerLegacyAlwaysOn,
         "const" => {
             if param == 0.0 {
-                SamplerKind::AlwaysOff
+                SamplerKind::JaegerLegacyAlwaysOff
             } else {
-                SamplerKind::AlwaysOn
+                SamplerKind::JaegerLegacyAlwaysOn
             }
         }
         "probabilistic" | "remote" => {
-            SamplerKind::TraceIdRatio(SamplerKind::ratio_from_f64(param))
+            SamplerKind::JaegerLegacyTraceIdRatio(SamplerKind::ratio_from_f64(param))
         }
         other => return Err(format!("unknown sampler type {other:?}")),
     };
@@ -712,9 +852,11 @@ fn parse_jaeger_config_from_env() -> Result<(SamplerKind, Vec<SpanAttribute>), S
         base
     } else {
         match base {
-            SamplerKind::AlwaysOn => SamplerKind::ParentBasedAlwaysOn,
-            SamplerKind::AlwaysOff => SamplerKind::ParentBasedAlwaysOff,
-            SamplerKind::TraceIdRatio(t) => SamplerKind::ParentBasedTraceIdRatio(t),
+            SamplerKind::JaegerLegacyAlwaysOn => SamplerKind::JaegerLegacyParentBasedAlwaysOn,
+            SamplerKind::JaegerLegacyAlwaysOff => SamplerKind::JaegerLegacyParentBasedAlwaysOff,
+            SamplerKind::JaegerLegacyTraceIdRatio(t) => {
+                SamplerKind::JaegerLegacyParentBasedTraceIdRatio(t)
+            }
             other => other,
         }
     };
@@ -868,13 +1010,17 @@ pub fn parse_uber_trace_id(header: &str) -> Option<TraceContext> {
     let sampled = (flags & 0x01) == 0x01;
     let debug = sampled && (flags & 0x02) == 0x02;
 
+    let mut trace_flags = if sampled { 0x01 } else { 0x00 };
+    if debug {
+        trace_flags |= TRACE_FLAG_JAEGER_DEBUG;
+    }
     let sc = TraceContext {
         trace_id,
         span_id,
         sampled,
-        trace_flags: if sampled { 0x01 } else { 0x00 },
+        trace_flags,
         remote: true,
-        jaeger_debug_id: debug.then(|| "1".to_string()),
+        jaeger_debug_id: None,
         tracestate: None,
         baggage: None,
     };
@@ -901,6 +1047,7 @@ fn apply_propagators(
                             .map(str::to_string);
                         parsed.baggage = ctx.baggage.take();
                         parsed.jaeger_debug_id = ctx.jaeger_debug_id.take();
+                        parsed.trace_flags |= ctx.trace_flags & TRACE_FLAG_JAEGER_DEBUG;
                         ctx = parsed;
                     }
                 }
@@ -920,17 +1067,15 @@ fn apply_propagators(
                             && ctx.trace_id == parsed.trace_id
                             && ctx.span_id == parsed.span_id
                         {
-                            if parsed.jaeger_debug_id.is_some() && ctx.jaeger_debug_id.is_none() {
-                                ctx.jaeger_debug_id = parsed.jaeger_debug_id;
-                            }
+                            ctx.trace_flags |= parsed.trace_flags & TRACE_FLAG_JAEGER_DEBUG;
                         } else {
                             let preserved_baggage = ctx.baggage.take();
                             let preserved_debug_id = ctx.jaeger_debug_id.take();
+                            let preserved_debug_flag = ctx.trace_flags & TRACE_FLAG_JAEGER_DEBUG;
                             ctx = parsed;
+                            ctx.trace_flags |= preserved_debug_flag;
                             ctx.baggage = preserved_baggage;
-                            if ctx.jaeger_debug_id.is_none() {
-                                ctx.jaeger_debug_id = preserved_debug_id;
-                            }
+                            ctx.jaeger_debug_id = preserved_debug_id;
                         }
                     }
                 }
@@ -968,15 +1113,13 @@ pub fn extract_from_headers<'a>(
             }
         } else if k.eq_ignore_ascii_case("uber-trace-id") && uber_trace_id.is_none() {
             uber_trace_id = Some(v);
-        } else if k.eq_ignore_ascii_case("jaeger-debug-id")
-            && jaeger_debug_id.is_none()
-            && !v.is_empty()
-        {
+        } else if k.eq_ignore_ascii_case("jaeger-debug-id") && jaeger_debug_id.is_none() {
             jaeger_debug_id = Some(v);
         }
     }
 
     let baggage = (!baggage_values.is_empty()).then(|| baggage_values.join(","));
+    let jaeger_debug_id = jaeger_debug_id.filter(|s| !s.is_empty());
     apply_propagators(
         traceparent,
         tracestate,
@@ -1070,6 +1213,7 @@ pub fn start_server_span_context_with_runtime(
     let sampler = rt.sampler;
     let effective_parent = if create_new_trace {
         TraceContext {
+            trace_flags: extracted.trace_flags & TRACE_FLAG_JAEGER_DEBUG,
             jaeger_debug_id: extracted.jaeger_debug_id.clone(),
             baggage: extracted.baggage.clone(),
             ..TraceContext::default()
@@ -1086,8 +1230,13 @@ pub fn start_server_span_context_with_runtime(
     let span_id = random_span_id();
     let sampled = sampler.should_sample(&effective_parent, &trace_id);
     if sampled && rt.exporter.is_some() {
-        if let Some(ref dbg) = effective_parent.jaeger_debug_id {
-            record_jaeger_debug_id(span_id, dbg.clone());
+        if sampler.jaeger_debugging_enabled() {
+            if let Some(ref dbg) = effective_parent.jaeger_debug_id {
+                record_jaeger_debug_id(span_id, dbg.clone());
+            }
+        }
+        if let Some(ts) = effective_parent.tracestate.as_deref().filter(|s| !s.is_empty()) {
+            record_span_trace_state(span_id, ts.to_string());
         }
     }
 
@@ -1097,8 +1246,9 @@ pub fn start_server_span_context_with_runtime(
             span_id,
             sampled,
             // OTel SDK `tracer.newSpan`: `psc.TraceFlags() | FlagsSampled` / `&^ FlagsSampled`
-            // (the parent's W3C random bit 0x02 is inherited by the child span context).
-            trace_flags: (effective_parent.trace_flags & 0x02) | u8::from(sampled),
+            // (the parent's W3C random bit 0x02 and Jaeger debug flag 0x80 are inherited).
+            trace_flags: (effective_parent.trace_flags & (0x02 | TRACE_FLAG_JAEGER_DEBUG))
+                | u8::from(sampled),
             remote: false,
             jaeger_debug_id: effective_parent.jaeger_debug_id,
             tracestate: effective_parent.tracestate,
@@ -1120,10 +1270,26 @@ pub fn start_server_span_context(
     start_server_span_context_with_runtime(rt, extracted, create_new_trace)
 }
 
+/// Starts an outgoing client/internal span context from an active parent context using `rt`.
+pub fn start_client_span_context_with_runtime(
+    rt: &TracingRuntime,
+    parent: &TraceContext,
+) -> (TraceContext, Option<[u8; 8]>) {
+    start_server_span_context_with_runtime(rt, parent, false)
+}
+
+/// Starts an outgoing client/internal span context using global tracing.
+pub fn start_client_span_context(parent: &TraceContext) -> (TraceContext, Option<[u8; 8]>) {
+    start_server_span_context(parent, false)
+}
+
 /// Mints a sampled child `TraceContext` from an already-sampled `parent` without
 /// re-evaluating the root sampler (used by Kafka `sampledOnlyTracer` on produce/consume).
 pub fn mint_sampled_child_context(parent: &TraceContext) -> (TraceContext, Option<[u8; 8]>) {
     let span_id = random_span_id();
+    if let Some(ts) = parent.tracestate.as_deref().filter(|s| !s.is_empty()) {
+        record_span_trace_state(span_id, ts.to_string());
+    }
     let child = TraceContext {
         trace_id: parent.trace_id,
         span_id,
@@ -1557,24 +1723,41 @@ pub fn otlp_headers_from_env() -> Vec<(String, String)> {
     map.into_iter().collect()
 }
 
-type JaegerDebugIdQueue = Mutex<VecDeque<([u8; 8], String)>>;
-static JAEGER_DEBUG_IDS: OnceLock<JaegerDebugIdQueue> = OnceLock::new();
+type SpanStringQueue = Mutex<VecDeque<([u8; 8], String)>>;
+static JAEGER_DEBUG_IDS: OnceLock<SpanStringQueue> = OnceLock::new();
+static SPAN_TRACE_STATES: OnceLock<SpanStringQueue> = OnceLock::new();
 
-fn record_jaeger_debug_id(span_id: [u8; 8], debug_id: String) {
-    let q = JAEGER_DEBUG_IDS.get_or_init(|| Mutex::new(VecDeque::new()));
+fn record_span_string(cell: &OnceLock<SpanStringQueue>, span_id: [u8; 8], val: String) {
+    let q = cell.get_or_init(|| Mutex::new(VecDeque::new()));
     if let Ok(mut g) = q.lock() {
         if g.len() >= 2048 {
             g.pop_front();
         }
-        g.push_back((span_id, debug_id));
+        g.push_back((span_id, val));
     }
 }
 
-fn take_jaeger_debug_id(span_id: [u8; 8]) -> Option<String> {
-    let q = JAEGER_DEBUG_IDS.get()?;
+fn take_span_string(cell: &OnceLock<SpanStringQueue>, span_id: [u8; 8]) -> Option<String> {
+    let q = cell.get()?;
     let mut g = q.lock().ok()?;
     let pos = g.iter().rposition(|(sid, _)| *sid == span_id)?;
     g.remove(pos).map(|(_, v)| v)
+}
+
+fn record_jaeger_debug_id(span_id: [u8; 8], debug_id: String) {
+    record_span_string(&JAEGER_DEBUG_IDS, span_id, debug_id);
+}
+
+fn take_jaeger_debug_id(span_id: [u8; 8]) -> Option<String> {
+    take_span_string(&JAEGER_DEBUG_IDS, span_id)
+}
+
+fn record_span_trace_state(span_id: [u8; 8], trace_state: String) {
+    record_span_string(&SPAN_TRACE_STATES, span_id, trace_state);
+}
+
+fn take_span_trace_state(span_id: [u8; 8]) -> Option<String> {
+    take_span_string(&SPAN_TRACE_STATES, span_id)
 }
 
 pub fn otlp_traces_endpoint_from_env() -> Option<String> {
@@ -1647,8 +1830,11 @@ pub fn otlp_traces_endpoint_for_protocol(proto: OtlpProtocol) -> Option<String> 
 
 pub fn export_span_with_runtime(rt: &TracingRuntime, mut span: ExportedSpan) {
     if let Some(ref exp) = rt.exporter {
-        if !span.attributes.iter().any(|a| a.key == "jaeger-debug-id") {
-            let dbg = take_jaeger_debug_id(span.span_id)
+        let recorded_dbg = take_jaeger_debug_id(span.span_id);
+        if rt.sampler.jaeger_debugging_enabled()
+            && !span.attributes.iter().any(|a| a.key == "jaeger-debug-id")
+        {
+            let dbg = recorded_dbg
                 .or_else(|| current_trace_context().and_then(|c| c.jaeger_debug_id));
             if let Some(dbg) = dbg {
                 span.attributes.push(SpanAttribute {
@@ -1657,8 +1843,110 @@ pub fn export_span_with_runtime(rt: &TracingRuntime, mut span: ExportedSpan) {
                 });
             }
         }
+        let recorded_ts = take_span_trace_state(span.span_id);
+        if span.trace_state().is_none() {
+            let ts = recorded_ts
+                .or_else(|| current_trace_context().and_then(|c| c.tracestate));
+            if let Some(ts) = ts {
+                span.set_trace_state(ts);
+            }
+        }
         exp(span);
     }
+}
+
+/// Canonical gRPC status code string matching `otelgrpc` v0.72 `canonicalString`.
+pub fn grpc_canonical_status_code(code: i32) -> String {
+    match code {
+        0 => "OK".to_string(),
+        1 => "CANCELLED".to_string(),
+        2 => "UNKNOWN".to_string(),
+        3 => "INVALID_ARGUMENT".to_string(),
+        4 => "DEADLINE_EXCEEDED".to_string(),
+        5 => "NOT_FOUND".to_string(),
+        6 => "ALREADY_EXISTS".to_string(),
+        7 => "PERMISSION_DENIED".to_string(),
+        8 => "RESOURCE_EXHAUSTED".to_string(),
+        9 => "FAILED_PRECONDITION".to_string(),
+        10 => "ABORTED".to_string(),
+        11 => "OUT_OF_RANGE".to_string(),
+        12 => "UNIMPLEMENTED".to_string(),
+        13 => "INTERNAL".to_string(),
+        14 => "UNAVAILABLE".to_string(),
+        15 => "DATA_LOSS".to_string(),
+        16 => "UNAUTHENTICATED".to_string(),
+        other => format!("CODE({other})"),
+    }
+}
+
+/// Parses `host:port` into OTel semconv v1.43 `server.address` and `server.port` attributes,
+/// matching `otelgrpc/interceptor.go:serverAddrAttrs`.
+pub fn grpc_server_addr_attrs(hostport: &str) -> Vec<SpanAttribute> {
+    let trimmed = hostport.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let stripped = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let (host, port) = if let Some(rest) = stripped.strip_prefix('[') {
+        if let Some((h, tail)) = rest.split_once(']') {
+            let port = tail.strip_prefix(':').and_then(|p| p.parse::<i64>().ok());
+            (h, port)
+        } else {
+            (stripped, None)
+        }
+    } else if let Some((h, p_str)) = stripped.rsplit_once(':') {
+        if let Ok(p) = p_str.parse::<i64>() {
+            (h, Some(p))
+        } else {
+            (stripped, None)
+        }
+    } else {
+        (stripped, None)
+    };
+    let mut attrs = vec![SpanAttribute {
+        key: "server.address".to_string(),
+        value: SpanAttrValue::String(host.to_string()),
+    }];
+    if let Some(port) = port {
+        attrs.push(SpanAttribute {
+            key: "server.port".to_string(),
+            value: SpanAttrValue::Int(port),
+        });
+    }
+    attrs
+}
+
+/// Builds OTel semconv v1.43 gRPC span attributes matching Go v3.2.5 `otelgrpc` v0.72:
+/// `rpc.method` (full `service/Method`), `rpc.system.name="grpc"`,
+/// `rpc.response.status_code` (canonical string), and optional `server.address`/`server.port`.
+pub fn grpc_span_attributes(
+    full_method: &str,
+    code: i32,
+    server_addr: Option<&str>,
+) -> Vec<SpanAttribute> {
+    let trimmed = full_method.trim_start_matches('/');
+    let mut attrs = Vec::with_capacity(5);
+    if !trimmed.is_empty() {
+        attrs.push(SpanAttribute {
+            key: "rpc.method".to_string(),
+            value: SpanAttrValue::String(trimmed.to_string()),
+        });
+    }
+    attrs.push(SpanAttribute {
+        key: "rpc.system.name".to_string(),
+        value: SpanAttrValue::String("grpc".to_string()),
+    });
+    if let Some(addr) = server_addr {
+        attrs.extend(grpc_server_addr_attrs(addr));
+    }
+    attrs.push(SpanAttribute {
+        key: "rpc.response.status_code".to_string(),
+        value: SpanAttrValue::String(grpc_canonical_status_code(code)),
+    });
+    attrs
 }
 
 pub fn export_span(span: ExportedSpan) {
@@ -1766,6 +2054,11 @@ pub fn encode_otlp_trace_request_protobuf(
     let mut span_buf = Vec::new();
     pb_write_bytes(&mut span_buf, 1, &span.trace_id);
     pb_write_bytes(&mut span_buf, 2, &span.span_id);
+    if let Some(ts) = span.trace_state() {
+        if !ts.is_empty() {
+            pb_write_string(&mut span_buf, 3, ts);
+        }
+    }
     if let Some(pid) = span.parent_span_id {
         pb_write_bytes(&mut span_buf, 4, &pid);
     }
@@ -2318,7 +2611,16 @@ mod tests {
 
         let j_dbg = parse_uber_trace_id("48475050943e8e05:70e8b02d28e4337b:0:3").unwrap();
         assert!(j_dbg.is_sampled());
-        assert!(j_dbg.jaeger_debug_id.is_some());
+        assert!(j_dbg.jaeger_debug_flag());
+        assert!(j_dbg.jaeger_debug_id.is_none());
+        assert_eq!(
+            j_dbg.to_uber_trace_id(),
+            "000000000000000048475050943e8e05:70e8b02d28e4337b:0:3"
+        );
+        assert_eq!(
+            j_dbg.to_traceparent(),
+            "00-000000000000000048475050943e8e05-70e8b02d28e4337b-01"
+        );
 
         assert!(parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01").is_none());
         // Go OTel trace_context.go:108-114: version 00 rejects reserved flag bits (> 0x03),
@@ -2353,7 +2655,8 @@ mod tests {
         ];
         let ctx = extract_from_headers(headers.into_iter(), &PropagatorSet::default());
         assert_eq!(ctx.tracestate.as_deref(), Some("congo=t61rcWkgMzE"));
-        assert!(ctx.jaeger_debug_id.is_some());
+        assert!(ctx.jaeger_debug_flag());
+        assert!(ctx.jaeger_debug_id.is_none());
     }
 
     #[test]
@@ -2561,5 +2864,145 @@ mod tests {
         let ctx_empty =
             extract_from_exact_headers(empty_first.into_iter(), &PropagatorSet::default());
         assert!(!ctx_empty.is_valid());
+
+        // Case-insensitive extract_from_headers accepts lowercase jaeger-debug-id,
+        // and empty-first ("Jaeger-Debug-Id", "") followed by ("Jaeger-Debug-Id", "later")
+        // stops at the first empty value on both extractors (matching Go http.Header.Get).
+        let lower_http = [("jaeger-debug-id", "lower-http-id")];
+        let ctx_lower_http =
+            extract_from_headers(lower_http.into_iter(), &PropagatorSet::default());
+        assert_eq!(ctx_lower_http.jaeger_debug_id.as_deref(), Some("lower-http-id"));
+
+        let empty_first_dbg = [("Jaeger-Debug-Id", ""), ("Jaeger-Debug-Id", "later")];
+        assert_eq!(
+            extract_from_headers(empty_first_dbg.into_iter(), &PropagatorSet::default())
+                .jaeger_debug_id,
+            None
+        );
+        assert_eq!(
+            extract_from_exact_headers(empty_first_dbg.into_iter(), &PropagatorSet::default())
+                .jaeger_debug_id,
+            None
+        );
+    }
+
+    #[test]
+    fn jaeger_wire_debug_flag_is_distinct_from_jaeger_debug_id_and_legacy_sampler() {
+        // 1. uber-trace-id flags=3 sets jaeger_debug_flag, NOT jaeger_debug_id.
+        // Under OTEL always_off, child span is NOT sampled, traceparent has -00,
+        // uber-trace-id still carries :0:3, and no jaeger-debug-id attribute is stamped.
+        let extracted_f3 = extract_from_headers(
+            [("uber-trace-id", "000000000000100100000000000000cd:1122334455667788:0:3")].into_iter(),
+            &PropagatorSet::default(),
+        );
+        assert!(extracted_f3.jaeger_debug_flag());
+        assert_eq!(extracted_f3.jaeger_debug_id, None);
+
+        let exported_f3 = Arc::new(Mutex::new(Vec::<ExportedSpan>::new()));
+        let cap = Arc::clone(&exported_f3);
+        let otel_always_off = TracingRuntime {
+            enabled: true,
+            service_name: "svc".to_string(),
+            propagators: PropagatorSet::default(),
+            sampler: SamplerKind::AlwaysOff,
+            resource_attributes: Vec::new(),
+            exporter: Some(Arc::new(move |s| cap.lock().unwrap().push(s))),
+        };
+        let (child_f3, _) =
+            start_server_span_context_with_runtime(&otel_always_off, &extracted_f3, false);
+        assert!(!child_f3.is_sampled(), "uber-trace-id flags=3 must not force sampling under always_off");
+        assert!(child_f3.to_traceparent().ends_with("-00"));
+        assert!(child_f3.to_uber_trace_id().ends_with(":0:3"));
+
+        // 2. Literal Jaeger-Debug-Id forces sampling under OTel always_off, emits flags=1
+        // (NEVER flags=3!), and stamps jaeger-debug-id on exported spans.
+        let extracted_dbg = extract_from_headers(
+            [
+                ("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"),
+                ("tracestate", "vendor=p1"),
+                ("Jaeger-Debug-Id", "dbg-live-1"),
+            ]
+            .into_iter(),
+            &PropagatorSet::default(),
+        );
+        assert!(!extracted_dbg.jaeger_debug_flag());
+        assert_eq!(extracted_dbg.jaeger_debug_id.as_deref(), Some("dbg-live-1"));
+
+        let (child_dbg, pid) =
+            start_server_span_context_with_runtime(&otel_always_off, &extracted_dbg, false);
+        assert!(child_dbg.is_sampled());
+        assert!(child_dbg.to_traceparent().ends_with("-01"));
+        assert!(
+            child_dbg.to_uber_trace_id().ends_with(":0:1"),
+            "Jaeger-Debug-Id must emit uber-trace-id flags=1, got {}",
+            child_dbg.to_uber_trace_id()
+        );
+        export_span_with_runtime(
+            &otel_always_off,
+            ExportedSpan {
+                service_name: "svc".to_string(),
+                trace_id: child_dbg.trace_id,
+                span_id: child_dbg.span_id,
+                parent_span_id: pid,
+                name: "test".to_string(),
+                kind: 2,
+                start_time_unix_nano: 1,
+                end_time_unix_nano: 2,
+                attributes: Vec::new(),
+                status_error: false,
+            },
+        );
+        let spans = exported_f3.lock().unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].trace_state(), Some("vendor=p1"));
+        assert!(spans[0]
+            .regular_attributes()
+            .any(|a| a.key == "jaeger-debug-id" && a.value == SpanAttrValue::String("dbg-live-1".to_string())));
+
+        // Verify OTLP protobuf encodes trace_state at field 3 (tag 0x1a = (3<<3)|2).
+        let pb = encode_otlp_trace_request_protobuf(&spans[0], &[]);
+        let mut needle = vec![0x1a, "vendor=p1".len() as u8];
+        needle.extend_from_slice(b"vendor=p1");
+        assert!(
+            pb.windows(needle.len()).any(|w| w == needle.as_slice()),
+            "OTLP protobuf must encode Span.trace_state at field 3"
+        );
+
+        // 3. Legacy JAEGER_ENDPOINT const=0 (JaegerLegacyParentBasedAlwaysOff) must NOT
+        // force sampling or stamp jaeger-debug-id for Jaeger-Debug-Id.
+        let legacy_rt = TracingRuntime {
+            enabled: true,
+            service_name: "svc".to_string(),
+            propagators: PropagatorSet::default(),
+            sampler: SamplerKind::JaegerLegacyParentBasedAlwaysOff,
+            resource_attributes: Vec::new(),
+            exporter: None,
+        };
+        let (legacy_child, _) =
+            start_server_span_context_with_runtime(&legacy_rt, &extracted_dbg, false);
+        assert!(
+            !legacy_child.is_sampled(),
+            "legacy JAEGER_ENDPOINT const=0 must not force sample on Jaeger-Debug-Id"
+        );
+    }
+
+    #[test]
+    fn sync_trace_context_fallback_restores_previous_value() {
+        assert!(current_trace_context().is_none());
+        let tc = TraceContext {
+            trace_id: [0xaa; 16],
+            span_id: [0xbb; 8],
+            sampled: true,
+            trace_flags: 0x01,
+            remote: false,
+            jaeger_debug_id: None,
+            tracestate: Some("k=v".to_string()),
+            baggage: Some("region=west".to_string()),
+        };
+        with_sync_trace_context(tc.clone(), || {
+            assert_eq!(current_trace_context(), Some(tc.clone()));
+            assert_eq!(current_propagation_context(), Some(tc.clone()));
+        });
+        assert!(current_trace_context().is_none());
     }
 }

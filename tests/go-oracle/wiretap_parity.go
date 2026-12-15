@@ -121,6 +121,7 @@ type oracleSpanIn struct {
 
 type httpgrpcTraceCarrierIn struct {
 	Propagators        string         `json:"propagators"`
+	SamplerMode        string         `json:"sampler_mode"`
 	IncomingHTTP       []oracleHeader `json:"incoming_http"`
 	RawHttpgrpcHeaders []oracleHeader `json:"raw_httpgrpc_headers"`
 	ActiveSpan         *oracleSpanIn  `json:"active_span"`
@@ -128,13 +129,16 @@ type httpgrpcTraceCarrierIn struct {
 }
 
 type extractedCarrierOut struct {
-	Valid         bool   `json:"valid"`
-	TraceID       string `json:"trace_id"`
-	SpanID        string `json:"span_id"`
-	Sampled       bool   `json:"sampled"`
-	Tracestate    string `json:"tracestate"`
-	Baggage       string `json:"baggage"`
-	JaegerDebugID string `json:"jaeger_debug_id"`
+	Valid            bool   `json:"valid"`
+	TraceID          string `json:"trace_id"`
+	SpanID           string `json:"span_id"`
+	Sampled          bool   `json:"sampled"`
+	Tracestate       string `json:"tracestate"`
+	Baggage          string `json:"baggage"`
+	JaegerDebugID    string `json:"jaeger_debug_id"`
+	ChildSampled     bool   `json:"child_sampled"`
+	ChildTraceparent string `json:"child_traceparent"`
+	ChildUberTraceID string `json:"child_uber_trace_id"`
 }
 
 type httpgrpcTraceCarrierOut struct {
@@ -158,37 +162,100 @@ func (p *debugIDCaptureProcessor) OnEnd(tracesdk.ReadOnlySpan)       {}
 func (p *debugIDCaptureProcessor) Shutdown(context.Context) error    { return nil }
 func (p *debugIDCaptureProcessor) ForceFlush(context.Context) error  { return nil }
 
-func extractJaegerDebugID(ctx context.Context) string {
-	_ = os.Setenv("OTEL_TRACES_EXPORTER", "none")
-	_ = os.Setenv("OTEL_TRACES_SAMPLER", "always_off")
-	cap := &debugIDCaptureProcessor{}
-	closer, err := tracing.NewOTelFromEnv("oracle", log.NewNopLogger(), tracing.WithTracerProviderOptions(tracesdk.WithSpanProcessor(cap)))
-	if err != nil {
-		return ""
-	}
-	defer closer.Close()
-	_, span := otel.Tracer("oracle").Start(ctx, "probe")
-	span.End()
-	return cap.lastDebugID
+type childProbeResult struct {
+	debugID          string
+	childSampled     bool
+	childTraceparent string
+	childUberTraceID string
 }
 
-func extractWithProp(prop propagation.TextMapPropagator, req *httpgrpc.HTTPRequest) extractedCarrierOut {
+func probeChildSpan(ctx context.Context, prop propagation.TextMapPropagator, samplerMode string) (childProbeResult, error) {
+	for _, k := range []string{
+		"JAEGER_AGENT_HOST",
+		"JAEGER_AGENT_PORT",
+		"JAEGER_ENDPOINT",
+		"JAEGER_SAMPLER_TYPE",
+		"JAEGER_SAMPLER_PARAM",
+		"JAEGER_SAMPLER_MANAGER_HOST_PORT",
+		"JAEGER_SAMPLER_NOT_PARENT_BASED",
+		"OTEL_TRACES_EXPORTER",
+		"OTEL_TRACES_SAMPLER",
+	} {
+		_ = os.Unsetenv(k)
+	}
+	cap := &debugIDCaptureProcessor{}
+	var (
+		closer interface{ Close() error }
+		err    error
+	)
+	opts := []tracing.OTelOption{
+		tracing.WithTracerProviderOptions(
+			tracesdk.WithRawSpanLimits(tracesdk.NewSpanLimits()),
+			tracesdk.WithSpanProcessor(cap),
+		),
+	}
+	if samplerMode == "legacy_jaeger_const0" {
+		_ = os.Setenv("JAEGER_ENDPOINT", "http://127.0.0.1:1/api/traces")
+		_ = os.Setenv("JAEGER_SAMPLER_TYPE", "const")
+		_ = os.Setenv("JAEGER_SAMPLER_PARAM", "0")
+		closer, err = tracing.NewOTelOrJaegerFromEnv("oracle", log.NewNopLogger(), opts...)
+	} else {
+		_ = os.Setenv("OTEL_TRACES_EXPORTER", "none")
+		_ = os.Setenv("OTEL_TRACES_SAMPLER", "always_off")
+		closer, err = tracing.NewOTelFromEnv("oracle", log.NewNopLogger(), opts...)
+	}
+	if err != nil {
+		return childProbeResult{}, fmt.Errorf("init tracer (%s): %w", samplerMode, err)
+	}
+	// Do not call closer.Close() in legacy_jaeger_const0 mode where the batch exporter points at a dead port
+	// (no spans are exported for dropped spans, and flushing against 127.0.0.1:1 would stall up to 5s).
+	if samplerMode != "legacy_jaeger_const0" {
+		defer closer.Close()
+	}
+
+	childCtx, span := otel.Tracer("oracle").Start(ctx, "probe")
+	childSC := span.SpanContext()
+	carrier := propagation.MapCarrier{}
+	prop.Inject(childCtx, carrier)
+	span.End()
+	return childProbeResult{
+		debugID:          cap.lastDebugID,
+		childSampled:     childSC.IsSampled(),
+		childTraceparent: carrier.Get("traceparent"),
+		childUberTraceID: carrier.Get("uber-trace-id"),
+	}, nil
+}
+
+func extractWithProp(prop propagation.TextMapPropagator, req *httpgrpc.HTTPRequest, samplerMode string) (extractedCarrierOut, error) {
 	ctx := prop.Extract(context.Background(), (*httpgrpcutil.HttpgrpcHeadersCarrier)(req))
 	sc := trace.SpanContextFromContext(ctx)
 	bag := baggage.FromContext(ctx).String()
-	dbg := extractJaegerDebugID(ctx)
+	probe, err := probeChildSpan(ctx, prop, samplerMode)
+	if err != nil {
+		return extractedCarrierOut{}, err
+	}
 	if !sc.IsValid() {
-		return extractedCarrierOut{Valid: false, Baggage: bag, JaegerDebugID: dbg}
+		return extractedCarrierOut{
+			Valid:            false,
+			Baggage:          bag,
+			JaegerDebugID:    probe.debugID,
+			ChildSampled:     probe.childSampled,
+			ChildTraceparent: probe.childTraceparent,
+			ChildUberTraceID: probe.childUberTraceID,
+		}, nil
 	}
 	return extractedCarrierOut{
-		Valid:         true,
-		TraceID:       sc.TraceID().String(),
-		SpanID:        sc.SpanID().String(),
-		Sampled:       sc.IsSampled(),
-		Tracestate:    sc.TraceState().String(),
-		Baggage:       bag,
-		JaegerDebugID: dbg,
-	}
+		Valid:            true,
+		TraceID:          sc.TraceID().String(),
+		SpanID:           sc.SpanID().String(),
+		Sampled:          sc.IsSampled(),
+		Tracestate:       sc.TraceState().String(),
+		Baggage:          bag,
+		JaegerDebugID:    probe.debugID,
+		ChildSampled:     probe.childSampled,
+		ChildTraceparent: probe.childTraceparent,
+		ChildUberTraceID: probe.childUberTraceID,
+	}, nil
 }
 
 func cmdHttpgrpcTraceCarrier(input []byte) (*httpgrpcTraceCarrierOut, error) {
@@ -279,9 +346,13 @@ func cmdHttpgrpcTraceCarrier(input []byte) (*httpgrpcTraceCarrierOut, error) {
 		headers = append(headers, oracleHeader{Key: h.Key, Values: h.Values})
 	}
 
+	goExtracted, err := extractWithProp(prop, grpcReq, in.SamplerMode)
+	if err != nil {
+		return nil, err
+	}
 	out := &httpgrpcTraceCarrierOut{
 		Headers:     headers,
-		GoExtracted: extractWithProp(prop, grpcReq),
+		GoExtracted: goExtracted,
 	}
 
 	if len(in.VerifyRustHeaders) > 0 {
@@ -295,7 +366,11 @@ func cmdHttpgrpcTraceCarrier(input []byte) (*httpgrpcTraceCarrierOut, error) {
 				Values: h.Values,
 			})
 		}
-		out.RustExtracted = extractWithProp(prop, rustReq)
+		rustExtracted, err := extractWithProp(prop, rustReq, in.SamplerMode)
+		if err != nil {
+			return nil, err
+		}
+		out.RustExtracted = rustExtracted
 	}
 
 	return out, nil

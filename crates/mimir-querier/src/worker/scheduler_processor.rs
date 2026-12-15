@@ -46,6 +46,47 @@ use crate::stats::{SafeStats, SelectorCardinality};
 pub const RESPONSE_STREAMING_ENABLED_HEADER: &str = "X-Mimir-Stream-Grpc-Response";
 pub const RESPONSE_STREAMING_BODY_CHUNK_SIZE_BYTES: usize = 1024 * 1024;
 pub const ROOT_QUERY_ID_FIELD: &str = "root_query_id";
+/// Matches Go `pkg/querier/worker/processor_manager.go:19` (`notifyShutdownTimeout = 5 * time.Second`).
+pub const NOTIFY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_QUERY_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn extract_request_trace_context(
+    request: &SchedulerToQuerier,
+    propagators: &mimir_common::tracing::PropagatorSet,
+) -> mimir_common::tracing::TraceContext {
+    match &request.payload {
+        Some(mimir_proto::schedulerpb::scheduler_to_querier::Payload::HttpRequest(http_req)) => {
+            mimir_common::httpgrpcutil::extract_from_httpgrpc_request(http_req, propagators)
+        }
+        Some(mimir_proto::schedulerpb::scheduler_to_querier::Payload::ProtobufRequest(proto_req)) => {
+            let iter = proto_req
+                .metadata
+                .iter()
+                .filter_map(|m| m.value.first().map(|v| (m.key.as_str(), v.as_str())));
+            mimir_common::tracing::extract_from_exact_headers(iter, propagators)
+        }
+        None => mimir_common::tracing::TraceContext::default(),
+    }
+}
+
+fn request_span_description(request: &SchedulerToQuerier) -> String {
+    match &request.payload {
+        Some(mimir_proto::schedulerpb::scheduler_to_querier::Payload::ProtobufRequest(proto_req)) => {
+            if let Some(payload) = proto_req.payload.as_ref() {
+                let type_url = payload.type_url.as_str();
+                if let Some((_, name)) = type_url.rsplit_once('/') {
+                    if !name.is_empty() {
+                        return name.to_string();
+                    }
+                }
+                type_url.to_string()
+            } else {
+                String::new()
+            }
+        }
+        _ => "HTTP-over-gRPC".to_string(),
+    }
+}
 
 pub fn response_size(response: &HttpResponse) -> usize {
     response.encoded_len()
@@ -381,54 +422,144 @@ async fn handle_request(
         Some(stats) => request_ctx.with_stats(stats.clone()),
         None => request_ctx,
     };
-    match &request.payload {
-        Some(mimir_proto::schedulerpb::scheduler_to_querier::Payload::HttpRequest(
-            http_request,
-        )) => {
-            run_http_request(
-                &worker,
-                &request_ctx,
-                &logger,
-                request.query_id,
-                &request.frontend_address,
-                stats,
+    let request_ctx = if request_ctx.deadline().is_some() {
+        request_ctx
+    } else {
+        request_ctx.with_timeout(DEFAULT_QUERY_REQUEST_TIMEOUT)
+    };
+
+    // Match Go pkg/querier/worker/scheduler_processor.go:254-289: extract parent trace/baggage
+    // from HttpRequest or ProtobufRequest.Metadata, start `runRequest: <desc>` when valid, and
+    // propagate active TraceContext through both WorkerContext and task-local storage.
+    let (active_trace, started_span) =
+        if let Some(rt) = mimir_common::tracing::global_tracing().filter(|t| t.enabled) {
+            let extracted = extract_request_trace_context(&request, &rt.propagators);
+            if extracted.is_valid() {
+                let (span_ctx, parent_span_id) =
+                    mimir_common::tracing::start_server_span_context_with_runtime(
+                        rt, &extracted, false,
+                    );
+                let start_ns = mimir_common::tracing::now_unix_nanos();
+                let desc = request_span_description(&request);
+                let recording = (span_ctx.is_sampled() && rt.exporter.is_some()).then(|| {
+                    (
+                        rt.service_name.clone(),
+                        span_ctx.clone(),
+                        parent_span_id,
+                        format!("runRequest: {desc}"),
+                        start_ns,
+                    )
+                });
+                (Some((span_ctx, rt.propagators.clone())), recording)
+            } else if extracted.has_propagation_data() {
+                (Some((extracted, rt.propagators.clone())), None)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+    let request_ctx = match active_trace.as_ref() {
+        Some((tc, _)) => request_ctx.with_trace_context(tc.clone()),
+        None => request_ctx,
+    };
+
+    let exec_fut = async {
+        match &request.payload {
+            Some(mimir_proto::schedulerpb::scheduler_to_querier::Payload::HttpRequest(
                 http_request,
-            )
-            .await;
-        }
-        Some(mimir_proto::schedulerpb::scheduler_to_querier::Payload::ProtobufRequest(
-            protobuf_request,
-        )) => {
-            run_protobuf_request(
-                &worker,
-                &request_ctx,
-                &logger,
-                request.query_id,
-                &request.frontend_address,
+            )) => {
+                if let Some((tc, propagators)) = active_trace.as_ref() {
+                    let mut http_request = http_request.clone();
+                    mimir_common::httpgrpcutil::inject_into_httpgrpc_request(
+                        &mut http_request,
+                        tc,
+                        propagators,
+                    );
+                    run_http_request(
+                        &worker,
+                        &request_ctx,
+                        &logger,
+                        request.query_id,
+                        &request.frontend_address,
+                        stats,
+                        &http_request,
+                    )
+                    .await;
+                } else {
+                    run_http_request(
+                        &worker,
+                        &request_ctx,
+                        &logger,
+                        request.query_id,
+                        &request.frontend_address,
+                        stats,
+                        http_request,
+                    )
+                    .await;
+                }
+            }
+            Some(mimir_proto::schedulerpb::scheduler_to_querier::Payload::ProtobufRequest(
                 protobuf_request,
-            )
-            .await;
+            )) => {
+                run_protobuf_request(
+                    &worker,
+                    &request_ctx,
+                    &logger,
+                    request.query_id,
+                    &request.frontend_address,
+                    protobuf_request,
+                )
+                .await;
+            }
+            None => {
+                let response = HttpResponse {
+                    code: 400,
+                    headers: Vec::new(),
+                    body: format!("unknown request payload type {:?}", request.payload)
+                        .into_bytes()
+                        .into(),
+                };
+                send_http_response_to_query_frontend(
+                    &worker,
+                    &request_ctx,
+                    &logger,
+                    request.query_id,
+                    &request.frontend_address,
+                    None,
+                    response,
+                    false,
+                )
+                .await;
+            }
         }
-        None => {
-            let response = HttpResponse {
-                code: 400,
-                headers: Vec::new(),
-                body: format!("unknown request payload type {:?}", request.payload)
-                    .into_bytes()
-                    .into(),
-            };
-            send_http_response_to_query_frontend(
-                &worker,
-                &request_ctx,
-                &logger,
-                request.query_id,
-                &request.frontend_address,
-                None,
-                response,
-                false,
-            )
-            .await;
+    };
+
+    if let Some((tc, _)) = active_trace.as_ref() {
+        mimir_common::tracing::with_trace_context(tc.clone(), exec_fut).await;
+    } else {
+        exec_fut.await;
+    }
+
+    if let Some((service_name, span_ctx, parent_span_id, name, start_time_unix_nano)) = started_span
+    {
+        let mut exported = mimir_common::tracing::ExportedSpan {
+            service_name,
+            trace_id: span_ctx.trace_id,
+            span_id: span_ctx.span_id,
+            parent_span_id,
+            name,
+            kind: 1, // OTLP SPAN_KIND_INTERNAL
+            start_time_unix_nano,
+            end_time_unix_nano: mimir_common::tracing::now_unix_nanos(),
+            attributes: Vec::new(),
+            status_error: false,
+        };
+        if let Some(ref ts) = span_ctx.tracestate {
+            exported.set_trace_state(ts.clone());
         }
+        mimir_common::tracing::export_span(exported);
     }
 
     if let Err(err) = client
@@ -618,10 +749,15 @@ impl Processor for Arc<SchedulerProcessor> {
 
     async fn notify_shutdown(&self, ctx: &WorkerContext, conn: &Connection, address: &str) {
         let client = (self.scheduler_client_factory)(conn);
+        let notify_ctx = if ctx.deadline().is_some() {
+            ctx.clone()
+        } else {
+            ctx.with_timeout(NOTIFY_SHUTDOWN_TIMEOUT)
+        };
         let request = NotifyQuerierShutdownRequest {
             querier_id: self.querier_id.clone(),
         };
-        if let Err(err) = client.notify_querier_shutdown(ctx, request).await {
+        if let Err(err) = client.notify_querier_shutdown(&notify_ctx, request).await {
             log_warn(
                 &self.log,
                 &[
@@ -1028,7 +1164,7 @@ impl SchedulerClient for TonicSchedulerClient {
 
     async fn notify_querier_shutdown(
         &self,
-        _ctx: &WorkerContext,
+        ctx: &WorkerContext,
         request: NotifyQuerierShutdownRequest,
     ) -> Result<NotifyQuerierShutdownResponse, BoxError> {
         let mut client = self.client().await;
@@ -1037,8 +1173,14 @@ impl SchedulerClient for TonicSchedulerClient {
                 "no scheduler connection".to_string(),
             )) as BoxError);
         };
+        let mut req = tonic::Request::new(request);
+        let timeout = ctx
+            .remaining_timeout()
+            .unwrap_or(NOTIFY_SHUTDOWN_TIMEOUT)
+            .max(Duration::from_millis(1));
+        req.set_timeout(timeout);
         client
-            .notify_querier_shutdown(request)
+            .notify_querier_shutdown(req)
             .await
             .map(|response| response.into_inner())
             .map_err(|err| Box::new(err) as BoxError)
@@ -1146,5 +1288,158 @@ impl QuerierLoopClient for TonicQuerierLoopClient {
 
     fn context(&self) -> WorkerContext {
         self.context.clone()
+    }
+}
+
+#[cfg(test)]
+mod tracing_and_deadline_tests {
+    use super::*;
+    use mimir_proto::schedulerpb::{
+        scheduler_for_querier_server::{SchedulerForQuerier, SchedulerForQuerierServer},
+        scheduler_to_querier, MetadataItem, ProtobufRequest,
+    };
+
+    #[test]
+    fn extract_request_trace_context_supports_http_and_protobuf_payloads() {
+        let props = mimir_common::tracing::PropagatorSet::default();
+        let http_req = SchedulerToQuerier {
+            payload: Some(scheduler_to_querier::Payload::HttpRequest(HttpRequest {
+                method: "GET".to_string(),
+                url: "/prometheus/api/v1/metadata".to_string(),
+                headers: vec![
+                    Header {
+                        key: "traceparent".to_string(),
+                        values: vec![
+                            "00-00000000000010010000000000000001-24c9199bc7d2dac9-01".to_string(),
+                        ],
+                    },
+                    Header {
+                        key: "tracestate".to_string(),
+                        values: vec!["vendor=p1".to_string()],
+                    },
+                    Header {
+                        key: "baggage".to_string(),
+                        values: vec!["region=west".to_string()],
+                    },
+                ],
+                body: Default::default(),
+            })),
+            ..Default::default()
+        };
+        let tc_http = extract_request_trace_context(&http_req, &props);
+        assert!(tc_http.is_valid());
+        assert_eq!(tc_http.trace_id_hex(), "00000000000010010000000000000001");
+        assert_eq!(tc_http.tracestate.as_deref(), Some("vendor=p1"));
+        assert_eq!(tc_http.baggage.as_deref(), Some("region=west"));
+        assert_eq!(request_span_description(&http_req), "HTTP-over-gRPC");
+
+        let proto_req = SchedulerToQuerier {
+            payload: Some(scheduler_to_querier::Payload::ProtobufRequest(
+                ProtobufRequest {
+                    payload: Some(Any {
+                        type_url: "type.googleapis.com/querierpb.LogicalPlanRequest".to_string(),
+                        value: Vec::new(),
+                    }),
+                    metadata: vec![
+                        MetadataItem {
+                            key: "traceparent".to_string(),
+                            value: vec![
+                                "00-00000000000010010000000000000003-1122334455667788-01"
+                                    .to_string(),
+                            ],
+                        },
+                        MetadataItem {
+                            key: "tracestate".to_string(),
+                            value: vec!["vendor=mqe".to_string()],
+                        },
+                        MetadataItem {
+                            key: "baggage".to_string(),
+                            value: vec!["region=west".to_string()],
+                        },
+                    ],
+                },
+            )),
+            ..Default::default()
+        };
+        let tc_proto = extract_request_trace_context(&proto_req, &props);
+        assert!(tc_proto.is_valid());
+        assert_eq!(tc_proto.trace_id_hex(), "00000000000010010000000000000003");
+        assert_eq!(tc_proto.tracestate.as_deref(), Some("vendor=mqe"));
+        assert_eq!(tc_proto.baggage.as_deref(), Some("region=west"));
+        assert_eq!(
+            request_span_description(&proto_req),
+            "querierpb.LogicalPlanRequest"
+        );
+    }
+
+    #[tokio::test]
+    async fn notify_querier_shutdown_sends_grpc_timeout_header() {
+        struct CaptureTimeoutScheduler {
+            seen_timeout: Arc<Mutex<Option<String>>>,
+        }
+
+        #[async_trait]
+        impl SchedulerForQuerier for CaptureTimeoutScheduler {
+            type QuerierLoopStream =
+                tokio_stream::wrappers::ReceiverStream<Result<SchedulerToQuerier, tonic::Status>>;
+
+            async fn querier_loop(
+                &self,
+                _request: tonic::Request<tonic::Streaming<QuerierToScheduler>>,
+            ) -> Result<tonic::Response<Self::QuerierLoopStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn notify_querier_shutdown(
+                &self,
+                request: tonic::Request<NotifyQuerierShutdownRequest>,
+            ) -> Result<tonic::Response<NotifyQuerierShutdownResponse>, tonic::Status> {
+                let timeout = request
+                    .metadata()
+                    .get("grpc-timeout")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                *self.seen_timeout.lock() = timeout;
+                Ok(tonic::Response::new(NotifyQuerierShutdownResponse {}))
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(None));
+        let svc = SchedulerForQuerierServer::new(CaptureTimeoutScheduler {
+            seen_timeout: Arc::clone(&seen),
+        });
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let srv = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(svc)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let conn = Connection::new(GrpcCompressionChannel::new(channel, "", 1 << 20, 1 << 20));
+        let client = TonicSchedulerClient::new(&conn);
+        let ctx = WorkerContext::background().with_timeout(NOTIFY_SHUTDOWN_TIMEOUT);
+        client
+            .notify_querier_shutdown(
+                &ctx,
+                NotifyQuerierShutdownRequest {
+                    querier_id: "q-1".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            seen.lock().is_some(),
+            "NotifyQuerierShutdown must send grpc-timeout header"
+        );
+        srv.abort();
     }
 }

@@ -266,12 +266,19 @@ where
     let callback = Arc::new(callback);
     let mut handles = Vec::with_capacity(instances.len());
 
+    let parent_trace = mimir_common::tracing::current_propagation_context();
     for (_, inst) in instances {
         let cb = Arc::clone(&callback);
         let tr = Arc::clone(&tracker);
         let ice = Arc::clone(&is_client_error);
+        let trace_ctx = parent_trace.clone();
         handles.push(tokio::spawn(async move {
-            let res = cb(inst.desc, inst.indexes).await;
+            let res = match trace_ctx {
+                Some(tc) => {
+                    mimir_common::tracing::with_trace_context(tc, cb(inst.desc, inst.indexes)).await
+                }
+                None => cb(inst.desc, inst.indexes).await,
+            };
             tr.record(&inst.item_trackers, res.err(), ice.as_ref());
         }));
     }
@@ -295,5 +302,76 @@ where
         _ = ctx.done() => {
             Err(ctx.cause().unwrap_or_else(|| Arc::new(ContextError::Canceled)))
         }
+    }
+}
+
+#[cfg(test)]
+mod trace_propagation_tests {
+    use super::*;
+    use mimir_proto::ringpb::{InstanceDesc, InstanceState};
+
+    struct SingleInstanceBatchRing(InstanceDesc);
+    impl DoBatchRing for SingleInstanceBatchRing {
+        fn get_replication_set(
+            &self,
+            _key: u32,
+            _op: Operation,
+        ) -> Result<ReplicationSet, RingError> {
+            Ok(ReplicationSet {
+                instances: vec![self.0.clone()],
+                max_errors: 0,
+                max_unavailable_zones: 0,
+                zone_awareness_enabled: false,
+                partition_id: 0,
+            })
+        }
+        fn replication_factor(&self) -> usize {
+            1
+        }
+        fn instances_count(&self) -> usize {
+            1
+        }
+    }
+
+    #[tokio::test]
+    async fn do_batch_propagates_trace_context_into_spawned_tasks() {
+        let ring = SingleInstanceBatchRing(InstanceDesc {
+            id: "ing-1".to_string(),
+            addr: "127.0.0.1:9095".to_string(),
+            state: InstanceState::Active as i32,
+            ..Default::default()
+        });
+        let expected = mimir_common::tracing::TraceContext {
+            trace_id: [0xaa; 16],
+            span_id: [0xbb; 8],
+            sampled: true,
+            trace_flags: 0x01,
+            remote: false,
+            jaeger_debug_id: None,
+            tracestate: Some("vendor=batch".to_string()),
+            baggage: Some("region=west".to_string()),
+        };
+        let observed = Arc::new(parking_lot::Mutex::new(None));
+        let observed_cb = Arc::clone(&observed);
+        mimir_common::tracing::with_trace_context(expected.clone(), async {
+            do_batch(
+                &RingContext::background(),
+                Operation::new(&[InstanceState::Active], &[]),
+                &ring,
+                &[123u32],
+                move |_inst, _idxs| {
+                    let observed_cb = Arc::clone(&observed_cb);
+                    async move {
+                        *observed_cb.lock() = mimir_common::tracing::current_propagation_context();
+                        Ok(())
+                    }
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+        assert_eq!(observed.lock().clone(), Some(expected));
     }
 }
