@@ -1339,15 +1339,16 @@ async fn ring_page(
     page: Option<&RingPage>,
     req: Request,
 ) -> Response {
+    use axum::response::IntoResponse;
     if am.state() != mimir_alertmanager::multitenant::ServiceState::Running {
-        return Response::new(Body::from(
-            am.ring_handler(String::new).body,
-        ));
+        return axum::response::Html(am.ring_handler(String::new).body).into_response();
     }
     let Some(page) = page else {
-        return Response::new(Body::from(
-            am.ring_handler(|| "The ring is not configured.".to_string()).body,
-        ));
+        return axum::response::Html(
+            am.ring_handler(|| "The ring is not configured.".to_string())
+                .body,
+        )
+        .into_response();
     };
     let access: Arc<dyn mimir_ring::ring::http::RingAccess> = page.ring.clone();
     let handler = RingPageHandler::new(access, page.heartbeat_timeout, StatusPageConfig::default());
@@ -1373,9 +1374,7 @@ fn router_with_prefix(
                 let am = Arc::clone(&am);
                 move || {
                     let am = Arc::clone(&am);
-                    async move {
-                        am.status_handler().body
-                    }
+                    async move { axum::response::Html(am.status_handler().body) }
                 }
             }),
         )
@@ -2300,5 +2299,164 @@ receivers:
         assert_eq!(multi.len(), 1);
         assert_eq!(multi[0].values, vec!["alpha", "beta"]);
         assert!(!grouped.iter().any(|h| h.key == "x-custom-multi"));
+    }
+
+    #[tokio::test]
+    async fn status_html_content_type_and_unauth_alertmanager_ring_401_content_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let am = test_am(dir.path());
+        am.start().unwrap();
+        let app = router_with_prefix(am, test_distributor(), None, "/alertmanager");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/multitenant_alertmanager/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+
+        let unauth = app
+            .oneshot(
+                Request::builder()
+                    .uri("/alertmanager/ring")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauth
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_request_grpc_emits_httpgrpc_status_codes_on_wire() {
+        use mimir_alertmanager::alertmanagerpb::alertmanager_server::{
+            Alertmanager as AlertmanagerRpc, AlertmanagerServer,
+        };
+        use prost::Message as _;
+
+        struct TestAdapter(AlertmanagerGrpc);
+        #[tonic::async_trait]
+        impl AlertmanagerRpc for TestAdapter {
+            async fn handle_request(
+                &self,
+                request: tonic::Request<HttpRequest>,
+            ) -> std::result::Result<tonic::Response<HttpResponse>, tonic::Status> {
+                self.0
+                    .handle_request_grpc(request)
+                    .await
+                    .map(tonic::Response::new)
+            }
+            async fn update_state(
+                &self,
+                request: tonic::Request<mimir_alertmanager::clusterpb::Part>,
+            ) -> std::result::Result<
+                tonic::Response<mimir_alertmanager::alertmanagerpb::UpdateStateResponse>,
+                tonic::Status,
+            > {
+                self.0.update_state_grpc(request).map(tonic::Response::new)
+            }
+            async fn read_state(
+                &self,
+                request: tonic::Request<mimir_alertmanager::alertmanagerpb::ReadStateRequest>,
+            ) -> std::result::Result<
+                tonic::Response<mimir_alertmanager::alertmanagerpb::ReadStateResponse>,
+                tonic::Status,
+            > {
+                self.0.read_state_grpc(request).map(tonic::Response::new)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let am = test_am(dir.path());
+        am.start().unwrap();
+        let mut configs = BTreeMap::new();
+        configs.insert(
+            "tenant-a".to_string(),
+            AlertConfigDesc {
+                user: "tenant-a".into(),
+                raw_config: "route:\n  receiver: r\nreceivers:\n- name: r\n".into(),
+                templates: vec![],
+            },
+        );
+        am.sync_configs(&configs);
+
+        let svc = AlertmanagerServer::new(TestAdapter(AlertmanagerGrpc { am }));
+        let cases = [
+            (
+                "POST",
+                "/alertmanager/api/v2/alerts",
+                b"{not json".as_slice(),
+                "400",
+            ),
+            (
+                "GET",
+                "/alertmanager/api/v2/silence/00000000-0000-0000-0000-000000000000",
+                b"".as_slice(),
+                "404",
+            ),
+            (
+                "POST",
+                "/alertmanager/api/v1/alerts",
+                b"[]".as_slice(),
+                "410",
+            ),
+            (
+                "GET",
+                "/alertmanager/api/v2/silence/not-a-uuid",
+                b"".as_slice(),
+                "422",
+            ),
+        ];
+
+        for (method, url, body, expected_grpc_status) in cases {
+            let rpc_req = HttpRequest {
+                method: method.into(),
+                url: url.into(),
+                headers: vec![mimir_alertmanager::alertmanagerpb::HttpHeader {
+                    key: "Content-Type".into(),
+                    values: vec!["application/json".into()],
+                }],
+                body: body.to_vec(),
+            };
+            let encoded = rpc_req.encode_to_vec();
+            let mut framed = Vec::with_capacity(5 + encoded.len());
+            framed.push(0);
+            framed.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+            framed.extend_from_slice(&encoded);
+
+            let req = http::Request::builder()
+                .method("POST")
+                .uri("/alertmanagerpb.Alertmanager/HandleRequest")
+                .header("content-type", "application/grpc")
+                .header("x-scope-orgid", "tenant-a")
+                .body(axum::body::Body::from(framed))
+                .unwrap();
+            let resp = svc.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.headers()
+                    .get("grpc-status")
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_grpc_status),
+                "expected grpc-status={expected_grpc_status} for {method} {url}"
+            );
+        }
     }
 }

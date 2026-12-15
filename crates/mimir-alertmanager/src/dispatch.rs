@@ -457,7 +457,7 @@ impl Dispatcher {
         }
         out.sort_by(|a, b| a.labels.cmp(&b.labels).then(a.receiver.cmp(&b.receiver)));
         for g in &mut out {
-            g.alerts.sort_by_key(|a| a.fingerprint());
+            g.alerts.sort_by(compare_alerts);
         }
         out
     }
@@ -481,26 +481,16 @@ impl Dispatcher {
         }
         find(&self.route, idx)
     }
-    /// Return groups due for notification and mark them notified.
+    /// Return groups due for notification.
+    ///
+    /// Active and mute time intervals are evaluated inside the notification
+    /// pipeline (matching Go `TimeActiveStage` / `TimeMuteStage`) so group
+    /// mute markers, alert states, and suppression metrics are updated.
     pub fn due_groups(&self, now: DateTime<Utc>) -> Vec<AlertGroup> {
         let groups = self.groups.read();
         let mut due_keys = Vec::new();
         for (key, g) in groups.iter() {
             let route = self.route_by_index(g.route).unwrap_or(&self.route);
-            let active_ok = route.opts.active_time_intervals.is_empty()
-                || self
-                    .intervener
-                    .mutes(&route.opts.active_time_intervals, now)
-                    .map(|(m, _)| m)
-                    .unwrap_or(false);
-            let mute = self
-                .intervener
-                .mutes(&route.opts.mute_time_intervals, now)
-                .map(|(m, _)| m)
-                .unwrap_or(false);
-            if !active_ok || mute {
-                continue;
-            }
             let due = match g.next_flush {
                 Some(next) => now >= next,
                 None => match g.last_notify {
@@ -654,6 +644,47 @@ impl Dispatcher {
 /// Go `DedupStage.needsUpdate`: the `NotifyReason` string, or `None` for
 /// `ReasonDoNotNotify`.
 #[allow(clippy::too_many_arguments)]
+/// Go `alert.AlertSlice.Less`: compare `job`, then `instance` (present
+/// before absent, then lexicographical), then `model.LabelSet.Before`.
+fn compare_alerts(a: &Alert, b: &Alert) -> std::cmp::Ordering {
+    for key in ["job", "instance"] {
+        match (a.labels.get(key), b.labels.get(key)) {
+            (None, None) => {}
+            (None, Some(_)) => return std::cmp::Ordering::Greater,
+            (Some(_), None) => return std::cmp::Ordering::Less,
+            (Some(av), Some(bv)) if av != bv => return av.cmp(bv),
+            (Some(_), Some(_)) => {}
+        }
+    }
+    compare_label_sets(&a.labels, &b.labels)
+}
+
+/// Go `model.LabelSet.Before`: shorter label set first, then compare sorted
+/// union of label names (missing key < present key, else value order).
+fn compare_label_sets(a: &Labels, b: &Labels) -> std::cmp::Ordering {
+    match a.len().cmp(&b.len()) {
+        std::cmp::Ordering::Equal => {}
+        ord => return ord,
+    }
+    let mut keys: BTreeSet<&str> = BTreeSet::new();
+    for k in a.keys() {
+        keys.insert(k.as_str());
+    }
+    for k in b.keys() {
+        keys.insert(k.as_str());
+    }
+    for k in keys {
+        match (a.get(k), b.get(k)) {
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(av), Some(bv)) if av != bv => return av.cmp(bv),
+            _ => {}
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
 fn notification_reason(
     notification_log: &crate::nflog::Log,
     receiver: &crate::nflog::Receiver,
@@ -664,14 +695,52 @@ fn notification_reason(
     repeat: Duration,
     now: DateTime<Utc>,
 ) -> Option<&'static str> {
+    notification_reason_with_wait(
+        notification_log,
+        receiver,
+        group_key,
+        send_resolved,
+        firing,
+        resolved,
+        repeat,
+        now,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn notification_reason_with_wait(
+    notification_log: &crate::nflog::Log,
+    receiver: &crate::nflog::Receiver,
+    group_key: &str,
+    send_resolved: bool,
+    firing: &[u64],
+    resolved: &[u64],
+    repeat: Duration,
+    now: DateTime<Utc>,
+    waited_for_peer: bool,
+) -> Option<&'static str> {
     let Ok(entry) = notification_log.query(receiver, group_key) else {
         return (!firing.is_empty()).then_some("first notification");
     };
+    let timestamp = entry
+        .timestamp
+        .as_ref()
+        .and_then(|t| Utc.timestamp_opt(t.seconds, t.nanos.max(0) as u32).single())
+        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
     let prev_firing: BTreeSet<u64> = entry.firing_alerts.iter().copied().collect();
     let prev_resolved: BTreeSet<u64> = entry.resolved_alerts.iter().copied().collect();
     let firing_set: BTreeSet<u64> = firing.iter().copied().collect();
     let resolved_set: BTreeSet<u64> = resolved.iter().copied().collect();
     if !firing_set.is_subset(&prev_firing) {
+        if waited_for_peer
+            && timestamp > now
+            && firing_set
+                .difference(&prev_firing)
+                .all(|fp| prev_resolved.contains(fp))
+        {
+            return None;
+        }
         if prev_firing.is_empty() {
             return Some("first notification");
         }
@@ -683,11 +752,6 @@ fn notification_reason(
     if send_resolved && !resolved_set.is_subset(&prev_resolved) {
         return Some("some alerts resolved");
     }
-    let timestamp = entry
-        .timestamp
-        .as_ref()
-        .and_then(|t| Utc.timestamp_opt(t.seconds, t.nanos.max(0) as u32).single())
-        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
     (timestamp < now - chrono::Duration::from_std(repeat).unwrap_or_default())
         .then_some("repeat interval elapsed")
 }
@@ -1121,7 +1185,8 @@ impl DispatchWorker {
             let worker = Arc::clone(self);
             let key = group.storage_key.clone();
             let task = tokio::spawn(async move {
-                let deadline = tokio::time::Instant::now() + timeout;
+                let started = tokio::time::Instant::now();
+                let deadline = started + timeout;
                 let storage_key = group.storage_key.clone();
                 let flushed = tokio::select! {
                     flushed = tokio::time::timeout_at(
@@ -1133,12 +1198,14 @@ impl DispatchWorker {
                 if worker.stopped.load(Ordering::SeqCst) {
                     return;
                 }
+                let done_at =
+                    now + chrono::Duration::from_std(started.elapsed()).unwrap_or_default();
                 if flushed {
-                    worker.dispatcher.mark_notified(&storage_key, now);
+                    worker.dispatcher.mark_notified(&storage_key, done_at);
                 } else {
                     worker
                         .dispatcher
-                        .mark_failed(&storage_key, now, group_interval);
+                        .mark_failed(&storage_key, done_at, group_interval);
                 }
             });
             in_flight.insert(key, task);
@@ -1268,10 +1335,13 @@ impl DispatchWorker {
         now: DateTime<Utc>,
         deadline: tokio::time::Instant,
     ) -> bool {
+        let started = tokio::time::Instant::now();
         let snapshot = group.alerts.clone();
         let succeeded = self.flush_group(&group, now, deadline).await;
         if succeeded {
-            self.dispatcher.mark_notified(&group.storage_key, now);
+            let done_at =
+                now + chrono::Duration::from_std(started.elapsed()).unwrap_or_default();
+            self.dispatcher.mark_notified(&group.storage_key, done_at);
             let removed = self
                 .dispatcher
                 .acknowledge_delivered_snapshot(&group.storage_key, &snapshot, now);
@@ -1286,6 +1356,7 @@ impl DispatchWorker {
         now: DateTime<Utc>,
         deadline: tokio::time::Instant,
     ) -> bool {
+        let started = tokio::time::Instant::now();
         let route_receiver = group.receiver.clone();
         let route = self
             .dispatcher
@@ -1299,45 +1370,25 @@ impl DispatchWorker {
             SUPPRESSED_REASON_ACTIVE_TIME_INTERVAL, SUPPRESSED_REASON_INHIBITION,
             SUPPRESSED_REASON_MUTE_TIME_INTERVAL, SUPPRESSED_REASON_SILENCE,
         };
-        let mut notifications = Vec::new();
-        let (mut inhibited, mut silenced) = (0usize, 0usize);
+        let mut after_inhibit = Vec::with_capacity(group.alerts.len());
+        let mut inhibited = 0usize;
         for alert in &group.alerts {
-            let sil = self.silencer.mutes_at(&alert.labels, now);
             let inh = self.inhibitor.inhibited_by(&alert.labels, now);
-            let (is_silenced, is_inhibited) = (!sil.is_empty(), !inh.is_empty());
-            self.marker.set_silenced(alert.fingerprint(), sil);
+            let is_inhibited = !inh.is_empty();
             self.marker.set_inhibited(alert.fingerprint(), inh);
             if is_inhibited {
                 inhibited += 1;
                 continue;
             }
-            if is_silenced {
-                silenced += 1;
-                continue;
-            }
-            notifications.push(alert.clone());
+            after_inhibit.push(alert.clone());
         }
         let notify_metrics = self.notify_metrics();
         if let Some(m) = notify_metrics {
             m.suppressed(SUPPRESSED_REASON_INHIBITION, inhibited);
         }
-        if notifications.is_empty() {
-            if let Some(m) = notify_metrics {
-                m.suppressed(SUPPRESSED_REASON_SILENCE, silenced);
-            }
+        if after_inhibit.is_empty() {
             return true;
         }
-        let unmuted = silenced + notifications.len();
-        let mut ctx =
-            crate::notify::NotifyContext::new(group.group_key.clone(), route_receiver.clone());
-        ctx.group_labels = group.labels.clone();
-        ctx.route_labels = group.route_labels.clone();
-        ctx.external_url = self.external_url.clone();
-        ctx.now = now;
-        ctx.renderer = Arc::new(crate::notify::AlertmanagerTemplate::new(
-            (*self.template).clone(),
-        ));
-        ctx.notification_reason = "unknown".into();
         let active = route_intervals.active_time_intervals.is_empty()
             || self
                 .intervener
@@ -1350,7 +1401,7 @@ impl DispatchWorker {
                 route_intervals.active_time_intervals.clone(),
             );
             if let Some(m) = notify_metrics {
-                m.suppressed(SUPPRESSED_REASON_ACTIVE_TIME_INTERVAL, unmuted);
+                m.suppressed(SUPPRESSED_REASON_ACTIVE_TIME_INTERVAL, after_inhibit.len());
             }
             return true;
         }
@@ -1363,13 +1414,38 @@ impl DispatchWorker {
         self.dispatcher.set_group_muted(&group.storage_key, muted_by);
         if muted {
             if let Some(m) = notify_metrics {
-                m.suppressed(SUPPRESSED_REASON_MUTE_TIME_INTERVAL, unmuted);
+                m.suppressed(SUPPRESSED_REASON_MUTE_TIME_INTERVAL, after_inhibit.len());
             }
             return true;
+        }
+        let mut notifications = Vec::with_capacity(after_inhibit.len());
+        let mut silenced = 0usize;
+        for alert in after_inhibit {
+            let sil = self.silencer.mutes_at(&alert.labels, now);
+            let is_silenced = !sil.is_empty();
+            self.marker.set_silenced(alert.fingerprint(), sil);
+            if is_silenced {
+                silenced += 1;
+                continue;
+            }
+            notifications.push(alert);
         }
         if let Some(m) = notify_metrics {
             m.suppressed(SUPPRESSED_REASON_SILENCE, silenced);
         }
+        if notifications.is_empty() {
+            return true;
+        }
+        let mut ctx =
+            crate::notify::NotifyContext::new(group.group_key.clone(), route_receiver.clone());
+        ctx.group_labels = group.labels.clone();
+        ctx.route_labels = group.route_labels.clone();
+        ctx.external_url = self.external_url.clone();
+        ctx.now = now;
+        ctx.renderer = Arc::new(crate::notify::AlertmanagerTemplate::new(
+            (*self.template).clone(),
+        ));
+        ctx.notification_reason = "unknown".into();
         let Some(integrations) = self.integrations.get(&route_receiver) else {
             return false;
         };
@@ -1377,7 +1453,8 @@ impl DispatchWorker {
             return true;
         }
         let wait = self.cluster_wait();
-        if !wait.is_zero() {
+        let waited_for_peer = !wait.is_zero();
+        if waited_for_peer {
             let wake = tokio::time::Instant::now() + wait;
             if wake >= deadline {
                 tokio::time::sleep_until(deadline).await;
@@ -1393,7 +1470,7 @@ impl DispatchWorker {
                 integration: integration.name.clone(),
                 idx: integration.index as u32,
             };
-            let Some(reason) = notification_reason(
+            let Some(reason) = notification_reason_with_wait(
                 &self.notification_log.read(),
                 &receiver,
                 &group.group_key,
@@ -1402,6 +1479,7 @@ impl DispatchWorker {
                 &resolved,
                 route.opts.repeat_interval,
                 now,
+                waited_for_peer,
             ) else {
                 continue;
             };
@@ -1411,6 +1489,8 @@ impl DispatchWorker {
                         .with_label_values(&[&integration.name])
                         .inc();
                 }
+                let logged_at =
+                    now + chrono::Duration::from_std(started.elapsed()).unwrap_or_default();
                 let _ = self.notification_log.read().log_at(
                     receiver,
                     group.group_key.clone(),
@@ -1418,7 +1498,7 @@ impl DispatchWorker {
                     resolved.clone(),
                     None,
                     route.opts.repeat_interval.saturating_mul(2),
-                    now,
+                    logged_at,
                 );
                 continue;
             }
@@ -1451,6 +1531,8 @@ impl DispatchWorker {
                     .notify_with_retry(integration, ctx, &deliveries, deadline)
                     .await;
                 if result.is_ok() {
+                    let logged_at =
+                        now + chrono::Duration::from_std(started.elapsed()).unwrap_or_default();
                     let _ = self.notification_log.read().log_at(
                         receiver,
                         group_key.clone(),
@@ -1458,7 +1540,7 @@ impl DispatchWorker {
                         resolved.clone(),
                         None,
                         repeat_interval.saturating_mul(2),
-                        now,
+                        logged_at,
                     );
                 }
                 result
@@ -1587,26 +1669,352 @@ mod tests {
         assert_eq!(dispatcher.alert_count(), 2);
     }
 
-    #[test]
-    fn active_time_intervals_deliver_inside_and_suppress_outside() {
+    #[tokio::test]
+    async fn active_and_mute_time_intervals_mark_group_muted_and_increment_metrics() {
+        use crate::api::v2::engine::AlertmanagerEngine;
+        use crate::api::v2::{AlertQuery, Engine};
+        use crate::tenant_metrics::{
+            TenantMetrics, SUPPRESSED_REASON_ACTIVE_TIME_INTERVAL,
+            SUPPRESSED_REASON_MUTE_TIME_INTERVAL,
+        };
         use crate::timeinterval::{Intervener, TimeInterval};
-        let mut root = ConfigRoute::default();
-        root.receiver = "r".into();
-        root.group_by = vec!["job".into()];
-        root.group_wait = Some(Duration::ZERO);
-        let mut route = Route::new(&root);
-        route.opts.active_time_intervals = vec!["business".into()];
-        let interval: TimeInterval = serde_yaml::from_str(
+
+        let business: TimeInterval = serde_yaml::from_str(
             "times:\n- start_time: '09:00'\n  end_time: '17:00'\nweekdays: [tuesday]",
         )
         .unwrap();
-        let intervals = std::collections::HashMap::from([("business".into(), vec![interval])]);
-        let dispatcher = Dispatcher::new(route, Intervener::new(intervals));
-        dispatcher.process(vec![alert("x")]);
+        let always_mute: TimeInterval =
+            serde_yaml::from_str("weekdays: ['sunday:saturday']").unwrap();
+        let intervals = std::collections::HashMap::from([
+            ("business".into(), vec![business]),
+            ("always_mute".into(), vec![always_mute]),
+        ]);
+
+        let mut root = fast_root("r");
+        root.group_by = vec!["alertname".into()];
+        let mut active_child = fast_root("r");
+        active_child.matchers = Matchers(vec![
+            LabelMatcher::new(MatchType::Equal, "kind", "inactive").unwrap()
+        ]);
+        active_child.active_time_intervals = vec!["business".into()];
+        let mut mute_child = fast_root("r");
+        mute_child.matchers = Matchers(vec![
+            LabelMatcher::new(MatchType::Equal, "kind", "muted").unwrap()
+        ]);
+        mute_child.mute_time_intervals = vec!["always_mute".into()];
+        root.routes = vec![active_child, mute_child];
+
+        let alerts = Arc::new(crate::provider::mem::MemAlerts::new());
+        let mut a_inactive = alert("InactiveWindowAlert");
+        a_inactive.labels.insert("kind".into(), "inactive".into());
+        let mut a_muted = alert("MutedAlert");
+        a_muted.labels.insert("kind".into(), "muted".into());
+        alerts
+            .put(vec![a_inactive.clone(), a_muted.clone()])
+            .await
+            .unwrap();
+
+        let (notifier, calls) = scripted(0, None);
+        let integrations = BTreeMap::from([(
+            "r".to_string(),
+            vec![crate::notify::Integration::new("webhook", 0, "r", true, notifier)],
+        )]);
+        let silences = Arc::new(crate::silence::Silences::new(Duration::from_secs(3600)));
+        let intervener = Intervener::new(intervals);
+        let dispatcher = Arc::new(Dispatcher::new(Route::new(&root), intervener.clone()));
+        let metrics = Arc::new(TenantMetrics::new());
+        let marker = Arc::new(crate::inhibit::Marker::new());
+        let nflog = Arc::new(parking_lot::RwLock::new(crate::nflog::Log::new(
+            Duration::from_secs(3600),
+        )));
+        let worker = Arc::new(
+            DispatchWorker::new(
+                Arc::clone(&dispatcher),
+                alerts.clone(),
+                integrations,
+                crate::template::Template::new("test").unwrap(),
+                "http://localhost:9093".into(),
+                Arc::clone(&marker),
+                Arc::new(crate::silence::Silencer::new(Arc::clone(&silences))),
+                Arc::new(crate::inhibit::Inhibitor::new(&[])),
+                intervener,
+                nflog,
+            )
+            .with_metrics(Arc::clone(&metrics)),
+        );
+
+        dispatcher.process(vec![a_inactive.clone(), a_muted.clone()]);
+        let outside = Utc.with_ymd_and_hms(2024, 1, 2, 8, 0, 0).unwrap();
+        let due = dispatcher.due_groups(outside);
+        assert_eq!(due.len(), 2, "muted/inactive groups must enter flush pipeline");
+
+        let deadline = tokio::time::Instant::now() + MIN_FLUSH_TIMEOUT;
+        for g in due {
+            assert!(worker.dispatch_group(g, outside, deadline).await);
+        }
+        assert!(calls.lock().is_empty(), "muted/inactive groups must not notify");
+
+        assert_eq!(
+            metrics
+                .notify
+                .notifications_suppressed_total
+                .with_label_values(&[SUPPRESSED_REASON_ACTIVE_TIME_INTERVAL])
+                .get(),
+            1
+        );
+        assert_eq!(
+            metrics
+                .notify
+                .notifications_suppressed_total
+                .with_label_values(&[SUPPRESSED_REASON_MUTE_TIME_INTERVAL])
+                .get(),
+            1
+        );
+        let (active_cnt, _suppressed_cnt, unprocessed_cnt) = dispatcher.alert_states(&marker);
+        assert_eq!(unprocessed_cnt, 0);
+        assert_eq!(active_cnt, 2);
+
+        let cfg = crate::config::Config::load("route:\n  receiver: r\nreceivers:\n- name: r\n")
+            .unwrap();
+        let engine = AlertmanagerEngine::new(
+            alerts,
+            silences,
+            Arc::clone(&dispatcher),
+            Arc::new(parking_lot::RwLock::new(cfg)),
+        );
+        let all_groups = engine
+            .alert_groups(AlertQuery::from_groups_query(None))
+            .await
+            .unwrap();
+        assert_eq!(all_groups.len(), 2);
+        for g in &all_groups {
+            assert_eq!(g.alerts.len(), 1);
+            assert_eq!(g.alerts[0].status.state, "suppressed");
+            let name = g.alerts[0].labels.get("alertname").unwrap().as_str();
+            if name == "InactiveWindowAlert" {
+                assert_eq!(g.alerts[0].status.muted_by, vec!["business"]);
+            } else {
+                assert_eq!(g.alerts[0].status.muted_by, vec!["always_mute"]);
+            }
+        }
+        let unmuted_groups = engine
+            .alert_groups(AlertQuery::from_groups_query(Some("muted=false")))
+            .await
+            .unwrap();
+        assert!(unmuted_groups.is_empty(), "?muted=false must exclude muted groups");
+
         let inside = Utc.with_ymd_and_hms(2024, 1, 2, 12, 0, 0).unwrap();
-        let outside = Utc.with_ymd_and_hms(2024, 1, 2, 20, 0, 0).unwrap();
-        assert_eq!(dispatcher.due_groups(inside).len(), 1);
-        assert!(dispatcher.due_groups(outside).is_empty());
+        let due_inside = dispatcher.due_groups(inside);
+        for g in due_inside {
+            assert!(worker.dispatch_group(g, inside, deadline).await);
+        }
+        assert_eq!(calls.lock().len(), 1, "active interval must deliver once");
+    }
+
+    #[test]
+    fn group_alerts_sort_matches_go_alert_slice_order_before_truncation() {
+        let mut root = fast_root("r");
+        root.group_by = vec!["grp".into()];
+        let dispatcher = Dispatcher::new(Route::new(&root), Default::default());
+        let mk = |pairs: &[(&str, &str)]| Alert {
+            labels: l(pairs),
+            starts_at: Utc::now(),
+            ends_at: Utc::now() + chrono::Duration::hours(1),
+            ..Default::default()
+        };
+        dispatcher.process(vec![
+            mk(&[("grp", "g"), ("alertname", "Trunc3")]),
+            mk(&[("grp", "g"), ("alertname", "Trunc1")]),
+            mk(&[("grp", "g"), ("alertname", "Trunc2")]),
+        ]);
+        let groups = dispatcher.groups();
+        assert_eq!(groups.len(), 1);
+        let names: Vec<&str> = groups[0]
+            .alerts
+            .iter()
+            .map(|a| a.labels.get("alertname").unwrap().as_str())
+            .collect();
+        assert_eq!(names, vec!["Trunc1", "Trunc2", "Trunc3"]);
+
+        let dispatcher2 = Dispatcher::new(Route::new(&root), Default::default());
+        dispatcher2.process(vec![
+            mk(&[("grp", "g"), ("alertname", "NoJob")]),
+            mk(&[("grp", "g"), ("alertname", "Z"), ("job", "a"), ("instance", "2")]),
+            mk(&[("grp", "g"), ("alertname", "A"), ("job", "a"), ("instance", "1")]),
+            mk(&[("grp", "g"), ("alertname", "B"), ("job", "b")]),
+        ]);
+        let groups2 = dispatcher2.groups();
+        let names2: Vec<&str> = groups2[0]
+            .alerts
+            .iter()
+            .map(|a| a.labels.get("alertname").unwrap().as_str())
+            .collect();
+        assert_eq!(names2, vec!["A", "Z", "B", "NoJob"]);
+    }
+
+    #[tokio::test]
+    async fn two_replica_peer_timeout_ge_group_interval_never_sends_phantom_firing_after_resolve() {
+        struct FixedPeer {
+            pos: usize,
+        }
+        impl ClusterPeer for FixedPeer {
+            fn position(&self) -> usize {
+                self.pos
+            }
+            fn ready(&self) -> bool {
+                true
+            }
+        }
+        struct RecordingNotifier {
+            events: Arc<parking_lot::Mutex<Vec<(usize, String)>>>,
+            replica: usize,
+        }
+        #[async_trait::async_trait]
+        impl crate::notify::Notifier for RecordingNotifier {
+            async fn notify(
+                &self,
+                ctx: &crate::notify::NotifyContext,
+                alerts: &[Alert],
+            ) -> crate::notify::Result<bool> {
+                let status = if alerts.iter().any(|a| !a.resolved_at(ctx.now)) {
+                    "firing"
+                } else {
+                    "resolved"
+                };
+                self.events.lock().push((self.replica, status.into()));
+                Ok(false)
+            }
+        }
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let nflog0 = Arc::new(parking_lot::RwLock::new(crate::nflog::Log::new(
+            Duration::from_secs(3600),
+        )));
+        let nflog1 = Arc::new(parking_lot::RwLock::new(crate::nflog::Log::new(
+            Duration::from_secs(3600),
+        )));
+        {
+            let nflog1_cb = Arc::clone(&nflog1);
+            nflog0.read().set_broadcast(Arc::new(move |bytes| {
+                let _ = nflog1_cb.read().merge(bytes);
+            }));
+        }
+
+        let mut root = ConfigRoute::default();
+        root.receiver = "r".into();
+        root.group_by = vec!["alertname".into()];
+        root.group_wait = Some(Duration::from_millis(10));
+        root.group_interval = Some(Duration::from_millis(60));
+        root.repeat_interval = Some(Duration::from_secs(3600));
+
+        let peer_timeout = Duration::from_millis(80);
+
+        let alerts0 = Arc::new(crate::provider::mem::MemAlerts::new());
+        let alerts1 = Arc::new(crate::provider::mem::MemAlerts::new());
+        let sil0 = Arc::new(crate::silence::Silences::new(Duration::from_secs(3600)));
+        let sil1 = Arc::new(crate::silence::Silences::new(Duration::from_secs(3600)));
+        let disp0 = Arc::new(Dispatcher::new(Route::new(&root), Default::default()));
+        let disp1 = Arc::new(Dispatcher::new(Route::new(&root), Default::default()));
+
+        let worker0 = Arc::new(
+            DispatchWorker::new(
+                Arc::clone(&disp0),
+                alerts0.clone(),
+                BTreeMap::from([(
+                    "r".to_string(),
+                    vec![crate::notify::Integration::new(
+                        "webhook",
+                        0,
+                        "r",
+                        true,
+                        Arc::new(RecordingNotifier {
+                            events: Arc::clone(&events),
+                            replica: 0,
+                        }),
+                    )],
+                )]),
+                crate::template::Template::new("test").unwrap(),
+                "http://localhost:9093".into(),
+                Arc::new(crate::inhibit::Marker::new()),
+                Arc::new(crate::silence::Silencer::new(sil0)),
+                Arc::new(crate::inhibit::Inhibitor::new(&[])),
+                Default::default(),
+                Arc::clone(&nflog0),
+            )
+            .with_peer(Arc::new(FixedPeer { pos: 0 }), peer_timeout),
+        );
+        let worker1 = Arc::new(
+            DispatchWorker::new(
+                Arc::clone(&disp1),
+                alerts1.clone(),
+                BTreeMap::from([(
+                    "r".to_string(),
+                    vec![crate::notify::Integration::new(
+                        "webhook",
+                        0,
+                        "r",
+                        true,
+                        Arc::new(RecordingNotifier {
+                            events: Arc::clone(&events),
+                            replica: 1,
+                        }),
+                    )],
+                )]),
+                crate::template::Template::new("test").unwrap(),
+                "http://localhost:9093".into(),
+                Arc::new(crate::inhibit::Marker::new()),
+                Arc::new(crate::silence::Silencer::new(sil1)),
+                Arc::new(crate::inhibit::Inhibitor::new(&[])),
+                Default::default(),
+                Arc::clone(&nflog1),
+            )
+            .with_peer(Arc::new(FixedPeer { pos: 1 }), peer_timeout),
+        );
+
+        let firing = alert("NormalFiring");
+        alerts0.put(vec![firing.clone()]).await.unwrap();
+        alerts1.put(vec![firing.clone()]).await.unwrap();
+        disp0.process(vec![firing.clone()]);
+        disp1.process(vec![firing.clone()]);
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        worker0.run_once().await;
+        worker1.run_once().await;
+        assert_eq!(*events.lock(), vec![(0, "firing".to_string())]);
+
+        assert!(
+            disp1.due_groups(Utc::now()).is_empty(),
+            "pos-1 must observe group_interval cooldown after post-WaitStage completion"
+        );
+
+        let stale_group = disp1.groups().remove(0);
+        let stale_now = Utc::now();
+        let pos1_flush = {
+            let w1 = Arc::clone(&worker1);
+            tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + MIN_FLUSH_TIMEOUT;
+                w1.dispatch_group(stale_group, stale_now, deadline).await
+            })
+        };
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut resolved = firing.clone();
+        resolved.ends_at = Utc::now() - chrono::Duration::seconds(1);
+        resolved.updated_at = Utc::now();
+        alerts0.put(vec![resolved.clone()]).await.unwrap();
+        alerts1.put(vec![resolved.clone()]).await.unwrap();
+        disp0.process(vec![resolved.clone()]);
+        disp1.process(vec![resolved]);
+
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        worker0.run_once().await;
+        assert!(pos1_flush.await.unwrap());
+
+        assert_eq!(
+            *events.lock(),
+            vec![(0, "firing".to_string()), (0, "resolved".to_string())],
+            "pos-1 must never send a phantom firing webhook after pos-0 resolved"
+        );
     }
 
     #[test]

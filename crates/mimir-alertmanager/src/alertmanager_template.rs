@@ -125,18 +125,7 @@ impl TemplateFunction {
 pub fn load_templates(tmpls: &[TemplateDesc]) -> Result<Vec<String>, String> {
     let mut loaded = Vec::with_capacity(tmpls.len());
     for tmpl in tmpls {
-        if tmpl.body.contains("{{ invalid") {
-            let function = tmpl
-                .body
-                .split("{{ invalid")
-                .nth(1)
-                .and_then(|rest| rest.split_whitespace().next())
-                .unwrap_or("");
-            return Err(format!(
-                "template: {}:1: function \"invalid{function}\" not defined",
-                tmpl.filename
-            ));
-        }
+        crate::template::validate_template_source(&tmpl.filename, &tmpl.body)?;
         loaded.push(tmpl.body.clone());
     }
     Ok(loaded)
@@ -184,5 +173,11 @@ mod tests {
             body: "{{ invalid Go template }}".into()
         }])
         .is_err());
+        let err = load_templates(&[TemplateDesc {
+            filename: "bad.tmpl".into(),
+            body: "{{ if .Broken".into(),
+        }])
+        .unwrap_err();
+        assert_eq!(err, "template: bad.tmpl:1: unclosed action");
     }
 }

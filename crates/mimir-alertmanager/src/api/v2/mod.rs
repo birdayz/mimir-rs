@@ -7,6 +7,7 @@ pub mod engine;
 pub mod models;
 
 use axum::{
+    body::Bytes,
     extract::{Path, RawQuery, State},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -226,9 +227,142 @@ pub trait Engine: Send + Sync {
     async fn status(&self) -> Result<AlertmanagerStatus>;
 }
 
+const V1_DEPRECATION_BODY: &str = "{\"status\":\"deprecated\",\"error\":\"The Alertmanager v1 API was deprecated in version 0.16.0 and is removed as of version 0.27.0 - please use the equivalent route in the v2 API\"}\n";
+
+async fn v1_deprecated() -> Response {
+    (
+        StatusCode::GONE,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        V1_DEPRECATION_BODY,
+    )
+        .into_response()
+}
+
+fn openapi_error(status: StatusCode, code: u16, message: impl Into<String>) -> Response {
+    let payload = serde_json::json!({
+        "code": code,
+        "message": message.into(),
+    });
+    let mut body = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+    body.push('\n');
+    (
+        status,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
+}
+
+fn openapi_validation_response(errs: Vec<(u16, String)>) -> Response {
+    if errs.len() == 1 {
+        let (code, msg) = errs.into_iter().next().unwrap();
+        openapi_error(StatusCode::UNPROCESSABLE_ENTITY, code, msg)
+    } else {
+        let list = errs
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>()
+            .join("\n");
+        openapi_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            422,
+            format!("validation failure list:\n{list}"),
+        )
+    }
+}
+
+fn validate_uuid_path(id: &str) -> Option<Response> {
+    if uuid::Uuid::parse_str(id).is_err() {
+        return Some(openapi_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            601,
+            format!("silenceID in path must be of type uuid: {id:?}"),
+        ));
+    }
+    None
+}
+
+fn validate_postable_silence_value(val: &serde_json::Value) -> Option<Response> {
+    let Some(obj) = val.as_object() else {
+        return Some(openapi_error(
+            StatusCode::BAD_REQUEST,
+            400,
+            "parsing silence body from \"\" failed, because json: cannot unmarshal into Go value of type models.PostableSilence",
+        ));
+    };
+    let mut errs: Vec<(u16, String)> = Vec::new();
+    for field in ["comment", "createdBy"] {
+        match obj.get(field) {
+            None | Some(serde_json::Value::Null) => {
+                errs.push((602, format!("{field} in body is required")));
+            }
+            Some(serde_json::Value::String(_)) => {}
+            Some(_) => {
+                errs.push((601, format!("{field} in body must be of type string")));
+            }
+        }
+    }
+    for field in ["endsAt", "startsAt"] {
+        match obj.get(field) {
+            None | Some(serde_json::Value::Null) => {
+                errs.push((602, format!("{field} in body is required")));
+            }
+            Some(serde_json::Value::String(s)) => {
+                if chrono::DateTime::parse_from_rfc3339(s).is_err() {
+                    errs.push((
+                        601,
+                        format!("{field} in body must be of type date-time: {s:?}"),
+                    ));
+                }
+            }
+            Some(_) => {
+                errs.push((601, format!("{field} in body must be of type date-time")));
+            }
+        }
+    }
+    match obj.get("matchers") {
+        None | Some(serde_json::Value::Null) => {
+            errs.push((602, "matchers in body is required".into()));
+        }
+        Some(serde_json::Value::Array(items)) => {
+            if items.is_empty() {
+                errs.push((612, "matchers in body should have at least 1 items".into()));
+            } else {
+                for (i, item) in items.iter().enumerate() {
+                    if let Some(m) = item.as_object() {
+                        for req in ["isRegex", "name", "value"] {
+                            if matches!(m.get(req), None | Some(serde_json::Value::Null)) {
+                                errs.push((602, format!("matchers.{i}.{req} in body is required")));
+                            }
+                        }
+                    } else {
+                        errs.push((601, format!("matchers.{i} in body must be of type object")));
+                    }
+                }
+            }
+        }
+        Some(_) => {
+            errs.push((601, "matchers in body must be of type array".into()));
+        }
+    }
+    if !errs.is_empty() {
+        return Some(openapi_validation_response(errs));
+    }
+    None
+}
+
 pub fn router<E: Engine + 'static>(engine: Arc<E>) -> Router {
     Router::new()
         .route("/", get(|| async { StatusCode::OK }))
+        // Go api/v1_deprecation_router.go: 410 Gone JSON on all removed v1 routes.
+        .route("/api/v1/status", get(v1_deprecated))
+        .route("/api/v1/receivers", get(v1_deprecated))
+        .route("/api/v1/alerts", get(v1_deprecated).post(v1_deprecated))
+        .route("/api/v1/silences", get(v1_deprecated).post(v1_deprecated))
+        .route(
+            "/api/v1/silence/:sid",
+            get(v1_deprecated).delete(v1_deprecated),
+        )
         .route(
             "/api/v2/alerts",
             get(get_alerts::<E>).post(post_alerts::<E>),
@@ -254,10 +388,32 @@ async fn get_alerts<E: Engine + 'static>(
 }
 async fn post_alerts<E: Engine + 'static>(
     State(e): State<Arc<E>>,
-    Json(a): Json<Vec<PostableAlert>>,
-) -> Result<StatusCode> {
-    e.post_alerts(a).await?;
-    Ok(StatusCode::OK)
+    body: Bytes,
+) -> Response {
+    let val: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return openapi_error(
+                StatusCode::BAD_REQUEST,
+                400,
+                format!("parsing alerts body from \"\" failed, because {err}"),
+            );
+        }
+    };
+    let alerts: Vec<PostableAlert> = match serde_json::from_value(val) {
+        Ok(a) => a,
+        Err(err) => {
+            return openapi_error(
+                StatusCode::BAD_REQUEST,
+                400,
+                format!("parsing alerts body from \"\" failed, because {err}"),
+            );
+        }
+    };
+    match e.post_alerts(alerts).await {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(err) => err.into_response(),
+    }
 }
 async fn get_alert_groups<E: Engine + 'static>(
     State(e): State<Arc<E>>,
@@ -277,23 +433,58 @@ async fn get_silences<E: Engine + 'static>(
 async fn get_silence<E: Engine + 'static>(
     State(e): State<Arc<E>>,
     Path(id): Path<String>,
-) -> Result<Json<GettableSilence>> {
-    Ok(Json(e.silence(id).await?))
+) -> Response {
+    if let Some(resp) = validate_uuid_path(&id) {
+        return resp;
+    }
+    match e.silence(id).await {
+        Ok(s) => Json(s).into_response(),
+        Err(err) => err.into_response(),
+    }
 }
 async fn post_silences<E: Engine + 'static>(
     State(e): State<Arc<E>>,
-    Json(s): Json<PostableSilence>,
-) -> Result<Json<SilenceID>> {
-    Ok(Json(SilenceID {
-        silence_id: e.set_silence(s).await?,
-    }))
+    body: Bytes,
+) -> Response {
+    let val: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return openapi_error(
+                StatusCode::BAD_REQUEST,
+                400,
+                format!("parsing silence body from \"\" failed, because {err}"),
+            );
+        }
+    };
+    if let Some(resp) = validate_postable_silence_value(&val) {
+        return resp;
+    }
+    let silence: PostableSilence = match serde_json::from_value(val) {
+        Ok(s) => s,
+        Err(err) => {
+            return openapi_error(
+                StatusCode::BAD_REQUEST,
+                400,
+                format!("parsing silence body from \"\" failed, because {err}"),
+            );
+        }
+    };
+    match e.set_silence(silence).await {
+        Ok(silence_id) => Json(SilenceID { silence_id }).into_response(),
+        Err(err) => err.into_response(),
+    }
 }
 async fn delete_silence<E: Engine + 'static>(
     State(e): State<Arc<E>>,
     Path(id): Path<String>,
-) -> Result<StatusCode> {
-    e.delete_silence(id).await?;
-    Ok(StatusCode::OK)
+) -> Response {
+    if let Some(resp) = validate_uuid_path(&id) {
+        return resp;
+    }
+    match e.delete_silence(id).await {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(err) => err.into_response(),
+    }
 }
 async fn get_receivers<E: Engine + 'static>(
     State(e): State<Arc<E>>,
@@ -430,5 +621,165 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let _ = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0);
+    }
+
+    #[tokio::test]
+    async fn v1_routes_return_410_gone_deprecation_json() {
+        use tower::ServiceExt;
+        let app = router(Arc::new(E));
+        for (method, path) in [
+            ("POST", "/api/v1/alerts"),
+            ("GET", "/api/v1/alerts"),
+            ("GET", "/api/v1/status"),
+            ("GET", "/api/v1/receivers"),
+            ("GET", "/api/v1/silences"),
+            ("POST", "/api/v1/silences"),
+            ("GET", "/api/v1/silence/abc"),
+            ("DELETE", "/api/v1/silence/abc"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::GONE, "{method} {path}");
+            assert_eq!(
+                resp.headers()
+                    .get(axum::http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/json")
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(v["status"], "deprecated");
+            assert!(v["error"]
+                .as_str()
+                .unwrap()
+                .contains("Alertmanager v1 API was deprecated"));
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_openapi_validation_status_codes_and_json_bodies() {
+        use tower::ServiceExt;
+        let app = router(Arc::new(E));
+
+        // 1. Malformed JSON on POST /api/v2/alerts -> 400 JSON
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/alerts")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from("{not json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.headers()["content-type"], "application/json");
+        let v: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v["code"], 400);
+        assert!(v["message"]
+            .as_str()
+            .unwrap()
+            .starts_with(r#"parsing alerts body from "" failed, because "#));
+
+        // 2. Empty matchers: [] -> 422 JSON code 612
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/silences")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"matchers":[],"startsAt":"2026-01-01T00:00:00Z","endsAt":"2026-01-02T00:00:00Z","createdBy":"u","comment":"c"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(resp.headers()["content-type"], "application/json");
+        let v: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v["code"], 612);
+        assert_eq!(
+            v["message"],
+            "matchers in body should have at least 1 items"
+        );
+
+        // 3. Missing createdBy -> 422 JSON code 602
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/silences")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"matchers":[{"name":"a","value":"b","isRegex":false}],"startsAt":"2026-01-01T00:00:00Z","endsAt":"2026-01-02T00:00:00Z","comment":"c"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(resp.headers()["content-type"], "application/json");
+        let v: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v["code"], 602);
+        assert_eq!(v["message"], "createdBy in body is required");
+
+        // 4. Non-UUID on GET & DELETE /api/v2/silence/not-a-uuid -> 422 JSON code 601
+        for method in ["GET", "DELETE"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri("/api/v2/silence/not-a-uuid")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{method}");
+            assert_eq!(resp.headers()["content-type"], "application/json");
+            let v: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(v["code"], 601);
+            assert_eq!(
+                v["message"],
+                r#"silenceID in path must be of type uuid: "not-a-uuid""#
+            );
+        }
     }
 }

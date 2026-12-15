@@ -87,14 +87,15 @@ impl ReceiverClient {
         url: &str,
         authorization: bool,
     ) -> Result<reqwest::RequestBuilder> {
-        match self {
-            Self::Direct(client) => Ok(client.request(method, url)),
-            Self::Firewall(client) => client.request(method, url).await,
+        let req = match self {
+            Self::Direct(client) => client.request(method, url),
+            Self::Firewall(client) => client.request(method, url).await?,
             Self::Configured(configured) => {
                 let request = configured.base.request(method, url).await?;
-                configured.auth.apply(request, authorization).await
+                configured.auth.apply(request, authorization).await?
             }
-        }
+        };
+        Ok(req.header(reqwest::header::USER_AGENT, USER_AGENT_HEADER))
     }
 
     pub async fn post(&self, url: &str) -> Result<reqwest::RequestBuilder> {
@@ -1052,6 +1053,9 @@ fn truncate_runes(s: &str, max: usize) -> (String, bool) {
         (s.into(), false)
     }
 }
+
+/// Go `notify.UserAgentHeader = version.ComponentUserAgent("Alertmanager")`.
+pub const USER_AGENT_HEADER: &str = "Alertmanager/";
 
 /// Webhook payload version 4.
 #[derive(Debug, Clone, Serialize)]
@@ -5953,6 +5957,13 @@ mod tests {
         let seen = seen.lock().unwrap();
         let body: Value = serde_json::from_str(request_body(&seen[0])).unwrap();
         assert_eq!(body, json!({"count": 1}));
+        let raw_headers = seen[0].split("\r\n\r\n").next().unwrap_or("");
+        assert!(
+            raw_headers
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("user-agent: Alertmanager/")),
+            "expected User-Agent: Alertmanager/ header, got:\n{raw_headers}"
+        );
     }
 
     #[tokio::test]

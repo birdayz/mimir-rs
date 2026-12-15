@@ -370,7 +370,8 @@ pub mod alertmanager_server {
                         max_decoding_message_size,
                         max_encoding_message_size,
                     );
-                let response = grpc.unary(method, $req).await;
+                let mut response = grpc.unary(method, $req).await;
+                rewrite_httpgrpc_status_header(response.headers_mut());
                 Ok(response)
             };
             Box::pin(future)
@@ -445,6 +446,29 @@ pub mod alertmanager_server {
                 send_compression_encodings: self.send_compression_encodings,
                 max_decoding_message_size: self.max_decoding_message_size,
                 max_encoding_message_size: self.max_encoding_message_size,
+            }
+        }
+    }
+
+    /// Rewrite HTTP/2 `grpc-status` to `httpgrpc.HTTPResponse.Code` when
+    /// `grpc-status-details-bin` carries a dskit httpgrpc error (e.g. 400, 404,
+    /// 406, 410, 422), matching Go `dskit/httpgrpc`.
+    fn rewrite_httpgrpc_status_header(headers: &mut http::HeaderMap) {
+        if !headers.contains_key("grpc-status-details-bin") {
+            return;
+        }
+        if let Some(status) = tonic::Status::from_header_map(headers) {
+            if let Some(http_resp) = mimir_proto::grpcutilpb::extract_http_response(&status) {
+                if let Ok(val) = http::HeaderValue::from_str(&http_resp.code.to_string()) {
+                    headers.insert(tonic::Status::GRPC_STATUS, val);
+                }
+            } else if let Ok(rpc_status) = mimir_proto::grpcutilpb::decode_status_details(&status)
+            {
+                if rpc_status.code > 16 {
+                    if let Ok(val) = http::HeaderValue::from_str(&rpc_status.code.to_string()) {
+                        headers.insert(tonic::Status::GRPC_STATUS, val);
+                    }
+                }
             }
         }
     }

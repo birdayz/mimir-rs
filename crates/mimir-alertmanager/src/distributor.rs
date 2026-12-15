@@ -384,14 +384,19 @@ fn respond_from_error(err: &ClientError) -> Response {
 }
 
 fn error_response(status: StatusCode, message: &str) -> Response {
+    let mut headers = HeaderMap::new();
     let body = if message.is_empty() {
         Bytes::new()
     } else {
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
         Bytes::from(format!("{message}\n"))
     };
     Response {
         status,
-        headers: HeaderMap::new(),
+        headers,
         body,
     }
 }

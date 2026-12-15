@@ -701,9 +701,22 @@ fn ts(t: DateTime<Utc>) -> prost_types::Timestamp {
 fn ts_time(t: Option<&prost_types::Timestamp>) -> Option<DateTime<Utc>> {
     t.and_then(|t| Utc.timestamp_opt(t.seconds, t.nanos.max(0) as u32).single())
 }
+/// Go `prepareSilenceForMarshalling`: mirror the first matcher set into
+/// legacy field 2 `matchers` so older Alertmanager peers and wire decoders
+/// observe both `matchers` and `matcher_sets`.
+fn prepare_silence_for_marshalling(s: &mut Silence) {
+    if let Some(first) = s.matcher_sets.first() {
+        s.matchers = first.matchers.clone();
+    }
+}
+
 fn encode_delimited(m: &MeshSilence) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(m.encoded_len() + 10);
-    m.encode_length_delimited(&mut out)?;
+    let mut mesh_copy = m.clone();
+    if let Some(sil) = mesh_copy.silence.as_mut() {
+        prepare_silence_for_marshalling(sil);
+    }
+    let mut out = Vec::with_capacity(mesh_copy.encoded_len() + 10);
+    mesh_copy.encode_length_delimited(&mut out)?;
     Ok(out)
 }
 fn decode_state<R: Read>(mut r: R) -> Result<BTreeMap<String, MeshEntry>> {
@@ -881,6 +894,15 @@ mod tests {
         s.set_at(sil("", now, now + chrono::Duration::hours(1)), now)
             .unwrap();
         let b = s.marshal_binary().unwrap();
+        // Verify serialized protobuf populates BOTH legacy field 2 `matchers`
+        // and field 8 `matcher_sets`, matching Go `prepareSilenceForMarshalling`.
+        let mut slice = b.as_slice();
+        let raw = MeshSilence::decode_length_delimited(&mut slice).unwrap();
+        let raw_sil = raw.silence.unwrap();
+        assert_eq!(raw_sil.matcher_sets.len(), 1);
+        assert_eq!(raw_sil.matchers, raw_sil.matcher_sets[0].matchers);
+        assert_eq!(raw_sil.matchers.len(), 1);
+
         let s2 = Silences::new(Duration::from_secs(3600));
         s2.load_snapshot(b.as_slice()).unwrap();
         assert_eq!(s2.len(), 1);

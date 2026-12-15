@@ -453,6 +453,7 @@ enum Node {
 struct Token {
     kind: TokenKind,
     text: String,
+    spaced: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -473,17 +474,22 @@ fn lex_expr(input: &str) -> Result<Vec<Token>, String> {
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
     let mut out = Vec::new();
+    let mut spaced = false;
     while i < chars.len() {
         let c = chars[i];
         if c.is_whitespace() {
+            spaced = true;
             i += 1;
             continue;
         }
+        let token_spaced = spaced;
+        spaced = false;
         match c {
             '(' => {
                 out.push(Token {
                     kind: TokenKind::LParen,
                     text: "(".into(),
+                    spaced: token_spaced,
                 });
                 i += 1;
             }
@@ -491,6 +497,7 @@ fn lex_expr(input: &str) -> Result<Vec<Token>, String> {
                 out.push(Token {
                     kind: TokenKind::RParen,
                     text: ")".into(),
+                    spaced: token_spaced,
                 });
                 i += 1;
             }
@@ -498,6 +505,7 @@ fn lex_expr(input: &str) -> Result<Vec<Token>, String> {
                 out.push(Token {
                     kind: TokenKind::Pipe,
                     text: "|".into(),
+                    spaced: token_spaced,
                 });
                 i += 1;
             }
@@ -505,6 +513,7 @@ fn lex_expr(input: &str) -> Result<Vec<Token>, String> {
                 out.push(Token {
                     kind: TokenKind::Declare,
                     text: ":=".into(),
+                    spaced: token_spaced,
                 });
                 i += 2;
             }
@@ -512,6 +521,7 @@ fn lex_expr(input: &str) -> Result<Vec<Token>, String> {
                 out.push(Token {
                     kind: TokenKind::Assign,
                     text: "=".into(),
+                    spaced: token_spaced,
                 });
                 i += 1;
             }
@@ -519,6 +529,7 @@ fn lex_expr(input: &str) -> Result<Vec<Token>, String> {
                 out.push(Token {
                     kind: TokenKind::Dollar,
                     text: "$".into(),
+                    spaced: token_spaced,
                 });
                 i += 1;
             }
@@ -526,6 +537,7 @@ fn lex_expr(input: &str) -> Result<Vec<Token>, String> {
                 out.push(Token {
                     kind: TokenKind::Dot,
                     text: ".".into(),
+                    spaced: token_spaced,
                 });
                 i += 1;
             }
@@ -546,6 +558,7 @@ fn lex_expr(input: &str) -> Result<Vec<Token>, String> {
                 out.push(Token {
                     kind: TokenKind::String,
                     text: chars[start..i].iter().collect(),
+                    spaced: token_spaced,
                 });
             }
             _ if c == '`' => {
@@ -561,6 +574,7 @@ fn lex_expr(input: &str) -> Result<Vec<Token>, String> {
                 out.push(Token {
                     kind: TokenKind::String,
                     text: chars[start..i].iter().collect(),
+                    spaced: token_spaced,
                 });
             }
             _ if c.is_ascii_digit() => {
@@ -578,6 +592,7 @@ fn lex_expr(input: &str) -> Result<Vec<Token>, String> {
                 out.push(Token {
                     kind: TokenKind::Number,
                     text,
+                    spaced: token_spaced,
                 });
             }
             _ => {
@@ -598,6 +613,7 @@ fn lex_expr(input: &str) -> Result<Vec<Token>, String> {
                 out.push(Token {
                     kind: TokenKind::Word,
                     text,
+                    spaced: token_spaced,
                 });
             }
         }
@@ -633,6 +649,15 @@ impl ExprParser {
         }
     }
 
+    fn eat_unspaced(&mut self, kind: &TokenKind) -> bool {
+        if self.peek().is_some_and(|t| &t.kind == kind && !t.spaced) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
     fn parse_pipeline(&mut self, stop_at_rparen: bool) -> Result<Expr, String> {
         let mut commands = vec![self.parse_command(stop_at_rparen)?];
         while self.eat(&TokenKind::Pipe) {
@@ -647,6 +672,14 @@ impl ExprParser {
                     Expr::Call(name, args)
                 }
                 Expr::Name(name) => Expr::Call(name, vec![value]),
+                Expr::Dot(mut segments) if !segments.is_empty() => {
+                    let method = segments.pop().unwrap_or_default();
+                    Expr::Method(Box::new(Expr::Dot(segments)), method, vec![value])
+                }
+                Expr::Var(mut segments) if segments.len() >= 2 => {
+                    let method = segments.pop().unwrap_or_default();
+                    Expr::Method(Box::new(Expr::Var(segments)), method, vec![value])
+                }
                 Expr::Method(base, method, mut args) => {
                     args.push(value);
                     Expr::Method(base, method, args)
@@ -678,9 +711,13 @@ impl ExprParser {
         let first = terms.remove(0);
         match first {
             Expr::Name(name) => Ok(Expr::Call(name, terms)),
-            Expr::Dot(mut segments) => {
+            Expr::Dot(mut segments) if !segments.is_empty() => {
                 let method = segments.pop().unwrap_or_default();
                 Ok(Expr::Method(Box::new(Expr::Dot(segments)), method, terms))
+            }
+            Expr::Var(mut segments) if segments.len() >= 2 => {
+                let method = segments.pop().unwrap_or_default();
+                Ok(Expr::Method(Box::new(Expr::Var(segments)), method, terms))
             }
             Expr::Field(base, method) => Ok(Expr::Method(base, method, terms)),
             other => Err(format!("invalid function call on {other:?}")),
@@ -697,9 +734,10 @@ impl ExprParser {
                 if !self.eat(&TokenKind::RParen) {
                     return Err("missing closing parenthesis".into());
                 }
-                while self.eat(&TokenKind::Dot) {
+                while self.eat_unspaced(&TokenKind::Dot) {
                     let field = self
                         .next()
+                        .filter(|t| !t.spaced)
                         .ok_or_else(|| "missing field after dot".to_string())?;
                     expr = Expr::Field(Box::new(expr), field.text);
                 }
@@ -731,12 +769,12 @@ impl ExprParser {
             TokenKind::Dot => {
                 let mut segments = Vec::new();
                 while let Some(t) = self.peek() {
-                    if t.kind != TokenKind::Word && t.kind != TokenKind::Number {
+                    if t.spaced || (t.kind != TokenKind::Word && t.kind != TokenKind::Number) {
                         break;
                     }
                     segments.push(t.text.clone());
                     self.pos += 1;
-                    if !self.eat(&TokenKind::Dot) {
+                    if !self.eat_unspaced(&TokenKind::Dot) {
                         break;
                     }
                 }
@@ -745,11 +783,13 @@ impl ExprParser {
             TokenKind::Dollar => {
                 let name = self
                     .next()
+                    .filter(|t| !t.spaced)
                     .ok_or_else(|| "missing variable name".to_string())?;
                 let mut segments = vec![name.text];
-                while self.eat(&TokenKind::Dot) {
+                while self.eat_unspaced(&TokenKind::Dot) {
                     let field = self
                         .next()
+                        .filter(|t| !t.spaced)
                         .ok_or_else(|| "missing field after dot".to_string())?;
                     segments.push(field.text);
                 }
@@ -1596,6 +1636,155 @@ fn is_method_name(name: &str) -> bool {
     )
 }
 
+fn is_known_function(name: &str) -> bool {
+    matches!(
+        name,
+        "and"
+            | "or"
+            | "not"
+            | "eq"
+            | "ne"
+            | "lt"
+            | "le"
+            | "gt"
+            | "ge"
+            | "len"
+            | "__index"
+            | "index"
+            | "slice"
+            | "call"
+            | "print"
+            | "printf"
+            | "println"
+            | "html"
+            | "js"
+            | "urlquery"
+            | "toUpper"
+            | "toLower"
+            | "title"
+            | "trimSpace"
+            | "join"
+            | "match"
+            | "safeHtml"
+            | "safeUrl"
+            | "urlUnescape"
+            | "reReplaceAll"
+            | "stringSlice"
+            | "tenantID"
+            | "grafanaExploreURL"
+            | "queryFromGeneratorURL"
+            | "externalURL"
+            | "pathPrefix"
+            | "stripPort"
+            | "toTime"
+            | "date"
+            | "tz"
+            | "now"
+            | "since"
+            | "humanizeDuration"
+            | "humanize"
+            | "humanize1024"
+            | "humanizePercentage"
+            | "humanizeTimestamp"
+            | "toJson"
+            | "base64encode"
+            | "base64decode"
+            | "list"
+            | "append"
+            | "dict"
+            | "routeLabels"
+    )
+}
+
+fn validate_expr_functions(expr: &Expr) -> Result<(), String> {
+    match expr {
+        Expr::Nil | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::String(_)
+        | Expr::Dot(_) | Expr::Var(_) => Ok(()),
+        Expr::Name(name) => {
+            if is_known_function(name) {
+                Ok(())
+            } else {
+                Err(format!("function {name:?} not defined"))
+            }
+        }
+        Expr::Field(base, _) => validate_expr_functions(base),
+        Expr::Method(base, _, args) => {
+            validate_expr_functions(base)?;
+            for arg in args {
+                validate_expr_functions(arg)?;
+            }
+            Ok(())
+        }
+        Expr::Call(name, args) => {
+            if !is_known_function(name) {
+                return Err(format!("function {name:?} not defined"));
+            }
+            for arg in args {
+                validate_expr_functions(arg)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_nodes_functions(nodes: &[Node]) -> Result<(), String> {
+    for node in nodes {
+        match node {
+            Node::Text(_) => {}
+            Node::Output(expr) | Node::Set(_, expr) | Node::Template(_, expr) => {
+                validate_expr_functions(expr)?;
+            }
+            Node::If(branches, else_body) => {
+                for (cond, body) in branches {
+                    validate_expr_functions(cond)?;
+                    validate_nodes_functions(body)?;
+                }
+                if let Some(body) = else_body {
+                    validate_nodes_functions(body)?;
+                }
+            }
+            Node::Range {
+                expr,
+                body,
+                else_body,
+                ..
+            }
+            | Node::With {
+                expr,
+                body,
+                else_body,
+                ..
+            } => {
+                validate_expr_functions(expr)?;
+                validate_nodes_functions(body)?;
+                if let Some(body) = else_body {
+                    validate_nodes_functions(body)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Strictly parse and validate a Go text/template source file, returning
+/// Go-compatible `template: <filename>:1: <err>` diagnostics on syntax or
+/// undefined-function errors.
+pub fn validate_template_source(filename: &str, source: &str) -> Result<(), String> {
+    let parsed = parse_template(source).map_err(|err| {
+        let msg = if err == "unclosed template action" {
+            "unclosed action".to_string()
+        } else {
+            err
+        };
+        format!("template: {filename}:1: {msg}")
+    })?;
+    for nodes in parsed.values() {
+        validate_nodes_functions(nodes)
+            .map_err(|err| format!("template: {filename}:1: {err}"))?;
+    }
+    Ok(())
+}
+
 fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::String(a) | Value::SafeHtml(a), Value::String(b) | Value::SafeHtml(b)) => a == b,
@@ -2196,6 +2385,106 @@ mod tests {
         assert_eq!(pairs.values().0, vec!["High", "a", "api"]);
         assert_eq!(kv.remove(&["job".into()]).0.len(), 2);
         assert_eq!(pairs.to_string(), "alertname=High, instance=a, job=api");
+    }
+
+    #[test]
+    fn default_templates_render_with_common_labels_exceeding_group_labels() {
+        let template = Template::new("test").unwrap();
+        let mut group_labels = BTreeMap::new();
+        group_labels.insert("grouplabelkey1".into(), "grouplabelvalue1".into());
+        group_labels.insert("grouplabelkey2".into(), "grouplabelvalue2".into());
+        let mut common_labels = BTreeMap::new();
+        common_labels.insert("alertname".into(), "AlertNameExample".into());
+        common_labels.insert("customer".into(), "testing_purpose".into());
+        common_labels.insert("environment".into(), "lab".into());
+        let data = Data {
+            receiver: "receiver".into(),
+            status: "alertstatus".into(),
+            alerts: Alerts(vec![Alert {
+                status: "alertstatus".into(),
+                labels: KV(BTreeMap::from([
+                    ("alertname".into(), "AlertNameExample".into()),
+                    ("customer".into(), "testing_purpose".into()),
+                    ("environment".into(), "lab".into()),
+                    ("severity".into(), "warning".into()),
+                ])),
+                annotations: KV(BTreeMap::from([(
+                    "description".into(),
+                    "blablablabla".into(),
+                )])),
+                starts_at: DateTime::parse_from_rfc3339("2024-02-07T09:00:51.0982886+01:00")
+                    .unwrap()
+                    .with_timezone(&Utc),
+                ends_at: DateTime::parse_from_rfc3339("2024-02-07T09:10:51.0982886+01:00")
+                    .unwrap()
+                    .with_timezone(&Utc),
+                generator_url: "https://localhost/graph?g0.expr=up".into(),
+                fingerprint: "fingerprint2".into(),
+            }]),
+            notification_reason: String::new(),
+            group_labels: KV(group_labels),
+            common_labels: KV(common_labels),
+            common_annotations: KV(BTreeMap::from([
+                (
+                    "commonannotationkey1".into(),
+                    "commonannotationvalue1".into(),
+                ),
+                (
+                    "commonannotationkey2".into(),
+                    "commonannotationvalue2".into(),
+                ),
+            ])),
+            route_labels: KV::default(),
+            external_url: "https://example.com".into(),
+            route_labels_rendered: false,
+        };
+        let want = "[ALERTSTATUS] grouplabelvalue1 grouplabelvalue2 (AlertNameExample testing_purpose lab)";
+        assert_eq!(
+            template
+                .execute_text_string(r#"{{ template "email.default.subject" . }}"#, &data)
+                .unwrap(),
+            want
+        );
+        assert_eq!(
+            template
+                .execute_text_string(r#"{{ template "slack.default.title" . }}"#, &data)
+                .unwrap(),
+            want
+        );
+        assert_eq!(
+            template
+                .execute_text_string(r#"{{ template "__subject" . }}"#, &data)
+                .unwrap(),
+            want
+        );
+        // Verify chained dot access without whitespace still works alongside spaced arguments.
+        assert_eq!(
+            template
+                .execute_text_string(
+                    r#"{{ with .CommonLabels.Remove .GroupLabels.Names }}{{ .Values | join "," }}{{ end }}"#,
+                    &data
+                )
+                .unwrap(),
+            "AlertNameExample,testing_purpose,lab"
+        );
+    }
+
+    #[test]
+    fn validate_template_source_rejects_unclosed_actions_and_unknown_functions() {
+        let err = validate_template_source("bad.tmpl", "{{ if .Broken").unwrap_err();
+        assert_eq!(err, "template: bad.tmpl:1: unclosed action");
+        let err = validate_template_source("bad.tmpl", "{{ if .Status }}missing end").unwrap_err();
+        assert!(err.starts_with("template: bad.tmpl:1:"), "{err}");
+        let err =
+            validate_template_source("bad.tmpl", "{{ invalid Go template }}").unwrap_err();
+        assert_eq!(
+            err,
+            r#"template: bad.tmpl:1: function "invalid" not defined"#
+        );
+        assert!(
+            validate_template_source("ok.tmpl", r#"{{ define "x" }}{{ .Status | toUpper }}{{ end }}"#)
+                .is_ok()
+        );
     }
 
     #[test]

@@ -120,13 +120,16 @@ pub struct AlertGroup {
     pub route_labels: BTreeMap<String, String>,
     pub alerts: Vec<GettableAlert>,
 }
+fn default_true() -> bool {
+    true
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Matcher {
     pub name: String,
     pub value: String,
     #[serde(rename = "isRegex")]
     pub is_regex: bool,
-    #[serde(rename = "isEqual")]
+    #[serde(rename = "isEqual", default = "default_true")]
     pub is_equal: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
