@@ -11,12 +11,15 @@ import (
 	"net/http"
 	"os"
 
+	"github.com/go-kit/log"
 	"github.com/grafana/dskit/httpgrpc"
 	"github.com/grafana/dskit/tracing"
 	"github.com/grafana/mimir/pkg/storage/tsdb/bucketcache"
 	"github.com/grafana/mimir/pkg/util/httpgrpcutil"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/propagation"
+	tracesdk "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -125,12 +128,13 @@ type httpgrpcTraceCarrierIn struct {
 }
 
 type extractedCarrierOut struct {
-	Valid      bool   `json:"valid"`
-	TraceID    string `json:"trace_id"`
-	SpanID     string `json:"span_id"`
-	Sampled    bool   `json:"sampled"`
-	Tracestate string `json:"tracestate"`
-	Baggage    string `json:"baggage"`
+	Valid         bool   `json:"valid"`
+	TraceID       string `json:"trace_id"`
+	SpanID        string `json:"span_id"`
+	Sampled       bool   `json:"sampled"`
+	Tracestate    string `json:"tracestate"`
+	Baggage       string `json:"baggage"`
+	JaegerDebugID string `json:"jaeger_debug_id"`
 }
 
 type httpgrpcTraceCarrierOut struct {
@@ -139,20 +143,51 @@ type httpgrpcTraceCarrierOut struct {
 	RustExtracted extractedCarrierOut `json:"rust_extracted"`
 }
 
+type debugIDCaptureProcessor struct {
+	lastDebugID string
+}
+
+func (p *debugIDCaptureProcessor) OnStart(_ context.Context, s tracesdk.ReadWriteSpan) {
+	for _, attr := range s.Attributes() {
+		if string(attr.Key) == "jaeger-debug-id" {
+			p.lastDebugID = attr.Value.AsString()
+		}
+	}
+}
+func (p *debugIDCaptureProcessor) OnEnd(tracesdk.ReadOnlySpan)       {}
+func (p *debugIDCaptureProcessor) Shutdown(context.Context) error    { return nil }
+func (p *debugIDCaptureProcessor) ForceFlush(context.Context) error  { return nil }
+
+func extractJaegerDebugID(ctx context.Context) string {
+	_ = os.Setenv("OTEL_TRACES_EXPORTER", "none")
+	_ = os.Setenv("OTEL_TRACES_SAMPLER", "always_off")
+	cap := &debugIDCaptureProcessor{}
+	closer, err := tracing.NewOTelFromEnv("oracle", log.NewNopLogger(), tracing.WithTracerProviderOptions(tracesdk.WithSpanProcessor(cap)))
+	if err != nil {
+		return ""
+	}
+	defer closer.Close()
+	_, span := otel.Tracer("oracle").Start(ctx, "probe")
+	span.End()
+	return cap.lastDebugID
+}
+
 func extractWithProp(prop propagation.TextMapPropagator, req *httpgrpc.HTTPRequest) extractedCarrierOut {
 	ctx := prop.Extract(context.Background(), (*httpgrpcutil.HttpgrpcHeadersCarrier)(req))
 	sc := trace.SpanContextFromContext(ctx)
 	bag := baggage.FromContext(ctx).String()
+	dbg := extractJaegerDebugID(ctx)
 	if !sc.IsValid() {
-		return extractedCarrierOut{Valid: false, Baggage: bag}
+		return extractedCarrierOut{Valid: false, Baggage: bag, JaegerDebugID: dbg}
 	}
 	return extractedCarrierOut{
-		Valid:      true,
-		TraceID:    sc.TraceID().String(),
-		SpanID:     sc.SpanID().String(),
-		Sampled:    sc.IsSampled(),
-		Tracestate: sc.TraceState().String(),
-		Baggage:    bag,
+		Valid:         true,
+		TraceID:       sc.TraceID().String(),
+		SpanID:        sc.SpanID().String(),
+		Sampled:       sc.IsSampled(),
+		Tracestate:    sc.TraceState().String(),
+		Baggage:       bag,
+		JaegerDebugID: dbg,
 	}
 }
 

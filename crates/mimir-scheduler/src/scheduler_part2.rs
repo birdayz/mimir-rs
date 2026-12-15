@@ -1573,5 +1573,48 @@ mod frontend_addr_tests {
         );
         assert_eq!(jaeger_wins.span_id_hex(), "2222222222222222");
         assert_eq!(jaeger_wins.tracestate, None);
+
+        // Go dskit JaegerDebuggingPropagator reads literal "Jaeger-Debug-Id", not lowercase.
+        let debug_http_msg = FrontendToScheduler {
+            payload: Some(frontend_to_scheduler::Payload::HttpRequest(HttpRequest {
+                headers: vec![
+                    Header {
+                        key: "jaeger-debug-id".to_string(),
+                        values: vec!["ignored-lower".to_string()],
+                    },
+                    Header {
+                        key: "Jaeger-Debug-Id".to_string(),
+                        values: vec!["dbg-http-1".to_string()],
+                    },
+                ],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let dbg_http =
+            super::parent_span_context_for_message(&debug_http_msg, &PropagatorSet::default());
+        assert_eq!(dbg_http.jaeger_debug_id.as_deref(), Some("dbg-http-1"));
+
+        let lower_proto_msg = FrontendToScheduler {
+            payload: Some(frontend_to_scheduler::Payload::ProtobufRequest(
+                ProtobufRequest {
+                    payload: None,
+                    metadata: vec![
+                        MetadataItem {
+                            key: "jaeger-debug-id".to_string(),
+                            value: vec!["ignored-lower".to_string()],
+                        },
+                        MetadataItem {
+                            key: "Jaeger-Debug-Id".to_string(),
+                            value: vec!["dbg-proto-2".to_string()],
+                        },
+                    ],
+                },
+            )),
+            ..Default::default()
+        };
+        let dbg_proto =
+            super::parent_span_context_for_message(&lower_proto_msg, &PropagatorSet::default());
+        assert_eq!(dbg_proto.jaeger_debug_id.as_deref(), Some("dbg-proto-2"));
     }
 }

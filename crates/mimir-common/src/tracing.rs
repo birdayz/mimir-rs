@@ -1006,7 +1006,7 @@ pub fn extract_from_exact_headers<'a>(
             "tracestate" if tracestate.is_none() => tracestate = Some(v),
             "baggage" if baggage.is_none() => baggage = Some(v),
             "uber-trace-id" if uber_trace_id.is_none() => uber_trace_id = Some(v),
-            "jaeger-debug-id" if jaeger_debug_id.is_none() => jaeger_debug_id = Some(v),
+            "Jaeger-Debug-Id" if jaeger_debug_id.is_none() => jaeger_debug_id = Some(v),
             _ => {}
         }
     }
@@ -1015,6 +1015,7 @@ pub fn extract_from_exact_headers<'a>(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let jaeger_debug_id = jaeger_debug_id.filter(|s| !s.is_empty());
     apply_propagators(
         traceparent,
         tracestate,
@@ -2489,7 +2490,7 @@ mod tests {
                 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:2222222222222222:0:1",
             ),
             ("baggage", "k=v"),
-            ("jaeger-debug-id", "dbg-9"),
+            ("Jaeger-Debug-Id", "dbg-9"),
         ];
 
         let jaeger_then_w3c = PropagatorSet::from_spec("jaeger,tracecontext,baggage");
@@ -2535,10 +2536,19 @@ mod tests {
             ),
             ("baggage", "frontend=new"),
             ("baggage", "second=ignored"),
+            ("jaeger-debug-id", "lowercase-ignored"),
+            ("Jaeger-Debug-Id", "exact-debug-id"),
+            ("Jaeger-Debug-Id", "second-debug-ignored"),
         ];
         let ctx = extract_from_exact_headers(headers.into_iter(), &PropagatorSet::default());
         assert_eq!(ctx.span_id_hex(), "2222222222222222");
         assert_eq!(ctx.baggage.as_deref(), Some("frontend=new"));
+        assert_eq!(ctx.jaeger_debug_id.as_deref(), Some("exact-debug-id"));
+
+        let lowercase_only = [("jaeger-debug-id", "lowercase-ignored")];
+        let ctx_lower =
+            extract_from_exact_headers(lowercase_only.into_iter(), &PropagatorSet::default());
+        assert_eq!(ctx_lower.jaeger_debug_id, None);
 
         // First exact value of "" stops lookup (matches Go carrier.Get returning "").
         let empty_first = [

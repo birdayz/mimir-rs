@@ -132,6 +132,7 @@ struct ExtractedCarrierOut {
     sampled: bool,
     tracestate: String,
     baggage: String,
+    jaeger_debug_id: String,
 }
 
 #[derive(Deserialize)]
@@ -272,6 +273,7 @@ fn oracle_httpgrpc_trace_carrier_parity_across_propagator_modes() {
                 sampled: false,
                 tracestate: String::new(),
                 baggage: tc.baggage.unwrap_or_default(),
+                jaeger_debug_id: tc.jaeger_debug_id.unwrap_or_default(),
             };
         }
         ExtractedCarrierOut {
@@ -281,6 +283,7 @@ fn oracle_httpgrpc_trace_carrier_parity_across_propagator_modes() {
             sampled: tc.is_sampled(),
             tracestate: tc.tracestate.unwrap_or_default(),
             baggage: tc.baggage.unwrap_or_default(),
+            jaeger_debug_id: tc.jaeger_debug_id.unwrap_or_default(),
         }
     };
 
@@ -477,4 +480,31 @@ fn oracle_httpgrpc_trace_carrier_parity_across_propagator_modes() {
         rust_extract_out(&rust_raw_headers, &PropagatorSet::from_spec("tracecontext")),
         go_raw_out.go_extracted
     );
+
+    // Go JaegerDebuggingPropagator reads literal "Jaeger-Debug-Id", not lowercase "jaeger-debug-id".
+    for (hdr_key, expected_dbg) in [
+        ("Jaeger-Debug-Id", "dbg-oracle-1"),
+        ("jaeger-debug-id", ""),
+    ] {
+        let dbg_raw = vec![OracleHeader {
+            key: hdr_key.to_string(),
+            values: vec!["dbg-oracle-1".to_string()],
+        }];
+        let go_dbg: HttpgrpcTraceCarrierOut = invoke_oracle(
+            "httpgrpc-trace-carrier",
+            &HttpgrpcTraceCarrierIn {
+                propagators: String::new(),
+                incoming_http: Vec::new(),
+                raw_httpgrpc_headers: dbg_raw.clone(),
+                active_span: None,
+                verify_rust_headers: dbg_raw.clone(),
+            },
+        )
+        .expect("go-oracle jaeger-debug-id parity");
+        assert_eq!(go_dbg.go_extracted.jaeger_debug_id, expected_dbg);
+        assert_eq!(
+            rust_extract_out(&dbg_raw, &PropagatorSet::default()),
+            go_dbg.go_extracted
+        );
+    }
 }
