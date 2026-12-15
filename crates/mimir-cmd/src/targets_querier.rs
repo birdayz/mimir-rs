@@ -2473,7 +2473,7 @@ pub(crate) fn register_querier_operational_metrics(
         .register(Box::new(gate_wait))
         .map_err(|e| anyhow!("registering remote read gate wait metric: {e}"))?;
 
-    let request_duration = prometheus::HistogramVec::new(
+    let fresh_request_duration = prometheus::HistogramVec::new(
         prometheus::HistogramOpts::new(
             "cortex_ingester_client_request_duration_seconds",
             "Time spent doing Ingester requests.",
@@ -2482,11 +2482,20 @@ pub(crate) fn register_querier_operational_metrics(
         &["operation", "status_code"],
     )
     .map_err(|e| anyhow!("creating ingester client duration metric: {e}"))?;
-    registry
-        .register(Box::new(request_duration.clone()))
-        .map_err(|e| anyhow!("registering ingester client duration metric: {e}"))?;
+    let request_duration = match registry.register(Box::new(fresh_request_duration.clone())) {
+        Ok(()) => fresh_request_duration,
+        Err(prometheus::Error::AlreadyReg) => distributor
+            .and_then(|d| d.metrics.ingester_client_request_duration.clone())
+            .ok_or_else(|| {
+                anyhow!(
+                    "registering ingester client duration metric: {}",
+                    prometheus::Error::AlreadyReg
+                )
+            })?,
+        Err(e) => return Err(anyhow!("registering ingester client duration metric: {e}")),
+    };
 
-    let transferred_bytes = prometheus::CounterVec::new(
+    let fresh_transferred_bytes = prometheus::CounterVec::new(
         prometheus::Opts::new(
             "cortex_ingester_client_transferred_bytes_total",
             "Total bytes transferred to/from the ingester.",
@@ -2494,9 +2503,18 @@ pub(crate) fn register_querier_operational_metrics(
         &["ingester_zone"],
     )
     .map_err(|e| anyhow!("creating ingester client bytes metric: {e}"))?;
-    registry
-        .register(Box::new(transferred_bytes.clone()))
-        .map_err(|e| anyhow!("registering ingester client bytes metric: {e}"))?;
+    let transferred_bytes = match registry.register(Box::new(fresh_transferred_bytes.clone())) {
+        Ok(()) => fresh_transferred_bytes,
+        Err(prometheus::Error::AlreadyReg) => distributor
+            .and_then(|d| d.metrics.ingester_client_transferred_bytes.clone())
+            .ok_or_else(|| {
+                anyhow!(
+                    "registering ingester client bytes metric: {}",
+                    prometheus::Error::AlreadyReg
+                )
+            })?,
+        Err(e) => return Err(anyhow!("registering ingester client bytes metric: {e}")),
+    };
 
     if let Some(distributor) = distributor {
         if let Some(old_qd) = &distributor.metrics.query_duration {

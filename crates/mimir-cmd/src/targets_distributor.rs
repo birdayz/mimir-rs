@@ -599,7 +599,7 @@ fn now_ms() -> i64 {
 }
 
 pub(crate) struct GrpcIngesterPushClient {
-    client: IngesterClient<crate::grpc::CustomCompressionChannel>,
+    client: IngesterClient<crate::ingester_query_client::InstrumentedIngesterChannel>,
     cluster_label: String,
     addr: String,
     #[cfg(test)]
@@ -733,19 +733,6 @@ fn build_ingester_push_request(
     .map(|(req, _)| req)
 }
 
-fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
-    let mut parts = vec![err.to_string()];
-    let mut cur = err.source();
-    while let Some(src) = cur {
-        let s = src.to_string();
-        if !s.is_empty() && parts.last().map(String::as_str) != Some(s.as_str()) {
-            parts.push(s);
-        }
-        cur = src.source();
-    }
-    parts.join(": ")
-}
-
 fn map_ring_ctx_err(
     err: mimir_ring::ring::replication_set_tracker::ContextError,
 ) -> BoxDynError {
@@ -842,7 +829,7 @@ impl IngesterPushClient for GrpcIngesterPushClient {
 struct PooledPushClient {
     generation: u64,
     client: Arc<dyn IngesterPushClient>,
-    channel: crate::grpc::CustomCompressionChannel,
+    channel: crate::ingester_query_client::InstrumentedIngesterChannel,
     first_failed_health_check: Option<std::time::Instant>,
 }
 
@@ -851,6 +838,7 @@ pub(crate) struct GrpcIngesterPushPool {
     client_config: mimir_common::grpc::GrpcClientSettings,
     cluster_label: String,
     next_generation: std::sync::atomic::AtomicU64,
+    metrics: parking_lot::Mutex<Option<mimir_distributor::distributor::IngesterClientMetrics>>,
     clients: Arc<parking_lot::Mutex<HashMap<String, PooledPushClient>>>,
 }
 
@@ -866,6 +854,7 @@ impl GrpcIngesterPushPool {
             client_config: grpc_client_settings(&ingester_client_cfg),
             cluster_label,
             next_generation: std::sync::atomic::AtomicU64::new(1),
+            metrics: parking_lot::Mutex::new(None),
             clients: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         }
     }
@@ -904,7 +893,7 @@ impl GrpcIngesterPushPool {
         if !cfg.health_check_enabled {
             return;
         }
-        let snapshot: Vec<(String, u64, crate::grpc::CustomCompressionChannel)> = self
+        let snapshot: Vec<(String, u64, crate::ingester_query_client::InstrumentedIngesterChannel)> = self
             .clients
             .lock()
             .iter()
@@ -1002,6 +991,7 @@ impl IngesterPushPool for GrpcIngesterPushPool {
         instance: &'a mimir_proto::ringpb::InstanceDesc,
     ) -> BoxFuture<'a, Result<Arc<dyn IngesterPushClient>, BoxDynError>> {
         let addr = instance.addr.clone();
+        let zone = instance.zone.clone();
         let instance_id = instance.id.clone();
         let user_id = self.user_id.clone();
         let client_config = self.client_config.clone();
@@ -1011,23 +1001,19 @@ impl IngesterPushPool for GrpcIngesterPushPool {
             if let Some(c) = existing {
                 return Ok(c);
             }
-            let endpoint = client_config.connect(&addr).map_err(|e| {
+            let metrics = self.metrics.lock().clone();
+            let channel = crate::ingester_query_client::connect_instrumented_ingester_channel(
+                &client_config,
+                &addr,
+                &zone,
+                metrics.as_ref(),
+            )
+            .await
+            .map_err(|e| {
                 Arc::new(std::io::Error::other(format!(
                     "failed pushing to ingester {instance_id}: {e}"
                 ))) as BoxDynError
             })?;
-            let raw_channel = endpoint.connect().await.map_err(|e| {
-                Arc::new(std::io::Error::other(format!(
-                    "failed pushing to ingester {instance_id}: {}",
-                    format_error_chain(&e)
-                ))) as BoxDynError
-            })?;
-            let channel = crate::grpc::CustomCompressionChannel::new(
-                raw_channel,
-                &client_config.grpc_compression,
-                client_config.max_recv_msg_size,
-                client_config.max_send_msg_size,
-            );
             let client = IngesterClient::new(channel.clone())
                 .max_decoding_message_size(usize::MAX)
                 .max_encoding_message_size(usize::MAX);
@@ -1057,6 +1043,15 @@ impl IngesterPushPool for GrpcIngesterPushPool {
             let _ = user_id;
             Ok(client)
         })
+    }
+
+    fn attach_client_metrics(
+        &self,
+        metrics: mimir_distributor::distributor::IngesterClientMetrics,
+    ) -> bool {
+        *self.metrics.lock() = Some(metrics);
+        self.clients.lock().clear();
+        true
     }
 }
 
@@ -2651,13 +2646,16 @@ mod tests {
         let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
             .unwrap()
             .connect_lazy();
+        let settings = mimir_common::grpc::GrpcClientSettings {
+            max_recv_msg_size: usize::MAX,
+            max_send_msg_size: usize::MAX,
+            grpc_compression: String::new(),
+            ..Default::default()
+        };
         GrpcIngesterPushClient {
-            client: IngesterClient::new(crate::grpc::CustomCompressionChannel::new(
-                channel,
-                "",
-                usize::MAX,
-                usize::MAX,
-            )),
+            client: IngesterClient::new(
+                crate::ingester_query_client::uninstrumented_ingester_channel(channel, &settings),
+            ),
             cluster_label: String::new(),
             addr: addr.to_string(),
             tracing_override: None,
@@ -3838,12 +3836,7 @@ mod reactive_limiter_tests {
 
         let settings = grpc_client_settings(&mimir_config::IngesterClientConfig::default());
         let raw_ch = settings.connect(&addr.to_string()).unwrap().connect().await.unwrap();
-        let ch = crate::grpc::CustomCompressionChannel::new(
-            raw_ch,
-            &settings.grpc_compression,
-            settings.max_recv_msg_size,
-            settings.max_send_msg_size,
-        );
+        let ch = crate::ingester_query_client::uninstrumented_ingester_channel(raw_ch, &settings);
         let client = GrpcIngesterPushClient {
             client: IngesterClient::new(ch),
             cluster_label: "prod".to_string(),
@@ -4432,6 +4425,126 @@ distributor:
         query_release.notify_waiters();
         push_srv.abort();
         query_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn push_pool_emits_request_duration_and_transferred_bytes_metrics_on_live_push() {
+        use mimir_proto::ingesterpb::ingester_server::{Ingester, IngesterServer};
+        use tokio_stream::wrappers::ReceiverStream;
+
+        struct OkPushIngester;
+
+        #[tonic::async_trait]
+        impl Ingester for OkPushIngester {
+            type QueryStreamStream = ReceiverStream<Result<mimir_proto::ingesterpb::QueryStreamResponse, tonic::Status>>;
+            type LabelNamesAndValuesStream = ReceiverStream<Result<mimir_proto::ingesterpb::LabelNamesAndValuesResponse, tonic::Status>>;
+            type LabelValuesCardinalityStream = ReceiverStream<Result<mimir_proto::ingesterpb::LabelValuesCardinalityResponse, tonic::Status>>;
+            type ActiveSeriesStream = ReceiverStream<Result<mimir_proto::ingesterpb::ActiveSeriesResponse, tonic::Status>>;
+            type SearchLabelNamesStream = ReceiverStream<Result<mimir_proto::ingesterpb::SearchResultBatch, tonic::Status>>;
+            type SearchLabelValuesStream = ReceiverStream<Result<mimir_proto::ingesterpb::SearchResultBatch, tonic::Status>>;
+
+            async fn push(
+                &self,
+                _r: tonic::Request<WriteRequest>,
+            ) -> Result<tonic::Response<WriteResponse>, tonic::Status> {
+                Ok(tonic::Response::new(WriteResponse::default()))
+            }
+            async fn query_stream(&self, _: tonic::Request<mimir_proto::ingesterpb::QueryRequest>) -> Result<tonic::Response<Self::QueryStreamStream>, tonic::Status> { Err(tonic::Status::unimplemented("u")) }
+            async fn query_exemplars(&self, _: tonic::Request<mimir_proto::ingesterpb::ExemplarQueryRequest>) -> Result<tonic::Response<mimir_proto::ingesterpb::ExemplarQueryResponse>, tonic::Status> { Err(tonic::Status::unimplemented("u")) }
+            async fn label_values(&self, _: tonic::Request<mimir_proto::ingesterpb::LabelValuesRequest>) -> Result<tonic::Response<mimir_proto::ingesterpb::LabelValuesResponse>, tonic::Status> { Err(tonic::Status::unimplemented("u")) }
+            async fn label_names(&self, _: tonic::Request<mimir_proto::ingesterpb::LabelNamesRequest>) -> Result<tonic::Response<mimir_proto::ingesterpb::LabelNamesResponse>, tonic::Status> { Err(tonic::Status::unimplemented("u")) }
+            async fn user_stats(&self, _: tonic::Request<mimir_proto::ingesterpb::UserStatsRequest>) -> Result<tonic::Response<mimir_proto::ingesterpb::UserStatsResponse>, tonic::Status> { Err(tonic::Status::unimplemented("u")) }
+            async fn all_user_stats(&self, _: tonic::Request<mimir_proto::ingesterpb::UserStatsRequest>) -> Result<tonic::Response<mimir_proto::ingesterpb::UsersStatsResponse>, tonic::Status> { Err(tonic::Status::unimplemented("u")) }
+            async fn metrics_for_label_matchers(&self, _: tonic::Request<mimir_proto::ingesterpb::MetricsForLabelMatchersRequest>) -> Result<tonic::Response<mimir_proto::ingesterpb::MetricsForLabelMatchersResponse>, tonic::Status> { Err(tonic::Status::unimplemented("u")) }
+            async fn metrics_metadata(&self, _: tonic::Request<mimir_proto::ingesterpb::MetricsMetadataRequest>) -> Result<tonic::Response<mimir_proto::ingesterpb::MetricsMetadataResponse>, tonic::Status> { Err(tonic::Status::unimplemented("u")) }
+            async fn label_names_and_values(&self, _: tonic::Request<mimir_proto::ingesterpb::LabelNamesAndValuesRequest>) -> Result<tonic::Response<Self::LabelNamesAndValuesStream>, tonic::Status> { Err(tonic::Status::unimplemented("u")) }
+            async fn label_values_cardinality(&self, _: tonic::Request<mimir_proto::ingesterpb::LabelValuesCardinalityRequest>) -> Result<tonic::Response<Self::LabelValuesCardinalityStream>, tonic::Status> { Err(tonic::Status::unimplemented("u")) }
+            async fn active_series(&self, _: tonic::Request<mimir_proto::ingesterpb::ActiveSeriesRequest>) -> Result<tonic::Response<Self::ActiveSeriesStream>, tonic::Status> { Err(tonic::Status::unimplemented("u")) }
+            async fn search_label_names(&self, _: tonic::Request<mimir_proto::ingesterpb::SearchLabelNamesRequest>) -> Result<tonic::Response<Self::SearchLabelNamesStream>, tonic::Status> { Err(tonic::Status::unimplemented("u")) }
+            async fn search_label_values(&self, _: tonic::Request<mimir_proto::ingesterpb::SearchLabelValuesRequest>) -> Result<tonic::Response<Self::SearchLabelValuesStream>, tonic::Status> { Err(tonic::Status::unimplemented("u")) }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let srv = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(IngesterServer::new(OkPushIngester))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let reg = Registry::new();
+        let duration = prometheus::HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "cortex_ingester_client_request_duration_seconds",
+                "test duration",
+            ),
+            &["operation", "status_code"],
+        )
+        .unwrap();
+        let transferred = prometheus::CounterVec::new(
+            prometheus::Opts::new(
+                "cortex_ingester_client_transferred_bytes_total",
+                "test bytes",
+            ),
+            &["ingester_zone"],
+        )
+        .unwrap();
+        reg.register(Box::new(duration.clone())).unwrap();
+        reg.register(Box::new(transferred.clone())).unwrap();
+
+        let pool = GrpcIngesterPushPool::new(
+            mimir_config::IngesterClientConfig::default(),
+            String::new(),
+        );
+        assert!(pool.attach_client_metrics(
+            mimir_distributor::distributor::IngesterClientMetrics {
+                request_duration: Some(duration.clone()),
+                transferred_bytes: Some(transferred.clone()),
+            }
+        ));
+
+        let inst = mimir_proto::ringpb::InstanceDesc {
+            id: "ing-push-metrics".to_string(),
+            addr: addr.to_string(),
+            zone: "zone-push".to_string(),
+            ..Default::default()
+        };
+        let client = pool.get_client_for_instance(&inst).await.unwrap();
+        let req = WriteRequest {
+            timeseries: vec![mimir_proto::cortexpb::TimeSeries {
+                labels: vec![mimir_proto::cortexpb::LabelPair {
+                    name: bytes::Bytes::from_static(b"__name__"),
+                    value: bytes::Bytes::from_static(b"push_pool_metric_test"),
+                }],
+                samples: vec![mimir_proto::cortexpb::Sample {
+                    value: 1.0,
+                    timestamp_ms: 1_700_000_000_000,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ctx = mimir_ring::ring::replication_set_tracker::RingContext::background();
+        client
+            .push(&ctx, "tenant-a", &req, &tonic::metadata::MetadataMap::new())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            duration
+                .with_label_values(&["/cortex.Ingester/Push", "OK"])
+                .get_sample_count(),
+            1,
+            "GrpcIngesterPushPool must record cortex_ingester_client_request_duration_seconds"
+        );
+        assert!(
+            transferred.with_label_values(&["zone-push"]).get() > 0.0,
+            "GrpcIngesterPushPool must record cortex_ingester_client_transferred_bytes_total"
+        );
+
+        srv.abort();
     }
 
 }
