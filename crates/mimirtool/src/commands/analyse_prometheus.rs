@@ -336,13 +336,14 @@ impl PrometheusApi {
                 .send()
                 .await?;
             let status = response.status();
-            let body = response.bytes().await?;
             if matches!(
                 status,
                 reqwest::StatusCode::FORBIDDEN
                     | reqwest::StatusCode::METHOD_NOT_ALLOWED
                     | reqwest::StatusCode::NOT_IMPLEMENTED
             ) {
+                let mut response = response;
+                while let Ok(Some(_)) = response.chunk().await {}
                 url.set_query(if encoded_args.is_empty() {
                     None
                 } else {
@@ -359,6 +360,7 @@ impl PrometheusApi {
                 }
                 return Ok(get_body.to_vec());
             }
+            let body = response.bytes().await?;
             if !status.is_success() {
                 let text = String::from_utf8_lossy(&body);
                 return Err(anyhow!(
@@ -807,7 +809,7 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
 
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     struct RecordedRequest {
         method: String,
         target: String,
@@ -1042,15 +1044,18 @@ mod tests {
     impl BoundedMockServer {
         fn start<F>(handler: F) -> Self
         where
-            F: Fn(usize, &RecordedRequest, &mut std::net::TcpStream) + Send + 'static,
+            F: Fn(usize, &RecordedRequest, &mut std::net::TcpStream) + Send + Sync + 'static,
         {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let addr = listener.local_addr().unwrap();
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let stop_bg = Arc::clone(&stop);
+            let handler = Arc::new(handler);
             let handle = std::thread::spawn(move || {
-                let mut recorded = Vec::new();
+                let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let mut workers = Vec::new();
                 let deadline = std::time::Instant::now() + Duration::from_secs(10);
                 while !stop_bg.load(std::sync::atomic::Ordering::SeqCst)
                     && std::time::Instant::now() < deadline
@@ -1058,11 +1063,17 @@ mod tests {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             let _ = stream.set_nonblocking(false);
-                            if let Ok(req) = read_http_request(&mut stream) {
-                                let idx = recorded.len();
-                                handler(idx, &req, &mut stream);
-                                recorded.push(req);
-                            }
+                            let handler = Arc::clone(&handler);
+                            let recorded = Arc::clone(&recorded);
+                            let next_idx = Arc::clone(&next_idx);
+                            workers.push(std::thread::spawn(move || {
+                                if let Ok(req) = read_http_request(&mut stream) {
+                                    let idx = next_idx
+                                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    recorded.lock().unwrap().push(req.clone());
+                                    handler(idx, &req, &mut stream);
+                                }
+                            }));
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(5));
@@ -1070,7 +1081,10 @@ mod tests {
                         Err(_) => break,
                     }
                 }
-                recorded
+                for worker in workers {
+                    let _ = worker.join();
+                }
+                Arc::try_unwrap(recorded).unwrap().into_inner().unwrap()
             });
             Self {
                 addr,
@@ -1298,14 +1312,15 @@ mod tests {
         );
         let _ = fast_server.finish();
 
-        // 2. Shared deadline across POST (100ms -> 405) + fallback GET (headers at 120ms,
-        // body delayed 180ms => total 400ms > 300ms): body read must NOT reset the timeout.
+        // 2. Shared deadline across POST (200ms -> 405) + fallback GET (headers at 100ms,
+        // body delayed 100ms => 200ms each < 300ms, combined 400ms > 300ms): GET must NOT get
+        // a fresh 300ms budget, and GET must actually be sent.
         let slow_get_body_server = BoundedMockServer::start(|idx, _req, stream| {
             if idx == 0 {
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(200));
                 write_http_response(stream, "405 Method Not Allowed", "use get");
             } else {
-                std::thread::sleep(Duration::from_millis(120));
+                std::thread::sleep(Duration::from_millis(100));
                 let body = r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#;
                 let headers = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1313,7 +1328,7 @@ mod tests {
                 );
                 let _ = stream.write_all(headers.as_bytes());
                 let _ = stream.flush();
-                std::thread::sleep(Duration::from_millis(180));
+                std::thread::sleep(Duration::from_millis(100));
                 let _ = stream.write_all(body.as_bytes());
                 let _ = stream.flush();
             }
@@ -1333,14 +1348,25 @@ mod tests {
             "expected deadline error, got: {err}"
         );
         let requests = slow_get_body_server.finish();
-        assert!(
-            !requests.is_empty() && requests[0].method == "POST",
-            "expected POST request, got: {requests:?}"
+        let methods: Vec<&str> = requests.iter().map(|r| r.method.as_str()).collect();
+        assert_eq!(
+            methods,
+            vec!["POST", "GET"],
+            "expected POST followed by fallback GET, got: {requests:?}"
         );
 
         // 3. Slow 405 body held open past deadline: must fail with deadline exceeded and
-        // never issue the fallback GET.
-        let slow_405_body_server = BoundedMockServer::start(|_idx, _req, stream| {
+        // never issue the fallback GET. Concurrent accept ensures a premature GET would be
+        // accepted and recorded immediately instead of blocked behind POST.
+        let slow_405_body_server = BoundedMockServer::start(|_idx, req, stream| {
+            if req.method == "GET" {
+                write_http_response(
+                    stream,
+                    "200 OK",
+                    r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#,
+                );
+                return;
+            }
             let body = "delayed-405-body";
             let headers = format!(
                 "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1372,6 +1398,41 @@ mod tests {
             methods,
             vec!["POST"],
             "fallback GET must not be sent after 405 body expires deadline"
+        );
+
+        // 4. Truncated 405 POST body with time remaining must still fall back to GET and succeed.
+        let truncated_405_server = BoundedMockServer::start(|idx, _req, stream| {
+            if idx == 0 {
+                let headers = "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: text/plain\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial";
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.flush();
+            } else {
+                write_http_response(
+                    stream,
+                    "200 OK",
+                    r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#,
+                );
+            }
+        });
+        let api_truncated = PrometheusApi {
+            address: format!("http://{}/prom", truncated_405_server.addr),
+            username: String::new(),
+            tenant_id: "tenant-1".to_string(),
+            password: String::new(),
+            auth_token: String::new(),
+        };
+        assert_eq!(
+            api_truncated
+                .query("up", UNIX_EPOCH, Duration::from_secs(2))
+                .expect("truncated 405 body with time remaining must fall back to GET"),
+            Some(Vec::new())
+        );
+        let requests = truncated_405_server.finish();
+        let methods: Vec<&str> = requests.iter().map(|r| r.method.as_str()).collect();
+        assert_eq!(
+            methods,
+            vec!["POST", "GET"],
+            "expected POST followed by fallback GET after truncated 405 body"
         );
     }
 }
