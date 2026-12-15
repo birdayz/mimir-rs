@@ -202,7 +202,23 @@ fn max_concurrency(module: &QuerierModule) -> usize {
     }
 }
 
+struct RemoteReadInflightGuard(Option<prometheus::Gauge>);
+
+impl Drop for RemoteReadInflightGuard {
+    fn drop(&mut self) {
+        if let Some(gauge) = &self.0 {
+            gauge.dec();
+        }
+    }
+}
+
 pub(crate) fn handle_remote_read(module: &Arc<QuerierModule>, tenant: &str, request: &ApiRequest) -> Response {
+    let rr_metrics = crate::targets_querier::remote_read_handler_metrics();
+    let _inflight = RemoteReadInflightGuard(rr_metrics.as_ref().map(|m| {
+        m.queries.inc();
+        m.queries.clone()
+    }));
+    let gate_start = std::time::Instant::now();
     let queryable = TenantQueryable {
         inner: Arc::clone(&module.queryable),
         tenant_id: tenant.to_string(),
@@ -210,6 +226,11 @@ pub(crate) fn handle_remote_read(module: &Arc<QuerierModule>, tenant: &str, requ
     };
     let concurrency = max_concurrency(module);
     let body = request.body.clone();
+    if let Some(metrics) = &rr_metrics {
+        metrics
+            .gate_wait_duration
+            .observe(gate_start.elapsed().as_secs_f64());
+    }
     let (mut result, query_ctx) = block_on(with_query_context(async move {
         let query_ctx = mimir_proto::client::streaming::QueryContextSnapshot::capture();
         let response = mimir_querier::remote_read::handle_remote_read_streaming(

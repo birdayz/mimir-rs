@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::response::Response;
-use mimir_querier::distributor_queryable::{DistributorSearch, MetricsMetadataRequest, ScrapeMetadata};
+use mimir_querier::distributor_queryable::{
+    Distributor as QuerierDistributor, MetricsMetadataRequest, ScrapeMetadata,
+};
 
 use super::json::{self, Escape};
 use super::{response, ApiRequest};
@@ -27,13 +29,21 @@ fn parse_i32(raw: &str) -> Option<i32> {
 struct TenantSupplier<'a> {
     module: &'a QuerierModule,
     request: &'a MetricsMetadataRequest,
+    propagation: &'a mimir_common::propagation::Context,
 }
 
 impl mimir_querier::tenantfederation::merge_metadata::MetadataSupplier for TenantSupplier<'_> {
     fn metrics_metadata(&self, tenant_id: &str) -> Result<Vec<ScrapeMetadata>, String> {
         match self.module.distributor.as_ref() {
-            Some(distributor) => DistributorAdapter::with_tenant(Arc::clone(distributor), tenant_id.to_string())
-                .metrics_metadata(self.request),
+            Some(distributor) => {
+                let ctx = mimir_storage::lazyquery::Context {
+                    tenant_id: Some(tenant_id.to_string()),
+                    propagation: self.propagation.clone(),
+                };
+                DistributorAdapter::with_tenant(Arc::clone(distributor), tenant_id.to_string())
+                    .metrics_metadata(&ctx, self.request)
+                    .map_err(|e| e.to_string())
+            }
             None => Ok(Vec::new()),
         }
     }
@@ -63,7 +73,11 @@ pub(crate) fn handle_metadata(module: &Arc<QuerierModule>, tenant: &str, request
         limit_per_metric,
         metric_names: Vec::new(),
     };
-    let supplier = TenantSupplier { module, request: &req };
+    let supplier = TenantSupplier {
+        module,
+        request: &req,
+        propagation: &request.propagation,
+    };
     let tenant_ids: Vec<String> = tenant.split('|').map(str::to_string).collect();
     let items = match mimir_querier::tenantfederation::merge_metadata::merge_metadata_suppliers(&supplier, &tenant_ids) {
         Ok(items) => items,

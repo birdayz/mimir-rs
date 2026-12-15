@@ -2406,3 +2406,397 @@ async fn serve_query_http_canonicalizes_httpgrpc_response_headers() {
     assert_eq!(multi_entries[0].values, vec!["first", "second"]);
     assert!(!converted.headers.iter().any(|h| h.key == "x-custom-multi"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn querier_api_responses_emit_vary_origin_on_success_and_error() {
+    let h = harness();
+    let ok = worker(&h, "GET", &format!("/prometheus/api/v1/query?query=1&{T}"), Some("t")).await;
+    assert_eq!(ok.status, 200);
+    assert!(
+        ok.headers
+            .get_all(axum::http::header::VARY)
+            .iter()
+            .any(|v| v.to_str().ok() == Some("Origin")),
+        "expected Vary: Origin on 200 response: {:?}",
+        ok.headers
+    );
+
+    let err = worker(&h, "GET", "/prometheus/api/v1/query?query=invalid(((", Some("t")).await;
+    assert_eq!(err.status, 400);
+    assert!(
+        err.headers
+            .get_all(axum::http::header::VARY)
+            .iter()
+            .any(|v| v.to_str().ok() == Some("Origin")),
+        "expected Vary: Origin on 400 error response: {:?}",
+        err.headers
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn label_values_cardinality_limit_returns_http_400_without_newline() {
+    use futures::future::BoxFuture;
+    use futures::FutureExt;
+    use mimir_distributor::distributor::{
+        Config as DistributorConfig, Distributor, IngesterPushClient, IngesterPushPool,
+    };
+    use mimir_ring::kv::inmemory::InMemoryKv;
+    use mimir_ring::ring::model::ring_desc_codec;
+    use mimir_ring::ring::replication_strategy::DefaultReplicationStrategy;
+    use mimir_ring::ring::{Ring, RingSettings};
+
+    struct NoopPushPool;
+    impl IngesterPushPool for NoopPushPool {
+        fn get_client_for_instance<'a>(
+            &'a self,
+            _: &'a mimir_proto::ringpb::InstanceDesc,
+        ) -> BoxFuture<
+            'a,
+            Result<Arc<dyn IngesterPushClient>, Arc<dyn std::error::Error + Send + Sync>>,
+        > {
+            async {
+                Err(Arc::new(std::io::Error::other("unused"))
+                    as Arc<dyn std::error::Error + Send + Sync>)
+            }
+            .boxed()
+        }
+    }
+
+    let kv = Arc::new(InMemoryKv::new(ring_desc_codec()));
+    let ring = Ring::with_store_and_strategy(
+        RingSettings {
+            heartbeat_timeout: Duration::from_secs(60),
+            replication_factor: 1,
+            zone_awareness_enabled: false,
+            excluded_zones: Vec::new(),
+            subring_cache_disabled: false,
+        },
+        "ingester",
+        "ring",
+        kv,
+        Arc::new(DefaultReplicationStrategy),
+        None,
+    )
+    .unwrap();
+    let mut limits = LimitsConfig::default();
+    limits.cardinality_analysis_enabled = true;
+    limits.label_values_max_cardinality_label_names_per_request = 1;
+    let overrides = Arc::new(Overrides::new(limits.clone()));
+    let distributor = Arc::new(
+        Distributor::builder(
+            DistributorConfig::default(),
+            overrides,
+            ring,
+            Arc::new(NoopPushPool),
+        )
+        .build(),
+    );
+
+    let mut h = harness_with(MimirConfig::default(), limits, "mimir", None, false);
+    let mut module = (*h.module).clone();
+    module.distributor = Some(distributor);
+    h.module = Arc::new(module);
+
+    let resp = worker(
+        &h,
+        "GET",
+        "/prometheus/api/v1/cardinality/label_values?label_names[]=job&label_names[]=env",
+        Some("tenant-a"),
+    )
+    .await;
+    assert_eq!(resp.status, 400);
+    assert_eq!(
+        resp.headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/plain; charset=utf-8")
+    );
+    assert!(
+        resp.headers.get(axum::http::header::X_CONTENT_TYPE_OPTIONS).is_none(),
+        "Go respondFromError does not set nosniff on httpgrpc 400"
+    );
+    assert_eq!(
+        resp.text(),
+        "label values cardinality request label names limit (limit: 1 actual: 2) exceeded"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metadata_endpoint_propagates_read_consistency_context_to_ingester() {
+    use futures::future::BoxFuture;
+    use futures::FutureExt;
+    use mimir_distributor::distributor::{
+        Config as DistributorConfig, Distributor, IngesterPushClient, IngesterPushPool, PushRing,
+    };
+    use mimir_distributor::query::{
+        IngesterClientPool as QueryClientPool, IngesterQueryClient, MimirQueryRing, QueryError,
+        ResponseStream,
+    };
+    use mimir_proto::client::streaming::QueryStreamClient;
+    use mimir_proto::ingesterpb;
+    use mimir_proto::ringpb::{Desc as RingDesc, InstanceDesc, InstanceState};
+    use mimir_ring::kv::inmemory::InMemoryKv;
+    use mimir_ring::kv::KvClient;
+    use mimir_ring::ring::model::ring_desc_codec;
+    use mimir_ring::ring::replication_set_tracker::RingContext;
+    use mimir_ring::ring::replication_strategy::DefaultReplicationStrategy;
+    use mimir_ring::ring::{Ring, RingSettings};
+
+    struct NoopPushPool;
+    impl IngesterPushPool for NoopPushPool {
+        fn get_client_for_instance<'a>(
+            &'a self,
+            _: &'a InstanceDesc,
+        ) -> BoxFuture<
+            'a,
+            Result<Arc<dyn IngesterPushClient>, Arc<dyn std::error::Error + Send + Sync>>,
+        > {
+            async {
+                Err(Arc::new(std::io::Error::other("unused"))
+                    as Arc<dyn std::error::Error + Send + Sync>)
+            }
+            .boxed()
+        }
+    }
+
+    #[derive(Default)]
+    struct CapturedConsistency {
+        items: Mutex<Vec<Option<mimir_querier::api::ReadConsistencyContext>>>,
+    }
+
+    struct CaptureQueryClient(Arc<CapturedConsistency>);
+    impl IngesterQueryClient for CaptureQueryClient {
+        fn query_stream<'a>(
+            &'a self,
+            _: &'a RingContext,
+            _: &'a str,
+            _: &'a ingesterpb::QueryRequest,
+        ) -> BoxFuture<'a, Result<Box<dyn QueryStreamClient>, QueryError>> {
+            async { Err(QueryError::message("unused")) }.boxed()
+        }
+        fn query_exemplars<'a>(
+            &'a self,
+            _: &'a RingContext,
+            _: &'a str,
+            _: &'a ingesterpb::ExemplarQueryRequest,
+        ) -> BoxFuture<'a, Result<ingesterpb::ExemplarQueryResponse, QueryError>> {
+            async { Err(QueryError::message("unused")) }.boxed()
+        }
+        fn label_values<'a>(
+            &'a self,
+            _: &'a RingContext,
+            _: &'a str,
+            _: &'a ingesterpb::LabelValuesRequest,
+        ) -> BoxFuture<'a, Result<ingesterpb::LabelValuesResponse, QueryError>> {
+            async { Err(QueryError::message("unused")) }.boxed()
+        }
+        fn label_names<'a>(
+            &'a self,
+            _: &'a RingContext,
+            _: &'a str,
+            _: &'a ingesterpb::LabelNamesRequest,
+        ) -> BoxFuture<'a, Result<ingesterpb::LabelNamesResponse, QueryError>> {
+            async { Err(QueryError::message("unused")) }.boxed()
+        }
+        fn metrics_for_label_matchers<'a>(
+            &'a self,
+            _: &'a RingContext,
+            _: &'a str,
+            _: &'a ingesterpb::MetricsForLabelMatchersRequest,
+        ) -> BoxFuture<'a, Result<ingesterpb::MetricsForLabelMatchersResponse, QueryError>> {
+            async { Err(QueryError::message("unused")) }.boxed()
+        }
+        fn metrics_metadata<'a>(
+            &'a self,
+            ctx: &'a RingContext,
+            _: &'a str,
+            _: &'a ingesterpb::MetricsMetadataRequest,
+        ) -> BoxFuture<'a, Result<ingesterpb::MetricsMetadataResponse, QueryError>> {
+            let consistency = ctx
+                .value::<
+                    mimir_querier::api::ReadConsistencyContext,
+                    mimir_querier::api::ReadConsistencyContext,
+                >()
+                .map(|c| (*c).clone());
+            self.0.items.lock().unwrap().push(consistency);
+            async { Ok(ingesterpb::MetricsMetadataResponse::default()) }.boxed()
+        }
+        fn label_names_and_values<'a>(
+            &'a self,
+            _: &'a RingContext,
+            _: &'a str,
+            _: &'a ingesterpb::LabelNamesAndValuesRequest,
+        ) -> BoxFuture<
+            'a,
+            Result<Box<dyn ResponseStream<ingesterpb::LabelNamesAndValuesResponse>>, QueryError>,
+        > {
+            async { Err(QueryError::message("unused")) }.boxed()
+        }
+        fn label_values_cardinality<'a>(
+            &'a self,
+            _: &'a RingContext,
+            _: &'a str,
+            _: &'a ingesterpb::LabelValuesCardinalityRequest,
+        ) -> BoxFuture<
+            'a,
+            Result<Box<dyn ResponseStream<ingesterpb::LabelValuesCardinalityResponse>>, QueryError>,
+        > {
+            async { Err(QueryError::message("unused")) }.boxed()
+        }
+        fn active_series<'a>(
+            &'a self,
+            _: &'a RingContext,
+            _: &'a str,
+            _: &'a ingesterpb::ActiveSeriesRequest,
+        ) -> BoxFuture<
+            'a,
+            Result<Box<dyn ResponseStream<ingesterpb::ActiveSeriesResponse>>, QueryError>,
+        > {
+            async { Err(QueryError::message("unused")) }.boxed()
+        }
+        fn search_label_names<'a>(
+            &'a self,
+            _: &'a RingContext,
+            _: &'a str,
+            _: &'a ingesterpb::SearchLabelNamesRequest,
+        ) -> BoxFuture<
+            'a,
+            Result<Box<dyn ResponseStream<ingesterpb::SearchResultBatch>>, QueryError>,
+        > {
+            async { Err(QueryError::message("unused")) }.boxed()
+        }
+        fn search_label_values<'a>(
+            &'a self,
+            _: &'a RingContext,
+            _: &'a str,
+            _: &'a ingesterpb::SearchLabelValuesRequest,
+        ) -> BoxFuture<
+            'a,
+            Result<Box<dyn ResponseStream<ingesterpb::SearchResultBatch>>, QueryError>,
+        > {
+            async { Err(QueryError::message("unused")) }.boxed()
+        }
+        fn user_stats<'a>(
+            &'a self,
+            _: &'a RingContext,
+            _: &'a str,
+            _: &'a ingesterpb::UserStatsRequest,
+        ) -> BoxFuture<'a, Result<ingesterpb::UserStatsResponse, QueryError>> {
+            async { Err(QueryError::message("unused")) }.boxed()
+        }
+        fn all_user_stats<'a>(
+            &'a self,
+            _: &'a RingContext,
+            _: &'a str,
+            _: &'a ingesterpb::UserStatsRequest,
+        ) -> BoxFuture<'a, Result<ingesterpb::UsersStatsResponse, QueryError>> {
+            async { Err(QueryError::message("unused")) }.boxed()
+        }
+    }
+
+    struct CaptureQueryPool(Arc<CapturedConsistency>);
+    impl QueryClientPool for CaptureQueryPool {
+        fn get_client_for_instance<'a>(
+            &'a self,
+            _: &'a InstanceDesc,
+        ) -> BoxFuture<'a, Result<Arc<dyn IngesterQueryClient>, QueryError>> {
+            let captured = Arc::clone(&self.0);
+            async move { Ok(Arc::new(CaptureQueryClient(captured)) as Arc<dyn IngesterQueryClient>) }
+                .boxed()
+        }
+    }
+
+    let kv = Arc::new(InMemoryKv::new(ring_desc_codec()));
+    let mut desc = RingDesc::default();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    desc.ingesters.insert(
+        "ing-1".to_string(),
+        InstanceDesc {
+            addr: "127.0.0.1:9095".to_string(),
+            timestamp: now,
+            state: InstanceState::Active as i32,
+            tokens: vec![1, 2, 3],
+            zone: "zone-a".to_string(),
+            registered_timestamp: now,
+            ..Default::default()
+        },
+    );
+    kv.cas(
+        "ring",
+        Box::new(move |_| Ok(mimir_ring::kv::CasOutcome::Update(Box::new(desc.clone())))),
+    )
+    .await
+    .unwrap();
+    let ring = Ring::with_store_and_strategy(
+        RingSettings {
+            heartbeat_timeout: Duration::from_secs(60),
+            replication_factor: 1,
+            zone_awareness_enabled: false,
+            excluded_zones: Vec::new(),
+            subring_cache_disabled: false,
+        },
+        "ingester",
+        "ring",
+        kv,
+        Arc::new(DefaultReplicationStrategy),
+        None,
+    )
+    .unwrap();
+    let ring_svc = Arc::clone(&ring).into_service();
+    {
+        use mimir_common::services::{Service as _, ServiceContext};
+        ring_svc.start_async(ServiceContext::background()).await.unwrap();
+        ring_svc.await_running().await.unwrap();
+    }
+    let captured = Arc::new(CapturedConsistency::default());
+    let overrides = Arc::new(Overrides::new(LimitsConfig::default()));
+    let push_ring: Arc<dyn PushRing> = ring.clone();
+    let mut builder = Distributor::builder(
+        DistributorConfig::default(),
+        overrides,
+        push_ring,
+        Arc::new(NoopPushPool),
+    );
+    builder.query_ring = Some(Arc::new(MimirQueryRing::new(ring)));
+    builder.query_client_pool = Some(Arc::new(CaptureQueryPool(Arc::clone(&captured))));
+    let distributor = Arc::new(builder.build());
+
+    let mut h = harness_with(MimirConfig::default(), LimitsConfig::default(), "mimir", None, false);
+    let mut module = (*h.module).clone();
+    module.distributor = Some(distributor);
+    h.module = Arc::new(module);
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/prometheus/api/v1/metadata")
+        .header("X-Scope-OrgID", "tenant-a")
+        .header("X-Read-Consistency", "strong")
+        .header("X-Read-Consistency-Offsets", "v1=0:7")
+        .header("X-Read-Consistency-Max-Delay", "10s")
+        .body(Body::empty())
+        .unwrap();
+    let resp = route_query_request(Arc::clone(&h.module), req).await;
+    assert_eq!(resp.status(), 200);
+
+    {
+        let items = captured.items.lock().unwrap();
+        assert_eq!(items.len(), 1);
+        let consistency = items[0]
+            .as_ref()
+            .expect("ReadConsistencyContext must be propagated to MetricsMetadata");
+        assert_eq!(consistency.level.as_deref(), Some("strong"));
+        assert_eq!(
+            consistency.offsets.as_ref().map(|o| o.0.as_str()),
+            Some("v1=0:7")
+        );
+        assert_eq!(consistency.max_delay, Some(Duration::from_secs(10)));
+    }
+    {
+        use mimir_common::services::Service as _;
+        ring_svc.stop_async();
+        let _ = ring_svc.await_terminated().await;
+    }
+}

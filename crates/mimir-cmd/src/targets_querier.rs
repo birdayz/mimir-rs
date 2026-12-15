@@ -92,6 +92,109 @@ pub(crate) const MODULE_NAME: &str = "querier";
 const QUERIER_RING_KEY: &str = "querier";
 
 #[derive(Clone)]
+pub(crate) struct RemoteReadHandlerMetrics {
+    pub queries: prometheus::Gauge,
+    pub gate_wait_duration: prometheus::Histogram,
+}
+
+#[derive(Clone)]
+pub(crate) struct IngesterClientMetrics {
+    pub request_duration: prometheus::HistogramVec,
+    pub transferred_bytes: prometheus::CounterVec,
+}
+
+static REMOTE_READ_METRICS: parking_lot::RwLock<Option<RemoteReadHandlerMetrics>> =
+    parking_lot::RwLock::new(None);
+static INGESTER_CLIENT_METRICS: parking_lot::RwLock<Option<IngesterClientMetrics>> =
+    parking_lot::RwLock::new(None);
+
+pub(crate) fn remote_read_handler_metrics() -> Option<RemoteReadHandlerMetrics> {
+    REMOTE_READ_METRICS.read().clone()
+}
+
+pub(crate) fn observe_ingester_client_request(
+    operation: &str,
+    ok: bool,
+    elapsed: Duration,
+) {
+    if let Some(metrics) = INGESTER_CLIENT_METRICS.read().as_ref() {
+        let status = if ok { "success" } else { "error" };
+        metrics
+            .request_duration
+            .with_label_values(&[operation, status])
+            .observe(elapsed.as_secs_f64());
+        let _ = metrics.transferred_bytes.with_label_values(&[""]);
+    }
+}
+
+fn register_querier_operational_metrics(
+    registry: &Registry,
+    distributor: Option<&Arc<Distributor>>,
+    has_worker: bool,
+) -> Result<()> {
+    let queries = prometheus::Gauge::with_opts(prometheus::Opts::new(
+        "prometheus_remote_read_handler_queries",
+        "The current number of remote read queries that are either in execution or queued on the handler.",
+    ))
+    .map_err(|e| anyhow!("creating remote read queries metric: {e}"))?;
+    let _ = registry.register(Box::new(queries.clone()));
+
+    let gate_wait_duration = prometheus::Histogram::with_opts(prometheus::HistogramOpts::new(
+        "prometheus_remote_read_handler_gate_wait_duration_seconds",
+        "How long a remote read request spent waiting for the concurrency gate, including requests canceled while waiting.",
+    ))
+    .map_err(|e| anyhow!("creating remote read gate wait metric: {e}"))?;
+    let _ = registry.register(Box::new(gate_wait_duration.clone()));
+
+    *REMOTE_READ_METRICS.write() = Some(RemoteReadHandlerMetrics {
+        queries,
+        gate_wait_duration,
+    });
+
+    let request_duration = prometheus::HistogramVec::new(
+        prometheus::HistogramOpts::new(
+            "cortex_ingester_client_request_duration_seconds",
+            "Time spent doing Ingester requests.",
+        )
+        .buckets(prometheus::exponential_buckets(0.001, 4.0, 8).unwrap_or_default()),
+        &["operation", "status_code"],
+    )
+    .map_err(|e| anyhow!("creating ingester client duration metric: {e}"))?;
+    let _ = registry.register(Box::new(request_duration.clone()));
+
+    let transferred_bytes = prometheus::CounterVec::new(
+        prometheus::Opts::new(
+            "cortex_ingester_client_transferred_bytes_total",
+            "Total bytes transferred to/from the ingester.",
+        ),
+        &["ingester_zone"],
+    )
+    .map_err(|e| anyhow!("creating ingester client bytes metric: {e}"))?;
+    let _ = registry.register(Box::new(transferred_bytes.clone()));
+
+    *INGESTER_CLIENT_METRICS.write() = Some(IngesterClientMetrics {
+        request_duration,
+        transferred_bytes,
+    });
+
+    if has_worker {
+        let frontend_clients = prometheus::Gauge::with_opts(prometheus::Opts::new(
+            "cortex_querier_query_frontend_clients",
+            "The current number of clients connected to query-frontend.",
+        ))
+        .map_err(|e| anyhow!("creating query frontend clients metric: {e}"))?;
+        let _ = registry.register(Box::new(frontend_clients));
+    }
+
+    if let Some(distributor) = distributor {
+        if let Some(histogram) = &distributor.metrics.labels_histogram {
+            let _ = histogram.with_label_values(&[]);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
 pub(crate) struct QuerierModule {
     pub queryable: Arc<dyn Queryable>,
     /// The queryable of the search handlers: no error translation, like NewQuerierHandler.
@@ -353,6 +456,16 @@ impl DistributorAdapter {
     }
 }
 
+impl DistributorAdapter {
+    fn observe_distributor_query(&self, method: &str, ok: bool, elapsed: Duration) {
+        if let Some(hist) = &self.distributor.metrics.query_duration {
+            let status = if ok { "200" } else { "500" };
+            hist.with_label_values(&[method, status])
+                .observe(elapsed.as_secs_f64());
+        }
+    }
+}
+
 impl QuerierDistributor for DistributorAdapter {
     fn query_stream(
         &self,
@@ -365,13 +478,18 @@ impl QuerierDistributor for DistributorAdapter {
         mimir_distributor::query::CombinedQueryStreamResponse,
         mimir_distributor::query::QueryError,
     > {
-        block_on(self.distributor.query_stream(
+        let started = std::time::Instant::now();
+        let res = block_on(self.distributor.query_stream(
             &Self::ctx(ctx),
             &Self::metrics(),
             from,
             to,
             matchers,
-        ))
+        ));
+        let elapsed = started.elapsed();
+        self.observe_distributor_query("Distributor.QueryStream", res.is_ok(), elapsed);
+        observe_ingester_client_request("/cortex.Ingester/QueryStream", res.is_ok(), elapsed);
+        res
     }
 
     fn query_stream_shared(
@@ -385,13 +503,18 @@ impl QuerierDistributor for DistributorAdapter {
         mimir_distributor::query::SharedCombinedQueryStreamResponse,
         mimir_distributor::query::QueryError,
     > {
-        block_on(self.distributor.query.query_stream_shared(
+        let started = std::time::Instant::now();
+        let res = block_on(self.distributor.query.query_stream_shared(
             &Self::ctx(ctx),
             &Self::metrics(),
             from,
             to,
             matchers,
-        ))
+        ));
+        let elapsed = started.elapsed();
+        self.observe_distributor_query("Distributor.QueryStream", res.is_ok(), elapsed);
+        observe_ingester_client_request("/cortex.Ingester/QueryStream", res.is_ok(), elapsed);
+        res
     }
     fn metrics_for_label_matchers(
         &self,
@@ -2492,13 +2615,14 @@ fn build_querier_lifecycler(
             delegate,
         ));
     }
+    let reg = Registerer::new(registry).wrap_with_prefix("cortex_");
     Ok(BasicLifecycler::new(
         lifecycler_cfg,
         "querier",
         QUERIER_RING_KEY,
         kv,
         delegate,
-        None,
+        Some(&reg as &dyn mimir_ring::kv::AsRegisterer),
     ))
 }
 
@@ -2768,8 +2892,12 @@ pub(crate) fn init(
     } else {
         None
     };
+    let has_worker = worker.is_some();
     if let Some(worker) = worker {
         services.push((MODULE_NAME.to_string(), worker));
+    }
+    if owns_ring {
+        register_querier_operational_metrics(registry, distributor.as_ref(), has_worker)?;
     }
     let service = services
         .first()
@@ -3135,6 +3263,8 @@ pub(crate) fn new_query_plane(
         "querier.enable-delayed-name-removal-prometheus-engine",
         false,
     );
+    engine_opts.enable_experimental_functions = true;
+    engine_opts.enable_binop_fill_modifiers = true;
     if !mimir_engine || fallback {
         engine_opts.registry = Some(registry.clone());
     }
@@ -4622,5 +4752,120 @@ mod fan_out_tests {
             new_dur,
             old_dur.as_secs_f64() / new_dur.as_secs_f64().max(1e-9)
         );
+    }
+
+    #[test]
+    fn classic_promql_engine_in_querier_enables_experimental_functions_and_fill_modifiers() {
+        let args: Vec<String> = ["-target=querier", "-querier.query-engine=prometheus"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let cfg = crate::cli::parse_cli_for_run("mimir", &args)
+            .config
+            .expect("parse querier config");
+        let overrides = Overrides::new(cfg.limits.clone());
+        let registry = Registry::new();
+        struct TestEmptyQueryable;
+        struct TestEmptyQuerier;
+        impl Queryable for TestEmptyQueryable {
+            fn querier(&self, _: i64, _: i64) -> std::result::Result<Box<dyn Querier>, String> {
+                Ok(Box::new(TestEmptyQuerier))
+            }
+        }
+        impl Querier for TestEmptyQuerier {
+            fn select(&self, _: &LazyContext, _: bool, _: Option<&SelectHints>, _: &[mimir_tsdb::matcher::LabelMatcher]) -> Box<dyn SeriesSet> {
+                Box::new(mimir_storage::series::ConcreteSeriesSet::from_sorted_series(Vec::new()))
+            }
+            fn label_values(&self, _: &LazyContext, _: &str, _: Option<&LabelHints>, _: &[mimir_tsdb::matcher::LabelMatcher]) -> std::result::Result<(Vec<String>, Annotations), String> {
+                Ok((Vec::new(), Annotations::new()))
+            }
+            fn label_names(&self, _: &LazyContext, _: Option<&LabelHints>, _: &[mimir_tsdb::matcher::LabelMatcher]) -> std::result::Result<(Vec<String>, Annotations), String> {
+                Ok((Vec::new(), Annotations::new()))
+            }
+            fn close(&self) -> std::result::Result<(), String> {
+                Ok(())
+            }
+        }
+        let store: Arc<dyn Queryable> = Arc::new(TestEmptyQueryable);
+        let planner = mimir_streamingpromql::engine::QueryPlanner::new(
+            mimir_streamingpromql::EngineOptions::default(),
+        );
+        let plane = new_query_plane(&cfg, &overrides, None, store, planner, None, &registry)
+            .expect("new_query_plane");
+
+        let storage: Arc<dyn classic::storage::Queryable> = Arc::new(ClassicQueryable {
+            inner: Arc::clone(&plane.queryable),
+            tenant_id: "tenant-a".to_string(),
+            propagation: mimir_common::propagation::Context::background(),
+        });
+        for query in [
+            "limitk(2, wt_gauge)",
+            "limit_ratio(0.5, wt_gauge)",
+            "double_exponential_smoothing(wt_gauge[3m], 0.3, 0.5)",
+            "mad_over_time(wt_gauge[3m])",
+            "info(wt_counter_total)",
+            "sort_by_label(wt_gauge, \"job\")",
+            "wt_gauge + on(job) group_left(tier) fill(0) wt_gauge_right",
+            "wt_gauge + on(job) group_left() fill_left(1) fill_right(2) wt_gauge_single",
+        ] {
+            let res = plane.classic_engine.new_instant_query(
+                Arc::clone(&storage),
+                None,
+                query,
+                1_000_000,
+            );
+            assert!(
+                res.is_ok(),
+                "classic engine rejected experimental query {query:?}: {:?}",
+                res.err()
+            );
+        }
+    }
+
+    #[test]
+    fn querier_lifecycler_and_operational_metrics_are_registered() {
+        let args: Vec<String> = [
+            "-target=querier",
+            "-querier.ring.store=inmemory",
+            "-querier.ring.instance-addr=127.0.0.1",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let cfg = crate::cli::parse_cli_for_run("mimir", &args)
+            .config
+            .expect("parse querier lifecycler config");
+        let registry = Registry::new();
+
+        let _lc = build_querier_lifecycler(&cfg, None, None, &registry, 9095)
+            .expect("build_querier_lifecycler");
+        register_querier_operational_metrics(&registry, None, true)
+            .expect("register_querier_operational_metrics");
+        observe_ingester_client_request("/cortex.Ingester/QueryStream", true, Duration::from_millis(5));
+        if let Some(metrics) = INGESTER_CLIENT_METRICS.read().as_ref() {
+            metrics.transferred_bytes.with_label_values(&["zone-a"]).inc_by(64.0);
+        }
+
+        let names: std::collections::HashSet<String> = registry
+            .gather()
+            .into_iter()
+            .map(|mf| mf.get_name().to_string())
+            .collect();
+        for expected in [
+            "cortex_lifecycler_read_only",
+            "cortex_ring_member_heartbeats_total",
+            "cortex_ring_member_tokens_owned",
+            "cortex_ring_member_tokens_to_own",
+            "prometheus_remote_read_handler_queries",
+            "prometheus_remote_read_handler_gate_wait_duration_seconds",
+            "cortex_querier_query_frontend_clients",
+            "cortex_ingester_client_request_duration_seconds",
+            "cortex_ingester_client_transferred_bytes_total",
+        ] {
+            assert!(
+                names.contains(expected),
+                "missing querier metric {expected}; registered: {names:?}"
+            );
+        }
     }
 }

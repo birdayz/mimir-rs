@@ -576,12 +576,14 @@ fn merge_sample_vectors(groups: &[Vec<Sample>]) -> Vec<Sample> {
             let (last_idx, last) = &mut out[out_len - 1];
             if !last.left_wins_over(sample) {
                 let mut chosen = sample.clone();
-                if prior_group.is_some_and(|prev| prev != idx) {
+                if prior_group.is_some_and(|prev| prev != idx) || *last_idx != idx {
                     chosen.reset_counter_reset_hint_on_switch();
                 }
                 *last = chosen;
                 *last_idx = idx;
                 prev_group_idx = Some(idx);
+            } else if *last_idx != idx {
+                last.reset_counter_reset_hint_on_switch();
             }
             continue;
         }
@@ -1185,5 +1187,51 @@ mod next_float_batch_tests {
             assert_eq!(counters.same_box_reused.load(Ordering::Relaxed), 2);
             assert_eq!(counters.reset_rejected.load(Ordering::Relaxed), 0);
         }
+    }
+
+    #[test]
+    fn merge_sample_vectors_downgrades_histogram_reset_hint_on_equal_overlap() {
+            use mimir_tsdb::chunkenc::{CounterResetHint, Histogram};
+            let mk = |timestamp: i64, count: u64, hint: CounterResetHint| Sample::Histogram {
+                timestamp,
+                start_timestamp: 0,
+                histogram: Box::new(Histogram {
+                    counter_reset_hint: hint,
+                    count,
+                    sum: count as f64,
+                    ..Default::default()
+                }),
+            };
+            let not_reset = CounterResetHint::NotCounterReset;
+            let gauge = CounterResetHint::GaugeType;
+            let unknown = CounterResetHint::UnknownCounterReset;
+
+            let g0 = vec![
+                mk(0, 1, not_reset),
+                mk(10, 2, not_reset),
+                mk(20, 3, not_reset),
+                mk(60, 7, gauge),
+            ];
+            let g1 = vec![
+                mk(0, 1, not_reset),
+                mk(10, 2, not_reset),
+                mk(20, 3, not_reset),
+                mk(30, 4, not_reset),
+                mk(40, 5, not_reset),
+                mk(50, 6, not_reset),
+                mk(60, 7, gauge),
+            ];
+            let merged = merge_sample_vectors(&[g0, g1]);
+            let hints: Vec<CounterResetHint> = merged
+                .iter()
+                .map(|s| match s {
+                    Sample::Histogram { histogram, .. } => histogram.counter_reset_hint,
+                    _ => panic!("expected histogram"),
+                })
+                .collect();
+            assert_eq!(
+                hints,
+                vec![unknown, unknown, unknown, not_reset, not_reset, not_reset, gauge]
+            );
     }
 }

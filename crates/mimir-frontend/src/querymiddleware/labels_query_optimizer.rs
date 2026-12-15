@@ -105,6 +105,7 @@ impl LabelsQueryOptimizer {
         };
         let codec_ctx = CodecContext {
             read_consistency: ctx.read_consistency.clone(),
+            read_consistency_max_delay: ctx.read_consistency_max_delay,
             user_id: Some(tenants.join("|")),
             ..Default::default()
         };

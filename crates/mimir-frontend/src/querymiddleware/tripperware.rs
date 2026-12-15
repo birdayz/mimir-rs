@@ -787,6 +787,11 @@ pub fn context_from_request(request: &http::Request<Vec<u8>>) -> Context {
         .get(super::codec::READ_CONSISTENCY_HEADER)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
+    ctx.read_consistency_max_delay = request
+        .headers()
+        .get(super::codec::READ_CONSISTENCY_MAX_DELAY_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| super::errors::parse_go_duration(raw).ok());
     if let Some(hash) = request.extensions().get::<String>() {
         ctx = ctx.with_value(crate::labelaccess::LABEL_POLICY_HASH_CONTEXT_KEY, hash.clone());
     }
@@ -924,6 +929,9 @@ impl MetricsQueryHandler for HttpMetricsHandler {
         let mut codec_ctx = CodecContext::default().with_user_id(user_id);
         if let Some(level) = &ctx.read_consistency {
             codec_ctx = codec_ctx.with_read_consistency(level.clone());
+        }
+        if let Some(delay) = ctx.read_consistency_max_delay {
+            codec_ctx = codec_ctx.with_read_consistency_max_delay(delay);
         }
         let headers = req
             .get_options()
@@ -1806,5 +1814,61 @@ mod prom2_compat_tests {
                 assert_eq!(err.api_error.as_ref(), Some(&timeout));
             }
         }
+    }
+
+    #[test]
+    fn tripperware_propagates_read_consistency_max_delay_header() {
+        use std::sync::Mutex;
+
+        struct CaptureRt(Mutex<Vec<http::HeaderMap>>);
+        impl RoundTripper for CaptureRt {
+            fn round_trip(
+                &self,
+                request: &http::Request<Vec<u8>>,
+            ) -> Result<http::Response<Vec<u8>>, MiddlewareError> {
+                self.0.lock().unwrap().push(request.headers().clone());
+                Ok(http::Response::builder()
+                    .status(200)
+                    .header("Content-Type", "application/json")
+                    .body(br#"{"status":"success","data":{"resultType":"vector","result":[]}}"#.to_vec())
+                    .unwrap())
+            }
+        }
+
+        let captured = Arc::new(CaptureRt(Mutex::new(Vec::new())));
+        let codec = Codec::new(Duration::from_secs(300), "json".to_string(), &[]);
+        let handler = HttpMetricsHandler {
+            codec: codec.clone(),
+            downstream: captured.clone(),
+        };
+        let req = http::Request::builder()
+            .method("GET")
+            .uri("/prometheus/api/v1/query?query=up&time=1000")
+            .header(mimir_common::tenant::ORG_ID_HEADER_NAME, "tenant-a")
+            .header(super::super::codec::READ_CONSISTENCY_HEADER, "eventual")
+            .header(super::super::codec::READ_CONSISTENCY_MAX_DELAY_HEADER, "30s")
+            .body(Vec::new())
+            .unwrap();
+        let ctx = context_from_request(&req);
+        assert_eq!(ctx.read_consistency.as_deref(), Some("eventual"));
+        assert_eq!(ctx.read_consistency_max_delay, Some(Duration::from_secs(30)));
+
+        let decoded = codec.decode_metrics_query_request(&req).unwrap();
+        handler.do_req(&ctx, &decoded).unwrap();
+
+        let headers = captured.0.lock().unwrap();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(
+            headers[0]
+                .get(super::super::codec::READ_CONSISTENCY_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("eventual")
+        );
+        assert_eq!(
+            headers[0]
+                .get(super::super::codec::READ_CONSISTENCY_MAX_DELAY_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("30s")
+        );
     }
 }

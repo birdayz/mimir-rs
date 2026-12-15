@@ -114,7 +114,22 @@ fn distributor_error(err: QueryError, hint: &str) -> Response {
     if is_response_too_large(&err) {
         return http_error(413, &format!("{err}: {hint}"));
     }
-    http_error(500, &err.to_string())
+    if let Some(http_resp) =
+        mimir_common::httpgrpcutil::grpc_roundtripper::http_response_from_error(&err)
+    {
+        return response(
+            http_resp.code as u16,
+            Some("text/plain; charset=utf-8"),
+            http_resp.body.to_vec(),
+        );
+    }
+    let msg = err.to_string();
+    if msg.starts_with("label values cardinality request label names limit (")
+        && msg.ends_with(") exceeded")
+    {
+        return response(400, Some("text/plain; charset=utf-8"), msg);
+    }
+    http_error(500, &msg)
 }
 
 struct Checked<'a> {

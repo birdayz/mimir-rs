@@ -73,6 +73,49 @@ fn query_limit_error(id: GlobalErrorId, message: String, flag: &str) -> APIError
     )
 }
 
+/// Parses a non-negative Go `time.ParseDuration` string (e.g. `30s`, `500ms`, `1m30s`).
+pub fn parse_go_duration(value: &str) -> Result<Duration, String> {
+    let trimmed = value.strip_prefix('+').unwrap_or(value);
+    if trimmed.is_empty() {
+        return Err("time: invalid duration".into());
+    }
+    if trimmed == "0" {
+        return Ok(Duration::ZERO);
+    }
+    let mut total_nanos: u128 = 0;
+    let bytes = trimmed.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let start = idx;
+        while idx < bytes.len() && (bytes[idx].is_ascii_digit() || bytes[idx] == b'.') {
+            idx += 1;
+        }
+        if start == idx {
+            return Err(format!("time: invalid duration {value:?}"));
+        }
+        let number: f64 = trimmed[start..idx]
+            .parse()
+            .map_err(|_| format!("time: invalid duration {value:?}"))?;
+        let unit_start = idx;
+        while idx < bytes.len() && !bytes[idx].is_ascii_digit() && bytes[idx] != b'.' {
+            idx += 1;
+        }
+        let multiplier = match &trimmed[unit_start..idx] {
+            "ns" => 1.0,
+            "us" | "µs" | "μs" => 1_000.0,
+            "ms" => 1_000_000.0,
+            "s" => 1_000_000_000.0,
+            "m" => 60.0 * 1_000_000_000.0,
+            "h" => 3_600.0 * 1_000_000_000.0,
+            _ => return Err(format!("time: invalid duration {value:?}")),
+        };
+        total_nanos += (number * multiplier) as u128;
+    }
+    Ok(Duration::from_nanos(
+        total_nanos.min(u64::MAX as u128) as u64,
+    ))
+}
+
 /// Formats a duration exactly like Go's time.Duration.String() for the
 /// non-negative, millisecond-or-coarser values used by these errors.
 pub fn go_duration_string(duration: Duration) -> String {

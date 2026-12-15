@@ -127,6 +127,7 @@ pub struct Context {
     pub query_details: Option<Arc<parking_lot::Mutex<QueryDetails>>>,
     pub request_hints: Option<super::model_extra::Hints>,
     pub read_consistency: Option<String>,
+    pub read_consistency_max_delay: Option<Duration>,
     pub cancellation: Option<Cancellation>,
     values: Arc<HashMap<&'static str, Arc<dyn std::any::Any + Send + Sync>>>,
 }

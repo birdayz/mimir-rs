@@ -1275,7 +1275,11 @@ async fn test_dispatcher_query_timeout_aborts_a_stalled_storage_stream() {
     let Some(Data::Error(error)) = &run.messages[0].data else {
         panic!("expected a timeout error, got {:#?}", run.messages);
     };
-    assert_eq!(QueryErrorType::Timeout as i32, error.r#type, "{error:?}");
+    assert_eq!(QueryErrorType::Internal as i32, error.r#type, "{error:?}");
+    assert!(
+        error.message.contains("context deadline exceeded: query timed out"),
+        "{error:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1433,7 +1437,8 @@ load 10s
     let Some(Data::Error(error)) = &last.data else {
         panic!("expected a terminal timeout error, got {messages:#?}");
     };
-    assert_eq!(QueryErrorType::Timeout as i32, error.r#type, "{error:?}");
+    assert_eq!(QueryErrorType::Internal as i32, error.r#type, "{error:?}");
+    assert_eq!(error.message, "context deadline exceeded: query timed out");
     assert!(
         !messages.iter().any(|message| matches!(
             message.data,

@@ -1164,6 +1164,8 @@ fn query_frontend_engine<L: querymiddleware::Limits + 'static>(
     let prometheus_engine = || {
         mimir_promql::engine::Engine::new(mimir_promql::engine::EngineOpts {
             registry: Some(engine_registry.clone()),
+            enable_experimental_functions: true,
+            enable_binop_fill_modifiers: true,
             ..mimir_promql::engine::EngineOpts::default()
         })
     };
@@ -2267,6 +2269,8 @@ pub(crate) struct FrontendHttpState {
     no_auth_tenant: String,
     lbac_enabled: bool,
     max_body_size: usize,
+    tenant_federation_enabled: bool,
+    tenant_federation_max_tenants: i64,
 }
 
 pub(crate) fn frontend_router(
@@ -2278,12 +2282,17 @@ pub(crate) fn frontend_router(
     prometheus_http_prefix: &str,
     mimir_config: Arc<MimirConfig>,
 ) -> Router {
+    let (tenant_federation_enabled, tenant_federation_max_tenants) =
+        mimir_config.tenant_federation_config();
+    let gzip_level = mimir_config.api_response_compression_level().unwrap_or(-1);
     let state = FrontendHttpState {
         handler,
         auth_required,
         no_auth_tenant,
         lbac_enabled,
         max_body_size,
+        tenant_federation_enabled,
+        tenant_federation_max_tenants,
     };
     let prefix = if prometheus_http_prefix.starts_with('/') {
         prometheus_http_prefix.trim_end_matches('/').to_string()
@@ -2325,13 +2334,22 @@ pub(crate) fn frontend_router(
         };
         router = router.route(&path, method_router);
     }
-    router.route(
-        &format!("{prefix}/api/v1/status/buildinfo"),
-        axum::routing::get(move || {
-            let mimir_config = mimir_config.clone();
-            async move { crate::http::buildinfo_response(&mimir_config) }
-        }),
-    )
+    let gzip = crate::server::gzip::GzipConfig {
+        level: gzip_level,
+        cost_attribution_path: None,
+    };
+    router
+        .route(
+            &format!("{prefix}/api/v1/status/buildinfo"),
+            axum::routing::get(move || {
+                let mimir_config = mimir_config.clone();
+                async move { crate::http::buildinfo_response(&mimir_config) }
+            }),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            gzip,
+            crate::server::gzip::gzip_handler,
+        ))
 }
 
 #[derive(Clone, Copy)]
@@ -2470,6 +2488,17 @@ async fn serve_http(state: FrontendHttpState, request: Request) -> AxumResponse 
     let mut out = AxumResponse::new(Body::from(body));
     *out.status_mut() = parts.status;
     *out.headers_mut() = parts.headers;
+    let has_vary_accept_encoding = out
+        .headers()
+        .get_all(header::VARY)
+        .iter()
+        .any(|v| v.to_str().is_ok_and(|s| s.eq_ignore_ascii_case("Accept-Encoding")));
+    if !has_vary_accept_encoding {
+        out.headers_mut().append(
+            header::VARY,
+            header::HeaderValue::from_static("Accept-Encoding"),
+        );
+    }
     out
 }
 
@@ -2505,21 +2534,9 @@ async fn serve_cancellable(
     response
 }
 
-fn authorize(
-    state: &FrontendHttpState,
-    headers: &axum::http::HeaderMap,
-) -> Result<(), AxumResponse> {
-    if !state.auth_required {
-        return Ok(());
-    }
-    if tenant::extract_org_id_from_http_headers(headers).is_ok() {
-        return Ok(());
-    }
-    let mut response = AxumResponse::new(Body::from(
-        "no org id
-",
-    ));
-    *response.status_mut() = StatusCode::UNAUTHORIZED;
+fn plain_text_error(status: StatusCode, message: &str) -> AxumResponse {
+    let mut response = AxumResponse::new(Body::from(format!("{message}\n")));
+    *response.status_mut() = status;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("text/plain; charset=utf-8"),
@@ -2528,7 +2545,44 @@ fn authorize(
         header::X_CONTENT_TYPE_OPTIONS,
         header::HeaderValue::from_static("nosniff"),
     );
-    Err(response)
+    response
+}
+
+fn authorize(
+    state: &FrontendHttpState,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), AxumResponse> {
+    if !state.auth_required {
+        return Ok(());
+    }
+    let org_id = match tenant::extract_org_id_from_http_headers(headers) {
+        Ok(id) => id,
+        Err(err) => return Err(plain_text_error(StatusCode::UNAUTHORIZED, &err.to_string())),
+    };
+    let ids = match tenant::parse_tenant_ids(&org_id) {
+        Ok(ids) => ids,
+        Err(err) => return Err(plain_text_error(StatusCode::UNAUTHORIZED, &err.to_string())),
+    };
+    let num_ids = ids.len();
+    if !state.tenant_federation_enabled && num_ids > 1 {
+        return Err(plain_text_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &format!("too many tenant IDs present in the request. max: 1 actual: {num_ids}"),
+        ));
+    }
+    if state.tenant_federation_enabled
+        && state.tenant_federation_max_tenants > 0
+        && num_ids as i64 > state.tenant_federation_max_tenants
+    {
+        return Err(plain_text_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &format!(
+                "too many tenant IDs present in the request. max: {} actual: {num_ids}",
+                state.tenant_federation_max_tenants
+            ),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn add_grpc_services(
@@ -2632,10 +2686,14 @@ impl FrontendForQuerier for FrontendForQuerierAdapter {
                 .await
                 .map_err(frontend_status)?;
         } else {
-            self.frontend
+            match self
+                .frontend
                 .receive_result_for_protobuf_request_async(&req, first, messages)
                 .await
-                .map_err(frontend_status)?;
+            {
+                Ok(()) | Err(mimir_frontend::v2::FrontendError::StreamClosed) => {}
+                Err(err) => return Err(frontend_status(err)),
+            }
         }
         Ok(tonic::Response::new(QueryResultResponse {}))
     }
@@ -2971,6 +3029,8 @@ mod tests {
             no_auth_tenant: "no-auth".to_string(),
             lbac_enabled: false,
             max_body_size: 1024,
+            tenant_federation_enabled: false,
+            tenant_federation_max_tenants: 0,
         }
     }
 
@@ -4164,5 +4224,239 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::OK, "{uri}");
             assert_eq!(seen_routes.lock().unwrap().last().unwrap(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn frontend_router_enforces_tenant_validation_max_tenants_and_vary_header() {
+        use axum::body::to_bytes;
+        use mimir_frontend::transport::HandlerResponse;
+
+        let make_handler = || {
+            let rt: Arc<dyn mimir_frontend::transport::RoundTripper> = Arc::new(
+                |_req: http::Request<Vec<u8>>| {
+                    let mut resp = HandlerResponse::new(
+                        StatusCode::OK,
+                        br#"{"status":"success","data":{"resultType":"vector","result":[]}}"#
+                            .to_vec(),
+                    );
+                    resp.headers.append(header::VARY, header::HeaderValue::from_static("Origin"));
+                    Ok(resp)
+                },
+            );
+            Arc::new(Handler::new(
+                mimir_frontend::transport::HandlerConfig::default(),
+                rt,
+                Arc::new(TestLogger),
+                None,
+            ))
+        };
+
+        // Federation enabled with max_tenants = 3.
+        let cfg_fed = cfg_from_args(&[
+            "-target=query-frontend",
+            "-tenant-federation.enabled=true",
+            "-tenant-federation.max-tenants=3",
+        ]);
+        let router = frontend_router(
+            make_handler(),
+            true,
+            "anonymous".to_string(),
+            false,
+            1024 * 1024,
+            "/prometheus",
+            Arc::new(cfg_fed),
+        );
+
+        // 4 tenants > max_tenants(3) -> 422 plain text + nosniff + Vary: Accept-Encoding.
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/prometheus/api/v1/query?query=up")
+                    .header("X-Scope-OrgID", "tenant-a|tenant-b|tenant-c|tenant-d")
+                    .body(AxumBody::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert!(
+            resp.headers()
+                .get_all(header::VARY)
+                .iter()
+                .any(|v| v.to_str().ok() == Some("Accept-Encoding")),
+            "expected Vary: Accept-Encoding on 422 response: {:?}",
+            resp.headers()
+        );
+        let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(
+            String::from_utf8(body.to_vec()).unwrap(),
+            "too many tenant IDs present in the request. max: 3 actual: 4\n"
+        );
+
+        // Invalid tenant IDs -> 401 plain text with Go's exact reason.
+        for (org_id, expected_body) in [
+            (
+                "tenant-a|bad tenant",
+                "tenant ID 'bad tenant' contains unsupported character ' '\n",
+            ),
+            ("tenant-a|..", "tenant ID is '.' or '..'\n"),
+            (
+                "tenant-a|bad/slash",
+                "tenant ID 'bad/slash' contains unsupported character '/'\n",
+            ),
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/prometheus/api/v1/query?query=up")
+                        .header("X-Scope-OrgID", org_id)
+                        .body(AxumBody::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{org_id}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("text/plain; charset=utf-8")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
+            let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            assert_eq!(String::from_utf8(body.to_vec()).unwrap(), expected_body);
+        }
+
+        // Valid 3 tenants -> 200 OK with BOTH Vary: Origin (from upstream) and Vary: Accept-Encoding.
+        let ok_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/prometheus/api/v1/query?query=up")
+                    .header("X-Scope-OrgID", "tenant-a|tenant-b|tenant-c")
+                    .body(AxumBody::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let vary_values: Vec<&str> = ok_resp
+            .headers()
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert!(
+            vary_values.contains(&"Accept-Encoding"),
+            "expected Vary: Accept-Encoding alongside Vary: Origin, got {vary_values:?}"
+        );
+
+        // Federation disabled -> 2 tenants rejected with 422 max: 1 actual: 2.
+        let cfg_nofed = cfg_from_args(&["-target=query-frontend"]);
+        let router_nofed = frontend_router(
+            make_handler(),
+            true,
+            "anonymous".to_string(),
+            false,
+            1024 * 1024,
+            "/prometheus",
+            Arc::new(cfg_nofed),
+        );
+        let resp = router_nofed
+            .oneshot(
+                Request::builder()
+                    .uri("/prometheus/api/v1/query?query=up")
+                    .header("X-Scope-OrgID", "tenant-a|tenant-b")
+                    .body(AxumBody::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(
+            String::from_utf8(body.to_vec()).unwrap(),
+            "too many tenant IDs present in the request. max: 1 actual: 2\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_result_stream_consumer_close_returns_ok_instead_of_internal() {
+        use mimir_frontend::v2::frontend::{
+            context_with_user, Config as FrontendV2Config, Frontend, ProtobufResponseStream,
+        };
+        use mimir_proto::frontendv2pb::QueryResultStreamRequest;
+
+        let frontend = Frontend::new(
+            FrontendV2Config::default(),
+            Arc::new(|_: &str| Duration::ZERO),
+            None,
+        )
+        .unwrap();
+        let ctx = context_with_user(&RequestContext::background(), "tenant-a");
+        let (request, stream_ctx, _) = frontend.create_new_request(&ctx).unwrap();
+        let mut request = request.clone_request_shell();
+        let pb_stream = Arc::new(ProtobufResponseStream::new(
+            ctx.clone(),
+            stream_ctx,
+            request.query_id,
+            "tenant-a".to_string(),
+            Arc::clone(&frontend),
+        ));
+        request.protobuf_response_stream = Some(Arc::clone(&pb_stream));
+        let req_arc = Arc::new(request);
+
+        let first = QueryResultStreamRequest {
+            query_id: req_arc.query_id,
+            data: None,
+        };
+
+        // Simulate consumer reading first message and closing before client stream EOF arrives.
+        let recv_task = {
+            let frontend = Arc::clone(&frontend);
+            let req_arc = Arc::clone(&req_arc);
+            tokio::spawn(async move {
+                let res = frontend
+                    .receive_result_for_protobuf_request_async(
+                        &req_arc,
+                        first,
+                        futures::stream::pending(),
+                    )
+                    .await;
+                match res {
+                    Ok(()) | Err(mimir_frontend::v2::FrontendError::StreamClosed) => {
+                        Ok(tonic::Response::new(QueryResultResponse {}))
+                    }
+                    Err(err) => Err(frontend_status(err)),
+                }
+            })
+        };
+        let _ = pb_stream.next_async(&ctx).await.unwrap();
+        pb_stream.close();
+        let outcome = recv_task.await.unwrap();
+        assert!(
+            outcome.is_ok(),
+            "closing protobuf stream after consumer completion must return gRPC OK, got {:?}",
+            outcome.err()
+        );
     }
 }

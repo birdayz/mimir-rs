@@ -226,12 +226,55 @@ impl LabelPair {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, prost::Message)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Sample {
-    #[prost(double, tag = "1")]
     pub value: f64,
-    #[prost(int64, tag = "2")]
     pub timestamp_ms: i64,
+}
+
+impl prost::Message for Sample {
+    fn encode_raw(&self, buf: &mut impl prost::bytes::BufMut) {
+        // Proto3 derive checks `self.value != 0.0`, which drops IEEE-754 `-0.0`
+        // (`0x8000_0000_0000_0000`). Match Go's PreallocTimeseries raw wire preservation.
+        if self.value.to_bits() != 0 {
+            prost::encoding::encode_key(1, prost::encoding::WireType::SixtyFourBit, buf);
+            buf.put_f64_le(self.value);
+        }
+        if self.timestamp_ms != 0 {
+            prost::encoding::int64::encode(2, &self.timestamp_ms, buf);
+        }
+    }
+
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire_type: prost::encoding::WireType,
+        buf: &mut impl prost::bytes::Buf,
+        ctx: prost::encoding::DecodeContext,
+    ) -> Result<(), prost::DecodeError> {
+        match tag {
+            1 => prost::encoding::double::merge(wire_type, &mut self.value, buf, ctx),
+            2 => prost::encoding::int64::merge(wire_type, &mut self.timestamp_ms, buf, ctx),
+            _ => prost::encoding::skip_field(wire_type, tag, buf, ctx),
+        }
+    }
+
+    fn encoded_len(&self) -> usize {
+        (if self.value.to_bits() != 0 {
+            prost::encoding::key_len(1) + 8
+        } else {
+            0
+        }) + if self.timestamp_ms != 0 {
+            prost::encoding::int64::encoded_len(2, &self.timestamp_ms)
+        } else {
+            0
+        }
+    }
+
+    fn clear(&mut self) {
+        self.value = 0.0;
+        self.timestamp_ms = 0;
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -878,5 +921,40 @@ impl QueryErrorType {
             "cost_limit" => Ok(QueryErrorType::CostLimit),
             _ => Err(format!("unknown API error type {t:?}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod sample_neg_zero_tests {
+    use super::Sample;
+    use prost::Message;
+
+    #[test]
+    fn sample_preserves_negative_zero_sign_bit_on_protobuf_roundtrip() {
+        let neg_zero = Sample {
+            value: -0.0_f64,
+            timestamp_ms: 1_797_332_400_000,
+        };
+        let encoded = neg_zero.encode_to_vec();
+        assert_eq!(encoded.len(), neg_zero.encoded_len());
+        // Field 1 (wire type 1 = fixed64): tag 0x09 followed by little-endian -0.0 (00..00 80).
+        assert_eq!(
+            &encoded[..9],
+            &[0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80]
+        );
+        let decoded = Sample::decode(encoded.as_slice()).expect("decode -0.0 sample");
+        assert_eq!(decoded.value.to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(decoded.timestamp_ms, neg_zero.timestamp_ms);
+
+        // Positive zero still omits field 1 per proto3 default semantics.
+        let pos_zero = Sample {
+            value: 0.0_f64,
+            timestamp_ms: 1_797_332_400_000,
+        };
+        let pos_encoded = pos_zero.encode_to_vec();
+        assert_eq!(pos_encoded.len(), pos_zero.encoded_len());
+        assert_ne!(pos_encoded[0], 0x09);
+        let pos_decoded = Sample::decode(pos_encoded.as_slice()).expect("decode +0.0 sample");
+        assert_eq!(pos_decoded.value.to_bits(), 0.0_f64.to_bits());
     }
 }

@@ -2815,9 +2815,10 @@ impl Frontend {
         stream.write(Some(first_message), None).await?;
         loop {
             let msg = tokio::select! {
+                biased;
+                msg = messages.next() => msg,
                 _ = stream.closed() => return Err(FrontendError::StreamClosed),
                 _ = stream.stream_context.cancelled() => return Err(stream.stream_context.cause()),
-                msg = messages.next() => msg,
             };
             match msg {
                 Some(Ok(message)) => stream.write(Some(message), None).await?,

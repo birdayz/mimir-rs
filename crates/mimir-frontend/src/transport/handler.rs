@@ -661,11 +661,24 @@ impl Handler {
             .extensions_mut()
             .insert(RootQueryId(root_query_id.clone()));
         if let Some(error) = request.extensions().get::<LbacError>() {
-            return write_error_response(&httpgrpcpb::HttpResponse {
+            let mut body = error.0.clone();
+            if !body.ends_with('\n') {
+                body.push('\n');
+            }
+            let mut resp = write_error_response(&httpgrpcpb::HttpResponse {
                 code: 400,
                 headers: Vec::new(),
-                body: error.0.clone().into_bytes().into(),
+                body: body.into_bytes().into(),
             });
+            resp.headers_mut().insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            resp.headers_mut().insert(
+                HeaderName::from_static("x-content-type-options"),
+                HeaderValue::from_static("nosniff"),
+            );
+            return resp;
         }
 
         let response_query_stats = request
@@ -2525,5 +2538,69 @@ mod time_since_logging_tests {
         assert_eq!(format_go_duration_nanos(-1_001_000), "-1.001ms");
         assert_eq!(format_go_duration_nanos(1_005), "1.005µs");
         assert_eq!(format_go_duration_nanos(-1_005), "-1.005µs");
+    }
+
+    #[test]
+    fn lbac_400_error_emits_trailing_newline_and_nosniff() {
+        struct UnreachableRt;
+        impl RoundTripper for UnreachableRt {
+            fn round_trip(&self, _request: Request<Vec<u8>>) -> Result<HandlerResponse, BoxError> {
+                panic!("LBAC error must short-circuit before round_trip");
+            }
+        }
+        struct LocalNullLogger;
+        impl Logger for LocalNullLogger {
+            fn log(&self, _: LogLevel, _: &[(&str, &str)]) {}
+        }
+        let handler = Handler::new(
+            HandlerConfig::default(),
+            Arc::new(UnreachableRt),
+            Arc::new(LocalNullLogger),
+            None,
+        );
+        let mut req = Request::builder()
+            .method("GET")
+            .uri("/prometheus/api/v1/query?query=up")
+            .header(mimir_common::tenant::ORG_ID_HEADER_NAME, "tenant-a")
+            .body(Vec::new())
+            .unwrap();
+        req.extensions_mut()
+            .insert(LbacError("invalid label selector policy".to_string()));
+        let resp = handler.serve_http(req);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            String::from_utf8(resp.into_body()).unwrap(),
+            "invalid label selector policy\n"
+        );
+    }
+
+    #[test]
+    fn internal_query_timeout_error_renders_http_500_prometheus_json() {
+        let err = crate::querymiddleware::MiddlewareError::from_api(
+            crate::querymiddleware::APIError::new(
+                crate::querymiddleware::APIErrorType::Internal,
+                "context deadline exceeded: query timed out",
+            ),
+        );
+        let resp = write_error_from_error(&err);
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(
+            String::from_utf8(resp.into_body()).unwrap(),
+            r#"{"status":"error","errorType":"internal","error":"context deadline exceeded: query timed out"}"#
+        );
     }
 }

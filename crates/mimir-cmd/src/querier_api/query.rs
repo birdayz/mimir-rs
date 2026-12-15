@@ -1187,8 +1187,24 @@ impl mimir_querier::tenantfederation::ExemplarQuerier for DistributorExemplarQue
             .collect();
         let matcher_refs: Vec<&[PromLabelMatcher]> = prom_matchers.iter().map(Vec::as_slice).collect();
         let query_ctx = query_context_with_propagation(tenant, &self.propagation);
-        let response = block_on(self.distributor.query.query_exemplars(&query_ctx, start_ms, end_ms, &matcher_refs))
-            .map_err(|err| err.to_string())?;
+        let started = std::time::Instant::now();
+        let res = block_on(
+            self.distributor
+                .query
+                .query_exemplars(&query_ctx, start_ms, end_ms, &matcher_refs),
+        );
+        let elapsed = started.elapsed();
+        if let Some(hist) = &self.distributor.metrics.query_duration {
+            let status = if res.is_ok() { "200" } else { "500" };
+            hist.with_label_values(&["Distributor.QueryExemplars", status])
+                .observe(elapsed.as_secs_f64());
+        }
+        crate::targets_querier::observe_ingester_client_request(
+            "/cortex.Ingester/QueryExemplars",
+            res.is_ok(),
+            elapsed,
+        );
+        let response = res.map_err(|err| err.to_string())?;
         Ok(response.timeseries.iter().map(timeseries_to_exemplar_result).collect())
     }
 }

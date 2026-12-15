@@ -605,9 +605,18 @@ impl mimir_storage::lazyquery::Querier for FederatedMergeQuerier {
             all_warnings.merge(&w);
             Ok((vals, Vec::new()))
         })?;
-        if !names.is_empty() && !names.iter().any(|n| n == &self.id_label_name) {
-            names.push(self.id_label_name.clone());
-            names.sort();
+        if !names.is_empty() {
+            let mut label_pos = names.partition_point(|n| n < &self.id_label_name);
+            let id_label_exists =
+                label_pos < names.len() && names[label_pos] == self.id_label_name;
+            let label_to_add = if id_label_exists {
+                let retained = format!("{}{}", super::RETAIN_EXISTING_PREFIX, self.id_label_name);
+                label_pos = names.partition_point(|n| n < &retained);
+                retained
+            } else {
+                self.id_label_name.clone()
+            };
+            names.insert(label_pos, label_to_add);
         }
         Ok((names, all_warnings))
     }
@@ -723,5 +732,63 @@ mod run_bounded_tests {
             running.fetch_sub(1, Ordering::SeqCst);
         });
         assert!(peak.load(Ordering::SeqCst) > 1);
+    }
+
+    #[test]
+    fn federated_label_names_retains_original_tenant_id_when_present() {
+        use mimir_storage::lazyquery::{Context as LazyContext, LabelHints, Querier, Queryable, SelectHints};
+        use mimir_storage::series::{Annotations, ConcreteSeriesSet, SeriesSet};
+        use mimir_tsdb::matcher::LabelMatcher;
+
+        struct StubQueryable;
+        struct StubQuerier;
+        impl Queryable for StubQueryable {
+            fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+                Ok(Box::new(StubQuerier))
+            }
+        }
+        impl Querier for StubQuerier {
+            fn select(&self, _: &LazyContext, _: bool, _: Option<&SelectHints>, _: &[LabelMatcher]) -> Box<dyn SeriesSet> {
+                Box::new(ConcreteSeriesSet::from_sorted_series(Vec::new()))
+            }
+            fn label_values(&self, _: &LazyContext, _: &str, _: Option<&LabelHints>, _: &[LabelMatcher]) -> Result<(Vec<String>, Annotations), String> {
+                Ok((Vec::new(), Annotations::new()))
+            }
+            fn label_names(&self, ctx: &LazyContext, _: Option<&LabelHints>, _: &[LabelMatcher]) -> Result<(Vec<String>, Annotations), String> {
+                let names = match ctx.tenant_id.as_deref() {
+                    Some("tenant-a") => vec!["__name__".into(), "__tenant_id__".into(), "env".into()],
+                    Some("tenant-b") => vec!["__name__".into(), "job".into()],
+                    _ => Vec::new(),
+                };
+                Ok((names, Annotations::new()))
+            }
+            fn close(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let federated = super::FederatedMergeQueryable::new(
+            std::sync::Arc::new(StubQueryable),
+            crate::tenantfederation::DEFAULT_TENANT_LABEL,
+            0,
+        );
+        let q = federated.querier(0, 1000).unwrap();
+
+        let conflict_ctx = LazyContext {
+            tenant_id: Some("tenant-a|tenant-empty".to_string()),
+            ..Default::default()
+        };
+        let (names, _) = q.label_names(&conflict_ctx, None, &[]).unwrap();
+        assert_eq!(
+            names,
+            vec!["__name__", "__tenant_id__", "env", "original___tenant_id__"]
+        );
+
+        let no_conflict_ctx = LazyContext {
+            tenant_id: Some("tenant-b|tenant-empty".to_string()),
+            ..Default::default()
+        };
+        let (names, _) = q.label_names(&no_conflict_ctx, None, &[]).unwrap();
+        assert_eq!(names, vec!["__name__", "__tenant_id__", "job"]);
     }
 }

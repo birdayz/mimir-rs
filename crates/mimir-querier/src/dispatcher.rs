@@ -311,11 +311,11 @@ struct QueryCancelGuard {
     watcher: Option<tokio::task::JoinHandle<()>>,
 }
 
-const DEADLINE_EXCEEDED: &str = "context deadline exceeded";
+const DEADLINE_EXCEEDED: &str = "context deadline exceeded: query timed out";
 
 impl QueryCancelGuard {
     /// A zero `timeout` disables the deadline. When it fires the stream context is cancelled
-    /// with "context deadline exceeded", which `storage_error` classifies as a timeout.
+    /// with "context deadline exceeded: query timed out", matching Go's Evaluator timeout cause.
     fn new(worker_ctx: &WorkerContext, timeout: std::time::Duration) -> Self {
         let ctx = crate::block_streaming::StreamContext::background();
         let mut watcher = None;
@@ -555,12 +555,10 @@ fn storage_error(err: &str) -> Error {
     let lower = err.to_ascii_lowercase();
     let kind = if lower.contains("context canceled") || lower.contains("query was canceled") {
         "canceled"
-    } else if lower.contains("context deadline exceeded")
-        || lower.contains("query timed out")
-        || lower.contains("too busy")
-        || lower.contains("error_cause_too_busy")
-    {
+    } else if lower.contains("too busy") || lower.contains("error_cause_too_busy") {
         "timeout"
+    } else if lower.contains("context deadline exceeded") || lower.contains("query timed out") {
+        "internal"
     } else if lower.contains("query was cancelled") {
         "canceled"
     } else if lower.contains("(err-mimir-max-")
@@ -1897,4 +1895,29 @@ fn evaluate_requests(
     observer.evaluation_completed(&mut summary)?;
     evaluator.summary = Some(summary);
     Ok(())
+}
+
+#[cfg(test)]
+mod timeout_classification_tests {
+    use super::*;
+
+    #[test]
+    fn deadline_exceeded_maps_to_internal_with_go_query_timed_out_message() {
+        let cancel = crate::block_streaming::StreamContext::background();
+        cancel.cancel_with(DEADLINE_EXCEEDED);
+        let err = cancellation_error(&cancel).expect("deadline cancellation error");
+        let err_str = err.to_string();
+        let (typ, msg) = split_storage_error(&err_str).expect("storage error marker");
+        assert_eq!(typ, QueryErrorType::Internal);
+        assert_eq!(msg, "context deadline exceeded: query timed out");
+
+        let direct = storage_error("context deadline exceeded").to_string();
+        let (direct_typ, _) = split_storage_error(&direct).expect("marker");
+        assert_eq!(direct_typ, QueryErrorType::Internal);
+
+        // ERROR_CAUSE_TOO_BUSY still maps to Timeout (promql.ErrQueryTimeout).
+        let busy = storage_error("ingester is too busy").to_string();
+        let (busy_typ, _) = split_storage_error(&busy).expect("marker");
+        assert_eq!(busy_typ, QueryErrorType::Timeout);
+    }
 }

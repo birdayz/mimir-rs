@@ -14,7 +14,7 @@ use mimir_streamingpromql::types::{parse_explain_values, Error as EngineError, M
 use mimir_streamingpromql::{Engine, Value};
 use tokio::runtime::Handle;
 
-use super::codec::{Codec, READ_CONSISTENCY_HEADER};
+use super::codec::{Codec, READ_CONSISTENCY_HEADER, READ_CONSISTENCY_MAX_DELAY_HEADER};
 use super::limits::parallelism_limiter_from_context;
 use super::mqe_sharding::api_error_kind;
 use super::roundtrip::{
@@ -76,6 +76,12 @@ impl EngineQueryRequestRoundTripperHandler {
                 .entry(READ_CONSISTENCY_HEADER.to_string())
                 .or_default()
                 .push(level.clone());
+        }
+        if let Some(delay) = ctx.read_consistency_max_delay {
+            headers
+                .entry(READ_CONSISTENCY_MAX_DELAY_HEADER.to_string())
+                .or_default()
+                .push(super::errors::go_duration_string(delay));
         }
         if let Some(policies) =
             ctx.value::<crate::labelaccess::LabelPolicySet>(crate::labelaccess::LABEL_POLICY_CONTEXT_KEY)

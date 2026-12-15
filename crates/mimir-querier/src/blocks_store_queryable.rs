@@ -1739,12 +1739,14 @@ fn merge_chained_samples(sources: &[Vec<BufferedSample>]) -> Vec<BufferedSample>
             let (last_src, last) = &mut out[out_len - 1];
             if sample.beats(last) {
                 let mut chosen = sample.clone();
-                if prior_source.is_some_and(|prev| prev != src_idx) {
+                if prior_source.is_some_and(|prev| prev != src_idx) || *last_src != src_idx {
                     chosen.reset_counter_reset_hint_on_switch();
                 }
                 *last = chosen;
                 *last_src = src_idx;
                 prev_source_idx = Some(src_idx);
+            } else if *last_src != src_idx {
+                last.reset_counter_reset_hint_on_switch();
             }
             continue;
         }
@@ -4482,5 +4484,66 @@ mod fan_out_tests {
             h.join().unwrap();
             assert_eq!(pool.spawned_workers(), 4);
         }
+    }
+
+    #[test]
+    fn merge_chained_samples_downgrades_histogram_reset_hint_on_equal_overlap() {
+            use mimir_proto::compat::{CounterResetHint, PromHistogram};
+            let mk = |t: i64, count: u64, hint: CounterResetHint| BufferedSample::Histogram {
+                t,
+                st: 0,
+                histogram: PromHistogram {
+                    counter_reset_hint: hint as i32,
+                    count,
+                    sum: count as f64,
+                    ..Default::default()
+                },
+            };
+            let not_reset = CounterResetHint::NotCounterReset;
+            let gauge = CounterResetHint::GaugeType;
+            let unknown = CounterResetHint::UnknownCounterReset as i32;
+
+            // SG has [0..4], Ingester has [0..7] + Gauge at 8 (equal values on overlap [0..4]).
+            let sg = vec![
+                mk(0, 1, not_reset),
+                mk(10, 2, not_reset),
+                mk(20, 3, not_reset),
+                mk(30, 4, not_reset),
+                mk(40, 5, not_reset),
+                mk(80, 9, gauge),
+            ];
+            let ing = vec![
+                mk(0, 1, not_reset),
+                mk(10, 2, not_reset),
+                mk(20, 3, not_reset),
+                mk(30, 4, not_reset),
+                mk(40, 5, not_reset),
+                mk(50, 6, not_reset),
+                mk(60, 7, not_reset),
+                mk(70, 8, not_reset),
+                mk(80, 9, gauge),
+            ];
+            let merged = merge_chained_samples(&[sg, ing]);
+            let hints: Vec<i32> = merged
+                .iter()
+                .map(|s| match s {
+                    BufferedSample::Histogram { histogram, .. } => histogram.counter_reset_hint,
+                    _ => panic!("expected histogram"),
+                })
+                .collect();
+            assert_eq!(
+                hints,
+                vec![
+                    unknown,
+                    unknown,
+                    unknown,
+                    unknown,
+                    unknown,
+                    unknown,
+                    not_reset as i32,
+                    not_reset as i32,
+                    gauge as i32,
+                ]
+            );
     }
 }

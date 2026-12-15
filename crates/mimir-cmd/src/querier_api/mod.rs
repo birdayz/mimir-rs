@@ -719,6 +719,10 @@ async fn into_httpgrpc_response(
 pub(crate) fn response(status: u16, content_type: Option<&str>, body: impl Into<Body>) -> Response {
     let mut response = Response::new(body.into());
     *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    response.headers_mut().append(
+        axum::http::header::VARY,
+        HeaderValue::from_static("Origin"),
+    );
     if let Some(content_type) = content_type {
         if let Ok(value) = HeaderValue::from_str(content_type) {
             response.headers_mut().insert(axum::http::header::CONTENT_TYPE, value);
