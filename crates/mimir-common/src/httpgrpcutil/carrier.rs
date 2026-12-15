@@ -19,14 +19,10 @@ pub fn inject_into_httpgrpc_request(
     propagators: &PropagatorSet,
 ) {
     for (key, value) in trace_context.inject_headers(propagators) {
-        if let Some(existing) = request.headers.iter_mut().find(|h| h.key == key) {
-            existing.values = vec![value];
-        } else {
-            request.headers.push(Header {
-                key: key.to_string(),
-                values: vec![value],
-            });
-        }
+        request.headers.push(Header {
+            key: key.to_string(),
+            values: vec![value],
+        });
     }
 }
 

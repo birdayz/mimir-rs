@@ -543,6 +543,7 @@ where
     let f = Arc::new(f);
     let cleanup = Arc::new(cleanup_func);
 
+    let trace_ctx = mimir_common::tracing::current_propagation_context();
     let mut handles = Vec::with_capacity(sets.len());
     for (idx, set) in sets.iter().cloned().enumerate() {
         let wctx = workers_ctx.clone();
@@ -553,8 +554,9 @@ where
         let ret_err_c = Arc::clone(&return_err);
         let cancel_w_c = cancel_workers_ctx.clone();
         let inflight_c = Arc::clone(&inflight_tracker);
+        let set_trace_ctx = trace_ctx.clone();
 
-        handles.push(tokio::spawn(async move {
+        let set_fut = async move {
             let instance_idx_counter = Arc::new(Mutex::new(0usize));
             let _ = &instance_idx_counter;
 
@@ -610,6 +612,13 @@ where
                         )))));
                     }
                 }
+            }
+        };
+        handles.push(tokio::spawn(async move {
+            if let Some(tc) = set_trace_ctx {
+                mimir_common::tracing::with_trace_context(tc, set_fut).await;
+            } else {
+                set_fut.await;
             }
         }));
     }
@@ -722,5 +731,79 @@ mod trace_propagation_tests {
         })
         .await;
         assert_eq!(observed, vec![Some(expected)]);
+    }
+
+    #[tokio::test]
+    async fn quorum_and_multi_set_quorum_propagate_valid_and_baggage_only_context() {
+        let mk_set = |id: &str, addr: &str| ReplicationSet {
+            instances: vec![InstanceDesc {
+                id: id.to_string(),
+                addr: addr.to_string(),
+                state: InstanceState::Active as i32,
+                ..Default::default()
+            }],
+            max_errors: 0,
+            max_unavailable_zones: 0,
+            zone_awareness_enabled: false,
+            partition_id: 0,
+        };
+        let sets = vec![
+            mk_set("ing-a", "127.0.0.1:9095"),
+            mk_set("ing-b", "127.0.0.1:9096"),
+        ];
+
+        let valid_tc = mimir_common::tracing::TraceContext {
+            trace_id: [0x11; 16],
+            span_id: [0x22; 8],
+            sampled: true,
+            trace_flags: 0x01,
+            remote: false,
+            jaeger_debug_id: None,
+            tracestate: Some("vendor=q".to_string()),
+            baggage: Some("region=west".to_string()),
+        };
+        let baggage_only_tc = mimir_common::tracing::TraceContext {
+            baggage: Some("tenant=bag-only".to_string()),
+            ..Default::default()
+        };
+
+        for tc in [valid_tc, baggage_only_tc] {
+            // Single-set quorum path
+            let single = mimir_common::tracing::with_trace_context(tc.clone(), async {
+                do_until_quorum_without_successful_context_cancellation(
+                    &RingContext::background(),
+                    &sets[0],
+                    &DoUntilQuorumConfig::default(),
+                    |_ctx, _inst, _cancel| async {
+                        Ok(mimir_common::tracing::current_propagation_context())
+                    },
+                    |_| {},
+                )
+                .await
+                .unwrap()
+            })
+            .await;
+            assert_eq!(single, vec![Some(tc.clone())]);
+
+            // Multi-set quorum path (2 sets -> outer tokio::spawn per set)
+            let multi = mimir_common::tracing::with_trace_context(tc.clone(), async {
+                do_multi_until_quorum_without_successful_context_cancellation(
+                    &RingContext::background(),
+                    &sets,
+                    &DoUntilQuorumConfig::default(),
+                    |_ctx, inst, _cancel| async move {
+                        Ok((inst.id, mimir_common::tracing::current_propagation_context()))
+                    },
+                    |_| {},
+                )
+                .await
+                .unwrap()
+            })
+            .await;
+            assert_eq!(multi.len(), 2);
+            for (_id, observed) in multi {
+                assert_eq!(observed, Some(tc.clone()));
+            }
+        }
     }
 }

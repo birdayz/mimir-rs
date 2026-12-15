@@ -3133,6 +3133,29 @@ mod tests {
                 "error gRPC responses must omit grpc-accept-encoding (matching grpc-go)"
             );
         }
+
+        // Trigger an actual early tap rejection (ingester not running -> try_start_push_tap fails
+        // -> unavailable_tap_response) and assert Unavailable AND absence of grpc-accept-encoding.
+        ing.set_state_for_test(mimir_common::services::State::Terminated);
+        let tap_req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("/cortex.Ingester/Push")
+            .header(http::header::CONTENT_TYPE, "application/grpc")
+            .header("x-scope-orgid", "t1")
+            .body(tonic::body::BoxBody::new(SingleChunkBody(Some(framed.clone()))))
+            .unwrap();
+        let tap_resp = IngesterService::new(Arc::clone(&ing))
+            .into_server()
+            .oneshot(tap_req)
+            .await
+            .unwrap();
+        let tap_status =
+            tonic::Status::from_header_map(tap_resp.headers()).expect("tap trailers-only error");
+        assert_eq!(tap_status.code(), tonic::Code::Unavailable);
+        assert!(
+            tap_resp.headers().get("grpc-accept-encoding").is_none(),
+            "tap rejection must omit grpc-accept-encoding"
+        );
     }
 
     #[tokio::test]

@@ -708,11 +708,66 @@ async fn s2_05_create_new_traces_links_http_semconv_overflow_event_and_grpc_semc
     assert!(has_str(&grpc_span, "rpc.response.status_code", "OK"));
     assert!(has_str(&grpc_span, "server.address", &grpc_addr.ip().to_string()));
     assert!(has_int(&grpc_span, "server.port", i64::from(grpc_addr.port())));
+    assert!(!grpc_span.status_error);
+    for old_key in ["rpc.service", "rpc.grpc.status_code", "rpc.system"] {
+        assert!(
+            !grpc_span.attributes.iter().any(|a| a.key == old_key),
+            "superseded attribute {old_key:?} must not be emitted alongside new semconv keys: {:?}",
+            grpc_span.attributes
+        );
+    }
     assert_eq!(grpc_span.trace_state(), Some("vendor=grpc-test"));
     let otlp_json = mimir_cmd::app::span_to_otlp_json_with_resource(&grpc_span, &[]);
     assert_eq!(
         otlp_json["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["traceState"],
         "vendor=grpc-test"
     );
+
+    // Also invoke a failing RPC (unknown service -> UNIMPLEMENTED) and assert error status_code
+    // and absence of superseded attributes.
+    let mut bad_req = tonic::Request::new(mimir_cmd::grpc::HealthCheckRequest {
+        service: String::new(),
+    });
+    bad_req.metadata_mut().insert(
+        "traceparent",
+        "00-dddddddddddddddddddddddddddddddd-3333333333333333-01"
+            .parse()
+            .unwrap(),
+    );
+    g.ready().await.unwrap();
+    let bad_res: Result<tonic::Response<mimir_cmd::grpc::HealthCheckResponse>, tonic::Status> = g
+        .unary(
+            bad_req,
+            http::uri::PathAndQuery::from_static("/unknown.Svc/MissingMethod"),
+            tonic::codec::ProstCodec::default(),
+        )
+        .await;
+    assert_eq!(bad_res.unwrap_err().code(), tonic::Code::Unimplemented);
+
+    let err_deadline = Instant::now() + Duration::from_secs(3);
+    let err_span = loop {
+        if let Some(s) = spans
+            .lock()
+            .iter()
+            .find(|s| s.name == "unknown.Svc/MissingMethod")
+            .cloned()
+        {
+            break s;
+        }
+        assert!(Instant::now() < err_deadline, "timed out waiting for error gRPC span");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(has_str(&err_span, "rpc.system.name", "grpc"));
+    assert!(has_str(&err_span, "rpc.method", "unknown.Svc/MissingMethod"));
+    assert!(has_str(&err_span, "rpc.response.status_code", "UNIMPLEMENTED"));
+    assert!(err_span.status_error);
+    for old_key in ["rpc.service", "rpc.grpc.status_code", "rpc.system"] {
+        assert!(
+            !err_span.attributes.iter().any(|a| a.key == old_key),
+            "superseded attribute {old_key:?} must not be emitted on error span: {:?}",
+            err_span.attributes
+        );
+    }
+
     running.shutdown().await;
 }

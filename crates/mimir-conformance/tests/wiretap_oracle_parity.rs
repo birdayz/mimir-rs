@@ -11,7 +11,7 @@ use base64::Engine as _;
 use mimir_common::httpgrpcutil::extract_from_httpgrpc_request;
 use mimir_common::tracing::{
     export_span_with_runtime, extract_from_exact_headers, start_server_span_context_with_runtime,
-    ExportedSpan, PropagatorSet, SamplerKind, SpanAttrValue, TraceContext, TracingRuntime,
+    ExportedSpan, PropagatorSet, SpanAttrValue, TraceContext,
 };
 use mimir_conformance::oracle::{ensure_go_oracle_built, invoke_oracle};
 use mimir_frontend::v2::{
@@ -513,6 +513,78 @@ fn oracle_httpgrpc_trace_carrier_parity_across_propagator_modes() {
         strip_probe(&go_raw_out.go_extracted)
     );
 
+    // Also test scheduler reinjection (inject_into_httpgrpc_request) on the exact same
+    // pre-existing lowercase traceparent input: must APPEND (matching Go HttpgrpcHeadersCarrier.Set).
+    let mut sched_http_req = HttpRequest {
+        method: "GET".to_string(),
+        url: "/prometheus/api/v1/metadata".to_string(),
+        headers: vec![Header {
+            key: "traceparent".to_string(),
+            values: vec![existing_tp.to_string()],
+        }],
+        body: Default::default(),
+    };
+    mimir_common::httpgrpcutil::inject_into_httpgrpc_request(
+        &mut sched_http_req,
+        &active,
+        &PropagatorSet::from_spec("tracecontext"),
+    );
+    let rust_sched_headers: Vec<OracleHeader> = sched_http_req
+        .headers
+        .into_iter()
+        .map(|h| OracleHeader {
+            key: h.key,
+            values: h.values,
+        })
+        .collect();
+    assert_eq!(
+        rust_sched_headers, go_raw_out.headers,
+        "scheduler reinjection must match Go append-only HttpgrpcHeadersCarrier.Set"
+    );
+    assert_eq!(
+        rust_extract_out(&rust_sched_headers, &PropagatorSet::from_spec("tracecontext")),
+        strip_probe(&go_raw_out.go_extracted)
+    );
+
+    // Malformed W3C tracestate and baggage: valid traceparent survives, invalid tracestate is
+    // dropped, and invalid baggage members are discarded while valid members survive.
+    for (case_name, ts, bag) in [
+        ("invalid_both", "not-a-member", "missing-equals"),
+        ("partial_baggage", "vendor=ok,BadKey=1", "missing-equals,a=1,a=2"),
+    ] {
+        let malformed_raw = vec![
+            OracleHeader {
+                key: "traceparent".to_string(),
+                values: vec![existing_tp.to_string()],
+            },
+            OracleHeader {
+                key: "tracestate".to_string(),
+                values: vec![ts.to_string()],
+            },
+            OracleHeader {
+                key: "baggage".to_string(),
+                values: vec![bag.to_string()],
+            },
+        ];
+        let go_mal: HttpgrpcTraceCarrierOut = invoke_oracle(
+            "httpgrpc-trace-carrier",
+            &HttpgrpcTraceCarrierIn {
+                propagators: String::new(),
+                sampler_mode: String::new(),
+                incoming_http: Vec::new(),
+                raw_httpgrpc_headers: malformed_raw.clone(),
+                active_span: None,
+                verify_rust_headers: malformed_raw.clone(),
+            },
+        )
+        .unwrap_or_else(|e| panic!("go-oracle malformed {case_name}: {e}"));
+        assert_eq!(
+            rust_extract_out(&malformed_raw, &PropagatorSet::default()),
+            strip_probe(&go_mal.go_extracted),
+            "malformed W3C header parity mismatch for {case_name}"
+        );
+    }
+
     // Go JaegerDebuggingPropagator reads literal "Jaeger-Debug-Id", not lowercase "jaeger-debug-id".
     for (hdr_key, expected_dbg) in [
         ("Jaeger-Debug-Id", "dbg-oracle-1"),
@@ -546,12 +618,19 @@ fn oracle_httpgrpc_trace_carrier_parity_across_propagator_modes() {
 fn oracle_jaeger_debug_flag_vs_jaeger_debug_id_and_legacy_sampler_parity() {
     ensure_go_oracle_built().expect("build go-oracle");
 
+    struct NopLog;
+    impl mimir_common::logging::Logger for NopLog {
+        fn log(&self, _level: mimir_common::logging::LogLevel, _fields: &[(&str, &str)]) {}
+    }
+
+    static ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _env_lock = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+
     let cases = [
         (
             "uber_f3_no_dbg_otel_always_off",
             "",
             "",
-            SamplerKind::AlwaysOff,
             vec![OracleHeader {
                 key: "uber-trace-id".to_string(),
                 values: vec!["000000000000100100000000000000cd:1122334455667788:0:3".to_string()],
@@ -561,7 +640,6 @@ fn oracle_jaeger_debug_flag_vs_jaeger_debug_id_and_legacy_sampler_parity() {
             "uber_f3_no_dbg_legacy_const0",
             "",
             "legacy_jaeger_const0",
-            SamplerKind::JaegerLegacyParentBasedAlwaysOff,
             vec![OracleHeader {
                 key: "uber-trace-id".to_string(),
                 values: vec!["000000000000100100000000000000cd:1122334455667788:0:3".to_string()],
@@ -571,7 +649,6 @@ fn oracle_jaeger_debug_flag_vs_jaeger_debug_id_and_legacy_sampler_parity() {
             "jaeger_debug_id_otel_always_off",
             "",
             "",
-            SamplerKind::AlwaysOff,
             vec![
                 OracleHeader {
                     key: "traceparent".to_string(),
@@ -586,10 +663,9 @@ fn oracle_jaeger_debug_flag_vs_jaeger_debug_id_and_legacy_sampler_parity() {
             ],
         ),
         (
-            "jaeger_debug_id_legacy_const0",
+            "jaeger_debug_id_legacy_const0_unsampled_parent",
             "",
             "legacy_jaeger_const0",
-            SamplerKind::JaegerLegacyParentBasedAlwaysOff,
             vec![
                 OracleHeader {
                     key: "traceparent".to_string(),
@@ -604,10 +680,26 @@ fn oracle_jaeger_debug_flag_vs_jaeger_debug_id_and_legacy_sampler_parity() {
             ],
         ),
         (
+            "jaeger_debug_id_legacy_const0_sampled_parent_suppresses_attr",
+            "",
+            "legacy_jaeger_const0",
+            vec![
+                OracleHeader {
+                    key: "traceparent".to_string(),
+                    values: vec![
+                        "00-000000000000100100000000000000d1-1122334455667788-01".to_string(),
+                    ],
+                },
+                OracleHeader {
+                    key: "Jaeger-Debug-Id".to_string(),
+                    values: vec!["dbg-oracle-legacy-sampled".to_string()],
+                },
+            ],
+        ),
+        (
             "jaeger_debug_id_non_jaeger_prop_tracecontext",
             "tracecontext",
             "",
-            SamplerKind::AlwaysOff,
             vec![
                 OracleHeader {
                     key: "traceparent".to_string(),
@@ -623,12 +715,7 @@ fn oracle_jaeger_debug_flag_vs_jaeger_debug_id_and_legacy_sampler_parity() {
         ),
     ];
 
-    for (name, env_prop, sampler_mode, rust_sampler, raw_headers) in cases {
-        let props = if env_prop.is_empty() {
-            PropagatorSet::default()
-        } else {
-            PropagatorSet::from_spec(env_prop)
-        };
+    for (name, env_prop, sampler_mode, raw_headers) in cases {
         let go_out: HttpgrpcTraceCarrierOut = invoke_oracle(
             "httpgrpc-trace-carrier",
             &HttpgrpcTraceCarrierIn {
@@ -641,6 +728,46 @@ fn oracle_jaeger_debug_flag_vs_jaeger_debug_id_and_legacy_sampler_parity() {
             },
         )
         .unwrap_or_else(|e| panic!("go-oracle failed for {name}: {e}"));
+
+        // Build the Rust runtime from isolated environment variables matching Go's probe
+        // (exercising build_tracing_runtime_from_env sampler & propagator selection!).
+        let saved_env: Vec<(String, String)> = std::env::vars()
+            .filter(|(k, _)| k.starts_with("JAEGER_") || k.starts_with("OTEL_"))
+            .collect();
+        for (k, _) in &saved_env {
+            std::env::remove_var(k);
+        }
+        if !env_prop.is_empty() {
+            std::env::set_var("OTEL_PROPAGATORS", env_prop);
+        }
+        if sampler_mode == "legacy_jaeger_const0" {
+            std::env::set_var("JAEGER_ENDPOINT", "http://127.0.0.1:1/api/traces");
+            std::env::set_var("JAEGER_SAMPLER_TYPE", "const");
+            std::env::set_var("JAEGER_SAMPLER_PARAM", "0");
+        } else {
+            std::env::set_var("OTEL_TRACES_EXPORTER", "otlp");
+            std::env::set_var("OTEL_TRACES_SAMPLER", "always_off");
+        }
+        let captured = Arc::new(parking_lot::Mutex::new(Vec::<ExportedSpan>::new()));
+        let cap_clone = Arc::clone(&captured);
+        let rt = mimir_common::tracing::build_tracing_runtime_from_env(
+            "oracle",
+            &NopLog,
+            Some(Arc::new(move |s| cap_clone.lock().push(s))),
+        )
+        .unwrap_or_else(|e| panic!("build_tracing_runtime_from_env failed for {name}: {e}"));
+        // Restore environment immediately.
+        let to_clear: Vec<String> = std::env::vars()
+            .map(|(k, _)| k)
+            .filter(|k| k.starts_with("JAEGER_") || k.starts_with("OTEL_"))
+            .collect();
+        for k in to_clear {
+            std::env::remove_var(k);
+        }
+        for (k, v) in saved_env {
+            std::env::set_var(k, v);
+        }
+        let props = rt.propagators.clone();
 
         let req = HttpRequest {
             method: "GET".to_string(),
@@ -655,33 +782,24 @@ fn oracle_jaeger_debug_flag_vs_jaeger_debug_id_and_legacy_sampler_parity() {
             body: Default::default(),
         };
         let extracted = extract_from_httpgrpc_request(&req, &props);
-        let captured = Arc::new(parking_lot::Mutex::new(Vec::<ExportedSpan>::new()));
-        let cap_clone = Arc::clone(&captured);
-        let rt = TracingRuntime {
-            enabled: true,
-            service_name: "oracle".to_string(),
-            propagators: props.clone(),
-            sampler: rust_sampler,
-            resource_attributes: Vec::new(),
-            exporter: Some(Arc::new(move |s| cap_clone.lock().push(s))),
-        };
         let (child, parent_span_id) = start_server_span_context_with_runtime(&rt, &extracted, false);
         if child.is_sampled() {
-            export_span_with_runtime(
-                &rt,
-                ExportedSpan {
-                    service_name: "oracle".to_string(),
-                    trace_id: child.trace_id,
-                    span_id: child.span_id,
-                    parent_span_id,
-                    name: "probe".to_string(),
-                    kind: 1,
-                    start_time_unix_nano: 1,
-                    end_time_unix_nano: 2,
-                    attributes: Vec::new(),
-                    status_error: false,
-                },
-            );
+            let mut span = ExportedSpan {
+                service_name: "oracle".to_string(),
+                trace_id: child.trace_id,
+                span_id: child.span_id,
+                parent_span_id,
+                name: "probe".to_string(),
+                kind: 1,
+                start_time_unix_nano: 1,
+                end_time_unix_nano: 2,
+                attributes: Vec::new(),
+                status_error: false,
+            };
+            if let Some(ref ts) = child.tracestate {
+                span.set_trace_state(ts.clone());
+            }
+            export_span_with_runtime(&rt, span);
         }
         let rust_dbg_attr = captured
             .lock()

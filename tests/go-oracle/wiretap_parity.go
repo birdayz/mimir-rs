@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/httpgrpc"
@@ -170,18 +171,16 @@ type childProbeResult struct {
 }
 
 func probeChildSpan(ctx context.Context, prop propagation.TextMapPropagator, samplerMode string) (childProbeResult, error) {
-	for _, k := range []string{
-		"JAEGER_AGENT_HOST",
-		"JAEGER_AGENT_PORT",
-		"JAEGER_ENDPOINT",
-		"JAEGER_SAMPLER_TYPE",
-		"JAEGER_SAMPLER_PARAM",
-		"JAEGER_SAMPLER_MANAGER_HOST_PORT",
-		"JAEGER_SAMPLER_NOT_PARENT_BASED",
-		"OTEL_TRACES_EXPORTER",
-		"OTEL_TRACES_SAMPLER",
-	} {
-		_ = os.Unsetenv(k)
+	// Strip ALL ambient JAEGER_* and OTEL_* variables so inherited runner config
+	// (e.g. JAEGER_REPORTER_MAX_QUEUE_SIZE or JAEGER_TAGS) can never perturb the probe.
+	for _, kv := range os.Environ() {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if strings.HasPrefix(k, "JAEGER_") || strings.HasPrefix(k, "OTEL_") {
+			_ = os.Unsetenv(k)
+		}
 	}
 	cap := &debugIDCaptureProcessor{}
 	var (

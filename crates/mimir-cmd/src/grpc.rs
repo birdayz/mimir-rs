@@ -569,14 +569,7 @@ impl Http for HttpGrpcBridge {
                     } else {
                         format!("HTTP {method} - {route_name}")
                     };
-                    let mut attributes = http_span_attrs;
-                    if let Some(ref dbg) = effective_trace.jaeger_debug_id {
-                        attributes.push(mimir_common::tracing::SpanAttribute {
-                            key: "jaeger-debug-id".to_string(),
-                            value: mimir_common::tracing::SpanAttrValue::String(dbg.clone()),
-                        });
-                    }
-                    mimir_common::tracing::export_span(mimir_common::tracing::ExportedSpan {
+                    let mut exported = mimir_common::tracing::ExportedSpan {
                         service_name: rt.service_name.clone(),
                         trace_id: effective_trace.trace_id,
                         span_id: effective_trace.span_id,
@@ -585,9 +578,13 @@ impl Http for HttpGrpcBridge {
                         kind: 2,
                         start_time_unix_nano: span_start,
                         end_time_unix_nano: mimir_common::tracing::now_unix_nanos(),
-                        attributes,
+                        attributes: http_span_attrs,
                         status_error: resp.status().as_u16() >= 500,
-                    });
+                    };
+                    if let Some(ref ts) = effective_trace.tracestate {
+                        exported.set_trace_state(ts.clone());
+                    }
+                    mimir_common::tracing::export_span(exported);
                 }
             }
         }

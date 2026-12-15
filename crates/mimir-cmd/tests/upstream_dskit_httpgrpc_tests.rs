@@ -380,7 +380,7 @@ async fn test_trace_propagation() {
         trace_flags: 1,
         remote: false,
         jaeger_debug_id: None,
-        tracestate: Some("world".to_string()),
+        tracestate: Some("hello=world".to_string()),
         baggage: None,
     };
 
@@ -391,7 +391,7 @@ async fn test_trace_propagation() {
         },
         HttpGrpcHeader {
             key: "Tracestate".to_string(),
-            values: vec!["world".to_string()],
+            values: vec!["hello=world".to_string()],
         },
     ];
 
@@ -406,7 +406,7 @@ async fn test_trace_propagation() {
         .unwrap()
         .into_inner();
     assert_eq!(resp.code, 200);
-    assert_eq!(resp.body.as_ref(), b"world");
+    assert_eq!(resp.body.as_ref(), b"hello=world");
     handle.abort();
 }
 

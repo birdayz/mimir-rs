@@ -604,6 +604,9 @@ pub async fn dskit_http_middleware(State(cfg): State<Arc<HttpMiddlewareConfig>>,
                     attributes,
                     status_error: code >= 500,
                 };
+                if let Some(ref ts) = span_ctx.tracestate {
+                    exported.set_trace_state(ts.clone());
+                }
                 if cfg2.create_new_traces && extracted_trace.is_valid() {
                     exported.push_link(SpanLink {
                         trace_id: extracted_trace.trace_id,

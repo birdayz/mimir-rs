@@ -53,46 +53,86 @@ pub fn ensure_rust_mimir_release_built() -> Result<PathBuf> {
     Ok(bin)
 }
 
-fn go_oracle_is_fresh(oracle: &Path) -> bool {
-    let Ok(oracle_mtime) = oracle.metadata().and_then(|m| m.modified()) else {
+fn binary_fresh_against_files(binary: &Path, inputs: &[PathBuf]) -> bool {
+    let Ok(bin_mtime) = binary.metadata().and_then(|m| m.modified()) else {
         return false;
     };
-    let oracle_dir = workspace_root().join("tests").join("go-oracle");
-    let Ok(entries) = std::fs::read_dir(oracle_dir) else {
-        return true;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("go") {
-            if let Ok(src_mtime) = path.metadata().and_then(|m| m.modified()) {
-                if src_mtime > oracle_mtime {
-                    return false;
-                }
-            }
+    for input in inputs {
+        let Ok(src_mtime) = input.metadata().and_then(|m| m.modified()) else {
+            return false;
+        };
+        if src_mtime > bin_mtime {
+            return false;
         }
     }
     true
 }
 
-/// Ensures `target/go-oracle` (and `target/go-mimir`) exist and are up to date with `tests/go-oracle/*.go`.
+fn go_oracle_is_fresh_in(
+    oracle: &Path,
+    oracle_dir: &Path,
+    extra_inputs: &[PathBuf],
+) -> bool {
+    let Ok(oracle_mtime) = oracle.metadata().and_then(|m| m.modified()) else {
+        return false;
+    };
+    if !binary_fresh_against_files(oracle, extra_inputs) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(oracle_dir) else {
+        return false;
+    };
+    let mut saw_go = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("go") {
+            saw_go = true;
+            let Ok(src_mtime) = path.metadata().and_then(|m| m.modified()) else {
+                return false;
+            };
+            if src_mtime > oracle_mtime {
+                return false;
+            }
+        }
+    }
+    saw_go
+}
+
+/// Ensures `target/go-oracle` (and `target/go-mimir`) exist and are up to date with
+/// `tests/go-oracle/*.go`, `UPSTREAM_MIMIR`, and `scripts/build-go-oracle.sh`.
 pub fn ensure_go_oracle_built() -> Result<PathBuf> {
     static BUILT: OnceLock<std::result::Result<PathBuf, String>> = OnceLock::new();
     match BUILT.get_or_init(|| {
+        let root = workspace_root();
         let oracle = go_oracle_bin();
         let mimir = go_mimir_bin();
-        if oracle.exists() && mimir.exists() && go_oracle_is_fresh(&oracle) {
+        let upstream_pin = root.join("UPSTREAM_MIMIR");
+        let build_script = root.join("scripts").join("build-go-oracle.sh");
+        let oracle_dir = root.join("tests").join("go-oracle");
+        let shared_inputs = [upstream_pin, build_script.clone()];
+
+        let mimir_fresh = mimir.exists() && binary_fresh_against_files(&mimir, &shared_inputs);
+        let oracle_fresh =
+            oracle.exists() && go_oracle_is_fresh_in(&oracle, &oracle_dir, &shared_inputs);
+        if oracle_fresh && mimir_fresh {
             return Ok(oracle);
         }
 
-        let script = workspace_root().join("scripts").join("build-go-oracle.sh");
-        let status = Command::new(&script)
-            .current_dir(workspace_root())
+        let mut cmd = Command::new(&build_script);
+        cmd.current_dir(&root);
+        if !mimir_fresh {
+            cmd.arg("--rebuild-mimir");
+        }
+        let status = cmd
             .status()
-            .map_err(|err| format!("failed to execute {}: {err}", script.display()))?;
+            .map_err(|err| format!("failed to execute {}: {err}", build_script.display()))?;
         if !status.success() {
             return Err(format!(
                 "{} exited with status {}",
-                script.display(),
+                build_script.display(),
                 status
             ));
         }
@@ -593,4 +633,65 @@ pub struct GrpcIngesterCheckResponse {
     pub chunks_count: usize,
     pub label_values: Vec<String>,
     pub cardinality_count: u64,
+}
+
+#[cfg(test)]
+mod freshness_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn go_oracle_freshness_detects_stale_sources_upstream_pin_and_missing_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("go-oracle");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let go_file = src_dir.join("main.go");
+        let pin_file = dir.path().join("UPSTREAM_MIMIR");
+        let bin_file = dir.path().join("go-oracle-bin");
+        std::fs::write(&go_file, "package main").unwrap();
+        std::fs::write(&pin_file, "v3.2.5").unwrap();
+        std::fs::write(&bin_file, "bin").unwrap();
+
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t1 = t0 + Duration::from_secs(10);
+        let t2 = t0 + Duration::from_secs(20);
+        let set_mtime = |p: &Path, t: SystemTime| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+
+        // Binary newer than both go source and UPSTREAM_MIMIR -> fresh!
+        set_mtime(&go_file, t0);
+        set_mtime(&pin_file, t0);
+        set_mtime(&bin_file, t1);
+        assert!(go_oracle_is_fresh_in(&bin_file, &src_dir, std::slice::from_ref(&pin_file)));
+        assert!(binary_fresh_against_files(&bin_file, std::slice::from_ref(&pin_file)));
+
+        // Touch go source newer than binary -> stale!
+        set_mtime(&go_file, t2);
+        assert!(!go_oracle_is_fresh_in(&bin_file, &src_dir, std::slice::from_ref(&pin_file)));
+
+        // Restore go source older, touch UPSTREAM_MIMIR newer -> both oracle & mimir stale!
+        set_mtime(&go_file, t0);
+        set_mtime(&pin_file, t2);
+        assert!(!go_oracle_is_fresh_in(&bin_file, &src_dir, std::slice::from_ref(&pin_file)));
+        assert!(!binary_fresh_against_files(&bin_file, std::slice::from_ref(&pin_file)));
+
+        // Missing source dir or missing pin file must fail closed (false), never true!
+        set_mtime(&pin_file, t0);
+        assert!(!go_oracle_is_fresh_in(
+            &bin_file,
+            &dir.path().join("does-not-exist"),
+            std::slice::from_ref(&pin_file),
+        ));
+        assert!(!go_oracle_is_fresh_in(
+            &bin_file,
+            &src_dir,
+            &[dir.path().join("missing-pin")],
+        ));
+    }
 }

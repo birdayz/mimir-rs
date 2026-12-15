@@ -42,6 +42,7 @@ use tempfile::tempdir;
 use tower::ServiceExt;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
+static RECORDED_SPANS_TEST_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static RECORDED_SPANS: OnceLock<Arc<Mutex<Vec<ExportedSpan>>>> = OnceLock::new();
 
 #[derive(Default)]
@@ -298,6 +299,9 @@ runtime_config:
 /// preserves trace_id on series-only batches without metadata, and logs canonical tenant_id + trace_id.
 #[test]
 fn w17_obs_04_ingest_storage_trace_and_error_log_parity() {
+    let _span_test_guard = RECORDED_SPANS_TEST_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .blocking_lock();
     let _spans = ensure_recording_tracing();
 
     // 1. SampledOnlyPropagator preserves tracestate & 0x02/0x03 flags and rejects 0x04/0xff/uppercase.
@@ -718,6 +722,10 @@ fn w17_obs_06_hidden_cli_flags_registered_validated_and_hidden_from_help() {
 /// JAEGER_TAGS resource attributes, jaeger-debug-id span attribute, and default OTLP endpoint.
 #[tokio::test]
 async fn w17_obs_07_traceparent_httpgrpc_and_otel_jaeger_parity() {
+    let _span_test_guard = RECORDED_SPANS_TEST_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
     let spans = ensure_recording_tracing();
 
     // 1. parse_traceparent reserved v0 flags & FlagsRandom (0x02) preservation.

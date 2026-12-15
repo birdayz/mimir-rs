@@ -35,7 +35,6 @@ use mimir_querier::api::ReadConsistencyContext;
 use tonic::transport::Channel;
 
 pub(crate) const CLUSTER_VALIDATION_LABEL_MD_KEY: &str = "x-cluster";
-const DEFAULT_INGESTER_QUERY_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CONCURRENT_HEALTH_CHECKS: usize = 16;
 
 struct IngesterClientSpan {
@@ -45,44 +44,91 @@ struct IngesterClientSpan {
     full_method: &'static str,
     server_addr: String,
     start_ns: u64,
+    #[cfg(test)]
+    runtime_override: Option<Arc<TracingRuntime>>,
 }
 
 impl IngesterClientSpan {
     fn finish(self, code: i32) {
+        let mut exported = ExportedSpan {
+            service_name: self.service_name,
+            trace_id: self.span_ctx.trace_id,
+            span_id: self.span_ctx.span_id,
+            parent_span_id: self.parent_span_id,
+            name: self.full_method.trim_start_matches('/').to_string(),
+            kind: 3, // OTLP SPAN_KIND_CLIENT
+            start_time_unix_nano: self.start_ns,
+            end_time_unix_nano: now_unix_nanos(),
+            attributes: grpc_span_attributes(
+                self.full_method,
+                code,
+                (!self.server_addr.is_empty()).then_some(self.server_addr.as_str()),
+            ),
+            status_error: code != 0,
+        };
+        if let Some(ref ts) = self.span_ctx.tracestate {
+            exported.set_trace_state(ts.clone());
+        }
+        #[cfg(test)]
+        if let Some(rt) = self.runtime_override {
+            export_span_with_runtime(&rt, exported);
+            return;
+        }
         if let Some(rt) = global_tracing() {
-            let mut exported = ExportedSpan {
-                service_name: self.service_name,
-                trace_id: self.span_ctx.trace_id,
-                span_id: self.span_ctx.span_id,
-                parent_span_id: self.parent_span_id,
-                name: self.full_method.trim_start_matches('/').to_string(),
-                kind: 3, // OTLP SPAN_KIND_CLIENT
-                start_time_unix_nano: self.start_ns,
-                end_time_unix_nano: now_unix_nanos(),
-                attributes: grpc_span_attributes(
-                    self.full_method,
-                    code,
-                    (!self.server_addr.is_empty()).then_some(self.server_addr.as_str()),
-                ),
-                status_error: code != 0,
-            };
-            if let Some(ref ts) = self.span_ctx.tracestate {
-                exported.set_trace_state(ts.clone());
-            }
             export_span_with_runtime(rt, exported);
         }
     }
 }
 
-fn finish_client_span<T>(span: Option<IngesterClientSpan>, res: &Result<T, QueryError>) {
+fn ring_context_grpc_code(ctx: &RingContext) -> i32 {
+    match ctx.err() {
+        Some(mimir_ring::ring::replication_set_tracker::ContextError::DeadlineExceeded) => {
+            tonic::Code::DeadlineExceeded as i32
+        }
+        _ => tonic::Code::Cancelled as i32,
+    }
+}
+
+fn tonic_status_grpc_code(status: &tonic::Status) -> i32 {
+    if status.code() == tonic::Code::Cancelled && status.message().contains("Timeout expired") {
+        tonic::Code::DeadlineExceeded as i32
+    } else {
+        status.code() as i32
+    }
+}
+
+fn query_error_grpc_code(err: &QueryError, ctx: &RingContext) -> i32 {
+    if let Some(status) = (err as &(dyn std::error::Error + 'static))
+        .source()
+        .and_then(|s| s.downcast_ref::<tonic::Status>())
+    {
+        return tonic_status_grpc_code(status);
+    }
+    if let Some(ctx_err) = ctx.err() {
+        return match ctx_err {
+            mimir_ring::ring::replication_set_tracker::ContextError::DeadlineExceeded => {
+                tonic::Code::DeadlineExceeded as i32
+            }
+            mimir_ring::ring::replication_set_tracker::ContextError::Canceled => {
+                tonic::Code::Cancelled as i32
+            }
+        };
+    }
+    if err.is_canceled() {
+        return tonic::Code::Cancelled as i32;
+    }
+    tonic::Code::Unknown as i32
+}
+
+fn finish_client_span<T>(
+    span: Option<IngesterClientSpan>,
+    res: &Result<T, QueryError>,
+    ctx: &RingContext,
+) {
     if let Some(span) = span {
         let code = match res {
             Ok(_) => 0,
-            Err(err) => (err as &(dyn std::error::Error + 'static))
-                .source()
-                .and_then(|s| s.downcast_ref::<tonic::Status>())
-                .map(|s| s.code() as i32)
-                .unwrap_or(2),
+            Err(err) => query_error_grpc_code(err, ctx),
         };
         span.finish(code);
     }
@@ -98,11 +144,16 @@ fn request_with_user_and_tracing<T>(
     full_method: &'static str,
     server_addr: &str,
     runtime: Option<&TracingRuntime>,
+    #[cfg(test)] runtime_override: Option<Arc<TracingRuntime>>,
 ) -> Result<(tonic::Request<T>, Option<IngesterClientSpan>), QueryError> {
     let mut request = tonic::Request::new(message);
     if let Some(deadline) = ctx.deadline() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        request.set_timeout(remaining.max(Duration::from_millis(1)));
+        let budget = match default_timeout.filter(|d| !d.is_zero()) {
+            Some(cap) => remaining.min(cap),
+            None => remaining,
+        };
+        request.set_timeout(budget.max(Duration::from_millis(1)));
     } else if let Some(timeout) = default_timeout.filter(|d| !d.is_zero()) {
         request.set_timeout(timeout);
     }
@@ -156,6 +207,8 @@ fn request_with_user_and_tracing<T>(
             full_method,
             server_addr: server_addr.to_string(),
             start_ns: now_unix_nanos(),
+            #[cfg(test)]
+            runtime_override,
         })
     } else {
         None
@@ -175,10 +228,11 @@ fn request_with_user<T>(
         user,
         ctx,
         cluster_label,
-        Some(DEFAULT_INGESTER_QUERY_TIMEOUT),
+        None,
         "/cortex.Ingester/UserStats",
         "",
         global_tracing(),
+        None,
     )
     .map(|(req, _)| req)
 }
@@ -199,14 +253,94 @@ async fn until_done<T>(
     }
 }
 
+struct TracedQueryStreamClient {
+    inner: tonic::codec::Streaming<ingesterpb::QueryStreamResponse>,
+    ctx: RingContext,
+    span: Option<IngesterClientSpan>,
+}
+
+#[tonic::async_trait]
+impl QueryStreamClient for TracedQueryStreamClient {
+    async fn recv(
+        &mut self,
+    ) -> Result<Option<ingesterpb::QueryStreamResponse>, mimir_proto::client::streaming::StreamError>
+    {
+        use mimir_proto::client::streaming::StreamError;
+        let next = tokio::select! {
+            biased;
+            _ = self.ctx.done() => {
+                if let Some(span) = self.span.take() {
+                    span.finish(ring_context_grpc_code(&self.ctx));
+                }
+                return Err(StreamError::Canceled("context canceled".to_string()));
+            }
+            res = self.inner.message() => res,
+        };
+        match next {
+            Ok(Some(msg)) => Ok(Some(msg)),
+            Ok(None) => {
+                if let Some(span) = self.span.take() {
+                    span.finish(0);
+                }
+                Ok(None)
+            }
+            Err(status) => {
+                if let Some(span) = self.span.take() {
+                    span.finish(tonic_status_grpc_code(&status));
+                }
+                if status.code() == tonic::Code::Cancelled {
+                    Err(StreamError::Canceled(status.message().to_string()))
+                } else {
+                    Err(StreamError::Other(status.to_string()))
+                }
+            }
+        }
+    }
+
+    fn close_send(&mut self) {}
+}
+
+impl Drop for TracedQueryStreamClient {
+    fn drop(&mut self) {
+        if let Some(span) = self.span.take() {
+            span.finish(ring_context_grpc_code(&self.ctx));
+        }
+    }
+}
+
 pub(crate) struct GrpcResponseStream<T> {
     inner: tonic::codec::Streaming<T>,
     ctx: RingContext,
+    span: Option<IngesterClientSpan>,
 }
 
 impl<T: Send + 'static> ResponseStream<T> for GrpcResponseStream<T> {
     fn recv<'a>(&'a mut self) -> BoxFuture<'a, Result<Option<T>, QueryError>> {
-        Box::pin(async move { until_done(&self.ctx, self.inner.message()).await })
+        Box::pin(async move {
+            let res = until_done(&self.ctx, self.inner.message()).await;
+            match &res {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    if let Some(span) = self.span.take() {
+                        span.finish(0);
+                    }
+                }
+                Err(err) => {
+                    if let Some(span) = self.span.take() {
+                        span.finish(query_error_grpc_code(err, &self.ctx));
+                    }
+                }
+            }
+            res
+        })
+    }
+}
+
+impl<T> Drop for GrpcResponseStream<T> {
+    fn drop(&mut self) {
+        if let Some(span) = self.span.take() {
+            span.finish(ring_context_grpc_code(&self.ctx));
+        }
     }
 }
 
@@ -217,6 +351,8 @@ pub(crate) struct GrpcIngesterQueryClient {
     cluster_label: String,
     addr: String,
     default_timeout: Option<Duration>,
+    #[cfg(test)]
+    tracing_override: Option<Arc<TracingRuntime>>,
 }
 
 impl GrpcIngesterQueryClient {
@@ -241,6 +377,8 @@ impl GrpcIngesterQueryClient {
             cluster_label,
             addr,
             default_timeout,
+            #[cfg(test)]
+            tracing_override: None,
         }
     }
 
@@ -251,6 +389,10 @@ impl GrpcIngesterQueryClient {
         ctx: &RingContext,
         full_method: &'static str,
     ) -> Result<(tonic::Request<T>, Option<IngesterClientSpan>), QueryError> {
+        #[cfg(test)]
+        let rt_ref = self.tracing_override.as_deref().or_else(|| global_tracing());
+        #[cfg(not(test))]
+        let rt_ref = global_tracing();
         request_with_user_and_tracing(
             message,
             user,
@@ -259,7 +401,9 @@ impl GrpcIngesterQueryClient {
             self.default_timeout,
             full_method,
             &self.addr,
-            global_tracing(),
+            rt_ref,
+            #[cfg(test)]
+            self.tracing_override.clone(),
         )
     }
 }
@@ -280,11 +424,19 @@ impl IngesterQueryClient for GrpcIngesterQueryClient {
                 ctx,
                 "/cortex.Ingester/QueryStream",
             )?;
-            let res = until_done(ctx, client.query_stream(request))
-                .await
-                .map(|r| Box::new(r.into_inner()) as Box<dyn QueryStreamClient>);
-            finish_client_span(span, &res);
-            res
+            match until_done(ctx, client.query_stream(request)).await {
+                Ok(r) => Ok(Box::new(TracedQueryStreamClient {
+                    inner: r.into_inner(),
+                    ctx: ctx.clone(),
+                    span,
+                }) as Box<dyn QueryStreamClient>),
+                Err(err) => {
+                    if let Some(span) = span {
+                        span.finish(query_error_grpc_code(&err, ctx));
+                    }
+                    Err(err)
+                }
+            }
         })
     }
 
@@ -306,7 +458,7 @@ impl IngesterQueryClient for GrpcIngesterQueryClient {
             let res = until_done(ctx, client.query_exemplars(request))
                 .await
                 .map(|r| r.into_inner());
-            finish_client_span(span, &res);
+            finish_client_span(span, &res, ctx);
             res
         })
     }
@@ -329,7 +481,7 @@ impl IngesterQueryClient for GrpcIngesterQueryClient {
             let res = until_done(ctx, client.label_values(request))
                 .await
                 .map(|r| r.into_inner());
-            finish_client_span(span, &res);
+            finish_client_span(span, &res, ctx);
             res
         })
     }
@@ -352,7 +504,7 @@ impl IngesterQueryClient for GrpcIngesterQueryClient {
             let res = until_done(ctx, client.label_names(request))
                 .await
                 .map(|r| r.into_inner());
-            finish_client_span(span, &res);
+            finish_client_span(span, &res, ctx);
             res
         })
     }
@@ -375,7 +527,7 @@ impl IngesterQueryClient for GrpcIngesterQueryClient {
             let res = until_done(ctx, client.metrics_for_label_matchers(request))
                 .await
                 .map(|r| r.into_inner());
-            finish_client_span(span, &res);
+            finish_client_span(span, &res, ctx);
             res
         })
     }
@@ -398,7 +550,7 @@ impl IngesterQueryClient for GrpcIngesterQueryClient {
             let res = until_done(ctx, client.metrics_metadata(request))
                 .await
                 .map(|r| r.into_inner());
-            finish_client_span(span, &res);
+            finish_client_span(span, &res, ctx);
             res
         })
     }
@@ -418,16 +570,19 @@ impl IngesterQueryClient for GrpcIngesterQueryClient {
                 ctx,
                 "/cortex.Ingester/LabelNamesAndValues",
             )?;
-            let res = until_done(ctx, client.label_names_and_values(request))
-                .await
-                .map(|r| {
-                    Box::new(GrpcResponseStream {
-                        inner: r.into_inner(),
-                        ctx: ctx.clone(),
-                    }) as Box<dyn ResponseStream<_>>
-                });
-            finish_client_span(span, &res);
-            res
+            match until_done(ctx, client.label_names_and_values(request)).await {
+                Ok(r) => Ok(Box::new(GrpcResponseStream {
+                    inner: r.into_inner(),
+                    ctx: ctx.clone(),
+                    span,
+                }) as Box<dyn ResponseStream<_>>),
+                Err(err) => {
+                    if let Some(span) = span {
+                        span.finish(query_error_grpc_code(&err, ctx));
+                    }
+                    Err(err)
+                }
+            }
         })
     }
 
@@ -446,16 +601,19 @@ impl IngesterQueryClient for GrpcIngesterQueryClient {
                 ctx,
                 "/cortex.Ingester/LabelValuesCardinality",
             )?;
-            let res = until_done(ctx, client.label_values_cardinality(request))
-                .await
-                .map(|r| {
-                    Box::new(GrpcResponseStream {
-                        inner: r.into_inner(),
-                        ctx: ctx.clone(),
-                    }) as Box<dyn ResponseStream<_>>
-                });
-            finish_client_span(span, &res);
-            res
+            match until_done(ctx, client.label_values_cardinality(request)).await {
+                Ok(r) => Ok(Box::new(GrpcResponseStream {
+                    inner: r.into_inner(),
+                    ctx: ctx.clone(),
+                    span,
+                }) as Box<dyn ResponseStream<_>>),
+                Err(err) => {
+                    if let Some(span) = span {
+                        span.finish(query_error_grpc_code(&err, ctx));
+                    }
+                    Err(err)
+                }
+            }
         })
     }
 
@@ -474,16 +632,19 @@ impl IngesterQueryClient for GrpcIngesterQueryClient {
                 ctx,
                 "/cortex.Ingester/ActiveSeries",
             )?;
-            let res = until_done(ctx, client.active_series(request))
-                .await
-                .map(|r| {
-                    Box::new(GrpcResponseStream {
-                        inner: r.into_inner(),
-                        ctx: ctx.clone(),
-                    }) as Box<dyn ResponseStream<_>>
-                });
-            finish_client_span(span, &res);
-            res
+            match until_done(ctx, client.active_series(request)).await {
+                Ok(r) => Ok(Box::new(GrpcResponseStream {
+                    inner: r.into_inner(),
+                    ctx: ctx.clone(),
+                    span,
+                }) as Box<dyn ResponseStream<_>>),
+                Err(err) => {
+                    if let Some(span) = span {
+                        span.finish(query_error_grpc_code(&err, ctx));
+                    }
+                    Err(err)
+                }
+            }
         })
     }
 
@@ -502,16 +663,19 @@ impl IngesterQueryClient for GrpcIngesterQueryClient {
                 ctx,
                 "/cortex.Ingester/SearchLabelNames",
             )?;
-            let res = until_done(ctx, client.search_label_names(request))
-                .await
-                .map(|r| {
-                    Box::new(GrpcResponseStream {
-                        inner: r.into_inner(),
-                        ctx: ctx.clone(),
-                    }) as Box<dyn ResponseStream<_>>
-                });
-            finish_client_span(span, &res);
-            res
+            match until_done(ctx, client.search_label_names(request)).await {
+                Ok(r) => Ok(Box::new(GrpcResponseStream {
+                    inner: r.into_inner(),
+                    ctx: ctx.clone(),
+                    span,
+                }) as Box<dyn ResponseStream<_>>),
+                Err(err) => {
+                    if let Some(span) = span {
+                        span.finish(query_error_grpc_code(&err, ctx));
+                    }
+                    Err(err)
+                }
+            }
         })
     }
 
@@ -530,16 +694,19 @@ impl IngesterQueryClient for GrpcIngesterQueryClient {
                 ctx,
                 "/cortex.Ingester/SearchLabelValues",
             )?;
-            let res = until_done(ctx, client.search_label_values(request))
-                .await
-                .map(|r| {
-                    Box::new(GrpcResponseStream {
-                        inner: r.into_inner(),
-                        ctx: ctx.clone(),
-                    }) as Box<dyn ResponseStream<_>>
-                });
-            finish_client_span(span, &res);
-            res
+            match until_done(ctx, client.search_label_values(request)).await {
+                Ok(r) => Ok(Box::new(GrpcResponseStream {
+                    inner: r.into_inner(),
+                    ctx: ctx.clone(),
+                    span,
+                }) as Box<dyn ResponseStream<_>>),
+                Err(err) => {
+                    if let Some(span) = span {
+                        span.finish(query_error_grpc_code(&err, ctx));
+                    }
+                    Err(err)
+                }
+            }
         })
     }
 
@@ -561,7 +728,7 @@ impl IngesterQueryClient for GrpcIngesterQueryClient {
             let res = until_done(ctx, client.user_stats(request))
                 .await
                 .map(|r| r.into_inner());
-            finish_client_span(span, &res);
+            finish_client_span(span, &res, ctx);
             res
         })
     }
@@ -584,47 +751,130 @@ impl IngesterQueryClient for GrpcIngesterQueryClient {
             let res = until_done(ctx, client.all_user_stats(request))
                 .await
                 .map(|r| r.into_inner());
-            finish_client_span(span, &res);
+            finish_client_span(span, &res, ctx);
             res
         })
     }
 }
 
-/// Executes a `/grpc.health.v1.Health/Check` probe with org `"0"` and `timeout`,
-/// matching Go `dskit/ring/client/pool.go:305-318`.
-pub(crate) async fn grpc_health_check(channel: Channel, timeout: Duration) -> Result<(), String> {
-    let mut client = tonic::client::Grpc::new(channel);
-    client
-        .ready()
-        .await
-        .map_err(|e| format!("health check client not ready: {e}"))?;
+/// Executes a `/grpc.health.v1.Health/Check` probe with org `"0"`, configured cluster label,
+/// client tracing, and a local + wire `timeout` bounding readiness, send, and response decode,
+/// matching Go `dskit/ring/client/pool.go:305-318` + `pkg/ingester/client/client.go:45-66`.
+pub(crate) async fn grpc_health_check(
+    channel: Channel,
+    timeout: Duration,
+    cluster_label: &str,
+    server_addr: &str,
+) -> Result<(), String> {
+    grpc_health_check_with_runtime(
+        channel,
+        timeout,
+        cluster_label,
+        server_addr,
+        global_tracing(),
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+async fn grpc_health_check_with_runtime(
+    channel: Channel,
+    timeout: Duration,
+    cluster_label: &str,
+    server_addr: &str,
+    runtime: Option<&TracingRuntime>,
+    #[cfg(test)] runtime_override: Option<Arc<TracingRuntime>>,
+) -> Result<(), String> {
+    const METHOD: &str = "/grpc.health.v1.Health/Check";
     let mut req = tonic::Request::new(crate::grpc::HealthCheckRequest {
         service: String::new(),
     });
-    if !timeout.is_zero() {
-        req.set_timeout(timeout);
-    }
     req.metadata_mut().insert(
         LOWER_ORG_ID_HEADER_NAME,
         tonic::metadata::MetadataValue::from_static("0"),
     );
-    let codec = tonic::codec::ProstCodec::<
-        crate::grpc::HealthCheckRequest,
-        crate::grpc::HealthCheckResponse,
-    >::default();
-    let resp = client
-        .unary(
-            req,
-            http::uri::PathAndQuery::from_static("/grpc.health.v1.Health/Check"),
-            codec,
-        )
-        .await
-        .map_err(|e| e.to_string())?
-        .into_inner();
-    if resp.status != 1 {
-        return Err(format!("failing healthcheck status: {}", resp.status));
+    if !cluster_label.is_empty() {
+        if let Ok(v) = tonic::metadata::MetadataValue::try_from(cluster_label) {
+            req.metadata_mut().insert(CLUSTER_VALIDATION_LABEL_MD_KEY, v);
+        }
     }
-    Ok(())
+    let span = if let Some(rt) = runtime.filter(|t| t.enabled) {
+        let parent = current_propagation_context().unwrap_or_default();
+        let (span_ctx, parent_span_id) = start_client_span_context_with_runtime(rt, &parent);
+        for (key, value) in span_ctx.inject_headers(&rt.propagators) {
+            if let Ok(val) = tonic::metadata::MetadataValue::try_from(value.as_str()) {
+                req.metadata_mut().insert(key, val);
+            }
+        }
+        (span_ctx.is_sampled() && rt.exporter.is_some()).then(|| IngesterClientSpan {
+            service_name: rt.service_name.clone(),
+            span_ctx,
+            parent_span_id,
+            full_method: METHOD,
+            server_addr: server_addr.to_string(),
+            start_ns: now_unix_nanos(),
+            #[cfg(test)]
+            runtime_override,
+        })
+    } else {
+        None
+    };
+
+    if timeout.is_zero() {
+        if let Some(span) = span {
+            span.finish(tonic::Code::DeadlineExceeded as i32);
+        }
+        return Err("health check timed out: context deadline exceeded".to_string());
+    }
+
+    let deadline = Instant::now() + timeout;
+    let outcome = tokio::time::timeout(timeout, async move {
+        let mut client = tonic::client::Grpc::new(channel);
+        client
+            .ready()
+            .await
+            .map_err(|e| tonic::Status::unavailable(format!("health check client not ready: {e}")))?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(tonic::Status::deadline_exceeded("context deadline exceeded"));
+        }
+        req.set_timeout(remaining);
+        let codec = tonic::codec::ProstCodec::<
+            crate::grpc::HealthCheckRequest,
+            crate::grpc::HealthCheckResponse,
+        >::default();
+        let resp = client
+            .unary(req, http::uri::PathAndQuery::from_static(METHOD), codec)
+            .await?
+            .into_inner();
+        Ok(resp)
+    })
+    .await;
+
+    match outcome {
+        Ok(Ok(resp)) => {
+            if let Some(span) = span {
+                span.finish(0);
+            }
+            if resp.status != 1 {
+                return Err(format!("failing healthcheck status: {}", resp.status));
+            }
+            Ok(())
+        }
+        Ok(Err(status)) => {
+            if let Some(span) = span {
+                span.finish(tonic_status_grpc_code(&status));
+            }
+            Err(status.to_string())
+        }
+        Err(_) => {
+            if let Some(span) = span {
+                span.finish(tonic::Code::DeadlineExceeded as i32);
+            }
+            Err("health check timed out: context deadline exceeded".to_string())
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -647,6 +897,7 @@ impl Default for IngesterPoolHealthConfig {
 }
 
 struct PooledQueryClient {
+    generation: u64,
     client: Arc<dyn IngesterQueryClient>,
     channel: Channel,
     first_failed_health_check: Option<Instant>,
@@ -656,6 +907,7 @@ pub(crate) struct GrpcIngesterQueryPool {
     settings: GrpcClientSettings,
     cluster_label: String,
     default_timeout: Option<Duration>,
+    next_generation: std::sync::atomic::AtomicU64,
     clients: Arc<parking_lot::Mutex<HashMap<String, PooledQueryClient>>>,
 }
 
@@ -696,11 +948,13 @@ impl GrpcIngesterQueryPool {
         Ok(Self {
             settings,
             cluster_label,
-            default_timeout: Some(DEFAULT_INGESTER_QUERY_TIMEOUT),
+            default_timeout: None,
+            next_generation: std::sync::atomic::AtomicU64::new(1),
             clients: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn with_default_timeout(mut self, timeout: Duration) -> Self {
         self.default_timeout = (!timeout.is_zero()).then_some(timeout);
         self
@@ -713,72 +967,91 @@ impl GrpcIngesterQueryPool {
 
     async fn run_cleanup_iteration(
         clients: &Arc<parking_lot::Mutex<HashMap<String, PooledQueryClient>>>,
+        cluster_label: &str,
         discovery: &(dyn Fn() -> Result<Vec<String>, String> + Send + Sync),
         cfg: &IngesterPoolHealthConfig,
         logger: &dyn Logger,
     ) {
         if let Ok(active_addrs) = discovery() {
-            let mut guard = clients.lock();
-            guard.retain(|addr, _| {
-                if active_addrs.iter().any(|a| a == addr) {
-                    true
-                } else {
-                    logger.log(
-                        LogLevel::Info,
-                        &[("msg", "removing stale client"), ("addr", addr.as_str())],
-                    );
-                    false
-                }
-            });
+            let mut removed_stale = Vec::new();
+            {
+                let mut guard = clients.lock();
+                guard.retain(|addr, _| {
+                    if active_addrs.iter().any(|a| a == addr) {
+                        true
+                    } else {
+                        removed_stale.push(addr.clone());
+                        false
+                    }
+                });
+            }
+            for addr in removed_stale {
+                logger.log(
+                    LogLevel::Info,
+                    &[("msg", "removing stale client"), ("addr", addr.as_str())],
+                );
+            }
         }
         if !cfg.health_check_enabled {
             return;
         }
-        let snapshot: Vec<(String, Channel)> = clients
+        let snapshot: Vec<(String, u64, Channel)> = clients
             .lock()
             .iter()
-            .map(|(addr, entry)| (addr.clone(), entry.channel.clone()))
+            .map(|(addr, entry)| (addr.clone(), entry.generation, entry.channel.clone()))
             .collect();
         if snapshot.is_empty() {
             return;
         }
         let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HEALTH_CHECKS));
         let mut futs = futures::stream::FuturesUnordered::new();
-        for (addr, channel) in snapshot {
+        for (addr, generation, channel) in snapshot {
             let sem = Arc::clone(&sem);
             let timeout = cfg.health_check_timeout;
+            let label = cluster_label.to_string();
             futs.push(async move {
                 let _permit = sem.acquire_owned().await.ok();
-                let res = grpc_health_check(channel, timeout).await;
-                (addr, res)
+                let res = grpc_health_check(channel, timeout, &label, &addr).await;
+                (addr, generation, res)
             });
         }
         use futures::StreamExt as _;
-        while let Some((addr, res)) = futs.next().await {
-            let mut guard = clients.lock();
-            let Some(entry) = guard.get_mut(&addr) else {
-                continue;
-            };
-            match res {
-                Ok(()) => {
-                    entry.first_failed_health_check = None;
+        while let Some((addr, generation, res)) = futs.next().await {
+            let evicted_reason = {
+                let mut guard = clients.lock();
+                let Some(entry) = guard.get_mut(&addr) else {
+                    continue;
+                };
+                if entry.generation != generation {
+                    continue;
                 }
-                Err(err) => {
-                    let first_failed = *entry
-                        .first_failed_health_check
-                        .get_or_insert_with(Instant::now);
-                    if first_failed.elapsed() >= cfg.health_check_grace_period {
-                        logger.log(
-                            LogLevel::Warn,
-                            &[
-                                ("msg", "removing ingester failing healthcheck"),
-                                ("addr", addr.as_str()),
-                                ("reason", err.as_str()),
-                            ],
-                        );
-                        guard.remove(&addr);
+                match res {
+                    Ok(()) => {
+                        entry.first_failed_health_check = None;
+                        None
+                    }
+                    Err(err) => {
+                        let first_failed = *entry
+                            .first_failed_health_check
+                            .get_or_insert_with(Instant::now);
+                        if first_failed.elapsed() >= cfg.health_check_grace_period {
+                            guard.remove(&addr);
+                            Some(err)
+                        } else {
+                            None
+                        }
                     }
                 }
+            };
+            if let Some(reason) = evicted_reason {
+                logger.log(
+                    LogLevel::Warn,
+                    &[
+                        ("msg", "removing ingester failing healthcheck"),
+                        ("addr", addr.as_str()),
+                        ("reason", reason.as_str()),
+                    ],
+                );
             }
         }
     }
@@ -789,10 +1062,9 @@ impl GrpcIngesterQueryPool {
         cfg: &IngesterPoolHealthConfig,
         logger: &dyn Logger,
     ) {
-        Self::run_cleanup_iteration(&self.clients, discovery, cfg, logger).await;
+        Self::run_cleanup_iteration(&self.clients, &self.cluster_label, discovery, cfg, logger)
+            .await;
     }
-
-
 }
 
 impl IngesterClientPool for GrpcIngesterQueryPool {
@@ -820,9 +1092,17 @@ impl IngesterClientPool for GrpcIngesterQueryPool {
                 addr.clone(),
                 self.default_timeout,
             ));
-            self.clients.lock().insert(
+            let mut guard = self.clients.lock();
+            if let Some(existing) = guard.get(&addr) {
+                return Ok(Arc::clone(&existing.client));
+            }
+            let generation = self
+                .next_generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            guard.insert(
                 addr,
                 PooledQueryClient {
+                    generation,
                     client: Arc::clone(&client),
                     channel,
                     first_failed_health_check: None,
@@ -889,20 +1169,186 @@ mod tests {
         }
     }
 
+    fn parse_grpc_timeout(raw: &str) -> Duration {
+        let (num, unit) = raw.split_at(raw.len().saturating_sub(1));
+        let v: u64 = num.parse().expect("valid grpc-timeout integer");
+        match unit {
+            "H" => Duration::from_secs(v * 3600),
+            "M" => Duration::from_secs(v * 60),
+            "S" => Duration::from_secs(v),
+            "m" => Duration::from_millis(v),
+            "u" => Duration::from_micros(v),
+            "n" => Duration::from_nanos(v),
+            other => panic!("unexpected grpc-timeout unit {other:?} in {raw:?}"),
+        }
+    }
+
     #[tokio::test]
-    async fn request_injects_empty_org_only_replica_timeout_and_trace_headers() {
-        // 1. Empty tenant ("tenant-a|" federated segment) MUST still emit x-scope-orgid: ""
-        let ctx_single =
-            mimir_ring::ring::replication_set::context_with_available_replicas(&RingContext::background(), 1);
-        let (ctx_dl, _cancel) = ctx_single.with_timeout(Duration::from_secs(42));
-        let rt = TracingRuntime {
+    async fn ingester_rpc_propagates_deadline_client_span_stream_trailers_and_cancel_codes() {
+        use mimir_common::tracing::{PropagatorSet, SamplerKind, SpanAttrValue};
+        use mimir_proto::ingesterpb::ingester_server::{Ingester, IngesterServer};
+        use tokio_stream::wrappers::ReceiverStream;
+
+        struct CaptureIngester {
+            last_md: Arc<parking_lot::Mutex<HashMap<String, String>>>,
+            stall_user_stats: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        fn md_to_map(md: &tonic::metadata::MetadataMap) -> HashMap<String, String> {
+            let mut m = HashMap::new();
+            for kv in md.iter() {
+                if let tonic::metadata::KeyAndValueRef::Ascii(k, v) = kv {
+                    if let Ok(s) = v.to_str() {
+                        m.insert(k.as_str().to_string(), s.to_string());
+                    }
+                }
+            }
+            m
+        }
+
+        #[tonic::async_trait]
+        impl Ingester for CaptureIngester {
+            type QueryStreamStream = ReceiverStream<Result<ingesterpb::QueryStreamResponse, tonic::Status>>;
+            type LabelNamesAndValuesStream = ReceiverStream<Result<LabelNamesAndValuesResponse, tonic::Status>>;
+            type LabelValuesCardinalityStream = ReceiverStream<Result<LabelValuesCardinalityResponse, tonic::Status>>;
+            type ActiveSeriesStream = ReceiverStream<Result<ActiveSeriesResponse, tonic::Status>>;
+            type SearchLabelNamesStream = ReceiverStream<Result<SearchResultBatch, tonic::Status>>;
+            type SearchLabelValuesStream = ReceiverStream<Result<SearchResultBatch, tonic::Status>>;
+
+            async fn push(
+                &self,
+                _r: tonic::Request<mimir_proto::cortexpb::WriteRequest>,
+            ) -> Result<tonic::Response<mimir_proto::cortexpb::WriteResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn query_stream(
+                &self,
+                r: tonic::Request<QueryRequest>,
+            ) -> Result<tonic::Response<Self::QueryStreamStream>, tonic::Status> {
+                *self.last_md.lock() = md_to_map(r.metadata());
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                tokio::spawn(async move {
+                    let _ = tx.send(Ok(ingesterpb::QueryStreamResponse::default())).await;
+                    let _ = tx.send(Err(tonic::Status::internal("trailer boom"))).await;
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+            async fn query_exemplars(
+                &self,
+                _r: tonic::Request<ExemplarQueryRequest>,
+            ) -> Result<tonic::Response<ExemplarQueryResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn label_values(
+                &self,
+                _r: tonic::Request<LabelValuesRequest>,
+            ) -> Result<tonic::Response<LabelValuesResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn label_names(
+                &self,
+                _r: tonic::Request<LabelNamesRequest>,
+            ) -> Result<tonic::Response<LabelNamesResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn user_stats(
+                &self,
+                r: tonic::Request<UserStatsRequest>,
+            ) -> Result<tonic::Response<UserStatsResponse>, tonic::Status> {
+                *self.last_md.lock() = md_to_map(r.metadata());
+                if self.stall_user_stats.load(std::sync::atomic::Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+                Ok(tonic::Response::new(UserStatsResponse::default()))
+            }
+            async fn all_user_stats(
+                &self,
+                _r: tonic::Request<UserStatsRequest>,
+            ) -> Result<tonic::Response<UsersStatsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn metrics_for_label_matchers(
+                &self,
+                _r: tonic::Request<MetricsForLabelMatchersRequest>,
+            ) -> Result<tonic::Response<MetricsForLabelMatchersResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn metrics_metadata(
+                &self,
+                _r: tonic::Request<MetricsMetadataRequest>,
+            ) -> Result<tonic::Response<MetricsMetadataResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn label_names_and_values(
+                &self,
+                _r: tonic::Request<LabelNamesAndValuesRequest>,
+            ) -> Result<tonic::Response<Self::LabelNamesAndValuesStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn label_values_cardinality(
+                &self,
+                _r: tonic::Request<LabelValuesCardinalityRequest>,
+            ) -> Result<tonic::Response<Self::LabelValuesCardinalityStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn active_series(
+                &self,
+                _r: tonic::Request<ActiveSeriesRequest>,
+            ) -> Result<tonic::Response<Self::ActiveSeriesStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn search_label_names(
+                &self,
+                _r: tonic::Request<ingesterpb::SearchLabelNamesRequest>,
+            ) -> Result<tonic::Response<Self::SearchLabelNamesStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn search_label_values(
+                &self,
+                _r: tonic::Request<ingesterpb::SearchLabelValuesRequest>,
+            ) -> Result<tonic::Response<Self::SearchLabelValuesStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let last_md = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let stall = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let svc = IngesterServer::new(CaptureIngester {
+            last_md: Arc::clone(&last_md),
+            stall_user_stats: Arc::clone(&stall),
+        });
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let srv = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(svc)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let spans = Arc::new(parking_lot::Mutex::new(Vec::<ExportedSpan>::new()));
+        let cap = Arc::clone(&spans);
+        let rt = Arc::new(TracingRuntime {
             enabled: true,
             service_name: "mimir-querier".to_string(),
-            propagators: mimir_common::tracing::PropagatorSet::default(),
-            sampler: mimir_common::tracing::SamplerKind::ParentBasedAlwaysOn,
+            propagators: PropagatorSet::default(),
+            sampler: SamplerKind::ParentBasedAlwaysOn,
             resource_attributes: Vec::new(),
-            exporter: None,
-        };
+            exporter: Some(Arc::new(move |s| cap.lock().push(s))),
+        });
+
+        let settings = GrpcClientSettings::default();
+        let ch = settings.connect(&addr.to_string()).unwrap().connect().await.unwrap();
+        let mut client = GrpcIngesterQueryClient::new(
+            ch,
+            &settings,
+            "prod".to_string(),
+            addr.to_string(),
+            None,
+        );
+        client.tracing_override = Some(Arc::clone(&rt));
+
         let parent_tc = TraceContext {
             trace_id: [0x42; 16],
             span_id: [0x24; 8],
@@ -914,104 +1360,254 @@ mod tests {
             baggage: Some("region=west".to_string()),
         };
 
-        let (req, _) = mimir_common::tracing::with_trace_context(parent_tc.clone(), async {
-            request_with_user_and_tracing(
-                QueryRequest::default(),
-                "",
-                &ctx_dl,
-                "prod",
-                Some(Duration::from_secs(120)),
-                "/cortex.Ingester/QueryStream",
-                "127.0.0.1:9095",
-                Some(&rt),
-            )
-            .unwrap()
+        // 1. Unary UserStats with explicit 42s deadline, empty tenant "", single replica:
+        let ctx_single = mimir_ring::ring::replication_set::context_with_available_replicas(
+            &RingContext::background(),
+            1,
+        );
+        let (ctx_dl, _cancel) = ctx_single.with_timeout(Duration::from_secs(42));
+        mimir_common::tracing::with_trace_context(parent_tc.clone(), async {
+            client
+                .user_stats(&ctx_dl, "", &UserStatsRequest::default())
+                .await
+                .unwrap();
         })
         .await;
-
-        let md = req.metadata();
-        assert_eq!(
-            md.get("x-scope-orgid").and_then(|v| v.to_str().ok()),
-            Some(""),
-            "empty tenant must still inject x-scope-orgid header"
-        );
-        assert_eq!(
-            md.get("__only_replica__").and_then(|v| v.to_str().ok()),
-            Some("true"),
-            "single available replica must emit __only_replica__: true"
-        );
+        let md1 = last_md.lock().clone();
+        assert_eq!(md1.get("x-scope-orgid").map(String::as_str), Some(""));
+        assert_eq!(md1.get("__only_replica__").map(String::as_str), Some("true"));
+        assert_eq!(md1.get("x-cluster").map(String::as_str), Some("prod"));
+        let to1 = parse_grpc_timeout(md1.get("grpc-timeout").expect("explicit deadline"));
         assert!(
-            md.get("grpc-timeout").is_some(),
-            "RingContext deadline must set grpc-timeout header"
+            to1 >= Duration::from_secs(35) && to1 <= Duration::from_secs(43),
+            "expected ~42s deadline, got {to1:?}"
         );
-        let tp = md.get("traceparent").and_then(|v| v.to_str().ok()).unwrap();
-        assert!(tp.starts_with(&format!("00-{}-", parent_tc.trace_id_hex())));
-        assert!(tp.ends_with("-01"));
-        assert_eq!(
-            md.get("tracestate").and_then(|v| v.to_str().ok()),
-            Some("vendor=ing")
-        );
-        assert_eq!(
-            md.get("baggage").and_then(|v| v.to_str().ok()),
-            Some("region=west")
-        );
-        let utid = md
-            .get("uber-trace-id")
-            .and_then(|v| v.to_str().ok())
-            .unwrap();
-        assert!(utid.starts_with(&format!("{}:", parent_tc.trace_id_hex())));
-        assert!(utid.ends_with(":0:1"));
+        let wire_tp1 = mimir_common::tracing::parse_traceparent(md1.get("traceparent").unwrap()).unwrap();
+        assert_eq!(wire_tp1.trace_id, parent_tc.trace_id);
+        assert_ne!(wire_tp1.span_id, parent_tc.span_id);
+        assert_eq!(md1.get("tracestate").map(String::as_str), Some("vendor=ing"));
+        assert_eq!(md1.get("baggage").map(String::as_str), Some("region=west"));
+        let s1 = spans.lock()[0].clone();
+        assert_eq!(s1.span_id, wire_tp1.span_id);
+        assert_eq!(s1.parent_span_id, Some(parent_tc.span_id));
+        assert_eq!(s1.name, "cortex.Ingester/UserStats");
+        assert_eq!(s1.trace_state(), Some("vendor=ing"));
+        assert!(!s1.status_error);
 
-        // 2. Multi-replica context must NOT emit __only_replica__, and fallback timeout sets grpc-timeout.
-        let ctx_multi =
-            mimir_ring::ring::replication_set::context_with_available_replicas(&RingContext::background(), 3);
-        let (req_multi, _) = request_with_user_and_tracing(
-            QueryRequest::default(),
-            "tenant-a",
-            &ctx_multi,
-            "",
-            Some(Duration::from_secs(120)),
-            "/cortex.Ingester/QueryStream",
-            "127.0.0.1:9095",
-            None,
-        )
-        .unwrap();
-        assert!(req_multi.metadata().get("__only_replica__").is_none());
-        assert!(req_multi.metadata().get("grpc-timeout").is_some());
+        // 2. Streaming QueryStream (unbounded -> no grpc-timeout) sends 1 batch then INTERNAL trailer:
+        let mut qstream = mimir_common::tracing::with_trace_context(parent_tc.clone(), async {
+            client
+                .query_stream(&RingContext::background(), "tenant-a", &QueryRequest::default())
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(
+            spans.lock().len(),
+            1,
+            "QueryStream CLIENT span must NOT end when headers arrive"
+        );
+        let md2 = last_md.lock().clone();
+        assert!(!md2.contains_key("grpc-timeout"), "unbounded call must not invent grpc-timeout");
+        assert!(!md2.contains_key("__only_replica__"));
+        let wire_tp2 = mimir_common::tracing::parse_traceparent(md2.get("traceparent").unwrap()).unwrap();
+        assert!(qstream.recv().await.unwrap().is_some(), "first batch arrives");
+        assert_eq!(spans.lock().len(), 1, "span stays open after first batch");
+        assert!(qstream.recv().await.is_err(), "trailer INTERNAL error arrives");
+        let s2 = spans.lock()[1].clone();
+        assert_eq!(s2.span_id, wire_tp2.span_id);
+        assert_eq!(s2.name, "cortex.Ingester/QueryStream");
+        assert!(s2.status_error);
+        assert!(s2.attributes.iter().any(|a| {
+            a.key == "rpc.response.status_code" && a.value == SpanAttrValue::String("INTERNAL".to_string())
+        }));
+
+        // 3. Local RingContext cancellation exports CANCELLED (not UNKNOWN), and expiry exports DEADLINE_EXCEEDED!
+        stall.store(true, std::sync::atomic::Ordering::Release);
+        let (ctx_cancel, cancel_fn) = RingContext::background().with_cancel();
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel_fn.cancel(None);
+        });
+        let err_cancel = mimir_common::tracing::with_trace_context(parent_tc.clone(), async {
+            client
+                .user_stats(&ctx_cancel, "t", &UserStatsRequest::default())
+                .await
+                .unwrap_err()
+        })
+        .await;
+        cancel_task.await.unwrap();
+        assert!(err_cancel.is_canceled());
+        let s3 = spans.lock()[2].clone();
+        assert!(s3.attributes.iter().any(|a| {
+            a.key == "rpc.response.status_code" && a.value == SpanAttrValue::String("CANCELLED".to_string())
+        }));
+
+        let (ctx_exp, _cancel_exp) = RingContext::background().with_timeout(Duration::from_millis(30));
+        let err_exp = mimir_common::tracing::with_trace_context(parent_tc.clone(), async {
+            client
+                .user_stats(&ctx_exp, "t", &UserStatsRequest::default())
+                .await
+                .unwrap_err()
+        })
+        .await;
+        assert!(err_exp.is_canceled());
+        let s4 = spans.lock()[3].clone();
+        assert!(s4.attributes.iter().any(|a| {
+            a.key == "rpc.response.status_code"
+                && a.value == SpanAttrValue::String("DEADLINE_EXCEEDED".to_string())
+        }));
+
+        srv.abort();
     }
 
     #[tokio::test]
-    async fn ingester_query_pool_health_checks_and_evicts_unhealthy_and_stale_clients() {
+    async fn ingester_query_pool_health_checks_metadata_grace_replacement_and_stale_eviction() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use http_body_util::BodyExt as _;
+
+        type CapturedHealthReq = Arc<parking_lot::Mutex<Option<(String, HashMap<String, String>)>>>;
+        type ProbeBarrier = Arc<parking_lot::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>;
+
+        #[derive(Clone)]
+        struct CaptureHealthSvc {
+            serving: Arc<AtomicBool>,
+            calls: Arc<AtomicUsize>,
+            last_req: CapturedHealthReq,
+            barrier: ProbeBarrier,
+        }
+
+        impl tower::Service<http::Request<tonic::body::BoxBody>> for CaptureHealthSvc {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = std::convert::Infallible;
+            type Future = std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+            >;
+
+            fn poll_ready(
+                &mut self,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<tonic::body::BoxBody>) -> Self::Future {
+                let serving = Arc::clone(&self.serving);
+                let calls = Arc::clone(&self.calls);
+                let last_req = Arc::clone(&self.last_req);
+                let barrier = self.barrier.lock().take();
+                Box::pin(async move {
+                    let mut md = HashMap::new();
+                    for (k, v) in req.headers() {
+                        if let Ok(s) = v.to_str() {
+                            md.insert(k.as_str().to_string(), s.to_string());
+                        }
+                    }
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    let decoded_svc = if body.len() >= 5 {
+                        prost::Message::decode(&body[5..])
+                            .map(|r: crate::grpc::HealthCheckRequest| r.service)
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    *last_req.lock() = Some((decoded_svc, md));
+                    calls.fetch_add(1, Ordering::AcqRel);
+                    if let Some((started, release)) = barrier {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                    let status_val = if serving.load(Ordering::Acquire) { 1 } else { 2 };
+                    let resp_msg = crate::grpc::HealthCheckResponse { status: status_val };
+                    let mut payload = Vec::new();
+                    prost::Message::encode(&resp_msg, &mut payload).unwrap();
+                    let mut framed = Vec::with_capacity(5 + payload.len());
+                    framed.push(0);
+                    framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                    framed.extend_from_slice(&payload);
+                    Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .header("grpc-status", "0")
+                        .body(tonic::body::boxed(http_body_util::Full::new(bytes::Bytes::from(framed))))
+                        .unwrap())
+                })
+            }
+        }
+
+        impl tonic::server::NamedService for CaptureHealthSvc {
+            const NAME: &'static str = "grpc.health.v1.Health";
+        }
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let serving = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let serving_srv = Arc::clone(&serving);
-        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let checks_srv = Arc::clone(&checks);
-
-        let states = crate::modules::ModuleStates::new();
-        let flag = Arc::clone(&serving_srv);
-        states.add("ingester", Arc::new(move || {
-            checks_srv.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            if flag.load(std::sync::atomic::Ordering::Acquire) {
-                mimir_common::services::State::Running
-            } else {
-                mimir_common::services::State::Failed
-            }
-        }));
-        let health_svc = crate::grpc::HealthService::new(
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            states,
-        );
+        let serving = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let last_req = Arc::new(parking_lot::Mutex::new(None));
+        let barrier = Arc::new(parking_lot::Mutex::new(None));
+        let svc = CaptureHealthSvc {
+            serving: Arc::clone(&serving),
+            calls: Arc::clone(&calls),
+            last_req: Arc::clone(&last_req),
+            barrier: Arc::clone(&barrier),
+        };
         let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
         let srv = tokio::spawn(async move {
             let _ = tonic::transport::Server::builder()
-                .add_service(health_svc)
+                .add_service(svc)
                 .serve_with_incoming(incoming)
                 .await;
         });
 
-        let pool = GrpcIngesterQueryPool::new(&mimir_config::IngesterClientConfig::default()).unwrap();
+        // Verify grpc_health_check_with_runtime sends org=0, x-cluster, grpc-timeout, traceparent, and exports span.
+        let spans = Arc::new(parking_lot::Mutex::new(Vec::<ExportedSpan>::new()));
+        let cap = Arc::clone(&spans);
+        let rt = Arc::new(TracingRuntime {
+            enabled: true,
+            service_name: "mimir-querier".to_string(),
+            propagators: mimir_common::tracing::PropagatorSet::default(),
+            sampler: mimir_common::tracing::SamplerKind::AlwaysOn,
+            resource_attributes: Vec::new(),
+            exporter: Some(Arc::new(move |s| cap.lock().push(s))),
+        });
+        let settings = GrpcClientSettings::default();
+        let ch = settings.connect(&addr.to_string()).unwrap().connect().await.unwrap();
+        // Zero timeout fails locally immediately and records DEADLINE_EXCEEDED span.
+        assert!(grpc_health_check_with_runtime(
+            ch.clone(),
+            Duration::ZERO,
+            "prod",
+            &addr.to_string(),
+            Some(&rt),
+            Some(Arc::clone(&rt)),
+        )
+        .await
+        .is_err());
+        grpc_health_check_with_runtime(
+            ch.clone(),
+            Duration::from_secs(2),
+            "prod",
+            &addr.to_string(),
+            Some(&rt),
+            Some(Arc::clone(&rt)),
+        )
+        .await
+        .unwrap();
+        let (service_name, md) = last_req.lock().clone().expect("captured Health/Check");
+        assert_eq!(service_name, "");
+        assert_eq!(md.get("x-scope-orgid").map(String::as_str), Some("0"));
+        assert_eq!(md.get("x-cluster").map(String::as_str), Some("prod"));
+        assert!(md.contains_key("grpc-timeout"));
+        let wire_tp = mimir_common::tracing::parse_traceparent(md.get("traceparent").unwrap()).unwrap();
+        let ok_span = spans.lock().last().unwrap().clone();
+        assert_eq!(ok_span.name, "grpc.health.v1.Health/Check");
+        assert_eq!(ok_span.span_id, wire_tp.span_id);
+        assert!(!ok_span.status_error);
+
+        // Pool grace period test: fail -> recover resets clock -> sustained failure past grace evicts!
+        let mut ing_cfg = mimir_config::IngesterClientConfig::default();
+        ing_cfg.grpc_client_config.cluster_validation.label = "prod".to_string();
+        let pool = Arc::new(GrpcIngesterQueryPool::new(&ing_cfg).unwrap());
         let inst = InstanceDesc {
             addr: addr.to_string(),
             id: "ing-health-1".to_string(),
@@ -1029,24 +1625,66 @@ mod tests {
             check_interval: Duration::from_millis(50),
             health_check_enabled: true,
             health_check_timeout: Duration::from_secs(2),
-            health_check_grace_period: Duration::ZERO,
+            health_check_grace_period: Duration::from_millis(120),
         };
         let addr_str = addr.to_string();
         let disc_active = move || Ok(vec![addr_str.clone()]);
 
-        // Healthy server: probe runs and client remains pooled.
+        // First failure inside grace period must NOT evict.
+        serving.store(false, Ordering::Release);
         pool.run_cleanup_once(&disc_active, &cfg, &logger).await;
-        assert!(checks.load(std::sync::atomic::Ordering::Acquire) >= 1);
         assert_eq!(pool.len(), 1);
+        assert!(pool.clients.lock().get(&addr.to_string()).unwrap().first_failed_health_check.is_some());
 
-        // Unhealthy server (NOT_SERVING): probe fails and client is evicted immediately (grace=0).
-        serving.store(false, std::sync::atomic::Ordering::Release);
+        // Recovery clears failure timer.
+        serving.store(true, Ordering::Release);
+        pool.run_cleanup_once(&disc_active, &cfg, &logger).await;
+        assert_eq!(pool.len(), 1);
+        assert!(pool.clients.lock().get(&addr.to_string()).unwrap().first_failed_health_check.is_none());
+
+        // Sustained failure past grace evicts.
+        serving.store(false, Ordering::Release);
+        pool.run_cleanup_once(&disc_active, &cfg, &logger).await;
+        assert_eq!(pool.len(), 1);
+        tokio::time::sleep(Duration::from_millis(140)).await;
         pool.run_cleanup_once(&disc_active, &cfg, &logger).await;
         assert_eq!(pool.len(), 0);
 
-        // Reconnect, then disappear from discovery -> stale eviction even if health check disabled.
-        let _client = pool.get_client_for_instance(&inst).await.unwrap();
-        assert_eq!(pool.len(), 1);
+        // Stale probe behind barrier must NOT evict a replacement client at the same address!
+        let _old = pool.get_client_for_instance(&inst).await.unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *barrier.lock() = Some((Arc::clone(&started), Arc::clone(&release)));
+        serving.store(false, Ordering::Release);
+        let cfg_zero = IngesterPoolHealthConfig {
+            health_check_grace_period: Duration::ZERO,
+            ..cfg.clone()
+        };
+        let pool_c = Arc::clone(&pool);
+        let addr_c = addr.to_string();
+        let clean_task = tokio::spawn(async move {
+            let logger = mimir_common::logging::LogSink::new(
+                mimir_common::logging::LogFormat::Logfmt,
+                mimir_common::logging::LogLevel::Error,
+                Box::new(std::io::sink()),
+            );
+            let disc = move || Ok(vec![addr_c.clone()]);
+            pool_c.run_cleanup_once(&disc, &cfg_zero, &logger).await;
+        });
+        started.notified().await;
+        // Replace entry with a fresh generation while old probe is paused.
+        let replacement_gen = pool.next_generation.fetch_add(1, Ordering::AcqRel);
+        pool.clients.lock().get_mut(&addr.to_string()).unwrap().generation = replacement_gen;
+        release.notify_one();
+        clean_task.await.unwrap();
+        {
+            let guard = pool.clients.lock();
+            let entry = guard.get(&addr.to_string()).expect("replacement must survive stale probe failure");
+            assert_eq!(entry.generation, replacement_gen);
+            assert!(entry.first_failed_health_check.is_none());
+        }
+
+        // Disappear from discovery -> stale eviction even with health checks disabled.
         let cfg_no_hc = IngesterPoolHealthConfig {
             health_check_enabled: false,
             ..cfg

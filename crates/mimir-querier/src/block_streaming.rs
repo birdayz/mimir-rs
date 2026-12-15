@@ -84,6 +84,7 @@ impl From<LimitError> for StreamError {
 struct ContextState {
     canceled: bool,
     cause: Option<String>,
+    deadline: Option<std::time::Instant>,
 }
 
 struct ContextShared {
@@ -1004,7 +1005,40 @@ impl StreamContext {
     }
 
     /// Makes `child` cancelled whenever this context is cancelled.
+    /// Returns a derived context carrying `deadline` (earliest of parent and `deadline`).
+    pub fn with_deadline(&self, deadline: std::time::Instant) -> Self {
+        let child = self.child();
+        {
+            let mut state = child.inner.lock_state();
+            state.deadline = Some(match state.deadline {
+                Some(existing) if existing < deadline => existing,
+                _ => deadline,
+            });
+        }
+        child
+    }
+
+    pub fn with_timeout(&self, timeout: Duration) -> Self {
+        self.with_deadline(std::time::Instant::now() + timeout)
+    }
+
+    pub fn deadline(&self) -> Option<std::time::Instant> {
+        self.inner.lock_state().deadline
+    }
+
+    pub fn remaining_timeout(&self) -> Option<Duration> {
+        self.deadline()
+            .map(|dl| dl.saturating_duration_since(std::time::Instant::now()))
+    }
+
     pub fn attach_child(&self, child: &StreamContext) {
+        if let Some(parent_dl) = self.deadline() {
+            let mut child_state = child.inner.lock_state();
+            child_state.deadline = Some(match child_state.deadline {
+                Some(existing) if existing < parent_dl => existing,
+                _ => parent_dl,
+            });
+        }
         {
             let mut children = self
                 .inner

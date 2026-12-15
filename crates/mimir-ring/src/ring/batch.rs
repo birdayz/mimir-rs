@@ -373,5 +373,33 @@ mod trace_propagation_tests {
         })
         .await;
         assert_eq!(observed.lock().clone(), Some(expected));
+
+        // Baggage-only context (no valid trace/span IDs) must also propagate.
+        let bag_only = mimir_common::tracing::TraceContext {
+            baggage: Some("env=bag-only".to_string()),
+            ..Default::default()
+        };
+        let observed_bag = Arc::new(parking_lot::Mutex::new(None));
+        let observed_bag_cb = Arc::clone(&observed_bag);
+        mimir_common::tracing::with_trace_context(bag_only.clone(), async {
+            do_batch(
+                &RingContext::background(),
+                Operation::new(&[InstanceState::Active], &[]),
+                &ring,
+                &[123u32],
+                move |_inst, _idxs| {
+                    let observed_bag_cb = Arc::clone(&observed_bag_cb);
+                    async move {
+                        *observed_bag_cb.lock() = mimir_common::tracing::current_propagation_context();
+                        Ok(())
+                    }
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+        assert_eq!(observed_bag.lock().clone(), Some(bag_only));
     }
 }

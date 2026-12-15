@@ -36,8 +36,14 @@ where
     F: FnOnce() -> R + Send + 'static,
 {
     let context = mimir_proto::client::streaming::QueryContextSnapshot::capture();
+    let trace_ctx = mimir_common::tracing::current_propagation_context();
     let joined = tokio::task::spawn_blocking(move || {
-        let result = context.sync_scope(work);
+        let result = match trace_ctx {
+            Some(tc) => mimir_common::tracing::with_sync_trace_context(tc, || {
+                context.sync_scope(work)
+            }),
+            None => context.sync_scope(work),
+        };
         (result, crate::error_translate_queryable::take_last_error_classification())
     })
     .await;
@@ -168,5 +174,51 @@ impl QueryContextValue for TenantQueryContext {
 
     fn query_stats(&self) -> Option<mimir_proto::statspb::SafeStats> {
         self.operator_stats.clone()
+    }
+}
+
+#[cfg(test)]
+mod run_blocking_trace_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_blocking_propagates_valid_trace_and_baggage_only_contexts() {
+        let valid_tc = mimir_common::tracing::TraceContext {
+            trace_id: [0x31; 16],
+            span_id: [0x42; 8],
+            sampled: true,
+            trace_flags: 0x01,
+            remote: false,
+            jaeger_debug_id: None,
+            tracestate: Some("vendor=blk".to_string()),
+            baggage: Some("region=west".to_string()),
+        };
+        let observed = mimir_common::tracing::with_trace_context(valid_tc.clone(), async {
+            run_blocking(|| {
+                (
+                    mimir_common::tracing::current_trace_context(),
+                    mimir_common::tracing::current_propagation_context(),
+                )
+            })
+            .await
+        })
+        .await;
+        assert_eq!(observed, (Some(valid_tc.clone()), Some(valid_tc)));
+
+        let bag_only = mimir_common::tracing::TraceContext {
+            baggage: Some("tenant=bag-only".to_string()),
+            ..Default::default()
+        };
+        let observed_bag = mimir_common::tracing::with_trace_context(bag_only.clone(), async {
+            run_blocking(|| {
+                (
+                    mimir_common::tracing::current_trace_context(),
+                    mimir_common::tracing::current_propagation_context(),
+                )
+            })
+            .await
+        })
+        .await;
+        assert_eq!(observed_bag, (None, Some(bag_only)));
     }
 }
