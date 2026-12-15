@@ -800,6 +800,8 @@ pub struct RequestState {
     pub unmarshal_from_rw2: bool,
     /// Go `Request.artificialDelay`; `None` is Go's -1 (no delay configured).
     pub artificial_delay: Option<Duration>,
+    /// Uncompressed original request body size (wire bytes before protocol conversion).
+    pub uncompressed_body_size: usize,
 }
 
 struct InflightRequestGuard<'a> {
@@ -876,6 +878,8 @@ pub struct DistributorMetrics {
     pub replication_factor: Option<Gauge>,
     pub query_duration: Option<HistogramVec>,
     pub hash_collision_count: Option<Counter>,
+    pub ingester_client_request_duration: Option<HistogramVec>,
+    pub ingester_client_transferred_bytes: Option<CounterVec>,
     per_tenant: parking_lot::RwLock<HashMap<String, Arc<PerTenantMetrics>>>,
 }
 
@@ -899,6 +903,7 @@ pub struct PerTenantMetrics {
     received_native_histogram_buckets: std::sync::OnceLock<Option<Counter>>,
     received_exemplars: std::sync::OnceLock<Option<Counter>>,
     received_metadata: std::sync::OnceLock<Option<Counter>>,
+    received_bytes: std::sync::OnceLock<Option<Counter>>,
 }
 
 macro_rules! per_tenant_accessor {
@@ -933,6 +938,7 @@ impl PerTenantMetrics {
             received_native_histogram_buckets: Default::default(),
             received_exemplars: Default::default(),
             received_metadata: Default::default(),
+            received_bytes: Default::default(),
         }
     }
 
@@ -989,6 +995,7 @@ impl PerTenantMetrics {
     );
     per_tenant_accessor!(received_exemplars, received_exemplars, Counter, CounterVec);
     per_tenant_accessor!(received_metadata, received_metadata, Counter, CounterVec);
+    per_tenant_accessor!(received_bytes, received_bytes, Counter, CounterVec);
 }
 
 /// Go's three `cortex_distributor_instance_limits` GaugeFuncs: the effective
@@ -1076,8 +1083,6 @@ fn discarded_counter(
     if let Some(reg) = reg {
         reg.register(Box::new(counter.clone())).ok()?;
     }
-    let empty: Vec<&str> = labels.iter().map(|_| "").collect();
-    counter.with_label_values(&empty).reset();
     Some(counter)
 }
 
@@ -1345,6 +1350,26 @@ impl DistributorMetrics {
                 reg.register(Box::new(counter.clone())).ok()?;
                 Some(counter)
             }),
+            ingester_client_request_duration: reg.and_then(|reg| {
+                let buckets = prometheus::exponential_buckets(0.001, 4.0, 8).ok()?;
+                let hist = HistogramVec::new(
+                    prometheus::HistogramOpts::new(
+                        "cortex_ingester_client_request_duration_seconds",
+                        "Time spent doing Ingester requests.",
+                    )
+                    .buckets(buckets),
+                    &["operation", "status_code"],
+                )
+                .ok()?;
+                reg.register(Box::new(hist.clone())).ok()?;
+                Some(hist)
+            }),
+            ingester_client_transferred_bytes: counter_vec(
+                reg,
+                "cortex_ingester_client_transferred_bytes_total",
+                "Total bytes transferred to/from the ingester.",
+                &["ingester_zone"],
+            ),
             per_tenant: parking_lot::RwLock::new(HashMap::new()),
         }
     }
@@ -2258,7 +2283,14 @@ impl Distributor {
         }
 
         let result = self
-            .push_validated(user_id, req, now_ms, &tenant_limits, &group)
+            .push_validated(
+                user_id,
+                req,
+                now_ms,
+                &tenant_limits,
+                &group,
+                state.uncompressed_body_size,
+            )
             .await;
         match (result, deferred_ha_error) {
             (Err(err), _) => Err(err),
@@ -2274,6 +2306,7 @@ impl Distributor {
         now_ms: i64,
         tenant_limits: &mimir_config::LimitsConfig,
         group: &str,
+        uncompressed_body_size: usize,
     ) -> Result<WriteResponse, ErrorWithStatus> {
         self.apply_push_middlewares(user_id, tenant_limits, &mut req);
         let outcome = self.validate_request_with_limits(
@@ -2351,7 +2384,7 @@ impl Distributor {
             return Ok(WriteResponse::default());
         }
 
-        self.update_received_metrics(user_id, &req);
+        self.update_received_metrics(user_id, &req, uncompressed_body_size);
         let (keys, initial_metadata_index) = Self::get_series_and_metadata_tokens(user_id, &req);
         let req = Arc::new(req);
         let remote_deadline = LazyDeadline::new(self.cfg.remote_timeout);
@@ -2446,8 +2479,8 @@ impl Distributor {
         }
         if let Some(err) = first_validation_error {
             if validated_samples > 0 {
-                return Err(self.handle_push_error(&ValidationError::new_soft(
-                    crate::errors::MessageError(err.to_string()),
+                return Err(self.handle_push_error(&ValidationError::from_arc_soft(
+                    Arc::from(err),
                     rejected_samples,
                 )));
             }
@@ -2568,7 +2601,12 @@ impl Distributor {
         }
     }
 
-    fn update_received_metrics(&self, user_id: &str, req: &WriteRequest) {
+    fn update_received_metrics(
+        &self,
+        user_id: &str,
+        req: &WriteRequest,
+        uncompressed_body_size: usize,
+    ) {
         if let Some(mgr) = &self.cost_attribution {
             if let Some(tracker) = mgr.sample_tracker(user_id) {
                 tracker.increment_received_samples_write_request(req, (self.now)());
@@ -2612,6 +2650,12 @@ impl Distributor {
             &[user_id],
             req.metadata.len() as f64,
         );
+        let req_size = if uncompressed_body_size > 0 {
+            uncompressed_body_size
+        } else {
+            prost::Message::encoded_len(req)
+        };
+        DistributorMetrics::inc(&self.metrics.received_bytes, &[user_id], req_size as f64);
     }
 
     async fn send_write_request_to_partitions(
@@ -2777,6 +2821,8 @@ impl Distributor {
         remote_deadline: LazyDeadline,
     ) -> Result<(), BoxDynError> {
         let pool = Arc::clone(&self.ingester_pool);
+        let req_duration = self.metrics.ingester_client_request_duration.clone();
+        let transferred_bytes = self.metrics.ingester_client_transferred_bytes.clone();
         let user_id = user_id.to_string();
         let batch_ring = DoBatchRingAdapter(ring.as_ref());
         do_batch(
@@ -2792,6 +2838,8 @@ impl Distributor {
                     serialized_size: 0,
                 };
                 let pool = Arc::clone(&pool);
+                let req_duration = req_duration.clone();
+                let transferred_bytes = transferred_bytes.clone();
                 let remote_deadline = remote_deadline.clone();
                 let user_id = user_id.clone();
                 let serialized_size = write_request_slice_size(
@@ -2818,8 +2866,26 @@ impl Distributor {
                             .parse()
                             .unwrap_or_else(|_| tonic::metadata::MetadataValue::from_static("0")),
                     );
+                    let started = std::time::Instant::now();
                     let result = client.push_shared(&ctx, &user_id, req, &metadata).await;
                     cancel.cancel(None);
+                    if let Some(hist) = &req_duration {
+                        let status_code = ingester_client_status_label(
+                            result
+                                .as_ref()
+                                .err()
+                                .map(|e| e.as_ref() as &(dyn std::error::Error + 'static)),
+                        );
+                        hist.with_label_values(&["/cortex.Ingester/Push", status_code.as_str()])
+                            .observe(started.elapsed().as_secs_f64());
+                    }
+                    if let Some(counter) = &transferred_bytes {
+                        if serialized_size > 0 {
+                            counter
+                                .with_label_values(&[instance.zone.as_str()])
+                                .inc_by(serialized_size as f64);
+                        }
+                    }
                     match result {
                         Ok(_) => Ok(()),
                         Err(err) => {
@@ -3337,6 +3403,24 @@ pub struct ValidationOutcome {
     /// First metadata validation error.
     pub first_metadata_error: Option<Box<dyn std::error::Error + Send + Sync>>,
     pub no_data_error: Option<Box<dyn std::error::Error + Send + Sync>>,
+}
+
+fn ingester_client_status_label(err: Option<&(dyn std::error::Error + 'static)>) -> String {
+    let Some(err) = err else {
+        return "OK".to_string();
+    };
+    if is_context_canceled(err) {
+        return "Canceled".to_string();
+    }
+    if let Some(status) = crate::errors::tonic_status_in_chain(err) {
+        if let Some(http_code) = crate::errors::status_http_code(status) {
+            if (100..600).contains(&http_code) {
+                return format!("{}xx", http_code / 100);
+            }
+        }
+        return crate::query::grpc_code_name(status.code()).to_string();
+    }
+    "Unknown".to_string()
 }
 
 fn label_adapters(labels: &[LabelPair]) -> Vec<mimir_proto::compat::LabelAdapter> {

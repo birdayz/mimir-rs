@@ -61,8 +61,8 @@ pub use heap_merger::{
     merge_records_in_timestamp_order, HeapMerger, HeapMergerMetrics, MergeableRecord,
 };
 pub use kafka_client::{
-    FetchPartitionResult, FetchedRecord, KafkaClient, KafkaClientError, ListedOffset,
-    ProduceRecord, KAFKA_OFFSET_END, KAFKA_OFFSET_START,
+    FetchPartitionResult, FetchedRecord, KafkaClient, KafkaClientError, KafkaClientMetrics,
+    ListedOffset, PartitionProduceBatch, ProduceRecord, KAFKA_OFFSET_END, KAFKA_OFFSET_START,
 };
 pub use offset_catalogue::{
     merge_topics_partitions_offsets, read_offset_catalogue_from_file,

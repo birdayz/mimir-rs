@@ -224,6 +224,33 @@ pub struct FetchPartitionResult {
     pub last_batch_end_offset: Option<i64>,
 }
 
+/// Metrics collector accepted by [`KafkaClient::with_extended_metrics`].
+pub enum KafkaClientMetrics {
+    Extended(Box<KafkaClientExtendedMetrics>),
+    Kprom(Arc<KpromMetrics>),
+}
+
+impl From<KafkaClientExtendedMetrics> for KafkaClientMetrics {
+    fn from(v: KafkaClientExtendedMetrics) -> Self {
+        Self::Extended(Box::new(v))
+    }
+}
+
+impl From<Arc<KpromMetrics>> for KafkaClientMetrics {
+    fn from(v: Arc<KpromMetrics>) -> Self {
+        Self::Kprom(v)
+    }
+}
+
+/// Single-partition batch inside a multi-partition [`KafkaClient::produce_multi`] call.
+#[derive(Debug, Clone)]
+pub struct PartitionProduceBatch {
+    pub topic: String,
+    pub partition: i32,
+    pub compression: KafkaCompression,
+    pub records: Vec<ProduceRecord>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProduceRecord {
     pub key: Option<Bytes>,
@@ -1319,9 +1346,25 @@ impl KafkaClient {
         self.kprom.get()
     }
 
-    pub fn with_extended_metrics(mut self, metrics: Option<KafkaClientExtendedMetrics>) -> Self {
-        self.extended_metrics = metrics;
+    pub fn with_extended_metrics<M: Into<KafkaClientMetrics>>(mut self, metrics: Option<M>) -> Self {
+        if let Some(m) = metrics {
+            match m.into() {
+                KafkaClientMetrics::Extended(ext) => self.extended_metrics = Some(*ext),
+                KafkaClientMetrics::Kprom(kprom) => {
+                    let _ = self.kprom.set(kprom);
+                }
+            }
+        }
         self
+    }
+
+    /// Returns the cached leader broker node ID for `(topic, partition)` if known and >= 0.
+    pub fn cached_partition_leader_node(&self, topic: &str, partition: i32) -> Option<i32> {
+        let md = self.metadata.read();
+        md.partition_leaders
+            .get(&(topic.to_string(), partition))
+            .copied()
+            .filter(|&id| id >= 0)
     }
 
     pub fn extended_metrics(&self) -> Option<&KafkaClientExtendedMetrics> {
@@ -2676,6 +2719,287 @@ impl KafkaClient {
             }
         }
         unreachable!()
+    }
+
+    fn clone_client_error(err: &KafkaClientError) -> KafkaClientError {
+        match err {
+            KafkaClientError::Io(io) => {
+                KafkaClientError::Io(std::io::Error::new(io.kind(), io.to_string()))
+            }
+            KafkaClientError::Broker(code) => KafkaClientError::Broker(*code),
+            KafkaClientError::RequestTimeout(d) => KafkaClientError::RequestTimeout(*d),
+            KafkaClientError::ConnectTimeout { addr } => KafkaClientError::ConnectTimeout {
+                addr: addr.clone(),
+            },
+            KafkaClientError::FirstReadEof(msg) => KafkaClientError::FirstReadEof(msg.clone()),
+            KafkaClientError::Sasl(msg) => KafkaClientError::Sasl(msg.clone()),
+            KafkaClientError::Dial(d) => KafkaClientError::Dial(super::kgo_retry::DialError {
+                addr: d.addr.clone(),
+                kind: d.kind,
+                source: std::io::Error::new(d.source.kind(), d.source.to_string()),
+            }),
+            KafkaClientError::ChosenBrokerDead => KafkaClientError::ChosenBrokerDead,
+            KafkaClientError::ConnectionClosed => KafkaClientError::ConnectionClosed,
+            KafkaClientError::UnknownBroker => KafkaClientError::UnknownBroker,
+            KafkaClientError::UnknownController(id) => KafkaClientError::UnknownController(*id),
+            KafkaClientError::NoSeedBrokers => KafkaClientError::NoSeedBrokers,
+            KafkaClientError::Config(msg) => KafkaClientError::Config(msg.clone()),
+            KafkaClientError::UnexpectedResponse(msg) => {
+                KafkaClientError::UnexpectedResponse(msg.clone())
+            }
+            KafkaClientError::Protocol(err) => KafkaClientError::Protocol(anyhow::anyhow!("{err}")),
+        }
+    }
+
+    /// Produces batches for multiple `(topic, partition)` targets, coalescing all partitions
+    /// led by the same broker into a single multi-partition `ProduceRequest` RPC per broker.
+    /// Returns one `Result<base_offset, KafkaClientError>` per input batch in input order.
+    pub async fn produce_multi(
+        &self,
+        batches: Vec<PartitionProduceBatch>,
+    ) -> Vec<Result<i64, KafkaClientError>> {
+        self.produce_multi_with_write_ack(batches, None).await
+    }
+
+    /// Like [`Self::produce_multi`], but fires `on_written` once the wire frame for a
+    /// single-broker coalesced request has been written and flushed.
+    pub async fn produce_multi_with_write_ack(
+        &self,
+        batches: Vec<PartitionProduceBatch>,
+        on_written: Option<oneshot::Sender<()>>,
+    ) -> Vec<Result<i64, KafkaClientError>> {
+        if batches.is_empty() {
+            return Vec::new();
+        }
+        let total = batches.len();
+        let ack: Option<WriteAck> =
+            on_written.map(|tx| Arc::new(parking_lot::Mutex::new(Some(tx))));
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+
+        struct EncodedPartitionBatch {
+            orig_idx: usize,
+            topic: String,
+            partition: i32,
+            payload: Bytes,
+            num_records: usize,
+            uncompressed_bytes: usize,
+            compressed_len: usize,
+        }
+
+        let mut outcomes: Vec<Option<Result<i64, KafkaClientError>>> =
+            (0..total).map(|_| None).collect();
+        let mut encoded: Vec<EncodedPartitionBatch> = Vec::with_capacity(total);
+
+        for (orig_idx, batch) in batches.into_iter().enumerate() {
+            if batch.records.is_empty() {
+                outcomes[orig_idx] = Some(Ok(0));
+                continue;
+            }
+            let num_records = batch.records.len();
+            let uncompressed_bytes: usize = batch
+                .records
+                .iter()
+                .map(|r| {
+                    r.key.as_ref().map_or(0, Bytes::len) + r.value.as_ref().map_or(0, Bytes::len)
+                })
+                .sum();
+            match encode_produce_batch_v2(&batch.records, batch.compression.to_protocol(), now_ms) {
+                Ok(payload) => {
+                    let compressed_len = payload.len();
+                    encoded.push(EncodedPartitionBatch {
+                        orig_idx,
+                        topic: batch.topic,
+                        partition: batch.partition,
+                        payload,
+                        num_records,
+                        uncompressed_bytes,
+                        compressed_len,
+                    });
+                }
+                Err(err) => {
+                    outcomes[orig_idx] = Some(Err(err));
+                }
+            }
+        }
+
+        if encoded.is_empty() {
+            return outcomes.into_iter().map(|o| o.unwrap_or(Ok(0))).collect();
+        }
+
+        // Refresh metadata once for any topics with uncached partition leaders.
+        let mut missing_topics: Vec<String> = Vec::new();
+        for b in &encoded {
+            if self.cached_partition_leader_node(&b.topic, b.partition).is_none()
+                && !missing_topics.iter().any(|t| t == &b.topic)
+            {
+                missing_topics.push(b.topic.clone());
+            }
+        }
+        if !missing_topics.is_empty() {
+            let topic_refs: Vec<&str> = missing_topics.iter().map(String::as_str).collect();
+            if let Err(err) = self.refresh_metadata(&topic_refs).await {
+                for b in encoded {
+                    outcomes[b.orig_idx] = Some(Err(Self::clone_client_error(&err)));
+                }
+                return outcomes.into_iter().map(|o| o.unwrap_or(Ok(0))).collect();
+            }
+        }
+
+        let mut pending: Vec<EncodedPartitionBatch> = encoded;
+        for attempt in 0..2 {
+            if pending.is_empty() {
+                break;
+            }
+            let mut broker_order: Vec<Option<i32>> = Vec::new();
+            let mut by_broker: HashMap<Option<i32>, Vec<EncodedPartitionBatch>> = HashMap::new();
+            for b in std::mem::take(&mut pending) {
+                let leader = self.cached_partition_leader_node(&b.topic, b.partition);
+                if !by_broker.contains_key(&leader) {
+                    broker_order.push(leader);
+                }
+                by_broker.entry(leader).or_default().push(b);
+            }
+
+            let single_group = broker_order.len() == 1;
+            let futs = broker_order.into_iter().map(|leader| {
+                let group = by_broker.remove(&leader).unwrap_or_default();
+                let group_ack = if single_group { ack.clone() } else { None };
+                async move {
+                    let conn = match leader {
+                        Some(node_id) => self.conn_for_node(node_id, ConnKind::Produce).await,
+                        None => self.any_conn_kind(ConnKind::Produce).await,
+                    };
+                    let conn = match conn {
+                        Ok(c) => c,
+                        Err(err) => {
+                            return (group, Err(err), None);
+                        }
+                    };
+                    let ver = conn.pick_version(ApiKey::Produce, 3, 9);
+                    let mut topic_order: Vec<String> = Vec::new();
+                    let mut by_topic: HashMap<String, Vec<PartitionProduceData>> = HashMap::new();
+                    for b in &group {
+                        if !by_topic.contains_key(&b.topic) {
+                            topic_order.push(b.topic.clone());
+                        }
+                        let mut pp = PartitionProduceData::default();
+                        pp.index = b.partition;
+                        pp.records = Some(b.payload.clone());
+                        by_topic.entry(b.topic.clone()).or_default().push(pp);
+                    }
+                    let topic_data: Vec<TopicProduceData> = topic_order
+                        .into_iter()
+                        .map(|tname| {
+                            let mut tp = TopicProduceData::default();
+                            tp.name = TopicName(StrBytes::from_string(tname.clone()));
+                            tp.partition_data = by_topic.remove(&tname).unwrap_or_default();
+                            tp
+                        })
+                        .collect();
+                    let mut req = ProduceRequest::default();
+                    req.transactional_id = None;
+                    req.acks = -1;
+                    req.timeout_ms =
+                        self.produce_timeout.as_millis().min(i32::MAX as u128) as i32;
+                    req.topic_data = topic_data;
+
+                    let read_timeout = self.produce_timeout + self.request_timeout;
+                    let res: Result<ProduceResponse, KafkaClientError> = self
+                        .send_on_acked(&conn, ApiKey::Produce, ver, &req, read_timeout, group_ack)
+                        .await;
+                    (group, res, Some(conn))
+                }
+            });
+
+            let group_results = futures::future::join_all(futs).await;
+            let mut retry_topics: Vec<String> = Vec::new();
+            for (group, res, conn_opt) in group_results {
+                match res {
+                    Ok(resp) => {
+                        if let Some(ref m) = self.extended_metrics {
+                            m.kafka_request_throttled_seconds
+                                .observe((resp.throttle_time_ms.max(0) as f64) / 1000.0);
+                        }
+                        let mut resp_map: HashMap<(String, i32), Result<i64, ResponseError>> =
+                            HashMap::new();
+                        for rt in resp.responses {
+                            let tname = rt.name.0.as_str().to_owned();
+                            for rp in rt.partition_responses {
+                                let val = match rp.error_code.err() {
+                                    Some(err) => Err(err),
+                                    None => Ok(rp.base_offset),
+                                };
+                                resp_map.insert((tname.clone(), rp.index), val);
+                            }
+                        }
+                        for b in group {
+                            match resp_map.remove(&(b.topic.clone(), b.partition)) {
+                                Some(Ok(base_offset)) => {
+                                    if let Some(ref m) = self.extended_metrics {
+                                        m.produce_records_total.inc_by(b.num_records as f64);
+                                        m.produce_batches_total.inc();
+                                        m.produce_bytes_total
+                                            .inc_by(b.uncompressed_bytes as f64);
+                                        m.produce_compressed_bytes_total
+                                            .inc_by(b.compressed_len as f64);
+                                    }
+                                    outcomes[b.orig_idx] = Some(Ok(base_offset));
+                                }
+                                Some(Err(code)) => {
+                                    let err = KafkaClientError::Broker(code);
+                                    if attempt == 0 && is_leader_or_io_error(&err) {
+                                        self.invalidate_partition_leader(&b.topic, b.partition);
+                                        if !retry_topics.iter().any(|t| t == &b.topic) {
+                                            retry_topics.push(b.topic.clone());
+                                        }
+                                        pending.push(b);
+                                    } else {
+                                        outcomes[b.orig_idx] = Some(Err(err));
+                                    }
+                                }
+                                None => {
+                                    outcomes[b.orig_idx] = Some(Err(
+                                        KafkaClientError::UnexpectedResponse(format!(
+                                            "missing partition {} in ProduceResponse for {}",
+                                            b.partition, b.topic
+                                        )),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if is_transport_error(&err) {
+                            if let Some(conn) = conn_opt {
+                                self.drop_conn(&conn).await;
+                            }
+                        }
+                        if attempt == 0 && is_leader_or_io_error(&err) {
+                            for b in group {
+                                self.invalidate_partition_leader(&b.topic, b.partition);
+                                if !retry_topics.iter().any(|t| t == &b.topic) {
+                                    retry_topics.push(b.topic.clone());
+                                }
+                                pending.push(b);
+                            }
+                        } else {
+                            for b in group {
+                                outcomes[b.orig_idx] = Some(Err(Self::clone_client_error(&err)));
+                            }
+                        }
+                    }
+                }
+            }
+            if !pending.is_empty() && !retry_topics.is_empty() {
+                let refs: Vec<&str> = retry_topics.iter().map(String::as_str).collect();
+                let _ = self.refresh_metadata(&refs).await;
+            }
+        }
+
+        outcomes.into_iter().map(|o| o.unwrap_or(Ok(0))).collect()
     }
 
     /// Produces a batch of records to `(topic, partition)` as a RecordBatch v2 with CRC32C

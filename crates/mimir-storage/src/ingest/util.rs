@@ -874,6 +874,21 @@ impl IngestKafkaClient {
         Ok(Self { inner })
     }
 
+    pub fn from_config_with_kprom(
+        cfg: &KafkaConfig,
+        metrics: Option<Arc<super::kprom::KpromMetrics>>,
+    ) -> Result<Self, KafkaClientError> {
+        let inner = super::kafka_client::KafkaClient::from_config(cfg)?;
+        if let Some(m) = metrics {
+            inner.set_kprom(m);
+        }
+        Ok(Self { inner })
+    }
+
+    pub fn cached_partition_leader_node(&self, topic: &str, partition: i32) -> Option<i32> {
+        self.inner.cached_partition_leader_node(topic, partition)
+    }
+
     pub fn from_config_for_producer(
         cfg: &KafkaConfig,
         metrics: Option<KafkaClientExtendedMetrics>,
@@ -947,6 +962,23 @@ impl IngestKafkaClient {
     ) -> Result<i64, KafkaClientError> {
         self.inner
             .produce_with_write_ack(topic, partition, compression, records, on_written)
+            .await
+    }
+
+    pub async fn produce_multi(
+        &self,
+        batches: Vec<super::kafka_client::PartitionProduceBatch>,
+    ) -> Vec<Result<i64, KafkaClientError>> {
+        self.inner.produce_multi(batches).await
+    }
+
+    pub async fn produce_multi_with_write_ack(
+        &self,
+        batches: Vec<super::kafka_client::PartitionProduceBatch>,
+        on_written: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Vec<Result<i64, KafkaClientError>> {
+        self.inner
+            .produce_multi_with_write_ack(batches, on_written)
             .await
     }
 

@@ -379,6 +379,17 @@ impl ValidationError {
         }
     }
 
+    pub fn from_arc_soft(
+        err: Arc<dyn std::error::Error + Send + Sync + 'static>,
+        rejected_samples: i64,
+    ) -> Self {
+        Self {
+            err,
+            rejected_samples,
+            soft: true,
+        }
+    }
+
     pub fn from_message(message: impl Into<String>) -> Self {
         Self::new(MessageError(message.into()))
     }

@@ -185,7 +185,7 @@ impl fmt::Display for QueryError {
             } => {
                 write!(f, "read compartment {compartment}: {source}")
             }
-            QueryErrorInner::Status(s) => f.write_str(s.message()),
+            QueryErrorInner::Status(s) => format_grpc_status(s, f),
             QueryErrorInner::Limit(e) => write!(f, "{e}"),
             QueryErrorInner::LimitMessage { message, .. } => f.write_str(message),
             QueryErrorInner::Stream(e) => write!(f, "{e}"),
@@ -193,6 +193,42 @@ impl fmt::Display for QueryError {
             QueryErrorInner::Canceled => f.write_str("context canceled"),
         }
     }
+}
+
+pub(crate) fn grpc_code_name(code: tonic::Code) -> &'static str {
+    match code {
+        tonic::Code::Ok => "OK",
+        tonic::Code::Cancelled => "Canceled",
+        tonic::Code::Unknown => "Unknown",
+        tonic::Code::InvalidArgument => "InvalidArgument",
+        tonic::Code::DeadlineExceeded => "DeadlineExceeded",
+        tonic::Code::NotFound => "NotFound",
+        tonic::Code::AlreadyExists => "AlreadyExists",
+        tonic::Code::PermissionDenied => "PermissionDenied",
+        tonic::Code::ResourceExhausted => "ResourceExhausted",
+        tonic::Code::FailedPrecondition => "FailedPrecondition",
+        tonic::Code::Aborted => "Aborted",
+        tonic::Code::OutOfRange => "OutOfRange",
+        tonic::Code::Unimplemented => "Unimplemented",
+        tonic::Code::Internal => "Internal",
+        tonic::Code::Unavailable => "Unavailable",
+        tonic::Code::DataLoss => "DataLoss",
+        tonic::Code::Unauthenticated => "Unauthenticated",
+    }
+}
+
+fn format_grpc_status(s: &tonic::Status, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    if let Some(http_code) = crate::errors::status_http_code(s) {
+        if !(0..=16).contains(&http_code) {
+            return write!(f, "rpc error: code = Code({http_code}) desc = {}", s.message());
+        }
+    }
+    write!(
+        f,
+        "rpc error: code = {} desc = {}",
+        grpc_code_name(s.code()),
+        s.message()
+    )
 }
 
 impl std::error::Error for QueryError {

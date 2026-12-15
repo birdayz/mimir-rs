@@ -106,8 +106,9 @@ impl HttpPushHandler {
         };
         let user_id = mimir_common::tenant::extract_org_id_from_http_headers(headers)
             .unwrap_or_default();
+        let compressed_size = content_length.unwrap_or(body.len()) as i64;
         let (result, state) = if self.distributor.can_use_borrowed_kafka_fast_path() {
-            match self.borrowed_fast_step(headers, &body, is_rw2, &user_id) {
+            match self.borrowed_fast_step(headers, &body, compressed_size, is_rw2, &user_id) {
                 FastStep::Rejected(response) => return rejected(*response),
                 FastStep::Early(result, state) => (result, state),
                 FastStep::Prepared(prepared, mut state) => {
@@ -124,10 +125,17 @@ impl HttpPushHandler {
                 }
             }
         } else {
-            let mut write_request = match decode_body(is_rw2, &body, self.max_request_size) {
-                Ok(request) => request,
-                Err(response) => return rejected(*response),
-            };
+            let (mut write_request, uncompressed_size) =
+                match decode_body_with_size(is_rw2, &body, self.max_request_size) {
+                    Ok(decoded) => decoded,
+                    Err(response) => return rejected(*response),
+                };
+            self.metrics.observe_request_body_size(
+                &user_id,
+                "push",
+                uncompressed_size as i64,
+                compressed_size,
+            );
             let skip_label_name = self.effective_skip_label_name(
                 headers,
                 write_request.skip_label_validation,
@@ -140,6 +148,7 @@ impl HttpPushHandler {
             write_request.skip_label_count_validation = skip_label_count;
             let initial_state = RequestState {
                 unmarshal_from_rw2: is_rw2,
+                uncompressed_body_size: uncompressed_size,
                 ..Default::default()
             };
             self.distributor
@@ -167,6 +176,7 @@ impl HttpPushHandler {
         &self,
         headers: &HeaderMap,
         body: &[u8],
+        compressed_size: i64,
         is_rw2: bool,
         user_id: &str,
     ) -> FastStep {
@@ -190,6 +200,13 @@ impl HttpPushHandler {
                         {
                             Err(err) => FastStep::Rejected(bad_request(err.to_string())),
                             Ok(mut borrowed) => {
+                                let uncompressed_size = buf.len();
+                                self.metrics.observe_request_body_size(
+                                    user_id,
+                                    "push",
+                                    uncompressed_size as i64,
+                                    compressed_size,
+                                );
                                 borrowed.skip_label_validation = self
                                     .effective_skip_label_name(headers, borrowed.skip_label_validation);
                                 borrowed.skip_label_count_validation = self
@@ -199,6 +216,7 @@ impl HttpPushHandler {
                                     );
                                 let mut state = RequestState {
                                     unmarshal_from_rw2: is_rw2,
+                                    uncompressed_body_size: uncompressed_size,
                                     ..Default::default()
                                 };
                                 match self.distributor.prepare_borrowed_kafka_push(
@@ -419,8 +437,17 @@ fn to_owned_write_request(
 }
 
 fn decode_body(is_rw2: bool, body: &[u8], max_request_size: usize) -> DecodeWriteRequestResult {
+    decode_body_with_size(is_rw2, body, max_request_size).map(|(req, _)| req)
+}
+
+fn decode_body_with_size(
+    is_rw2: bool,
+    body: &[u8],
+    max_request_size: usize,
+) -> Result<(WriteRequest, usize), Box<Response>> {
     let decompressed = crate::push::decompress_snappy_from_buffer(body, max_request_size)
         .map_err(|err| bad_request(err.to_string()))?;
+    let uncompressed_size = decompressed.len();
     let decompressed = bytes::Bytes::from(decompressed);
     let opts = if is_rw2 {
         DecodeOptions::rw2()
@@ -430,6 +457,7 @@ fn decode_body(is_rw2: bool, body: &[u8], max_request_size: usize) -> DecodeWrit
     DECODE_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         let result = decode_write_request_borrowed(&decompressed, opts, &mut scratch)
+            .map(|req| (req, uncompressed_size))
             .map_err(|err| bad_request(err.to_string()));
         scratch.clear_or_shrink(MAX_RETAINED_SCRATCH_BYTES);
         result

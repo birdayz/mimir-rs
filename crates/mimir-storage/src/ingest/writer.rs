@@ -23,7 +23,7 @@ use thiserror::Error;
 use kafka_protocol::error::ResponseError;
 
 use super::compression::KafkaCompression;
-use super::kafka_client::{KafkaClient, KafkaClientError, ProduceRecord};
+use super::kafka_client::{KafkaClient, KafkaClientError, PartitionProduceBatch, ProduceRecord};
 use super::util::{create_topics, IngestKafkaClient, SampledOnlyPropagator};
 use super::version::{
     RecordCodecError, RecordSerializer, RecordVersion, SerializedKafkaRecord,
@@ -342,100 +342,171 @@ impl IngestWriter {
             return Ok(Vec::new());
         }
 
-        let produce_futs = by_partition.into_iter().map(|(pid, recs)| {
-            let client = Arc::clone(&self.client);
-            let compression = self.compression;
-            let write_timeout = self.write_timeout;
-            let spans = partition_spans.remove(&pid).unwrap_or_default();
-            async move {
-                let mut retry_backoff = Duration::from_millis(25);
-                let mut last_err: Option<KafkaClientError> = None;
-                let outcome: Result<(i32, i64), (i32, WriterError)> = loop {
-                    let elapsed = start.elapsed();
-                    if elapsed >= write_timeout {
-                        break Err((
-                            pid,
+        struct PendingPartition {
+            pid: i32,
+            recs: Vec<ProduceRecord>,
+            last_err: Option<KafkaClientError>,
+        }
+
+        let mut pending: Vec<PendingPartition> = by_partition
+            .into_iter()
+            .map(|(pid, recs)| PendingPartition {
+                pid,
+                recs,
+                last_err: None,
+            })
+            .collect();
+        let mut results: Vec<Result<(i32, i64), (i32, WriterError)>> =
+            Vec::with_capacity(pending.len());
+        let mut retry_backoff = Duration::from_millis(25);
+
+        while !pending.is_empty() {
+            let elapsed = start.elapsed();
+            if elapsed >= self.write_timeout {
+                for p in pending.drain(..) {
+                    results.push(Err((
+                        p.pid,
+                        WriterError::Kafka(
+                            p.last_err
+                                .unwrap_or(KafkaClientError::RequestTimeout(self.write_timeout)),
+                        ),
+                    )));
+                }
+                break;
+            }
+            let remaining = self.write_timeout.saturating_sub(elapsed);
+            let batches: Vec<PartitionProduceBatch> = pending
+                .iter()
+                .map(|p| PartitionProduceBatch {
+                    topic: topic.to_string(),
+                    partition: p.pid,
+                    compression: self.compression,
+                    records: p.recs.clone(),
+                })
+                .collect();
+            let batch_res =
+                tokio::time::timeout(remaining, self.client.produce_multi(batches)).await;
+            let outcomes = match batch_res {
+                Ok(v) => v,
+                Err(_) => {
+                    for p in pending.drain(..) {
+                        results.push(Err((
+                            p.pid,
                             WriterError::Kafka(
-                                last_err
-                                    .unwrap_or(KafkaClientError::RequestTimeout(write_timeout)),
+                                p.last_err.unwrap_or(KafkaClientError::RequestTimeout(
+                                    self.write_timeout,
+                                )),
                             ),
-                        ));
+                        )));
                     }
-                    let remaining = write_timeout.saturating_sub(elapsed);
-                    let res = tokio::time::timeout(
-                        remaining,
-                        client.produce(topic, pid, compression, recs.clone()),
+                    break;
+                }
+            };
+
+            let mut next_pending = Vec::new();
+            let mut need_unknown_refresh = false;
+            let mut had_retriable_non_unknown = false;
+            for (mut p, res) in std::mem::take(&mut pending).into_iter().zip(outcomes) {
+                match res {
+                    Ok(base_offset) => results.push(Ok((p.pid, base_offset))),
+                    Err(KafkaClientError::Broker(ResponseError::MessageTooLarge)) => {
+                        results.push(Err((p.pid, WriterError::WriteRequestDataItemTooLarge)));
+                    }
+                    Err(KafkaClientError::Broker(ResponseError::UnknownTopicOrPartition)) => {
+                        p.last_err = Some(KafkaClientError::Broker(
+                            ResponseError::UnknownTopicOrPartition,
+                        ));
+                        let unknown_limit = self.write_timeout.min(Duration::from_secs(2));
+                        if start.elapsed() >= unknown_limit {
+                            results.push(Err((
+                                p.pid,
+                                WriterError::Kafka(p.last_err.unwrap_or(
+                                    KafkaClientError::RequestTimeout(self.write_timeout),
+                                )),
+                            )));
+                        } else {
+                            need_unknown_refresh = true;
+                            next_pending.push(p);
+                        }
+                    }
+                    Err(e) if ingest_writer_retriable_err(&e) => {
+                        p.last_err = Some(e);
+                        had_retriable_non_unknown = true;
+                        next_pending.push(p);
+                    }
+                    Err(e) => results.push(Err((p.pid, WriterError::Kafka(e)))),
+                }
+            }
+            if next_pending.is_empty() {
+                break;
+            }
+            if need_unknown_refresh {
+                let unknown_limit = self.write_timeout.min(Duration::from_secs(2));
+                let meta_remaining = unknown_limit.saturating_sub(start.elapsed());
+                if !meta_remaining.is_zero() {
+                    let _ = tokio::time::timeout(
+                        meta_remaining,
+                        self.client.refresh_metadata(&[topic]),
                     )
                     .await;
-                    match res {
-                        Ok(Ok(base_offset)) => break Ok((pid, base_offset)),
-                        Ok(Err(KafkaClientError::Broker(ResponseError::MessageTooLarge))) => {
-                            break Err((pid, WriterError::WriteRequestDataItemTooLarge));
-                        }
-                        Ok(Err(KafkaClientError::Broker(
-                            ResponseError::UnknownTopicOrPartition,
-                        ))) => {
-                            last_err = Some(KafkaClientError::Broker(
-                                ResponseError::UnknownTopicOrPartition,
-                            ));
-                            let unknown_limit = write_timeout.min(Duration::from_secs(2));
-                            if start.elapsed() >= unknown_limit {
-                                break Err((
-                                    pid,
-                                    WriterError::Kafka(last_err.unwrap_or(
-                                        KafkaClientError::RequestTimeout(write_timeout),
-                                    )),
-                                ));
-                            }
-                            let meta_remaining = unknown_limit.saturating_sub(start.elapsed());
-                            let _ = tokio::time::timeout(
-                                meta_remaining,
-                                client.refresh_metadata(&[topic]),
-                            )
-                            .await;
-                            if start.elapsed() >= unknown_limit {
-                                break Err((
-                                    pid,
-                                    WriterError::Kafka(last_err.unwrap_or(
-                                        KafkaClientError::RequestTimeout(write_timeout),
-                                    )),
-                                ));
-                            }
-                            retry_backoff = (retry_backoff * 2).min(Duration::from_millis(250));
-                        }
-                        Ok(Err(e)) if ingest_writer_retriable_err(&e) => {
-                            last_err = Some(e);
-                            retry_backoff = Duration::from_millis(25);
-                        }
-                        Ok(Err(e)) => break Err((pid, WriterError::Kafka(e))),
-                        Err(_) => {
-                            break Err((
-                                pid,
-                                WriterError::Kafka(last_err.unwrap_or(
-                                    KafkaClientError::RequestTimeout(write_timeout),
+                }
+                if start.elapsed() >= unknown_limit {
+                    for p in next_pending {
+                        if matches!(
+                            p.last_err,
+                            Some(KafkaClientError::Broker(
+                                ResponseError::UnknownTopicOrPartition
+                            ))
+                        ) {
+                            results.push(Err((
+                                p.pid,
+                                WriterError::Kafka(p.last_err.unwrap_or(
+                                    KafkaClientError::RequestTimeout(self.write_timeout),
                                 )),
-                            ));
+                            )));
+                        } else {
+                            pending.push(p);
                         }
                     }
-
-                    let remaining = write_timeout.saturating_sub(start.elapsed());
-                    if remaining.is_zero() {
-                        break Err((
-                            pid,
-                            WriterError::Kafka(
-                                last_err
-                                    .unwrap_or(KafkaClientError::RequestTimeout(write_timeout)),
-                            ),
-                        ));
+                    if pending.is_empty() {
+                        break;
                     }
-                    tokio::time::sleep(retry_backoff.min(remaining)).await;
-                };
+                } else {
+                    pending = next_pending;
+                }
+                retry_backoff = (retry_backoff * 2).min(Duration::from_millis(250));
+            } else {
+                pending = next_pending;
+                if had_retriable_non_unknown {
+                    retry_backoff = Duration::from_millis(25);
+                }
+            }
+            let remaining = self.write_timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                for p in pending.drain(..) {
+                    results.push(Err((
+                        p.pid,
+                        WriterError::Kafka(
+                            p.last_err
+                                .unwrap_or(KafkaClientError::RequestTimeout(self.write_timeout)),
+                        ),
+                    )));
+                }
+                break;
+            }
+            tokio::time::sleep(retry_backoff.min(remaining)).await;
+        }
 
-                if !spans.is_empty() {
-                    if let Some(rt) = mimir_common::tracing::global_tracing() {
-                        if rt.exporter.is_some() {
-                            let end_ns = mimir_common::tracing::now_unix_nanos();
-                            let is_err = outcome.is_err();
+        if !partition_spans.is_empty() {
+            if let Some(rt) = mimir_common::tracing::global_tracing() {
+                if rt.exporter.is_some() {
+                    let end_ns = mimir_common::tracing::now_unix_nanos();
+                    for outcome in &results {
+                        let (pid, is_err) = match outcome {
+                            Ok((pid, _)) => (*pid, false),
+                            Err((pid, _)) => (*pid, true),
+                        };
+                        if let Some(spans) = partition_spans.remove(&pid) {
                             for (prod_ctx, parent_span_id, start_ns) in spans {
                                 mimir_common::tracing::export_span_with_runtime(
                                     rt,
@@ -476,11 +547,8 @@ impl IngestWriter {
                         }
                     }
                 }
-                outcome
             }
-        });
-
-        let results = futures::future::join_all(produce_futs).await;
+        }
         let mut offsets = Vec::with_capacity(results.len());
         let mut failed_partitions = Vec::new();
         let mut first_err: Option<ProducerError> = None;
