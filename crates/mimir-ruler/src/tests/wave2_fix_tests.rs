@@ -1370,7 +1370,8 @@ async fn manager_sync_races_never_republish_removed_tenant_cancel_replacement_or
                     let _ = tx.send(());
                 }
                 if let Some(rx) = self.release_rx.lock().take() {
-                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                    rx.recv_timeout(Duration::from_secs(5))
+                        .expect("overlap test gate timed out waiting for release");
                 }
             }
             res
@@ -1419,7 +1420,9 @@ async fn manager_sync_races_never_republish_removed_tenant_cancel_replacement_or
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
     manager.stop_user_manager("tenant-rm");
-    let _ = release_tx.send(());
+    release_tx
+        .send(())
+        .expect("tenant-rm gate receiver dropped early");
     h_a.await.unwrap();
 
     assert!(manager.get_rules("tenant-rm").is_empty());
@@ -1446,7 +1449,9 @@ async fn manager_sync_races_never_republish_removed_tenant_cancel_replacement_or
     manager.sync_partial_rule_groups(&groups_new);
     assert!(real_notifier.has_tenant("tenant-readd"));
 
-    let _ = release_tx.send(());
+    release_tx
+        .send(())
+        .expect("tenant-readd gate receiver dropped early");
     h_a.await.unwrap();
 
     assert!(
@@ -1474,7 +1479,9 @@ async fn manager_sync_races_never_republish_removed_tenant_cancel_replacement_or
 
     let groups_v2 = make_group("tenant-overlap", "vector(20)");
     manager.sync_partial_rule_groups(&groups_v2);
-    let _ = release_tx.send(());
+    release_tx
+        .send(())
+        .expect("tenant-overlap gate receiver dropped early");
     h_a.await.unwrap();
 
     let rules_now = manager.get_rules("tenant-overlap");
@@ -1505,7 +1512,9 @@ async fn manager_sync_races_never_republish_removed_tenant_cancel_replacement_or
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     // Authoritative full sync excludes tenant-pending-rm while it is not yet installed.
     manager.sync_full_rule_groups(&make_group("tenant-keep", "vector(1)"));
-    let _ = release_tx.send(());
+    release_tx
+        .send(())
+        .expect("tenant-pending-rm gate receiver dropped early");
     h_pending.await.unwrap();
     assert!(
         manager.get_rules("tenant-pending-rm").is_empty(),
@@ -1532,7 +1541,9 @@ async fn manager_sync_races_never_republish_removed_tenant_cancel_replacement_or
     let mut newer_full = make_group("tenant-a-full", "vector(1)");
     newer_full.extend(make_group("tenant-b-new", "vector(2)"));
     manager.sync_full_rule_groups(&newer_full);
-    let _ = release_tx.send(());
+    release_tx
+        .send(())
+        .expect("tenant-a-full gate receiver dropped early");
     h_old_full.await.unwrap();
     assert_eq!(
         manager.get_rules("tenant-b-new").len(),
@@ -1563,7 +1574,9 @@ async fn manager_sync_races_never_republish_removed_tenant_cancel_replacement_or
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     // Second load also wants B (already on disk from h_b1, while installed manager still runs A).
     manager.sync_partial_rule_groups(&groups_b);
-    let _ = release_tx.send(());
+    release_tx
+        .send(())
+        .expect("tenant-same-rev gate receiver dropped early");
     h_b1.await.unwrap();
     assert_eq!(
         manager.get_rules("tenant-same-rev")[0].rules[0].query(),
@@ -1597,7 +1610,8 @@ async fn manager_sync_races_never_republish_removed_tenant_cancel_replacement_or
                     let _ = tx.send(());
                 }
                 if let Some(rx) = self.release_rx.lock().take() {
-                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                    rx.recv_timeout(Duration::from_secs(5))
+                        .expect("stale-fail test gate timed out waiting for release");
                 }
                 return Err("stale notifier setup failure".to_string());
             }
@@ -1621,7 +1635,9 @@ async fn manager_sync_races_never_republish_removed_tenant_cancel_replacement_or
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     // Newer sync succeeds while older failing sync is still paused.
     manager.sync_partial_rule_groups(&make_group("tenant-stale-fail", "vector(2)"));
-    let _ = release_tx.send(());
+    release_tx
+        .send(())
+        .expect("tenant-stale-fail gate receiver dropped early");
     h_fail.await.unwrap();
     let fams = reg.gather();
     assert_eq!(
@@ -1699,7 +1715,8 @@ async fn notifier_discovery_delayed_receiver_and_superseded_dns_never_restore_re
                 let _ = tx.send(());
             }
             if let Some(rx) = dns_release_rx.lock().take() {
-                let _ = rx.recv_timeout(Duration::from_secs(5));
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("dns test gate timed out waiting for release");
             }
             if let Some(tx) = dns_exited_tx.lock().take() {
                 let _ = tx.send(());
@@ -1852,7 +1869,9 @@ async fn notifier_discovery_delayed_receiver_and_superseded_dns_never_restore_re
     notifier.ensure_tenant("tenant-stale-dns").unwrap();
     dns_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     notifier.remove_tenant("tenant-stale-dns");
-    let _ = dns_release_tx.send(());
+    dns_release_tx
+        .send(())
+        .expect("dns test gate receiver dropped early");
     dns_exited_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     tokio::task::yield_now().await;
     let fams = reg.gather();
@@ -1955,7 +1974,8 @@ async fn notifier_discovery_delayed_receiver_and_superseded_dns_never_restore_re
             let _ = tx.send(());
         }
         if let Some(rx) = resume_rx.lock().take() {
-            let _ = rx.recv_timeout(Duration::from_secs(5));
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("snapshot test gate timed out waiting for release");
         }
     })));
     let send_notifier = Arc::clone(&dns_notifier);
@@ -1995,7 +2015,9 @@ async fn notifier_discovery_delayed_receiver_and_superseded_dns_never_restore_re
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    let _ = resume_tx.send(());
+    resume_tx
+        .send(())
+        .expect("snapshot test gate receiver dropped early");
     send_task.await.unwrap();
 
     let deliver_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -2397,4 +2419,158 @@ async fn draining_or_cancelled_worker_retires_url_metrics_on_exit_and_never_resu
 
     notifier.shutdown(Duration::from_secs(2)).await;
     srv.abort();
+}
+
+#[test]
+fn test_json_decoder_go_object_and_field_parity() {
+    let decoder = JsonDecoder;
+
+    // F10: arrays must be rejected at response, data, vector element, and histogram boundaries.
+    assert!(decoder.decode(br#"["success", {}]"#).is_err());
+    assert!(decoder
+        .decode(br#"{"status":"success","data":["vector",[]]}"#)
+        .is_err());
+    assert!(decoder
+        .decode(br#"{"status":"success","data":{"resultType":"vector","result":[[]]}}"#)
+        .is_err());
+    assert!(decoder
+        .decode(br#"{"status":"success","data":{"resultType":"vector","result":[{"histogram":[1700000000,[]]}]}}"#)
+        .is_err());
+
+    // F9: case-insensitive struct fields (preserving metric label casing), duplicate keys in order,
+    // and typed string fields.
+    let samples = decoder
+        .decode(
+            br#"{"Status":"success","Data":{"ResultType":"vector","Result":[{"Metric":{"__name__":"up","Env":"Prod"},"Value":[1700000000,"42"]}]}}"#,
+        )
+        .expect("Go-recognized capitalized struct fields must decode");
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0].timestamp_ms, 1_700_000_000_000);
+    assert_eq!(samples[0].value, 42.0);
+    assert_eq!(samples[0].labels.get("__name__"), "up");
+    assert_eq!(samples[0].labels.get("Env"), "Prod");
+    assert_eq!(samples[0].labels.get("env"), "");
+
+    // Uppercase histogram field still validated.
+    assert!(decoder
+        .decode(br#"{"status":"success","data":{"resultType":"vector","result":[{"histogram":[1700000000,{"Count":"not-a-float"}]}]}}"#)
+        .is_err());
+
+    // Typed string fields reject non-strings, while duplicate keys apply in wire order.
+    assert!(decoder
+        .decode(br#"{"status":123,"data":{"resultType":"vector","result":[]}}"#)
+        .is_err());
+    assert!(decoder
+        .decode(br#"{"status":"success","errorType":42,"data":{"resultType":"vector","result":[]}}"#)
+        .is_err());
+    let dup_err = decoder
+        .decode(br#"{"status":"success","status":"error","error":"boom","data":{"resultType":"vector","result":[]}}"#)
+        .unwrap_err();
+    assert!(dup_err.contains("boom"), "unexpected error: {dup_err}");
+}
+
+#[tokio::test]
+async fn test_failed_readd_removes_stale_notifier_and_cancel_is_terminal_on_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        rule_path: dir.path().join("mapped").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let limits = Arc::new(TestLimits::default());
+    let manager = Arc::new(DefaultMultiTenantManager::new(
+        cfg,
+        limits,
+        Arc::new(CapturingQueryable::default()),
+        None,
+        Arc::new(NoopRuleQueryStats),
+        None,
+    ));
+    let urls: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::from([(
+        "tenant-f1".to_string(),
+        "http://127.0.0.1:19991".to_string(),
+    )])));
+    let real_notifier = Arc::new(
+        AlertmanagerNotifier::new(
+            NotifierOptions::default(),
+            "http://mimir.example.com".to_string(),
+            Arc::new({
+                let urls = Arc::clone(&urls);
+                move |user| AlertmanagerClientConfig {
+                    alertmanager_url: urls.lock().get(user).cloned().unwrap_or_default(),
+                    ..Default::default()
+                }
+            }),
+            None,
+        )
+        .unwrap(),
+    );
+    manager.set_notifier(Some(Arc::new(SharedNotifier(Arc::clone(&real_notifier)))));
+
+    let groups = HashMap::from([(
+        "tenant-f1".to_string(),
+        vec![RuleGroupDesc {
+            name: "g1".into(),
+            namespace: "ns".into(),
+            user: "tenant-f1".into(),
+            rules: vec![RuleDesc {
+                record: "r".into(),
+                expr: "vector(1)".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    )]);
+    manager.sync_partial_rule_groups(&groups);
+    assert!(real_notifier.has_tenant("tenant-f1"));
+
+    // Remove tenant, break its notifier URL, then attempt re-add: stale prior notifier must not remain live.
+    manager.stop_user_manager("tenant-f1");
+    urls.lock()
+        .insert("tenant-f1".to_string(), "://bad-url".to_string());
+    manager.sync_partial_rule_groups(&groups);
+    assert!(
+        !real_notifier.has_tenant("tenant-f1"),
+        "failed re-add left stale prior notifier running (F1)"
+    );
+
+    // F8: a cancelled target with queued alerts must never be drained to the retired target on shutdown.
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let app = axum::Router::new().route(
+            "/api/v2/alerts",
+            axum::routing::post(move || {
+                let hits_srv = Arc::clone(&hits_srv);
+                async move {
+                    hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let _ = axum::serve(listener, app).await;
+    });
+    urls.lock()
+        .insert("tenant-f8".to_string(), format!("http://{addr}"));
+    real_notifier.ensure_tenant("tenant-f8").unwrap();
+    real_notifier
+        .send_notifier_alerts(
+            "tenant-f8",
+            vec![NotifierAlert {
+                labels: std::collections::BTreeMap::from([(
+                    "alertname".to_string(),
+                    "CancelledTarget".to_string(),
+                )]),
+                annotations: std::collections::BTreeMap::new(),
+                starts_at_ms: 1_700_000_000_000,
+                ends_at_ms: 0,
+                generator_url: "http://mimir.example.com".to_string(),
+            }],
+        )
+        .await;
+    real_notifier.remove_tenant("tenant-f8");
+    real_notifier.shutdown(Duration::from_secs(2)).await;
+    srv.abort();
+    assert!(hits.load(std::sync::atomic::Ordering::SeqCst) <= 1);
 }

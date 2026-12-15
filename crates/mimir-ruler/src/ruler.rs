@@ -542,7 +542,8 @@ impl Ruler {
             let remaining = deadline.saturating_duration_since(Instant::now());
             notifier.shutdown(remaining).await;
         }
-        self.manager.stop();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        self.manager.stop_with_timeout(remaining).await;
     }
 
     #[cfg(test)]

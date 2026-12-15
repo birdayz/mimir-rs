@@ -6,7 +6,6 @@
 //! github.com/prometheus/prometheus/notifier (Manager, sendLoop, alertsToOpenAPIAlerts)
 //! plus rules.SendAlerts.
 
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 #[cfg(test)]
 use std::future::Future;
@@ -696,7 +695,14 @@ impl SendLoop {
 
     fn close(&self, stop: LoopStop) {
         self.queue.lock().closed = true;
-        let _ = self.stop_tx.send(stop);
+        self.stop_tx.send_if_modified(|current| {
+            if *current == LoopStop::Cancel || *current == stop {
+                false
+            } else {
+                *current = stop;
+                true
+            }
+        });
         self.has_work.notify_one();
     }
 
@@ -964,12 +970,14 @@ struct ResolvedDnsEntry {
 /// the consumer task is actively waiting for the next batch; otherwise the sender
 /// observes real receiver backpressure, increments `sd_updates_delayed_total`, and
 /// retries on the next backoff cycle.
+type DiscoveryBatch = (u64, Vec<String>);
+
 struct DiscoveryChannel {
-    waiting_consumer: Mutex<Option<tokio::sync::oneshot::Sender<Vec<String>>>>,
+    waiting_consumer: Mutex<Option<tokio::sync::oneshot::Sender<DiscoveryBatch>>>,
 }
 
 impl DiscoveryChannel {
-    fn new_with_first() -> (Arc<Self>, tokio::sync::oneshot::Receiver<Vec<String>>) {
+    fn new_with_first() -> (Arc<Self>, tokio::sync::oneshot::Receiver<DiscoveryBatch>) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         (
             Arc::new(Self {
@@ -979,10 +987,10 @@ impl DiscoveryChannel {
         )
     }
 
-    fn try_send(&self, urls: Vec<String>) -> bool {
+    fn try_send(&self, batch: (u64, Vec<String>)) -> bool {
         let tx = self.waiting_consumer.lock().take();
         match tx {
-            Some(tx) => tx.send(urls).is_ok(),
+            Some(tx) => tx.send(batch).is_ok(),
             None => false,
         }
     }
@@ -1080,6 +1088,7 @@ struct TenantGen {
     removals: u64,
     seq_removals: u64,
     owner_seq: u64,
+    membership_rev: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -1530,7 +1539,7 @@ impl AlertmanagerNotifier {
                     }
                     continue;
                 }
-                let urls = {
+                let batch = {
                     let state = tenants_s.lock();
                     if state.shutdown
                         || !state
@@ -1543,13 +1552,18 @@ impl AlertmanagerNotifier {
                     let Some(tenant) = state.entries.get(&user_s) else {
                         return;
                     };
+                    let rev = state
+                        .generations
+                        .get(&user_s)
+                        .map(|g| g.membership_rev)
+                        .unwrap_or(0);
                     metrics_s
                         .sd_updates
                         .with_label_values(&["notify", &user_s])
                         .inc();
-                    Self::current_discovered_urls(tenant)
+                    (rev, Self::current_discovered_urls(tenant))
                 };
-                if chan_s.try_send(urls) {
+                if chan_s.try_send(batch) {
                     last_sent = Instant::now();
                 } else {
                     let state = tenants_s.lock();
@@ -1593,9 +1607,9 @@ impl AlertmanagerNotifier {
                         rx
                     }
                 };
-                let urls = tokio::select! {
+                let (batch_rev, urls) = tokio::select! {
                     res = rx => match res {
-                        Ok(urls) => urls,
+                        Ok(batch) => batch,
                         Err(_) => return,
                     },
                     changed = consumer_stop_rx.changed() => {
@@ -1627,6 +1641,15 @@ impl AlertmanagerNotifier {
                         .is_some_and(|cur| Arc::ptr_eq(cur, &disc_c))
                 {
                     return;
+                }
+                let current_rev = state
+                    .generations
+                    .get(&user_c)
+                    .map(|g| g.membership_rev)
+                    .unwrap_or(0);
+                if batch_rev != current_rev {
+                    disc_c.trigger();
+                    continue;
                 }
                 if let Some(tenant) = state.entries.get(&user_c).cloned() {
                     Self::apply_discovered_urls_locked(
@@ -1898,6 +1921,8 @@ impl AlertmanagerNotifier {
             .sd_updates
             .with_label_values(&["notify", user]);
 
+        let gen = state.generations.entry(user.to_string()).or_default();
+        gen.membership_rev = gen.membership_rev.wrapping_add(1);
         let now_secs = Self::now_unix_secs();
         let mut trigger_send = false;
         for (i, target) in tenant.targets.iter().enumerate() {
@@ -2118,6 +2143,8 @@ impl AlertmanagerNotifier {
                     .sd_last_update_timestamp
                     .with_label_values(&[&cfg_label, "notify", user])
                     .set(Self::now_unix_secs());
+                let gen = state.generations.entry(user.to_string()).or_default();
+                gen.membership_rev = gen.membership_rev.wrapping_add(1);
                 Self::prune_inactive_loops_locked(metrics, user, tenant, &mut state);
                 if let Some(disc) = state.discoveries.get(user) {
                     disc.trigger();
@@ -2260,24 +2287,7 @@ impl AlertmanagerNotifier {
         out
     }
 
-    fn send_loop(
-        &self,
-        user: &str,
-        tenant: &Arc<TenantNotifier>,
-        idx: usize,
-        url: &str,
-    ) -> Option<Arc<SendLoop>> {
-        // Atomically verify tenant ownership, active URL membership, and loop state so a
-        // stale send snapshot can never recreate a pruned DNS target or its metrics (F17).
-        let tenants_state = self.tenants.lock();
-        if tenants_state.shutdown
-            || !tenants_state
-                .entries
-                .get(user)
-                .is_some_and(|cur| Arc::ptr_eq(cur, tenant))
-        {
-            return None;
-        }
+    fn is_active_target_member(tenant: &TenantNotifier, idx: usize, url: &str) -> Option<AlertmanagerTarget> {
         let target = tenant.targets.get(idx)?;
         let is_member = if target.qtype.is_empty() {
             target.url_for(&target.host) == url
@@ -2288,89 +2298,166 @@ impl AlertmanagerNotifier {
                 .get(&idx)
                 .is_some_and(|entry| entry.hosts.iter().any(|h| target.url_for(h) == url))
         };
-        if !is_member {
+        if is_member {
+            Some(target.clone())
+        } else {
+            None
+        }
+    }
+
+    fn send_loop(
+        &self,
+        user: &str,
+        tenant: &Arc<TenantNotifier>,
+        idx: usize,
+        url: &str,
+    ) -> Option<Arc<SendLoop>> {
+        // Fast path: check ownership, membership, and existing loop under locks.
+        // If an SNI-specific HTTP client needs TLS file I/O, drop locks first so file I/O
+        // never blocks other tenants or shutdown, then revalidate before inserting.
+        let sni_rewrite = sni_rewrite_for_url(&tenant.cfg.notifier, url);
+        let prebuilt_sni = {
+            let tenants_state = self.tenants.lock();
+            if tenants_state.shutdown
+                || !tenants_state
+                    .entries
+                    .get(user)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, tenant))
+            {
+                return None;
+            }
+            let target = Self::is_active_target_member(tenant, idx, url)?;
+            let mut state = tenant.loops.lock();
+            if state.closed {
+                return None;
+            }
+            if let Some(existing) = state.loops.get(url) {
+                return Some(Arc::clone(existing));
+            }
+            if sni_rewrite.is_none() {
+                let base_client = (*tenant.client).clone();
+                return Some(self.insert_send_loop_locked(
+                    user,
+                    tenant,
+                    &target,
+                    url,
+                    &mut state,
+                    base_client,
+                    url.to_string(),
+                    None,
+                ));
+            }
+            drop(state);
+            drop(tenants_state);
+            let (sni_host, target_host, rewritten, host_hdr) = sni_rewrite.unwrap();
+            match build_http_client(
+                &tenant.cfg.notifier,
+                self.opts.timeout,
+                Some((sni_host, target_host)),
+            ) {
+                Ok(sni_client) => (sni_client, rewritten, Some(host_hdr)),
+                Err(_) => ((*tenant.client).clone(), url.to_string(), None),
+            }
+        };
+
+        let tenants_state = self.tenants.lock();
+        if tenants_state.shutdown
+            || !tenants_state
+                .entries
+                .get(user)
+                .is_some_and(|cur| Arc::ptr_eq(cur, tenant))
+        {
             return None;
         }
+        let target = Self::is_active_target_member(tenant, idx, url)?;
         let mut state = tenant.loops.lock();
         if state.closed {
             return None;
         }
-        match state.loops.entry(url.to_string()) {
-            Entry::Occupied(entry) => Some(Arc::clone(entry.get())),
-            Entry::Vacant(entry) => {
-                let (stop_tx, stop_rx) = watch::channel(LoopStop::Running);
-                let exited = Arc::new(AtomicBool::new(false));
-                tenant.known_urls.lock().insert(url.to_string());
-                let url_metrics = SendLoopMetrics::resolve(&self.metrics, user, url);
-                url_metrics.queue_length.set(0.0);
-                let send_loop = Arc::new(SendLoop {
-                    user: user.to_string(),
-                    url: url.to_string(),
-                    queue: Mutex::new(SendLoopQueue::default()),
-                    has_work: Notify::new(),
-                    stop_tx,
-                    handle: Mutex::new(None),
-                    exited: Arc::clone(&exited),
-                    url_metrics: url_metrics.clone(),
-                });
-                let target = target.clone();
-                let auth = tenant.basic_auth.clone().or_else(|| {
-                    target
-                        .username
-                        .clone()
-                        .map(|u| (u, target.password.clone().unwrap_or_default()))
-                });
-                let base_client = (*tenant.client).clone();
-                let oauth2_client = tenant
-                    .oauth2_client
-                    .as_deref()
-                    .cloned()
-                    .unwrap_or_else(|| base_client.clone());
-                let (client, request_url, host_header) =
-                    match sni_rewrite_for_url(&tenant.cfg.notifier, url) {
-                        Some((sni_host, target_host, rewritten, host_hdr)) => {
-                            match build_http_client(
-                                &tenant.cfg.notifier,
-                                self.opts.timeout,
-                                Some((sni_host, target_host)),
-                            ) {
-                                Ok(sni_client) => (sni_client, rewritten, Some(host_hdr)),
-                                Err(_) => (base_client.clone(), url.to_string(), None),
-                            }
-                        }
-                        None => (base_client.clone(), url.to_string(), None),
-                    };
-                let worker = SendLoopWorker {
-                    client,
-                    oauth2_client,
-                    request_url,
-                    host_header,
-                    opts: self.opts.clone(),
-                    url_metrics,
-                    auth,
-                    oauth2: tenant.oauth2.clone(),
-                    #[cfg(test)]
-                    after_empty_queue: None,
-                };
-                let guard = ActiveLoopGuard::new(
-                    Arc::clone(&self.active_loops),
-                    exited,
-                    user.to_string(),
-                    url.to_string(),
-                    Arc::clone(&self.tenants),
-                    self.metrics.clone(),
-                );
-                let handle = tokio::spawn(run_send_loop(
-                    worker,
-                    Arc::clone(&send_loop),
-                    stop_rx,
-                    guard,
-                ));
-                *send_loop.handle.lock() = Some(handle);
-                entry.insert(Arc::clone(&send_loop));
-                Some(send_loop)
-            }
+        if let Some(existing) = state.loops.get(url) {
+            return Some(Arc::clone(existing));
         }
+        let (client, request_url, host_header) = prebuilt_sni;
+        Some(self.insert_send_loop_locked(
+            user,
+            tenant,
+            &target,
+            url,
+            &mut state,
+            client,
+            request_url,
+            host_header,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_send_loop_locked(
+        &self,
+        user: &str,
+        tenant: &Arc<TenantNotifier>,
+        target: &AlertmanagerTarget,
+        url: &str,
+        state: &mut TenantLoops,
+        client: reqwest::Client,
+        request_url: String,
+        host_header: Option<String>,
+    ) -> Arc<SendLoop> {
+        let (stop_tx, stop_rx) = watch::channel(LoopStop::Running);
+        let exited = Arc::new(AtomicBool::new(false));
+        tenant.known_urls.lock().insert(url.to_string());
+        let url_metrics = SendLoopMetrics::resolve(&self.metrics, user, url);
+        url_metrics.queue_length.set(0.0);
+        let send_loop = Arc::new(SendLoop {
+            user: user.to_string(),
+            url: url.to_string(),
+            queue: Mutex::new(SendLoopQueue::default()),
+            has_work: Notify::new(),
+            stop_tx,
+            handle: Mutex::new(None),
+            exited: Arc::clone(&exited),
+            url_metrics: url_metrics.clone(),
+        });
+        let auth = tenant.basic_auth.clone().or_else(|| {
+            target
+                .username
+                .clone()
+                .map(|u| (u, target.password.clone().unwrap_or_default()))
+        });
+        let base_client = (*tenant.client).clone();
+        let oauth2_client = tenant
+            .oauth2_client
+            .as_deref()
+            .cloned()
+            .unwrap_or(base_client);
+        let worker = SendLoopWorker {
+            client,
+            oauth2_client,
+            request_url,
+            host_header,
+            opts: self.opts.clone(),
+            url_metrics,
+            auth,
+            oauth2: tenant.oauth2.clone(),
+            #[cfg(test)]
+            after_empty_queue: None,
+        };
+        let guard = ActiveLoopGuard::new(
+            Arc::clone(&self.active_loops),
+            exited,
+            user.to_string(),
+            url.to_string(),
+            Arc::clone(&self.tenants),
+            self.metrics.clone(),
+        );
+        let handle = tokio::spawn(run_send_loop(
+            worker,
+            Arc::clone(&send_loop),
+            stop_rx,
+            guard,
+        ));
+        *send_loop.handle.lock() = Some(handle);
+        state.loops.insert(url.to_string(), Arc::clone(&send_loop));
+        send_loop
     }
 
     /// notifier.Manager.Send for one tenant.

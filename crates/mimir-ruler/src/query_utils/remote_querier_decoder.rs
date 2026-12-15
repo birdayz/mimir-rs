@@ -19,41 +19,234 @@ pub trait QueryDecoder: Send + Sync {
     fn decode(&self, body: &[u8]) -> Result<Vec<RuleSample>, String>;
 }
 
-fn deserialize_present_raw<'de, D>(
-    deserializer: D,
-) -> Result<Option<&'de serde_json::value::RawValue>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    <&'de serde_json::value::RawValue as serde::Deserialize>::deserialize(deserializer).map(Some)
+fn decode_go_string<'de, A: serde::de::MapAccess<'de>>(
+    map: &mut A,
+    target: &mut String,
+) -> Result<(), A::Error> {
+    if let Some(s) = map.next_value::<Option<String>>()? {
+        *target = s;
+    }
+    Ok(())
 }
 
-#[derive(serde::Deserialize)]
 struct RawQueryApiResponse<'a> {
-    #[serde(default)]
-    status: Option<serde_json::Value>,
-    #[serde(default)]
-    error: Option<serde_json::Value>,
-    #[serde(borrow, default, deserialize_with = "deserialize_present_raw")]
+    status: String,
+    error: String,
     data: Option<&'a serde_json::value::RawValue>,
 }
 
-#[derive(serde::Deserialize)]
+impl<'de: 'a, 'a> serde::Deserialize<'de> for RawQueryApiResponse<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ResponseVisitor<'a>(std::marker::PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> serde::de::Visitor<'de> for ResponseVisitor<'a> {
+            type Value = RawQueryApiResponse<'a>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut status = String::new();
+                let mut error = String::new();
+                let mut error_type = String::new();
+                let mut data = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("status") {
+                        decode_go_string(&mut map, &mut status)?;
+                    } else if key.eq_ignore_ascii_case("error") {
+                        decode_go_string(&mut map, &mut error)?;
+                    } else if key.eq_ignore_ascii_case("errorType") {
+                        decode_go_string(&mut map, &mut error_type)?;
+                    } else if key.eq_ignore_ascii_case("data") {
+                        data = Some(map.next_value::<&'de serde_json::value::RawValue>()?);
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                let _ = error_type;
+                Ok(RawQueryApiResponse {
+                    status,
+                    error,
+                    data,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ResponseVisitor(std::marker::PhantomData))
+    }
+}
+
 struct RawQueryApiData<'a> {
-    #[serde(rename = "resultType", default)]
-    result_type: Option<serde_json::Value>,
-    #[serde(borrow, default, deserialize_with = "deserialize_present_raw")]
+    result_type: String,
     result: Option<&'a serde_json::value::RawValue>,
 }
 
-#[derive(serde::Deserialize)]
-struct RawVectorSample<'a> {
-    #[serde(borrow, default, deserialize_with = "deserialize_present_raw")]
-    metric: Option<&'a serde_json::value::RawValue>,
-    #[serde(borrow, default, deserialize_with = "deserialize_present_raw")]
-    value: Option<&'a serde_json::value::RawValue>,
-    #[serde(borrow, default, deserialize_with = "deserialize_present_raw")]
-    histogram: Option<&'a serde_json::value::RawValue>,
+impl<'de: 'a, 'a> serde::Deserialize<'de> for RawQueryApiData<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DataVisitor<'a>(std::marker::PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> serde::de::Visitor<'de> for DataVisitor<'a> {
+            type Value = RawQueryApiData<'a>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut result_type = String::new();
+                let mut result = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("resultType") {
+                        decode_go_string(&mut map, &mut result_type)?;
+                    } else if key.eq_ignore_ascii_case("result") {
+                        result = Some(map.next_value::<&'de serde_json::value::RawValue>()?);
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(RawQueryApiData {
+                    result_type,
+                    result,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(DataVisitor(std::marker::PhantomData))
+    }
+}
+
+struct DecodedVectorSample {
+    labels: Labels,
+    decoded_value: Option<(i64, f64)>,
+    decoded_histogram_ts: Option<i64>,
+}
+
+impl<'de> serde::Deserialize<'de> for DecodedVectorSample {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SampleVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SampleVisitor {
+            type Value = DecodedVectorSample;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut metric_labels: std::collections::BTreeMap<String, String> =
+                    std::collections::BTreeMap::new();
+                let mut decoded_value: Option<(i64, f64)> = None;
+                let mut decoded_histogram_ts: Option<i64> = None;
+
+                // Match Go encoding/json + model.Sample.UnmarshalJSON:
+                // case-insensitive struct member matching, duplicate keys processed in wire
+                // order, and exact-case preservation for metric label names.
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("metric") {
+                        let raw = map.next_value::<&'de serde_json::value::RawValue>()?.get();
+                        if raw == "null" {
+                            metric_labels.clear();
+                        } else {
+                            let metric_val: serde_json::Value =
+                                serde_json::from_str(raw).map_err(serde::de::Error::custom)?;
+                            let Some(obj) = metric_val.as_object() else {
+                                return Err(serde::de::Error::custom(
+                                    "metric field must be a JSON object",
+                                ));
+                            };
+                            for (name, v) in obj {
+                                let s = v.as_str().ok_or_else(|| {
+                                    serde::de::Error::custom(format!(
+                                        "metric label {name:?} must be a string"
+                                    ))
+                                })?;
+                                metric_labels.insert(name.clone(), s.to_string());
+                            }
+                        }
+                    } else if key.eq_ignore_ascii_case("value") {
+                        let raw = map.next_value::<&'de serde_json::value::RawValue>()?.get();
+                        if raw != "null" {
+                            decoded_value =
+                                Some(parse_json_sample_pair(raw).map_err(serde::de::Error::custom)?);
+                        }
+                    } else if key.eq_ignore_ascii_case("histogram") {
+                        let raw = map.next_value::<&'de serde_json::value::RawValue>()?.get();
+                        decoded_histogram_ts = Some(
+                            parse_json_histogram_pair(raw).map_err(serde::de::Error::custom)?,
+                        );
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+
+                let labels = if metric_labels.is_empty() {
+                    Labels::empty()
+                } else {
+                    let pairs: Vec<(&str, &str)> = metric_labels
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
+                    Labels::from_sorted_slice(&pairs)
+                };
+
+                Ok(DecodedVectorSample {
+                    labels,
+                    decoded_value,
+                    decoded_histogram_ts,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(SampleVisitor)
+    }
+}
+
+struct ValidatedSampleHistogram;
+
+impl<'de> serde::Deserialize<'de> for ValidatedSampleHistogram {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct HistogramVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for HistogramVisitor {
+            type Value = ValidatedSampleHistogram;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("count") || key.eq_ignore_ascii_case("sum") {
+                        let val: serde_json::Value = map.next_value()?;
+                        let _ = parse_json_float_string(&val).map_err(serde::de::Error::custom)?;
+                    } else if key.eq_ignore_ascii_case("buckets") {
+                        let val: serde_json::Value = map.next_value()?;
+                        if !val.is_null() {
+                            validate_histogram_buckets(&val).map_err(serde::de::Error::custom)?;
+                        }
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(ValidatedSampleHistogram)
+            }
+        }
+
+        deserializer.deserialize_map(HistogramVisitor)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -67,13 +260,11 @@ impl QueryDecoder for JsonDecoder {
     fn decode(&self, body: &[u8]) -> Result<Vec<RuleSample>, String> {
         let response: RawQueryApiResponse<'_> =
             serde_json::from_slice(body).map_err(|err| err.to_string())?;
-        if response.status.as_ref().and_then(|v| v.as_str()) == Some("error") {
-            let message = response
-                .error
-                .as_ref()
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            return Err(format!("query execution failed with error: {message}"));
+        if response.status == "error" {
+            return Err(format!(
+                "query execution failed with error: {}",
+                response.error
+            ));
         }
 
         let data_raw = response
@@ -85,13 +276,8 @@ impl QueryDecoder for JsonDecoder {
         }
         let data: RawQueryApiData<'_> =
             serde_json::from_str(data_raw).map_err(|err| err.to_string())?;
-        let result_type = data
-            .result_type
-            .as_ref()
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
         let result_raw = data.result.map(|t| t.get()).unwrap_or("null");
-        decode_json_result(result_type, result_raw)
+        decode_json_result(&data.result_type, result_raw)
     }
 }
 
@@ -106,50 +292,19 @@ fn decode_json_result(result_type: &str, result_raw: &str) -> Result<Vec<RuleSam
                 .map_err(|_| "vector result is not an array".to_string())?;
             let mut samples = Vec::with_capacity(values.len());
             for elem in values {
-                let sample: RawVectorSample<'_> = serde_json::from_str(elem.get())
-                    .map_err(|_| "vector element must be a JSON object".to_string())?;
-                let metric = match sample.metric.map(|t| t.get()) {
-                    None | Some("null") => Labels::empty(),
-                    Some(raw_metric) => {
-                        let metric_val: serde_json::Value =
-                            serde_json::from_str(raw_metric).map_err(|e| e.to_string())?;
-                        let Some(map) = metric_val.as_object() else {
-                            return Err("metric field must be a JSON object".to_string());
-                        };
-                        let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(map.len());
-                        for (name, v) in map {
-                            let s = v
-                                .as_str()
-                                .ok_or_else(|| format!("metric label {name:?} must be a string"))?;
-                            pairs.push((name.as_str(), s));
-                        }
-                        pairs.sort_by(|a, b| a.0.cmp(b.0));
-                        Labels::from_sorted_slice(&pairs)
-                    }
-                };
-                // Match Go model.Sample.UnmarshalJSON: unmarshal BOTH "value" (SamplePair) and
-                // "histogram" (SampleHistogramPair) whenever present. Explicit "histogram": null
-                // dispatches to SampleHistogramPair.UnmarshalJSON and is rejected, whereas
-                // explicit "value": null into fixed-size array [2]json.Unmarshaler is a no-op.
-                let decoded_value = match sample.value.map(|t| t.get()) {
-                    None | Some("null") => None,
-                    Some(pair_raw) => Some(parse_json_sample_pair(pair_raw)?),
-                };
-                let decoded_histogram_ts = match sample.histogram.map(|t| t.get()) {
-                    None => None,
-                    Some(pair_raw) => Some(parse_json_histogram_pair(pair_raw)?),
-                };
+                let sample: DecodedVectorSample =
+                    serde_json::from_str(elem.get()).map_err(|err| err.to_string())?;
                 // Match Go jsonDecoder.vectorToPromQLVector: for a validly decoded histogram
                 // sample, Go uses the histogram timestamp and leaves Sample.Value as 0.
-                let (timestamp, sample_value) = if let Some(hist_ts) = decoded_histogram_ts {
+                let (timestamp, sample_value) = if let Some(hist_ts) = sample.decoded_histogram_ts {
                     (hist_ts, 0.0)
-                } else if let Some((ts, val)) = decoded_value {
+                } else if let Some((ts, val)) = sample.decoded_value {
                     (ts, val)
                 } else {
                     (0, 0.0)
                 };
                 samples.push(RuleSample {
-                    labels: metric,
+                    labels: sample.labels,
                     value: sample_value,
                     histogram: None,
                     int_histogram: None,
@@ -178,6 +333,35 @@ fn parse_json_float_string(value: &serde_json::Value) -> Result<f64, String> {
     }
 }
 
+fn validate_histogram_buckets(val: &serde_json::Value) -> Result<(), String> {
+    let buckets = val
+        .as_array()
+        .ok_or_else(|| "histogram buckets must be an array".to_string())?;
+    for bucket in buckets {
+        if bucket.is_null() {
+            continue;
+        }
+        let fields = bucket
+            .as_array()
+            .ok_or_else(|| "histogram bucket must be an array".to_string())?;
+        if fields.len() != 4 {
+            return Err(format!("wrong number of fields: {} != 4", fields.len()));
+        }
+        if !fields[0].is_null() {
+            let boundary = fields[0]
+                .as_i64()
+                .ok_or_else(|| "histogram bucket boundary must be an integer".to_string())?;
+            if i32::try_from(boundary).is_err() {
+                return Err("histogram bucket boundary out of i32 range".to_string());
+            }
+        }
+        let _ = parse_json_float_string(&fields[1])?;
+        let _ = parse_json_float_string(&fields[2])?;
+        let _ = parse_json_float_string(&fields[3])?;
+    }
+    Ok(())
+}
+
 /// Ported from github.com/prometheus/common/model/value_histogram.go (SampleHistogramPair.UnmarshalJSON).
 fn parse_json_histogram_pair(raw: &str) -> Result<i64, String> {
     if raw == "null" {
@@ -189,49 +373,11 @@ fn parse_json_histogram_pair(raw: &str) -> Result<i64, String> {
         return Err(format!("wrong number of fields: {} != 2", arr.len()));
     }
     let timestamp = parse_json_timestamp_raw(arr[0].get())?;
-    let hist_val: serde_json::Value =
-        serde_json::from_str(arr[1].get()).map_err(|e| e.to_string())?;
-    if hist_val.is_null() {
+    if arr[1].get() == "null" {
         return Err("histogram is null".to_string());
     }
-    let hist = hist_val
-        .as_object()
-        .ok_or_else(|| "histogram sample value must be an object".to_string())?;
-    // Count and Sum are value-typed FloatString fields: present null dispatches to
-    // FloatString.UnmarshalJSON and is rejected as an unquoted token.
-    if let Some(count) = hist.get("count") {
-        let _ = parse_json_float_string(count)?;
-    }
-    if let Some(sum) = hist.get("sum") {
-        let _ = parse_json_float_string(sum)?;
-    }
-    if let Some(buckets) = hist.get("buckets").filter(|v| !v.is_null()) {
-        let buckets = buckets
-            .as_array()
-            .ok_or_else(|| "histogram buckets must be an array".to_string())?;
-        for bucket in buckets {
-            if bucket.is_null() {
-                continue;
-            }
-            let fields = bucket
-                .as_array()
-                .ok_or_else(|| "histogram bucket must be an array".to_string())?;
-            if fields.len() != 4 {
-                return Err(format!("wrong number of fields: {} != 4", fields.len()));
-            }
-            if !fields[0].is_null() {
-                let boundary = fields[0]
-                    .as_i64()
-                    .ok_or_else(|| "histogram bucket boundary must be an integer".to_string())?;
-                if i32::try_from(boundary).is_err() {
-                    return Err("histogram bucket boundary out of i32 range".to_string());
-                }
-            }
-            let _ = parse_json_float_string(&fields[1])?;
-            let _ = parse_json_float_string(&fields[2])?;
-            let _ = parse_json_float_string(&fields[3])?;
-        }
-    }
+    let _: ValidatedSampleHistogram =
+        serde_json::from_str(arr[1].get()).map_err(|err| err.to_string())?;
     Ok(timestamp)
 }
 

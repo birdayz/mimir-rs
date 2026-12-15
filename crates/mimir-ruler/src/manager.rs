@@ -1412,25 +1412,37 @@ impl DefaultMultiTenantManager {
                 let notifier = self.alert_notifier.read().clone();
                 if let Some(ref notifier) = notifier {
                     if let Err(error) = notifier.ensure_tenant_for_seq(user, my_seq) {
-                        let mut coord = self.coord.lock();
-                        let mut managers = self.user_managers.write();
-                        let superseded = self.is_stopped()
-                            || self.lifecycle_gen.load(std::sync::atomic::Ordering::Acquire)
-                                != start_lifecycle
-                            || coord.latest_seq(user) != my_seq;
-                        if !superseded {
-                            if let Some(manager) = managers.get_mut(user) {
-                                manager.last_reload_successful = false;
+                        let remove_stale_notifier = {
+                            let mut coord = self.coord.lock();
+                            let mut managers = self.user_managers.write();
+                            let superseded = self.is_stopped()
+                                || self.lifecycle_gen.load(std::sync::atomic::Ordering::Acquire)
+                                    != start_lifecycle
+                                || coord.latest_seq(user) != my_seq;
+                            if !superseded {
+                                let has_manager = if let Some(manager) = managers.get_mut(user) {
+                                    manager.last_reload_successful = false;
+                                    true
+                                } else {
+                                    false
+                                };
+                                self.manager_metrics
+                                    .last_reload_successful
+                                    .with_label_values(&[user])
+                                    .set(0.0);
+                                tracing::error!(%error, user, "unable to create rule manager notifier");
+                                !has_manager
+                            } else {
+                                if self.is_stopped() {
+                                    if let Some(entry) = coord.tenants.get_mut(user) {
+                                        entry.deferred_cleanup = true;
+                                    }
+                                }
+                                false
                             }
-                            self.manager_metrics
-                                .last_reload_successful
-                                .with_label_values(&[user])
-                                .set(0.0);
-                            tracing::error!(%error, user, "unable to create rule manager notifier");
-                        } else if self.is_stopped() {
-                            if let Some(entry) = coord.tenants.get_mut(user) {
-                                entry.deferred_cleanup = true;
-                            }
+                        };
+                        if remove_stale_notifier {
+                            notifier.remove_tenant_for_seq(user, my_seq);
                         }
                         return;
                     }
@@ -1539,45 +1551,59 @@ impl DefaultMultiTenantManager {
         }
     }
 
-    fn finish_pending_removal(&self, rem: PendingRemoval) {
+    fn finish_pending_removal_in_memory(&self, rem: PendingRemoval) -> Option<PendingRemoval> {
         if let Some(manager) = rem.manager {
             if let Some(task) = manager.task {
                 task.abort();
             }
         }
         if let Some(notifier) = self.alert_notifier.read().clone() {
-            let still_owner = self.coord.lock().latest_seq(&rem.user) == rem.seq;
-            if still_owner {
-                notifier.remove_tenant_for_seq(&rem.user, rem.seq);
-            }
+            notifier.remove_tenant_for_seq(&rem.user, rem.seq);
         }
-        if rem.defer_disk_cleanup {
+        if rem.defer_disk_cleanup || rem.mapper_mu.is_none() {
+            return None;
+        }
+        Some(PendingRemoval {
+            user: rem.user,
+            seq: rem.seq,
+            manager: None,
+            mapper_mu: rem.mapper_mu,
+            defer_disk_cleanup: false,
+        })
+    }
+
+    fn cleanup_pending_removal_disk(&self, rem: PendingRemoval) {
+        let Some(mapper_mu) = rem.mapper_mu else {
             return;
-        }
-        if let Some(mapper_mu) = rem.mapper_mu {
-            let disk_guard = if self.is_stopped() {
-                match mapper_mu.try_lock() {
-                    Some(g) => Some(g),
-                    None => {
-                        if let Some(entry) = self.coord.lock().tenants.get_mut(&rem.user) {
-                            entry.deferred_cleanup = true;
-                        }
-                        None
+        };
+        let disk_guard = if self.is_stopped() {
+            match mapper_mu.try_lock() {
+                Some(g) => Some(g),
+                None => {
+                    if let Some(entry) = self.coord.lock().tenants.get_mut(&rem.user) {
+                        entry.deferred_cleanup = true;
                     }
-                }
-            } else {
-                Some(mapper_mu.lock())
-            };
-            if let Some(_disk_guard) = disk_guard {
-                let still_removed = {
-                    let coord = self.coord.lock();
-                    let managers = self.user_managers.read();
-                    coord.latest_seq(&rem.user) == rem.seq && !managers.contains_key(&rem.user)
-                };
-                if still_removed {
-                    self.mapper.cleanup_user(&rem.user);
+                    None
                 }
             }
+        } else {
+            Some(mapper_mu.lock())
+        };
+        if let Some(_disk_guard) = disk_guard {
+            let still_removed = {
+                let coord = self.coord.lock();
+                let managers = self.user_managers.read();
+                coord.latest_seq(&rem.user) == rem.seq && !managers.contains_key(&rem.user)
+            };
+            if still_removed {
+                self.mapper.cleanup_user(&rem.user);
+            }
+        }
+    }
+
+    fn finish_pending_removal(&self, rem: PendingRemoval) {
+        if let Some(disk_rem) = self.finish_pending_removal_in_memory(rem) {
+            self.cleanup_pending_removal_disk(disk_rem);
         }
     }
 
@@ -1598,7 +1624,7 @@ impl DefaultMultiTenantManager {
         }
     }
 
-    pub fn stop(&self) {
+    fn stop_in_memory(&self) -> (Vec<PendingRemoval>, bool) {
         self.mark_stopping();
         *self.running.write() = false;
         let (pending_removals, any_in_flight) = {
@@ -1625,13 +1651,49 @@ impl DefaultMultiTenantManager {
             let any_in_flight = coord.total_in_flight() > 0;
             (removals, any_in_flight)
         };
+        let mut disk_cleanups = Vec::with_capacity(pending_removals.len());
         for rem in pending_removals {
-            self.finish_pending_removal(rem);
-        }
-        if !any_in_flight {
-            self.mapper.cleanup();
+            if let Some(disk_rem) = self.finish_pending_removal_in_memory(rem) {
+                disk_cleanups.push(disk_rem);
+            }
         }
         self.notifiers.write().clear();
+        (disk_cleanups, any_in_flight)
+    }
+
+    fn run_stop_disk_cleanup(&self, disk_cleanups: Vec<PendingRemoval>, any_in_flight: bool) {
+        for rem in disk_cleanups {
+            self.cleanup_pending_removal_disk(rem);
+        }
+        if !any_in_flight {
+            let safe_to_sweep = {
+                let coord = self.coord.lock();
+                let managers = self.user_managers.read();
+                self.is_stopped() && coord.total_in_flight() == 0 && managers.is_empty()
+            };
+            if safe_to_sweep {
+                self.mapper.cleanup();
+            }
+        }
+    }
+
+    pub fn stop(&self) {
+        let (disk_cleanups, any_in_flight) = self.stop_in_memory();
+        self.run_stop_disk_cleanup(disk_cleanups, any_in_flight);
+    }
+
+    pub async fn stop_with_timeout(self: &Arc<Self>, timeout: Duration) {
+        let (disk_cleanups, any_in_flight) = self.stop_in_memory();
+        if disk_cleanups.is_empty() && any_in_flight {
+            return;
+        }
+        let mgr = Arc::clone(self);
+        let handle = tokio::task::spawn_blocking(move || {
+            mgr.run_stop_disk_cleanup(disk_cleanups, any_in_flight);
+        });
+        if !timeout.is_zero() {
+            let _ = tokio::time::timeout(timeout, handle).await;
+        }
     }
 
     pub fn get_rules(&self, user: &str) -> Vec<RuleGroup> {
