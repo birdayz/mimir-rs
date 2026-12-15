@@ -994,6 +994,30 @@ impl IngestKafkaClient {
             .await
     }
 
+    pub async fn produce_multi_once_with_deadlines(
+        &self,
+        batches: Vec<super::kafka_client::PartitionProduceBatch>,
+        deadlines: Vec<Option<tokio::time::Instant>>,
+        close_rx: Option<tokio::sync::watch::Receiver<bool>>,
+        on_written: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Vec<Result<i64, KafkaClientError>> {
+        self.inner
+            .produce_multi_once_with_deadlines(batches, deadlines, close_rx, on_written)
+            .await
+    }
+
+    pub async fn produce_single_once_with_write_ack(
+        &self,
+        batch: super::kafka_client::PartitionProduceBatch,
+        deadline: Option<tokio::time::Instant>,
+        close_rx: Option<tokio::sync::watch::Receiver<bool>>,
+        on_written: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<i64, KafkaClientError> {
+        self.inner
+            .produce_single_once_with_write_ack(batch, deadline, close_rx, on_written)
+            .await
+    }
+
     pub async fn fetch(
         &self,
         topic: &str,

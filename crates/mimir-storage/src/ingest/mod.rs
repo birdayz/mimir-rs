@@ -38,6 +38,8 @@ pub mod writer;
 pub mod writer_client;
 #[cfg(test)]
 mod coalescing_tests;
+#[cfg(test)]
+mod coalescing_r3_tests;
 
 use std::collections::HashMap;
 use std::sync::Arc;

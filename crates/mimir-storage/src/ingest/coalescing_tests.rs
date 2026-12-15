@@ -250,10 +250,14 @@ async fn produce_multi_enforces_aggregate_wire_cap_and_sequences_duplicate_parti
     let frame_parts: Arc<SyncMutex<Vec<RecordedFrame>>> =
         Arc::new(SyncMutex::new(Vec::new()));
     let next_offsets: Arc<SyncMutex<HashMap<i32, i64>>> = Arc::new(SyncMutex::new(HashMap::new()));
+    let fail_first_dup_once = Arc::new(AtomicBool::new(false));
+    let accepted_p1: Arc<SyncMutex<Vec<Vec<u8>>>> = Arc::new(SyncMutex::new(Vec::new()));
 
     let lens_srv = Arc::clone(&frame_wire_lens);
     let parts_srv = Arc::clone(&frame_parts);
     let offs_srv = Arc::clone(&next_offsets);
+    let fail_dup_srv = Arc::clone(&fail_first_dup_once);
+    let acc_p1_srv = Arc::clone(&accepted_p1);
     let srv = tokio::spawn(async move {
         loop {
             let Ok((sock, _)) = listener.accept().await else {
@@ -262,6 +266,8 @@ async fn produce_multi_enforces_aggregate_wire_cap_and_sequences_duplicate_parti
             let lens_c = Arc::clone(&lens_srv);
             let parts_c = Arc::clone(&parts_srv);
             let offs_c = Arc::clone(&offs_srv);
+            let fail_first_dup_once_c = Arc::clone(&fail_dup_srv);
+            let accepted_p1_c = Arc::clone(&acc_p1_srv);
             tokio::spawn(async move {
                 let (mut rd, mut wr) = sock.into_split();
                 loop {
@@ -337,17 +343,28 @@ async fn produce_multi_enforces_aggregate_wire_cap_and_sequences_duplicate_parti
                                 for rp in &rt.partition_data {
                                     let keys = decode_record_keys(rp.records.as_ref().unwrap());
                                     let count = keys.len() as i64;
-                                    frame_seen.push((rp.index, keys));
-                                    let mut map = offs_c.lock();
-                                    let entry = map
-                                        .entry(rp.index)
-                                        .or_insert((rp.index as i64) * 100);
-                                    let base = *entry;
-                                    *entry += count;
+                                    let fail_dup = rp.index == 1
+                                        && keys.first().map(|k| k.as_slice()) == Some(b"first-a")
+                                        && !fail_first_dup_once_c.swap(true, Ordering::SeqCst);
                                     let mut pr = PartitionProduceResponse::default();
                                     pr.index = rp.index;
-                                    pr.error_code = 0;
-                                    pr.base_offset = base;
+                                    if fail_dup {
+                                        pr.error_code = ResponseError::NotLeaderOrFollower.code();
+                                        pr.base_offset = -1;
+                                    } else {
+                                        let mut map = offs_c.lock();
+                                        let entry = map
+                                            .entry(rp.index)
+                                            .or_insert((rp.index as i64) * 100);
+                                        let base = *entry;
+                                        *entry += count;
+                                        pr.error_code = 0;
+                                        pr.base_offset = base;
+                                        if rp.index == 1 {
+                                            accepted_p1_c.lock().extend(keys.clone());
+                                        }
+                                    }
+                                    frame_seen.push((rp.index, keys));
                                     tr.partition_responses.push(pr);
                                 }
                                 resp.responses.push(tr);
@@ -409,9 +426,67 @@ async fn produce_multi_enforces_aggregate_wire_cap_and_sequences_duplicate_parti
         assert!(wl <= 2048, "frame wire length {wl} exceeded 2048-byte cap");
     }
 
-    // F38: Duplicate (topic, partition) entries must go in consecutive ordered frames and get
-    // distinct, strictly ordered base offsets.
+    // F11/F35: An indivisible oversized SINGLETON batch (> 2048B cap) must NEVER reach the broker
+    // and must fail locally with MessageTooLarge.
+    frame_wire_lens.lock().clear();
+    let too_big_single = client
+        .produce_multi(vec![PartitionProduceBatch {
+            topic: "cap-topic".to_string(),
+            partition: 0,
+            compression: KafkaCompression::None,
+            records: vec![ProduceRecord {
+                key: Some(Bytes::from_static(b"oversized-single")),
+                value: Some(Bytes::from(vec![b'z'; 3000])),
+                headers: vec![],
+                timestamp_ms: None,
+            }],
+        }])
+        .await;
+    assert!(
+        matches!(
+            too_big_single[0],
+            Err(KafkaClientError::Broker(ResponseError::MessageTooLarge))
+        ),
+        "indivisible oversized singleton must return MessageTooLarge, got {:?}",
+        too_big_single[0]
+    );
+    assert!(
+        frame_wire_lens.lock().is_empty(),
+        "oversized singleton must NEVER transmit a frame to the broker"
+    );
+
+    // F11/F35: An oversized MULTI-RECORD singleton partition batch (> 2048B) must split at record
+    // boundaries into consecutive ordered frames all <= 2048B!
+    frame_wire_lens.lock().clear();
+    let split_single = client
+        .produce_multi(vec![PartitionProduceBatch {
+            topic: "cap-topic".to_string(),
+            partition: 0,
+            compression: KafkaCompression::None,
+            records: (0..3)
+                .map(|i| ProduceRecord {
+                    key: Some(Bytes::from(format!("srec-{i}"))),
+                    value: Some(Bytes::from(vec![b'm'; 800])),
+                    headers: vec![],
+                    timestamp_ms: None,
+                })
+                .collect(),
+        }])
+        .await;
+    assert_eq!(split_single[0].as_ref().unwrap(), &1);
+    let split_lens = frame_wire_lens.lock().clone();
+    assert!(
+        split_lens.len() >= 2,
+        "oversized multi-record singleton must split across >= 2 frames, got {split_lens:?}"
+    );
+    for &wl in &split_lens {
+        assert!(wl <= 2048, "split singleton frame {wl} exceeded 2048-byte cap");
+    }
+
+    // F17/F36: Duplicate (topic, partition) entries where frame 1 gets retriable NotLeaderOrFollower
+    // MUST block frame 2 until frame 1 retries and commits first -> strict FIFO order & offsets!
     frame_parts.lock().clear();
+    accepted_p1.lock().clear();
     client.set_max_broker_write_bytes(DEFAULT_MAX_BROKER_WRITE_BYTES);
     let dup_outcomes = client
         .produce_multi(vec![
@@ -449,13 +524,26 @@ async fn produce_multi_enforces_aggregate_wire_cap_and_sequences_duplicate_parti
         .await;
     assert_eq!(dup_outcomes[0].as_ref().unwrap(), &101);
     assert_eq!(dup_outcomes[1].as_ref().unwrap(), &103);
+    assert_eq!(
+        *accepted_p1.lock(),
+        vec![b"first-a".to_vec(), b"first-b".to_vec(), b"second-a".to_vec()],
+        "second duplicate batch MUST NOT commit before first duplicate's retry succeeds (F17)"
+    );
     let recorded = frame_parts.lock().clone();
-    assert_eq!(recorded.len(), 2, "duplicate partition must split into 2 ordered frames");
+    assert_eq!(
+        recorded.len(),
+        3,
+        "expected [first (rejected), first (retried), second] frames, got {recorded:?}"
+    );
     assert_eq!(
         recorded[0],
         vec![(1, vec![b"first-a".to_vec(), b"first-b".to_vec()])]
     );
-    assert_eq!(recorded[1], vec![(1, vec![b"second-a".to_vec()])]);
+    assert_eq!(
+        recorded[1],
+        vec![(1, vec![b"first-a".to_vec(), b"first-b".to_vec()])]
+    );
+    assert_eq!(recorded[2], vec![(1, vec![b"second-a".to_vec()])]);
 
     client.close().await;
     srv.abort();
@@ -1364,6 +1452,27 @@ async fn coalesced_producer_preserves_fifo_order_under_overlapping_retry_shuffle
     assert!(by_key(&res2, b"p1-second").err.is_none());
     assert_eq!(by_key(&res2, b"p1-second").record.offset, 101);
 
+    // F9: Assert cold initial KafkaProducer frame actually coalesced all 4 partitions
+    // [0, 1, 2, 3], and retry frames never re-sent already-settled p0 or terminal p3!
+    {
+        let frames = frame_log.lock().clone();
+        assert!(
+            frames.len() >= 2,
+            "expected initial coalesced frame plus retry frames, got {frames:?}"
+        );
+        assert_eq!(
+            frames[0],
+            vec![0, 1, 2, 3],
+            "initial cold KafkaProducer frame MUST coalesce all 4 partitions [0, 1, 2, 3]"
+        );
+        for retry_frame in &frames[1..] {
+            assert!(
+                !retry_frame.contains(&0) && !retry_frame.contains(&3),
+                "retry/follow-up frame {retry_frame:?} must never re-send succeeded p0 or terminal p3"
+            );
+        }
+    }
+
     // Strict FIFO order on BOTH retrying partitions (p2-first-* before p2-second, p1-first before p1-second).
     {
         let acc = accepted_by_part.lock();
@@ -1408,6 +1517,53 @@ async fn coalesced_producer_preserves_fifo_order_under_overlapping_retry_shuffle
     .expect("missing-partition test timed out");
     assert!(by_key(&res_missing, b"p0-c").err.is_none());
     assert!(by_key(&res_missing, b"p4-missing").err.is_some());
+
+    // F39: Verify exact UnexpectedResponse error on KafkaClient::produce_multi directly when p4 is
+    // omitted from ProduceResponse, while sibling p0 succeeds with its offset.
+    let raw_missing = KafkaClient::new(
+        vec![addr.to_string()],
+        "missing-check",
+        "",
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let direct_out = raw_missing
+        .produce_multi(vec![
+            PartitionProduceBatch {
+                topic: "fifo-coalesce".to_string(),
+                partition: 0,
+                compression: KafkaCompression::None,
+                records: vec![ProduceRecord {
+                    key: Some(Bytes::from_static(b"p0-direct")),
+                    value: Some(Bytes::from_static(b"v")),
+                    headers: vec![],
+                    timestamp_ms: None,
+                }],
+            },
+            PartitionProduceBatch {
+                topic: "fifo-coalesce".to_string(),
+                partition: 4,
+                compression: KafkaCompression::None,
+                records: vec![ProduceRecord {
+                    key: Some(Bytes::from_static(b"p4-direct")),
+                    value: Some(Bytes::from_static(b"v")),
+                    headers: vec![],
+                    timestamp_ms: None,
+                }],
+            },
+        ])
+        .await;
+    assert!(direct_out[0].is_ok());
+    assert!(
+        matches!(
+            &direct_out[1],
+            Err(KafkaClientError::UnexpectedResponse(msg)) if msg.contains("missing partition 4")
+        ),
+        "expected exact UnexpectedResponse naming partition 4, got {:?}",
+        direct_out[1]
+    );
+    raw_missing.close().await;
 
     assert_eq!(producer.buffered_produce_records(), 0);
 
@@ -1576,18 +1732,28 @@ async fn coalesced_producer_preserves_fifo_order_under_overlapping_retry_shuffle
 async fn expired_partition_does_not_expire_fresh_sibling_on_same_broker() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
-    let gate_rx_srv = gate_rx.clone();
-    let hold_p0_once = Arc::new(AtomicBool::new(true));
-    let hold_srv = Arc::clone(&hold_p0_once);
+    let (gate1_tx, gate1_rx) = tokio::sync::watch::channel(false);
+    let (gate2_tx, gate2_rx) = tokio::sync::watch::channel(false);
+    let p0_received = Arc::new(tokio::sync::Notify::new());
+    let coalesced_received = Arc::new(tokio::sync::Notify::new());
+    let seen_frames: Arc<SyncMutex<Vec<Vec<i32>>>> = Arc::new(SyncMutex::new(Vec::new()));
+    let frame_idx = Arc::new(AtomicUsize::new(0));
 
+    let p0_rec_srv = Arc::clone(&p0_received);
+    let coal_rec_srv = Arc::clone(&coalesced_received);
+    let frames_srv = Arc::clone(&seen_frames);
+    let fidx_srv = Arc::clone(&frame_idx);
     let srv = tokio::spawn(async move {
         loop {
             let Ok((sock, _)) = listener.accept().await else {
                 break;
             };
-            let mut rx = gate_rx_srv.clone();
-            let hold = Arc::clone(&hold_srv);
+            let mut rx1 = gate1_rx.clone();
+            let mut rx2 = gate2_rx.clone();
+            let p0_rec = Arc::clone(&p0_rec_srv);
+            let coal_rec = Arc::clone(&coal_rec_srv);
+            let frames = Arc::clone(&frames_srv);
+            let fidx = Arc::clone(&fidx_srv);
             tokio::spawn(async move {
                 let (mut rd, mut wr) = sock.into_split();
                 loop {
@@ -1654,8 +1820,20 @@ async fn expired_partition_does_not_expire_fresh_sibling_on_same_broker() {
                         }
                         ApiKey::Produce => {
                             let req = ProduceRequest::decode(&mut buf, ver).unwrap();
-                            if hold.swap(false, Ordering::SeqCst) {
-                                let _ = rx.wait_for(|v| *v).await;
+                            let mut pids: Vec<i32> = req
+                                .topic_data
+                                .iter()
+                                .flat_map(|t| t.partition_data.iter().map(|p| p.index))
+                                .collect();
+                            pids.sort();
+                            frames.lock().push(pids);
+                            let idx = fidx.fetch_add(1, Ordering::SeqCst);
+                            if idx == 0 {
+                                p0_rec.notify_waiters();
+                                let _ = rx1.wait_for(|v| *v).await;
+                            } else if idx == 1 {
+                                coal_rec.notify_waiters();
+                                let _ = rx2.wait_for(|v| *v).await;
                             }
                             let mut resp = ProduceResponse::default();
                             for rt in &req.topic_data {
@@ -1687,13 +1865,11 @@ async fn expired_partition_does_not_expire_fresh_sibling_on_same_broker() {
     let mut cfg = KafkaConfig {
         address: StringSliceCSV(vec![addr.to_string()]),
         topic: "age-iso".to_string(),
-        write_timeout: GoDuration::from_millis(350),
+        write_timeout: GoDuration::from_millis(450),
         write_timeout_overhead: GoDuration::from_millis(50),
         ..Default::default()
     };
     cfg.dial_timeout = GoDuration::from_secs(2);
-    // max_inflight = 1 so the first held RPC occupies the single slot while old-p1 ages and
-    // fresh-p2 arrives right before the slot opens!
     let client = KafkaWriterClient::new(
         &cfg,
         1,
@@ -1704,7 +1880,12 @@ async fn expired_partition_does_not_expire_fresh_sibling_on_same_broker() {
         },
     )
     .unwrap();
-    // Pre-warm metadata.
+    client.inner().refresh_metadata(&["age-iso"]).await.unwrap();
+
+    // 1. Occupy broker 0's single in-flight slot with p0 and wait deterministically for receipt.
+    let p0_wait = p0_received.notified();
+    tokio::pin!(p0_wait);
+    p0_wait.as_mut().enable();
     let (h_tx, h_rx) = tokio::sync::oneshot::channel();
     client.produce(
         WriterRecord {
@@ -1718,9 +1899,12 @@ async fn expired_partition_does_not_expire_fresh_sibling_on_same_broker() {
             let _ = h_tx.send(res);
         }),
     );
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::timeout(Duration::from_secs(2), p0_wait)
+        .await
+        .expect("broker never received hold-p0");
 
-    // Enqueue old record on partition 1 while slot is occupied.
+    // 2. Enqueue old-p1 while slot is occupied, let it age 240ms (still live with ~210ms left!),
+    //    then enqueue fresh-p2 (~450ms left!) and release p0 so BOTH enter ONE coalesced frame [1, 2].
     let (old_tx, old_rx) = tokio::sync::oneshot::channel();
     client.produce(
         WriterRecord {
@@ -1734,10 +1918,8 @@ async fn expired_partition_does_not_expire_fresh_sibling_on_same_broker() {
             let _ = old_tx.send(res);
         }),
     );
-    // Let old-p1 burn almost its entire 350ms write_timeout (360ms).
-    tokio::time::sleep(Duration::from_millis(360)).await;
+    tokio::time::sleep(Duration::from_millis(240)).await;
 
-    // Enqueue fresh record on partition 2 right before releasing the slot.
     let (fresh_tx, fresh_rx) = tokio::sync::oneshot::channel();
     client.produce(
         WriterRecord {
@@ -1751,9 +1933,36 @@ async fn expired_partition_does_not_expire_fresh_sibling_on_same_broker() {
             let _ = fresh_tx.send(res);
         }),
     );
-    gate_tx.send(true).unwrap();
+    // Let dispatch_loop move fresh-p2 into broker 0's pending sink before releasing p0.
+    tokio::time::sleep(Duration::from_millis(25)).await;
 
-    let _ = tokio::time::timeout(Duration::from_secs(2), h_rx).await;
+    let coal_wait = coalesced_received.notified();
+    tokio::pin!(coal_wait);
+    coal_wait.as_mut().enable();
+    gate1_tx.send(true).unwrap();
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), h_rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        10
+    );
+    tokio::time::timeout(Duration::from_secs(2), coal_wait)
+        .await
+        .expect("broker never received coalesced [old-p1, fresh-p2] frame");
+    assert_eq!(
+        *seen_frames.lock(),
+        vec![vec![0], vec![1, 2]],
+        "old-p1 and fresh-p2 must coalesce into ONE shared ProduceRequest frame (F10/F40)"
+    );
+
+    // 3. Hold the shared [1, 2] response 240ms -> strictly crosses old-p1's 450ms deadline while
+    //    fresh-p2 still has ~180ms remaining, then release!
+    tokio::time::sleep(Duration::from_millis(240)).await;
+    gate2_tx.send(true).unwrap();
+
     let old_res = tokio::time::timeout(Duration::from_secs(2), old_rx)
         .await
         .expect("old-p1 callback timed out")
@@ -1774,4 +1983,206 @@ async fn expired_partition_does_not_expire_fresh_sibling_on_same_broker() {
     assert_eq!(client.buffered_produce_records(), 0);
     client.close();
     srv.abort();
+
+    // F10 + F42/F43: Drive produce_multi_with_deadlines with TWO LIVE distinct deadlines in ONE
+    // shared frame (and also [Some(short), None]); verify the broker received BOTH partitions in
+    // one frame, hold the response until ONLY the shorter deadline elapses, then release ->
+    // shorter-deadline partition times out while the longer/undated sibling succeeds!
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = l2.local_addr().unwrap();
+    let received_shared = Arc::new(tokio::sync::Notify::new());
+    let shared_frames: Arc<SyncMutex<Vec<Vec<i32>>>> = Arc::new(SyncMutex::new(Vec::new()));
+    let (rel2_tx, rel2_rx) = tokio::sync::watch::channel(false);
+    let rec_srv = Arc::clone(&received_shared);
+    let frames_srv = Arc::clone(&shared_frames);
+    let srv2 = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = l2.accept().await else {
+                break;
+            };
+            let rec_c = Arc::clone(&rec_srv);
+            let frames_c = Arc::clone(&frames_srv);
+            let mut rx = rel2_rx.clone();
+            tokio::spawn(async move {
+                let (mut rd, mut wr) = sock.into_split();
+                loop {
+                    let mut len_buf = [0u8; 4];
+                    if rd.read_exact(&mut len_buf).await.is_err() {
+                        break;
+                    }
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    let mut payload = vec![0u8; len];
+                    if rd.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    let mut buf = Bytes::from(payload);
+                    let key_i16 = i16::from_be_bytes([buf[0], buf[1]]);
+                    let ver = i16::from_be_bytes([buf[2], buf[3]]);
+                    let api_key = ApiKey::try_from(key_i16).unwrap();
+                    let req_hdr =
+                        RequestHeader::decode(&mut buf, api_key.request_header_version(ver))
+                            .unwrap();
+                    let mut out = BytesMut::new();
+                    out.put_u32(0);
+                    let resp_hdr_ver = if api_key == ApiKey::ApiVersions {
+                        0
+                    } else {
+                        api_key.response_header_version(ver)
+                    };
+                    let mut resp_hdr = ResponseHeader::default();
+                    resp_hdr.correlation_id = req_hdr.correlation_id;
+                    resp_hdr.encode(&mut out, resp_hdr_ver).unwrap();
+                    match api_key {
+                        ApiKey::ApiVersions => {
+                            let mut r = ApiVersionsResponse::default();
+                            for (k, mn, mx) in [
+                                (ApiKey::ApiVersions as i16, 0, 3),
+                                (ApiKey::Metadata as i16, 0, 12),
+                                (ApiKey::Produce as i16, 3, 9),
+                            ] {
+                                let mut av = ApiVersion::default();
+                                av.api_key = k;
+                                av.min_version = mn;
+                                av.max_version = mx;
+                                r.api_keys.push(av);
+                            }
+                            r.encode(&mut out, ver).unwrap();
+                        }
+                        ApiKey::Metadata => {
+                            let mut b = MetadataResponseBroker::default();
+                            b.node_id = BrokerId(0);
+                            b.host = StrBytes::from_static_str("127.0.0.1");
+                            b.port = addr2.port() as i32;
+                            let mut mt = MetadataResponseTopic::default();
+                            mt.name = Some(TopicName(StrBytes::from_static_str("shared-dl")));
+                            for pid in 0..3 {
+                                let mut mp = MetadataResponsePartition::default();
+                                mp.partition_index = pid;
+                                mp.leader_id = BrokerId(0);
+                                mt.partitions.push(mp);
+                            }
+                            let mut r = MetadataResponse::default();
+                            r.brokers = vec![b];
+                            r.topics = vec![mt];
+                            r.encode(&mut out, ver).unwrap();
+                        }
+                        ApiKey::Produce => {
+                            let req = ProduceRequest::decode(&mut buf, ver).unwrap();
+                            let mut pids: Vec<i32> = req
+                                .topic_data
+                                .iter()
+                                .flat_map(|t| t.partition_data.iter().map(|p| p.index))
+                                .collect();
+                            pids.sort();
+                            frames_c.lock().push(pids);
+                            rec_c.notify_waiters();
+                            let _ = rx.wait_for(|v| *v).await;
+                            let mut resp = ProduceResponse::default();
+                            for rt in &req.topic_data {
+                                let mut tr = TopicProduceResponse::default();
+                                tr.name = rt.name.clone();
+                                for rp in &rt.partition_data {
+                                    let mut pr = PartitionProduceResponse::default();
+                                    pr.index = rp.index;
+                                    pr.error_code = 0;
+                                    pr.base_offset = 50 + rp.index as i64;
+                                    tr.partition_responses.push(pr);
+                                }
+                                resp.responses.push(tr);
+                            }
+                            resp.encode(&mut out, ver).unwrap();
+                        }
+                        _ => break,
+                    }
+                    let body_len = (out.len() - 4) as u32;
+                    out[..4].copy_from_slice(&body_len.to_be_bytes());
+                    if wr.write_all(&out).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let kc2 = KafkaClient::new(
+        vec![addr2.to_string()],
+        "shared-dl",
+        "",
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    kc2.refresh_metadata(&["shared-dl"]).await.unwrap();
+
+    // Test both (Some(120ms), Some(2000ms)) AND (Some(120ms), None) in a single shared wire frame!
+    let now_t = tokio::time::Instant::now();
+    let short_dl = Some(now_t + Duration::from_millis(120));
+    let long_dl = Some(now_t + Duration::from_secs(2));
+    let mut notified = Box::pin(received_shared.clone().notified_owned());
+    notified.as_mut().enable();
+    let prod_fut = kc2.produce_multi_with_deadlines(
+        vec![
+            PartitionProduceBatch {
+                topic: "shared-dl".to_string(),
+                partition: 0,
+                compression: KafkaCompression::None,
+                records: vec![ProduceRecord {
+                    key: Some(Bytes::from_static(b"short-p0")),
+                    value: Some(Bytes::from_static(b"v")),
+                    headers: vec![],
+                    timestamp_ms: None,
+                }],
+            },
+            PartitionProduceBatch {
+                topic: "shared-dl".to_string(),
+                partition: 1,
+                compression: KafkaCompression::None,
+                records: vec![ProduceRecord {
+                    key: Some(Bytes::from_static(b"long-p1")),
+                    value: Some(Bytes::from_static(b"v")),
+                    headers: vec![],
+                    timestamp_ms: None,
+                }],
+            },
+            PartitionProduceBatch {
+                topic: "shared-dl".to_string(),
+                partition: 2,
+                compression: KafkaCompression::None,
+                records: vec![ProduceRecord {
+                    key: Some(Bytes::from_static(b"undated-p2")),
+                    value: Some(Bytes::from_static(b"v")),
+                    headers: vec![],
+                    timestamp_ms: None,
+                }],
+            },
+        ],
+        vec![short_dl, long_dl, None],
+        None,
+        None,
+    );
+    let release_task = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(2), notified)
+            .await
+            .expect("broker never received shared multi-deadline frame");
+        // Wait strictly past short_dl (120ms) while still well before long_dl (2000ms).
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let _ = rel2_tx.send(true);
+    });
+    let out_shared = prod_fut.await;
+    release_task.await.unwrap();
+    assert_eq!(
+        *shared_frames.lock(),
+        vec![vec![0, 1, 2]],
+        "all 3 live partitions must enter ONE shared ProduceRequest frame"
+    );
+    assert!(
+        matches!(out_shared[0], Err(KafkaClientError::RequestTimeout(_))),
+        "short-deadline p0 must time out, got {:?}",
+        out_shared[0]
+    );
+    assert_eq!(out_shared[1].as_ref().unwrap(), &51);
+    assert_eq!(out_shared[2].as_ref().unwrap(), &52);
+
+    kc2.close().await;
+    srv2.abort();
 }

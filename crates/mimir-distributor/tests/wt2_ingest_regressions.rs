@@ -34,8 +34,8 @@ use mimir_proto::cortexpb;
 use mimir_proto::zerocopy::from_write_request_to_rw2;
 use mimir_ring::ring::replication_set_tracker::BoxDynError;
 use mimir_storage::ingest::{
-    KafkaProducer, KafkaProducerClient, ProducerError, RecordSerializer, RecordVersion, Writer,
-    WriterOptions, WriterRecord,
+    deserialize_record_content, parse_record_version, KafkaProducer, KafkaProducerClient,
+    ProducerError, RecordSerializer, RecordVersion, Writer, WriterOptions, WriterRecord,
 };
 use prometheus::{Encoder, Registry, TextEncoder};
 use prost::Message as _;
@@ -647,109 +647,180 @@ async fn negative_zero_admission_matches_go_limit_on_borrowed_and_owned_paths_an
         .compress_vec(&neg_zero_raw)
         .unwrap();
 
-    for use_borrowed in [true, false] {
-        for (limit, expect_ok) in [(exact_go_limit, true), (exact_go_limit - 1, false)] {
-            let prep_cfg = PrepConfig {
-                limits: prepare_default_limits(),
-                configure: Some(Box::new(move |cfg| {
-                    cfg.default_limits.max_inflight_push_requests_bytes = limit;
-                })),
-                ..Default::default()
-            };
-            let mut prepared = prepare_with_partition(prep_cfg, 4, 1, true).remove(0);
-            prepared.distributor.cfg.ingest_storage_send_to_ingesters = false;
-            prepared.distributor.now =
-                Arc::new(|| UNIX_EPOCH + Duration::from_millis(FIXED_NOW_MS as u64));
-            let records = Arc::new(Mutex::new(Vec::new()));
-            let producer =
-                KafkaProducer::new(Arc::new(CapturingBroker(Arc::clone(&records))), 0, None);
-            let kafka_cfg = mimir_config::KafkaConfig {
-                address: mimir_config::StringSliceCSV(vec!["127.0.0.1:9".into()]),
-                topic: "ingest".into(),
-                ..Default::default()
-            };
-            let writer = Writer::new(kafka_cfg, None, WriterOptions::default())
-                .unwrap()
-                .with_producer(producer);
-            let kafka = KafkaPartitionWriter::new(Arc::new(writer));
-            prepared.distributor.partition_writer = Some(if use_borrowed {
-                Arc::new(kafka)
-            } else {
-                Arc::new(OwnedOnlyWriter(kafka))
-            });
-            assert_eq!(
-                prepared.distributor.can_use_borrowed_kafka_fast_path(),
-                use_borrowed
-            );
-
-            let handler = HttpPushHandler {
-                distributor: Arc::new(prepared.distributor.clone()),
-                metrics: Arc::new(prepared.distributor.push_metrics.clone()),
-                retry: mimir_distributor::push::RetryConfig::default(),
-                max_request_size: 1024 * 1024,
-                allow_skip_label_name_validation: false,
-                allow_skip_label_count_validation: false,
-            };
-            // Send without Content-Length on the admitted borrowed case to also verify chunked
-            // borrowed transfer omits compression_ratio (F31/F32).
-            let mut req_builder = Request::builder()
-                .method("POST")
-                .uri("/api/v1/push")
-                .header("x-scope-orgid", "tenant-nz")
-                .header("content-type", "application/x-protobuf");
-            if !(use_borrowed && expect_ok) {
-                req_builder = req_builder.header("content-length", compressed.len().to_string());
-            }
-            let http_req = req_builder.body(Body::from(compressed.clone())).unwrap();
-            let resp = router(handler).oneshot(http_req).await.unwrap();
-            if expect_ok {
-                assert_eq!(
-                    resp.status(),
-                    StatusCode::OK,
-                    "borrowed={use_borrowed} must admit -0.0 at exact Go byte limit {exact_go_limit}"
-                );
-                assert_eq!(records.lock().unwrap().len(), 1);
-                if use_borrowed {
-                    assert_eq!(
-                        histogram_count_and_sum(
-                            &prepared.registry,
-                            "cortex_distributor_request_body_compression_ratio",
-                            &[("handler", "push")],
-                        ),
-                        None,
-                        "chunked borrowed push without Content-Length must not record compression_ratio"
-                    );
-                    assert_eq!(
-                        histogram_count_and_sum(
-                            &prepared.registry,
-                            "cortex_distributor_uncompressed_request_body_size_bytes",
-                            &[("user", "tenant-nz"), ("handler", "push")],
-                        ),
-                        Some((1, neg_zero_raw.len() as f64))
-                    );
-                }
-            } else {
-                assert_ne!(
-                    resp.status(),
-                    StatusCode::OK,
-                    "borrowed={use_borrowed} must reject at exact Go byte limit - 1"
-                );
-            }
-        }
-    }
+    let explicit_neg_zero_field: Vec<u8> = {
+        let mut v = vec![0x09u8];
+        v.extend_from_slice(&(-0.0f64).to_bits().to_le_bytes());
+        v
+    };
 
     for version in [RecordVersion::V0, RecordVersion::V1, RecordVersion::V2] {
         let ser = RecordSerializer::new(version);
-        let (pos_recs, _) = ser
+        let (expected_pos_recs, _) = ser
             .to_records("ingest", 0, "tenant-nz", &pos_zero_wr, 1024 * 1024)
             .unwrap();
-        let (neg_recs, _) = ser
+        let (expected_neg_recs, _) = ser
             .to_records("ingest", 0, "tenant-nz", &neg_zero_wr, 1024 * 1024)
             .unwrap();
         assert_eq!(
-            neg_recs[0].value, pos_recs[0].value,
+            expected_neg_recs[0].value, expected_pos_recs[0].value,
             "pinned serializer omits value for both +0.0 and -0.0 on {version:?}"
         );
+        let expected_payload = expected_pos_recs[0].value.clone();
+        assert!(
+            !expected_payload
+                .windows(explicit_neg_zero_field.len())
+                .any(|w| w == explicit_neg_zero_field.as_slice()),
+            "Go gogo-proto Sample omits numeric zero on the wire for {version:?}"
+        );
+
+        for use_borrowed in [true, false] {
+            for (limit, expect_ok) in [(exact_go_limit, true), (exact_go_limit - 1, false)] {
+                let prep_cfg = PrepConfig {
+                    limits: prepare_default_limits(),
+                    configure: Some(Box::new(move |cfg| {
+                        cfg.default_limits.max_inflight_push_requests_bytes = limit;
+                    })),
+                    ..Default::default()
+                };
+                let mut prepared = prepare_with_partition(prep_cfg, 4, 1, true).remove(0);
+                prepared.distributor.cfg.ingest_storage_send_to_ingesters = false;
+                prepared.distributor.now =
+                    Arc::new(|| UNIX_EPOCH + Duration::from_millis(FIXED_NOW_MS as u64));
+                let records = Arc::new(Mutex::new(Vec::new()));
+                let producer =
+                    KafkaProducer::new(Arc::new(CapturingBroker(Arc::clone(&records))), 0, None);
+                let kafka_cfg = mimir_config::KafkaConfig {
+                    address: mimir_config::StringSliceCSV(vec!["127.0.0.1:9".into()]),
+                    topic: "ingest".into(),
+                    producer_record_version: version.as_u32() as i64,
+                    ..Default::default()
+                };
+                let writer = Writer::new(kafka_cfg, None, WriterOptions::default())
+                    .unwrap()
+                    .with_producer(producer);
+                let kafka = KafkaPartitionWriter::new(Arc::new(writer));
+                prepared.distributor.partition_writer = Some(if use_borrowed {
+                    Arc::new(kafka)
+                } else {
+                    Arc::new(OwnedOnlyWriter(kafka))
+                });
+                assert_eq!(
+                    prepared.distributor.can_use_borrowed_kafka_fast_path(),
+                    use_borrowed
+                );
+
+                let handler = HttpPushHandler {
+                    distributor: Arc::new(prepared.distributor.clone()),
+                    metrics: Arc::new(prepared.distributor.push_metrics.clone()),
+                    retry: mimir_distributor::push::RetryConfig::default(),
+                    max_request_size: 1024 * 1024,
+                    allow_skip_label_name_validation: false,
+                    allow_skip_label_count_validation: false,
+                };
+                // Send without Content-Length on the admitted borrowed case to also verify chunked
+                // borrowed transfer omits compression_ratio (F31/F32).
+                let mut req_builder = Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/push")
+                    .header("x-scope-orgid", "tenant-nz")
+                    .header("content-type", "application/x-protobuf");
+                if !(use_borrowed && expect_ok) {
+                    req_builder =
+                        req_builder.header("content-length", compressed.len().to_string());
+                }
+                let http_req = req_builder.body(Body::from(compressed.clone())).unwrap();
+                let resp = router(handler).oneshot(http_req).await.unwrap();
+                if expect_ok {
+                    assert_eq!(
+                        resp.status(),
+                        StatusCode::OK,
+                        "version={version:?} borrowed={use_borrowed} must admit -0.0 at exact Go byte limit {exact_go_limit}"
+                    );
+                    let captured_recs = records.lock().unwrap().clone();
+                    assert_eq!(
+                        captured_recs.len(),
+                        1,
+                        "version={version:?} borrowed={use_borrowed} must emit exactly 1 Kafka record"
+                    );
+                    let rec = &captured_recs[0];
+                    // Verify actual emitted Kafka record version header and exact payload bytes
+                    // from BOTH borrowed and owned push paths (F7/F34/F50).
+                    let hdr_ver = parse_record_version(
+                        rec.headers.iter().map(|(k, v)| (k.as_str(), v.as_ref())),
+                    );
+                    assert_eq!(
+                        hdr_ver,
+                        version.as_u32() as i32,
+                        "captured record version header mismatch for borrowed={use_borrowed} {version:?}"
+                    );
+                    assert_eq!(
+                        rec.value, expected_payload,
+                        "captured Kafka record bytes on borrowed={use_borrowed} {version:?} must match Go/pinned wire bytes (numeric zero omitted)"
+                    );
+                    assert!(
+                        !rec.value
+                            .windows(explicit_neg_zero_field.len())
+                            .any(|w| w == explicit_neg_zero_field.as_slice()),
+                        "captured record must not leak explicit -0.0 field bytes on borrowed={use_borrowed} {version:?}"
+                    );
+                    let mut scratch = mimir_proto::zerocopy::WriteRequestScratch::new();
+                    let decoded = deserialize_record_content(&rec.value, hdr_ver, &mut scratch)
+                        .unwrap()
+                        .to_owned_write_request();
+                    assert_eq!(decoded.timeseries.len(), 1);
+                    assert_eq!(decoded.timeseries[0].samples.len(), 1);
+                    assert_eq!(decoded.timeseries[0].samples[0].timestamp_ms, FIXED_NOW_MS);
+                    assert_eq!(decoded.timeseries[0].samples[0].value, 0.0);
+
+                    if use_borrowed {
+                        assert_eq!(
+                            histogram_count_and_sum(
+                                &prepared.registry,
+                                "cortex_distributor_request_body_compression_ratio",
+                                &[("handler", "push")],
+                            ),
+                            None,
+                            "chunked borrowed push without Content-Length must not record compression_ratio"
+                        );
+                        assert_eq!(
+                            histogram_count_and_sum(
+                                &prepared.registry,
+                                "cortex_distributor_uncompressed_request_body_size_bytes",
+                                &[("user", "tenant-nz"), ("handler", "push")],
+                            ),
+                            Some((1, neg_zero_raw.len() as f64))
+                        );
+                        assert_eq!(
+                            counter_value(
+                                &prepared.registry,
+                                "cortex_distributor_received_bytes_total",
+                                &[("user", "tenant-nz")],
+                            ),
+                            Some(neg_zero_raw.len() as f64),
+                            "borrowed push must record HTTP uncompressed body size in received_bytes_total (F33)"
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        resp.status(),
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "version={version:?} borrowed={use_borrowed} must reject at exact Go byte limit - 1 with 500"
+                    );
+                    let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                        .await
+                        .unwrap();
+                    let body_str = String::from_utf8_lossy(&body);
+                    assert!(
+                        body_str.contains("allowed total size in bytes of inflight push requests"),
+                        "expected exact inflight-bytes limit diagnostic, got: {body_str}"
+                    );
+                    assert!(
+                        records.lock().unwrap().is_empty(),
+                        "rejected push must emit 0 Kafka records for borrowed={use_borrowed} {version:?}"
+                    );
+                }
+            }
+        }
     }
 }
 
