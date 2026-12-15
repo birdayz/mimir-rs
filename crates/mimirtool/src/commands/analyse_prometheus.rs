@@ -195,13 +195,17 @@ impl PrometheusApiLike for PrometheusApi {
         end: SystemTime,
         timeout: Duration,
     ) -> Result<Vec<String>> {
-        let url = self.url(&format!("/api/v1/label/{label}/values"))?;
-        let query = format!(
-            "end={}&start={}",
-            format_time_param(end),
-            format_time_param(start)
-        );
-        let body = self.get(&url, &query, timeout)?;
+        let mut url = self.url(&format!("/api/v1/label/{label}/values"))?;
+        let mut params = parse_query_values(&url);
+        set_query_value(&mut params, "start", format_time_param(start));
+        set_query_value(&mut params, "end", format_time_param(end));
+        let encoded = encode_query_values(&params);
+        url.set_query(if encoded.is_empty() {
+            None
+        } else {
+            Some(&encoded)
+        });
+        let body = self.get(url, timeout)?;
         let value: serde_json::Value = serde_json::from_slice(&body)?;
         let data = value
             .get("data")
@@ -215,15 +219,11 @@ impl PrometheusApiLike for PrometheusApi {
 
     fn query(&self, query: &str, time: SystemTime, timeout: Duration) -> Result<Option<Vec<(String, f64)>>> {
         let url = self.url("/api/v1/query")?;
-        let body = self.post_with_get_fallback(
-            &url,
-            &format!(
-                "query={}&time={}",
-                form_encode(query),
-                format_time_param(time)
-            ),
-            timeout,
-        )?;
+        let mut params = parse_query_values(&url);
+        set_query_value(&mut params, "query", query.to_string());
+        set_query_value(&mut params, "time", format_time_param(time));
+        let encoded = encode_query_values(&params);
+        let body = self.post_with_get_fallback(url, &encoded, timeout)?;
         let value: serde_json::Value = serde_json::from_slice(&body)?;
         if value.get("status").and_then(|status| status.as_str()) == Some("error") {
             let error_type = value
@@ -271,8 +271,10 @@ impl PrometheusApiLike for PrometheusApi {
 }
 
 impl PrometheusApi {
-    fn url(&self, path: &str) -> Result<String> {
-        join_path(&self.address, path)
+    fn url(&self, path: &str) -> Result<reqwest::Url> {
+        let mut url = join_path_url(&self.address, path)?;
+        url.set_fragment(None);
+        Ok(url)
     }
 
     fn apply_headers(
@@ -293,11 +295,14 @@ impl PrometheusApi {
         request
     }
 
-    fn get(&self, url: &str, query: &str, timeout: Duration) -> Result<Vec<u8>> {
+    fn get(&self, url: reqwest::Url, timeout: Duration) -> Result<Vec<u8>> {
+        if timeout.is_zero() {
+            return Err(anyhow!("context deadline exceeded"));
+        }
         let client = reqwest::blocking::Client::builder()
             .timeout(timeout)
             .build()?;
-        let response = self.apply_headers(client.get(format!("{url}?{query}"))).send()?;
+        let response = self.apply_headers(client.get(url)).send()?;
         let status = response.status();
         let body = response.bytes()?;
         if !status.is_success() {
@@ -310,20 +315,26 @@ impl PrometheusApi {
     }
 
     /// Matches prometheus/client_golang api/prometheus/v1 DoGetFallback: sends POST with
-    /// application/x-www-form-urlencoded body, falling back to GET on 403/405/501.
+    /// application/x-www-form-urlencoded body, falling back to GET on 403/405/501
+    /// under a single shared deadline.
     fn post_with_get_fallback(
         &self,
-        url: &str,
+        mut url: reqwest::Url,
         encoded_args: &str,
         timeout: Duration,
     ) -> Result<Vec<u8>> {
+        let deadline = std::time::Instant::now() + timeout;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(anyhow!("context deadline exceeded"));
+        }
         let client = reqwest::blocking::Client::builder()
-            .timeout(timeout)
+            .timeout(remaining)
             .build()?;
         let response = self
             .apply_headers(
                 client
-                    .post(url)
+                    .post(url.clone())
                     .header("Content-Type", "application/x-www-form-urlencoded")
                     .body(encoded_args.to_string()),
             )
@@ -335,7 +346,17 @@ impl PrometheusApi {
                 | reqwest::StatusCode::METHOD_NOT_ALLOWED
                 | reqwest::StatusCode::NOT_IMPLEMENTED
         ) {
-            return self.get(url, encoded_args, timeout);
+            drop(response);
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(anyhow!("context deadline exceeded"));
+            }
+            url.set_query(if encoded_args.is_empty() {
+                None
+            } else {
+                Some(encoded_args)
+            });
+            return self.get(url, remaining);
         }
         let body = response.bytes()?;
         if !status.is_success() {
@@ -349,6 +370,10 @@ impl PrometheusApi {
 }
 
 fn join_path(base: &str, path: &str) -> Result<String> {
+    Ok(join_path_url(base, path)?.to_string())
+}
+
+fn join_path_url(base: &str, path: &str) -> Result<reqwest::Url> {
     let mut url = reqwest::Url::parse(base).context("parse address")?;
     let base_path = url.path().trim_end_matches('/');
     let suffix = path.trim_start_matches('/');
@@ -358,7 +383,30 @@ fn join_path(base: &str, path: &str) -> Result<String> {
         format!("{base_path}/{suffix}")
     };
     url.set_path(&joined);
-    Ok(url.to_string())
+    Ok(url)
+}
+
+fn parse_query_values(url: &reqwest::Url) -> BTreeMap<String, Vec<String>> {
+    let mut values: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (k, v) in url.query_pairs() {
+        values.entry(k.into_owned()).or_default().push(v.into_owned());
+    }
+    values
+}
+
+fn set_query_value(values: &mut BTreeMap<String, Vec<String>>, key: &str, value: String) {
+    values.insert(key.to_string(), vec![value]);
+}
+
+fn encode_query_values(values: &BTreeMap<String, Vec<String>>) -> String {
+    let mut parts = Vec::new();
+    for (k, vs) in values {
+        let ek = form_encode(k);
+        for v in vs {
+            parts.push(format!("{ek}={}", form_encode(v)));
+        }
+    }
+    parts.join("&")
 }
 
 fn form_encode(value: &str) -> String {
@@ -816,5 +864,280 @@ mod tests {
     #[test]
     fn analyze_prometheus_preserves_address_path_and_posts_queries() {
         run_analyze_case(false);
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> RecordedRequest {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).unwrap();
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = head.lines();
+        let req_line = lines.next().unwrap_or("");
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let target = parts.next().unwrap_or("").to_string();
+        let mut content_len = 0usize;
+        let mut content_type = None;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let k_lower = k.trim().to_ascii_lowercase();
+                if k_lower == "content-length" {
+                    content_len = v.trim().parse().unwrap_or(0);
+                } else if k_lower == "content-type" {
+                    content_type = Some(v.trim().to_string());
+                }
+            }
+        }
+        while buf.len() < header_end + 4 + content_len {
+            let n = stream.read(&mut tmp).unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = String::from_utf8_lossy(
+            &buf[header_end + 4..header_end + 4 + content_len],
+        )
+        .to_string();
+        RecordedRequest {
+            method,
+            target,
+            content_type,
+            body,
+        }
+    }
+
+    fn write_http_response(stream: &mut std::net::TcpStream, status: &str, body: &str) {
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    }
+
+    #[test]
+    fn analyze_prometheus_merges_base_query_params_and_strips_fragment() {
+        let vector_body = r#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"job":"app"},"value":[1700000000,"2"]}]}}"#;
+        let labels_body = r#"{"status":"success","data":["http_requests_total"]}"#;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut recorded = Vec::new();
+            // 1. POST /prom/sub/api/v1/query -> 405 to force fallback GET
+            // 2. GET  /prom/sub/api/v1/query -> 200
+            // 3. GET  /prom/sub/api/v1/label/__name__/values -> 200
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_http_request(&mut stream);
+                match idx {
+                    0 => write_http_response(&mut stream, "405 Method Not Allowed", "no post"),
+                    1 => write_http_response(&mut stream, "200 OK", vector_body),
+                    2 => write_http_response(&mut stream, "200 OK", labels_body),
+                    _ => unreachable!(),
+                }
+                recorded.push(req);
+            }
+            recorded
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let grafana_file = dir.path().join("metrics-in-grafana.json");
+        let output_file = dir.path().join("prometheus-metrics.json");
+        std::fs::write(&grafana_file, r#"{"metricsUsed":["http_requests_total"]}"#).unwrap();
+
+        let cmd = PrometheusAnalyzeCommand {
+            address: format!("http://{addr}/prom?cluster=eu#frag"),
+            prometheus_http_prefix: "/sub".to_string(),
+            tenant_id: "tenant-1".to_string(),
+            read_timeout: Duration::from_secs(5),
+            grafana_metrics_file: grafana_file.to_string_lossy().to_string(),
+            ruler_metrics_file: dir.path().join("missing.json").to_string_lossy().to_string(),
+            output_file: output_file.to_string_lossy().to_string(),
+            concurrency: 1,
+            ..Default::default()
+        };
+        let result = cmd.run().unwrap();
+        assert_eq!(result.in_use_active_series, 2);
+
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 3);
+
+        // POST keeps base URL query without fragment, and merges base query into form body.
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].target, "/prom/sub/api/v1/query?cluster=eu");
+        assert!(!requests[0].target.contains('#'));
+        assert!(
+            requests[0].body.starts_with(
+                "cluster=eu&query=count+by+%28job%29+%28http_requests_total%7B__ignore_usage__%3D%22%22%7D%29&time="
+            ),
+            "unexpected POST body: {}",
+            requests[0].body
+        );
+
+        // Fallback GET carries the exact merged query parameters once, without fragment.
+        assert_eq!(requests[1].method, "GET");
+        assert!(!requests[1].target.contains('#'));
+        assert_eq!(
+            requests[1].target,
+            format!("/prom/sub/api/v1/query?{}", requests[0].body)
+        );
+        assert_eq!(requests[1].target.matches("cluster=eu").count(), 1);
+
+        // /api/v1/label/__name__/values merges base query params with end & start without fragment.
+        assert_eq!(requests[2].method, "GET");
+        assert!(!requests[2].target.contains('#'));
+        assert!(
+            requests[2]
+                .target
+                .starts_with("/prom/sub/api/v1/label/__name__/values?cluster=eu&end="),
+            "unexpected label values target: {}",
+            requests[2].target
+        );
+        assert!(requests[2].target.contains("&start="));
+        assert_eq!(requests[2].target.matches('?').count(), 1);
+    }
+
+    #[test]
+    fn post_with_get_fallback_retries_on_403_405_501_with_identical_args() {
+        let vector_body = r#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"job":"api"},"value":[1700000000,"5"]}]}}"#;
+        for (code, status_line) in [
+            (403, "403 Forbidden"),
+            (405, "405 Method Not Allowed"),
+            (501, "501 Not Implemented"),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                let mut recorded = Vec::new();
+                for idx in 0..2 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let req = read_http_request(&mut stream);
+                    if idx == 0 {
+                        write_http_response(&mut stream, status_line, "fallback");
+                    } else {
+                        write_http_response(&mut stream, "200 OK", vector_body);
+                    }
+                    recorded.push(req);
+                }
+                recorded
+            });
+
+            let api = PrometheusApi {
+                address: format!("http://{addr}/prom?cluster=eu#frag"),
+                username: String::new(),
+                tenant_id: "tenant-1".to_string(),
+                password: String::new(),
+                auth_token: String::new(),
+            };
+            let result = api
+                .query("up", UNIX_EPOCH + Duration::from_secs(1_700_000_000), Duration::from_secs(5))
+                .unwrap_or_else(|err| panic!("expected fallback GET to succeed for HTTP {code}: {err}"));
+            assert_eq!(result, Some(vec![("api".to_string(), 5.0)]));
+
+            let requests = handle.join().unwrap();
+            assert_eq!(requests.len(), 2, "HTTP {code} should perform POST then GET");
+            assert_eq!(requests[0].method, "POST");
+            assert_eq!(requests[0].target, "/prom/api/v1/query?cluster=eu");
+            assert_eq!(requests[0].body, "cluster=eu&query=up&time=1700000000");
+            assert_eq!(requests[1].method, "GET");
+            assert_eq!(
+                requests[1].target,
+                format!("/prom/api/v1/query?{}", requests[0].body)
+            );
+        }
+    }
+
+    #[test]
+    fn post_with_get_fallback_does_not_retry_on_500() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        listener.set_nonblocking(false).unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let req = read_http_request(&mut stream);
+            write_http_response(&mut stream, "500 Internal Server Error", "boom");
+            req
+        });
+
+        let api = PrometheusApi {
+            address: format!("http://{addr}/prom"),
+            username: String::new(),
+            tenant_id: "tenant-1".to_string(),
+            password: String::new(),
+            auth_token: String::new(),
+        };
+        let err = api
+            .query("up", UNIX_EPOCH + Duration::from_secs(1_700_000_000), Duration::from_secs(5))
+            .expect_err("HTTP 500 must not fall back to GET");
+        assert!(err.to_string().contains("500"), "{err}");
+        let req = handle.join().unwrap();
+        assert_eq!(req.method, "POST");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn post_with_get_fallback_enforces_single_shared_deadline() {
+        // Zero timeout fails immediately before issuing any request.
+        let api_zero = PrometheusApi {
+            address: "http://127.0.0.1:1/prom".to_string(),
+            username: String::new(),
+            tenant_id: String::new(),
+            password: String::new(),
+            auth_token: String::new(),
+        };
+        let err = api_zero
+            .query("up", UNIX_EPOCH, Duration::ZERO)
+            .expect_err("zero timeout must fail immediately");
+        assert!(err.to_string().contains("context deadline exceeded"), "{err}");
+
+        // Shared deadline across POST (180ms -> 405) + fallback GET (250ms -> 200):
+        // each step alone fits within 300ms, but combined 430ms > 300ms must time out.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _req = read_http_request(&mut stream);
+                if idx == 0 {
+                    std::thread::sleep(Duration::from_millis(180));
+                    write_http_response(&mut stream, "405 Method Not Allowed", "use get");
+                } else {
+                    std::thread::sleep(Duration::from_millis(250));
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#,
+                    );
+                }
+            }
+        });
+
+        let api = PrometheusApi {
+            address: format!("http://{addr}/prom"),
+            username: String::new(),
+            tenant_id: "tenant-1".to_string(),
+            password: String::new(),
+            auth_token: String::new(),
+        };
+        let started = std::time::Instant::now();
+        let err = api
+            .query("up", UNIX_EPOCH, Duration::from_millis(300))
+            .expect_err("combined POST + GET exceeding shared read_timeout must fail");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(550),
+            "fallback GET should share POST deadline, elapsed={elapsed:?}, err={err}"
+        );
+        let _ = handle.join();
     }
 }

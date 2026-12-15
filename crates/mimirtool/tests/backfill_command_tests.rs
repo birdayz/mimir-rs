@@ -198,3 +198,62 @@ fn backfill_validation_error_with_conflict_text_is_a_failure() {
         .expect_err("422 on block start must fail the command");
     assert!(err.to_string().contains("blocks failed to upload 1 block(s)"), "{err}");
 }
+
+#[test]
+fn backfill_cli_logs_original_path_argument() {
+    let block_id = Ulid::from_parts(4000, 0);
+    let temp = tempfile::tempdir().unwrap();
+    let block_dir = temp.path().join(block_id.to_string());
+    write_block(&block_dir, block_id);
+    let block_dir_arg = block_dir.display().to_string();
+
+    // start, files(index), files(chunks/000001), finish, check
+    let server = TestServer::start(5);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mimirtool"))
+        .args([
+            "backfill",
+            "--address",
+            &server.url,
+            "--id",
+            "test",
+            "--sleep-time",
+            "1ms",
+            &block_dir_arg,
+        ])
+        .output()
+        .expect("run mimirtool backfill");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "mimirtool backfill failed (status={:?}): {stderr}",
+        output.status
+    );
+
+    let expected_prefix = format!("path={block_dir_arg} block={block_id}");
+    let start_line = stderr
+        .lines()
+        .find(|line| line.contains(r#"msg="making request to start block upload""#))
+        .unwrap_or_else(|| panic!("missing start upload log in stderr: {stderr}"));
+    assert!(
+        start_line.contains(&expected_prefix),
+        "expected {expected_prefix:?} in start upload log: {start_line}"
+    );
+
+    let file_line = stderr
+        .lines()
+        .find(|line| line.contains(r#"msg="uploading block file""#))
+        .unwrap_or_else(|| panic!("missing upload file log in stderr: {stderr}"));
+    assert!(
+        file_line.contains(&expected_prefix),
+        "expected {expected_prefix:?} in upload file log: {file_line}"
+    );
+
+    let done_line = stderr
+        .lines()
+        .find(|line| line.contains(r#"msg="block uploaded successfully""#))
+        .unwrap_or_else(|| panic!("missing upload complete log in stderr: {stderr}"));
+    assert!(
+        done_line.contains(&expected_prefix),
+        "expected {expected_prefix:?} in upload complete log: {done_line}"
+    );
+}

@@ -189,7 +189,50 @@ const PROCESS_METRICS: &[(&str, &str, prometheus::proto::MetricType)] = &[
         "Start time of the process since unix epoch in seconds.",
         prometheus::proto::MetricType::GAUGE,
     ),
+    (
+        "process_network_receive_bytes_total",
+        "Number of bytes received by the process over the network.",
+        prometheus::proto::MetricType::COUNTER,
+    ),
+    (
+        "process_network_transmit_bytes_total",
+        "Number of bytes sent by the process over the network.",
+        prometheus::proto::MetricType::COUNTER,
+    ),
 ];
+
+/// Parses /proc/self/net/netstat matching github.com/prometheus/procfs parseProcNetstat
+/// and client_golang process_collector_procfsenabled.go (IpExt InOctets / OutOctets).
+fn parse_proc_netstat_ipext_octets(content: &str) -> Option<(f64, f64)> {
+    let mut lines = content.lines();
+    let mut in_octets = 0.0f64;
+    let mut out_octets = 0.0f64;
+    let mut parsed_any = false;
+    while let Some(header_line) = lines.next() {
+        let value_line = lines.next()?;
+        let name_parts: Vec<&str> = header_line.split(' ').collect();
+        let value_parts: Vec<&str> = value_line.split(' ').collect();
+        if name_parts.len() != value_parts.len() || name_parts.is_empty() {
+            return None;
+        }
+        let protocol = name_parts[0].trim_end_matches(':');
+        if value_parts[0].trim_end_matches(':') != protocol {
+            return None;
+        }
+        for i in 1..name_parts.len() {
+            let value = value_parts[i].parse::<f64>().ok()?;
+            if protocol == "IpExt" {
+                match name_parts[i] {
+                    "InOctets" => in_octets = value,
+                    "OutOctets" => out_octets = value,
+                    _ => {}
+                }
+            }
+        }
+        parsed_any = true;
+    }
+    parsed_any.then_some((in_octets, out_octets))
+}
 
 impl DefaultProcessCollector {
     fn new() -> Self {
@@ -275,6 +318,13 @@ impl DefaultProcessCollector {
             }
             if let Some(v) = parse_limit("Max address space") {
                 values.insert("process_virtual_memory_max_bytes", v);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(netstat) = std::fs::read_to_string("/proc/self/net/netstat") {
+            if let Some((in_octets, out_octets)) = parse_proc_netstat_ipext_octets(&netstat) {
+                values.insert("process_network_receive_bytes_total", in_octets);
+                values.insert("process_network_transmit_bytes_total", out_octets);
             }
         }
         values
@@ -426,6 +476,218 @@ mod tests {
             names.iter().any(|name| name == "process_start_time_seconds"),
             "missing process_start_time_seconds in default gather: {names:?}"
         );
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct DecodedMetricFamily {
+        name: String,
+        help: String,
+        metric_type: u64,
+        metric_count: usize,
+    }
+
+    fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+        let mut out = 0u64;
+        let mut shift = 0u32;
+        while *pos < buf.len() && shift < 64 {
+            let b = buf[*pos];
+            *pos += 1;
+            out |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return Some(out);
+            }
+            shift += 7;
+        }
+        None
+    }
+
+    fn skip_wire_field(buf: &[u8], pos: &mut usize, wire_type: u64) -> Option<()> {
+        match wire_type {
+            0 => {
+                read_varint(buf, pos)?;
+            }
+            1 => {
+                *pos = pos.checked_add(8)?;
+                if *pos > buf.len() {
+                    return None;
+                }
+            }
+            2 => {
+                let len = read_varint(buf, pos)? as usize;
+                *pos = pos.checked_add(len)?;
+                if *pos > buf.len() {
+                    return None;
+                }
+            }
+            5 => {
+                *pos = pos.checked_add(4)?;
+                if *pos > buf.len() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn decode_delimited_metric_families(bytes: &[u8]) -> Vec<DecodedMetricFamily> {
+        let mut pos = 0usize;
+        let mut families = Vec::new();
+        while pos < bytes.len() {
+            let msg_len = read_varint(bytes, &mut pos).expect("valid delimited frame varint") as usize;
+            let msg = &bytes[pos..pos + msg_len];
+            pos += msg_len;
+
+            let mut mpos = 0usize;
+            let mut name = String::new();
+            let mut help = String::new();
+            let mut metric_type = u64::MAX;
+            let mut metric_count = 0usize;
+            while mpos < msg.len() {
+                let tag = read_varint(msg, &mut mpos).expect("valid field tag");
+                let field_num = tag >> 3;
+                let wire_type = tag & 0x7;
+                match (field_num, wire_type) {
+                    (1, 2) => {
+                        let len = read_varint(msg, &mut mpos).unwrap() as usize;
+                        name = String::from_utf8(msg[mpos..mpos + len].to_vec()).unwrap();
+                        mpos += len;
+                    }
+                    (2, 2) => {
+                        let len = read_varint(msg, &mut mpos).unwrap() as usize;
+                        help = String::from_utf8(msg[mpos..mpos + len].to_vec()).unwrap();
+                        mpos += len;
+                    }
+                    (3, 0) => {
+                        metric_type = read_varint(msg, &mut mpos).unwrap();
+                    }
+                    (4, 2) => {
+                        let len = read_varint(msg, &mut mpos).unwrap() as usize;
+                        mpos += len;
+                        metric_count += 1;
+                    }
+                    _ => skip_wire_field(msg, &mut mpos, wire_type).expect("valid wire field"),
+                }
+            }
+            families.push(DecodedMetricFamily {
+                name,
+                help,
+                metric_type,
+                metric_count,
+            });
+        }
+        families
+    }
+
+    #[test]
+    fn parse_proc_netstat_extracts_ipext_octets() {
+        let sample = "TcpExt: SyncookiesSent SyncookiesRecv
+TcpExt: 0 12
+IpExt: InNoRoutes InOctets OutOctets ReasmOverlaps
+IpExt: 0 123456 654321 0
+";
+        assert_eq!(
+            parse_proc_netstat_ipext_octets(sample),
+            Some((123_456.0, 654_321.0))
+        );
+
+        let missing_ipext = "TcpExt: SyncookiesSent
+TcpExt: 0
+";
+        assert_eq!(parse_proc_netstat_ipext_octets(missing_ipext), Some((0.0, 0.0)));
+
+        let malformed = "IpExt: InOctets OutOctets
+IpExt: 123
+";
+        assert_eq!(parse_proc_netstat_ipext_octets(malformed), None);
+    }
+
+    #[test]
+    fn initial_put_decodes_delimited_protobuf_process_families() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            // 1 initial PUT from start(), 1 final POST from stop()
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let read = stream.read(&mut buffer).unwrap();
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&request[..end]).to_lowercase();
+                        let length: usize = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .map(|value| value.trim().parse().unwrap())
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            stream
+                                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nConnection: close\r\n\r\n")
+                                .unwrap();
+                            captured.push((head, request[end + 4..end + 4 + length].to_vec()));
+                            break;
+                        }
+                    }
+                }
+            }
+            captured
+        });
+
+        let ctx = Context::new(vec!["version".to_string()])
+            .with_flag("push-gateway.endpoint", &format!("http://{address}"))
+            .with_flag("push-gateway.job", "ci")
+            .with_flag("push-gateway.interval", "60s");
+        start(&ctx).unwrap();
+        stop(&ctx);
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        let (put_head, put_body) = &requests[0];
+        assert!(put_head.starts_with("put /metrics/job/ci http/1.1"), "{put_head}");
+        assert!(
+            put_head.contains("content-type: application/vnd.google.protobuf; proto=io.prometheus.client.metricfamily; encoding=delimited"),
+            "{put_head}"
+        );
+        assert!(!put_body.is_empty(), "initial PUT body must not be empty");
+
+        let families = decode_delimited_metric_families(put_body);
+        let by_name: std::collections::HashMap<&str, &DecodedMetricFamily> =
+            families.iter().map(|f| (f.name.as_str(), f)).collect();
+
+        // Prometheus MetricType enum: COUNTER = 0, GAUGE = 1
+        const COUNTER: u64 = 0;
+        const GAUGE: u64 = 1;
+
+        let start_time = by_name
+            .get("process_start_time_seconds")
+            .unwrap_or_else(|| panic!("missing process_start_time_seconds: {families:?}"));
+        assert_eq!(start_time.metric_type, GAUGE);
+        assert_eq!(start_time.metric_count, 1);
+
+        #[cfg(target_os = "linux")]
+        {
+            for (name, expected_type) in [
+                ("process_cpu_seconds_total", COUNTER),
+                ("process_open_fds", GAUGE),
+                ("process_max_fds", GAUGE),
+                ("process_virtual_memory_bytes", GAUGE),
+                ("process_virtual_memory_max_bytes", GAUGE),
+                ("process_resident_memory_bytes", GAUGE),
+                ("process_start_time_seconds", GAUGE),
+                ("process_network_receive_bytes_total", COUNTER),
+                ("process_network_transmit_bytes_total", COUNTER),
+            ] {
+                let mf = by_name
+                    .get(name)
+                    .unwrap_or_else(|| panic!("missing {name} in decoded PUT body: {families:?}"));
+                assert_eq!(mf.metric_type, expected_type, "wrong type for {name}");
+                assert_eq!(mf.metric_count, 1, "expected 1 sample for {name}");
+                assert!(!mf.help.is_empty(), "missing help for {name}");
+            }
+        }
     }
 
     #[test]

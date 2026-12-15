@@ -871,3 +871,53 @@ fn TestListGlobalMarkers() {
         assert_eq!(m, expected);
     });
 }
+
+#[test]
+fn blocks_split_cli_logs_fractional_millisecond_times() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket_dir = dir.path().join("bucket");
+    let output_dir = dir.path().join("out");
+    let block_id = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+    let block_dir = bucket_dir.join(block_id.to_string());
+    std::fs::create_dir_all(&block_dir).unwrap();
+    let meta = serde_json::json!({
+        "ulid": block_id.to_string(),
+        "minTime": 1_797_333_720_123_i64,
+        "maxTime": 1_797_334_260_456_i64,
+        "stats": {},
+        "compaction": { "level": 1 },
+        "version": 1
+    });
+    std::fs::write(block_dir.join("meta.json"), meta.to_string()).unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mimirtool"))
+        .args([
+            "blocks",
+            "split",
+            "--backend=filesystem",
+            &format!("--filesystem.dir={}", bucket_dir.display()),
+            &format!("--output.dir={}", output_dir.display()),
+            "--dry-run",
+        ])
+        .output()
+        .expect("run mimirtool blocks split");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "mimirtool blocks split failed (status={:?}): {stderr}",
+        output.status
+    );
+    let time_line = stderr
+        .lines()
+        .find(|line| line.contains("block_min_time="))
+        .unwrap_or_else(|| panic!("missing block_min_time/block_max_time log line in stderr: {stderr}"));
+    assert!(time_line.contains(&format!("block={block_id}")), "{time_line}");
+    assert!(
+        time_line.contains("block_min_time=2026-12-15T11:22:00.123Z"),
+        "{time_line}"
+    );
+    assert!(
+        time_line.contains("block_max_time=2026-12-15T11:31:00.456Z"),
+        "{time_line}"
+    );
+}

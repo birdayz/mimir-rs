@@ -377,6 +377,13 @@ fn truncate_millis(value: i64, duration: Duration) -> i64 {
 }
 
 pub fn run(ctx: &Context, _env: &EnvVarNames) -> Result<()> {
+    run_with_sink(ctx, None)
+}
+
+fn run_with_sink(
+    ctx: &Context,
+    sink: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
+) -> Result<()> {
     let cfg = SplitConfig {
         blocks: ctx
             .flags("blocks")
@@ -401,7 +408,7 @@ pub fn run(ctx: &Context, _env: &EnvVarNames) -> Result<()> {
     };
     cfg.validate()?;
     let bucket = standard_bucket(ctx)?;
-    let base_logger = PrefixedLogger::new(ctx, Vec::new());
+    let base_logger = PrefixedLogger::new(ctx, Vec::new()).with_sink(sink.clone());
     block_on(async move {
         let bucket = if cfg.bucket_prefix.is_empty() {
             bucket
@@ -410,7 +417,8 @@ pub fn run(ctx: &Context, _env: &EnvVarNames) -> Result<()> {
         };
         let block_ids = target_blocks(&bucket, &cfg).await?;
         for block_id in block_ids {
-            let logger = PrefixedLogger::new(ctx, vec![("block", block_id.to_string())]);
+            let logger =
+                PrefixedLogger::new(ctx, vec![("block", block_id.to_string())]).with_sink(sink.clone());
             let _ = &base_logger;
             let meta = match download_meta(&bucket, block_id).await {
                 Ok(meta) => meta,
@@ -480,6 +488,8 @@ pub fn run(ctx: &Context, _env: &EnvVarNames) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn split_block_time_formatting_preserves_milliseconds() {
         assert_eq!(
@@ -489,6 +499,48 @@ mod tests {
         assert_eq!(
             super::super::bucket_config::format_rfc3339_nano_ms(1_797_334_260_000),
             "2026-12-15T11:31:00Z"
+        );
+    }
+
+    #[test]
+    fn split_command_logs_fractional_millisecond_min_and_max_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket_dir = dir.path().join("bucket");
+        let output_dir = dir.path().join("out");
+        let block_id = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+        let block_dir = bucket_dir.join(block_id.to_string());
+        std::fs::create_dir_all(&block_dir).unwrap();
+        let meta = serde_json::json!({
+            "ulid": block_id.to_string(),
+            "minTime": 1_797_333_720_123_i64,
+            "maxTime": 1_797_334_260_456_i64,
+            "stats": {},
+            "compaction": { "level": 1 },
+            "version": 1
+        });
+        std::fs::write(block_dir.join("meta.json"), meta.to_string()).unwrap();
+
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ctx = Context::new(vec!["blocks".to_string(), "split".to_string()])
+            .with_flag("backend", "filesystem")
+            .with_flag("filesystem.dir", bucket_dir.to_str().unwrap())
+            .with_flag("output.dir", output_dir.to_str().unwrap())
+            .with_flag("dry-run", "true");
+        run_with_sink(&ctx, Some(std::sync::Arc::clone(&sink))).unwrap();
+
+        let logs = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+        let time_line = logs
+            .lines()
+            .find(|line| line.contains("block_min_time="))
+            .unwrap_or_else(|| panic!("missing block_min_time/block_max_time log line: {logs}"));
+        assert!(time_line.contains(&format!("block={block_id}")), "{time_line}");
+        assert!(
+            time_line.contains("block_min_time=2026-12-15T11:22:00.123Z"),
+            "{time_line}"
+        );
+        assert!(
+            time_line.contains("block_max_time=2026-12-15T11:31:00.456Z"),
+            "{time_line}"
         );
     }
 }
