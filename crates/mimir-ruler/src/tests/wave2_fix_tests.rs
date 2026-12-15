@@ -207,6 +207,71 @@ fn json_decoder_matches_go_model_sample_and_histogram_validation() {
             "expected decode error for case {name:?}"
         );
     }
+
+    // 6. F18: Raw JSON timestamp tokens must match Go model.Time.UnmarshalJSON:
+    //    - Exponent forms like 1e3 / 1E3 / 1.5e2 are rejected across scalar, vector, and histogram.
+    //    - Near-boundary fractions like 1700000000.999999999999999 truncate to ms without f64 rounding.
+    let invalid_ts_cases: &[(&str, &[u8])] = &[
+        (
+            "scalar exponent 1e3",
+            br#"{"status":"success","data":{"resultType":"scalar","result":[1e3,"5"]}}"#,
+        ),
+        (
+            "scalar exponent 1E3",
+            br#"{"status":"success","data":{"resultType":"scalar","result":[1E3,"5"]}}"#,
+        ),
+        (
+            "scalar fractional exponent 1.5e2",
+            br#"{"status":"success","data":{"resultType":"scalar","result":[1.5e2,"5"]}}"#,
+        ),
+        (
+            "vector exponent 1e3",
+            br#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"v"},"value":[1e3,"5"]}]}}"#,
+        ),
+        (
+            "vector fractional exponent 1.5e2",
+            br#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"v"},"value":[1.5e2,"5"]}]}}"#,
+        ),
+        (
+            "histogram exponent 1e3",
+            br#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"h"},"histogram":[1e3,{"count":"1","sum":"1"}]}]}}"#,
+        ),
+        (
+            "histogram fractional exponent 1.5e2",
+            br#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"h"},"histogram":[1.5e2,{"count":"1","sum":"1"}]}]}}"#,
+        ),
+    ];
+    for (name, body) in invalid_ts_cases {
+        assert!(
+            JsonDecoder.decode(body).is_err(),
+            "expected Go model.Time.UnmarshalJSON error for {name:?}"
+        );
+    }
+
+    let boundary_scalar =
+        br#"{"status":"success","data":{"resultType":"scalar","result":[1700000000.999999999999999,"1"]}}"#;
+    assert_eq!(
+        JsonDecoder.decode(boundary_scalar).unwrap()[0].timestamp_ms,
+        1_700_000_000_999
+    );
+    let neg_boundary_scalar =
+        br#"{"status":"success","data":{"resultType":"scalar","result":[-0.999999999999999,"1"]}}"#;
+    assert_eq!(
+        JsonDecoder.decode(neg_boundary_scalar).unwrap()[0].timestamp_ms,
+        -999
+    );
+    let boundary_vector =
+        br#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"v"},"value":[1700000000.999999999999999,"2"]}]}}"#;
+    assert_eq!(
+        JsonDecoder.decode(boundary_vector).unwrap()[0].timestamp_ms,
+        1_700_000_000_999
+    );
+    let boundary_hist =
+        br#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"h"},"histogram":[1700000000.999999999999999,{"count":"1","sum":"2"}]}]}}"#;
+    assert_eq!(
+        JsonDecoder.decode(boundary_hist).unwrap()[0].timestamp_ms,
+        1_700_000_000_999
+    );
 }
 
 #[tokio::test]
@@ -452,6 +517,7 @@ rules:
     struct BoundedBlockingNotifier {
         entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
         release_rx: Mutex<std::sync::mpsc::Receiver<()>>,
+        received_release: Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[async_trait]
@@ -462,10 +528,19 @@ rules:
                 if let Some(tx) = self.entered_tx.lock().take() {
                     let _ = tx.send(());
                 }
-                let _ = self
+                match self
                     .release_rx
                     .lock()
-                    .recv_timeout(Duration::from_secs(5));
+                    .recv_timeout(Duration::from_secs(5))
+                {
+                    Ok(()) => {
+                        self.received_release
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Err(err) => {
+                        return Err(format!("ensure_tenant timed out before release: {err}"));
+                    }
+                }
             }
             Ok(())
         }
@@ -495,9 +570,11 @@ rules:
 
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let received_release = Arc::new(std::sync::atomic::AtomicBool::new(false));
         ruler.set_notifier(Some(Arc::new(BoundedBlockingNotifier {
             entered_tx: Mutex::new(Some(entered_tx)),
             release_rx: Mutex::new(release_rx),
+            received_release: Arc::clone(&received_release),
         })));
 
         let r_sync = Arc::clone(&ruler);
@@ -547,6 +624,11 @@ rules:
             None
         };
 
+        // Prove ensure_tenant was STILL blocked after both probes completed (F19): if the offload
+        // had been removed, the executor could only resume here after ensure_tenant timed out.
+        let still_blocked_after_probes = !sync_task.is_finished()
+            && !received_release.load(std::sync::atomic::Ordering::SeqCst);
+
         // Unconditionally release and join BEFORE asserting!
         let _ = release_tx.send(());
         let sync_res = tokio::time::timeout(Duration::from_secs(5), sync_task)
@@ -555,6 +637,14 @@ rules:
             .unwrap();
 
         assert!(entered_res.is_ok(), "{mode} sync never entered ensure_tenant");
+        assert!(
+            still_blocked_after_probes,
+            "{mode} ensure_tenant was not still blocked while independent probes ran (F19)"
+        );
+        assert!(
+            received_release.load(std::sync::atomic::Ordering::SeqCst),
+            "{mode} ensure_tenant timed out instead of receiving explicit test release (F19)"
+        );
         assert!(
             independent_task_ok,
             "{mode} Ruler::sync_rules blocked the current-thread Tokio executor"
@@ -565,6 +655,11 @@ rules:
             "{mode} get_rules for unrelated tenant stalled on global write lock"
         );
         assert!(sync_res.is_ok(), "{mode} sync failed: {sync_res:?}");
+        assert_eq!(
+            manager.get_rules("tenant-slow").len(),
+            1,
+            "{mode} sync failed to publish tenant-slow after release"
+        );
     }
 
     // 2. Notifier setup failure must prevent installing manager, set last_reload_successful=0,
@@ -731,7 +826,24 @@ rules:
         .await
         .unwrap();
 
-    let fams = reg.gather();
+    let static_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let fams = loop {
+        let fams = reg.gather();
+        let discovered = find_metric(
+            &fams,
+            "cortex_prometheus_notifications_alertmanagers_discovered",
+            &[("user", "tenant-static")],
+        )
+        .map(|m| m.get_gauge().get_value());
+        if discovered == Some(2.0) {
+            break fams;
+        }
+        assert!(
+            tokio::time::Instant::now() < static_deadline,
+            "coalescing discovery sender never delivered initial static targets; got {discovered:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     let names: std::collections::HashSet<String> =
         fams.iter().map(|mf| mf.get_name().to_string()).collect();
     for expected in [
@@ -930,7 +1042,24 @@ rules:
         .await
         .unwrap();
 
-    let fams = reg.gather();
+    let replace_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let fams = loop {
+        let fams = reg.gather();
+        let discovered = find_metric(
+            &fams,
+            "cortex_prometheus_notifications_alertmanagers_discovered",
+            &[("user", "tenant-static")],
+        )
+        .map(|m| m.get_gauge().get_value());
+        if discovered == Some(1.0) {
+            break fams;
+        }
+        assert!(
+            tokio::time::Instant::now() < replace_deadline,
+            "coalescing discovery sender never delivered replaced static target; got {discovered:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     assert!(
         find_metric(
             &fams,
@@ -1114,6 +1243,11 @@ fn alertmanager_url_parse_errors_redact_credentials_at_source() {
         format!("http://{sentinel_user}:{sentinel_pass}@am.local:badport"),
         format!("http://{sentinel_user}:{sentinel_pass}+extra@am.local:badport"),
         format!("{sentinel_user}:{sentinel_pass}@am.local:9093"),
+        format!("{sentinel_user}:{sentinel_pass}+suffix@am.local:9093"),
+        format!("//{sentinel_user}:{sentinel_pass}@am.local:badport"),
+        format!("http://{sentinel_user}:{sentinel_pass}/slash@am.local:badport"),
+        format!("{sentinel_user}:{sentinel_pass}+http://am.local:9093"),
+        format!("{sentinel_pass}+http://am.local:9093"),
         format!("badprefix+http://{sentinel_user}:{sentinel_pass}@am.local:9093"),
         format!("http://{sentinel_user}:{sentinel_pass}@"),
     ];
@@ -1125,6 +1259,28 @@ fn alertmanager_url_parse_errors_redact_credentials_at_source() {
             "parse error leaked credentials for {raw:?}: {err}"
         );
     }
+
+    // Also verify malformed proxy_url with credentials never leaks them.
+    let bad_proxy = format!("http://{sentinel_user}:{sentinel_pass}@proxy.local:badport");
+    let proxy_notifier = AlertmanagerNotifier::new(
+        NotifierOptions::default(),
+        "http://mimir.example.com".to_string(),
+        Arc::new(move |_| {
+            let mut cfg = AlertmanagerClientConfig {
+                alertmanager_url: "http://127.0.0.1:9093".to_string(),
+                ..Default::default()
+            };
+            cfg.notifier.proxy_url = bad_proxy.clone();
+            cfg
+        }),
+        None,
+    )
+    .unwrap();
+    let proxy_err = proxy_notifier.ensure_tenant("tenant-proxy-cred").unwrap_err();
+    assert!(
+        !proxy_err.contains(sentinel_pass) && !proxy_err.contains(sentinel_user),
+        "proxy_url error leaked credentials: {proxy_err}"
+    );
 
     // Also verify the error surfaced through AlertmanagerNotifier::ensure_tenant omits credentials.
     let bad = format!("http://{sentinel_user}:{sentinel_pass}@am.local:badport");
@@ -1196,7 +1352,10 @@ async fn manager_sync_races_never_republish_removed_tenant_cancel_replacement_or
             self.inner.ensure_tenant(user)
         }
         fn ensure_tenant_versioned(&self, user: &str) -> Result<Option<u64>, String> {
-            let res = self.inner.ensure_tenant_versioned(user);
+            self.inner.ensure_tenant_versioned(user)
+        }
+        fn ensure_tenant_for_seq(&self, user: &str, seq: u64) -> Result<Option<u64>, String> {
+            let res = self.inner.ensure_tenant_for_seq(user, seq);
             let should_pause = {
                 let mut target = self.pause_user.lock();
                 if target.as_deref() == Some(user) {
@@ -1221,6 +1380,9 @@ async fn manager_sync_races_never_republish_removed_tenant_cancel_replacement_or
         }
         fn remove_tenant_if_version(&self, user: &str, expected_version: u64) {
             self.inner.remove_tenant_if_version(user, expected_version);
+        }
+        fn remove_tenant_for_seq(&self, user: &str, seq: u64) {
+            self.inner.remove_tenant_for_seq(user, seq);
         }
     }
 
@@ -1326,6 +1488,167 @@ async fn manager_sync_races_never_republish_removed_tenant_cancel_replacement_or
     manager.sync_partial_rule_groups(&groups_v2);
     assert_eq!(manager.get_rules("tenant-overlap")[0].rules[0].query(), "vector(20)");
 
+    // Case 4 (F5-A): Full reconciliation excluding a pending initial load paused in ensure_tenant
+    // must fence that load so it never publishes the excluded tenant.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    manager.set_notifier(Some(Arc::new(PauseOnceAfterPrepare {
+        inner: Arc::clone(&real_notifier),
+        pause_user: Mutex::new(Some("tenant-pending-rm".to_string())),
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+    })));
+    let mgr_a = Arc::clone(&manager);
+    let groups_pending = make_group("tenant-pending-rm", "vector(1)");
+    let h_pending =
+        tokio::task::spawn_blocking(move || mgr_a.sync_partial_rule_groups(&groups_pending));
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Authoritative full sync excludes tenant-pending-rm while it is not yet installed.
+    manager.sync_full_rule_groups(&make_group("tenant-keep", "vector(1)"));
+    let _ = release_tx.send(());
+    h_pending.await.unwrap();
+    assert!(
+        manager.get_rules("tenant-pending-rm").is_empty(),
+        "full sync missed pending initial load and allowed it to publish (F5)"
+    );
+    assert!(!real_notifier.has_tenant("tenant-pending-rm"));
+    assert!(!manager.manager_metrics.has_user_registry("tenant-pending-rm"));
+
+    // Case 5 (F5-B): Older full sync stalled on tenant-a must NOT delete tenant-b installed by a newer sync.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    manager.set_notifier(Some(Arc::new(PauseOnceAfterPrepare {
+        inner: Arc::clone(&real_notifier),
+        pause_user: Mutex::new(Some("tenant-a-full".to_string())),
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+    })));
+    let mgr_a = Arc::clone(&manager);
+    let groups_old_full = make_group("tenant-a-full", "vector(1)");
+    let h_old_full =
+        tokio::task::spawn_blocking(move || mgr_a.sync_full_rule_groups(&groups_old_full));
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let mut newer_full = make_group("tenant-a-full", "vector(1)");
+    newer_full.extend(make_group("tenant-b-new", "vector(2)"));
+    manager.sync_full_rule_groups(&newer_full);
+    let _ = release_tx.send(());
+    h_old_full.await.unwrap();
+    assert_eq!(
+        manager.get_rules("tenant-b-new").len(),
+        1,
+        "older full sync deleted tenant-b installed by a newer sync (F5)"
+    );
+
+    // Case 6 (F9): Two overlapping loads of the SAME updated revision B over healthy A
+    // must still publish B (never skip because disk already contains B from the first sync).
+    manager.set_notifier(Some(Arc::new(SharedNotifier(Arc::clone(&real_notifier)))));
+    manager.sync_partial_rule_groups(&make_group("tenant-same-rev", "vector(100)"));
+    assert_eq!(
+        manager.get_rules("tenant-same-rev")[0].rules[0].query(),
+        "vector(100)"
+    );
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    manager.set_notifier(Some(Arc::new(PauseOnceAfterPrepare {
+        inner: Arc::clone(&real_notifier),
+        pause_user: Mutex::new(Some("tenant-same-rev".to_string())),
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+    })));
+    let mgr_a = Arc::clone(&manager);
+    let groups_b = make_group("tenant-same-rev", "vector(200)");
+    let groups_b_clone = groups_b.clone();
+    let h_b1 = tokio::task::spawn_blocking(move || mgr_a.sync_partial_rule_groups(&groups_b_clone));
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Second load also wants B (already on disk from h_b1, while installed manager still runs A).
+    manager.sync_partial_rule_groups(&groups_b);
+    let _ = release_tx.send(());
+    h_b1.await.unwrap();
+    assert_eq!(
+        manager.get_rules("tenant-same-rev")[0].rules[0].query(),
+        "vector(200)",
+        "two overlapping reloads of revision B left old rule A running (F9)"
+    );
+
+    // Case 7 (F10): A stale failing sync must NOT mark a newer successful replacement failed
+    // or recreate a removed tenant's last_reload_successful metric.
+    struct FailOnceAfterPause {
+        inner: Arc<AlertmanagerNotifier>,
+        fail_user: Mutex<Option<String>>,
+        entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+    #[async_trait]
+    impl AlertNotifier for FailOnceAfterPause {
+        async fn send(&self, _user: &str, _expr: &str, _alerts: &[Alert]) {}
+        fn ensure_tenant_for_seq(&self, user: &str, seq: u64) -> Result<Option<u64>, String> {
+            let should_fail = {
+                let mut target = self.fail_user.lock();
+                if target.as_deref() == Some(user) {
+                    *target = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_fail {
+                if let Some(tx) = self.entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                return Err("stale notifier setup failure".to_string());
+            }
+            self.inner.ensure_tenant_for_seq(user, seq)
+        }
+        fn remove_tenant_for_seq(&self, user: &str, seq: u64) {
+            self.inner.remove_tenant_for_seq(user, seq);
+        }
+    }
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    manager.set_notifier(Some(Arc::new(FailOnceAfterPause {
+        inner: Arc::clone(&real_notifier),
+        fail_user: Mutex::new(Some("tenant-stale-fail".to_string())),
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+    })));
+    let mgr_a = Arc::clone(&manager);
+    let groups_fail = make_group("tenant-stale-fail", "vector(1)");
+    let h_fail = tokio::task::spawn_blocking(move || mgr_a.sync_partial_rule_groups(&groups_fail));
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Newer sync succeeds while older failing sync is still paused.
+    manager.sync_partial_rule_groups(&make_group("tenant-stale-fail", "vector(2)"));
+    let _ = release_tx.send(());
+    h_fail.await.unwrap();
+    let fams = reg.gather();
+    assert_eq!(
+        find_metric(
+            &fams,
+            "cortex_ruler_config_last_reload_successful",
+            &[("user", "tenant-stale-fail")]
+        )
+        .unwrap()
+        .get_gauge()
+        .get_value(),
+        1.0,
+        "stale failed sync overwrote replacement's last_reload_successful=1 (F10)"
+    );
+    assert!(manager.user_managers.read()["tenant-stale-fail"].last_reload_successful);
+
+    // Case 8 (F11): An out-of-order seq-fenced removal arriving AFTER a replacement ensure with
+    // identical config must NOT tear down the replacement notifier.
+    let _ = real_notifier.ensure_tenant_for_seq("tenant-seq-race", 10).unwrap();
+    let _ = real_notifier.ensure_tenant_for_seq("tenant-seq-race", 12).unwrap();
+    // Stale removal from seq 11 arrives late after replacement seq 12 reused the same config.
+    real_notifier.remove_tenant_for_seq("tenant-seq-race", 11);
+    assert!(
+        real_notifier.has_tenant("tenant-seq-race"),
+        "stale seq removal tore down replacement notifier that reused identical config (F11)"
+    );
+
     real_notifier.shutdown(Duration::from_secs(2)).await;
 }
 
@@ -1334,8 +1657,12 @@ async fn notifier_discovery_delayed_receiver_and_superseded_dns_never_restore_re
     let reg = prometheus::Registry::new();
     let urls = Arc::new(Mutex::new(HashMap::from([
         (
+            "tenant-coalesce".to_string(),
+            "http://127.0.0.1:9093".to_string(),
+        ),
+        (
             "tenant-delay".to_string(),
-            "http://127.0.0.1:9093,http://127.0.0.1:9094".to_string(),
+            "http://127.0.0.1:9093".to_string(),
         ),
         (
             "tenant-stale-dns".to_string(),
@@ -1344,8 +1671,10 @@ async fn notifier_discovery_delayed_receiver_and_superseded_dns_never_restore_re
     ])));
     let (dns_entered_tx, dns_entered_rx) = std::sync::mpsc::channel();
     let (dns_release_tx, dns_release_rx) = std::sync::mpsc::channel();
+    let (dns_exited_tx, dns_exited_rx) = std::sync::mpsc::channel();
     let dns_entered_tx = Arc::new(Mutex::new(Some(dns_entered_tx)));
     let dns_release_rx = Arc::new(Mutex::new(Some(dns_release_rx)));
+    let dns_exited_tx = Arc::new(Mutex::new(Some(dns_exited_tx)));
 
     let notifier = Arc::new(
         AlertmanagerNotifier::new(
@@ -1364,6 +1693,7 @@ async fn notifier_discovery_delayed_receiver_and_superseded_dns_never_restore_re
             Some(&reg),
         )
         .unwrap()
+        .with_discovery_intervals(Duration::from_millis(60), Duration::from_millis(120))
         .with_dns_resolver(Arc::new(move |_qtype, _host| {
             if let Some(tx) = dns_entered_tx.lock().take() {
                 let _ = tx.send(());
@@ -1371,100 +1701,160 @@ async fn notifier_discovery_delayed_receiver_and_superseded_dns_never_restore_re
             if let Some(rx) = dns_release_rx.lock().take() {
                 let _ = rx.recv_timeout(Duration::from_secs(5));
             }
+            if let Some(tx) = dns_exited_tx.lock().take() {
+                let _ = tx.send(());
+            }
             Ok(vec!["127.0.0.1:19093".to_string(), "127.0.0.1:19094".to_string()])
         })),
     );
 
-    // 1. Delayed discovery receiver (F15): when receiver is backpressured, sd_updates_delayed_total
-    // increments and alertmanagers_discovered is not updated until receiver unblocks and retries.
-    notifier.set_discovery_receiver_blocked(true);
+    // 1. Burst coalescing (F13): two back-to-back config applications before the sender tick
+    // coalesce into ONE dispatched update (sd_updates_total == 1.0), delivering the latest set.
+    notifier.ensure_tenant("tenant-coalesce").unwrap();
+    urls.lock().insert(
+        "tenant-coalesce".to_string(),
+        "http://127.0.0.1:9093,http://127.0.0.1:9094".to_string(),
+    );
+    notifier.ensure_tenant("tenant-coalesce").unwrap();
+    let coalesce_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let fams = reg.gather();
+        let discovered = find_metric(
+            &fams,
+            "cortex_prometheus_notifications_alertmanagers_discovered",
+            &[("user", "tenant-coalesce")],
+        )
+        .map(|m| m.get_gauge().get_value());
+        if discovered == Some(2.0) {
+            assert_eq!(
+                find_metric(
+                    &fams,
+                    "cortex_prometheus_sd_updates_total",
+                    &[("name", "notify"), ("user", "tenant-coalesce")]
+                )
+                .unwrap()
+                .get_counter()
+                .get_value(),
+                1.0,
+                "two rapid config replacements must coalesce into one discovery dispatch (F13)"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < coalesce_deadline,
+            "coalesced targets never delivered; got {discovered:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 2. Real consumer backpressure + automatic retry (F13 + F22): hold the real consumer task
+    // busy processing batch #1, publish a config change, observe sd_updates_delayed_total >= 1,
+    // then unblock the consumer and assert automatic delivery WITHOUT calling any retry helper!
+    let (busy_tx, busy_rx) = tokio::sync::oneshot::channel::<()>();
+    let (unblock_tx, unblock_rx) = tokio::sync::oneshot::channel::<()>();
+    let busy_tx = Arc::new(Mutex::new(Some(busy_tx)));
+    let unblock_rx = Arc::new(Mutex::new(Some(unblock_rx)));
+    notifier.set_discovery_consumer_hook(Some(Arc::new(move |user: &str| {
+        let busy_tx = Arc::clone(&busy_tx);
+        let unblock_rx = Arc::clone(&unblock_rx);
+        let is_target = user == "tenant-delay";
+        Box::pin(async move {
+            if is_target {
+                let maybe_rx = unblock_rx.lock().take();
+                if let Some(tx) = busy_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = maybe_rx {
+                    let _ = rx.await;
+                }
+            }
+        })
+    })));
+
     notifier.ensure_tenant("tenant-delay").unwrap();
-    let fams = reg.gather();
-    assert_eq!(
-        find_metric(
-            &fams,
-            "cortex_prometheus_sd_received_updates_total",
-            &[("name", "notify"), ("user", "tenant-delay")]
-        )
-        .unwrap()
-        .get_counter()
-        .get_value(),
-        4.0
+    tokio::time::timeout(Duration::from_secs(5), busy_rx)
+        .await
+        .expect("real discovery consumer must receive batch #1 and become busy")
+        .unwrap();
+
+    // Publish batch #2 while the real consumer is genuinely busy processing batch #1.
+    urls.lock().insert(
+        "tenant-delay".to_string(),
+        "http://127.0.0.1:9093,http://127.0.0.1:9094".to_string(),
     );
-    assert_eq!(
-        find_metric(
-            &fams,
-            "cortex_prometheus_sd_updates_total",
-            &[("name", "notify"), ("user", "tenant-delay")]
-        )
-        .unwrap()
-        .get_counter()
-        .get_value(),
-        1.0
-    );
-    assert_eq!(
-        find_metric(
+    notifier.ensure_tenant("tenant-delay").unwrap();
+
+    let delay_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let delayed_before_release = loop {
+        let fams = reg.gather();
+        let delayed = find_metric(
             &fams,
             "cortex_prometheus_sd_updates_delayed_total",
-            &[("name", "notify"), ("user", "tenant-delay")]
+            &[("name", "notify"), ("user", "tenant-delay")],
         )
-        .unwrap()
-        .get_counter()
-        .get_value(),
-        1.0
-    );
-    assert!(
-        find_metric(
+        .map(|m| m.get_counter().get_value())
+        .unwrap_or(0.0);
+        if delayed >= 1.0 {
+            let discovered = find_metric(
+                &fams,
+                "cortex_prometheus_notifications_alertmanagers_discovered",
+                &[("user", "tenant-delay")],
+            )
+            .map(|m| m.get_gauge().get_value());
+            assert_ne!(
+                discovered,
+                Some(2.0),
+                "batch #2 cannot be applied while real consumer is still blocked on batch #1"
+            );
+            break delayed;
+        }
+        assert!(
+            tokio::time::Instant::now() < delay_deadline,
+            "production sender never detected busy discovery consumer (F13/F22)"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    // Unblock the real consumer with ZERO manual retry helpers: sender must retry automatically!
+    let _ = unblock_tx.send(());
+    let recover_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let fams = reg.gather();
+        let discovered = find_metric(
             &fams,
             "cortex_prometheus_notifications_alertmanagers_discovered",
-            &[("user", "tenant-delay")]
+            &[("user", "tenant-delay")],
         )
-        .is_none()
-    );
+        .map(|m| m.get_gauge().get_value());
+        if discovered == Some(2.0) {
+            let updates = find_metric(
+                &fams,
+                "cortex_prometheus_sd_updates_total",
+                &[("name", "notify"), ("user", "tenant-delay")],
+            )
+            .unwrap()
+            .get_counter()
+            .get_value();
+            assert!(
+                updates >= delayed_before_release + 2.0,
+                "expected automatic retry to advance sd_updates_total past delayed attempts: updates={updates}, delayed={delayed_before_release}"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < recover_deadline,
+            "discovery sender never automatically retried after consumer unblocked (F22)"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
-    notifier.set_discovery_receiver_blocked(false);
-    notifier.retry_pending_discovery_dispatch("tenant-delay");
-    let fams = reg.gather();
-    assert_eq!(
-        find_metric(
-            &fams,
-            "cortex_prometheus_sd_updates_total",
-            &[("name", "notify"), ("user", "tenant-delay")]
-        )
-        .unwrap()
-        .get_counter()
-        .get_value(),
-        2.0
-    );
-    assert_eq!(
-        find_metric(
-            &fams,
-            "cortex_prometheus_sd_updates_delayed_total",
-            &[("name", "notify"), ("user", "tenant-delay")]
-        )
-        .unwrap()
-        .get_counter()
-        .get_value(),
-        1.0
-    );
-    assert_eq!(
-        find_metric(
-            &fams,
-            "cortex_prometheus_notifications_alertmanagers_discovered",
-            &[("user", "tenant-delay")]
-        )
-        .unwrap()
-        .get_gauge()
-        .get_value(),
-        2.0
-    );
-
-    // 2. Superseded DNS completion after tenant removal must NOT republish discovery metrics (F14).
+    // 3. Superseded DNS completion after tenant removal must NOT republish discovery metrics (F14).
     notifier.ensure_tenant("tenant-stale-dns").unwrap();
     dns_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     notifier.remove_tenant("tenant-stale-dns");
     let _ = dns_release_tx.send(());
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    dns_exited_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    tokio::task::yield_now().await;
     let fams = reg.gather();
     assert!(
         find_metric(
@@ -1486,6 +1876,154 @@ async fn notifier_discovery_delayed_receiver_and_superseded_dns_never_restore_re
     );
 
     notifier.shutdown(Duration::from_secs(2)).await;
+
+    // 4. F15 + F17: Overlapping DNS refresh never restores withdrawn targets, and a send that
+    // snapshotted a target pruned by DNS refresh retries current discovery instead of recreating
+    // the pruned target's loop/metrics or delivering to it.
+    let hits_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let spawn_counter_sink = |hits: Arc<std::sync::atomic::AtomicUsize>| async move {
+        let app = axum::Router::new().route(
+            "/api/v2/alerts",
+            axum::routing::post({
+                let hits = Arc::clone(&hits);
+                move || {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        axum::http::StatusCode::OK
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr.to_string(), srv)
+    };
+    let (addr_a, srv_a) = spawn_counter_sink(Arc::clone(&hits_a)).await;
+    let (addr_b, srv_b) = spawn_counter_sink(Arc::clone(&hits_b)).await;
+    let url_a_full = format!("http://{addr_a}/api/v2/alerts");
+
+    let reg_dns = prometheus::Registry::new();
+    let dns_set = Arc::new(Mutex::new(vec![addr_a.clone(), addr_b.clone()]));
+    let dns_notifier = Arc::new(
+        AlertmanagerNotifier::new(
+            NotifierOptions {
+                refresh_interval: Duration::from_millis(30),
+                ..Default::default()
+            },
+            "http://mimir.example.com".to_string(),
+            Arc::new(|_| AlertmanagerClientConfig {
+                alertmanager_url: "dnssrv+http://_http._tcp.prune.local".to_string(),
+                ..Default::default()
+            }),
+            Some(&reg_dns),
+        )
+        .unwrap()
+        .with_discovery_intervals(Duration::from_millis(20), Duration::from_millis(40))
+        .with_dns_resolver(Arc::new({
+            let dns_set = Arc::clone(&dns_set);
+            move |_qtype, _host| Ok(dns_set.lock().clone())
+        })),
+    );
+    dns_notifier.ensure_tenant("tenant-prune").unwrap();
+    let init_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while find_metric(
+        &reg_dns.gather(),
+        "cortex_prometheus_notifications_alertmanagers_discovered",
+        &[("user", "tenant-prune")],
+    )
+    .map(|m| m.get_gauge().get_value())
+        != Some(2.0)
+    {
+        assert!(tokio::time::Instant::now() < init_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Pause a send right after urls() snapshots [addr_a, addr_b], shrink DNS to [addr_b] and wait
+    // until addr_a is pruned from discovery, then resume the send: addr_a must NEVER receive alerts
+    // or have its metrics/loop recreated!
+    let (snap_tx, snap_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let snap_tx = Arc::new(Mutex::new(Some(snap_tx)));
+    let resume_rx = Arc::new(Mutex::new(Some(resume_rx)));
+    dns_notifier.set_after_urls_snapshot_hook(Some(Arc::new(move || {
+        if let Some(tx) = snap_tx.lock().take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = resume_rx.lock().take() {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+    })));
+    let send_notifier = Arc::clone(&dns_notifier);
+    let send_task = tokio::spawn(async move {
+        send_notifier
+            .send_notifier_alerts(
+                "tenant-prune",
+                vec![NotifierAlert {
+                    labels: std::collections::BTreeMap::from([(
+                        "alertname".to_string(),
+                        "PruneRace".to_string(),
+                    )]),
+                    annotations: std::collections::BTreeMap::new(),
+                    starts_at_ms: 1_700_000_000_000,
+                    ends_at_ms: 0,
+                    generator_url: "http://mimir.example.com".to_string(),
+                }],
+            )
+            .await;
+    });
+    tokio::task::spawn_blocking(move || snap_rx.recv_timeout(Duration::from_secs(5)).unwrap())
+        .await
+        .unwrap();
+
+    // Shrink DNS membership to [addr_b] only and wait until discovery prunes addr_a.
+    *dns_set.lock() = vec![addr_b.clone()];
+    let prune_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while find_metric(
+        &reg_dns.gather(),
+        "cortex_prometheus_notifications_alertmanagers_discovered",
+        &[("user", "tenant-prune")],
+    )
+    .map(|m| m.get_gauge().get_value())
+        != Some(1.0)
+    {
+        assert!(tokio::time::Instant::now() < prune_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let _ = resume_tx.send(());
+    send_task.await.unwrap();
+
+    let deliver_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while hits_b.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deliver_deadline,
+            "send never retried to surviving target addr_b (F17)"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        hits_a.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "send recreated pruned DNS target addr_a and delivered to it (F17)"
+    );
+    assert!(
+        find_metric(
+            &reg_dns.gather(),
+            "cortex_prometheus_notifications_queue_length",
+            &[("user", "tenant-prune"), ("alertmanager", &url_a_full)]
+        )
+        .is_none(),
+        "send resurrected retired queue_length series for pruned DNS target addr_a (F17)"
+    );
+
+    dns_notifier.shutdown(Duration::from_secs(2)).await;
+    srv_a.abort();
+    srv_b.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1534,11 +2072,10 @@ rules:
         );
     }
 
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
     struct SlowShutdownNotifier {
         entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
         release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        received_release: Arc<std::sync::atomic::AtomicBool>,
     }
     #[async_trait]
     impl AlertNotifier for SlowShutdownNotifier {
@@ -1549,68 +2086,161 @@ rules:
                     let _ = tx.send(());
                 }
                 if let Some(rx) = self.release_rx.lock().take() {
-                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                    if rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                        self.received_release
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    } else {
+                        return Err("shutdown test notifier timed out before release".to_string());
+                    }
                 }
             }
             Ok(())
         }
     }
+
+    // Subcase A (F23): When an in-flight blocking sync finishes WITHIN the shutdown budget,
+    // shutdown must wait for it rather than returning immediately.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let received_release_a = Arc::new(std::sync::atomic::AtomicBool::new(false));
     ruler.set_notifier(Some(Arc::new(SlowShutdownNotifier {
         entered_tx: Mutex::new(Some(entered_tx)),
         release_rx: Mutex::new(Some(release_rx)),
+        received_release: Arc::clone(&received_release_a),
     })));
-
-    let r_sync = Arc::clone(&ruler);
-    let sync_task = tokio::spawn(async move {
-        let _ = r_sync.sync_rules(&[], RuleSyncReason::Periodic, true).await;
+    let r_sync_a = Arc::clone(&ruler);
+    let sync_task_a = tokio::spawn(async move {
+        let _ = r_sync_a.sync_rules(&[], RuleSyncReason::Periodic, true).await;
     });
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-
-    // Abort the outer sync task (simulating run_loop abort on service stop) and call shutdown!
-    sync_task.abort();
-    let shutdown_task = {
+    sync_task_a.abort();
+    let shutdown_a = {
         let r = Arc::clone(&ruler);
         tokio::spawn(async move {
-            r.shutdown(Duration::from_millis(150)).await;
+            r.shutdown(Duration::from_secs(3)).await;
         })
     };
-    shutdown_task.await.unwrap();
-
-    // Now release the still-running spawn_blocking closure after shutdown has returned:
-    // it must NOT install tenant-a or map/install tenant-b!
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !shutdown_a.is_finished(),
+        "shutdown returned without waiting for in-flight blocking sync inside budget (F23)"
+    );
     let _ = release_tx.send(());
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(5), shutdown_a)
+        .await
+        .expect("shutdown should finish promptly once blocking sync exits")
+        .unwrap();
+    assert!(
+        received_release_a.load(std::sync::atomic::Ordering::SeqCst),
+        "subcase A mock timed out instead of receiving release"
+    );
+    assert!(
+        ruler.wait_for_blocking_syncs(Duration::from_millis(100)).await,
+        "blocking sync was still running after within-budget shutdown returned"
+    );
+    assert!(manager.get_rules("tenant-a").is_empty());
+    assert!(manager.get_rules("tenant-b").is_empty());
+
+    // Subcase B (F21 + F7 + F23): When an in-flight blocking sync outlasts the shutdown budget,
+    // shutdown still returns within its deadline (F7), and once the detached sync finishes
+    // (proven via bounded wait_for_blocking_syncs ack, NOT a fixed sleep!), it must NOT install
+    // tenant-a or tenant-b and must clean up deferred disk files on exit.
+    let dir2 = tempfile::tempdir().unwrap();
+    let cfg2 = Config {
+        rule_path: dir2.path().join("mapped").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let manager2 = Arc::new(DefaultMultiTenantManager::new(
+        cfg2.clone(),
+        limits.clone(),
+        Arc::new(CapturingQueryable::default()),
+        None,
+        Arc::new(NoopRuleQueryStats),
+        None,
+    ));
+    let ruler2 = Arc::new(Ruler::new(
+        cfg2,
+        Arc::clone(&manager2),
+        Arc::clone(&store),
+        limits,
+    ));
+    ruler2.start();
+
+    let (entered_tx2, entered_rx2) = std::sync::mpsc::channel();
+    let (release_tx2, release_rx2) = std::sync::mpsc::channel();
+    let received_release_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    ruler2.set_notifier(Some(Arc::new(SlowShutdownNotifier {
+        entered_tx: Mutex::new(Some(entered_tx2)),
+        release_rx: Mutex::new(Some(release_rx2)),
+        received_release: Arc::clone(&received_release_b),
+    })));
+    let r_sync_b = Arc::clone(&ruler2);
+    let sync_task_b = tokio::spawn(async move {
+        let _ = r_sync_b.sync_rules(&[], RuleSyncReason::Periodic, true).await;
+    });
+    entered_rx2.recv_timeout(Duration::from_secs(5)).unwrap();
+    sync_task_b.abort();
+
+    let shutdown_start = std::time::Instant::now();
+    ruler2.shutdown(Duration::from_millis(120)).await;
+    assert!(
+        shutdown_start.elapsed() < Duration::from_secs(2),
+        "shutdown exceeded its budget while a blocking sync was held (F7)"
+    );
+
+    let _ = release_tx2.send(());
+    assert!(
+        ruler2.wait_for_blocking_syncs(Duration::from_secs(5)).await,
+        "detached blocking sync never acknowledged exit after release (F23)"
+    );
+    assert!(
+        received_release_b.load(std::sync::atomic::Ordering::SeqCst),
+        "subcase B mock timed out instead of receiving release"
+    );
 
     assert!(
-        manager.get_rules("tenant-a").is_empty(),
+        manager2.get_rules("tenant-a").is_empty(),
         "blocking sync reinstalled tenant-a after shutdown (F21)"
     );
     assert!(
-        manager.get_rules("tenant-b").is_empty(),
+        manager2.get_rules("tenant-b").is_empty(),
         "blocking sync continued and installed tenant-b after shutdown (F21)"
     );
     assert!(
-        !dir.path().join("mapped").join("tenant-b").exists(),
+        !dir2.path().join("mapped").join("tenant-a").exists(),
+        "deferred disk cleanup did not remove tenant-a after detached sync exited (F7)"
+    );
+    assert!(
+        !dir2.path().join("mapped").join("tenant-b").exists(),
         "blocking sync wrote files for tenant-b after shutdown (F21)"
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn draining_or_cancelled_worker_retires_url_metrics_on_exit_and_never_resurrects_series() {
-    // Spawn a slow Alertmanager sink that blocks one POST until released.
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
+    // Use oneshot gates (no missed-wakeup window, F25/F26) for two sequential batches
+    // (max_batch_size = 1) and advance virtual time across the old 30s cleanup deadline (F24).
+    let (b1_entered_tx, b1_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (b1_release_tx, b1_release_rx) = tokio::sync::oneshot::channel::<()>();
+    let (b2_entered_tx, b2_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (b2_release_tx, b2_release_rx) = tokio::sync::oneshot::channel::<()>();
+    let gates = Arc::new(Mutex::new(std::collections::VecDeque::from([
+        (b1_entered_tx, b1_release_rx),
+        (b2_entered_tx, b2_release_rx),
+    ])));
+
     let app = axum::Router::new().route(
         "/api/v2/alerts",
         axum::routing::post({
-            let entered = Arc::clone(&entered);
-            let release = Arc::clone(&release);
+            let gates = Arc::clone(&gates);
             move |_body: axum::body::Bytes| {
-                let entered = Arc::clone(&entered);
-                let release = Arc::clone(&release);
+                let gates = Arc::clone(&gates);
                 async move {
-                    entered.notify_waiters();
-                    release.notified().await;
+                    let next_gate = gates.lock().pop_front();
+                    if let Some((entered_tx, release_rx)) = next_gate {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.await;
+                    }
                     axum::http::StatusCode::OK
                 }
             }
@@ -1628,7 +2258,11 @@ async fn draining_or_cancelled_worker_retires_url_metrics_on_exit_and_never_resu
     let current_url = Arc::new(Mutex::new(url1.clone()));
     let notifier = Arc::new(
         AlertmanagerNotifier::new(
-            NotifierOptions::default(),
+            NotifierOptions {
+                max_batch_size: 1,
+                timeout: Duration::from_secs(120),
+                ..Default::default()
+            },
             "http://mimir.example.com".to_string(),
             Arc::new({
                 let current_url = Arc::clone(&current_url);
@@ -1639,56 +2273,113 @@ async fn draining_or_cancelled_worker_retires_url_metrics_on_exit_and_never_resu
             }),
             Some(&reg),
         )
-        .unwrap(),
+        .unwrap()
+        .with_discovery_intervals(Duration::from_millis(20), Duration::from_millis(40)),
     );
 
-    let entered_wait = entered.notified();
+    let make_alert = |name: &str| NotifierAlert {
+        labels: std::collections::BTreeMap::from([("alertname".to_string(), name.to_string())]),
+        annotations: std::collections::BTreeMap::new(),
+        starts_at_ms: 1_700_000_000_000,
+        ends_at_ms: 0,
+        generator_url: "http://mimir.example.com".to_string(),
+    };
+    // Enqueue 2 alerts with max_batch_size=1 so Batch #1 is mid-POST while Batch #2 stays queued.
     notifier
         .send_notifier_alerts(
             "tenant-drain",
-            vec![NotifierAlert {
-                labels: std::collections::BTreeMap::from([(
-                    "alertname".to_string(),
-                    "SlowDrain".to_string(),
-                )]),
-                annotations: std::collections::BTreeMap::new(),
-                starts_at_ms: 1_700_000_000_000,
-                ends_at_ms: 0,
-                generator_url: "http://mimir.example.com".to_string(),
-            }],
+            vec![make_alert("SlowDrain1"), make_alert("SlowDrain2")],
         )
         .await;
-    tokio::time::timeout(Duration::from_secs(5), entered_wait)
+    tokio::time::timeout(Duration::from_secs(5), b1_entered_rx)
         .await
-        .expect("worker must start blocked POST");
+        .expect("worker must start blocked Batch #1 POST")
+        .unwrap();
 
-    // Replace URL with a different target while the first worker is mid-flight draining.
+    // Replace URL with a different target while the draining worker still has Batch #1 in-flight
+    // AND Batch #2 queued.
     *current_url.lock() = "http://127.0.0.1:19999".to_string();
     notifier.ensure_tenant("tenant-drain").unwrap();
 
-    // Release the slow HTTP response so the draining worker finishes and exits.
-    release.notify_waiters();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let fams = reg.gather();
-        let sent_gone = find_metric(
-            &fams,
-            "cortex_prometheus_notifications_sent_total",
-            &[("user", "tenant-drain"), ("alertmanager", &url1_full)],
-        )
-        .is_none();
-        let qlen_gone = find_metric(
-            &fams,
+    // Advance virtual time well past the former 30s cleanup polling deadline while the worker
+    // is STILL live with Batch #2 outstanding (F24).
+    tokio::time::advance(Duration::from_secs(35)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    // Series for url1 MUST still be live while the draining worker has metric writes left,
+    // and replacement url2 must already be active.
+    let fams_mid = reg.gather();
+    assert_eq!(notifier.active_send_loops(), 1);
+    assert_eq!(
+        find_metric(
+            &fams_mid,
             "cortex_prometheus_notifications_queue_length",
             &[("user", "tenant-drain"), ("alertmanager", &url1_full)],
         )
-        .is_none();
-        if sent_gone && qlen_gone && notifier.active_send_loops() == 0 {
+        .expect("draining worker's queue_length was deleted prematurely across 35s deadline (F24)")
+        .get_gauge()
+        .get_value(),
+        1.0
+    );
+    assert!(
+        find_metric(
+            &fams_mid,
+            "cortex_prometheus_notifications_queue_length",
+            &[("user", "tenant-drain"), ("alertmanager", "http://127.0.0.1:19999/api/v2/alerts")],
+        )
+        .is_some(),
+        "replacement URL metrics must be published after discovery tick"
+    );
+
+    // Release Batch #1 -> worker writes sent_total=1 and enters Batch #2 POST.
+    let _ = b1_release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), b2_entered_rx)
+        .await
+        .expect("draining worker must send queued Batch #2")
+        .unwrap();
+    let fams_b2 = reg.gather();
+    assert_eq!(
+        find_metric(
+            &fams_b2,
+            "cortex_prometheus_notifications_sent_total",
+            &[("user", "tenant-drain"), ("alertmanager", &url1_full)],
+        )
+        .expect("url1 sent_total must stay live while Batch #2 is still in flight")
+        .get_counter()
+        .get_value(),
+        1.0
+    );
+
+    // Release Batch #2 -> worker completes its final metric writes and exits, retiring ALL
+    // url1 series atomically in ActiveLoopGuard::drop with zero resurrected series!
+    let _ = b2_release_tx.send(());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let fams = reg.gather();
+        let all_retired = [
+            "cortex_prometheus_notifications_sent_total",
+            "cortex_prometheus_notifications_queue_length",
+            "cortex_prometheus_notifications_errors_total",
+            "cortex_prometheus_notifications_dropped_total",
+            "cortex_prometheus_notifications_latency_seconds",
+        ]
+        .iter()
+        .all(|family| {
+            find_metric(
+                &fams,
+                family,
+                &[("user", "tenant-drain"), ("alertmanager", &url1_full)],
+            )
+            .is_none()
+        });
+        if all_retired && notifier.active_send_loops() == 0 {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "retired URL metrics were not cleaned up on draining worker exit (F17)"
+            "retired URL metrics were resurrected or not cleaned up on draining worker exit (F24)"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

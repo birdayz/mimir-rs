@@ -949,5 +949,245 @@ async fn grpc_stream_tracking_counts_streams_before_unary_decode_and_cleans_up_o
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
+    // 4. Unknown RPC methods under /httpgrpc.HTTP/* must not allocate unbounded metric labels (F1).
+    for i in 0..12 {
+        let unknown_path = format!("/httpgrpc.HTTP/UnknownMethod{i}");
+        let req_unknown = http::Request::builder()
+            .method("POST")
+            .uri(&unknown_path)
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let stream_u = tokio::net::TcpStream::connect(grpc_addr).await.unwrap();
+        let io_u = hyper_util::rt::TokioIo::new(stream_u);
+        let (mut sender_u, conn_u) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            io_u,
+        )
+        .await
+        .unwrap();
+        let conn_u_task = tokio::spawn(async move {
+            let _ = conn_u.await;
+        });
+        let resp_u = sender_u.send_request(req_unknown).await.unwrap();
+        let _ = http_body_util::BodyExt::collect(resp_u.into_body()).await;
+        drop(sender_u);
+        conn_u_task.abort();
+    }
+    let drain_unknown_deadline = Instant::now() + Duration::from_secs(5);
+    while metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max") != Some(0.0)
+        || grpc_inflight_value(&reg) != 0.0
+    {
+        assert!(
+            Instant::now() < drain_unknown_deadline,
+            "unknown RPC method leaked counts: max={:?}, inflight={}",
+            metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max"),
+            grpc_inflight_value(&reg)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let fams = reg.gather();
+    let inflight_routes: Vec<String> = fams
+        .iter()
+        .find(|mf| mf.get_name() == "cortex_querytee_inflight_requests")
+        .into_iter()
+        .flat_map(|mf| mf.get_metric().iter())
+        .filter(|m| {
+            m.get_label()
+                .iter()
+                .any(|lp| lp.get_name() == "method" && lp.get_value() == "gRPC")
+        })
+        .filter_map(|m| {
+            m.get_label()
+                .iter()
+                .find(|lp| lp.get_name() == "route")
+                .map(|lp| lp.get_value().to_string())
+        })
+        .collect();
+    assert!(
+        inflight_routes
+            .iter()
+            .all(|r| r == mimir_query_tee::server::HTTPGRPC_HANDLE_METHOD
+                || r == mimir_query_tee::server::UNKNOWN_GRPC_METHOD),
+        "unknown RPC methods created unbounded metric routes: {inflight_routes:?}"
+    );
+    assert!(
+        inflight_routes.len() <= 2,
+        "expected bounded gRPC route cardinality (<=2), got {inflight_routes:?}"
+    );
+
     proxy.stop().await;
+}
+
+#[tokio::test]
+async fn grpc_stats_service_holds_inflight_and_stream_guards_until_response_body_completes_errors_or_drops() {
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll};
+    use tower::Service;
+
+    type FrameRx =
+        tokio::sync::mpsc::Receiver<Result<hyper::body::Frame<bytes::Bytes>, tonic::Status>>;
+
+    struct ControlledRespBody {
+        rx: FrameRx,
+    }
+
+    impl hyper::body::Body for ControlledRespBody {
+        type Data = bytes::Bytes;
+        type Error = tonic::Status;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            self.rx.poll_recv(cx)
+        }
+    }
+
+    #[derive(Clone)]
+    struct ControlledSvc {
+        next_rx: Arc<Mutex<Option<FrameRx>>>,
+    }
+
+    impl Service<http::Request<tonic::body::BoxBody>> for ControlledSvc {
+        type Response = http::Response<tonic::body::BoxBody>;
+        type Error = std::convert::Infallible;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _req: http::Request<tonic::body::BoxBody>) -> Self::Future {
+            let rx = self
+                .next_rx
+                .lock()
+                .unwrap()
+                .take()
+                .expect("test must supply body receiver");
+            let body = tonic::body::BoxBody::new(ControlledRespBody { rx });
+            std::future::ready(Ok(http::Response::new(body)))
+        }
+    }
+
+    let reg = Arc::new(prometheus::Registry::new());
+    let metrics = Arc::new(
+        mimir_query_tee::server_metrics::ServerMetrics::new_with_grpc_stats(
+            Some(&reg),
+            "bytes",
+            0,
+            true,
+            true,
+        ),
+    );
+    let next_rx = Arc::new(Mutex::new(None));
+    let mut svc = mimir_query_tee::server::GrpcStatsService::new(
+        ControlledSvc {
+            next_rx: Arc::clone(&next_rx),
+        },
+        metrics,
+        true,
+    );
+
+    let make_req = |path: &str| {
+        http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .body(tonic::body::empty_body())
+            .unwrap()
+    };
+
+    // Case 1: Normal body completion — gauges stay 1 after headers AND after a non-terminal frame,
+    // dropping to 0 only once the body returns None.
+    let (tx1, rx1) = tokio::sync::mpsc::channel(4);
+    *next_rx.lock().unwrap() = Some(rx1);
+    let resp1 = svc
+        .call(make_req(mimir_query_tee::server::HTTPGRPC_HANDLE_METHOD))
+        .await
+        .unwrap();
+    assert_eq!(
+        metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max"),
+        Some(1.0),
+        "stream gauge dropped at response creation instead of body completion"
+    );
+    assert_eq!(
+        grpc_inflight_value(&reg),
+        1.0,
+        "inflight gauge dropped at response creation instead of body completion"
+    );
+
+    let mut body1 = resp1.into_body();
+    tx1.send(Ok(hyper::body::Frame::data(bytes::Bytes::from_static(
+        b"chunk",
+    ))))
+    .await
+    .unwrap();
+    let frame = http_body_util::BodyExt::frame(&mut body1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        frame.into_data().unwrap(),
+        bytes::Bytes::from_static(b"chunk")
+    );
+    assert_eq!(
+        metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max"),
+        Some(1.0)
+    );
+    assert_eq!(grpc_inflight_value(&reg), 1.0);
+
+    drop(tx1);
+    assert!(http_body_util::BodyExt::frame(&mut body1).await.is_none());
+    assert_eq!(
+        metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max"),
+        Some(0.0)
+    );
+    assert_eq!(grpc_inflight_value(&reg), 0.0);
+
+    // Case 2: Body error — gauges stay 1 after headers and drop to 0 on body error frame.
+    let (tx2, rx2) = tokio::sync::mpsc::channel(4);
+    *next_rx.lock().unwrap() = Some(rx2);
+    let resp2 = svc
+        .call(make_req(mimir_query_tee::server::HTTPGRPC_HANDLE_METHOD))
+        .await
+        .unwrap();
+    assert_eq!(
+        metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max"),
+        Some(1.0)
+    );
+    assert_eq!(grpc_inflight_value(&reg), 1.0);
+    let mut body2 = resp2.into_body();
+    tx2.send(Err(tonic::Status::internal("stream failed")))
+        .await
+        .unwrap();
+    assert!(http_body_util::BodyExt::frame(&mut body2)
+        .await
+        .unwrap()
+        .is_err());
+    assert_eq!(
+        metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max"),
+        Some(0.0)
+    );
+    assert_eq!(grpc_inflight_value(&reg), 0.0);
+
+    // Case 3: Early body drop — gauges stay 1 after headers and drop to 0 when body is dropped.
+    let (_tx3, rx3) = tokio::sync::mpsc::channel(4);
+    *next_rx.lock().unwrap() = Some(rx3);
+    let resp3 = svc
+        .call(make_req(mimir_query_tee::server::HTTPGRPC_HANDLE_METHOD))
+        .await
+        .unwrap();
+    assert_eq!(
+        metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max"),
+        Some(1.0)
+    );
+    assert_eq!(grpc_inflight_value(&reg), 1.0);
+    drop(resp3);
+    assert_eq!(
+        metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max"),
+        Some(0.0)
+    );
+    assert_eq!(grpc_inflight_value(&reg), 0.0);
 }

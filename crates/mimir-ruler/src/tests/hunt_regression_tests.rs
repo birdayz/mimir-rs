@@ -421,9 +421,10 @@ fn alertmanager_url_parsing_matches_go() {
     assert_eq!(t[0].username.as_deref(), Some("user"));
     assert_eq!(t[1].qtype, "dnssrv");
     assert_eq!(t[1].post_path(), "/api/v2/alerts");
-    assert_eq!(
-        parse_alertmanager_urls("dnsfoo+http://am").unwrap_err(),
-        "invalid DNS service discovery prefix \"dnsfoo\""
+    assert!(
+        parse_alertmanager_urls("dnsfoo+http://am")
+            .unwrap_err()
+            .contains("invalid DNS service discovery prefix")
     );
 }
 

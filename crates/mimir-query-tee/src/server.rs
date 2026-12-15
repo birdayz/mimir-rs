@@ -34,6 +34,7 @@ use crate::server_metrics::{ServerMetrics, StreamTracker};
 use crate::trace::{ActiveSpan, TraceOptions};
 
 pub const HTTPGRPC_HANDLE_METHOD: &str = "/httpgrpc.HTTP/Handle";
+pub const UNKNOWN_GRPC_METHOD: &str = "unknown";
 
 pub struct PassthroughTarget {
     pub endpoint: Url,
@@ -863,7 +864,11 @@ where
                 .get::<GrpcConnInfo>()
                 .map(|info| info.conn_id)
                 .unwrap_or(0);
-            let method = req.uri().path();
+            let method = if req.uri().path() == HTTPGRPC_HANDLE_METHOD {
+                HTTPGRPC_HANDLE_METHOD
+            } else {
+                UNKNOWN_GRPC_METHOD
+            };
             let inflight = self
                 .metrics
                 .inflight_requests

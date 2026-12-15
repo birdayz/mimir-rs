@@ -545,6 +545,33 @@ impl Ruler {
         self.manager.stop();
     }
 
+    #[cfg(test)]
+    pub async fn wait_for_blocking_syncs(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while self
+            .active_blocking_syncs
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            let notified = self.blocking_sync_done.notified();
+            if self
+                .active_blocking_syncs
+                .load(std::sync::atomic::Ordering::Acquire)
+                == 0
+            {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn stop(&self) {
         let timeout = self.cfg.notification_timeout;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
