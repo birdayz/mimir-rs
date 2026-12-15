@@ -82,6 +82,7 @@ fn s2_02_disabled_mode_is_noop_and_w3c_helper_remains_independent() {
         remote: true,
         jaeger_debug_id: Some("force-123".to_string()),
         tracestate: None,
+        baggage: None,
     };
     let (started, parent_sid) = start_server_span_context(&fake_parent, false);
     assert!(!started.is_valid());

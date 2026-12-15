@@ -229,30 +229,57 @@ pub fn extract_min_max_time(
     req: &MetricsQueryRequest,
     lookback_delta: Duration,
 ) -> (i64, i64, bool) {
+    let lookback_delta_ms = i64::try_from(lookback_delta.as_millis()).unwrap_or(i64::MAX);
     match req {
         MetricsQueryRequest::Range(request) => {
-            let Some(expr) = &request.query_expr else {
-                return (0, 0, false);
+            let parsed;
+            let expr = match &request.query_expr {
+                Some(expr) => expr,
+                None => {
+                    let raw = request.get_query();
+                    let (maybe_expr, res) = mimir_promql::promqlext::parse_expr(&raw);
+                    if res.is_err() {
+                        return (0, 0, false);
+                    }
+                    let Some(e) = maybe_expr else {
+                        return (0, 0, false);
+                    };
+                    parsed = e;
+                    &parsed
+                }
             };
-            let (min_t, max_t) = super::model_extra::decode_query_min_max_time(
+            let (min_t, max_t) = mimir_promql::engine::engine::find_min_max_time_for_info(
                 expr,
                 request.start,
                 request.end,
                 request.step,
-                lookback_delta,
+                lookback_delta_ms,
             );
             (min_t, max_t, true)
         }
         MetricsQueryRequest::Instant(request) => {
-            let Some(expr) = &request.query_expr else {
-                return (0, 0, false);
+            let parsed;
+            let expr = match &request.query_expr {
+                Some(expr) => expr,
+                None => {
+                    let raw = request.get_query();
+                    let (maybe_expr, res) = mimir_promql::promqlext::parse_expr(&raw);
+                    if res.is_err() {
+                        return (0, 0, false);
+                    }
+                    let Some(e) = maybe_expr else {
+                        return (0, 0, false);
+                    };
+                    parsed = e;
+                    &parsed
+                }
             };
-            let (min_t, max_t) = super::model_extra::decode_query_min_max_time(
+            let (min_t, max_t) = mimir_promql::engine::engine::find_min_max_time_for_info(
                 expr,
                 request.time,
                 request.time,
                 0,
-                lookback_delta,
+                lookback_delta_ms,
             );
             (min_t, max_t, true)
         }

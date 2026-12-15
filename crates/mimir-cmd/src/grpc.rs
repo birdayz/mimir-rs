@@ -2004,4 +2004,32 @@ mod tests {
         assert_eq!(extracted.code, 400);
         assert_eq!(extracted.body.as_ref(), raw_non_utf8);
     }
+
+    #[tokio::test]
+    async fn httpgrpc_bridge_normalizes_literal_colon_matched_route_template() {
+        let router = Router::new().route(
+            "/api:v2/items",
+            axum::routing::get(|req: axum::extract::Request| async move {
+                let captured = req
+                    .extensions()
+                    .get::<CapturedMatchedRoute>()
+                    .and_then(|c| c.0.lock().clone())
+                    .unwrap_or_default();
+                captured
+            }),
+        );
+        let bridge = HttpGrpcBridge::new(router);
+        let resp = bridge
+            .handle(tonic::Request::new(httpgrpcpb::HttpRequest {
+                method: "GET".to_string(),
+                url: "/api:v2/items".to_string(),
+                headers: vec![],
+                body: Bytes::new(),
+            }))
+            .await
+            .expect("httpgrpc request to /api:v2/items must succeed")
+            .into_inner();
+        assert_eq!(resp.code, 200);
+        assert_eq!(resp.body.as_ref(), b"api_v2_items");
+    }
 }

@@ -130,6 +130,22 @@ impl EngineQueryRequestRoundTripperHandler {
         if let Some(limiter) = parallelism_limiter_from_context(ctx) {
             request = context_with_parallelism_limiter(&request, limiter);
         }
+        if let Some(trace) =
+            ctx.value::<mimir_common::tracing::TraceContext>(super::tripperware::TRACE_CONTEXT_KEY)
+        {
+            if trace.has_propagation_data() {
+                let prop_ctx = match ctx.value::<mimir_common::tracing::PropagatorSet>(
+                    super::tripperware::PROPAGATORS_CONTEXT_KEY,
+                ) {
+                    Some(props) => crate::v2::propagation_context_with_propagators(
+                        (*trace).clone(),
+                        (*props).clone(),
+                    ),
+                    None => crate::v2::propagation_context_from_trace_context((*trace).clone()),
+                };
+                request = request.with_propagation_context(prop_ctx);
+            }
+        }
         Ok(request)
     }
 

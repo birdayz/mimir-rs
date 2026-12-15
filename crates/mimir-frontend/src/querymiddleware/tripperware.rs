@@ -194,8 +194,14 @@ impl CacheKeyGenerator for DefaultTripperwareCacheKeyGenerator {
 }
 
 /// Builds the full query-frontend tripperware.
+pub const TRACE_CONTEXT_KEY: &str = "querymiddleware.trace_context";
+pub const PROPAGATORS_CONTEXT_KEY: &str = "querymiddleware.propagators";
+
+type EncodeTimerFn = Arc<dyn Fn(std::time::Instant) -> Duration + Send + Sync>;
+
 pub struct TripperwareBuilder {
     split_memory_factory: Arc<InflightMemoryConsumptionTracker>,
+    encode_timer: Option<EncodeTimerFn>,
     pub engine_handler: Option<Arc<dyn MetricsQueryHandler>>,
     pub config: super::roundtrip::Config,
     pub limits: Arc<dyn Limits>,
@@ -229,6 +235,7 @@ impl TripperwareBuilder {
         let request_metrics = Arc::new(QueryMiddlewareMetrics::new(&prometheus::Registry::new()));
         Self {
             split_memory_factory: InflightMemoryConsumptionTracker::new(None, None),
+            encode_timer: None,
             engine_handler: None,
             config,
             limits,
@@ -285,6 +292,14 @@ impl TripperwareBuilder {
         factory: Arc<InflightMemoryConsumptionTracker>,
     ) -> Self {
         self.split_memory_factory = factory;
+        self
+    }
+
+    pub fn with_encode_timer(
+        mut self,
+        timer: Arc<dyn Fn(std::time::Instant) -> Duration + Send + Sync>,
+    ) -> Self {
+        self.encode_timer = Some(timer);
         self
     }
 
@@ -560,6 +575,7 @@ impl TripperwareBuilder {
                     downstream: next.clone(),
                 }));
             let read_fence = builder.read_fence.clone();
+            let encode_timer = builder.encode_timer.clone();
             let range = MetricsHttpRoundTripper {
                 limits: limits.clone(),
                 remote_execution_enabled,
@@ -567,6 +583,7 @@ impl TripperwareBuilder {
                 codec: codec.clone(),
                 middleware: merge_metrics_query_middlewares(&range_middleware),
                 terminal: terminal.clone(),
+                encode_timer: encode_timer.clone(),
             };
             let instant = MetricsHttpRoundTripper {
                 limits: limits.clone(),
@@ -575,6 +592,7 @@ impl TripperwareBuilder {
                 codec: codec.clone(),
                 middleware: merge_metrics_query_middlewares(&instant_middleware),
                 terminal,
+                encode_timer,
             };
             let http_retry_next = if config.max_retries > 0 {
                 super::retry::new_retry_round_tripper(
@@ -670,6 +688,7 @@ impl TripperwareBuilder {
     fn clone_for_wrap(&self) -> Self {
         Self {
             split_memory_factory: self.split_memory_factory.clone(),
+            encode_timer: self.encode_timer.clone(),
             engine_handler: self.engine_handler.clone(),
             config: self.config.clone(),
             limits: self.limits.clone(),
@@ -738,6 +757,31 @@ pub fn context_from_request(request: &http::Request<Vec<u8>>) -> Context {
     if let Some(details) = super::querydetails::query_details_from_extension(request) {
         ctx = ctx.with_value(super::querydetails::QUERY_DETAILS_CONTEXT_KEY, details);
     }
+    let explicit_propagators = request
+        .extensions()
+        .get::<mimir_common::tracing::PropagatorSet>()
+        .cloned();
+    if let Some(props) = &explicit_propagators {
+        ctx = ctx.with_value(PROPAGATORS_CONTEXT_KEY, props.clone());
+    }
+    let trace_ctx = request
+        .extensions()
+        .get::<mimir_common::tracing::TraceContext>()
+        .filter(|t| t.has_propagation_data())
+        .cloned()
+        .or_else(|| {
+            let extracted = match &explicit_propagators {
+                Some(props) => mimir_common::tracing::extract_from_http_headers_with_propagators(
+                    request.headers(),
+                    props,
+                ),
+                None => mimir_common::tracing::extract_from_http_headers(request.headers()),
+            };
+            extracted.has_propagation_data().then_some(extracted)
+        });
+    if let Some(trace) = trace_ctx {
+        ctx = ctx.with_value(TRACE_CONTEXT_KEY, trace);
+    }
     ctx.read_consistency = request
         .headers()
         .get(super::codec::READ_CONSISTENCY_HEADER)
@@ -783,6 +827,7 @@ struct MetricsHttpRoundTripper {
     codec: Codec,
     middleware: Arc<dyn MetricsQueryMiddleware>,
     terminal: Arc<dyn MetricsQueryHandler>,
+    encode_timer: Option<EncodeTimerFn>,
 }
 
 impl RoundTripper for MetricsHttpRoundTripper {
@@ -846,7 +891,11 @@ impl RoundTripper for MetricsHttpRoundTripper {
         let (content_type, body) = self
             .codec
             .encode_metrics_query_response(&CodecResponse::new(response), accept)?;
-        let encode_nanos = i64::try_from(encode_start.elapsed().as_nanos()).unwrap_or(i64::MAX);
+        let encode_elapsed = match &self.encode_timer {
+            Some(timer) => timer(encode_start),
+            None => encode_start.elapsed(),
+        };
+        let encode_nanos = i64::try_from(encode_elapsed.as_nanos()).unwrap_or(i64::MAX);
         if let Some(stats) =
             ctx.value::<mimir_proto::statspb::SafeStats>(crate::v2::frontend::stats_key())
         {
@@ -888,6 +937,12 @@ impl MetricsQueryHandler for HttpMetricsHandler {
         }
         if let Some(stats) = ctx.value::<mimir_proto::statspb::SafeStats>(crate::v2::frontend::stats_key()) {
             request.extensions_mut().insert((*stats).clone());
+        }
+        if let Some(trace) = ctx.value::<mimir_common::tracing::TraceContext>(TRACE_CONTEXT_KEY) {
+            request.extensions_mut().insert((*trace).clone());
+        }
+        if let Some(props) = ctx.value::<mimir_common::tracing::PropagatorSet>(PROPAGATORS_CONTEXT_KEY) {
+            request.extensions_mut().insert((*props).clone());
         }
         if let Some(policies) = ctx.value::<crate::labelaccess::LabelPolicySet>(crate::labelaccess::LABEL_POLICY_CONTEXT_KEY) {
             if !policies.is_empty() {

@@ -2386,4 +2386,23 @@ async fn serve_query_http_canonicalizes_httpgrpc_response_headers() {
         "all httpgrpc response header keys must be canonical: {:?}",
         resp.headers.iter().map(|hdr| &hdr.key).collect::<Vec<_>>()
     );
+
+    // Repeated response header values must group in order under a single canonical protobuf key.
+    let multi_resp = axum::http::Response::builder()
+        .status(axum::http::StatusCode::OK)
+        .header("content-type", "application/json")
+        .header("x-custom-multi", "first")
+        .header("x-custom-multi", "second")
+        .body(axum::body::Body::from("{}"))
+        .unwrap();
+    let converted = into_httpgrpc_response(multi_resp, 1024 * 1024, None).await;
+    assert_eq!(converted.code, 200);
+    let multi_entries: Vec<&HttpGrpcHeader> = converted
+        .headers
+        .iter()
+        .filter(|h| h.key == "X-Custom-Multi")
+        .collect();
+    assert_eq!(multi_entries.len(), 1);
+    assert_eq!(multi_entries[0].values, vec!["first", "second"]);
+    assert!(!converted.headers.iter().any(|h| h.key == "x-custom-multi"));
 }

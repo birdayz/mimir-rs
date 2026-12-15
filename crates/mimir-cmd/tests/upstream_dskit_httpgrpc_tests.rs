@@ -381,6 +381,7 @@ async fn test_trace_propagation() {
         remote: false,
         jaeger_debug_id: None,
         tracestate: Some("world".to_string()),
+        baggage: None,
     };
 
     let httpgrpc_headers = vec![

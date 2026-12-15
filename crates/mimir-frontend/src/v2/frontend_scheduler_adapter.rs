@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use mimir_common::propagation::{Context as PropagationContext, ContextKey};
-use mimir_common::tracing::TraceContext;
+use mimir_common::tracing::{PropagatorSet, TraceContext};
 use mimir_proto::httpgrpcpb::{Header, HttpRequest};
 use mimir_proto::prost_types::Any;
 use mimir_proto::querierpb::EvaluateQueryRequest;
@@ -14,6 +14,10 @@ use crate::v2::frontend::{FrontendError, FrontendRequest, FrontendRequestPayload
 
 fn trace_context_key() -> ContextKey<TraceContext> {
     ContextKey::new("tracing.TraceContext")
+}
+
+fn propagators_key() -> ContextKey<PropagatorSet> {
+    ContextKey::new("tracing.PropagatorSet")
 }
 
 /// Converts frontend requests into the messages sent on the frontend-to-scheduler stream.
@@ -100,6 +104,17 @@ pub fn decode_any(any: &Any) -> Result<EvaluateQueryRequest, FrontendError> {
         .map_err(|err| FrontendError::message(err.to_string()))
 }
 
+fn effective_propagators(propagation: &PropagationContext) -> PropagatorSet {
+    if let Some(explicit) = propagation.value::<PropagatorSet, PropagatorSet>(&propagators_key()) {
+        return explicit.clone();
+    }
+    match mimir_common::tracing::global_tracing() {
+        Some(rt) if rt.enabled => rt.propagators.clone(),
+        Some(_) => PropagatorSet::none(),
+        None => PropagatorSet::default(),
+    }
+}
+
 fn trace_headers(ctx: &crate::v2::frontend::RequestContext) -> Vec<(&'static str, String)> {
     let Some(propagation) = ctx.propagation_context() else {
         return Vec::new();
@@ -107,31 +122,36 @@ fn trace_headers(ctx: &crate::v2::frontend::RequestContext) -> Vec<(&'static str
     let Some(trace) = propagation.value::<TraceContext, TraceContext>(&trace_context_key()) else {
         return Vec::new();
     };
-    if !trace.is_valid() {
-        return Vec::new();
+    let propagators = effective_propagators(&propagation);
+    let mut headers = Vec::new();
+    // Matches Go dskit/tracing.OTelPropagatorsFromEnv() composite order:
+    // TraceContext, Baggage, Jaeger (JaegerDebuggingPropagator.Inject is a no-op).
+    if propagators.tracecontext && trace.is_valid() {
+        // Matches Go go.opentelemetry.io/otel/propagation.TraceContext.Inject order:
+        // tracestate (when non-empty) then traceparent.
+        if let Some(tracestate) = trace.tracestate.as_deref().filter(|s| !s.is_empty()) {
+            headers.push(("tracestate", tracestate.to_string()));
+        }
+        headers.push(("traceparent", trace.to_traceparent()));
     }
-    let mut headers = vec![("traceparent", trace.to_traceparent())];
-    if let Some(tracestate) = &trace.tracestate {
-        headers.push(("tracestate", tracestate.clone()));
+    if propagators.baggage {
+        if let Some(baggage) = trace.baggage.as_deref().filter(|s| !s.is_empty()) {
+            headers.push(("baggage", baggage.to_string()));
+        }
     }
-    if trace.jaeger_debug_id.is_some() {
+    if propagators.jaeger && trace.is_valid() {
         headers.push(("uber-trace-id", trace.to_uber_trace_id()));
     }
     headers
 }
 
 fn inject_http_trace_headers(ctx: &crate::v2::frontend::RequestContext, request: &mut HttpRequest) {
-    // Go HttpgrpcHeadersCarrier stores and looks up trace carrier keys verbatim
-    // (case-sensitive h.Key == key).
+    // Go HttpgrpcHeadersCarrier.Set appends a verbatim Header entry without replacing existing headers.
     for (key, value) in trace_headers(ctx) {
-        if let Some(existing) = request.headers.iter_mut().find(|h| h.key == key) {
-            existing.values = vec![value];
-        } else {
-            request.headers.push(Header {
-                key: key.to_string(),
-                values: vec![value],
-            });
-        }
+        request.headers.push(Header {
+            key: key.to_string(),
+            values: vec![value],
+        });
     }
 }
 
@@ -139,6 +159,7 @@ fn inject_metadata_trace_headers(
     ctx: &crate::v2::frontend::RequestContext,
     metadata: &mut HashMap<String, Vec<String>>,
 ) {
+    // Go schedulerpb.MetadataMapTracingCarrier.Set assigns m[key] = []string{value}.
     for (key, value) in trace_headers(ctx) {
         metadata.insert(key.to_string(), vec![value]);
     }
@@ -148,8 +169,21 @@ pub fn propagation_context_from_trace_context(trace: TraceContext) -> Propagatio
     PropagationContext::background().with_value(trace_context_key(), trace)
 }
 
+pub fn propagation_context_with_propagators(
+    trace: TraceContext,
+    propagators: PropagatorSet,
+) -> PropagationContext {
+    PropagationContext::background()
+        .with_value(trace_context_key(), trace)
+        .with_value(propagators_key(), propagators)
+}
+
 pub fn trace_context_from_propagation(context: &PropagationContext) -> Option<&TraceContext> {
     context.value::<TraceContext, TraceContext>(&trace_context_key())
+}
+
+pub fn propagators_from_propagation(context: &PropagationContext) -> Option<&PropagatorSet> {
+    context.value::<PropagatorSet, PropagatorSet>(&propagators_key())
 }
 
 #[cfg(test)]
@@ -177,17 +211,18 @@ mod tests {
     }
 
     #[test]
-    fn enqueue_http_request_injects_verbatim_lowercase_trace_carrier_keys() {
+    fn enqueue_http_request_appends_verbatim_carrier_headers_under_default_propagators() {
         let trace = TraceContext {
             trace_id: [0x11; 16],
             span_id: [0x22; 8],
             sampled: true,
             tracestate: Some("vendor=1".to_string()),
-            jaeger_debug_id: Some("dbg-1".to_string()),
+            baggage: Some("region=west".to_string()),
             ..Default::default()
         };
-        let ctx = crate::v2::frontend::RequestContext::background()
-            .with_propagation_context(propagation_context_from_trace_context(trace.clone()));
+        let ctx = crate::v2::frontend::RequestContext::background().with_propagation_context(
+            propagation_context_with_propagators(trace.clone(), PropagatorSet::default()),
+        );
         let http_req = HttpRequest {
             method: "GET".to_string(),
             url: "/prometheus/api/v1/metadata".to_string(),
@@ -197,10 +232,20 @@ mod tests {
                     values: vec!["application/json".to_string()],
                 },
                 Header {
-                    key: "traceparent".to_string(),
+                    key: "Traceparent".to_string(),
                     values: vec![
                         "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01".to_string(),
                     ],
+                },
+                Header {
+                    key: "Uber-Trace-Id".to_string(),
+                    values: vec![
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:bbbbbbbbbbbbbbbb:0:1".to_string(),
+                    ],
+                },
+                Header {
+                    key: "Baggage".to_string(),
+                    values: vec!["region=west".to_string()],
                 },
             ],
             body: Default::default(),
@@ -215,41 +260,52 @@ mod tests {
             panic!("expected HttpRequest payload");
         };
 
+        // Incoming canonical HTTP headers remain intact; carrier appends lowercase keys.
+        assert_eq!(
+            go_carrier_get(&out.headers, "Traceparent"),
+            Some("00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01")
+        );
         assert_eq!(
             go_carrier_get(&out.headers, "traceparent"),
             Some(trace.to_traceparent().as_str())
         );
         assert_eq!(go_carrier_get(&out.headers, "tracestate"), Some("vendor=1"));
+        assert_eq!(go_carrier_get(&out.headers, "baggage"), Some("region=west"));
         assert_eq!(
             go_carrier_get(&out.headers, "uber-trace-id"),
             Some(trace.to_uber_trace_id().as_str())
         );
-        assert_eq!(go_carrier_get(&out.headers, "Traceparent"), None);
-        assert_eq!(
-            out.headers.iter().filter(|h| h.key == "traceparent").count(),
-            1
-        );
     }
 
     #[test]
-    fn enqueue_http_request_preserves_passthrough_lowercase_traceparent() {
-        let incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    fn enqueue_http_request_appends_when_lowercase_header_already_exists() {
+        let existing = "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01";
+        let trace = TraceContext {
+            trace_id: [0x11; 16],
+            span_id: [0x22; 8],
+            sampled: true,
+            ..Default::default()
+        };
+        let ctx = crate::v2::frontend::RequestContext::background().with_propagation_context(
+            propagation_context_with_propagators(
+                trace.clone(),
+                PropagatorSet {
+                    tracecontext: true,
+                    baggage: false,
+                    jaeger: false,
+                },
+            ),
+        );
         let http_req = HttpRequest {
             method: "GET".to_string(),
             url: "/prometheus/api/v1/metadata".to_string(),
             headers: vec![Header {
                 key: "traceparent".to_string(),
-                values: vec![incoming.to_string()],
+                values: vec![existing.to_string()],
             }],
             body: Default::default(),
         };
-        let mut req = FrontendRequest::new(
-            8,
-            String::new(),
-            "tenant-1".to_string(),
-            false,
-            crate::v2::frontend::RequestContext::background(),
-        );
+        let mut req = FrontendRequest::new(8, String::new(), "tenant-1".to_string(), false, ctx);
         req.payload = FrontendRequestPayload::Http(Arc::new(http_req));
 
         let msg = FrontendToSchedulerAdapter
@@ -258,6 +314,84 @@ mod tests {
         let Some(frontend_to_scheduler::Payload::HttpRequest(out)) = msg.payload else {
             panic!("expected HttpRequest payload");
         };
-        assert_eq!(go_carrier_get(&out.headers, "traceparent"), Some(incoming));
+        let tps: Vec<&str> = out
+            .headers
+            .iter()
+            .filter(|h| h.key == "traceparent")
+            .flat_map(|h| h.values.iter().map(String::as_str))
+            .collect();
+        assert_eq!(tps, vec![existing, trace.to_traceparent().as_str()]);
+        // Go HttpgrpcHeadersCarrier.Get returns the first matching entry.
+        assert_eq!(go_carrier_get(&out.headers, "traceparent"), Some(existing));
+    }
+
+    #[test]
+    fn enqueue_http_request_honors_jaeger_only_and_none_propagators() {
+        let ordinary_span = TraceContext {
+            trace_id: [0x11; 16],
+            span_id: [0x22; 8],
+            sampled: true,
+            tracestate: Some("vendor=1".to_string()),
+            baggage: Some("region=west".to_string()),
+            jaeger_debug_id: None,
+            ..Default::default()
+        };
+
+        // OTEL_PROPAGATORS=jaeger: ordinary non-debug span emits uber-trace-id and NO traceparent/baggage.
+        let jaeger_only = PropagatorSet {
+            tracecontext: false,
+            baggage: false,
+            jaeger: true,
+        };
+        let ctx_jaeger = crate::v2::frontend::RequestContext::background()
+            .with_propagation_context(propagation_context_with_propagators(
+                ordinary_span.clone(),
+                jaeger_only,
+            ));
+        let incoming_http = HttpRequest {
+            method: "GET".to_string(),
+            url: "/prometheus/api/v1/metadata".to_string(),
+            headers: vec![Header {
+                key: "Uber-Trace-Id".to_string(),
+                values: vec!["11111111111111111111111111111111:9999999999999999:0:1".to_string()],
+            }],
+            body: Default::default(),
+        };
+        let mut req_jaeger =
+            FrontendRequest::new(9, String::new(), "tenant-1".to_string(), false, ctx_jaeger);
+        req_jaeger.payload = FrontendRequestPayload::Http(Arc::new(incoming_http.clone()));
+        let msg = FrontendToSchedulerAdapter
+            .frontend_to_scheduler_enqueue_request(&req_jaeger, "127.0.0.1:9095")
+            .unwrap();
+        let Some(frontend_to_scheduler::Payload::HttpRequest(out)) = msg.payload else {
+            panic!("expected HttpRequest payload");
+        };
+        assert_eq!(
+            go_carrier_get(&out.headers, "uber-trace-id"),
+            Some("11111111111111111111111111111111:2222222222222222:0:1")
+        );
+        assert_eq!(go_carrier_get(&out.headers, "traceparent"), None);
+        assert_eq!(go_carrier_get(&out.headers, "tracestate"), None);
+        assert_eq!(go_carrier_get(&out.headers, "baggage"), None);
+
+        // OTEL_PROPAGATORS=none: emits NO carrier headers even with an active span.
+        let ctx_none = crate::v2::frontend::RequestContext::background().with_propagation_context(
+            propagation_context_with_propagators(ordinary_span, PropagatorSet::none()),
+        );
+        let mut req_none =
+            FrontendRequest::new(10, String::new(), "tenant-1".to_string(), false, ctx_none);
+        req_none.payload = FrontendRequestPayload::Http(Arc::new(incoming_http));
+        let msg = FrontendToSchedulerAdapter
+            .frontend_to_scheduler_enqueue_request(&req_none, "127.0.0.1:9095")
+            .unwrap();
+        let Some(frontend_to_scheduler::Payload::HttpRequest(out)) = msg.payload else {
+            panic!("expected HttpRequest payload");
+        };
+        assert_eq!(go_carrier_get(&out.headers, "traceparent"), None);
+        assert_eq!(go_carrier_get(&out.headers, "tracestate"), None);
+        assert_eq!(go_carrier_get(&out.headers, "baggage"), None);
+        assert_eq!(go_carrier_get(&out.headers, "uber-trace-id"), None);
+        assert_eq!(out.headers.len(), 1);
+        assert_eq!(out.headers[0].key, "Uber-Trace-Id");
     }
 }

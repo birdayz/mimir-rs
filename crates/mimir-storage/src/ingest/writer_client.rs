@@ -3839,6 +3839,7 @@ mod tests {
             remote: false,
             jaeger_debug_id: None,
             tracestate: Some("rojo=00f067aa0ba902b7".to_string()),
+            baggage: None,
         };
         let unsampled_tc = mimir_common::tracing::TraceContext {
             trace_id: [0x33; 16],
@@ -3848,6 +3849,7 @@ mod tests {
             remote: false,
             jaeger_debug_id: None,
             tracestate: Some("rojo=unsampled".to_string()),
+            baggage: None,
         };
 
         // 1. Sampled trace context injects traceparent & tracestate and records publish span.

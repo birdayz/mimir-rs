@@ -494,7 +494,7 @@ pub async fn dskit_http_middleware(State(cfg): State<Arc<HttpMiddlewareConfig>>,
     } else {
         (Vec::new(), None)
     };
-    if span_ctx.is_valid() {
+    if span_ctx.has_propagation_data() {
         req.extensions_mut().insert(span_ctx.clone());
     }
     if let Some(route_name) = &matched_route {

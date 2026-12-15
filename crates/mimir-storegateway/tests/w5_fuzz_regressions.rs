@@ -170,7 +170,13 @@ fn bucket_index_is_read_through_the_metadata_cache() {
 #[test]
 fn block_index_attributes_are_read_through_the_metadata_cache() {
     let setup = tokio::runtime::Runtime::new().unwrap();
-    let bucket = setup.block_on(bucket_with_one_block());
+    let (bucket, ulid) = setup.block_on(async {
+        let bucket = bucket_with_one_block().await;
+        let idx = mimir_storage::tsdb_blocks::bucketindex::read_index(&bucket.for_user(TENANT), "")
+            .await
+            .unwrap();
+        (bucket, idx.blocks[0].id)
+    });
 
     let mock = MockRemoteCache::new();
     let cache: mimir_storage::tsdb_blocks::bucketcache::CacheHandle = Arc::new(mock.clone());
@@ -219,17 +225,26 @@ fn block_index_attributes_are_read_through_the_metadata_cache() {
         attr_requests >= 1.0,
         "expected thanos_store_bucket_cache_operation_requests_total(config=block-index, operation=attributes) >= 1, got {attr_requests}"
     );
+    let expected_attrs_key = mimir_storage::tsdb_blocks::bucketcache::new_cache_key_builder(
+        "store-gateway",
+        &format!("{TENANT}/{ulid}/index"),
+    )
+    .attributes();
     assert!(
-        mock.get_items().keys().any(|k| k.contains(":attrs:") && k.contains("/index") && !k.ends_with(":lock")),
-        "block index attributes were not cached: {:?}",
+        mock.get_items().contains_key(&expected_attrs_key),
+        "expected exact tenant-scoped attributes key {expected_attrs_key}, got {:?}",
         mock.get_items().keys().collect::<Vec<_>>()
     );
 }
 
 #[test]
 fn chunks_iter_cache_is_used_when_segment_files_is_empty() {
+    use mimir_storage::tsdb_blocks::bucketcache::{
+        new_cache_key_builder, IterCodec, IterOptions, RemoteCache, SnappyIterCodec,
+    };
+
     let setup = tokio::runtime::Runtime::new().unwrap();
-    let bucket = setup.block_on(async {
+    let (bucket, ulid) = setup.block_on(async {
         let bucket = bucket_with_one_block().await;
         let user_bucket = bucket.for_user(TENANT);
         let idx = mimir_storage::tsdb_blocks::bucketindex::read_index(&user_bucket, "")
@@ -248,27 +263,97 @@ fn chunks_iter_cache_is_used_when_segment_files_is_empty() {
             .upload(&meta_path, serde_json::to_vec(&meta_json).unwrap())
             .await
             .unwrap();
+        // Add a nested object under chunks/sub/nested to verify non-recursive listing parity.
+        user_bucket
+            .upload(&format!("{ulid}/chunks/sub/nested"), b"ignored".to_vec())
+            .await
+            .unwrap();
         let (new_idx, _) = Updater::new(&user_bucket, "", 1, 1)
             .update_index(None)
             .await
             .unwrap();
         write_index(&user_bucket, "", &new_idx).await.unwrap();
-        bucket
+        (bucket, ulid)
     });
 
-    let mock = MockRemoteCache::new();
-    let cache: mimir_storage::tsdb_blocks::bucketcache::CacheHandle = Arc::new(mock.clone());
-    let mut caching_cfg = CachingBucketConfig::new();
-    caching_cfg.cache_iter(
+    // 1. Compare immediate non-recursive chunks/ listing with cache disabled vs enabled:
+    // neither must include the nested object chunks/sub/nested.
+    let uncached_list = setup
+        .block_on(bucket.for_user(TENANT).iter_dir(&format!("{ulid}/chunks")))
+        .unwrap();
+    assert!(
+        uncached_list.iter().all(|p| !p.contains("sub/nested")),
+        "uncached iter_dir must exclude nested entries, got {uncached_list:?}"
+    );
+    assert!(
+        uncached_list.contains(&format!("{ulid}/chunks/000001")),
+        "expected {ulid}/chunks/000001 in uncached listing, got {uncached_list:?}"
+    );
+
+    let mock_cold = MockRemoteCache::new();
+    let mut caching_cfg_cold = CachingBucketConfig::new();
+    caching_cfg_cold.cache_iter(
         "chunks-iter",
-        cache,
+        Arc::new(mock_cold.clone()),
         mimir_storage::tsdb_blocks::caching_config::is_chunks_dir,
         Duration::from_secs(300),
-        Arc::new(mimir_storage::tsdb_blocks::bucketcache::SnappyIterCodec::default()),
+        Arc::new(SnappyIterCodec::default()),
+    );
+    let reg_cold = prometheus::Registry::new();
+    let caching_cold =
+        CachingBucket::new("store-gateway", "test", bucket.clone(), caching_cfg_cold, &reg_cold)
+            .unwrap();
+    let cached_list = setup
+        .block_on(caching_cold.for_user(TENANT).iter_dir(&format!("{ulid}/chunks")))
+        .unwrap();
+    assert_eq!(cached_list, uncached_list);
+
+    // Also sync uncached BucketStores against the nested-entry block and verify query succeeds.
+    let uncached_sync_dir = tempfile::tempdir().unwrap();
+    let uncached_stores = BucketStores::new(bucket.clone())
+        .try_with_bucket_store_config(mimir_config::BucketStoreConfig::default())
+        .unwrap()
+        .with_sync_dir(uncached_sync_dir.path().to_string_lossy().into_owned());
+    uncached_stores.initial_sync().unwrap();
+    assert_eq!(
+        sample_count(uncached_stores.series(TENANT, &all_series_request()).unwrap()),
+        10
+    );
+
+    // 2. Warm cache hit test: pre-seed the exact tenant/block chunks-iter cache key with
+    // only the real chunk file while placing an extra decoy file in chunks/ in the backing bucket.
+    // A warm hit must consume the seeded entry without overwriting it from the backing bucket.
+    setup
+        .block_on(
+            bucket
+                .for_user(TENANT)
+                .upload(&format!("{ulid}/chunks/999999"), b"decoy".to_vec()),
+        )
+        .unwrap();
+
+    let exact_chunks_iter_key =
+        new_cache_key_builder("store-gateway", &format!("{TENANT}/{ulid}/chunks"))
+            .iter(IterOptions::default());
+    let seeded_entries = vec![format!("{TENANT}/{ulid}/chunks/000001")];
+    let seeded_bytes = SnappyIterCodec::default().encode(&seeded_entries).unwrap();
+    let mock_warm = MockRemoteCache::new();
+    mock_warm.set_async(
+        exact_chunks_iter_key.clone(),
+        seeded_bytes.clone(),
+        Duration::from_secs(300),
+    );
+
+    let mut caching_cfg_warm = CachingBucketConfig::new();
+    caching_cfg_warm.cache_iter(
+        "chunks-iter",
+        Arc::new(mock_warm.clone()),
+        mimir_storage::tsdb_blocks::caching_config::is_chunks_dir,
+        Duration::from_secs(300),
+        Arc::new(SnappyIterCodec::default()),
     );
     let registry = prometheus::Registry::new();
     let caching =
-        CachingBucket::new("store-gateway", "test", bucket.clone(), caching_cfg, &registry)
+        CachingBucket::new("store-gateway", "test", bucket.clone(), caching_cfg_warm, &registry)
             .unwrap();
 
     let sync_dir = tempfile::tempdir().unwrap();
@@ -283,20 +368,23 @@ fn chunks_iter_cache_is_used_when_segment_files_is_empty() {
     assert_eq!(samples, 10);
 
     let mut iter_requests = 0.0;
+    let mut iter_hits = 0.0;
     for mf in registry.gather() {
-        if mf.get_name() == "thanos_store_bucket_cache_operation_requests_total" {
-            for metric in mf.get_metric() {
-                let mut config = "";
-                let mut operation = "";
-                for lp in metric.get_label() {
-                    if lp.get_name() == "config" {
-                        config = lp.get_value();
-                    } else if lp.get_name() == "operation" {
-                        operation = lp.get_value();
-                    }
+        for metric in mf.get_metric() {
+            let mut config = "";
+            let mut operation = "";
+            for lp in metric.get_label() {
+                if lp.get_name() == "config" {
+                    config = lp.get_value();
+                } else if lp.get_name() == "operation" {
+                    operation = lp.get_value();
                 }
-                if config == "chunks-iter" && operation == "iter" {
+            }
+            if config == "chunks-iter" && operation == "iter" {
+                if mf.get_name() == "thanos_store_bucket_cache_operation_requests_total" {
                     iter_requests += metric.get_counter().get_value();
+                } else if mf.get_name() == "thanos_store_bucket_cache_operation_hits_total" {
+                    iter_hits += metric.get_counter().get_value();
                 }
             }
         }
@@ -306,10 +394,17 @@ fn chunks_iter_cache_is_used_when_segment_files_is_empty() {
         "expected chunks-iter cache requests >= 1, got {iter_requests}"
     );
     assert!(
-        mock.get_items()
-            .keys()
-            .any(|k| k.contains(":iter:") && k.contains(TENANT) && k.contains("/chunks")),
-        "expected tenant-scoped chunks-iter cache key, got {:?}",
-        mock.get_items().keys().collect::<Vec<_>>()
+        iter_hits >= 1.0,
+        "expected chunks-iter warm cache hit >= 1, got {iter_hits}"
+    );
+    // Verify cache entry was NOT overwritten by a backing bucket listing (decoy 999999 absent).
+    let stored = mock_warm
+        .get_items()
+        .get(&exact_chunks_iter_key)
+        .cloned()
+        .expect("seeded chunks-iter key must remain present");
+    assert_eq!(
+        SnappyIterCodec::default().decode(&stored.data).unwrap(),
+        seeded_entries
     );
 }

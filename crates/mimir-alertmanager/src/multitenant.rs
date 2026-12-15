@@ -1473,18 +1473,13 @@ fn am_external_path(am: &Alertmanager) -> String {
         .unwrap_or_else(|_| am.external_url.clone())
 }
 
-async fn route_tenant_request(
-    engine: Arc<crate::api::v2::engine::AlertmanagerEngine>,
-    request: axum::http::Request<axum::body::Body>,
-) -> HttpResponse {
-    use tower::ServiceExt;
-    let Ok(response) = crate::api::v2::router(engine).oneshot(request).await;
-    let code = response.status().as_u16() as i32;
-    // Go `httpgrpc.FromHeader(recorder.Header())`: the handler's headers
-    // grouped per key, without the transport Content-Length the body may no
-    // longer match once the distributor merges responses.
+/// Converts HTTP response headers into Alertmanager httpgrpc headers, canonicalizing
+/// keys and grouping repeated values in order while stripping Content-Length.
+pub fn response_headers_to_httpgrpc(
+    header_map: &axum::http::HeaderMap,
+) -> Vec<crate::alertmanagerpb::HttpHeader> {
     let mut headers: Vec<crate::alertmanagerpb::HttpHeader> = Vec::new();
-    for (k, v) in response.headers() {
+    for (k, v) in header_map {
         if k == axum::http::header::CONTENT_LENGTH {
             continue;
         }
@@ -1498,6 +1493,17 @@ async fn route_tenant_request(
             }),
         }
     }
+    headers
+}
+
+async fn route_tenant_request(
+    engine: Arc<crate::api::v2::engine::AlertmanagerEngine>,
+    request: axum::http::Request<axum::body::Body>,
+) -> HttpResponse {
+    use tower::ServiceExt;
+    let Ok(response) = crate::api::v2::router(engine).oneshot(request).await;
+    let code = response.status().as_u16() as i32;
+    let headers = response_headers_to_httpgrpc(response.headers());
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .map(|b| b.to_vec())

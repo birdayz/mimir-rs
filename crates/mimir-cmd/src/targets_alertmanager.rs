@@ -2289,5 +2289,16 @@ receivers:
             "unexpected lowercase content-type header in decoded error details: {:?}",
             decoded.headers
         );
+
+        // Repeated response header values must group under a single canonical key in order.
+        let mut hmap = axum::http::HeaderMap::new();
+        hmap.append("x-custom-multi", "alpha".parse().unwrap());
+        hmap.append("x-custom-multi", "beta".parse().unwrap());
+        hmap.append("content-type", "application/json".parse().unwrap());
+        let grouped = mimir_alertmanager::multitenant::response_headers_to_httpgrpc(&hmap);
+        let multi: Vec<_> = grouped.iter().filter(|h| h.key == "X-Custom-Multi").collect();
+        assert_eq!(multi.len(), 1);
+        assert_eq!(multi[0].values, vec!["alpha", "beta"]);
+        assert!(!grouped.iter().any(|h| h.key == "x-custom-multi"));
     }
 }

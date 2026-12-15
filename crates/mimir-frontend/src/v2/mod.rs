@@ -19,8 +19,9 @@ pub use frontend::{
     STATUS_CLIENT_CLOSED_REQUEST,
 };
 pub use frontend_scheduler_adapter::{
-    propagation_context_from_trace_context, trace_context_from_propagation,
-    FrontendToSchedulerAdapter, ToSchedulerAdapter,
+    propagation_context_from_trace_context, propagation_context_with_propagators,
+    propagators_from_propagation, trace_context_from_propagation, FrontendToSchedulerAdapter,
+    ToSchedulerAdapter,
 };
 pub use frontend_scheduler_worker::{
     FrontendSchedulerWorker, FrontendSchedulerWorkers, ReservationStreamCount,

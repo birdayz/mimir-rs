@@ -723,6 +723,18 @@ mod tests {
         );
         assert!(Arc::ptr_eq(&f0.group_evaluator, &f1.group_evaluator));
 
+        // Within the same ctx1, a second evaluation range must produce a distinct GroupEvaluator,
+        // and repeating the original range must reuse f0.
+        let range2 = QueryTimeRange::new_range(60_000, 120_000, 15_000);
+        let _op_r2 = consumer_mat.materialize(&c0, range2, &ctx1).unwrap();
+        let f_range2 = group_mat.factory_for_node(&group, range2, &ctx1).unwrap();
+        assert_eq!(created.load(Ordering::SeqCst), 2);
+        assert!(!Arc::ptr_eq(&f0.group_evaluator, &f_range2.group_evaluator));
+
+        let f_repeat = group_mat.factory_for_node(&group, range, &ctx1).unwrap();
+        assert_eq!(created.load(Ordering::SeqCst), 2);
+        assert!(Arc::ptr_eq(&f0.group_evaluator, &f_repeat.group_evaluator));
+
         // A second query uses a fresh MaterializeContext and must not share state with ctx1.
         let ctx2 = MaterializeContext::new(
             Arc::new(MemoryStorage::default()),
@@ -731,7 +743,7 @@ mod tests {
             false,
         );
         let f2 = group_mat.factory_for_node(&group, range, &ctx2).unwrap();
-        assert_eq!(created.load(Ordering::SeqCst), 2);
+        assert_eq!(created.load(Ordering::SeqCst), 3);
         assert!(!Arc::ptr_eq(&f0.group_evaluator, &f2.group_evaluator));
     }
 }

@@ -517,112 +517,12 @@ pub fn decode_query_min_max_time(
     step: i64,
     lookback_delta: Duration,
 ) -> (i64, i64) {
-    let mut min_t = i64::MAX;
-    let mut max_t = i64::MIN;
-    let mut eval_range_ms = 0i64;
-    let mut saw_selector = false;
-    walk_expr(expr, &mut |e: &Expr, path: &[Expr]| match e {
-        Expr::MatrixSelector(m) => {
-            eval_range_ms = m.range_ns / 1_000_000;
-        }
-        Expr::VectorSelector(v) => {
-            saw_selector = true;
-            let (s, e) = selector_time_range(
-                v,
-                start,
-                end,
-                eval_range_ms,
-                lookback_delta.as_millis() as i64,
-                path,
-            );
-            if s < min_t {
-                min_t = s;
-            }
-            if e > max_t {
-                max_t = e;
-            }
-            eval_range_ms = 0;
-        }
-        _ => {}
-    });
-    if !saw_selector {
-        min_t = 0;
-        max_t = 0;
-    }
-    let _ = step;
-    (min_t, max_t)
-}
-
-fn selector_time_range(
-    v: &mimir_promql::VectorSelector,
-    start: i64,
-    end: i64,
-    eval_range_ms: i64,
-    lookback_ms: i64,
-    path: &[Expr],
-) -> (i64, i64) {
-    let (subquery_offset_ms, subquery_range_ms, subquery_ts) = subquery_times(path);
-    let mut start = start;
-    let mut end = end;
-    if let Some(ts) = subquery_ts {
-        start = ts;
-        end = ts;
-    }
-    if let Some(ts) = v.timestamp {
-        start = ts;
-        end = ts;
-    } else {
-        start = start - subquery_offset_ms - subquery_range_ms;
-        end -= subquery_offset_ms;
-    }
-    if eval_range_ms == 0 {
-        start -= lookback_ms - 1;
-        if v.smoothed {
-            end += lookback_ms;
-        }
-    } else {
-        match (v.anchored, v.smoothed) {
-            (true, _) => start -= lookback_ms + eval_range_ms - 1,
-            (_, true) => {
-                start -= lookback_ms + eval_range_ms - 1;
-                end += lookback_ms;
-            }
-            _ => start -= eval_range_ms - 1,
-        }
-    }
-    let offset_ms = v.original_offset_ns / 1_000_000;
-    start -= offset_ms;
-    end -= offset_ms;
-    (start, end)
-}
-
-fn subquery_times(path: &[Expr]) -> (i64, i64, Option<i64>) {
-    let mut offset = 0i64;
-    let mut range = 0i64;
-    let mut timestamp = None;
-    for ancestor in path {
-        if let Expr::Subquery(s) = ancestor {
-            offset += s.original_offset_ns / 1_000_000;
-            range += s.range_ns / 1_000_000;
-            if let Some(ts) = s.timestamp {
-                offset = s.original_offset_ns / 1_000_000;
-                range = s.range_ns / 1_000_000;
-                timestamp = Some(ts);
-            }
-        }
-    }
-    (offset, range, timestamp)
-}
-
-fn walk_expr<F: FnMut(&Expr, &[Expr])>(expr: &Expr, f: &mut F) {
-    walk_expr_inner(expr, &mut Vec::new(), f);
-}
-
-fn walk_expr_inner<F: FnMut(&Expr, &[Expr])>(expr: &Expr, path: &mut Vec<Expr>, f: &mut F) {
-    f(expr, path);
-    path.push(expr.clone());
-    for child in expr.children() {
-        walk_expr_inner(&child, path, f);
-    }
-    path.pop();
+    let lookback_delta_ms = i64::try_from(lookback_delta.as_millis()).unwrap_or(i64::MAX);
+    mimir_promql::engine::engine::find_min_max_time_for_info(
+        expr,
+        start,
+        end,
+        step,
+        lookback_delta_ms,
+    )
 }

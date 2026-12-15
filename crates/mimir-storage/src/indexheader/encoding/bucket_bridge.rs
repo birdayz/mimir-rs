@@ -303,4 +303,102 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn dyn_bucket_read_routes_attributes_content_subrange_and_expected_not_found_through_caching_bucket() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use crate::tsdb_blocks::bucketcache::{
+            CacheHandle, CachingBucket, CachingBucketConfig, MockRemoteCache,
+        };
+        use crate::BucketClient;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let raw = BucketClient::new_in_memory("test-bkt");
+            let user_raw = raw.for_user("tenant-a");
+            let payload = b"0123456789abcdef".to_vec();
+            user_raw
+                .upload("01AAAAAAAAAAAAAAAAAAAAAAAA/index", payload.clone())
+                .await
+                .unwrap();
+
+            let mock = MockRemoteCache::new();
+            let cache: CacheHandle = Arc::new(mock.clone());
+            let mut cfg = CachingBucketConfig::new();
+            cfg.cache_attributes("attrs", cache.clone(), |_| true, Duration::from_secs(300));
+            cfg.cache_get(
+                "content",
+                cache.clone(),
+                |_| true,
+                1024,
+                Duration::from_secs(300),
+                Duration::from_secs(300),
+                Duration::from_secs(60),
+            );
+            cfg.cache_get_range(
+                "subrange",
+                cache.clone(),
+                |_| true,
+                4,
+                cache,
+                Duration::from_secs(300),
+                Duration::from_secs(300),
+                16,
+            );
+            let reg = prometheus::Registry::new();
+            let caching = CachingBucket::new("store-gateway", "test-bkt", raw, cfg, &reg)
+                .unwrap()
+                .for_user("tenant-a");
+
+            let reader: Arc<dyn BucketRead> = Arc::new(caching);
+            let path = "01AAAAAAAAAAAAAAAAAAAAAAAA/index";
+
+            // Cold + warm calls for attributes, get, get_range, and through with_expected_not_found().
+            let a1 = reader.attributes(path).await.unwrap();
+            let a2 = reader.with_expected_not_found().attributes(path).await.unwrap();
+            assert_eq!(a1.size, payload.len() as u64);
+            assert_eq!(a2.size, payload.len() as u64);
+
+            let g1 = reader.get(path).await.unwrap();
+            let g2 = reader.with_expected_not_found().get(path).await.unwrap();
+            assert_eq!(g1.as_ref(), payload.as_slice());
+            assert_eq!(g2.as_ref(), payload.as_slice());
+
+            let r1 = reader.get_range(path, 4, 4).await.unwrap();
+            let r2 = reader.with_expected_not_found().get_range(path, 4, 4).await.unwrap();
+            assert_eq!(r1.as_ref(), b"4567");
+            assert_eq!(r2.as_ref(), b"4567");
+
+            let mut hits = std::collections::HashMap::<(String, String), f64>::new();
+            for mf in reg.gather() {
+                if mf.get_name() == "thanos_store_bucket_cache_operation_hits_total" {
+                    for m in mf.get_metric() {
+                        let mut cfg_lbl = String::new();
+                        let mut op_lbl = String::new();
+                        for lp in m.get_label() {
+                            if lp.get_name() == "config" {
+                                cfg_lbl = lp.get_value().to_string();
+                            } else if lp.get_name() == "operation" {
+                                op_lbl = lp.get_value().to_string();
+                            }
+                        }
+                        *hits.entry((cfg_lbl, op_lbl)).or_default() += m.get_counter().get_value();
+                    }
+                }
+            }
+            assert!(
+                hits.get(&("attrs".to_string(), "attributes".to_string())).copied().unwrap_or(0.0) >= 1.0,
+                "expected attributes cache hit, got {hits:?}"
+            );
+            assert!(
+                hits.get(&("content".to_string(), "get".to_string())).copied().unwrap_or(0.0) >= 1.0,
+                "expected content get cache hit, got {hits:?}"
+            );
+            assert!(
+                hits.get(&("subrange".to_string(), "get_range".to_string())).copied().unwrap_or(0.0) >= 1.0,
+                "expected subrange get_range cache hit, got {hits:?}"
+            );
+        });
+    }
 }

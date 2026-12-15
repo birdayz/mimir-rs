@@ -233,6 +233,19 @@ impl HandlerResponse {
     }
 }
 
+/// Converts an HTTP response produced by query middleware into a `HandlerResponse`,
+/// preserving Go's `ContentLength = -1` streaming semantics when `StreamingResponse` is set.
+pub fn handler_response_from_http(response: http::Response<Vec<u8>>) -> HandlerResponse {
+    let (parts, body) = response.into_parts();
+    let is_streaming = parts.extensions.get::<StreamingResponse>().is_some();
+    let mut out = HandlerResponse::new(parts.status, body);
+    if is_streaming {
+        out.content_length = -1;
+    }
+    out.headers = parts.headers;
+    out
+}
+
 /// Go http.RoundTripper.
 pub trait RoundTripper: Send + Sync {
     fn round_trip(&self, request: Request<Vec<u8>>) -> Result<HandlerResponse, BoxError>;
@@ -2155,11 +2168,11 @@ fn format_go_duration_nanos(nanos: i64) -> String {
         return out;
     }
     if remaining < 1_000_000 {
-        push_duration_fraction(&mut out, remaining, 1_000, "µs");
+        push_duration_fraction(&mut out, remaining, 1_000, 3, "µs");
         return out;
     }
     if remaining < 1_000_000_000 {
-        push_duration_fraction(&mut out, remaining, 1_000_000, "ms");
+        push_duration_fraction(&mut out, remaining, 1_000_000, 6, "ms");
         return out;
     }
     let hours = remaining / 3_600_000_000_000;
@@ -2186,12 +2199,18 @@ fn format_go_duration_nanos(nanos: i64) -> String {
     out
 }
 
-fn push_duration_fraction(out: &mut String, value: u64, divisor: u64, unit: &str) {
+fn push_duration_fraction(
+    out: &mut String,
+    value: u64,
+    divisor: u64,
+    frac_digits: usize,
+    unit: &str,
+) {
     let whole = value / divisor;
     let fraction = value % divisor;
     out.push_str(&whole.to_string());
     if fraction != 0 {
-        let mut fraction_text = format!("{fraction:03}");
+        let mut fraction_text = format!("{fraction:0frac_digits$}");
         while fraction_text.ends_with('0') {
             fraction_text.pop();
         }
@@ -2405,76 +2424,86 @@ mod time_since_logging_tests {
         let logger = Arc::new(CaptureLogger {
             records: Arc::clone(&records),
         });
+        let handler = Handler::new(
+            HandlerConfig {
+                query_stats_enabled: true,
+                ..HandlerConfig::default()
+            },
+            Arc::new(|_req: Request<Vec<u8>>| Ok(HandlerResponse::new(StatusCode::OK, b"{}".to_vec()))),
+            Arc::clone(&logger) as Arc<dyn Logger>,
+            None,
+        );
 
-        let base = SystemTime::now();
-        let past_min = base - Duration::from_secs(24 * 3600);
-        let past_max = base - Duration::from_secs(12 * 3600);
-        let future_min = base + Duration::from_secs(5 * 60);
-        let future_max = base + Duration::from_secs(10 * 60);
+        let fixed_start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let cases = [
+            (
+                fixed_start - Duration::from_secs(24 * 3600),
+                fixed_start - Duration::from_secs(12 * 3600),
+                "24h0m0s",
+                "12h0m0s",
+                "12h0m0s",
+            ),
+            (
+                fixed_start + Duration::from_secs(5 * 60),
+                fixed_start + Duration::from_secs(10 * 60),
+                "-5m0s",
+                "-10m0s",
+                "5m0s",
+            ),
+            (
+                fixed_start - Duration::from_nanos(1_000_500),
+                fixed_start + Duration::from_nanos(1_001_000),
+                "1.0005ms",
+                "-1.001ms",
+                "2.0015ms",
+            ),
+        ];
 
-        for (min_t, max_t, label) in [
-            (past_min, past_max, "historical"),
-            (future_min, future_max, "future"),
-        ] {
+        let mut params = BTreeMap::new();
+        params.insert("query".to_string(), vec!["up".to_string()]);
+        let mut req = Request::builder()
+            .uri("/prometheus/api/v1/query_range?query=up")
+            .body(Vec::new())
+            .unwrap();
+        req.extensions_mut()
+            .insert(TenantIds(vec!["tenant-1".to_string()]));
+
+        for (min_t, max_t, exp_since_min, exp_since_max, exp_len) in cases {
             records.lock().unwrap().clear();
-            let handler = Handler::new(
-                HandlerConfig {
-                    query_stats_enabled: true,
-                    ..HandlerConfig::default()
-                },
-                Arc::new(move |req: Request<Vec<u8>>| {
-                    if let Some(shared) = query_details_from_extension(&req) {
-                        let mut guard = shared.write().unwrap();
-                        guard.min_t = Some(min_t);
-                        guard.max_t = Some(max_t);
-                    }
-                    Ok(HandlerResponse::new(StatusCode::OK, b"{}".to_vec()))
-                }),
-                Arc::clone(&logger) as Arc<dyn Logger>,
+            let details = crate::querymiddleware::querydetails::QueryDetailsContext::new_empty().details;
+            {
+                let mut guard = details.write().unwrap();
+                guard.min_t = Some(min_t);
+                guard.max_t = Some(max_t);
+            }
+            handler.report_query_stats(
+                &req,
+                &params,
+                fixed_start,
+                Duration::from_millis(10),
+                2,
+                Some(&details),
+                200,
                 None,
             );
-            let mut req = Request::builder()
-                .uri("/prometheus/api/v1/query_range?query=up")
-                .body(Vec::new())
-                .unwrap();
-            req.extensions_mut()
-                .insert(TenantIds(vec!["tenant-1".to_string()]));
-            assert_eq!(handler.serve_http(req).status(), StatusCode::OK);
 
             let logged = records.lock().unwrap();
             let stats_log = logged
                 .iter()
                 .find(|m| m.get("msg").map(String::as_str) == Some("query stats"))
                 .expect("expected query stats log line");
-            let since_min = stats_log
-                .get("time_since_min_time")
-                .expect("time_since_min_time must be logged");
-            let since_max = stats_log
-                .get("time_since_max_time")
-                .expect("time_since_max_time must be logged");
-            if label == "historical" {
-                assert_ne!(since_min, "0s", "historical time_since_min_time must not saturate to 0s");
-                assert_ne!(since_max, "0s", "historical time_since_max_time must not saturate to 0s");
-                assert!(
-                    since_min.starts_with("24h0m"),
-                    "expected ~24h for time_since_min_time, got {since_min}"
-                );
-                assert!(
-                    since_max.starts_with("12h0m"),
-                    "expected ~12h for time_since_max_time, got {since_max}"
-                );
-                assert_eq!(stats_log.get("length").map(String::as_str), Some("12h0m0s"));
-            } else {
-                assert!(
-                    since_min.starts_with("-4m59") || since_min.starts_with("-5m0s"),
-                    "expected negative ~-5m for future time_since_min_time, got {since_min}"
-                );
-                assert!(
-                    since_max.starts_with("-9m59") || since_max.starts_with("-10m0s"),
-                    "expected negative ~-10m for future time_since_max_time, got {since_max}"
-                );
-                assert_eq!(stats_log.get("length").map(String::as_str), Some("5m0s"));
-            }
+            assert_eq!(
+                stats_log.get("time_since_min_time").map(String::as_str),
+                Some(exp_since_min)
+            );
+            assert_eq!(
+                stats_log.get("time_since_max_time").map(String::as_str),
+                Some(exp_since_max)
+            );
+            assert_eq!(
+                stats_log.get("length").map(String::as_str),
+                Some(exp_len)
+            );
         }
     }
 
@@ -2490,5 +2519,11 @@ mod time_since_logging_tests {
             "-5m0s"
         );
         assert_eq!(format_signed_time_diff(now, now), "0s");
+        assert_eq!(format_go_duration_nanos(1_000_500), "1.0005ms");
+        assert_eq!(format_go_duration_nanos(-1_000_500), "-1.0005ms");
+        assert_eq!(format_go_duration_nanos(1_001_000), "1.001ms");
+        assert_eq!(format_go_duration_nanos(-1_001_000), "-1.001ms");
+        assert_eq!(format_go_duration_nanos(1_005), "1.005µs");
+        assert_eq!(format_go_duration_nanos(-1_005), "-1.005µs");
     }
 }

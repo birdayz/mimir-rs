@@ -836,3 +836,140 @@ async fn test_remote_execution_many_querier_failures_fail_root_query_once() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_mqe_tripperware_propagates_active_frontend_span_and_baggage_into_enqueue() {
+    use std::collections::HashMap;
+    use mimir_common::tracing::{PropagatorSet, TraceContext};
+    use mimir_frontend::querymiddleware::tripperware::TripperwareBuilder;
+    use mimir_frontend::querymiddleware::{Config as QmConfig, RoundTripper};
+
+    type CapturedMetadata = Arc<Mutex<Vec<HashMap<String, Vec<String>>>>>;
+    let seen_metadata: CapturedMetadata = Arc::new(Mutex::new(Vec::new()));
+    let reply: Arc<ReplyFn> = {
+        let seen_metadata = Arc::clone(&seen_metadata);
+        Arc::new(move |frontend, message| {
+            if message.r#type == FrontendToSchedulerType::ENQUEUE as i32 {
+                if let Some(
+                    mimir_proto::schedulerpb::frontend_to_scheduler::Payload::ProtobufRequest(
+                        proto_req,
+                    ),
+                ) = &message.payload
+                {
+                    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+                    for entry in &proto_req.metadata {
+                        map.insert(entry.key.clone(), entry.value.clone());
+                    }
+                    seen_metadata.lock().push(map);
+                }
+                spawn_response(
+                    frontend,
+                    message,
+                    success_messages(request_node_index(message)),
+                    Duration::ZERO,
+                    None,
+                );
+            }
+            ok_reply()
+        })
+    };
+
+    let fixture = setup(false, false, reply).await;
+    let limits = Arc::new(MockLimits::default());
+    let eng = engine(
+        Planner {
+            sharding: false,
+            spin_off: None,
+            total_shards: 1,
+        },
+        limits,
+    );
+    let mqe_handler = handler(&fixture, eng, false);
+
+    let qm_cfg = QmConfig {
+        enable_remote_execution: true,
+        ..QmConfig::default()
+    };
+    let tripperware = TripperwareBuilder::new(
+        qm_cfg,
+        Arc::new(MockLimits::default()),
+        Codec::default(),
+    )
+    .with_engine_handler(mqe_handler)
+    .build();
+    struct UnreachableDownstream;
+    impl RoundTripper for UnreachableDownstream {
+        fn round_trip(
+            &self,
+            _request: &http::Request<Vec<u8>>,
+        ) -> Result<http::Response<Vec<u8>>, mimir_frontend::querymiddleware::MiddlewareError> {
+            panic!("MQE remote execution must not call legacy HTTP downstream");
+        }
+    }
+    let rt = tripperware(Arc::new(UnreachableDownstream));
+
+    let active_span = TraceContext {
+        trace_id: [0x12; 16],
+        span_id: [0x34; 8],
+        sampled: true,
+        trace_flags: 0x01,
+        remote: false,
+        jaeger_debug_id: None,
+        tracestate: Some("vendor=mqe".to_string()),
+        baggage: Some("region=west".to_string()),
+    };
+
+    let end_s = now_ms() / 1000;
+    let start_s = end_s - 60;
+    for uri in [
+        format!("/prometheus/api/v1/query?query=up&time={end_s}"),
+        format!("/prometheus/api/v1/query_range?query=up&start={start_s}&end={end_s}&step=30"),
+    ] {
+        seen_metadata.lock().clear();
+        let mut req = http::Request::builder()
+            .method("GET")
+            .uri(&uri)
+            .header("X-Scope-OrgID", USER)
+            .header(
+                "traceparent",
+                "00-12121212121212121212121212121212-9999999999999999-01",
+            )
+            .header("baggage", "region=west")
+            .body(Vec::new())
+            .unwrap();
+        req.extensions_mut().insert(active_span.clone());
+        req.extensions_mut().insert(PropagatorSet::default());
+
+        let rt_clone = Arc::clone(&rt);
+        let resp = tokio::task::spawn_blocking(move || rt_clone.round_trip(&req))
+            .await
+            .unwrap()
+            .expect("MQE tripperware round_trip must succeed");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+
+        let captured = seen_metadata.lock();
+        assert!(
+            !captured.is_empty(),
+            "expected at least one MQE ENQUEUE for {uri}"
+        );
+        for md in captured.iter() {
+            assert_eq!(
+                md.get("traceparent").and_then(|v| v.first()).map(String::as_str),
+                Some(active_span.to_traceparent().as_str()),
+                "MQE ENQUEUE must carry active frontend span ID, not caller span ID ({uri})"
+            );
+            assert_eq!(
+                md.get("tracestate").and_then(|v| v.first()).map(String::as_str),
+                Some("vendor=mqe")
+            );
+            assert_eq!(
+                md.get("baggage").and_then(|v| v.first()).map(String::as_str),
+                Some("region=west")
+            );
+            assert_eq!(
+                md.get("uber-trace-id").and_then(|v| v.first()).map(String::as_str),
+                Some(active_span.to_uber_trace_id().as_str())
+            );
+        }
+    }
+}

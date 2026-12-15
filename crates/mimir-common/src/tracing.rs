@@ -29,11 +29,16 @@ pub struct TraceContext {
     pub remote: bool,
     pub jaeger_debug_id: Option<String>,
     pub tracestate: Option<String>,
+    pub baggage: Option<String>,
 }
 
 impl TraceContext {
     pub fn is_valid(&self) -> bool {
         self.trace_id != [0u8; 16] && self.span_id != [0u8; 8]
+    }
+
+    pub fn has_propagation_data(&self) -> bool {
+        self.is_valid() || self.baggage.as_deref().is_some_and(|b| !b.is_empty())
     }
 
     pub fn is_sampled(&self) -> bool {
@@ -292,7 +297,7 @@ impl SamplerKind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PropagatorSet {
     pub tracecontext: bool,
     pub baggage: bool,
@@ -748,6 +753,7 @@ pub fn parse_traceparent(header: &str) -> Option<TraceContext> {
         remote: true,
         jaeger_debug_id: None,
         tracestate: None,
+        baggage: None,
     };
     sc.is_valid().then_some(sc)
 }
@@ -796,6 +802,7 @@ pub fn parse_uber_trace_id(header: &str) -> Option<TraceContext> {
         remote: true,
         jaeger_debug_id: debug.then(|| "1".to_string()),
         tracestate: None,
+        baggage: None,
     };
     sc.is_valid().then_some(sc)
 }
@@ -808,6 +815,7 @@ pub fn extract_from_headers<'a>(
 ) -> TraceContext {
     let mut traceparent: Option<&str> = None;
     let mut tracestate: Option<&str> = None;
+    let mut baggage_values: Vec<&str> = Vec::new();
     let mut uber_trace_id: Option<&str> = None;
     let mut jaeger_debug_id: Option<&str> = None;
 
@@ -816,6 +824,11 @@ pub fn extract_from_headers<'a>(
             traceparent = Some(v);
         } else if k.eq_ignore_ascii_case("tracestate") && tracestate.is_none() {
             tracestate = Some(v);
+        } else if k.eq_ignore_ascii_case("baggage") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                baggage_values.push(trimmed);
+            }
         } else if k.eq_ignore_ascii_case("uber-trace-id") && uber_trace_id.is_none() {
             uber_trace_id = Some(v);
         } else if k.eq_ignore_ascii_case("jaeger-debug-id") && jaeger_debug_id.is_none() && !v.is_empty() {
@@ -834,6 +847,10 @@ pub fn extract_from_headers<'a>(
         }
     }
 
+    if propagators.baggage && !baggage_values.is_empty() {
+        ctx.baggage = Some(baggage_values.join(","));
+    }
+
     if propagators.jaeger {
         if let Some(utid) = uber_trace_id {
             if let Some(parsed) = parse_uber_trace_id(utid) {
@@ -842,7 +859,9 @@ pub fn extract_from_headers<'a>(
                         ctx.jaeger_debug_id = parsed.jaeger_debug_id;
                     }
                 } else {
+                    let preserved_baggage = ctx.baggage.take();
                     ctx = parsed;
+                    ctx.baggage = preserved_baggage;
                 }
             }
         }
@@ -867,6 +886,17 @@ pub fn extract_w3c_trace_context<'a>(
     extract_from_headers(headers, &w3c_only)
 }
 
+/// Extracts TraceContext from an http::HeaderMap using an explicit PropagatorSet.
+pub fn extract_from_http_headers_with_propagators(
+    headers: &hyper::http::HeaderMap,
+    propagators: &PropagatorSet,
+) -> TraceContext {
+    let iter = headers
+        .iter()
+        .filter_map(|(k, v)| v.to_str().ok().map(|vs| (k.as_str(), vs)));
+    extract_from_headers(iter, propagators)
+}
+
 /// Extracts TraceContext from an http::HeaderMap using the global propagator.
 /// When global tracing is unset or disabled, returns an empty no-op TraceContext
 /// matching Go dskit/tracing (no-op global TextMapPropagator).
@@ -874,10 +904,7 @@ pub fn extract_from_http_headers(headers: &hyper::http::HeaderMap) -> TraceConte
     let Some(rt) = global_tracing().filter(|t| t.enabled) else {
         return TraceContext::default();
     };
-    let iter = headers
-        .iter()
-        .filter_map(|(k, v)| v.to_str().ok().map(|vs| (k.as_str(), vs)));
-    extract_from_headers(iter, &rt.propagators)
+    extract_from_http_headers_with_propagators(headers, &rt.propagators)
 }
 
 /// Starts a server/consumer span context from an extracted parent context using an explicit
@@ -895,6 +922,7 @@ pub fn start_server_span_context_with_runtime(
     let effective_parent = if create_new_trace {
         TraceContext {
             jaeger_debug_id: extracted.jaeger_debug_id.clone(),
+            baggage: extracted.baggage.clone(),
             ..TraceContext::default()
         }
     } else {
@@ -925,6 +953,7 @@ pub fn start_server_span_context_with_runtime(
             remote: false,
             jaeger_debug_id: effective_parent.jaeger_debug_id,
             tracestate: effective_parent.tracestate,
+            baggage: effective_parent.baggage,
         },
         parent_span_id,
     )
@@ -954,6 +983,7 @@ pub fn mint_sampled_child_context(parent: &TraceContext) -> (TraceContext, Optio
         remote: false,
         jaeger_debug_id: parent.jaeger_debug_id.clone(),
         tracestate: parent.tracestate.clone(),
+        baggage: parent.baggage.clone(),
     };
     (child, Some(parent.span_id))
 }

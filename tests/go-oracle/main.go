@@ -163,6 +163,10 @@ func main() {
 		out, err = cmdW5TSDBQuery(input)
 	case "w5-shard-of":
 		out, err = cmdW5ShardOf(input)
+	case "bucketcache-iter-codec":
+		out, err = cmdBucketcacheIterCodec(input)
+	case "httpgrpc-trace-carrier":
+		out, err = cmdHttpgrpcTraceCarrier(input)
 	case "w5-sparse-build":
 		out, err = cmdW5SparseBuild(input)
 	default:
