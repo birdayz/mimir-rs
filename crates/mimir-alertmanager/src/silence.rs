@@ -726,10 +726,12 @@ fn decode_state<R: Read>(mut r: R) -> Result<BTreeMap<String, MeshEntry>> {
     let mut out = BTreeMap::new();
     while !slice.is_empty() {
         let m = MeshSilence::decode_length_delimited(&mut slice)?;
-        let s = m.silence.ok_or(Error::InvalidState)?;
+        let mut s = m.silence.ok_or(Error::InvalidState)?;
         if s.id.is_empty() {
             return Err(Error::InvalidState);
         }
+        // Go silence/silence.go:1384,1409-1417: normalize legacy field 2 matchers on decode.
+        postprocess(&mut s);
         out.insert(
             s.id.clone(),
             MeshEntry {
@@ -891,21 +893,48 @@ mod tests {
     fn snapshot_roundtrip() {
         let s = Silences::new(Duration::from_secs(3600));
         let now = Utc::now();
-        s.set_at(sil("", now, now + chrono::Duration::hours(1)), now)
-            .unwrap();
+        // F52: two distinguishable matcher sets so we pin that field 2 mirrors ONLY set 0
+        // while both sets survive in field 8.
+        let mut two_sets = sil("", now, now + chrono::Duration::hours(1));
+        two_sets.matcher_sets = vec![
+            MatcherSet {
+                matchers: vec![Matcher {
+                    r#type: MatcherType::Equal as i32,
+                    name: "alertname".into(),
+                    pattern: "FirstSet".into(),
+                }],
+            },
+            MatcherSet {
+                matchers: vec![Matcher {
+                    r#type: MatcherType::Equal as i32,
+                    name: "env".into(),
+                    pattern: "SecondSet".into(),
+                }],
+            },
+        ];
+        two_sets.matchers.clear();
+        s.set_at(two_sets, now).unwrap();
+        let version_before = s.version();
         let b = s.marshal_binary().unwrap();
-        // Verify serialized protobuf populates BOTH legacy field 2 `matchers`
-        // and field 8 `matcher_sets`, matching Go `prepareSilenceForMarshalling`.
+
         let mut slice = b.as_slice();
         let raw = MeshSilence::decode_length_delimited(&mut slice).unwrap();
         let raw_sil = raw.silence.unwrap();
-        assert_eq!(raw_sil.matcher_sets.len(), 1);
+        assert_eq!(raw_sil.matcher_sets.len(), 2);
         assert_eq!(raw_sil.matchers, raw_sil.matcher_sets[0].matchers);
-        assert_eq!(raw_sil.matchers.len(), 1);
+        assert_ne!(raw_sil.matchers, raw_sil.matcher_sets[1].matchers);
+
+        // F44: merging our own marshalled state back into the originating store must be a no-op
+        // with unchanged version (postprocess clears legacy field 2 on decode).
+        s.merge(&b).unwrap();
+        assert_eq!(s.version(), version_before);
 
         let s2 = Silences::new(Duration::from_secs(3600));
         s2.load_snapshot(b.as_slice()).unwrap();
         assert_eq!(s2.len(), 1);
+        let (loaded, _) = s2.query(&Query::default());
+        assert_eq!(loaded[0].matcher_sets.len(), 2);
+        assert!(loaded[0].matchers.is_empty());
     }
     #[test]
     fn rejects_all_empty_matchers() {

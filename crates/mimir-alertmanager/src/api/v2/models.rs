@@ -4,6 +4,43 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 
+/// Go `go-openapi/strfmt.ParseDateTime`: supports RFC3339/Nano/Millis/Micro
+/// (with or without colon in timezone offset), ISO8601 local/reduced-precision
+/// variants, sortable datetime, and date-only (`YYYY-MM-DD`) as midnight UTC.
+pub fn parse_strfmt_datetime(s: &str) -> Result<DateTime<Utc>, String> {
+    if s.is_empty() {
+        return Ok(DateTime::<Utc>::UNIX_EPOCH);
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Ok(dt.with_timezone(&Utc));
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f%z",
+        "%Y-%m-%dT%H:%M:%S%z",
+    ] {
+        if let Ok(dt) = DateTime::parse_from_str(s, fmt) {
+            return Ok(dt.with_timezone(&Utc));
+        }
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%MZ",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M:%S",
+    ] {
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            return Ok(ndt.and_utc());
+        }
+    }
+    if let Ok(nd) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        if let Some(ndt) = nd.and_hms_opt(0, 0, 0) {
+            return Ok(ndt.and_utc());
+        }
+    }
+    Err(format!("parsing time {s:?}: cannot parse as date-time"))
+}
+
 pub mod time_format {
     use super::*;
     pub fn serialize<S: Serializer>(t: &DateTime<Utc>, s: S) -> Result<S::Ok, S::Error> {
@@ -11,9 +48,7 @@ pub mod time_format {
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<DateTime<Utc>, D::Error> {
         let s = String::deserialize(d)?;
-        DateTime::parse_from_rfc3339(&s)
-            .map(|t| t.with_timezone(&Utc))
-            .map_err(serde::de::Error::custom)
+        parse_strfmt_datetime(&s).map_err(serde::de::Error::custom)
     }
     pub mod option {
         use super::*;
@@ -31,8 +66,8 @@ pub mod time_format {
         ) -> Result<Option<DateTime<Utc>>, D::Error> {
             let v = Option::<String>::deserialize(d)?;
             match v {
-                Some(s) => DateTime::parse_from_rfc3339(&s)
-                    .map(|t| Some(t.with_timezone(&Utc)))
+                Some(s) => parse_strfmt_datetime(&s)
+                    .map(Some)
                     .map_err(serde::de::Error::custom),
                 None => Ok(None),
             }
@@ -123,13 +158,21 @@ pub struct AlertGroup {
 fn default_true() -> bool {
     true
 }
+/// Go `api/v2/compat.go:112-115`: omitted OR explicit `null` `isEqual` defaults to true.
+fn deserialize_is_equal<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or(true))
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Matcher {
     pub name: String,
     pub value: String,
     #[serde(rename = "isRegex")]
     pub is_regex: bool,
-    #[serde(rename = "isEqual", default = "default_true")]
+    #[serde(
+        rename = "isEqual",
+        default = "default_true",
+        deserialize_with = "deserialize_is_equal"
+    )]
     pub is_equal: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

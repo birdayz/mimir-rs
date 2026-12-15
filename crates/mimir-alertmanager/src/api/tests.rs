@@ -87,6 +87,15 @@ async fn test_am_config_validation_api() {
         "error validating Alertmanager config: template: bad.tmpl:1: unclosed action"
     );
 
+    let multiline_bad = "alertmanager_config: |\n  route:\n    receiver: r\n  receivers:\n  - name: r\ntemplate_files:\n  \"multi.tmpl\": |\n    {{ define \"ok\" }}hi{{ end }}\n    {{ define \"bad\" }}\n    {{ unknownFunc .Status }}\n    {{ end }}\n";
+    let resp =
+        set_user_config(&store, Some("testing"), multiline_bad.as_bytes(), &limits, &cfg).await;
+    assert_eq!(resp.status, 400);
+    assert_eq!(
+        String::from_utf8_lossy(&resp.body).trim(),
+        "error validating Alertmanager config: template: multi.tmpl:3: function \"unknownFunc\" not defined"
+    );
+
     let route = "alertmanager_config: |\n  route:\n    receiver: r\n  receivers:\n  - name: r\n";
     for (files, templates, want) in [
         ("\"/absolute/filepath\": \"t\"", "", r#"invalid template name "/absolute/filepath": the template name cannot contain any path"#),

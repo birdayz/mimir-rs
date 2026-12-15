@@ -24,6 +24,7 @@ pub struct AlertmanagerEngine {
     pub started_at: DateTime<Utc>,
     pub external_status: Option<AlertmanagerStatus>,
     pub metrics: Option<Arc<crate::tenant_metrics::TenantMetrics>>,
+    pub utf8_strict_mode: Option<bool>,
 }
 
 impl AlertmanagerEngine {
@@ -43,6 +44,7 @@ impl AlertmanagerEngine {
             started_at: Utc::now(),
             external_status: None,
             metrics: None,
+            utf8_strict_mode: None,
         }
     }
     fn status_for(&self, alert: &Alert) -> (Vec<String>, Vec<String>) {
@@ -72,15 +74,15 @@ impl AlertmanagerEngine {
             .find(|r| r.name == name)
             .cloned()
     }
+    /// Go `api/v2/api.go:318-322`: preserve exact matched route order and
+    /// multiplicity without sorting or deduplicating.
     fn route_receivers(&self, alert: &Alert) -> Vec<String> {
-        let unique: BTreeSet<String> = self
-            .dispatcher
+        self.dispatcher
             .route
             .matches(&alert.labels)
             .into_iter()
             .map(|r| r.opts.receiver.clone())
-            .collect();
-        unique.into_iter().collect()
+            .collect()
     }
     fn alert_matches(&self, alert: &Alert, q: &AlertQuery, p: &ParsedAlertQuery) -> bool {
         let now = Utc::now();
@@ -210,11 +212,14 @@ impl Engine for AlertmanagerEngine {
             }
             all.push(a);
         }
+        let utf8_strict = self
+            .utf8_strict_mode
+            .unwrap_or_else(crate::config::utf8_strict_mode);
         let mut out = Vec::with_capacity(all.len());
         let mut validation_errs = Vec::new();
         for mut a in all {
             a.labels.retain(|_, v| !v.is_empty());
-            if let Err(e) = validate_alert(&a) {
+            if let Err(e) = validate_alert_with_mode(&a, utf8_strict) {
                 validation_errs.push(e);
                 if let Some(m) = &self.metrics {
                     m.api.invalid.inc();
@@ -235,10 +240,11 @@ impl Engine for AlertmanagerEngine {
     async fn alert_groups(&self, filter: AlertQuery) -> Result<Vec<AlertGroup>> {
         let parsed = parse_alert_query(&filter)?;
         let groups = self.dispatcher.groups_filtered(|_, _| true);
-        // Go Dispatcher.Groups collects all matched route receivers per alert
-        // fingerprint across all route-filtered groups (including continue: true).
+        // Go Dispatcher.Groups (dispatch/dispatch.go:378-386,418-420): append
+        // each matched route's receiver per fingerprint, then sort the Vec
+        // while preserving duplicates.
         let mut matched_groups = Vec::with_capacity(groups.len());
-        let mut all_receivers: BTreeMap<Fingerprint, BTreeSet<String>> = BTreeMap::new();
+        let mut all_receivers: BTreeMap<Fingerprint, Vec<String>> = BTreeMap::new();
         for g in groups {
             if let Some(re) = &parsed.receiver {
                 if !re.is_match(&g.receiver) {
@@ -266,9 +272,12 @@ impl Engine for AlertmanagerEngine {
                 all_receivers
                     .entry(a.fingerprint())
                     .or_default()
-                    .insert(g.receiver.clone());
+                    .push(g.receiver.clone());
             }
             matched_groups.push((g, matching_alerts));
+        }
+        for receivers in all_receivers.values_mut() {
+            receivers.sort();
         }
         let mut out = Vec::with_capacity(matched_groups.len());
         for (g, matching_alerts) in matched_groups {
@@ -281,7 +290,7 @@ impl Engine for AlertmanagerEngine {
                 let (sil, inh) = self.status_for(a);
                 let receivers = all_receivers
                     .get(&a.fingerprint())
-                    .map(|set| set.iter().cloned().collect())
+                    .cloned()
                     .unwrap_or_else(|| vec![g.receiver.clone()]);
                 alerts.push(super::to_gettable(a, sil, inh, receivers, muted_by.clone()));
             }
@@ -439,10 +448,6 @@ fn _types(_: Fingerprint, _: BTreeSet<String>, _: Matchers) {}
 /// Go `alert.Alert.Validate` + `compat.IsValidLabelName`: honors
 /// `utf8_strict_mode` (any non-empty valid UTF-8 name when enabled, classic
 /// ASCII `[a-zA-Z_][a-zA-Z0-9_]*` otherwise).
-fn validate_alert(a: &Alert) -> std::result::Result<(), String> {
-    validate_alert_with_mode(a, crate::config::utf8_strict_mode())
-}
-
 fn validate_alert_with_mode(a: &Alert, utf8_strict: bool) -> std::result::Result<(), String> {
     if a.ends_at < a.starts_at {
         return Err("start time must be before end time".into());
@@ -609,95 +614,178 @@ receivers:
 
     #[tokio::test]
     async fn post_alerts_accepts_utf8_and_dotted_label_names_in_utf8_strict_mode() {
-        struct ModeGuard(bool);
-        impl Drop for ModeGuard {
-            fn drop(&mut self) {
-                crate::config::set_utf8_strict_mode(self.0);
-            }
-        }
-        let _guard = ModeGuard(crate::config::utf8_strict_mode());
+        // Per-engine mode avoids mutating process-wide atomic during parallel tests (F24).
+        let p_classic = Arc::new(MemAlerts::new());
+        let (mut classic, _d1) = engine_with(p_classic.clone());
+        classic.utf8_strict_mode = Some(false);
 
-        let p = Arc::new(MemAlerts::new());
-        let (e, _d) = engine_with(p.clone());
-        let utf8_alert = PostableAlert {
+        let p_strict = Arc::new(MemAlerts::new());
+        let (mut strict, _d2) = engine_with(p_strict.clone());
+        strict.utf8_strict_mode = Some(true);
+
+        // Non-ASCII Unicode label key (F25).
+        let unicode_label = PostableAlert {
             labels: BTreeMap::from([
-                ("alertname".into(), "Utf8Alert".into()),
-                ("env".into(), "prod".into()),
-                ("service.name".into(), "payments-🚀".into()),
+                ("alertname".into(), "Utf8LabelAlert".into()),
+                ("sérvice.🚀".into(), "payments".into()),
             ]),
-            annotations: BTreeMap::from([("meta.note".into(), "ok".into())]),
+            annotations: BTreeMap::new(),
             starts_at: Some(Utc::now() - chrono::Duration::minutes(1)),
             ends_at: Some(Utc::now() + chrono::Duration::hours(1)),
             generator_url: String::new(),
         };
+        let err = classic
+            .post_alerts(vec![unicode_label.clone()])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("sérvice.🚀"), "{err}");
+        strict.post_alerts(vec![unicode_label]).await.unwrap();
 
-        // Classic mode rejects dotted label names.
-        crate::config::set_utf8_strict_mode(false);
-        let err = e.post_alerts(vec![utf8_alert.clone()]).await.unwrap_err();
-        assert!(err.to_string().contains("service.name"), "{err}");
+        // Valid ASCII labels with non-ASCII Unicode annotation key (F25).
+        let unicode_ann = PostableAlert {
+            labels: BTreeMap::from([("alertname".into(), "Utf8AnnAlert".into())]),
+            annotations: BTreeMap::from([("nōte.🚀".into(), "ok".into())]),
+            starts_at: Some(Utc::now() - chrono::Duration::minutes(1)),
+            ends_at: Some(Utc::now() + chrono::Duration::hours(1)),
+            generator_url: String::new(),
+        };
+        let err = classic
+            .post_alerts(vec![unicode_ann.clone()])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid annotations"), "{err}");
+        strict.post_alerts(vec![unicode_ann]).await.unwrap();
 
-        // UTF-8 strict mode accepts dotted/UTF-8 label & annotation names.
-        crate::config::set_utf8_strict_mode(true);
-        e.post_alerts(vec![utf8_alert]).await.unwrap();
-        let stored = p.list().await.unwrap();
-        assert_eq!(stored.len(), 1);
-        assert_eq!(
-            stored[0].labels.get("service.name").map(String::as_str),
-            Some("payments-🚀")
-        );
+        // Empty label key and empty annotation key must still be rejected in strict mode (F25).
+        let empty_label = PostableAlert {
+            labels: BTreeMap::from([("".into(), "v".into()), ("alertname".into(), "E".into())]),
+            annotations: BTreeMap::new(),
+            starts_at: Some(Utc::now() - chrono::Duration::minutes(1)),
+            ends_at: Some(Utc::now() + chrono::Duration::hours(1)),
+            generator_url: String::new(),
+        };
+        assert!(strict.post_alerts(vec![empty_label]).await.is_err());
+
+        let empty_ann = PostableAlert {
+            labels: BTreeMap::from([("alertname".into(), "EA".into())]),
+            annotations: BTreeMap::from([("".into(), "v".into())]),
+            starts_at: Some(Utc::now() - chrono::Duration::minutes(1)),
+            ends_at: Some(Utc::now() + chrono::Duration::hours(1)),
+            generator_url: String::new(),
+        };
+        assert!(strict.post_alerts(vec![empty_ann]).await.is_err());
+
+        let stored = p_strict.list().await.unwrap();
+        assert_eq!(stored.len(), 2);
     }
 
     #[tokio::test]
-    async fn alert_groups_include_all_continue_route_receivers() {
+    async fn alerts_and_groups_preserve_receiver_order_multiplicity_and_filtering() {
+        // Reversed lexical order (z-wh then a-wh), duplicate receiver (dup-wh twice),
+        // and two distinct fingerprints matching different subsets (F4, F23, F26).
         let cfg = Config::load(
             r#"
 route:
   receiver: root-wh
   group_by: [alertname]
   routes:
-  - receiver: default-wh
+  - receiver: z-wh
     continue: true
     matchers: [env="prod"]
-  - receiver: custom-tmpl-wh
+  - receiver: a-wh
+    continue: true
     matchers: [env="prod"]
+  - receiver: dup-wh
+    continue: true
+    matchers: [tier="dup"]
+  - receiver: dup-wh
+    matchers: [tier="dup"]
 receivers:
 - name: root-wh
-- name: default-wh
-- name: custom-tmpl-wh
+- name: z-wh
+- name: a-wh
+- name: dup-wh
 "#,
         )
         .unwrap();
         let p = Arc::new(MemAlerts::new());
-        let mut a = Alert::default();
-        a.labels.insert("alertname".into(), "NormalFiring".into());
-        a.labels.insert("env".into(), "prod".into());
-        a.starts_at = Utc::now() - chrono::Duration::minutes(1);
-        a.ends_at = Utc::now() + chrono::Duration::hours(1);
-        p.put(vec![a.clone()]).await.unwrap();
+        let mut a1 = Alert::default();
+        a1.labels.insert("alertname".into(), "ProdAlert".into());
+        a1.labels.insert("env".into(), "prod".into());
+        a1.starts_at = Utc::now() - chrono::Duration::minutes(1);
+        a1.ends_at = Utc::now() + chrono::Duration::hours(1);
+
+        let mut a2 = Alert::default();
+        a2.labels.insert("alertname".into(), "DupAlert".into());
+        a2.labels.insert("tier".into(), "dup".into());
+        a2.starts_at = Utc::now() - chrono::Duration::minutes(1);
+        a2.ends_at = Utc::now() + chrono::Duration::hours(1);
+
+        p.put(vec![a1.clone(), a2.clone()]).await.unwrap();
         let d = Arc::new(Dispatcher::new(
             crate::dispatch::Route::new(cfg.route.as_ref().unwrap()),
             cfg.intervener(),
         ));
-        d.process(vec![a]);
+        d.process(vec![a1, a2]);
         let e = AlertmanagerEngine::new(
             p,
             Arc::new(Silences::new(std::time::Duration::from_secs(3600))),
             d,
             Arc::new(parking_lot::RwLock::new(cfg)),
         );
-        let groups = e
+
+        // GET /api/v2/alerts preserves route traversal order (z-wh, a-wh) and multiplicity (dup-wh, dup-wh).
+        let all_alerts = e.alerts(AlertQuery::from_query(None)).await.unwrap();
+        let by_name = |name: &str| -> Vec<String> {
+            all_alerts
+                .iter()
+                .find(|a| a.labels.get("alertname").map(String::as_str) == Some(name))
+                .unwrap()
+                .receivers
+                .iter()
+                .map(|r| r.name.clone())
+                .collect()
+        };
+        assert_eq!(by_name("ProdAlert"), vec!["z-wh", "a-wh"]);
+        assert_eq!(by_name("DupAlert"), vec!["dup-wh", "dup-wh"]);
+
+        // GET /api/v2/alerts/groups sorts per-fingerprint receivers while preserving duplicates,
+        // without leaking receivers across fingerprints.
+        let all_groups = e
             .alert_groups(AlertQuery::from_groups_query(None))
             .await
             .unwrap();
-        assert_eq!(groups.len(), 2);
-        for g in &groups {
-            assert_eq!(g.alerts.len(), 1);
-            let names: Vec<&str> = g.alerts[0]
-                .receivers
-                .iter()
-                .map(|r| r.name.as_str())
-                .collect();
-            assert_eq!(names, vec!["custom-tmpl-wh", "default-wh"]);
+        let prod_groups: Vec<_> = all_groups
+            .iter()
+            .filter(|g| g.alerts.iter().any(|a| a.labels.get("alertname").map(String::as_str) == Some("ProdAlert")))
+            .collect();
+        assert_eq!(prod_groups.len(), 2);
+        for g in prod_groups {
+            let names: Vec<&str> = g.alerts[0].receivers.iter().map(|r| r.name.as_str()).collect();
+            assert_eq!(names, vec!["a-wh", "z-wh"]);
         }
+        let dup_groups: Vec<_> = all_groups
+            .iter()
+            .filter(|g| g.alerts.iter().any(|a| a.labels.get("alertname").map(String::as_str) == Some("DupAlert")))
+            .collect();
+        assert_eq!(dup_groups.len(), 2);
+        for g in dup_groups {
+            let names: Vec<&str> = g.alerts[0].receivers.iter().map(|r| r.name.as_str()).collect();
+            assert_eq!(names, vec!["dup-wh", "dup-wh"]);
+        }
+
+        // Filtering by receiver regex restricts both groups and collected receivers (F26).
+        let only_z = e
+            .alert_groups(AlertQuery::from_groups_query(Some("receiver=z-wh")))
+            .await
+            .unwrap();
+        assert_eq!(only_z.len(), 1);
+        assert_eq!(only_z[0].receiver.name, "z-wh");
+        let z_recvs: Vec<&str> = only_z[0].alerts[0]
+            .receivers
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(z_recvs, vec!["z-wh"]);
     }
 }

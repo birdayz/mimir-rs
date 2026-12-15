@@ -95,7 +95,7 @@ impl ReceiverClient {
                 configured.auth.apply(request, authorization).await?
             }
         };
-        Ok(req.header(reqwest::header::USER_AGENT, USER_AGENT_HEADER))
+        Ok(req)
     }
 
     pub async fn post(&self, url: &str) -> Result<reqwest::RequestBuilder> {
@@ -1023,6 +1023,7 @@ async fn post_json(client: &ReceiverClient, url: &str, body: &Value) -> Result<r
     let response = client
         .post(url)
         .await?
+        .header(reqwest::header::USER_AGENT, USER_AGENT_HEADER)
         .json(body)
         .send()
         .await
@@ -2190,6 +2191,7 @@ impl Notifier for Incidentio {
             req = req.bearer_auth(self.config.alert_source_token.expose());
         }
         let resp = req
+            .header(reqwest::header::USER_AGENT, USER_AGENT_HEADER)
             .json(&msg)
             .send()
             .await
@@ -2255,7 +2257,15 @@ impl Notifier for Jira {
         } else {
             format!("{base}/search")
         };
-        let resp = post_json(&self.client, &search_url, &search).await?;
+        let resp = self
+            .client
+            .post(&search_url)
+            .await?
+            .header(reqwest::header::ACCEPT_LANGUAGE, "en")
+            .json(&search)
+            .send()
+            .await
+            .map_err(|e| NotifyError::Recoverable(redact_url(&e.to_string())))?;
         if !resp.status().is_success() {
             return check_response(resp).await;
         }
@@ -2281,6 +2291,7 @@ impl Notifier for Jira {
                     .client
                     .put(&url)
                     .await?
+                    .header(reqwest::header::ACCEPT_LANGUAGE, "en")
                     .json(&body)
                     .send()
                     .await
@@ -2289,7 +2300,16 @@ impl Notifier for Jira {
             }
             None => {
                 let url = format!("{base}/issue");
-                check_response(post_json(&self.client, &url, &body).await?).await
+                let resp = self
+                    .client
+                    .post(&url)
+                    .await?
+                    .header(reqwest::header::ACCEPT_LANGUAGE, "en")
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|e| NotifyError::Recoverable(redact_url(&e.to_string())))?;
+                check_response(resp).await
             }
         }
     }
@@ -5957,13 +5977,66 @@ mod tests {
         let seen = seen.lock().unwrap();
         let body: Value = serde_json::from_str(request_body(&seen[0])).unwrap();
         assert_eq!(body, json!({"count": 1}));
+        // F51: match header name case-insensitively, assert single value case-sensitively.
         let raw_headers = seen[0].split("\r\n\r\n").next().unwrap_or("");
-        assert!(
-            raw_headers
-                .lines()
-                .any(|l| l.eq_ignore_ascii_case("user-agent: Alertmanager/")),
-            "expected User-Agent: Alertmanager/ header, got:\n{raw_headers}"
+        let ua_values: Vec<&str> = raw_headers
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .filter(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, v)| v.trim())
+            .collect();
+        assert_eq!(
+            ua_values,
+            vec!["Alertmanager/"],
+            "expected single exact User-Agent: Alertmanager/ header, got:\n{raw_headers}"
         );
+    }
+
+    #[tokio::test]
+    async fn jira_does_not_force_alertmanager_user_agent() {
+        // F43: Go notify/jira/jira.go sets Content-Type and Accept-Language: en,
+        // NOT notify.UserAgentHeader.
+        let (addr, seen) = spawn_http_mock(false, |_| {
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"issues\":[]}"
+                .to_string()
+        })
+        .await;
+        let cfg = JiraConfig {
+            api_url: Some(crate::config::Url::parse(&format!("http://{addr}/rest/api/2")).unwrap()),
+            project: "OPS".into(),
+            issue_type: "Bug".into(),
+            summary: crate::config::JiraFieldConfig {
+                template: "{{ .CommonLabels.alertname }}".into(),
+                enable_update: None,
+            },
+            ..Default::default()
+        };
+        Jira::new(cfg)
+            .notify(&templating_ctx(), &[alert("A")])
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "expected Jira search + create requests");
+        for raw in seen.iter() {
+            let headers = raw.split("\r\n\r\n").next().unwrap_or("");
+            let ua_values: Vec<&str> = headers
+                .lines()
+                .filter_map(|l| l.split_once(':'))
+                .filter(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, v)| v.trim())
+                .collect();
+            assert!(
+                !ua_values.contains(&"Alertmanager/"),
+                "Jira must not send Alertmanager/ User-Agent:\n{headers}"
+            );
+            assert!(
+                headers.lines().any(|l| {
+                    l.split_once(':')
+                        .is_some_and(|(k, v)| k.eq_ignore_ascii_case("accept-language") && v.trim() == "en")
+                }),
+                "Jira must send Accept-Language: en:\n{headers}"
+            );
+        }
     }
 
     #[tokio::test]

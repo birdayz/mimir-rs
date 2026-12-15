@@ -392,6 +392,10 @@ fn error_response(status: StatusCode, message: &str) -> Response {
             axum::http::header::CONTENT_TYPE,
             axum::http::HeaderValue::from_static("text/plain; charset=utf-8"),
         );
+        headers.insert(
+            axum::http::header::X_CONTENT_TYPE_OPTIONS,
+            axum::http::HeaderValue::from_static("nosniff"),
+        );
         Bytes::from(format!("{message}\n"))
     };
     Response {

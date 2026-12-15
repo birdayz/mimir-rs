@@ -2305,8 +2305,49 @@ receivers:
     async fn status_html_content_type_and_unauth_alertmanager_ring_401_content_type() {
         let dir = tempfile::tempdir().unwrap();
         let am = test_am(dir.path());
+        let app = router_with_prefix(Arc::clone(&am), test_distributor(), None, "/alertmanager");
+
+        // F54: /multitenant_alertmanager/ring before startup returns text/html; charset=utf-8.
+        let pre_ring = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/multitenant_alertmanager/ring")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pre_ring.status(), StatusCode::OK);
+        assert_eq!(
+            pre_ring
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+
         am.start().unwrap();
-        let app = router_with_prefix(am, test_distributor(), None, "/alertmanager");
+
+        // F54: /multitenant_alertmanager/ring while running with no ring returns text/html; charset=utf-8.
+        let no_ring = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/multitenant_alertmanager/ring")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_ring.status(), StatusCode::OK);
+        assert_eq!(
+            no_ring
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
 
         let resp = app
             .clone()
@@ -2326,6 +2367,7 @@ receivers:
             Some("text/html; charset=utf-8")
         );
 
+        // F42: unauthenticated 401 returns both text/plain; charset=utf-8 and nosniff.
         let unauth = app
             .oneshot(
                 Request::builder()
@@ -2342,6 +2384,13 @@ receivers:
                 .get(axum::http::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok()),
             Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            unauth
+                .headers()
+                .get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
         );
     }
 
