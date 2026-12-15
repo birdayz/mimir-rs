@@ -348,6 +348,7 @@ impl IngestWriter {
         struct PendingPartition {
             pid: i32,
             recs: Vec<ProduceRecord>,
+            first_acked_offset: Option<i64>,
             last_err: Option<KafkaClientError>,
             retry_backoff: Duration,
         }
@@ -357,37 +358,60 @@ impl IngestWriter {
             .map(|(pid, recs)| PendingPartition {
                 pid,
                 recs,
+                first_acked_offset: None,
                 last_err: None,
                 retry_backoff: Duration::from_millis(25),
             })
             .collect();
 
-        // Warm metadata once if any partition's leader is not yet cached so partitions on distinct
-        // leaders can be driven concurrently with isolated per-broker retry budgets.
-        if initial_pending
-            .iter()
-            .any(|p| self.client.cached_partition_leader_node(topic, p.pid).is_none())
-        {
-            let remaining = self.write_timeout.saturating_sub(start.elapsed());
-            if !remaining.is_zero() {
-                let _ = tokio::time::timeout(remaining, self.client.refresh_metadata(&[topic])).await;
-            }
-        }
-
         let mut results: Vec<Result<(i32, i64), (i32, WriterError)>> =
             Vec::with_capacity(initial_pending.len());
         let deadline = tokio::time::Instant::from_std(start + self.write_timeout);
 
-        struct GroupOutcome {
-            settled: Vec<Result<(i32, i64), (i32, WriterError)>>,
-            retry: Vec<PendingPartition>,
+        enum TaskOutcome {
+            Produce {
+                settled: Vec<Result<(i32, i64), (i32, WriterError)>>,
+                retry_warm: Vec<PendingPartition>,
+                retry_meta: Vec<PendingPartition>,
+                retry_unknown: Vec<PendingPartition>,
+            },
+            Ready {
+                settled: Vec<Result<(i32, i64), (i32, WriterError)>>,
+                ready: Vec<PendingPartition>,
+                allow_unknown_leader: bool,
+            },
+        }
+
+        fn err_needs_meta_refresh(e: &KafkaClientError) -> bool {
+            matches!(
+                e,
+                KafkaClientError::Broker(
+                    ResponseError::NotLeaderOrFollower
+                        | ResponseError::LeaderNotAvailable
+                        | ResponseError::UnknownTopicOrPartition
+                        | ResponseError::BrokerNotAvailable
+                        | ResponseError::ReplicaNotAvailable
+                        | ResponseError::FencedLeaderEpoch
+                        | ResponseError::UnknownLeaderEpoch
+                        | ResponseError::NotController
+                ) | KafkaClientError::Io(_)
+                    | KafkaClientError::ConnectionClosed
+                    | KafkaClientError::ChosenBrokerDead
+                    | KafkaClientError::ConnectTimeout { .. }
+                    | KafkaClientError::RequestTimeout(_)
+                    | KafkaClientError::UnknownBroker
+                    | KafkaClientError::FirstReadEof(_)
+            )
         }
 
         let client_arc = Arc::clone(&self.client);
         let write_timeout = self.write_timeout;
         let compression = self.compression;
         let topic_owned = topic.to_string();
-        let spawn_broker_group = |group: Vec<PendingPartition>| -> BoxFuture<'static, GroupOutcome> {
+
+        let spawn_broker_group = |leader: Option<i32>,
+                                  group: Vec<PendingPartition>|
+         -> BoxFuture<'static, TaskOutcome> {
             let client = Arc::clone(&client_arc);
             let topic_str = topic_owned.clone();
             Box::pin(async move {
@@ -402,9 +426,11 @@ impl IngestWriter {
                             ),
                         )));
                     }
-                    return GroupOutcome {
+                    return TaskOutcome::Produce {
                         settled,
-                        retry: Vec::new(),
+                        retry_warm: Vec::new(),
+                        retry_meta: Vec::new(),
+                        retry_unknown: Vec::new(),
                     };
                 }
 
@@ -417,21 +443,37 @@ impl IngestWriter {
                         records: p.recs.clone(),
                     })
                     .collect();
+                let deadlines = vec![Some(deadline); batches.len()];
+                // Single-attempt, leader-pinned, detailed produce:
+                // - preserves acknowledged split prefixes so retries never duplicate committed chunks,
+                // - returns immediately on broker response so a moved/stalled sibling never consumes
+                //   a healthy sibling's retry budget.
                 let outcomes = client
-                    .produce_multi_with_deadline(batches, Some(deadline))
+                    .produce_multi_on_leader_once_detailed(leader, batches, deadlines, None)
                     .await;
 
-                let mut retry = Vec::new();
-                let mut need_unknown_refresh = false;
-                let mut had_retriable_non_unknown = false;
-                let mut group_backoff = Duration::from_millis(25);
-                for (mut p, res) in group.into_iter().zip(outcomes) {
-                    match res {
-                        Ok(base_offset) => settled.push(Ok((p.pid, base_offset))),
-                        Err(KafkaClientError::Broker(ResponseError::MessageTooLarge)) => {
+                let mut retry_warm = Vec::new();
+                let mut retry_meta = Vec::new();
+                let mut retry_unknown = Vec::new();
+                for (mut p, outcome) in group.into_iter().zip(outcomes) {
+                    if let Some(first) = outcome.acked_chunks.first() {
+                        p.first_acked_offset.get_or_insert(first.base_offset);
+                    }
+                    if outcome.unacked_start > 0 {
+                        let drain_n = outcome.unacked_start.min(p.recs.len());
+                        p.recs.drain(..drain_n);
+                    }
+                    match outcome.err {
+                        None => {
+                            settled.push(Ok((p.pid, p.first_acked_offset.unwrap_or(0))));
+                        }
+                        Some(_) if p.recs.is_empty() => {
+                            settled.push(Ok((p.pid, p.first_acked_offset.unwrap_or(0))));
+                        }
+                        Some(KafkaClientError::Broker(ResponseError::MessageTooLarge)) => {
                             settled.push(Err((p.pid, WriterError::WriteRequestDataItemTooLarge)));
                         }
-                        Err(KafkaClientError::Broker(ResponseError::UnknownTopicOrPartition)) => {
+                        Some(KafkaClientError::Broker(ResponseError::UnknownTopicOrPartition)) => {
                             p.last_err = Some(KafkaClientError::Broker(
                                 ResponseError::UnknownTopicOrPartition,
                             ));
@@ -444,109 +486,189 @@ impl IngestWriter {
                                     )),
                                 )));
                             } else {
-                                need_unknown_refresh = true;
-                                group_backoff = group_backoff.max(p.retry_backoff);
-                                p.retry_backoff =
-                                    (p.retry_backoff * 2).min(Duration::from_millis(250));
-                                retry.push(p);
+                                retry_unknown.push(p);
                             }
                         }
-                        Err(e) if ingest_writer_retriable_err(&e) => {
-                            p.last_err = Some(e);
-                            p.retry_backoff = Duration::from_millis(25);
-                            had_retriable_non_unknown = true;
-                            retry.push(p);
-                        }
-                        Err(e) => settled.push(Err((p.pid, WriterError::Kafka(e)))),
-                    }
-                }
-                if retry.is_empty() {
-                    return GroupOutcome { settled, retry };
-                }
-
-                if need_unknown_refresh {
-                    let unknown_limit = write_timeout.min(Duration::from_secs(2));
-                    let meta_remaining = unknown_limit.saturating_sub(start.elapsed());
-                    if !meta_remaining.is_zero() {
-                        let _ = tokio::time::timeout(
-                            meta_remaining,
-                            client.refresh_metadata(&[topic_str.as_str()]),
-                        )
-                        .await;
-                    }
-                    if start.elapsed() >= unknown_limit {
-                        let mut still_retry = Vec::new();
-                        for p in retry {
-                            if matches!(
-                                p.last_err,
-                                Some(KafkaClientError::Broker(
-                                    ResponseError::UnknownTopicOrPartition
-                                ))
-                            ) {
-                                settled.push(Err((
-                                    p.pid,
-                                    WriterError::Kafka(p.last_err.unwrap_or(
-                                        KafkaClientError::RequestTimeout(write_timeout),
-                                    )),
-                                )));
+                        Some(e) if ingest_writer_retriable_err(&e) => {
+                            if start.elapsed() >= write_timeout {
+                                settled.push(Err((p.pid, WriterError::Kafka(e))));
                             } else {
-                                still_retry.push(p);
+                                let needs_meta = err_needs_meta_refresh(&e)
+                                    || client
+                                        .cached_partition_leader_node(&topic_str, p.pid)
+                                        .is_none();
+                                p.last_err = Some(e);
+                                p.retry_backoff = Duration::from_millis(25);
+                                if needs_meta {
+                                    retry_meta.push(p);
+                                } else {
+                                    retry_warm.push(p);
+                                }
                             }
                         }
-                        retry = still_retry;
-                        if retry.is_empty() {
-                            return GroupOutcome { settled, retry };
-                        }
+                        Some(e) => settled.push(Err((p.pid, WriterError::Kafka(e)))),
                     }
-                } else if had_retriable_non_unknown {
-                    group_backoff = Duration::from_millis(25);
                 }
-
-                let remaining = write_timeout.saturating_sub(start.elapsed());
-                if remaining.is_zero() {
-                    for p in retry {
-                        settled.push(Err((
-                            p.pid,
-                            WriterError::Kafka(
-                                p.last_err
-                                    .unwrap_or(KafkaClientError::RequestTimeout(write_timeout)),
-                            ),
-                        )));
-                    }
-                    return GroupOutcome {
-                        settled,
-                        retry: Vec::new(),
-                    };
+                TaskOutcome::Produce {
+                    settled,
+                    retry_warm,
+                    retry_meta,
+                    retry_unknown,
                 }
-                tokio::time::sleep(group_backoff.min(remaining)).await;
-                GroupOutcome { settled, retry }
             })
         };
 
-        let enqueue_by_leader = |items: Vec<PendingPartition>,
-                                 tasks: &mut FuturesUnordered<BoxFuture<'static, GroupOutcome>>| {
-            let mut by_leader: HashMap<Option<i32>, Vec<PendingPartition>> = HashMap::new();
-            let mut leader_order: Vec<Option<i32>> = Vec::new();
-            for p in items {
-                let leader = self.client.cached_partition_leader_node(topic, p.pid);
-                if !by_leader.contains_key(&leader) {
-                    leader_order.push(leader);
+        let spawn_warm_backoff = |group: Vec<PendingPartition>| -> BoxFuture<'static, TaskOutcome> {
+            Box::pin(async move {
+                let remaining = write_timeout.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    let settled = group
+                        .into_iter()
+                        .map(|p| {
+                            Err((
+                                p.pid,
+                                WriterError::Kafka(
+                                    p.last_err
+                                        .unwrap_or(KafkaClientError::RequestTimeout(write_timeout)),
+                                ),
+                            ))
+                        })
+                        .collect();
+                    return TaskOutcome::Ready {
+                        settled,
+                        ready: Vec::new(),
+                        allow_unknown_leader: false,
+                    };
                 }
-                by_leader.entry(leader).or_default().push(p);
+                tokio::time::sleep(Duration::from_millis(25).min(remaining)).await;
+                TaskOutcome::Ready {
+                    settled: Vec::new(),
+                    ready: group,
+                    allow_unknown_leader: false,
+                }
+            })
+        };
+
+        let spawn_meta_refresh = |group: Vec<PendingPartition>,
+                                  is_unknown: bool|
+         -> BoxFuture<'static, TaskOutcome> {
+            let client = Arc::clone(&client_arc);
+            let topic_str = topic_owned.clone();
+            Box::pin(async move {
+                let limit = if is_unknown {
+                    write_timeout.min(Duration::from_secs(2))
+                } else {
+                    write_timeout
+                };
+                let meta_remaining = limit.saturating_sub(start.elapsed());
+                if !meta_remaining.is_zero() {
+                    let _ = tokio::time::timeout(
+                        meta_remaining,
+                        client.refresh_metadata(&[topic_str.as_str()]),
+                    )
+                    .await;
+                }
+                if start.elapsed() >= limit {
+                    let settled = group
+                        .into_iter()
+                        .map(|p| {
+                            Err((
+                                p.pid,
+                                WriterError::Kafka(
+                                    p.last_err
+                                        .unwrap_or(KafkaClientError::RequestTimeout(write_timeout)),
+                                ),
+                            ))
+                        })
+                        .collect();
+                    return TaskOutcome::Ready {
+                        settled,
+                        ready: Vec::new(),
+                        allow_unknown_leader: true,
+                    };
+                }
+                let mut ready = group;
+                if is_unknown {
+                    let mut backoff = Duration::from_millis(25);
+                    for p in &mut ready {
+                        backoff = backoff.max(p.retry_backoff);
+                        p.retry_backoff = (p.retry_backoff * 2).min(Duration::from_millis(250));
+                    }
+                    let rem = limit.saturating_sub(start.elapsed());
+                    if !rem.is_zero() {
+                        tokio::time::sleep(backoff.min(rem)).await;
+                    }
+                }
+                TaskOutcome::Ready {
+                    settled: Vec::new(),
+                    ready,
+                    allow_unknown_leader: true,
+                }
+            })
+        };
+
+        let dispatch_partitions = |items: Vec<PendingPartition>,
+                                   allow_unknown_leader: bool,
+                                   tasks: &mut FuturesUnordered<BoxFuture<'static, TaskOutcome>>| {
+            let mut by_leader: HashMap<i32, Vec<PendingPartition>> = HashMap::new();
+            let mut leader_order: Vec<i32> = Vec::new();
+            let mut cold: Vec<PendingPartition> = Vec::new();
+            for p in items {
+                if let Some(leader) = self.client.cached_partition_leader_node(topic, p.pid) {
+                    if !by_leader.contains_key(&leader) {
+                        leader_order.push(leader);
+                    }
+                    by_leader.entry(leader).or_default().push(p);
+                } else {
+                    cold.push(p);
+                }
             }
             for leader in leader_order {
                 if let Some(group) = by_leader.remove(&leader) {
-                    tasks.push(spawn_broker_group(group));
+                    tasks.push(spawn_broker_group(Some(leader), group));
+                }
+            }
+            if !cold.is_empty() {
+                if allow_unknown_leader {
+                    tasks.push(spawn_broker_group(None, cold));
+                } else {
+                    tasks.push(spawn_meta_refresh(cold, false));
                 }
             }
         };
 
-        let mut tasks: FuturesUnordered<BoxFuture<'static, GroupOutcome>> = FuturesUnordered::new();
-        enqueue_by_leader(initial_pending, &mut tasks);
+        let mut tasks: FuturesUnordered<BoxFuture<'static, TaskOutcome>> = FuturesUnordered::new();
+        // Start cached broker groups immediately and resolve only missing leaders concurrently!
+        dispatch_partitions(initial_pending, false, &mut tasks);
         while let Some(out) = tasks.next().await {
-            results.extend(out.settled);
-            if !out.retry.is_empty() {
-                enqueue_by_leader(out.retry, &mut tasks);
+            match out {
+                TaskOutcome::Produce {
+                    settled,
+                    retry_warm,
+                    retry_meta,
+                    retry_unknown,
+                } => {
+                    results.extend(settled);
+                    if !retry_warm.is_empty() {
+                        tasks.push(spawn_warm_backoff(retry_warm));
+                    }
+                    if !retry_meta.is_empty() {
+                        tasks.push(spawn_meta_refresh(retry_meta, false));
+                    }
+                    if !retry_unknown.is_empty() {
+                        tasks.push(spawn_meta_refresh(retry_unknown, true));
+                    }
+                }
+                TaskOutcome::Ready {
+                    settled,
+                    ready,
+                    allow_unknown_leader,
+                } => {
+                    results.extend(settled);
+                    if !ready.is_empty() {
+                        dispatch_partitions(ready, allow_unknown_leader, &mut tasks);
+                    }
+                }
             }
         }
 

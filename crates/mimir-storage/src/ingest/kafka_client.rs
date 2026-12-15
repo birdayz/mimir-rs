@@ -97,11 +97,139 @@ fn fire_write_ack(ack: &Option<WriteAck>) {
     }
 }
 
+#[derive(Clone)]
+struct ProduceFrameEntry {
+    orig_idx: usize,
+    topic: String,
+    partition: i32,
+    payload: Bytes,
+    deadline: Option<tokio::time::Instant>,
+}
+
+#[derive(Clone)]
+struct ProduceFrameSpec {
+    entries: Arc<Vec<ProduceFrameEntry>>,
+    timeout_ms: i32,
+    close_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    dropped_before_write: Arc<parking_lot::Mutex<Vec<usize>>>,
+}
+
+impl ProduceFrameSpec {
+    fn prepare_write_bytes(
+        &self,
+        client_id: &str,
+        api_version: i16,
+        corr_id: i32,
+        initial_body: &Bytes,
+    ) -> Option<Bytes> {
+        if self.close_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            let mut dropped = self.dropped_before_write.lock();
+            for e in self.entries.iter() {
+                dropped.push(e.orig_idx);
+            }
+            return None;
+        }
+        let now = tokio::time::Instant::now();
+        let mut live: Vec<&ProduceFrameEntry> = Vec::with_capacity(self.entries.len());
+        let mut newly_dropped: Vec<usize> = Vec::new();
+        for e in self.entries.iter() {
+            if e.deadline.is_some_and(|dl| dl <= now) {
+                newly_dropped.push(e.orig_idx);
+            } else {
+                live.push(e);
+            }
+        }
+        if !newly_dropped.is_empty() {
+            self.dropped_before_write.lock().extend(newly_dropped);
+        }
+        if live.is_empty() {
+            return None;
+        }
+        if live.len() == self.entries.len() && !initial_body.is_empty() {
+            return Some(initial_body.clone());
+        }
+        let req = build_produce_request_from_entries(&live, self.timeout_ms);
+        encode_kafka_request_frame(ApiKey::Produce, api_version, corr_id, client_id, &req).ok()
+    }
+}
+
+fn build_produce_request_from_entries(
+    entries: &[&ProduceFrameEntry],
+    timeout_ms: i32,
+) -> ProduceRequest {
+    let mut topic_order: Vec<String> = Vec::new();
+    let mut by_topic: HashMap<String, Vec<PartitionProduceData>> = HashMap::new();
+    for b in entries {
+        if !by_topic.contains_key(&b.topic) {
+            topic_order.push(b.topic.clone());
+        }
+        let mut pp = PartitionProduceData::default();
+        pp.index = b.partition;
+        pp.records = Some(b.payload.clone());
+        by_topic.entry(b.topic.clone()).or_default().push(pp);
+    }
+    let topic_data: Vec<TopicProduceData> = topic_order
+        .into_iter()
+        .map(|tname| {
+            let mut tp = TopicProduceData::default();
+            tp.name = TopicName(StrBytes::from_string(tname.clone()));
+            tp.partition_data = by_topic.remove(&tname).unwrap_or_default();
+            tp
+        })
+        .collect();
+    let mut req = ProduceRequest::default();
+    req.transactional_id = None;
+    req.acks = -1;
+    req.timeout_ms = timeout_ms;
+    req.topic_data = topic_data;
+    req
+}
+
+fn encode_kafka_request_frame<Req: Request + Encodable>(
+    api_key: ApiKey,
+    api_version: i16,
+    corr_id: i32,
+    client_id: &str,
+    req: &Req,
+) -> Result<Bytes, KafkaClientError> {
+    let req_header_ver = Req::header_version(api_version);
+    let mut header = RequestHeader::default();
+    header.request_api_key = api_key as i16;
+    header.request_api_version = api_version;
+    header.correlation_id = corr_id;
+    header.client_id = Some(StrBytes::from_string(client_id.to_string()));
+
+    let mut body = BytesMut::with_capacity(256);
+    body.put_u32(0); // placeholder for 4B BE length
+    header.encode(&mut body, req_header_ver)?;
+    req.encode(&mut body, api_version)?;
+
+    let frame_len = (body.len() - 4) as u32;
+    body[0..4].copy_from_slice(&frame_len.to_be_bytes());
+    Ok(body.freeze())
+}
+
+struct ProduceFrameWriteCheck {
+    corr_id: i32,
+    api_version: i16,
+    client_id: String,
+    spec: ProduceFrameSpec,
+    skipped: Arc<AtomicBool>,
+}
+
+#[cfg(test)]
+pub(crate) struct TestWriteGate {
+    pub entered: Arc<tokio::sync::Notify>,
+    pub entered_count: Arc<AtomicUsize>,
+    pub release: tokio::sync::watch::Receiver<bool>,
+}
+
 struct OutboundFrame {
     body: Bytes,
     timing: Option<Arc<FrameTiming>>,
     track_metrics: bool,
     on_written: Option<WriteAck>,
+    produce_check: Option<ProduceFrameWriteCheck>,
 }
 
 /// Reads a single size-prefixed Kafka response frame directly into an exact-sized `BytesMut`
@@ -253,6 +381,35 @@ pub struct PartitionProduceBatch {
     pub partition: i32,
     pub compression: KafkaCompression,
     pub records: Vec<ProduceRecord>,
+}
+
+/// Per-chunk broker acknowledgment for a produced partition batch (supporting wire-cap splits).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProducedChunk {
+    /// Start index into the input `PartitionProduceBatch::records` slice.
+    pub record_start: usize,
+    /// Number of records in this wire chunk.
+    pub record_count: usize,
+    /// True broker-assigned base offset for this chunk.
+    pub base_offset: i64,
+}
+
+/// Detailed outcome for a single [`PartitionProduceBatch`], preserving per-chunk offsets and
+/// partial progress when a wire-cap split succeeds on an earlier chunk before failing on a later chunk.
+#[derive(Debug)]
+pub struct PartitionProduceOutcome {
+    pub acked_chunks: Vec<ProducedChunk>,
+    pub unacked_start: usize,
+    pub err: Option<KafkaClientError>,
+}
+
+impl PartitionProduceOutcome {
+    pub fn into_first_offset_result(self) -> Result<i64, KafkaClientError> {
+        match self.err {
+            Some(e) => Err(e),
+            None => Ok(self.acked_chunks.first().map_or(0, |c| c.base_offset)),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -463,6 +620,7 @@ enum ConnKind {
 
 enum SendOutcome<T> {
     Ok(T),
+    SkippedBeforeWrite,
     ReauthFailed(KafkaClientError),
     Err(KafkaClientError),
 }
@@ -574,6 +732,7 @@ impl BrokerConn {
         node: String,
         kprom: Option<Arc<KpromMetrics>>,
         extended_metrics: Option<KafkaClientExtendedMetrics>,
+        #[cfg(test)] test_write_gate: Arc<parking_lot::Mutex<Option<Arc<TestWriteGate>>>>,
     ) -> Result<Arc<Self>, KafkaClientError> {
         let established = match transport
             .connect_with_hooks(
@@ -617,11 +776,58 @@ impl BrokerConn {
 
         let alive_w = Arc::clone(&alive);
         let ext_w = extended_metrics.clone();
+        let pending_w = Arc::clone(&pending);
+        let pending_drained_w = Arc::clone(&pending_drained);
+        #[cfg(test)]
+        let test_write_gate_w = test_write_gate;
         let writer_handle = tokio::spawn(async move {
             while let Some(frame) = write_rx.recv().await {
-                let len = frame.body.len() as f64;
+                #[cfg(test)]
+                if frame.produce_check.is_some() {
+                    let gate = test_write_gate_w.lock().clone();
+                    if let Some(gate) = gate {
+                        gate.entered_count.fetch_add(1, Ordering::SeqCst);
+                        gate.entered.notify_waiters();
+                        let mut rx = gate.release.clone();
+                        let _ = rx.wait_for(|v| *v).await;
+                    }
+                }
+                let body = if let Some(check) = frame.produce_check {
+                    let abandoned = pending_w
+                        .lock()
+                        .get(&check.corr_id)
+                        .is_some_and(|e| e.tx.is_none());
+                    let prepared = if abandoned {
+                        None
+                    } else {
+                        check.spec.prepare_write_bytes(
+                            &check.client_id,
+                            check.api_version,
+                            check.corr_id,
+                            &frame.body,
+                        )
+                    };
+                    match prepared {
+                        Some(bytes) => bytes,
+                        None => {
+                            check.skipped.store(true, Ordering::SeqCst);
+                            let is_empty = {
+                                let mut map = pending_w.lock();
+                                map.remove(&check.corr_id);
+                                map.is_empty()
+                            };
+                            if is_empty {
+                                pending_drained_w.notify_waiters();
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    frame.body
+                };
+                let len = body.len() as f64;
                 let write_start = Instant::now();
-                if writer.write_all(&frame.body).await.is_err() || writer.flush().await.is_err() {
+                if writer.write_all(&body).await.is_err() || writer.flush().await.is_err() {
                     break;
                 }
                 let write_end = Instant::now();
@@ -779,6 +985,30 @@ impl BrokerConn {
         Req: Request + Encodable,
         Resp: Decodable + HeaderVersion,
     {
+        self.send_raw_timeout_outcome_with_spec(
+            api_key,
+            api_version,
+            req,
+            timeout,
+            on_written,
+            None,
+        )
+        .await
+    }
+
+    async fn send_raw_timeout_outcome_with_spec<Req, Resp>(
+        &self,
+        api_key: ApiKey,
+        api_version: i16,
+        req: &Req,
+        timeout: Duration,
+        on_written: Option<WriteAck>,
+        produce_spec: Option<ProduceFrameSpec>,
+    ) -> SendOutcome<Resp>
+    where
+        Req: Request + Encodable,
+        Resp: Decodable + HeaderVersion,
+    {
         let start = Instant::now();
         let reauth_guard = match tokio::time::timeout(timeout, self.reauth_lock.lock()).await {
             Ok(g) => g,
@@ -835,21 +1065,36 @@ impl BrokerConn {
         self.requests_since_auth.fetch_add(1, Ordering::SeqCst);
 
         let send_budget = timeout.saturating_sub(start.elapsed());
-        let (rx, guard, written, e2e_start, read_start) =
-            match self.enqueue_frame(api_key, api_version, req, send_budget, on_written).await {
-                Ok(v) => v,
-                Err(e) => return SendOutcome::Err(e),
-            };
+        let (rx, guard, written, e2e_start, read_start, skipped) = match self
+            .enqueue_frame_with_tracking(
+                api_key,
+                api_version,
+                req,
+                true,
+                send_budget,
+                on_written,
+                produce_spec,
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return SendOutcome::Err(e),
+        };
         drop(reauth_guard);
 
         let remaining = timeout.saturating_sub(start.elapsed());
-        match self
-            .await_response::<Resp>(api_key, api_version, rx, guard, written, e2e_start, read_start, remaining)
-            .await
-        {
-            Ok(r) => SendOutcome::Ok(r),
-            Err(e) => SendOutcome::Err(e),
-        }
+        self.await_response_outcome::<Resp>(
+            api_key,
+            api_version,
+            rx,
+            guard,
+            written,
+            e2e_start,
+            read_start,
+            remaining,
+            skipped,
+        )
+        .await
     }
 
     fn is_alive(&self) -> bool {
@@ -987,13 +1232,14 @@ impl BrokerConn {
         if !self.is_alive() {
             return Err(KafkaClientError::ConnectionClosed);
         }
-        let (rx, mut guard, written, timing, read_fallback) =
+        let (rx, mut guard, written, timing, read_fallback, _skipped) =
             self.enqueue_frame_with_tracking(
                 api_key,
                 api_version,
                 req,
                 track_success,
                 send_timeout,
+                None,
                 None,
             )
             .await?;
@@ -1058,27 +1304,7 @@ impl BrokerConn {
         }
     }
 
-    async fn enqueue_frame<Req: Request + Encodable>(
-        &self,
-        api_key: ApiKey,
-        api_version: i16,
-        req: &Req,
-        send_timeout: Duration,
-        on_written: Option<WriteAck>,
-    ) -> Result<
-        (
-            oneshot::Receiver<ReadFrame>,
-            PendingGuard<'_>,
-            usize,
-            Option<Arc<FrameTiming>>,
-            Instant,
-        ),
-        KafkaClientError,
-    > {
-        self.enqueue_frame_with_tracking(api_key, api_version, req, true, send_timeout, on_written)
-            .await
-    }
-
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     async fn enqueue_frame_with_tracking<Req: Request + Encodable>(
         &self,
         api_key: ApiKey,
@@ -1087,6 +1313,7 @@ impl BrokerConn {
         track_metrics: bool,
         send_timeout: Duration,
         on_written: Option<WriteAck>,
+        produce_spec: Option<ProduceFrameSpec>,
     ) -> Result<
         (
             oneshot::Receiver<ReadFrame>,
@@ -1094,24 +1321,12 @@ impl BrokerConn {
             usize,
             Option<Arc<FrameTiming>>,
             Instant,
+            Option<Arc<AtomicBool>>,
         ),
         KafkaClientError,
     > {
         let corr_id = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
-        let req_header_ver = Req::header_version(api_version);
-        let mut header = RequestHeader::default();
-        header.request_api_key = api_key as i16;
-        header.request_api_version = api_version;
-        header.correlation_id = corr_id;
-        header.client_id = Some(StrBytes::from_string(self.client_id.clone()));
-
-        let mut body = BytesMut::with_capacity(256);
-        body.put_u32(0); // placeholder for 4B BE length
-        header.encode(&mut body, req_header_ver)?;
-        req.encode(&mut body, api_version)?;
-
-        let frame_len = (body.len() - 4) as u32;
-        body[0..4].copy_from_slice(&frame_len.to_be_bytes());
+        let body = encode_kafka_request_frame(api_key, api_version, corr_id, &self.client_id, req)?;
 
         // Reserve channel capacity BEFORE inserting into self.pending so dropping/cancelling
         // this future while write_tx is full never leaves a phantom tombstone for an unsent frame.
@@ -1157,18 +1372,35 @@ impl BrokerConn {
         } else {
             None
         };
+        let (produce_check, skipped) = match produce_spec {
+            Some(spec) => {
+                let skipped = Arc::new(AtomicBool::new(false));
+                (
+                    Some(ProduceFrameWriteCheck {
+                        corr_id,
+                        api_version,
+                        client_id: self.client_id.clone(),
+                        spec,
+                        skipped: Arc::clone(&skipped),
+                    }),
+                    Some(skipped),
+                )
+            }
+            None => (None, None),
+        };
         let outbound = OutboundFrame {
-            body: body.freeze(),
+            body,
             timing: timing.clone(),
             track_metrics,
             on_written,
+            produce_check,
         };
         permit.send(outbound);
-        Ok((rx, guard, written, timing, enqueued_at))
+        Ok((rx, guard, written, timing, enqueued_at, skipped))
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn await_response<Resp: Decodable + HeaderVersion>(
+    async fn await_response_outcome<Resp: Decodable + HeaderVersion>(
         &self,
         api_key: ApiKey,
         api_version: i16,
@@ -1178,33 +1410,38 @@ impl BrokerConn {
         timing: Option<Arc<FrameTiming>>,
         read_fallback: Instant,
         timeout: Duration,
-    ) -> Result<Resp, KafkaClientError> {
+        skipped: Option<Arc<AtomicBool>>,
+    ) -> SendOutcome<Resp> {
         let read_frame = match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(rf)) => rf,
             Ok(Err(_)) => {
+                if skipped.as_ref().is_some_and(|s| s.load(Ordering::SeqCst)) {
+                    guard.completed = true;
+                    return SendOutcome::SkippedBeforeWrite;
+                }
                 if let Some(ref k) = self.kprom {
                     let n = self.node.read().clone();
                     k.on_read_error(&n, written);
                 }
                 if let Some(ref msg) = *self.fatal_read_err.lock() {
                     if msg == "correlation ID mismatch" {
-                        return Err(KafkaClientError::UnexpectedResponse(msg.clone()));
+                        return SendOutcome::Err(KafkaClientError::UnexpectedResponse(msg.clone()));
                     }
                     if msg == "retired" {
-                        return Err(KafkaClientError::ChosenBrokerDead);
+                        return SendOutcome::Err(KafkaClientError::ChosenBrokerDead);
                     }
                 }
                 if self.retired.load(Ordering::SeqCst) {
-                    return Err(KafkaClientError::ChosenBrokerDead);
+                    return SendOutcome::Err(KafkaClientError::ChosenBrokerDead);
                 }
-                return Err(KafkaClientError::ConnectionClosed);
+                return SendOutcome::Err(KafkaClientError::ConnectionClosed);
             }
             Err(_) => {
                 if let Some(ref k) = self.kprom {
                     let n = self.node.read().clone();
                     k.on_read_error(&n, written);
                 }
-                return Err(KafkaClientError::RequestTimeout(timeout));
+                return SendOutcome::Err(KafkaClientError::RequestTimeout(timeout));
             }
         };
         guard.completed = true;
@@ -1229,10 +1466,14 @@ impl BrokerConn {
         } else {
             Resp::header_version(api_version)
         };
-        let _resp_header = ResponseHeader::decode(&mut resp_buf, resp_header_ver)?;
+        if let Err(e) = ResponseHeader::decode(&mut resp_buf, resp_header_ver) {
+            return SendOutcome::Err(e.into());
+        }
         self.successes.fetch_add(1, Ordering::Relaxed);
-        let resp = Resp::decode(&mut resp_buf, api_version)?;
-        Ok(resp)
+        match Resp::decode(&mut resp_buf, api_version) {
+            Ok(resp) => SendOutcome::Ok(resp),
+            Err(e) => SendOutcome::Err(e.into()),
+        }
     }
 }
 
@@ -1298,6 +1539,8 @@ pub struct KafkaClient {
     max_broker_write_bytes: AtomicUsize,
     closed: AtomicBool,
     close_epoch: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    test_write_gate: Arc<parking_lot::Mutex<Option<Arc<TestWriteGate>>>>,
 }
 
 impl KafkaClient {
@@ -1339,6 +1582,8 @@ impl KafkaClient {
             max_broker_write_bytes: AtomicUsize::new(DEFAULT_MAX_BROKER_WRITE_BYTES),
             closed: AtomicBool::new(false),
             close_epoch: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            test_write_gate: Arc::new(parking_lot::Mutex::new(None)),
         })
     }
 
@@ -1384,6 +1629,11 @@ impl KafkaClient {
     pub fn set_max_broker_write_bytes(&self, bytes: usize) {
         self.max_broker_write_bytes
             .store(bytes.max(1), Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_write_gate(&self, gate: Option<Arc<TestWriteGate>>) {
+        *self.test_write_gate.lock() = gate;
     }
 
     /// Verifies broker reachability and SASL authentication by fetching cluster metadata.
@@ -1729,6 +1979,8 @@ impl KafkaClient {
             self.node_name_for_addr(addr),
             self.kprom.get().cloned(),
             self.extended_metrics.clone(),
+            #[cfg(test)]
+            Arc::clone(&self.test_write_gate),
         )
         .await
         .map_err(|e| {
@@ -1897,6 +2149,7 @@ impl KafkaClient {
             .await
         {
             SendOutcome::Ok(resp) => Ok(resp),
+            SendOutcome::SkippedBeforeWrite => Err(KafkaClientError::RequestTimeout(timeout)),
             SendOutcome::Err(e) => {
                 let e = self.classify_send_err(conn, api_key, e);
                 if is_transport_error(&e) {
@@ -1914,8 +2167,67 @@ impl KafkaClient {
                     .await
                 {
                     SendOutcome::Ok(resp) => Ok(resp),
+                    SendOutcome::SkippedBeforeWrite => Err(KafkaClientError::RequestTimeout(timeout)),
                     SendOutcome::Err(e) | SendOutcome::ReauthFailed(e) => {
                         let e = self.classify_send_err(&fresh, api_key, e);
+                        if is_transport_error(&e) {
+                            self.drop_conn(&fresh).await;
+                        }
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_produce_frame_on(
+        &self,
+        conn: &Arc<BrokerConn>,
+        ver: i16,
+        req: &ProduceRequest,
+        spec: ProduceFrameSpec,
+        timeout: Duration,
+        on_written: Option<WriteAck>,
+    ) -> Result<Option<ProduceResponse>, KafkaClientError> {
+        match conn
+            .send_raw_timeout_outcome_with_spec::<ProduceRequest, ProduceResponse>(
+                ApiKey::Produce,
+                ver,
+                req,
+                timeout,
+                on_written.clone(),
+                Some(spec.clone()),
+            )
+            .await
+        {
+            SendOutcome::Ok(resp) => Ok(Some(resp)),
+            SendOutcome::SkippedBeforeWrite => Ok(None),
+            SendOutcome::Err(e) => {
+                let e = self.classify_send_err(conn, ApiKey::Produce, e);
+                if is_transport_error(&e) {
+                    self.drop_conn(conn).await;
+                }
+                Err(e)
+            }
+            SendOutcome::ReauthFailed(_reauth_err) => {
+                self.retire_conn(conn).await;
+                let fresh = self.get_conn_for_addr(&conn.addr, conn.kind).await?;
+                match fresh
+                    .send_raw_timeout_outcome_with_spec::<ProduceRequest, ProduceResponse>(
+                        ApiKey::Produce,
+                        ver,
+                        req,
+                        timeout,
+                        on_written,
+                        Some(spec),
+                    )
+                    .await
+                {
+                    SendOutcome::Ok(resp) => Ok(Some(resp)),
+                    SendOutcome::SkippedBeforeWrite => Ok(None),
+                    SendOutcome::Err(e) | SendOutcome::ReauthFailed(e) => {
+                        let e = self.classify_send_err(&fresh, ApiKey::Produce, e);
                         if is_transport_error(&e) {
                             self.drop_conn(&fresh).await;
                         }
@@ -2823,7 +3135,23 @@ impl KafkaClient {
         close_rx: Option<tokio::sync::watch::Receiver<bool>>,
         on_written: Option<oneshot::Sender<()>>,
     ) -> Vec<Result<i64, KafkaClientError>> {
-        self.produce_multi_with_deadlines_inner(batches, deadlines, close_rx, on_written, true)
+        self.produce_multi_with_deadlines_inner(batches, deadlines, close_rx, on_written, true, None)
+            .await
+            .into_iter()
+            .map(PartitionProduceOutcome::into_first_offset_result)
+            .collect()
+    }
+
+    /// Detailed variant of [`Self::produce_multi_with_deadlines`] returning per-chunk broker
+    /// offsets and partial split progress.
+    pub async fn produce_multi_detailed_with_deadlines(
+        &self,
+        batches: Vec<PartitionProduceBatch>,
+        deadlines: Vec<Option<tokio::time::Instant>>,
+        close_rx: Option<tokio::sync::watch::Receiver<bool>>,
+        on_written: Option<oneshot::Sender<()>>,
+    ) -> Vec<PartitionProduceOutcome> {
+        self.produce_multi_with_deadlines_inner(batches, deadlines, close_rx, on_written, true, None)
             .await
     }
 
@@ -2837,8 +3165,62 @@ impl KafkaClient {
         close_rx: Option<tokio::sync::watch::Receiver<bool>>,
         on_written: Option<oneshot::Sender<()>>,
     ) -> Vec<Result<i64, KafkaClientError>> {
-        self.produce_multi_with_deadlines_inner(batches, deadlines, close_rx, on_written, false)
-            .await
+        self.produce_multi_with_deadlines_inner(
+            batches, deadlines, close_rx, on_written, false, None,
+        )
+        .await
+        .into_iter()
+        .map(PartitionProduceOutcome::into_first_offset_result)
+        .collect()
+    }
+
+    /// Single-attempt, leader-pinned, detailed multi-partition produce.
+    ///
+    /// Routes every batch strictly to `leader` (never re-resolving metadata or sending to another
+    /// broker while the caller holds `leader`'s per-broker permit) and returns exact per-chunk
+    /// offsets and partial progress for wire-cap split batches.
+    pub async fn produce_multi_on_leader_once_detailed(
+        &self,
+        leader: Option<i32>,
+        batches: Vec<PartitionProduceBatch>,
+        deadlines: Vec<Option<tokio::time::Instant>>,
+        close_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Vec<PartitionProduceOutcome> {
+        self.produce_multi_with_deadlines_inner(
+            batches,
+            deadlines,
+            close_rx,
+            None,
+            false,
+            Some(leader),
+        )
+        .await
+    }
+
+    /// Single-attempt, leader-pinned, detailed single-partition produce.
+    pub async fn produce_single_on_leader_once_detailed(
+        &self,
+        leader: Option<i32>,
+        batch: PartitionProduceBatch,
+        deadline: Option<tokio::time::Instant>,
+        close_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> PartitionProduceOutcome {
+        self.produce_multi_with_deadlines_inner(
+            vec![batch],
+            vec![deadline],
+            close_rx,
+            None,
+            false,
+            Some(leader),
+        )
+        .await
+        .into_iter()
+        .next()
+        .unwrap_or(PartitionProduceOutcome {
+            acked_chunks: Vec::new(),
+            unacked_start: 0,
+            err: None,
+        })
     }
 
     /// Single-attempt, deadline-, close-, and wire-cap-aware single-partition produce with optional
@@ -2856,11 +3238,12 @@ impl KafkaClient {
             close_rx,
             on_written,
             false,
+            None,
         )
         .await
         .into_iter()
         .next()
-        .unwrap_or(Ok(0))
+        .map_or(Ok(0), PartitionProduceOutcome::into_first_offset_result)
     }
 
     async fn produce_multi_with_deadlines_inner(
@@ -2870,7 +3253,8 @@ impl KafkaClient {
         mut close_rx: Option<tokio::sync::watch::Receiver<bool>>,
         on_written: Option<oneshot::Sender<()>>,
         internal_retries: bool,
-    ) -> Vec<Result<i64, KafkaClientError>> {
+        forced_leader: Option<Option<i32>>,
+    ) -> Vec<PartitionProduceOutcome> {
         use futures::future::BoxFuture;
         use futures::stream::{FuturesUnordered, StreamExt};
         use std::collections::VecDeque;
@@ -2888,7 +3272,7 @@ impl KafkaClient {
 
         struct EncodedChunk {
             orig_idx: usize,
-            chunk_idx: usize,
+            record_start: usize,
             topic: String,
             partition: i32,
             compression: KafkaCompression,
@@ -2954,7 +3338,7 @@ impl KafkaClient {
         #[allow(clippy::too_many_arguments)]
         fn encode_chunk_from_records(
             orig_idx: usize,
-            chunk_idx: usize,
+            record_start: usize,
             topic: String,
             partition: i32,
             compression: KafkaCompression,
@@ -2974,7 +3358,7 @@ impl KafkaClient {
             let compressed_len = payload.len();
             Ok(EncodedChunk {
                 orig_idx,
-                chunk_idx,
+                record_start,
                 topic,
                 partition,
                 compression,
@@ -3009,7 +3393,7 @@ impl KafkaClient {
                 // Verify the single record at `start` fits on its own first.
                 let single = encode_chunk_from_records(
                     chunk.orig_idx,
-                    chunk.chunk_idx + out.len(),
+                    chunk.record_start + start,
                     chunk.topic.clone(),
                     chunk.partition,
                     chunk.compression,
@@ -3032,7 +3416,7 @@ impl KafkaClient {
                     let mid = lo + (hi - lo).div_ceil(2);
                     let candidate = encode_chunk_from_records(
                         chunk.orig_idx,
-                        chunk.chunk_idx + out.len(),
+                        chunk.record_start + start,
                         chunk.topic.clone(),
                         chunk.partition,
                         chunk.compression,
@@ -3093,7 +3477,7 @@ impl KafkaClient {
                 {
                     let key = (b.topic.clone(), b.partition);
                     let orig_idx = b.orig_idx;
-                    let chunk_idx = b.chunk_idx;
+                    let record_start = b.record_start;
                     let topic = b.topic.clone();
                     let partition = b.partition;
                     let compression = b.compression;
@@ -3118,7 +3502,7 @@ impl KafkaClient {
                             // Reconstruct lightweight stub for error accounting.
                             let stub = EncodedChunk {
                                 orig_idx,
-                                chunk_idx,
+                                record_start,
                                 topic,
                                 partition,
                                 compression,
@@ -3198,6 +3582,7 @@ impl KafkaClient {
                 conn: Arc<BrokerConn>,
                 ver: i16,
                 frame: Vec<EncodedChunk>,
+                dropped_before_write: Vec<usize>,
                 remaining_frames: Vec<Vec<EncodedChunk>>,
                 group_ack: Option<WriteAck>,
                 res: Result<ProduceResponse, KafkaClientError>,
@@ -3211,13 +3596,29 @@ impl KafkaClient {
             },
         }
 
-        let mut outcomes: Vec<Option<Result<i64, KafkaClientError>>> =
-            (0..total).map(|_| None).collect();
-        let mut first_chunk_offset: Vec<Option<i64>> = vec![None; total];
+        let mut acked_chunks: Vec<Vec<ProducedChunk>> = (0..total).map(|_| Vec::new()).collect();
+        let mut unacked_start: Vec<usize> = vec![0; total];
+        let mut outcome_err: Vec<Option<KafkaClientError>> = (0..total).map(|_| None).collect();
         let mut chunks_remaining: Vec<usize> = vec![1; total];
         let mut live_deadlines: HashMap<usize, Option<tokio::time::Instant>> = HashMap::new();
         let mut in_flight_keys: HashSet<(String, i32)> = HashSet::new();
         let mut blocked_by_key: HashMap<(String, i32), VecDeque<EncodedChunk>> = HashMap::new();
+
+        macro_rules! is_settled {
+            ($idx:expr) => {
+                chunks_remaining[$idx] == 0 || outcome_err[$idx].is_some()
+            };
+        }
+
+        macro_rules! fail_batch {
+            ($idx:expr, $err:expr) => {{
+                live_deadlines.remove(&$idx);
+                chunks_remaining[$idx] = 0;
+                if outcome_err[$idx].is_none() {
+                    outcome_err[$idx] = Some($err);
+                }
+            }};
+        }
 
         let mut initial_ready_chunks: Vec<EncodedChunk> = Vec::with_capacity(total);
         let now = tokio::time::Instant::now();
@@ -3225,20 +3626,19 @@ impl KafkaClient {
 
         for (orig_idx, batch) in batches.into_iter().enumerate() {
             if batch.records.is_empty() {
-                outcomes[orig_idx] = Some(Ok(0));
                 chunks_remaining[orig_idx] = 0;
                 continue;
             }
             if is_closed_now {
-                outcomes[orig_idx] = Some(Err(KafkaClientError::ConnectionClosed));
+                outcome_err[orig_idx] = Some(KafkaClientError::ConnectionClosed);
                 chunks_remaining[orig_idx] = 0;
                 continue;
             }
             let deadline = deadlines.get(orig_idx).copied().flatten();
             if let Some(dl) = deadline {
                 if dl <= now {
-                    outcomes[orig_idx] =
-                        Some(Err(KafkaClientError::RequestTimeout(self.produce_timeout)));
+                    outcome_err[orig_idx] =
+                        Some(KafkaClientError::RequestTimeout(self.produce_timeout));
                     chunks_remaining[orig_idx] = 0;
                     continue;
                 }
@@ -3264,14 +3664,20 @@ impl KafkaClient {
                     }
                 }
                 Err(err) => {
-                    outcomes[orig_idx] = Some(Err(err));
+                    outcome_err[orig_idx] = Some(err);
                     chunks_remaining[orig_idx] = 0;
                 }
             }
         }
 
         if initial_ready_chunks.is_empty() {
-            return outcomes.into_iter().map(|o| o.unwrap_or(Ok(0))).collect();
+            return (0..total)
+                .map(|i| PartitionProduceOutcome {
+                    acked_chunks: std::mem::take(&mut acked_chunks[i]),
+                    unacked_start: unacked_start[i],
+                    err: outcome_err[i].take(),
+                })
+                .collect();
         }
 
         let timeout_ms = self.produce_timeout.as_millis().min(i32::MAX as u128) as i32;
@@ -3339,20 +3745,57 @@ impl KafkaClient {
                     None
                 };
                 let req = build_produce_request(&live_frame, timeout_ms);
+                let spec_entries: Vec<ProduceFrameEntry> = live_frame
+                    .iter()
+                    .map(|c| ProduceFrameEntry {
+                        orig_idx: c.orig_idx,
+                        topic: c.topic.clone(),
+                        partition: c.partition,
+                        payload: c.payload.clone(),
+                        deadline: c.deadline,
+                    })
+                    .collect();
+                let spec = ProduceFrameSpec {
+                    entries: Arc::new(spec_entries),
+                    timeout_ms,
+                    close_rx: task_close_rx,
+                    dropped_before_write: Arc::new(parking_lot::Mutex::new(Vec::new())),
+                };
                 let read_timeout = compute_read_timeout(&live_frame, default_read_timeout);
                 let res = self
-                    .send_on_acked(&conn, ApiKey::Produce, ver, &req, read_timeout, frame_ack)
+                    .send_produce_frame_on(&conn, ver, &req, spec.clone(), read_timeout, frame_ack)
                     .await;
-                // Re-attach any expired chunks so the main loop releases their keys cleanly.
                 let mut all_frame = live_frame;
                 all_frame.extend(expired);
-                MultiTaskOutput::FrameCompleted {
-                    conn,
-                    ver,
-                    frame: all_frame,
-                    remaining_frames,
-                    group_ack,
-                    res,
+                match res {
+                    Ok(None) => MultiTaskOutput::FrameExpiredBeforeSend {
+                        conn,
+                        ver,
+                        expired_chunks: all_frame,
+                        remaining_frames,
+                        group_ack,
+                    },
+                    Ok(Some(resp)) => {
+                        let dropped_before_write = spec.dropped_before_write.lock().clone();
+                        MultiTaskOutput::FrameCompleted {
+                            conn,
+                            ver,
+                            frame: all_frame,
+                            dropped_before_write,
+                            remaining_frames,
+                            group_ack,
+                            res: Ok(resp),
+                        }
+                    }
+                    Err(e) => MultiTaskOutput::FrameCompleted {
+                        conn,
+                        ver,
+                        frame: all_frame,
+                        dropped_before_write: spec.dropped_before_write.lock().clone(),
+                        remaining_frames,
+                        group_ack,
+                        res: Err(e),
+                    },
                 }
             })
         };
@@ -3368,40 +3811,48 @@ impl KafkaClient {
 
         macro_rules! dispatch_chunks {
             ($chunks:expr, $allow_ack:expr) => {{
-                let mut ready: Vec<EncodedChunk> = Vec::new();
-                let mut missing_order: Vec<String> = Vec::new();
-                let mut missing_by_topic: HashMap<String, Vec<EncodedChunk>> = HashMap::new();
-                for c in $chunks {
-                    if self.cached_partition_leader_node(&c.topic, c.partition).is_some() {
-                        ready.push(c);
-                    } else {
-                        if !missing_by_topic.contains_key(&c.topic) {
-                            missing_order.push(c.topic.clone());
-                        }
-                        missing_by_topic.entry(c.topic.clone()).or_default().push(c);
-                    }
-                }
-                let mut broker_order: Vec<Option<i32>> = Vec::new();
-                let mut by_broker: HashMap<Option<i32>, Vec<EncodedChunk>> = HashMap::new();
-                for c in ready {
-                    let leader = self.cached_partition_leader_node(&c.topic, c.partition);
-                    if !by_broker.contains_key(&leader) {
-                        broker_order.push(leader);
-                    }
-                    by_broker.entry(leader).or_default().push(c);
-                }
-                let single_group = $allow_ack
-                    && broker_order.len() == 1
-                    && missing_order.is_empty()
-                    && tasks.is_empty();
-                for leader in broker_order {
-                    let group = by_broker.remove(&leader).unwrap_or_default();
+                if let Some(target_leader) = forced_leader {
+                    let single_group =
+                        $allow_ack && tasks.is_empty() && blocked_by_key.is_empty();
                     let group_ack = if single_group { ack.clone() } else { None };
-                    tasks.push(make_connect_task(leader, group, group_ack));
-                }
-                for topic in missing_order {
-                    let tchunks = missing_by_topic.remove(&topic).unwrap_or_default();
-                    tasks.push(make_meta_task(topic, tchunks));
+                    tasks.push(make_connect_task(target_leader, $chunks, group_ack));
+                } else {
+                    let mut ready: Vec<EncodedChunk> = Vec::new();
+                    let mut missing_order: Vec<String> = Vec::new();
+                    let mut missing_by_topic: HashMap<String, Vec<EncodedChunk>> = HashMap::new();
+                    for c in $chunks {
+                        if self.cached_partition_leader_node(&c.topic, c.partition).is_some() {
+                            ready.push(c);
+                        } else {
+                            if !missing_by_topic.contains_key(&c.topic) {
+                                missing_order.push(c.topic.clone());
+                            }
+                            missing_by_topic.entry(c.topic.clone()).or_default().push(c);
+                        }
+                    }
+                    let mut broker_order: Vec<Option<i32>> = Vec::new();
+                    let mut by_broker: HashMap<Option<i32>, Vec<EncodedChunk>> = HashMap::new();
+                    for c in ready {
+                        let leader = self.cached_partition_leader_node(&c.topic, c.partition);
+                        if !by_broker.contains_key(&leader) {
+                            broker_order.push(leader);
+                        }
+                        by_broker.entry(leader).or_default().push(c);
+                    }
+                    let single_group = $allow_ack
+                        && broker_order.len() == 1
+                        && missing_order.is_empty()
+                        && tasks.is_empty()
+                        && blocked_by_key.is_empty();
+                    for leader in broker_order {
+                        let group = by_broker.remove(&leader).unwrap_or_default();
+                        let group_ack = if single_group { ack.clone() } else { None };
+                        tasks.push(make_connect_task(leader, group, group_ack));
+                    }
+                    for topic in missing_order {
+                        let tchunks = missing_by_topic.remove(&topic).unwrap_or_default();
+                        tasks.push(make_meta_task(topic, tchunks));
+                    }
                 }
             }};
         }
@@ -3415,14 +3866,14 @@ impl KafkaClient {
                     while let Some(mut next_chunk) =
                         blocked_by_key.get_mut(&key).and_then(VecDeque::pop_front)
                     {
-                        if outcomes[next_chunk.orig_idx].is_some() {
+                        if is_settled!(next_chunk.orig_idx) {
                             continue;
                         }
                         if next_chunk.deadline.is_some_and(|dl| dl <= now_rel) {
-                            live_deadlines.remove(&next_chunk.orig_idx);
-                            chunks_remaining[next_chunk.orig_idx] = 0;
-                            outcomes[next_chunk.orig_idx] =
-                                Some(Err(KafkaClientError::RequestTimeout(self.produce_timeout)));
+                            fail_batch!(
+                                next_chunk.orig_idx,
+                                KafkaClientError::RequestTimeout(self.produce_timeout)
+                            );
                             continue;
                         }
                         next_chunk.attempt = 0;
@@ -3452,12 +3903,7 @@ impl KafkaClient {
                 .filter_map(|(&idx, dl)| dl.filter(|&d| d <= now).map(|_| idx))
                 .collect();
             for idx in expired {
-                live_deadlines.remove(&idx);
-                chunks_remaining[idx] = 0;
-                if outcomes[idx].is_none() {
-                    outcomes[idx] =
-                        Some(Err(KafkaClientError::RequestTimeout(self.produce_timeout)));
-                }
+                fail_batch!(idx, KafkaClientError::RequestTimeout(self.produce_timeout));
             }
             if live_deadlines.is_empty() {
                 break;
@@ -3515,12 +3961,7 @@ impl KafkaClient {
                 .filter_map(|(&idx, dl)| dl.filter(|&d| d <= now).map(|_| idx))
                 .collect();
             for idx in expired_now {
-                live_deadlines.remove(&idx);
-                chunks_remaining[idx] = 0;
-                if outcomes[idx].is_none() {
-                    outcomes[idx] =
-                        Some(Err(KafkaClientError::RequestTimeout(self.produce_timeout)));
-                }
+                fail_batch!(idx, KafkaClientError::RequestTimeout(self.produce_timeout));
             }
             if close_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
                 closed_triggered = true;
@@ -3532,13 +3973,13 @@ impl KafkaClient {
                     let mut live: Vec<EncodedChunk> = Vec::with_capacity(chunks.len());
                     let mut released_keys: Vec<(String, i32)> = Vec::new();
                     for c in chunks {
-                        if outcomes[c.orig_idx].is_some() {
+                        if is_settled!(c.orig_idx) {
                             released_keys.push((c.topic, c.partition));
                         } else if c.deadline.is_some_and(|dl| dl <= now) {
-                            live_deadlines.remove(&c.orig_idx);
-                            chunks_remaining[c.orig_idx] = 0;
-                            outcomes[c.orig_idx] =
-                                Some(Err(KafkaClientError::RequestTimeout(self.produce_timeout)));
+                            fail_batch!(
+                                c.orig_idx,
+                                KafkaClientError::RequestTimeout(self.produce_timeout)
+                            );
                             released_keys.push((c.topic, c.partition));
                         } else {
                             live.push(c);
@@ -3560,6 +4001,7 @@ impl KafkaClient {
                                 }
                                 let single_group = broker_order.len() == 1
                                     && tasks.is_empty()
+                                    && blocked_by_key.is_empty()
                                     && by_broker
                                         .values()
                                         .all(|g| g.iter().all(|c| c.attempt == 0));
@@ -3571,10 +4013,7 @@ impl KafkaClient {
                             }
                             Err(err) => {
                                 for c in live {
-                                    live_deadlines.remove(&c.orig_idx);
-                                    chunks_remaining[c.orig_idx] = 0;
-                                    outcomes[c.orig_idx] =
-                                        Some(Err(Self::clone_client_error(&err)));
+                                    fail_batch!(c.orig_idx, Self::clone_client_error(&err));
                                     released_keys.push((c.topic, c.partition));
                                 }
                             }
@@ -3592,13 +4031,13 @@ impl KafkaClient {
                     let mut live: Vec<EncodedChunk> = Vec::with_capacity(chunks.len());
                     let mut released_keys: Vec<(String, i32)> = Vec::new();
                     for c in chunks {
-                        if outcomes[c.orig_idx].is_some() {
+                        if is_settled!(c.orig_idx) {
                             released_keys.push((c.topic, c.partition));
                         } else if c.deadline.is_some_and(|dl| dl <= now) {
-                            live_deadlines.remove(&c.orig_idx);
-                            chunks_remaining[c.orig_idx] = 0;
-                            outcomes[c.orig_idx] =
-                                Some(Err(KafkaClientError::RequestTimeout(self.produce_timeout)));
+                            fail_batch!(
+                                c.orig_idx,
+                                KafkaClientError::RequestTimeout(self.produce_timeout)
+                            );
                             released_keys.push((c.topic, c.partition));
                         } else {
                             live.push(c);
@@ -3616,6 +4055,7 @@ impl KafkaClient {
                                     now_ms,
                                     live,
                                 );
+                                let has_deferred_splits = !packed.deferred_splits.is_empty();
                                 for (key, extra_chunks) in packed.deferred_splits {
                                     if let Some(first_extra) = extra_chunks.first() {
                                         chunks_remaining[first_extra.orig_idx] +=
@@ -3627,11 +4067,17 @@ impl KafkaClient {
                                     }
                                 }
                                 for (stub, err) in packed.too_large {
-                                    live_deadlines.remove(&stub.orig_idx);
-                                    chunks_remaining[stub.orig_idx] = 0;
-                                    outcomes[stub.orig_idx] = Some(Err(err));
+                                    fail_batch!(stub.orig_idx, err);
                                     released_keys.push((stub.topic, stub.partition));
                                 }
+                                // Never fire early write_ack if split tails or duplicate-key
+                                // entries remain deferred in blocked_by_key.
+                                let effective_ack =
+                                    if has_deferred_splits || !blocked_by_key.is_empty() {
+                                        None
+                                    } else {
+                                        group_ack
+                                    };
                                 if !packed.frames.is_empty() {
                                     let first_frame = packed.frames.remove(0);
                                     tasks.push(make_send_frame_task(
@@ -3639,7 +4085,7 @@ impl KafkaClient {
                                         ver,
                                         first_frame,
                                         packed.frames,
-                                        group_ack,
+                                        effective_ack,
                                         close_rx.clone(),
                                     ));
                                 }
@@ -3664,10 +4110,7 @@ impl KafkaClient {
                                     if is_leader_or_io_error(&err) {
                                         self.invalidate_partition_leader(&c.topic, c.partition);
                                     }
-                                    live_deadlines.remove(&c.orig_idx);
-                                    chunks_remaining[c.orig_idx] = 0;
-                                    outcomes[c.orig_idx] =
-                                        Some(Err(Self::clone_client_error(&err)));
+                                    fail_batch!(c.orig_idx, Self::clone_client_error(&err));
                                     released_keys.push((c.topic, c.partition));
                                 }
                             }
@@ -3695,18 +4138,17 @@ impl KafkaClient {
                     group_ack,
                 } => {
                     let mut released_keys: Vec<(String, i32)> = Vec::new();
+                    let closed_now = close_rx.as_ref().is_some_and(|rx| *rx.borrow());
                     for c in expired_chunks {
-                        if outcomes[c.orig_idx].is_none() {
-                            live_deadlines.remove(&c.orig_idx);
-                            chunks_remaining[c.orig_idx] = 0;
-                            outcomes[c.orig_idx] = Some(Err(if close_rx
-                                .as_ref()
-                                .is_some_and(|rx| *rx.borrow())
-                            {
-                                KafkaClientError::ConnectionClosed
-                            } else {
-                                KafkaClientError::RequestTimeout(self.produce_timeout)
-                            }));
+                        if !is_settled!(c.orig_idx) {
+                            fail_batch!(
+                                c.orig_idx,
+                                if closed_now {
+                                    KafkaClientError::ConnectionClosed
+                                } else {
+                                    KafkaClientError::RequestTimeout(self.produce_timeout)
+                                }
+                            );
                         }
                         released_keys.push((c.topic, c.partition));
                     }
@@ -3714,14 +4156,13 @@ impl KafkaClient {
                         let next_raw = remaining_frames.remove(0);
                         let mut next_frame = Vec::with_capacity(next_raw.len());
                         for c in next_raw {
-                            if outcomes[c.orig_idx].is_some() {
+                            if is_settled!(c.orig_idx) {
                                 released_keys.push((c.topic, c.partition));
                             } else if c.deadline.is_some_and(|dl| dl <= now) {
-                                live_deadlines.remove(&c.orig_idx);
-                                chunks_remaining[c.orig_idx] = 0;
-                                outcomes[c.orig_idx] = Some(Err(
-                                    KafkaClientError::RequestTimeout(self.produce_timeout),
-                                ));
+                                fail_batch!(
+                                    c.orig_idx,
+                                    KafkaClientError::RequestTimeout(self.produce_timeout)
+                                );
                                 released_keys.push((c.topic, c.partition));
                             } else {
                                 next_frame.push(c);
@@ -3747,6 +4188,7 @@ impl KafkaClient {
                     conn,
                     ver,
                     frame,
+                    dropped_before_write,
                     mut remaining_frames,
                     group_ack,
                     res,
@@ -3754,6 +4196,8 @@ impl KafkaClient {
                     let mut released_keys: Vec<(String, i32)> = Vec::new();
                     let mut retry_order: Vec<String> = Vec::new();
                     let mut retry_by_topic: HashMap<String, Vec<EncodedChunk>> = HashMap::new();
+                    let dropped_set: HashSet<usize> = dropped_before_write.into_iter().collect();
+                    let closed_now = close_rx.as_ref().is_some_and(|rx| *rx.borrow());
 
                     match res {
                         Ok(resp) => {
@@ -3774,7 +4218,19 @@ impl KafkaClient {
                                 }
                             }
                             for mut c in frame {
-                                if outcomes[c.orig_idx].is_some() {
+                                if is_settled!(c.orig_idx) {
+                                    released_keys.push((c.topic, c.partition));
+                                    continue;
+                                }
+                                if dropped_set.contains(&c.orig_idx) {
+                                    fail_batch!(
+                                        c.orig_idx,
+                                        if closed_now {
+                                            KafkaClientError::ConnectionClosed
+                                        } else {
+                                            KafkaClientError::RequestTimeout(self.produce_timeout)
+                                        }
+                                    );
                                     released_keys.push((c.topic, c.partition));
                                     continue;
                                 }
@@ -3788,17 +4244,16 @@ impl KafkaClient {
                                             m.produce_compressed_bytes_total
                                                 .inc_by(c.compressed_len as f64);
                                         }
-                                        if c.chunk_idx == 0 {
-                                            first_chunk_offset[c.orig_idx] = Some(base_offset);
-                                        }
+                                        acked_chunks[c.orig_idx].push(ProducedChunk {
+                                            record_start: c.record_start,
+                                            record_count: c.num_records,
+                                            base_offset,
+                                        });
+                                        unacked_start[c.orig_idx] = c.record_start + c.num_records;
                                         chunks_remaining[c.orig_idx] =
                                             chunks_remaining[c.orig_idx].saturating_sub(1);
                                         if chunks_remaining[c.orig_idx] == 0 {
                                             live_deadlines.remove(&c.orig_idx);
-                                            outcomes[c.orig_idx] = Some(Ok(
-                                                first_chunk_offset[c.orig_idx]
-                                                    .unwrap_or(base_offset),
-                                            ));
                                         }
                                         released_keys.push((c.topic, c.partition));
                                     }
@@ -3809,10 +4264,6 @@ impl KafkaClient {
                                             && is_leader_or_io_error(&err)
                                             && c.deadline.is_none_or(|dl| dl > now)
                                         {
-                                            // Keep (topic, partition) in in_flight_keys so any
-                                            // queued later batch for this partition CANNOT commit
-                                            // ahead of this retry, and refresh metadata IMMEDIATELY
-                                            // without waiting for unrelated brokers!
                                             self.invalidate_partition_leader(&c.topic, c.partition);
                                             c.attempt = 1;
                                             if !retry_by_topic.contains_key(&c.topic) {
@@ -3829,21 +4280,18 @@ impl KafkaClient {
                                                     c.partition,
                                                 );
                                             }
-                                            live_deadlines.remove(&c.orig_idx);
-                                            chunks_remaining[c.orig_idx] = 0;
-                                            outcomes[c.orig_idx] = Some(Err(err));
+                                            fail_batch!(c.orig_idx, err);
                                             released_keys.push((c.topic, c.partition));
                                         }
                                     }
                                     None => {
-                                        live_deadlines.remove(&c.orig_idx);
-                                        chunks_remaining[c.orig_idx] = 0;
-                                        outcomes[c.orig_idx] = Some(Err(
+                                        fail_batch!(
+                                            c.orig_idx,
                                             KafkaClientError::UnexpectedResponse(format!(
                                                 "missing partition {} in ProduceResponse for {}",
                                                 c.partition, c.topic
-                                            )),
-                                        ));
+                                            ))
+                                        );
                                         released_keys.push((c.topic, c.partition));
                                     }
                                 }
@@ -3852,14 +4300,13 @@ impl KafkaClient {
                                 let next_raw = remaining_frames.remove(0);
                                 let mut next_frame = Vec::with_capacity(next_raw.len());
                                 for c in next_raw {
-                                    if outcomes[c.orig_idx].is_some() {
+                                    if is_settled!(c.orig_idx) {
                                         released_keys.push((c.topic, c.partition));
                                     } else if c.deadline.is_some_and(|dl| dl <= now) {
-                                        live_deadlines.remove(&c.orig_idx);
-                                        chunks_remaining[c.orig_idx] = 0;
-                                        outcomes[c.orig_idx] = Some(Err(
-                                            KafkaClientError::RequestTimeout(self.produce_timeout),
-                                        ));
+                                        fail_batch!(
+                                            c.orig_idx,
+                                            KafkaClientError::RequestTimeout(self.produce_timeout)
+                                        );
                                         released_keys.push((c.topic, c.partition));
                                     } else {
                                         next_frame.push(c);
@@ -3886,7 +4333,19 @@ impl KafkaClient {
                                 .into_iter()
                                 .chain(remaining_frames.into_iter().flatten());
                             for mut c in all_unsent {
-                                if outcomes[c.orig_idx].is_some() {
+                                if is_settled!(c.orig_idx) {
+                                    released_keys.push((c.topic, c.partition));
+                                    continue;
+                                }
+                                if dropped_set.contains(&c.orig_idx) {
+                                    fail_batch!(
+                                        c.orig_idx,
+                                        if closed_now {
+                                            KafkaClientError::ConnectionClosed
+                                        } else {
+                                            KafkaClientError::RequestTimeout(self.produce_timeout)
+                                        }
+                                    );
                                     released_keys.push((c.topic, c.partition));
                                     continue;
                                 }
@@ -3905,18 +4364,13 @@ impl KafkaClient {
                                     if is_leader_or_io_error(&err) {
                                         self.invalidate_partition_leader(&c.topic, c.partition);
                                     }
-                                    live_deadlines.remove(&c.orig_idx);
-                                    chunks_remaining[c.orig_idx] = 0;
-                                    outcomes[c.orig_idx] =
-                                        Some(Err(Self::clone_client_error(&err)));
+                                    fail_batch!(c.orig_idx, Self::clone_client_error(&err));
                                     released_keys.push((c.topic, c.partition));
                                 }
                             }
                         }
                     }
 
-                    // Immediately schedule metadata refresh + retry for any retriable partition
-                    // without waiting for unrelated brokers to finish!
                     for topic in retry_order {
                         let tchunks = retry_by_topic.remove(&topic).unwrap_or_default();
                         tasks.push(Box::pin(async move {
@@ -3936,20 +4390,26 @@ impl KafkaClient {
 
         if closed_triggered {
             for (idx, _) in live_deadlines.drain() {
-                if outcomes[idx].is_none() {
-                    outcomes[idx] = Some(Err(KafkaClientError::ConnectionClosed));
+                if !is_settled!(idx) {
+                    outcome_err[idx] = Some(KafkaClientError::ConnectionClosed);
                 }
             }
         } else {
             for (idx, _) in live_deadlines.drain() {
-                if outcomes[idx].is_none() {
-                    outcomes[idx] =
-                        Some(Err(KafkaClientError::RequestTimeout(self.produce_timeout)));
+                if !is_settled!(idx) {
+                    outcome_err[idx] =
+                        Some(KafkaClientError::RequestTimeout(self.produce_timeout));
                 }
             }
         }
 
-        outcomes.into_iter().map(|o| o.unwrap_or(Ok(0))).collect()
+        (0..total)
+            .map(|i| PartitionProduceOutcome {
+                acked_chunks: std::mem::take(&mut acked_chunks[i]),
+                unacked_start: unacked_start[i],
+                err: outcome_err[i].take(),
+            })
+            .collect()
     }
     /// Produces a batch of records to `(topic, partition)` as a RecordBatch v2 with CRC32C
     /// and the specified `compression`, returning the broker-assigned `base_offset`.
@@ -5335,6 +5795,7 @@ impl KgoBrokerConn {
             .await;
         match res {
             SendOutcome::Ok(r) => Ok(r),
+            SendOutcome::SkippedBeforeWrite => Err(KafkaClientError::RequestTimeout(timeout)),
             SendOutcome::ReauthFailed(e) | SendOutcome::Err(e) => {
                 if let Some(ref msg) = *self.inner.fatal_read_err.lock() {
                     if msg == "first_read_eof" {

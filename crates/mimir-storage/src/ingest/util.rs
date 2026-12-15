@@ -1018,6 +1018,34 @@ impl IngestKafkaClient {
             .await
     }
 
+    pub async fn produce_multi_on_leader_once_detailed(
+        &self,
+        leader: Option<i32>,
+        batches: Vec<super::kafka_client::PartitionProduceBatch>,
+        deadlines: Vec<Option<tokio::time::Instant>>,
+        close_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Vec<super::kafka_client::PartitionProduceOutcome> {
+        self.inner
+            .produce_multi_on_leader_once_detailed(leader, batches, deadlines, close_rx)
+            .await
+    }
+
+    pub fn set_max_broker_write_bytes(&self, bytes: usize) {
+        self.inner.set_max_broker_write_bytes(bytes);
+    }
+
+    pub async fn produce_single_on_leader_once_detailed(
+        &self,
+        leader: Option<i32>,
+        batch: super::kafka_client::PartitionProduceBatch,
+        deadline: Option<tokio::time::Instant>,
+        close_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> super::kafka_client::PartitionProduceOutcome {
+        self.inner
+            .produce_single_on_leader_once_detailed(leader, batch, deadline, close_rx)
+            .await
+    }
+
     pub async fn fetch(
         &self,
         topic: &str,

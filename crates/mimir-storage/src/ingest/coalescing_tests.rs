@@ -455,9 +455,11 @@ async fn produce_multi_enforces_aggregate_wire_cap_and_sequences_duplicate_parti
         "oversized singleton must NEVER transmit a frame to the broker"
     );
 
-    // F11/F35: An oversized MULTI-RECORD singleton partition batch (> 2048B) must split at record
-    // boundaries into consecutive ordered frames all <= 2048B!
+    // F11/F35/F4: An oversized MULTI-RECORD singleton partition batch (> 2048B) must split at
+    // record boundaries into consecutive ordered frames all <= 2048B, delivering EVERY record
+    // in exact input order and once each!
     frame_wire_lens.lock().clear();
+    frame_parts.lock().clear();
     let split_single = client
         .produce_multi(vec![PartitionProduceBatch {
             topic: "cap-topic".to_string(),
@@ -482,6 +484,21 @@ async fn produce_multi_enforces_aggregate_wire_cap_and_sequences_duplicate_parti
     for &wl in &split_lens {
         assert!(wl <= 2048, "split singleton frame {wl} exceeded 2048-byte cap");
     }
+    let split_p0_keys: Vec<Vec<u8>> = frame_parts
+        .lock()
+        .iter()
+        .flat_map(|frame| {
+            frame
+                .iter()
+                .filter(|(pid, _)| *pid == 0)
+                .flat_map(|(_, ks)| ks.iter().cloned())
+        })
+        .collect();
+    assert_eq!(
+        split_p0_keys,
+        vec![b"srec-0".to_vec(), b"srec-1".to_vec(), b"srec-2".to_vec()],
+        "split multi-record singleton must deliver every key in exact input order and once each"
+    );
 
     // F17/F36: Duplicate (topic, partition) entries where frame 1 gets retriable NotLeaderOrFollower
     // MUST block frame 2 until frame 1 retries and commits first -> strict FIFO order & offsets!
