@@ -161,27 +161,6 @@ pub fn parse_rule_group(yaml: &str) -> Result<ParsedRuleGroup, RuleGroupValidati
     let Value::Mapping(map) = value else {
         return Ok(ParsedRuleGroup::default());
     };
-    for field in map.keys() {
-        let Some(name) = field.as_str() else {
-            continue;
-        };
-        if !matches!(
-            name,
-            "name"
-                | "interval"
-                | "evaluation_delay"
-                | "query_offset"
-                | "limit"
-                | "rules"
-                | "labels"
-                | "source_tenants"
-                | "align_evaluation_time_on_interval"
-        ) {
-            return Err(err(format!(
-                "field {name} not found in type rulefmt.RuleGroup"
-            )));
-        }
-    }
     let mut group = FormattedRuleGroup {
         name: String::new(),
         labels: labels_field(&map, "labels")?,

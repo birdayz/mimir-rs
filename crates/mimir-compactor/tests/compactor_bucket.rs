@@ -212,20 +212,28 @@ async fn test_no_compaction_mark_filter() {
 
     bucket
         .upload(
-            &format!("{b2}/no-compact-mark.json"),
+            &format!("markers/{b2}-no-compact-mark.json"),
             format!(r#"{{"id":"{b2}","version":1,"details":"details","no_compact_time":1637757932,"reason":"block-index-out-of-order-chunk"}}"#),
         )
         .await
         .unwrap();
     bucket
         .upload(
-            &format!("{b3}/no-compact-mark.json"),
+            &format!("markers/{b3}-no-compact-mark.json"),
             format!(r#"{{"id":"{b3}","version":100,"details":"details","no_compact_time":1637757932,"reason":"reason"}}"#),
         )
         .await
         .unwrap();
     bucket
-        .upload(&format!("{b4}/no-compact-mark.json"), "invalid json")
+        .upload(&format!("markers/{b4}-no-compact-mark.json"), "invalid json")
+        .await
+        .unwrap();
+    // Legacy per-block marker without a global markers/ copy must be ignored (matching Go v3.2.5).
+    bucket
+        .upload(
+            &format!("{b5}/no-compact-mark.json"),
+            format!(r#"{{"id":"{b5}","version":1,"details":"legacy","no_compact_time":1637757932,"reason":"reason"}}"#),
+        )
         .await
         .unwrap();
 

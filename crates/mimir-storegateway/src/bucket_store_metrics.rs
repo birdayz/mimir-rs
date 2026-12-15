@@ -1,6 +1,9 @@
 //! Ported from github.com/grafana/mimir/pkg/storegateway/bucket_store_metrics.go
 
+use prometheus::core::{Collector, Desc};
+use prometheus::proto::MetricFamily;
 use prometheus::{Counter, CounterVec, Histogram, HistogramOpts, Opts, Registry};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use mimir_ring::kv::Registerer;
@@ -171,12 +174,20 @@ impl BucketStoreMetrics {
             streaming_series_request_duration_by_stage: prometheus::HistogramVec::new(HistogramOpts::new("cortex_bucket_store_series_request_stage_duration_seconds", "Time it takes to process a Series, LabelNames or LabelValues request split by stages.").buckets(duration.clone()), &["route", "stage"]).unwrap_or_else(|_| crate::must(prometheus::HistogramVec::new(HistogramOpts::new("cortex_bucket_store_series_request_stage_duration_seconds_fallback", "fallback"), &["route", "stage"]), "histogram vec")),
             streaming_series_batch_preloading_load_duration: histogram("cortex_bucket_store_series_batch_preloading_load_duration_seconds", "Time spent by store-gateway to load batches for a single request. This metric is tracked only if the request is split into 2+ batches.", duration.clone(), registry),
             streaming_series_batch_preloading_wait_duration: histogram("cortex_bucket_store_series_batch_preloading_wait_duration_seconds", "Time spent by store-gateway waiting until the next batch is loaded, once the store-gateway is ready to send it. This metric is tracked only if the request is split into 2+ batches.", duration.clone(), registry),
-            index_header_reader_metrics: Arc::new(
-                mimir_storage::indexheader::ReaderPoolMetrics::new_with_prefix(
-                    registry.map(|r| r.registry()),
+            index_header_reader_metrics: {
+                let sub_registry = Registry::new();
+                let metrics = mimir_storage::indexheader::ReaderPoolMetrics::new_with_prefix(
+                    registry.is_some().then_some(&sub_registry),
                     index_header_prefix,
-                ),
-            ),
+                );
+                if let Some(reg) = registry {
+                    let _ = reg.register(Box::new(SubRegistryCollector::new(
+                        sub_registry,
+                        index_header_prefix,
+                    )));
+                }
+                Arc::new(metrics)
+            },
         };
         m.cached_postings_compressions
             .with_label_values(&["encode"]);
@@ -382,5 +393,95 @@ impl BucketStoreMetrics {
 impl Default for BucketStoreMetrics {
     fn default() -> Self {
         Self::new(None)
+    }
+}
+
+struct SubRegistryCollector {
+    registry: Registry,
+    descs: Vec<Desc>,
+}
+
+impl SubRegistryCollector {
+    fn new(registry: Registry, index_header_prefix: &str) -> Self {
+        let mut descs: Vec<Desc> = registry
+            .gather()
+            .into_iter()
+            .filter_map(|mf| {
+                Desc::new(
+                    mf.get_name().to_string(),
+                    mf.get_help().to_string(),
+                    Vec::new(),
+                    HashMap::new(),
+                )
+                .ok()
+            })
+            .collect();
+        if let Ok(on_disk_desc) = Desc::new(
+            format!("{index_header_prefix}indexheader_on_disk"),
+            "Number of index-header files present on local disk, by on-disk format version."
+                .to_string(),
+            vec!["version".to_string()],
+            HashMap::new(),
+        ) {
+            descs.push(on_disk_desc);
+        }
+        Self { registry, descs }
+    }
+}
+
+impl Collector for SubRegistryCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        self.descs.iter().collect()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        self.registry.gather()
+    }
+}
+
+#[cfg(test)]
+mod indexheader_component_label_tests {
+    use super::*;
+
+    #[test]
+    fn indexheader_metrics_have_store_gateway_component_label() {
+        let reg = Registry::new();
+        let metrics = BucketStoreMetrics::new(Some(&reg));
+        metrics.index_header_reader_metrics.lazy_reader.load_count.inc();
+        metrics.index_header_reader_metrics.stream_reader.file_pool.open_count.inc();
+
+        let families = reg.gather();
+        let expected = [
+            "cortex_bucket_store_indexheader_file_handle_pooled_close_total",
+            "cortex_bucket_store_indexheader_file_handle_pooled_open_total",
+            "cortex_bucket_store_indexheader_file_handle_unpooled_close_total",
+            "cortex_bucket_store_indexheader_file_handle_unpooled_open_total",
+            "cortex_bucket_store_indexheader_lazy_load_duration_seconds",
+            "cortex_bucket_store_indexheader_lazy_load_failed_total",
+            "cortex_bucket_store_indexheader_lazy_load_total",
+            "cortex_bucket_store_indexheader_lazy_unload_failed_total",
+            "cortex_bucket_store_indexheader_lazy_unload_total",
+        ];
+        for name in expected {
+            let family = families
+                .iter()
+                .find(|mf| mf.get_name() == name)
+                .unwrap_or_else(|| panic!("missing metric family {name}"));
+            assert!(
+                !family.get_metric().is_empty(),
+                "metric family {name} should have at least one metric"
+            );
+            for m in family.get_metric() {
+                let has_component = m
+                    .get_label()
+                    .iter()
+                    .any(|lp| lp.get_name() == "component" && lp.get_value() == "store-gateway");
+                assert!(
+                    has_component,
+                    "metric {name} missing component=\"store-gateway\" label: {:?}",
+                    m.get_label()
+                );
+            }
+        }
     }
 }

@@ -1022,14 +1022,16 @@ pub fn next_token(namespace: &str, group: &str) -> String {
 }
 
 pub fn token_greater_than_or_equal(a: &str, b: &str) -> bool {
-    let decode = |value: &str| {
-        base64::engine::general_purpose::URL_SAFE
-            .decode(value)
-            .ok()
-            .and_then(|v| String::from_utf8(v).ok())
-            .unwrap_or_default()
+    if b.is_empty() {
+        return true;
+    }
+    let Ok(decoded_a) = base64::engine::general_purpose::URL_SAFE.decode(a) else {
+        return false;
     };
-    decode(a) >= decode(b)
+    let Ok(decoded_b) = base64::engine::general_purpose::URL_SAFE.decode(b) else {
+        return false;
+    };
+    decoded_a.as_slice() >= decoded_b.as_slice()
 }
 
 pub fn parse_rule_group_payload(payload: &str) -> Result<FormattedRuleGroup, String> {

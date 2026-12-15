@@ -214,6 +214,7 @@ pub struct RemoteQuerier<T: HttpRoundTripper> {
     pub max_retry_rate: f64,
     pub preferred_format: String,
     pub prometheus_http_url: String,
+    pub enable_rule_detail_headers: bool,
     pub middlewares: Vec<Middleware>,
     retry_limiter: RetryLimiter,
     pub min_backoff: Duration,
@@ -234,6 +235,7 @@ impl<T: HttpRoundTripper> RemoteQuerier<T> {
             max_retry_rate,
             preferred_format: preferred_format.into(),
             prometheus_http_url: prometheus_http_url.into(),
+            enable_rule_detail_headers: false,
             middlewares: Vec::new(),
             retry_limiter: RetryLimiter {
                 rate: max_retry_rate,
@@ -246,6 +248,11 @@ impl<T: HttpRoundTripper> RemoteQuerier<T> {
 
     pub fn with_middleware(mut self, middleware: Middleware) -> Self {
         self.middlewares.push(middleware);
+        self
+    }
+
+    pub fn with_rule_detail_headers(mut self, enabled: bool) -> Self {
+        self.enable_rule_detail_headers = enabled;
         self
     }
 
@@ -291,6 +298,12 @@ impl<T: HttpRoundTripper> RemoteQuerier<T> {
         }
         if let Some(ctx) = ctx {
             inject_read_consistency_headers(ctx, &mut headers);
+            if self.enable_rule_detail_headers {
+                crate::query_utils::rule_detail_headers::inject_rule_detail_headers(
+                    ctx,
+                    &mut headers,
+                )?;
+            }
         }
         let mut request = HttpRequest {
             method: "POST".into(),
@@ -434,6 +447,7 @@ impl<T: HttpRoundTripper> RemoteQuerier<T> {
         headers.insert("Content-Encoding".into(), "snappy".into());
         headers.insert("Accept-Encoding".into(), "snappy".into());
         headers.insert("Content-Type".into(), "application/x-protobuf".into());
+        headers.insert("Content-Length".into(), body.len().to_string());
         headers.insert("User-Agent".into(), user_agent());
         headers.insert("X-Prometheus-Remote-Read-Version".into(), "0.1.0".into());
         if let Some(org) = org_id {
@@ -441,6 +455,12 @@ impl<T: HttpRoundTripper> RemoteQuerier<T> {
         }
         if let Some(ctx) = ctx {
             inject_read_consistency_headers(ctx, &mut headers);
+            if self.enable_rule_detail_headers {
+                crate::query_utils::rule_detail_headers::inject_rule_detail_headers(
+                    ctx,
+                    &mut headers,
+                )?;
+            }
         }
         let mut request = HttpRequest {
             method: "POST".into(),

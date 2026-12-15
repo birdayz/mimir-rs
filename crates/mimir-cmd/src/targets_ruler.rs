@@ -48,6 +48,7 @@ pub(crate) struct RulerModule {
     pub ring: Option<Arc<RulerRing>>,
     pub extra_services: Vec<(String, Arc<dyn Service>)>,
     pub prometheus_http_prefix: String,
+    pub config: Arc<MimirConfig>,
 }
 
 fn split_csv(value: String) -> Vec<String> {
@@ -1208,9 +1209,13 @@ pub(crate) async fn init(
         Some(registry),
     )
     .map_err(|e| anyhow!("ruler notifier: {e}"))?;
+    let notifier = Arc::new(notifier);
+    ruler.set_notifier(Some(Arc::new(mimir_ruler::notifier::SharedNotifier(
+        Arc::clone(&notifier),
+    ))));
     let service: Arc<dyn Service> = Arc::new(RulerServiceHandle {
         ruler: Arc::clone(&ruler),
-        notifier: Arc::new(notifier),
+        notifier,
         task: parking_lot::Mutex::new(None),
     });
     let prometheus_http_prefix = extra_str(
@@ -1227,6 +1232,7 @@ pub(crate) async fn init(
         ring,
         extra_services: services,
         prometheus_http_prefix,
+        config: Arc::new(cfg.clone()),
     }))
 }
 
@@ -1265,13 +1271,13 @@ impl FrontendTransport {
         &self,
         tenant: &str,
         request: RemoteHttpRequest,
+        timeout: Option<Duration>,
     ) -> Result<RemoteHttpResponse, String> {
         match self {
             FrontendTransport::Grpc(client, cluster_label) => {
                 let headers = request
                     .headers
                     .iter()
-                    .filter(|(k, _)| !k.eq_ignore_ascii_case("content-length"))
                     .map(|(k, v)| mimir_proto::httpgrpcpb::Header {
                         key: canonical_header_key(k),
                         values: vec![v.clone()],
@@ -1283,6 +1289,9 @@ impl FrontendTransport {
                     headers,
                     body: request.body.into(),
                 });
+                if let Some(timeout) = timeout.filter(|d| !d.is_zero()) {
+                    req.set_timeout(timeout);
+                }
                 let org = tonic::metadata::MetadataValue::try_from(tenant)
                     .map_err(|e| format!("invalid org id {tenant:?}: {e}"))?;
                 req.metadata_mut().insert("x-scope-orgid", org);
@@ -1315,6 +1324,9 @@ impl FrontendTransport {
                 let method = reqwest::Method::from_bytes(request.method.as_bytes())
                     .map_err(|e| e.to_string())?;
                 let mut builder = client.request(method, &request.url);
+                if let Some(timeout) = timeout.filter(|d| !d.is_zero()) {
+                    builder = builder.timeout(timeout);
+                }
                 for (k, v) in &request.headers {
                     builder = builder.header(k.as_str(), v.as_str());
                 }
@@ -1350,15 +1362,31 @@ struct FrontendRoundTripper {
 
 impl HttpRoundTripper for FrontendRoundTripper {
     fn round_trip(&self, request: RemoteHttpRequest) -> Result<RemoteHttpResponse, String> {
-        let fut = self.transport.round_trip(&self.tenant, request);
-        if self.timeout.is_zero() {
-            return self.handle.block_on(fut);
+        self.round_trip_with_timeout(request, self.timeout)
+    }
+
+    fn round_trip_with_timeout(
+        &self,
+        request: RemoteHttpRequest,
+        timeout: Duration,
+    ) -> Result<RemoteHttpResponse, String> {
+        let effective = if timeout.is_zero() {
+            self.timeout
+        } else {
+            timeout
+        };
+        let timeout_opt = (!effective.is_zero()).then_some(effective);
+        let fut = self
+            .transport
+            .round_trip(&self.tenant, request, timeout_opt);
+        match timeout_opt {
+            None => self.handle.block_on(fut),
+            Some(limit) => self.handle.block_on(async {
+                tokio::time::timeout(limit, fut)
+                    .await
+                    .map_err(|_| "context deadline exceeded".to_string())?
+            }),
         }
-        self.handle.block_on(async {
-            tokio::time::timeout(self.timeout, fut)
-                .await
-                .map_err(|_| "context deadline exceeded".to_string())?
-        })
     }
 }
 
@@ -1370,15 +1398,11 @@ struct RemoteRuleQueryable {
     timeout: Duration,
     max_retries_rate: f64,
     preferred_format: String,
+    enable_rule_detail_headers: bool,
 }
 
 impl RemoteRuleQueryable {
     fn new(cfg: &MimirConfig, qf: &QueryFrontendConfig) -> Result<Self> {
-        if qf.enable_rule_detail_headers {
-            return Err(anyhow!(
-                "-ruler.query-frontend.enable-rule-detail-headers is not supported by this ruler"
-            ));
-        }
         let timeout = extra_duration(
             cfg,
             &["querier", "timeout"],
@@ -1437,6 +1461,7 @@ impl RemoteRuleQueryable {
             timeout,
             max_retries_rate: qf.max_retries_rate,
             preferred_format: qf.query_result_response_format.clone(),
+            enable_rule_detail_headers: qf.enable_rule_detail_headers,
         })
     }
 
@@ -1457,6 +1482,7 @@ impl RemoteRuleQueryable {
             self.preferred_format.clone(),
             self.prometheus_http_url.clone(),
         )
+        .with_rule_detail_headers(self.enable_rule_detail_headers)
         .with_middleware(Box::new(move |req: &mut RemoteHttpRequest| {
             req.headers.insert("X-Scope-OrgID".to_string(), org.clone());
             Ok(())
@@ -1829,9 +1855,13 @@ pub(crate) fn router(module: &RulerModule, serve_buildinfo: bool) -> Router {
             }),
         );
     if serve_buildinfo {
+        let cfg = Arc::clone(&module.config);
         router = router.route(
             &join_http_route(&normalized_prefix, "/api/v1/status/buildinfo"),
-            get(|| async { crate::http::buildinfo_response(&MimirConfig::default()) }),
+            get(move || {
+                let cfg = Arc::clone(&cfg);
+                async move { crate::http::buildinfo_response(&cfg) }
+            }),
         );
     }
     if module.ruler.cfg.enable_api {
@@ -1880,16 +1910,9 @@ pub(crate) fn router(module: &RulerModule, serve_buildinfo: bool) -> Router {
             "/ruler/tenants",
             get({
                 let store = Arc::clone(&module.store);
-                move || {
+                move |headers: HeaderMap| {
                     let store = Arc::clone(&store);
-                    async move {
-                        let users = store.list_all_users(Options::default()).await.unwrap_or_default();
-                        let body = users.join("
-");
-                        let mut response = Response::new(Body::from(body));
-                        *response.status_mut() = StatusCode::OK;
-                        response
-                    }
+                    async move { handle_ruler_tenants(store, &headers).await }
                 }
             }),
         )
@@ -1897,30 +1920,156 @@ pub(crate) fn router(module: &RulerModule, serve_buildinfo: bool) -> Router {
             "/ruler/tenant/:tenant/rule_groups",
             get({
                 let store = Arc::clone(&module.store);
-                move |AxumPath(tenant): AxumPath<String>| {
+                move |headers: HeaderMap, AxumPath(tenant): AxumPath<String>| {
                     let store = Arc::clone(&store);
-                    async move {
-                        let groups = store
-                            .list_rule_groups_for_user_and_namespace(&tenant, "", Options::default())
-                            .await
-                            .unwrap_or_default();
-                        let mut body = Vec::new();
-                        for group in groups {
-                            if let Ok(group) = store
-                                .get_rule_group(&group.user, &group.namespace, &group.name, Options::default())
-                                .await
-                            {
-                                let formatted = mimir_proto::rulespb::FormattedRuleGroup::from_proto(&group);
-                                body.extend_from_slice(mimir_ruler::model::format_rule_group(&formatted).as_bytes());
-                            }
-                        }
-                        let mut response = Response::new(Body::from(body));
-                        *response.status_mut() = StatusCode::OK;
-                        response
-                    }
+                    async move { handle_ruler_tenant_rule_groups(store, &headers, &tenant).await }
                 }
             }),
         )
+}
+
+fn ruler_html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&#34;")
+        .replace('\'', "&#39;")
+}
+
+fn accepts_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|accept| accept.contains("application/json"))
+}
+
+fn ruler_now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
+fn plain_text_response(status: StatusCode, body: String) -> Response<Body> {
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+}
+
+fn html_response(body: String) -> Response<Body> {
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    response
+}
+
+fn json_ok_response(value: &serde_json::Value) -> Response<Body> {
+    let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+async fn handle_ruler_tenants(
+    store: Arc<dyn RuleStore>,
+    headers: &HeaderMap,
+) -> Response<Body> {
+    let users = match store
+        .list_all_users(Options {
+            disable_cache: true,
+        })
+        .await
+    {
+        Ok(users) => users,
+        Err(err) => {
+            return plain_text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to list ruler users: {err}\n"),
+            );
+        }
+    };
+    let now = ruler_now_rfc3339();
+    if accepts_json(headers) {
+        let mut obj = serde_json::Map::new();
+        obj.insert("now".to_string(), serde_json::Value::String(now));
+        if !users.is_empty() {
+            obj.insert(
+                "tenants".to_string(),
+                serde_json::Value::Array(users.into_iter().map(serde_json::Value::String).collect()),
+            );
+        }
+        return json_ok_response(&serde_json::Value::Object(obj));
+    }
+    let mut out = format!(
+        "<!DOCTYPE html>\n<html>\n<head>\n    <meta charset=\"UTF-8\">\n    <title>Ruler: bucket tenants</title>\n</head>\n<body>\n<h1>Ruler: bucket tenants</h1>\n<p>Current time: {}</p>\n<table border=\"1\" cellpadding=\"5\" style=\"border-collapse: collapse\">\n    <thead>\n    <tr>\n        <th>Tenant</th>\n    </tr>\n    </thead>\n    <tbody style=\"font-family: monospace;\">\n",
+        ruler_html_escape(&now)
+    );
+    for tenant in &users {
+        let escaped = ruler_html_escape(tenant);
+        out.push_str(&format!(
+            "        <tr>\n            <td><a href=\"tenant/{escaped}/rule_groups\">{escaped}</a></td>\n        </tr>\n"
+        ));
+    }
+    out.push_str("    </tbody>\n</table>\n</body>\n</html>\n");
+    html_response(out)
+}
+
+async fn handle_ruler_tenant_rule_groups(
+    store: Arc<dyn RuleStore>,
+    headers: &HeaderMap,
+    tenant: &str,
+) -> Response<Body> {
+    if tenant.is_empty() {
+        return plain_text_response(StatusCode::OK, "Tenant ID can't be empty".to_string());
+    }
+    let groups = match store
+        .list_rule_groups_for_user_and_namespace(
+            tenant,
+            "",
+            Options {
+                disable_cache: true,
+            },
+        )
+        .await
+    {
+        Ok(groups) => groups,
+        Err(err) => {
+            return plain_text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to list user rule groups: {err}\n"),
+            );
+        }
+    };
+    let now = ruler_now_rfc3339();
+    if accepts_json(headers) {
+        let payload = serde_json::json!({
+            "now": now,
+            "tenant": tenant,
+        });
+        return json_ok_response(&payload);
+    }
+    let escaped_tenant = ruler_html_escape(tenant);
+    let mut out = format!(
+        "<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/html\">\n<head>\n    <meta charset=\"UTF-8\">\n    <title>Ruler: bucket tenant rule groups</title>\n</head>\n<body>\n<h1>Ruler: bucket tenant rule groups</h1>\n<p>Current time: {}</p>\n<p>Showing rule groups for tenant: <strong>{escaped_tenant}</strong></p>\n<table border=\"1\" cellpadding=\"5\" style=\"border-collapse: collapse\">\n    <thead>\n    <tr>\n        <th>Namespace</th>\n        <th>Name</th>\n    </tr>\n    </thead>\n    <tbody style=\"font-family: monospace;\">\n",
+        ruler_html_escape(&now)
+    );
+    for group in &groups {
+        let ns = ruler_html_escape(&group.namespace);
+        let name = ruler_html_escape(&group.name);
+        out.push_str(&format!(
+            "        <tr>\n            <td>{ns}</td>\n            <td>{name}</td>\n        </tr>\n"
+        ));
+    }
+    out.push_str("    </tbody>\n</table>\n</body>\n</html>\n");
+    html_response(out)
 }
 
 fn normalize_http_prefix(prefix: &str) -> String {
@@ -2371,17 +2520,106 @@ mod tests {
         assert!(!is_ruler_subservice("store-queryable"));
     }
 
-    #[test]
-    fn ruler_rejects_rule_detail_headers_with_remote_querier() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ruler_sends_rule_detail_headers_content_length_and_grpc_timeout_over_httpgrpc() {
+        use mimir_proto::httpgrpcpb::http_server::{Http, HttpServer};
+        use mimir_proto::httpgrpcpb::{Header as HttpGrpcHeader, HttpRequest, HttpResponse};
+
+        type CapturedHttpGrpc =
+            Arc<parking_lot::Mutex<Vec<(BTreeMap<String, String>, Option<String>)>>>;
+
+        #[derive(Clone, Default)]
+        struct CaptureHttpGrpc {
+            captured: CapturedHttpGrpc,
+        }
+
+        #[tonic::async_trait]
+        impl Http for CaptureHttpGrpc {
+            async fn handle(
+                &self,
+                request: tonic::Request<HttpRequest>,
+            ) -> Result<tonic::Response<HttpResponse>, tonic::Status> {
+                let grpc_timeout = request
+                    .metadata()
+                    .get("grpc-timeout")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let inner = request.into_inner();
+                let headers: BTreeMap<String, String> = inner
+                    .headers
+                    .into_iter()
+                    .filter_map(|h| h.values.into_iter().next().map(|v| (h.key, v)))
+                    .collect();
+                self.captured.lock().push((headers, grpc_timeout));
+                Ok(tonic::Response::new(HttpResponse {
+                    code: 200,
+                    headers: vec![HttpGrpcHeader {
+                        key: "Content-Type".to_string(),
+                        values: vec!["application/json".to_string()],
+                    }],
+                    body: br#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"up"},"value":[1700000000,"1"]}]}}"#
+                        .to_vec()
+                        .into(),
+                }))
+            }
+        }
+
+        let capture = CaptureHttpGrpc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn({
+            let capture = capture.clone();
+            async move {
+                let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+                let _ = tonic::transport::Server::builder()
+                    .add_service(HttpServer::new(capture))
+                    .serve_with_incoming(incoming)
+                    .await;
+            }
+        });
+
         let qf = QueryFrontendConfig {
-            address: "query-frontend:9095".to_string(),
+            address: addr.to_string(),
+            query_result_response_format: "json".to_string(),
             enable_rule_detail_headers: true,
             ..Default::default()
         };
-        let err = RemoteRuleQueryable::new(&MimirConfig::default(), &qf)
-            .err()
+        let queryable = RemoteRuleQueryable::new(&MimirConfig::default(), &qf).unwrap();
+        let ctx = mimir_ruler::query_utils::QueryContext::default()
+            .with_rule_group(mimir_ruler::query_utils::RuleGroupOrigin {
+                file: "/rules/tenant-a/ns-b".to_string(),
+                name: "grp-b-alert".to_string(),
+            })
+            .with_rule_detail(mimir_ruler::query_utils::RuleDetail::new(
+                "WtbImmediateAlert",
+                "alerting",
+            ));
+        let res = queryable
+            .instant_query_for_tenant_with_context(&ctx, "tenant-a", &[], "up", 1_700_000_000_000)
+            .await
             .unwrap();
-        assert!(err.to_string().contains("enable-rule-detail-headers"));
+        assert_eq!(res.samples.len(), 1);
+
+        let calls = capture.captured.lock();
+        assert_eq!(calls.len(), 1);
+        let (headers, grpc_timeout) = &calls[0];
+        assert_eq!(headers.get("X-Rule-Source").map(String::as_str), Some("mimir-ruler"));
+        assert_eq!(headers.get("X-Rule-Namespace").map(String::as_str), Some("ns-b"));
+        assert_eq!(headers.get("X-Rule-Group").map(String::as_str), Some("grp-b-alert"));
+        assert_eq!(headers.get("X-Rule-Name").map(String::as_str), Some("WtbImmediateAlert"));
+        assert_eq!(headers.get("X-Rule-Type").map(String::as_str), Some("alerting"));
+        assert!(
+            headers
+                .get("Content-Length")
+                .and_then(|v| v.parse::<usize>().ok())
+                .is_some_and(|n| n > 0),
+            "expected positive inner Content-Length header, got {headers:?}"
+        );
+        assert!(
+            grpc_timeout.is_some(),
+            "expected grpc-timeout metadata header on httpgrpc call"
+        );
+        srv.abort();
     }
 
     type Captured = Arc<parking_lot::Mutex<Vec<(String, String, String)>>>;
@@ -2633,7 +2871,11 @@ ruler_storage:
             )),
         );
         let classic = Arc::new(mimir_promql::engine::Engine::new(
-            mimir_promql::engine::EngineOpts::default(),
+            mimir_promql::engine::EngineOpts {
+                enable_experimental_functions: true,
+                enable_binop_fill_modifiers: true,
+                ..mimir_promql::engine::EngineOpts::default()
+            },
         ));
         let streaming = Arc::new(
             mimir_streamingpromql::Engine::new(
@@ -2775,5 +3017,235 @@ rules:
         fn close(&self) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ruler_buildinfo_reflects_loaded_config_and_admin_pages_render_html_and_json() {
+        use tower::ServiceExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_from_yaml(&format!(
+            "tenant_federation:
+  enabled: true
+ruler:
+  enable_api: true
+  tenant_federation:
+    enabled: true
+  ring:
+    instance_id: \"\"
+    instance_addr: \"\"
+    kvstore:
+      store: inmemory
+ruler_storage:
+  backend: filesystem
+  filesystem:
+    dir: {}
+",
+            dir.path().display()
+        ));
+        let overrides = Overrides::new(mimir_config::LimitsConfig::default());
+        let registry = Registry::new();
+        let logger: Arc<dyn Logger> = Arc::new(NopTestLogger);
+        let dummy_queryable: Arc<dyn mimir_storage::lazyquery::Queryable> = Arc::new(
+            mimir_querier::error_translate_queryable::ErrorTranslateQueryable::new(Arc::new(
+                EmptyTestQueryable,
+            )),
+        );
+        let classic = Arc::new(mimir_promql::engine::Engine::new(
+            mimir_promql::engine::EngineOpts {
+                enable_experimental_functions: true,
+                enable_binop_fill_modifiers: true,
+                ..mimir_promql::engine::EngineOpts::default()
+            },
+        ));
+        let streaming = Arc::new(
+            mimir_streamingpromql::Engine::new(
+                mimir_streamingpromql::EngineOptions::default(),
+                mimir_streamingpromql::QueryLimits::default(),
+            )
+            .unwrap(),
+        );
+        let module = init(
+            &cfg,
+            overrides,
+            None,
+            None,
+            None,
+            Some(dummy_queryable),
+            Some(classic),
+            Some(streaming),
+            logger,
+            &registry,
+            9095,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        module.ruler.start();
+        let app = router(&module, true);
+
+        // Item 4: /prometheus/api/v1/status/buildinfo must reflect live config (federated_rules="true").
+        let bi_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/prometheus/api/v1/status/buildinfo")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bi_resp.status(), StatusCode::OK);
+        let bi_bytes = axum::body::to_bytes(bi_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let bi_json: serde_json::Value = serde_json::from_slice(&bi_bytes).unwrap();
+        assert_eq!(
+            bi_json["data"]["features"]["federated_rules"].as_str(),
+            Some("true"),
+            "buildinfo must reflect loaded config: {bi_json}"
+        );
+
+        // Create a rule group so /ruler/tenants and /ruler/tenant/tenant-a/rule_groups have data.
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/prometheus/config/v1/rules/ns-a")
+                    .header("X-Scope-OrgID", "tenant-a")
+                    .body(Body::from("name: grp-a
+rules:
+  - record: foo
+    expr: vector(1)
+"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::ACCEPTED);
+
+        // Item 5: GET /ruler/tenants HTML
+        let tenants_html = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/ruler/tenants")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tenants_html.status(), StatusCode::OK);
+        assert_eq!(
+            tenants_html
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        let html_body = String::from_utf8(
+            axum::body::to_bytes(tenants_html.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html_body.contains("<title>Ruler: bucket tenants</title>"));
+        assert!(html_body.contains("tenant/tenant-a/rule_groups"));
+
+        // Item 5: GET /ruler/tenants JSON
+        let tenants_json_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/ruler/tenants")
+                    .header("Accept", "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tenants_json_resp.status(), StatusCode::OK);
+        assert_eq!(
+            tenants_json_resp
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let tenants_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(tenants_json_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(tenants_json["now"].is_string());
+        assert_eq!(tenants_json["tenants"], serde_json::json!(["tenant-a"]));
+
+        // Item 5: GET /ruler/tenant/tenant-a/rule_groups HTML
+        let rg_html = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/ruler/tenant/tenant-a/rule_groups")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rg_html.status(), StatusCode::OK);
+        assert_eq!(
+            rg_html
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        let rg_html_body = String::from_utf8(
+            axum::body::to_bytes(rg_html.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(rg_html_body.contains("<title>Ruler: bucket tenant rule groups</title>"));
+        assert!(rg_html_body.contains("<td>ns-a</td>"));
+        assert!(rg_html_body.contains("<td>grp-a</td>"));
+
+        // Item 5: GET /ruler/tenant/tenant-a/rule_groups JSON
+        let rg_json_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/ruler/tenant/tenant-a/rule_groups")
+                    .header("Accept", "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rg_json_resp.status(), StatusCode::OK);
+        assert_eq!(
+            rg_json_resp
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let rg_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(rg_json_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(rg_json["now"].is_string());
+        assert_eq!(rg_json["tenant"].as_str(), Some("tenant-a"));
+        assert!(rg_json.get("groups").is_none());
     }
 }

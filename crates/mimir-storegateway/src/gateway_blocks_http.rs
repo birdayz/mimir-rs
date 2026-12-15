@@ -1106,7 +1106,7 @@ fn render_html(c: &BlocksPageContents) -> String {
     );
     let _ = write!(
         out,
-        "<form autocomplete=\"off\">\n    <input type=\"hidden\" name=\"page_size\" value=\"{}\"\n",
+        "<form autocomplete=\"off\">\n    <input type=\"hidden\" name=\"page_size\" value=\"{}\">\n",
         c.options.page_size
     );
     let check = |v: bool| if v { "checked" } else { "" };
@@ -1117,19 +1117,19 @@ fn render_html(c: &BlocksPageContents) -> String {
     );
     let _ = write!(
         out,
-        "<input id=\"block-id\" name=\"block_id\" type=\"text\" size=\"28\" value=\"{}\"\">",
+        "<input id=\"block-id\" name=\"block_id\" type=\"text\" size=\"28\" value=\"{}\">",
         c.options.block_id
     );
-    let _ = write!(out, "<input id=\"created-after\" name=\"created_after\" type=\"text\" size=\"38\" value=\"{}\"\">", c.options.created_after.input);
-    let _ = write!(out, "<input id=\"created-before\" name=\"created_before\" type=\"text\" size=\"38\" value=\"{}\"\">", c.options.created_before.input);
+    let _ = write!(out, "<input id=\"created-after\" name=\"created_after\" type=\"text\" size=\"38\" value=\"{}\">", c.options.created_after.input);
+    let _ = write!(out, "<input id=\"created-before\" name=\"created_before\" type=\"text\" size=\"38\" value=\"{}\">", c.options.created_before.input);
     let _ = write!(
         out,
-        "<input id=\"min-time\" name=\"min_time\" type=\"text\" size=\"38\" value=\"{}\"\">",
+        "<input id=\"min-time\" name=\"min_time\" type=\"text\" size=\"38\" value=\"{}\">",
         c.options.min_time.input
     );
     let _ = write!(
         out,
-        "<input id=\"max-time\" name=\"max_time\" type=\"text\" size=\"38\" value=\"{}\"\">",
+        "<input id=\"max-time\" name=\"max_time\" type=\"text\" size=\"38\" value=\"{}\">",
         c.options.max_time.input
     );
     let _ = write!(
@@ -1302,4 +1302,50 @@ fn _index_filename() -> &'static str {
 #[allow(dead_code)]
 fn _btree_map_marker() -> BTreeMap<String, String> {
     BTreeMap::new()
+}
+
+#[cfg(test)]
+mod html_attribute_tests {
+    use super::*;
+
+    #[test]
+    fn tenant_blocks_html_inputs_have_well_formed_attributes() {
+        let contents = BlocksPageContents {
+            now: SystemTime::UNIX_EPOCH,
+            tenant: "tenant-a".to_string(),
+            rich_metas: Vec::new(),
+            formatted_blocks: Vec::new(),
+            options: BlocksPageOptions::default(),
+            source_text: "Loaded from bucket index.".to_string(),
+            has_details: false,
+            has_no_compact_marks: false,
+            source: "bucket-index".to_string(),
+            index_updated_at: None,
+            total_blocks: 0,
+            hidden_deleted_blocks: 0,
+            matched_blocks: 0,
+            blocks_read: 0,
+            shown_from: 0,
+            shown_to: 0,
+            page: 1,
+            total_pages: 1,
+            page_links: Vec::new(),
+            page_size_links: Vec::new(),
+        };
+        let html = render_html(&contents);
+        assert!(
+            html.contains(r#"<input type="hidden" name="page_size" value="100">"#),
+            "page_size hidden input missing closing '>': {html}"
+        );
+        assert!(
+            !html.contains(r#"value="""">"#) && !html.contains(r#"""">"#),
+            "stray double quote in input attribute: {html}"
+        );
+        for id in ["block-id", "created-after", "created-before", "min-time", "max-time"] {
+            assert!(
+                html.contains(&format!(r#"id="{id}""#)) && html.contains(r#"value="">"#),
+                "expected well-formed input for {id}: {html}"
+            );
+        }
+    }
 }

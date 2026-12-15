@@ -15,7 +15,8 @@ pub const ERR_DUPLICATE_RECORDING_LABEL_SET: &str =
 #[derive(Clone, Debug)]
 pub struct RecordingRule {
     name: String,
-    query: String,
+    raw_query: String,
+    vector_string: String,
     labels: Labels,
     health: RuleHealth,
     last_error: Option<String>,
@@ -25,9 +26,14 @@ pub struct RecordingRule {
 
 impl RecordingRule {
     pub fn new(name: String, query: String, labels: Labels) -> Self {
+        let vector_string = match mimir_promql::promqlext::parse_expr(&query) {
+            (Some(expr), Ok(())) => expr.to_string(),
+            _ => query.clone(),
+        };
         Self {
             name,
-            query,
+            raw_query: query,
+            vector_string,
             labels,
             health: RuleHealth::Unknown,
             last_error: None,
@@ -53,7 +59,7 @@ impl Rule for RecordingRule {
         &self.name
     }
     fn query(&self) -> &str {
-        &self.query
+        &self.vector_string
     }
     fn labels(&self) -> &Labels {
         &self.labels
@@ -94,7 +100,7 @@ impl Rule for RecordingRule {
             .queryable
             .instant_query_with_context(
                 &ctx.query_context,
-                &self.query,
+                &self.raw_query,
                 ctx.timestamp_ms - ctx.query_offset_ms,
             )
             .await

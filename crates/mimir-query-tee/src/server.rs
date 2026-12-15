@@ -441,7 +441,7 @@ async fn reverse_proxy(
             .filter_map(|v| v.to_str().ok())
             .map(str::to_string)
             .collect();
-        forwarded.push(remote.to_string());
+        forwarded.push(remote.to_canonical().to_string());
         if let Ok(value) = HeaderValue::from_str(&forwarded.join(", ")) {
             headers.insert(HeaderName::from_static("x-forwarded-for"), value);
         }
@@ -763,6 +763,7 @@ impl Http for GrpcService {
         let start = Instant::now();
         if self.stats_tracking {
             m.inflight_requests.with_label_values(&labels).inc();
+            m.grpc_concurrent_streams_by_conn_max.inc();
             m.received_message_size
                 .with_label_values(&labels)
                 .observe(request.encoded_len() as f64);
@@ -774,6 +775,7 @@ impl Http for GrpcService {
                     .with_label_values(&labels)
                     .observe(resp.encoded_len() as f64);
             }
+            m.grpc_concurrent_streams_by_conn_max.dec();
             m.inflight_requests.with_label_values(&labels).dec();
         }
         let status_label = match &result {

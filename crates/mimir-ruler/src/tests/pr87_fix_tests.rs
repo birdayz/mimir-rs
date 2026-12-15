@@ -847,3 +847,201 @@ async fn scheduled_evaluation_sends_consistency_headers_for_the_tenant_on_the_wi
         );
     }
 }
+
+// =========================================================================
+// PR #97 Wiretap Wave 2 Ruler Regression Tests (Items 2, 3, 6, 7a, 7d)
+// =========================================================================
+
+#[test]
+fn pr97_json_decoder_handles_native_histogram_vector_element_like_go() {
+    use crate::query_utils::remote_querier_decoder::{JsonDecoder, QueryDecoder};
+
+    let body = br#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"hist_metric","job":"j"},"histogram":[1797333763.098,{"count":"10","sum":"25.5","buckets":[[3,"-0.001","0.001","2"],[0,"0.5","1","5"]]}]}]}}"#;
+    let samples = JsonDecoder.decode(body).expect("JSON histogram vector must not fail");
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0].timestamp_ms, 1_797_333_763_098);
+    assert_eq!(samples[0].value, 0.0);
+    assert_eq!(samples[0].labels.get("__name__"), "hist_metric");
+    assert_eq!(samples[0].labels.get("job"), "j");
+}
+
+#[tokio::test]
+async fn pr97_config_api_accepts_unknown_yaml_fields_and_invalid_group_next_token_returns_empty() {
+    use crate::api::API;
+    use crate::ruler::{RuleSyncReason, Ruler};
+    use crate::rulestore::{BucketRuleStore, LocalBucket};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn crate::rulestore::RuleStore> =
+        Arc::new(BucketRuleStore::new(LocalBucket::new(Arc::new(object_store::memory::InMemory::new()))));
+    let cfg = Config {
+        rule_path: dir.path().join("mapped").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let limits = Arc::new(TestLimits::default());
+    let manager = Arc::new(DefaultMultiTenantManager::new(
+        cfg.clone(),
+        limits.clone(),
+        Arc::new(UpQueryable),
+        None,
+        Arc::new(NoopRuleQueryStats),
+        None,
+    ));
+    let ruler = Arc::new(Ruler::new(cfg, manager, store.clone(), limits.clone()));
+    ruler.start();
+    let api = API::new(Arc::clone(&ruler), store, limits);
+
+    // Item 3: unknown YAML field in POST /prometheus/config/v1/rules/{ns} must return 202 Accepted.
+    let yaml = r#"
+name: grp_unk
+unknown_extra_field: 123
+rules:
+  - record: wt.rec.utf8/日本語
+    expr: '{"wt.src.utf8/日本語"}'
+"#;
+    let resp = api
+        .create_rule_group("tenant-unk", "ns-unk", yaml, &axum::http::HeaderMap::new())
+        .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::ACCEPTED);
+
+    ruler
+        .sync_rules(&[], RuleSyncReason::Initial, true)
+        .await
+        .unwrap();
+
+    // Item 7d: GET /prometheus/api/v1/rules canonicalizes UTF-8 recording rule query via PromQL AST.
+    let list_resp = api
+        .prometheus_rules("tenant-unk", &crate::api::QueryParams::default())
+        .await;
+    assert_eq!(list_resp.status(), axum::http::StatusCode::OK);
+    let list_bytes = axum::body::to_bytes(list_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let list_json: serde_json::Value = serde_json::from_slice(&list_bytes).unwrap();
+    let query_str = list_json["data"]["groups"][0]["rules"][0]["query"]
+        .as_str()
+        .unwrap();
+    assert_eq!(query_str, r#"{__name__="wt.src.utf8/日本語"}"#);
+
+    // Item 6: invalid group_next_token must return empty {"groups":[]} instead of restarting from page 1.
+    let q = crate::api::query_map(Some("group_limit=1&group_next_token=invalid_token"));
+    let page_resp = api.prometheus_rules("tenant-unk", &q).await;
+    assert_eq!(page_resp.status(), axum::http::StatusCode::OK);
+    let page_bytes = axum::body::to_bytes(page_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let page_json: serde_json::Value = serde_json::from_slice(&page_bytes).unwrap();
+    assert_eq!(page_json["data"]["groups"], serde_json::json!([]));
+    assert!(page_json["data"].get("groupNextToken").is_none());
+}
+
+#[tokio::test]
+async fn pr97_ruler_ring_lifecycler_and_notifier_sd_metrics_registered() {
+    use crate::config::RingConfig as RulerRingConfig;
+    use crate::notifier::{AlertmanagerClientConfig, AlertmanagerNotifier, NotifierOptions, SharedNotifier};
+    use crate::ring::RulerRing;
+    use crate::ruler::{RuleSyncReason, Ruler};
+    use crate::rulestore::{BucketRuleStore, LocalBucket};
+
+    let reg = prometheus::Registry::new();
+    let ring_cfg = RulerRingConfig {
+        instance_id: "ruler-1".to_string(),
+        instance_addr: "127.0.0.1".to_string(),
+        instance_port: 9095,
+        ..Default::default()
+    };
+    let mut ring = RulerRing::new(&ring_cfg, None, Some(&reg)).await.unwrap();
+    let lc_svc = ring.lifecycler_service().unwrap();
+    let ring_svc = ring.ring.clone().into_service();
+    let ctx = mimir_common::services::ServiceContext::background();
+    mimir_common::services::start_and_await_running(ctx.clone(), lc_svc.as_ref())
+        .await
+        .unwrap();
+    mimir_common::services::start_and_await_running(ctx.clone(), ring_svc.as_ref())
+        .await
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn crate::rulestore::RuleStore> =
+        Arc::new(BucketRuleStore::new(LocalBucket::new(Arc::new(object_store::memory::InMemory::new()))));
+    let cfg = Config {
+        rule_path: dir.path().join("mapped").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let limits = Arc::new(TestLimits::default());
+    let manager = Arc::new(DefaultMultiTenantManager::new(
+        cfg.clone(),
+        limits.clone(),
+        Arc::new(UpQueryable),
+        None,
+        Arc::new(NoopRuleQueryStats),
+        Some(&reg),
+    ));
+    let notifier = Arc::new(
+        AlertmanagerNotifier::new(
+            NotifierOptions::default(),
+            "http://mimir.example.com".to_string(),
+            Arc::new(|_| AlertmanagerClientConfig {
+                alertmanager_url: "http://127.0.0.1:9093".to_string(),
+                ..Default::default()
+            }),
+            Some(&reg),
+        )
+        .unwrap(),
+    );
+    let ruler = Arc::new(Ruler::new(cfg, manager, store.clone(), limits.clone()));
+    ruler.set_notifier(Some(Arc::new(SharedNotifier(Arc::clone(&notifier)))));
+    ruler.start();
+    let api = crate::api::API::new(Arc::clone(&ruler), store, limits);
+    let resp = api
+        .create_rule_group(
+            "tenant-m",
+            "ns-m",
+            "name: grp-m
+rules:
+  - record: foo
+    expr: vector(1)
+",
+            &axum::http::HeaderMap::new(),
+        )
+        .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::ACCEPTED);
+    ruler
+        .sync_rules(&[], RuleSyncReason::Initial, true)
+        .await
+        .unwrap();
+
+    let names: std::collections::HashSet<String> = reg
+        .gather()
+        .into_iter()
+        .map(|mf| mf.get_name().to_string())
+        .collect();
+    for expected in [
+        "cortex_lifecycler_read_only",
+        "cortex_ring_member_heartbeats_total",
+        "cortex_ring_member_tokens_owned",
+        "cortex_ring_member_tokens_to_own",
+        "cortex_ring_members",
+        "cortex_ring_tokens_total",
+        "cortex_ring_oldest_member_timestamp",
+        "cortex_prometheus_notifications_alertmanagers_discovered",
+        "cortex_prometheus_notifications_dropped_total",
+        "cortex_prometheus_notifications_errors_total",
+        "cortex_prometheus_notifications_queue_capacity",
+        "cortex_prometheus_notifications_queue_length",
+        "cortex_prometheus_notifications_sent_total",
+        "cortex_prometheus_sd_discovered_targets",
+        "cortex_prometheus_sd_failed_configs",
+        "cortex_prometheus_sd_last_update_timestamp_seconds",
+        "cortex_prometheus_sd_received_updates_total",
+        "cortex_prometheus_sd_updates_delayed_total",
+        "cortex_prometheus_sd_updates_total",
+    ] {
+        assert!(
+            names.contains(expected),
+            "ruler registry missing {expected}; got: {names:?}"
+        );
+    }
+    let _ = mimir_common::services::stop_and_await_terminated(ctx.clone(), ring_svc.as_ref()).await;
+    let _ = mimir_common::services::stop_and_await_terminated(ctx, lc_svc.as_ref()).await;
+}

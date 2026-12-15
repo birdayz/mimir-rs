@@ -1,6 +1,6 @@
 //! Ported from github.com/grafana/dskit/server/metrics.go and dskit/middleware/instrument.go
 
-use prometheus::{CounterVec, GaugeVec, HistogramOpts, HistogramVec, Opts, Registry};
+use prometheus::{CounterVec, Gauge, GaugeVec, HistogramOpts, HistogramVec, Opts, Registry};
 
 use crate::config::QUERYTEE_METRICS_NAMESPACE;
 
@@ -12,6 +12,7 @@ pub struct ServerMetrics {
     pub tcp_connections: GaugeVec,
     pub tcp_connections_limit: GaugeVec,
     pub grpc_concurrent_streams_limit: GaugeVec,
+    pub grpc_concurrent_streams_by_conn_max: Gauge,
     pub request_duration: HistogramVec,
     pub received_message_size: HistogramVec,
     pub sent_message_size: HistogramVec,
@@ -27,6 +28,16 @@ fn must<T>(value: Result<T, prometheus::Error>) -> T {
 
 impl ServerMetrics {
     pub fn new(registry: Option<&Registry>, throughput_unit: &str, cutoff_ms: i64) -> Self {
+        Self::new_with_grpc_stats(registry, throughput_unit, cutoff_ms, true, true)
+    }
+
+    pub fn new_with_grpc_stats(
+        registry: Option<&Registry>,
+        throughput_unit: &str,
+        cutoff_ms: i64,
+        grpc_stats_tracking_enabled: bool,
+        grpc_collect_max_streams_by_conn: bool,
+    ) -> Self {
         let ns = QUERYTEE_METRICS_NAMESPACE;
         let body_buckets = must(prometheus::exponential_buckets(4.0, 4.0, 15));
         let tcp_connections = must(GaugeVec::new(
@@ -53,6 +64,10 @@ impl ServerMetrics {
             .namespace(ns),
             &[],
         ));
+        let grpc_concurrent_streams_by_conn_max = must(Gauge::with_opts(Opts::new(
+            "grpc_concurrent_streams_by_conn_max",
+            "The current number of concurrent streams in the connection with the most concurrent streams.",
+        )));
         let request_duration = must(HistogramVec::new(
             HistogramOpts::new(
                 "request_duration_seconds",
@@ -128,6 +143,9 @@ impl ServerMetrics {
             let _ = registry.register(Box::new(tcp_connections.clone()));
             let _ = registry.register(Box::new(tcp_connections_limit.clone()));
             let _ = registry.register(Box::new(grpc_concurrent_streams_limit.clone()));
+            if grpc_stats_tracking_enabled && grpc_collect_max_streams_by_conn {
+                let _ = registry.register(Box::new(grpc_concurrent_streams_by_conn_max.clone()));
+            }
             let _ = registry.register(Box::new(request_duration.clone()));
             let _ = registry.register(Box::new(per_tenant_request_duration));
             let _ = registry.register(Box::new(per_tenant_request_total));
@@ -141,6 +159,7 @@ impl ServerMetrics {
             tcp_connections,
             tcp_connections_limit,
             grpc_concurrent_streams_limit,
+            grpc_concurrent_streams_by_conn_max,
             request_duration,
             received_message_size,
             sent_message_size,

@@ -236,13 +236,15 @@ impl Proxy {
             passthrough,
         });
 
-        let server_metrics = Arc::new(ServerMetrics::new(
+        let server_metrics = Arc::new(ServerMetrics::new_with_grpc_stats(
             self.registry.as_deref(),
             &s.throughput_unit,
             s.throughput_latency_cutoff
                 .as_std()
                 .unwrap_or_default()
                 .as_millis() as i64,
+            s.grpc_server_stats_tracking_enabled,
+            s.grpc_collect_max_streams_by_conn,
         ));
         server_metrics
             .tcp_connections_limit

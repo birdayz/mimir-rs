@@ -68,6 +68,22 @@ pub fn with_rule_detail_middleware(
     Ok(())
 }
 
+pub fn inject_rule_detail_headers(
+    ctx: &crate::query_utils::QueryContext,
+    headers: &mut std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    let mut map = HeaderMap::new();
+    with_rule_detail_middleware(&ctx.rule_detail, ctx.rule_group.as_ref(), &mut map)?;
+    for name in RULE_DETAIL_HEADERS {
+        if let Some(value) = map.get(name) {
+            if let Ok(value) = value.to_str() {
+                headers.insert(name.to_string(), value.to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

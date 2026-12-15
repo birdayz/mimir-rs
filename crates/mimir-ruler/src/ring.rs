@@ -124,13 +124,18 @@ impl RulerRing {
                 delegate,
             ));
         }
+        let prefixed_reg = registry
+            .map(|r| mimir_ring::kv::Registerer::new(r).wrap_with_prefix("cortex_"));
+        let reg_ref = prefixed_reg
+            .as_ref()
+            .map(|r| r as &dyn mimir_ring::kv::AsRegisterer);
         let lifecycler = BasicLifecycler::new(
             lifecycler_cfg,
             RULER_RING_NAME,
             RULER_RING_KEY,
             Arc::clone(&store),
             delegate,
-            None,
+            reg_ref,
         );
         let settings = RingSettings {
             heartbeat_timeout: cfg.heartbeat_timeout,
@@ -145,7 +150,7 @@ impl RulerRing {
             RULER_RING_KEY,
             store,
             Arc::new(IgnoreUnhealthyInstancesReplicationStrategy),
-            None,
+            reg_ref,
         )
         .map_err(|e| e.to_string())?;
         Ok(Self {

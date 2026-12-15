@@ -515,25 +515,10 @@ pub fn build_and_write_sparse_index_header(
 pub async fn download_block(bucket: &BucketClient, id: Ulid, dest: &Path) -> Result<()> {
     std::fs::create_dir_all(dest)?;
     let prefix = id.to_string();
-    let keys = bucket.list_all(&prefix).await?;
-    let found = keys.iter().any(|key| {
-        let rel = key
-            .strip_prefix(&prefix)
-            .unwrap_or(key)
-            .trim_start_matches('/');
-        !rel.is_empty() && !rel.ends_with('/')
-    });
-    if !found {
-        return Err(CompactorError::BlockFileNotFound {
-            id,
-            message: "block not found".to_string(),
-        });
-    }
-
-    // Go: block.Download copies object readers straight to disk. download_dir does the same
-    // via streaming per-file downloads instead of buffering entire block files in memory.
+    // Go: pkg/storage/tsdb/block/block.go Download downloads meta.json directly,
+    // then calls objstore.DownloadDir ignoring meta.json (no pre-check list_all).
     bucket
-        .download_dir(&prefix, &prefix, dest, Default::default())
+        .download_to_file(&format!("{prefix}/{META_FILENAME}"), &dest.join(META_FILENAME))
         .await
         .map_err(|err| {
             if err.is_not_found() {
@@ -545,6 +530,33 @@ pub async fn download_block(bucket: &BucketClient, id: Ulid, dest: &Path) -> Res
                 CompactorError::Bucket(err)
             }
         })?;
+
+    bucket
+        .download_dir(
+            &prefix,
+            &prefix,
+            dest,
+            mimir_storage::bucket::DownloadDirOptions {
+                ignored_paths: vec![META_FILENAME.to_string()],
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|err| {
+            if err.is_not_found() {
+                CompactorError::BlockFileNotFound {
+                    id,
+                    message: err.to_string(),
+                }
+            } else {
+                CompactorError::Bucket(err)
+            }
+        })?;
+
+    let chunks_dir = dest.join("chunks");
+    if !chunks_dir.exists() {
+        std::fs::create_dir(&chunks_dir)?;
+    }
     Ok(())
 }
 
@@ -803,11 +815,21 @@ impl MetaSyncer {
         dedup: Arc<ShardAwareDeduplicateFilter>,
         blocks_marked_for_deletion: Counter,
     ) -> Self {
+        Self::new_with_registry(bucket, fetcher, dedup, blocks_marked_for_deletion, None)
+    }
+
+    pub fn new_with_registry(
+        bucket: BucketClient,
+        fetcher: MetaFetcher,
+        dedup: Arc<ShardAwareDeduplicateFilter>,
+        blocks_marked_for_deletion: Counter,
+        reg: Option<&Registry>,
+    ) -> Self {
         Self {
             fetcher: Arc::new(fetcher),
             dedup,
             bucket,
-            metrics: BucketSyncerMetrics::new(blocks_marked_for_deletion),
+            metrics: BucketSyncerMetrics::new_with_registry(blocks_marked_for_deletion, reg),
         }
     }
 
@@ -1264,6 +1286,7 @@ impl BucketCompactor {
             health.push(stats);
         }
 
+        let compaction_begin = std::time::SystemTime::now();
         let compaction_start = Instant::now();
         check_job_canceled(cancel)?;
         let compacted_ids = if job.use_splitting() {
@@ -1400,6 +1423,34 @@ impl BucketCompactor {
         let _ = health;
         for meta in &to_compact {
             check_job_canceled(cancel)?;
+            match self
+                .bucket
+                .attributes(&format!("{}/{META_FILENAME}", meta.ulid))
+                .await
+            {
+                Ok(attrs) => {
+                    let last_modified = std::time::UNIX_EPOCH
+                        + Duration::new(
+                            attrs.last_modified_unix_secs.max(0) as u64,
+                            attrs.last_modified_subsec_nanos,
+                        );
+                    let delay_secs = match compaction_begin.duration_since(last_modified) {
+                        Ok(d) => d.as_secs_f64(),
+                        Err(err) => -err.duration().as_secs_f64(),
+                    };
+                    self.metrics
+                        .block_compaction_delay
+                        .with_label_values(&[&meta.compaction.level.to_string()])
+                        .observe(delay_secs);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        block = %meta.ulid,
+                        %err,
+                        "failed to determine block upload time"
+                    );
+                }
+            }
             let source_dir = sub_dir.join(meta.ulid.to_string());
             let _ = std::fs::remove_dir_all(&source_dir);
             mark_block_for_deletion(
@@ -2101,11 +2152,18 @@ impl BucketCompactorMetrics {
                 "cortex_compactor_group_compactions_total",
                 "Total number of group compaction attempts that resulted in new block(s).",
             ),
-            block_compaction_delay: histogram_vec(
-                "cortex_compactor_block_compaction_delay_seconds",
-                "Delay between a block being uploaded and successfully compacting it.",
+            block_compaction_delay: prometheus::HistogramVec::new(
+                HistogramOpts::new(
+                    "cortex_compactor_block_compaction_delay_seconds",
+                    "Delay between a block being uploaded and successfully compacting it.",
+                )
+                .buckets(vec![
+                    60.0, 300.0, 600.0, 1800.0, 3600.0, 7200.0, 10800.0, 14400.0, 18000.0, 36000.0,
+                    72000.0,
+                ]),
                 &["level"],
-            ),
+            )
+            .unwrap_or_else(|_| unreachable!("static metric is valid")),
             compaction_blocks_verification_failed: counter(
                 "cortex_compactor_blocks_verification_failures_total",
                 "Total number of failures when verifying min/max time ranges of compacted blocks.",
@@ -2241,7 +2299,14 @@ pub struct BucketSyncerMetrics {
 
 impl BucketSyncerMetrics {
     pub fn new(blocks_marked_for_deletion: Counter) -> Self {
-        Self {
+        Self::new_with_registry(blocks_marked_for_deletion, None)
+    }
+
+    pub fn new_with_registry(
+        blocks_marked_for_deletion: Counter,
+        reg: Option<&Registry>,
+    ) -> Self {
+        let metrics = Self {
             garbage_collections: counter(
                 "thanos_compact_garbage_collection_total",
                 "Total number of garbage collection operations.",
@@ -2250,12 +2315,23 @@ impl BucketSyncerMetrics {
                 "thanos_compact_garbage_collection_failures_total",
                 "Total number of failed garbage collection operations.",
             ),
-            garbage_collection_duration: histogram(
-                "thanos_compact_garbage_collection_duration_seconds",
-                "Time it took to perform garbage collection iteration.",
-            ),
+            garbage_collection_duration: Histogram::with_opts(
+                HistogramOpts::new(
+                    "thanos_compact_garbage_collection_duration_seconds",
+                    "Time it took to perform garbage collection iteration.",
+                )
+                .buckets(vec![
+                    0.01, 0.1, 0.3, 0.6, 1.0, 3.0, 6.0, 9.0, 20.0, 30.0, 60.0, 90.0, 120.0, 240.0,
+                    360.0, 720.0,
+                ]),
+            )
+            .unwrap_or_else(|_| unreachable!("static metric is valid")),
             blocks_marked_for_deletion,
-        }
+        };
+        register(reg, Box::new(metrics.garbage_collections.clone()));
+        register(reg, Box::new(metrics.garbage_collection_failures.clone()));
+        register(reg, Box::new(metrics.garbage_collection_duration.clone()));
+        metrics
     }
 }
 
@@ -2442,7 +2518,7 @@ impl MetadataFilter for NoCompactionMarkFilter {
         let mut marked = HashSet::new();
         let names = self
             .bucket
-            .list_all("markers/")
+            .iter_dir("markers/")
             .await
             .map_err(MetaFetcherError::Bucket)?;
         for name in names {
@@ -2451,21 +2527,6 @@ impl MetadataFilter for NoCompactionMarkFilter {
                 mimir_storage::tsdb_blocks::block::markers::is_no_compact_mark_filename(base);
             if ok && metas.remove(&block_id).is_some() {
                 marked.insert(block_id);
-                synced
-                    .with_label_values(&[MARKED_FOR_NO_COMPACTION_META])
-                    .inc();
-                self.marked_count.inc();
-            }
-        }
-        for id in metas.keys().copied().collect::<Vec<_>>() {
-            if self
-                .bucket
-                .exists(&format!("{id}/{NO_COMPACT_MARK_FILENAME}"))
-                .await
-                .map_err(MetaFetcherError::Bucket)?
-            {
-                metas.remove(&id);
-                marked.insert(id);
                 synced
                     .with_label_values(&[MARKED_FOR_NO_COMPACTION_META])
                     .inc();

@@ -237,7 +237,15 @@ async fn passthrough_joins_endpoint_path_merges_query_streams_and_hits_only_pref
         assert_eq!(seen[0].method, "POST");
         assert_eq!(seen[0].body, b"payload");
         assert_eq!(seen[0].headers["host"], "qt.local");
-        assert!(seen[0].headers.get("x-forwarded-for").is_some());
+        let xff = seen[0]
+            .headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .expect("x-forwarded-for header");
+        assert!(
+            !xff.starts_with("::ffff:"),
+            "x-forwarded-for must canonicalize IPv4-mapped IPv6 addresses, got {xff:?}"
+        );
     }
     assert_eq!(hits(&secondary_seen), 0);
 
@@ -523,4 +531,40 @@ async fn metrics_port_pprof_is_not_a_silent_fake() {
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(other.status().as_u16(), 404);
     server.stop().await;
+}
+
+#[tokio::test]
+async fn metrics_include_grpc_concurrent_streams_by_conn_max_and_canonical_xff() {
+    let (preferred, preferred_seen) = spawn_backend().await;
+    let reg = Arc::new(prometheus::Registry::new());
+    let mut proxy = start(config(&[preferred], true), Some(reg.clone())).await;
+    let addr = proxy.http_addr().unwrap_or_else(|| panic!("addr"));
+    let c = client();
+
+    let r = c
+        .get(format!("http://{addr}/custom/passthrough?foo=bar"))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(r.status().as_u16(), 200);
+    {
+        let seen = preferred_seen.lock().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            seen[0]
+                .headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok()),
+            Some("127.0.0.1")
+        );
+    }
+
+    let families = reg.gather();
+    let gauge = families
+        .iter()
+        .find(|mf| mf.get_name() == "grpc_concurrent_streams_by_conn_max")
+        .expect("grpc_concurrent_streams_by_conn_max metric must be registered");
+    assert_eq!(gauge.get_metric().len(), 1);
+    assert_eq!(gauge.get_metric()[0].get_gauge().get_value(), 0.0);
+
+    proxy.stop().await;
 }

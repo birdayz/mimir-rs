@@ -82,13 +82,39 @@ fn decode_json_result(
                         Labels::from_sorted_slice(&pairs)
                     })
                     .unwrap_or_else(Labels::empty);
-                let pair = value
-                    .get("value")
-                    .ok_or_else(|| "vector element is missing value".to_string())?;
-                let (timestamp, value) = parse_json_sample_pair(pair)?;
+                // Match Go model.Sample.UnmarshalJSON + jsonDecoder.vectorToPromQLVector:
+                // when "histogram" is present with a non-null histogram object, Go uses the
+                // histogram's timestamp and leaves Sample.Value as 0.
+                let (timestamp, sample_value) = if let Some(hist) =
+                    value.get("histogram").filter(|v| !v.is_null())
+                {
+                    let arr = hist
+                        .as_array()
+                        .ok_or_else(|| "histogram sample pair is not an array".to_string())?;
+                    if arr.len() != 2 {
+                        return Err(
+                            "histogram sample pair must contain timestamp and histogram"
+                                .to_string(),
+                        );
+                    }
+                    if !arr[1].is_null() {
+                        if !arr[1].is_object() {
+                            return Err("histogram sample value must be an object".to_string());
+                        }
+                        (parse_json_timestamp(&arr[0])?, 0.0)
+                    } else if let Some(pair) = value.get("value").filter(|v| !v.is_null()) {
+                        parse_json_sample_pair(pair)?
+                    } else {
+                        (0, 0.0)
+                    }
+                } else if let Some(pair) = value.get("value").filter(|v| !v.is_null()) {
+                    parse_json_sample_pair(pair)?
+                } else {
+                    (0, 0.0)
+                };
                 samples.push(RuleSample {
                     labels: metric,
-                    value,
+                    value: sample_value,
                     histogram: None,
                     int_histogram: None,
                     timestamp_ms: timestamp,

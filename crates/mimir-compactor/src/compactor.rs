@@ -13,7 +13,7 @@ use mimir_common::services::{
     StartingFn, StoppingFn,
 };
 use mimir_proto::ringpb::{InstanceDesc, InstanceState};
-use mimir_ring::kv::{inmemory::InMemoryKv, KvClient};
+use mimir_ring::kv::{inmemory::InMemoryKv, AsRegisterer, KvClient, Registerer};
 use mimir_ring::lifecycler::{
     AutoForgetDelegate, BasicLifecycler, BasicLifecyclerConfig, BasicLifecyclerDelegate,
     InstanceRegisterDelegate, LeaveOnStoppingDelegate,
@@ -384,6 +384,7 @@ pub struct MultitenantCompactorMetrics {
     pub run_interval: Gauge,
     pub disk_out_of_space_errors: Gauge,
     pub blocks_marked_for_deletion: Counter,
+    pub block_upload_validations_in_progress: Gauge,
     pub bucket_compactor: BucketCompactorMetrics,
     pub syncer: AggregatedSyncerMetrics,
     pub info: Gauge,
@@ -454,6 +455,10 @@ impl MultitenantCompactorMetrics {
                 tracing::error!(%err, "failed to create compactor metric");
                 std::process::abort()
             }),
+            block_upload_validations_in_progress: gauge(
+                "cortex_block_upload_validations_in_progress",
+                "Number of block upload validations currently running.",
+            ),
             bucket_compactor: BucketCompactorMetrics::new(
                 Counter::with_opts(
                     prometheus::Opts::new(
@@ -505,6 +510,7 @@ impl MultitenantCompactorMetrics {
             Box::new(metrics.run_interval.clone()),
             Box::new(metrics.disk_out_of_space_errors.clone()),
             Box::new(metrics.blocks_marked_for_deletion.clone()),
+            Box::new(metrics.block_upload_validations_in_progress.clone()),
             Box::new(metrics.info.clone()),
         ] {
             let _ = reg.register(c);
@@ -896,7 +902,9 @@ impl MultitenantCompactor {
             .sharding_kv
             .clone()
             .unwrap_or_else(|| Arc::new(InMemoryKv::new(ring_desc_codec())));
-        let lifecycler = new_ring_and_lifecycler(&self.cfg, &name, &key, kv.clone())?;
+        let ring_reg = Registerer::new(&self.registry).wrap_with_prefix("cortex_");
+        let lifecycler =
+            new_ring_and_lifecycler(&self.cfg, &name, &key, kv.clone(), Some(&ring_reg))?;
         let ring = Ring::with_store_and_strategy(
             RingSettings {
                 heartbeat_timeout: self
@@ -915,7 +923,7 @@ impl MultitenantCompactor {
             &key,
             kv,
             Arc::new(mimir_ring::ring::replication_strategy::DefaultReplicationStrategy),
-            Some(self.registry.as_ref()),
+            Some(&ring_reg as &dyn AsRegisterer),
         )
         .map_err(|e| e.to_string())?;
         let lifecycler_svc = lifecycler.clone().into_service();
@@ -1402,11 +1410,12 @@ impl MultitenantCompactor {
             std::mem::take(&mut filters),
             lookback,
         )?;
-        let syncer = MetaSyncer::new(
+        let syncer = MetaSyncer::new_with_registry(
             user_bucket.clone(),
             fetcher,
             dedup,
             self.metrics.blocks_marked_for_deletion.clone(),
+            Some(registry.as_ref()),
         );
         let bc = self.new_bucket_compactor_for_user(user_id, user_bucket)?;
         // Go: defer c.syncerMetrics.gatherThanosSyncerMetrics(reg, userLogger) in compactUser.
@@ -1732,6 +1741,7 @@ fn new_ring_and_lifecycler(
     name: &str,
     key: &str,
     kv: Arc<dyn KvClient>,
+    reg: Option<&Registerer>,
 ) -> Result<Arc<BasicLifecycler>, String> {
     let lc_cfg = to_basic_lifecycler_config(&cfg.sharding_ring)
         .map_err(|e| format!("failed to build compactors' lifecycler config: {e}"))?;
@@ -1746,7 +1756,14 @@ fn new_ring_and_lifecycler(
             delegate,
         ));
     }
-    Ok(BasicLifecycler::new(lc_cfg, name, key, kv, delegate, None))
+    Ok(BasicLifecycler::new(
+        lc_cfg,
+        name,
+        key,
+        kv,
+        delegate,
+        reg.map(|r| r as &dyn AsRegisterer),
+    ))
 }
 
 async fn wait_ring_failure(watcher: &Option<Arc<FailureWatcher>>) -> String {

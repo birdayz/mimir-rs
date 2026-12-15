@@ -29,6 +29,10 @@ pub const ERR_SIMULTANEOUS_BASIC_AUTH_AND_OAUTH: &str =
 pub trait AlertNotifier: Send + Sync {
     async fn send(&self, user: &str, expr: &str, alerts: &[Alert]);
 
+    /// Ensures the tenant's notifier and service-discovery metrics are initialized
+    /// when rule groups are loaded for the tenant (Go: getOrCreateNotifier).
+    fn ensure_tenant(&self, _user: &str) {}
+
     /// Drops per-tenant notifier state and cancels its background send loops.
     fn remove_tenant(&self, _user: &str) {}
 
@@ -230,6 +234,12 @@ pub struct NotifierMetrics {
     pub queue_length: prometheus::GaugeVec,
     pub queue_capacity: prometheus::GaugeVec,
     pub alertmanagers_discovered: prometheus::GaugeVec,
+    pub sd_failed_configs: prometheus::GaugeVec,
+    pub sd_discovered_targets: prometheus::GaugeVec,
+    pub sd_received_updates: prometheus::CounterVec,
+    pub sd_updates_delayed: prometheus::CounterVec,
+    pub sd_updates: prometheus::CounterVec,
+    pub sd_last_update_timestamp: prometheus::GaugeVec,
 }
 
 impl NotifierMetrics {
@@ -265,6 +275,36 @@ impl NotifierMetrics {
                 &["user"],
             )
             .unwrap_or_else(|_| std::process::abort()),
+            sd_failed_configs: prometheus::GaugeVec::new(
+                prometheus::Opts::new("cortex_prometheus_sd_failed_configs", "Current number of service discovery configurations that failed to load."),
+                &["name", "user"],
+            )
+            .unwrap_or_else(|_| std::process::abort()),
+            sd_discovered_targets: prometheus::GaugeVec::new(
+                prometheus::Opts::new("cortex_prometheus_sd_discovered_targets", "Current number of discovered targets."),
+                &["config", "name", "user"],
+            )
+            .unwrap_or_else(|_| std::process::abort()),
+            sd_received_updates: prometheus::CounterVec::new(
+                prometheus::Opts::new("cortex_prometheus_sd_received_updates_total", "Total number of update events received from the SD providers."),
+                &["name", "user"],
+            )
+            .unwrap_or_else(|_| std::process::abort()),
+            sd_updates_delayed: prometheus::CounterVec::new(
+                prometheus::Opts::new("cortex_prometheus_sd_updates_delayed_total", "Total number of update events that couldn't be sent immediately."),
+                &["name", "user"],
+            )
+            .unwrap_or_else(|_| std::process::abort()),
+            sd_updates: prometheus::CounterVec::new(
+                prometheus::Opts::new("cortex_prometheus_sd_updates_total", "Total number of update events sent to the SD consumers."),
+                &["name", "user"],
+            )
+            .unwrap_or_else(|_| std::process::abort()),
+            sd_last_update_timestamp: prometheus::GaugeVec::new(
+                prometheus::Opts::new("cortex_prometheus_sd_last_update_timestamp_seconds", "Timestamp of the last update sent to the SD consumers."),
+                &["config", "name", "user"],
+            )
+            .unwrap_or_else(|_| std::process::abort()),
         };
         if let Some(r) = registry {
             let _ = r.register(Box::new(m.latency_histogram.clone()));
@@ -274,6 +314,12 @@ impl NotifierMetrics {
             let _ = r.register(Box::new(m.queue_length.clone()));
             let _ = r.register(Box::new(m.queue_capacity.clone()));
             let _ = r.register(Box::new(m.alertmanagers_discovered.clone()));
+            let _ = r.register(Box::new(m.sd_failed_configs.clone()));
+            let _ = r.register(Box::new(m.sd_discovered_targets.clone()));
+            let _ = r.register(Box::new(m.sd_received_updates.clone()));
+            let _ = r.register(Box::new(m.sd_updates_delayed.clone()));
+            let _ = r.register(Box::new(m.sd_updates.clone()));
+            let _ = r.register(Box::new(m.sd_last_update_timestamp.clone()));
         }
         m
     }
@@ -1410,6 +1456,65 @@ impl AlertmanagerNotifier {
         }
     }
 
+    /// Initializes per-tenant notifier and service-discovery metrics matching Go's
+    /// `getOrCreateNotifier` -> `newRulerNotifier` when rules are synced for `user`.
+    pub fn ensure_tenant(&self, user: &str) {
+        self.metrics
+            .queue_capacity
+            .with_label_values(&[user])
+            .set(self.opts.queue_capacity as f64);
+        self.metrics
+            .sd_failed_configs
+            .with_label_values(&["notify", user])
+            .set(0.0);
+        let _ = self.metrics.sd_received_updates.with_label_values(&["notify", user]);
+        let _ = self.metrics.sd_updates_delayed.with_label_values(&["notify", user]);
+        let _ = self.metrics.sd_updates.with_label_values(&["notify", user]);
+
+        let pinned_removals = {
+            let state = self.tenants.lock();
+            if state.shutdown {
+                return;
+            }
+            state.generations.get(user).map(|g| g.removals).unwrap_or(0)
+        };
+        let Ok(Some(tenant)) = self.tenant_with_pinned_removals(user, pinned_removals) else {
+            self.metrics
+                .alertmanagers_discovered
+                .with_label_values(&[user])
+                .set(0.0);
+            return;
+        };
+        let mut static_count = 0usize;
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        for (i, target) in tenant.targets.iter().enumerate() {
+            let cfg_label = format!("config-{i}");
+            if target.qtype.is_empty() {
+                let url = target.url_for(&target.host);
+                static_count += 1;
+                self.metrics.queue_length.with_label_values(&[user, &url]);
+                self.metrics.sent.with_label_values(&[user, &url]);
+                self.metrics.errors.with_label_values(&[user, &url]);
+                self.metrics.dropped.with_label_values(&[user, &url]);
+                self.metrics
+                    .sd_discovered_targets
+                    .with_label_values(&[&cfg_label, "notify", user])
+                    .set(1.0);
+                self.metrics
+                    .sd_last_update_timestamp
+                    .with_label_values(&[&cfg_label, "notify", user])
+                    .set(now_secs);
+            }
+        }
+        self.metrics
+            .alertmanagers_discovered
+            .with_label_values(&[user])
+            .set(static_count as f64);
+    }
+
     /// Drops the tenant's notifier and cancels its background send loops.
     pub fn remove_tenant(&self, user: &str) {
         let (removed, draining) = {
@@ -1487,6 +1592,10 @@ impl AlertNotifier for SharedNotifier {
             .map(|a| NotifierAlert::from_rule_alert(a, &self.0.external_url, expr))
             .collect();
         self.0.send_notifier_alerts(user, converted).await;
+    }
+
+    fn ensure_tenant(&self, user: &str) {
+        self.0.ensure_tenant(user);
     }
 
     fn remove_tenant(&self, user: &str) {

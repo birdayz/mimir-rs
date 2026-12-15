@@ -141,7 +141,7 @@ impl AlertingRule {
         labels: Labels,
         annotations: Labels,
     ) -> Self {
-        let vector_string = match mimir_promql::parse_expr(&query) {
+        let vector_string = match mimir_promql::promqlext::parse_expr(&query) {
             (Some(expr), Ok(())) => expr.to_string(),
             _ => query.clone(),
         };

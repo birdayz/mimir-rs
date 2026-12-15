@@ -1119,6 +1119,10 @@ impl DefaultMultiTenantManager {
                     return;
                 }
                 self.update_groups(manager, user, groups);
+                if let Some(notifier) = self.alert_notifier.read().clone() {
+                    notifier.ensure_tenant(user);
+                    self.notifiers.write().insert(user.to_string());
+                }
                 manager.last_reload_successful = true;
                 manager.last_reload_successful_timestamp = Some(Instant::now());
                 manager.config_updates_total += 1;
