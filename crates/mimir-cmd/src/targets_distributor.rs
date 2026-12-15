@@ -648,16 +648,16 @@ impl PushClientSpan {
     }
 }
 
-fn build_ingester_push_request_with_tracing(
+fn build_ingester_push_request_with_tracing<T>(
     user_id: &str,
-    req: &WriteRequest,
+    payload: T,
     metadata: &tonic::metadata::MetadataMap,
     cluster_label: &str,
     server_addr: &str,
     runtime: Option<&mimir_common::tracing::TracingRuntime>,
     #[cfg(test)] runtime_override: Option<Arc<mimir_common::tracing::TracingRuntime>>,
-) -> Result<(tonic::Request<WriteRequest>, Option<PushClientSpan>), BoxDynError> {
-    let mut req = tonic::Request::new(req.clone());
+) -> Result<(tonic::Request<T>, Option<PushClientSpan>), BoxDynError> {
+    let mut req = tonic::Request::new(payload);
     if !user_id.is_empty() {
         req.metadata_mut().insert(
             mimir_common::tenant::LOWER_ORG_ID_HEADER_NAME,
@@ -723,7 +723,7 @@ fn build_ingester_push_request(
 ) -> Result<tonic::Request<WriteRequest>, BoxDynError> {
     build_ingester_push_request_with_tracing(
         user_id,
-        req,
+        req.clone(),
         metadata,
         cluster_label,
         "",
@@ -746,6 +746,92 @@ fn map_ring_ctx_err(
     }
 }
 
+impl GrpcIngesterPushClient {
+    async fn execute_push<T, F, Fut>(
+        &self,
+        ctx: &mimir_ring::ring::replication_set_tracker::RingContext,
+        user_id: &str,
+        payload: T,
+        metadata: &tonic::metadata::MetadataMap,
+        send: F,
+    ) -> Result<WriteResponse, BoxDynError>
+    where
+        F: FnOnce(
+            IngesterClient<crate::ingester_query_client::InstrumentedIngesterChannel>,
+            tonic::Request<T>,
+        ) -> Fut,
+        Fut: std::future::Future<Output = Result<tonic::Response<WriteResponse>, tonic::Status>>,
+    {
+        if let Some(err) = ctx.err() {
+            return Err(map_ring_ctx_err(err));
+        }
+        #[cfg(test)]
+        let rt_ref = self
+            .tracing_override
+            .as_deref()
+            .or_else(|| mimir_common::tracing::global_tracing());
+        #[cfg(not(test))]
+        let rt_ref = mimir_common::tracing::global_tracing();
+        let (mut req, span) = build_ingester_push_request_with_tracing(
+            user_id,
+            payload,
+            metadata,
+            &self.cluster_label,
+            &self.addr,
+            rt_ref,
+            #[cfg(test)]
+            self.tracing_override.clone(),
+        )?;
+        if let Some(deadline) = ctx.value::<
+            mimir_distributor::distributor::PushDeadline,
+            mimir_distributor::distributor::PushDeadline,
+        >() {
+            let now = tokio::time::Instant::now();
+            if deadline.0 <= now {
+                return Err(Arc::new(
+                    mimir_common::errors::ContextError::DeadlineExceeded,
+                ) as BoxDynError);
+            }
+            req.set_timeout(deadline.0.saturating_duration_since(now));
+        }
+        let client = self.client.clone();
+        let outcome = tokio::select! {
+            _ = ctx.done() => {
+                let err = ctx.err().unwrap_or(
+                    mimir_ring::ring::replication_set_tracker::ContextError::DeadlineExceeded,
+                );
+                let code = match err {
+                    mimir_ring::ring::replication_set_tracker::ContextError::DeadlineExceeded => 4,
+                    mimir_ring::ring::replication_set_tracker::ContextError::Canceled => 1,
+                };
+                (Err(map_ring_ctx_err(err)), code)
+            }
+            res = send(client, req) => match res {
+                Ok(r) => (Ok(r.into_inner()), 0),
+                Err(status)
+                    if status.code() == tonic::Code::DeadlineExceeded
+                        || (status.code() == tonic::Code::Cancelled
+                            && status.message().contains("Timeout expired")) =>
+                {
+                    (Err(Arc::new(mimir_common::errors::ContextError::DeadlineExceeded) as BoxDynError), 4)
+                }
+                Err(status) => {
+                    let code = status.code() as i32;
+                    if let Some(ctx_err) = ctx.err() {
+                        (Err(map_ring_ctx_err(ctx_err)), code)
+                    } else {
+                        (Err(Arc::new(status) as BoxDynError), code)
+                    }
+                }
+            },
+        };
+        if let Some(span) = span {
+            span.finish(outcome.1);
+        }
+        outcome.0
+    }
+}
+
 impl IngesterPushClient for GrpcIngesterPushClient {
     fn push<'a>(
         &'a self,
@@ -755,73 +841,34 @@ impl IngesterPushClient for GrpcIngesterPushClient {
         metadata: &'a tonic::metadata::MetadataMap,
     ) -> BoxFuture<'a, Result<WriteResponse, BoxDynError>> {
         Box::pin(async move {
-            if let Some(err) = ctx.err() {
-                return Err(map_ring_ctx_err(err));
+            self.execute_push(ctx, user_id, req.clone(), metadata, |mut client, req| async move {
+                client.push(req).await
+            })
+            .await
+        })
+    }
+
+    fn push_shared<'a>(
+        &'a self,
+        ctx: &'a mimir_ring::ring::replication_set_tracker::RingContext,
+        user_id: &'a str,
+        req: mimir_distributor::distributor::SharedPushRequest,
+        metadata: &'a tonic::metadata::MetadataMap,
+    ) -> BoxFuture<'a, Result<WriteResponse, BoxDynError>> {
+        Box::pin(async move {
+            if req.has_raw_timeseries() {
+                let prealloc = req.materialize_prealloc();
+                self.execute_push(ctx, user_id, prealloc, metadata, |mut client, req| async move {
+                    client.push_prealloc(req).await
+                })
+                .await
+            } else {
+                let owned = req.materialize();
+                self.execute_push(ctx, user_id, owned, metadata, |mut client, req| async move {
+                    client.push(req).await
+                })
+                .await
             }
-            #[cfg(test)]
-            let rt_ref = self
-                .tracing_override
-                .as_deref()
-                .or_else(|| mimir_common::tracing::global_tracing());
-            #[cfg(not(test))]
-            let rt_ref = mimir_common::tracing::global_tracing();
-            let (mut req, span) = build_ingester_push_request_with_tracing(
-                user_id,
-                req,
-                metadata,
-                &self.cluster_label,
-                &self.addr,
-                rt_ref,
-                #[cfg(test)]
-                self.tracing_override.clone(),
-            )?;
-            if let Some(deadline) = ctx.value::<
-                mimir_distributor::distributor::PushDeadline,
-                mimir_distributor::distributor::PushDeadline,
-            >() {
-                let now = tokio::time::Instant::now();
-                if deadline.0 <= now {
-                    return Err(Arc::new(
-                        mimir_common::errors::ContextError::DeadlineExceeded,
-                    ) as BoxDynError);
-                }
-                req.set_timeout(deadline.0.saturating_duration_since(now));
-            }
-            let mut client = self.client.clone();
-            let outcome = tokio::select! {
-                _ = ctx.done() => {
-                    let err = ctx.err().unwrap_or(
-                        mimir_ring::ring::replication_set_tracker::ContextError::DeadlineExceeded,
-                    );
-                    let code = match err {
-                        mimir_ring::ring::replication_set_tracker::ContextError::DeadlineExceeded => 4,
-                        mimir_ring::ring::replication_set_tracker::ContextError::Canceled => 1,
-                    };
-                    (Err(map_ring_ctx_err(err)), code)
-                }
-                res = client.push(req) => match res {
-                    Ok(r) => (Ok(r.into_inner()), 0),
-                    Err(status)
-                        if status.code() == tonic::Code::DeadlineExceeded
-                            || (status.code() == tonic::Code::Cancelled
-                                && status.message().contains("Timeout expired")) =>
-                    {
-                        (Err(Arc::new(mimir_common::errors::ContextError::DeadlineExceeded) as BoxDynError), 4)
-                    }
-                    Err(status) => {
-                        let code = status.code() as i32;
-                        if let Some(ctx_err) = ctx.err() {
-                            (Err(map_ring_ctx_err(ctx_err)), code)
-                        } else {
-                            (Err(Arc::new(status) as BoxDynError), code)
-                        }
-                    }
-                },
-            };
-            if let Some(span) = span {
-                span.finish(outcome.1);
-            }
-            outcome.0
         })
     }
 }
@@ -2202,6 +2249,7 @@ async fn handle_influx(d: Arc<Distributor>, req: Request) -> Response {
         max_recv_msg_size: max,
         retry: otel_retry_config(&d.cfg.retry),
         tenant_id: tenant.clone(),
+        push_metrics: Some(d.push_metrics.clone()),
     };
     let push = blocking_push(Arc::clone(&d), tenant, tokio::runtime::Handle::current());
     let handler = mimir_distributor::otel::influx_handler(cfg, push);
@@ -4542,6 +4590,239 @@ distributor:
         assert!(
             transferred.with_label_values(&["zone-push"]).get() > 0.0,
             "GrpcIngesterPushPool must record cortex_ingester_client_transferred_bytes_total"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn live_rw1_unmodified_negative_zero_preserves_wire_sign_bit_via_prealloc_passthrough() {
+        use axum::body::Body;
+        use http_body_util::BodyExt as _;
+        use mimir_distributor::distributor::{
+            Config as DistributorConfig, Distributor, IngesterPushPool, PushRing,
+        };
+        use mimir_distributor::http_server::{router, HttpPushHandler};
+        use mimir_distributor::push::PushMetrics;
+        use mimir_ring::ring::replication_set_tracker::BoxDynError;
+        use tower::ServiceExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_bodies: Arc<parking_lot::Mutex<Vec<Vec<u8>>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let cap = Arc::clone(&captured_bodies);
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let cap = Arc::clone(&cap);
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(
+                        move |req: http::Request<hyper::body::Incoming>| {
+                            let cap = Arc::clone(&cap);
+                            async move {
+                                let raw = req.into_body().collect().await.unwrap().to_bytes();
+                                if raw.len() >= 5 {
+                                    cap.lock().push(raw[5..].to_vec());
+                                }
+                                let resp = http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .header("grpc-status", "0")
+                                    .body(http_body_util::Full::new(bytes::Bytes::from_static(&[
+                                        0, 0, 0, 0, 0,
+                                    ])))
+                                    .unwrap();
+                                Ok::<_, std::convert::Infallible>(resp)
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http2::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                    .await;
+                });
+            }
+        });
+
+        struct SingleClientPool(Arc<dyn mimir_distributor::distributor::IngesterPushClient>);
+        impl IngesterPushPool for SingleClientPool {
+            fn get_client_for_instance<'a>(
+                &'a self,
+                _instance: &'a mimir_proto::ringpb::InstanceDesc,
+            ) -> futures::future::BoxFuture<
+                'a,
+                Result<Arc<dyn mimir_distributor::distributor::IngesterPushClient>, BoxDynError>,
+            > {
+                let c = Arc::clone(&self.0);
+                Box::pin(async move { Ok(c) })
+            }
+        }
+
+        struct SingleActiveRing(mimir_proto::ringpb::InstanceDesc);
+        impl PushRing for SingleActiveRing {
+            fn get_replication_set(
+                &self,
+                _key: u32,
+                _op: mimir_ring::ring::replication_strategy::Operation,
+            ) -> Result<
+                mimir_ring::ring::replication_strategy::ReplicationSet,
+                mimir_ring::ring::RingError,
+            > {
+                Ok(mimir_ring::ring::replication_strategy::ReplicationSet {
+                    instances: vec![self.0.clone()],
+                    max_errors: 0,
+                    max_unavailable_zones: 0,
+                    zone_awareness_enabled: false,
+                    partition_id: 0,
+                })
+            }
+            fn replication_factor(&self) -> usize {
+                1
+            }
+            fn instances_count(&self) -> usize {
+                1
+            }
+            fn shuffle_shard(self: Arc<Self>, _identifier: &str, _size: usize) -> Arc<dyn PushRing> {
+                self
+            }
+        }
+
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect_lazy();
+        let settings = mimir_common::grpc::GrpcClientSettings {
+            max_recv_msg_size: usize::MAX,
+            max_send_msg_size: usize::MAX,
+            grpc_compression: String::new(),
+            ..Default::default()
+        };
+        let push_client: Arc<dyn mimir_distributor::distributor::IngesterPushClient> =
+            Arc::new(GrpcIngesterPushClient {
+                client: IngesterClient::new(
+                    crate::ingester_query_client::uninstrumented_ingester_channel(channel, &settings),
+                ),
+                cluster_label: String::new(),
+                addr: addr.to_string(),
+                tracing_override: None,
+            });
+        let pool: Arc<dyn IngesterPushPool> = Arc::new(SingleClientPool(push_client));
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let neg_zero_sample_bytes = {
+            let mut s = Vec::new();
+            s.push(0x09);
+            s.extend_from_slice(&(-0.0_f64).to_le_bytes());
+            s.push(0x10);
+            prost::encoding::encode_varint(now_ms as u64, &mut s);
+            s
+        };
+        let label_bytes = {
+            let lp = mimir_proto::cortexpb::LabelPair::from_static("__name__", "wt_neg_zero");
+            let mut b = Vec::new();
+            prost::Message::encode(&lp, &mut b).unwrap();
+            b
+        };
+        let ts_bytes = {
+            let mut ts = Vec::new();
+            ts.push(0x0a);
+            prost::encoding::encode_varint(label_bytes.len() as u64, &mut ts);
+            ts.extend_from_slice(&label_bytes);
+            ts.push(0x12);
+            prost::encoding::encode_varint(neg_zero_sample_bytes.len() as u64, &mut ts);
+            ts.extend_from_slice(&neg_zero_sample_bytes);
+            ts
+        };
+        let raw_rw1 = {
+            let mut wr = Vec::new();
+            wr.push(0x0a);
+            prost::encoding::encode_varint(ts_bytes.len() as u64, &mut wr);
+            wr.extend_from_slice(&ts_bytes);
+            wr
+        };
+        let snappy_body = snap::raw::Encoder::new().compress_vec(&raw_rw1).unwrap();
+        let neg_zero_pattern: [u8; 9] = [0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80];
+
+        let run_case = |limits: mimir_config::LimitsConfig| {
+            let pool = Arc::clone(&pool);
+            let snappy_body = snappy_body.clone();
+            let captured_bodies = Arc::clone(&captured_bodies);
+            async move {
+                captured_bodies.lock().clear();
+                let dist_cfg = DistributorConfig::default();
+                let ring: Arc<dyn PushRing> = Arc::new(SingleActiveRing(
+                    mimir_proto::ringpb::InstanceDesc {
+                        id: "ing-1".to_string(),
+                        addr: addr.to_string(),
+                        state: mimir_proto::ringpb::InstanceState::Active as i32,
+                        ..Default::default()
+                    },
+                ));
+                let dist = Arc::new(
+                    Distributor::builder(
+                        dist_cfg,
+                        Arc::new(mimir_config::Overrides::new(limits)),
+                        ring,
+                        pool,
+                    )
+                    .build(),
+                );
+                let handler = HttpPushHandler {
+                    distributor: Arc::clone(&dist),
+                    metrics: Arc::new(PushMetrics::new(None)),
+                    retry: Default::default(),
+                    max_request_size: 1 << 20,
+                    allow_skip_label_name_validation: false,
+                    allow_skip_label_count_validation: false,
+                };
+                let app = router(handler);
+                let req = http::Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/push")
+                    .header("x-scope-orgid", "tenant-prealloc")
+                    .header("content-type", "application/x-protobuf")
+                    .header("content-encoding", "snappy")
+                    .body(Body::from(snappy_body))
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), http::StatusCode::OK);
+                let wire = captured_bodies.lock().pop().expect("ingester Push body");
+                wire.windows(neg_zero_pattern.len())
+                    .any(|w| w == neg_zero_pattern)
+            }
+        };
+
+        // 1. Unmodified RW1 with exemplars enabled (> 0) -> MUST preserve -0.0 sign bit on wire!
+        let mut l_prealloc = mimir_config::LimitsConfig::default();
+        l_prealloc.max_global_exemplars_per_user = 1000;
+        assert!(
+            run_case(l_prealloc).await,
+            "unmodified RW1 push must preserve raw -0.0 field 1 wire bytes via PreallocTimeseries passthrough"
+        );
+
+        // 2. max_global_exemplars_per_user == 0 -> Go calls ClearExemplars() -> fresh marshal omits field 1!
+        let mut l_no_ex = mimir_config::LimitsConfig::default();
+        l_no_ex.max_global_exemplars_per_user = 0;
+        assert!(
+            !run_case(l_no_ex).await,
+            "max_global_exemplars_per_user=0 must invalidate prealloc cache and omit field 1"
+        );
+
+        // 3. metric_relabel_configs active -> Go calls SetLabels() -> fresh marshal omits field 1!
+        let mut l_relabel = mimir_config::LimitsConfig::default();
+        l_relabel.max_global_exemplars_per_user = 1000;
+        l_relabel.metric_relabel_configs = vec![mimir_config::MetricRelabelConfig {
+            action: Some("keep".to_string()),
+            source_labels: vec!["__name__".to_string()],
+            regex: Some(".*".to_string()),
+            ..Default::default()
+        }];
+        assert!(
+            !run_case(l_relabel).await,
+            "metric_relabel_configs must invalidate prealloc cache and omit field 1"
         );
 
         srv.abort();

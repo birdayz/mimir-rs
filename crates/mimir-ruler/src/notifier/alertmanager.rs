@@ -1559,7 +1559,7 @@ impl AlertmanagerNotifier {
                         .unwrap_or(0);
                     metrics_s
                         .sd_updates
-                        .with_label_values(&["notify", &user_s])
+                        .with_label_values(&["", &user_s])
                         .inc();
                     (rev, Self::current_discovered_urls(tenant))
                 };
@@ -1577,7 +1577,7 @@ impl AlertmanagerNotifier {
                     }
                     metrics_s
                         .sd_updates_delayed
-                        .with_label_values(&["notify", &user_s])
+                        .with_label_values(&["", &user_s])
                         .inc();
                     disc_s.trigger_send.store(true, Ordering::Release);
                 }
@@ -1695,11 +1695,11 @@ impl AlertmanagerNotifier {
             let _ = self
                 .metrics
                 .sd_discovered_targets
-                .remove_label_values(&[&cfg_label, "notify", user]);
+                .remove_label_values(&[&cfg_label, "", user]);
             let _ = self
                 .metrics
                 .sd_last_update_timestamp
-                .remove_label_values(&[&cfg_label, "notify", user]);
+                .remove_label_values(&[&cfg_label, "", user]);
         }
     }
 
@@ -1725,19 +1725,19 @@ impl AlertmanagerNotifier {
         let _ = self
             .metrics
             .sd_failed_configs
-            .remove_label_values(&["notify", user]);
+            .remove_label_values(&["", user]);
         let _ = self
             .metrics
             .sd_received_updates
-            .remove_label_values(&["notify", user]);
+            .remove_label_values(&["", user]);
         let _ = self
             .metrics
             .sd_updates_delayed
-            .remove_label_values(&["notify", user]);
+            .remove_label_values(&["", user]);
         let _ = self
             .metrics
             .sd_updates
-            .remove_label_values(&["notify", user]);
+            .remove_label_values(&["", user]);
     }
 
     fn current_discovered_urls(tenant: &TenantNotifier) -> Vec<String> {
@@ -1906,20 +1906,20 @@ impl AlertmanagerNotifier {
             .set(self.opts.queue_capacity as f64);
         self.metrics
             .sd_failed_configs
-            .with_label_values(&["notify", user])
+            .with_label_values(&["", user])
             .set(0.0);
         let _ = self
             .metrics
             .sd_received_updates
-            .with_label_values(&["notify", user]);
+            .with_label_values(&["", user]);
         let _ = self
             .metrics
             .sd_updates_delayed
-            .with_label_values(&["notify", user]);
+            .with_label_values(&["", user]);
         let _ = self
             .metrics
             .sd_updates
-            .with_label_values(&["notify", user]);
+            .with_label_values(&["", user]);
 
         let gen = state.generations.entry(user.to_string()).or_default();
         gen.membership_rev = gen.membership_rev.wrapping_add(1);
@@ -1933,25 +1933,25 @@ impl AlertmanagerNotifier {
                 // 1 receive for the static target group + 1 receive on channel close.
                 self.metrics
                     .sd_received_updates
-                    .with_label_values(&["notify", user])
+                    .with_label_values(&["", user])
                     .inc();
                 self.metrics
                     .sd_discovered_targets
-                    .with_label_values(&[&cfg_label, "notify", user])
+                    .with_label_values(&[&cfg_label, "", user])
                     .set(1.0);
                 self.metrics
                     .sd_last_update_timestamp
-                    .with_label_values(&[&cfg_label, "notify", user])
+                    .with_label_values(&[&cfg_label, "", user])
                     .set(now_secs);
                 trigger_send = true;
                 self.metrics
                     .sd_received_updates
-                    .with_label_values(&["notify", user])
+                    .with_label_values(&["", user])
                     .inc();
             } else {
                 self.metrics
                     .sd_discovered_targets
-                    .with_label_values(&[&cfg_label, "notify", user])
+                    .with_label_values(&[&cfg_label, "", user])
                     .set(0.0);
             }
         }
@@ -1964,7 +1964,7 @@ impl AlertmanagerNotifier {
                 let urls = Self::current_discovered_urls(tenant);
                 self.metrics
                     .sd_updates
-                    .with_label_values(&["notify", user])
+                    .with_label_values(&["", user])
                     .inc();
                 Self::apply_discovered_urls_locked(&self.metrics, user, tenant, &urls, state);
             }
@@ -1988,7 +1988,7 @@ impl AlertmanagerNotifier {
                     let _ = self
                         .metrics
                         .sd_last_update_timestamp
-                        .remove_label_values(&[&cfg_label, "notify", user]);
+                        .remove_label_values(&[&cfg_label, "", user]);
                 }
             }
             let current_active: HashSet<String> = Self::current_discovered_urls(tenant)
@@ -2133,15 +2133,15 @@ impl AlertmanagerNotifier {
                 let cfg_label = format!("config-{idx}");
                 metrics
                     .sd_received_updates
-                    .with_label_values(&["notify", user])
+                    .with_label_values(&["", user])
                     .inc();
                 metrics
                     .sd_discovered_targets
-                    .with_label_values(&[&cfg_label, "notify", user])
+                    .with_label_values(&[&cfg_label, "", user])
                     .set(hosts.len() as f64);
                 metrics
                     .sd_last_update_timestamp
-                    .with_label_values(&[&cfg_label, "notify", user])
+                    .with_label_values(&[&cfg_label, "", user])
                     .set(Self::now_unix_secs());
                 let gen = state.generations.entry(user.to_string()).or_default();
                 gen.membership_rev = gen.membership_rev.wrapping_add(1);
@@ -2152,7 +2152,7 @@ impl AlertmanagerNotifier {
                     let urls = Self::current_discovered_urls(tenant);
                     metrics
                         .sd_updates
-                        .with_label_values(&["notify", user])
+                        .with_label_values(&["", user])
                         .inc();
                     Self::apply_discovered_urls_locked(metrics, user, tenant, &urls, &mut state);
                 }

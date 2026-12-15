@@ -125,8 +125,8 @@ impl HttpPushHandler {
                 }
             }
         } else {
-            let (mut write_request, uncompressed_size) =
-                match decode_body_with_size(is_rw2, &body, self.max_request_size) {
+            let (mut write_request, raw_timeseries, uncompressed_size) =
+                match decode_body_with_size_and_raw(is_rw2, &body, self.max_request_size) {
                     Ok(decoded) => decoded,
                     Err(response) => return rejected(*response),
                 };
@@ -149,6 +149,7 @@ impl HttpPushHandler {
             let initial_state = RequestState {
                 unmarshal_from_rw2: is_rw2,
                 uncompressed_body_size: uncompressed_size,
+                raw_timeseries,
                 ..Default::default()
             };
             self.distributor
@@ -233,8 +234,13 @@ impl HttpPushHandler {
                                     }
                                     BorrowedFastPath::Fallback => {
                                         let backing = bytes::Bytes::copy_from_slice(&buf);
-                                        let write_request =
-                                            to_owned_write_request(&backing, &borrowed);
+                                        let (write_request, raw_timeseries) =
+                                            to_owned_write_request_with_raw(
+                                                &backing,
+                                                &borrowed,
+                                                !is_rw2,
+                                            );
+                                        state.raw_timeseries = raw_timeseries;
                                         FastStep::Fallback(write_request, state)
                                     }
                                 }
@@ -395,13 +401,25 @@ fn label_pairs_from_backing<'l>(
         .collect()
 }
 
-fn to_owned_write_request(
+fn to_owned_write_request_with_raw(
     backing: &bytes::Bytes,
     borrowed: &mimir_proto::zerocopy::BorrowedWriteRequest<'_, '_>,
-) -> WriteRequest {
-    let timeseries = borrowed
-        .timeseries()
-        .map(|ts| TimeSeries {
+    capture_raw: bool,
+) -> (WriteRequest, Vec<Option<bytes::Bytes>>) {
+    let mut timeseries = Vec::with_capacity(borrowed.timeseries_len());
+    let mut raw_timeseries = if capture_raw {
+        Vec::with_capacity(borrowed.timeseries_len())
+    } else {
+        Vec::new()
+    };
+    for ts in borrowed.timeseries() {
+        if capture_raw {
+            raw_timeseries.push(
+                ts.raw_bytes()
+                    .map(|raw| slice_from_backing(backing, raw)),
+            );
+        }
+        timeseries.push(TimeSeries {
             labels: label_pairs_from_backing(backing, ts.labels()),
             samples: ts.samples().to_vec(),
             exemplars: ts
@@ -414,8 +432,8 @@ fn to_owned_write_request(
                 .collect(),
             histograms: ts.histograms().map(|h| h.to_owned_histogram()).collect(),
             created_timestamp: ts.created_timestamp(),
-        })
-        .collect();
+        });
+    }
     let metadata = borrowed
         .metadata()
         .map(|m| MetricMetadata {
@@ -425,7 +443,7 @@ fn to_owned_write_request(
             unit: m.unit.to_owned(),
         })
         .collect();
-    WriteRequest {
+    let req = WriteRequest {
         timeseries,
         source: borrowed.source,
         metadata,
@@ -433,18 +451,21 @@ fn to_owned_write_request(
         timeseries_rw2: Vec::new(),
         skip_label_validation: borrowed.skip_label_validation,
         skip_label_count_validation: borrowed.skip_label_count_validation,
-    }
+    };
+    (req, raw_timeseries)
 }
 
 fn decode_body(is_rw2: bool, body: &[u8], max_request_size: usize) -> DecodeWriteRequestResult {
-    decode_body_with_size(is_rw2, body, max_request_size).map(|(req, _)| req)
+    decode_body_with_size_and_raw(is_rw2, body, max_request_size).map(|(req, _, _)| req)
 }
 
-fn decode_body_with_size(
+type DecodedBodyWithRaw = (WriteRequest, Vec<Option<bytes::Bytes>>, usize);
+
+fn decode_body_with_size_and_raw(
     is_rw2: bool,
     body: &[u8],
     max_request_size: usize,
-) -> Result<(WriteRequest, usize), Box<Response>> {
+) -> Result<DecodedBodyWithRaw, Box<Response>> {
     let decompressed = crate::push::decompress_snappy_from_buffer(body, max_request_size)
         .map_err(|err| bad_request(err.to_string()))?;
     let uncompressed_size = decompressed.len();
@@ -456,21 +477,27 @@ fn decode_body_with_size(
     };
     DECODE_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
-        let result = decode_write_request_borrowed(&decompressed, opts, &mut scratch)
-            .map(|req| (req, uncompressed_size))
-            .map_err(|err| bad_request(err.to_string()));
+        let result =
+            decode_write_request_borrowed_with_raw(&decompressed, opts, !is_rw2, &mut scratch)
+                .map(|(req, raw)| (req, raw, uncompressed_size))
+                .map_err(|err| bad_request(err.to_string()));
         scratch.clear_or_shrink(MAX_RETAINED_SCRATCH_BYTES);
         result
     })
 }
 
-fn decode_write_request_borrowed(
+fn decode_write_request_borrowed_with_raw(
     decompressed: &bytes::Bytes,
     opts: DecodeOptions<'_>,
+    capture_raw: bool,
     scratch: &mut WriteRequestScratch,
-) -> Result<WriteRequest, mimir_proto::zerocopy::DecodeError> {
+) -> Result<(WriteRequest, Vec<Option<bytes::Bytes>>), mimir_proto::zerocopy::DecodeError> {
     let borrowed = mimir_proto::zerocopy::decode_write_request(decompressed, opts, scratch)?;
-    Ok(to_owned_write_request(decompressed, &borrowed))
+    Ok(to_owned_write_request_with_raw(
+        decompressed,
+        &borrowed,
+        capture_raw,
+    ))
 }
 
 pub fn decode_write_request(headers: &HeaderMap, body: &[u8]) -> DecodeWriteRequestResult {

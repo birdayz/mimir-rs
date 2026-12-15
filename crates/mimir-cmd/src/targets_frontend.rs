@@ -710,6 +710,12 @@ fn combined_config(cfg: &MimirConfig) -> Result<mimir_frontend::CombinedFrontend
         true,
     );
     c.max_inflight_metrics_enabled = c.handler.max_inflight_metrics_enabled;
+    c.querier_timeout = extra_duration(
+        cfg,
+        &["querier", "timeout"],
+        "querier.timeout",
+        Duration::from_secs(120),
+    );
     c.mimir_query_engine = mimir_query_engine_config(cfg);
     c.validate()
         .map_err(|e| anyhow!("query-frontend init: {e}"))?;
@@ -1164,12 +1170,16 @@ fn query_frontend_engine<L: querymiddleware::Limits + 'static>(
     }
 
     let prometheus_engine = || {
-        mimir_promql::engine::Engine::new(mimir_promql::engine::EngineOpts {
+        let mut classic_opts = mimir_promql::engine::EngineOpts {
             registry: Some(engine_registry.clone()),
             enable_experimental_functions: true,
             enable_binop_fill_modifiers: true,
             ..mimir_promql::engine::EngineOpts::default()
-        })
+        };
+        if !combined.querier_timeout.is_zero() {
+            classic_opts.timeout = combined.querier_timeout;
+        }
+        mimir_promql::engine::Engine::new(classic_opts)
     };
     match combined.query_engine.as_str() {
         mimir_frontend::PROMETHEUS_ENGINE => {
@@ -1204,6 +1214,9 @@ fn query_frontend_engine<L: querymiddleware::Limits + 'static>(
             .map_err(|e| anyhow!("unable to create Mimir Query Engine: {e}"))?
             .with_memory_tracker_factory(Arc::clone(&factory))
             .with_query_metrics(Arc::new(query_metrics));
+            if !combined.querier_timeout.is_zero() {
+                engine.set_timeout(Some(combined.querier_timeout));
+            }
             let split_counters = if split_enabled {
                 use mimir_streamingpromql::optimize::plan::splitandcache::planning as splitandcache;
                 Some((
@@ -5197,5 +5210,59 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::OK, "{label}");
         }
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn global_querier_timeout_1ns_expires_on_frontend_with_503_and_zero_downstream_retries() {
+        use querymiddleware::MetricsQueryHandler as _;
+
+        let cfg = cfg_from_args(&["-target=query-frontend", "-querier.timeout=1ns"]);
+        let mut combined = combined_config(&cfg).expect("combined_config");
+        assert_eq!(combined.querier_timeout, Duration::from_nanos(1));
+        combined.query_middleware.enable_remote_execution = false;
+
+        let overrides = Overrides::new(cfg.limits.clone());
+        let limits = Arc::new(FrontendLimitsWrapper { overrides });
+        let reg = Registry::new();
+        let fe_engine = query_frontend_engine(
+            &combined,
+            &reg,
+            &reg,
+            Arc::clone(&limits),
+            None,
+            None,
+            false,
+        )
+        .expect("query_frontend_engine");
+        let engine = fe_engine.engine.expect("mimir engine");
+
+        let codec = Codec::new(Duration::from_secs(300), "json".to_string(), &[]);
+        let handler = querymiddleware::engine::EngineQueryRequestRoundTripperHandler::new(
+            engine,
+            codec.clone(),
+            false,
+            tokio::runtime::Handle::current(),
+        );
+        let http_req = http::Request::builder()
+            .method("GET")
+            .uri("/prometheus/api/v1/query?query=up&time=1700000000")
+            .header(tenant::ORG_ID_HEADER_NAME, "tenant-a")
+            .body(Vec::new())
+            .unwrap();
+        let metrics_req = codec
+            .decode_metrics_query_request(&http_req)
+            .expect("decode_metrics_query_request");
+        let ctx = querymiddleware::Context::background().with_tenant("tenant-a");
+        let err = handler
+            .do_req(&ctx, &metrics_req)
+            .expect_err("1ns querier.timeout must expire on frontend");
+        let api = err.api_error.expect("must be APIError");
+        assert_eq!(api.status_code(), 503);
+        assert_eq!(api.error_type, querymiddleware::APIErrorType::Timeout);
+        assert_eq!(api.message, "context deadline exceeded: query timed out");
+        assert!(
+            !querymiddleware::retry::is_retryable_api_error(api.error_type),
+            "Timeout APIError must be non-retryable (0 retries)"
+        );
     }
 }

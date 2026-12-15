@@ -530,7 +530,7 @@ impl LabelMatcher {
             match_type,
             compiled: None,
         };
-        if !valid_label_name(&m.name) {
+        if m.name.is_empty() {
             return Err(format!("invalid label name {:?}", m.name));
         }
         if matches!(match_type, MatchType::Regex | MatchType::NotRegex) {
@@ -561,15 +561,42 @@ impl PartialEq for LabelMatcher {
     }
 }
 impl Eq for LabelMatcher {}
+fn is_reserved_matcher_char(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '{' | '}' | '!' | '=' | '~' | ',' | '\\' | '"' | '\'' | '`')
+}
+
+fn open_metrics_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 impl std::fmt::Display for LabelMatcher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}{}{:?}",
-            self.name,
-            self.match_type.as_str(),
-            self.value
-        )
+        if self.name.chars().any(is_reserved_matcher_char) {
+            write!(
+                f,
+                "{:?}{}{:?}",
+                self.name,
+                self.match_type.as_str(),
+                self.value
+            )
+        } else {
+            write!(
+                f,
+                "{}{}\"{}\"" ,
+                self.name,
+                self.match_type.as_str(),
+                open_metrics_escape(&self.value)
+            )
+        }
     }
 }
 impl Serialize for LabelMatcher {
@@ -635,8 +662,8 @@ impl<'de> Deserialize<'de> for Matchers {
 }
 
 fn valid_label_name(s: &str) -> bool {
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        return true;
+    if utf8_strict_mode() {
+        return !s.is_empty();
     }
     let mut b = s.bytes();
     match b.next() {
@@ -646,12 +673,119 @@ fn valid_label_name(s: &str) -> bool {
     b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
-/// Parse one or more Prometheus matcher expressions, e.g. {a="b", c=~"d+"}.
+/// Unquote a Go double-quoted string literal (matching Go `strconv.Unquote`).
+fn go_unquote_double(inner: &str) -> Result<String, String> {
+    let mut out = Vec::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\n' {
+            return Err("invalid syntax: newline in quoted string".into());
+        }
+        if c != '\\' {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        let Some(esc) = chars.next() else {
+            return Err("invalid syntax: trailing backslash".into());
+        };
+        match esc {
+            'a' => out.push(0x07),
+            'b' => out.push(0x08),
+            'f' => out.push(0x0c),
+            'n' => out.push(b'\n'),
+            'r' => out.push(b'\r'),
+            't' => out.push(b'\t'),
+            'v' => out.push(0x0b),
+            '\\' => out.push(b'\\'),
+            '"' => out.push(b'"'),
+            'x' => {
+                let h1 = chars.next().ok_or_else(|| "invalid \\x escape".to_string())?;
+                let h2 = chars.next().ok_or_else(|| "invalid \\x escape".to_string())?;
+                let hex = format!("{h1}{h2}");
+                let byte = u8::from_str_radix(&hex, 16)
+                    .map_err(|_| format!("invalid \\x escape: {hex}"))?;
+                out.push(byte);
+            }
+            'u' | 'U' => {
+                let count = if esc == 'u' { 4 } else { 8 };
+                let mut hex = String::with_capacity(count);
+                for _ in 0..count {
+                    hex.push(chars.next().ok_or_else(|| format!("invalid \\{esc} escape"))?);
+                }
+                let code = u32::from_str_radix(&hex, 16)
+                    .map_err(|_| format!("invalid \\{esc} escape: {hex}"))?;
+                let ch = char::from_u32(code)
+                    .ok_or_else(|| format!("invalid Unicode scalar U+{code:X}"))?;
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            '0'..='7' => {
+                let o2 = chars.next().ok_or_else(|| "invalid octal escape".to_string())?;
+                let o3 = chars.next().ok_or_else(|| "invalid octal escape".to_string())?;
+                if !matches!(o2, '0'..='7') || !matches!(o3, '0'..='7') {
+                    return Err("invalid octal escape".into());
+                }
+                let oct = format!("{esc}{o2}{o3}");
+                let val = u16::from_str_radix(&oct, 8)
+                    .map_err(|_| format!("invalid octal escape: {oct}"))?;
+                if val > 255 {
+                    return Err(format!("octal escape out of range: {oct}"));
+                }
+                out.push(val as u8);
+            }
+            other => return Err(format!("invalid escape sequence \\{other}")),
+        }
+    }
+    String::from_utf8(out).map_err(|_| "quoted string contains invalid UTF-8 code points".into())
+}
+
+fn scan_utf8_token<'a>(rest: &'a str, input: &str) -> Result<(String, &'a str), String> {
+    if let Some(stripped) = rest.strip_prefix('"') {
+        let mut escaped = false;
+        let mut end = None;
+        for (i, c) in stripped.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                end = Some(i);
+                break;
+            }
+        }
+        let e = end.ok_or_else(|| format!("unterminated quoted token in {input}"))?;
+        let unquoted = go_unquote_double(&stripped[..e])?;
+        Ok((unquoted, &stripped[e + 1..]))
+    } else {
+        let end = rest
+            .char_indices()
+            .find(|(_, c)| is_reserved_matcher_char(*c))
+            .map(|(i, _)| i)
+            .unwrap_or(rest.len());
+        if end == 0 {
+            return Err(format!("invalid matcher {input}"));
+        }
+        Ok((rest[..end].to_string(), &rest[end..]))
+    }
+}
+
+/// Parse one or more Prometheus / Alertmanager UTF-8 matcher expressions,
+/// e.g. `{a="b", "service.name"="payments-🚀", service.name="unquoted-🚀"}`.
+/// Ported from `github.com/prometheus/alertmanager/matcher/parse`.
 pub fn parse_matchers(input: &str) -> Result<Vec<LabelMatcher>, String> {
     let s = input.trim();
-    let body = if s.starts_with('{') && s.ends_with('}') {
-        &s[1..s.len() - 1]
+    let has_open_brace = s.starts_with('{');
+    let body = if has_open_brace {
+        let inner = s
+            .strip_prefix('{')
+            .and_then(|t| t.strip_suffix('}'))
+            .ok_or_else(|| format!("expected close brace in {input}"))?;
+        inner
     } else {
+        if s.ends_with('}') {
+            return Err(format!("expected opening brace in {input}"));
+        }
         s
     };
     if body.trim().is_empty() {
@@ -661,27 +795,7 @@ pub fn parse_matchers(input: &str) -> Result<Vec<LabelMatcher>, String> {
     let mut rest = body;
     while !rest.trim().is_empty() {
         rest = rest.trim_start();
-        let (name, tail) = if let Some(stripped) = rest.strip_prefix('"') {
-            let mut escaped = false;
-            let mut end = None;
-            for (i, c) in stripped.char_indices() {
-                if escaped {
-                    escaped = false;
-                } else if c == '\\' {
-                    escaped = true;
-                } else if c == '"' {
-                    end = Some(i);
-                    break;
-                }
-            }
-            let e = end.ok_or_else(|| format!("unterminated quoted label name in {input}"))?;
-            (format!("\"{}\"", &stripped[..e]), &stripped[e + 1..])
-        } else {
-            let pos = rest
-                .find(['=', '!', ','])
-                .ok_or_else(|| format!("invalid matcher {input}"))?;
-            (rest[..pos].trim().to_string(), &rest[pos..])
-        };
+        let (name, tail) = scan_utf8_token(rest, input)?;
         let tail = tail.trim_start();
         let (op, tail) = if let Some(t) = tail.strip_prefix("!~") {
             (MatchType::NotRegex, t)
@@ -695,35 +809,11 @@ pub fn parse_matchers(input: &str) -> Result<Vec<LabelMatcher>, String> {
             return Err(format!("invalid matcher operator in {input}"));
         };
         let tail = tail.trim_start();
-        let quoted = tail
-            .strip_prefix('"')
-            .ok_or_else(|| format!("matcher value for {name} must be quoted"))?;
-        let mut value = String::new();
-        let mut escaped = false;
-        let mut end = None;
-        for (i, c) in quoted.char_indices() {
-            if escaped {
-                value.push(match c {
-                    'n' => '\n',
-                    't' => '\t',
-                    'r' => '\r',
-                    x => x,
-                });
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                end = Some(i);
-                break;
-            } else {
-                value.push(c);
-            }
-        }
-        let e = end.ok_or_else(|| format!("unterminated matcher value in {input}"))?;
+        let (value, after_val) = scan_utf8_token(tail, input)?;
         out.push(LabelMatcher::new(op, name, value)?);
-        rest = quoted[e + 1..].trim_start();
-        if rest.starts_with(',') {
-            rest = &rest[1..];
+        rest = after_val.trim_start();
+        if let Some(after_comma) = rest.strip_prefix(',') {
+            rest = after_comma;
         } else if !rest.is_empty() {
             return Err(format!("unexpected token after matcher in {input}"));
         }

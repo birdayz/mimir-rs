@@ -353,7 +353,7 @@ fn check_cancelled(cancelled: &AtomicBool, deadline: Option<Instant>) -> Result<
         return Err(Error::Message("query execution cancelled".into()));
     }
     if deadline.is_some_and(|deadline| Instant::now() > deadline) {
-        return Err(Error::Message("query timed out".into()));
+        return Err(Error::Message("context deadline exceeded: query timed out".into()));
     }
     Ok(())
 }

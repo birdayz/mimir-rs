@@ -276,8 +276,18 @@ fn convert_to_api_error(
     if let Some(typed) = qctx.typed_error(message) {
         return MiddlewareError::from_api(frontend_error_to_api_error(typed, fallback));
     }
-    // The planner rejects range queries over range vectors and strings as bad data.
-    let error_type = if message.starts_with("query expression produces a ") {
+    // Go apierror.TypeForError: deadline exceeded -> Timeout (503, non-retryable),
+    // canceled -> Canceled (499), planner range-vector/string error -> BadData (400).
+    let error_type = if message.contains("context deadline exceeded")
+        || message.starts_with("query timed out")
+    {
+        APIErrorType::Timeout
+    } else if message.contains("context canceled")
+        || message.starts_with("query was canceled")
+        || message == "query execution cancelled"
+    {
+        APIErrorType::Canceled
+    } else if message.starts_with("query expression produces a ") {
         APIErrorType::BadData
     } else {
         fallback

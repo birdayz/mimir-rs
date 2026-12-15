@@ -54,6 +54,9 @@ pub struct KpromMetrics {
     fetch_uncompressed_bytes: CounterVec,
     fetch_batches_total: CounterVec,
     fetch_records_total: CounterVec,
+    /// `client.BufferedProduceRecords()` / `client.BufferedProduceBytes()`.
+    buffered_produce_records: Arc<AtomicI64>,
+    buffered_produce_bytes: Arc<AtomicI64>,
     /// `client.BufferedFetchRecords()` / `client.BufferedFetchBytes()`.
     buffered_fetch_records: Arc<AtomicI64>,
     buffered_fetch_bytes: Arc<AtomicI64>,
@@ -62,10 +65,29 @@ pub struct KpromMetrics {
 impl KpromMetrics {
     /// `NewKafkaReaderClientMetrics(prefix, component, reg)`; `prefix` is the kprom namespace.
     pub fn new(prefix: &str, component: &str, reg: Option<&Registry>) -> Arc<Self> {
+        Self::new_with_optional_component(prefix, Some(component), reg)
+    }
+
+    /// `kprom.NewMetrics` with optional `component` constant label (omitted on writer clients).
+    pub fn new_with_optional_component(
+        prefix: &str,
+        component: Option<&str>,
+        reg: Option<&Registry>,
+    ) -> Arc<Self> {
+        let prefix = prefix.trim_end_matches('_');
         let mut const_labels = HashMap::new();
-        const_labels.insert("component".to_string(), component.to_string());
+        if let Some(component) = component {
+            const_labels.insert("component".to_string(), component.to_string());
+        }
+        let fq = |name: &str| {
+            if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}_{name}")
+            }
+        };
         let vec = |name: &str, help: &str, labels: &[&str]| {
-            let opts = Opts::new(format!("{prefix}_{name}"), help).const_labels(const_labels.clone());
+            let opts = Opts::new(fq(name), help).const_labels(const_labels.clone());
             let v = CounterVec::new(opts, labels).expect("valid metric");
             if let Some(r) = reg {
                 let _ = r.register(Box::new(v.clone()));
@@ -93,15 +115,17 @@ impl KpromMetrics {
             fetch_uncompressed_bytes: vec("fetch_bytes_total", "Total number of uncompressed bytes fetched", &[]),
             fetch_batches_total: vec("fetch_batches_total", "Total number of batches fetched", &[]),
             fetch_records_total: vec("fetch_records_total", "Total number of records fetched", &[]),
+            buffered_produce_records: Arc::new(AtomicI64::new(0)),
+            buffered_produce_bytes: Arc::new(AtomicI64::new(0)),
             buffered_fetch_records: Arc::new(AtomicI64::new(0)),
             buffered_fetch_bytes: Arc::new(AtomicI64::new(0)),
         };
-        // The produce counters (`produce_*`) are registered by kprom but never get a child on a
-        // reader client, so they are never exposed; the buffered gauges always are.
         if let Some(r) = reg {
             let gauges = BufferedGauges::new(
                 prefix,
                 &const_labels,
+                Arc::clone(&m.buffered_produce_records),
+                Arc::clone(&m.buffered_produce_bytes),
                 Arc::clone(&m.buffered_fetch_records),
                 Arc::clone(&m.buffered_fetch_bytes),
             );
@@ -161,6 +185,13 @@ impl KpromMetrics {
             .inc_by(m.num_records as f64);
     }
 
+    /// Records/bytes buffered within the client ready to be produced.
+    pub fn set_buffered_produce(&self, records: i64, bytes: i64) {
+        self.buffered_produce_records
+            .store(records, Ordering::Relaxed);
+        self.buffered_produce_bytes.store(bytes, Ordering::Relaxed);
+    }
+
     /// Records/bytes buffered within the client (consumer path, `fetch_concurrency_max = 0`).
     pub fn set_buffered_fetch(&self, records: i64, bytes: i64) {
         self.buffered_fetch_records.store(records, Ordering::Relaxed);
@@ -180,6 +211,8 @@ impl KpromMetrics {
 /// `buffered_fetch_records_total`, `buffered_fetch_bytes`).
 struct BufferedGauges {
     descs: Vec<Desc>,
+    produce_records: Arc<AtomicI64>,
+    produce_bytes: Arc<AtomicI64>,
     fetch_records: Arc<AtomicI64>,
     fetch_bytes: Arc<AtomicI64>,
 }
@@ -188,12 +221,18 @@ impl BufferedGauges {
     fn new(
         prefix: &str,
         const_labels: &HashMap<String, String>,
+        produce_records: Arc<AtomicI64>,
+        produce_bytes: Arc<AtomicI64>,
         fetch_records: Arc<AtomicI64>,
         fetch_bytes: Arc<AtomicI64>,
     ) -> Self {
         let d = |name: &str, help: &str| {
-            Desc::new(format!("{prefix}_{name}"), help.to_string(), vec![], const_labels.clone())
-                .expect("valid desc")
+            let fq = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}_{name}")
+            };
+            Desc::new(fq, help.to_string(), vec![], const_labels.clone()).expect("valid desc")
         };
         Self {
             descs: vec![
@@ -214,6 +253,8 @@ impl BufferedGauges {
                     "Total number of bytes buffered within the client ready to be consumed",
                 ),
             ],
+            produce_records,
+            produce_bytes,
             fetch_records,
             fetch_bytes,
         }
@@ -227,8 +268,8 @@ impl Collector for BufferedGauges {
 
     fn collect(&self) -> Vec<MetricFamily> {
         let values = [
-            0.0,
-            0.0,
+            self.produce_records.load(Ordering::Relaxed) as f64,
+            self.produce_bytes.load(Ordering::Relaxed) as f64,
             self.fetch_records.load(Ordering::Relaxed) as f64,
             self.fetch_bytes.load(Ordering::Relaxed) as f64,
         ];

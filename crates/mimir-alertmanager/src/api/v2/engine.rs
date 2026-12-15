@@ -879,4 +879,109 @@ receivers:
             .collect();
         assert_eq!(z_recvs, vec!["z-wh"]);
     }
+
+    #[tokio::test]
+    async fn utf8_dotted_quoted_and_unquoted_matchers_route_and_filter_identically_to_go() {
+        let cfg = Config::load(
+            r#"
+route:
+  receiver: default-wh
+  group_by: [alertname]
+  routes:
+  - receiver: utf8-wh
+    matchers:
+    - '"service.name"="payments-🚀"'
+  - receiver: unquoted-wh
+    matchers:
+    - 'service.name="unquoted-🚀"'
+receivers:
+- name: default-wh
+- name: utf8-wh
+- name: unquoted-wh
+"#,
+        )
+        .expect("config with quoted and unquoted dotted UTF-8 matchers must parse");
+
+        // Verify stored matcher names are UNQUOTED ("service.name", NOT ""service.name"").
+        let routes = &cfg.route.as_ref().unwrap().routes;
+        assert_eq!(routes[0].matchers.0[0].name, "service.name");
+        assert_eq!(routes[0].matchers.0[0].value, "payments-🚀");
+        assert_eq!(routes[1].matchers.0[0].name, "service.name");
+        assert_eq!(routes[1].matchers.0[0].value, "unquoted-🚀");
+
+        let p = Arc::new(MemAlerts::new());
+        let mut quoted_alert = Alert::default();
+        quoted_alert.labels.insert("alertname".into(), "Utf8Quoted".into());
+        quoted_alert.labels.insert("service.name".into(), "payments-🚀".into());
+        quoted_alert.starts_at = Utc::now() - chrono::Duration::minutes(1);
+        quoted_alert.ends_at = Utc::now() + chrono::Duration::hours(1);
+
+        let mut unquoted_alert = Alert::default();
+        unquoted_alert.labels.insert("alertname".into(), "Utf8Unquoted".into());
+        unquoted_alert.labels.insert("service.name".into(), "unquoted-🚀".into());
+        unquoted_alert.starts_at = Utc::now() - chrono::Duration::minutes(1);
+        unquoted_alert.ends_at = Utc::now() + chrono::Duration::hours(1);
+
+        p.put(vec![quoted_alert.clone(), unquoted_alert.clone()])
+            .await
+            .unwrap();
+        let d = Arc::new(Dispatcher::new(
+            crate::dispatch::Route::new(cfg.route.as_ref().unwrap()),
+            cfg.intervener(),
+        ));
+        d.process(vec![quoted_alert, unquoted_alert]);
+        let mut e = AlertmanagerEngine::new(
+            p,
+            Arc::new(Silences::new(std::time::Duration::from_secs(3600))),
+            d,
+            Arc::new(parking_lot::RwLock::new(cfg)),
+        );
+        e.utf8_strict_mode = Some(true);
+
+        // Routing: Utf8Quoted -> utf8-wh, Utf8Unquoted -> unquoted-wh (NOT default-wh!).
+        let all = e.alerts(AlertQuery::from_query(None)).await.unwrap();
+        let recv_for = |name: &str| -> Vec<String> {
+            all.iter()
+                .find(|a| a.labels.get("alertname").map(String::as_str) == Some(name))
+                .unwrap()
+                .receivers
+                .iter()
+                .map(|r| r.name.clone())
+                .collect()
+        };
+        assert_eq!(recv_for("Utf8Quoted"), vec!["utf8-wh"]);
+        assert_eq!(recv_for("Utf8Unquoted"), vec!["unquoted-wh"]);
+
+        // ?filter="service.name"="payments-🚀"
+        let filtered_quoted = e
+            .alerts(AlertQuery::from_query(Some(
+                r#"filter=%22service.name%22%3D%22payments-%F0%9F%9A%80%22"#,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(filtered_quoted.len(), 1);
+        assert_eq!(
+            filtered_quoted[0].labels.get("alertname").map(String::as_str),
+            Some("Utf8Quoted")
+        );
+
+        // ?filter=service.name="unquoted-🚀"
+        let filtered_unquoted = e
+            .alerts(AlertQuery::from_query(Some(
+                r#"filter=service.name%3D%22unquoted-%F0%9F%9A%80%22"#,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(filtered_unquoted.len(), 1);
+        assert_eq!(
+            filtered_unquoted[0].labels.get("alertname").map(String::as_str),
+            Some("Utf8Unquoted")
+        );
+
+        // Quoted Go string escapes in label names unquote cleanly.
+        let esc = crate::config::parse_matchers(r#""a\"b"="c\nd""#).unwrap();
+        assert_eq!(esc.len(), 1);
+        assert_eq!(esc[0].name, "a\"b");
+        assert_eq!(esc[0].value, "c\nd");
+    }
 }

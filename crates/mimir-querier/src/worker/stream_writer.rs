@@ -5,7 +5,7 @@
 use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use mimir_common::grpc_compression::GrpcCompressionChannel;
@@ -385,11 +385,73 @@ fn frontend_client(
         .max_encoding_message_size(usize::MAX)
 }
 
+/// Go `dskit/middleware/grpc_instrumentation.go` (`UnaryClientInstrumentInterceptor` /
+/// `StreamClientInstrumentInterceptor`, `maskHTTPStatus = true`, `reportGRPCStatus = false`).
+fn grpc_client_status_label<T>(res: &Result<T, tonic::Status>) -> String {
+    match res {
+        Ok(_) => "2xx".to_string(),
+        Err(status) => {
+            if let Some(http_resp) = mimir_proto::grpcutilpb::extract_http_response(status) {
+                if (100..600).contains(&http_resp.code) {
+                    return format!("{}xx", http_resp.code / 100);
+                }
+            }
+            if status.code() == tonic::Code::Cancelled
+                && !status.message().contains("Timeout expired")
+            {
+                "cancel".to_string()
+            } else {
+                "error".to_string()
+            }
+        }
+    }
+}
+
+struct StreamDurationGuard {
+    histogram: Option<prometheus::HistogramVec>,
+    operation: &'static str,
+    start: Instant,
+    observed: bool,
+}
+
+impl StreamDurationGuard {
+    fn new(histogram: Option<prometheus::HistogramVec>, operation: &'static str) -> Self {
+        Self {
+            histogram,
+            operation,
+            start: Instant::now(),
+            observed: false,
+        }
+    }
+
+    fn finish<T>(mut self, res: &Result<T, tonic::Status>) {
+        if let Some(hist) = &self.histogram {
+            let status_code = grpc_client_status_label(res);
+            hist.with_label_values(&[self.operation, &status_code])
+                .observe(self.start.elapsed().as_secs_f64());
+        }
+        self.observed = true;
+    }
+}
+
+impl Drop for StreamDurationGuard {
+    fn drop(&mut self) {
+        if !self.observed {
+            if let Some(hist) = &self.histogram {
+                hist.with_label_values(&[self.operation, "cancel"])
+                    .observe(self.start.elapsed().as_secs_f64());
+            }
+            self.observed = true;
+        }
+    }
+}
+
 pub struct TonicFrontendClient {
     channel: GrpcCompressionChannel,
     cluster_validation_label: String,
     server_addr: String,
     stall_timeout: Duration,
+    request_duration: Option<prometheus::HistogramVec>,
     #[cfg(test)]
     tracing_override: Option<Arc<mimir_common::tracing::TracingRuntime>>,
 }
@@ -401,6 +463,7 @@ impl TonicFrontendClient {
             cluster_validation_label: String::new(),
             server_addr: String::new(),
             stall_timeout: FRONTEND_STREAM_STALL_TIMEOUT,
+            request_duration: None,
             #[cfg(test)]
             tracing_override: None,
         }
@@ -420,6 +483,11 @@ impl TonicFrontendClient {
     /// disables the bound.
     pub fn with_stall_timeout(mut self, stall_timeout: Duration) -> Self {
         self.stall_timeout = stall_timeout;
+        self
+    }
+
+    pub fn with_request_duration(mut self, histogram: Option<prometheus::HistogramVec>) -> Self {
+        self.request_duration = histogram;
         self
     }
 
@@ -504,7 +572,13 @@ impl FrontendClient for TonicFrontendClient {
             #[cfg(test)]
             self.tracing_override.clone(),
         );
+        let start = Instant::now();
         let res = client.query_result(request).await;
+        if let Some(hist) = &self.request_duration {
+            let status_code = grpc_client_status_label(&res);
+            hist.with_label_values(&["/frontendv2pb.FrontendForQuerier/QueryResult", &status_code])
+                .observe(start.elapsed().as_secs_f64());
+        }
         if let Some(span) = span {
             let code = match &res {
                 Ok(_) => 0,
@@ -527,7 +601,13 @@ impl FrontendClient for TonicFrontendClient {
             request,
             "/frontendv2pb.FrontendForQuerier/QueryResult",
         );
+        let start = Instant::now();
         let res = client.query_result(request).await;
+        if let Some(hist) = &self.request_duration {
+            let status_code = grpc_client_status_label(&res);
+            hist.with_label_values(&["/frontendv2pb.FrontendForQuerier/QueryResult", &status_code])
+                .observe(start.elapsed().as_secs_f64());
+        }
         if let Some(span) = span {
             let code = match &res {
                 Ok(_) => 0,
@@ -548,6 +628,7 @@ impl FrontendClient for TonicFrontendClient {
         let request_ctx = ctx.clone();
         let label = self.cluster_validation_label.clone();
         let server_addr = self.server_addr.clone();
+        let request_duration = self.request_duration.clone();
         #[cfg(test)]
         let tracing_override = self.tracing_override.clone();
         // Capture task-local trace before tokio::spawn (task-locals do not cross spawn).
@@ -578,6 +659,10 @@ impl FrontendClient for TonicFrontendClient {
                 #[cfg(test)]
                 tracing_override,
             );
+            let duration_guard = StreamDurationGuard::new(
+                request_duration,
+                "/frontendv2pb.FrontendForQuerier/QueryResultStream",
+            );
             let outcome = tokio::select! {
                 result = client.query_result_stream(request) => result,
                 _ = request_ctx.canceled() => {
@@ -588,6 +673,7 @@ impl FrontendClient for TonicFrontendClient {
                     }
                 }
             };
+            duration_guard.finish(&outcome);
             if let Some(span) = span {
                 let code = match &outcome {
                     Ok(_) => 0,
@@ -1150,6 +1236,111 @@ mod abort_on_drop_tests {
         assert!(
             !unary_md.lock().contains_key("uber-trace-id"),
             "jaeger propagator not selected, must not emit uber-trace-id"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn tonic_frontend_client_observes_request_duration_metric_for_unary_and_stream() {
+        use mimir_proto::frontendv2pb::frontend_for_querier_server::{
+            FrontendForQuerier, FrontendForQuerierServer,
+        };
+        use mimir_proto::frontendv2pb::{QueryResultRequest, QueryResultResponse};
+        use tokio::net::TcpListener;
+        use tokio_stream::wrappers::TcpListenerStream;
+
+        struct OkFrontend;
+
+        #[tonic::async_trait]
+        impl FrontendForQuerier for OkFrontend {
+            async fn query_result(
+                &self,
+                _req: tonic::Request<QueryResultRequest>,
+            ) -> Result<tonic::Response<QueryResultResponse>, tonic::Status> {
+                Ok(tonic::Response::new(QueryResultResponse {}))
+            }
+
+            async fn query_result_stream(
+                &self,
+                req: tonic::Request<tonic::Streaming<QueryResultStreamRequest>>,
+            ) -> Result<tonic::Response<QueryResultResponse>, tonic::Status> {
+                let mut stream = req.into_inner();
+                while let Some(_msg) = stream.message().await? {}
+                Ok(tonic::Response::new(QueryResultResponse {}))
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(FrontendForQuerierServer::new(OkFrontend))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+
+        let reg = prometheus::Registry::new();
+        let buckets = prometheus::exponential_buckets(0.001, 4.0, 6).unwrap();
+        let hist = prometheus::HistogramVec::new(
+            prometheus::HistogramOpts {
+                common_opts: prometheus::Opts::new(
+                    "cortex_querier_query_frontend_request_duration_seconds",
+                    "Time spend doing requests to frontend.",
+                ),
+                buckets,
+            },
+            &["operation", "status_code"],
+        )
+        .unwrap();
+        reg.register(Box::new(hist.clone())).unwrap();
+
+        let pool = super::super::scheduler_processor::RealFrontendPool::new(
+            mimir_proto::grpcclient::Config::default(),
+        )
+        .with_request_duration(Some(hist));
+        let client = pool.get_client_for(&addr.to_string()).await.unwrap();
+
+        let ctx = WorkerContext::background().with_org_id("tenant-a");
+        client
+            .query_result_for_context(
+                &ctx,
+                QueryResultRequest {
+                    query_id: 1,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let stream = client.query_result_stream(&ctx).await.unwrap();
+        stream
+            .send(QueryResultStreamRequest {
+                query_id: 2,
+                data: None,
+            })
+            .await
+            .unwrap();
+        stream.close_and_recv().await.unwrap();
+
+        let mut buf = Vec::new();
+        prometheus::Encoder::encode(&prometheus::TextEncoder::new(), &reg.gather(), &mut buf)
+            .unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(
+            text.contains(
+                r#"cortex_querier_query_frontend_request_duration_seconds_count{operation="/frontendv2pb.FrontendForQuerier/QueryResult",status_code="2xx"} 1"#
+            ),
+            "missing QueryResult observation:
+{text}"
+        );
+        assert!(
+            text.contains(
+                r#"cortex_querier_query_frontend_request_duration_seconds_count{operation="/frontendv2pb.FrontendForQuerier/QueryResultStream",status_code="2xx"} 1"#
+            ),
+            "missing QueryResultStream observation:
+{text}"
         );
 
         srv.abort();

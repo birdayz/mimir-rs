@@ -301,9 +301,10 @@ impl SchedulerProcessor {
             ),
             querier_id: cfg.querier_id.clone(),
             grpc_config: cfg.query_frontend_grpc_client_config.config.clone(),
-            frontend_pool: Arc::new(RealFrontendPool::new(
-                cfg.query_frontend_grpc_client_config.config.clone(),
-            )),
+            frontend_pool: Arc::new(
+                RealFrontendPool::new(cfg.query_frontend_grpc_client_config.config.clone())
+                    .with_request_duration(histogram.clone()),
+            ),
             scheduler_client_factory: Arc::new(|conn| Arc::new(TonicSchedulerClient::new(conn))),
             frontend_client_request_duration: histogram,
             invalid_cluster_validation,
@@ -1082,6 +1083,7 @@ async fn run_protobuf_request(
 pub(crate) struct RealFrontendPool {
     clients: Mutex<HashMap<String, Arc<TonicFrontendClient>>>,
     grpc_config: mimir_proto::grpcclient::Config,
+    request_duration: Option<prometheus::HistogramVec>,
     #[cfg(test)]
     tracing_override: Option<Arc<mimir_common::tracing::TracingRuntime>>,
 }
@@ -1091,6 +1093,7 @@ impl Default for RealFrontendPool {
         Self {
             clients: Mutex::new(HashMap::new()),
             grpc_config: mimir_proto::grpcclient::Config::default(),
+            request_duration: None,
             #[cfg(test)]
             tracing_override: None,
         }
@@ -1102,9 +1105,18 @@ impl RealFrontendPool {
         Self {
             clients: Mutex::new(HashMap::new()),
             grpc_config,
+            request_duration: None,
             #[cfg(test)]
             tracing_override: None,
         }
+    }
+
+    pub(crate) fn with_request_duration(
+        mut self,
+        request_duration: Option<prometheus::HistogramVec>,
+    ) -> Self {
+        self.request_duration = request_duration;
+        self
     }
 
     #[cfg(test)]
@@ -1131,7 +1143,8 @@ impl RealFrontendPool {
         #[allow(unused_mut)]
         let mut client = TonicFrontendClient::new(channel)
             .with_cluster_validation_label(&self.grpc_config.cluster_validation_label)
-            .with_server_addr(address);
+            .with_server_addr(address)
+            .with_request_duration(self.request_duration.clone());
         #[cfg(test)]
         if let Some(rt) = &self.tracing_override {
             client = client.with_tracing_override(Arc::clone(rt));

@@ -2235,8 +2235,10 @@ fn create_attributes_from_map(
             builder.insert(final_key, value.clone());
         }
     }
-    for (name, value) in &resource.promoted {
-        builder.entry(name.clone()).or_insert_with(|| value.clone());
+    if !opts.promote_resource_attributes.is_empty() {
+        for (name, value) in &resource.promoted {
+            builder.entry(name.clone()).or_insert_with(|| value.clone());
+        }
     }
     if !resource.job.is_empty() {
         builder.insert("job".to_string(), resource.job.clone());
@@ -3922,6 +3924,7 @@ pub struct InfluxHandlerConfig {
     pub max_recv_msg_size: usize,
     pub retry: RetryConfig,
     pub tenant_id: String,
+    pub push_metrics: Option<crate::push::PushMetrics>,
 }
 
 impl Default for InfluxHandlerConfig {
@@ -3930,6 +3933,7 @@ impl Default for InfluxHandlerConfig {
             max_recv_msg_size: 1 << 20,
             retry: RetryConfig::default(),
             tenant_id: "fake".to_string(),
+            push_metrics: None,
         }
     }
 }
@@ -4008,6 +4012,9 @@ where
                 .body(Vec::new())
                 .unwrap_or_else(|_| Response::new(Vec::new()));
         }
+        if let Some(metrics) = &config.push_metrics {
+            metrics.inc_influx_request(&tenant);
+        }
         let query = request.uri().query().unwrap_or("");
         let precision = crate::influxpush::query_parameter(query, "precision").unwrap_or_default();
         let encoding = request
@@ -4023,18 +4030,16 @@ where
         );
         // Go wraps every parse error, including the read limit, in
         // httpgrpc.Error(400), so the 413 branch in InfluxHandler never fires.
+        // Go's supplier returns before Push runs, so per-request sample/exemplar
+        // histograms are NOT observed on parse errors.
         if parsed.is_err() {
-            let mut req = OtlpPushRequest {
-                source: cortexpb::write_request::SourceEnum::Api,
-                content_length: request.body().len() as i64,
-                uncompressed_body_size: 0,
-                ..OtlpPushRequest::default()
-            };
-            let _ = push(&mut req);
             return Response::builder()
                 .status(400)
                 .body(Vec::new())
                 .unwrap_or_else(|_| Response::new(Vec::new()));
+        }
+        if let Some(metrics) = &config.push_metrics {
+            metrics.observe_influx_uncompressed_body_size(&tenant, bytes_read as f64);
         }
         let decoded_len = bytes_read;
 

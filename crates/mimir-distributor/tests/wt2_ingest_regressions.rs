@@ -560,15 +560,9 @@ fn influx_line_protocol_sets_write_request_source_to_api_on_valid_and_malformed_
             .unwrap(),
     );
     assert_eq!(bad_resp.status(), 400);
-    let bad_wr = captured
-        .lock()
-        .unwrap()
-        .take()
-        .expect("captured malformed influx callback");
-    assert_eq!(
-        bad_wr.source,
-        cortexpb::write_request::SourceEnum::Api as i32,
-        "malformed Influx push callback must also set WriteRequest.source = API (0)"
+    assert!(
+        captured.lock().unwrap().is_none(),
+        "malformed Influx line must return 400 without invoking push()"
     );
 }
 
@@ -1128,5 +1122,241 @@ fn query_error_status_formats_with_go_rpc_error_prefix_including_http_over_grpc_
     assert_eq!(
         err_429.to_string(),
         "rpc error: code = Code(429) desc = ingestion rate limit exceeded"
+    );
+}
+
+#[test]
+fn otlp_target_info_omits_promoted_identifying_resource_attributes() {
+    let payload = serde_json::json!({
+        "resourceMetrics": [{
+            "resource": {
+                "attributes": [
+                    {"key": "service.name", "value": {"stringValue": "my-svc"}},
+                    {"key": "service.namespace", "value": {"stringValue": "my-ns"}},
+                    {"key": "service.instance.id", "value": {"stringValue": "inst-1"}},
+                    {"key": "env", "value": {"stringValue": "prod"}}
+                ]
+            },
+            "scopeMetrics": [{
+                "metrics": [{
+                    "name": "id.promo.check",
+                    "gauge": {
+                        "dataPoints": [{
+                            "timeUnixNano": FIXED_NOW_NS.to_string(),
+                            "asDouble": 42.0
+                        }]
+                    }
+                }]
+            }]
+        }]
+    });
+    let body = serde_json::to_vec(&payload).unwrap();
+    let captured: Arc<Mutex<Vec<cortexpb::TimeSeries>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap = Arc::clone(&captured);
+    let handler = otlp_handler(
+        OtlpHandlerConfig {
+            tenant_id: "tenant-utf8-promo-id".to_string(),
+            limits: OtlpLimits {
+                promote_resource_attributes: vec![
+                    "service.name".to_string(),
+                    "service.namespace".to_string(),
+                    "service.instance.id".to_string(),
+                    "env".to_string(),
+                ],
+                translation_strategy: TranslationStrategy::NoUTF8EscapingWithSuffixes,
+                name_validation_scheme: NameValidationScheme::Utf8,
+                ..OtlpLimits::default()
+            },
+            ..OtlpHandlerConfig::default()
+        },
+        move |req: &mut OtlpPushRequest| {
+            cap.lock()
+                .unwrap()
+                .extend(req.timeseries.iter().map(|ts| ts.ts().to_proto()));
+            Ok(())
+        },
+    );
+    let req = http::Request::builder()
+        .method("POST")
+        .uri("/otlp/v1/metrics")
+        .header("content-type", "application/json")
+        .header("x-scope-orgid", "tenant-utf8-promo-id")
+        .body(body)
+        .unwrap();
+    let resp = handler(req);
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let series = captured.lock().unwrap();
+    let labels_of = |name: &str| -> Vec<(String, String)> {
+        series
+            .iter()
+            .find(|ts| {
+                ts.labels
+                    .iter()
+                    .any(|l| l.name.as_ref() == b"__name__" && l.value.as_ref() == name.as_bytes())
+            })
+            .unwrap_or_else(|| panic!("missing series {name}"))
+            .labels
+            .iter()
+            .map(|l| {
+                (
+                    String::from_utf8_lossy(&l.name).into_owned(),
+                    String::from_utf8_lossy(&l.value).into_owned(),
+                )
+            })
+            .collect()
+    };
+
+    let metric_labels = labels_of("id.promo.check");
+    assert!(metric_labels.contains(&("service.name".to_string(), "my-svc".to_string())));
+    assert!(metric_labels.contains(&("service.namespace".to_string(), "my-ns".to_string())));
+    assert!(metric_labels.contains(&("service.instance.id".to_string(), "inst-1".to_string())));
+    assert!(metric_labels.contains(&("env".to_string(), "prod".to_string())));
+
+    let target_labels = labels_of("target_info");
+    assert_eq!(
+        target_labels,
+        vec![
+            ("__name__".to_string(), "target_info".to_string()),
+            ("env".to_string(), "prod".to_string()),
+            ("instance".to_string(), "inst-1".to_string()),
+            ("job".to_string(), "my-ns/my-svc".to_string()),
+        ],
+        "target_info must omit promoted identifying resource attributes service.*"
+    );
+}
+
+#[test]
+fn influx_handler_wires_metrics_and_skips_push_on_parse_error() {
+    let reg = Registry::new();
+    let push_metrics = mimir_distributor::push::PushMetrics::new(Some(&reg));
+    let push_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let push_calls_cb = Arc::clone(&push_calls);
+    let handler = influx_handler(
+        InfluxHandlerConfig {
+            tenant_id: "tenant-influx".to_string(),
+            push_metrics: Some(push_metrics),
+            ..InfluxHandlerConfig::default()
+        },
+        move |_req: &mut OtlpPushRequest| {
+            push_calls_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        },
+    );
+
+    let good_line = b"cpu,host=a val=1 1700000000000000000
+".to_vec();
+    let good_len = good_line.len();
+    for _ in 0..2 {
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/push/influx/write")
+            .header("x-scope-orgid", "tenant-influx")
+            .body(good_line.clone())
+            .unwrap();
+        assert_eq!(handler(req).status(), StatusCode::NO_CONTENT);
+    }
+    let bad_req = http::Request::builder()
+        .method("POST")
+        .uri("/api/v1/push/influx/write")
+        .header("x-scope-orgid", "tenant-influx")
+        .body(b"not valid influx line ====".to_vec())
+        .unwrap();
+    assert_eq!(handler(bad_req).status(), StatusCode::BAD_REQUEST);
+
+    assert_eq!(
+        push_calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "parse error must NOT invoke push()"
+    );
+    assert_eq!(
+        counter_value(
+            &reg,
+            "cortex_distributor_influx_requests_total",
+            &[("user", "tenant-influx")],
+        ),
+        Some(3.0)
+    );
+    let text = render_metrics(&reg);
+    assert!(
+        text.contains(
+            r#"cortex_distributor_influx_uncompressed_request_body_size_bytes_count{user="tenant-influx"} 2"#
+        ),
+        "expected uncompressed body size count=2:
+{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            r#"cortex_distributor_influx_uncompressed_request_body_size_bytes_sum{{user="tenant-influx"}} {}"#,
+            good_len * 2
+        )),
+        "expected uncompressed body size sum={}:
+{text}",
+        good_len * 2
+    );
+}
+
+#[tokio::test]
+async fn samples_per_request_histogram_excludes_native_histograms() {
+    let mut limits = prepare_default_limits();
+    limits.native_histograms_ingestion_enabled = true;
+    let prep = prepare(PrepConfig {
+        num_distributors: 1,
+        num_ingesters: 1,
+        happy_ingesters: 1,
+        limits,
+        ..PrepConfig::default()
+    });
+    let dist = &prep[0].distributor;
+    let reg = &prep[0].registry;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let req = cortexpb::WriteRequest {
+        timeseries: vec![
+            cortexpb::TimeSeries {
+                labels: vec![cortexpb::LabelPair::from_static("__name__", "float_metric")],
+                samples: vec![
+                    cortexpb::Sample { value: 1.0, timestamp_ms: now_ms },
+                    cortexpb::Sample { value: 2.0, timestamp_ms: now_ms + 1000 },
+                ],
+                ..Default::default()
+            },
+            cortexpb::TimeSeries {
+                labels: vec![cortexpb::LabelPair::from_static("__name__", "nh_metric")],
+                histograms: vec![cortexpb::Histogram {
+                    count: Some(cortexpb::histogram::Count::CountInt(5)),
+                    sum: 10.0,
+                    schema: 0,
+                    zero_threshold: 0.001,
+                    zero_count: Some(cortexpb::histogram::ZeroCount::ZeroCountInt(1)),
+                    positive_spans: vec![cortexpb::BucketSpan { offset: 0, length: 1 }],
+                    positive_deltas: vec![4],
+                    timestamp: now_ms,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    dist.push_request("tenant-nh-sum", req).await.unwrap();
+
+    assert_eq!(
+        counter_value(reg, "cortex_distributor_samples_in_total", &[("user", "tenant-nh-sum")]),
+        Some(3.0),
+        "samples_in_total includes float + native histogram samples"
+    );
+    let text = render_metrics(reg);
+    assert!(
+        text.contains(r#"cortex_distributor_samples_per_request_count{user="tenant-nh-sum"} 1"#),
+        "expected samples_per_request_count=1:
+{text}"
+    );
+    assert!(
+        text.contains(r#"cortex_distributor_samples_per_request_sum{user="tenant-nh-sum"} 2"#),
+        "samples_per_request_sum must exclude native histograms (expected 2, not 3):
+{text}"
     );
 }

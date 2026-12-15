@@ -1070,7 +1070,7 @@ impl Ingester {
         if level == READ_CONSISTENCY_EVENTUAL {
             if let Some(delay_str) = md
                 .get(CONSISTENCY_MAX_DELAY_MD_KEY)
-                .and_then(|v| v.to_str().ok())
+                .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
             {
                 if let Ok(d_ns) = parse_go_duration(delay_str) {
                     if d_ns > 0 {
@@ -7370,5 +7370,21 @@ mod tests {
             .expect("close_and_wait returns once the select is dropped")
             .unwrap();
         db.close().unwrap();
+    }
+
+    #[test]
+    fn non_ascii_10us_consistency_max_delay_header_is_parsed() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::HeaderName::from_static(CONSISTENCY_MAX_DELAY_MD_KEY),
+            axum::http::HeaderValue::from_bytes("10µs".as_bytes()).unwrap(),
+        );
+        let md = tonic::metadata::MetadataMap::from_headers(headers);
+        let raw_val = md.get(CONSISTENCY_MAX_DELAY_MD_KEY).unwrap();
+        assert!(raw_val.to_str().is_err(), "tonic to_str rejects non-ASCII µ");
+        let parsed = std::str::from_utf8(raw_val.as_bytes())
+            .ok()
+            .and_then(|s| parse_go_duration(s).ok());
+        assert_eq!(parsed, Some(10_000));
     }
 }

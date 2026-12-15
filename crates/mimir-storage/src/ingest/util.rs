@@ -693,6 +693,22 @@ pub struct KafkaClientExtendedMetrics {
 
 impl KafkaClientExtendedMetrics {
     pub fn new(prefix: &str, registry: Option<&prometheus::Registry>, component: Option<&str>) -> Self {
+        Self::new_inner(prefix, registry, component, true)
+    }
+
+    /// Registers extended latency histograms and produce counters on `registry` while leaving
+    /// broker-level `connects_total`/`read_bytes_total`/`write_bytes_total` and `buffered_*`
+    /// gauges to `KpromMetrics` (which carry the `node_id` label, matching Go `writer_client.go`).
+    pub fn new_for_writer(prefix: &str, registry: Option<&prometheus::Registry>) -> Self {
+        Self::new_inner(prefix, registry, None, false)
+    }
+
+    fn new_inner(
+        prefix: &str,
+        registry: Option<&prometheus::Registry>,
+        component: Option<&str>,
+        register_kprom_owned: bool,
+    ) -> Self {
         let mut const_labels = HashMap::new();
         if let Some(c) = component {
             const_labels.insert("component".to_string(), c.to_string());
@@ -708,21 +724,25 @@ impl KafkaClientExtendedMetrics {
             }
             h
         };
-        let reg_cnt = |name: &str, help: &str| {
+        let reg_cnt = |name: &str, help: &str, should_reg: bool| {
             let mut opts = prometheus::Opts::new(format!("{prefix}{name}"), help);
             opts.const_labels = const_labels.clone();
             let c = prometheus::Counter::with_opts(opts).expect("valid metric");
-            if let Some(r) = registry {
-                let _ = r.register(Box::new(c.clone()));
+            if should_reg {
+                if let Some(r) = registry {
+                    let _ = r.register(Box::new(c.clone()));
+                }
             }
             c
         };
-        let reg_gauge = |name: &str, help: &str| {
+        let reg_gauge = |name: &str, help: &str, should_reg: bool| {
             let mut opts = prometheus::Opts::new(format!("{prefix}{name}"), help);
             opts.const_labels = const_labels.clone();
             let g = prometheus::Gauge::with_opts(opts).expect("valid metric");
-            if let Some(r) = registry {
-                let _ = r.register(Box::new(g.clone()));
+            if should_reg {
+                if let Some(r) = registry {
+                    let _ = r.register(Box::new(g.clone()));
+                }
             }
             g
         };
@@ -752,40 +772,60 @@ impl KafkaClientExtendedMetrics {
                 "kafka_request_throttled_seconds",
                 "How long Kafka requests have been throttled by the Kafka client.",
             ),
-            connects_total: reg_cnt("connects_total", "Total number of Kafka broker connects."),
-            read_bytes_total: reg_cnt("read_bytes_total", "Total bytes read from Kafka."),
-            write_bytes_total: reg_cnt("write_bytes_total", "Total bytes written to Kafka."),
+            connects_total: reg_cnt(
+                "connects_total",
+                "Total number of Kafka broker connects.",
+                register_kprom_owned,
+            ),
+            read_bytes_total: reg_cnt(
+                "read_bytes_total",
+                "Total bytes read from Kafka.",
+                register_kprom_owned,
+            ),
+            write_bytes_total: reg_cnt(
+                "write_bytes_total",
+                "Total bytes written to Kafka.",
+                register_kprom_owned,
+            ),
             produce_records_total: reg_cnt(
                 "produce_records_total",
                 "Total number of produced Kafka records.",
+                true,
             ),
             produce_batches_total: reg_cnt(
                 "produce_batches_total",
                 "Total number of produced Kafka record batches.",
+                true,
             ),
             produce_bytes_total: reg_cnt(
                 "produce_bytes_total",
                 "Total uncompressed bytes of produced records.",
+                true,
             ),
             produce_compressed_bytes_total: reg_cnt(
                 "produce_compressed_bytes_total",
                 "Total compressed bytes of produced batches.",
+                true,
             ),
             buffered_produce_records_total: reg_gauge(
                 "buffered_produce_records_total",
                 "Total number of records buffered within the client ready to be produced.",
+                register_kprom_owned,
             ),
             buffered_produce_bytes: reg_gauge(
                 "buffered_produce_bytes",
                 "Total bytes buffered within the client ready to be produced.",
+                register_kprom_owned,
             ),
             buffered_fetch_records_total: reg_gauge(
                 "buffered_fetch_records_total",
                 "Total number of records buffered within the client ready to be consumed.",
+                register_kprom_owned,
             ),
             buffered_fetch_bytes: reg_gauge(
                 "buffered_fetch_bytes",
                 "Total bytes buffered within the client ready to be consumed.",
+                register_kprom_owned,
             ),
         }
     }
@@ -893,6 +933,14 @@ impl IngestKafkaClient {
         cfg: &KafkaConfig,
         metrics: Option<KafkaClientExtendedMetrics>,
     ) -> Result<Self, KafkaClientError> {
+        Self::from_config_for_producer_with_kprom(cfg, metrics, None)
+    }
+
+    pub fn from_config_for_producer_with_kprom(
+        cfg: &KafkaConfig,
+        metrics: Option<KafkaClientExtendedMetrics>,
+        kprom: Option<Arc<super::kprom::KpromMetrics>>,
+    ) -> Result<Self, KafkaClientError> {
         let raw_overhead =
             Duration::from_nanos(cfg.write_timeout_overhead.as_nanos().max(0) as u64);
         let overhead = if raw_overhead.is_zero() {
@@ -903,6 +951,9 @@ impl IngestKafkaClient {
         let inner = super::kafka_client::KafkaClient::from_config(cfg)?
             .with_request_timeout(overhead)
             .with_extended_metrics(metrics);
+        if let Some(k) = kprom {
+            inner.set_kprom(k);
+        }
         Ok(Self { inner })
     }
 

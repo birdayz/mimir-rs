@@ -282,6 +282,9 @@ impl DoBatchRing for dyn PushRing {
 #[derive(Clone, Debug)]
 pub struct SharedPushRequest {
     pub request: Arc<WriteRequest>,
+    /// Optional unmodified RW1 raw wire bytes per `request.timeseries` index
+    /// (mirrors Go `PreallocTimeseries.marshalledData`).
+    pub raw_timeseries: Option<Arc<[Option<bytes::Bytes>]>>,
     pub indexes: Arc<[usize]>,
     pub initial_metadata_index: usize,
     /// Serialized size of the per-replica WriteRequest (Go `req.Size()`).
@@ -293,11 +296,52 @@ impl SharedPushRequest {
         self.request
             .for_indexes(&self.indexes, self.initial_metadata_index)
     }
+
+    /// Returns true if any series in `self.indexes` carries cached unmodified RW1 wire bytes.
+    pub fn has_raw_timeseries(&self) -> bool {
+        let Some(raw) = &self.raw_timeseries else {
+            return false;
+        };
+        self.indexes
+            .iter()
+            .any(|&i| i < self.initial_metadata_index && raw.get(i).and_then(Option::as_ref).is_some())
+    }
+
+    /// Materializes a `PreallocWriteRequestMessage` preserving unmodified RW1 raw wire bytes.
+    pub fn materialize_prealloc(&self) -> mimir_proto::cortexpb::PreallocWriteRequestMessage {
+        use mimir_proto::cortexpb::{PreallocSeriesWire, PreallocWriteRequestMessage};
+        let mut timeseries = Vec::new();
+        let mut metadata = Vec::new();
+        for &i in self.indexes.iter() {
+            if i >= self.initial_metadata_index {
+                if let Some(m) = self.request.metadata.get(i - self.initial_metadata_index) {
+                    metadata.push(m.clone());
+                }
+            } else if let Some(raw) = self
+                .raw_timeseries
+                .as_ref()
+                .and_then(|r| r.get(i))
+                .and_then(Option::as_ref)
+            {
+                timeseries.push(PreallocSeriesWire::Raw(raw.clone()));
+            } else if let Some(ts) = self.request.timeseries.get(i) {
+                timeseries.push(PreallocSeriesWire::Owned(ts.clone()));
+            }
+        }
+        PreallocWriteRequestMessage {
+            timeseries,
+            source: self.request.source,
+            metadata,
+            skip_label_validation: self.request.skip_label_validation,
+            skip_label_count_validation: false,
+        }
+    }
 }
 
 /// Exact serialized size of `request.for_indexes(indexes, initial_metadata_index)`.
 fn write_request_slice_size(
     request: &WriteRequest,
+    raw_timeseries: Option<&[Option<bytes::Bytes>]>,
     indexes: &[usize],
     initial_metadata_index: usize,
 ) -> usize {
@@ -317,9 +361,13 @@ fn write_request_slice_size(
         let len = if let Some(metadata) = field {
             metadata.encoded_len()
         } else if i < initial_metadata_index {
-            match request.timeseries.get(i) {
-                Some(ts) => ts.encoded_len(),
-                None => continue,
+            if let Some(raw) = raw_timeseries.and_then(|r| r.get(i)).and_then(Option::as_ref) {
+                raw.len()
+            } else {
+                match request.timeseries.get(i) {
+                    Some(ts) => ts.encoded_len(),
+                    None => continue,
+                }
             }
         } else {
             continue;
@@ -814,6 +862,9 @@ pub struct RequestState {
     pub artificial_delay: Option<Duration>,
     /// Uncompressed original request body size (wire bytes before protocol conversion).
     pub uncompressed_body_size: usize,
+    /// Optional cached raw RW1 `TimeSeries` wire bytes aligned with `req.timeseries`
+    /// (mirrors Go `PreallocTimeseries.marshalledData`).
+    pub raw_timeseries: Vec<Option<bytes::Bytes>>,
 }
 
 struct InflightRequestGuard<'a> {
@@ -2254,11 +2305,13 @@ impl Distributor {
     ) -> Result<WriteResponse, ErrorWithStatus> {
         let now_ms = self.now_ms();
         let tenant_limits = self.limits.for_tenant(user_id);
-        let incoming_samples: usize = req
-            .timeseries
-            .iter()
-            .map(|ts| ts.samples.len() + ts.histograms.len())
-            .sum();
+        let incoming_float_samples: usize = req.timeseries.iter().map(|ts| ts.samples.len()).sum();
+        let incoming_samples: usize = incoming_float_samples
+            + req
+                .timeseries
+                .iter()
+                .map(|ts| ts.histograms.len())
+                .sum::<usize>();
         let incoming_exemplars: usize = req.timeseries.iter().map(|ts| ts.exemplars.len()).sum();
         let incoming_metadata = req.metadata.len();
         let protocol_version = if state.unmarshal_from_rw2 {
@@ -2289,7 +2342,7 @@ impl Distributor {
         if let Some(histogram) = &self.metrics.incoming_samples_per_request {
             histogram
                 .with_label_values(&[user_id])
-                .observe(incoming_samples as f64);
+                .observe(incoming_float_samples as f64);
         }
         if let Some(histogram) = &self.metrics.incoming_exemplars_per_request {
             histogram
@@ -2306,8 +2359,10 @@ impl Distributor {
             }
         };
         let mut deferred_ha_error: Option<BoxDynError> = None;
+        let mut raw_timeseries = std::mem::take(&mut state.raw_timeseries);
         if let Some(dedupe) = &self.ha_dedupe {
             if !req.timeseries.is_empty() && dedupe.accept_ha_samples(user_id) {
+                raw_timeseries.clear();
                 if dedupe.per_sample_dedupe(user_id) {
                     let (has_accepted, err) = dedupe
                         .dedupe_per_sample_split(user_id, &mut req, now_ms, &group)
@@ -2340,6 +2395,7 @@ impl Distributor {
             .push_validated(
                 user_id,
                 req,
+                raw_timeseries,
                 now_ms,
                 &tenant_limits,
                 &group,
@@ -2353,20 +2409,31 @@ impl Distributor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn push_validated(
         &self,
         user_id: &str,
         mut req: WriteRequest,
+        mut raw_timeseries: Vec<Option<bytes::Bytes>>,
         now_ms: i64,
         tenant_limits: &mimir_config::LimitsConfig,
         group: &str,
         uncompressed_body_size: usize,
     ) -> Result<WriteResponse, ErrorWithStatus> {
-        self.apply_push_middlewares(user_id, tenant_limits, &mut req);
-        let outcome = self.validate_request_with_limits(
+        if raw_timeseries.len() != req.timeseries.len() {
+            raw_timeseries.clear();
+        }
+        self.apply_push_middlewares_with_raw(
             user_id,
             tenant_limits,
             &mut req,
+            &mut raw_timeseries,
+        );
+        let outcome = self.validate_request_with_limits_and_raw(
+            user_id,
+            tenant_limits,
+            &mut req,
+            &mut raw_timeseries,
             now_ms,
             group,
         )?;
@@ -2428,6 +2495,9 @@ impl Distributor {
         self.ingestion_rate.add(total as i64);
 
         let (req, max_series_error) = self.apply_max_series_limit(user_id, req).await?;
+        if raw_timeseries.len() != req.timeseries.len() {
+            raw_timeseries.clear();
+        }
         if let Some(err) = &max_series_error {
             if req.timeseries.is_empty() {
                 return Err(self.handle_push_error(err));
@@ -2441,6 +2511,10 @@ impl Distributor {
         self.update_received_metrics(user_id, &req, uncompressed_body_size);
         let (keys, initial_metadata_index) = Self::get_series_and_metadata_tokens(user_id, &req);
         let req = Arc::new(req);
+        let raw_timeseries: Option<Arc<[Option<bytes::Bytes>]>> =
+            (raw_timeseries.len() == req.timeseries.len()
+                && raw_timeseries.iter().any(Option::is_some))
+            .then(|| Arc::from(raw_timeseries));
         let remote_deadline = LazyDeadline::new(self.cfg.remote_timeout);
         let partitions_deadline = if self.cfg.ingest_storage_send_to_ingesters
             && !self.cfg.ingest_storage_max_wait_time.is_zero()
@@ -2458,6 +2532,7 @@ impl Distributor {
                 user_id,
                 subring,
                 Arc::clone(&req),
+                raw_timeseries,
                 &keys,
                 initial_metadata_index,
                 remote_deadline,
@@ -2473,6 +2548,7 @@ impl Distributor {
                 user_id,
                 subring,
                 Arc::clone(&req),
+                raw_timeseries,
                 &keys,
                 initial_metadata_index,
                 remote_deadline,
@@ -2570,22 +2646,24 @@ impl Distributor {
         Some(jittered)
     }
 
-    fn apply_push_middlewares(
+    fn apply_push_middlewares_with_raw(
         &self,
         user_id: &str,
         tenant_limits: &mimir_config::LimitsConfig,
         req: &mut WriteRequest,
+        raw_timeseries: &mut Vec<Option<bytes::Bytes>>,
     ) {
-        crate::distributor_middleware::relabel_write_request_in_place(
+        crate::distributor_middleware::relabel_write_request_in_place_with_raw(
             req,
+            raw_timeseries,
             user_id,
             &tenant_limits.drop_labels,
             &tenant_limits.metric_relabel_configs,
             self.limits.name_validation_scheme(user_id) == mimir_config::NameValidationScheme::Utf8,
         );
-        crate::distributor_middleware::sort_and_filter_write_request(req);
+        crate::distributor_middleware::sort_and_filter_write_request_with_raw(req, raw_timeseries);
         if req.timeseries.len() > 1 && tenant_limits.merge_duplicate_timeseries {
-            crate::distributor_middleware::merge_write_request(req);
+            crate::distributor_middleware::merge_write_request_with_raw(req, raw_timeseries);
         }
     }
 
@@ -2865,11 +2943,13 @@ impl Distributor {
         Err(self.handle_push_error(wrapped.as_ref()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_write_request_to_ingesters(
         &self,
         user_id: &str,
         ring: Arc<dyn PushRing>,
         req: Arc<WriteRequest>,
+        raw_timeseries: Option<Arc<[Option<bytes::Bytes>]>>,
         keys: &[u32],
         initial_metadata_index: usize,
         remote_deadline: LazyDeadline,
@@ -2890,6 +2970,7 @@ impl Distributor {
             move |instance, indexes| {
                 let req = SharedPushRequest {
                     request: Arc::clone(&req),
+                    raw_timeseries: raw_timeseries.clone(),
                     indexes: Arc::from(indexes),
                     initial_metadata_index,
                     serialized_size: 0,
@@ -2900,6 +2981,7 @@ impl Distributor {
                 let user_id = user_id.clone();
                 let serialized_size = write_request_slice_size(
                     req.request.as_ref(),
+                    req.raw_timeseries.as_deref(),
                     &req.indexes,
                     req.initial_metadata_index,
                 );
@@ -2983,6 +3065,25 @@ impl Distributor {
         now_ms: i64,
         group: &str,
     ) -> Result<ValidationOutcome, ErrorWithStatus> {
+        self.validate_request_with_limits_and_raw(
+            user_id,
+            tenant_limits,
+            req,
+            &mut Vec::new(),
+            now_ms,
+            group,
+        )
+    }
+
+    fn validate_request_with_limits_and_raw(
+        &self,
+        user_id: &str,
+        tenant_limits: &mimir_config::LimitsConfig,
+        req: &mut WriteRequest,
+        raw_timeseries: &mut Vec<Option<bytes::Bytes>>,
+        now_ms: i64,
+        group: &str,
+    ) -> Result<ValidationOutcome, ErrorWithStatus> {
         let cfg = crate::validate::new_validation_config_from_limits(
             tenant_limits,
             self.limits.name_validation_scheme(user_id),
@@ -2991,6 +3092,7 @@ impl Distributor {
             user_id,
             tenant_limits,
             req,
+            raw_timeseries,
             now_ms,
             cfg,
             group,
@@ -3005,12 +3107,14 @@ impl Distributor {
         user_id: &str,
         tenant_limits: &mimir_config::LimitsConfig,
         req: &mut WriteRequest,
+        raw_timeseries: &mut Vec<Option<bytes::Bytes>>,
         now_ms: i64,
         cfg: ValidationConfig,
         group: &str,
         skip_label_validation: bool,
         skip_label_count_validation: bool,
     ) -> Result<ValidationOutcome, ErrorWithStatus> {
+        let track_raw = raw_timeseries.len() == req.timeseries.len();
         let mut earliest = i64::MAX;
         let mut latest = 0i64;
         for ts in &req.timeseries {
@@ -3082,8 +3186,10 @@ impl Distributor {
                 remove_series.push(idx);
                 first_err = series_res.first_err.take();
             } else {
-                Self::validate_samples(&mut series_res, now_ms, ts, &cfg, sample_delay.as_ref());
-                Self::validate_histograms(&mut series_res, now_ms, ts, &cfg, sample_delay.as_ref());
+                let samples_changed =
+                    Self::validate_samples(&mut series_res, now_ms, ts, &cfg, sample_delay.as_ref());
+                let histograms_changed =
+                    Self::validate_histograms(&mut series_res, now_ms, ts, &cfg, sample_delay.as_ref());
                 if series_res.rejected_samples > 0
                     && ts.samples.is_empty()
                     && ts.histograms.is_empty()
@@ -3091,7 +3197,7 @@ impl Distributor {
                     remove_series.push(idx);
                     first_err = series_res.first_err.take();
                 } else {
-                    self.validate_exemplars(
+                    let exemplars_changed = self.validate_exemplars(
                         user_id,
                         max_global_exemplars,
                         max_exemplars_per_series,
@@ -3099,6 +3205,9 @@ impl Distributor {
                         min_exemplar_ts,
                         max_exemplar_ts,
                     );
+                    if track_raw && (samples_changed || histograms_changed || exemplars_changed) {
+                        raw_timeseries[idx] = None;
+                    }
                     first_err = series_res.first_err.take();
                     outcome.validated_samples += ts.samples.len() + ts.histograms.len();
                     outcome.validated_exemplars += ts.exemplars.len();
@@ -3124,12 +3233,21 @@ impl Distributor {
             }
         }
         if !native_histograms_enabled {
-            for ts in &mut req.timeseries {
-                ts.histograms.clear();
+            for (idx, ts) in req.timeseries.iter_mut().enumerate() {
+                if !ts.histograms.is_empty() {
+                    ts.histograms.clear();
+                    if track_raw {
+                        raw_timeseries[idx] = None;
+                    }
+                }
             }
         }
         if !remove_series.is_empty() {
             req.timeseries = remove_indices(std::mem::take(&mut req.timeseries), &remove_series);
+            if track_raw {
+                *raw_timeseries =
+                    remove_indices(std::mem::take(raw_timeseries), &remove_series);
+            }
         }
 
         let mut metadata_remove = Vec::new();
@@ -3168,10 +3286,11 @@ impl Distributor {
         ts: &mut TimeSeries,
         cfg: &ValidationConfig,
         observer: Option<&prometheus::Histogram>,
-    ) {
+    ) -> bool {
         if ts.samples.is_empty() {
-            return;
+            return false;
         }
+        let original_len = ts.samples.len();
         let ascending = ts.samples.len() <= 1
             || ts
                 .samples
@@ -3196,6 +3315,7 @@ impl Distributor {
             write_idx += 1;
         }
         ts.samples.truncate(write_idx);
+        write_idx != original_len
     }
 
     fn validate_histograms(
@@ -3204,9 +3324,9 @@ impl Distributor {
         ts: &mut TimeSeries,
         cfg: &ValidationConfig,
         observer: Option<&prometheus::Histogram>,
-    ) {
+    ) -> bool {
         if ts.histograms.is_empty() {
-            return;
+            return false;
         }
         let ascending = ts.histograms.len() <= 1
             || ts
@@ -3243,8 +3363,12 @@ impl Distributor {
         if updated {
             ts.histograms.truncate(write_idx);
         }
+        updated
     }
 
+    /// Returns true if `ts` was invalidated for raw prealloc passthrough
+    /// (matching Go `distributor.go:1149-1180` where `max_global == 0` unconditionally
+    /// calls `ts.ClearExemplars()` -> `clearUnmarshalData()`).
     fn validate_exemplars(
         &self,
         user_id: &str,
@@ -3253,14 +3377,15 @@ impl Distributor {
         ts: &mut TimeSeries,
         min_ts: i64,
         max_ts: i64,
-    ) {
-        if ts.exemplars.is_empty() {
-            return;
-        }
+    ) -> bool {
         if max_global == 0 {
             ts.exemplars.clear();
-            return;
+            return true;
         }
+        if ts.exemplars.is_empty() {
+            return false;
+        }
+        let mut changed = false;
         if allowed > 0 && ts.exemplars.len() as i64 > allowed {
             if let Some(metrics) = &self.metrics.exemplar_validation {
                 metrics
@@ -3269,9 +3394,10 @@ impl Distributor {
                     .inc_by((ts.exemplars.len() as i64 - allowed) as f64);
             }
             ts.exemplars.truncate(allowed as usize);
+            changed = true;
         }
         let Some(metrics) = &self.metrics.exemplar_validation else {
-            return;
+            return changed;
         };
         let mut idx = 0usize;
         let mut previous = i64::MIN;
@@ -3283,6 +3409,7 @@ impl Distributor {
                 || !validate_exemplar_timestamp(metrics, user_id, min_ts, max_ts, &exemplar)
             {
                 ts.exemplars.swap_remove(idx);
+                changed = true;
                 continue;
             }
             if in_order && previous > exemplar.timestamp_ms {
@@ -3293,7 +3420,9 @@ impl Distributor {
         }
         if !in_order {
             ts.exemplars.sort_by_key(|e| e.timestamp_ms);
+            changed = true;
         }
+        changed
     }
 
     pub async fn query_stream(

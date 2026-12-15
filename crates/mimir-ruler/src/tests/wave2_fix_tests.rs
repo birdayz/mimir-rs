@@ -893,7 +893,7 @@ rules:
         find_metric(
             &fams,
             "cortex_prometheus_sd_failed_configs",
-            &[("name", "notify"), ("user", "tenant-static")]
+            &[("name", ""), ("user", "tenant-static")]
         )
         .unwrap()
         .get_gauge()
@@ -904,7 +904,7 @@ rules:
         find_metric(
             &fams,
             "cortex_prometheus_sd_updates_delayed_total",
-            &[("name", "notify"), ("user", "tenant-static")]
+            &[("name", ""), ("user", "tenant-static")]
         )
         .unwrap()
         .get_counter()
@@ -937,7 +937,7 @@ rules:
         find_metric(
             &fams,
             "cortex_prometheus_sd_discovered_targets",
-            &[("config", "config-0"), ("name", "notify"), ("user", "tenant-static")]
+            &[("config", "config-0"), ("name", ""), ("user", "tenant-static")]
         )
         .unwrap()
         .get_gauge()
@@ -948,7 +948,7 @@ rules:
         find_metric(
             &fams,
             "cortex_prometheus_sd_discovered_targets",
-            &[("config", "config-1"), ("name", "notify"), ("user", "tenant-static")]
+            &[("config", "config-1"), ("name", ""), ("user", "tenant-static")]
         )
         .unwrap()
         .get_gauge()
@@ -961,7 +961,7 @@ rules:
         find_metric(
             &fams,
             "cortex_prometheus_sd_received_updates_total",
-            &[("name", "notify"), ("user", "tenant-static")]
+            &[("name", ""), ("user", "tenant-static")]
         )
         .unwrap()
         .get_counter()
@@ -972,7 +972,7 @@ rules:
         find_metric(
             &fams,
             "cortex_prometheus_sd_updates_total",
-            &[("name", "notify"), ("user", "tenant-static")]
+            &[("name", ""), ("user", "tenant-static")]
         )
         .unwrap()
         .get_counter()
@@ -982,7 +982,7 @@ rules:
     let ts_before = find_metric(
         &fams,
         "cortex_prometheus_sd_last_update_timestamp_seconds",
-        &[("config", "config-0"), ("name", "notify"), ("user", "tenant-static")],
+        &[("config", "config-0"), ("name", ""), ("user", "tenant-static")],
     )
     .unwrap()
     .get_gauge()
@@ -1011,7 +1011,7 @@ rules:
     let ts_after_rule_reload = find_metric(
         &fams,
         "cortex_prometheus_sd_last_update_timestamp_seconds",
-        &[("config", "config-0"), ("name", "notify"), ("user", "tenant-static")],
+        &[("config", "config-0"), ("name", ""), ("user", "tenant-static")],
     )
     .unwrap()
     .get_gauge()
@@ -1024,7 +1024,7 @@ rules:
         find_metric(
             &fams,
             "cortex_prometheus_sd_received_updates_total",
-            &[("name", "notify"), ("user", "tenant-static")]
+            &[("name", ""), ("user", "tenant-static")]
         )
         .unwrap()
         .get_counter()
@@ -1064,7 +1064,7 @@ rules:
         find_metric(
             &fams,
             "cortex_prometheus_sd_discovered_targets",
-            &[("config", "config-1"), ("name", "notify"), ("user", "tenant-static")]
+            &[("config", "config-1"), ("name", ""), ("user", "tenant-static")]
         )
         .is_none(),
         "removed config-1 must be retired from sd_discovered_targets"
@@ -1132,7 +1132,7 @@ rules:
                 find_metric(
                     &fams,
                     "cortex_prometheus_sd_discovered_targets",
-                    &[("config", "config-0"), ("name", "notify"), ("user", "tenant-dns")]
+                    &[("config", "config-0"), ("name", ""), ("user", "tenant-dns")]
                 )
                 .unwrap()
                 .get_gauge()
@@ -1143,7 +1143,7 @@ rules:
                 find_metric(
                     &fams,
                     "cortex_prometheus_sd_last_update_timestamp_seconds",
-                    &[("config", "config-0"), ("name", "notify"), ("user", "tenant-dns")]
+                    &[("config", "config-0"), ("name", ""), ("user", "tenant-dns")]
                 )
                 .unwrap()
                 .get_gauge()
@@ -1154,7 +1154,7 @@ rules:
                 find_metric(
                     &fams,
                     "cortex_prometheus_sd_received_updates_total",
-                    &[("name", "notify"), ("user", "tenant-dns")]
+                    &[("name", ""), ("user", "tenant-dns")]
                 )
                 .unwrap()
                 .get_counter()
@@ -1747,7 +1747,7 @@ async fn notifier_discovery_delayed_receiver_and_superseded_dns_never_restore_re
                 find_metric(
                     &fams,
                     "cortex_prometheus_sd_updates_total",
-                    &[("name", "notify"), ("user", "tenant-coalesce")]
+                    &[("name", ""), ("user", "tenant-coalesce")]
                 )
                 .unwrap()
                 .get_counter()
@@ -1807,7 +1807,7 @@ async fn notifier_discovery_delayed_receiver_and_superseded_dns_never_restore_re
         let delayed = find_metric(
             &fams,
             "cortex_prometheus_sd_updates_delayed_total",
-            &[("name", "notify"), ("user", "tenant-delay")],
+            &[("name", ""), ("user", "tenant-delay")],
         )
         .map(|m| m.get_counter().get_value())
         .unwrap_or(0.0);
@@ -1847,7 +1847,7 @@ async fn notifier_discovery_delayed_receiver_and_superseded_dns_never_restore_re
             let updates = find_metric(
                 &fams,
                 "cortex_prometheus_sd_updates_total",
-                &[("name", "notify"), ("user", "tenant-delay")],
+                &[("name", ""), ("user", "tenant-delay")],
             )
             .unwrap()
             .get_counter()
@@ -1888,7 +1888,7 @@ async fn notifier_discovery_delayed_receiver_and_superseded_dns_never_restore_re
         find_metric(
             &fams,
             "cortex_prometheus_sd_discovered_targets",
-            &[("config", "config-0"), ("name", "notify"), ("user", "tenant-stale-dns")]
+            &[("config", "config-0"), ("name", ""), ("user", "tenant-stale-dns")]
         )
         .is_none(),
         "stale DNS completion republished sd_discovered_targets after tenant removal (F14)"

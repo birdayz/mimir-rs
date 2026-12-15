@@ -1969,8 +1969,14 @@ mod cancellation {
                 .await,
             )
             .await;
-            assert_eq!(resp.status, 503, "{engine}: {}", resp.text());
-            assert!(resp.text().contains("query timed out in query execution"), "{engine}: {}", resp.text());
+            if engine == "prometheus" {
+                assert_eq!(resp.status, 503, "{engine}: {}", resp.text());
+                assert!(resp.text().contains("query timed out in query execution"), "{engine}: {}", resp.text());
+            } else {
+                assert_eq!(resp.status, 500, "{engine}: {}", resp.text());
+                assert!(resp.text().contains("\"errorType\":\"internal\""), "{engine}: {}", resp.text());
+                assert!(resp.text().contains("context deadline exceeded"), "{engine}: {}", resp.text());
+            }
             assert!(started.elapsed() < Duration::from_secs(3), "{engine}: {:?}", started.elapsed());
             let deadline = Instant::now() + Duration::from_secs(2);
             while !probe.released.load(Ordering::SeqCst) && Instant::now() < deadline {
@@ -3223,16 +3229,75 @@ async fn classic_and_streaming_engines_classify_expired_stream_deadline_directly
             "{engine}: cancelled engine path must clear thread-local error classification slot"
         );
         let captured = capture(resp).await;
-        assert_eq!(captured.status, 503, "{engine}: {}", captured.text());
-        assert!(
-            captured.text().contains("\"errorType\":\"timeout\""),
-            "{engine}: {}",
-            captured.text()
+        if engine == "prometheus" {
+            assert_eq!(captured.status, 503, "{engine}: {}", captured.text());
+            assert!(
+                captured.text().contains("\"errorType\":\"timeout\""),
+                "{engine}: {}",
+                captured.text()
+            );
+            assert!(
+                captured.text().contains("query timed out in query execution"),
+                "{engine}: {}",
+                captured.text()
+            );
+        } else {
+            assert_eq!(captured.status, 500, "{engine}: {}", captured.text());
+            assert!(
+                captured.text().contains("\"errorType\":\"internal\""),
+                "{engine}: {}",
+                captured.text()
+            );
+            assert!(
+                captured.text().contains("context deadline exceeded"),
+                "{engine}: {}",
+                captured.text()
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_querier_http_1ns_timeout_matches_go_per_engine() {
+    for (engine, expected_status, expected_type, expected_msg) in [
+        ("mimir", 500, "internal", "context deadline exceeded"),
+        ("prometheus", 503, "timeout", "query timed out in query execution"),
+    ] {
+        let seen = Arc::new(Seen::default());
+        let mut h = harness_from(
+            MimirConfig::default(),
+            LimitsConfig::default(),
+            engine,
+            Arc::new(FakeQueryable {
+                seen: Arc::clone(&seen),
+                series: Vec::new(),
+                select_err: None,
+            }),
+            seen,
+            false,
+            false,
         );
-        assert!(
-            captured.text().contains("query timed out in query execution"),
-            "{engine}: {}",
-            captured.text()
-        );
+        let mut module = (*h.module).clone();
+        module.query_timeout = Duration::from_nanos(1);
+        h.module = Arc::new(module);
+
+        for uri in [
+            "/prometheus/api/v1/query?query=up&time=1000",
+            "/prometheus/api/v1/query_range?query=up&start=1000&end=2000&step=60",
+        ] {
+            let resp = capture(
+                route_query_request(
+                    Arc::clone(&h.module),
+                    request("GET", uri, Some("tenant-a"), None),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(resp.status, expected_status, "{engine} {uri}: {}", resp.text());
+            let body: serde_json::Value = serde_json::from_str(&resp.text()).unwrap();
+            assert_eq!(body["status"], "error", "{engine} {uri}: {body}");
+            assert_eq!(body["errorType"], expected_type, "{engine} {uri}: {body}");
+            assert_eq!(body["error"], expected_msg, "{engine} {uri}: {body}");
+        }
     }
 }

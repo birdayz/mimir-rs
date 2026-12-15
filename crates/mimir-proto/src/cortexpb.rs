@@ -691,6 +691,139 @@ pub const QUERY_RESPONSE_MIME_TYPE_TYPE: &str = "application";
 pub const QUERY_RESPONSE_MIME_TYPE_SUB_TYPE: &str = "vnd.mimir.queryresponse+protobuf";
 pub const QUERY_RESPONSE_MIME_TYPE: &str = "application/vnd.mimir.queryresponse+protobuf";
 
+/// One `TimeSeries` entry in `PreallocWriteRequestMessage`: either cached unmodified RW1 wire
+/// bytes (Go `PreallocTimeseries.marshalledData`) or a regular `TimeSeries` encoded normally.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PreallocSeriesWire {
+    Raw(Bytes),
+    Owned(TimeSeries),
+}
+
+/// Outbound `WriteRequest` wrapper that emits cached unmodified RW1 `TimeSeries` wire bytes
+/// verbatim on field 1, matching Go `PreallocTimeseries.MarshalToSizedBuffer`
+/// (`pkg/mimirpb/timeseries.go:309-315`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PreallocWriteRequestMessage {
+    pub timeseries: Vec<PreallocSeriesWire>,
+    pub source: i32,
+    pub metadata: Vec<MetricMetadata>,
+    pub skip_label_validation: bool,
+    pub skip_label_count_validation: bool,
+}
+
+impl prost::Message for PreallocWriteRequestMessage {
+    fn encode_raw(&self, buf: &mut impl prost::bytes::BufMut)
+    where
+        Self: Sized,
+    {
+        for ts in &self.timeseries {
+            match ts {
+                PreallocSeriesWire::Raw(raw) => {
+                    prost::encoding::encode_key(
+                        1,
+                        prost::encoding::WireType::LengthDelimited,
+                        buf,
+                    );
+                    prost::encoding::encode_varint(raw.len() as u64, buf);
+                    buf.put_slice(raw);
+                }
+                PreallocSeriesWire::Owned(ts) => {
+                    prost::encoding::message::encode(1, ts, buf);
+                }
+            }
+        }
+        if self.source != 0 {
+            prost::encoding::int32::encode(2, &self.source, buf);
+        }
+        for m in &self.metadata {
+            prost::encoding::message::encode(3, m, buf);
+        }
+        if self.skip_label_validation {
+            prost::encoding::bool::encode(1000, &self.skip_label_validation, buf);
+        }
+        if self.skip_label_count_validation {
+            prost::encoding::bool::encode(1001, &self.skip_label_count_validation, buf);
+        }
+    }
+
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire_type: prost::encoding::WireType,
+        buf: &mut impl prost::bytes::Buf,
+        ctx: prost::encoding::DecodeContext,
+    ) -> Result<(), prost::DecodeError>
+    where
+        Self: Sized,
+    {
+        match tag {
+            1 => {
+                let mut ts = TimeSeries::default();
+                prost::encoding::message::merge(wire_type, &mut ts, buf, ctx)?;
+                self.timeseries.push(PreallocSeriesWire::Owned(ts));
+                Ok(())
+            }
+            2 => prost::encoding::int32::merge(wire_type, &mut self.source, buf, ctx),
+            3 => {
+                let mut m = MetricMetadata::default();
+                prost::encoding::message::merge(wire_type, &mut m, buf, ctx)?;
+                self.metadata.push(m);
+                Ok(())
+            }
+            1000 => prost::encoding::bool::merge(
+                wire_type,
+                &mut self.skip_label_validation,
+                buf,
+                ctx,
+            ),
+            1001 => prost::encoding::bool::merge(
+                wire_type,
+                &mut self.skip_label_count_validation,
+                buf,
+                ctx,
+            ),
+            _ => prost::encoding::skip_field(wire_type, tag, buf, ctx),
+        }
+    }
+
+    fn encoded_len(&self) -> usize {
+        let mut len = 0usize;
+        for ts in &self.timeseries {
+            match ts {
+                PreallocSeriesWire::Raw(raw) => {
+                    len += prost::encoding::key_len(1)
+                        + prost::encoding::encoded_len_varint(raw.len() as u64)
+                        + raw.len();
+                }
+                PreallocSeriesWire::Owned(ts) => {
+                    len += prost::encoding::message::encoded_len(1, ts);
+                }
+            }
+        }
+        if self.source != 0 {
+            len += prost::encoding::int32::encoded_len(2, &self.source);
+        }
+        for m in &self.metadata {
+            len += prost::encoding::message::encoded_len(3, m);
+        }
+        if self.skip_label_validation {
+            len += prost::encoding::bool::encoded_len(1000, &self.skip_label_validation);
+        }
+        if self.skip_label_count_validation {
+            len += prost::encoding::bool::encoded_len(1001, &self.skip_label_count_validation);
+        }
+        len
+    }
+
+    fn clear(&mut self) {
+        self.timeseries.clear();
+        self.source = 0;
+        self.metadata.clear();
+        self.skip_label_validation = false;
+        self.skip_label_count_validation = false;
+    }
+}
+
 impl WriteRequest {
     /// Returns the minimum timestamp (milliseconds) among all series in the WriteRequest,
     /// or `i64::MAX` if empty. Ported from `WriteRequest.MinTimestamp` in `pkg/mimirpb/custom.go`.

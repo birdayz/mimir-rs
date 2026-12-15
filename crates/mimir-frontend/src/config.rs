@@ -23,6 +23,7 @@ pub struct CombinedFrontendConfig {
     pub enable_query_engine_fallback: bool,
     pub wait_for_querier_ring_on_startup: bool,
     pub max_inflight_metrics_enabled: bool,
+    pub querier_timeout: std::time::Duration,
     pub mimir_query_engine: MimirQueryEngineConfig,
 }
 
@@ -96,6 +97,7 @@ impl Default for CombinedFrontendConfig {
             enable_query_engine_fallback: true,
             wait_for_querier_ring_on_startup: true,
             max_inflight_metrics_enabled: false,
+            querier_timeout: std::time::Duration::from_secs(120),
             mimir_query_engine: MimirQueryEngineConfig::default(),
         }
     }

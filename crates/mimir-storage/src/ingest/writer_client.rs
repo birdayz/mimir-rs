@@ -20,6 +20,7 @@ use tokio::sync::{watch, Notify, Semaphore};
 
 use super::compression::KafkaCompression;
 use super::kafka_client::{KafkaClientError, PartitionProduceBatch, ProduceRecord, ProducedChunk};
+use super::kprom::KpromMetrics;
 use super::util::{IngestKafkaClient, KafkaClientExtendedMetrics, SampledOnlyPropagator};
 
 pub const DEFAULT_PRODUCER_LINGER: Duration = Duration::from_millis(50);
@@ -391,6 +392,7 @@ pub struct KafkaWriterClient {
     closed: Arc<AtomicBool>,
     close_tx: watch::Sender<bool>,
     extended_metrics: Option<KafkaClientExtendedMetrics>,
+    kprom_metrics: Option<Arc<KpromMetrics>>,
     warmed_topics: SyncMutex<HashSet<String>>,
     #[cfg(test)]
     test_tracing: SyncMutex<Option<mimir_common::tracing::TracingRuntime>>,
@@ -413,11 +415,14 @@ impl KafkaWriterClient {
         registry: Option<&Registry>,
         opts: KafkaWriterClientOptions,
     ) -> Result<Arc<Self>, KafkaClientError> {
-        let wire_metrics = KafkaClientExtendedMetrics::new(metrics_prefix, registry, None);
+        let kprom = KpromMetrics::new_with_optional_component(metrics_prefix, None, registry);
+        let kprom_metrics = registry.is_some().then(|| Arc::clone(&kprom));
+        let wire_metrics = KafkaClientExtendedMetrics::new_for_writer(metrics_prefix, registry);
         let extended_metrics = registry.is_some().then(|| wire_metrics.clone());
-        let inner = Arc::new(IngestKafkaClient::from_config_for_producer(
+        let inner = Arc::new(IngestKafkaClient::from_config_for_producer_with_kprom(
             cfg,
             Some(wire_metrics.clone()),
+            Some(kprom),
         )?);
         let compression =
             kafka_producer_compression_from_config(&cfg.producer_compression)
@@ -460,6 +465,7 @@ impl KafkaWriterClient {
             closed: Arc::new(AtomicBool::new(false)),
             close_tx,
             extended_metrics,
+            kprom_metrics,
             warmed_topics: SyncMutex::new(HashSet::new()),
             #[cfg(test)]
             test_tracing: SyncMutex::new(None),
@@ -2053,11 +2059,14 @@ impl KafkaWriterClient {
         }
     }
     fn update_buffered_gauges(&self) {
+        let bytes = self.buffered_bytes.load(Ordering::SeqCst);
+        let records = self.buffered_records.load(Ordering::SeqCst);
         if let Some(ref m) = self.extended_metrics {
-            m.buffered_produce_bytes
-                .set(self.buffered_bytes.load(Ordering::SeqCst) as f64);
-            m.buffered_produce_records_total
-                .set(self.buffered_records.load(Ordering::SeqCst) as f64);
+            m.buffered_produce_bytes.set(bytes as f64);
+            m.buffered_produce_records_total.set(records as f64);
+        }
+        if let Some(ref k) = self.kprom_metrics {
+            k.set_buffered_produce(records, bytes);
         }
     }
 }
@@ -4987,6 +4996,40 @@ mod tests {
 
         client.close();
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn writer_client_metrics_carry_node_id_label_via_kprom() {
+        let reg = prometheus::Registry::new();
+        let cfg = KafkaConfig {
+            address: mimir_config::StringSliceCSV(vec!["127.0.0.1:1".to_string()]),
+            ..Default::default()
+        };
+        let client = KafkaWriterClient::new_with_prefix(
+            &cfg,
+            1,
+            WRITER_METRICS_PREFIX,
+            Some(&reg),
+            KafkaWriterClientOptions::default(),
+        )
+        .unwrap();
+        let kprom = client.kprom_metrics.as_ref().expect("kprom metrics");
+        kprom.on_broker_connect("0", true);
+        kprom.on_e2e("0", 128, 64);
+
+        let mut buf = Vec::new();
+        prometheus::Encoder::encode(&prometheus::TextEncoder::new(), &reg.gather(), &mut buf)
+            .unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        for expected in [
+            r#"cortex_ingest_storage_writer_connects_total{node_id="0"} 1"#,
+            r#"cortex_ingest_storage_writer_write_bytes_total{node_id="0"} 128"#,
+            r#"cortex_ingest_storage_writer_read_bytes_total{node_id="0"} 64"#,
+        ] {
+            assert!(text.contains(expected), "missing {expected} in:
+{text}");
+        }
+        client.close();
     }
 
 }

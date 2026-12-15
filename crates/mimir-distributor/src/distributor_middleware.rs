@@ -130,6 +130,14 @@ pub fn pre_push_merge_middleware(
 
 /// In-place merge used by the middleware and tests.
 pub fn merge_write_request(req: &mut WriteRequest) {
+    merge_write_request_with_raw(req, &mut Vec::new());
+}
+
+pub fn merge_write_request_with_raw(
+    req: &mut WriteRequest,
+    raw_timeseries: &mut Vec<Option<bytes::Bytes>>,
+) {
+    let track_raw = raw_timeseries.len() == req.timeseries.len();
     let mut seen: HashMap<MergeSeenKey, MergeSeenEntry> = HashMap::new();
     let mut kept = 0usize;
     for ts_idx in 0..req.timeseries.len() {
@@ -173,6 +181,9 @@ pub fn merge_write_request(req: &mut WriteRequest) {
                 Some(_) => {}
             }
             req.timeseries.swap(kept, ts_idx);
+            if track_raw {
+                raw_timeseries.swap(kept, ts_idx);
+            }
             kept += 1;
             continue;
         };
@@ -187,8 +198,14 @@ pub fn merge_write_request(req: &mut WriteRequest) {
         src.samples.clear();
         src.histograms.clear();
         src.exemplars.clear();
+        if track_raw {
+            raw_timeseries[first_idx] = None;
+        }
     }
     req.timeseries.truncate(kept);
+    if track_raw {
+        raw_timeseries.truncate(kept);
+    }
 }
 
 /// Merge on the preallocated request representation, invalidating each
@@ -1526,9 +1543,28 @@ pub fn relabel_write_request_in_place(
     relabel_configs: &[mimir_config::MetricRelabelConfig],
     utf8_names: bool,
 ) {
+    relabel_write_request_in_place_with_raw(
+        body,
+        &mut Vec::new(),
+        user_id,
+        drop_labels,
+        relabel_configs,
+        utf8_names,
+    );
+}
+
+pub fn relabel_write_request_in_place_with_raw(
+    body: &mut WriteRequest,
+    raw_timeseries: &mut Vec<Option<bytes::Bytes>>,
+    user_id: &str,
+    drop_labels: &[String],
+    relabel_configs: &[mimir_config::MetricRelabelConfig],
+    utf8_names: bool,
+) {
     if drop_labels.is_empty() && relabel_configs.is_empty() {
         return;
     }
+    let track_raw = raw_timeseries.len() == body.timeseries.len();
     let mut remove = Vec::new();
     for (idx, ts) in body.timeseries.iter_mut().enumerate() {
         if !relabel_configs.is_empty() {
@@ -1539,10 +1575,18 @@ pub fn relabel_write_request_in_place(
                 continue;
             };
             ts.labels = std::mem::take(&mut relabeled);
+            // Go distributor.go:1272 calls ts.SetLabels -> clearUnmarshalData().
+            if track_raw {
+                raw_timeseries[idx] = None;
+            }
         }
         for label in drop_labels {
+            let before = ts.labels.len();
             ts.labels
                 .retain(|candidate| candidate.name_str().ok() != Some(label.as_str()));
+            if track_raw && ts.labels.len() != before {
+                raw_timeseries[idx] = None;
+            }
         }
         if ts.labels.is_empty() {
             remove.push(idx);
@@ -1550,6 +1594,9 @@ pub fn relabel_write_request_in_place(
     }
     for idx in remove.into_iter().rev() {
         body.timeseries.remove(idx);
+        if track_raw {
+            raw_timeseries.remove(idx);
+        }
     }
 }
 
@@ -1567,18 +1614,45 @@ pub fn pre_push_sort_and_filter_middleware() -> PushWrapper {
 
 /// In-place body of [`pre_push_sort_and_filter_middleware`]; only touches series that need it.
 pub fn sort_and_filter_write_request(body: &mut WriteRequest) {
+    sort_and_filter_write_request_with_raw(body, &mut Vec::new());
+}
+
+pub fn sort_and_filter_write_request_with_raw(
+    body: &mut WriteRequest,
+    raw_timeseries: &mut Vec<Option<bytes::Bytes>>,
+) {
+    let track_raw = raw_timeseries.len() == body.timeseries.len();
     let mut any_empty_series = false;
-    for ts in &mut body.timeseries {
+    for (idx, ts) in body.timeseries.iter_mut().enumerate() {
         if ts.labels.iter().any(|label| label.value.is_empty()) {
             ts.labels.retain(|label| !label.value.is_empty());
+            if track_raw {
+                raw_timeseries[idx] = None;
+            }
         }
         if !ts.labels.is_sorted_by(|a, b| a.name <= b.name) {
             ts.labels.sort_by(|a, b| a.name.cmp(&b.name));
+            if track_raw {
+                raw_timeseries[idx] = None;
+            }
         }
         any_empty_series |= ts.labels.is_empty();
     }
     if any_empty_series {
-        body.timeseries.retain(|ts| !ts.labels.is_empty());
+        if track_raw {
+            let mut kept_ts = Vec::with_capacity(body.timeseries.len());
+            let mut kept_raw = Vec::with_capacity(raw_timeseries.len());
+            for (ts, raw) in body.timeseries.drain(..).zip(raw_timeseries.drain(..)) {
+                if !ts.labels.is_empty() {
+                    kept_ts.push(ts);
+                    kept_raw.push(raw);
+                }
+            }
+            body.timeseries = kept_ts;
+            *raw_timeseries = kept_raw;
+        } else {
+            body.timeseries.retain(|ts| !ts.labels.is_empty());
+        }
     }
 }
 

@@ -11,6 +11,17 @@ use crate::client::client::user_agent;
 use crate::env_var::EnvVarNames;
 use crate::kingpin::Context as KingpinContext;
 
+fn serialize_nil_slice_if_empty<S: serde::Serializer>(
+    v: &[String],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    if v.is_empty() {
+        serializer.serialize_none()
+    } else {
+        v.serialize(serializer)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct MetricsInPrometheus {
     pub total_active_series: u64,
@@ -18,6 +29,7 @@ pub struct MetricsInPrometheus {
     pub additional_active_series: u64,
     pub in_use_metric_counts: Vec<MetricCount>,
     pub additional_metric_counts: Vec<MetricCount>,
+    #[serde(serialize_with = "serialize_nil_slice_if_empty")]
     pub errors: Vec<String>,
 }
 
@@ -1432,6 +1444,26 @@ mod tests {
             methods,
             vec!["POST", "GET"],
             "expected POST followed by fallback GET after truncated 405 body"
+        );
+    }
+
+    #[test]
+    fn empty_errors_serializes_as_null_matching_go_nil_slice() {
+        let empty = MetricsInPrometheus::default();
+        let json = serde_json::to_string(&empty).unwrap();
+        assert!(
+            json.contains(r#""errors":null"#),
+            "expected empty errors to serialize as null: {json}"
+        );
+
+        let with_err = MetricsInPrometheus {
+            errors: vec!["boom".to_string()],
+            ..Default::default()
+        };
+        let json_err = serde_json::to_string(&with_err).unwrap();
+        assert!(
+            json_err.contains(r#""errors":["boom"]"#),
+            "expected non-empty errors array: {json_err}"
         );
     }
 }

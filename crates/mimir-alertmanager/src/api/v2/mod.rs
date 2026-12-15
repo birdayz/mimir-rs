@@ -486,6 +486,51 @@ fn check_json_content_type_header(headers: &axum::http::HeaderMap) -> Option<Res
     None
 }
 
+/// Go `go-openapi/runtime/middleware/negotiate.go` + `errors.InvalidResponseFormat`:
+/// all Alertmanager v2 API routes produce `application/json`. If an `Accept` header is present
+/// and rejects `application/json` (e.g. `Accept: application/xml`), return 406 Not Acceptable.
+fn check_accept_json(headers: &axum::http::HeaderMap) -> Option<Response> {
+    let values: Vec<&str> = headers
+        .get_all(axum::http::header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if values.is_empty() {
+        return None;
+    }
+    for header_val in values {
+        for item in header_val.split(',') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let mut parts = item.split(';');
+            let media = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+            let mut q = 1.0_f64;
+            for param in parts {
+                if let Some((k, v)) = param.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("q") {
+                        q = v.trim().parse::<f64>().unwrap_or(0.0);
+                    }
+                }
+            }
+            if q <= 0.0 {
+                continue;
+            }
+            if matches!(media.as_str(), "*/*" | "*" | "application/*" | "application/json") {
+                return None;
+            }
+        }
+    }
+    Some(openapi_error(
+        StatusCode::NOT_ACCEPTABLE,
+        406,
+        "unsupported media type requested, only [application/json] are available",
+    ))
+}
+
 const MAX_POST_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Check body presence and validate Content-Type BEFORE buffering the full payload
@@ -1679,18 +1724,29 @@ pub fn router<E: Engine + 'static>(engine: Arc<E>) -> Router {
 }
 async fn get_alerts<E: Engine + 'static>(
     State(e): State<Arc<E>>,
+    headers: axum::http::HeaderMap,
     RawQuery(q): RawQuery,
-) -> Result<Json<Vec<GettableAlert>>> {
-    Ok(Json(e.alerts(AlertQuery::from_query(q.as_deref())).await?))
+) -> Response {
+    if let Some(resp) = check_accept_json(&headers) {
+        return resp;
+    }
+    match e.alerts(AlertQuery::from_query(q.as_deref())).await {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => err.into_response(),
+    }
 }
 async fn post_alerts<E: Engine + 'static>(
     State(e): State<Arc<E>>,
     req: axum::extract::Request,
 ) -> Response {
+    let req_headers = req.headers().clone();
     let body = match extract_json_post_body(req).await {
         Ok(b) => b,
         Err(resp) => return *resp,
     };
+    if let Some(resp) = check_accept_json(&req_headers) {
+        return resp;
+    }
     let wire = match decode_single_json_value::<WirePostableAlerts>(&body, "alerts") {
         Ok(Some(w)) => w.0,
         Ok(None) => {
@@ -1723,23 +1779,41 @@ async fn post_alerts<E: Engine + 'static>(
 }
 async fn get_alert_groups<E: Engine + 'static>(
     State(e): State<Arc<E>>,
+    headers: axum::http::HeaderMap,
     RawQuery(q): RawQuery,
-) -> Result<Json<Vec<AlertGroup>>> {
-    Ok(Json(
-        e.alert_groups(AlertQuery::from_groups_query(q.as_deref()))
-            .await?,
-    ))
+) -> Response {
+    if let Some(resp) = check_accept_json(&headers) {
+        return resp;
+    }
+    match e
+        .alert_groups(AlertQuery::from_groups_query(q.as_deref()))
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => err.into_response(),
+    }
 }
 async fn get_silences<E: Engine + 'static>(
     State(e): State<Arc<E>>,
+    headers: axum::http::HeaderMap,
     RawQuery(q): RawQuery,
-) -> Result<Json<Vec<GettableSilence>>> {
-    Ok(Json(e.silences(SilenceQuery::from_query(q.as_deref())).await?))
+) -> Response {
+    if let Some(resp) = check_accept_json(&headers) {
+        return resp;
+    }
+    match e.silences(SilenceQuery::from_query(q.as_deref())).await {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => err.into_response(),
+    }
 }
 async fn get_silence<E: Engine + 'static>(
     State(e): State<Arc<E>>,
+    headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    if let Some(resp) = check_accept_json(&headers) {
+        return resp;
+    }
     if let Some(resp) = validate_uuid_path(&id) {
         return resp;
     }
@@ -1752,10 +1826,14 @@ async fn post_silences<E: Engine + 'static>(
     State(e): State<Arc<E>>,
     req: axum::extract::Request,
 ) -> Response {
+    let req_headers = req.headers().clone();
     let body = match extract_json_post_body(req).await {
         Ok(b) => b,
         Err(resp) => return *resp,
     };
+    if let Some(resp) = check_accept_json(&req_headers) {
+        return resp;
+    }
     let wire = match decode_single_json_value::<WirePostableSilence>(&body, "silence") {
         Ok(Some(w)) => w,
         Ok(None) => {
@@ -1799,8 +1877,12 @@ async fn post_silences<E: Engine + 'static>(
 }
 async fn delete_silence<E: Engine + 'static>(
     State(e): State<Arc<E>>,
+    headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    if let Some(resp) = check_accept_json(&headers) {
+        return resp;
+    }
     if let Some(resp) = validate_uuid_path(&id) {
         return resp;
     }
@@ -1811,15 +1893,29 @@ async fn delete_silence<E: Engine + 'static>(
 }
 async fn get_receivers<E: Engine + 'static>(
     State(e): State<Arc<E>>,
+    headers: axum::http::HeaderMap,
     RawQuery(q): RawQuery,
-) -> Result<Json<Vec<Receiver>>> {
+) -> Response {
+    if let Some(resp) = check_accept_json(&headers) {
+        return resp;
+    }
     let pairs = query_pairs(q.as_deref());
-    Ok(Json(e.receivers(values(&pairs, "receiver_matchers")).await?))
+    match e.receivers(values(&pairs, "receiver_matchers")).await {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => err.into_response(),
+    }
 }
 async fn get_status<E: Engine + 'static>(
     State(e): State<Arc<E>>,
-) -> Result<Json<AlertmanagerStatus>> {
-    Ok(Json(e.status().await?))
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if let Some(resp) = check_accept_json(&headers) {
+        return resp;
+    }
+    match e.status().await {
+        Ok(v) => Json(v).into_response(),
+        Err(err) => err.into_response(),
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2633,6 +2729,58 @@ mod tests {
             )
             .unwrap();
             assert!(raw.contains(r#""code":601"#), "expected 601 for {bad}, got {raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn accept_header_content_negotiation_returns_406_on_unsupported_media_type() {
+        use tower::ServiceExt;
+        let app = router(Arc::new(E));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/api/v2/alerts")
+                    .header("accept", "application/xml")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_ACCEPTABLE);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let body = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(
+            body,
+            r#"{"code":406,"message":"unsupported media type requested, only [application/json] are available"}"#
+        );
+
+        for ok_accept in [None, Some("application/json"), Some("*/*"), Some("application/*, text/plain")] {
+            let mut req = axum::http::Request::builder()
+                .method("GET")
+                .uri("/api/v2/alerts");
+            if let Some(a) = ok_accept {
+                req = req.header("accept", a);
+            }
+            let resp = app
+                .clone()
+                .oneshot(req.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "accept={ok_accept:?}");
         }
     }
 }

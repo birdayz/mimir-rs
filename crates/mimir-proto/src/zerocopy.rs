@@ -309,6 +309,8 @@ struct TimeSeriesMeta {
     exemplars: Range<usize>,
     histograms: Range<usize>,
     created_timestamp: i64,
+    /// Raw wire slice in `input` for RW1 TimeSeries; empty for RW2.
+    raw: Range<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -904,6 +906,16 @@ impl<'v, 'a> BorrowedTimeSeriesView<'v, 'a> {
     #[inline]
     pub fn created_timestamp(&self) -> i64 {
         self.meta.created_timestamp
+    }
+
+    /// Raw RW1 wire bytes for this `TimeSeries` message, or `None` for RW2.
+    #[inline]
+    pub fn raw_bytes(&self) -> Option<&'a [u8]> {
+        if self.meta.raw.is_empty() {
+            None
+        } else {
+            Some(&self.input[self.meta.raw.clone()])
+        }
     }
 
     pub fn to_owned_timeseries(&self) -> cortexpb::TimeSeries {
@@ -3160,6 +3172,7 @@ fn decode_timeseries_rw1(
         exemplars: exemplars_start..scratch.exemplars.len(),
         histograms: histograms_start..scratch.histograms.len(),
         created_timestamp,
+        raw: range,
     })
 }
 
@@ -3340,6 +3353,7 @@ fn decode_timeseries_rw2(
         exemplars: exemplars_start..scratch.exemplars.len(),
         histograms: histograms_start..scratch.histograms.len(),
         created_timestamp,
+        raw: 0..0,
     })
 }
 

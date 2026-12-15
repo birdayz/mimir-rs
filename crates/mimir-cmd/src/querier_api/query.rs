@@ -100,6 +100,33 @@ pub(crate) fn cancelled_error(cancel: &mimir_querier::block_streaming::StreamCon
     ApiError::new(ErrorType::Canceled, "query was canceled in query execution")
 }
 
+/// Go direct Querier HTTP timeout mapping:
+/// - `query_engine: "mimir"`: MQE cancels storage context with `context.DeadlineExceeded`,
+///   which `errorTranslateQueryable` wraps as `promql.ErrStorage` -> HTTP 500 `errorType: "internal"`
+///   (`"context deadline exceeded"`).
+/// - `query_engine: "prometheus"`: classic engine returns `promql.ErrQueryTimeout` -> HTTP 503
+///   `errorType: "timeout"` (`"query timed out in query execution"`).
+fn cancelled_error_for_engine(
+    cancel: &mimir_querier::block_streaming::StreamContext,
+    engine: &str,
+) -> ApiError {
+    if matches!(
+        cancel.cause().as_deref(),
+        Some(QUERY_TIMED_OUT_CAUSE) | Some(mimir_querier::block_streaming::DEADLINE_EXCEEDED)
+    ) {
+        return timeout_error_for_engine(engine);
+    }
+    ApiError::new(ErrorType::Canceled, "query was canceled in query execution")
+}
+
+fn timeout_error_for_engine(engine: &str) -> ApiError {
+    if engine == "prometheus" {
+        ApiError::new(ErrorType::Timeout, "query timed out in query execution")
+    } else {
+        ApiError::new(ErrorType::Internal, "context deadline exceeded")
+    }
+}
+
 /// Raises an engine's cancel flag once the request's context is cancelled, so the engine stops
 /// evaluating instead of running on after its caller gave up.
 struct CancelWatch(Option<tokio::task::JoinHandle<()>>);
@@ -185,6 +212,7 @@ pub(crate) async fn handle_query(
     if let Some(timeout) = timeout {
         cancel.set_deadline(mimir_querier::block_streaming::now_instant() + timeout);
     }
+    let engine_name = module.engine.clone();
     let module = Arc::clone(module);
     let tenant = tenant.to_string();
     let stream_ctx = cancel.clone();
@@ -193,7 +221,7 @@ pub(crate) async fn handle_query(
         let run = || {
             // A query that was cancelled while it waited for a blocking-pool thread must not start.
             if stream_ctx.is_cancelled() {
-                return cancelled_error(&stream_ctx).response();
+                return cancelled_error_for_engine(&stream_ctx, &module.engine).response();
             }
             handle_query_blocking(&module, &tenant, &request, range)
         };
@@ -204,7 +232,7 @@ pub(crate) async fn handle_query(
             Ok(joined) => joined,
             Err(_) => {
                 cancel.cancel_with(QUERY_TIMED_OUT_CAUSE);
-                return ApiError::new(ErrorType::Timeout, "query timed out in query execution").response();
+                return timeout_error_for_engine(&engine_name).response();
             }
         },
         None => work.await,
@@ -783,8 +811,12 @@ fn evaluate_streaming_with_fallback(
         if let Some(cancel) = mimir_querier::query_context::query_cancellation(&request.propagation) {
             if cancel.is_cancelled() {
                 clear_error_classification();
-                return Err(cancelled_error(&cancel));
+                return Err(cancelled_error_for_engine(&cancel, &module.engine));
             }
+        }
+        if err.contains("context deadline exceeded") || err.starts_with("query timed out") {
+            clear_error_classification();
+            return Err(timeout_error_for_engine(&module.engine));
         }
         return Err(translated_api_error(err));
     }

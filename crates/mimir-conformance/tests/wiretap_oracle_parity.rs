@@ -262,8 +262,17 @@ fn oracle_httpgrpc_trace_carrier_parity_across_propagator_modes() {
         ("none", PropagatorSet::none()),
     ];
 
+    let normalize_baggage = |s: &str| -> String {
+        if !s.contains(',') {
+            return s.to_string();
+        }
+        let mut members: Vec<&str> = s.split(',').collect();
+        members.sort_unstable();
+        members.join(",")
+    };
     let strip_probe = |out: &ExtractedCarrierOut| -> ExtractedCarrierOut {
         let mut out = out.clone();
+        out.baggage = normalize_baggage(&out.baggage);
         out.child_sampled = false;
         out.child_traceparent.clear();
         out.child_uber_trace_id.clear();
@@ -290,7 +299,7 @@ fn oracle_httpgrpc_trace_carrier_parity_across_propagator_modes() {
                 span_id: String::new(),
                 sampled: false,
                 tracestate: String::new(),
-                baggage: tc.baggage.unwrap_or_default(),
+                baggage: normalize_baggage(&tc.baggage.unwrap_or_default()),
                 jaeger_debug_id: tc.jaeger_debug_id.unwrap_or_default(),
                 child_sampled: false,
                 child_traceparent: String::new(),
@@ -303,7 +312,7 @@ fn oracle_httpgrpc_trace_carrier_parity_across_propagator_modes() {
             span_id: tc.span_id_hex(),
             sampled: tc.is_sampled(),
             tracestate: tc.tracestate.unwrap_or_default(),
-            baggage: tc.baggage.unwrap_or_default(),
+            baggage: normalize_baggage(&tc.baggage.unwrap_or_default()),
             jaeger_debug_id: tc.jaeger_debug_id.unwrap_or_default(),
             child_sampled: false,
             child_traceparent: String::new(),

@@ -466,6 +466,22 @@ pub mod ingester_client {
             self.inner.unary(req, path, codec).await
         }
 
+        pub async fn push_prealloc(
+            &mut self,
+            request: impl tonic::IntoRequest<super::cortexpb::PreallocWriteRequestMessage>,
+        ) -> std::result::Result<tonic::Response<super::cortexpb::WriteResponse>, tonic::Status>
+        {
+            self.inner.ready().await.map_err(|e| {
+                tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
+            })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static("/cortex.Ingester/Push");
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("cortex.Ingester", "Push"));
+            self.inner.unary(req, path, codec).await
+        }
+
         pub async fn query_stream(
             &mut self,
             request: impl tonic::IntoRequest<super::QueryRequest>,
