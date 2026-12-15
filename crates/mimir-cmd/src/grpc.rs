@@ -388,18 +388,8 @@ impl HttpGrpcBridge {
                     req.extensions().get::<CapturedMatchedRoute>(),
                     req.extensions().get::<axum::extract::MatchedPath>(),
                 ) {
-                    let mut p = mp.as_str();
-                    if let Some(i) = p.rfind("/*") {
-                        p = &p[..i];
-                    }
-                    const PPROF: &str = "/debug/pprof";
-                    if let Some(i) = p.find(PPROF) {
-                        if &p[i + PPROF.len()..] != "/cmdline" {
-                            p = &p[..i + PPROF.len()];
-                        }
-                    }
-                    *cell.0.lock() = Some(crate::server::metrics::make_label_value(
-                        &p.replace(':', ""),
+                    *cell.0.lock() = Some(crate::server::metrics::normalize_route_template(
+                        mp.as_str(),
                     ));
                 }
                 next.run(req).await

@@ -902,6 +902,11 @@ fn worker_http_requests_get_the_no_auth_tenant_like_go_http_middleware() {
     let request = httpgrpc_request("GET", "/prometheus/api/v1/labels", &[]);
     let rewritten = worker_http_request(&request, Some("anonymous"));
     assert_eq!(vec!["anonymous"], header_values(&rewritten, "X-Scope-OrgID"));
+    assert!(
+        rewritten.headers.iter().any(|h| h.key == "X-Scope-Orgid"),
+        "expected literal canonical key X-Scope-Orgid, got {:?}",
+        rewritten.headers
+    );
 
     let request = httpgrpc_request(
         "GET",
@@ -910,6 +915,11 @@ fn worker_http_requests_get_the_no_auth_tenant_like_go_http_middleware() {
     );
     let rewritten = worker_http_request(&request, Some("anonymous"));
     assert_eq!(vec!["anonymous"], header_values(&rewritten, "X-Scope-OrgID"));
+    assert!(
+        rewritten.headers.iter().any(|h| h.key == "X-Scope-Orgid"),
+        "expected literal canonical key X-Scope-Orgid, got {:?}",
+        rewritten.headers
+    );
 
     let rewritten = worker_http_request(&request, None);
     assert_eq!(vec!["client"], header_values(&rewritten, "X-Scope-OrgID"));

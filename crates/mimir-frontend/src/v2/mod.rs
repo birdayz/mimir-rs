@@ -18,7 +18,10 @@ pub use frontend::{
     ENQUEUE_OUTCOME_SCHEDULER_ERROR, ENQUEUE_OUTCOME_TOO_MANY_REQUESTS,
     STATUS_CLIENT_CLOSED_REQUEST,
 };
-pub use frontend_scheduler_adapter::{FrontendToSchedulerAdapter, ToSchedulerAdapter};
+pub use frontend_scheduler_adapter::{
+    propagation_context_from_trace_context, trace_context_from_propagation,
+    FrontendToSchedulerAdapter, ToSchedulerAdapter,
+};
 pub use frontend_scheduler_worker::{
     FrontendSchedulerWorker, FrontendSchedulerWorkers, ReservationStreamCount,
 };

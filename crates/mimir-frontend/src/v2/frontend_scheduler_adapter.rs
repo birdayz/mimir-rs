@@ -121,11 +121,17 @@ fn trace_headers(ctx: &crate::v2::frontend::RequestContext) -> Vec<(&'static str
 }
 
 fn inject_http_trace_headers(ctx: &crate::v2::frontend::RequestContext, request: &mut HttpRequest) {
+    // Go HttpgrpcHeadersCarrier stores and looks up trace carrier keys verbatim
+    // (case-sensitive h.Key == key).
     for (key, value) in trace_headers(ctx) {
-        request.headers.push(Header {
-            key: mimir_proto::httpgrpcpb::canonical_header_key(key),
-            values: vec![value],
-        });
+        if let Some(existing) = request.headers.iter_mut().find(|h| h.key == key) {
+            existing.values = vec![value];
+        } else {
+            request.headers.push(Header {
+                key: key.to_string(),
+                values: vec![value],
+            });
+        }
     }
 }
 
@@ -149,6 +155,7 @@ pub fn trace_context_from_propagation(context: &PropagationContext) -> Option<&T
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn encode_any_uses_querier_message_name() {
@@ -159,5 +166,98 @@ mod tests {
             any.type_url,
             "type.googleapis.com/querierpb.EvaluateQueryRequest"
         );
+    }
+
+    fn go_carrier_get<'a>(headers: &'a [Header], key: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|h| h.key == key)
+            .and_then(|h| h.values.first())
+            .map(String::as_str)
+    }
+
+    #[test]
+    fn enqueue_http_request_injects_verbatim_lowercase_trace_carrier_keys() {
+        let trace = TraceContext {
+            trace_id: [0x11; 16],
+            span_id: [0x22; 8],
+            sampled: true,
+            tracestate: Some("vendor=1".to_string()),
+            jaeger_debug_id: Some("dbg-1".to_string()),
+            ..Default::default()
+        };
+        let ctx = crate::v2::frontend::RequestContext::background()
+            .with_propagation_context(propagation_context_from_trace_context(trace.clone()));
+        let http_req = HttpRequest {
+            method: "GET".to_string(),
+            url: "/prometheus/api/v1/metadata".to_string(),
+            headers: vec![
+                Header {
+                    key: "Content-Type".to_string(),
+                    values: vec!["application/json".to_string()],
+                },
+                Header {
+                    key: "traceparent".to_string(),
+                    values: vec![
+                        "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01".to_string(),
+                    ],
+                },
+            ],
+            body: Default::default(),
+        };
+        let mut req = FrontendRequest::new(7, String::new(), "tenant-1".to_string(), false, ctx);
+        req.payload = FrontendRequestPayload::Http(Arc::new(http_req));
+
+        let msg = FrontendToSchedulerAdapter
+            .frontend_to_scheduler_enqueue_request(&req, "127.0.0.1:9095")
+            .unwrap();
+        let Some(frontend_to_scheduler::Payload::HttpRequest(out)) = msg.payload else {
+            panic!("expected HttpRequest payload");
+        };
+
+        assert_eq!(
+            go_carrier_get(&out.headers, "traceparent"),
+            Some(trace.to_traceparent().as_str())
+        );
+        assert_eq!(go_carrier_get(&out.headers, "tracestate"), Some("vendor=1"));
+        assert_eq!(
+            go_carrier_get(&out.headers, "uber-trace-id"),
+            Some(trace.to_uber_trace_id().as_str())
+        );
+        assert_eq!(go_carrier_get(&out.headers, "Traceparent"), None);
+        assert_eq!(
+            out.headers.iter().filter(|h| h.key == "traceparent").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn enqueue_http_request_preserves_passthrough_lowercase_traceparent() {
+        let incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let http_req = HttpRequest {
+            method: "GET".to_string(),
+            url: "/prometheus/api/v1/metadata".to_string(),
+            headers: vec![Header {
+                key: "traceparent".to_string(),
+                values: vec![incoming.to_string()],
+            }],
+            body: Default::default(),
+        };
+        let mut req = FrontendRequest::new(
+            8,
+            String::new(),
+            "tenant-1".to_string(),
+            false,
+            crate::v2::frontend::RequestContext::background(),
+        );
+        req.payload = FrontendRequestPayload::Http(Arc::new(http_req));
+
+        let msg = FrontendToSchedulerAdapter
+            .frontend_to_scheduler_enqueue_request(&req, "127.0.0.1:9095")
+            .unwrap();
+        let Some(frontend_to_scheduler::Payload::HttpRequest(out)) = msg.payload else {
+            panic!("expected HttpRequest payload");
+        };
+        assert_eq!(go_carrier_get(&out.headers, "traceparent"), Some(incoming));
     }
 }

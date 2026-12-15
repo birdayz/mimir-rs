@@ -809,6 +809,22 @@ fn request_context(request: &http::Request<Vec<u8>>) -> Result<RequestContext, M
     {
         ctx = ctx.with_deadline(deadline.deadline);
     }
+    if let Some(trace) = request
+        .extensions()
+        .get::<mimir_common::tracing::TraceContext>()
+        .filter(|trace| trace.is_valid())
+    {
+        ctx = ctx.with_propagation_context(
+            mimir_frontend::v2::propagation_context_from_trace_context(trace.clone()),
+        );
+    } else {
+        let extracted = mimir_common::tracing::extract_from_http_headers(request.headers());
+        if extracted.is_valid() {
+            ctx = ctx.with_propagation_context(
+                mimir_frontend::v2::propagation_context_from_trace_context(extracted),
+            );
+        }
+    }
     Ok(ctx)
 }
 
@@ -1679,17 +1695,27 @@ fn build_tripperware(
     Ok(Some(builder.build()))
 }
 
+fn is_trace_carrier_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("traceparent")
+        || name.eq_ignore_ascii_case("tracestate")
+        || name.eq_ignore_ascii_case("uber-trace-id")
+}
+
 fn to_grpc_request(request: &http::Request<Vec<u8>>) -> HttpRequest {
     let mut headers: Vec<Header> = Vec::new();
     for (name, value) in request.headers() {
         let Ok(value) = value.to_str() else {
             continue;
         };
-        let canonical = mimir_proto::httpgrpcpb::canonical_header_key(name.as_str());
-        match headers.iter_mut().find(|h| h.key == canonical) {
+        let key = if is_trace_carrier_header(name.as_str()) {
+            name.as_str().to_ascii_lowercase()
+        } else {
+            mimir_proto::httpgrpcpb::canonical_header_key(name.as_str())
+        };
+        match headers.iter_mut().find(|h| h.key == key) {
             Some(existing) => existing.values.push(value.to_string()),
             None => headers.push(Header {
-                key: canonical,
+                key,
                 values: vec![value.to_string()],
             }),
         }
@@ -1941,9 +1967,16 @@ impl TransportRoundTripper for TransportAdapter {
             .round_trip(&request)
             .map_err(|err| Box::new(err) as BoxError)?;
         let (parts, body) = response.into_parts();
+        let is_streaming = parts
+            .extensions
+            .get::<mimir_frontend::transport::StreamingResponse>()
+            .is_some();
         let status = parts.status;
         let headers = parts.headers;
         let mut out = HandlerResponse::new(status, body);
+        if is_streaming {
+            out.content_length = -1;
+        }
         out.headers = headers;
         Ok(out)
     }
@@ -2270,7 +2303,7 @@ pub(crate) fn frontend_router(
     let mut router = Router::new();
     for (path, methods) in query_paths(&prefix) {
         let state = state.clone();
-        let route_name = crate::server::metrics::make_label_value(&path.replace(':', ""));
+        let route_name = crate::server::metrics::normalize_route_template(&path);
         let handler = any(move |mut request: Request| {
             let state = state.clone();
             let route_name = route_name.clone();
@@ -3548,15 +3581,20 @@ mod tests {
     }
 
     #[test]
-    fn to_grpc_request_canonicalizes_header_keys() {
+    fn to_grpc_request_canonicalizes_http_headers_and_preserves_lowercase_trace_keys() {
+        let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
         let req = http::Request::builder()
             .method("GET")
-            .uri("/prometheus/api/v1/query_range?query=up")
+            .uri("/prometheus/api/v1/metadata")
             .header("content-type", "application/json")
             .header("accept-encoding", "gzip")
+            .header("accept-encoding", "snappy")
             .header("cache-control", "no-store")
             .header("x-scope-orgid", "tenant-1")
             .header("x-read-consistency-offsets", "0:42")
+            .header("traceparent", traceparent)
+            .header("tracestate", "congo=t61rcWkgMzE")
+            .header("uber-trace-id", "4bf92f3577b34da6a3ce929d0e0e4736:00f067aa0ba902b7:0:1")
             .body(Vec::new())
             .unwrap();
         let grpc = to_grpc_request(&req);
@@ -3567,12 +3605,93 @@ mod tests {
             "Cache-Control",
             "X-Scope-Orgid",
             "X-Read-Consistency-Offsets",
+            "traceparent",
+            "tracestate",
+            "uber-trace-id",
         ] {
             assert!(
                 keys.contains(&expected),
-                "expected canonical header key {expected}, got {keys:?}"
+                "expected header key {expected}, got {keys:?}"
             );
         }
+        assert!(!keys.contains(&"Traceparent"));
+        assert!(!keys.contains(&"Tracestate"));
+        assert!(!keys.contains(&"Uber-Trace-Id"));
+
+        // Case-sensitive Go HttpgrpcHeadersCarrier lookup on pass-through request.
+        assert_eq!(
+            grpc.headers
+                .iter()
+                .find(|h| h.key == "traceparent")
+                .and_then(|h| h.values.first())
+                .map(String::as_str),
+            Some(traceparent)
+        );
+        // Repeated values group under a single canonical key in order.
+        let accept_entries: Vec<&Header> = grpc
+            .headers
+            .iter()
+            .filter(|h| h.key == "Accept-Encoding")
+            .collect();
+        assert_eq!(accept_entries.len(), 1);
+        assert_eq!(accept_entries[0].values, vec!["gzip", "snappy"]);
+    }
+
+    #[test]
+    fn request_context_propagates_trace_context_into_scheduler_enqueue() {
+        let active_trace = mimir_common::tracing::TraceContext {
+            trace_id: [0xaa; 16],
+            span_id: [0xbb; 8],
+            sampled: true,
+            tracestate: Some("k=v".to_string()),
+            ..Default::default()
+        };
+        let mut req = http::Request::builder()
+            .method("GET")
+            .uri("/prometheus/api/v1/metadata")
+            .header("X-Scope-OrgID", "tenant-1")
+            .header(
+                "traceparent",
+                "00-11111111111111111111111111111111-2222222222222222-01",
+            )
+            .body(Vec::new())
+            .unwrap();
+        req.extensions_mut().insert(active_trace.clone());
+
+        let ctx = request_context(&req).expect("request_context");
+        let grpc_req = to_grpc_request(&req);
+        let mut fe_req = mimir_frontend::v2::FrontendRequest::new(
+            1,
+            String::new(),
+            "tenant-1".to_string(),
+            false,
+            ctx,
+        );
+        fe_req.payload = mimir_frontend::v2::FrontendRequestPayload::Http(Arc::new(grpc_req));
+        let msg = mimir_frontend::v2::FrontendToSchedulerAdapter
+            .frontend_to_scheduler_enqueue_request(&fe_req, "127.0.0.1:9095")
+            .unwrap();
+        let Some(mimir_proto::schedulerpb::frontend_to_scheduler::Payload::HttpRequest(out)) =
+            msg.payload
+        else {
+            panic!("expected HttpRequest payload");
+        };
+        assert_eq!(
+            out.headers
+                .iter()
+                .find(|h| h.key == "traceparent")
+                .and_then(|h| h.values.first())
+                .map(String::as_str),
+            Some(active_trace.to_traceparent().as_str())
+        );
+        assert_eq!(
+            out.headers
+                .iter()
+                .find(|h| h.key == "tracestate")
+                .and_then(|h| h.values.first())
+                .map(String::as_str),
+            Some("k=v")
+        );
     }
 
     #[tokio::test]
@@ -3632,6 +3751,68 @@ mod tests {
                         .body(AxumBody::empty())
                         .unwrap(),
                 )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            assert_eq!(seen_routes.lock().unwrap().last().unwrap(), expected);
+        }
+
+        // Pre-seeded RouteName from dskit HTTP middleware must be preserved, not overwritten.
+        let mut seeded_req = Request::builder()
+            .uri("/prometheus/api/v1/query?query=up")
+            .body(AxumBody::empty())
+            .unwrap();
+        seeded_req
+            .extensions_mut()
+            .insert(mimir_frontend::transport::RouteName(
+                "preseeded_middleware_route".to_string(),
+            ));
+        let resp = router.clone().oneshot(seeded_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            seen_routes.lock().unwrap().last().unwrap(),
+            "preseeded_middleware_route"
+        );
+
+        // Custom prefix containing a literal colon must turn ':' into '_' (matching dskit MakeLabelValue).
+        let custom_router = frontend_router(
+            Arc::new(Handler::new(
+                mimir_frontend::transport::HandlerConfig::default(),
+                {
+                    let seen_clone = Arc::clone(&seen_routes);
+                    Arc::new(move |req: http::Request<Vec<u8>>| {
+                        let route = req
+                            .extensions()
+                            .get::<mimir_frontend::transport::RouteName>()
+                            .map(|r| r.0.clone())
+                            .unwrap_or_default();
+                        seen_clone.lock().unwrap().push(route);
+                        Ok(HandlerResponse::new(
+                            StatusCode::OK,
+                            br#"{"status":"success"}"#.to_vec(),
+                        ))
+                    })
+                },
+                Arc::new(TestLogger),
+                None,
+            )),
+            false,
+            "anonymous".to_string(),
+            false,
+            1024 * 1024,
+            "/api:v2",
+            Arc::new(MimirConfig::default()),
+        );
+        for (uri, expected) in [
+            ("/api:v2/api/v1/query?query=up", "api_v2_api_v1_query"),
+            (
+                "/api:v2/api/v1/label/__name__/values",
+                "api_v2_api_v1_label_name_values",
+            ),
+        ] {
+            let resp = custom_router
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(AxumBody::empty()).unwrap())
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "{uri}");

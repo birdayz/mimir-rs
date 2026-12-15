@@ -252,4 +252,134 @@ fn test_query_stats_middleware_populates_shared_query_details_and_encode_time() 
         "encode_time must be recorded (> 0 ns), got {}",
         stats.load_encode_time()
     );
+    assert!(
+        resp.extensions()
+            .get::<mimir_frontend::transport::StreamingResponse>()
+            .is_some(),
+        "metrics query response must carry StreamingResponse marker so Server-Timing omits encode_time_seconds"
+    );
+}
+
+#[test]
+fn test_metrics_query_omits_encode_time_from_server_timing_but_logs_it() {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use mimir_common::logging::{LogLevel, Logger};
+    use mimir_frontend::querymiddleware::limits::MockLimits;
+    use mimir_frontend::querymiddleware::tripperware::TripperwareBuilder;
+    use mimir_frontend::querymiddleware::{Codec, Config, RoundTripper};
+    use mimir_frontend::transport::{
+        BoxError, Handler, HandlerConfig, HandlerResponse, RoundTripper as TransportRoundTripper,
+        StreamingResponse, TenantIds, RESPONSE_QUERY_STATS_HEADER_NAME, SERVICE_TIMING_HEADER_NAME,
+    };
+
+    struct StaticJsonRoundTripper;
+    impl RoundTripper for StaticJsonRoundTripper {
+        fn round_trip(
+            &self,
+            _request: &http::Request<Vec<u8>>,
+        ) -> Result<http::Response<Vec<u8>>, mimir_frontend::querymiddleware::MiddlewareError> {
+            let body = br#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"__name__":"up"},"values":[[100,"1"],[160,"2"]]}]}}"#;
+            Ok(http::Response::builder()
+                .status(http::StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(body.to_vec())
+                .unwrap())
+        }
+    }
+
+    struct Adapter(Arc<dyn RoundTripper>);
+    impl TransportRoundTripper for Adapter {
+        fn round_trip(&self, request: http::Request<Vec<u8>>) -> Result<HandlerResponse, BoxError> {
+            let resp = self
+                .0
+                .round_trip(&request)
+                .map_err(|err| Box::new(err) as BoxError)?;
+            let (parts, body) = resp.into_parts();
+            let is_streaming = parts.extensions.get::<StreamingResponse>().is_some();
+            let mut out = HandlerResponse::new(parts.status, body);
+            if is_streaming {
+                out.content_length = -1;
+            }
+            out.headers = parts.headers;
+            Ok(out)
+        }
+    }
+
+    struct CaptureLogger(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+    impl Logger for CaptureLogger {
+        fn log(&self, _level: LogLevel, fields: &[(&str, &str)]) {
+            let mut map = BTreeMap::new();
+            for (k, v) in fields {
+                map.insert((*k).to_string(), (*v).to_string());
+            }
+            self.0.lock().unwrap().push(map);
+        }
+    }
+
+    let tripperware = TripperwareBuilder::new(
+        Config::default(),
+        Arc::new(MockLimits::default()),
+        Codec::default(),
+    )
+    .build();
+    let rt = tripperware(Arc::new(StaticJsonRoundTripper));
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let handler = Handler::new(
+        HandlerConfig {
+            query_stats_enabled: true,
+            ..HandlerConfig::default()
+        },
+        Arc::new(Adapter(rt)),
+        Arc::new(CaptureLogger(Arc::clone(&logs))),
+        None,
+    );
+
+    let mut req = http::Request::builder()
+        .method("GET")
+        .uri("/prometheus/api/v1/query_range?query=up&start=100&end=160&step=60")
+        .header("X-Scope-OrgID", "tenant-1")
+        .header(RESPONSE_QUERY_STATS_HEADER_NAME, "true")
+        .body(Vec::new())
+        .unwrap();
+    req.extensions_mut()
+        .insert(TenantIds(vec!["tenant-1".to_string()]));
+
+    let resp = handler.serve_http(req);
+    assert_eq!(resp.status(), http::StatusCode::OK);
+
+    let server_timing = resp
+        .headers()
+        .get(SERVICE_TIMING_HEADER_NAME)
+        .and_then(|v| v.to_str().ok())
+        .expect("Server-Timing header must be present");
+    assert!(
+        !server_timing.contains("encode_time_seconds"),
+        "streamed metrics query Server-Timing must omit encode_time_seconds, got: {server_timing}"
+    );
+    assert!(
+        server_timing.contains("response_size_bytes;val=-1"),
+        "streamed metrics query Server-Timing must report response_size_bytes;val=-1, got: {server_timing}"
+    );
+
+    let logged = logs.lock().unwrap();
+    let stats_log = logged
+        .iter()
+        .find(|m| m.get("msg").map(String::as_str) == Some("query stats"))
+        .expect("expected query stats log line");
+    let logged_encode: f64 = stats_log
+        .get("encode_time_seconds")
+        .expect("query stats log must record encode_time_seconds")
+        .parse()
+        .expect("encode_time_seconds must be a float");
+    assert!(
+        logged_encode > 0.0,
+        "query stats log must record non-zero encode_time_seconds, got {logged_encode}"
+    );
+    let logged_size: usize = stats_log
+        .get("response_size_bytes")
+        .expect("query stats log must record response_size_bytes")
+        .parse()
+        .expect("response_size_bytes must be an integer");
+    assert_eq!(logged_size, resp.body().len());
 }

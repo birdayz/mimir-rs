@@ -225,3 +225,91 @@ fn block_index_attributes_are_read_through_the_metadata_cache() {
         mock.get_items().keys().collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn chunks_iter_cache_is_used_when_segment_files_is_empty() {
+    let setup = tokio::runtime::Runtime::new().unwrap();
+    let bucket = setup.block_on(async {
+        let bucket = bucket_with_one_block().await;
+        let user_bucket = bucket.for_user(TENANT);
+        let idx = mimir_storage::tsdb_blocks::bucketindex::read_index(&user_bucket, "")
+            .await
+            .unwrap();
+        let ulid = idx.blocks[0].id;
+        // Strip segment_files from meta.json and bucket index so chunk discovery must list chunks/.
+        let meta_path = format!("{ulid}/meta.json");
+        let meta_bytes = user_bucket.download(&meta_path).await.unwrap();
+        let mut meta_json: serde_json::Value = serde_json::from_slice(&meta_bytes).unwrap();
+        if let Some(thanos) = meta_json.get_mut("thanos").and_then(|v| v.as_object_mut()) {
+            thanos.remove("segment_files");
+            thanos.remove("files");
+        }
+        user_bucket
+            .upload(&meta_path, serde_json::to_vec(&meta_json).unwrap())
+            .await
+            .unwrap();
+        let (new_idx, _) = Updater::new(&user_bucket, "", 1, 1)
+            .update_index(None)
+            .await
+            .unwrap();
+        write_index(&user_bucket, "", &new_idx).await.unwrap();
+        bucket
+    });
+
+    let mock = MockRemoteCache::new();
+    let cache: mimir_storage::tsdb_blocks::bucketcache::CacheHandle = Arc::new(mock.clone());
+    let mut caching_cfg = CachingBucketConfig::new();
+    caching_cfg.cache_iter(
+        "chunks-iter",
+        cache,
+        mimir_storage::tsdb_blocks::caching_config::is_chunks_dir,
+        Duration::from_secs(300),
+        Arc::new(mimir_storage::tsdb_blocks::bucketcache::SnappyIterCodec::default()),
+    );
+    let registry = prometheus::Registry::new();
+    let caching =
+        CachingBucket::new("store-gateway", "test", bucket.clone(), caching_cfg, &registry)
+            .unwrap();
+
+    let sync_dir = tempfile::tempdir().unwrap();
+    let mut stores = BucketStores::new(bucket.clone())
+        .try_with_bucket_store_config(mimir_config::BucketStoreConfig::default())
+        .unwrap()
+        .with_sync_dir(sync_dir.path().to_string_lossy().into_owned());
+    stores.caching_bucket = Some(caching);
+    stores.initial_sync().unwrap();
+
+    let samples = sample_count(stores.series(TENANT, &all_series_request()).unwrap());
+    assert_eq!(samples, 10);
+
+    let mut iter_requests = 0.0;
+    for mf in registry.gather() {
+        if mf.get_name() == "thanos_store_bucket_cache_operation_requests_total" {
+            for metric in mf.get_metric() {
+                let mut config = "";
+                let mut operation = "";
+                for lp in metric.get_label() {
+                    if lp.get_name() == "config" {
+                        config = lp.get_value();
+                    } else if lp.get_name() == "operation" {
+                        operation = lp.get_value();
+                    }
+                }
+                if config == "chunks-iter" && operation == "iter" {
+                    iter_requests += metric.get_counter().get_value();
+                }
+            }
+        }
+    }
+    assert!(
+        iter_requests >= 1.0,
+        "expected chunks-iter cache requests >= 1, got {iter_requests}"
+    );
+    assert!(
+        mock.get_items()
+            .keys()
+            .any(|k| k.contains(":iter:") && k.contains(TENANT) && k.contains("/chunks")),
+        "expected tenant-scoped chunks-iter cache key, got {:?}",
+        mock.get_items().keys().collect::<Vec<_>>()
+    );
+}

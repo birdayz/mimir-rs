@@ -631,6 +631,33 @@ async fn test_sharded_avg_shares_one_remote_exec_group_per_shard() {
         4,
         "4-shard avg must issue exactly 4 remote execution requests (one per shard), not 8"
     );
+    use mimir_proto::streamingpromqlpb::core::{AggregationOperation, VectorSelectorDetails};
+    use mimir_proto::streamingpromqlpb::multiaggregation::MultiAggregationInstanceDetails;
+    use mimir_proto::streamingpromqlpb::planning::NodeType;
+    use prost::Message as _;
+
+    fn find_shard_value(
+        nodes: &[mimir_proto::streamingpromqlpb::planning::EncodedNode],
+        idx: usize,
+    ) -> Option<String> {
+        let node = nodes.get(idx)?;
+        if node.node_type == NodeType::NODE_TYPE_VECTOR_SELECTOR as i32 {
+            let selector = VectorSelectorDetails::decode(node.details.as_slice()).ok()?;
+            for m in selector.matchers {
+                if m.name == "__query_shard__" {
+                    return Some(m.value);
+                }
+            }
+        }
+        for &child in &node.children {
+            if let Some(shard) = find_shard_value(nodes, child as usize) {
+                return Some(shard);
+            }
+        }
+        None
+    }
+
+    let mut seen_shards = HashSet::new();
     for (idx, enqueue) in enqueues.iter().enumerate() {
         let eval_req = request_from_enqueue(enqueue);
         assert_eq!(
@@ -638,7 +665,43 @@ async fn test_sharded_avg_shares_one_remote_exec_group_per_shard() {
             2,
             "shard request {idx} must bundle both sum and count MultiAggregationInstance nodes"
         );
+        let mut ops = HashSet::new();
+        let mut shard_ids = HashSet::new();
+        for eval_node in &eval_req.nodes {
+            let plan_node = &eval_req.plan.nodes[eval_node.node_index as usize];
+            let details = MultiAggregationInstanceDetails::decode(plan_node.details.as_slice())
+                .expect("decode MultiAggregationInstanceDetails");
+            let agg = details.aggregation.expect("aggregation details");
+            ops.insert(agg.op);
+            let shard = find_shard_value(&eval_req.plan.nodes, eval_node.node_index as usize)
+                .expect("each evaluation node must trace down to a __query_shard__ selector");
+            shard_ids.insert(shard);
+        }
+        assert_eq!(
+            ops,
+            HashSet::from([
+                AggregationOperation::AGGREGATION_SUM as i32,
+                AggregationOperation::AGGREGATION_COUNT as i32,
+            ]),
+            "shard request {idx} must pair one sum and one count aggregation"
+        );
+        assert_eq!(
+            shard_ids.len(),
+            1,
+            "shard request {idx} sum and count must target the same shard, got {shard_ids:?}"
+        );
+        seen_shards.extend(shard_ids);
     }
+    assert_eq!(
+        seen_shards,
+        HashSet::from([
+            "1_of_4".to_string(),
+            "2_of_4".to_string(),
+            "3_of_4".to_string(),
+            "4_of_4".to_string(),
+        ]),
+        "expected all 4 distinct shards to be evaluated"
+    );
 }
 
 fn abort_ids(scheduler: &Scheduler) -> Vec<String> {

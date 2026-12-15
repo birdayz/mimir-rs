@@ -39,7 +39,7 @@ use regex::Regex;
 
 use super::body::TrackedBody;
 use super::http_server::ServedOverHttp;
-use super::metrics::{make_label_value, ServerMetrics};
+use super::metrics::ServerMetrics;
 
 /// Marker extension on 405 responses produced by the router's method-mismatch fallback (as
 /// opposed to handlers answering 405 themselves): gorilla/mux reports such requests as unmatched.
@@ -287,19 +287,7 @@ fn is_method_mismatch_before_run(req: &Request, cfg: &HttpMiddlewareConfig) -> b
 /// (`/*rest` in axum) are named after their prefix, as gorilla/mux `PathPrefix` templates are.
 fn route_name(req: &Request) -> Option<String> {
     let p = req.extensions().get::<MatchedPath>()?.as_str();
-    let mut p = match p.rfind("/*") {
-        Some(i) => &p[..i],
-        None => p,
-    };
-    // dskit registers `/debug/pprof/cmdline` as its own route and everything else under the
-    // `/debug/pprof` PathPrefix route.
-    const PPROF: &str = "/debug/pprof";
-    if let Some(i) = p.find(PPROF) {
-        if &p[i + PPROF.len()..] != "/cmdline" {
-            p = &p[..i + PPROF.len()];
-        }
-    }
-    Some(make_label_value(&p.replace(':', "")))
+    Some(super::metrics::normalize_route_template(p))
 }
 
 fn is_ws_handshake(headers: &HeaderMap) -> bool {
@@ -1038,5 +1026,104 @@ mod tests {
         assert_eq!(labels.get("cutoff_ms"), Some(&"25"));
         assert_eq!(labels.get("method"), Some(&"GET"));
         assert_eq!(labels.get("route"), Some(&"slow"));
+    }
+
+    #[tokio::test]
+    async fn dskit_http_middleware_inserts_route_name_for_downstream_handlers() {
+        use axum::routing::get;
+        use axum::Router;
+        use http_body_util::BodyExt;
+        use prometheus::Registry;
+        use tower::ServiceExt;
+
+        struct NoopLogger;
+        impl Logger for NoopLogger {
+            fn log(&self, _: LogLevel, _: &[(&str, &str)]) {}
+        }
+
+        let reg = Registry::new();
+        let metrics = ServerMetrics::new(&reg, false, false).unwrap();
+        let cfg = Arc::new(HttpMiddlewareConfig {
+            metrics,
+            logger: Arc::new(NoopLogger),
+            log_request_headers: false,
+            log_request_at_info_level: false,
+            log_source_ips: None,
+            trace_source_ips: None,
+            exclude_headers: Vec::new(),
+            trace_request_headers: false,
+            trace_exclude_headers: Vec::new(),
+            create_new_traces: false,
+            cluster_validation: None,
+            http_path_prefix: String::new(),
+            cost_attribution_path: None,
+            compartments_enabled: false,
+        });
+
+        let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let record = |seen: Arc<Mutex<Vec<Option<String>>>>| {
+            get(move |req: Request| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let route = req
+                        .extensions()
+                        .get::<mimir_frontend::transport::RouteName>()
+                        .map(|r| r.0.clone());
+                    seen.lock().push(route);
+                    "ok"
+                }
+            })
+        };
+
+        let app = Router::new()
+            .route("/prometheus/api/v1/query", record(Arc::clone(&seen)))
+            .route(
+                "/prometheus/api/v1/label/:name/values",
+                record(Arc::clone(&seen)),
+            )
+            .route("/api:v2/api/v1/query", record(Arc::clone(&seen)))
+            .route(
+                "/api:v2/api/v1/label/:name/values",
+                record(Arc::clone(&seen)),
+            )
+            .route("/debug/pprof/prom/api/v1/query", record(Arc::clone(&seen)))
+            .route("/debug/pprof/profile", record(Arc::clone(&seen)))
+            .route("/debug/pprof/cmdline", record(Arc::clone(&seen)))
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&cfg),
+                dskit_http_middleware,
+            ));
+
+        for (uri, expected) in [
+            ("/prometheus/api/v1/query?query=up", "prometheus_api_v1_query"),
+            (
+                "/prometheus/api/v1/label/__name__/values",
+                "prometheus_api_v1_label_name_values",
+            ),
+            ("/api:v2/api/v1/query?query=up", "api_v2_api_v1_query"),
+            (
+                "/api:v2/api/v1/label/__name__/values",
+                "api_v2_api_v1_label_name_values",
+            ),
+            (
+                "/debug/pprof/prom/api/v1/query",
+                "debug_pprof_prom_api_v1_query",
+            ),
+            ("/debug/pprof/profile", "debug_pprof"),
+            ("/debug/pprof/cmdline", "debug_pprof_cmdline"),
+        ] {
+            let mut req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            req.extensions_mut().insert(ServedOverHttp {
+                remote_addr: "127.0.0.1:12345".parse().unwrap(),
+            });
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            let _ = resp.into_body().collect().await.unwrap();
+            assert_eq!(
+                seen.lock().last().cloned().flatten().as_deref(),
+                Some(expected),
+                "unexpected RouteName for {uri}"
+            );
+        }
     }
 }

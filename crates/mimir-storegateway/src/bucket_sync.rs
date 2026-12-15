@@ -57,7 +57,7 @@ fn chunk_objects(
         return block_on_bucket(async move { caching.iter_dir(&prefix).await });
     }
     let bucket = bucket.clone();
-    block_on_bucket(async move { bucket.list_all(&prefix).await })
+    block_on_bucket(async move { bucket.iter_dir(&prefix).await })
 }
 
 impl BucketStore {

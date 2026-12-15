@@ -22,8 +22,15 @@ pub trait IterCodec: Send + Sync {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct JSONIterCodec;
 
+const MAX_SNAPPY_ITER_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
 impl IterCodec for JSONIterCodec {
     fn encode(&self, files: &[String]) -> Result<Vec<u8>, String> {
+        if files.is_empty() {
+            // Go CachingBucket.Iter initializes `var list []string` (nil slice), which
+            // encoding/json marshals as `null`.
+            return Ok(b"null".to_vec());
+        }
         serde_json::to_vec(files).map_err(|e| e.to_string())
     }
 
@@ -59,6 +66,13 @@ impl<C: IterCodec> IterCodec for SnappyIterCodec<C> {
     }
 
     fn decode(&self, data: &[u8]) -> Result<Vec<String>, String> {
+        let decompressed_len = snap::raw::decompress_len(data)
+            .map_err(|e| format!("SnappyIterCodec: {e}"))?;
+        if decompressed_len > MAX_SNAPPY_ITER_DECOMPRESSED_BYTES {
+            return Err(format!(
+                "SnappyIterCodec: decompressed length {decompressed_len} exceeds max {MAX_SNAPPY_ITER_DECOMPRESSED_BYTES}"
+            ));
+        }
         let raw = snap::raw::Decoder::new()
             .decompress_vec(data)
             .map_err(|e| format!("SnappyIterCodec: {e}"))?;
@@ -386,10 +400,15 @@ mod tests {
         assert_eq!(codec.decode(&go_snappy_null).unwrap(), Vec::<String>::new());
 
         let encoded_empty = codec.encode(&[]).unwrap();
+        assert_eq!(encoded_empty, go_snappy_null);
         assert_eq!(codec.decode(&encoded_empty).unwrap(), Vec::<String>::new());
 
         let items = vec!["block-1/".to_string(), "block-2/".to_string()];
         let encoded = codec.encode(&items).unwrap();
         assert_eq!(codec.decode(&encoded).unwrap(), items);
+
+        // Varint claiming 256 MiB decompressed payload must be rejected before allocation.
+        let oversized = [0x80, 0x80, 0x80, 0x80, 0x01];
+        assert!(codec.decode(&oversized).is_err());
     }
 }

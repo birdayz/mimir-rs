@@ -177,15 +177,13 @@ impl Distributor {
     fn headers_to_grpc(headers: &HeaderMap) -> Vec<HttpHeader> {
         let mut grouped: Vec<HttpHeader> = Vec::new();
         for (name, value) in headers {
+            let key = mimir_proto::httpgrpcpb::canonical_header_key(name.as_str());
             let value = value.to_str().unwrap_or("").to_string();
-            if let Some(header) = grouped
-                .iter_mut()
-                .find(|h| h.key.eq_ignore_ascii_case(name.as_str()))
-            {
+            if let Some(header) = grouped.iter_mut().find(|h| h.key == key) {
                 header.values.push(value);
             } else {
                 grouped.push(HttpHeader {
-                    key: name.as_str().to_string(),
+                    key,
                     values: vec![value],
                 });
             }
@@ -768,5 +766,32 @@ mod tests {
         let (resp, urls) = run_with_query(Method::DELETE, url, &[true; 5], b"", 1).await;
         assert_eq!(resp.status, StatusCode::OK);
         assert_eq!(urls, vec![url.to_string()]);
+    }
+
+    #[test]
+    fn headers_to_grpc_canonicalizes_and_groups_repeated_values() {
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "application/json".parse().unwrap());
+        headers.insert("x-scope-orgid", "tenant-1".parse().unwrap());
+        headers.append("accept", "application/json".parse().unwrap());
+        headers.append("accept", "text/plain".parse().unwrap());
+
+        let grpc = Distributor::headers_to_grpc(&headers);
+        let by_key = |key: &str| {
+            grpc.iter()
+                .filter(|h| h.key == key)
+                .collect::<Vec<&HttpHeader>>()
+        };
+        assert_eq!(by_key("Content-Type").len(), 1);
+        assert_eq!(by_key("Content-Type")[0].values, vec!["application/json"]);
+        assert_eq!(by_key("X-Scope-Orgid").len(), 1);
+        assert_eq!(by_key("X-Scope-Orgid")[0].values, vec!["tenant-1"]);
+        assert_eq!(by_key("Accept").len(), 1);
+        assert_eq!(
+            by_key("Accept")[0].values,
+            vec!["application/json", "text/plain"]
+        );
+        assert!(by_key("content-type").is_empty());
+        assert!(by_key("x-scope-orgid").is_empty());
     }
 }

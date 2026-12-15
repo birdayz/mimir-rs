@@ -1488,11 +1488,12 @@ async fn route_tenant_request(
         if k == axum::http::header::CONTENT_LENGTH {
             continue;
         }
+        let key = mimir_proto::httpgrpcpb::canonical_header_key(k.as_str());
         let value = v.to_str().unwrap_or_default().to_string();
-        match headers.iter_mut().find(|h| h.key == k.as_str()) {
+        match headers.iter_mut().find(|h| h.key == key) {
             Some(h) => h.values.push(value),
             None => headers.push(crate::alertmanagerpb::HttpHeader {
-                key: k.as_str().to_string(),
+                key,
                 values: vec![value],
             }),
         }

@@ -852,11 +852,14 @@ impl RoundTripper for MetricsHttpRoundTripper {
         {
             stats.add_encode_time(encode_nanos);
         }
-        http::Response::builder()
+        let mut resp = http::Response::builder()
             .status(http::StatusCode::OK)
             .header(http::header::CONTENT_TYPE, content_type)
             .body(body)
-            .map_err(|err| MiddlewareError::internal(err.to_string()))
+            .map_err(|err| MiddlewareError::internal(err.to_string()))?;
+        resp.extensions_mut()
+            .insert(crate::transport::StreamingResponse);
+        Ok(resp)
     }
 }
 

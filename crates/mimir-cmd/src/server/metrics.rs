@@ -309,6 +309,25 @@ pub fn make_label_value(path: &str) -> String {
     }
 }
 
+/// Normalizes an Axum matched route template into a dskit Prometheus route label.
+/// Prefix wildcards (`/*rest`) are trimmed like Gorilla Mux `PathPrefix` templates,
+/// registered `/debug/pprof` sub-routes collapse to `<prefix>/debug/pprof` (keeping
+/// `/debug/pprof/cmdline` distinct), and `make_label_value` converts non-alphanumerics
+/// to underscores without deleting literal colons in custom prefixes such as `/api:v2`.
+pub(crate) fn normalize_route_template(matched_path: &str) -> String {
+    let mut p = match matched_path.rfind("/*") {
+        Some(i) => &matched_path[..i],
+        None => matched_path,
+    };
+    const PPROF: &str = "/debug/pprof";
+    if let Some(i) = p.find(PPROF) {
+        if matches!(&p[i + PPROF.len()..], "" | "/" | "/profile" | "/symbol") {
+            p = &p[..i + PPROF.len()];
+        }
+    }
+    make_label_value(p)
+}
+
 /// gRPC status code name (`codes.Code.String()`), or the HTTP status for httpgrpc errors (dskit
 /// `instrumentationLabel.statusCodeToString` with `ReportGRPCStatusOption`, as Mimir enables
 /// `-server.report-grpc-codes-in-instrumentation-label-enabled` by default). With the option

@@ -1550,10 +1550,13 @@ impl AlertmanagerGrpc {
         request: tonic::Request<HttpRequest>,
     ) -> Result<HttpResponse, tonic::Status> {
         let tenant = grpc_tenant(request.metadata()).ok();
-        let resp = self
+        let mut resp = self
             .am
             .handle_request_async(tenant.as_deref(), request.into_inner())
             .await;
+        for h in &mut resp.headers {
+            h.key = mimir_proto::httpgrpcpb::canonical_header_key(&h.key);
+        }
         // Go `server.NewServer(..., server.WithReturn4XXErrors)`: 4xx and 5xx
         // responses are returned as httpgrpc errors.
         if resp.code / 100 == 4 || resp.code / 100 == 5 {
@@ -1563,7 +1566,7 @@ impl AlertmanagerGrpc {
                     .headers
                     .into_iter()
                     .map(|h| mimir_proto::httpgrpcpb::Header {
-                        key: mimir_proto::httpgrpcpb::canonical_header_key(&h.key),
+                        key: h.key,
                         values: h.values,
                     })
                     .collect(),
@@ -2206,5 +2209,85 @@ mod tests {
             .set_full_state("user-bad", &FullStateDesc::default())
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn alertmanager_grpc_handle_request_canonicalizes_success_and_error_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let am = test_am(dir.path());
+        am.start().unwrap();
+        let mut configs = BTreeMap::new();
+        configs.insert(
+            "tenant-a".to_string(),
+            AlertConfigDesc {
+                user: "tenant-a".to_string(),
+                raw_config: "route:
+  receiver: default
+receivers:
+  - name: default
+"
+                    .to_string(),
+                templates: Vec::new(),
+            },
+        );
+        am.sync_configs(&configs);
+        let grpc = AlertmanagerGrpc { am };
+
+        // Success (200 OK) response from /api/v2/status must carry literal canonical "Content-Type".
+        let mut ok_req = tonic::Request::new(HttpRequest {
+            method: "GET".to_string(),
+            url: "/alertmanager/api/v2/status".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        });
+        ok_req
+            .metadata_mut()
+            .insert("x-scope-orgid", "tenant-a".parse().unwrap());
+        let ok_resp = grpc
+            .handle_request_grpc(ok_req)
+            .await
+            .expect("200 OK status response");
+        assert_eq!(ok_resp.code, 200);
+        assert!(
+            ok_resp.headers.iter().any(|h| h.key == "Content-Type"),
+            "expected literal Content-Type header in 200 OK gRPC response, got {:?}",
+            ok_resp.headers
+        );
+        assert!(
+            !ok_resp.headers.iter().any(|h| h.key == "content-type"),
+            "unexpected lowercase content-type header in 200 OK gRPC response: {:?}",
+            ok_resp.headers
+        );
+
+        // Error (400 Bad Request on malformed JSON to /api/v2/silences) must decode with literal canonical "Content-Type".
+        let mut err_req = tonic::Request::new(HttpRequest {
+            method: "POST".to_string(),
+            url: "/alertmanager/api/v2/silences".to_string(),
+            headers: vec![mimir_alertmanager::alertmanagerpb::HttpHeader {
+                key: "Content-Type".to_string(),
+                values: vec!["application/json".to_string()],
+            }],
+            body: b"{not valid json".to_vec(),
+        });
+        err_req
+            .metadata_mut()
+            .insert("x-scope-orgid", "tenant-a".parse().unwrap());
+        let status = grpc
+            .handle_request_grpc(err_req)
+            .await
+            .expect_err("malformed POST /api/v2/silences must return httpgrpc error");
+        let decoded = crate::grpc::httpgrpc_response_from_error(&status)
+            .expect("status details must decode as httpgrpc HttpResponse");
+        assert_eq!(decoded.code, 400);
+        assert!(
+            decoded.headers.iter().any(|h| h.key == "Content-Type"),
+            "expected literal Content-Type header in decoded error details, got {:?}",
+            decoded.headers
+        );
+        assert!(
+            !decoded.headers.iter().any(|h| h.key == "content-type"),
+            "unexpected lowercase content-type header in decoded error details: {:?}",
+            decoded.headers
+        );
     }
 }
