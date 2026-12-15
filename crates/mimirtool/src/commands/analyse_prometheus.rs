@@ -197,9 +197,9 @@ impl PrometheusApiLike for PrometheusApi {
     ) -> Result<Vec<String>> {
         let url = self.url(&format!("/api/v1/label/{label}/values"))?;
         let query = format!(
-            "start={}&end={}",
-            format_time_param(start),
-            format_time_param(end)
+            "end={}&start={}",
+            format_time_param(end),
+            format_time_param(start)
         );
         let body = self.get(&url, &query, timeout)?;
         let value: serde_json::Value = serde_json::from_slice(&body)?;
@@ -215,9 +215,13 @@ impl PrometheusApiLike for PrometheusApi {
 
     fn query(&self, query: &str, time: SystemTime, timeout: Duration) -> Result<Option<Vec<(String, f64)>>> {
         let url = self.url("/api/v1/query")?;
-        let body = self.get(
+        let body = self.post_with_get_fallback(
             &url,
-            &format!("query={}&time={}", url_encode(query), format_time_param(time)),
+            &format!(
+                "query={}&time={}",
+                form_encode(query),
+                format_time_param(time)
+            ),
             timeout,
         )?;
         let value: serde_json::Value = serde_json::from_slice(&body)?;
@@ -268,16 +272,14 @@ impl PrometheusApiLike for PrometheusApi {
 
 impl PrometheusApi {
     fn url(&self, path: &str) -> Result<String> {
-        let base = reqwest::Url::parse(&self.address).context("parse address")?;
-        Ok(base.join(path)?.to_string())
+        join_path(&self.address, path)
     }
 
-    fn get(&self, url: &str, query: &str, timeout: Duration) -> Result<Vec<u8>> {
-        let mut request = reqwest::blocking::Client::builder()
-            .timeout(timeout)
-            .build()?
-            .get(format!("{url}?{query}"))
-            .header("User-Agent", user_agent());
+    fn apply_headers(
+        &self,
+        mut request: reqwest::blocking::RequestBuilder,
+    ) -> reqwest::blocking::RequestBuilder {
+        request = request.header("User-Agent", user_agent());
         if !self.username.is_empty() {
             request = request.basic_auth(&self.username, Some(&self.password));
         } else if !self.password.is_empty() {
@@ -288,8 +290,53 @@ impl PrometheusApi {
         if !self.tenant_id.is_empty() {
             request = request.header("X-Scope-OrgID", &self.tenant_id);
         }
-        let response = request.send()?;
+        request
+    }
+
+    fn get(&self, url: &str, query: &str, timeout: Duration) -> Result<Vec<u8>> {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(timeout)
+            .build()?;
+        let response = self.apply_headers(client.get(format!("{url}?{query}"))).send()?;
         let status = response.status();
+        let body = response.bytes()?;
+        if !status.is_success() {
+            let text = String::from_utf8_lossy(&body);
+            return Err(anyhow!(
+                "server returned HTTP status: {status}, body: {text:?}"
+            ));
+        }
+        Ok(body.to_vec())
+    }
+
+    /// Matches prometheus/client_golang api/prometheus/v1 DoGetFallback: sends POST with
+    /// application/x-www-form-urlencoded body, falling back to GET on 403/405/501.
+    fn post_with_get_fallback(
+        &self,
+        url: &str,
+        encoded_args: &str,
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(timeout)
+            .build()?;
+        let response = self
+            .apply_headers(
+                client
+                    .post(url)
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(encoded_args.to_string()),
+            )
+            .send()?;
+        let status = response.status();
+        if matches!(
+            status,
+            reqwest::StatusCode::FORBIDDEN
+                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                | reqwest::StatusCode::NOT_IMPLEMENTED
+        ) {
+            return self.get(url, encoded_args, timeout);
+        }
         let body = response.bytes()?;
         if !status.is_success() {
             let text = String::from_utf8_lossy(&body);
@@ -302,15 +349,25 @@ impl PrometheusApi {
 }
 
 fn join_path(base: &str, path: &str) -> Result<String> {
-    let base = reqwest::Url::parse(base).context("parse address")?;
-    Ok(base.join(path.trim_start_matches('/'))?.to_string())
+    let mut url = reqwest::Url::parse(base).context("parse address")?;
+    let base_path = url.path().trim_end_matches('/');
+    let suffix = path.trim_start_matches('/');
+    let joined = if suffix.is_empty() {
+        base_path.to_string()
+    } else {
+        format!("{base_path}/{suffix}")
+    };
+    url.set_path(&joined);
+    Ok(url.to_string())
 }
 
-fn url_encode(value: &str) -> String {
+fn form_encode(value: &str) -> String {
     let mut out = String::new();
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
             out.push(byte as char);
+        } else if byte == b' ' {
+            out.push('+');
         } else {
             out.push('%');
             out.push(char::from(b"0123456789ABCDEF"[(byte >> 4) as usize]));
@@ -325,14 +382,7 @@ fn format_time_param(time: SystemTime) -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_else(|_| Duration::from_secs(0));
     let seconds = duration.as_secs() as f64 + f64::from(duration.subsec_nanos()) / 1e9;
-    let mut text = format!("{seconds:.9}");
-    while text.contains('.') && text.ends_with('0') {
-        text.pop();
-    }
-    if text.ends_with('.') {
-        text.pop();
-    }
-    text
+    format!("{seconds}")
 }
 
 #[derive(Clone, Debug, Default)]
@@ -601,4 +651,170 @@ pub fn run(ctx: &KingpinContext, _env: &EnvVarNames) -> Result<()> {
         logger: crate::log::Logger::default(),
     };
     cmd.run().map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[derive(Debug)]
+    struct RecordedRequest {
+        method: String,
+        target: String,
+        content_type: Option<String>,
+        body: String,
+    }
+
+    fn spawn_mock_prometheus() -> (String, std::thread::JoinHandle<Vec<RecordedRequest>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut recorded = Vec::new();
+            // 1 in-use query + 1 label values request + 1 unused metric query
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut tmp).unwrap();
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let mut lines = head.lines();
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let target = parts.next().unwrap_or("").to_string();
+                let mut content_len = 0usize;
+                let mut content_type = None;
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let k_lower = k.trim().to_ascii_lowercase();
+                        if k_lower == "content-length" {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        } else if k_lower == "content-type" {
+                            content_type = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                while buf.len() < header_end + 4 + content_len {
+                    let n = stream.read(&mut tmp).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body = String::from_utf8_lossy(
+                    &buf[header_end + 4..header_end + 4 + content_len],
+                )
+                .to_string();
+                let resp_body = if target.starts_with("/prometheus/api/v1/query") && method == "POST"
+                {
+                    r#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"job":"app"},"value":[1700000000,"3"]}]}}"#
+                } else if target.starts_with("/prometheus/api/v1/label/__name__/values?")
+                    && method == "GET"
+                {
+                    r#"{"status":"success","data":["http_requests_total","unused_metric"]}"#
+                } else {
+                    let msg = "404 page not found\n";
+                    let resp = format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+                        msg.len()
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                    recorded.push(RecordedRequest {
+                        method,
+                        target,
+                        content_type,
+                        body,
+                    });
+                    continue;
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                recorded.push(RecordedRequest {
+                    method,
+                    target,
+                    content_type,
+                    body,
+                });
+            }
+            recorded
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn run_analyze_case(use_prefix_flag: bool) {
+        let (base_url, handle) = spawn_mock_prometheus();
+        let dir = tempfile::tempdir().unwrap();
+        let grafana_file = dir.path().join("metrics-in-grafana.json");
+        let output_file = dir.path().join("prometheus-metrics.json");
+        std::fs::write(&grafana_file, r#"{"metricsUsed":["http_requests_total"]}"#).unwrap();
+
+        let (address, prometheus_http_prefix) = if use_prefix_flag {
+            (base_url, "/prometheus".to_string())
+        } else {
+            (format!("{base_url}/prometheus"), String::new())
+        };
+
+        let cmd = PrometheusAnalyzeCommand {
+            address,
+            prometheus_http_prefix,
+            tenant_id: "tenant-1".to_string(),
+            read_timeout: Duration::from_secs(5),
+            grafana_metrics_file: grafana_file.to_string_lossy().to_string(),
+            ruler_metrics_file: dir.path().join("missing.json").to_string_lossy().to_string(),
+            output_file: output_file.to_string_lossy().to_string(),
+            concurrency: 1,
+            ..Default::default()
+        };
+        let result = cmd.run().unwrap();
+        assert_eq!(result.in_use_active_series, 3);
+        assert_eq!(result.additional_active_series, 3);
+        assert_eq!(result.total_active_series, 6);
+
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].target, "/prometheus/api/v1/query");
+        assert_eq!(
+            requests[0].content_type.as_deref(),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert!(
+            requests[0].body.starts_with(
+                "query=count+by+%28job%29+%28http_requests_total%7B__ignore_usage__%3D%22%22%7D%29&time="
+            ),
+            "unexpected query body: {}",
+            requests[0].body
+        );
+        assert_eq!(requests[1].method, "GET");
+        assert!(
+            requests[1]
+                .target
+                .starts_with("/prometheus/api/v1/label/__name__/values?end="),
+            "unexpected label values target: {}",
+            requests[1].target
+        );
+        assert!(requests[1].target.contains("&start="));
+        assert_eq!(requests[2].method, "POST");
+        assert_eq!(requests[2].target, "/prometheus/api/v1/query");
+    }
+
+    #[test]
+    fn analyze_prometheus_preserves_prefix_flag_and_posts_queries() {
+        run_analyze_case(true);
+    }
+
+    #[test]
+    fn analyze_prometheus_preserves_address_path_and_posts_queries() {
+        run_analyze_case(false);
+    }
 }

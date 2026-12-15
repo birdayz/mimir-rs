@@ -301,15 +301,25 @@ pub struct UploadResult {
 pub(crate) struct ClientLogger {
     level: crate::log::Level,
     enabled: bool,
+    path: Option<String>,
     block: String,
+    sink: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
 }
 
 impl ClientLogger {
-    fn new(level: crate::log::Level, enabled: bool, block: Ulid) -> Self {
+    fn new(
+        level: crate::log::Level,
+        enabled: bool,
+        path: Option<String>,
+        block: Ulid,
+        sink: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
+    ) -> Self {
         Self {
             level,
             enabled,
+            path,
             block: block.to_string(),
+            sink,
         }
     }
 
@@ -324,17 +334,23 @@ impl ClientLogger {
             crate::log::Level::Warn => "warn",
             crate::log::Level::Error => "error",
         };
-        let mut kvs: Vec<(&str, &str)> = vec![
-            ("ts", &ts),
-            ("level", level_str),
-            ("block", &self.block),
-            ("msg", msg),
-        ];
+        let mut kvs: Vec<(&str, &str)> = vec![("ts", &ts), ("level", level_str)];
+        if let Some(path) = &self.path {
+            kvs.push(("path", path.as_str()));
+        }
+        kvs.push(("block", &self.block));
+        kvs.push(("msg", msg));
         kvs.extend(fields.iter().map(|(k, v)| (*k, v.as_str())));
-        eprintln!(
-            "{}",
-            mimir_common::logging::format_logfmt_line(&kvs).trim_end_matches('\n')
-        );
+        let line = mimir_common::logging::format_logfmt_line(&kvs);
+        let trimmed = line.trim_end_matches('\n');
+        if let Some(sink) = &self.sink {
+            if let Ok(mut buf) = sink.lock() {
+                use std::io::Write;
+                let _ = writeln!(&mut *buf, "{trimmed}");
+            }
+        } else {
+            eprintln!("{trimmed}");
+        }
     }
 
     fn info(&self, msg: &str, fields: &[(&str, String)]) {
@@ -386,6 +402,8 @@ impl MimirClient {
             sleep_time,
             crate::log::Level::Info,
             logger.enabled(),
+            None,
+            None,
         )
     }
 
@@ -397,9 +415,30 @@ impl MimirClient {
         level: crate::log::Level,
         enabled: bool,
     ) -> Result<(), ClientError> {
-        self.backfill_block_impl(bucket, block_id, sleep_time, level, enabled)
+        self.backfill_block_impl(bucket, block_id, sleep_time, level, enabled, None, None)
     }
 
+    pub fn backfill_block_with_log_level_and_path(
+        &self,
+        bucket: &dyn BucketReader,
+        block_id: Ulid,
+        sleep_time: std::time::Duration,
+        level: crate::log::Level,
+        enabled: bool,
+        path: Option<&str>,
+    ) -> Result<(), ClientError> {
+        self.backfill_block_impl(
+            bucket,
+            block_id,
+            sleep_time,
+            level,
+            enabled,
+            path.map(str::to_string),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn backfill_block_impl(
         &self,
         bucket: &dyn BucketReader,
@@ -407,9 +446,11 @@ impl MimirClient {
         sleep_time: std::time::Duration,
         level: crate::log::Level,
         enabled: bool,
+        path: Option<String>,
+        sink: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
     ) -> Result<(), ClientError> {
         let block_meta = get_block_meta(bucket, block_id)?;
-        let logger = ClientLogger::new(level, enabled, block_id);
+        let logger = ClientLogger::new(level, enabled, path, block_id, sink);
         let logger = &logger;
         let block_id = block_meta.ulid;
         let block_path = format!(
@@ -417,7 +458,6 @@ impl MimirClient {
             UPLOAD_BLOCK_PREFIX,
             path_escape(&block_id.to_string())
         );
-        let block_field = [("block", block_id.to_string())];
 
         logger.info(
             "making request to start block upload",
@@ -477,7 +517,7 @@ impl MimirClient {
                 &[("state", upload_result.state.clone())],
             );
             if upload_result.state == "complete" {
-                logger.info("block uploaded successfully", &block_field);
+                logger.info("block uploaded successfully", &[]);
                 return Ok(());
             }
             if upload_result.state == "failed" {
@@ -621,4 +661,137 @@ pub fn backfill_block(block_dir: &str) -> Result<(), String> {
     let meta_path = std::path::Path::new(block_dir).join(META_FILENAME);
     let content = std::fs::read_to_string(meta_path).map_err(|err| err.to_string())?;
     get_block_meta_json(&content)
+}
+
+#[cfg(test)]
+mod backfill_log_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    struct MemBucket(std::collections::BTreeMap<String, Vec<u8>>);
+
+    impl BucketReader for MemBucket {
+        fn get(&self, name: &str) -> Result<Vec<u8>, String> {
+            self.0
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("not found: {name}"))
+        }
+
+        fn attributes(&self, name: &str) -> Result<ObjectAttributes, String> {
+            self.0
+                .get(name)
+                .map(|b| ObjectAttributes {
+                    size: b.len() as i64,
+                })
+                .ok_or_else(|| format!("not found: {name}"))
+        }
+
+        fn iter(&self, dir: &str, f: &mut dyn FnMut(&str) -> Result<(), String>) -> Result<(), String> {
+            let prefix = format!("{}/", dir.trim_end_matches('/'));
+            for key in self.0.keys() {
+                if key.starts_with(&prefix) {
+                    f(key)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn backfill_logs_include_path_and_block_fields() {
+        let block_id = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+        let meta = format!(
+            r#"{{"ulid":"{block_id}","minTime":1000,"maxTime":2000,"stats":{{}},"compaction":{{"level":1}},"version":1}}"#
+        );
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(format!("{block_id}/meta.json"), meta.into_bytes());
+        files.insert(format!("{block_id}/index"), b"index-bytes".to_vec());
+        let bucket = MemBucket(files);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            // start, files(index), finish, check
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut tmp).unwrap();
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let req_line = head.lines().next().unwrap_or("");
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + 4 + content_len {
+                    let n = stream.read(&mut tmp).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body = if req_line.contains("/check ") {
+                    r#"{"result":"complete"}"#
+                } else {
+                    ""
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let client = MimirClient::new(crate::client::client::Config {
+            address: format!("http://{addr}"),
+            id: "tenant-1".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let block_dir = format!("/tmp/blocks/{block_id}");
+        client
+            .backfill_block_impl(
+                &bucket,
+                block_id,
+                std::time::Duration::from_millis(1),
+                crate::log::Level::Info,
+                true,
+                Some(block_dir.clone()),
+                Some(std::sync::Arc::clone(&sink)),
+            )
+            .unwrap();
+        server.join().unwrap();
+
+        let logs = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+        let start_line = logs
+            .lines()
+            .find(|line| line.contains(r#"msg="making request to start block upload""#))
+            .unwrap_or_else(|| panic!("missing start upload log: {logs}"));
+        assert!(
+            start_line.contains(&format!("path={block_dir} block={block_id}")),
+            "{start_line}"
+        );
+        let file_line = logs
+            .lines()
+            .find(|line| line.contains(r#"msg="uploading block file""#))
+            .unwrap_or_else(|| panic!("missing upload file log: {logs}"));
+        assert!(
+            file_line.contains(&format!("path={block_dir} block={block_id}")),
+            "{file_line}"
+        );
+    }
 }

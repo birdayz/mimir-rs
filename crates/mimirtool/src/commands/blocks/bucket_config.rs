@@ -486,6 +486,15 @@ pub(crate) fn format_rfc3339_ms(ms: i64) -> String {
     mimir_common::time::format_rfc3339(ms)
 }
 
+pub(crate) fn format_rfc3339_nano_ms(ms: i64) -> String {
+    let time = if ms >= 0 {
+        std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms as u64)
+    } else {
+        std::time::UNIX_EPOCH - std::time::Duration::from_millis(ms.unsigned_abs())
+    };
+    mimir_common::logging::format_rfc3339_nano_utc(time)
+}
+
 pub(crate) fn format_duration_ms(ms: i64) -> String {
     mimir_config::format_go_duration(ms.saturating_mul(1_000_000))
 }

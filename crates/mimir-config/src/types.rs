@@ -366,14 +366,18 @@ pub enum LogLevel {
 }
 
 impl LogLevel {
-    pub fn parse(s: &str) -> Result<Self, ConfigError> {
+    pub fn parse_str(s: &str) -> Result<Self, String> {
         match s {
             "debug" => Ok(Self::Debug),
             "info" => Ok(Self::Info),
             "warn" => Ok(Self::Warn),
             "error" => Ok(Self::Error),
-            _ => Err(ConfigError::Flag(format!("unrecognized log level {s:?}"))),
+            _ => Err(format!("unrecognized log level {s:?}")),
         }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, ConfigError> {
+        Self::parse_str(s).map_err(ConfigError::Flag)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -395,7 +399,7 @@ impl fmt::Display for LogLevel {
 impl<'de> Deserialize<'de> for LogLevel {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let s = String::deserialize(deserializer)?;
-        Self::parse(&s).map_err(de::Error::custom)
+        Self::parse_str(&s).map_err(de::Error::custom)
     }
 }
 
@@ -968,6 +972,26 @@ mod human_bytes_tests {
         assert_eq!(
             yaml_frac.ingester_client.grpc_client_config.initial_stream_window_size.0,
             1_572_864
+        );
+    }
+
+    #[test]
+    fn log_level_yaml_error_has_no_invalid_flag_prefix() {
+        let mut cfg = crate::MimirConfig::default();
+        let err = cfg
+            .load_config_from_bytes(b"server:\n  log_level: superverbose\n", false)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            r#"error parsing config file: unrecognized log level "superverbose""#
+        );
+
+        let flag_err = LogLevel::parse("superverbose").unwrap_err();
+        assert_eq!(flag_err.exit_code(), 2);
+        assert_eq!(
+            flag_err.to_string(),
+            r#"invalid flag: unrecognized log level "superverbose""#
         );
     }
 }

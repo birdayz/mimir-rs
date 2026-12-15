@@ -100,26 +100,37 @@ impl Printer {
         out
     }
 
+    pub fn render_rule_groups(
+        &self,
+        groups: &BTreeMap<String, Vec<RuleGroup>>,
+    ) -> Result<String, String> {
+        let yaml = crate::rules::rwrulefmt::marshal_rule_groups_map(groups)?;
+        if self.disable_color {
+            Ok(format!("{yaml}\n"))
+        } else {
+            Ok(printer_color::colorize_yaml(&yaml))
+        }
+    }
+
     pub fn print_rule_groups(
         &self,
         groups: &BTreeMap<String, Vec<RuleGroup>>,
     ) -> Result<(), String> {
-        let yaml = crate::rules::rwrulefmt::marshal_rule_groups_map(groups)?;
-        if self.disable_color {
-            println!("{}", yaml.strip_suffix('\n').unwrap_or(&yaml));
-        } else {
-            print!("{}", printer_color::colorize_yaml(&yaml));
-        }
+        print!("{}", self.render_rule_groups(groups)?);
         Ok(())
     }
 
-    pub fn print_rule_group(&self, group: &RuleGroup) -> Result<(), String> {
+    pub fn render_rule_group(&self, group: &RuleGroup) -> Result<String, String> {
         let yaml = crate::rules::rwrulefmt::marshal_rule_group(group)?;
         if self.disable_color {
-            println!("{}", yaml.strip_suffix('\n').unwrap_or(&yaml));
+            Ok(format!("{yaml}\n"))
         } else {
-            print!("{}", printer_color::colorize_yaml(&yaml));
+            Ok(printer_color::colorize_yaml(&yaml))
         }
+    }
+
+    pub fn print_rule_group(&self, group: &RuleGroup) -> Result<(), String> {
+        print!("{}", self.render_rule_group(group)?);
         Ok(())
     }
 
@@ -276,5 +287,21 @@ mod tests {
         );
         let plain = Printer::new(true, false, false);
         assert_eq!(plain.sprintf("[green]+ Namespace: %v\n", &["[red]ns"]), "+ Namespace: [red]ns\n");
+    }
+
+    #[test]
+    fn rule_groups_and_rule_group_disable_color_end_with_blank_line() {
+        let plain = Printer::new(true, false, false);
+        let groups = rule_set(&[("ns-alpha", "api-rules")]);
+        let groups_out = plain.render_rule_groups(&groups).unwrap();
+        assert!(
+            groups_out.ends_with("\n\n"),
+            "expected trailing blank line (Go fmt.Println on YAML): {groups_out:?}"
+        );
+        let group_out = plain.render_rule_group(&groups["ns-alpha"][0]).unwrap();
+        assert!(
+            group_out.ends_with("\n\n"),
+            "expected trailing blank line (Go fmt.Println on YAML): {group_out:?}"
+        );
     }
 }

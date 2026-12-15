@@ -247,12 +247,13 @@ impl BackfillCommand {
                 }
             };
             let (level, enabled) = logger.level_enabled();
-            let result = client.backfill_block_with_log_level(
+            let result = client.backfill_block_with_log_level_and_path(
                 &bucket,
                 block_id,
                 self.sleep_time,
                 level,
                 enabled,
+                Some(block.as_str()),
             );
             match result {
                 Ok(()) => succeeded += 1,

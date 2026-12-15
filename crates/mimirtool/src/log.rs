@@ -1,6 +1,7 @@
 //! Ported from github.com/grafana/mimir/pkg/mimirtool/log/log.go.
 
 use std::io::Write;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
@@ -36,6 +37,7 @@ pub struct Logger {
     level: Level,
     enabled: bool,
     context: Vec<(String, String)>,
+    sink: Option<Arc<Mutex<Vec<u8>>>>,
 }
 
 impl Default for Logger {
@@ -44,6 +46,7 @@ impl Default for Logger {
             level: Level::Info,
             enabled: false,
             context: Vec::new(),
+            sink: None,
         }
     }
 }
@@ -55,8 +58,15 @@ impl Logger {
                 level,
                 enabled: true,
                 context: Vec::new(),
+                sink: None,
             })
             .ok_or_else(|| format!("unrecognized log level {level:?}"))
+    }
+
+    pub fn with_sink(&self, sink: Arc<Mutex<Vec<u8>>>) -> Self {
+        let mut out = self.clone();
+        out.sink = Some(sink);
+        out
     }
 
     pub fn enabled(&self) -> bool {
@@ -82,7 +92,14 @@ impl Logger {
         kvs.push(("msg", msg));
         kvs.extend(fields.iter().map(|(k, v)| (*k, v.as_str())));
         let line = mimir_common::logging::format_logfmt_line(&kvs);
-        let _ = writeln!(std::io::stderr(), "{}", line.trim_end_matches('\n'));
+        let trimmed = line.trim_end_matches('\n');
+        if let Some(sink) = &self.sink {
+            if let Ok(mut buf) = sink.lock() {
+                let _ = writeln!(&mut *buf, "{trimmed}");
+            }
+        } else {
+            let _ = writeln!(std::io::stderr(), "{trimmed}");
+        }
     }
 
     pub fn info(&self, msg: &str, fields: &[(&str, String)]) {

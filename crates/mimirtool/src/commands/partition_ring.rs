@@ -701,9 +701,22 @@ fn remove_all_with_reporting(
 
 fn partition_state_name(state: PartitionState) -> &'static str {
     match state {
-        PartitionState::PartitionPending => "pending",
-        PartitionState::PartitionActive => "active",
-        PartitionState::PartitionInactive => "inactive",
-        _ => "unknown",
+        PartitionState::PartitionPending => "Pending",
+        PartitionState::PartitionActive => "Active",
+        PartitionState::PartitionInactive => "Inactive",
+        _ => "Unknown",
+    }
+}
+
+#[cfg(test)]
+mod partition_state_name_tests {
+    use super::*;
+
+    #[test]
+    fn partition_state_clean_name_is_title_case() {
+        assert_eq!(partition_state_name(PartitionState::PartitionPending), "Pending");
+        assert_eq!(partition_state_name(PartitionState::PartitionActive), "Active");
+        assert_eq!(partition_state_name(PartitionState::PartitionInactive), "Inactive");
+        assert_eq!(partition_state_name(PartitionState::PartitionUnknown), "Unknown");
     }
 }

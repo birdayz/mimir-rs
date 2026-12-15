@@ -542,17 +542,14 @@ async fn copy_tenant(
     logger: &Logger,
     metrics: &Arc<CopyMetrics>,
 ) -> Result<()> {
+    let logger = logger.with(&[
+        ("sourceTenantID", source_tenant.to_string()),
+        ("destinationTenantID", destination_tenant.to_string()),
+    ]);
     let blocks = match list_blocks_for_tenant(&source, source_tenant).await {
         Ok(blocks) => blocks,
         Err(err) => {
-            logger.error(
-                "failed to list blocks for tenant",
-                &[
-                    ("sourceTenantID", source_tenant.to_string()),
-                    ("destinationTenantID", destination_tenant.to_string()),
-                    ("err", err.to_string()),
-                ],
-            );
+            logger.error("failed to list blocks for tenant", &[("err", err.to_string())]);
             return Err(anyhow!(
                 "failed to list blocks for tenant {source_tenant}: {err}"
             ));
@@ -563,11 +560,7 @@ async fn copy_tenant(
         Err(err) => {
             logger.error(
                 "failed to list blocks markers for tenant",
-                &[
-                    ("sourceTenantID", source_tenant.to_string()),
-                    ("destinationTenantID", destination_tenant.to_string()),
-                    ("err", err.to_string()),
-                ],
+                &[("err", err.to_string())],
             );
             return Err(anyhow!(
                 "failed to list block markers for tenant {source_tenant}: {err}"
@@ -624,11 +617,9 @@ async fn copy_block(
     logger: &Logger,
     metrics: &Arc<CopyMetrics>,
 ) -> Result<()> {
+    let logger = logger.with(&[("block", block_id.to_string())]);
     if markers.copied {
-        logger.debug(
-            "skipping block because it has been copied already",
-            &[("block", block_id.to_string())],
-        );
+        logger.debug("skipping block because it has been copied already", &[]);
         return Ok(());
     }
     if let Some(min) = cfg.min_time {
@@ -636,7 +627,6 @@ async fn copy_block(
             logger.debug(
                 "skipping block, block creation time is lower than the configured min time filter",
                 &[
-                    ("block", block_id.to_string()),
                     ("configured_min_time", format_time(min)),
                     (
                         "block_creation_time",
@@ -652,34 +642,26 @@ async fn copy_block(
         Err(err) => {
             logger.error(
                 "skipping block, failed to read meta.json file",
-                &[("block", block_id.to_string()), ("err", err.to_string())],
+                &[("err", err.to_string())],
             );
             return Err(err);
         }
     };
     let block_min_time = format_time(meta.min_time);
     let block_max_time = format_time(meta.max_time);
+    let logger = logger.with(&[
+        ("block_min_time", block_min_time),
+        ("block_max_time", block_max_time),
+    ]);
     if markers.deletion {
-        logger.debug(
-            "skipping block because it is marked for deletion",
-            &[
-                ("block", block_id.to_string()),
-                ("block_min_time", block_min_time),
-                ("block_max_time", block_max_time),
-            ],
-        );
+        logger.debug("skipping block because it is marked for deletion", &[]);
         return Ok(());
     }
     if let Some(min) = cfg.min_time {
         if meta.min_time < min {
             logger.debug(
                 "skipping block, block min time is less than the configured min time filter",
-                &[
-                    ("block", block_id.to_string()),
-                    ("block_min_time", block_min_time),
-                    ("block_max_time", block_max_time),
-                    ("configured_min_time", format_time(min)),
-                ],
+                &[("configured_min_time", format_time(min))],
             );
             return Ok(());
         }
@@ -688,12 +670,7 @@ async fn copy_block(
         if meta.max_time > max {
             logger.debug(
                 "skipping block, block max time is greater than the configured max time filter",
-                &[
-                    ("block", block_id.to_string()),
-                    ("block_min_time", block_min_time),
-                    ("block_max_time", block_max_time),
-                    ("configured_max_time", format_time(max)),
-                ],
+                &[("configured_max_time", format_time(max))],
             );
             return Ok(());
         }
@@ -705,9 +682,6 @@ async fn copy_block(
             logger.debug(
                 "skipping block, block duration is less than the configured minimum duration",
                 &[
-                    ("block", block_id.to_string()),
-                    ("block_min_time", block_min_time),
-                    ("block_max_time", block_max_time),
                     ("block_duration", format_duration(duration)),
                     (
                         "configured_min_duration",
@@ -719,24 +693,10 @@ async fn copy_block(
         }
     }
     if cfg.dry_run {
-        logger.info(
-            "would copy block, but skipping due to dry-run",
-            &[
-                ("block", block_id.to_string()),
-                ("block_min_time", block_min_time.clone()),
-                ("block_max_time", block_max_time.clone()),
-            ],
-        );
+        logger.info("would copy block, but skipping due to dry-run", &[]);
         return Ok(());
     }
-    logger.info(
-        "copying block",
-        &[
-            ("block", block_id.to_string()),
-            ("block_min_time", block_min_time.clone()),
-            ("block_max_time", block_max_time.clone()),
-        ],
-    );
+    logger.info("copying block", &[]);
 
     let result = copier
         .copy_block(
@@ -750,49 +710,25 @@ async fn copy_block(
     match result {
         Ok(()) => {
             metrics.blocks_copied.inc();
-            logger.info(
-                "block copied successfully",
-                &[
-                    ("block", block_id.to_string()),
-                    ("block_min_time", block_min_time.clone()),
-                    ("block_max_time", block_max_time.clone()),
-                ],
-            );
+            logger.info("block copied successfully", &[]);
         }
         Err(err) if err.to_string() == "block already exists" => {
             metrics.blocks_already_exist.inc();
             logger.info(
                 "block already exists on destination, writing copy marker",
-                &[
-                    ("block", block_id.to_string()),
-                    ("block_min_time", block_min_time.clone()),
-                    ("block_max_time", block_max_time.clone()),
-                ],
+                &[],
             );
         }
         Err(err) if err.to_string().starts_with("block is invalid") => {
             metrics.blocks_invalid.inc();
             logger.warn(
                 "block is permanently invalid and will not be accepted, writing copy marker to skip",
-                &[
-                    ("block", block_id.to_string()),
-                    ("block_min_time", block_min_time.clone()),
-                    ("block_max_time", block_max_time.clone()),
-                    ("err", err.to_string()),
-                ],
+                &[("err", err.to_string())],
             );
         }
         Err(err) => {
             metrics.blocks_copy_failed.inc();
-            logger.error(
-                "failed to copy block",
-                &[
-                    ("block", block_id.to_string()),
-                    ("block_min_time", block_min_time.clone()),
-                    ("block_max_time", block_max_time.clone()),
-                    ("err", err.to_string()),
-                ],
-            );
+            logger.error("failed to copy block", &[("err", err.to_string())]);
             return Err(err);
         }
     }
@@ -1127,7 +1063,7 @@ fn allowed(enabled: &BTreeSet<String>, disabled: &BTreeSet<String>, tenant: &str
 }
 
 fn format_time(ms: i64) -> String {
-    super::bucket_config::format_rfc3339_ms(ms)
+    super::bucket_config::format_rfc3339_nano_ms(ms)
 }
 
 fn format_duration(duration: Duration) -> String {
@@ -1710,5 +1646,72 @@ mod tests {
         assert!(!use_server_side_copy(&cfg(false, false), &s3, &s3), "different backends");
         assert!(!use_server_side_copy(&cfg(false, true), &memory, &memory), "no server-side copy outside s3");
         assert!(!use_server_side_copy(&cfg(false, true), &s3, &memory));
+    }
+
+    #[tokio::test]
+    async fn copy_tenant_logs_tenant_ids_and_millisecond_block_max_time() {
+        let source = BucketClient::new_in_memory("src");
+        let dest = BucketClient::new_in_memory("dst");
+        let block_id = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+        let meta = serde_json::json!({
+            "ulid": block_id.to_string(),
+            "minTime": 1_797_333_720_000_i64,
+            "maxTime": 1_797_334_260_001_i64,
+            "stats": {},
+            "compaction": { "level": 1 },
+            "version": 1
+        });
+        source
+            .upload(
+                &format!("tenant-src/{block_id}/meta.json"),
+                bytes::Bytes::from(meta.to_string()),
+            )
+            .await
+            .unwrap();
+        source
+            .upload(
+                &format!("tenant-src/{block_id}/index"),
+                bytes::Bytes::from_static(b"idx"),
+            )
+            .await
+            .unwrap();
+
+        let sink = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let logger = Logger::new("info").unwrap().with_sink(Arc::clone(&sink));
+        let metrics = Arc::new(CopyMetrics::new().unwrap());
+        let cfg = CopyConfig {
+            block_concurrency: 1,
+            ..Default::default()
+        };
+        let copier = Copier {
+            name: "dst".to_string(),
+            dest: Some(dest),
+            backfill: None,
+            server_side: false,
+        };
+        copy_tenant(
+            source,
+            copier,
+            &cfg,
+            "tenant-src",
+            "tenant-dst",
+            &logger,
+            &metrics,
+        )
+        .await
+        .unwrap();
+
+        let output = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+        let copying_line = output
+            .lines()
+            .find(|line| line.contains(r#"msg="copying block""#))
+            .unwrap_or_else(|| panic!("missing copying block log line: {output}"));
+        assert!(copying_line.contains("sourceTenantID=tenant-src"), "{copying_line}");
+        assert!(copying_line.contains("destinationTenantID=tenant-dst"), "{copying_line}");
+        assert!(copying_line.contains(&format!("block={block_id}")), "{copying_line}");
+        assert!(
+            copying_line.contains("block_max_time=2026-12-15T11:31:00.001Z"),
+            "{copying_line}"
+        );
     }
 }

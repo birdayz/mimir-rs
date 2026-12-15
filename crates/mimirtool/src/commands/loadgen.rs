@@ -61,7 +61,7 @@ impl LoadgenCommand {
         let mut threads = Vec::new();
         if !self.write_url.is_empty() {
             eprintln!(
-                "setting up write load gen:\n  url={}\n  parallelism: {}\n  active_series: {}\n interval: {}\n",
+                "setting up write load gen:\n  url={}\n  parallelism: {}\n  active_series: {}\n interval: {}",
                 self.write_url,
                 self.parallelism,
                 self.active_series,
@@ -126,15 +126,14 @@ impl LoadgenCommand {
         println!("sent {} samples", to - from);
     }
 
-    fn run_batch(&self, from: usize, to: usize) -> Result<()> {
-        let now = chrono::Utc::now().timestamp_millis();
+    fn build_write_request(&self, from: usize, to: usize, now: i64) -> WriteRequest {
         let mut timeseries = Vec::with_capacity(to - from);
         for i in from..to {
             timeseries.push(TimeSeries {
                 labels: vec![
                     LabelPair::from_strs("__name__", &self.metric_name),
                     LabelPair::from_static("job", "node_exporter"),
-                    LabelPair::from_strs("instance", format!("instance{i:03}")),
+                    LabelPair::from_strs("instance", format!("instance{i}")),
                     LabelPair::from_static("cpu", "0"),
                     LabelPair::from_static("mode", "idle"),
                 ],
@@ -147,7 +146,7 @@ impl LoadgenCommand {
                 created_timestamp: 0,
             });
         }
-        let request = WriteRequest {
+        WriteRequest {
             timeseries,
             source: 0,
             metadata: Vec::new(),
@@ -155,7 +154,12 @@ impl LoadgenCommand {
             timeseries_rw2: Vec::new(),
             skip_label_validation: false,
             skip_label_count_validation: false,
-        };
+        }
+    }
+
+    fn run_batch(&self, from: usize, to: usize) -> Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let request = self.build_write_request(from, to, now);
         let mut encoded = Vec::new();
         request.encode(&mut encoded).map_err(|err| anyhow!(err))?;
         let compressed = mimir_proto::s2::encode_snappy(&encoded);
@@ -174,8 +178,7 @@ impl LoadgenCommand {
             let status = response.status();
             let body = response.text().unwrap_or_default();
             return Err(anyhow!(
-                "remote server {} returned http status {}: {}",
-                self.write_url,
+                "server returned HTTP status {}: {}",
                 status,
                 body.trim()
             ));
@@ -365,5 +368,34 @@ pub fn run(ctx: &Context, _env: &EnvVarNames) -> Result<()> {
         cmd.metrics_listen_address = ctx.flag("metrics-listen-address").to_string();
     }
     cmd.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loadgen_instance_label_is_not_zero_padded() {
+        let cmd = LoadgenCommand {
+            metric_name: "wt2_loadgen_total".to_string(),
+            ..Default::default()
+        };
+        let req = cmd.build_write_request(0, 3, 1_700_000_000_000);
+        let instances: Vec<&str> = req
+            .timeseries
+            .iter()
+            .map(|ts| {
+                let bytes = ts
+                    .labels
+                    .iter()
+                    .find(|l| l.name.as_ref() == b"instance")
+                    .unwrap()
+                    .value
+                    .as_ref();
+                std::str::from_utf8(bytes).unwrap()
+            })
+            .collect();
+        assert_eq!(instances, vec!["instance0", "instance1", "instance2"]);
+    }
 }
 

@@ -425,11 +425,11 @@ pub fn run(ctx: &Context, _env: &EnvVarNames) -> Result<()> {
             logger.info_no_msg(&[
                 (
                     "block_min_time",
-                    super::bucket_config::format_rfc3339_ms(meta.min_time),
+                    super::bucket_config::format_rfc3339_nano_ms(meta.min_time),
                 ),
                 (
                     "block_max_time",
-                    super::bucket_config::format_rfc3339_ms(meta.max_time),
+                    super::bucket_config::format_rfc3339_nano_ms(meta.max_time),
                 ),
             ]);
             if meta.min_time > meta.max_time {
@@ -476,4 +476,19 @@ pub fn run(ctx: &Context, _env: &EnvVarNames) -> Result<()> {
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn split_block_time_formatting_preserves_milliseconds() {
+        assert_eq!(
+            super::super::bucket_config::format_rfc3339_nano_ms(1_797_334_260_001),
+            "2026-12-15T11:31:00.001Z"
+        );
+        assert_eq!(
+            super::super::bucket_config::format_rfc3339_nano_ms(1_797_334_260_000),
+            "2026-12-15T11:31:00Z"
+        );
+    }
 }

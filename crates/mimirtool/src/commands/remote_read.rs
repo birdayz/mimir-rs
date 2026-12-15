@@ -1829,12 +1829,10 @@ fn tabwriter_table(headers: &[&str], rows: &[Vec<String>]) -> String {
             widths[index] = widths[index].max(value.len());
         }
     }
+    // Go text/tabwriter.NewWriter(output, 13, 0, 2, ' ', 0):
+    // column width is max(max_cell_len + padding(2), minwidth(13)).
     for width in &mut widths {
-        *width = (*width).max(11) + 2;
-        let remainder = *width % 13;
-        if remainder != 0 {
-            *width += 13 - remainder;
-        }
+        *width = (*width + 2).max(13);
     }
     let mut out = String::new();
     let mut render = |row: &[String]| {
@@ -1867,47 +1865,19 @@ fn format_go_time(timestamp_ms: i64) -> String {
             if millis == 0 {
                 format!("{formatted} +0000 UTC")
             } else {
-                format!(
-                    "{formatted}.{:03}{} +0000 UTC",
-                    millis,
-                    if millis % 10 == 0 { "0" } else { "" }
-                )
+                let frac = format!("{millis:03}");
+                format!("{formatted}.{} +0000 UTC", frac.trim_end_matches('0'))
             }
         })
         .unwrap_or_default()
 }
 
 fn format_stats_duration(duration: Duration) -> String {
-    let secs = duration.as_secs();
-    let nanos = duration.subsec_nanos();
-    if nanos == 0 {
-        let hours = secs / 3600;
-        let minutes = (secs % 3600) / 60;
-        let seconds = secs % 60;
-        if hours > 0 {
-            return format!("{hours}h{minutes}m{seconds}s");
-        }
-        if minutes > 0 {
-            return format!("{minutes}m{seconds}s");
-        }
-        return format!("{seconds}s");
-    }
     format_go_duration(duration)
 }
 
 fn format_go_duration(duration: Duration) -> String {
-    let nanos = duration.as_nanos();
-    if nanos == 0 {
-        return "0s".to_string();
-    }
-    let secs = duration.as_secs();
-    let sub = duration.subsec_nanos();
-    if sub == 0 {
-        format!("{secs}s")
-    } else {
-        let fraction = format!("{sub:09}");
-        format!("{secs}.{}s", fraction.trim_end_matches('0'))
-    }
+    mimir_config::format_go_duration(duration.as_nanos().min(i64::MAX as u128) as i64)
 }
 
 fn format_go_g(value: f64) -> String {
@@ -2199,28 +2169,7 @@ fn format_block_time(timestamp_ms: i64) -> String {
 }
 
 fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
-    if bytes < 1024 {
-        return format!("{bytes}B");
-    }
-    let mut value = bytes as f64;
-    let mut unit = 0usize;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if value == value.trunc() {
-        format!("{value:.0}{}", UNITS[unit])
-    } else {
-        let mut text = format!("{value:.1}");
-        while text.contains('.') && text.ends_with('0') {
-            text.pop();
-        }
-        if text.ends_with('.') {
-            text.pop();
-        }
-        format!("{text}{}", UNITS[unit])
-    }
+    mimir_config::HumanBytes(bytes).to_string()
 }
 
 pub fn effective_timeout(timeout: Duration) -> Option<Duration> {
@@ -2310,5 +2259,64 @@ pub fn run(ctx: &KingpinContext, _env: &EnvVarNames) -> Result<()> {
         _ => Err(anyhow!(
             "remote-read requires a subcommand: export, dump, or stats"
         )),
+    }
+}
+
+#[cfg(test)]
+mod formatting_tests {
+    use super::*;
+
+    #[test]
+    fn duration_and_bytes_match_go_remote_read() {
+        assert_eq!(format_go_duration(Duration::from_millis(540_001)), "9m0.001s");
+        assert_eq!(format_stats_duration(Duration::from_millis(540_001)), "9m0.001s");
+        assert_eq!(format_go_duration(Duration::from_secs(0)), "0s");
+        assert_eq!(format_go_duration(Duration::from_millis(250)), "250ms");
+        assert_eq!(format_bytes(0), "0B");
+        assert_eq!(format_bytes(1024), "1KiB");
+        assert_eq!(format_bytes(1024 + 51), "1KiB51B");
+        assert_eq!(format_bytes(1024 * 1024 + 5), "1MiB5B");
+    }
+
+    #[test]
+    fn tabwriter_uses_go_minwidth_13_padding_2_without_rounding() {
+        let headers = [
+            "MIN TIME",
+            "MAX TIME",
+            "DURATION",
+            "NUM SAMPLES",
+            "NUM SERIES",
+            "NUM STALE NAN VALUES",
+            "NUM NAN VALUES",
+        ];
+        let row = vec![
+            "2026-12-15 11:22:00 +0000 UTC".to_string(),
+            "2026-12-15 11:31:00 +0000 UTC".to_string(),
+            "9m0s".to_string(),
+            "40".to_string(),
+            "4".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+        ];
+        let table = tabwriter_table(&headers, &[row]);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 2);
+        // Column 0 is 29 chars -> width 29 + 2 = 31 (NOT rounded to 39).
+        assert_eq!(
+            lines[0],
+            "MIN TIME                       MAX TIME                       DURATION     NUM SAMPLES  NUM SERIES   NUM STALE NAN VALUES  NUM NAN VALUES"
+        );
+        assert_eq!(
+            lines[1],
+            "2026-12-15 11:22:00 +0000 UTC  2026-12-15 11:31:00 +0000 UTC  9m0s         40           4            0                     0"
+        );
+    }
+
+    #[test]
+    fn format_go_time_trims_trailing_fractional_zeros() {
+        assert_eq!(format_go_time(0), "1970-01-01 00:00:00 +0000 UTC");
+        assert_eq!(format_go_time(1), "1970-01-01 00:00:00.001 +0000 UTC");
+        assert_eq!(format_go_time(100), "1970-01-01 00:00:00.1 +0000 UTC");
+        assert_eq!(format_go_time(120), "1970-01-01 00:00:00.12 +0000 UTC");
     }
 }

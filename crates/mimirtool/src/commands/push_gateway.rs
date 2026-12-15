@@ -115,6 +115,7 @@ fn push(logger: &Logger, endpoint: &str, job: &str, method: &str, body: Vec<u8>)
         .build()?;
     let response = client
         .request(method.parse().map_err(|err| anyhow!("{err}"))?, url.clone())
+        .header("User-Agent", "Go-http-client/1.1")
         .header(
             "Content-Type",
             "application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited",
@@ -138,8 +139,190 @@ fn push(logger: &Logger, endpoint: &str, job: &str, method: &str, body: Vec<u8>)
     Ok(())
 }
 
+fn ensure_default_collectors() {
+    static REGISTERED: OnceLock<()> = OnceLock::new();
+    REGISTERED.get_or_init(|| {
+        let _ = prometheus::register(Box::new(DefaultProcessCollector::new()));
+    });
+}
+
+/// Standard Prometheus process collector matching client_golang's DefaultRegisterer init()
+/// so initial Pushgateway PUT carries process_* families rather than an empty 0-byte body.
+struct DefaultProcessCollector {
+    start_time_fallback: f64,
+    descs: Vec<prometheus::core::Desc>,
+}
+
+const PROCESS_METRICS: &[(&str, &str, prometheus::proto::MetricType)] = &[
+    (
+        "process_cpu_seconds_total",
+        "Total user and system CPU time spent in seconds.",
+        prometheus::proto::MetricType::COUNTER,
+    ),
+    (
+        "process_open_fds",
+        "Number of open file descriptors.",
+        prometheus::proto::MetricType::GAUGE,
+    ),
+    (
+        "process_max_fds",
+        "Maximum number of open file descriptors.",
+        prometheus::proto::MetricType::GAUGE,
+    ),
+    (
+        "process_virtual_memory_bytes",
+        "Virtual memory size in bytes.",
+        prometheus::proto::MetricType::GAUGE,
+    ),
+    (
+        "process_virtual_memory_max_bytes",
+        "Maximum amount of virtual memory available in bytes.",
+        prometheus::proto::MetricType::GAUGE,
+    ),
+    (
+        "process_resident_memory_bytes",
+        "Resident memory size in bytes.",
+        prometheus::proto::MetricType::GAUGE,
+    ),
+    (
+        "process_start_time_seconds",
+        "Start time of the process since unix epoch in seconds.",
+        prometheus::proto::MetricType::GAUGE,
+    ),
+];
+
+impl DefaultProcessCollector {
+    fn new() -> Self {
+        let start_time_fallback = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let descs = PROCESS_METRICS
+            .iter()
+            .map(|(name, help, _)| {
+                prometheus::core::Desc::new(
+                    (*name).to_string(),
+                    (*help).to_string(),
+                    Vec::new(),
+                    std::collections::HashMap::new(),
+                )
+                .expect("valid process metric desc")
+            })
+            .collect();
+        Self {
+            start_time_fallback,
+            descs,
+        }
+    }
+
+    fn collect_values(&self) -> std::collections::HashMap<&'static str, f64> {
+        let mut values = std::collections::HashMap::new();
+        if let Ok(stat) = std::fs::read_to_string("/proc/self/stat") {
+            if let Some(after_comm) = stat.rfind(')').and_then(|pos| stat.get(pos + 2..)) {
+                let fields: Vec<&str> = after_comm.split_whitespace().collect();
+                let get = |n: usize| fields.get(n - 3).copied();
+                if let (Some(utime), Some(stime)) = (
+                    get(14).and_then(|s| s.parse::<u64>().ok()),
+                    get(15).and_then(|s| s.parse::<u64>().ok()),
+                ) {
+                    values.insert("process_cpu_seconds_total", (utime + stime) as f64 / 100.0);
+                }
+                if let Some(vsize) = get(23).and_then(|s| s.parse::<u64>().ok()) {
+                    values.insert("process_virtual_memory_bytes", vsize as f64);
+                }
+                if let (Some(starttime), Ok(proc_stat)) = (
+                    get(22).and_then(|s| s.parse::<u64>().ok()),
+                    std::fs::read_to_string("/proc/stat"),
+                ) {
+                    if let Some(btime) = proc_stat
+                        .lines()
+                        .find_map(|line| line.strip_prefix("btime "))
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                    {
+                        values.insert(
+                            "process_start_time_seconds",
+                            btime as f64 + starttime as f64 / 100.0,
+                        );
+                    }
+                }
+            }
+        }
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            if let Some(rss_kb) = status
+                .lines()
+                .find_map(|line| line.strip_prefix("VmRSS:"))
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                values.insert("process_resident_memory_bytes", (rss_kb * 1024) as f64);
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir("/proc/self/fd") {
+            values.insert("process_open_fds", rd.count() as f64);
+        }
+        if let Ok(limits) = std::fs::read_to_string("/proc/self/limits") {
+            let parse_limit = |prefix: &str| -> Option<f64> {
+                let line = limits.lines().find(|l| l.starts_with(prefix))?;
+                let soft = line[prefix.len()..].split_whitespace().next()?;
+                if soft == "unlimited" {
+                    Some(u64::MAX as f64)
+                } else {
+                    soft.parse::<u64>().ok().map(|v| v as f64)
+                }
+            };
+            if let Some(v) = parse_limit("Max open files") {
+                values.insert("process_max_fds", v);
+            }
+            if let Some(v) = parse_limit("Max address space") {
+                values.insert("process_virtual_memory_max_bytes", v);
+            }
+        }
+        values
+            .entry("process_start_time_seconds")
+            .or_insert(self.start_time_fallback);
+        values
+    }
+}
+
+impl prometheus::core::Collector for DefaultProcessCollector {
+    fn desc(&self) -> Vec<&prometheus::core::Desc> {
+        self.descs.iter().collect()
+    }
+
+    fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+        let values = self.collect_values();
+        let mut out = Vec::new();
+        for (name, help, typ) in PROCESS_METRICS {
+            let Some(&value) = values.get(name) else {
+                continue;
+            };
+            let mut metric = prometheus::proto::Metric::default();
+            match typ {
+                prometheus::proto::MetricType::COUNTER => {
+                    let mut c = prometheus::proto::Counter::default();
+                    c.set_value(value);
+                    metric.set_counter(c);
+                }
+                _ => {
+                    let mut g = prometheus::proto::Gauge::default();
+                    g.set_value(value);
+                    metric.set_gauge(g);
+                }
+            }
+            let mut mf = prometheus::proto::MetricFamily::default();
+            mf.set_name((*name).to_string());
+            mf.set_help((*help).to_string());
+            mf.set_field_type(*typ);
+            mf.set_metric(vec![metric].into());
+            out.push(mf);
+        }
+        out
+    }
+}
+
 /// Delimited protobuf exposition of the default registry, byte for byte.
 pub fn gather_metrics() -> Vec<u8> {
+    ensure_default_collectors();
     use prometheus::Encoder;
     let mut buffer = Vec::new();
     let encoder = prometheus::ProtobufEncoder::new();
@@ -224,7 +407,25 @@ mod tests {
         push(&Logger::default(), &address.to_string(), "ci", "PUT", body.clone()).unwrap();
         let (head, received) = server.join().unwrap();
         assert!(head.starts_with("put /metrics/job/ci http/1.1"), "{head}");
+        assert!(
+            head.contains("user-agent: go-http-client/1.1"),
+            "expected Go-http-client/1.1 User-Agent header: {head}"
+        );
         assert_eq!(received, body);
+    }
+
+    #[test]
+    fn initial_gather_metrics_is_non_empty_with_process_families() {
+        let body = gather_metrics();
+        assert!(!body.is_empty(), "initial PUT body must not be 0 bytes");
+        let names: Vec<String> = prometheus::gather()
+            .into_iter()
+            .map(|mf| mf.get_name().to_string())
+            .collect();
+        assert!(
+            names.iter().any(|name| name == "process_start_time_seconds"),
+            "missing process_start_time_seconds in default gather: {names:?}"
+        );
     }
 
     #[test]
