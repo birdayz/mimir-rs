@@ -306,28 +306,50 @@ impl mimir_streamingpromql::operators::selectors::Storage for QueryableStorage {
 
 /// Cancels the query's stream context when the request finishes, so store-gateway streams opened
 /// for it are aborted even when the queriers using them are never closed.
-struct QueryCancelGuard {
+#[derive(Clone)]
+struct QueryCancelToken {
     ctx: crate::block_streaming::StreamContext,
+    local_timeout: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl QueryCancelToken {
+    fn background() -> Self {
+        Self {
+            ctx: crate::block_streaming::StreamContext::background(),
+            local_timeout: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn is_local_timeout(&self) -> bool {
+        self.local_timeout
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+struct QueryCancelGuard {
+    token: QueryCancelToken,
     watcher: Option<tokio::task::JoinHandle<()>>,
 }
 
-const DEADLINE_EXCEEDED: &str = "context deadline exceeded: query timed out";
+const LOCAL_QUERY_TIMEOUT: &str = "context deadline exceeded: query timed out";
 
 impl QueryCancelGuard {
-    /// A zero `timeout` disables the deadline. When it fires the stream context is cancelled
-    /// with "context deadline exceeded: query timed out", matching Go's Evaluator timeout cause.
+    /// A zero `timeout` disables the deadline. Only when the local querier timeout fires does
+    /// `local_timeout` become true, producing Go's Evaluator `context deadline exceeded: query timed out`
+    /// Internal error without rewriting inherited deadlines or storage timeouts.
     fn new(worker_ctx: &WorkerContext, timeout: std::time::Duration) -> Self {
-        let ctx = crate::block_streaming::StreamContext::background();
+        let token = QueryCancelToken::background();
         let mut watcher = None;
         if worker_ctx.is_canceled() {
-            ctx.cancel_with(
+            token.ctx.cancel_with(
                 worker_ctx
                     .cause()
                     .unwrap_or_else(|| "context canceled".to_string()),
             );
         } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let worker_ctx = worker_ctx.clone();
-            let stream_ctx = ctx.clone();
+            let stream_ctx = token.ctx.clone();
+            let local_timeout = Arc::clone(&token.local_timeout);
             watcher = Some(handle.spawn(async move {
                 let deadline = async {
                     if timeout.is_zero() {
@@ -344,31 +366,46 @@ impl QueryCancelGuard {
                                 .unwrap_or_else(|| "context canceled".to_string()),
                         );
                     }
-                    _ = deadline => stream_ctx.cancel_with(DEADLINE_EXCEEDED),
+                    _ = deadline => {
+                        local_timeout.store(true, std::sync::atomic::Ordering::Release);
+                        stream_ctx.cancel_with(LOCAL_QUERY_TIMEOUT);
+                    }
                     _ = stream_ctx.cancelled() => {}
                 }
             }));
         }
-        Self { ctx, watcher }
+        Self { token, watcher }
     }
 }
 
 impl Drop for QueryCancelGuard {
     fn drop(&mut self) {
-        self.ctx.cancel();
+        self.token.ctx.cancel();
         if let Some(watcher) = self.watcher.take() {
             watcher.abort();
         }
     }
 }
 
-fn cancellation_error(ctx: &crate::block_streaming::StreamContext) -> Option<Error> {
-    if !ctx.is_cancelled() {
+fn local_timeout_error() -> Error {
+    Error::Message(format!(
+        "{STORAGE_ERROR_MARKER}internal\u{1f}{LOCAL_QUERY_TIMEOUT}"
+    ))
+}
+
+fn cancellation_error(token: &QueryCancelToken) -> Option<Error> {
+    if !token.ctx.is_cancelled() {
         return None;
     }
-    let cause = ctx.cause().unwrap_or_else(|| "context canceled".to_string());
+    if token.is_local_timeout() {
+        return Some(local_timeout_error());
+    }
+    let cause = token
+        .ctx
+        .cause()
+        .unwrap_or_else(|| "context canceled".to_string());
     Some(if cause.to_ascii_lowercase().contains("deadline exceeded") {
-        storage_error(DEADLINE_EXCEEDED)
+        storage_error(&cause)
     } else {
         storage_error(&format!("context canceled: {cause}"))
     })
@@ -555,10 +592,12 @@ fn storage_error(err: &str) -> Error {
     let lower = err.to_ascii_lowercase();
     let kind = if lower.contains("context canceled") || lower.contains("query was canceled") {
         "canceled"
-    } else if lower.contains("too busy") || lower.contains("error_cause_too_busy") {
+    } else if lower.contains("context deadline exceeded")
+        || lower.contains("query timed out")
+        || lower.contains("too busy")
+        || lower.contains("error_cause_too_busy")
+    {
         "timeout"
-    } else if lower.contains("context deadline exceeded") || lower.contains("query timed out") {
-        "internal"
     } else if lower.contains("query was cancelled") {
         "canceled"
     } else if lower.contains("(err-mimir-max-")
@@ -962,13 +1001,13 @@ impl Dispatcher {
             let query_cancel = QueryCancelGuard::new(ctx, self.query_timeout);
             let propagated = crate::query_context::with_query_cancellation(
                 &propagated,
-                query_cancel.ctx.clone(),
+                query_cancel.token.ctx.clone(),
             );
 
             match message_name.as_str() {
                 EVALUATE_QUERY_REQUEST_MESSAGE_NAME => {
                     let body = req.map(|req| req.value.as_slice()).unwrap_or_default();
-                    self.evaluate_query(ctx, &propagated, &query_cancel.ctx, body, writer);
+                    self.evaluate_query(ctx, &propagated, &query_cancel.token, body, writer);
                 }
                 _ => {
                     let type_url = req.map(|req| req.type_url.as_str()).unwrap_or_default();
@@ -986,7 +1025,7 @@ impl Dispatcher {
         &self,
         ctx: &WorkerContext,
         propagated: &Context,
-        cancel: &crate::block_streaming::StreamContext,
+        cancel: &QueryCancelToken,
         body: &[u8],
         resp: &mut QueryResponseWriter,
     ) {
@@ -1149,7 +1188,11 @@ impl Dispatcher {
             node_indices_by_request: req.nodes.iter().map(|node| node.node_index).collect(),
         };
         if let Err(err) = evaluate_requests(&mut evaluator, &mut observer, cancel) {
-            if let Some((typ, message)) = split_storage_error(&err.to_string()) {
+            if cancel.is_local_timeout() {
+                observer
+                    .writer
+                    .write_typed_error(QueryErrorType::Internal, LOCAL_QUERY_TIMEOUT);
+            } else if let Some((typ, message)) = split_storage_error(&err.to_string()) {
                 observer.writer.write_typed_error(typ, message);
             } else {
                 observer.writer.write_error(APIErrorType::Exec, &err);
@@ -1659,7 +1702,7 @@ impl NodeWork {
     fn perform_work(
         &mut self,
         observer: &mut dyn EvaluationObserver,
-        cancel: &crate::block_streaming::StreamContext,
+        cancel: &QueryCancelToken,
     ) -> Result<bool, Error> {
         match self {
             Self::Instant {
@@ -1797,7 +1840,7 @@ impl NodeWork {
     }
 }
 
-fn check_query_cancelled(cancel: &crate::block_streaming::StreamContext) -> Result<(), Error> {
+fn check_query_cancelled(cancel: &QueryCancelToken) -> Result<(), Error> {
     match cancellation_error(cancel) {
         Some(err) => Err(err),
         None => Ok(()),
@@ -1807,7 +1850,7 @@ fn check_query_cancelled(cancel: &crate::block_streaming::StreamContext) -> Resu
 fn evaluate_requests(
     evaluator: &mut Evaluator,
     observer: &mut dyn EvaluationObserver,
-    cancel: &crate::block_streaming::StreamContext,
+    cancel: &QueryCancelToken,
 ) -> Result<(), Error> {
     let scope_cancel = cancel.clone();
     let _scope = mimir_streamingpromql::evaluator::cancellation::enter(Arc::new(move || {
@@ -1902,20 +1945,35 @@ mod timeout_classification_tests {
     use super::*;
 
     #[test]
-    fn deadline_exceeded_maps_to_internal_with_go_query_timed_out_message() {
-        let cancel = crate::block_streaming::StreamContext::background();
-        cancel.cancel_with(DEADLINE_EXCEEDED);
-        let err = cancellation_error(&cancel).expect("deadline cancellation error");
+    fn timeout_classification_distinguishes_local_timer_from_inherited_and_storage_timeouts() {
+        // 1. Local querier.timeout firing -> Internal ("context deadline exceeded: query timed out").
+        let local = QueryCancelToken::background();
+        local
+            .local_timeout
+            .store(true, std::sync::atomic::Ordering::Release);
+        local.ctx.cancel_with(LOCAL_QUERY_TIMEOUT);
+        let err = cancellation_error(&local).expect("local timeout error");
         let err_str = err.to_string();
         let (typ, msg) = split_storage_error(&err_str).expect("storage error marker");
         assert_eq!(typ, QueryErrorType::Internal);
         assert_eq!(msg, "context deadline exceeded: query timed out");
 
-        let direct = storage_error("context deadline exceeded").to_string();
-        let (direct_typ, _) = split_storage_error(&direct).expect("marker");
-        assert_eq!(direct_typ, QueryErrorType::Internal);
+        // 2. Inherited parent context deadline -> Timeout (NOT rewritten to local Internal).
+        let inherited = QueryCancelToken::background();
+        inherited.ctx.cancel_with("context deadline exceeded");
+        let inh_err = cancellation_error(&inherited).expect("inherited deadline error");
+        let inh_str = inh_err.to_string();
+        let (inh_typ, inh_msg) = split_storage_error(&inh_str).expect("storage error marker");
+        assert_eq!(inh_typ, QueryErrorType::Timeout);
+        assert_eq!(inh_msg, "context deadline exceeded");
 
-        // ERROR_CAUSE_TOO_BUSY still maps to Timeout (promql.ErrQueryTimeout).
+        // 3. Storage-side PromQL ErrQueryTimeout -> Timeout (NOT reclassified as Internal).
+        let storage_timeout = storage_error("query timed out in expression evaluation").to_string();
+        let (st_typ, st_msg) = split_storage_error(&storage_timeout).expect("marker");
+        assert_eq!(st_typ, QueryErrorType::Timeout);
+        assert_eq!(st_msg, "query timed out in expression evaluation");
+
+        // 4. ERROR_CAUSE_TOO_BUSY -> Timeout.
         let busy = storage_error("ingester is too busy").to_string();
         let (busy_typ, _) = split_storage_error(&busy).expect("marker");
         assert_eq!(busy_typ, QueryErrorType::Timeout);

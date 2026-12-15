@@ -77,7 +77,7 @@ impl EngineQueryRequestRoundTripperHandler {
                 .or_default()
                 .push(level.clone());
         }
-        if let Some(delay) = ctx.read_consistency_max_delay {
+        if let Some(delay) = ctx.read_consistency_max_delay.filter(|d| !d.is_zero()) {
             headers
                 .entry(READ_CONSISTENCY_MAX_DELAY_HEADER.to_string())
                 .or_default()

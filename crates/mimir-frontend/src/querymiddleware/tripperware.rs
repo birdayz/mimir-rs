@@ -790,8 +790,8 @@ pub fn context_from_request(request: &http::Request<Vec<u8>>) -> Context {
     ctx.read_consistency_max_delay = request
         .headers()
         .get(super::codec::READ_CONSISTENCY_MAX_DELAY_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|raw| super::errors::parse_go_duration(raw).ok());
+        .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
+        .and_then(super::errors::parse_positive_go_duration);
     if let Some(hash) = request.extensions().get::<String>() {
         ctx = ctx.with_value(crate::labelaccess::LABEL_POLICY_HASH_CONTEXT_KEY, hash.clone());
     }
@@ -930,7 +930,7 @@ impl MetricsQueryHandler for HttpMetricsHandler {
         if let Some(level) = &ctx.read_consistency {
             codec_ctx = codec_ctx.with_read_consistency(level.clone());
         }
-        if let Some(delay) = ctx.read_consistency_max_delay {
+        if let Some(delay) = ctx.read_consistency_max_delay.filter(|d| !d.is_zero()) {
             codec_ctx = codec_ctx.with_read_consistency_max_delay(delay);
         }
         let headers = req
@@ -1817,7 +1817,7 @@ mod prom2_compat_tests {
     }
 
     #[test]
-    fn tripperware_propagates_read_consistency_max_delay_header() {
+    fn tripperware_propagates_read_consistency_max_delay_across_http_mqe_and_labels_optimizer() {
         use std::sync::Mutex;
 
         struct CaptureRt(Mutex<Vec<http::HeaderMap>>);
@@ -1827,48 +1827,218 @@ mod prom2_compat_tests {
                 request: &http::Request<Vec<u8>>,
             ) -> Result<http::Response<Vec<u8>>, MiddlewareError> {
                 self.0.lock().unwrap().push(request.headers().clone());
+                let body = if request.uri().path().contains("/labels") {
+                    br#"{"status":"success","data":["__name__"]}"#.to_vec()
+                } else {
+                    br#"{"status":"success","data":{"resultType":"vector","result":[]}}"#.to_vec()
+                };
                 Ok(http::Response::builder()
                     .status(200)
                     .header("Content-Type", "application/json")
-                    .body(br#"{"status":"success","data":{"resultType":"vector","result":[]}}"#.to_vec())
+                    .body(body)
                     .unwrap())
             }
         }
 
-        let captured = Arc::new(CaptureRt(Mutex::new(Vec::new())));
+        let hdr_name = super::super::codec::READ_CONSISTENCY_MAX_DELAY_HEADER;
         let codec = Codec::new(Duration::from_secs(300), "json".to_string(), &[]);
-        let handler = HttpMetricsHandler {
-            codec: codec.clone(),
-            downstream: captured.clone(),
-        };
-        let req = http::Request::builder()
-            .method("GET")
-            .uri("/prometheus/api/v1/query?query=up&time=1000")
-            .header(mimir_common::tenant::ORG_ID_HEADER_NAME, "tenant-a")
-            .header(super::super::codec::READ_CONSISTENCY_HEADER, "eventual")
-            .header(super::super::codec::READ_CONSISTENCY_MAX_DELAY_HEADER, "30s")
-            .body(Vec::new())
+
+        // 1. HttpMetricsHandler table test matching Go time.ParseDuration + time.Duration.String().
+        let cases: &[(&[u8], Option<&str>)] = &[
+            (b"30s", Some("30s")),
+            (b"1.5s", Some("1.5s")),
+            (b"10us", Some("10µs")),
+            ("10µs".as_bytes(), Some("10µs")),
+            ("10μs".as_bytes(), Some("10µs")),
+            (b"1m30.5s", Some("1m30.5s")),
+            (b"9007199254740993ns", Some("2501h59m59.254740993s")),
+            (b"0s", None),
+            (b"-5s", None),
+            (b"3000000h", None),
+            (b"not-a-duration", None),
+        ];
+        for &(raw_bytes, expected) in cases {
+            let captured = Arc::new(CaptureRt(Mutex::new(Vec::new())));
+            let handler = HttpMetricsHandler {
+                codec: codec.clone(),
+                downstream: captured.clone(),
+            };
+            let mut req = http::Request::builder()
+                .method("GET")
+                .uri("/prometheus/api/v1/query?query=up&time=1000")
+                .header(mimir_common::tenant::ORG_ID_HEADER_NAME, "tenant-a")
+                .header(super::super::codec::READ_CONSISTENCY_HEADER, "eventual")
+                .body(Vec::new())
+                .unwrap();
+            req.headers_mut().insert(
+                hdr_name,
+                http::HeaderValue::from_bytes(raw_bytes).unwrap(),
+            );
+            let ctx = context_from_request(&req);
+            let decoded = codec.decode_metrics_query_request(&req).unwrap();
+            handler.do_req(&ctx, &decoded).unwrap();
+
+            let headers = captured.0.lock().unwrap();
+            assert_eq!(headers.len(), 1);
+            let got = headers[0]
+                .get(hdr_name)
+                .and_then(|v| std::str::from_utf8(v.as_bytes()).ok());
+            assert_eq!(
+                got,
+                expected,
+                "HttpMetricsHandler mismatch for input {:?}",
+                String::from_utf8_lossy(raw_bytes)
+            );
+        }
+
+        // 2. LabelsQueryOptimizer with rewritten matchers uses canonical codec header (no raw overwrite).
+        struct OptEnabledLimits;
+        impl super::super::limits::Limits for OptEnabledLimits {
+            fn labels_query_optimizer_enabled(&self, _user_id: &str) -> bool {
+                true
+            }
+        }
+        for &(raw_bytes, expected) in &[
+            (b"1.5s".as_slice(), Some("1.5s")),
+            (b"10us".as_slice(), Some("10µs")),
+            (b"0s".as_slice(), None),
+            (b"invalid".as_slice(), None),
+        ] {
+            let captured = Arc::new(CaptureRt(Mutex::new(Vec::new())));
+            let metrics = Arc::new(
+                super::super::labels_query_optimizer::LabelsOptimizerMetrics::default(),
+            );
+            let optimizer = super::super::labels_query_optimizer::new_labels_query_optimizer(
+                Arc::new(OptEnabledLimits),
+                captured.clone(),
+                Arc::clone(&metrics),
+            );
+            // Redundant foo=~".*" matcher forces optimize_labels_request_matchers to rewrite & re-encode.
+            let mut req = http::Request::builder()
+                .method("GET")
+                .uri("/prometheus/api/v1/labels?match[]=%7Bjob%3D%22a%22%2Cfoo%3D~%22.*%22%7D&start=100&end=200")
+                .header(mimir_common::tenant::ORG_ID_HEADER_NAME, "tenant-a")
+                .header(super::super::codec::READ_CONSISTENCY_HEADER, "eventual")
+                .body(Vec::new())
+                .unwrap();
+            req.headers_mut().insert(
+                hdr_name,
+                http::HeaderValue::from_bytes(raw_bytes).unwrap(),
+            );
+            let _ = optimizer.round_trip(&req).unwrap();
+            assert_eq!(
+                metrics.rewritten.load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+
+            let headers = captured.0.lock().unwrap();
+            assert_eq!(headers.len(), 1);
+            let got = headers[0]
+                .get(hdr_name)
+                .and_then(|v| std::str::from_utf8(v.as_bytes()).ok());
+            assert_eq!(
+                got,
+                expected,
+                "LabelsQueryOptimizer mismatch for input {:?}",
+                String::from_utf8_lossy(raw_bytes)
+            );
+        }
+
+        // 3. MQE EngineQueryRequestRoundTripperHandler remote execution path captures canonical header.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
             .unwrap();
-        let ctx = context_from_request(&req);
-        assert_eq!(ctx.read_consistency.as_deref(), Some("eventual"));
-        assert_eq!(ctx.read_consistency_max_delay, Some(Duration::from_secs(30)));
+        let seen_mqe_headers: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        struct CaptureProtobufFrontend {
+            seen: Arc<Mutex<Vec<Option<String>>>>,
+        }
+        #[async_trait::async_trait]
+        impl crate::v2::remoteexec::ProtobufFrontend for CaptureProtobufFrontend {
+            async fn do_protobuf_request(
+                &self,
+                ctx: &crate::v2::frontend::RequestContext,
+                _request: mimir_proto::querierpb::EvaluateQueryRequest,
+                _min_t: std::time::SystemTime,
+                _max_t: std::time::SystemTime,
+            ) -> Result<Arc<dyn crate::v2::remoteexec::ResponseStream>, crate::v2::frontend::FrontendError>
+            {
+                let headers = ctx.headers_to_propagate();
+                let val = headers
+                    .get(super::super::codec::READ_CONSISTENCY_MAX_DELAY_HEADER)
+                    .and_then(|v| v.first())
+                    .cloned();
+                self.seen.lock().unwrap().push(val);
+                Err(crate::v2::frontend::FrontendError::Api(
+                    crate::v2::frontend::ApiError::new(
+                        crate::v2::frontend::ApiErrorKind::Internal,
+                        "captured",
+                    ),
+                ))
+            }
+        }
 
-        let decoded = codec.decode_metrics_query_request(&req).unwrap();
-        handler.do_req(&ctx, &decoded).unwrap();
-
-        let headers = captured.0.lock().unwrap();
-        assert_eq!(headers.len(), 1);
-        assert_eq!(
-            headers[0]
-                .get(super::super::codec::READ_CONSISTENCY_HEADER)
-                .and_then(|v| v.to_str().ok()),
-            Some("eventual")
+        let mut planner = mimir_streamingpromql::engine::QueryPlanner::try_new(
+            mimir_streamingpromql::EngineOptions::default(),
+        )
+        .unwrap();
+        planner.set_query_plan_version_provider(Arc::new(
+            mimir_streamingpromql::planning::passes::maximum_supported_version_query_plan_version_provider(),
+        ));
+        planner.register_query_plan_optimization_pass(Arc::new(
+            mimir_streamingpromql::optimize::plan::remoteexec::OptimizationPass::new(),
+        ));
+        let engine = mimir_streamingpromql::Engine::new_with_planner(
+            mimir_streamingpromql::EngineOptions::default(),
+            mimir_streamingpromql::QueryLimits::default(),
+            planner,
+        )
+        .unwrap();
+        crate::v2::remoteexec::register_remote_execution_materializers(
+            &engine,
+            Arc::new(CaptureProtobufFrontend {
+                seen: Arc::clone(&seen_mqe_headers),
+            }),
+            crate::v2::Config::default(),
+            rt.handle().clone(),
+        )
+        .unwrap();
+        let mqe_handler = super::super::engine::EngineQueryRequestRoundTripperHandler::new(
+            engine,
+            codec.clone(),
+            false,
+            rt.handle().clone(),
         );
-        assert_eq!(
-            headers[0]
-                .get(super::super::codec::READ_CONSISTENCY_MAX_DELAY_HEADER)
-                .and_then(|v| v.to_str().ok()),
-            Some("30s")
-        );
+        for &(raw_bytes, expected) in &[
+            (b"1.5s".as_slice(), Some("1.5s")),
+            (b"10us".as_slice(), Some("10µs")),
+            (b"0s".as_slice(), None),
+        ] {
+            let mut req = http::Request::builder()
+                .method("GET")
+                .uri("/prometheus/api/v1/query?query=up&time=1000")
+                .header(mimir_common::tenant::ORG_ID_HEADER_NAME, "tenant-a")
+                .header(super::super::codec::READ_CONSISTENCY_HEADER, "eventual")
+                .body(Vec::new())
+                .unwrap();
+            req.headers_mut().insert(
+                hdr_name,
+                http::HeaderValue::from_bytes(raw_bytes).unwrap(),
+            );
+            let ctx = context_from_request(&req);
+            let decoded = codec.decode_metrics_query_request(&req).unwrap();
+            let _ = mqe_handler.do_req(&ctx, &decoded);
+            let seen = seen_mqe_headers.lock().unwrap();
+            assert!(!seen.is_empty(), "MQE remote execution path must run");
+            let last = seen.last().cloned().flatten();
+            assert_eq!(
+                last.as_deref(),
+                expected,
+                "MQE remote execution mismatch for {:?}",
+                String::from_utf8_lossy(raw_bytes)
+            );
+        }
+        assert_eq!(seen_mqe_headers.lock().unwrap().len(), 3);
     }
 }

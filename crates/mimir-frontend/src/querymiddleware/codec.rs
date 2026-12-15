@@ -965,7 +965,7 @@ fn append_header(headers: &mut http::HeaderMap, name: &str, value: &str) {
     let Ok(name) = http::HeaderName::from_bytes(name.as_bytes()) else {
         return;
     };
-    let Ok(value) = http::HeaderValue::from_str(value) else {
+    let Ok(value) = http::HeaderValue::from_bytes(value.as_bytes()) else {
         return;
     };
     headers.append(name, value);
@@ -980,7 +980,7 @@ fn apply_context_headers(headers: &mut http::HeaderMap, ctx: &CodecContext) {
     if let Some(level) = &ctx.read_consistency {
         append_header(headers, READ_CONSISTENCY_HEADER, level);
     }
-    if let Some(delay) = ctx.read_consistency_max_delay {
+    if let Some(delay) = ctx.read_consistency_max_delay.filter(|d| !d.is_zero()) {
         append_header(
             headers,
             READ_CONSISTENCY_MAX_DELAY_HEADER,

@@ -2585,14 +2585,95 @@ mod time_since_logging_tests {
     }
 
     #[test]
-    fn internal_query_timeout_error_renders_http_500_prometheus_json() {
-        let err = crate::querymiddleware::MiddlewareError::from_api(
-            crate::querymiddleware::APIError::new(
-                crate::querymiddleware::APIErrorType::Internal,
-                "context deadline exceeded: query timed out",
-            ),
+    fn internal_query_timeout_frame_from_querier_renders_http_500_prometheus_json_through_frontend() {
+        use crate::querymiddleware::engine::frontend_error_to_api_error;
+        use crate::querymiddleware::{APIErrorType, MiddlewareError};
+        use crate::v2::frontend::{
+            context_with_user, Config as FrontendV2Config, Frontend, ProtobufResponseStream,
+            RequestContext,
+        };
+        use mimir_proto::frontendv2pb::query_result_stream_request::Data;
+        use mimir_proto::frontendv2pb::QueryResultStreamRequest;
+        use mimir_proto::cortexpb::QueryErrorType;
+        use mimir_proto::querierpb::Error as QuerierError;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let frontend_err = rt.block_on(async {
+            let frontend = Frontend::new(
+                FrontendV2Config::default(),
+                Arc::new(|_: &str| Duration::ZERO),
+                None,
+            )
+            .unwrap();
+            let ctx = context_with_user(&RequestContext::background(), "tenant-a");
+            let (request, stream_ctx, _) = frontend.create_new_request(&ctx).unwrap();
+            let mut request = request.clone_request_shell();
+            let pb_stream = Arc::new(ProtobufResponseStream::new(
+                ctx.clone(),
+                stream_ctx,
+                request.query_id,
+                "tenant-a".to_string(),
+                Arc::clone(&frontend),
+            ));
+            request.protobuf_response_stream = Some(Arc::clone(&pb_stream));
+            let req_arc = Arc::new(request);
+
+            // Simulate querier sending the local querier.timeout Internal error frame.
+            let frame = QueryResultStreamRequest {
+                query_id: req_arc.query_id,
+                data: Some(Data::Error(QuerierError {
+                    r#type: QueryErrorType::Internal as i32,
+                    message: "context deadline exceeded: query timed out".to_string(),
+                })),
+            };
+            let recv = {
+                let frontend = Arc::clone(&frontend);
+                let req_arc = Arc::clone(&req_arc);
+                tokio::spawn(async move {
+                    frontend
+                        .receive_result_for_protobuf_request_async(
+                            &req_arc,
+                            frame,
+                            futures::stream::empty(),
+                        )
+                        .await
+                })
+            };
+            let err = pb_stream
+                .next_async(&ctx)
+                .await
+                .expect_err("error frame must surface as FrontendError");
+            recv.await.unwrap().unwrap();
+            err
+        });
+
+        struct FakeQuerierRt(crate::v2::frontend::FrontendError);
+        impl RoundTripper for FakeQuerierRt {
+            fn round_trip(&self, _request: Request<Vec<u8>>) -> Result<HandlerResponse, BoxError> {
+                let api_err = frontend_error_to_api_error(self.0.clone(), APIErrorType::Exec);
+                Err(Box::new(MiddlewareError::from_api(api_err)))
+            }
+        }
+        struct LocalNullLogger;
+        impl Logger for LocalNullLogger {
+            fn log(&self, _: LogLevel, _: &[(&str, &str)]) {}
+        }
+        let handler = Handler::new(
+            HandlerConfig::default(),
+            Arc::new(FakeQuerierRt(frontend_err)),
+            Arc::new(LocalNullLogger),
+            None,
         );
-        let resp = write_error_from_error(&err);
+        let req = Request::builder()
+            .method("GET")
+            .uri("/prometheus/api/v1/query?query=up")
+            .header(mimir_common::tenant::ORG_ID_HEADER_NAME, "tenant-a")
+            .body(Vec::new())
+            .unwrap();
+        let resp = handler.serve_http(req);
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(
             resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),

@@ -14,6 +14,8 @@ mod remote_read;
 mod search;
 pub(crate) mod tenant;
 #[cfg(test)]
+mod conformance_tests;
+#[cfg(test)]
 mod tests;
 
 use std::sync::Arc;
@@ -53,6 +55,25 @@ pub(crate) enum Endpoint {
     SearchLabelValues,
     BuildInfo,
     UserStats,
+}
+
+impl Endpoint {
+    /// Routes handled by Prometheus's `v1.API` (`promRouter` in Go `pkg/api/handlers.go:327-340`),
+    /// which wraps responses in `httputil.SetCORS` (setting `Vary: Origin`). Custom Mimir handlers
+    /// (/read, /metadata, /cardinality/*, /search/*, /user_stats, /buildinfo) do NOT go through
+    /// `promRouter` and must not emit `Vary: Origin`.
+    fn is_prom_router_endpoint(self) -> bool {
+        matches!(
+            self,
+            Self::Query
+                | Self::QueryRange
+                | Self::QueryExemplars
+                | Self::Labels
+                | Self::LabelValues
+                | Self::Series
+                | Self::FormatQuery
+        )
+    }
 }
 
 const GET: &[&str] = &["GET"];
@@ -396,7 +417,20 @@ async fn dispatch(
         None => work.await,
     };
     let status = response.status().as_u16().to_string();
-    let (response_parts, response_body) = response.into_parts();
+    let (mut response_parts, response_body) = response.into_parts();
+    if route.endpoint.is_prom_router_endpoint() {
+        let has_vary_origin = response_parts
+            .headers
+            .get_all(axum::http::header::VARY)
+            .iter()
+            .any(|v| v.to_str().is_ok_and(|s| s.eq_ignore_ascii_case("Origin")));
+        if !has_vary_origin {
+            response_parts.headers.append(
+                axum::http::header::VARY,
+                HeaderValue::from_static("Origin"),
+            );
+        }
+    }
     let body = Body::new(InstrumentedBody {
         inner: response_body,
         sent_bytes: 0,
@@ -719,10 +753,6 @@ async fn into_httpgrpc_response(
 pub(crate) fn response(status: u16, content_type: Option<&str>, body: impl Into<Body>) -> Response {
     let mut response = Response::new(body.into());
     *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    response.headers_mut().append(
-        axum::http::header::VARY,
-        HeaderValue::from_static("Origin"),
-    );
     if let Some(content_type) = content_type {
         if let Ok(value) = HeaderValue::from_str(content_type) {
             response.headers_mut().insert(axum::http::header::CONTENT_TYPE, value);

@@ -2209,6 +2209,8 @@ struct ProtobufStreamState {
     enqueue_error: Option<FrontendError>,
     messages_closed: bool,
     enqueue_consumed: bool,
+    delivered_count: u64,
+    completed_close: bool,
 }
 
 impl ProtobufResponseStream {
@@ -2232,6 +2234,8 @@ impl ProtobufResponseStream {
                 enqueue_error: None,
                 messages_closed: false,
                 enqueue_consumed: false,
+                delivered_count: 0,
+                completed_close: false,
             }),
             notify: Arc::new(Notify::new()),
             response_started: Arc::new(Notify::new()),
@@ -2390,6 +2394,7 @@ impl ProtobufResponseStream {
             return Some(Err(err));
         }
         if let Some(message) = state.message.take() {
+            state.delivered_count = state.delivered_count.saturating_add(1);
             self.notify.notify_waiters();
             return Some(message);
         }
@@ -2471,6 +2476,18 @@ impl ProtobufResponseStream {
             );
         }
         send_cancel_bounded(&cancel_ch, self.query_id).await;
+    }
+
+    /// Marks the stream as cleanly completed by the consumer after reading the final frame,
+    /// distinguishing normal post-delivery completion from caller cancellation.
+    pub fn close_completed(&self) {
+        self.state.lock().completed_close = true;
+        self.close();
+    }
+
+    pub fn is_cleanly_completed(&self) -> bool {
+        let state = self.state.lock();
+        state.completed_close && state.delivered_count > 0 && state.message.is_none()
     }
 
     pub fn close(&self) {
@@ -2817,7 +2834,12 @@ impl Frontend {
             let msg = tokio::select! {
                 biased;
                 msg = messages.next() => msg,
-                _ = stream.closed() => return Err(FrontendError::StreamClosed),
+                _ = stream.closed() => {
+                    if stream.is_cleanly_completed() {
+                        return Ok(());
+                    }
+                    return Err(FrontendError::StreamClosed);
+                }
                 _ = stream.stream_context.cancelled() => return Err(stream.stream_context.cause()),
             };
             match msg {

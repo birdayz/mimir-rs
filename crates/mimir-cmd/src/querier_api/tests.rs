@@ -131,7 +131,7 @@ fn series(pairs: &[&str], samples: &[(i64, f64)]) -> (Labels, Vec<SamplePair>) {
     )
 }
 
-struct Harness {
+pub(super) struct Harness {
     module: Arc<QuerierModule>,
     seen: Arc<Seen>,
     registry: prometheus::Registry,
@@ -144,7 +144,7 @@ fn histogram_samples(registry: &prometheus::Registry, name: &str) -> (u64, f64) 
     (histogram.get_sample_count(), histogram.get_sample_sum())
 }
 
-fn harness_with(cfg: MimirConfig, limits: LimitsConfig, engine: &str, select_err: Option<&str>, federation: bool) -> Harness {
+pub(super) fn harness_with(cfg: MimirConfig, limits: LimitsConfig, engine: &str, select_err: Option<&str>, federation: bool) -> Harness {
     harness_full(cfg, limits, engine, select_err, federation, false)
 }
 
@@ -218,7 +218,7 @@ fn harness_from(
     }
 }
 
-fn harness() -> Harness {
+pub(super) fn harness() -> Harness {
     harness_with(MimirConfig::default(), LimitsConfig::default(), "mimir", None, false)
 }
 
@@ -228,9 +228,9 @@ fn config(yaml: &str) -> MimirConfig {
     cfg
 }
 
-struct Captured {
-    status: u16,
-    headers: HeaderMap,
+pub(super) struct Captured {
+    pub(super) status: u16,
+    pub(super) headers: HeaderMap,
     body: Vec<u8>,
 }
 
@@ -268,7 +268,7 @@ fn request(method: &str, uri: &str, org: Option<&str>, body: Option<(&str, Vec<u
     builder.body(body).unwrap()
 }
 
-async fn worker(h: &Harness, method: &str, uri: &str, org: Option<&str>) -> Captured {
+pub(super) async fn worker(h: &Harness, method: &str, uri: &str, org: Option<&str>) -> Captured {
     capture(route_query_request(Arc::clone(&h.module), request(method, uri, org, None)).await).await
 }
 

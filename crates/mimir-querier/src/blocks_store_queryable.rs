@@ -1708,56 +1708,80 @@ impl Series for ChainedSeries {
 }
 
 fn merge_chained_samples(sources: &[Vec<BufferedSample>]) -> Vec<BufferedSample> {
+    if sources.len() <= 1 {
+        return sources.first().cloned().unwrap_or_default();
+    }
     let mut positions = vec![0_usize; sources.len()];
-    let mut out: Vec<(usize, BufferedSample)> = Vec::new();
+    let mut out: Vec<BufferedSample> = Vec::new();
     let mut prev_source_idx: Option<usize> = None;
+    let mut prev_had_tied_other = false;
     loop {
-        let mut best: Option<(usize, &BufferedSample)> = None;
+        let mut min_t: Option<i64> = None;
         for (src_idx, samples) in sources.iter().enumerate() {
             let Some(sample) = samples.get(positions[src_idx]) else {
                 continue;
             };
-            let replace = match best {
-                None => true,
-                Some((_, current)) => sample.t() < current.t(),
-            };
-            if replace {
-                best = Some((src_idx, sample));
-            }
+            min_t = Some(match min_t {
+                None => sample.t(),
+                Some(cur) => cur.min(sample.t()),
+            });
         }
-        let Some((src_idx, sample)) = best else {
+        let Some(t) = min_t else {
             break;
         };
-        positions[src_idx] += 1;
-        if out.last().is_some_and(|(_, last)| last.t() == sample.t()) {
-            let out_len = out.len();
-            let prior_source = if out_len >= 2 {
-                Some(out[out_len - 2].0)
-            } else {
-                None
+
+        let mut candidates: Vec<(usize, &BufferedSample)> = Vec::new();
+        for (src_idx, samples) in sources.iter().enumerate() {
+            let Some(sample) = samples.get(positions[src_idx]) else {
+                continue;
             };
-            let (last_src, last) = &mut out[out_len - 1];
-            if sample.beats(last) {
-                let mut chosen = sample.clone();
-                if prior_source.is_some_and(|prev| prev != src_idx) || *last_src != src_idx {
-                    chosen.reset_counter_reset_hint_on_switch();
-                }
-                *last = chosen;
-                *last_src = src_idx;
-                prev_source_idx = Some(src_idx);
-            } else if *last_src != src_idx {
-                last.reset_counter_reset_hint_on_switch();
+            if sample.t() == t {
+                positions[src_idx] += 1;
+                candidates.push((src_idx, sample));
             }
-            continue;
         }
-        let mut chosen = sample.clone();
-        if prev_source_idx.is_some_and(|prev| prev != src_idx) {
+
+        // Find the deterministic maximum value across all candidates at timestamp `t`.
+        let mut best_sample = candidates[0].1;
+        for &(_, cand) in &candidates[1..] {
+            if cand.beats(best_sample) {
+                best_sample = cand;
+            }
+        }
+        // Collect all candidates tied for the maximum value (neither beats the other).
+        let tied: Vec<(usize, &BufferedSample)> = candidates
+            .iter()
+            .copied()
+            .filter(|&(_, cand)| !cand.beats(best_sample) && !best_sample.beats(cand))
+            .collect();
+
+        // Match Go Prometheus storage.ChainedSeriesMerge (storage/merge.go:572-580,659-689,707-709):
+        // on an equal-value tie across sources, the heap switches away from the current iterator,
+        // leaving the duplicate on the heap to be skipped on the next step (marking the following
+        // sample non-consecutive as well). On a strict value win, retain the winning iterator.
+        let (win_src, win_sample, tied_other) = if tied.len() > 1 {
+            let avoid = prev_source_idx.unwrap_or(0);
+            let picked = tied
+                .iter()
+                .copied()
+                .find(|&(src_idx, _)| src_idx != avoid)
+                .unwrap_or(tied[0]);
+            (picked.0, picked.1, true)
+        } else {
+            (tied[0].0, tied[0].1, false)
+        };
+
+        let consecutive =
+            !out.is_empty() && !prev_had_tied_other && prev_source_idx == Some(win_src);
+        let mut chosen = win_sample.clone();
+        if !consecutive {
             chosen.reset_counter_reset_hint_on_switch();
         }
-        prev_source_idx = Some(src_idx);
-        out.push((src_idx, chosen));
+        prev_source_idx = Some(win_src);
+        prev_had_tied_other = tied_other;
+        out.push(chosen);
     }
-    out.into_iter().map(|(_, sample)| sample).collect()
+    out
 }
 
 pub struct MergedSeriesSet {
@@ -4487,63 +4511,110 @@ mod fan_out_tests {
     }
 
     #[test]
-    fn merge_chained_samples_downgrades_histogram_reset_hint_on_equal_overlap() {
-            use mimir_proto::compat::{CounterResetHint, PromHistogram};
-            let mk = |t: i64, count: u64, hint: CounterResetHint| BufferedSample::Histogram {
-                t,
-                st: 0,
-                histogram: PromHistogram {
-                    counter_reset_hint: hint as i32,
-                    count,
-                    sum: count as f64,
-                    ..Default::default()
-                },
-            };
-            let not_reset = CounterResetHint::NotCounterReset;
-            let gauge = CounterResetHint::GaugeType;
-            let unknown = CounterResetHint::UnknownCounterReset as i32;
+    fn merge_chained_samples_matches_go_chain_on_overlap_and_strict_winners() {
+        use mimir_proto::compat::{CounterResetHint, PromHistogram};
+        let mk = |t: i64, count: u64, hint: CounterResetHint| BufferedSample::Histogram {
+            t,
+            st: 0,
+            histogram: PromHistogram {
+                counter_reset_hint: hint as i32,
+                count,
+                sum: count as f64,
+                ..Default::default()
+            },
+        };
+        let not_reset = CounterResetHint::NotCounterReset;
+        let reset = CounterResetHint::CounterReset;
+        let gauge = CounterResetHint::GaugeType;
+        let unknown = CounterResetHint::UnknownCounterReset as i32;
 
-            // SG has [0..4], Ingester has [0..7] + Gauge at 8 (equal values on overlap [0..4]).
-            let sg = vec![
-                mk(0, 1, not_reset),
-                mk(10, 2, not_reset),
-                mk(20, 3, not_reset),
-                mk(30, 4, not_reset),
-                mk(40, 5, not_reset),
-                mk(80, 9, gauge),
-            ];
-            let ing = vec![
-                mk(0, 1, not_reset),
-                mk(10, 2, not_reset),
-                mk(20, 3, not_reset),
-                mk(30, 4, not_reset),
-                mk(40, 5, not_reset),
-                mk(50, 6, not_reset),
-                mk(60, 7, not_reset),
-                mk(70, 8, not_reset),
-                mk(80, 9, gauge),
-            ];
-            let merged = merge_chained_samples(&[sg, ing]);
-            let hints: Vec<i32> = merged
-                .iter()
-                .map(|s| match s {
-                    BufferedSample::Histogram { histogram, .. } => histogram.counter_reset_hint,
-                    _ => panic!("expected histogram"),
-                })
-                .collect();
-            assert_eq!(
-                hints,
-                vec![
-                    unknown,
-                    unknown,
-                    unknown,
-                    unknown,
-                    unknown,
-                    unknown,
-                    not_reset as i32,
-                    not_reset as i32,
-                    gauge as i32,
-                ]
-            );
+        // 1. One-sample equal overlap: A at [0, 10, 20], B identical at [10].
+        // Go's ChainedSeriesMerge switches to B at 10 and returns to A at 20, marking 20 non-consecutive.
+        let a_one = vec![mk(0, 1, not_reset), mk(10, 2, not_reset), mk(20, 3, not_reset)];
+        let b_one = vec![mk(10, 2, not_reset)];
+        let hints_one: Vec<i32> = merge_chained_samples(&[a_one, b_one])
+            .iter()
+            .map(|s| match s {
+                BufferedSample::Histogram { histogram, .. } => histogram.counter_reset_hint,
+                _ => panic!("expected histogram"),
+            })
+            .collect();
+        assert_eq!(hints_one, vec![unknown, unknown, unknown]);
+
+        // 2. SG + Ingester equal overlap (both odd and even overlap lengths):
+        // overlap samples + first post-overlap sample are Unknown; subsequent ingester samples keep NotCounterReset; Gauge stays Gauge.
+        let sg = vec![
+            mk(0, 1, not_reset),
+            mk(10, 2, not_reset),
+            mk(20, 3, not_reset),
+            mk(30, 4, not_reset),
+            mk(40, 5, not_reset),
+            mk(80, 9, gauge),
+        ];
+        let ing = vec![
+            mk(0, 1, not_reset),
+            mk(10, 2, not_reset),
+            mk(20, 3, not_reset),
+            mk(30, 4, not_reset),
+            mk(40, 5, not_reset),
+            mk(50, 6, not_reset),
+            mk(60, 7, not_reset),
+            mk(70, 8, not_reset),
+            mk(80, 9, gauge),
+        ];
+        let hints_sg_ing: Vec<i32> = merge_chained_samples(&[sg, ing])
+            .iter()
+            .map(|s| match s {
+                BufferedSample::Histogram { histogram, .. } => histogram.counter_reset_hint,
+                _ => panic!("expected histogram"),
+            })
+            .collect();
+        assert_eq!(
+            hints_sg_ing,
+            vec![
+                unknown,
+                unknown,
+                unknown,
+                unknown,
+                unknown,
+                unknown,
+                not_reset as i32,
+                not_reset as i32,
+                gauge as i32,
+            ]
+        );
+
+        // 3. Strict winners in BOTH directions at shared timestamp:
+        // Left strictly wins consecutive timestamps -> retains CounterReset.
+        let left_a = vec![mk(0, 5, not_reset), mk(10, 10, reset)];
+        let left_b = vec![mk(10, 6, not_reset)];
+        let got_left: Vec<(i64, u64, i32)> = merge_chained_samples(&[left_a, left_b])
+            .iter()
+            .map(|s| match s {
+                BufferedSample::Histogram { t, histogram, .. } => {
+                    (*t, histogram.count, histogram.counter_reset_hint)
+                }
+                _ => panic!("expected histogram"),
+            })
+            .collect();
+        assert_eq!(got_left, vec![(0, 5, unknown), (10, 10, reset as i32)]);
+
+        // Right strictly wins at first shared timestamp after left -> switches to right (Unknown),
+        // then retains NotCounterReset on right's next consecutive sample.
+        let right_a = vec![mk(0, 5, not_reset), mk(10, 6, not_reset)];
+        let right_b = vec![mk(10, 12, not_reset), mk(20, 15, not_reset)];
+        let got_right: Vec<(i64, u64, i32)> = merge_chained_samples(&[right_a, right_b])
+            .iter()
+            .map(|s| match s {
+                BufferedSample::Histogram { t, histogram, .. } => {
+                    (*t, histogram.count, histogram.counter_reset_hint)
+                }
+                _ => panic!("expected histogram"),
+            })
+            .collect();
+        assert_eq!(
+            got_right,
+            vec![(0, 5, unknown), (10, 12, unknown), (20, 15, not_reset as i32)]
+        );
     }
 }

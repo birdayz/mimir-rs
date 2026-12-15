@@ -548,53 +548,55 @@ enum BatchInner {
 
 fn merge_sample_vectors(groups: &[Vec<Sample>]) -> Vec<Sample> {
     let mut positions = vec![0_usize; groups.len()];
-    let mut out: Vec<(usize, Sample)> = Vec::new();
+    let mut out: Vec<Sample> = Vec::new();
     let mut prev_group_idx: Option<usize> = None;
     loop {
-        let mut best: Option<(usize, &Sample)> = None;
+        let mut min_ts: Option<i64> = None;
         for (idx, group) in groups.iter().enumerate() {
             let Some(sample) = group.get(positions[idx]) else {
                 continue;
             };
-            let replace = match best {
-                None => true,
-                Some((_, current)) => sample.timestamp() < current.timestamp(),
-            };
-            if replace {
-                best = Some((idx, sample));
-            }
+            min_ts = Some(match min_ts {
+                None => sample.timestamp(),
+                Some(cur) => cur.min(sample.timestamp()),
+            });
         }
-        let Some((idx, sample)) = best else { break };
-        positions[idx] += 1;
-        if out.last().is_some_and(|(_, last)| last.timestamp() == sample.timestamp()) {
-            let out_len = out.len();
-            let prior_group = if out_len >= 2 {
-                Some(out[out_len - 2].0)
-            } else {
-                None
+        let Some(ts) = min_ts else { break };
+
+        // Resolve all candidates at timestamp `ts` left-to-right via decideTimestampConflict
+        // before comparing the final winner's iterator ID against the previous emitted output
+        // (Go pkg/querier/batch/stream.go:203-270).
+        let mut winner: Option<(usize, &Sample)> = None;
+        for (idx, group) in groups.iter().enumerate() {
+            let Some(sample) = group.get(positions[idx]) else {
+                continue;
             };
-            let (last_idx, last) = &mut out[out_len - 1];
-            if !last.left_wins_over(sample) {
-                let mut chosen = sample.clone();
-                if prior_group.is_some_and(|prev| prev != idx) || *last_idx != idx {
-                    chosen.reset_counter_reset_hint_on_switch();
+            if sample.timestamp() != ts {
+                continue;
+            }
+            positions[idx] += 1;
+            winner = match winner {
+                None => Some((idx, sample)),
+                Some((win_idx, win_sample)) => {
+                    if win_sample.left_wins_over(sample) {
+                        Some((win_idx, win_sample))
+                    } else {
+                        Some((idx, sample))
+                    }
                 }
-                *last = chosen;
-                *last_idx = idx;
-                prev_group_idx = Some(idx);
-            } else if *last_idx != idx {
-                last.reset_counter_reset_hint_on_switch();
-            }
-            continue;
+            };
         }
-        let mut chosen = sample.clone();
-        if prev_group_idx.is_some_and(|prev| prev != idx) {
+        let Some((win_idx, win_sample)) = winner else {
+            continue;
+        };
+        let mut chosen = win_sample.clone();
+        if prev_group_idx.is_some_and(|prev| prev != win_idx) {
             chosen.reset_counter_reset_hint_on_switch();
         }
-        prev_group_idx = Some(idx);
-        out.push((idx, chosen));
+        prev_group_idx = Some(win_idx);
+        out.push(chosen);
     }
-    out.into_iter().map(|(_, s)| s).collect()
+    out
 }
 
 pub struct BatchIterator {
@@ -1190,48 +1192,145 @@ mod next_float_batch_tests {
     }
 
     #[test]
-    fn merge_sample_vectors_downgrades_histogram_reset_hint_on_equal_overlap() {
-            use mimir_tsdb::chunkenc::{CounterResetHint, Histogram};
-            let mk = |timestamp: i64, count: u64, hint: CounterResetHint| Sample::Histogram {
-                timestamp,
-                start_timestamp: 0,
-                histogram: Box::new(Histogram {
-                    counter_reset_hint: hint,
-                    count,
-                    sum: count as f64,
-                    ..Default::default()
-                }),
-            };
-            let not_reset = CounterResetHint::NotCounterReset;
-            let gauge = CounterResetHint::GaugeType;
-            let unknown = CounterResetHint::UnknownCounterReset;
+    fn merge_sample_vectors_preserves_reset_hint_when_same_iterator_keeps_winning() {
+        use mimir_tsdb::chunkenc::{CounterResetHint, Histogram};
+        let mk = |timestamp: i64, count: u64, hint: CounterResetHint| Sample::Histogram {
+            timestamp,
+            start_timestamp: 0,
+            histogram: Box::new(Histogram {
+                counter_reset_hint: hint,
+                count,
+                sum: count as f64,
+                ..Default::default()
+            }),
+        };
+        let reset = CounterResetHint::CounterReset;
+        let not_reset = CounterResetHint::NotCounterReset;
+        let unknown = CounterResetHint::UnknownCounterReset;
 
-            let g0 = vec![
-                mk(0, 1, not_reset),
-                mk(10, 2, not_reset),
-                mk(20, 3, not_reset),
-                mk(60, 7, gauge),
-            ];
-            let g1 = vec![
-                mk(0, 1, not_reset),
-                mk(10, 2, not_reset),
-                mk(20, 3, not_reset),
-                mk(30, 4, not_reset),
-                mk(40, 5, not_reset),
-                mk(50, 6, not_reset),
-                mk(60, 7, gauge),
-            ];
-            let merged = merge_sample_vectors(&[g0, g1]);
-            let hints: Vec<CounterResetHint> = merged
-                .iter()
-                .map(|s| match s {
-                    Sample::Histogram { histogram, .. } => histogram.counter_reset_hint,
-                    _ => panic!("expected histogram"),
-                })
-                .collect();
-            assert_eq!(
-                hints,
-                vec![unknown, unknown, unknown, not_reset, not_reset, not_reset, gauge]
-            );
+        // Left iterator A wins consecutive timestamps despite losing duplicate in B:
+        // A's explicit CounterReset must NOT be erased.
+        let a_left = vec![mk(0, 5, unknown), mk(10, 10, reset)];
+        let b_left = vec![mk(10, 8, not_reset)];
+        let merged_left = merge_sample_vectors(&[a_left, b_left]);
+        let got_left: Vec<(i64, u64, CounterResetHint)> = merged_left
+            .iter()
+            .map(|s| match s {
+                Sample::Histogram {
+                    timestamp,
+                    histogram,
+                    ..
+                } => (*timestamp, histogram.count, histogram.counter_reset_hint),
+                _ => panic!("expected histogram"),
+            })
+            .collect();
+        assert_eq!(got_left, vec![(0, 5, unknown), (10, 10, reset)]);
+
+        // Right iterator B wins consecutive timestamps despite losing duplicates in A:
+        // B's explicit CounterReset must NOT be erased, and switching to A at t=20 resets to Unknown.
+        let a_right = vec![mk(0, 2, unknown), mk(10, 4, not_reset), mk(20, 6, not_reset)];
+        let b_right = vec![mk(0, 7, unknown), mk(10, 11, reset)];
+        let merged_right = merge_sample_vectors(&[a_right, b_right]);
+        let got_right: Vec<(i64, u64, CounterResetHint)> = merged_right
+            .iter()
+            .map(|s| match s {
+                Sample::Histogram {
+                    timestamp,
+                    histogram,
+                    ..
+                } => (*timestamp, histogram.count, histogram.counter_reset_hint),
+                _ => panic!("expected histogram"),
+            })
+            .collect();
+        assert_eq!(
+            got_right,
+            vec![(0, 7, unknown), (10, 11, reset), (20, 6, unknown)]
+        );
+    }
+
+    #[test]
+    fn merge_chunk_iterator_matches_go_merge_test_different_values_at_same_timestamp() {
+        // Exact port of .ref/mimir/pkg/querier/batch/merge_test.go:162-189
+        // ("different values at same timestamp") for both integer and float histograms.
+        use mimir_storage::chunk::{new_for_encoding, Encoding};
+        use mimir_proto::compat::CounterResetHint as ProtoHint;
+        use mimir_tsdb::chunkenc::{CounterResetHint, FloatHistogram, Histogram, HistogramSpan};
+
+        let make_int_chunk = |points: &[(i64, u64)]| -> ChunkSlice {
+            let mut data = new_for_encoding(Encoding::PrometheusHistogramChunk).unwrap();
+            for &(t, v) in points {
+                let h = Histogram {
+                    counter_reset_hint: CounterResetHint::UnknownCounterReset,
+                    count: v,
+                    sum: v as f64,
+                    zero_threshold: 0.001,
+                    positive_spans: vec![HistogramSpan {
+                        offset: 0,
+                        length: 1,
+                    }],
+                    positive_buckets: vec![1],
+                    ..Default::default()
+                };
+                data.add_histogram(t, &h).expect("add histogram");
+            }
+            ChunkSlice::new(points.first().unwrap().0, points.last().unwrap().0, data)
+        };
+
+        let make_float_chunk = |points: &[(i64, u64)]| -> ChunkSlice {
+            let mut data = new_for_encoding(Encoding::PrometheusFloatHistogramChunk).unwrap();
+            for &(t, v) in points {
+                let fh = FloatHistogram {
+                    counter_reset_hint: CounterResetHint::UnknownCounterReset,
+                    count: v as f64,
+                    sum: v as f64,
+                    zero_threshold: 0.001,
+                    positive_spans: vec![HistogramSpan {
+                        offset: 0,
+                        length: 1,
+                    }],
+                    positive_buckets: vec![1.0],
+                    ..Default::default()
+                };
+                data.add_float_histogram(t, &fh)
+                    .expect("add float histogram");
+            }
+            ChunkSlice::new(points.first().unwrap().0, points.last().unwrap().0, data)
+        };
+
+        let c1_pts = [(0, 0), (1, 1), (4, 2), (5, 3), (7, 4)];
+        let c2_pts = [(0, 7), (1, 8), (2, 9), (3, 10), (4, 11)];
+        let expected = vec![
+            (0, 7, ProtoHint::UnknownCounterReset as i32),
+            (1, 8, ProtoHint::NotCounterReset as i32),
+            (2, 9, ProtoHint::NotCounterReset as i32),
+            (3, 10, ProtoHint::NotCounterReset as i32),
+            (4, 11, ProtoHint::NotCounterReset as i32),
+            (5, 3, ProtoHint::UnknownCounterReset as i32),
+            (7, 4, ProtoHint::NotCounterReset as i32),
+        ];
+
+        // Integer histogram chunks
+        let mut it = new_chunk_merge_iterator(
+            Labels::from_strings(&["__name__", "foo"]),
+            &[make_int_chunk(&c1_pts), make_int_chunk(&c2_pts)],
+        );
+        let mut got_int = Vec::new();
+        while it.next() != ValueType::None {
+            let (t, h) = it.at_histogram();
+            got_int.push((t, h.count, h.counter_reset_hint));
+        }
+        assert_eq!(got_int, expected);
+
+        // Float histogram chunks
+        let mut fit = new_chunk_merge_iterator(
+            Labels::from_strings(&["__name__", "foo"]),
+            &[make_float_chunk(&c1_pts), make_float_chunk(&c2_pts)],
+        );
+        let mut got_float = Vec::new();
+        while fit.next() != ValueType::None {
+            let (t, fh) = fit.at_float_histogram();
+            got_float.push((t, fh.count as u64, fh.counter_reset_hint));
+        }
+        assert_eq!(got_float, expected);
     }
 }

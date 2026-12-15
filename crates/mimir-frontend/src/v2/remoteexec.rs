@@ -162,6 +162,9 @@ pub trait ResponseStream: Send + Sync {
     /// Returns the next message in the stream, or an error if the stream has ended or failed.
     async fn next(&self, ctx: &RequestContext) -> Result<QueryResultStreamRequest, FrontendError>;
     fn close(&self);
+    fn close_completed(&self) {
+        self.close();
+    }
 }
 
 /// Go `RegisterRemoteExecutionMaterializers`. `runtime` drives the asynchronous transport
@@ -614,7 +617,7 @@ impl GroupInner {
     fn on_all_streams_finished(&self) {
         let stream = self.state.lock().stream.take();
         if let Some(stream) = stream {
-            stream.close();
+            stream.close_completed();
         }
     }
 }
@@ -1402,6 +1405,16 @@ impl ResponseStream for EagerLoadingResponseStream {
         drop(state);
         self.shared.new_data_available.notify_waiters();
     }
+
+    fn close_completed(&self) {
+        self.inner.close_completed();
+        let mut state = self.shared.state.lock();
+        if let Some(mut buffer) = state.buffer.take() {
+            buffer.close();
+        }
+        drop(state);
+        self.shared.new_data_available.notify_waiters();
+    }
 }
 
 #[async_trait]
@@ -1412,5 +1425,9 @@ impl ResponseStream for crate::v2::frontend::ProtobufResponseStream {
 
     fn close(&self) {
         crate::v2::frontend::ProtobufResponseStream::close(self);
+    }
+
+    fn close_completed(&self) {
+        crate::v2::frontend::ProtobufResponseStream::close_completed(self);
     }
 }
