@@ -37,7 +37,7 @@ use tonic::transport::Channel;
 pub(crate) const CLUSTER_VALIDATION_LABEL_MD_KEY: &str = "x-cluster";
 const MAX_CONCURRENT_HEALTH_CHECKS: usize = 16;
 
-struct IngesterClientSpan {
+struct IngesterClientSpanInner {
     service_name: String,
     span_ctx: TraceContext,
     parent_span_id: Option<[u8; 8]>,
@@ -48,34 +48,52 @@ struct IngesterClientSpan {
     runtime_override: Option<Arc<TracingRuntime>>,
 }
 
+struct IngesterClientSpan {
+    inner: Option<IngesterClientSpanInner>,
+}
+
 impl IngesterClientSpan {
-    fn finish(self, code: i32) {
-        let mut exported = ExportedSpan {
-            service_name: self.service_name,
-            trace_id: self.span_ctx.trace_id,
-            span_id: self.span_ctx.span_id,
-            parent_span_id: self.parent_span_id,
-            name: self.full_method.trim_start_matches('/').to_string(),
-            kind: 3, // OTLP SPAN_KIND_CLIENT
-            start_time_unix_nano: self.start_ns,
-            end_time_unix_nano: now_unix_nanos(),
-            attributes: grpc_span_attributes(
-                self.full_method,
+    fn new(inner: IngesterClientSpanInner) -> Self {
+        Self { inner: Some(inner) }
+    }
+
+    fn export_inner(inner: IngesterClientSpanInner, code: i32) {
+        let exported = ExportedSpan::from_context(
+            inner.service_name,
+            &inner.span_ctx,
+            inner.parent_span_id,
+            inner.full_method.trim_start_matches('/').to_string(),
+            3, // OTLP SPAN_KIND_CLIENT
+            inner.start_ns,
+            now_unix_nanos(),
+            grpc_span_attributes(
+                inner.full_method,
                 code,
-                (!self.server_addr.is_empty()).then_some(self.server_addr.as_str()),
+                (!inner.server_addr.is_empty()).then_some(inner.server_addr.as_str()),
             ),
-            status_error: code != 0,
-        };
-        if let Some(ref ts) = self.span_ctx.tracestate {
-            exported.set_trace_state(ts.clone());
-        }
+            code != 0,
+        );
         #[cfg(test)]
-        if let Some(rt) = self.runtime_override {
+        if let Some(rt) = inner.runtime_override {
             export_span_with_runtime(&rt, exported);
             return;
         }
         if let Some(rt) = global_tracing() {
             export_span_with_runtime(rt, exported);
+        }
+    }
+
+    fn finish(mut self, code: i32) {
+        if let Some(inner) = self.inner.take() {
+            Self::export_inner(inner, code);
+        }
+    }
+}
+
+impl Drop for IngesterClientSpan {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            Self::export_inner(inner, tonic::Code::Cancelled as i32);
         }
     }
 }
@@ -200,15 +218,17 @@ fn request_with_user_and_tracing<T>(
                 md.insert(key, val);
             }
         }
-        (span_ctx.is_sampled() && rt.exporter.is_some()).then(|| IngesterClientSpan {
-            service_name: rt.service_name.clone(),
-            span_ctx,
-            parent_span_id,
-            full_method,
-            server_addr: server_addr.to_string(),
-            start_ns: now_unix_nanos(),
-            #[cfg(test)]
-            runtime_override,
+        (span_ctx.is_sampled() && rt.exporter.is_some()).then(|| {
+            IngesterClientSpan::new(IngesterClientSpanInner {
+                service_name: rt.service_name.clone(),
+                span_ctx,
+                parent_span_id,
+                full_method,
+                server_addr: server_addr.to_string(),
+                start_ns: now_unix_nanos(),
+                #[cfg(test)]
+                runtime_override,
+            })
         })
     } else {
         None
@@ -761,7 +781,7 @@ impl IngesterQueryClient for GrpcIngesterQueryClient {
 /// client tracing, and a local + wire `timeout` bounding readiness, send, and response decode,
 /// matching Go `dskit/ring/client/pool.go:305-318` + `pkg/ingester/client/client.go:45-66`.
 pub(crate) async fn grpc_health_check(
-    channel: Channel,
+    channel: crate::grpc::CustomCompressionChannel,
     timeout: Duration,
     cluster_label: &str,
     server_addr: &str,
@@ -779,7 +799,7 @@ pub(crate) async fn grpc_health_check(
 }
 
 async fn grpc_health_check_with_runtime(
-    channel: Channel,
+    channel: crate::grpc::CustomCompressionChannel,
     timeout: Duration,
     cluster_label: &str,
     server_addr: &str,
@@ -807,15 +827,17 @@ async fn grpc_health_check_with_runtime(
                 req.metadata_mut().insert(key, val);
             }
         }
-        (span_ctx.is_sampled() && rt.exporter.is_some()).then(|| IngesterClientSpan {
-            service_name: rt.service_name.clone(),
-            span_ctx,
-            parent_span_id,
-            full_method: METHOD,
-            server_addr: server_addr.to_string(),
-            start_ns: now_unix_nanos(),
-            #[cfg(test)]
-            runtime_override,
+        (span_ctx.is_sampled() && rt.exporter.is_some()).then(|| {
+            IngesterClientSpan::new(IngesterClientSpanInner {
+                service_name: rt.service_name.clone(),
+                span_ctx,
+                parent_span_id,
+                full_method: METHOD,
+                server_addr: server_addr.to_string(),
+                start_ns: now_unix_nanos(),
+                #[cfg(test)]
+                runtime_override,
+            })
         })
     } else {
         None
@@ -863,10 +885,15 @@ async fn grpc_health_check_with_runtime(
             Ok(())
         }
         Ok(Err(status)) => {
+            let code = tonic_status_grpc_code(&status);
             if let Some(span) = span {
-                span.finish(tonic_status_grpc_code(&status));
+                span.finish(code);
             }
-            Err(status.to_string())
+            if code == tonic::Code::DeadlineExceeded as i32 {
+                Err("health check timed out: context deadline exceeded".to_string())
+            } else {
+                Err(status.to_string())
+            }
         }
         Err(_) => {
             if let Some(span) = span {
@@ -899,7 +926,7 @@ impl Default for IngesterPoolHealthConfig {
 struct PooledQueryClient {
     generation: u64,
     client: Arc<dyn IngesterQueryClient>,
-    channel: Channel,
+    channel: crate::grpc::CustomCompressionChannel,
     first_failed_health_check: Option<Instant>,
 }
 
@@ -995,7 +1022,7 @@ impl GrpcIngesterQueryPool {
         if !cfg.health_check_enabled {
             return;
         }
-        let snapshot: Vec<(String, u64, Channel)> = clients
+        let snapshot: Vec<(String, u64, crate::grpc::CustomCompressionChannel)> = clients
             .lock()
             .iter()
             .map(|(addr, entry)| (addr.clone(), entry.generation, entry.channel.clone()))
@@ -1078,15 +1105,21 @@ impl IngesterClientPool for GrpcIngesterQueryPool {
             if let Some(client) = existing {
                 return Ok(client);
             }
-            let channel = self
+            let raw_channel = self
                 .settings
                 .connect(&addr)
                 .map_err(QueryError::message)?
                 .connect()
                 .await
                 .map_err(|e| QueryError::message(e.to_string()))?;
+            let compressed_channel = crate::grpc::CustomCompressionChannel::new(
+                raw_channel.clone(),
+                &self.settings.grpc_compression,
+                self.settings.max_recv_msg_size,
+                self.settings.max_send_msg_size,
+            );
             let client: Arc<dyn IngesterQueryClient> = Arc::new(GrpcIngesterQueryClient::new(
-                channel.clone(),
+                raw_channel,
                 &self.settings,
                 self.cluster_label.clone(),
                 addr.clone(),
@@ -1104,7 +1137,7 @@ impl IngesterClientPool for GrpcIngesterQueryPool {
                 PooledQueryClient {
                     generation,
                     client: Arc::clone(&client),
-                    channel,
+                    channel: compressed_channel,
                     first_failed_health_check: None,
                 },
             );
@@ -1189,9 +1222,11 @@ mod tests {
         use mimir_proto::ingesterpb::ingester_server::{Ingester, IngesterServer};
         use tokio_stream::wrappers::ReceiverStream;
 
+        // 0 = EOF after 1 batch, 1 = INTERNAL trailer after 1 batch, 2 = stall after 1 batch
         struct CaptureIngester {
             last_md: Arc<parking_lot::Mutex<HashMap<String, String>>>,
             stall_user_stats: Arc<std::sync::atomic::AtomicBool>,
+            search_mode: Arc<std::sync::atomic::AtomicU8>,
         }
 
         fn md_to_map(md: &tonic::metadata::MetadataMap) -> HashMap<String, String> {
@@ -1299,9 +1334,24 @@ mod tests {
             }
             async fn search_label_names(
                 &self,
-                _r: tonic::Request<ingesterpb::SearchLabelNamesRequest>,
+                r: tonic::Request<ingesterpb::SearchLabelNamesRequest>,
             ) -> Result<tonic::Response<Self::SearchLabelNamesStream>, tonic::Status> {
-                Err(tonic::Status::unimplemented("unused"))
+                *self.last_md.lock() = md_to_map(r.metadata());
+                let mode = self.search_mode.load(std::sync::atomic::Ordering::Acquire);
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                tokio::spawn(async move {
+                    let _ = tx.send(Ok(SearchResultBatch::default())).await;
+                    match mode {
+                        0 => {}
+                        1 => {
+                            let _ = tx.send(Err(tonic::Status::internal("meta stream boom"))).await;
+                        }
+                        _ => {
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                        }
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
             }
             async fn search_label_values(
                 &self,
@@ -1315,9 +1365,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let last_md = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let stall = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let search_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let svc = IngesterServer::new(CaptureIngester {
             last_md: Arc::clone(&last_md),
             stall_user_stats: Arc::clone(&stall),
+            search_mode: Arc::clone(&search_mode),
         });
         let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
         let srv = tokio::spawn(async move {
@@ -1341,7 +1393,7 @@ mod tests {
         let settings = GrpcClientSettings::default();
         let ch = settings.connect(&addr.to_string()).unwrap().connect().await.unwrap();
         let mut client = GrpcIngesterQueryClient::new(
-            ch,
+            ch.clone(),
             &settings,
             "prod".to_string(),
             addr.to_string(),
@@ -1385,6 +1437,13 @@ mod tests {
         let wire_tp1 = mimir_common::tracing::parse_traceparent(md1.get("traceparent").unwrap()).unwrap();
         assert_eq!(wire_tp1.trace_id, parent_tc.trace_id);
         assert_ne!(wire_tp1.span_id, parent_tc.span_id);
+        let wire_utid1 = mimir_common::tracing::parse_uber_trace_id(
+            md1.get("uber-trace-id").expect("Jaeger uber-trace-id must be forwarded"),
+        )
+        .unwrap();
+        assert_eq!(wire_utid1.trace_id, parent_tc.trace_id);
+        assert_eq!(wire_utid1.span_id, wire_tp1.span_id);
+        assert!(wire_utid1.sampled);
         assert_eq!(md1.get("tracestate").map(String::as_str), Some("vendor=ing"));
         assert_eq!(md1.get("baggage").map(String::as_str), Some("region=west"));
         let s1 = spans.lock()[0].clone();
@@ -1393,6 +1452,47 @@ mod tests {
         assert_eq!(s1.name, "cortex.Ingester/UserStats");
         assert_eq!(s1.trace_state(), Some("vendor=ing"));
         assert!(!s1.status_error);
+
+        // 1b. Timeout precedence (F15): cap < ctx, ctx < cap, and cap alone.
+        let mut capped_client = GrpcIngesterQueryClient::new(
+            ch.clone(),
+            &settings,
+            "prod".to_string(),
+            addr.to_string(),
+            Some(Duration::from_secs(12)),
+        );
+        capped_client.tracing_override = Some(Arc::clone(&rt));
+        let (ctx_50s, _c1) = RingContext::background().with_timeout(Duration::from_secs(50));
+        capped_client
+            .user_stats(&ctx_50s, "t", &UserStatsRequest::default())
+            .await
+            .unwrap();
+        let to_cap_wins = parse_grpc_timeout(last_md.lock().get("grpc-timeout").unwrap());
+        assert!(
+            to_cap_wins >= Duration::from_secs(9) && to_cap_wins <= Duration::from_secs(13),
+            "cap (12s) must beat longer ctx (50s), got {to_cap_wins:?}"
+        );
+        let (ctx_4s, _c2) = RingContext::background().with_timeout(Duration::from_secs(4));
+        capped_client
+            .user_stats(&ctx_4s, "t", &UserStatsRequest::default())
+            .await
+            .unwrap();
+        let to_ctx_wins = parse_grpc_timeout(last_md.lock().get("grpc-timeout").unwrap());
+        assert!(
+            to_ctx_wins >= Duration::from_secs(2) && to_ctx_wins <= Duration::from_secs(5),
+            "shorter ctx (4s) must beat cap (12s), got {to_ctx_wins:?}"
+        );
+        capped_client
+            .user_stats(&RingContext::background(), "t", &UserStatsRequest::default())
+            .await
+            .unwrap();
+        let to_cap_only = parse_grpc_timeout(last_md.lock().get("grpc-timeout").unwrap());
+        assert!(
+            to_cap_only >= Duration::from_secs(9) && to_cap_only <= Duration::from_secs(13),
+            "cap alone (12s) must apply when ctx is unbounded, got {to_cap_only:?}"
+        );
+        spans.lock().clear();
+        spans.lock().push(s1);
 
         // 2. Streaming QueryStream (unbounded -> no grpc-timeout) sends 1 batch then INTERNAL trailer:
         let mut qstream = mimir_common::tracing::with_trace_context(parent_tc.clone(), async {
@@ -1458,6 +1558,97 @@ mod tests {
                 && a.value == SpanAttrValue::String("DEADLINE_EXCEEDED".to_string())
         }));
 
+        // 4. F17: Exercise GrpcResponseStream (SearchLabelNames metadata stream) across
+        // EOF (OK), trailer error (INTERNAL), canceled read (CANCELLED), and early drop (CANCELLED)!
+        spans.lock().clear();
+        // 4a. Normal EOF -> OK
+        search_mode.store(0, std::sync::atomic::Ordering::Release);
+        let mut ms_ok = mimir_common::tracing::with_trace_context(parent_tc.clone(), async {
+            client
+                .search_label_names(
+                    &RingContext::background(),
+                    "t",
+                    &ingesterpb::SearchLabelNamesRequest::default(),
+                )
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(spans.lock().len(), 0, "GrpcResponseStream span must stay open at headers");
+        assert!(ms_ok.recv().await.unwrap().is_some());
+        assert_eq!(spans.lock().len(), 0);
+        assert!(ms_ok.recv().await.unwrap().is_none());
+        assert_eq!(spans.lock().len(), 1);
+        assert_eq!(spans.lock()[0].name, "cortex.Ingester/SearchLabelNames");
+        assert!(!spans.lock()[0].status_error);
+
+        // 4b. Trailer INTERNAL error -> INTERNAL
+        search_mode.store(1, std::sync::atomic::Ordering::Release);
+        let mut ms_err = mimir_common::tracing::with_trace_context(parent_tc.clone(), async {
+            client
+                .search_label_names(
+                    &RingContext::background(),
+                    "t",
+                    &ingesterpb::SearchLabelNamesRequest::default(),
+                )
+                .await
+                .unwrap()
+        })
+        .await;
+        assert!(ms_err.recv().await.unwrap().is_some());
+        assert!(ms_err.recv().await.is_err());
+        assert_eq!(spans.lock().len(), 2);
+        assert!(spans.lock()[1].status_error);
+        assert!(spans.lock()[1].attributes.iter().any(|a| {
+            a.key == "rpc.response.status_code" && a.value == SpanAttrValue::String("INTERNAL".to_string())
+        }));
+
+        // 4c. Canceled read -> CANCELLED
+        search_mode.store(2, std::sync::atomic::Ordering::Release);
+        let (ms_ctx, ms_cancel) = RingContext::background().with_cancel();
+        let mut ms_canceled = mimir_common::tracing::with_trace_context(parent_tc.clone(), async {
+            client
+                .search_label_names(
+                    &ms_ctx,
+                    "t",
+                    &ingesterpb::SearchLabelNamesRequest::default(),
+                )
+                .await
+                .unwrap()
+        })
+        .await;
+        assert!(ms_canceled.recv().await.unwrap().is_some());
+        let cancel_bg = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            ms_cancel.cancel(None);
+        });
+        assert!(ms_canceled.recv().await.unwrap_err().is_canceled());
+        cancel_bg.await.unwrap();
+        assert_eq!(spans.lock().len(), 3);
+        assert!(spans.lock()[2].attributes.iter().any(|a| {
+            a.key == "rpc.response.status_code" && a.value == SpanAttrValue::String("CANCELLED".to_string())
+        }));
+
+        // 4d. Early drop -> CANCELLED
+        let mut ms_drop = mimir_common::tracing::with_trace_context(parent_tc.clone(), async {
+            client
+                .search_label_names(
+                    &RingContext::background(),
+                    "t",
+                    &ingesterpb::SearchLabelNamesRequest::default(),
+                )
+                .await
+                .unwrap()
+        })
+        .await;
+        assert!(ms_drop.recv().await.unwrap().is_some());
+        assert_eq!(spans.lock().len(), 3);
+        drop(ms_drop);
+        assert_eq!(spans.lock().len(), 4);
+        assert!(spans.lock()[3].attributes.iter().any(|a| {
+            a.key == "rpc.response.status_code" && a.value == SpanAttrValue::String("CANCELLED".to_string())
+        }));
+
         srv.abort();
     }
 
@@ -1497,6 +1688,11 @@ mod tests {
                 let last_req = Arc::clone(&self.last_req);
                 let barrier = self.barrier.lock().take();
                 Box::pin(async move {
+                    assert_eq!(
+                        req.uri().path(),
+                        "/grpc.health.v1.Health/Check",
+                        "health check must target exact /grpc.health.v1.Health/Check path"
+                    );
                     let mut md = HashMap::new();
                     for (k, v) in req.headers() {
                         if let Ok(s) = v.to_str() {
@@ -1504,14 +1700,26 @@ mod tests {
                         }
                     }
                     let body = req.into_body().collect().await.unwrap().to_bytes();
-                    let decoded_svc = if body.len() >= 5 {
-                        prost::Message::decode(&body[5..])
-                            .map(|r: crate::grpc::HealthCheckRequest| r.service)
-                            .unwrap_or_default()
+                    assert!(body.len() >= 5, "missing gRPC frame header");
+                    let compressed = body[0];
+                    let frame_len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+                    assert_eq!(body.len(), 5 + frame_len, "gRPC frame length mismatch");
+                    let raw_payload: Vec<u8> = if compressed == 1
+                        && md.get("grpc-encoding").map(String::as_str) == Some("gzip")
+                    {
+                        use std::io::Read as _;
+                        let mut dec = flate2::read::GzDecoder::new(&body[5..]);
+                        let mut out = Vec::new();
+                        dec.read_to_end(&mut out).expect("valid gzip health frame");
+                        out
                     } else {
-                        String::new()
+                        assert_eq!(compressed, 0, "unexpected compressed flag without gzip");
+                        body[5..].to_vec()
                     };
-                    *last_req.lock() = Some((decoded_svc, md));
+                    let decoded: crate::grpc::HealthCheckRequest =
+                        prost::Message::decode(raw_payload.as_slice())
+                            .expect("valid HealthCheckRequest protobuf");
+                    *last_req.lock() = Some((decoded.service, md));
                     calls.fetch_add(1, Ordering::AcqRel);
                     if let Some((started, release)) = barrier {
                         started.notify_one();
@@ -1570,9 +1778,19 @@ mod tests {
             resource_attributes: Vec::new(),
             exporter: Some(Arc::new(move |s| cap.lock().push(s))),
         });
-        let settings = GrpcClientSettings::default();
-        let ch = settings.connect(&addr.to_string()).unwrap().connect().await.unwrap();
-        // Zero timeout fails locally immediately and records DEADLINE_EXCEEDED span.
+        use mimir_common::tracing::SpanAttrValue;
+        let settings = GrpcClientSettings {
+            grpc_compression: "gzip".to_string(),
+            ..Default::default()
+        };
+        let raw_ch = settings.connect(&addr.to_string()).unwrap().connect().await.unwrap();
+        let ch = crate::grpc::CustomCompressionChannel::new(
+            raw_ch,
+            &settings.grpc_compression,
+            settings.max_recv_msg_size,
+            settings.max_send_msg_size,
+        );
+        // Zero timeout fails locally with ZERO peer calls and records DEADLINE_EXCEEDED span (F18).
         assert!(grpc_health_check_with_runtime(
             ch.clone(),
             Duration::ZERO,
@@ -1583,6 +1801,65 @@ mod tests {
         )
         .await
         .is_err());
+        assert_eq!(calls.load(Ordering::Acquire), 0, "zero-budget health check must not hit peer");
+        assert!(spans.lock()[0].attributes.iter().any(|a| {
+            a.key == "rpc.response.status_code"
+                && a.value == SpanAttrValue::String("DEADLINE_EXCEEDED".to_string())
+        }));
+
+        // Positive timeout bounds a stalled peer and exports DEADLINE_EXCEEDED (F18).
+        let to_started = Arc::new(tokio::sync::Notify::new());
+        let to_release = Arc::new(tokio::sync::Notify::new());
+        *barrier.lock() = Some((Arc::clone(&to_started), Arc::clone(&to_release)));
+        let err_to = grpc_health_check_with_runtime(
+            ch.clone(),
+            Duration::from_millis(80),
+            "prod",
+            &addr.to_string(),
+            Some(&rt),
+            Some(Arc::clone(&rt)),
+        )
+        .await
+        .expect_err("stalled health check must expire at positive budget");
+        assert!(err_to.contains("deadline exceeded"), "{err_to}");
+        assert!(spans.lock().last().unwrap().attributes.iter().any(|a| {
+            a.key == "rpc.response.status_code"
+                && a.value == SpanAttrValue::String("DEADLINE_EXCEEDED".to_string())
+        }));
+        to_release.notify_one();
+
+        // Aborted health check future exports CANCELLED span (F12).
+        let cancel_started = Arc::new(tokio::sync::Notify::new());
+        let cancel_release = Arc::new(tokio::sync::Notify::new());
+        *barrier.lock() = Some((Arc::clone(&cancel_started), Arc::clone(&cancel_release)));
+        let spans_before = spans.lock().len();
+        let ch_c = ch.clone();
+        let rt_c = Arc::clone(&rt);
+        let addr_s = addr.to_string();
+        let abort_task = tokio::spawn(async move {
+            let _ = grpc_health_check_with_runtime(
+                ch_c,
+                Duration::from_secs(10),
+                "prod",
+                &addr_s,
+                Some(&rt_c),
+                Some(Arc::clone(&rt_c)),
+            )
+            .await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), cancel_started.notified())
+            .await
+            .expect("aborted health probe must reach peer");
+        abort_task.abort();
+        let _ = abort_task.await;
+        assert_eq!(spans.lock().len(), spans_before + 1);
+        assert!(spans.lock().last().unwrap().attributes.iter().any(|a| {
+            a.key == "rpc.response.status_code"
+                && a.value == SpanAttrValue::String("CANCELLED".to_string())
+        }));
+        cancel_release.notify_one();
+
+        // Successful probe runs over configured gzip transport, emits bounded timeout + matching span.
         grpc_health_check_with_runtime(
             ch.clone(),
             Duration::from_secs(2),
@@ -1597,7 +1874,9 @@ mod tests {
         assert_eq!(service_name, "");
         assert_eq!(md.get("x-scope-orgid").map(String::as_str), Some("0"));
         assert_eq!(md.get("x-cluster").map(String::as_str), Some("prod"));
-        assert!(md.contains_key("grpc-timeout"));
+        assert_eq!(md.get("grpc-encoding").map(String::as_str), Some("gzip"));
+        let wire_to = parse_grpc_timeout(md.get("grpc-timeout").expect("grpc-timeout"));
+        assert!(wire_to <= Duration::from_secs(2) && wire_to >= Duration::from_millis(500));
         let wire_tp = mimir_common::tracing::parse_traceparent(md.get("traceparent").unwrap()).unwrap();
         let ok_span = spans.lock().last().unwrap().clone();
         assert_eq!(ok_span.name, "grpc.health.v1.Health/Check");
@@ -1671,15 +1950,29 @@ mod tests {
             let disc = move || Ok(vec![addr_c.clone()]);
             pool_c.run_cleanup_once(&disc, &cfg_zero, &logger).await;
         });
-        started.notified().await;
-        // Replace entry with a fresh generation while old probe is paused.
-        let replacement_gen = pool.next_generation.fetch_add(1, Ordering::AcqRel);
-        pool.clients.lock().get_mut(&addr.to_string()).unwrap().generation = replacement_gen;
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("stale probe must reach barrier");
+        let old_gen = pool.clients.lock().get(&addr.to_string()).unwrap().generation;
+        // Evict old entry via real discovery removal, then reacquire through normal pool API (F19)!
+        let cfg_evict = IngesterPoolHealthConfig {
+            health_check_enabled: false,
+            ..cfg.clone()
+        };
+        let disc_empty_evict = || Ok(Vec::new());
+        pool.run_cleanup_once(&disc_empty_evict, &cfg_evict, &logger).await;
+        assert_eq!(pool.len(), 0);
+        let _reacquired = pool.get_client_for_instance(&inst).await.unwrap();
+        let replacement_gen = pool.clients.lock().get(&addr.to_string()).unwrap().generation;
+        assert_ne!(replacement_gen, old_gen, "reacquisition must allocate fresh generation");
         release.notify_one();
-        clean_task.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), clean_task)
+            .await
+            .expect("stale cleanup task must complete")
+            .unwrap();
         {
             let guard = pool.clients.lock();
-            let entry = guard.get(&addr.to_string()).expect("replacement must survive stale probe failure");
+            let entry = guard.get(&addr.to_string()).expect("reacquired client must survive stale probe failure");
             assert_eq!(entry.generation, replacement_gen);
             assert!(entry.first_failed_health_check.is_none());
         }

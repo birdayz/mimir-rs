@@ -24,7 +24,7 @@ pub const FRONTEND_BACKOFF_MIN: Duration = Duration::from_millis(5);
 pub const FRONTEND_BACKOFF_MAX: Duration = Duration::from_millis(100);
 pub const FRONTEND_STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
-struct GrpcClientSpan {
+struct GrpcClientSpanInner {
     service_name: String,
     span_ctx: mimir_common::tracing::TraceContext,
     parent_span_id: Option<[u8; 8]>,
@@ -35,33 +35,57 @@ struct GrpcClientSpan {
     runtime_override: Option<Arc<mimir_common::tracing::TracingRuntime>>,
 }
 
+struct GrpcClientSpan {
+    inner: Option<GrpcClientSpanInner>,
+    drop_ctx: Option<WorkerContext>,
+}
+
 impl GrpcClientSpan {
-    fn finish(self, code: i32) {
-        let mut exported = mimir_common::tracing::ExportedSpan {
-            service_name: self.service_name,
-            trace_id: self.span_ctx.trace_id,
-            span_id: self.span_ctx.span_id,
-            parent_span_id: self.parent_span_id,
-            name: self.full_method.trim_start_matches('/').to_string(),
-            kind: 3, // OTLP SPAN_KIND_CLIENT
-            start_time_unix_nano: self.start_ns,
-            end_time_unix_nano: mimir_common::tracing::now_unix_nanos(),
-            attributes: mimir_common::tracing::grpc_span_attributes(
-                self.full_method,
+    fn export_inner(inner: GrpcClientSpanInner, code: i32) {
+        let exported = mimir_common::tracing::ExportedSpan::from_context(
+            inner.service_name,
+            &inner.span_ctx,
+            inner.parent_span_id,
+            inner.full_method.trim_start_matches('/').to_string(),
+            3, // OTLP SPAN_KIND_CLIENT
+            inner.start_ns,
+            mimir_common::tracing::now_unix_nanos(),
+            mimir_common::tracing::grpc_span_attributes(
+                inner.full_method,
                 code,
-                (!self.server_addr.is_empty()).then_some(self.server_addr.as_str()),
+                (!inner.server_addr.is_empty()).then_some(inner.server_addr.as_str()),
             ),
-            status_error: code != 0,
-        };
-        if let Some(ref ts) = self.span_ctx.tracestate {
-            exported.set_trace_state(ts.clone());
-        }
+            code != 0,
+        );
         #[cfg(test)]
-        if let Some(rt) = self.runtime_override {
+        if let Some(rt) = inner.runtime_override {
             mimir_common::tracing::export_span_with_runtime(&rt, exported);
             return;
         }
         mimir_common::tracing::export_span(exported);
+    }
+
+    fn finish(mut self, code: i32) {
+        if let Some(inner) = self.inner.take() {
+            Self::export_inner(inner, code);
+        }
+    }
+}
+
+impl Drop for GrpcClientSpan {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            let code = if self
+                .drop_ctx
+                .as_ref()
+                .is_some_and(WorkerContext::is_deadline_exceeded)
+            {
+                tonic::Code::DeadlineExceeded as i32
+            } else {
+                tonic::Code::Cancelled as i32
+            };
+            Self::export_inner(inner, code);
+        }
     }
 }
 
@@ -70,56 +94,39 @@ fn inject_grpc_client_trace(
     parent: Option<&mimir_common::tracing::TraceContext>,
     full_method: &'static str,
     server_addr: &str,
+    drop_ctx: Option<WorkerContext>,
     #[cfg(test)] runtime_override: Option<Arc<mimir_common::tracing::TracingRuntime>>,
 ) -> Option<GrpcClientSpan> {
     #[cfg(test)]
-    let (span_ctx, parent_span_id, service_name, should_record) = {
-        let rt_ref = runtime_override
-            .as_deref()
-            .or_else(|| mimir_common::tracing::global_tracing())
-            .filter(|t| t.enabled)?;
-        let parent_tc = parent.cloned().unwrap_or_default();
-        let (span_ctx, parent_span_id) =
-            mimir_common::tracing::start_client_span_context_with_runtime(rt_ref, &parent_tc);
-        for (key, value) in span_ctx.inject_headers(&rt_ref.propagators) {
-            if let Ok(val) = tonic::metadata::MetadataValue::try_from(value.as_str()) {
-                metadata.insert(key, val);
-            }
-        }
-        (
-            span_ctx,
-            parent_span_id,
-            rt_ref.service_name.clone(),
-            rt_ref.exporter.is_some(),
-        )
-    };
+    let rt_ref = runtime_override
+        .as_deref()
+        .or_else(|| mimir_common::tracing::global_tracing())
+        .filter(|t| t.enabled)?;
     #[cfg(not(test))]
-    let (span_ctx, parent_span_id, service_name, should_record) = {
-        let rt_ref = mimir_common::tracing::global_tracing().filter(|t| t.enabled)?;
-        let parent_tc = parent.cloned().unwrap_or_default();
-        let (span_ctx, parent_span_id) =
-            mimir_common::tracing::start_client_span_context_with_runtime(rt_ref, &parent_tc);
-        for (key, value) in span_ctx.inject_headers(&rt_ref.propagators) {
-            if let Ok(val) = tonic::metadata::MetadataValue::try_from(value.as_str()) {
-                metadata.insert(key, val);
-            }
+    let rt_ref = mimir_common::tracing::global_tracing().filter(|t| t.enabled)?;
+
+    let parent_tc = parent.cloned().unwrap_or_default();
+    let (span_ctx, parent_span_id) =
+        mimir_common::tracing::start_client_span_context_with_runtime(rt_ref, &parent_tc);
+    for (key, value) in span_ctx.inject_headers(&rt_ref.propagators) {
+        if let Ok(val) = tonic::metadata::MetadataValue::try_from(value.as_str()) {
+            metadata.insert(key, val);
         }
-        (
+    }
+    let service_name = rt_ref.service_name.clone();
+    let should_record = rt_ref.exporter.is_some();
+    (span_ctx.is_sampled() && should_record).then(|| GrpcClientSpan {
+        inner: Some(GrpcClientSpanInner {
+            service_name,
             span_ctx,
             parent_span_id,
-            rt_ref.service_name.clone(),
-            rt_ref.exporter.is_some(),
-        )
-    };
-    (span_ctx.is_sampled() && should_record).then(|| GrpcClientSpan {
-        service_name,
-        span_ctx,
-        parent_span_id,
-        full_method,
-        server_addr: server_addr.to_string(),
-        start_ns: mimir_common::tracing::now_unix_nanos(),
-        #[cfg(test)]
-        runtime_override,
+            full_method,
+            server_addr: server_addr.to_string(),
+            start_ns: mimir_common::tracing::now_unix_nanos(),
+            #[cfg(test)]
+            runtime_override,
+        }),
+        drop_ctx,
     })
 }
 
@@ -462,6 +469,7 @@ impl TonicFrontendClient {
             parent_trace.as_ref(),
             full_method,
             &self.server_addr,
+            Some(ctx.clone()),
             #[cfg(test)]
             self.tracing_override.clone(),
         );
@@ -484,6 +492,7 @@ impl FrontendClient for TonicFrontendClient {
             parent_trace.as_ref(),
             "/frontendv2pb.FrontendForQuerier/QueryResult",
             &self.server_addr,
+            None,
             #[cfg(test)]
             self.tracing_override.clone(),
         );
@@ -557,12 +566,19 @@ impl FrontendClient for TonicFrontendClient {
                 parent_trace.as_ref(),
                 "/frontendv2pb.FrontendForQuerier/QueryResultStream",
                 &server_addr,
+                Some(request_ctx.clone()),
                 #[cfg(test)]
                 tracing_override,
             );
             let outcome = tokio::select! {
                 result = client.query_result_stream(request) => result,
-                _ = request_ctx.canceled() => Err(tonic::Status::cancelled("context canceled")),
+                _ = request_ctx.canceled() => {
+                    if request_ctx.is_deadline_exceeded() {
+                        Err(tonic::Status::deadline_exceeded("context deadline exceeded"))
+                    } else {
+                        Err(tonic::Status::cancelled("context canceled"))
+                    }
+                }
             };
             if let Some(span) = span {
                 let code = match &outcome {
@@ -800,6 +816,8 @@ mod abort_on_drop_tests {
         struct CaptureFrontend {
             unary_md: Arc<Mutex<HashMap<String, String>>>,
             stream_md: Arc<Mutex<HashMap<String, String>>>,
+            stream_opened: Arc<tokio::sync::Notify>,
+            hold_stream: Arc<std::sync::atomic::AtomicBool>,
         }
 
         #[async_trait]
@@ -833,8 +851,15 @@ mod abort_on_drop_tests {
                     }
                 }
                 *self.stream_md.lock() = map;
+                let hold = self.hold_stream.load(std::sync::atomic::Ordering::Acquire);
+                if hold {
+                    self.stream_opened.notify_one();
+                }
                 let mut stream = request.into_inner();
                 while let Ok(Some(_)) = stream.message().await {}
+                if hold {
+                    std::future::pending::<()>().await;
+                }
                 Ok(tonic::Response::new(QueryResultResponse::default()))
             }
         }
@@ -843,9 +868,13 @@ mod abort_on_drop_tests {
         let addr = listener.local_addr().unwrap();
         let unary_md = Arc::new(Mutex::new(HashMap::new()));
         let stream_md = Arc::new(Mutex::new(HashMap::new()));
+        let stream_opened = Arc::new(tokio::sync::Notify::new());
+        let hold_stream = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let svc = FrontendForQuerierServer::new(CaptureFrontend {
             unary_md: Arc::clone(&unary_md),
             stream_md: Arc::clone(&stream_md),
+            stream_opened: Arc::clone(&stream_opened),
+            hold_stream: Arc::clone(&hold_stream),
         });
         let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
         let srv = tokio::spawn(async move {
@@ -857,25 +886,24 @@ mod abort_on_drop_tests {
 
         let spans = Arc::new(Mutex::new(Vec::<ExportedSpan>::new()));
         let cap = Arc::clone(&spans);
-        // Use tracecontext+baggage only (no jaeger) to also verify propagator exclusion!
+        // Enable default propagators (tracecontext + baggage + jaeger) to verify ALL wire headers!
         let rt = Arc::new(TracingRuntime {
             enabled: true,
             service_name: "mimir-querier".to_string(),
-            propagators: PropagatorSet::from_spec("tracecontext,baggage"),
+            propagators: PropagatorSet::default(),
             sampler: SamplerKind::ParentBasedAlwaysOn,
             resource_attributes: Vec::new(),
             exporter: Some(Arc::new(move |s| cap.lock().push(s))),
         });
 
-        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
-        let client = TonicFrontendClient::new(GrpcCompressionChannel::new(channel, "", 1 << 20, 1 << 20))
-            .with_cluster_validation_label("prod")
-            .with_server_addr(&addr.to_string())
-            .with_tracing_override(Arc::clone(&rt));
+        let grpc_cfg = mimir_proto::grpcclient::Config {
+            cluster_validation_label: "prod".to_string(),
+            ..Default::default()
+        };
+        let pool = Arc::new(
+            super::super::scheduler_processor::RealFrontendPool::new(grpc_cfg)
+                .with_tracing_override(Arc::clone(&rt)),
+        );
 
         let parent = mimir_common::tracing::TraceContext {
             trace_id: [0x77; 16],
@@ -888,7 +916,9 @@ mod abort_on_drop_tests {
             baggage: Some("region=west".to_string()),
         };
 
-        // Parent has an ALREADY-EXPIRED deadline AND is canceled (Go WithoutCancel test).
+        // Parent has an ALREADY-EXPIRED deadline AND is canceled — pass it DIRECTLY (do NOT detach
+        // in the test!) so production detachment in send_http_response_to_query_frontend and
+        // QueryResultStreamWriter is actually exercised through RealFrontendPool!
         let expired_parent = WorkerContext::background()
             .with_org_id("tenant-a")
             .with_deadline(std::time::Instant::now() - Duration::from_secs(5))
@@ -896,26 +926,67 @@ mod abort_on_drop_tests {
         expired_parent.cancel("query finished");
         assert!(expired_parent.is_canceled());
 
-        let detached = expired_parent.without_cancel();
-        assert!(detached.deadline().is_none());
-        assert!(!detached.is_canceled());
+        // 1. Unary QueryResult through production send_http_response_to_query_frontend + RealFrontendPool
+        struct NopHttp;
+        #[async_trait]
+        impl super::super::processor::RequestHandler for NopHttp {
+            async fn handle(
+                &self,
+                _ctx: &WorkerContext,
+                _req: &mimir_proto::httpgrpcpb::HttpRequest,
+            ) -> Result<mimir_proto::httpgrpcpb::HttpResponse, BoxError> {
+                Ok(mimir_proto::httpgrpcpb::HttpResponse { code: 200, ..Default::default() })
+            }
+        }
+        struct NopProto;
+        #[async_trait]
+        impl super::super::processor::ProtobufRequestHandler for NopProto {
+            async fn handle_protobuf(
+                &self,
+                _ctx: &WorkerContext,
+                _payload: Option<&mimir_proto::prost_types::Any>,
+                _metadata: mimir_common::propagation::MapCarrier,
+                _stream: Arc<dyn QueryResultWriter>,
+            ) {}
+        }
+        let proc = super::super::scheduler_processor::SchedulerProcessor::new_with_frontend_pool_for_test(
+            &super::super::config::Config::default(),
+            Arc::new(NopHttp),
+            Arc::new(NopProto),
+            super::super::context::nop_logger(),
+            pool.clone() as Arc<dyn FrontendClientPool>,
+        );
+        super::super::scheduler_processor::send_http_response_to_query_frontend(
+            &proc,
+            &expired_parent,
+            &super::super::context::nop_logger(),
+            1,
+            &addr.to_string(),
+            None,
+            mimir_proto::httpgrpcpb::HttpResponse {
+                code: 200,
+                headers: Vec::new(),
+                body: b"ok".to_vec().into(),
+            },
+            false,
+        )
+        .await;
 
-        // 1. Unary QueryResult
-        client
-            .query_result_for_context(&detached, QueryResultRequest { query_id: 1, ..Default::default() })
+        // 2. Streaming QueryResultStream through production GrpcStreamWriter + RealFrontendPool
+        let writer = GrpcStreamWriter::new(
+            2,
+            addr.to_string(),
+            pool.clone() as Arc<dyn FrontendClientPool>,
+            super::super::context::nop_logger(),
+        );
+        writer
+            .write_impl(
+                &expired_parent,
+                QueryResultStreamRequest { query_id: 2, data: None },
+            )
             .await
-            .expect("QueryResult must succeed even when parent was expired & canceled");
-
-        // 2. Streaming QueryResultStream
-        let stream = client
-            .query_result_stream(&detached)
-            .await
-            .expect("QueryResultStream must open");
-        stream
-            .send(QueryResultStreamRequest { query_id: 2, data: None })
-            .await
-            .expect("send frame");
-        stream.close_and_recv().await.expect("close_and_recv");
+            .expect("GrpcStreamWriter must detach expired parent and send");
+        writer.close(&expired_parent).await;
 
         let recorded = spans.lock().clone();
         assert_eq!(recorded.len(), 2, "expected 2 exported CLIENT spans");
@@ -933,14 +1004,15 @@ mod abort_on_drop_tests {
             assert_eq!(md.get("x-cluster").map(String::as_str), Some("prod"));
             assert_eq!(md.get("tracestate").map(String::as_str), Some("vendor=fe"));
             assert_eq!(md.get("baggage").map(String::as_str), Some("region=west"));
-            assert!(
-                !md.contains_key("uber-trace-id"),
-                "{label}: jaeger propagator not selected, must not emit uber-trace-id"
-            );
             let tp = md.get("traceparent").expect("wire traceparent");
             let parsed_wire = mimir_common::tracing::parse_traceparent(tp).expect("valid wire traceparent");
             assert_eq!(parsed_wire.trace_id, parent.trace_id);
             assert_ne!(parsed_wire.span_id, parent.span_id, "{label}: must mint child span");
+            let utid = md.get("uber-trace-id").expect("wire uber-trace-id when Jaeger enabled");
+            let parsed_jaeger = mimir_common::tracing::parse_uber_trace_id(utid).expect("valid uber-trace-id");
+            assert_eq!(parsed_jaeger.trace_id, parent.trace_id);
+            assert_eq!(parsed_jaeger.span_id, parsed_wire.span_id);
+            assert!(parsed_jaeger.sampled);
             assert_eq!(span.trace_id, parent.trace_id);
             assert_eq!(span.span_id, parsed_wire.span_id, "{label}: wire span ID must match exported CLIENT span ID");
             assert_eq!(span.parent_span_id, Some(parent.span_id));
@@ -950,6 +1022,116 @@ mod abort_on_drop_tests {
             assert!(span.attributes.iter().any(|a| a.key == "server.address" && a.value == SpanAttrValue::String(addr.ip().to_string())));
             assert!(span.attributes.iter().any(|a| a.key == "server.port" && a.value == SpanAttrValue::Int(i64::from(addr.port()))));
         }
+
+        // 3. F12 + F46 + F47: Stalled QueryResultStream aborted on drop AND on close timeout
+        // MUST export exactly ONE CANCELLED span with the captured wire child span ID!
+        hold_stream.store(true, std::sync::atomic::Ordering::Release);
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let stalled_client = TonicFrontendClient::new(GrpcCompressionChannel::new(channel, "", 1 << 20, 1 << 20))
+            .with_cluster_validation_label("prod")
+            .with_server_addr(&addr.to_string())
+            .with_stall_timeout(Duration::from_millis(60))
+            .with_tracing_override(Arc::clone(&rt));
+
+        let live_ctx = WorkerContext::background()
+            .with_org_id("tenant-a")
+            .with_trace_context(parent.clone());
+
+        // 3a. Open stream, wait for headers to reach fake frontend, then drop stream early.
+        let s_drop = stalled_client.query_result_stream(&live_ctx).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), stream_opened.notified())
+            .await
+            .expect("stream headers must reach frontend");
+        let drop_wire_tp = mimir_common::tracing::parse_traceparent(
+            stream_md.lock().get("traceparent").expect("drop traceparent"),
+        )
+        .unwrap();
+        drop(s_drop);
+        let drop_wait = std::time::Instant::now() + Duration::from_secs(2);
+        while spans.lock().len() < 3 && std::time::Instant::now() < drop_wait {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let s_aborted = spans.lock().get(2).cloned().expect("dropped stream must export CANCELLED span");
+        assert_eq!(s_aborted.span_id, drop_wire_tp.span_id);
+        assert!(s_aborted.status_error);
+        assert!(s_aborted.attributes.iter().any(|a| {
+            a.key == "rpc.response.status_code" && a.value == SpanAttrValue::String("CANCELLED".to_string())
+        }));
+
+        // 3b. Open stream, send 1 message, stall close_and_recv past stall_timeout -> aborts & exports CANCELLED.
+        let s_timeout = stalled_client.query_result_stream(&live_ctx).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), stream_opened.notified())
+            .await
+            .expect("second stream headers must reach frontend");
+        let stall_wire_tp = mimir_common::tracing::parse_traceparent(
+            stream_md.lock().get("traceparent").expect("stall traceparent"),
+        )
+        .unwrap();
+        s_timeout
+            .send(QueryResultStreamRequest { query_id: 3, data: None })
+            .await
+            .unwrap();
+        let close_err = s_timeout.close_and_recv().await.expect_err("must time out on stalled ack");
+        assert!(close_err.to_string().contains("timed out waiting"), "{close_err}");
+        let stall_wait = std::time::Instant::now() + Duration::from_secs(2);
+        while spans.lock().len() < 4 && std::time::Instant::now() < stall_wait {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let s_stalled = spans.lock().get(3).cloned().expect("stalled close_and_recv must export CANCELLED span");
+        assert_eq!(s_stalled.span_id, stall_wire_tp.span_id);
+        assert!(s_stalled.status_error);
+        assert!(s_stalled.attributes.iter().any(|a| {
+            a.key == "rpc.response.status_code" && a.value == SpanAttrValue::String("CANCELLED".to_string())
+        }));
+
+        // 3c. WorkerContext deadline expiry while stream is open -> exports DEADLINE_EXCEEDED!
+        let exp_ctx = WorkerContext::background()
+            .with_org_id("tenant-a")
+            .with_timeout(Duration::from_millis(40))
+            .with_trace_context(parent.clone());
+        let s_exp = stalled_client.query_result_stream(&exp_ctx).await.unwrap();
+        let _ = s_exp.close_and_recv().await;
+        let exp_wait = std::time::Instant::now() + Duration::from_secs(2);
+        while spans.lock().len() < 5 && std::time::Instant::now() < exp_wait {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let s_deadline = spans.lock().get(4).cloned().expect("expired ctx stream must export DEADLINE_EXCEEDED span");
+        assert!(s_deadline.status_error);
+        assert!(s_deadline.attributes.iter().any(|a| {
+            a.key == "rpc.response.status_code" && a.value == SpanAttrValue::String("DEADLINE_EXCEEDED".to_string())
+        }));
+
+        // Also confirm propagator exclusion when Jaeger is disabled.
+        let spans_no_j = Arc::new(Mutex::new(Vec::<ExportedSpan>::new()));
+        let cap_no_j = Arc::clone(&spans_no_j);
+        let rt_no_j = Arc::new(TracingRuntime {
+            enabled: true,
+            service_name: "mimir-querier".to_string(),
+            propagators: PropagatorSet::from_spec("tracecontext,baggage"),
+            sampler: SamplerKind::ParentBasedAlwaysOn,
+            resource_attributes: Vec::new(),
+            exporter: Some(Arc::new(move |s| cap_no_j.lock().push(s))),
+        });
+        let channel2 = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let client_no_j = TonicFrontendClient::new(GrpcCompressionChannel::new(channel2, "", 1 << 20, 1 << 20))
+            .with_server_addr(&addr.to_string())
+            .with_tracing_override(rt_no_j);
+        client_no_j
+            .query_result_for_context(&live_ctx, QueryResultRequest { query_id: 9, ..Default::default() })
+            .await
+            .unwrap();
+        assert!(
+            !unary_md.lock().contains_key("uber-trace-id"),
+            "jaeger propagator not selected, must not emit uber-trace-id"
+        );
 
         srv.abort();
     }

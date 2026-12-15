@@ -312,6 +312,30 @@ impl SchedulerProcessor {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_with_frontend_pool_for_test(
+        cfg: &Config,
+        http_handler: Arc<dyn RequestHandler>,
+        protobuf_handler: Arc<dyn ProtobufRequestHandler>,
+        log: Arc<dyn Logger>,
+        frontend_pool: Arc<dyn FrontendClientPool>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            log,
+            http_handler,
+            protobuf_handler,
+            stream_response: Arc::new(default_stream_response),
+            max_message_size: AtomicUsize::new(1 << 20),
+            querier_id: cfg.querier_id.clone(),
+            grpc_config: mimir_proto::grpcclient::Config::default(),
+            frontend_pool,
+            scheduler_client_factory: Arc::new(|conn| Arc::new(TonicSchedulerClient::new(conn))),
+            frontend_client_request_duration: None,
+            invalid_cluster_validation: None,
+            tracing_override: None,
+        })
+    }
+
     pub fn max_message_size(&self) -> usize {
         self.max_message_size.load(Ordering::Acquire)
     }
@@ -439,9 +463,43 @@ async fn handle_request(
         .filter(|t| t.enabled);
     #[cfg(not(test))]
     let rt_opt = mimir_common::tracing::global_tracing().filter(|t| t.enabled);
-    let (active_trace, started_span) =
+    struct RunRequestSpanGuard {
+        service_name: String,
+        span_ctx: mimir_common::tracing::TraceContext,
+        parent_span_id: Option<[u8; 8]>,
+        name: String,
+        start_time_unix_nano: u64,
+        #[cfg(test)]
+        runtime_override: Option<Arc<mimir_common::tracing::TracingRuntime>>,
+    }
+
+    impl Drop for RunRequestSpanGuard {
+        fn drop(&mut self) {
+            let exported = mimir_common::tracing::ExportedSpan::from_context(
+                self.service_name.clone(),
+                &self.span_ctx,
+                self.parent_span_id,
+                self.name.clone(),
+                1, // OTLP SPAN_KIND_INTERNAL
+                self.start_time_unix_nano,
+                mimir_common::tracing::now_unix_nanos(),
+                Vec::new(),
+                false,
+            );
+            #[cfg(test)]
+            if let Some(rt) = self.runtime_override.as_deref() {
+                mimir_common::tracing::export_span_with_runtime(rt, exported);
+                return;
+            }
+            mimir_common::tracing::export_span(exported);
+        }
+    }
+
+    let (active_trace, _run_request_span_guard) =
         if let Some(rt) = rt_opt {
             let extracted = extract_request_trace_context(&request, &rt.propagators);
+            // Match Go pkg/querier/worker/scheduler_processor.go:254-270,335-345:
+            // adopt extracted context ONLY when the extracted span is valid.
             if extracted.is_valid() {
                 let (span_ctx, parent_span_id) =
                     mimir_common::tracing::start_server_span_context_with_runtime(
@@ -449,18 +507,18 @@ async fn handle_request(
                     );
                 let start_ns = mimir_common::tracing::now_unix_nanos();
                 let desc = request_span_description(&request);
-                let recording = (span_ctx.is_sampled() && rt.exporter.is_some()).then(|| {
-                    (
-                        rt.service_name.clone(),
-                        span_ctx.clone(),
+                let guard = (span_ctx.is_sampled() && rt.exporter.is_some()).then(|| {
+                    RunRequestSpanGuard {
+                        service_name: rt.service_name.clone(),
+                        span_ctx: span_ctx.clone(),
                         parent_span_id,
-                        format!("runRequest: {desc}"),
-                        start_ns,
-                    )
+                        name: format!("runRequest: {desc}"),
+                        start_time_unix_nano: start_ns,
+                        #[cfg(test)]
+                        runtime_override: worker.tracing_override.clone(),
+                    }
                 });
-                (Some((span_ctx, rt.propagators.clone())), recording)
-            } else if extracted.has_propagation_data() {
-                (Some((extracted, rt.propagators.clone())), None)
+                (Some((span_ctx, rt.propagators.clone())), guard)
             } else {
                 (None, None)
             }
@@ -550,32 +608,8 @@ async fn handle_request(
         exec_fut.await;
     }
 
-    if let Some((service_name, span_ctx, parent_span_id, name, start_time_unix_nano)) = started_span
-    {
-        let mut exported = mimir_common::tracing::ExportedSpan {
-            service_name,
-            trace_id: span_ctx.trace_id,
-            span_id: span_ctx.span_id,
-            parent_span_id,
-            name,
-            kind: 1, // OTLP SPAN_KIND_INTERNAL
-            start_time_unix_nano,
-            end_time_unix_nano: mimir_common::tracing::now_unix_nanos(),
-            attributes: Vec::new(),
-            status_error: false,
-        };
-        if let Some(ref ts) = span_ctx.tracestate {
-            exported.set_trace_state(ts.clone());
-        }
-        #[cfg(test)]
-        if let Some(rt) = worker.tracing_override.as_deref() {
-            mimir_common::tracing::export_span_with_runtime(rt, exported);
-        } else {
-            mimir_common::tracing::export_span(exported);
-        }
-        #[cfg(not(test))]
-        mimir_common::tracing::export_span(exported);
-    }
+    // _run_request_span_guard stays alive through scheduler notification & EOF recovery
+    // (matching Go defer queueSpan.End() at pkg/querier/worker/scheduler_processor.go:269).
 
     if let Err(err) = client
         .send(QuerierToScheduler {
@@ -1048,6 +1082,8 @@ async fn run_protobuf_request(
 pub(crate) struct RealFrontendPool {
     clients: Mutex<HashMap<String, Arc<TonicFrontendClient>>>,
     grpc_config: mimir_proto::grpcclient::Config,
+    #[cfg(test)]
+    tracing_override: Option<Arc<mimir_common::tracing::TracingRuntime>>,
 }
 
 impl Default for RealFrontendPool {
@@ -1055,6 +1091,8 @@ impl Default for RealFrontendPool {
         Self {
             clients: Mutex::new(HashMap::new()),
             grpc_config: mimir_proto::grpcclient::Config::default(),
+            #[cfg(test)]
+            tracing_override: None,
         }
     }
 }
@@ -1064,7 +1102,18 @@ impl RealFrontendPool {
         Self {
             clients: Mutex::new(HashMap::new()),
             grpc_config,
+            #[cfg(test)]
+            tracing_override: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_tracing_override(
+        mut self,
+        rt: Arc<mimir_common::tracing::TracingRuntime>,
+    ) -> Self {
+        self.tracing_override = Some(rt);
+        self
     }
 
     fn client_for(&self, address: &str) -> Result<Arc<TonicFrontendClient>, BoxError> {
@@ -1079,11 +1128,15 @@ impl RealFrontendPool {
             self.grpc_config.max_recv_msg_size,
             self.grpc_config.max_send_msg_size,
         );
-        let client = Arc::new(
-            TonicFrontendClient::new(channel)
-                .with_cluster_validation_label(&self.grpc_config.cluster_validation_label)
-                .with_server_addr(address),
-        );
+        #[allow(unused_mut)]
+        let mut client = TonicFrontendClient::new(channel)
+            .with_cluster_validation_label(&self.grpc_config.cluster_validation_label)
+            .with_server_addr(address);
+        #[cfg(test)]
+        if let Some(rt) = &self.tracing_override {
+            client = client.with_tracing_override(Arc::clone(rt));
+        }
+        let client = Arc::new(client);
         self.clients
             .lock()
             .insert(address.to_string(), client.clone());
@@ -1612,7 +1665,8 @@ mod tracing_and_deadline_tests {
         })
         .await;
 
-        // 3. Baggage-only payload (no traceparent -> no runRequest span, baggage still scoped!)
+        // 3. Baggage-only protobuf & HTTP payloads: match Go scheduler_processor.go:254-270,335-345 —
+        // when extracted span is invalid, Go discards the extracted context instead of adopting baggage.
         run_one(SchedulerToQuerier {
             query_id: 3,
             user_id: "t1".to_string(),
@@ -1623,6 +1677,22 @@ mod tracing_and_deadline_tests {
                     key: "baggage".to_string(),
                     value: vec!["only=bag".to_string()],
                 }],
+            })),
+            ..Default::default()
+        })
+        .await;
+        run_one(SchedulerToQuerier {
+            query_id: 4,
+            user_id: "t1".to_string(),
+            frontend_address: "fe:9095".to_string(),
+            payload: Some(scheduler_to_querier::Payload::HttpRequest(HttpRequest {
+                method: "GET".to_string(),
+                url: "/prometheus/api/v1/query".to_string(),
+                headers: vec![Header {
+                    key: "baggage".to_string(),
+                    values: vec!["only=http-bag".to_string()],
+                }],
+                body: Default::default(),
             })),
             ..Default::default()
         })
@@ -1638,13 +1708,12 @@ mod tracing_and_deadline_tests {
         assert_eq!(spans[1].parent_span_id, Some([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]));
 
         let http_caps = http_seen.lock().clone();
-        assert_eq!(http_caps.len(), 1);
+        assert_eq!(http_caps.len(), 2);
         let (ctx_tc, tls_tc, hdrs) = &http_caps[0];
         let active_http = ctx_tc.as_ref().expect("WorkerContext trace");
         assert_eq!(tls_tc.as_ref(), Some(active_http));
         assert_eq!(active_http.span_id, spans[0].span_id);
         assert_eq!(active_http.baggage.as_deref(), Some("region=west"));
-        // Verify append-only carrier reinjection (original traceparent preserved first, child appended).
         let tp_headers: Vec<&str> = hdrs
             .iter()
             .filter(|h| h.key == "traceparent")
@@ -1653,15 +1722,91 @@ mod tracing_and_deadline_tests {
         assert_eq!(tp_headers.len(), 2);
         assert_eq!(tp_headers[0], parent_http_tp);
         assert_eq!(tp_headers[1], active_http.to_traceparent());
+        // Baggage-only HTTP payload does NOT install trace/baggage into WorkerContext or task-local.
+        assert_eq!(http_caps[1].0, None);
+        assert_eq!(http_caps[1].1, None);
 
         let proto_caps = proto_seen.lock().clone();
         assert_eq!(proto_caps.len(), 2);
         assert_eq!(proto_caps[0].0.as_ref().map(|t| t.span_id), Some(spans[1].span_id));
         assert_eq!(proto_caps[0].1.as_ref().and_then(|t| t.baggage.as_deref()), Some("region=east"));
-        // Baggage-only case: no valid span, baggage propagated in both WorkerContext and task-local.
-        assert!(!proto_caps[1].0.as_ref().unwrap().is_valid());
-        assert_eq!(proto_caps[1].0.as_ref().and_then(|t| t.baggage.as_deref()), Some("only=bag"));
-        assert_eq!(proto_caps[1].1.as_ref().and_then(|t| t.baggage.as_deref()), Some("only=bag"));
+        // Baggage-only protobuf payload does NOT install trace/baggage into WorkerContext or task-local.
+        assert_eq!(proto_caps[1].0, None);
+        assert_eq!(proto_caps[1].1, None);
+
+        // 4. F44: runRequest span must stay open until AFTER scheduler client.send() completes!
+        struct BlockingLoopClient {
+            send_started: Arc<tokio::sync::Notify>,
+            release_send: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl QuerierLoopClient for BlockingLoopClient {
+            async fn send(&self, _msg: QuerierToScheduler) -> Result<(), BoxError> {
+                self.send_started.notify_one();
+                self.release_send.notified().await;
+                Ok(())
+            }
+            async fn recv(&self) -> Result<SchedulerToQuerier, BoxError> {
+                Err(Box::new(super::super::stream_writer::StreamError("eof".into())))
+            }
+            fn context(&self) -> WorkerContext {
+                WorkerContext::background()
+            }
+        }
+        let send_started = Arc::new(tokio::sync::Notify::new());
+        let release_send = Arc::new(tokio::sync::Notify::new());
+        let loop_client = Arc::new(BlockingLoopClient {
+            send_started: Arc::clone(&send_started),
+            release_send: Arc::clone(&release_send),
+        });
+        let worker_c = Arc::clone(&worker);
+        let task = tokio::spawn(async move {
+            handle_request(
+                worker_c,
+                WorkerContext::background(),
+                loop_client,
+                SchedulerToQuerier {
+                    query_id: 5,
+                    user_id: "t1".to_string(),
+                    frontend_address: "fe:9095".to_string(),
+                    payload: Some(scheduler_to_querier::Payload::HttpRequest(HttpRequest {
+                        method: "GET".to_string(),
+                        url: "/prometheus/api/v1/query".to_string(),
+                        headers: vec![Header {
+                            key: "traceparent".to_string(),
+                            values: vec![parent_http_tp.to_string()],
+                        }],
+                        body: Default::default(),
+                    })),
+                    ..Default::default()
+                },
+                Arc::new(AtomicBool::new(true)),
+                QueryCompletion::new(),
+                Arc::new(Mutex::new(None)),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(tokio::sync::Notify::new()),
+                "sched:9095".to_string(),
+            )
+            .await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), send_started.notified())
+            .await
+            .expect("scheduler send must be reached");
+        assert_eq!(
+            exported.lock().len(),
+            2,
+            "runRequest span must NOT export before scheduler notification completes"
+        );
+        release_send.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("handle_request must finish after release")
+            .unwrap();
+        assert_eq!(
+            exported.lock().len(),
+            3,
+            "runRequest span must export once scheduler notification finishes"
+        );
     }
 
     #[tokio::test]
@@ -1759,6 +1904,67 @@ mod tracing_and_deadline_tests {
         assert!(
             parsed >= Duration::from_secs(3) && parsed <= NOTIFY_SHUTDOWN_TIMEOUT + Duration::from_millis(200),
             "NotifyQuerierShutdown must send ~5s shutdown budget, got {raw_timeout:?} ({parsed:?})"
+        );
+
+        // Also capture WorkerContext deadline directly at SchedulerClient boundary (without client fallback):
+        // 1) background parent -> processor attaches ~5s NOTIFY_SHUTDOWN_TIMEOUT deadline.
+        // 2) already-shorter parent (1s) -> processor preserves shorter ~1s deadline.
+        let captured_deadlines: Arc<Mutex<Vec<Option<Duration>>>> = Arc::new(Mutex::new(Vec::new()));
+        struct CaptureCtxSchedulerClient {
+            captured: Arc<Mutex<Vec<Option<Duration>>>>,
+        }
+        #[async_trait]
+        impl SchedulerClient for CaptureCtxSchedulerClient {
+            async fn querier_loop(&self, _ctx: &WorkerContext) -> Result<Arc<dyn QuerierLoopClient>, BoxError> {
+                Err(Box::new(super::super::stream_writer::StreamError("unused".into())))
+            }
+            async fn notify_querier_shutdown(
+                &self,
+                ctx: &WorkerContext,
+                _request: NotifyQuerierShutdownRequest,
+            ) -> Result<NotifyQuerierShutdownResponse, BoxError> {
+                self.captured.lock().push(ctx.remaining_timeout());
+                Ok(NotifyQuerierShutdownResponse {})
+            }
+        }
+        let cap_ref = Arc::clone(&captured_deadlines);
+        let proc_cap = Arc::new(SchedulerProcessor {
+            log: super::super::context::nop_logger(),
+            http_handler: Arc::new(NopHttp),
+            protobuf_handler: Arc::new(NopProto),
+            stream_response: Arc::new(default_stream_response),
+            max_message_size: AtomicUsize::new(1 << 20),
+            querier_id: cfg.querier_id.clone(),
+            grpc_config: mimir_proto::grpcclient::Config::default(),
+            frontend_pool: Arc::new(RealFrontendPool::default()),
+            scheduler_client_factory: Arc::new(move |_| {
+                Arc::new(CaptureCtxSchedulerClient {
+                    captured: Arc::clone(&cap_ref),
+                })
+            }),
+            frontend_client_request_duration: None,
+            invalid_cluster_validation: None,
+            tracing_override: None,
+        });
+        proc_cap
+            .notify_shutdown(&WorkerContext::background(), &conn, &addr.to_string())
+            .await;
+        let shorter_parent = WorkerContext::background().with_timeout(Duration::from_secs(1));
+        proc_cap
+            .notify_shutdown(&shorter_parent, &conn, &addr.to_string())
+            .await;
+
+        let dls = captured_deadlines.lock().clone();
+        assert_eq!(dls.len(), 2);
+        let d_bg = dls[0].expect("processor must attach deadline to background ctx");
+        assert!(
+            d_bg >= Duration::from_secs(3) && d_bg <= NOTIFY_SHUTDOWN_TIMEOUT + Duration::from_millis(200),
+            "expected ~5s processor deadline, got {d_bg:?}"
+        );
+        let d_short = dls[1].expect("processor must preserve shorter parent deadline");
+        assert!(
+            d_short <= Duration::from_millis(1200) && d_short >= Duration::from_millis(200),
+            "expected ~1s shorter parent deadline, got {d_short:?}"
         );
         srv.abort();
     }

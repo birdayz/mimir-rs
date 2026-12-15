@@ -7,7 +7,7 @@
 //! - go.opentelemetry.io/contrib/propagators/jaeger/jaeger_propagator.go
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -344,6 +344,36 @@ impl ExportedSpan {
                     SpanAttrValue::Links(_) | SpanAttrValue::Events(_)
                 )
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_context(
+        service_name: String,
+        ctx: &TraceContext,
+        parent_span_id: Option<[u8; 8]>,
+        name: String,
+        kind: u8,
+        start_time_unix_nano: u64,
+        end_time_unix_nano: u64,
+        attributes: Vec<SpanAttribute>,
+        status_error: bool,
+    ) -> Self {
+        let mut span = Self {
+            service_name,
+            trace_id: ctx.trace_id,
+            span_id: ctx.span_id,
+            parent_span_id,
+            name,
+            kind,
+            start_time_unix_nano,
+            end_time_unix_nano,
+            attributes,
+            status_error,
+        };
+        if let Some(ref ts) = ctx.tracestate {
+            span.set_trace_state(ts.clone());
+        }
+        span
     }
 }
 
@@ -1107,14 +1137,12 @@ pub fn parse_tracestate(raw: &str) -> Option<String> {
 }
 
 /// Parses, validates, and canonically serializes a W3C Baggage header matching Go
-/// `go.opentelemetry.io/otel/baggage/baggage.go:Parse` + `Baggage.String`.
-/// Skips invalid members while retaining valid ones; returns `None` if empty or >8192 bytes.
-pub fn parse_baggage(raw: &str) -> Option<String> {
-    const MAX_MEMBERS: usize = 64;
-    const MAX_BYTES: usize = 8192;
+const BAGGAGE_MAX_MEMBERS: usize = 64;
+const BAGGAGE_MAX_BYTES: usize = 8192;
 
-    if raw.is_empty() || raw.len() > MAX_BYTES {
-        return None;
+fn parse_baggage_entries(raw: &str) -> Vec<(String, String)> {
+    if raw.is_empty() || raw.len() > BAGGAGE_MAX_BYTES {
+        return Vec::new();
     }
 
     fn is_safe_key_byte(b: u8) -> bool {
@@ -1151,6 +1179,35 @@ pub fn parse_baggage(raw: &str) -> Option<String> {
         }
     }
 
+    fn replace_invalid_utf8_per_byte(bytes: &[u8]) -> String {
+        if let Ok(valid) = std::str::from_utf8(bytes) {
+            return valid.to_string();
+        }
+        let mut out = String::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            match std::str::from_utf8(&bytes[i..]) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    break;
+                }
+                Err(err) => {
+                    let valid_len = err.valid_up_to();
+                    if valid_len > 0 {
+                        out.push_str(
+                            std::str::from_utf8(&bytes[i..i + valid_len]).unwrap_or_default(),
+                        );
+                        i += valid_len;
+                    }
+                    // Match Go utf8.DecodeRuneInString: each invalid byte advances by 1 and emits U+FFFD.
+                    out.push('\u{FFFD}');
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
     fn path_unescape(s: &str) -> Option<String> {
         let bytes = s.as_bytes();
         let mut decoded = Vec::with_capacity(bytes.len());
@@ -1169,7 +1226,7 @@ pub fn parse_baggage(raw: &str) -> Option<String> {
                 i += 1;
             }
         }
-        Some(String::from_utf8_lossy(&decoded).into_owned())
+        Some(replace_invalid_utf8_per_byte(&decoded))
     }
 
     fn value_escape(s: &str) -> String {
@@ -1255,14 +1312,13 @@ pub fn parse_baggage(raw: &str) -> Option<String> {
         Some(parts.join(";"))
     }
 
-    // Preserve insertion/update order cleanly while applying last-one-wins per key.
     let mut order: Vec<String> = Vec::new();
     let mut entries: std::collections::HashMap<String, (String, usize)> =
         std::collections::HashMap::new();
     let mut total_bytes: usize = 0;
 
     for member_str in raw.split(',') {
-        if entries.len() >= MAX_MEMBERS {
+        if entries.len() >= BAGGAGE_MAX_MEMBERS {
             break;
         }
         let (key_value, metadata) = match member_str.split_once(';') {
@@ -1297,14 +1353,14 @@ pub fn parse_baggage(raw: &str) -> Option<String> {
         let existing = entries.contains_key(key);
         let mut member_bytes = serialized.len();
         if !existing && !entries.is_empty() {
-            member_bytes += 1; // comma separator
+            member_bytes += 1;
         }
         let new_total = if let Some((_, old_size)) = entries.get(key) {
             total_bytes - *old_size + member_bytes
         } else {
             total_bytes + member_bytes
         };
-        if new_total > MAX_BYTES {
+        if new_total > BAGGAGE_MAX_BYTES {
             break;
         }
         if !existing {
@@ -1314,20 +1370,80 @@ pub fn parse_baggage(raw: &str) -> Option<String> {
         total_bytes = new_total;
     }
 
-    if entries.is_empty() {
+    order
+        .into_iter()
+        .filter_map(|k| entries.remove(&k).map(|(s, _)| (k, s)))
+        .collect()
+}
+
+/// `go.opentelemetry.io/otel/baggage/baggage.go:Parse` + `Baggage.String`.
+/// Skips invalid members while retaining valid ones; returns `None` if empty or >8192 bytes.
+pub fn parse_baggage(raw: &str) -> Option<String> {
+    let parsed = parse_baggage_entries(raw);
+    if parsed.is_empty() {
         return None;
     }
-    let out: Vec<&str> = order
-        .iter()
-        .filter_map(|k| entries.get(k).map(|(s, _)| s.as_str()))
-        .collect();
+    let out: Vec<&str> = parsed.iter().map(|(_, s)| s.as_str()).collect();
     Some(out.join(","))
+}
+
+/// `go.opentelemetry.io/otel/propagation/baggage.go:extractMultiBaggage` + `baggage.New`.
+fn extract_multi_baggage(values: &[&str]) -> Option<String> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut total_raw_bytes: usize = 0;
+    let mut members: Vec<(String, String)> = Vec::new();
+    for (i, b_str) in values.iter().enumerate() {
+        if i > 0 {
+            total_raw_bytes += 1; // comma separator between combined header values
+        }
+        total_raw_bytes += b_str.len();
+        if total_raw_bytes > BAGGAGE_MAX_BYTES {
+            return None;
+        }
+        if members.len() <= BAGGAGE_MAX_MEMBERS {
+            members.extend(parse_baggage_entries(b_str));
+        }
+    }
+    if members.is_empty() {
+        return None;
+    }
+    // Resolve duplicates last-one-wins across all parsed headers (Go baggage.New),
+    // then enforce member count (64) and total byte (8192) limits.
+    let mut order: Vec<String> = Vec::new();
+    let mut merged: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (k, serialized) in members {
+        if !merged.contains_key(&k) {
+            order.push(k.clone());
+        }
+        merged.insert(k, serialized);
+    }
+    while order.len() > BAGGAGE_MAX_MEMBERS {
+        if let Some(k) = order.pop() {
+            merged.remove(&k);
+        }
+    }
+    let mut total_bytes: usize = 0;
+    let mut kept: Vec<String> = Vec::with_capacity(order.len());
+    for k in order {
+        let Some(serialized) = merged.remove(&k) else {
+            continue;
+        };
+        let add = serialized.len() + usize::from(!kept.is_empty());
+        if total_bytes + add > BAGGAGE_MAX_BYTES {
+            continue;
+        }
+        total_bytes += add;
+        kept.push(serialized);
+    }
+    (!kept.is_empty()).then(|| kept.join(","))
 }
 
 fn apply_propagators(
     traceparent: Option<&str>,
     tracestate: Option<&str>,
-    baggage: Option<String>,
+    parsed_baggage: Option<String>,
     uber_trace_id: Option<&str>,
     jaeger_debug_id: Option<&str>,
     propagators: &PropagatorSet,
@@ -1348,10 +1464,8 @@ fn apply_propagators(
                 }
             }
             PropagatorKind::Baggage => {
-                if let Some(ref b) = baggage {
-                    if let Some(parsed_bag) = parse_baggage(b) {
-                        ctx.baggage = Some(parsed_bag);
-                    }
+                if let Some(ref b) = parsed_baggage {
+                    ctx.baggage = Some(b.clone());
                 }
             }
             PropagatorKind::Jaeger => {
@@ -1402,10 +1516,7 @@ pub fn extract_from_headers<'a>(
         } else if k.eq_ignore_ascii_case("tracestate") && tracestate.is_none() {
             tracestate = Some(v);
         } else if k.eq_ignore_ascii_case("baggage") {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                baggage_values.push(trimmed);
-            }
+            baggage_values.push(v);
         } else if k.eq_ignore_ascii_case("uber-trace-id") && uber_trace_id.is_none() {
             uber_trace_id = Some(v);
         } else if k.eq_ignore_ascii_case("jaeger-debug-id") && jaeger_debug_id.is_none() {
@@ -1413,12 +1524,12 @@ pub fn extract_from_headers<'a>(
         }
     }
 
-    let baggage = (!baggage_values.is_empty()).then(|| baggage_values.join(","));
+    let parsed_baggage = extract_multi_baggage(&baggage_values);
     let jaeger_debug_id = jaeger_debug_id.filter(|s| !s.is_empty());
     apply_propagators(
         traceparent,
         tracestate,
-        baggage,
+        parsed_baggage,
         uber_trace_id,
         jaeger_debug_id,
         propagators,
@@ -1449,15 +1560,12 @@ pub fn extract_from_exact_headers<'a>(
         }
     }
 
-    let baggage = baggage
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let parsed_baggage = baggage.and_then(parse_baggage);
     let jaeger_debug_id = jaeger_debug_id.filter(|s| !s.is_empty());
     apply_propagators(
         traceparent,
         tracestate,
-        baggage,
+        parsed_baggage,
         uber_trace_id,
         jaeger_debug_id,
         propagators,
@@ -1524,9 +1632,14 @@ pub fn start_server_span_context_with_runtime(
     };
     let span_id = random_span_id();
     let sampled = sampler.should_sample(&effective_parent, &trace_id);
-    if sampled && rt.exporter.is_some() && sampler.jaeger_debugging_enabled() {
-        if let Some(ref dbg) = effective_parent.jaeger_debug_id {
-            record_jaeger_debug_id(span_id, dbg.clone());
+    if sampled && rt.exporter.is_some() {
+        let jaeger_debug_id = sampler
+            .jaeger_debugging_enabled()
+            .then(|| effective_parent.jaeger_debug_id.clone())
+            .flatten();
+        let tracestate = effective_parent.tracestate.clone().filter(|s| !s.is_empty());
+        if tracestate.is_some() || jaeger_debug_id.is_some() {
+            record_started_span_meta(trace_id, span_id, tracestate, jaeger_debug_id);
         }
     }
 
@@ -1600,8 +1713,14 @@ pub fn start_kafka_sampled_span_context_with_runtime(
     rt: Option<&TracingRuntime>,
     parent: &TraceContext,
 ) -> (TraceContext, Option<[u8; 8]>, bool) {
-    if rt.is_some_and(|r| r.enabled) {
+    if let Some(r) = rt.filter(|r| r.enabled) {
         let (child, parent_span_id) = mint_sampled_child_context(parent);
+        if r.exporter.is_some() {
+            let tracestate = child.tracestate.clone().filter(|s| !s.is_empty());
+            if tracestate.is_some() {
+                record_started_span_meta(child.trace_id, child.span_id, tracestate, None);
+            }
+        }
         (child, parent_span_id, true)
     } else {
         (parent.clone(), None, false)
@@ -2010,24 +2129,44 @@ pub fn otlp_headers_from_env() -> Vec<(String, String)> {
     map.into_iter().collect()
 }
 
-type SpanStringQueue = Mutex<VecDeque<([u8; 8], String)>>;
-static JAEGER_DEBUG_IDS: OnceLock<SpanStringQueue> = OnceLock::new();
+struct StartedSpanMeta {
+    tracestate: Option<String>,
+    jaeger_debug_id: Option<String>,
+    started_at: std::time::Instant,
+}
 
-fn record_jaeger_debug_id(span_id: [u8; 8], debug_id: String) {
-    let q = JAEGER_DEBUG_IDS.get_or_init(|| Mutex::new(VecDeque::new()));
-    if let Ok(mut g) = q.lock() {
-        if g.len() >= 2048 {
-            g.pop_front();
+type StartedSpanMetaMap = Mutex<HashMap<([u8; 16], [u8; 8]), StartedSpanMeta>>;
+static STARTED_SPAN_META: OnceLock<StartedSpanMetaMap> = OnceLock::new();
+
+fn record_started_span_meta(
+    trace_id: [u8; 16],
+    span_id: [u8; 8],
+    tracestate: Option<String>,
+    jaeger_debug_id: Option<String>,
+) {
+    let map = STARTED_SPAN_META.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut g) = map.lock() {
+        // Reap only genuinely abandoned entries (older than 1h) if map grows very large;
+        // never evict active concurrent spans on a small fixed queue cap.
+        if g.len() >= 65_536 {
+            let cutoff = std::time::Duration::from_secs(3600);
+            g.retain(|_, v| v.started_at.elapsed() < cutoff);
         }
-        g.push_back((span_id, debug_id));
+        g.insert(
+            (trace_id, span_id),
+            StartedSpanMeta {
+                tracestate,
+                jaeger_debug_id,
+                started_at: std::time::Instant::now(),
+            },
+        );
     }
 }
 
-fn take_jaeger_debug_id(span_id: [u8; 8]) -> Option<String> {
-    let q = JAEGER_DEBUG_IDS.get()?;
-    let mut g = q.lock().ok()?;
-    let pos = g.iter().rposition(|(sid, _)| *sid == span_id)?;
-    g.remove(pos).map(|(_, v)| v)
+fn take_started_span_meta(trace_id: [u8; 16], span_id: [u8; 8]) -> Option<StartedSpanMeta> {
+    let map = STARTED_SPAN_META.get()?;
+    let mut g = map.lock().ok()?;
+    g.remove(&(trace_id, span_id))
 }
 
 pub fn otlp_traces_endpoint_from_env() -> Option<String> {
@@ -2100,17 +2239,22 @@ pub fn otlp_traces_endpoint_for_protocol(proto: OtlpProtocol) -> Option<String> 
 
 pub fn export_span_with_runtime(rt: &TracingRuntime, mut span: ExportedSpan) {
     if let Some(ref exp) = rt.exporter {
-        let recorded_dbg = take_jaeger_debug_id(span.span_id);
-        if rt.sampler.jaeger_debugging_enabled()
-            && !span.attributes.iter().any(|a| a.key == "jaeger-debug-id")
-        {
-            let dbg = recorded_dbg
-                .or_else(|| current_trace_context().and_then(|c| c.jaeger_debug_id));
-            if let Some(dbg) = dbg {
-                span.attributes.push(SpanAttribute {
-                    key: "jaeger-debug-id".to_string(),
-                    value: SpanAttrValue::String(dbg),
-                });
+        let meta = take_started_span_meta(span.trace_id, span.span_id);
+        if let Some(meta) = meta {
+            if span.trace_state().is_none() {
+                if let Some(ts) = meta.tracestate {
+                    span.set_trace_state(ts);
+                }
+            }
+            if rt.sampler.jaeger_debugging_enabled()
+                && !span.attributes.iter().any(|a| a.key == "jaeger-debug-id")
+            {
+                if let Some(dbg) = meta.jaeger_debug_id {
+                    span.attributes.push(SpanAttribute {
+                        key: "jaeger-debug-id".to_string(),
+                        value: SpanAttrValue::String(dbg),
+                    });
+                }
             }
         }
         exp(span);
@@ -3335,63 +3479,179 @@ mod tests {
             started.push((i, child, pid));
         }
 
-        // Export the very first span AFTER 2,099 newer spans were started, while a DIFFERENT
-        // ambient context is active on the task. It must keep vendor=s0, not evict or borrow!
-        let ambient = TraceContext {
+        // Verify Kafka sampled span export and >2048 concurrent Jaeger debug spans
+        // preserve their exact per-span tracestate and jaeger-debug-id WITHOUT callers
+        // manually setting them AND WITHOUT borrowing ambient context!
+        let kafka_parent = TraceContext {
+            trace_id: [0xaa; 16],
+            span_id: [0xbb; 8],
+            sampled: true,
+            trace_flags: 0x01,
+            remote: true,
+            jaeger_debug_id: None,
+            tracestate: Some("vendor=kafka".to_string()),
+            baggage: None,
+        };
+        let (kafka_child, kafka_pid, kafka_enabled) =
+            start_kafka_sampled_span_context_with_runtime(Some(&rt), &kafka_parent);
+        assert!(kafka_enabled);
+
+        let mut debug_started = Vec::with_capacity(2100);
+        for i in 0..2100usize {
+            let p = TraceContext {
+                trace_id: [0x33; 16],
+                span_id: (i as u64 + 1000).to_be_bytes(),
+                sampled: true,
+                trace_flags: 0x01,
+                remote: true,
+                jaeger_debug_id: Some(format!("dbg-{i}")),
+                tracestate: Some(format!("vendor=d{i}")),
+                baggage: None,
+            };
+            let (child, pid) = start_server_span_context_with_runtime(&rt, &p, false);
+            debug_started.push((child, pid));
+        }
+
+        let ambient_dbg = TraceContext {
             trace_id: [0x99; 16],
             span_id: [0x88; 8],
             sampled: true,
             trace_flags: 0x01,
             remote: false,
-            jaeger_debug_id: None,
+            jaeger_debug_id: Some("dbg-ambient-wrong".to_string()),
             tracestate: Some("vendor=ambient".to_string()),
             baggage: None,
         };
-        with_trace_context(ambient.clone(), async {
+        with_trace_context(ambient_dbg, async {
+            // Export without calling set_trace_state (exact scheduler_request / query-tee pattern).
             let (_, first_child, first_pid) = &started[0];
-            let mut s = ExportedSpan {
-                service_name: "svc".to_string(),
-                trace_id: first_child.trace_id,
-                span_id: first_child.span_id,
-                parent_span_id: *first_pid,
-                name: "first".to_string(),
-                kind: 2,
-                start_time_unix_nano: 1,
-                end_time_unix_nano: 2,
-                attributes: Vec::new(),
-                status_error: false,
-            };
-            if let Some(ref ts) = first_child.tracestate {
-                s.set_trace_state(ts.clone());
-            }
-            export_span_with_runtime(&rt, s);
+            export_span_with_runtime(
+                &rt,
+                ExportedSpan {
+                    service_name: "svc".to_string(),
+                    trace_id: first_child.trace_id,
+                    span_id: first_child.span_id,
+                    parent_span_id: *first_pid,
+                    name: "first".to_string(),
+                    kind: 2,
+                    start_time_unix_nano: 1,
+                    end_time_unix_nano: 2,
+                    attributes: Vec::new(),
+                    status_error: false,
+                },
+            );
 
-            // Start a brand-new root span (no parent tracestate) while ambient is active:
-            // exported span must NOT borrow ambient tracestate!
+            // Kafka span exported without calling set_trace_state (exact writer/ingester pattern).
+            export_span_with_runtime(
+                &rt,
+                ExportedSpan {
+                    service_name: "svc".to_string(),
+                    trace_id: kafka_child.trace_id,
+                    span_id: kafka_child.span_id,
+                    parent_span_id: kafka_pid,
+                    name: "topic publish".to_string(),
+                    kind: 4,
+                    start_time_unix_nano: 1,
+                    end_time_unix_nano: 2,
+                    attributes: Vec::new(),
+                    status_error: false,
+                },
+            );
+
+            // First of 2100 concurrent debug spans must NOT be evicted or borrow ambient dbg!
+            let (dbg0, dbg0_pid) = &debug_started[0];
+            export_span_with_runtime(
+                &rt,
+                ExportedSpan {
+                    service_name: "svc".to_string(),
+                    trace_id: dbg0.trace_id,
+                    span_id: dbg0.span_id,
+                    parent_span_id: *dbg0_pid,
+                    name: "dbg0".to_string(),
+                    kind: 2,
+                    start_time_unix_nano: 1,
+                    end_time_unix_nano: 2,
+                    attributes: Vec::new(),
+                    status_error: false,
+                },
+            );
+
+            // Brand-new root span while ambient debug+tracestate is active must borrow NEITHER!
             let (root_child, root_pid) =
                 start_server_span_context_with_runtime(&rt, &TraceContext::default(), true);
-            let mut root_span = ExportedSpan {
-                service_name: "svc".to_string(),
-                trace_id: root_child.trace_id,
-                span_id: root_child.span_id,
-                parent_span_id: root_pid,
-                name: "root".to_string(),
-                kind: 2,
-                start_time_unix_nano: 3,
-                end_time_unix_nano: 4,
-                attributes: Vec::new(),
-                status_error: false,
-            };
-            if let Some(ref ts) = root_child.tracestate {
-                root_span.set_trace_state(ts.clone());
-            }
-            export_span_with_runtime(&rt, root_span);
+            export_span_with_runtime(
+                &rt,
+                ExportedSpan {
+                    service_name: "svc".to_string(),
+                    trace_id: root_child.trace_id,
+                    span_id: root_child.span_id,
+                    parent_span_id: root_pid,
+                    name: "root".to_string(),
+                    kind: 2,
+                    start_time_unix_nano: 3,
+                    end_time_unix_nano: 4,
+                    attributes: Vec::new(),
+                    status_error: false,
+                },
+            );
         })
         .await;
 
         let spans = exported.lock().unwrap();
-        assert_eq!(spans.len(), 2);
+        assert_eq!(spans.len(), 4);
         assert_eq!(spans[0].trace_state(), Some("vendor=s0"));
-        assert_eq!(spans[1].trace_state(), None);
+        assert_eq!(spans[1].trace_state(), Some("vendor=kafka"));
+        assert_eq!(spans[2].trace_state(), Some("vendor=d0"));
+        assert!(spans[2].attributes.iter().any(|a| {
+            a.key == "jaeger-debug-id" && a.value == SpanAttrValue::String("dbg-0".to_string())
+        }));
+        assert_eq!(spans[3].trace_state(), None);
+        assert!(!spans[3].attributes.iter().any(|a| a.key == "jaeger-debug-id"));
+    }
+
+    #[test]
+    fn baggage_matches_go_invalid_utf8_and_multi_header_semantics() {
+        // Truncated 3-byte UTF-8 sequence %E2%82 -> two U+FFFD replacement chars (Go DecodeRuneInString).
+        assert_eq!(
+            parse_baggage("x=%E2%82").as_deref(),
+            Some("x=%EF%BF%BD%EF%BF%BD")
+        );
+
+        // Exact carrier must reject >8192 raw bytes even if whitespace-padded.
+        let padded_oversize = format!("{}a=1", " ".repeat(8190));
+        assert!(padded_oversize.len() > 8192);
+        let exact = extract_from_exact_headers(
+            [("baggage", padded_oversize.as_str())].into_iter(),
+            &PropagatorSet::default(),
+        );
+        assert_eq!(exact.baggage, None);
+
+        // Multi-value HTTP carrier: 64 distinct members in header 1 (including a=old) + a=new in header 2
+        // must parse header 2 (since len(members) == 64 <= 64) and overwrite a=new!
+        let mut h1_parts = vec!["a=old".to_string()];
+        for i in 1..64 {
+            h1_parts.push(format!("k{i}=v{i}"));
+        }
+        let h1 = h1_parts.join(",");
+        let multi = extract_from_headers(
+            [("baggage", h1.as_str()), ("baggage", "a=new")].into_iter(),
+            &PropagatorSet::default(),
+        );
+        let bag = multi.baggage.expect("multi baggage");
+        assert!(bag.split(',').any(|m| m == "a=new"), "expected a=new override, got {bag}");
+        assert!(!bag.split(',').any(|m| m == "a=old"), "a=old must be overwritten, got {bag}");
+
+        // Aggregate raw byte budget includes empty baggage fields + comma separators.
+        let empty_pad = " ".repeat(4100);
+        let overflow = extract_from_headers(
+            [
+                ("baggage", "a=1"),
+                ("baggage", empty_pad.as_str()),
+                ("baggage", empty_pad.as_str()),
+            ]
+            .into_iter(),
+            &PropagatorSet::default(),
+        );
+        assert_eq!(overflow.baggage, None);
     }
 }

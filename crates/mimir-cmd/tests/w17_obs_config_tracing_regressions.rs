@@ -55,25 +55,28 @@ impl Logger for NoopLogger {
 fn ensure_recording_tracing() -> &'static Arc<Mutex<Vec<ExportedSpan>>> {
     let spans = RECORDED_SPANS.get_or_init(|| Arc::new(Mutex::new(Vec::new())));
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let prev_exp = std::env::var("OTEL_TRACES_EXPORTER").ok();
-    let prev_prop = std::env::var("OTEL_PROPAGATORS").ok();
+    // Isolate ALL ambient JAEGER_* / OTEL_* env vars so runner config cannot force legacy Jaeger mode (F22).
+    let saved: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| k.starts_with("JAEGER_") || k.starts_with("OTEL_"))
+        .collect();
+    for (k, _) in &saved {
+        std::env::remove_var(k);
+    }
     std::env::set_var("OTEL_TRACES_EXPORTER", "otlp");
     std::env::set_var("OTEL_PROPAGATORS", "jaeger,tracecontext");
     let sink = Arc::clone(spans);
-    let _ = init_otel_or_jaeger_from_env(
+    init_otel_or_jaeger_from_env(
         "mimir-test",
         &NoopLogger,
         Some(Arc::new(move |span| {
             sink.lock().unwrap_or_else(|e| e.into_inner()).push(span);
         })),
-    );
-    match prev_exp {
-        Some(v) => std::env::set_var("OTEL_TRACES_EXPORTER", v),
-        None => std::env::remove_var("OTEL_TRACES_EXPORTER"),
-    }
-    match prev_prop {
-        Some(v) => std::env::set_var("OTEL_PROPAGATORS", v),
-        None => std::env::remove_var("OTEL_PROPAGATORS"),
+    )
+    .expect("OTel tracing initialization must succeed in isolated env");
+    std::env::remove_var("OTEL_TRACES_EXPORTER");
+    std::env::remove_var("OTEL_PROPAGATORS");
+    for (k, v) in saved {
+        std::env::set_var(k, v);
     }
     spans
 }
@@ -752,6 +755,10 @@ async fn w17_obs_07_traceparent_httpgrpc_and_otel_jaeger_parity() {
                     values: vec![format!("00-{parent_tid}-{parent_sid}-01")],
                 },
                 HttpGrpcHeader {
+                    key: "tracestate".to_string(),
+                    values: vec!["vendor=bridge".to_string()],
+                },
+                HttpGrpcHeader {
                     key: "User-Agent".to_string(),
                     values: vec!["w17-test/1.0".to_string()],
                 },
@@ -834,6 +841,11 @@ async fn w17_obs_07_traceparent_httpgrpc_and_otel_jaeger_parity() {
     assert!(has_attr(s0, "http.route", "ready"));
     assert!(has_attr(s0, "user_agent.original", "w17-test/1.0"));
     assert!(has_attr(s0, "url.path", "/ready"));
+    assert_eq!(
+        s0.trace_state(),
+        Some("vendor=bridge"),
+        "HttpGrpcBridge must preserve parent tracestate on exported child span (F28)"
+    );
 
     let s1 = &recorded[1];
     assert!(

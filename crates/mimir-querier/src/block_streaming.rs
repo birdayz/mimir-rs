@@ -26,6 +26,7 @@ use crate::stats::SafeStats;
 
 pub const NO_CHUNKS_ERROR: &str = "no chunks";
 const CANCELLED: &str = "context canceled";
+const DEADLINE_EXCEEDED: &str = "context deadline exceeded";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamErrorKind {
@@ -112,6 +113,19 @@ impl ContextShared {
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, ContextState> {
         self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn check_deadline(&self) {
+        let expired = {
+            let state = self.lock_state();
+            !state.canceled
+                && state
+                    .deadline
+                    .is_some_and(|dl| std::time::Instant::now() >= dl)
+        };
+        if expired {
+            self.cancel(DEADLINE_EXCEEDED.to_string());
+        }
     }
 
     fn cancel(&self, cause: String) {
@@ -1004,17 +1018,43 @@ impl StreamContext {
         child
     }
 
-    /// Makes `child` cancelled whenever this context is cancelled.
+    /// Tightens this context's deadline to the earliest of its current deadline and `deadline`,
+    /// arming expiration for waiters.
+    pub fn set_deadline(&self, deadline: std::time::Instant) {
+        let effective = {
+            let mut state = self.inner.lock_state();
+            let effective = match state.deadline {
+                Some(existing) if existing < deadline => existing,
+                _ => deadline,
+            };
+            state.deadline = Some(effective);
+            effective
+        };
+        self.inner.check_deadline();
+        if !self.is_cancelled() {
+            self.arm_deadline_timer(effective);
+        }
+    }
+
+    fn arm_deadline_timer(&self, deadline: std::time::Instant) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&self.inner);
+            handle.spawn(async move {
+                if weak.upgrade().is_none_or(|inner| inner.lock_state().canceled) {
+                    return;
+                }
+                tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                if let Some(inner) = weak.upgrade() {
+                    inner.check_deadline();
+                }
+            });
+        }
+    }
+
     /// Returns a derived context carrying `deadline` (earliest of parent and `deadline`).
     pub fn with_deadline(&self, deadline: std::time::Instant) -> Self {
         let child = self.child();
-        {
-            let mut state = child.inner.lock_state();
-            state.deadline = Some(match state.deadline {
-                Some(existing) if existing < deadline => existing,
-                _ => deadline,
-            });
-        }
+        child.set_deadline(deadline);
         child
     }
 
@@ -1033,11 +1073,7 @@ impl StreamContext {
 
     pub fn attach_child(&self, child: &StreamContext) {
         if let Some(parent_dl) = self.deadline() {
-            let mut child_state = child.inner.lock_state();
-            child_state.deadline = Some(match child_state.deadline {
-                Some(existing) if existing < parent_dl => existing,
-                _ => parent_dl,
-            });
+            child.set_deadline(parent_dl);
         }
         {
             let mut children = self
@@ -1062,10 +1098,12 @@ impl StreamContext {
     }
 
     pub fn is_cancelled(&self) -> bool {
+        self.inner.check_deadline();
         self.inner.lock_state().canceled
     }
 
     pub fn cause(&self) -> Option<String> {
+        self.inner.check_deadline();
         let state = self.inner.lock_state();
         state
             .cause
@@ -1081,7 +1119,7 @@ impl StreamContext {
         self.inner.cancel(cause.into());
     }
 
-    /// Completes once the context is cancelled.
+    /// Completes once the context is cancelled or its deadline expires.
     pub async fn cancelled(&self) {
         loop {
             let notified = self.inner.notify.notified();
@@ -1090,22 +1128,86 @@ impl StreamContext {
             if self.is_cancelled() {
                 return;
             }
-            notified.await;
+            if let Some(dl) = self.deadline() {
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(dl)) => {
+                        self.inner.check_deadline();
+                        return;
+                    }
+                }
+            } else {
+                notified.await;
+            }
         }
     }
 
     pub fn wait_timeout(&self, dur: Duration) -> bool {
+        self.inner.check_deadline();
         let guard = self.inner.lock_state();
         if guard.canceled {
             return true;
         }
-        match self
+        let wait_dur = match guard.deadline {
+            Some(dl) => dur.min(dl.saturating_duration_since(std::time::Instant::now())),
+            None => dur,
+        };
+        if wait_dur.is_zero() && guard.deadline.is_some() {
+            drop(guard);
+            self.inner.check_deadline();
+            return self.is_cancelled();
+        }
+        let result = self
             .inner
             .condvar
-            .wait_timeout_while(guard, dur, |s| !s.canceled)
-        {
-            Ok((state, _)) => state.canceled,
-            Err(_) => true,
-        }
+            .wait_timeout_while(guard, wait_dur, |s| !s.canceled);
+        drop(result);
+        self.is_cancelled()
+    }
+}
+
+#[cfg(test)]
+mod stream_context_deadline_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stream_context_deadline_wakes_cancelled_and_blocking_waiters() {
+        let parent = StreamContext::background();
+        let child = parent.with_timeout(Duration::from_millis(30));
+        let grandchild = child.child();
+        assert!(!child.is_cancelled());
+        assert!(!parent.is_cancelled());
+
+        tokio::time::timeout(Duration::from_secs(2), grandchild.cancelled())
+            .await
+            .expect("deadline expiry must wake idle child cancelled() future");
+        assert!(grandchild.is_cancelled());
+        assert!(child.is_cancelled());
+        assert_eq!(
+            grandchild.cause().as_deref(),
+            Some("context deadline exceeded")
+        );
+        // Parent was NOT cancelled by child's deadline.
+        assert!(!parent.is_cancelled());
+        // Later parent cancellation must NOT overwrite the latched deadline cause.
+        parent.cancel_with("parent canceled later");
+        assert_eq!(
+            grandchild.cause().as_deref(),
+            Some("context deadline exceeded")
+        );
+
+        // Blocking wait_timeout with a much longer timeout wakes at the context deadline.
+        let blocking = StreamContext::background().with_timeout(Duration::from_millis(25));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let canceled = blocking.wait_timeout(Duration::from_secs(30));
+            let _ = tx.send((canceled, blocking.cause()));
+        });
+        let (canceled, cause) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocking wait_timeout must wake on deadline expiry");
+        handle.join().unwrap();
+        assert!(canceled);
+        assert_eq!(cause.as_deref(), Some("context deadline exceeded"));
     }
 }

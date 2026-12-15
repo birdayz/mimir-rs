@@ -582,7 +582,7 @@ async fn s2_05_create_new_traces_links_http_semconv_overflow_event_and_grpc_semc
     });
     let app = Router::new()
         .route("/config", on(MethodFilter::GET, || async { "ok" }))
-        .layer(axum::middleware::from_fn_with_state(cfg, dskit_http_middleware));
+        .layer(axum::middleware::from_fn_with_state(Arc::clone(&cfg), dskit_http_middleware));
 
     let incoming_tid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let incoming_sid = "1111111111111111";
@@ -610,10 +610,47 @@ async fn s2_05_create_new_traces_links_http_semconv_overflow_event_and_grpc_semc
         .expect("exported HTTP span");
     assert_ne!(http_span.trace_id, [0xaa; 16], "create_new_traces must start new root trace");
     assert!(http_span.parent_span_id.is_none());
+    assert_eq!(
+        http_span.trace_state(),
+        None,
+        "create_new_traces new root span must NOT inherit parent tracestate (only on link, F28)"
+    );
     assert_eq!(http_span.links().len(), 1, "expected 1 SpanLink to incoming trace");
     assert_eq!(http_span.links()[0].trace_id, [0xaa; 16]);
     assert_eq!(http_span.links()[0].span_id, [0x11; 8]);
     assert_eq!(http_span.links()[0].trace_state.as_deref(), Some("congo=t61rcWkgMzE"));
+
+    // Also verify HTTP middleware WITHOUT create_new_traces preserves parent tracestate on child span (F28).
+    spans.lock().clear();
+    let cfg_child = Arc::new(HttpMiddlewareConfig {
+        create_new_traces: false,
+        ..(*cfg).clone()
+    });
+    let app_child = Router::new()
+        .route("/config", on(MethodFilter::GET, || async { "ok" }))
+        .layer(axum::middleware::from_fn_with_state(cfg_child, dskit_http_middleware));
+    let mut req_child = Request::builder()
+        .method(Method::GET)
+        .uri("/config")
+        .header("traceparent", format!("00-{incoming_tid}-{incoming_sid}-01"))
+        .header("tracestate", "congo=childState")
+        .body(Body::empty())
+        .unwrap();
+    req_child.extensions_mut().insert(ServedOverHttp {
+        remote_addr: "127.0.0.1:9999".parse().unwrap(),
+    });
+    let resp_child = app_child.oneshot(req_child).await.unwrap();
+    assert_eq!(resp_child.status(), StatusCode::OK);
+    let _ = resp_child.into_body().collect().await.unwrap();
+    let child_http_span = spans
+        .lock()
+        .iter()
+        .find(|s| s.name.starts_with("HTTP GET"))
+        .cloned()
+        .expect("exported child HTTP span");
+    assert_eq!(child_http_span.trace_id, [0xaa; 16]);
+    assert_eq!(child_http_span.parent_span_id, Some([0x11; 8]));
+    assert_eq!(child_http_span.trace_state(), Some("congo=childState"));
 
     let has_str = |s: &ExportedSpan, k: &str, v: &str| {
         s.regular_attributes()

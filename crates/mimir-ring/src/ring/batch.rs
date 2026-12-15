@@ -275,7 +275,10 @@ where
         handles.push(tokio::spawn(async move {
             let res = match trace_ctx {
                 Some(tc) => {
-                    mimir_common::tracing::with_trace_context(tc, cb(inst.desc, inst.indexes)).await
+                    mimir_common::tracing::with_trace_context(tc, async move {
+                        cb(inst.desc, inst.indexes).await
+                    })
+                    .await
                 }
                 None => cb(inst.desc, inst.indexes).await,
             };
@@ -351,8 +354,10 @@ mod trace_propagation_tests {
             tracestate: Some("vendor=batch".to_string()),
             baggage: Some("region=west".to_string()),
         };
-        let observed = Arc::new(parking_lot::Mutex::new(None));
-        let observed_cb = Arc::clone(&observed);
+        let observed_entry = Arc::new(parking_lot::Mutex::new(None));
+        let observed_future = Arc::new(parking_lot::Mutex::new(None));
+        let entry_cb = Arc::clone(&observed_entry);
+        let future_cb = Arc::clone(&observed_future);
         mimir_common::tracing::with_trace_context(expected.clone(), async {
             do_batch(
                 &RingContext::background(),
@@ -360,9 +365,11 @@ mod trace_propagation_tests {
                 &ring,
                 &[123u32],
                 move |_inst, _idxs| {
-                    let observed_cb = Arc::clone(&observed_cb);
+                    // Capture synchronously at closure entry BEFORE returning the future!
+                    *entry_cb.lock() = mimir_common::tracing::current_propagation_context();
+                    let future_cb = Arc::clone(&future_cb);
                     async move {
-                        *observed_cb.lock() = mimir_common::tracing::current_propagation_context();
+                        *future_cb.lock() = mimir_common::tracing::current_propagation_context();
                         Ok(())
                     }
                 },
@@ -372,15 +379,22 @@ mod trace_propagation_tests {
             .unwrap();
         })
         .await;
-        assert_eq!(observed.lock().clone(), Some(expected));
+        assert_eq!(
+            observed_entry.lock().clone(),
+            Some(expected.clone()),
+            "do_batch must scope trace context at callback closure entry"
+        );
+        assert_eq!(observed_future.lock().clone(), Some(expected));
 
-        // Baggage-only context (no valid trace/span IDs) must also propagate.
+        // Baggage-only context (no valid trace/span IDs) must also propagate at entry and inside future.
         let bag_only = mimir_common::tracing::TraceContext {
             baggage: Some("env=bag-only".to_string()),
             ..Default::default()
         };
-        let observed_bag = Arc::new(parking_lot::Mutex::new(None));
-        let observed_bag_cb = Arc::clone(&observed_bag);
+        let observed_bag_entry = Arc::new(parking_lot::Mutex::new(None));
+        let observed_bag_future = Arc::new(parking_lot::Mutex::new(None));
+        let bag_entry_cb = Arc::clone(&observed_bag_entry);
+        let bag_future_cb = Arc::clone(&observed_bag_future);
         mimir_common::tracing::with_trace_context(bag_only.clone(), async {
             do_batch(
                 &RingContext::background(),
@@ -388,9 +402,10 @@ mod trace_propagation_tests {
                 &ring,
                 &[123u32],
                 move |_inst, _idxs| {
-                    let observed_bag_cb = Arc::clone(&observed_bag_cb);
+                    *bag_entry_cb.lock() = mimir_common::tracing::current_propagation_context();
+                    let bag_future_cb = Arc::clone(&bag_future_cb);
                     async move {
-                        *observed_bag_cb.lock() = mimir_common::tracing::current_propagation_context();
+                        *bag_future_cb.lock() = mimir_common::tracing::current_propagation_context();
                         Ok(())
                     }
                 },
@@ -400,6 +415,7 @@ mod trace_propagation_tests {
             .unwrap();
         })
         .await;
-        assert_eq!(observed_bag.lock().clone(), Some(bag_only));
+        assert_eq!(observed_bag_entry.lock().clone(), Some(bag_only.clone()));
+        assert_eq!(observed_bag_future.lock().clone(), Some(bag_only));
     }
 }

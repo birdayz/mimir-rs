@@ -68,6 +68,26 @@ fn binary_fresh_against_files(binary: &Path, inputs: &[PathBuf]) -> bool {
     true
 }
 
+fn oracle_sources_manifest_path(oracle: &Path) -> PathBuf {
+    let mut os = oracle.as_os_str().to_os_string();
+    os.push(".sources");
+    PathBuf::from(os)
+}
+
+fn collect_go_source_names(oracle_dir: &Path) -> Option<Vec<String>> {
+    let entries = std::fs::read_dir(oracle_dir).ok()?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.ok()?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("go") {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names.sort();
+    Some(names)
+}
+
 fn go_oracle_is_fresh_in(
     oracle: &Path,
     oracle_dir: &Path,
@@ -79,26 +99,62 @@ fn go_oracle_is_fresh_in(
     if !binary_fresh_against_files(oracle, extra_inputs) {
         return false;
     }
-    let Ok(entries) = std::fs::read_dir(oracle_dir) else {
+    // Directory mtime detects deleted/added files even before a manifest exists.
+    let Ok(dir_mtime) = oracle_dir.metadata().and_then(|m| m.modified()) else {
         return false;
     };
-    let mut saw_go = false;
-    for entry in entries {
-        let Ok(entry) = entry else {
+    if dir_mtime > oracle_mtime {
+        return false;
+    }
+    let Some(go_names) = collect_go_source_names(oracle_dir) else {
+        return false;
+    };
+    if go_names.is_empty() {
+        return false;
+    }
+    // If a source-set manifest exists alongside the binary, require exact source-set equality
+    // so deletions invalidate freshness even when VCS/copy restores directory mtimes.
+    let manifest_path = oracle_sources_manifest_path(oracle);
+    if manifest_path.exists() {
+        let Ok(recorded) = std::fs::read_to_string(&manifest_path) else {
             return false;
         };
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("go") {
-            saw_go = true;
-            let Ok(src_mtime) = path.metadata().and_then(|m| m.modified()) else {
-                return false;
-            };
-            if src_mtime > oracle_mtime {
-                return false;
-            }
+        if recorded != go_names.join("\n") {
+            return false;
         }
     }
-    saw_go
+    for name in &go_names {
+        let path = oracle_dir.join(name);
+        let Ok(src_mtime) = path.metadata().and_then(|m| m.modified()) else {
+            return false;
+        };
+        if src_mtime > oracle_mtime {
+            return false;
+        }
+    }
+    true
+}
+
+fn ensure_go_oracle_built_with(
+    oracle: &Path,
+    mimir: &Path,
+    oracle_dir: &Path,
+    upstream_pin: &Path,
+    build_script: &Path,
+    run_builder: impl FnOnce(&Path, bool) -> std::result::Result<(), String>,
+) -> std::result::Result<PathBuf, String> {
+    let shared_inputs = [upstream_pin.to_path_buf(), build_script.to_path_buf()];
+    let mimir_fresh = mimir.exists() && binary_fresh_against_files(mimir, &shared_inputs);
+    let oracle_fresh =
+        oracle.exists() && go_oracle_is_fresh_in(oracle, oracle_dir, &shared_inputs);
+    if oracle_fresh && mimir_fresh {
+        return Ok(oracle.to_path_buf());
+    }
+    run_builder(build_script, !mimir_fresh)?;
+    if let Some(go_names) = collect_go_source_names(oracle_dir) {
+        let _ = std::fs::write(oracle_sources_manifest_path(oracle), go_names.join("\n"));
+    }
+    Ok(oracle.to_path_buf())
 }
 
 /// Ensures `target/go-oracle` (and `target/go-mimir`) exist and are up to date with
@@ -112,31 +168,27 @@ pub fn ensure_go_oracle_built() -> Result<PathBuf> {
         let upstream_pin = root.join("UPSTREAM_MIMIR");
         let build_script = root.join("scripts").join("build-go-oracle.sh");
         let oracle_dir = root.join("tests").join("go-oracle");
-        let shared_inputs = [upstream_pin, build_script.clone()];
-
-        let mimir_fresh = mimir.exists() && binary_fresh_against_files(&mimir, &shared_inputs);
-        let oracle_fresh =
-            oracle.exists() && go_oracle_is_fresh_in(&oracle, &oracle_dir, &shared_inputs);
-        if oracle_fresh && mimir_fresh {
-            return Ok(oracle);
-        }
-
-        let mut cmd = Command::new(&build_script);
-        cmd.current_dir(&root);
-        if !mimir_fresh {
-            cmd.arg("--rebuild-mimir");
-        }
-        let status = cmd
-            .status()
-            .map_err(|err| format!("failed to execute {}: {err}", build_script.display()))?;
-        if !status.success() {
-            return Err(format!(
-                "{} exited with status {}",
-                build_script.display(),
-                status
-            ));
-        }
-        Ok(oracle)
+        ensure_go_oracle_built_with(
+            &oracle,
+            &mimir,
+            &oracle_dir,
+            &upstream_pin,
+            &build_script,
+            |script, rebuild_mimir| {
+                let mut cmd = Command::new(script);
+                cmd.current_dir(&root);
+                if rebuild_mimir {
+                    cmd.arg("--rebuild-mimir");
+                }
+                let status = cmd
+                    .status()
+                    .map_err(|err| format!("failed to execute {}: {err}", script.display()))?;
+                if !status.success() {
+                    return Err(format!("{} exited with status {}", script.display(), status));
+                }
+                Ok(())
+            },
+        )
     }) {
         Ok(oracle) => Ok(oracle.clone()),
         Err(err) => bail!("{err}"),
@@ -652,9 +704,10 @@ mod freshness_tests {
         std::fs::write(&pin_file, "v3.2.5").unwrap();
         std::fs::write(&bin_file, "bin").unwrap();
 
-        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let t1 = t0 + Duration::from_secs(10);
-        let t2 = t0 + Duration::from_secs(20);
+        let now = SystemTime::now();
+        let t0 = now - Duration::from_secs(60);
+        let t1 = now + Duration::from_secs(10);
+        let t2 = now + Duration::from_secs(20);
         let set_mtime = |p: &Path, t: SystemTime| {
             std::fs::OpenOptions::new()
                 .write(true)
@@ -693,5 +746,92 @@ mod freshness_tests {
             &src_dir,
             &[dir.path().join("missing-pin")],
         ));
+
+        // F29/F30/F51: Exercise production rebuild decision with independently dated oracle, mimir,
+        // source, pin, script, and deleted .go source while another .go file survives!
+        let go_file_2 = src_dir.join("extra.go");
+        let mimir_bin = dir.path().join("go-mimir");
+        let script_file = dir.path().join("build-go-oracle.sh");
+        std::fs::write(&go_file_2, "package main").unwrap();
+        std::fs::write(&mimir_bin, "mimir-bin").unwrap();
+        std::fs::write(&script_file, "#!/bin/sh").unwrap();
+        set_mtime(&go_file, t0);
+        set_mtime(&go_file_2, t0);
+        set_mtime(&pin_file, t0);
+        set_mtime(&script_file, t0);
+        set_mtime(&bin_file, t1);
+        set_mtime(&mimir_bin, t1);
+        // Write source manifest matching both files (simulating prior build).
+        std::fs::write(
+            oracle_sources_manifest_path(&bin_file),
+            "extra.go\nmain.go",
+        )
+        .unwrap();
+
+        // 1) Everything fresh -> builder NOT invoked (note: touch dir mtime older than t1 via rebuild).
+        let calls: std::cell::RefCell<Vec<bool>> = std::cell::RefCell::new(Vec::new());
+        let _ = ensure_go_oracle_built_with(
+            &bin_file,
+            &mimir_bin,
+            &src_dir,
+            &pin_file,
+            &script_file,
+            |_, rebuild_mimir| {
+                calls.borrow_mut().push(rebuild_mimir);
+                // Simulate build refreshing oracle binary timestamp to newer than src_dir.
+                let now_plus = SystemTime::now() + Duration::from_secs(60);
+                set_mtime(&bin_file, now_plus);
+                Ok(())
+            },
+        )
+        .unwrap();
+        // Now oracle is newer than src_dir AND manifest matches both files -> fresh!
+        assert!(go_oracle_is_fresh_in(
+            &bin_file,
+            &src_dir,
+            &[pin_file.clone(), script_file.clone()],
+        ));
+
+        // 2) Delete extra.go while main.go survives -> MUST invalidate oracle freshness!
+        std::fs::remove_file(&go_file_2).unwrap();
+        assert!(
+            !go_oracle_is_fresh_in(&bin_file, &src_dir, &[pin_file.clone(), script_file.clone()]),
+            "deleting a .go source file while another survives must invalidate freshness"
+        );
+        // Rebuilding oracle when mimir is still fresh -> rebuild_mimir == false!
+        calls.borrow_mut().clear();
+        let t_future = SystemTime::now() + Duration::from_secs(120);
+        set_mtime(&mimir_bin, t_future);
+        ensure_go_oracle_built_with(
+            &bin_file,
+            &mimir_bin,
+            &src_dir,
+            &pin_file,
+            &script_file,
+            |_, rebuild_mimir| {
+                calls.borrow_mut().push(rebuild_mimir);
+                set_mtime(&bin_file, t_future);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*calls.borrow(), vec![false], "oracle-only stale must not pass --rebuild-mimir");
+
+        // 3) Touch build_script newer than mimir -> MUST pass --rebuild-mimir == true!
+        calls.borrow_mut().clear();
+        set_mtime(&script_file, t_future + Duration::from_secs(10));
+        ensure_go_oracle_built_with(
+            &bin_file,
+            &mimir_bin,
+            &src_dir,
+            &pin_file,
+            &script_file,
+            |_, rebuild_mimir| {
+                calls.borrow_mut().push(rebuild_mimir);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*calls.borrow(), vec![true], "stale build script must pass --rebuild-mimir");
     }
 }

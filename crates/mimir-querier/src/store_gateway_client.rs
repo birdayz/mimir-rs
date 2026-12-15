@@ -38,7 +38,7 @@ struct GrpcHealthCheckResponse {
     status: i32,
 }
 
-struct StoreGatewayClientSpan {
+struct StoreGatewayClientSpanInner {
     service_name: String,
     span_ctx: mimir_common::tracing::TraceContext,
     parent_span_id: Option<[u8; 8]>,
@@ -49,33 +49,47 @@ struct StoreGatewayClientSpan {
     runtime_override: Option<Arc<mimir_common::tracing::TracingRuntime>>,
 }
 
+struct StoreGatewayClientSpan {
+    inner: Option<StoreGatewayClientSpanInner>,
+}
+
 impl StoreGatewayClientSpan {
-    fn finish(self, code: i32) {
-        let mut exported = mimir_common::tracing::ExportedSpan {
-            service_name: self.service_name,
-            trace_id: self.span_ctx.trace_id,
-            span_id: self.span_ctx.span_id,
-            parent_span_id: self.parent_span_id,
-            name: self.full_method.trim_start_matches('/').to_string(),
-            kind: 3, // OTLP SPAN_KIND_CLIENT
-            start_time_unix_nano: self.start_ns,
-            end_time_unix_nano: mimir_common::tracing::now_unix_nanos(),
-            attributes: mimir_common::tracing::grpc_span_attributes(
-                self.full_method,
+    fn export_inner(inner: StoreGatewayClientSpanInner, code: i32) {
+        let exported = mimir_common::tracing::ExportedSpan::from_context(
+            inner.service_name,
+            &inner.span_ctx,
+            inner.parent_span_id,
+            inner.full_method.trim_start_matches('/').to_string(),
+            3, // OTLP SPAN_KIND_CLIENT
+            inner.start_ns,
+            mimir_common::tracing::now_unix_nanos(),
+            mimir_common::tracing::grpc_span_attributes(
+                inner.full_method,
                 code,
-                (!self.server_addr.is_empty()).then_some(self.server_addr.as_str()),
+                (!inner.server_addr.is_empty()).then_some(inner.server_addr.as_str()),
             ),
-            status_error: code != 0,
-        };
-        if let Some(ref ts) = self.span_ctx.tracestate {
-            exported.set_trace_state(ts.clone());
-        }
+            code != 0,
+        );
         #[cfg(test)]
-        if let Some(rt) = self.runtime_override {
+        if let Some(rt) = inner.runtime_override {
             mimir_common::tracing::export_span_with_runtime(&rt, exported);
             return;
         }
         mimir_common::tracing::export_span(exported);
+    }
+
+    fn finish(mut self, code: i32) {
+        if let Some(inner) = self.inner.take() {
+            Self::export_inner(inner, code);
+        }
+    }
+}
+
+impl Drop for StoreGatewayClientSpan {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            Self::export_inner(inner, tonic::Code::Cancelled as i32);
+        }
     }
 }
 
@@ -96,14 +110,16 @@ fn inject_store_gateway_trace_with_runtime(
         }
     }
     (span_ctx.is_sampled() && rt.exporter.is_some()).then(|| StoreGatewayClientSpan {
-        service_name: rt.service_name.clone(),
-        span_ctx,
-        parent_span_id,
-        full_method,
-        server_addr: server_addr.to_string(),
-        start_ns: mimir_common::tracing::now_unix_nanos(),
-        #[cfg(test)]
-        runtime_override,
+        inner: Some(StoreGatewayClientSpanInner {
+            service_name: rt.service_name.clone(),
+            span_ctx,
+            parent_span_id,
+            full_method,
+            server_addr: server_addr.to_string(),
+            start_ns: mimir_common::tracing::now_unix_nanos(),
+            #[cfg(test)]
+            runtime_override,
+        }),
     })
 }
 
@@ -184,19 +200,22 @@ impl StoreGatewayGrpcClient {
         wrap_store_gateway_status(status)
     }
 
-    async fn series_with_guard(
+    async fn series_with_guard_inner(
         &mut self,
         request: SeriesRequest,
         context: &StoreGatewayRequestContext,
-        guard: &StreamMetricsGuard,
+        guard: Arc<StreamMetricsGuardInner>,
     ) -> Result<tonic::Response<tonic::codec::Streaming<SeriesResponse>>, Status> {
-        let (request, span) = self.prepare_request(
+        let (mut request, span) = self.prepare_request(
             request,
             outgoing_metadata(context),
             context.deadline(),
             SERIES_OPERATION,
         );
         guard.set_span(span);
+        request
+            .extensions_mut()
+            .insert(StreamGuardAttachment(guard));
         self.inner.series(request).await.map_err(wrap_store_gateway_status)
     }
 
@@ -258,38 +277,44 @@ impl StoreGatewayGrpcClient {
         res
     }
 
-    async fn search_label_names_with_guard(
+    async fn search_label_names_with_guard_inner(
         &mut self,
         request: SearchLabelNamesRequest,
         context: &StoreGatewayRequestContext,
-        guard: &StreamMetricsGuard,
+        guard: Arc<StreamMetricsGuardInner>,
     ) -> Result<tonic::Response<tonic::codec::Streaming<SearchResultBatch>>, Status> {
-        let (request, span) = self.prepare_request(
+        let (mut request, span) = self.prepare_request(
             request,
             outgoing_metadata(context),
             context.deadline(),
             SEARCH_LABEL_NAMES_OPERATION,
         );
         guard.set_span(span);
+        request
+            .extensions_mut()
+            .insert(StreamGuardAttachment(guard));
         self.inner
             .search_label_names(request)
             .await
             .map_err(wrap_store_gateway_status)
     }
 
-    async fn search_label_values_with_guard(
+    async fn search_label_values_with_guard_inner(
         &mut self,
         request: SearchLabelValuesRequest,
         context: &StoreGatewayRequestContext,
-        guard: &StreamMetricsGuard,
+        guard: Arc<StreamMetricsGuardInner>,
     ) -> Result<tonic::Response<tonic::codec::Streaming<SearchResultBatch>>, Status> {
-        let (request, span) = self.prepare_request(
+        let (mut request, span) = self.prepare_request(
             request,
             outgoing_metadata(context),
             context.deadline(),
             SEARCH_LABEL_VALUES_OPERATION,
         );
         guard.set_span(span);
+        request
+            .extensions_mut()
+            .insert(StreamGuardAttachment(guard));
         self.inner
             .search_label_values(request)
             .await
@@ -377,7 +402,7 @@ fn status_code_label(err: Option<&Status>) -> String {
 
 /// Records the duration of a streaming call exactly once, when the stream ends or is dropped.
 /// A stream dropped before it finished is recorded as `cancel`.
-pub struct StreamMetricsGuard {
+struct StreamMetricsGuardInner {
     request_duration: prometheus::HistogramVec,
     operation: &'static str,
     started: Instant,
@@ -385,8 +410,8 @@ pub struct StreamMetricsGuard {
     span: parking_lot::Mutex<Option<StoreGatewayClientSpan>>,
 }
 
-impl StreamMetricsGuard {
-    pub fn new(
+impl StreamMetricsGuardInner {
+    fn new(
         request_duration: prometheus::HistogramVec,
         operation: &'static str,
         started: Instant,
@@ -414,27 +439,88 @@ impl StreamMetricsGuard {
         self.request_duration
             .with_label_values(&[self.operation, status_code])
             .observe(self.started.elapsed().as_secs_f64());
-        if let Some(span) = self.span.lock().take() {
+        // Release mutex BEFORE calling user-supplied exporter callback.
+        let span = self.span.lock().take();
+        if let Some(span) = span {
             span.finish(grpc_code);
         }
     }
 
-    pub fn finish_ok(&self) {
+    fn finish_ok(&self) {
         self.record_once("2xx", 0);
     }
 
+    fn finish_err(&self, status: &Status) {
+        if status.code() == tonic::Code::Cancelled && status.message().contains("Timeout expired") {
+            let dl = Status::deadline_exceeded("context deadline exceeded");
+            self.record_once(&status_code_label(Some(&dl)), tonic::Code::DeadlineExceeded as i32);
+        } else {
+            self.record_once(&status_code_label(Some(status)), status.code() as i32);
+        }
+    }
+
+    fn finish_grpc_code(&self, grpc_code: i32) {
+        if grpc_code == 0 {
+            self.finish_ok();
+        } else {
+            let status = Status::new(tonic::Code::from_i32(grpc_code), "");
+            self.record_once(&status_code_label(Some(&status)), grpc_code);
+        }
+    }
+
+    fn finish_canceled(&self) {
+        self.record_once("cancel", tonic::Code::Cancelled as i32);
+    }
+}
+
+impl Drop for StreamMetricsGuardInner {
+    fn drop(&mut self) {
+        self.finish_canceled();
+    }
+}
+
+#[derive(Clone)]
+struct StreamGuardAttachment(Arc<StreamMetricsGuardInner>);
+
+pub struct StreamMetricsGuard {
+    inner: Arc<StreamMetricsGuardInner>,
+}
+
+impl StreamMetricsGuard {
+    fn from_inner(inner: Arc<StreamMetricsGuardInner>) -> Self {
+        Self { inner }
+    }
+
+    pub fn new(
+        request_duration: prometheus::HistogramVec,
+        operation: &'static str,
+        started: Instant,
+    ) -> Self {
+        Self {
+            inner: Arc::new(StreamMetricsGuardInner::new(
+                request_duration,
+                operation,
+                started,
+            )),
+        }
+    }
+
+    pub fn finish_ok(&self) {
+        self.inner.finish_ok();
+    }
+
     pub fn finish_err(&self, status: &Status) {
-        self.record_once(&status_code_label(Some(status)), status.code() as i32);
+        self.inner.finish_err(status);
     }
 
     pub fn finish_canceled(&self) {
-        self.record_once("cancel", tonic::Code::Cancelled as i32);
+        self.inner.finish_canceled();
     }
 }
 
 impl Drop for StreamMetricsGuard {
     fn drop(&mut self) {
-        self.record_once("cancel", tonic::Code::Cancelled as i32);
+        self.inner.finish_canceled();
     }
 }
 
@@ -519,22 +605,24 @@ impl StoreGatewayClientFactory {
         let transferred_bytes = self
             .transferred_bytes
             .with_label_values(&[instance.zone.as_str()]);
+        let transport = GrpcCompressionChannel::new(
+            ByteCountingService {
+                inner: channel.clone(),
+                transferred_bytes: transferred_bytes.clone(),
+            },
+            &self.client_cfg.grpc_compression,
+            self.client_cfg.max_recv_msg_size,
+            self.client_cfg.max_send_msg_size,
+        );
         let store = StoreGatewayGrpcClient::new(
-            GrpcCompressionChannel::new(
-                ByteCountingService {
-                    inner: channel.clone(),
-                    transferred_bytes: transferred_bytes.clone(),
-                },
-                &self.client_cfg.grpc_compression,
-                self.client_cfg.max_recv_msg_size,
-                self.client_cfg.max_send_msg_size,
-            ),
+            transport.clone(),
             self.client_cfg.cluster_validation_label.clone(),
             self.invalid_cluster_validation.clone(),
             instance.addr.clone(),
         );
         Ok(StoreGatewayClient {
             inner: store,
+            transport,
             conn: channel,
             instance: instance.clone(),
             request_duration: self.request_duration.clone(),
@@ -640,7 +728,11 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, request: http::Request<tonic::body::BoxBody>) -> Self::Future {
+    fn call(&mut self, mut request: http::Request<tonic::body::BoxBody>) -> Self::Future {
+        let guard = request
+            .extensions_mut()
+            .remove::<StreamGuardAttachment>()
+            .map(|a| a.0);
         let request_counter = self.transferred_bytes.clone();
         let request = request.map(|body| {
             body.map_frame(move |frame| {
@@ -656,22 +748,98 @@ where
         Box::pin(async move {
             let response = future.await?;
             let (parts, body) = response.into_parts();
-            let body = body
-                .map_frame(move |frame| {
-                    if let Some(data) = frame.data_ref() {
-                        response_counter.inc_by(data.remaining() as f64);
-                    }
-                    frame
-                })
-                .boxed_unsync();
-            Ok(http::Response::from_parts(parts, body))
+            if let Some(ref g) = guard {
+                if let Some(code) = parts
+                    .headers
+                    .get("grpc-status")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<i32>().ok())
+                {
+                    g.finish_grpc_code(code);
+                }
+            }
+            let tracked = SpanTrackingBody {
+                inner: Box::pin(body),
+                response_counter,
+                guard,
+            };
+            Ok(http::Response::from_parts(parts, tracked.boxed_unsync()))
         })
+    }
+}
+
+struct SpanTrackingBody<B> {
+    inner: Pin<Box<B>>,
+    response_counter: Counter,
+    guard: Option<Arc<StreamMetricsGuardInner>>,
+}
+
+impl<B> HttpBody for SpanTrackingBody<B>
+where
+    B: HttpBody<Data = Bytes>,
+{
+    type Data = Bytes;
+    type Error = B::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        match self.inner.as_mut().poll_frame(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    self.response_counter.inc_by(data.remaining() as f64);
+                }
+                if let Some(trailers) = frame.trailers_ref() {
+                    if let Some(code) = trailers
+                        .get("grpc-status")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<i32>().ok())
+                    {
+                        if let Some(guard) = self.guard.take() {
+                            guard.finish_grpc_code(code);
+                        }
+                    }
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                if let Some(guard) = self.guard.take() {
+                    guard.finish_grpc_code(tonic::Code::Unknown as i32);
+                }
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                if let Some(guard) = self.guard.take() {
+                    guard.finish_ok();
+                }
+                Poll::Ready(None)
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl<B> Drop for SpanTrackingBody<B> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            guard.finish_canceled();
+        }
     }
 }
 
 #[derive(Clone)]
 pub struct StoreGatewayClient {
     inner: StoreGatewayGrpcClient,
+    transport: GrpcCompressionChannel<ByteCountingService<Channel>>,
     pub conn: Channel,
     pub instance: InstanceDesc,
     pub request_duration: prometheus::HistogramVec,
@@ -742,9 +910,16 @@ impl StoreGatewayClient {
         Status,
     > {
         let mut inner = self.inner.clone();
-        let guard = self.stream_guard(SERIES_OPERATION, Instant::now());
-        match inner.series_with_guard(request, context, &guard).await {
-            Ok(response) => Ok((response, Some(guard))),
+        let guard = Arc::new(StreamMetricsGuardInner::new(
+            self.request_duration.clone(),
+            SERIES_OPERATION,
+            Instant::now(),
+        ));
+        match inner
+            .series_with_guard_inner(request, context, Arc::clone(&guard))
+            .await
+        {
+            Ok(response) => Ok((response, Some(StreamMetricsGuard::from_inner(guard)))),
             Err(status) => {
                 guard.finish_err(&status);
                 Err(status)
@@ -764,9 +939,16 @@ impl StoreGatewayClient {
         Status,
     > {
         let mut inner = self.inner.clone();
-        let guard = self.stream_guard(SEARCH_LABEL_NAMES_OPERATION, Instant::now());
-        match inner.search_label_names_with_guard(request, context, &guard).await {
-            Ok(response) => Ok((response, Some(guard))),
+        let guard = Arc::new(StreamMetricsGuardInner::new(
+            self.request_duration.clone(),
+            SEARCH_LABEL_NAMES_OPERATION,
+            Instant::now(),
+        ));
+        match inner
+            .search_label_names_with_guard_inner(request, context, Arc::clone(&guard))
+            .await
+        {
+            Ok(response) => Ok((response, Some(StreamMetricsGuard::from_inner(guard)))),
             Err(status) => {
                 guard.finish_err(&status);
                 Err(status)
@@ -786,9 +968,16 @@ impl StoreGatewayClient {
         Status,
     > {
         let mut inner = self.inner.clone();
-        let guard = self.stream_guard(SEARCH_LABEL_VALUES_OPERATION, Instant::now());
-        match inner.search_label_values_with_guard(request, context, &guard).await {
-            Ok(response) => Ok((response, Some(guard))),
+        let guard = Arc::new(StreamMetricsGuardInner::new(
+            self.request_duration.clone(),
+            SEARCH_LABEL_VALUES_OPERATION,
+            Instant::now(),
+        ));
+        match inner
+            .search_label_values_with_guard_inner(request, context, Arc::clone(&guard))
+            .await
+        {
+            Ok(response) => Ok((response, Some(StreamMetricsGuard::from_inner(guard)))),
             Err(status) => {
                 guard.finish_err(&status);
                 Err(status)
@@ -802,13 +991,21 @@ impl StoreGatewayClient {
         context: &StoreGatewayRequestContext,
     ) -> Result<tonic::Response<tonic::codec::Streaming<SeriesResponse>>, Status> {
         let mut inner = self.inner.clone();
-        let guard = self.stream_guard("/gatewaypb.StoreGateway/Series", Instant::now());
-        let result = inner.series_with_guard(request, context, &guard).await;
-        match &result {
-            Ok(_) => guard.finish_ok(),
-            Err(status) => guard.finish_err(status),
+        let guard = Arc::new(StreamMetricsGuardInner::new(
+            self.request_duration.clone(),
+            SERIES_OPERATION,
+            Instant::now(),
+        ));
+        match inner
+            .series_with_guard_inner(request, context, Arc::clone(&guard))
+            .await
+        {
+            Ok(response) => Ok(response),
+            Err(status) => {
+                guard.finish_err(&status);
+                Err(status)
+            }
         }
-        result
     }
 
     pub async fn label_names(
@@ -847,13 +1044,21 @@ impl StoreGatewayClient {
         context: &StoreGatewayRequestContext,
     ) -> Result<tonic::Response<tonic::codec::Streaming<SearchResultBatch>>, Status> {
         let mut inner = self.inner.clone();
-        let guard = self.stream_guard("/gatewaypb.StoreGateway/SearchLabelNames", Instant::now());
-        let result = inner.search_label_names_with_guard(request, context, &guard).await;
-        match &result {
-            Ok(_) => guard.finish_ok(),
-            Err(status) => guard.finish_err(status),
+        let guard = Arc::new(StreamMetricsGuardInner::new(
+            self.request_duration.clone(),
+            SEARCH_LABEL_NAMES_OPERATION,
+            Instant::now(),
+        ));
+        match inner
+            .search_label_names_with_guard_inner(request, context, Arc::clone(&guard))
+            .await
+        {
+            Ok(response) => Ok(response),
+            Err(status) => {
+                guard.finish_err(&status);
+                Err(status)
+            }
         }
-        result
     }
 
     pub async fn search_label_values(
@@ -862,13 +1067,21 @@ impl StoreGatewayClient {
         context: &StoreGatewayRequestContext,
     ) -> Result<tonic::Response<tonic::codec::Streaming<SearchResultBatch>>, Status> {
         let mut inner = self.inner.clone();
-        let guard = self.stream_guard("/gatewaypb.StoreGateway/SearchLabelValues", Instant::now());
-        let result = inner.search_label_values_with_guard(request, context, &guard).await;
-        match &result {
-            Ok(_) => guard.finish_ok(),
-            Err(status) => guard.finish_err(status),
+        let guard = Arc::new(StreamMetricsGuardInner::new(
+            self.request_duration.clone(),
+            SEARCH_LABEL_VALUES_OPERATION,
+            Instant::now(),
+        ));
+        match inner
+            .search_label_values_with_guard_inner(request, context, Arc::clone(&guard))
+            .await
+        {
+            Ok(response) => Ok(response),
+            Err(status) => {
+                guard.finish_err(&status);
+                Err(status)
+            }
         }
-        result
     }
 }
 
@@ -1085,16 +1298,18 @@ impl BlocksStoreClient for StoreGatewayClient {
             #[cfg(test)]
             self.inner.tracing_override.clone(),
         );
+        let guard = self.stream_guard(METHOD, Instant::now());
+        guard.inner.set_span(span);
         if timeout.is_zero() {
-            if let Some(span) = span {
-                span.finish(tonic::Code::DeadlineExceeded as i32);
-            }
+            guard.finish_err(&Status::deadline_exceeded("context deadline exceeded"));
             return Err("health check timed out: context deadline exceeded".to_string());
         }
+        req.extensions_mut()
+            .insert(StreamGuardAttachment(Arc::clone(&guard.inner)));
         let deadline = Instant::now() + timeout;
-        let conn = self.conn.clone();
+        let transport = self.transport.clone();
         let outcome = tokio::time::timeout(timeout, async move {
-            let mut client = tonic::client::Grpc::new(conn);
+            let mut client = tonic::client::Grpc::new(transport);
             client
                 .ready()
                 .await
@@ -1117,24 +1332,25 @@ impl BlocksStoreClient for StoreGatewayClient {
         .await;
         match outcome {
             Ok(Ok(resp)) => {
-                if let Some(span) = span {
-                    span.finish(0);
-                }
+                guard.finish_ok();
                 if resp.status != 1 {
                     return Err(format!("failing healthcheck status: {}", resp.status));
                 }
                 Ok(())
             }
             Ok(Err(status)) => {
-                if let Some(span) = span {
-                    span.finish(status.code() as i32);
+                guard.finish_err(&status);
+                if status.code() == tonic::Code::DeadlineExceeded
+                    || (status.code() == tonic::Code::Cancelled
+                        && status.message().contains("Timeout expired"))
+                {
+                    Err("health check timed out: context deadline exceeded".to_string())
+                } else {
+                    Err(status.to_string())
                 }
-                Err(status.to_string())
             }
             Err(_) => {
-                if let Some(span) = span {
-                    span.finish(tonic::Code::DeadlineExceeded as i32);
-                }
+                guard.finish_err(&Status::deadline_exceeded("context deadline exceeded"));
                 Err("health check timed out: context deadline exceeded".to_string())
             }
         }
@@ -1536,16 +1752,28 @@ mod outgoing_metadata_tests {
 
             async fn search_label_names(
                 &self,
-                _request: tonic::Request<SearchLabelNamesRequest>,
+                request: tonic::Request<SearchLabelNamesRequest>,
             ) -> Result<tonic::Response<Self::SearchLabelNamesStream>, Status> {
-                Err(Status::unimplemented("unused"))
+                *self.last_md.lock() = capture_md(request.metadata());
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                tokio::spawn(async move {
+                    let _ = tx.send(Ok(SearchResultBatch::default())).await;
+                    let _ = tx.send(Err(Status::internal("search names trailer boom"))).await;
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
             }
 
             async fn search_label_values(
                 &self,
-                _request: tonic::Request<SearchLabelValuesRequest>,
+                request: tonic::Request<SearchLabelValuesRequest>,
             ) -> Result<tonic::Response<Self::SearchLabelValuesStream>, Status> {
-                Err(Status::unimplemented("unused"))
+                *self.last_md.lock() = capture_md(request.metadata());
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                tokio::spawn(async move {
+                    let _ = tx.send(Ok(SearchResultBatch::default())).await;
+                    let _ = tx.send(Err(Status::internal("search values trailer boom"))).await;
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
             }
         }
 
@@ -1626,6 +1854,13 @@ mod outgoing_metadata_tests {
         let wire_tp1 = mimir_common::tracing::parse_traceparent(md1.get("traceparent").unwrap()).unwrap();
         assert_eq!(wire_tp1.trace_id, parent.trace_id);
         assert_ne!(wire_tp1.span_id, parent.span_id);
+        let wire_utid1 = mimir_common::tracing::parse_uber_trace_id(
+            md1.get("uber-trace-id").expect("Jaeger uber-trace-id must be forwarded"),
+        )
+        .unwrap();
+        assert_eq!(wire_utid1.trace_id, parent.trace_id);
+        assert_eq!(wire_utid1.span_id, wire_tp1.span_id);
+        assert!(wire_utid1.sampled);
         assert_eq!(md1.get("tracestate").map(String::as_str), Some("vendor=sg"));
         assert_eq!(md1.get("baggage").map(String::as_str), Some("region=east"));
 
@@ -1636,48 +1871,148 @@ mod outgoing_metadata_tests {
         assert_eq!(s1.trace_state(), Some("vendor=sg"));
         assert!(!s1.status_error);
 
-        // 2. Streaming Series with NO deadline (unbounded -> no grpc-timeout) failing after 1st message:
-        // Span MUST NOT finish when headers arrive, and MUST record INTERNAL (13) when trailer error arrives!
+        // 1b. Timeout precedence (F15): cap < ctx, ctx < cap, and cap alone.
+        let mut capped = client.clone();
+        capped.inner.request_timeout = Some(Duration::from_secs(12));
+        let ctx_50s = StoreGatewayRequestContext {
+            tenant_id: Some("tenant-a".to_string()),
+            bucket_index_updated_at: None,
+            cancellation: None,
+        }
+        .with_timeout(Duration::from_secs(50));
+        capped
+            .label_names(LabelNamesRequest::default(), &ctx_50s)
+            .await
+            .unwrap();
+        let to_cap_wins = parse_grpc_timeout(last_md.lock().get("grpc-timeout").unwrap());
+        assert!(
+            to_cap_wins >= Duration::from_secs(9) && to_cap_wins <= Duration::from_secs(13),
+            "cap (12s) must beat longer ctx (50s), got {to_cap_wins:?}"
+        );
+        let ctx_4s = StoreGatewayRequestContext {
+            tenant_id: Some("tenant-a".to_string()),
+            bucket_index_updated_at: None,
+            cancellation: None,
+        }
+        .with_timeout(Duration::from_secs(4));
+        capped
+            .label_names(LabelNamesRequest::default(), &ctx_4s)
+            .await
+            .unwrap();
+        let to_ctx_wins = parse_grpc_timeout(last_md.lock().get("grpc-timeout").unwrap());
+        assert!(
+            to_ctx_wins >= Duration::from_secs(2) && to_ctx_wins <= Duration::from_secs(5),
+            "shorter ctx (4s) must beat cap (12s), got {to_ctx_wins:?}"
+        );
+        let ctx_none = StoreGatewayRequestContext {
+            tenant_id: Some("tenant-a".to_string()),
+            bucket_index_updated_at: None,
+            cancellation: None,
+        };
+        capped
+            .label_names(LabelNamesRequest::default(), &ctx_none)
+            .await
+            .unwrap();
+        let to_cap_only = parse_grpc_timeout(last_md.lock().get("grpc-timeout").unwrap());
+        assert!(
+            to_cap_only >= Duration::from_secs(9) && to_cap_only <= Duration::from_secs(13),
+            "cap alone (12s) must apply when ctx has no deadline, got {to_cap_only:?}"
+        );
+        spans.lock().clear();
+
+        // 2. Public streaming APIs (series, search_label_names, search_label_values) with NO manual
+        // guard manipulation (F10/F34/F35): span MUST NOT finish at headers or after 1st message,
+        // and MUST automatically export INTERNAL (13) when trailer error arrives!
         let ctx_unbounded = StoreGatewayRequestContext {
             tenant_id: Some("tenant-a".to_string()),
             bucket_index_updated_at: None,
             cancellation: None,
         };
-        let (resp, guard) = mimir_common::tracing::with_trace_context(parent.clone(), async {
+        // 2a. Public client.series(...)
+        let resp = mimir_common::tracing::with_trace_context(parent.clone(), async {
             client
-                .series_with_metrics(SeriesRequest::default(), &ctx_unbounded)
+                .series(SeriesRequest::default(), &ctx_unbounded)
                 .await
                 .unwrap()
         })
         .await;
-        let guard = guard.expect("StreamMetricsGuard");
         assert_eq!(
             spans.lock().len(),
-            1,
-            "streaming CLIENT span must NOT be exported when response headers arrive"
+            0,
+            "public series() span must NOT be exported when response headers arrive"
         );
         let md2 = last_md.lock().clone();
         assert!(
             !md2.contains_key("grpc-timeout"),
-            "unbounded store-gateway call must NOT invent a fresh 120s grpc-timeout"
+            "unbounded store-gateway call must NOT invent grpc-timeout"
         );
         let wire_tp2 = mimir_common::tracing::parse_traceparent(md2.get("traceparent").unwrap()).unwrap();
         let mut stream = resp.into_inner();
         assert!(stream.message().await.unwrap().is_some(), "first batch arrives");
-        assert_eq!(spans.lock().len(), 1, "span still open after first batch");
+        assert_eq!(spans.lock().len(), 0, "span still open after first batch");
         let trailer_err = stream.message().await.unwrap_err();
         assert_eq!(trailer_err.code(), tonic::Code::Internal);
-        guard.finish_err(&trailer_err);
-
-        let recorded = spans.lock().clone();
-        assert_eq!(recorded.len(), 2, "streaming span must export once stream finishes");
-        let s2 = &recorded[1];
-        assert_eq!(s2.span_id, wire_tp2.span_id);
-        assert_eq!(s2.parent_span_id, Some(parent.span_id));
-        assert_eq!(s2.name, "gatewaypb.StoreGateway/Series");
-        assert!(s2.status_error);
-        assert!(s2.attributes.iter().any(|a| {
+        let s_series = spans.lock().clone();
+        assert_eq!(s_series.len(), 1, "public series() must auto-export INTERNAL span on trailer");
+        assert_eq!(s_series[0].span_id, wire_tp2.span_id);
+        assert_eq!(s_series[0].parent_span_id, Some(parent.span_id));
+        assert_eq!(s_series[0].name, "gatewaypb.StoreGateway/Series");
+        assert!(s_series[0].status_error);
+        assert!(s_series[0].attributes.iter().any(|a| {
             a.key == "rpc.response.status_code" && a.value == SpanAttrValue::String("INTERNAL".to_string())
+        }));
+
+        // 2b. Public client.search_label_names(...)
+        let resp_names = mimir_common::tracing::with_trace_context(parent.clone(), async {
+            client
+                .search_label_names(SearchLabelNamesRequest::default(), &ctx_unbounded)
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(spans.lock().len(), 1, "search_label_names() span must stay open at headers");
+        let mut names_stream = resp_names.into_inner();
+        assert!(names_stream.message().await.unwrap().is_some());
+        assert_eq!(spans.lock().len(), 1);
+        assert_eq!(names_stream.message().await.unwrap_err().code(), tonic::Code::Internal);
+        assert_eq!(spans.lock().len(), 2);
+        assert_eq!(spans.lock()[1].name, "gatewaypb.StoreGateway/SearchLabelNames");
+        assert!(spans.lock()[1].attributes.iter().any(|a| {
+            a.key == "rpc.response.status_code" && a.value == SpanAttrValue::String("INTERNAL".to_string())
+        }));
+
+        // 2c. Public client.search_label_values(...)
+        let resp_vals = mimir_common::tracing::with_trace_context(parent.clone(), async {
+            client
+                .search_label_values(SearchLabelValuesRequest::default(), &ctx_unbounded)
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(spans.lock().len(), 2, "search_label_values() span must stay open at headers");
+        let mut vals_stream = resp_vals.into_inner();
+        assert!(vals_stream.message().await.unwrap().is_some());
+        assert_eq!(spans.lock().len(), 2);
+        assert_eq!(vals_stream.message().await.unwrap_err().code(), tonic::Code::Internal);
+        assert_eq!(spans.lock().len(), 3);
+        assert_eq!(spans.lock()[2].name, "gatewaypb.StoreGateway/SearchLabelValues");
+        assert!(spans.lock()[2].attributes.iter().any(|a| {
+            a.key == "rpc.response.status_code" && a.value == SpanAttrValue::String("INTERNAL".to_string())
+        }));
+
+        // 2d. Early drop of public series() stream exports CANCELLED span automatically.
+        let resp_drop = mimir_common::tracing::with_trace_context(parent.clone(), async {
+            client
+                .series(SeriesRequest::default(), &ctx_unbounded)
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(spans.lock().len(), 3);
+        drop(resp_drop);
+        assert_eq!(spans.lock().len(), 4);
+        assert!(spans.lock()[3].attributes.iter().any(|a| {
+            a.key == "rpc.response.status_code" && a.value == SpanAttrValue::String("CANCELLED".to_string())
         }));
 
         srv.abort();
@@ -1690,11 +2025,14 @@ mod outgoing_metadata_tests {
 
         type CapturedHealthReq = Arc<parking_lot::Mutex<Option<(String, HashMap<String, String>)>>>;
 
+        type HealthBarrier = Arc<parking_lot::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>;
+
         #[derive(Clone)]
         struct CaptureHealthSvc {
             serving: Arc<AtomicBool>,
             calls: Arc<AtomicUsize>,
             last_req: CapturedHealthReq,
+            barrier: HealthBarrier,
         }
 
         impl Service<http::Request<tonic::body::BoxBody>> for CaptureHealthSvc {
@@ -1710,23 +2048,46 @@ mod outgoing_metadata_tests {
                 let serving = Arc::clone(&self.serving);
                 let calls = Arc::clone(&self.calls);
                 let last_req = Arc::clone(&self.last_req);
+                let barrier = Arc::clone(&self.barrier);
                 Box::pin(async move {
+                    assert_eq!(
+                        req.uri().path(),
+                        "/grpc.health.v1.Health/Check",
+                        "health check must target exact /grpc.health.v1.Health/Check path"
+                    );
                     let mut md = HashMap::new();
                     for (k, v) in req.headers() {
                         if let Ok(s) = v.to_str() {
                             md.insert(k.as_str().to_string(), s.to_string());
                         }
                     }
-                    let body = req.into_body().collect().await.unwrap().to_bytes();
-                    let decoded_svc = if body.len() >= 5 {
-                        prost::Message::decode(&body[5..])
-                            .map(|r: GrpcHealthCheckRequest| r.service)
-                            .unwrap_or_default()
-                    } else {
-                        String::new()
+                    let algo = match md.get("grpc-encoding").map(String::as_str) {
+                        Some("gzip") => mimir_common::grpc_compression::BoundedDecompressAlgo::Gzip,
+                        _ => mimir_common::grpc_compression::BoundedDecompressAlgo::Identity,
                     };
-                    *last_req.lock() = Some((decoded_svc, md));
+                    let body = mimir_common::grpc_compression::BoundedGrpcDecompressBody::new(
+                        req.into_body(),
+                        algo,
+                        usize::MAX,
+                    )
+                    .collect()
+                    .await
+                    .expect("valid gRPC health frame")
+                    .to_bytes();
+                    assert!(body.len() >= 5, "missing gRPC frame header: {} bytes", body.len());
+                    assert_eq!(body[0], 0, "decompressed frame must have flag 0");
+                    let frame_len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+                    assert_eq!(body.len(), 5 + frame_len, "gRPC frame length mismatch");
+                    let decoded: GrpcHealthCheckRequest =
+                        prost::Message::decode(&body[5..])
+                            .expect("valid HealthCheckRequest protobuf");
+                    *last_req.lock() = Some((decoded.service, md));
                     calls.fetch_add(1, Ordering::AcqRel);
+                    let maybe_bar = barrier.lock().clone();
+                    if let Some((started, release)) = maybe_bar {
+                        started.notify_one();
+                        release.notified().await;
+                    }
                     let status_val = if serving.load(Ordering::Acquire) { 1 } else { 2 };
                     let resp_msg = GrpcHealthCheckResponse { status: status_val };
                     let mut payload = Vec::new();
@@ -1750,15 +2111,19 @@ mod outgoing_metadata_tests {
             const NAME: &'static str = "grpc.health.v1.Health";
         }
 
+        use mimir_common::tracing::SpanAttrValue;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let serving = Arc::new(AtomicBool::new(true));
         let calls = Arc::new(AtomicUsize::new(0));
         let last_req = Arc::new(parking_lot::Mutex::new(None));
+        let barrier: HealthBarrier = Arc::new(parking_lot::Mutex::new(None));
         let svc = CaptureHealthSvc {
             serving: Arc::clone(&serving),
             calls: Arc::clone(&calls),
             last_req: Arc::clone(&last_req),
+            barrier: Arc::clone(&barrier),
         };
         let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
         let srv = tokio::spawn(async move {
@@ -1781,20 +2146,11 @@ mod outgoing_metadata_tests {
 
         let grpc_cfg = mimir_proto::grpcclient::Config {
             cluster_validation_label: "prod".to_string(),
+            grpc_compression: "gzip".to_string(),
             ..Default::default()
         };
         let factory = new_store_gateway_client_factory(grpc_cfg, None, None);
         let addr_str = addr.to_string();
-        let addr_disc = addr_str.clone();
-        // Background timer starts automatically at 60ms interval with 180ms grace period!
-        let pool = StoreGatewayClientPool::new_with_health_config(
-            Arc::new(move || Ok(vec![addr_disc.clone()])),
-            factory.clone(),
-            None,
-            Duration::from_millis(60),
-            Duration::from_secs(2),
-            Duration::from_millis(180),
-        );
 
         let mut concrete = factory
             .build_concrete_for_test(&InstanceDesc {
@@ -1804,68 +2160,182 @@ mod outgoing_metadata_tests {
             })
             .unwrap();
         concrete.inner.tracing_override = Some(Arc::clone(&rt));
-        // Zero timeout must expire locally immediately instead of skipping deadline.
-        assert!(concrete.health_check(Duration::ZERO).await.is_err());
 
+        // 1. Zero budget expires locally with ZERO peer calls and exports DEADLINE_EXCEEDED (F18).
+        assert!(concrete.health_check(Duration::ZERO).await.is_err());
+        assert_eq!(calls.load(Ordering::Acquire), 0, "zero-budget health check must not hit peer");
+        assert_eq!(spans.lock().len(), 1);
+        assert!(spans.lock()[0].attributes.iter().any(|a| {
+            a.key == "rpc.response.status_code"
+                && a.value == SpanAttrValue::String("DEADLINE_EXCEEDED".to_string())
+        }));
+
+        // 2. Positive budget bounds a stalled peer and exports DEADLINE_EXCEEDED (F18).
+        let stall_started = Arc::new(tokio::sync::Notify::new());
+        let stall_release = Arc::new(tokio::sync::Notify::new());
+        *barrier.lock() = Some((Arc::clone(&stall_started), Arc::clone(&stall_release)));
+        let err_to = concrete
+            .health_check(Duration::from_millis(80))
+            .await
+            .expect_err("stalled health check must expire at positive budget");
+        assert!(err_to.contains("deadline exceeded"), "{err_to}");
+        let s_to = spans.lock().last().unwrap().clone();
+        assert!(s_to.attributes.iter().any(|a| {
+            a.key == "rpc.response.status_code"
+                && a.value == SpanAttrValue::String("DEADLINE_EXCEEDED".to_string())
+        }));
+        stall_release.notify_one();
+
+        // 3. Aborted/canceled health probe future exports CANCELLED span (F12).
+        let cancel_started = Arc::new(tokio::sync::Notify::new());
+        let cancel_release = Arc::new(tokio::sync::Notify::new());
+        *barrier.lock() = Some((Arc::clone(&cancel_started), Arc::clone(&cancel_release)));
+        let spans_before_abort = spans.lock().len();
+        let hc_client = concrete.clone();
+        let hc_task = tokio::spawn(async move {
+            let _ = hc_client.health_check(Duration::from_secs(10)).await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), cancel_started.notified())
+            .await
+            .expect("health check must reach peer before abort");
+        hc_task.abort();
+        let _ = hc_task.await;
+        assert_eq!(spans.lock().len(), spans_before_abort + 1);
+        let s_cancel = spans.lock().last().unwrap().clone();
+        assert!(s_cancel.attributes.iter().any(|a| {
+            a.key == "rpc.response.status_code"
+                && a.value == SpanAttrValue::String("CANCELLED".to_string())
+        }));
+        cancel_release.notify_one();
+        *barrier.lock() = None;
+
+        // 4. Successful probe runs over configured gzip transport, updates byte & duration metrics,
+        // and matches exported span ID to wire traceparent (F13/F14/F18).
+        let bytes_before = concrete.transferred_bytes.get();
+        let hist_before = concrete
+            .request_duration
+            .with_label_values(&["/grpc.health.v1.Health/Check", "2xx"])
+            .get_sample_count();
+        concrete.health_check(Duration::from_secs(2)).await.unwrap();
+        let (service_name, md) = last_req.lock().clone().expect("captured Health/Check");
+        assert_eq!(service_name, "");
+        assert_eq!(md.get("x-scope-orgid").map(String::as_str), Some("0"));
+        assert_eq!(md.get("x-cluster").map(String::as_str), Some("prod"));
+        assert_eq!(md.get("grpc-encoding").map(String::as_str), Some("gzip"));
+        let wire_to = parse_grpc_timeout(md.get("grpc-timeout").expect("grpc-timeout"));
+        assert!(wire_to <= Duration::from_secs(2) && wire_to >= Duration::from_millis(500));
+        let wire_tp = mimir_common::tracing::parse_traceparent(md.get("traceparent").unwrap()).unwrap();
+        let ok_span = spans.lock().last().unwrap().clone();
+        assert_eq!(ok_span.name, "grpc.health.v1.Health/Check");
+        assert_eq!(ok_span.span_id, wire_tp.span_id);
+        assert!(!ok_span.status_error);
+        assert!(
+            concrete.transferred_bytes.get() > bytes_before,
+            "health check must contribute to transferred_bytes metric"
+        );
+        assert_eq!(
+            concrete
+                .request_duration
+                .with_label_values(&["/grpc.health.v1.Health/Check", "2xx"])
+                .get_sample_count(),
+            hist_before + 1,
+            "health check must observe request_duration metric"
+        );
+
+        // 5. Pool grace-period transitions driven deterministically + background timer + stop
+        // while a HEALTHY client is STILL pooled (F37/F38)!
+        let addr_disc = addr_str.clone();
+        let pool = StoreGatewayClientPool::new_with_health_config(
+            Arc::new(move || Ok(vec![addr_disc.clone()])),
+            factory.clone(),
+            None,
+            Duration::from_millis(60),
+            Duration::from_secs(2),
+            Duration::from_secs(60),
+        );
         let generation = pool.next_generation.fetch_add(1, Ordering::AcqRel);
         pool.clients.lock().insert(
             addr_str.clone(),
             PooledStoreGatewayClient {
                 generation,
-                client: Arc::new(concrete),
+                client: Arc::new(concrete.clone()),
                 first_failed_health_check: None,
             },
         );
 
-        // Wait for automatic background timer tick (WITHOUT calling clean_once()!).
+        // Wait for automatic background timer tick with a bounded deadline.
+        let calls_before_timer = calls.load(Ordering::Acquire);
         let wait_deadline = Instant::now() + Duration::from_secs(3);
-        while calls.load(Ordering::Acquire) == 0 {
+        while calls.load(Ordering::Acquire) == calls_before_timer {
             assert!(Instant::now() < wait_deadline, "pool timer never probed Health/Check");
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        let (service_name, md) = last_req.lock().clone().expect("captured Health/Check");
-        assert_eq!(service_name, "");
-        assert_eq!(md.get("x-scope-orgid").map(String::as_str), Some("0"));
-        assert_eq!(md.get("x-cluster").map(String::as_str), Some("prod"));
-        assert!(md.contains_key("grpc-timeout"));
-        assert!(md.contains_key("traceparent"));
-        assert!(spans.lock().iter().any(|s| s.name == "grpc.health.v1.Health/Check"));
+        // Stop pool while the HEALTHY client is STILL present, await service termination,
+        // and verify zero further probes occur!
         assert_eq!(pool.len(), 1);
-
-        // Fail once, then recover BEFORE 180ms grace period -> must NOT evict and must reset timer!
-        serving.store(false, Ordering::Release);
-        let c0 = calls.load(Ordering::Acquire);
-        while calls.load(Ordering::Acquire) == c0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(pool.len(), 1, "first failure inside 180ms grace must not evict");
-        serving.store(true, Ordering::Release);
-        let c1 = calls.load(Ordering::Acquire);
-        while calls.load(Ordering::Acquire) <= c1 + 1 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(pool.len(), 1, "recovery must keep client pooled and clear grace clock");
-
-        // Sustained failure past 180ms grace -> automatic timer evicts client!
-        serving.store(false, Ordering::Release);
-        let evict_deadline = Instant::now() + Duration::from_secs(3);
-        while !pool.is_empty() {
-            assert!(Instant::now() < evict_deadline, "sustained failure past grace must evict");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-
-        // Stopping pool stops further probes.
         pool.stop();
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            pool.service().await_terminated_ctx(ServiceContext::background()),
+        )
+        .await
+        .expect("pool service must terminate cleanly")
+        .unwrap();
         let stopped_calls = calls.load(Ordering::Acquire);
         tokio::time::sleep(Duration::from_millis(180)).await;
-        assert_eq!(calls.load(Ordering::Acquire), stopped_calls, "stopped pool must not continue probing");
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            stopped_calls,
+            "stopped pool with healthy client must not continue probing"
+        );
+
+        // Deterministic grace clock test via clean_once():
+        // Failure sets first_failed_health_check = Some(_), recovery explicitly resets it to None,
+        // sustained failure past grace evicts!
+        let addr_disc2 = addr_str.clone();
+        let grace_pool = StoreGatewayClientPool::new_with_health_config(
+            Arc::new(move || Ok(vec![addr_disc2.clone()])),
+            factory.clone(),
+            None,
+            Duration::from_secs(60),
+            Duration::from_secs(2),
+            Duration::from_millis(120),
+        );
+        let g2 = grace_pool.next_generation.fetch_add(1, Ordering::AcqRel);
+        grace_pool.clients.lock().insert(
+            addr_str.clone(),
+            PooledStoreGatewayClient {
+                generation: g2,
+                client: Arc::new(concrete),
+                first_failed_health_check: None,
+            },
+        );
+        serving.store(false, Ordering::Release);
+        grace_pool.clean_once().await;
+        assert_eq!(grace_pool.len(), 1, "first failure inside grace must not evict");
+        assert!(
+            grace_pool.clients.lock().get(&addr_str).unwrap().first_failed_health_check.is_some(),
+            "first failure must record first_failed_health_check timestamp"
+        );
+        serving.store(true, Ordering::Release);
+        grace_pool.clean_once().await;
+        assert_eq!(grace_pool.len(), 1);
+        assert!(
+            grace_pool.clients.lock().get(&addr_str).unwrap().first_failed_health_check.is_none(),
+            "recovery must explicitly clear first_failed_health_check"
+        );
+        serving.store(false, Ordering::Release);
+        grace_pool.clean_once().await;
+        assert_eq!(grace_pool.len(), 1);
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        grace_pool.clean_once().await;
+        assert_eq!(grace_pool.len(), 0, "sustained failure past grace must evict");
+        grace_pool.stop();
         srv.abort();
     }
 
     #[tokio::test]
     async fn store_gateway_stale_probe_cannot_evict_replacement_client() {
-        use std::sync::atomic::Ordering;
 
         struct BarrierSg {
             addr: String,
@@ -1928,11 +2398,14 @@ mod outgoing_metadata_tests {
             }
         }
 
+        // F19: Test real eviction via discovery + real reacquisition via get_client_for_instance
+        // (no manual generation fabrication!).
         let addr = "127.0.0.1:29099".to_string();
-        let addr_disc = addr.clone();
+        let active_addrs = Arc::new(parking_lot::Mutex::new(vec![addr.clone()]));
+        let disc_addrs = Arc::clone(&active_addrs);
         let factory = new_store_gateway_client_factory(Default::default(), None, None);
         let pool = Arc::new(StoreGatewayClientPool::new_with_health_config(
-            Arc::new(move || Ok(vec![addr_disc.clone()])),
+            Arc::new(move || Ok(disc_addrs.lock().clone())),
             factory,
             None,
             Duration::from_secs(60),
@@ -1941,49 +2414,51 @@ mod outgoing_metadata_tests {
         ));
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let old_gen = pool.next_generation.fetch_add(1, Ordering::AcqRel);
-        pool.clients.lock().insert(
-            addr.clone(),
-            PooledStoreGatewayClient {
-                generation: old_gen,
-                client: Arc::new(BarrierSg {
-                    addr: addr.clone(),
-                    started: Arc::clone(&started),
-                    release: Arc::clone(&release),
-                    fail: true,
-                }),
-                first_failed_health_check: None,
-            },
-        );
+        let inst = InstanceDesc {
+            addr: addr.clone(),
+            zone: "zone-a".to_string(),
+            ..Default::default()
+        };
+        let _ = pool.get_client_for_instance(&inst).unwrap();
+        let old_gen = {
+            let mut guard = pool.clients.lock();
+            let entry = guard.get_mut(&addr).unwrap();
+            entry.client = Arc::new(BarrierSg {
+                addr: addr.clone(),
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+                fail: true,
+            });
+            entry.generation
+        };
 
         let pool_c = Arc::clone(&pool);
         let clean_task = tokio::spawn(async move {
             pool_c.clean_once().await;
         });
-        started.notified().await;
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("stale probe must reach barrier");
 
-        // While old probe is in-flight, replace the client at the same address!
-        let new_gen = pool.next_generation.fetch_add(1, Ordering::AcqRel);
-        pool.clients.lock().insert(
-            addr.clone(),
-            PooledStoreGatewayClient {
-                generation: new_gen,
-                client: Arc::new(BarrierSg {
-                    addr: addr.clone(),
-                    started: Arc::new(tokio::sync::Notify::new()),
-                    release: Arc::new(tokio::sync::Notify::new()),
-                    fail: false,
-                }),
-                first_failed_health_check: None,
-            },
-        );
+        // Evict old entry via real discovery removal, then reacquire through get_client_for_instance!
+        active_addrs.lock().clear();
+        pool.clean_once().await;
+        assert_eq!(pool.len(), 0);
+        active_addrs.lock().push(addr.clone());
+        let _reacquired = pool.get_client_for_instance(&inst).unwrap();
+        let new_gen = pool.clients.lock().get(&addr).unwrap().generation;
+        assert_ne!(new_gen, old_gen, "reacquisition must allocate a distinct generation");
 
-        // Release old probe's failure -> replacement must remain pooled with untouched grace state!
+        // Release old probe's failure -> reacquired client must survive with untouched grace state!
         release.notify_one();
-        clean_task.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), clean_task)
+            .await
+            .expect("cleanup must finish")
+            .unwrap();
         let guard = pool.clients.lock();
-        let entry = guard.get(&addr).expect("replacement client must not be evicted by stale probe");
+        let entry = guard.get(&addr).expect("reacquired client must not be evicted by stale probe");
         assert_eq!(entry.generation, new_gen);
         assert!(entry.first_failed_health_check.is_none());
+        pool.stop();
     }
 }

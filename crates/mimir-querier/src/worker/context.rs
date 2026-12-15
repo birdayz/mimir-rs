@@ -148,13 +148,14 @@ impl WorkerContext {
     }
 
     pub fn with_deadline(&self, deadline: Instant) -> Self {
-        let mut next = self.clone();
-        let mut values = (*self.values).clone();
+        let mut next = self.child();
+        let mut values = (*next.values).clone();
         values.deadline = Some(match values.deadline {
             Some(existing) if existing < deadline => existing,
             _ => deadline,
         });
         next.values = Arc::new(values);
+        next.check_deadline();
         next
     }
 
@@ -189,26 +190,42 @@ impl WorkerContext {
             .is_some_and(|dl| Instant::now() >= dl)
     }
 
+    fn check_deadline(&self) {
+        if self.state.canceled.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(parent_cause) = self
+            .parents
+            .iter()
+            .find(|p| p.canceled.load(Ordering::Acquire))
+            .map(|p| {
+                p.cause
+                    .lock()
+                    .clone()
+                    .unwrap_or_else(|| "context canceled".to_string())
+            })
+        {
+            self.state.cancel(parent_cause);
+            return;
+        }
+        if self.deadline_expired() {
+            self.state.cancel("context deadline exceeded".to_string());
+        }
+    }
+
     pub fn cancel(&self, cause: impl Into<String>) {
         self.state.cancel(cause.into());
     }
     pub fn is_canceled(&self) -> bool {
+        self.check_deadline();
         self.state.canceled.load(Ordering::Acquire)
-            || self
-                .parents
-                .iter()
-                .any(|p| p.canceled.load(Ordering::Acquire))
-            || self.deadline_expired()
     }
     pub fn cause(&self) -> Option<String> {
-        if let Some(cause) = self.state.cause.lock().clone() {
-            return Some(cause);
-        }
-        if let Some(cause) = self.parents.iter().find_map(|p| p.cause.lock().clone()) {
-            return Some(cause);
-        }
-        self.deadline_expired()
-            .then(|| "context deadline exceeded".to_string())
+        self.check_deadline();
+        self.state.cause.lock().clone()
+    }
+    pub fn is_deadline_exceeded(&self) -> bool {
+        self.cause().as_deref() == Some("context deadline exceeded")
     }
     pub fn err(&self) -> Option<String> {
         self.is_canceled().then(|| {
@@ -216,22 +233,34 @@ impl WorkerContext {
                 .unwrap_or_else(|| "context canceled".to_string())
         })
     }
+    fn is_canceled_raw(&self) -> bool {
+        self.state.canceled.load(Ordering::Acquire)
+            || self
+                .parents
+                .iter()
+                .any(|p| p.canceled.load(Ordering::Acquire))
+            || self.deadline_expired()
+    }
+
     pub fn wait_canceled_blocking(&self) {
         if self.is_canceled() {
             return;
         }
-        let mut guard = self.state.lock.lock();
-        while !self.is_canceled() {
-            if let Some(dl) = self.values.deadline {
-                let remaining = dl.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
+        {
+            let mut guard = self.state.lock.lock();
+            while !self.is_canceled_raw() {
+                if let Some(dl) = self.values.deadline {
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    self.state.condvar.wait_for(&mut guard, remaining);
+                } else {
+                    self.state.condvar.wait(&mut guard);
                 }
-                self.state.condvar.wait_for(&mut guard, remaining);
-            } else {
-                self.state.condvar.wait(&mut guard);
             }
         }
+        self.check_deadline();
     }
     pub async fn canceled(&self) {
         loop {
@@ -245,6 +274,7 @@ impl WorkerContext {
                 tokio::select! {
                     _ = notified => {}
                     _ = tokio::time::sleep_until(tokio::time::Instant::from_std(dl)) => {
+                        self.check_deadline();
                         return;
                     }
                 }
@@ -262,13 +292,15 @@ impl WorkerContext {
             Some(dl) if dl < wait_until => dl,
             _ => wait_until,
         };
-        let mut guard = self.state.lock.lock();
-        while !self.is_canceled() {
-            let remaining = effective.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
+        {
+            let mut guard = self.state.lock.lock();
+            while !self.is_canceled_raw() {
+                let remaining = effective.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                self.state.condvar.wait_for(&mut guard, remaining);
             }
-            self.state.condvar.wait_for(&mut guard, remaining);
         }
         self.is_canceled()
     }
@@ -388,21 +420,63 @@ mod tests {
         assert_eq!(child.err().as_deref(), Some("context deadline exceeded"));
         assert!(ctx.canceled_within(Duration::ZERO));
 
-        // Detached context remains uncanceled and deadline-free even after parent expires & cancels.
+        // First terminal cause is latched: canceling after expiry must NOT overwrite deadline cause.
         ctx.cancel("done");
+        assert_eq!(
+            ctx.err().as_deref(),
+            Some("context deadline exceeded"),
+            "later cancel must not overwrite observed deadline cause"
+        );
+        assert_eq!(
+            child.err().as_deref(),
+            Some("context deadline exceeded"),
+            "child must retain latched deadline cause"
+        );
         assert!(!detached.is_canceled());
         assert!(detached.err().is_none());
         assert!(detached.deadline().is_none());
 
-        // Blocking wait also observes deadline expiry.
-        let blocking_ctx = WorkerContext::background().with_timeout(Duration::from_millis(20));
-        let t = std::thread::spawn(move || {
-            blocking_ctx.wait_canceled_blocking();
-            blocking_ctx.err()
-        });
+        // Independent child cancellation state: canceling deadline child must NOT cancel live parent;
+        // canceling parent BEFORE deadline latches parent cause even after deadline passes.
+        let live_parent = WorkerContext::background();
+        let dl_child = live_parent.with_timeout(Duration::from_secs(60));
+        dl_child.cancel("child-only");
+        assert!(dl_child.is_canceled());
+        assert!(!live_parent.is_canceled(), "with_deadline must create independent child state");
+
+        let parent2 = WorkerContext::background();
+        let child2 = parent2.with_timeout(Duration::from_millis(25));
+        parent2.cancel("query cancelled");
+        tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(
-            t.join().unwrap().as_deref(),
-            Some("context deadline exceeded")
+            child2.err().as_deref(),
+            Some("query cancelled"),
+            "parent cancel before expiry must stay latched after deadline passes"
         );
+
+        // Blocking wait observes deadline expiry with synchronized startup and bounded wait.
+        let blocking_ctx = WorkerContext::background().with_timeout(Duration::from_millis(40));
+        let blocking_for_thread = blocking_ctx.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            blocking_for_thread.wait_canceled_blocking();
+            let _ = done_tx.send(blocking_for_thread.err());
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter thread must start");
+        match done_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(err) => {
+                t.join().unwrap();
+                assert_eq!(err.as_deref(), Some("context deadline exceeded"));
+            }
+            Err(_) => {
+                blocking_ctx.cancel("test watchdog");
+                let _ = t.join();
+                panic!("wait_canceled_blocking hung past deadline");
+            }
+        }
     }
 }

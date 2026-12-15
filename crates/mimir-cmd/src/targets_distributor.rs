@@ -842,7 +842,7 @@ impl IngesterPushClient for GrpcIngesterPushClient {
 struct PooledPushClient {
     generation: u64,
     client: Arc<dyn IngesterPushClient>,
-    channel: tonic::transport::Channel,
+    channel: crate::grpc::CustomCompressionChannel,
     first_failed_health_check: Option<std::time::Instant>,
 }
 
@@ -904,7 +904,7 @@ impl GrpcIngesterPushPool {
         if !cfg.health_check_enabled {
             return;
         }
-        let snapshot: Vec<(String, u64, tonic::transport::Channel)> = self
+        let snapshot: Vec<(String, u64, crate::grpc::CustomCompressionChannel)> = self
             .clients
             .lock()
             .iter()
@@ -1023,12 +1023,12 @@ impl IngesterPushPool for GrpcIngesterPushPool {
                 ))) as BoxDynError
             })?;
             let channel = crate::grpc::CustomCompressionChannel::new(
-                raw_channel.clone(),
+                raw_channel,
                 &client_config.grpc_compression,
                 client_config.max_recv_msg_size,
                 client_config.max_send_msg_size,
             );
-            let client = IngesterClient::new(channel)
+            let client = IngesterClient::new(channel.clone())
                 .max_decoding_message_size(usize::MAX)
                 .max_encoding_message_size(usize::MAX);
             let client: Arc<dyn IngesterPushClient> = Arc::new(GrpcIngesterPushClient {
@@ -1050,7 +1050,7 @@ impl IngesterPushPool for GrpcIngesterPushPool {
                 PooledPushClient {
                     generation,
                     client: Arc::clone(&client),
-                    channel: raw_channel,
+                    channel,
                     first_failed_health_check: None,
                 },
             );
@@ -1320,68 +1320,90 @@ pub(crate) fn init(
                 let discovery_ring = Arc::clone(&ingester_ring);
                 let pool_logger = Arc::clone(&pool_logger);
                 Box::pin(async move {
-                    // Run ingester client-pool cleanup on its own cancellable background task
-                    // (matching Go dskit/ring/client/pool.go timer service) so slow probes never
-                    // block ingestion-rate ticks, gauge updates, or distributor shutdown.
-                    let cleanup_ctx = ctx.clone();
+                    // Give push_pool and query_pool independent cancellable timer tasks
+                    // (matching Go dskit/ring/client/pool.go) so a stalled push sweep never
+                    // delays query probes/eviction or vice versa, and neither blocks shutdown.
                     let cleanup_period = pool_cfg.check_interval.max(Duration::from_millis(50));
-                    let cleanup_task = tokio::spawn(async move {
+                    let make_disc = |ring_ref: Arc<mimir_ring::ring::Ring>| {
+                        move || -> Result<Vec<String>, String> {
+                            match ring_ref.get_all_healthy(
+                                mimir_ring::ring::replication_strategy::REPORTING,
+                            ) {
+                                Ok(set) => Ok(set.instances.into_iter().map(|i| i.addr).collect()),
+                                Err(mimir_ring::ring::RingError::EmptyRing) => Ok(Vec::new()),
+                                Err(err) => Err(err.to_string()),
+                            }
+                        }
+                    };
+                    let push_ctx = ctx.clone();
+                    let push_cfg = pool_cfg.clone();
+                    let push_disc = make_disc(Arc::clone(&discovery_ring));
+                    let push_logger = Arc::clone(&pool_logger);
+                    let push_cleanup_task = tokio::spawn(async move {
                         let mut pool_ticker = tokio::time::interval(cleanup_period);
                         pool_ticker.tick().await;
                         loop {
                             tokio::select! {
                                 biased;
-                                _ = cleanup_ctx.canceled() => break,
+                                _ = push_ctx.canceled() => break,
                                 _ = pool_ticker.tick() => {
-                                    let ring_ref = Arc::clone(&discovery_ring);
-                                    let disc = move || -> Result<Vec<String>, String> {
-                                        match ring_ref.get_all_healthy(
-                                            mimir_ring::ring::replication_strategy::REPORTING,
-                                        ) {
-                                            Ok(set) => Ok(set
-                                                .instances
-                                                .into_iter()
-                                                .map(|i| i.addr)
-                                                .collect()),
-                                            Err(mimir_ring::ring::RingError::EmptyRing) => {
-                                                Ok(Vec::new())
-                                            }
-                                            Err(err) => Err(err.to_string()),
-                                        }
-                                    };
-                                    let sweep = async {
-                                        push_pool
-                                            .run_cleanup_iteration(&disc, &pool_cfg, pool_logger.as_ref())
-                                            .await;
-                                        query_pool
-                                            .run_cleanup_once(&disc, &pool_cfg, pool_logger.as_ref())
-                                            .await;
-                                    };
+                                    let sweep = push_pool.run_cleanup_iteration(
+                                        &push_disc,
+                                        &push_cfg,
+                                        push_logger.as_ref(),
+                                    );
                                     tokio::select! {
                                         biased;
-                                        _ = cleanup_ctx.canceled() => break,
+                                        _ = push_ctx.canceled() => break,
                                         _ = sweep => {}
                                     }
                                 }
                             }
                         }
                     });
-                    struct AbortCleanup(Option<tokio::task::JoinHandle<()>>);
-                    impl Drop for AbortCleanup {
+                    let query_ctx = ctx.clone();
+                    let query_cfg = pool_cfg.clone();
+                    let query_disc = make_disc(Arc::clone(&discovery_ring));
+                    let query_logger = Arc::clone(&pool_logger);
+                    let query_cleanup_task = tokio::spawn(async move {
+                        let mut pool_ticker = tokio::time::interval(cleanup_period);
+                        pool_ticker.tick().await;
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = query_ctx.canceled() => break,
+                                _ = pool_ticker.tick() => {
+                                    let sweep = query_pool.run_cleanup_once(
+                                        &query_disc,
+                                        &query_cfg,
+                                        query_logger.as_ref(),
+                                    );
+                                    tokio::select! {
+                                        biased;
+                                        _ = query_ctx.canceled() => break,
+                                        _ = sweep => {}
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    struct AbortCleanups(Vec<tokio::task::JoinHandle<()>>);
+                    impl Drop for AbortCleanups {
                         fn drop(&mut self) {
-                            if let Some(h) = self.0.take() {
+                            for h in self.0.drain(..) {
                                 h.abort();
                             }
                         }
                     }
-                    let mut cleanup_guard = AbortCleanup(Some(cleanup_task));
+                    let mut cleanup_guard =
+                        AbortCleanups(vec![push_cleanup_task, query_cleanup_task]);
                     let mut ticker = tokio::time::interval(INSTANCE_INGESTION_RATE_TICK_INTERVAL);
                     ticker.tick().await;
                     loop {
                         tokio::select! {
                             biased;
                             _ = ctx.canceled() => {
-                                if let Some(h) = cleanup_guard.0.take() {
+                                for h in cleanup_guard.0.drain(..) {
                                     h.abort();
                                     let _ = h.await;
                                 }
@@ -3343,13 +3365,39 @@ distributor:
             StatusCode::BAD_REQUEST,
             "malformed Content-Type must take HTTP 400 precedence over federated tenant 500"
         );
+        assert!(
+            bad_ct_resp.headers().get("retry-after").is_none(),
+            "400 malformed Content-Type response must not leak Retry-After"
+        );
+        for name in [
+            mimir_distributor::push::RW20_WRITTEN_SAMPLES_HEADER,
+            mimir_distributor::push::RW20_WRITTEN_HISTOGRAMS_HEADER,
+            mimir_distributor::push::RW20_WRITTEN_EXEMPLARS_HEADER,
+        ] {
+            assert!(
+                bad_ct_resp.headers().get(name).is_none(),
+                "RW1/malformed Content-Type response must not emit RW2 header {name}"
+            );
+        }
         let bad_ct_body = axum::body::to_bytes(bad_ct_resp.into_body(), usize::MAX)
             .await
             .unwrap();
         let bad_ct_text = String::from_utf8_lossy(&bad_ct_body);
-        assert!(
-            bad_ct_text.contains("multiple org IDs present"),
-            "malformed Content-Type response must append later tenant error, got: {bad_ct_text:?}"
+        let lines: Vec<&str> = bad_ct_text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "expected two ordered error lines (Content-Type diagnostic then tenant error), got: {bad_ct_text:?}"
+        );
+        assert_eq!(
+            lines[0],
+            "got application/x-protobuf;proto=\"unterminated content type; expected prometheus.WriteRequest or io.prometheus.write.v2.Request",
+            "first line must be the exact Content-Type parser diagnostic"
+        );
+        assert_eq!(
+            lines[1],
+            "multiple org IDs present",
+            "second line must be the tenant error"
         );
 
         for path in [
@@ -3835,6 +3883,13 @@ mod reactive_limiter_tests {
         let wire_tp = mimir_common::tracing::parse_traceparent(md_ok.get("traceparent").unwrap()).unwrap();
         assert_eq!(wire_tp.trace_id, parent.trace_id);
         assert_ne!(wire_tp.span_id, parent.span_id);
+        let wire_utid = mimir_common::tracing::parse_uber_trace_id(
+            md_ok.get("uber-trace-id").expect("Jaeger uber-trace-id must be forwarded"),
+        )
+        .unwrap();
+        assert_eq!(wire_utid.trace_id, parent.trace_id);
+        assert_eq!(wire_utid.span_id, wire_tp.span_id);
+        assert!(wire_utid.sampled);
         let s_ok = spans.lock()[0].clone();
         assert_eq!(s_ok.span_id, wire_tp.span_id);
         assert_eq!(s_ok.parent_span_id, Some(parent.span_id));
@@ -3883,8 +3938,9 @@ mod reactive_limiter_tests {
         cfg.grpc_client_config.tls_enabled = true;
         cfg.grpc_client_config.tls_insecure_skip_verify = true;
         let pool = GrpcIngesterPushPool::new(cfg, String::new());
+        // Use an ingester ID with NO TLS keywords so the cause check cannot match the wrapper (F5).
         let inst = mimir_proto::ringpb::InstanceDesc {
-            id: "ing-tls-0".to_string(),
+            id: "ing-peer-0".to_string(),
             addr: addr.to_string(),
             ..Default::default()
         };
@@ -3893,14 +3949,23 @@ mod reactive_limiter_tests {
             Err(e) => e,
         };
         let msg = err.to_string();
-        assert!(
-            msg.starts_with("failed pushing to ingester ing-tls-0: "),
-            "TLS failure must include ingester id wrapper, got: {msg}"
+        let cause = msg
+            .strip_prefix("failed pushing to ingester ing-peer-0: ")
+            .unwrap_or_else(|| panic!("TLS failure must include ingester id wrapper, got: {msg}"));
+        let cause_lower = cause.to_ascii_lowercase();
+        assert_ne!(
+            cause_lower.trim(),
+            "transport error",
+            "TLS failure must include nested error chain, not bare transport error: {msg}"
         );
-        let lower = msg.to_ascii_lowercase();
         assert!(
-            lower.contains("tls") || lower.contains("invalid") || lower.contains("corrupt") || lower.contains("handshake") || lower.contains("eof"),
-            "TLS failure must include specific underlying TLS handshake cause, got: {msg}"
+            cause_lower.contains("tls")
+                || cause_lower.contains("invalid")
+                || cause_lower.contains("corrupt")
+                || cause_lower.contains("handshake")
+                || cause_lower.contains("unexpected eof")
+                || cause_lower.contains("record"),
+            "nested cause after wrapper must describe the plaintext TLS handshake error, got: {cause:?}"
         );
         let _ = peer.await;
     }
@@ -3938,7 +4003,18 @@ mod reactive_limiter_tests {
                 let calls = Arc::clone(&self.calls);
                 let barrier = self.barrier.lock().take();
                 Box::pin(async move {
-                    let _ = req.into_body().collect().await;
+                    assert_eq!(
+                        req.uri().path(),
+                        "/grpc.health.v1.Health/Check",
+                        "push pool health check must target /grpc.health.v1.Health/Check"
+                    );
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    assert!(body.len() >= 5, "missing gRPC frame header");
+                    let frame_len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+                    assert_eq!(body.len(), 5 + frame_len, "gRPC frame length mismatch");
+                    let decoded: crate::grpc::HealthCheckRequest =
+                        prost::Message::decode(&body[5..]).expect("valid HealthCheckRequest");
+                    assert_eq!(decoded.service, "");
                     calls.fetch_add(1, Ordering::AcqRel);
                     if let Some((started, release)) = barrier {
                         started.notify_one();
@@ -4047,14 +4123,29 @@ mod reactive_limiter_tests {
             let disc = move || Ok(vec![addr_c.clone()]);
             pool_c.run_cleanup_iteration(&disc, &cfg_zero, &logger).await;
         });
-        started.notified().await;
-        let replacement_gen = pool.next_generation.fetch_add(1, Ordering::AcqRel);
-        pool.clients.lock().get_mut(&addr.to_string()).unwrap().generation = replacement_gen;
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("stale push probe must reach barrier");
+        let old_gen = pool.clients.lock().get(&addr.to_string()).unwrap().generation;
+        // Evict via real discovery removal and reacquire through normal pool API (F19).
+        let cfg_evict = crate::ingester_query_client::IngesterPoolHealthConfig {
+            health_check_enabled: false,
+            ..cfg.clone()
+        };
+        let disc_evict = || Ok(Vec::new());
+        pool.run_cleanup_iteration(&disc_evict, &cfg_evict, &logger).await;
+        assert_eq!(pool.len(), 0);
+        let _reacquired = pool.get_client_for_instance(&inst).await.unwrap();
+        let replacement_gen = pool.clients.lock().get(&addr.to_string()).unwrap().generation;
+        assert_ne!(replacement_gen, old_gen, "reacquisition must allocate fresh generation");
         release.notify_one();
-        task.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("stale push cleanup task must finish")
+            .unwrap();
         {
             let guard = pool.clients.lock();
-            let entry = guard.get(&addr.to_string()).expect("replacement must survive stale probe");
+            let entry = guard.get(&addr.to_string()).expect("reacquired push client must survive stale probe");
             assert_eq!(entry.generation, replacement_gen);
             assert!(entry.first_failed_health_check.is_none());
         }
@@ -4112,13 +4203,17 @@ mod reactive_limiter_tests {
         use http_body_util::BodyExt as _;
         use mimir_common::services::{Service as _, ServiceContext};
 
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        type Gate = Arc<parking_lot::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>;
+
         #[derive(Clone)]
-        struct StalledHealthSvc {
-            started: Arc<tokio::sync::Notify>,
-            calls: Arc<std::sync::atomic::AtomicUsize>,
+        struct GatedHealthSvc {
+            calls: Arc<AtomicUsize>,
+            gate: Gate,
         }
 
-        impl tower::Service<http::Request<tonic::body::BoxBody>> for StalledHealthSvc {
+        impl tower::Service<http::Request<tonic::body::BoxBody>> for GatedHealthSvc {
             type Response = http::Response<tonic::body::BoxBody>;
             type Error = std::convert::Infallible;
             type Future = std::pin::Pin<
@@ -4131,39 +4226,72 @@ mod reactive_limiter_tests {
                 std::task::Poll::Ready(Ok(()))
             }
             fn call(&mut self, req: http::Request<tonic::body::BoxBody>) -> Self::Future {
-                let started = Arc::clone(&self.started);
                 let calls = Arc::clone(&self.calls);
+                let gate = Arc::clone(&self.gate);
                 Box::pin(async move {
-                    let _ = req.into_body().collect().await;
-                    calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    started.notify_waiters();
-                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    assert_eq!(req.uri().path(), "/grpc.health.v1.Health/Check");
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    assert!(body.len() >= 5, "missing gRPC frame header");
+                    let frame_len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+                    assert_eq!(body.len(), 5 + frame_len, "gRPC frame length mismatch");
+                    let decoded: crate::grpc::HealthCheckRequest =
+                        prost::Message::decode(&body[5..]).expect("valid HealthCheckRequest");
+                    assert_eq!(decoded.service, "");
+                    calls.fetch_add(1, Ordering::AcqRel);
+                    let maybe_gate = gate.lock().clone();
+                    if let Some((started, release)) = maybe_gate {
+                        started.notify_waiters();
+                        release.notified().await;
+                    }
+                    let resp_msg = crate::grpc::HealthCheckResponse { status: 1 };
+                    let mut payload = Vec::new();
+                    prost::Message::encode(&resp_msg, &mut payload).unwrap();
+                    let mut framed = Vec::with_capacity(5 + payload.len());
+                    framed.push(0);
+                    framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                    framed.extend_from_slice(&payload);
                     Ok(http::Response::builder()
                         .status(200)
                         .header("content-type", "application/grpc")
                         .header("grpc-status", "0")
-                        .body(tonic::body::empty_body())
+                        .body(tonic::body::boxed(http_body_util::Full::new(bytes::Bytes::from(framed))))
                         .unwrap())
                 })
             }
         }
-        impl tonic::server::NamedService for StalledHealthSvc {
+        impl tonic::server::NamedService for GatedHealthSvc {
             const NAME: &'static str = "grpc.health.v1.Health";
         }
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let started = Arc::new(tokio::sync::Notify::new());
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let svc = StalledHealthSvc {
-            started: Arc::clone(&started),
-            calls: Arc::clone(&calls),
+        // Start TWO distinguishable health servers: one populated ONLY in push_pool,
+        // one populated ONLY in query_client_pool (F3/F4/F6/F21).
+        let push_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let push_addr = push_listener.local_addr().unwrap();
+        let push_calls = Arc::new(AtomicUsize::new(0));
+        let push_gate: Gate = Arc::new(parking_lot::Mutex::new(None));
+        let push_svc = GatedHealthSvc {
+            calls: Arc::clone(&push_calls),
+            gate: Arc::clone(&push_gate),
         };
-        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-        let srv = tokio::spawn(async move {
+        let push_srv = tokio::spawn(async move {
             let _ = tonic::transport::Server::builder()
-                .add_service(svc)
-                .serve_with_incoming(incoming)
+                .add_service(push_svc)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(push_listener))
+                .await;
+        });
+
+        let query_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let query_addr = query_listener.local_addr().unwrap();
+        let query_calls = Arc::new(AtomicUsize::new(0));
+        let query_gate: Gate = Arc::new(parking_lot::Mutex::new(None));
+        let query_svc = GatedHealthSvc {
+            calls: Arc::clone(&query_calls),
+            gate: Arc::clone(&query_gate),
+        };
+        let query_srv = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(query_svc)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(query_listener))
                 .await;
         });
 
@@ -4190,16 +4318,25 @@ distributor:
             Box::new(std::io::sink()),
         ));
         let ring_access = super::tests::test_inmemory_ingester_ring();
-        let inst = mimir_proto::ringpb::InstanceDesc {
-            id: "ing-stalled".to_string(),
-            addr: addr.to_string(),
+        let push_inst = mimir_proto::ringpb::InstanceDesc {
+            id: "ing-push".to_string(),
+            addr: push_addr.to_string(),
             state: mimir_proto::ringpb::InstanceState::Active as i32,
             timestamp: chrono::Utc::now().timestamp(),
             tokens: vec![1],
             ..Default::default()
         };
+        let query_inst = mimir_proto::ringpb::InstanceDesc {
+            id: "ing-query".to_string(),
+            addr: query_addr.to_string(),
+            state: mimir_proto::ringpb::InstanceState::Active as i32,
+            timestamp: chrono::Utc::now().timestamp(),
+            tokens: vec![2],
+            ..Default::default()
+        };
         let mut ring_desc = mimir_proto::ringpb::Desc::default();
-        ring_desc.ingesters.insert("ing-stalled".to_string(), inst.clone());
+        ring_desc.ingesters.insert("ing-push".to_string(), push_inst.clone());
+        ring_desc.ingesters.insert("ing-query".to_string(), query_inst.clone());
         ring_access.ring.update_ring_state(ring_desc);
 
         let module = init(
@@ -4219,9 +4356,22 @@ distributor:
         let _ = module
             .distributor
             .ingester_pool
-            .get_client_for_instance(&inst)
+            .get_client_for_instance(&push_inst)
             .await
             .unwrap();
+        let _ = module
+            .distributor
+            .query
+            .client_pool
+            .get_client_for_instance(&query_inst)
+            .await
+            .unwrap();
+
+        // Phase 1: Hold push probe behind barrier BEFORE starting service;
+        // query probes MUST still fire multiple successive ticks while push probe is stalled!
+        let push_started = Arc::new(tokio::sync::Notify::new());
+        let push_release = Arc::new(tokio::sync::Notify::new());
+        *push_gate.lock() = Some((Arc::clone(&push_started), Arc::clone(&push_release)));
 
         module
             .service
@@ -4234,27 +4384,54 @@ distributor:
             .await
             .unwrap();
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while calls.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        tokio::time::timeout(Duration::from_secs(3), push_started.notified())
+            .await
+            .expect("push probe must reach barrier");
+        let q0 = query_calls.load(Ordering::Acquire);
+        let q_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while query_calls.load(Ordering::Acquire) < q0 + 2 {
             assert!(
-                std::time::Instant::now() < deadline,
-                "distributor background cleanup timer must fire Health/Check"
+                std::time::Instant::now() < q_deadline,
+                "stalled push probe must NOT delay query-pool health probes"
             );
-            let _ = tokio::time::timeout(Duration::from_millis(20), started.notified()).await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        *push_gate.lock() = None;
+        push_release.notify_waiters();
+
+        // Phase 2: Hold query probe behind barrier;
+        // push probes MUST continue ticking on their own cadence while query probe is stalled!
+        let query_started = Arc::new(tokio::sync::Notify::new());
+        let query_release = Arc::new(tokio::sync::Notify::new());
+        *query_gate.lock() = Some((Arc::clone(&query_started), Arc::clone(&query_release)));
+        tokio::time::timeout(Duration::from_secs(3), query_started.notified())
+            .await
+            .expect("query probe must reach barrier");
+        let p0 = push_calls.load(Ordering::Acquire);
+        let p_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while push_calls.load(Ordering::Acquire) < p0 + 2 {
+            assert!(
+                std::time::Instant::now() < p_deadline,
+                "stalled query probe must NOT delay push-pool health probes"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
         }
 
-        let stop_begin = std::time::Instant::now();
+        // Phase 3 (F21): Stop distributor WHILE query probe is STILL held behind its barrier,
+        // and await termination BEFORE releasing the barrier (deterministic, no subsecond wall-clock check).
         module.service.stop_async();
         tokio::time::timeout(
-            Duration::from_millis(500),
+            Duration::from_secs(5),
             module.service.await_terminated_ctx(ServiceContext::background()),
         )
         .await
-        .expect("distributor shutdown must NOT block on stalled health probe")
+        .expect("distributor shutdown must terminate while health probe is held behind barrier")
         .unwrap();
-        assert!(stop_begin.elapsed() < Duration::from_millis(500));
 
-        srv.abort();
+        *query_gate.lock() = None;
+        query_release.notify_waiters();
+        push_srv.abort();
+        query_srv.abort();
     }
 
 }

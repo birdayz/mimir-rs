@@ -551,6 +551,8 @@ fn oracle_httpgrpc_trace_carrier_parity_across_propagator_modes() {
     for (case_name, ts, bag) in [
         ("invalid_both", "not-a-member", "missing-equals"),
         ("partial_baggage", "vendor=ok,BadKey=1", "missing-equals,a=1,a=2"),
+        ("truncated_utf8_baggage", "vendor=ok,vendor=dup", "x=%E2%82,ok=1"),
+        ("exact_oversize_padded_baggage", "vendor=ok", &format!("{}a=1", " ".repeat(8190))),
     ] {
         let malformed_raw = vec![
             OracleHeader {
