@@ -304,7 +304,9 @@ async fn tenant_is_validated_before_any_read_route() {
     let resp = worker(&federated, "GET", "/prometheus/api/v1/labels", Some("b|a")).await;
     assert_eq!(resp.status, 200);
     assert_eq!(resp.text(), "{\"status\":\"success\",\"data\":[\"__name__\",\"__tenant_id__\",\"job\"]}");
-    assert_eq!(*federated.seen.tenants.lock().unwrap(), vec!["a".to_string(), "b".to_string()]);
+    let mut seen_tenants = federated.seen.tenants.lock().unwrap().clone();
+    seen_tenants.sort();
+    assert_eq!(seen_tenants, vec!["a".to_string(), "b".to_string()]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2358,4 +2360,30 @@ async fn mqe_query_memory_tracker_is_charged_by_storage_selects() {
         resp.text()
     );
     assert!(counter.get() >= 1.0, "rejection counter not incremented");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_query_http_canonicalizes_httpgrpc_response_headers() {
+    let h = harness_with(MimirConfig::default(), LimitsConfig::default(), "mimir", None, false);
+    let req = HttpRequest {
+        method: "GET".to_string(),
+        url: "/prometheus/api/v1/labels".to_string(),
+        headers: vec![HttpGrpcHeader {
+            key: "X-Scope-Orgid".to_string(),
+            values: vec!["tenant-a".to_string()],
+        }],
+        body: Default::default(),
+    };
+    let resp = serve_query_http(Arc::clone(&h.module), &req).await;
+    assert_eq!(resp.code, 200);
+    assert!(
+        resp.headers.iter().any(|hdr| hdr.key == "Content-Type"),
+        "expected canonical Content-Type header in httpgrpc response, got {:?}",
+        resp.headers.iter().map(|hdr| &hdr.key).collect::<Vec<_>>()
+    );
+    assert!(
+        resp.headers.iter().all(|hdr| hdr.key == mimir_proto::httpgrpcpb::canonical_header_key(&hdr.key)),
+        "all httpgrpc response header keys must be canonical: {:?}",
+        resp.headers.iter().map(|hdr| &hdr.key).collect::<Vec<_>>()
+    );
 }

@@ -35,6 +35,48 @@ pub struct Header {
 pub type HTTPRequest = HttpRequest;
 pub type HTTPResponse = HttpResponse;
 
+/// Canonicalizes an HTTP header key matching Go's `textproto.CanonicalMIMEHeaderKey` /
+/// `http.CanonicalHeaderKey` (e.g. `content-type` -> `Content-Type`,
+/// `x-scope-orgid` -> `X-Scope-Orgid`). Keys containing non-token bytes are returned unchanged.
+pub fn canonical_header_key(key: &str) -> String {
+    fn is_token_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    }
+
+    if !key.bytes().all(is_token_byte) {
+        return key.to_string();
+    }
+    let mut out = String::with_capacity(key.len());
+    let mut upper = true;
+    for b in key.bytes() {
+        let ch = if upper {
+            b.to_ascii_uppercase()
+        } else {
+            b.to_ascii_lowercase()
+        };
+        out.push(ch as char);
+        upper = b == b'-';
+    }
+    out
+}
+
 /// Generated-equivalent Tonic gRPC client for `httpgrpc.HTTP`.
 pub mod http_client {
     #![allow(
@@ -288,5 +330,28 @@ pub mod http_server {
 
     impl<T> tonic::server::NamedService for HttpServer<T> {
         const NAME: &'static str = "httpgrpc.HTTP";
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::canonical_header_key;
+
+    #[test]
+    fn canonical_header_key_matches_go_textproto() {
+        assert_eq!(canonical_header_key("content-type"), "Content-Type");
+        assert_eq!(canonical_header_key("CONTENT-TYPE"), "Content-Type");
+        assert_eq!(canonical_header_key("accept-encoding"), "Accept-Encoding");
+        assert_eq!(canonical_header_key("cache-control"), "Cache-Control");
+        assert_eq!(canonical_header_key("x-scope-orgid"), "X-Scope-Orgid");
+        assert_eq!(canonical_header_key("X-Scope-OrgID"), "X-Scope-Orgid");
+        assert_eq!(
+            canonical_header_key("x-read-consistency-offsets"),
+            "X-Read-Consistency-Offsets"
+        );
+        assert_eq!(canonical_header_key("traceparent"), "Traceparent");
+        assert_eq!(canonical_header_key("uber-trace-id"), "Uber-Trace-Id");
+        // Non-token characters (e.g. space) are returned unchanged, matching Go.
+        assert_eq!(canonical_header_key("bad header"), "bad header");
     }
 }

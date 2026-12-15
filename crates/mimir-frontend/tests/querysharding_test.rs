@@ -205,7 +205,7 @@ fn sharded_instant_comparison_keeps_vector_type() {
 
 #[test]
 fn parallelizable_subquery_call_shards_its_input() {
-    let (out, queries) = dispatch("max_over_time(up[2h:1m])", false, |q| {
+    let (out, mut queries) = dispatch("max_over_time(up[2h:1m])", false, |q| {
         if q.contains("1_of_2") {
             child("matrix", &[(2000, 2.)])
         } else {
@@ -213,6 +213,7 @@ fn parallelizable_subquery_call_shards_its_input() {
         }
     });
     assert_eq!(queries.len(), 2);
+    queries.sort();
     for (q, label) in queries.iter().zip(["1_of_2", "2_of_2"]) {
         assert!(q.contains("max_over_time") && q.contains(label), "{q}");
     }

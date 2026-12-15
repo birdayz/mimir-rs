@@ -509,6 +509,10 @@ pub async fn dskit_http_middleware(State(cfg): State<Arc<HttpMiddlewareConfig>>,
     if span_ctx.is_valid() {
         req.extensions_mut().insert(span_ctx.clone());
     }
+    if let Some(route_name) = &matched_route {
+        req.extensions_mut()
+            .insert(mimir_frontend::transport::RouteName(route_name.clone()));
+    }
 
     struct InflightGuard(Option<prometheus::Gauge>);
     impl InflightGuard {

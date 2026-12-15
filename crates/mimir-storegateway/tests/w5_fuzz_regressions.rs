@@ -166,3 +166,62 @@ fn bucket_index_is_read_through_the_metadata_cache() {
     let samples = sample_count(stores.series(TENANT, &all_series_request()).unwrap());
     assert_eq!(samples, 10);
 }
+
+#[test]
+fn block_index_attributes_are_read_through_the_metadata_cache() {
+    let setup = tokio::runtime::Runtime::new().unwrap();
+    let bucket = setup.block_on(bucket_with_one_block());
+
+    let mock = MockRemoteCache::new();
+    let cache: mimir_storage::tsdb_blocks::bucketcache::CacheHandle = Arc::new(mock.clone());
+    let mut caching_cfg = CachingBucketConfig::new();
+    caching_cfg.cache_attributes(
+        "block-index",
+        cache,
+        mimir_storage::tsdb_blocks::caching_config::is_block_index_file,
+        Duration::from_secs(300),
+    );
+    let registry = prometheus::Registry::new();
+    let caching = CachingBucket::new("store-gateway", "test", bucket.clone(), caching_cfg, &registry).unwrap();
+
+    let sync_dir = tempfile::tempdir().unwrap();
+    let mut stores = BucketStores::new(bucket.clone())
+        .try_with_bucket_store_config(mimir_config::BucketStoreConfig::default())
+        .unwrap()
+        .with_sync_dir(sync_dir.path().to_string_lossy().into_owned());
+    stores.caching_bucket = Some(caching);
+    stores.initial_sync().unwrap();
+
+    // Trigger lazy index-header load via a series query so stream_binary_reader calls bkt.attributes(".../index").
+    let samples = sample_count(stores.series(TENANT, &all_series_request()).unwrap());
+    assert_eq!(samples, 10);
+
+    let mut attr_requests = 0.0;
+    for mf in registry.gather() {
+        if mf.get_name() == "thanos_store_bucket_cache_operation_requests_total" {
+            for metric in mf.get_metric() {
+                let mut config = "";
+                let mut operation = "";
+                for lp in metric.get_label() {
+                    if lp.get_name() == "config" {
+                        config = lp.get_value();
+                    } else if lp.get_name() == "operation" {
+                        operation = lp.get_value();
+                    }
+                }
+                if config == "block-index" && operation == "attributes" {
+                    attr_requests += metric.get_counter().get_value();
+                }
+            }
+        }
+    }
+    assert!(
+        attr_requests >= 1.0,
+        "expected thanos_store_bucket_cache_operation_requests_total(config=block-index, operation=attributes) >= 1, got {attr_requests}"
+    );
+    assert!(
+        mock.get_items().keys().any(|k| k.contains(":attrs:") && k.contains("/index") && !k.ends_with(":lock")),
+        "block index attributes were not cached: {:?}",
+        mock.get_items().keys().collect::<Vec<_>>()
+    );
+}

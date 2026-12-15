@@ -1680,28 +1680,19 @@ fn build_tripperware(
 }
 
 fn to_grpc_request(request: &http::Request<Vec<u8>>) -> HttpRequest {
-    let mut headers = Vec::new();
-    let mut current: Option<(String, Vec<String>)> = None;
+    let mut headers: Vec<Header> = Vec::new();
     for (name, value) in request.headers() {
         let Ok(value) = value.to_str() else {
             continue;
         };
-        if current
-            .as_ref()
-            .is_some_and(|(key, _)| key == name.as_str())
-        {
-            if let Some((_, values)) = &mut current {
-                values.push(value.to_string());
-            }
-            continue;
+        let canonical = mimir_proto::httpgrpcpb::canonical_header_key(name.as_str());
+        match headers.iter_mut().find(|h| h.key == canonical) {
+            Some(existing) => existing.values.push(value.to_string()),
+            None => headers.push(Header {
+                key: canonical,
+                values: vec![value.to_string()],
+            }),
         }
-        if let Some((key, values)) = current.take() {
-            headers.push(Header { key, values });
-        }
-        current = Some((name.as_str().to_string(), vec![value.to_string()]));
-    }
-    if let Some((key, values)) = current {
-        headers.push(Header { key, values });
     }
     HttpRequest {
         method: request.method().as_str().to_string(),
@@ -1779,7 +1770,7 @@ impl ClusterValidation {
             .headers
             .retain(|h| !h.key.eq_ignore_ascii_case(CLUSTER_VALIDATION_LABEL_HEADER));
         request.headers.push(Header {
-            key: CLUSTER_VALIDATION_LABEL_HEADER.to_string(),
+            key: mimir_proto::httpgrpcpb::canonical_header_key(CLUSTER_VALIDATION_LABEL_HEADER),
             values: vec![self.label.clone()],
         });
     }
@@ -2279,9 +2270,22 @@ pub(crate) fn frontend_router(
     let mut router = Router::new();
     for (path, methods) in query_paths(&prefix) {
         let state = state.clone();
-        let handler = any(move |request: Request| {
+        let route_name = crate::server::metrics::make_label_value(&path.replace(':', ""));
+        let handler = any(move |mut request: Request| {
             let state = state.clone();
-            async move { serve_http(state, request).await }
+            let route_name = route_name.clone();
+            async move {
+                if request
+                    .extensions()
+                    .get::<mimir_frontend::transport::RouteName>()
+                    .is_none()
+                {
+                    request
+                        .extensions_mut()
+                        .insert(mimir_frontend::transport::RouteName(route_name));
+                }
+                serve_http(state, request).await
+            }
         });
         let method_router: MethodRouter = match methods {
             QueryMethods::Get => on(MethodFilter::GET, handler),
@@ -3541,5 +3545,97 @@ mod tests {
         assert!(result.is_err());
         assert!(started.elapsed() < Duration::from_secs(5));
         release.notify_waiters();
+    }
+
+    #[test]
+    fn to_grpc_request_canonicalizes_header_keys() {
+        let req = http::Request::builder()
+            .method("GET")
+            .uri("/prometheus/api/v1/query_range?query=up")
+            .header("content-type", "application/json")
+            .header("accept-encoding", "gzip")
+            .header("cache-control", "no-store")
+            .header("x-scope-orgid", "tenant-1")
+            .header("x-read-consistency-offsets", "0:42")
+            .body(Vec::new())
+            .unwrap();
+        let grpc = to_grpc_request(&req);
+        let keys: Vec<&str> = grpc.headers.iter().map(|h| h.key.as_str()).collect();
+        for expected in [
+            "Content-Type",
+            "Accept-Encoding",
+            "Cache-Control",
+            "X-Scope-Orgid",
+            "X-Read-Consistency-Offsets",
+        ] {
+            assert!(
+                keys.contains(&expected),
+                "expected canonical header key {expected}, got {keys:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn frontend_router_injects_go_compatible_route_names() {
+        use tower::ServiceExt;
+
+        let seen_routes: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_routes);
+        let round_tripper: Arc<dyn TransportRoundTripper> =
+            Arc::new(move |req: http::Request<Vec<u8>>| {
+                let route = req
+                    .extensions()
+                    .get::<mimir_frontend::transport::RouteName>()
+                    .map(|r| r.0.clone())
+                    .unwrap_or_default();
+                seen_clone.lock().unwrap().push(route);
+                Ok(HandlerResponse::new(
+                    StatusCode::OK,
+                    br#"{"status":"success"}"#.to_vec(),
+                ))
+            });
+        let handler = Arc::new(Handler::new(
+            mimir_frontend::transport::HandlerConfig::default(),
+            round_tripper,
+            Arc::new(TestLogger),
+            None,
+        ));
+        let router = frontend_router(
+            handler,
+            false,
+            "anonymous".to_string(),
+            false,
+            1024 * 1024,
+            "/prometheus",
+            Arc::new(MimirConfig::default()),
+        );
+
+        for (uri, expected) in [
+            ("/prometheus/api/v1/query?query=up", "prometheus_api_v1_query"),
+            (
+                "/prometheus/api/v1/query_range?query=up&start=0&end=60&step=60",
+                "prometheus_api_v1_query_range",
+            ),
+            (
+                "/prometheus/api/v1/label/__name__/values",
+                "prometheus_api_v1_label_name_values",
+            ),
+            ("/prometheus/api/v1/series", "prometheus_api_v1_series"),
+            ("/prometheus/api/v1/labels", "prometheus_api_v1_labels"),
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .body(AxumBody::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            assert_eq!(seen_routes.lock().unwrap().last().unwrap(), expected);
+        }
     }
 }

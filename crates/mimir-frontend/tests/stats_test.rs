@@ -193,3 +193,63 @@ fn test_extract_min_max_time_remote_read() {
         (1001, 2000, true)
     );
 }
+
+#[test]
+fn test_query_stats_middleware_populates_shared_query_details_and_encode_time() {
+    use mimir_frontend::querymiddleware::limits::MockLimits;
+    use mimir_frontend::querymiddleware::querydetails::{
+        context_with_empty_details, details_read, QUERY_DETAILS_CONTEXT_KEY,
+    };
+    use mimir_frontend::querymiddleware::tripperware::TripperwareBuilder;
+    use mimir_frontend::querymiddleware::{Codec, Config, RoundTripper};
+    use mimir_proto::statspb::SafeStats;
+
+    struct StaticJsonRoundTripper;
+    impl RoundTripper for StaticJsonRoundTripper {
+        fn round_trip(
+            &self,
+            _request: &http::Request<Vec<u8>>,
+        ) -> Result<http::Response<Vec<u8>>, mimir_frontend::querymiddleware::MiddlewareError> {
+            let body = br#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"__name__":"up","instance":"a"},"values":[[100,"1"],[160,"2"]]},{"metric":{"__name__":"up","instance":"b"},"values":[[100,"3"],[160,"4"],[220,"5"]]}]}}"#;
+            Ok(http::Response::builder()
+                .status(http::StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(body.to_vec())
+                .unwrap())
+        }
+    }
+
+    let tripperware = TripperwareBuilder::new(
+        Config::default(),
+        Arc::new(MockLimits::default()),
+        Codec::default(),
+    )
+    .build();
+    let rt = tripperware(Arc::new(StaticJsonRoundTripper));
+
+    let mut req = http::Request::builder()
+        .method("GET")
+        .uri("/prometheus/api/v1/query_range?query=up&start=100&end=220&step=60")
+        .header("X-Scope-OrgID", "tenant-1")
+        .body(Vec::new())
+        .unwrap();
+    let shared_details = context_with_empty_details(&mut req);
+    let _ = QUERY_DETAILS_CONTEXT_KEY;
+
+    let resp = rt.round_trip(&req).expect("round_trip must succeed");
+    assert_eq!(resp.status(), http::StatusCode::OK);
+
+    let details = details_read(&shared_details).unwrap();
+    assert_eq!(details.response_series_count, 2);
+    assert_eq!(details.response_samples_count, 5);
+    assert!(details.start.is_some());
+    assert!(details.end.is_some());
+    assert!(details.min_t.is_some());
+    assert!(details.max_t.is_some());
+    let stats: &SafeStats = &details.querier_stats;
+    assert!(
+        stats.load_encode_time() > 0,
+        "encode_time must be recorded (> 0 ns), got {}",
+        stats.load_encode_time()
+    );
+}

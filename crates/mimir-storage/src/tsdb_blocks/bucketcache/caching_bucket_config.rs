@@ -28,7 +28,8 @@ impl IterCodec for JSONIterCodec {
     }
 
     fn decode(&self, data: &[u8]) -> Result<Vec<String>, String> {
-        serde_json::from_slice(data).map_err(|e| e.to_string())
+        let decoded: Option<Vec<String>> = serde_json::from_slice(data).map_err(|e| e.to_string())?;
+        Ok(decoded.unwrap_or_default())
     }
 }
 
@@ -360,4 +361,35 @@ pub fn cache_handle(cache: impl RemoteCache + 'static) -> CacheHandle {
 #[allow(dead_code)]
 fn _assert_backend_name() {
     let _ = BACKEND_MEMCACHED;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_iter_codec_decodes_go_nil_slice_null_and_lists() {
+        let codec = JSONIterCodec;
+        assert_eq!(codec.decode(b"null").unwrap(), Vec::<String>::new());
+        assert_eq!(codec.decode(b"[]").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            codec.decode(br#"["tenant-a/","tenant-b/"]"#).unwrap(),
+            vec!["tenant-a/".to_string(), "tenant-b/".to_string()]
+        );
+    }
+
+    #[test]
+    fn snappy_iter_codec_decodes_go_snappy_null_and_roundtrips() {
+        let codec = SnappyIterCodec::default();
+        // Go snappy.Encode(nil, []byte("null")) produces these exact 6 bytes.
+        let go_snappy_null = [0x04, 0x0c, b'n', b'u', b'l', b'l'];
+        assert_eq!(codec.decode(&go_snappy_null).unwrap(), Vec::<String>::new());
+
+        let encoded_empty = codec.encode(&[]).unwrap();
+        assert_eq!(codec.decode(&encoded_empty).unwrap(), Vec::<String>::new());
+
+        let items = vec!["block-1/".to_string(), "block-2/".to_string()];
+        let encoded = codec.encode(&items).unwrap();
+        assert_eq!(codec.decode(&encoded).unwrap(), items);
+    }
 }

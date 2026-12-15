@@ -1085,8 +1085,10 @@ fn test_federated_merge_querier_label_values_synthetic_and_original_id_label() {
         .label_values(&ctx, ORIGINAL_DEFAULT_TENANT_LABEL, None, &[])
         .unwrap();
     assert_eq!(vals, ids(&["orig-a", "orig-b"]));
+    let mut seen_calls = calls.lock().unwrap().clone();
+    seen_calls.sort();
     assert_eq!(
-        *calls.lock().unwrap(),
+        seen_calls,
         vec![
             ("tenant-a".to_string(), DEFAULT_TENANT_LABEL.to_string()),
             ("tenant-b".to_string(), DEFAULT_TENANT_LABEL.to_string()),

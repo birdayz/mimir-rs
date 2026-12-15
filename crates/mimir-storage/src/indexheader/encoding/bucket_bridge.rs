@@ -11,6 +11,7 @@ use bytes::Bytes;
 
 use crate::bucket::{BucketClient, BucketError, ObjectAttributes};
 use crate::indexheader::encoding::error::{EncodingError, Result};
+use crate::tsdb_blocks::bucketcache::caching_bucket::CachingBucket;
 
 /// Object-storage read operations required by the index-header readers.
 #[async_trait]
@@ -79,6 +80,57 @@ impl BucketRead for std::sync::Arc<BucketClient> {
     }
 }
 
+#[async_trait]
+impl BucketRead for CachingBucket {
+    async fn get_range(
+        &self,
+        name: &str,
+        offset: u64,
+        length: u64,
+    ) -> std::result::Result<Bytes, BucketError> {
+        if offset > i64::MAX as u64 || length > i64::MAX as u64 {
+            return self.clone_client().get_range(name, offset, length).await;
+        }
+        CachingBucket::get_range(self, name, offset as i64, length as i64).await
+    }
+
+    async fn attributes(&self, name: &str) -> std::result::Result<ObjectAttributes, BucketError> {
+        CachingBucket::attributes(self, name).await
+    }
+
+    async fn get(&self, name: &str) -> std::result::Result<Bytes, BucketError> {
+        CachingBucket::get(self, name).await
+    }
+
+    fn with_expected_not_found(&self) -> std::sync::Arc<dyn BucketRead> {
+        std::sync::Arc::new(CachingBucket::with_expected_not_found(self))
+    }
+}
+
+#[async_trait]
+impl BucketRead for std::sync::Arc<CachingBucket> {
+    async fn get_range(
+        &self,
+        name: &str,
+        offset: u64,
+        length: u64,
+    ) -> std::result::Result<Bytes, BucketError> {
+        BucketRead::get_range(self.as_ref(), name, offset, length).await
+    }
+
+    async fn attributes(&self, name: &str) -> std::result::Result<ObjectAttributes, BucketError> {
+        BucketRead::attributes(self.as_ref(), name).await
+    }
+
+    async fn get(&self, name: &str) -> std::result::Result<Bytes, BucketError> {
+        BucketRead::get(self.as_ref(), name).await
+    }
+
+    fn with_expected_not_found(&self) -> std::sync::Arc<dyn BucketRead> {
+        BucketRead::with_expected_not_found(self.as_ref())
+    }
+}
+
 /// Converts a bucket implementation into the shared trait object used by readers.
 pub trait IntoBucketRead {
     fn into_bucket_read(self) -> std::sync::Arc<dyn BucketRead>;
@@ -91,6 +143,18 @@ impl IntoBucketRead for BucketClient {
 }
 
 impl IntoBucketRead for std::sync::Arc<BucketClient> {
+    fn into_bucket_read(self) -> std::sync::Arc<dyn BucketRead> {
+        self
+    }
+}
+
+impl IntoBucketRead for CachingBucket {
+    fn into_bucket_read(self) -> std::sync::Arc<dyn BucketRead> {
+        std::sync::Arc::new(self)
+    }
+}
+
+impl IntoBucketRead for std::sync::Arc<CachingBucket> {
     fn into_bucket_read(self) -> std::sync::Arc<dyn BucketRead> {
         self
     }

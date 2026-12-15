@@ -1,7 +1,7 @@
 //! Ported from github.com/grafana/mimir/pkg/frontend/querymiddleware/stats.go.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mimir_promql::extract_selectors;
 use mimir_tsdb::matcher::MatchType;
@@ -109,46 +109,97 @@ impl QueryStatsMiddleware {
     }
 
     fn populate_query_details(&self, ctx: &Context, req: &MetricsQueryRequest) {
-        let Some(details) = &ctx.query_details else {
+        let shared_details = ctx.value::<super::querydetails::SharedQueryDetails>(
+            super::querydetails::QUERY_DETAILS_CONTEXT_KEY,
+        );
+        if ctx.query_details.is_none() && shared_details.is_none() {
             return;
-        };
-        let mut details = details.lock();
+        }
         let start = req.get_start();
         let end = req.get_end();
-        if details.start == 0 || start < details.start {
-            details.start = start;
+        let step_ms = req.get_step();
+        let lookback_delta = req.get_lookback_delta();
+        let (min_t, max_t, ok) = extract_min_max_time(req, lookback_delta);
+
+        if let Some(details) = &ctx.query_details {
+            let mut details = details.lock();
+            if details.start == 0 || start < details.start {
+                details.start = start;
+            }
+            if details.end == 0 || end > details.end {
+                details.end = end;
+            }
+            details.step_ms = step_ms;
+            details.lookback_delta = lookback_delta;
+            if ok {
+                if min_t != 0 && (details.min_t == 0 || min_t < details.min_t) {
+                    details.min_t = min_t;
+                }
+                if max_t != 0 && (details.max_t == 0 || max_t > details.max_t) {
+                    details.max_t = max_t;
+                }
+            }
         }
-        if details.end == 0 || end > details.end {
-            details.end = end;
-        }
-        details.step_ms = req.get_step();
-        details.lookback_delta = req.get_lookback_delta();
-        let (min_t, max_t, ok) = extract_min_max_time(req, req.get_lookback_delta());
-        if !ok {
-            return;
-        }
-        if min_t != 0 && (details.min_t == 0 || min_t < details.min_t) {
-            details.min_t = min_t;
-        }
-        if max_t != 0 && (details.max_t == 0 || max_t > details.max_t) {
-            details.max_t = max_t;
+
+        if let Some(shared) = shared_details {
+            if let Ok(mut details) = super::querydetails::details_lock(&shared) {
+                let start_time = unix_millis_to_system_time(start);
+                if details.start.is_none_or(|existing| existing > start_time) {
+                    details.start = Some(start_time);
+                }
+                let end_time = unix_millis_to_system_time(end);
+                if details.end.is_none_or(|existing| existing < end_time) {
+                    details.end = Some(end_time);
+                }
+                details.step = Duration::from_millis(step_ms.max(0) as u64);
+                details.lookback_delta = lookback_delta;
+                if ok {
+                    if min_t != 0 {
+                        let min_time = unix_millis_to_system_time(min_t);
+                        if details.min_t.is_none_or(|existing| existing > min_time) {
+                            details.min_t = Some(min_time);
+                        }
+                    }
+                    if max_t != 0 {
+                        let max_time = unix_millis_to_system_time(max_t);
+                        if details.max_t.is_none_or(|existing| existing < max_time) {
+                            details.max_t = Some(max_time);
+                        }
+                    }
+                }
+            }
         }
     }
 
     fn populate_response_details(&self, ctx: &Context, response: &Response) {
-        let Some(details) = &ctx.query_details else {
+        let shared_details = ctx.value::<super::querydetails::SharedQueryDetails>(
+            super::querydetails::QUERY_DETAILS_CONTEXT_KEY,
+        );
+        if ctx.query_details.is_none() && shared_details.is_none() {
             return;
-        };
+        }
         let Some(response) = response.get_prometheus_response() else {
             return;
         };
         let Some(data) = &response.data else {
             return;
         };
-        let mut details = details.lock();
-        details.response_series_count += data.result.len();
-        for stream in &data.result {
-            details.response_samples_count += stream.samples.len() + stream.histograms.len();
+        let series_count = data.result.len();
+        let samples_count: usize = data
+            .result
+            .iter()
+            .map(|stream| stream.samples.len() + stream.histograms.len())
+            .sum();
+        if let Some(details) = &ctx.query_details {
+            let mut details = details.lock();
+            details.response_series_count += series_count;
+            details.response_samples_count += samples_count;
+        }
+        if let Some(shared) = shared_details {
+            if let Ok(mut details) = super::querydetails::details_lock(&shared) {
+                details.response_series_count += series_count as i64;
+                details.response_samples_count += samples_count as i64;
+            }
         }
     }
 }
@@ -161,6 +212,16 @@ impl MetricsQueryHandler for QueryStatsMiddleware {
         let response = self.next.do_req(ctx, req)?;
         self.populate_response_details(ctx, &response);
         Ok(response)
+    }
+}
+
+fn unix_millis_to_system_time(ms: i64) -> SystemTime {
+    if ms >= 0 {
+        UNIX_EPOCH + Duration::from_millis(ms as u64)
+    } else {
+        UNIX_EPOCH
+            .checked_sub(Duration::from_millis(ms.unsigned_abs()))
+            .unwrap_or(UNIX_EPOCH)
     }
 }
 

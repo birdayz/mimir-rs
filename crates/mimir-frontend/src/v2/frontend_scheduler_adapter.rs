@@ -123,7 +123,7 @@ fn trace_headers(ctx: &crate::v2::frontend::RequestContext) -> Vec<(&'static str
 fn inject_http_trace_headers(ctx: &crate::v2::frontend::RequestContext, request: &mut HttpRequest) {
     for (key, value) in trace_headers(ctx) {
         request.headers.push(Header {
-            key: key.to_string(),
+            key: mimir_proto::httpgrpcpb::canonical_header_key(key),
             values: vec![value],
         });
     }

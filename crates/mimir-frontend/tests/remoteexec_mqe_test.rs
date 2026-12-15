@@ -588,6 +588,59 @@ async fn test_mqe_queue_reservation_one_reservation_per_evaluation() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_sharded_avg_shares_one_remote_exec_group_per_shard() {
+    let reply: Arc<ReplyFn> = Arc::new(|frontend, message| {
+        if message.r#type == FrontendToSchedulerType::ENQUEUE as i32 {
+            let req = request_from_enqueue(message);
+            let mut responses = Vec::new();
+            for node in &req.nodes {
+                responses.push(remoteexec::new_series_metadata(node.node_index, false, &[]));
+            }
+            responses.push(remoteexec::new_evaluation_completed(0, Vec::new(), Vec::new()));
+            spawn_response(frontend, message, responses, Duration::ZERO, None);
+        }
+        ok_reply()
+    });
+    let fixture = setup(false, false, reply).await;
+    let limits = Arc::new(MockLimits::default());
+    let handler = handler(
+        &fixture,
+        engine(
+            Planner {
+                sharding: true,
+                spin_off: None,
+                total_shards: 4,
+            },
+            limits,
+        ),
+        false,
+    );
+    let request = range_request(
+        "avg without (instance) (wt_gauge)",
+        Duration::from_secs(300),
+        60_000,
+    );
+    run(handler, middleware_context(16, Some(ROOT_QUERY_ID)), request)
+        .await
+        .expect("sharded avg evaluation must succeed");
+
+    let enqueues = scheduler_messages(&fixture.scheduler, FrontendToSchedulerType::ENQUEUE);
+    assert_eq!(
+        enqueues.len(),
+        4,
+        "4-shard avg must issue exactly 4 remote execution requests (one per shard), not 8"
+    );
+    for (idx, enqueue) in enqueues.iter().enumerate() {
+        let eval_req = request_from_enqueue(enqueue);
+        assert_eq!(
+            eval_req.nodes.len(),
+            2,
+            "shard request {idx} must bundle both sum and count MultiAggregationInstance nodes"
+        );
+    }
+}
+
 fn abort_ids(scheduler: &Scheduler) -> Vec<String> {
     scheduler_messages(scheduler, FrontendToSchedulerType::CANCEL)
         .into_iter()

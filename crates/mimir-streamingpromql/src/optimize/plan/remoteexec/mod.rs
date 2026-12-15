@@ -20,7 +20,7 @@ pub use operators::*;
 pub use optimization_pass::*;
 
 use crate::engine::{Engine, NodeMaterializer};
-use crate::materialize::{MaterializeContext, MaterializedOperator};
+use crate::materialize::{MaterializeContext, MaterializedOperator, OperatorFactory};
 use crate::planning::{
     Node, NodeFactory, NodeType, QueriedTimeRange, QueryContext, QueryParameters,
     QueryPlanVersion, QUERY_PLAN_V3, QUERY_PLAN_VERSION_ZERO,
@@ -439,6 +439,7 @@ impl RemoteExecutionGroupMaterializer {
     pub fn factory_for_node(
         &self,
         node: &dyn Node,
+        time_range: QueryTimeRange,
         ctx: &MaterializeContext,
     ) -> Result<RemoteExecutionGroupOperatorFactory, Error> {
         let group = node
@@ -450,15 +451,26 @@ impl RemoteExecutionGroupMaterializer {
                     go_type_name(node)
                 ))
             })?;
-        let evaluator = (self.group_evaluator_factory)(
-            group.details.eager_load,
-            &ctx.query_params,
-            Arc::clone(&ctx.memory_tracker),
-            ctx.query_context.as_ref(),
-        );
-        Ok(RemoteExecutionGroupOperatorFactory {
-            group_evaluator: evaluator,
-        })
+        let factory = ctx.factory_for_node(group, time_range, || {
+            let evaluator = (self.group_evaluator_factory)(
+                group.details.eager_load,
+                &ctx.query_params,
+                Arc::clone(&ctx.memory_tracker),
+                ctx.query_context.as_ref(),
+            );
+            Ok(Arc::new(RemoteExecutionGroupOperatorFactory {
+                group_evaluator: evaluator,
+            }) as Arc<dyn OperatorFactory>)
+        })?;
+        let group_factory = factory
+            .as_any()
+            .downcast_ref::<RemoteExecutionGroupOperatorFactory>()
+            .ok_or_else(|| {
+                Error::Message(
+                    "expected factory of type RemoteExecutionGroupOperatorFactory".into(),
+                )
+            })?;
+        Ok(group_factory.clone())
     }
 }
 
@@ -466,16 +478,27 @@ impl NodeMaterializer for RemoteExecutionGroupMaterializer {
     fn materialize(
         &self,
         node: &dyn Node,
-        _time_range: QueryTimeRange,
+        time_range: QueryTimeRange,
         ctx: &MaterializeContext,
     ) -> Result<MaterializedOperator, Error> {
-        self.factory_for_node(node, ctx)?;
+        self.factory_for_node(node, time_range, ctx)?;
         Err(Error::Message(ERR_SHOULD_NOT_CALL_PRODUCE_DIRECTLY.into()))
     }
 }
 
+#[derive(Clone)]
 pub struct RemoteExecutionGroupOperatorFactory {
     pub group_evaluator: Arc<dyn GroupEvaluator>,
+}
+
+impl OperatorFactory for RemoteExecutionGroupOperatorFactory {
+    fn produce(&self) -> Result<MaterializedOperator, Error> {
+        Err(Error::Message(ERR_SHOULD_NOT_CALL_PRODUCE_DIRECTLY.into()))
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 }
 
 impl RemoteExecutionGroupOperatorFactory {
@@ -555,7 +578,9 @@ impl NodeMaterializer for RemoteExecutionConsumerMaterializer {
         let group = consumer
             .child(0)
             .ok_or_else(|| Error::Message("remote execution consumer has no group".into()))?;
-        let factory = self.group_materializer.factory_for_node(group, ctx)?;
+        let factory = self
+            .group_materializer
+            .factory_for_node(group, time_range, ctx)?;
         factory.produce_operator_for_consuming_node(consumer, time_range)
     }
 }
@@ -579,4 +604,134 @@ pub fn register_remote_execution_materializers(
             format!("unable to register remote execution consumer materializer: {err}")
         })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use mimir_proto::client::streaming::MemoryConsumptionTracker;
+    use mimir_proto::statspb::{SafeStats, Stats};
+
+    use super::*;
+    use crate::operators::selectors::MemoryStorage;
+    use crate::planning::core::VectorSelector;
+    use crate::planning::QueryParameters;
+    use crate::types::{
+        Annotations, InstantVectorSeriesData, OperatorEvaluationStats, SeriesMetadata,
+    };
+
+    struct DummyInstantResp;
+    impl RemoteExecutionResponse for DummyInstantResp {
+        fn start(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn finished_reading(&mut self) -> Result<Stats, Error> {
+            Ok(Stats::default())
+        }
+        fn finalize(&mut self) -> Result<(OperatorEvaluationStats, Annotations), Error> {
+            Ok((
+                OperatorEvaluationStats::new(QueryTimeRange::new_instant(0), 0, SafeStats::default()),
+                Annotations::default(),
+            ))
+        }
+        fn close(&mut self) {}
+    }
+    impl InstantVectorRemoteExecutionResponse for DummyInstantResp {
+        fn get_series_metadata(&mut self) -> Result<Vec<SeriesMetadata>, Error> {
+            Ok(Vec::new())
+        }
+        fn get_next_series(&mut self) -> Result<InstantVectorSeriesData, Error> {
+            Ok(InstantVectorSeriesData {
+                floats: Vec::new(),
+                histograms: Vec::new(),
+            })
+        }
+    }
+
+    struct CountingEvaluator {
+        nodes: Mutex<Vec<String>>,
+    }
+    impl GroupEvaluator for CountingEvaluator {
+        fn create_scalar_execution(
+            &self,
+            _node: Box<dyn Node>,
+            _time_range: QueryTimeRange,
+        ) -> Result<Box<dyn ScalarRemoteExecutionResponse>, Error> {
+            Err(Error::Message("unexpected scalar".into()))
+        }
+        fn create_instant_vector_execution(
+            &self,
+            node: Box<dyn Node>,
+            _time_range: QueryTimeRange,
+        ) -> Result<Box<dyn InstantVectorRemoteExecutionResponse>, Error> {
+            self.nodes.lock().unwrap().push(node.describe());
+            Ok(Box::new(DummyInstantResp))
+        }
+        fn create_range_vector_execution(
+            &self,
+            _node: Box<dyn Node>,
+            _time_range: QueryTimeRange,
+        ) -> Result<Box<dyn RangeVectorRemoteExecutionResponse>, Error> {
+            Err(Error::Message("unexpected range".into()))
+        }
+        fn local_stats(&self) -> Option<SafeStats> {
+            None
+        }
+    }
+
+    #[test]
+    fn remote_execution_consumers_share_group_evaluator_within_one_materialize_context() {
+        let created = Arc::new(AtomicUsize::new(0));
+        let created_clone = Arc::clone(&created);
+        let group_mat = Arc::new(RemoteExecutionGroupMaterializer::new(Arc::new(
+            move |_eager, _params, _mem, _ctx| {
+                created_clone.fetch_add(1, Ordering::SeqCst);
+                Arc::new(CountingEvaluator {
+                    nodes: Mutex::new(Vec::new()),
+                })
+            },
+        )));
+        let consumer_mat = RemoteExecutionConsumerMaterializer::new(Arc::clone(&group_mat));
+
+        let mut group = RemoteExecutionGroup::new(true);
+        group.nodes = vec![
+            Box::new(VectorSelector::default()),
+            Box::new(VectorSelector::default()),
+        ];
+        // Both consumers hold clones of the same RemoteExecutionGroup (preserving graph_id).
+        let c0 = RemoteExecutionConsumer::new(0, group.clone());
+        let c1 = RemoteExecutionConsumer::new(1, group.clone());
+
+        let range = QueryTimeRange::new_range(0, 60_000, 15_000);
+        let ctx1 = MaterializeContext::new(
+            Arc::new(MemoryStorage::default()),
+            QueryParameters::default(),
+            Arc::new(MemoryConsumptionTracker::unlimited()),
+            false,
+        );
+        let f0 = group_mat.factory_for_node(&group, range, &ctx1).unwrap();
+        let _op0 = consumer_mat.materialize(&c0, range, &ctx1).unwrap();
+        let _op1 = consumer_mat.materialize(&c1, range, &ctx1).unwrap();
+        let f1 = group_mat.factory_for_node(&group, range, &ctx1).unwrap();
+
+        assert_eq!(
+            created.load(Ordering::SeqCst),
+            1,
+            "multiple consumers of the same RemoteExecutionGroup must share one GroupEvaluator"
+        );
+        assert!(Arc::ptr_eq(&f0.group_evaluator, &f1.group_evaluator));
+
+        // A second query uses a fresh MaterializeContext and must not share state with ctx1.
+        let ctx2 = MaterializeContext::new(
+            Arc::new(MemoryStorage::default()),
+            QueryParameters::default(),
+            Arc::new(MemoryConsumptionTracker::unlimited()),
+            false,
+        );
+        let f2 = group_mat.factory_for_node(&group, range, &ctx2).unwrap();
+        assert_eq!(created.load(Ordering::SeqCst), 2);
+        assert!(!Arc::ptr_eq(&f0.group_evaluator, &f2.group_evaluator));
+    }
 }

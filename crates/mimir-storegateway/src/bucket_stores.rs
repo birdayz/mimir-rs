@@ -996,10 +996,9 @@ impl BucketStores {
             self.lazy_loading_reader_gate.clone(),
             Arc::clone(&self.bucket_store_metrics.index_header_reader_metrics),
         );
-        let reader: Arc<dyn crate::bucket::BucketReader> = match &self.caching_bucket {
-            Some(caching) => Arc::new(crate::bucket::CachingBucketReader::new(
-                caching.for_user(user_id),
-            )),
+        let user_caching_bucket = self.caching_bucket.as_ref().map(|c| c.for_user(user_id));
+        let reader: Arc<dyn crate::bucket::BucketReader> = match &user_caching_bucket {
+            Some(caching) => Arc::new(crate::bucket::CachingBucketReader::new(caching.clone())),
             None => Arc::new(crate::bucket::BucketClientReader::new(user_bucket.clone())),
         };
         let mut bucket_store = BucketStore::new(
@@ -1063,6 +1062,7 @@ impl BucketStores {
         bucket_store.index_cache = Arc::clone(&self.index_cache);
         bucket_store.query_gate = Arc::clone(&self.query_gate);
         bucket_store.lazy_loading_gate = Arc::clone(&self.lazy_loading_gate);
+        bucket_store.caching_bucket = user_caching_bucket;
         bucket_store.attach_sync_machinery(user_bucket, fetcher, index_reader_pool);
         let store = Arc::new(bucket_store);
         stores.insert(user_id.to_string(), store.clone());

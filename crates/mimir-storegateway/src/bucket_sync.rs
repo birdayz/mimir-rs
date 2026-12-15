@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use ulid::Ulid;
 
+use mimir_storage::indexheader::encoding::BucketRead;
 use mimir_storage::indexheader::ReaderPool;
+use mimir_storage::tsdb_blocks::bucketcache::caching_bucket::CachingBucket;
 use mimir_storage::{BlockMeta, BucketClient};
 
 use crate::bucket::{block_on_bucket, BucketBlock, BucketBlockStats, BucketStore};
@@ -37,7 +39,11 @@ fn collect_block_file_stats(dir: &str) -> Result<BucketBlockStats, String> {
     Ok(BucketBlockStats { files })
 }
 
-fn chunk_objects(meta: &BlockMeta, bucket: &BucketClient) -> Result<Vec<String>, String> {
+fn chunk_objects(
+    meta: &BlockMeta,
+    bucket: &BucketClient,
+    caching_bucket: Option<&CachingBucket>,
+) -> Result<Vec<String>, String> {
     if !meta.thanos.segment_files.is_empty() {
         return Ok(meta
             .thanos
@@ -47,6 +53,9 @@ fn chunk_objects(meta: &BlockMeta, bucket: &BucketClient) -> Result<Vec<String>,
             .collect());
     }
     let prefix = format!("{}/chunks", meta.ulid);
+    if let Some(caching) = caching_bucket.cloned() {
+        return block_on_bucket(async move { caching.iter_dir(&prefix).await });
+    }
     let bucket = bucket.clone();
     block_on_bucket(async move { bucket.list_all(&prefix).await })
 }
@@ -81,7 +90,10 @@ impl BucketStore {
         let block_id = meta.ulid;
         let sample_factor = self.posting_offsets_in_mem_sampling.max(1);
         let reader_pool = Arc::clone(reader_pool);
-        let bkt = Arc::new(bucket.clone());
+        let bkt: Arc<dyn BucketRead> = match &self.caching_bucket {
+            Some(caching) => Arc::new(caching.clone()),
+            None => Arc::new(bucket.clone()),
+        };
         let dir = std::path::PathBuf::from(&self.dir);
         let reader = block_on_bucket(async move {
             reader_pool
@@ -91,7 +103,8 @@ impl BucketStore {
         .map_err(|e| format!("create index header reader: {e}"))?
         .into_reader();
 
-        let chunk_objects = chunk_objects(meta, bucket).map_err(|e| format!("list chunk files: {e}"))?;
+        let chunk_objects = chunk_objects(meta, bucket, self.caching_bucket.as_ref())
+            .map_err(|e| format!("list chunk files: {e}"))?;
         let mut block = BucketBlock::new(
             self.user_id.clone(),
             meta.clone(),

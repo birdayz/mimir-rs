@@ -964,18 +964,7 @@ pub use mimir_common::grpc_compression::{
 /// Canonicalizes an HTTP header key matching Go's `http.CanonicalHeaderKey`
 /// (e.g. `content-type` -> `Content-Type`, `x-scope-orgid` -> `X-Scope-Orgid`).
 pub fn http_canonical_header_key(key: &str) -> String {
-    let mut out = String::with_capacity(key.len());
-    let mut upper = true;
-    for b in key.bytes() {
-        let ch = if upper {
-            b.to_ascii_uppercase()
-        } else {
-            b.to_ascii_lowercase()
-        };
-        out.push(ch as char);
-        upper = b == b'-';
-    }
-    out
+    mimir_proto::httpgrpcpb::canonical_header_key(key)
 }
 
 fn header_map_to_httpgrpc(headers: &HeaderMap) -> Vec<httpgrpcpb::Header> {

@@ -1249,17 +1249,7 @@ enum FrontendTransport {
 }
 
 fn canonical_header_key(key: &str) -> String {
-    let mut out = String::with_capacity(key.len());
-    let mut upper = true;
-    for c in key.chars() {
-        if upper {
-            out.extend(c.to_uppercase());
-        } else {
-            out.extend(c.to_lowercase());
-        }
-        upper = c == '-';
-    }
-    out
+    mimir_proto::httpgrpcpb::canonical_header_key(key)
 }
 
 fn go_grpc_code_name(code: tonic::Code) -> String {

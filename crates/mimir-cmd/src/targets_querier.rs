@@ -2290,7 +2290,7 @@ fn worker_http_request(request: &HttpRequest, no_auth_tenant: Option<&str>) -> H
             .headers
             .retain(|header| !header.key.eq_ignore_ascii_case(tenant::ORG_ID_HEADER_NAME));
         request.headers.push(mimir_proto::httpgrpcpb::Header {
-            key: tenant::ORG_ID_HEADER_NAME.to_string(),
+            key: mimir_proto::httpgrpcpb::canonical_header_key(tenant::ORG_ID_HEADER_NAME),
             values: vec![tenant.to_string()],
         });
     }

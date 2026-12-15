@@ -652,10 +652,11 @@ async fn into_httpgrpc_response(
     let mut out_headers: Vec<HttpGrpcHeader> = Vec::new();
     for (name, value) in response.headers() {
         if let Ok(value) = value.to_str() {
-            match out_headers.iter_mut().find(|h| h.key == name.as_str()) {
+            let canonical = mimir_proto::httpgrpcpb::canonical_header_key(name.as_str());
+            match out_headers.iter_mut().find(|h| h.key == canonical) {
                 Some(existing) => existing.values.push(value.to_string()),
                 None => out_headers.push(HttpGrpcHeader {
-                    key: name.as_str().to_string(),
+                    key: canonical,
                     values: vec![value.to_string()],
                 }),
             }

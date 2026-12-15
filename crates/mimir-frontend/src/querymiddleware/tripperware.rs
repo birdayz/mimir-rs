@@ -842,9 +842,16 @@ impl RoundTripper for MetricsHttpRoundTripper {
         };
         let handler = self.middleware.wrap(self.terminal.clone());
         let response = handler.do_req(&ctx, &decoded)?;
+        let encode_start = std::time::Instant::now();
         let (content_type, body) = self
             .codec
             .encode_metrics_query_response(&CodecResponse::new(response), accept)?;
+        let encode_nanos = i64::try_from(encode_start.elapsed().as_nanos()).unwrap_or(i64::MAX);
+        if let Some(stats) =
+            ctx.value::<mimir_proto::statspb::SafeStats>(crate::v2::frontend::stats_key())
+        {
+            stats.add_encode_time(encode_nanos);
+        }
         http::Response::builder()
             .status(http::StatusCode::OK)
             .header(http::header::CONTENT_TYPE, content_type)

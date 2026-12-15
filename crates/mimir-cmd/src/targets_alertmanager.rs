@@ -1563,7 +1563,7 @@ impl AlertmanagerGrpc {
                     .headers
                     .into_iter()
                     .map(|h| mimir_proto::httpgrpcpb::Header {
-                        key: h.key,
+                        key: mimir_proto::httpgrpcpb::canonical_header_key(&h.key),
                         values: h.values,
                     })
                     .collect(),
