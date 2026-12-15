@@ -119,6 +119,10 @@ pub async fn run_mimir(outcome: CliOutcome) -> Result<()> {
 
     cfg.validate_targets()?;
 
+    mimir_proto::timeseries::set_timeseries_unmarshal_caching_enabled(
+        cfg.timeseries_unmarshal_caching_optimization_enabled,
+    );
+
     let _ballast = if outcome.ballast_bytes > 0 {
         vec![0u8; outcome.ballast_bytes as usize]
     } else {

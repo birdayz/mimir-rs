@@ -429,7 +429,12 @@ impl Distributor {
             if created != 0 {
                 series_size += 1 + varint_len(created as u64);
             }
-            stats.rw1_size += len_delimited(series_size);
+            let charged_series_size = if !is_rw2 && self.timeseries_unmarshal_caching_enabled() {
+                ts.raw_bytes().map_or(series_size, <[u8]>::len)
+            } else {
+                series_size
+            };
+            stats.rw1_size += len_delimited(charged_series_size);
             keys.push(h);
         }
         let initial_metadata_index = keys.len();
@@ -516,7 +521,7 @@ impl Distributor {
             c.inc_by(stats.metadata as f64);
         }
         if let Some(h) = pt.incoming_samples_per_request(m) {
-            h.observe(total_samples as f64);
+            h.observe(stats.samples as f64);
         }
         if let Some(h) = pt.incoming_exemplars_per_request(m) {
             h.observe(0.0);
@@ -651,13 +656,17 @@ impl Distributor {
             })
             .collect();
         let topic = ring.topic();
-        match writer.prepare_borrowed_partitions(
+        let preserve_raw_rw1 = !is_rw2
+            && self.timeseries_unmarshal_caching_enabled()
+            && tl.max_global_exemplars_per_user > 0;
+        match writer.prepare_borrowed_partitions_with_raw(
             &topic,
             user_id,
             borrowed,
             &slices,
             initial_metadata_index,
             true,
+            preserve_raw_rw1,
         ) {
             Ok(batch) => BorrowedFastPath::Prepared(PreparedPush {
                 batch,

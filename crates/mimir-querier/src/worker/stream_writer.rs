@@ -602,7 +602,16 @@ impl FrontendClient for TonicFrontendClient {
             "/frontendv2pb.FrontendForQuerier/QueryResult",
         );
         let start = Instant::now();
-        let res = client.query_result(request).await;
+        let res = tokio::select! {
+            result = client.query_result(request) => result,
+            _ = ctx.canceled() => {
+                if ctx.is_deadline_exceeded() {
+                    Err(tonic::Status::deadline_exceeded("context deadline exceeded"))
+                } else {
+                    Err(tonic::Status::cancelled("context canceled"))
+                }
+            }
+        };
         if let Some(hist) = &self.request_duration {
             let status_code = grpc_client_status_label(&res);
             hist.with_label_values(&["/frontendv2pb.FrontendForQuerier/QueryResult", &status_code])
@@ -1250,32 +1259,52 @@ mod abort_on_drop_tests {
         use tokio::net::TcpListener;
         use tokio_stream::wrappers::TcpListenerStream;
 
-        struct OkFrontend;
+        struct ModeFrontend {
+            mode: Arc<std::sync::atomic::AtomicU8>, // 0=ok, 1=error, 2=hang
+        }
 
         #[tonic::async_trait]
-        impl FrontendForQuerier for OkFrontend {
+        impl FrontendForQuerier for ModeFrontend {
             async fn query_result(
                 &self,
                 _req: tonic::Request<QueryResultRequest>,
             ) -> Result<tonic::Response<QueryResultResponse>, tonic::Status> {
-                Ok(tonic::Response::new(QueryResultResponse {}))
+                match self.mode.load(std::sync::atomic::Ordering::SeqCst) {
+                    1 => Err(tonic::Status::internal("frontend boom")),
+                    2 => {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        Ok(tonic::Response::new(QueryResultResponse {}))
+                    }
+                    _ => Ok(tonic::Response::new(QueryResultResponse {})),
+                }
             }
 
             async fn query_result_stream(
                 &self,
                 req: tonic::Request<tonic::Streaming<QueryResultStreamRequest>>,
             ) -> Result<tonic::Response<QueryResultResponse>, tonic::Status> {
-                let mut stream = req.into_inner();
-                while let Some(_msg) = stream.message().await? {}
-                Ok(tonic::Response::new(QueryResultResponse {}))
+                match self.mode.load(std::sync::atomic::Ordering::SeqCst) {
+                    1 => Err(tonic::Status::internal("stream boom")),
+                    2 => {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        Ok(tonic::Response::new(QueryResultResponse {}))
+                    }
+                    _ => {
+                        let mut stream = req.into_inner();
+                        while let Some(_msg) = stream.message().await? {}
+                        Ok(tonic::Response::new(QueryResultResponse {}))
+                    }
+                }
             }
         }
 
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let srv_mode = Arc::clone(&mode);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
             tonic::transport::Server::builder()
-                .add_service(FrontendForQuerierServer::new(OkFrontend))
+                .add_service(FrontendForQuerierServer::new(ModeFrontend { mode: srv_mode }))
                 .serve_with_incoming(TcpListenerStream::new(listener))
                 .await
                 .unwrap();
@@ -1339,9 +1368,68 @@ mod abort_on_drop_tests {
             text.contains(
                 r#"cortex_querier_query_frontend_request_duration_seconds_count{operation="/frontendv2pb.FrontendForQuerier/QueryResultStream",status_code="2xx"} 1"#
             ),
-            "missing QueryResultStream observation:
-{text}"
+            "missing QueryResultStream 2xx observation:\n{text}"
         );
+
+        // Error path: server returns Internal -> status_code="error" on both RPCs.
+        mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            client
+                .query_result_for_context(
+                    &ctx,
+                    QueryResultRequest {
+                        query_id: 3,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .is_err()
+        );
+        let err_stream = client.query_result_stream(&ctx).await.unwrap();
+        assert!(err_stream.close_and_recv().await.is_err());
+
+        // Cancel path: cancel WorkerContext while RPCs are stalled -> status_code="cancel" on both RPCs.
+        mode.store(2, std::sync::atomic::Ordering::SeqCst);
+        let cancel_ctx_u = WorkerContext::background().with_org_id("tenant-a");
+        let cancel_trigger_u = cancel_ctx_u.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel_trigger_u.cancel("context canceled");
+        });
+        assert!(
+            client
+                .query_result_for_context(
+                    &cancel_ctx_u,
+                    QueryResultRequest {
+                        query_id: 4,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .is_err()
+        );
+
+        let cancel_ctx_s = WorkerContext::background().with_org_id("tenant-a");
+        let cancel_trigger_s = cancel_ctx_s.clone();
+        let cancel_stream = client.query_result_stream(&cancel_ctx_s).await.unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel_trigger_s.cancel("context canceled");
+        });
+        assert!(cancel_stream.close_and_recv().await.is_err());
+
+        let mut buf2 = Vec::new();
+        prometheus::Encoder::encode(&prometheus::TextEncoder::new(), &reg.gather(), &mut buf2)
+            .unwrap();
+        let text2 = String::from_utf8(buf2).unwrap();
+        for expected in [
+            r#"cortex_querier_query_frontend_request_duration_seconds_count{operation="/frontendv2pb.FrontendForQuerier/QueryResult",status_code="error"} 1"#,
+            r#"cortex_querier_query_frontend_request_duration_seconds_count{operation="/frontendv2pb.FrontendForQuerier/QueryResultStream",status_code="error"} 1"#,
+            r#"cortex_querier_query_frontend_request_duration_seconds_count{operation="/frontendv2pb.FrontendForQuerier/QueryResult",status_code="cancel"} 1"#,
+            r#"cortex_querier_query_frontend_request_duration_seconds_count{operation="/frontendv2pb.FrontendForQuerier/QueryResultStream",status_code="cancel"} 1"#,
+        ] {
+            assert!(text2.contains(expected), "missing {expected} in:\n{text2}");
+        }
 
         srv.abort();
     }

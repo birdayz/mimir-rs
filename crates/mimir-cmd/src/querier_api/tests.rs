@@ -3300,4 +3300,131 @@ async fn direct_querier_http_1ns_timeout_matches_go_per_engine() {
             assert_eq!(body["error"], expected_msg, "{engine} {uri}: {body}");
         }
     }
+
+    // Engine-specific timeout on fallback: when module.engine == "mimir" with fallback=true
+    // falls back to classic (via unsupported expression OR X-Mimir-Force-Prometheus-Engine: true),
+    // the actually executing engine is classic -> MUST return 503 timeout, NOT 500 internal!
+    struct SlowQuerier;
+    impl Querier for SlowQuerier {
+        fn select(
+            &self,
+            ctx: &LazyContext,
+            _sort: bool,
+            _hints: Option<&SelectHints>,
+            _matchers: &[LabelMatcher],
+        ) -> Box<dyn SeriesSet> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if let Some(cancel) = mimir_querier::query_context::query_cancellation(&ctx.propagation) {
+                    if cancel.is_cancelled() {
+                        return Box::new(ErrSet("context deadline exceeded".to_string()));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Box::new(ConcreteSeriesSet::from_sorted_series(Vec::new()))
+        }
+        fn label_values(
+            &self,
+            _ctx: &LazyContext,
+            _name: &str,
+            _hints: Option<&LabelHints>,
+            _matchers: &[LabelMatcher],
+        ) -> Result<(Vec<String>, Annotations), String> {
+            Ok((Vec::new(), Annotations::new()))
+        }
+        fn label_names(
+            &self,
+            _ctx: &LazyContext,
+            _hints: Option<&LabelHints>,
+            _matchers: &[LabelMatcher],
+        ) -> Result<(Vec<String>, Annotations), String> {
+            Ok((Vec::new(), Annotations::new()))
+        }
+        fn close(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    struct SlowQueryable;
+    impl Queryable for SlowQueryable {
+        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+            Ok(Box::new(SlowQuerier))
+        }
+    }
+
+    let seen = Arc::new(Seen::default());
+    let base = harness_from(
+        MimirConfig::default(),
+        LimitsConfig::default(),
+        "mimir",
+        Arc::new(SlowQueryable),
+        seen,
+        false,
+        false,
+    );
+    let mut classic_opts = classic::engine::EngineOpts::default();
+    classic_opts.lookback_delta = Duration::from_secs(300);
+    classic_opts.enable_binop_fill_modifiers = true;
+    let mut module = (*base.module).clone();
+    module.classic_engine = Arc::new(classic::Engine::new(classic_opts));
+    module.fallback = true;
+    module.query_timeout = Duration::from_millis(80);
+    let module = Arc::new(module);
+
+    // 1. Automatic fallback (unsupported MQE expression with fill modifier) timing out -> 503 timeout!
+    let auto_fb = capture(
+        route_query_request(
+            Arc::clone(&module),
+            request(
+                "GET",
+                "/prometheus/api/v1/query?query=up+%2B+on(__name__)+fill(0)+up&time=1000",
+                Some("tenant-fb"),
+                None,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(auto_fb.status, 503, "automatic classic fallback timeout must be 503: {}", auto_fb.text());
+    let auto_body: serde_json::Value = serde_json::from_str(&auto_fb.text()).unwrap();
+    assert_eq!(auto_body["errorType"], "timeout", "{auto_body}");
+
+    // 2. Forced fallback header timing out -> 503 timeout!
+    let mut forced_req = request(
+        "GET",
+        "/prometheus/api/v1/query?query=up&time=1000",
+        Some("tenant-fb"),
+        None,
+    );
+    forced_req.headers_mut().insert(
+        "X-Mimir-Force-Prometheus-Engine",
+        axum::http::HeaderValue::from_static("true"),
+    );
+    let forced_fb = capture(route_query_request(Arc::clone(&module), forced_req).await).await;
+    assert_eq!(forced_fb.status, 503, "forced classic fallback timeout must be 503: {}", forced_fb.text());
+    let forced_body: serde_json::Value = serde_json::from_str(&forced_fb.text()).unwrap();
+    assert_eq!(forced_body["errorType"], "timeout", "{forced_body}");
+
+    // 3. PromQL regex parse error containing literal "context deadline exceeded" -> 400 bad_data, NOT 500/503!
+    let bad_regex = capture(
+        route_query_request(
+            Arc::clone(&module),
+            request(
+                "GET",
+                "/prometheus/api/v1/query?query=up%7Bjob%3D~%22context+deadline+exceeded%5B%22%7D&time=1000",
+                Some("tenant-fb"),
+                None,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        bad_regex.status,
+        400,
+        "PromQL regex error containing 'context deadline exceeded' must return 400 bad_data: {}",
+        bad_regex.text()
+    );
+    let bad_body: serde_json::Value = serde_json::from_str(&bad_regex.text()).unwrap();
+    assert_eq!(bad_body["errorType"], "bad_data", "{bad_body}");
 }

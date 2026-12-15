@@ -213,6 +213,12 @@ pub(crate) async fn handle_query(
         cancel.set_deadline(mimir_querier::block_streaming::now_instant() + timeout);
     }
     let engine_name = module.engine.clone();
+    let forced_classic =
+        module.fallback && force_fallback_from_headers(&request.headers).unwrap_or(false);
+    let used_classic = Arc::new(AtomicBool::new(
+        module.engine == "prometheus" || forced_classic,
+    ));
+    let used_classic_worker = Arc::clone(&used_classic);
     let module = Arc::clone(module);
     let tenant = tenant.to_string();
     let stream_ctx = cancel.clone();
@@ -221,9 +227,20 @@ pub(crate) async fn handle_query(
         let run = || {
             // A query that was cancelled while it waited for a blocking-pool thread must not start.
             if stream_ctx.is_cancelled() {
-                return cancelled_error_for_engine(&stream_ctx, &module.engine).response();
+                let effective = if used_classic_worker.load(Ordering::Acquire) {
+                    "prometheus"
+                } else {
+                    module.engine.as_str()
+                };
+                return cancelled_error_for_engine(&stream_ctx, effective).response();
             }
-            handle_query_blocking(&module, &tenant, &request, range)
+            handle_query_blocking_with_engine_tracker(
+                &module,
+                &tenant,
+                &request,
+                range,
+                &used_classic_worker,
+            )
         };
         mimir_common::tracing::with_sync_trace_context(trace_ctx.unwrap_or_default(), run)
     });
@@ -232,7 +249,12 @@ pub(crate) async fn handle_query(
             Ok(joined) => joined,
             Err(_) => {
                 cancel.cancel_with(QUERY_TIMED_OUT_CAUSE);
-                return timeout_error_for_engine(&engine_name).response();
+                let effective = if used_classic.load(Ordering::Acquire) {
+                    "prometheus"
+                } else {
+                    engine_name.as_str()
+                };
+                return timeout_error_for_engine(effective).response();
             }
         },
         None => work.await,
@@ -251,12 +273,19 @@ pub(crate) fn handle_query_blocking_for_test(
     request: &ApiRequest,
     range: bool,
 ) -> Response {
-    handle_query_blocking(module, tenant, request, range)
+    let used_classic = AtomicBool::new(module.engine == "prometheus");
+    handle_query_blocking_with_engine_tracker(module, tenant, request, range, &used_classic)
 }
 
-fn handle_query_blocking(module: &Arc<QuerierModule>, tenant: &str, request: &ApiRequest, range: bool) -> Response {
+fn handle_query_blocking_with_engine_tracker(
+    module: &Arc<QuerierModule>,
+    tenant: &str,
+    request: &ApiRequest,
+    range: bool,
+    used_classic: &AtomicBool,
+) -> Response {
     let protobuf = negotiates_protobuf(request);
-    match evaluate(module, tenant, request, range, protobuf) {
+    match evaluate(module, tenant, request, range, protobuf, used_classic) {
         Ok(Evaluated {
             protobuf: Some(result),
             warnings,
@@ -631,7 +660,9 @@ fn evaluate_classic(
     opts: &QueryOptions,
     query: &str,
     protobuf: bool,
+    used_classic: &AtomicBool,
 ) -> Result<EvalOutcome, ApiError> {
+    used_classic.store(true, Ordering::Release);
     let queryable: Arc<dyn classic::storage::Queryable> = Arc::new(ClassicQueryable {
         inner: Arc::clone(&module.queryable),
         tenant_id: tenant.to_string(),
@@ -710,6 +741,7 @@ fn evaluate_streaming_with_fallback(
     opts: &QueryOptions,
     query: &str,
     protobuf: bool,
+    used_classic: &AtomicBool,
 ) -> Result<EvalOutcome, ApiError> {
     if module.fallback && force_fallback_from_headers(&request.headers)? {
         record_fallback(
@@ -717,7 +749,17 @@ fn evaluate_streaming_with_fallback(
             mimir_streamingpromql::compat::FALLBACK_FORCED_BY_HTTP_HEADER,
         );
         return evaluate_classic(
-            module, tenant, request, range, start, end, step_ms, opts, query, protobuf,
+            module,
+            tenant,
+            request,
+            range,
+            start,
+            end,
+            step_ms,
+            opts,
+            query,
+            protobuf,
+            used_classic,
         );
     }
     let storage: Arc<dyn Storage> = Arc::new(StreamingStorage {
@@ -763,7 +805,17 @@ fn evaluate_streaming_with_fallback(
                 record_fallback(module, &reason);
                 clear_error_classification();
                 return evaluate_classic(
-                    module, tenant, request, range, start, end, step_ms, opts, query, protobuf,
+                    module,
+                    tenant,
+                    request,
+                    range,
+                    start,
+                    end,
+                    step_ms,
+                    opts,
+                    query,
+                    protobuf,
+                    used_classic,
                 );
             }
             return Err(construction_error(
@@ -773,9 +825,15 @@ fn evaluate_streaming_with_fallback(
             ));
         }
         Err(mimir_streamingpromql::compat::EngineError::Other(err)) => {
-            let timeout = err.starts_with("query timed out");
-            let canceled = err.starts_with("query was canceled");
-            return Err(construction_error(err, timeout, canceled));
+            if let Some(cancel) =
+                mimir_querier::query_context::query_cancellation(&request.propagation)
+            {
+                if cancel.is_cancelled() {
+                    clear_error_classification();
+                    return Err(cancelled_error_for_engine(&cancel, "mimir"));
+                }
+            }
+            return Err(construction_error(err, false, false));
         }
     };
     let _watch = q.cancellation_token().map(|flag| {
@@ -794,7 +852,17 @@ fn evaluate_streaming_with_fallback(
             record_fallback(module, reason);
             clear_error_classification();
             return evaluate_classic(
-                module, tenant, request, range, start, end, step_ms, opts, query, protobuf,
+                module,
+                tenant,
+                request,
+                range,
+                start,
+                end,
+                step_ms,
+                opts,
+                query,
+                protobuf,
+                used_classic,
             );
         }
     }
@@ -811,12 +879,22 @@ fn evaluate_streaming_with_fallback(
         if let Some(cancel) = mimir_querier::query_context::query_cancellation(&request.propagation) {
             if cancel.is_cancelled() {
                 clear_error_classification();
-                return Err(cancelled_error_for_engine(&cancel, &module.engine));
+                return Err(cancelled_error_for_engine(&cancel, "mimir"));
             }
         }
-        if err.contains("context deadline exceeded") || err.starts_with("query timed out") {
-            clear_error_classification();
-            return Err(timeout_error_for_engine(&module.engine));
+        match res.error_kind {
+            mimir_streamingpromql::QueryErrorKind::Timeout => {
+                clear_error_classification();
+                return Err(timeout_error_for_engine("mimir"));
+            }
+            mimir_streamingpromql::QueryErrorKind::Canceled => {
+                clear_error_classification();
+                return Err(ApiError::new(
+                    ErrorType::Canceled,
+                    "query was canceled in query execution",
+                ));
+            }
+            mimir_streamingpromql::QueryErrorKind::Other => {}
         }
         return Err(translated_api_error(err));
     }
@@ -836,6 +914,7 @@ fn evaluate(
     request: &ApiRequest,
     range: bool,
     protobuf: bool,
+    used_classic: &AtomicBool,
 ) -> Result<Evaluated, ApiError> {
     let form = &request.form;
     let limit = parse_limit(form.get("limit")).map_err(|err| ApiError::invalid_param(err, "limit"))?;
@@ -869,10 +948,32 @@ fn evaluate(
 
     clear_error_classification();
     let (result_type, result, mut pb, mut warnings, infos) = if module.engine == "prometheus" {
-        evaluate_classic(module, tenant, request, range, start, end, step_ms, &opts, query, protobuf)?
+        evaluate_classic(
+            module,
+            tenant,
+            request,
+            range,
+            start,
+            end,
+            step_ms,
+            &opts,
+            query,
+            protobuf,
+            used_classic,
+        )?
     } else {
         evaluate_streaming_with_fallback(
-            module, tenant, request, range, start, end, step_ms, &opts, query, protobuf,
+            module,
+            tenant,
+            request,
+            range,
+            start,
+            end,
+            step_ms,
+            &opts,
+            query,
+            protobuf,
+            used_classic,
         )?
     };
     let len = pb.as_ref().map_or(result.len, pb_len);

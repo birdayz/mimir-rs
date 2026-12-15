@@ -780,6 +780,7 @@ async fn p1_2_kafka_partition_writer_enforces_deadline() {
     let requests = vec![PartitionWriteRequestOwned {
         partition_id: 0,
         write_request: req_of(vec![series(&[("__name__", "m")], now_ms())]),
+        raw_timeseries: Vec::new(),
     }];
     let res = tokio::time::timeout(
         Duration::from_secs(10),

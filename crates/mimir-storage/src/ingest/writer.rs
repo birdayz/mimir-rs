@@ -149,6 +149,12 @@ pub struct PartitionWriteRequest<'a> {
     pub write_request: &'a cortexpb::WriteRequest,
 }
 
+pub struct PartitionWriteRequestWithRaw<'a> {
+    pub partition_id: i32,
+    pub write_request: &'a cortexpb::WriteRequest,
+    pub raw_timeseries: Option<&'a [Option<Bytes>]>,
+}
+
 /// Produces `cortexpb::WriteRequest`s to Kafka using record format v0, v1, or v2 and the
 /// configured Kafka batch compression codec.
 pub struct IngestWriter {
@@ -910,6 +916,25 @@ impl Writer {
         user_id: &str,
         partition_requests: &[PartitionWriteRequest<'_>],
     ) -> Result<(), WriterError> {
+        let with_raw: Vec<PartitionWriteRequestWithRaw<'_>> = partition_requests
+            .iter()
+            .map(|pr| PartitionWriteRequestWithRaw {
+                partition_id: pr.partition_id,
+                write_request: pr.write_request,
+                raw_timeseries: None,
+            })
+            .collect();
+        self.multi_write_sync_with_raw(ctx, topic, user_id, &with_raw)
+            .await
+    }
+
+    pub async fn multi_write_sync_with_raw(
+        &self,
+        ctx: &ProduceContext,
+        topic: &str,
+        user_id: &str,
+        partition_requests: &[PartitionWriteRequestWithRaw<'_>],
+    ) -> Result<(), WriterError> {
         let Some(client) = self.client.read().clone() else {
             return Err(WriterError::NotRunning);
         };
@@ -922,11 +947,12 @@ impl Writer {
             if is_write_request_empty(pr.write_request) {
                 continue;
             }
-            let (recs, req_size_bytes) = self.serializer.to_records(
+            let (recs, req_size_bytes) = self.serializer.to_records_with_raw(
                 topic,
                 pr.partition_id,
                 user_id,
                 pr.write_request,
+                pr.raw_timeseries,
                 self.max_record_size_bytes,
             )?;
             self.metrics.records_per_request.observe(recs.len() as f64);
@@ -985,6 +1011,28 @@ impl Writer {
         initial_metadata_index: usize,
         labels_prevalidated_utf8: bool,
     ) -> Result<PreparedPartitionBatch, WriterError> {
+        self.prepare_borrowed_partitions_with_raw(
+            topic,
+            user_id,
+            req,
+            slices,
+            initial_metadata_index,
+            labels_prevalidated_utf8,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_borrowed_partitions_with_raw(
+        &self,
+        topic: &str,
+        user_id: &str,
+        req: &BorrowedWriteRequest<'_, '_>,
+        slices: &[BorrowedPartitionSlice<'_>],
+        initial_metadata_index: usize,
+        labels_prevalidated_utf8: bool,
+        preserve_raw_rw1: bool,
+    ) -> Result<PreparedPartitionBatch, WriterError> {
         let Some(client) = self.client.read().clone() else {
             return Err(WriterError::NotRunning);
         };
@@ -997,7 +1045,7 @@ impl Writer {
             if slice.indexes.is_empty() {
                 continue;
             }
-            let (recs, req_size_bytes) = self.serializer.borrowed_to_records(
+            let (recs, req_size_bytes) = self.serializer.borrowed_to_records_with_raw(
                 topic,
                 slice.partition_id,
                 user_id,
@@ -1006,6 +1054,7 @@ impl Writer {
                 initial_metadata_index,
                 self.max_record_size_bytes,
                 labels_prevalidated_utf8,
+                preserve_raw_rw1,
             )?;
             self.metrics.records_per_request.observe(recs.len() as f64);
             for r in recs {

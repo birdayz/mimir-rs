@@ -855,14 +855,19 @@ impl MultitenantAlertmanager {
                 return Err(format!("blank Alertmanager configuration for {}", cfg.user));
             }
             raw = fallback.clone();
-            AmConfig::load(&fallback).map_err(|e| {
+            crate::config::with_utf8_strict_mode(self.cfg.utf8_strict_mode, || {
+                AmConfig::load(&fallback)
+            })
+            .map_err(|e| {
                 format!(
                     "unable to load fallback configuration for {}: {e}",
                     cfg.user
                 )
             })?
         } else {
-            match AmConfig::load(&raw) {
+            match crate::config::with_utf8_strict_mode(self.cfg.utf8_strict_mode, || {
+                AmConfig::load(&raw)
+            }) {
                 Ok(parsed) => parsed,
                 Err(e) => {
                     if self.get(&cfg.user).is_some() {

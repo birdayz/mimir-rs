@@ -11,7 +11,7 @@ use mimir_proto::queryrangepb::{NodeQueryCost, PrometheusData, PrometheusRespons
 use mimir_proto::statspb::SafeStats;
 use mimir_streamingpromql::operators::selectors::{Storage, StorageQuerier};
 use mimir_streamingpromql::types::{parse_explain_values, Error as EngineError, MimirQueryOpts};
-use mimir_streamingpromql::{Engine, Value};
+use mimir_streamingpromql::{Engine, QueryErrorKind, Value};
 use tokio::runtime::Handle;
 
 use super::codec::{Codec, READ_CONSISTENCY_HEADER, READ_CONSISTENCY_MAX_DELAY_HEADER};
@@ -161,6 +161,35 @@ impl EngineQueryRequestRoundTripperHandler {
         request: &RequestContext,
         req: &MetricsQueryRequest,
     ) -> HandlerResult {
+        struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                if let Some(handle) = self.0.take() {
+                    handle.abort();
+                }
+            }
+        }
+
+        // Go pkg/streamingpromql/evaluator.go:73-78: propagate engine timeout into the
+        // evaluation context so stalled remoteexec dispatches and stream reads cancel immediately.
+        let (eval_request, _timeout_guard) = match self.engine.timeout().filter(|d| !d.is_zero()) {
+            Some(timeout) => {
+                let deadline = std::time::Instant::now() + timeout;
+                let child = request.with_deadline(deadline);
+                let watched = child.clone();
+                let handle = self.runtime.spawn(async move {
+                    tokio::select! {
+                        () = tokio::time::sleep(timeout) => {
+                            watched.cancel(FrontendError::DeadlineExceeded);
+                        }
+                        () = watched.cancelled() => {}
+                    }
+                });
+                (child, AbortOnDrop(Some(handle)))
+            }
+            None => (request.clone(), AbortOnDrop(None)),
+        };
+        let request = &eval_request;
         let explain = req.get_explain();
         let stats_param = match req {
             MetricsQueryRequest::Range(r) => r.stats.as_str(),
@@ -203,11 +232,45 @@ impl EngineQueryRequestRoundTripperHandler {
                 ));
             }
         };
-        let mut q = created.map_err(|err| convert_to_api_error(&qctx, &err, APIErrorType::Internal))?;
+        let mut q = created.map_err(|err| {
+            let kind = if request.is_cancelled()
+                && matches!(request.cause(), FrontendError::DeadlineExceeded)
+            {
+                QueryErrorKind::Timeout
+            } else {
+                QueryErrorKind::Other
+            };
+            convert_to_api_error(&qctx, &err, kind, APIErrorType::Internal)
+        })?;
+        let _cancel_watch = q.cancellation_token().map(|flag| {
+            let watched = request.clone();
+            if watched.is_cancelled() {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+                AbortOnDrop(None)
+            } else {
+                AbortOnDrop(Some(self.runtime.spawn(async move {
+                    watched.cancelled().await;
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                })))
+            }
+        });
 
         let res = q.exec();
         if let Some(err) = &res.error {
-            return Err(convert_to_api_error(&qctx, err, APIErrorType::Exec));
+            let (effective_msg, effective_kind) = if res.error_kind == QueryErrorKind::Canceled
+                && request.is_cancelled()
+                && matches!(request.cause(), FrontendError::DeadlineExceeded)
+            {
+                ("context deadline exceeded: query timed out", QueryErrorKind::Timeout)
+            } else {
+                (err.as_str(), res.error_kind)
+            };
+            return Err(convert_to_api_error(
+                &qctx,
+                effective_msg,
+                effective_kind,
+                APIErrorType::Exec,
+            ));
         }
         let (result_type, data) = promql_result_to_samples(&res.value);
 
@@ -271,26 +334,24 @@ impl MetricsQueryHandler for EngineQueryRequestRoundTripperHandler {
 fn convert_to_api_error(
     qctx: &RemoteExecutionQueryContext,
     message: &str,
+    error_kind: QueryErrorKind,
     fallback: APIErrorType,
 ) -> MiddlewareError {
     if let Some(typed) = qctx.typed_error(message) {
         return MiddlewareError::from_api(frontend_error_to_api_error(typed, fallback));
     }
-    // Go apierror.TypeForError: deadline exceeded -> Timeout (503, non-retryable),
-    // canceled -> Canceled (499), planner range-vector/string error -> BadData (400).
-    let error_type = if message.contains("context deadline exceeded")
-        || message.starts_with("query timed out")
-    {
-        APIErrorType::Timeout
-    } else if message.contains("context canceled")
-        || message.starts_with("query was canceled")
-        || message == "query execution cancelled"
-    {
-        APIErrorType::Canceled
-    } else if message.starts_with("query expression produces a ") {
-        APIErrorType::BadData
-    } else {
-        fallback
+    // Go apierror.TypeForError: typed deadline exceeded -> Timeout (503, non-retryable),
+    // typed canceled -> Canceled (499), planner range-vector/string error -> BadData (400).
+    let error_type = match error_kind {
+        QueryErrorKind::Timeout => APIErrorType::Timeout,
+        QueryErrorKind::Canceled => APIErrorType::Canceled,
+        QueryErrorKind::Other => {
+            if message.starts_with("query expression produces a ") {
+                APIErrorType::BadData
+            } else {
+                fallback
+            }
+        }
     };
     MiddlewareError::from_api(APIError::new(error_type, message))
 }

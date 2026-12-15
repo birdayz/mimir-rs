@@ -121,7 +121,8 @@ pub use version::{
 pub use writer::{
     err_write_request_data_item_too_large_msg, is_write_request_empty,
     marshal_write_request_to_records, produce_results_err, successful_produce_records_stats,
-    BorrowedPartitionSlice, IngestWriter, PartitionWriteRequest, PreparedPartitionBatch, Writer,
+    BorrowedPartitionSlice, IngestWriter, PartitionWriteRequest, PartitionWriteRequestWithRaw,
+    PreparedPartitionBatch, Writer,
     WriterError, WriterMetrics, WriterOptions,
     DEFAULT_MAX_INFLIGHT_PRODUCE_REQUESTS,
 };

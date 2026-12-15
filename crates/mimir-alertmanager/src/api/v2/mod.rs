@@ -486,6 +486,31 @@ fn check_json_content_type_header(headers: &axum::http::HeaderMap) -> Option<Res
     None
 }
 
+fn split_outside_quotes(s: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (i, c) in s.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quotes = false;
+            }
+        } else if c == '"' {
+            in_quotes = true;
+        } else if c == sep {
+            parts.push(&s[start..i]);
+            start = i + c.len_utf8();
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
 /// Go `go-openapi/runtime/middleware/negotiate.go` + `errors.InvalidResponseFormat`:
 /// all Alertmanager v2 API routes produce `application/json`. If an `Accept` header is present
 /// and rejects `application/json` (e.g. `Accept: application/xml`), return 406 Not Acceptable.
@@ -501,12 +526,12 @@ fn check_accept_json(headers: &axum::http::HeaderMap) -> Option<Response> {
         return None;
     }
     for header_val in values {
-        for item in header_val.split(',') {
+        for item in split_outside_quotes(header_val, ',') {
             let item = item.trim();
             if item.is_empty() {
                 continue;
             }
-            let mut parts = item.split(';');
+            let mut parts = split_outside_quotes(item, ';').into_iter();
             let media = parts.next().unwrap_or("").trim().to_ascii_lowercase();
             let mut q = 1.0_f64;
             for param in parts {
@@ -2768,7 +2793,37 @@ mod tests {
             r#"{"code":406,"message":"unsupported media type requested, only [application/json] are available"}"#
         );
 
-        for ok_accept in [None, Some("application/json"), Some("*/*"), Some("application/*, text/plain")] {
+        for bad_accept in [
+            r#"text/plain;note="a,application/json,b""#,
+            r#"text/plain;note="a\"b,application/json""#,
+            r#"text/plain;note="a;q=1,application/json""#,
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/api/v2/alerts")
+                        .header("accept", bad_accept)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_ACCEPTABLE,
+                "quoted comma inside Accept parameter must not match application/json: {bad_accept}"
+            );
+        }
+
+        for ok_accept in [
+            None,
+            Some("application/json"),
+            Some("*/*"),
+            Some("application/*, text/plain"),
+            Some(r#"text/plain;note="a,b", application/json"#),
+        ] {
             let mut req = axum::http::Request::builder()
                 .method("GET")
                 .uri("/api/v2/alerts");

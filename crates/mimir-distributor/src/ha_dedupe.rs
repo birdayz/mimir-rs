@@ -169,6 +169,16 @@ pub fn sort_by_accepted(
     replica_infos: &HashMap<HaReplica, ReplicaInfo>,
     replicas: &mut [HaReplica],
 ) -> isize {
+    sort_by_accepted_with_raw(req, &mut [], replica_infos, replicas)
+}
+
+pub fn sort_by_accepted_with_raw(
+    req: &mut WriteRequest,
+    raw_timeseries: &mut [Option<bytes::Bytes>],
+    replica_infos: &HashMap<HaReplica, ReplicaInfo>,
+    replicas: &mut [HaReplica],
+) -> isize {
+    let track_raw = raw_timeseries.len() == req.timeseries.len();
     if replicas.is_empty() {
         return -1;
     }
@@ -191,6 +201,9 @@ pub fn sort_by_accepted(
             break;
         }
         req.timeseries.swap(left as usize, right as usize);
+        if track_raw {
+            raw_timeseries.swap(left as usize, right as usize);
+        }
         replicas.swap(left as usize, right as usize);
         left += 1;
         right -= 1;
@@ -211,9 +224,28 @@ pub fn remove_ha_replica_labels(
     replica_infos: &HashMap<HaReplica, ReplicaInfo>,
     ha_replica_label: &str,
 ) {
+    remove_ha_replica_labels_with_raw(
+        req,
+        &mut [],
+        last_accepted,
+        replicas,
+        replica_infos,
+        ha_replica_label,
+    );
+}
+
+pub fn remove_ha_replica_labels_with_raw(
+    req: &mut WriteRequest,
+    raw_timeseries: &mut [Option<bytes::Bytes>],
+    last_accepted: isize,
+    replicas: &[HaReplica],
+    replica_infos: &HashMap<HaReplica, ReplicaInfo>,
+    ha_replica_label: &str,
+) {
     if last_accepted < 0 {
         return;
     }
+    let track_raw = raw_timeseries.len() == req.timeseries.len();
     for i in 0..=last_accepted as usize {
         let Some(replica) = replicas.get(i) else {
             continue;
@@ -225,8 +257,14 @@ pub fn remove_ha_replica_labels(
             continue;
         }
         if let Some(ts) = req.timeseries.get_mut(i) {
+            let before = ts.labels.len();
             ts.labels
                 .retain(|label| label.name_str().ok() != Some(ha_replica_label));
+            if track_raw && ts.labels.len() != before {
+                if let Some(slot) = raw_timeseries.get_mut(i) {
+                    *slot = None;
+                }
+            }
         }
     }
 }
@@ -301,6 +339,19 @@ impl HaDedupe {
         group: &str,
         next: &mut (dyn FnMut(&mut WriteRequest) -> Result<(), HaDedupeError> + Send),
     ) -> Result<(), HaDedupeError> {
+        self.dedupe_per_request_with_raw(user, req, &mut [], now_ms, group, next)
+            .await
+    }
+
+    pub async fn dedupe_per_request_with_raw(
+        &self,
+        user: &str,
+        req: &mut WriteRequest,
+        raw_timeseries: &mut [Option<bytes::Bytes>],
+        now_ms: i64,
+        group: &str,
+        next: &mut (dyn FnMut(&mut WriteRequest) -> Result<(), HaDedupeError> + Send),
+    ) -> Result<(), HaDedupeError> {
         let (cluster_label, replica_label) = self.ha_labels(user);
         let Some(first) = req.timeseries.first() else {
             return next(req);
@@ -329,9 +380,14 @@ impl HaDedupe {
         {
             Ok(remove_replica) => {
                 if remove_replica {
-                    for ts in &mut req.timeseries {
+                    let track_raw = raw_timeseries.len() == req.timeseries.len();
+                    for (idx, ts) in req.timeseries.iter_mut().enumerate() {
+                        let before = ts.labels.len();
                         ts.labels
                             .retain(|label| label.name_str().ok() != Some(replica_label.as_str()));
+                        if track_raw && ts.labels.len() != before {
+                            raw_timeseries[idx] = None;
+                        }
                     }
                 } else {
                     DistributorMetrics::inc(
@@ -404,6 +460,18 @@ impl HaDedupe {
         now_ms: i64,
         group: &str,
     ) -> (bool, Option<HaDedupeError>) {
+        self.dedupe_per_sample_split_with_raw(user, req, &mut Vec::new(), now_ms, group)
+            .await
+    }
+
+    pub async fn dedupe_per_sample_split_with_raw(
+        &self,
+        user: &str,
+        req: &mut WriteRequest,
+        raw_timeseries: &mut Vec<Option<bytes::Bytes>>,
+        now_ms: i64,
+        group: &str,
+    ) -> (bool, Option<HaDedupeError>) {
         let (cluster_label, replica_label) = self.ha_labels(user);
         let use_sample_time = self.use_sample_time_for_failover(user);
         let (mut replicas, mut replica_infos) =
@@ -455,9 +523,12 @@ impl HaDedupe {
             Vec::new()
         };
 
-        let last_accepted = sort_by_accepted(req, &replica_infos, &mut replicas);
-        remove_ha_replica_labels(
+        let track_raw = raw_timeseries.len() == req.timeseries.len();
+        let last_accepted =
+            sort_by_accepted_with_raw(req, raw_timeseries, &replica_infos, &mut replicas);
+        remove_ha_replica_labels_with_raw(
             req,
+            raw_timeseries,
             last_accepted,
             &replicas,
             &replica_infos,
@@ -507,9 +578,16 @@ impl HaDedupe {
         }
 
         if last_accepted >= 0 {
-            req.timeseries.truncate(last_accepted as usize + 1);
+            let kept = last_accepted as usize + 1;
+            req.timeseries.truncate(kept);
+            if track_raw {
+                raw_timeseries.truncate(kept);
+            }
         } else {
             req.timeseries.clear();
+            if track_raw {
+                raw_timeseries.clear();
+            }
         }
 
         let err = rejection_errors

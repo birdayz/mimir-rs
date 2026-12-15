@@ -421,6 +421,14 @@ impl MaxSeriesMiddleware {
     /// Runs the active-series limiter and mutates `req` in place, returning
     /// the limit error to surface after the downstream write (if any).
     pub fn pretrack(&self, req: &mut Request) -> Result<MaxSeriesDecision, PushError> {
+        self.pretrack_with_raw(req, &mut Vec::new())
+    }
+
+    pub fn pretrack_with_raw(
+        &self,
+        req: &mut Request,
+        raw_timeseries: &mut Vec<Option<bytes::Bytes>>,
+    ) -> Result<MaxSeriesDecision, PushError> {
         let (tenant_id, metadata) = parse_tenant(&self.user_id)?;
         let limits_key = metadata.with_tenant(&tenant_id);
         let group = req.group.clone();
@@ -459,8 +467,12 @@ impl MaxSeriesMiddleware {
 
         let mut error = None;
         if !rejected_hashes.is_empty() {
-            let discarded_samples =
-                filter_out_rejected_series(req_body, &hashes, &rejected_hashes);
+            let discarded_samples = filter_out_rejected_series_with_raw(
+                req_body,
+                raw_timeseries,
+                &hashes,
+                &rejected_hashes,
+            );
             if let Some(counter) = &self.discarded_samples_per_user_series_limit {
                 counter
                     .with_label_values(&[&tenant_id, &group])
@@ -579,12 +591,25 @@ pub fn filter_out_rejected_series(
     hashes: &[u64],
     rejected_hashes: &[u64],
 ) -> i64 {
+    filter_out_rejected_series_with_raw(req, &mut Vec::new(), hashes, rejected_hashes)
+}
+
+pub fn filter_out_rejected_series_with_raw(
+    req: &mut WriteRequest,
+    raw_timeseries: &mut Vec<Option<bytes::Bytes>>,
+    hashes: &[u64],
+    rejected_hashes: &[u64],
+) -> i64 {
+    let track_raw = raw_timeseries.len() == req.timeseries.len();
     let rejected: HashSet<u64> = rejected_hashes.iter().copied().collect();
     let mut out = 0usize;
     let mut discarded = 0i64;
     for idx in 0..req.timeseries.len() {
         if !rejected.contains(&hashes.get(idx).copied().unwrap_or_default()) {
             req.timeseries.swap(out, idx);
+            if track_raw {
+                raw_timeseries.swap(out, idx);
+            }
             out += 1;
         } else {
             discarded +=
@@ -592,6 +617,9 @@ pub fn filter_out_rejected_series(
         }
     }
     req.timeseries.truncate(out);
+    if track_raw {
+        raw_timeseries.truncate(out);
+    }
     discarded
 }
 

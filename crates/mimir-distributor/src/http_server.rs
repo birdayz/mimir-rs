@@ -125,8 +125,9 @@ impl HttpPushHandler {
                 }
             }
         } else {
+            let capture_raw = !is_rw2 && self.distributor.timeseries_unmarshal_caching_enabled();
             let (mut write_request, raw_timeseries, uncompressed_size) =
-                match decode_body_with_size_and_raw(is_rw2, &body, self.max_request_size) {
+                match decode_body_with_size_and_raw(is_rw2, capture_raw, &body, self.max_request_size) {
                     Ok(decoded) => decoded,
                     Err(response) => return rejected(*response),
                 };
@@ -234,11 +235,15 @@ impl HttpPushHandler {
                                     }
                                     BorrowedFastPath::Fallback => {
                                         let backing = bytes::Bytes::copy_from_slice(&buf);
+                                        let capture_raw = !is_rw2
+                                            && self
+                                                .distributor
+                                                .timeseries_unmarshal_caching_enabled();
                                         let (write_request, raw_timeseries) =
                                             to_owned_write_request_with_raw(
                                                 &backing,
                                                 &borrowed,
-                                                !is_rw2,
+                                                capture_raw,
                                             );
                                         state.raw_timeseries = raw_timeseries;
                                         FastStep::Fallback(write_request, state)
@@ -456,13 +461,20 @@ fn to_owned_write_request_with_raw(
 }
 
 fn decode_body(is_rw2: bool, body: &[u8], max_request_size: usize) -> DecodeWriteRequestResult {
-    decode_body_with_size_and_raw(is_rw2, body, max_request_size).map(|(req, _, _)| req)
+    decode_body_with_size_and_raw(
+        is_rw2,
+        !is_rw2 && mimir_proto::timeseries::is_timeseries_unmarshal_caching_enabled(),
+        body,
+        max_request_size,
+    )
+    .map(|(req, _, _)| req)
 }
 
 type DecodedBodyWithRaw = (WriteRequest, Vec<Option<bytes::Bytes>>, usize);
 
 fn decode_body_with_size_and_raw(
     is_rw2: bool,
+    capture_raw: bool,
     body: &[u8],
     max_request_size: usize,
 ) -> Result<DecodedBodyWithRaw, Box<Response>> {
@@ -478,7 +490,7 @@ fn decode_body_with_size_and_raw(
     DECODE_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         let result =
-            decode_write_request_borrowed_with_raw(&decompressed, opts, !is_rw2, &mut scratch)
+            decode_write_request_borrowed_with_raw(&decompressed, opts, capture_raw, &mut scratch)
                 .map(|(req, raw)| (req, raw, uncompressed_size))
                 .map_err(|err| bad_request(err.to_string()));
         scratch.clear_or_shrink(MAX_RETAINED_SCRATCH_BYTES);

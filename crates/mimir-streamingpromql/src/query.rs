@@ -13,7 +13,9 @@ use mimir_tsdb::labels::Labels;
 
 use crate::evaluator::{EvaluationObserver, EvaluationSummary, Evaluator, NodeCompletionInfo};
 use crate::planning::Node;
-use crate::result::{PromString, QueryResult, QueryStats, Sample, Scalar, Series, Value};
+use crate::result::{
+    PromString, QueryErrorKind, QueryResult, QueryStats, Sample, Scalar, Series, Value,
+};
 use crate::types::{
     pool::{put_fpoint_slice, put_hpoint_slice, put_series_metadata_slice},
     Annotations, Error, FPoint, HPoint, InstantVectorSeriesData, OperatorEvaluationStats,
@@ -162,6 +164,11 @@ impl Query {
                 };
                 if let Err(error) = finish_result {
                     self.result.error = Some(error.to_string());
+                    self.result.error_kind = match &error {
+                        crate::types::Error::Timeout(_) => QueryErrorKind::Timeout,
+                        crate::types::Error::Canceled(_) => QueryErrorKind::Canceled,
+                        _ => QueryErrorKind::Other,
+                    };
                     if let crate::types::Error::NotSupported(reason) = &error {
                         self.result.not_supported_reason =
                             Some(crate::engine::strip_not_supported_prefix(reason.clone()));
@@ -179,6 +186,11 @@ impl Query {
             }
             Err(error) => {
                 self.result.error = Some(error.to_string());
+                self.result.error_kind = match &error {
+                    crate::types::Error::Timeout(_) => QueryErrorKind::Timeout,
+                    crate::types::Error::Canceled(_) => QueryErrorKind::Canceled,
+                    _ => QueryErrorKind::Other,
+                };
                 if let crate::types::Error::NotSupported(reason) = &error {
                     self.result.not_supported_reason =
                         Some(crate::engine::strip_not_supported_prefix(reason.clone()));

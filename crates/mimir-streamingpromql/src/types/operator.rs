@@ -102,6 +102,8 @@ pub enum Error {
     Message(String),
     NotSupported(String),
     Limit(String),
+    Timeout(String),
+    Canceled(String),
 }
 
 impl std::fmt::Display for Error {
@@ -114,7 +116,10 @@ impl std::fmt::Display for Error {
             Error::NotSupported(s) => {
                 write!(f, "{}: {s}", crate::compat::NOT_SUPPORTED_BY_STREAMING_ENGINE)
             }
-            Error::Message(s) | Error::Limit(s) => f.write_str(s),
+            Error::Message(s)
+            | Error::Limit(s)
+            | Error::Timeout(s)
+            | Error::Canceled(s) => f.write_str(s),
         }
     }
 }

@@ -349,11 +349,11 @@ impl Evaluator {
 }
 
 fn check_cancelled(cancelled: &AtomicBool, deadline: Option<Instant>) -> Result<(), Error> {
-    if cancelled.load(Ordering::Acquire) {
-        return Err(Error::Message("query execution cancelled".into()));
-    }
     if deadline.is_some_and(|deadline| Instant::now() > deadline) {
-        return Err(Error::Message("context deadline exceeded: query timed out".into()));
+        return Err(Error::Timeout("context deadline exceeded: query timed out".into()));
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Err(Error::Canceled("query execution cancelled".into()));
     }
     Ok(())
 }

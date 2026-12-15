@@ -4999,37 +4999,204 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn writer_client_metrics_carry_node_id_label_via_kprom() {
+    async fn writer_client_metrics_carry_node_id_label_via_real_broker_exchange() {
+        use bytes::{BufMut, BytesMut};
+        use kafka_protocol::messages::api_versions_response::{ApiVersion, ApiVersionsResponse};
+        use kafka_protocol::messages::metadata_response::{
+            MetadataResponse, MetadataResponseBroker, MetadataResponsePartition,
+            MetadataResponseTopic,
+        };
+        use kafka_protocol::messages::produce_response::{
+            PartitionProduceResponse, ProduceResponse, TopicProduceResponse,
+        };
+        use kafka_protocol::messages::{
+            ApiKey, BrokerId, ProduceRequest, RequestHeader, ResponseHeader, TopicName,
+        };
+        use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
+        use mimir_config::types::StringSliceCSV;
+        use mimir_config::GoDuration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (mut rd, mut wr) = stream.split();
+                    loop {
+                        let mut len_buf = [0u8; 4];
+                        if rd.read_exact(&mut len_buf).await.is_err() {
+                            break;
+                        }
+                        let len = u32::from_be_bytes(len_buf) as usize;
+                        let mut payload = vec![0u8; len];
+                        if rd.read_exact(&mut payload).await.is_err() {
+                            break;
+                        }
+                        let mut buf = Bytes::from(payload);
+                        let key_i16 = i16::from_be_bytes([buf[0], buf[1]]);
+                        let ver = i16::from_be_bytes([buf[2], buf[3]]);
+                        let api_key = ApiKey::try_from(key_i16).unwrap();
+                        let req_hdr =
+                            RequestHeader::decode(&mut buf, api_key.request_header_version(ver))
+                                .unwrap();
+                        let mut out = BytesMut::new();
+                        out.put_u32(0);
+                        let resp_hdr_ver = if api_key == ApiKey::ApiVersions {
+                            0
+                        } else {
+                            api_key.response_header_version(ver)
+                        };
+                        let mut resp_hdr = ResponseHeader::default();
+                        resp_hdr.correlation_id = req_hdr.correlation_id;
+                        resp_hdr.encode(&mut out, resp_hdr_ver).unwrap();
+
+                        match api_key {
+                            ApiKey::ApiVersions => {
+                                let mut r = ApiVersionsResponse::default();
+                                for (k, mn, mx) in [
+                                    (ApiKey::ApiVersions as i16, 0, 3),
+                                    (ApiKey::Metadata as i16, 0, 12),
+                                    (ApiKey::Produce as i16, 3, 9),
+                                ] {
+                                    let mut av = ApiVersion::default();
+                                    av.api_key = k;
+                                    av.min_version = mn;
+                                    av.max_version = mx;
+                                    r.api_keys.push(av);
+                                }
+                                r.encode(&mut out, ver).unwrap();
+                            }
+                            ApiKey::Metadata => {
+                                let mut b = MetadataResponseBroker::default();
+                                b.node_id = BrokerId(0);
+                                b.host = StrBytes::from_static_str("127.0.0.1");
+                                b.port = addr.port() as i32;
+                                let mut t = MetadataResponseTopic::default();
+                                t.name = Some(TopicName(StrBytes::from_static_str("ingest-kprom")));
+                                let mut p = MetadataResponsePartition::default();
+                                p.partition_index = 0;
+                                p.leader_id = BrokerId(0);
+                                t.partitions.push(p);
+                                let mut r = MetadataResponse::default();
+                                r.brokers = vec![b];
+                                r.topics = vec![t];
+                                r.encode(&mut out, ver).unwrap();
+                            }
+                            ApiKey::Produce => {
+                                let req = ProduceRequest::decode(&mut buf, ver).unwrap();
+                                let mut resp = ProduceResponse::default();
+                                for rt in &req.topic_data {
+                                    let mut tr = TopicProduceResponse::default();
+                                    tr.name = rt.name.clone();
+                                    for rp in &rt.partition_data {
+                                        let mut pr = PartitionProduceResponse::default();
+                                        pr.index = rp.index;
+                                        pr.error_code = 0;
+                                        pr.base_offset = 1;
+                                        tr.partition_responses.push(pr);
+                                    }
+                                    resp.responses.push(tr);
+                                }
+                                resp.encode(&mut out, ver).unwrap();
+                            }
+                            _ => {}
+                        }
+                        let frame_len = (out.len() - 4) as u32;
+                        out[0..4].copy_from_slice(&frame_len.to_be_bytes());
+                        if wr.write_all(&out).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
         let reg = prometheus::Registry::new();
-        let cfg = KafkaConfig {
-            address: mimir_config::StringSliceCSV(vec!["127.0.0.1:1".to_string()]),
+        let mut cfg = KafkaConfig {
+            address: StringSliceCSV(vec![addr.to_string()]),
+            topic: "ingest-kprom".to_string(),
+            producer_compression: "none".to_string(),
+            write_timeout: GoDuration::from_secs(2),
             ..Default::default()
         };
+        cfg.dial_timeout = GoDuration::from_secs(2);
         let client = KafkaWriterClient::new_with_prefix(
             &cfg,
-            1,
+            4,
             WRITER_METRICS_PREFIX,
             Some(&reg),
-            KafkaWriterClientOptions::default(),
+            KafkaWriterClientOptions {
+                disable_default_topic: false,
+                disable_linger: true,
+            },
         )
         .unwrap();
-        let kprom = client.kprom_metrics.as_ref().expect("kprom metrics");
-        kprom.on_broker_connect("0", true);
-        kprom.on_e2e("0", 128, 64);
+
+        let offset = client
+            .produce_sync(WriterRecord {
+                topic: "ingest-kprom".to_string(),
+                partition: 0,
+                key: Bytes::from_static(b"tenant-kprom"),
+                value: Bytes::from_static(b"payload-bytes"),
+                ..Default::default()
+            })
+            .await
+            .expect("produce_sync against fake broker must succeed");
+        assert_eq!(offset, 1);
 
         let mut buf = Vec::new();
         prometheus::Encoder::encode(&prometheus::TextEncoder::new(), &reg.gather(), &mut buf)
             .unwrap();
         let text = String::from_utf8(buf).unwrap();
-        for expected in [
-            r#"cortex_ingest_storage_writer_connects_total{node_id="0"} 1"#,
-            r#"cortex_ingest_storage_writer_write_bytes_total{node_id="0"} 128"#,
-            r#"cortex_ingest_storage_writer_read_bytes_total{node_id="0"} 64"#,
-        ] {
-            assert!(text.contains(expected), "missing {expected} in:
-{text}");
+
+        let mut saw_connect = false;
+        let mut saw_write = false;
+        let mut saw_read = false;
+        for line in text.lines() {
+            if line.starts_with("cortex_ingest_storage_writer_connects_total{node_id=") {
+                let val: f64 = line.rsplit(' ').next().unwrap().parse().unwrap();
+                assert!(val >= 1.0, "expected connects >= 1: {line}");
+                saw_connect = true;
+            }
+            if line.starts_with("cortex_ingest_storage_writer_write_bytes_total{node_id=") {
+                let val: f64 = line.rsplit(' ').next().unwrap().parse().unwrap();
+                assert!(val > 0.0, "expected write_bytes > 0: {line}");
+                saw_write = true;
+            }
+            if line.starts_with("cortex_ingest_storage_writer_read_bytes_total{node_id=") {
+                let val: f64 = line.rsplit(' ').next().unwrap().parse().unwrap();
+                assert!(val > 0.0, "expected read_bytes > 0: {line}");
+                saw_read = true;
+            }
         }
+        assert!(
+            saw_connect && saw_write && saw_read,
+            "real broker exchange must populate connects/write_bytes/read_bytes with node_id label:\n{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with(r#"cortex_ingest_storage_writer_write_bytes_total{node_id="0"}"#)),
+            "expected broker node_id=\"0\" write_bytes_total:\n{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with(r#"cortex_ingest_storage_writer_read_bytes_total{node_id="0"}"#)),
+            "expected broker node_id=\"0\" read_bytes_total:\n{text}"
+        );
+        assert!(
+            !text
+                .lines()
+                .any(|l| l.starts_with("cortex_ingest_storage_writer_connects_total ")),
+            "connects_total must carry node_id label, not unlabeled:\n{text}"
+        );
+
         client.close();
+        srv.abort();
     }
 
 }

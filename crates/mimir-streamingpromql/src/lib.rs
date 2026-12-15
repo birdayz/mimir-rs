@@ -45,6 +45,7 @@ pub use mimir_tsdb::labels::Labels;
 pub use operators::selectors::{MemorySeries, MemoryStorage, Storage, StorageSample};
 pub use query::Query;
 pub use result::{
-    InstantVector, PromString, QueryResult, QueryStats, RangeVector, Sample, Scalar, Series, Value,
+    InstantVector, PromString, QueryErrorKind, QueryResult, QueryStats, RangeVector, Sample,
+    Scalar, Series, Value,
 };
 pub use types::{NodeQueryCost, QuerySamples, QueryTimeRange};

@@ -770,10 +770,73 @@ fn scan_utf8_token<'a>(rest: &'a str, input: &str) -> Result<(String, &'a str), 
     }
 }
 
-/// Parse one or more Prometheus / Alertmanager UTF-8 matcher expressions,
-/// e.g. `{a="b", "service.name"="payments-🚀", service.name="unquoted-🚀"}`.
-/// Ported from `github.com/prometheus/alertmanager/matcher/parse`.
+/// Parse one or more Alertmanager matcher expressions according to the active mode
+/// (classic `pkg/labels.ParseMatchers` when `!utf8_strict_mode()`, or UTF-8
+/// `matcher/parse.Matchers` when `utf8_strict_mode()`), matching Go
+/// `pkg/mimir/modules.go:1474-1488` (`compat.InitFromFlags`).
 pub fn parse_matchers(input: &str) -> Result<Vec<LabelMatcher>, String> {
+    parse_matchers_with_mode(input, utf8_strict_mode())
+}
+
+pub fn parse_matchers_with_mode(
+    input: &str,
+    utf8_strict: bool,
+) -> Result<Vec<LabelMatcher>, String> {
+    if utf8_strict {
+        parse_matchers_utf8(input)
+    } else {
+        parse_matchers_classic(input)
+    }
+}
+
+/// Go `pkg/labels.ParseMatchers` (the classic comma-separated matchers parser).
+pub fn parse_matchers_classic(input: &str) -> Result<Vec<LabelMatcher>, String> {
+    let mut s = input;
+    if let Some(stripped) = s.strip_prefix('{') {
+        s = stripped;
+    }
+    if let Some(stripped) = s.strip_suffix('}') {
+        s = stripped;
+    }
+    let mut inside_quotes = false;
+    let mut escaped = false;
+    let mut token = String::new();
+    let mut tokens = Vec::new();
+    for r in s.chars() {
+        match r {
+            ',' if !inside_quotes => {
+                tokens.push(std::mem::take(&mut token));
+                continue;
+            }
+            '"' => {
+                if !escaped {
+                    inside_quotes = !inside_quotes;
+                } else {
+                    escaped = false;
+                }
+            }
+            '\\' => {
+                escaped = !escaped;
+            }
+            _ => {
+                escaped = false;
+            }
+        }
+        token.push(r);
+    }
+    let trimmed = token.trim();
+    if !trimmed.is_empty() {
+        tokens.push(trimmed.to_string());
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        out.push(parse_matcher_classic(&tok)?);
+    }
+    Ok(out)
+}
+
+/// Go `matcher/parse.Matchers` (UTF-8 strict matcher parser).
+pub fn parse_matchers_utf8(input: &str) -> Result<Vec<LabelMatcher>, String> {
     let s = input.trim();
     let has_open_brace = s.starts_with('{');
     let body = if has_open_brace {
@@ -889,23 +952,61 @@ pub fn parse_matcher_classic(s: &str) -> Result<LabelMatcher, String> {
 
 static UTF8_STRICT_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+thread_local! {
+    static UTF8_STRICT_MODE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Go `featurecontrol.FeatureUTF8StrictMode`: only the UTF-8 matcher parser is used.
 pub fn set_utf8_strict_mode(enabled: bool) {
     UTF8_STRICT_MODE.store(enabled, std::sync::atomic::Ordering::SeqCst);
 }
 
-pub fn utf8_strict_mode() -> bool {
-    UTF8_STRICT_MODE.load(std::sync::atomic::Ordering::SeqCst)
+/// Temporarily overrides `utf8_strict_mode()` on the current thread (used when loading
+/// configs for an engine with an explicit mode and in race-free parallel tests).
+pub fn with_utf8_strict_mode<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    UTF8_STRICT_MODE_OVERRIDE.with(|cell| {
+        let prev = cell.replace(Some(enabled));
+        struct Restore<'a>(&'a std::cell::Cell<Option<bool>>, Option<bool>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _restore = Restore(cell, prev);
+        f()
+    })
 }
 
-/// Go `compat.Matcher` in the default (fallback) mode: the UTF-8 parser,
-/// falling back to the classic parser when only it accepts the input or the
-/// two disagree.
+pub fn utf8_strict_mode() -> bool {
+    UTF8_STRICT_MODE_OVERRIDE
+        .with(|cell| cell.get())
+        .unwrap_or_else(|| UTF8_STRICT_MODE.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// Go `compat.Matcher` matching Mimir's `pkg/mimir/modules.go:1474-1488`:
+/// classic parser when `!utf8_strict`, UTF-8 strict parser when `utf8_strict`.
+pub fn parse_matcher_with_mode(input: &str, utf8_strict: bool) -> Result<LabelMatcher, String> {
+    if !utf8_strict {
+        return parse_matcher_classic(input);
+    }
+    if input.starts_with('{') || input.ends_with('}') {
+        return Err(format!("unexpected open or close brace: {input}"));
+    }
+    let mut ms = parse_matchers_utf8(input)?;
+    if ms.len() == 1 {
+        Ok(ms.remove(0))
+    } else {
+        Err(format!("expected exactly one matcher: {input}"))
+    }
+}
+
+/// Go `compat.FallbackMatcherParser`: the UTF-8 parser, falling back to the
+/// classic parser when only it accepts the input or the two disagree.
 pub fn parse_matcher_fallback(input: &str) -> Result<LabelMatcher, String> {
     if input.starts_with('{') || input.ends_with('}') {
         return Err(format!("unexpected open or close brace: {input}"));
     }
-    let utf8 = parse_matchers(input).and_then(|mut ms| {
+    let utf8 = parse_matchers_utf8(input).and_then(|mut ms| {
         if ms.len() == 1 {
             Ok(ms.remove(0))
         } else {

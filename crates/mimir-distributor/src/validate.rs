@@ -1199,6 +1199,30 @@ pub fn validate_label_pairs(
     value_too_long_summaries: Option<&mut LabelValueTooLongSummaries>,
     total_samples_and_histograms: i64,
 ) -> bool {
+    let mut _changed = false;
+    validate_label_pairs_tracking_changes(
+        res,
+        cfg,
+        ls,
+        skip_label_validation,
+        skip_label_count_validation,
+        value_too_long_summaries,
+        total_samples_and_histograms,
+        &mut _changed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn validate_label_pairs_tracking_changes(
+    res: &mut ValidationResult,
+    cfg: &LabelValidationConfig,
+    ls: &mut [cortexpb::LabelPair],
+    skip_label_validation: bool,
+    skip_label_count_validation: bool,
+    value_too_long_summaries: Option<&mut LabelValueTooLongSummaries>,
+    total_samples_and_histograms: i64,
+    labels_changed: &mut bool,
+) -> bool {
     let series_string = |ls: &[cortexpb::LabelPair]| from_label_adapters_to_string(&pairs_to_adapters(ls));
 
     let Some(metric_idx) = ls.iter().position(|l| l.name.as_ref() == b"__name__") else {
@@ -1345,6 +1369,7 @@ pub fn validate_label_pairs(
                     } else {
                         bytes::Bytes::from(hash_label_value(&label_value))
                     };
+                    *labels_changed = true;
                 }
             }
         }

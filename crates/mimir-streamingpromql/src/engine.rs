@@ -500,6 +500,10 @@ impl Engine {
         self.timeout = timeout;
     }
 
+    pub fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+
     fn range_vector_splitting_materializer(
         options: &EngineOptions,
         metrics: &EngineMetrics,

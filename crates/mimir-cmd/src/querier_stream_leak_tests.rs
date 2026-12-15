@@ -1177,8 +1177,14 @@ async fn store_gateway_streams_are_released_on_query_timeout_and_dropped_request
         let fixture = store_fixture(engine, &probe, addr, LimitsConfig::default()).await;
         probe.set(Behavior::slow());
         let (code, body) = run_query(&fixture, "sum(soak_gauge)", "&timeout=300ms", None).await;
-        let expected_timeout = if engine == "prometheus" { 503 } else { 500 };
-        assert_eq!(code, expected_timeout, "{engine}: {body}");
+        if engine == "prometheus" {
+            assert_eq!(code, 503, "{engine}: {body}");
+            assert!(body.contains("query timed out in query execution"), "{engine}: {body}");
+        } else {
+            assert_eq!(code, 500, "{engine}: {body}");
+            assert!(body.contains("\"errorType\":\"internal\""), "{engine}: {body}");
+            assert!(body.contains("context deadline exceeded"), "{engine}: {body}");
+        }
         assert_drained(&probe.open, &format!("{engine} timeout")).await;
 
         let before = probe.started.load(Ordering::SeqCst);
@@ -1542,8 +1548,14 @@ async fn real_bucket_stores_release_the_query_gate_and_unload_blocks_after_aband
         }
 
         let (code, body) = run_query(&fixture, "sum(soak_gauge)", "&timeout=100ms", None).await;
-        let expected_timeout = if engine == "prometheus" { 503 } else { 500 };
-        assert_eq!(code, expected_timeout, "{engine}: {body}");
+        if engine == "prometheus" {
+            assert_eq!(code, 503, "{engine}: {body}");
+            assert!(body.contains("query timed out in query execution"), "{engine}: {body}");
+        } else {
+            assert_eq!(code, 500, "{engine}: {body}");
+            assert!(body.contains("\"errorType\":\"internal\""), "{engine}: {body}");
+            assert!(body.contains("context deadline exceeded"), "{engine}: {body}");
+        }
         assert_drained(&open, &format!("{engine} timeout")).await;
         assert_gate_drained(&real.registry, &format!("{engine} timeout")).await;
 
@@ -1770,8 +1782,12 @@ async fn real_ingester_flush_completes_after_mixed_query_shapes_and_cancellation
             }
             for task in tasks {
                 let (query, code, body) = task.await.unwrap();
+                let expected_mqe_deadline = code == 500
+                    && engine == "mimir"
+                    && body.contains("\"errorType\":\"internal\"")
+                    && body.contains("context deadline exceeded");
                 assert!(
-                    matches!(code, 200 | 400 | 499 | 500 | 503),
+                    matches!(code, 200 | 400 | 499 | 503) || expected_mqe_deadline,
                     "{engine} {query}: unexpected {code}: {body}"
                 );
             }

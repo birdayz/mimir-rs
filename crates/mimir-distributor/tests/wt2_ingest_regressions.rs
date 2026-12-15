@@ -668,11 +668,13 @@ async fn negative_zero_admission_matches_go_limit_on_borrowed_and_owned_paths_an
         );
 
         for use_borrowed in [true, false] {
-            for (limit, expect_ok) in [(exact_go_limit, true), (exact_go_limit - 1, false)] {
+            for (caching, expected_limit) in [(false, exact_go_limit), (true, neg_zero_raw.len() as i64)] {
+            for (limit, expect_ok) in [(expected_limit, true), (expected_limit - 1, false)] {
                 let prep_cfg = PrepConfig {
                     limits: prepare_default_limits(),
                     configure: Some(Box::new(move |cfg| {
                         cfg.default_limits.max_inflight_push_requests_bytes = limit;
+                        cfg.timeseries_unmarshal_caching_optimization_enabled = Some(caching);
                     })),
                     ..Default::default()
                 };
@@ -728,7 +730,7 @@ async fn negative_zero_admission_matches_go_limit_on_borrowed_and_owned_paths_an
                     assert_eq!(
                         resp.status(),
                         StatusCode::OK,
-                        "version={version:?} borrowed={use_borrowed} must admit -0.0 at exact Go byte limit {exact_go_limit}"
+                        "version={version:?} borrowed={use_borrowed} caching={caching} must admit -0.0 at exact Go byte limit {expected_limit}"
                     );
                     let captured_recs = records.lock().unwrap().clone();
                     assert_eq!(
@@ -810,9 +812,10 @@ async fn negative_zero_admission_matches_go_limit_on_borrowed_and_owned_paths_an
                     );
                     assert!(
                         records.lock().unwrap().is_empty(),
-                        "rejected push must emit 0 Kafka records for borrowed={use_borrowed} {version:?}"
+                        "rejected push must emit 0 Kafka records for borrowed={use_borrowed} caching={caching} {version:?}"
                     );
                 }
+            }
             }
         }
     }
@@ -1356,7 +1359,516 @@ async fn samples_per_request_histogram_excludes_native_histograms() {
     );
     assert!(
         text.contains(r#"cortex_distributor_samples_per_request_sum{user="tenant-nh-sum"} 2"#),
-        "samples_per_request_sum must exclude native histograms (expected 2, not 3):
-{text}"
+        "samples_per_request_sum must exclude native histograms (expected 2, not 3):\n{text}"
     );
+
+    // Also verify the borrowed Kafka fast path excludes native histograms from samples_per_request_sum.
+    struct NoopBroker;
+    impl KafkaProducerClient for NoopBroker {
+        fn produce(
+            &self,
+            mut record: WriterRecord,
+            on_done: Box<dyn FnOnce(WriterRecord, Result<i64, ProducerError>) + Send>,
+        ) {
+            record.offset = 1;
+            on_done(record, Ok(1));
+        }
+        fn buffered_produce_bytes(&self) -> i64 {
+            0
+        }
+        fn buffered_produce_records(&self) -> i64 {
+            0
+        }
+        fn close(&self) {}
+    }
+
+    let mut b_limits = prepare_default_limits();
+    b_limits.native_histograms_ingestion_enabled = true;
+    let mut b_prep = prepare_with_partition(
+        PrepConfig {
+            limits: b_limits,
+            ..PrepConfig::default()
+        },
+        4,
+        1,
+        true,
+    )
+    .remove(0);
+    b_prep.distributor.cfg.ingest_storage_send_to_ingesters = false;
+    let producer = KafkaProducer::new(Arc::new(NoopBroker), 0, None);
+    let kafka_cfg = mimir_config::KafkaConfig {
+        address: mimir_config::StringSliceCSV(vec!["127.0.0.1:9".into()]),
+        topic: "ingest".into(),
+        producer_record_version: 2,
+        ..Default::default()
+    };
+    let writer = Writer::new(kafka_cfg, None, WriterOptions::default())
+        .unwrap()
+        .with_producer(producer);
+    b_prep.distributor.partition_writer = Some(Arc::new(KafkaPartitionWriter::new(Arc::new(writer))));
+    assert!(b_prep.distributor.can_use_borrowed_kafka_fast_path());
+
+    let raw_req = cortexpb::WriteRequest {
+        timeseries: vec![
+            cortexpb::TimeSeries {
+                labels: vec![cortexpb::LabelPair::from_static("__name__", "float_metric")],
+                samples: vec![
+                    cortexpb::Sample { value: 1.0, timestamp_ms: now_ms },
+                    cortexpb::Sample { value: 2.0, timestamp_ms: now_ms + 1000 },
+                ],
+                ..Default::default()
+            },
+            cortexpb::TimeSeries {
+                labels: vec![cortexpb::LabelPair::from_static("__name__", "nh_metric")],
+                histograms: vec![cortexpb::Histogram {
+                    count: Some(cortexpb::histogram::Count::CountInt(5)),
+                    sum: 10.0,
+                    schema: 0,
+                    zero_threshold: 0.001,
+                    zero_count: Some(cortexpb::histogram::ZeroCount::ZeroCountInt(1)),
+                    positive_spans: vec![cortexpb::BucketSpan { offset: 0, length: 1 }],
+                    positive_deltas: vec![4],
+                    timestamp: now_ms,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let compressed = snap::raw::Encoder::new()
+        .compress_vec(&raw_req.encode_to_vec())
+        .unwrap();
+    let b_handler = HttpPushHandler {
+        distributor: Arc::new(b_prep.distributor.clone()),
+        metrics: Arc::new(b_prep.distributor.push_metrics.clone()),
+        retry: mimir_distributor::push::RetryConfig::default(),
+        max_request_size: 1024 * 1024,
+        allow_skip_label_name_validation: false,
+        allow_skip_label_count_validation: false,
+    };
+    let b_resp = router(b_handler)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/push")
+                .header("x-scope-orgid", "tenant-nh-borrowed")
+                .header("content-type", "application/x-protobuf")
+                .body(Body::from(compressed))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b_resp.status(), StatusCode::OK);
+    assert_eq!(
+        counter_value(
+            &b_prep.registry,
+            "cortex_distributor_samples_in_total",
+            &[("user", "tenant-nh-borrowed")]
+        ),
+        Some(3.0),
+        "borrowed path samples_in_total includes float + native histogram samples"
+    );
+    let b_text = render_metrics(&b_prep.registry);
+    assert!(
+        b_text.contains(r#"cortex_distributor_samples_per_request_count{user="tenant-nh-borrowed"} 1"#),
+        "borrowed path expected samples_per_request_count=1:\n{b_text}"
+    );
+    assert!(
+        b_text.contains(r#"cortex_distributor_samples_per_request_sum{user="tenant-nh-borrowed"} 2"#),
+        "borrowed path samples_per_request_sum must exclude native histograms (expected 2, not 3):\n{b_text}"
+    );
+}
+
+#[tokio::test]
+async fn prealloc_raw_rw1_survives_ha_dedupe_partial_active_series_rejection_and_dual_write_kafka_v0() {
+    use mimir_distributor::distributor::{
+        IngesterPushClient, IngesterPushPool, SharedPushRequest,
+    };
+    use mimir_distributor::distributor_middleware::{
+        stable_hash_for_labels, UsageTracker,
+    };
+    use mimir_distributor::errors::ReplicasDidNotMatchError;
+    use mimir_distributor::ha_tracker::{HaTracker, HaTrackerError};
+    use mimir_proto::compat::LabelAdapter;
+    use mimir_ring::ring::replication_set_tracker::RingContext;
+
+    let neg_zero_pattern: [u8; 9] = [0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80];
+    let encode_neg_zero_series = |labels: &[(&str, &str)]| -> Vec<u8> {
+        let mut sample_bytes = Vec::new();
+        sample_bytes.push(0x09);
+        sample_bytes.extend_from_slice(&(-0.0f64).to_bits().to_le_bytes());
+        prost::encoding::int64::encode(2, &FIXED_NOW_MS, &mut sample_bytes);
+        let mut ts = Vec::new();
+        for &(k, v) in labels {
+            let lp = cortexpb::LabelPair::from_strs(k, v);
+            prost::encoding::message::encode(1, &lp, &mut ts);
+        }
+        prost::encoding::bytes::encode(2, &sample_bytes, &mut ts);
+        ts
+    };
+    let encode_rw1_snappy = |series: &[Vec<u8>]| -> Vec<u8> {
+        let mut wr = Vec::new();
+        for ts in series {
+            prost::encoding::bytes::encode(1, ts, &mut wr);
+        }
+        snap::raw::Encoder::new().compress_vec(&wr).unwrap()
+    };
+
+    struct WireCapturingIngester(Arc<Mutex<Vec<Vec<u8>>>>);
+    impl IngesterPushClient for WireCapturingIngester {
+        fn push<'a>(
+            &'a self,
+            _ctx: &'a RingContext,
+            _user_id: &'a str,
+            req: &'a cortexpb::WriteRequest,
+            _metadata: &'a tonic::metadata::MetadataMap,
+        ) -> futures::future::BoxFuture<'a, Result<cortexpb::WriteResponse, BoxDynError>> {
+            self.0.lock().unwrap().push(req.encode_to_vec());
+            Box::pin(async { Ok(cortexpb::WriteResponse::default()) })
+        }
+        fn push_shared<'a>(
+            &'a self,
+            _ctx: &'a RingContext,
+            _user_id: &'a str,
+            req: SharedPushRequest,
+            _metadata: &'a tonic::metadata::MetadataMap,
+        ) -> futures::future::BoxFuture<'a, Result<cortexpb::WriteResponse, BoxDynError>> {
+            let wire = if req.has_raw_timeseries() {
+                req.materialize_prealloc().encode_to_vec()
+            } else {
+                req.materialize().encode_to_vec()
+            };
+            self.0.lock().unwrap().push(wire);
+            Box::pin(async { Ok(cortexpb::WriteResponse::default()) })
+        }
+    }
+    struct SinglePool(Arc<dyn IngesterPushClient>);
+    impl IngesterPushPool for SinglePool {
+        fn get_client_for_instance<'a>(
+            &'a self,
+            _instance: &'a mimir_proto::ringpb::InstanceDesc,
+        ) -> futures::future::BoxFuture<'a, Result<Arc<dyn IngesterPushClient>, BoxDynError>> {
+            let c = Arc::clone(&self.0);
+            Box::pin(async move { Ok(c) })
+        }
+    }
+
+    // 1. HA dedupe survival: 1 untouched non-HA series + 1 HA primary (replica stripped) + 1 HA deduped.
+    struct FixedHaTracker;
+    #[async_trait::async_trait]
+    impl HaTracker for FixedHaTracker {
+        async fn check_replica(
+            &self,
+            _user: &str,
+            cluster: &str,
+            replica: &str,
+            _now_ms: i64,
+            _sample_time_ms: i64,
+        ) -> Result<(), HaTrackerError> {
+            if replica == "r1" {
+                Ok(())
+            } else {
+                let _ = cluster;
+                Err(HaTrackerError::ReplicasDidNotMatch(ReplicasDidNotMatchError {
+                    elected: "r1".to_string(),
+                    replica: replica.to_string(),
+                }))
+            }
+        }
+        fn max_label_value_length(&self, _user: &str) -> i64 {
+            2048
+        }
+    }
+
+    let mut ha_limits = prepare_default_limits();
+    ha_limits.max_global_exemplars_per_user = 1000;
+    ha_limits.accept_ha_samples = true;
+    ha_limits.ha_tracker_per_sample_dedupe = true;
+    ha_limits.ha_cluster_label = "cluster".to_string();
+    ha_limits.ha_replica_label = "__replica__".to_string();
+    let ha_wires = Arc::new(Mutex::new(Vec::new()));
+    let mut ha_prep = prepare(PrepConfig {
+        num_distributors: 1,
+        num_ingesters: 1,
+        happy_ingesters: 1,
+        replication_factor: 1,
+        limits: ha_limits,
+        ha_tracker: Some(Arc::new(FixedHaTracker)),
+        ..PrepConfig::default()
+    })
+    .remove(0);
+    ha_prep.distributor.ingester_pool =
+        Arc::new(SinglePool(Arc::new(WireCapturingIngester(Arc::clone(&ha_wires)))));
+    ha_prep.distributor.now = Arc::new(|| UNIX_EPOCH + Duration::from_millis(FIXED_NOW_MS as u64));
+
+    let ha_body = encode_rw1_snappy(&[
+        encode_neg_zero_series(&[("__name__", "non_ha_untouched")]),
+        encode_neg_zero_series(&[
+            ("__name__", "ha_primary"),
+            ("__replica__", "r1"),
+            ("cluster", "c1"),
+        ]),
+        encode_neg_zero_series(&[
+            ("__name__", "ha_secondary_deduped"),
+            ("__replica__", "r2"),
+            ("cluster", "c1"),
+        ]),
+    ]);
+    let ha_handler = HttpPushHandler {
+        distributor: Arc::new(ha_prep.distributor.clone()),
+        metrics: Arc::new(ha_prep.distributor.push_metrics.clone()),
+        retry: mimir_distributor::push::RetryConfig::default(),
+        max_request_size: 1024 * 1024,
+        allow_skip_label_name_validation: false,
+        allow_skip_label_count_validation: false,
+    };
+    let ha_resp = router(ha_handler)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/push")
+                .header("x-scope-orgid", "tenant-ha")
+                .header("content-type", "application/x-protobuf")
+                .body(Body::from(ha_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ha_resp.status(), StatusCode::ACCEPTED);
+    let wire = ha_wires.lock().unwrap().pop().expect("ingester wire");
+    let decoded = cortexpb::WriteRequest::decode(wire.as_slice()).unwrap();
+    assert_eq!(decoded.timeseries.len(), 2, "deduped series must be dropped");
+    let neg_zero_count = wire
+        .windows(neg_zero_pattern.len())
+        .filter(|w| *w == neg_zero_pattern)
+        .count();
+    assert_eq!(
+        neg_zero_count, 1,
+        "untouched non-HA series must keep raw -0.0 bytes while modified HA primary re-marshals"
+    );
+    let ha_primary = decoded
+        .timeseries
+        .iter()
+        .find(|ts| ts.labels.iter().any(|l| l.value.as_ref() == b"ha_primary"))
+        .expect("ha_primary present");
+    assert!(
+        !ha_primary
+            .labels
+            .iter()
+            .any(|l| l.name.as_ref() == b"__replica__"),
+        "ha_primary must have __replica__ stripped"
+    );
+
+    // 2. Partial active-series rejection survival: reject series B, keep series A untouched -> preserves -0.0!
+    let rejected_hash = stable_hash_for_labels(&[LabelAdapter {
+        name: "__name__".to_string(),
+        value: "series_rejected".to_string(),
+    }]);
+    struct PartialRejectTracker(u64);
+    impl UsageTracker for PartialRejectTracker {
+        fn can_track_async(&self, _user_id: &str) -> bool {
+            false
+        }
+        fn track_series(&self, _user_id: &str, series: &[u64]) -> Result<Vec<u64>, String> {
+            Ok(series
+                .iter()
+                .copied()
+                .filter(|h| *h == self.0)
+                .collect())
+        }
+        fn track_series_multi(
+            &self,
+            users: &[mimir_distributor::compartments::UserSeries],
+        ) -> Result<Vec<Vec<u64>>, String> {
+            Ok(users
+                .iter()
+                .map(|u| {
+                    u.series
+                        .iter()
+                        .copied()
+                        .filter(|h| *h == self.0)
+                        .collect()
+                })
+                .collect())
+        }
+        fn track_series_async(&self, _user_id: &str, _series: &[u64]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let mut ms_limits = prepare_default_limits();
+    ms_limits.max_global_exemplars_per_user = 1000;
+    let ms_wires = Arc::new(Mutex::new(Vec::new()));
+    let mut ms_prep = prepare(PrepConfig {
+        num_distributors: 1,
+        num_ingesters: 1,
+        happy_ingesters: 1,
+        replication_factor: 1,
+        limits: ms_limits,
+        ..PrepConfig::default()
+    })
+    .remove(0);
+    ms_prep.distributor.ingester_pool =
+        Arc::new(SinglePool(Arc::new(WireCapturingIngester(Arc::clone(&ms_wires)))));
+    ms_prep.distributor.usage_tracker = Some(Arc::new(PartialRejectTracker(rejected_hash)));
+    ms_prep.distributor.now = Arc::new(|| UNIX_EPOCH + Duration::from_millis(FIXED_NOW_MS as u64));
+
+    let ms_body = encode_rw1_snappy(&[
+        encode_neg_zero_series(&[("__name__", "series_rejected")]),
+        encode_neg_zero_series(&[("__name__", "series_kept")]),
+    ]);
+    let ms_handler = HttpPushHandler {
+        distributor: Arc::new(ms_prep.distributor.clone()),
+        metrics: Arc::new(ms_prep.distributor.push_metrics.clone()),
+        retry: mimir_distributor::push::RetryConfig::default(),
+        max_request_size: 1024 * 1024,
+        allow_skip_label_name_validation: false,
+        allow_skip_label_count_validation: false,
+    };
+    let ms_resp = router(ms_handler)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/push")
+                .header("x-scope-orgid", "tenant-ms")
+                .header("content-type", "application/x-protobuf")
+                .body(Body::from(ms_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ms_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let ms_wire = ms_wires.lock().unwrap().pop().expect("surviving series pushed");
+    let ms_decoded = cortexpb::WriteRequest::decode(ms_wire.as_slice()).unwrap();
+    assert_eq!(ms_decoded.timeseries.len(), 1);
+    assert_eq!(
+        ms_decoded.timeseries[0].labels[0].value.as_ref(),
+        b"series_kept"
+    );
+    assert!(
+        ms_wire
+            .windows(neg_zero_pattern.len())
+            .any(|w| w == neg_zero_pattern),
+        "surviving untouched series after partial active-series rejection must preserve raw -0.0 bytes"
+    );
+
+    // 3. Dual-write Kafka v0 + ingester parity: BOTH destinations preserve raw -0.0 when caching=true & unmodified!
+    struct CapturingBroker(Arc<Mutex<Vec<WriterRecord>>>);
+    impl KafkaProducerClient for CapturingBroker {
+        fn produce(
+            &self,
+            mut record: WriterRecord,
+            on_done: Box<dyn FnOnce(WriterRecord, Result<i64, ProducerError>) + Send>,
+        ) {
+            record.offset = 1;
+            self.0.lock().unwrap().push(record.clone());
+            on_done(record, Ok(1));
+        }
+        fn buffered_produce_bytes(&self) -> i64 {
+            0
+        }
+        fn buffered_produce_records(&self) -> i64 {
+            0
+        }
+        fn close(&self) {}
+    }
+
+    for (caching, expect_neg_zero) in [(true, true), (false, false)] {
+        let mut dw_limits = prepare_default_limits();
+        dw_limits.max_global_exemplars_per_user = 1000;
+        let dw_ing_wires = Arc::new(Mutex::new(Vec::new()));
+        let dw_kafka_recs = Arc::new(Mutex::new(Vec::new()));
+        let mut dw_prep = prepare_with_partition(
+            PrepConfig {
+                num_distributors: 1,
+                num_ingesters: 1,
+                happy_ingesters: 1,
+                replication_factor: 1,
+                limits: dw_limits,
+                configure: Some(Box::new(move |cfg| {
+                    cfg.timeseries_unmarshal_caching_optimization_enabled = Some(caching);
+                })),
+                ..PrepConfig::default()
+            },
+            4,
+            1,
+            true,
+        )
+        .remove(0);
+        dw_prep.distributor.cfg.ingest_storage_enabled = true;
+        dw_prep.distributor.cfg.ingest_storage_send_to_ingesters = true;
+        dw_prep.distributor.ingester_pool =
+            Arc::new(SinglePool(Arc::new(WireCapturingIngester(Arc::clone(&dw_ing_wires)))));
+        dw_prep.distributor.now =
+            Arc::new(|| UNIX_EPOCH + Duration::from_millis(FIXED_NOW_MS as u64));
+        let producer =
+            KafkaProducer::new(Arc::new(CapturingBroker(Arc::clone(&dw_kafka_recs))), 0, None);
+        let kafka_cfg = mimir_config::KafkaConfig {
+            address: mimir_config::StringSliceCSV(vec!["127.0.0.1:9".into()]),
+            topic: "ingest".into(),
+            producer_record_version: RecordVersion::V0.as_u32() as i64,
+            ..Default::default()
+        };
+        let writer = Writer::new(kafka_cfg, None, WriterOptions::default())
+            .unwrap()
+            .with_producer(producer);
+        dw_prep.distributor.partition_writer =
+            Some(Arc::new(KafkaPartitionWriter::new(Arc::new(writer))));
+
+        let dw_body = encode_rw1_snappy(&[encode_neg_zero_series(&[("__name__", "dual_write_nz")])]);
+        let dw_handler = HttpPushHandler {
+            distributor: Arc::new(dw_prep.distributor.clone()),
+            metrics: Arc::new(dw_prep.distributor.push_metrics.clone()),
+            retry: mimir_distributor::push::RetryConfig::default(),
+            max_request_size: 1024 * 1024,
+            allow_skip_label_name_validation: false,
+            allow_skip_label_count_validation: false,
+        };
+        let dw_resp = router(dw_handler)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/push")
+                    .header("x-scope-orgid", "tenant-dw")
+                    .header("content-type", "application/x-protobuf")
+                    .body(Body::from(dw_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dw_resp.status(), StatusCode::OK);
+
+        let ing_wire = dw_ing_wires.lock().unwrap().pop().expect("ingester push");
+        let kafka_rec = dw_kafka_recs.lock().unwrap().pop().expect("kafka v0 record");
+        assert_eq!(
+            ing_wire
+                .windows(neg_zero_pattern.len())
+                .any(|w| w == neg_zero_pattern),
+            expect_neg_zero,
+            "ingester wire -0.0 mismatch for caching={caching}"
+        );
+        assert_eq!(
+            kafka_rec
+                .value
+                .windows(neg_zero_pattern.len())
+                .any(|w| w == neg_zero_pattern),
+            expect_neg_zero,
+            "Kafka v0 wire -0.0 mismatch for caching={caching}"
+        );
+        assert_eq!(
+            cortexpb::WriteRequest::decode(ing_wire.as_slice())
+                .unwrap()
+                .timeseries
+                .len(),
+            1
+        );
+        assert_eq!(
+            cortexpb::WriteRequest::decode(kafka_rec.value.as_ref())
+                .unwrap()
+                .timeseries
+                .len(),
+            1
+        );
+    }
 }

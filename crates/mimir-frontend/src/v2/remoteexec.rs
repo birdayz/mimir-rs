@@ -391,13 +391,18 @@ impl GroupInner {
 
         let min_t = millis_to_system_time(overall_queried_time_range.min_t);
         let max_t = millis_to_system_time(overall_queried_time_range.max_t);
+        if request_ctx.is_cancelled() {
+            return Err(self.error(request_ctx.cause()));
+        }
         let frontend = Arc::clone(&self.frontend);
         let stream = self
             .runtime
             .block_on(async move {
-                frontend
-                    .do_protobuf_request(&request_ctx, request, min_t, max_t)
-                    .await
+                tokio::select! {
+                    biased;
+                    () = request_ctx.cancelled() => Err(request_ctx.cause()),
+                    res = frontend.do_protobuf_request(&request_ctx, request, min_t, max_t) => res,
+                }
             })
             .map_err(|err| self.error(err))?;
         let stream = if self.eager_load {
@@ -504,8 +509,17 @@ impl GroupInner {
             .clone()
             .ok_or_else(|| Error::Message(ERR_UNEXPECTED_END_OF_STREAM.into()))?;
         let ctx = self.request_context();
+        if ctx.is_cancelled() {
+            return Err(self.error(translate_read_error(ctx.cause())));
+        }
         self.runtime
-            .block_on(async move { stream.next(&ctx).await })
+            .block_on(async move {
+                tokio::select! {
+                    biased;
+                    () = ctx.cancelled() => Err(ctx.cause()),
+                    res = stream.next(&ctx) => res,
+                }
+            })
             .map_err(|err| self.error(translate_read_error(err)))
     }
 

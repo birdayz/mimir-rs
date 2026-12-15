@@ -292,6 +292,8 @@ pub(crate) fn build_distributor_config(cfg: &MimirConfig) -> Result<Config> {
         max_backoff: extra_duration(cfg, &["distributor", "retry_after_header", "max_backoff"], "distributor.retry-after-header.max-backoff", Duration::from_secs(96)),
     };
     c.reactive_limiter = reactive_limiter_config(cfg);
+    c.timeseries_unmarshal_caching_optimization_enabled =
+        Some(cfg.timeseries_unmarshal_caching_optimization_enabled);
     c.validate(&cfg.limits, cfg.compartments.enabled, cfg.compartments.write.num_compartments.max(0) as usize)
         .map_err(|e| anyhow!(e))?;
     Ok(c)
@@ -4720,39 +4722,45 @@ distributor:
             prost::encoding::encode_varint(now_ms as u64, &mut s);
             s
         };
-        let label_bytes = {
-            let lp = mimir_proto::cortexpb::LabelPair::from_static("__name__", "wt_neg_zero");
-            let mut b = Vec::new();
-            prost::Message::encode(&lp, &mut b).unwrap();
-            b
-        };
-        let ts_bytes = {
+        let encode_series = |labels: &[(&str, &str)]| -> Vec<u8> {
             let mut ts = Vec::new();
-            ts.push(0x0a);
-            prost::encoding::encode_varint(label_bytes.len() as u64, &mut ts);
-            ts.extend_from_slice(&label_bytes);
+            for &(k, v) in labels {
+                let lp = mimir_proto::cortexpb::LabelPair::from_strs(k, v);
+                let mut b = Vec::new();
+                prost::Message::encode(&lp, &mut b).unwrap();
+                ts.push(0x0a);
+                prost::encoding::encode_varint(b.len() as u64, &mut ts);
+                ts.extend_from_slice(&b);
+            }
             ts.push(0x12);
             prost::encoding::encode_varint(neg_zero_sample_bytes.len() as u64, &mut ts);
             ts.extend_from_slice(&neg_zero_sample_bytes);
             ts
         };
-        let raw_rw1 = {
+        let encode_rw1 = |series: &[Vec<u8>]| -> Vec<u8> {
             let mut wr = Vec::new();
-            wr.push(0x0a);
-            prost::encoding::encode_varint(ts_bytes.len() as u64, &mut wr);
-            wr.extend_from_slice(&ts_bytes);
-            wr
+            for ts in series {
+                wr.push(0x0a);
+                prost::encoding::encode_varint(ts.len() as u64, &mut wr);
+                wr.extend_from_slice(ts);
+            }
+            snap::raw::Encoder::new().compress_vec(&wr).unwrap()
         };
-        let snappy_body = snap::raw::Encoder::new().compress_vec(&raw_rw1).unwrap();
+        let snappy_body = encode_rw1(&[encode_series(&[
+            ("__name__", "wt_neg_zero"),
+            ("drop_me", "gone"),
+            ("env", "this_value_is_way_too_long_for_the_limit"),
+        ])]);
         let neg_zero_pattern: [u8; 9] = [0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80];
 
-        let run_case = |limits: mimir_config::LimitsConfig| {
+        let run_case = |limits: mimir_config::LimitsConfig, caching: Option<bool>| {
             let pool = Arc::clone(&pool);
             let snappy_body = snappy_body.clone();
             let captured_bodies = Arc::clone(&captured_bodies);
             async move {
                 captured_bodies.lock().clear();
-                let dist_cfg = DistributorConfig::default();
+                let mut dist_cfg = DistributorConfig::default();
+                dist_cfg.timeseries_unmarshal_caching_optimization_enabled = caching;
                 let ring: Arc<dyn PushRing> = Arc::new(SingleActiveRing(
                     mimir_proto::ringpb::InstanceDesc {
                         id: "ing-1".to_string(),
@@ -4790,28 +4798,60 @@ distributor:
                 let resp = app.oneshot(req).await.unwrap();
                 assert_eq!(resp.status(), http::StatusCode::OK);
                 let wire = captured_bodies.lock().pop().expect("ingester Push body");
-                wire.windows(neg_zero_pattern.len())
-                    .any(|w| w == neg_zero_pattern)
+                let has_neg_zero = wire
+                    .windows(neg_zero_pattern.len())
+                    .any(|w| w == neg_zero_pattern);
+                let decoded = <mimir_proto::cortexpb::WriteRequest as prost::Message>::decode(
+                    wire.as_slice(),
+                )
+                .expect("outbound Push wire must decode cleanly");
+                assert!(
+                    !decoded.timeseries.is_empty(),
+                    "outbound Push must be non-empty"
+                );
+                (has_neg_zero, decoded)
             }
         };
 
-        // 1. Unmodified RW1 with exemplars enabled (> 0) -> MUST preserve -0.0 sign bit on wire!
+        // 1. Unmodified RW1 with exemplars enabled (> 0) and caching enabled -> MUST preserve -0.0 sign bit on wire!
         let mut l_prealloc = mimir_config::LimitsConfig::default();
         l_prealloc.max_global_exemplars_per_user = 1000;
+        let (has_nz, decoded) = run_case(l_prealloc.clone(), Some(true)).await;
         assert!(
-            run_case(l_prealloc).await,
+            has_nz,
             "unmodified RW1 push must preserve raw -0.0 field 1 wire bytes via PreallocTimeseries passthrough"
         );
+        assert_eq!(decoded.timeseries.len(), 1);
 
-        // 2. max_global_exemplars_per_user == 0 -> Go calls ClearExemplars() -> fresh marshal omits field 1!
-        let mut l_no_ex = mimir_config::LimitsConfig::default();
-        l_no_ex.max_global_exemplars_per_user = 0;
+        // 2. -timeseries-unmarshal-caching-optimization-enabled=false -> MUST NOT retain raw bytes!
+        let (has_nz, decoded) = run_case(l_prealloc.clone(), Some(false)).await;
         assert!(
-            !run_case(l_no_ex).await,
-            "max_global_exemplars_per_user=0 must invalidate prealloc cache and omit field 1"
+            !has_nz,
+            "disabling timeseries_unmarshal_caching_optimization_enabled must omit raw -0.0 field 1"
+        );
+        assert_eq!(decoded.timeseries.len(), 1);
+
+        // Verify build_distributor_config propagates the CLI flag value.
+        let mut flag_cfg = MimirConfig::default();
+        flag_cfg.timeseries_unmarshal_caching_optimization_enabled = false;
+        assert_eq!(
+            build_distributor_config(&flag_cfg)
+                .unwrap()
+                .timeseries_unmarshal_caching_optimization_enabled,
+            Some(false)
         );
 
-        // 3. metric_relabel_configs active -> Go calls SetLabels() -> fresh marshal omits field 1!
+        // 3. max_global_exemplars_per_user == 0 -> Go calls ClearExemplars() -> fresh marshal omits field 1!
+        let mut l_no_ex = mimir_config::LimitsConfig::default();
+        l_no_ex.max_global_exemplars_per_user = 0;
+        let (has_nz, decoded) = run_case(l_no_ex, Some(true)).await;
+        assert!(
+            !has_nz,
+            "max_global_exemplars_per_user=0 must invalidate prealloc cache and omit field 1"
+        );
+        assert_eq!(decoded.timeseries.len(), 1);
+
+        // 4. metric_relabel_configs active -> Go calls SetLabels() -> fresh marshal omits field 1!
         let mut l_relabel = mimir_config::LimitsConfig::default();
         l_relabel.max_global_exemplars_per_user = 1000;
         l_relabel.metric_relabel_configs = vec![mimir_config::MetricRelabelConfig {
@@ -4820,9 +4860,51 @@ distributor:
             regex: Some(".*".to_string()),
             ..Default::default()
         }];
+        let (has_nz, decoded) = run_case(l_relabel, Some(true)).await;
         assert!(
-            !run_case(l_relabel).await,
+            !has_nz,
             "metric_relabel_configs must invalidate prealloc cache and omit field 1"
+        );
+        assert_eq!(decoded.timeseries.len(), 1);
+
+        // 5. Label validation Truncate rewrites label value -> MUST invalidate raw bytes AND send truncated value on wire!
+        let mut l_trunc = mimir_config::LimitsConfig::default();
+        l_trunc.max_global_exemplars_per_user = 1000;
+        l_trunc.max_label_value_length = 20;
+        l_trunc.label_value_length_over_limit_strategy =
+            mimir_config::LabelValueLengthOverLimitStrategy::Truncate;
+        let (has_nz, decoded) = run_case(l_trunc, Some(true)).await;
+        assert!(
+            !has_nz,
+            "label validation truncate must invalidate prealloc cache and omit raw -0.0 field 1"
+        );
+        let env_val = decoded.timeseries[0]
+            .labels
+            .iter()
+            .find(|l| l.name.as_ref() == b"env")
+            .expect("env label present")
+            .value_str()
+            .unwrap();
+        assert!(
+            env_val.starts_with("(hash:") && env_val != "this_value_is_way_too_long_for_the_limit",
+            "expected truncate_and_hash rewritten env label on wire, got {env_val:?}"
+        );
+
+        // 6. drop_labels drops a label -> MUST invalidate raw bytes AND omit the dropped label on wire!
+        let mut l_drop = mimir_config::LimitsConfig::default();
+        l_drop.max_global_exemplars_per_user = 1000;
+        l_drop.drop_labels = vec!["drop_me".to_string()];
+        let (has_nz, decoded) = run_case(l_drop, Some(true)).await;
+        assert!(
+            !has_nz,
+            "drop_labels must invalidate prealloc cache and omit raw -0.0 field 1"
+        );
+        assert!(
+            !decoded.timeseries[0]
+                .labels
+                .iter()
+                .any(|l| l.name.as_ref() == b"drop_me"),
+            "drop_me label must be absent on wire"
         );
 
         srv.abort();

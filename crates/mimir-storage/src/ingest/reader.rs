@@ -1144,6 +1144,12 @@ impl SingleClusterPartitionReader {
             .load(Ordering::SeqCst)
     }
 
+    #[doc(hidden)]
+    pub fn set_highest_consumed_timestamp_before_partition_end_ms_for_test(&self, ts_ms: i64) {
+        self.highest_consumed_ts_before_end_ms
+            .store(ts_ms, Ordering::SeqCst);
+    }
+
     pub fn log_fetch_errors(&self, errors: &[(&str, i32, &str, bool)]) {
         let mut non_canceled = 0usize;
         let mut msgs = Vec::new();

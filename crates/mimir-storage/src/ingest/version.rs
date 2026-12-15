@@ -117,6 +117,18 @@ impl RecordSerializer {
         req: &cortexpb::WriteRequest,
         max_size: usize,
     ) -> Result<(Vec<SerializedKafkaRecord>, usize), RecordCodecError> {
+        self.to_records_with_raw(topic, partition_id, tenant_id, req, None, max_size)
+    }
+
+    pub fn to_records_with_raw(
+        self,
+        topic: &str,
+        partition_id: int_or_i32!(),
+        tenant_id: &str,
+        req: &cortexpb::WriteRequest,
+        raw_timeseries: Option<&[Option<Bytes>]>,
+        max_size: usize,
+    ) -> Result<(Vec<SerializedKafkaRecord>, usize), RecordCodecError> {
         if req.timeseries.is_empty() && req.metadata.is_empty() && req.timeseries_rw2.is_empty() {
             if !req.symbols_rw2.is_empty() && self.version == RecordVersion::V2 {
                 return Err(RecordCodecError::EncodeRw2(EncodeRw2Error::AlreadyRw2));
@@ -125,11 +137,19 @@ impl RecordSerializer {
         }
 
         let key = Bytes::copy_from_slice(tenant_id.as_bytes());
+        let raw_opt = raw_timeseries.filter(|raw| {
+            raw.len() == req.timeseries.len() && raw.iter().any(Option::is_some)
+        });
 
         match self.version {
             RecordVersion::V0 => {
-                let input_size = req.encoded_len();
-                let payloads = serialize_rw1_split(req, input_size, max_size)?;
+                let (payloads, input_size) = match raw_opt {
+                    Some(raw) => serialize_rw1_split_with_raw(req, raw, max_size)?,
+                    None => {
+                        let input_size = req.encoded_len();
+                        (serialize_rw1_split(req, input_size, max_size)?, input_size)
+                    }
+                };
                 let records = payloads
                     .into_iter()
                     .map(|value| SerializedKafkaRecord {
@@ -143,8 +163,13 @@ impl RecordSerializer {
                 Ok((records, input_size))
             }
             RecordVersion::V1 => {
-                let input_size = req.encoded_len();
-                let payloads = serialize_rw1_split(req, input_size, max_size)?;
+                let (payloads, input_size) = match raw_opt {
+                    Some(raw) => serialize_rw1_split_with_raw(req, raw, max_size)?,
+                    None => {
+                        let input_size = req.encoded_len();
+                        (serialize_rw1_split(req, input_size, max_size)?, input_size)
+                    }
+                };
                 let hdr_val = Bytes::from_static(&[0, 0, 0, 1]);
                 let records = payloads
                     .into_iter()
@@ -195,6 +220,32 @@ impl RecordSerializer {
         max_size: usize,
         labels_prevalidated_utf8: bool,
     ) -> Result<(Vec<SerializedKafkaRecord>, usize), RecordCodecError> {
+        self.borrowed_to_records_with_raw(
+            topic,
+            partition_id,
+            tenant_id,
+            req,
+            indexes,
+            initial_metadata_index,
+            max_size,
+            labels_prevalidated_utf8,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn borrowed_to_records_with_raw(
+        self,
+        topic: &str,
+        partition_id: i32,
+        tenant_id: &str,
+        req: &BorrowedWriteRequest<'_, '_>,
+        indexes: &[usize],
+        initial_metadata_index: usize,
+        max_size: usize,
+        labels_prevalidated_utf8: bool,
+        preserve_raw_rw1: bool,
+    ) -> Result<(Vec<SerializedKafkaRecord>, usize), RecordCodecError> {
         if indexes.is_empty() {
             return Ok((Vec::new(), 0));
         }
@@ -228,6 +279,8 @@ impl RecordSerializer {
             skip_label_validation: req.skip_label_validation,
             ..Default::default()
         };
+        let capture_raw = self.version != RecordVersion::V2 && preserve_raw_rw1;
+        let mut raw_timeseries: Vec<Option<Bytes>> = Vec::new();
         let mut md_all: Option<Vec<BorrowedMetadata<'_>>> = None;
         for &i in indexes {
             if i >= initial_metadata_index {
@@ -240,10 +293,21 @@ impl RecordSerializer {
                     unit: m.unit.to_owned(),
                 });
             } else {
-                owned.timeseries.push(req.timeseries_at(i).to_owned_timeseries());
+                let bts = req.timeseries_at(i);
+                if capture_raw {
+                    raw_timeseries.push(bts.raw_bytes().map(Bytes::copy_from_slice));
+                }
+                owned.timeseries.push(bts.to_owned_timeseries());
             }
         }
-        self.to_records(topic, partition_id, tenant_id, &owned, max_size)
+        self.to_records_with_raw(
+            topic,
+            partition_id,
+            tenant_id,
+            &owned,
+            capture_raw.then_some(raw_timeseries.as_slice()),
+            max_size,
+        )
     }
 }
 
@@ -565,6 +629,102 @@ fn serialize_rw1_split(
         out.push(Bytes::from(buf));
     }
     Ok(out)
+}
+
+fn prealloc_message_for_request(
+    req: &cortexpb::WriteRequest,
+    raw_timeseries: &[Option<Bytes>],
+) -> cortexpb::PreallocWriteRequestMessage {
+    let timeseries = req
+        .timeseries
+        .iter()
+        .enumerate()
+        .map(|(i, ts)| match raw_timeseries.get(i).and_then(Option::as_ref) {
+            Some(raw) => cortexpb::PreallocSeriesWire::Raw(raw.clone()),
+            None => cortexpb::PreallocSeriesWire::Owned(ts.clone()),
+        })
+        .collect();
+    cortexpb::PreallocWriteRequestMessage {
+        timeseries,
+        source: req.source,
+        metadata: req.metadata.clone(),
+        skip_label_validation: req.skip_label_validation,
+        skip_label_count_validation: req.skip_label_count_validation,
+    }
+}
+
+fn serialize_rw1_split_with_raw(
+    req: &cortexpb::WriteRequest,
+    raw_timeseries: &[Option<Bytes>],
+    max_size: usize,
+) -> Result<(Vec<Bytes>, usize), RecordCodecError> {
+    let full = prealloc_message_for_request(req, raw_timeseries);
+    let req_size = full.encoded_len();
+    if max_size == 0 || req_size <= max_size {
+        let mut buf = Vec::with_capacity(req_size);
+        full.encode(&mut buf)?;
+        return Ok((vec![Bytes::from(buf)], req_size));
+    }
+
+    let mut out = Vec::new();
+    if !req.timeseries.is_empty() {
+        let md_size: usize = req
+            .metadata
+            .iter()
+            .map(|m| embedded_message_field_size(m.encoded_len()))
+            .sum();
+        let req_size_without_md = req_size.saturating_sub(md_size);
+        if req_size_without_md <= max_size {
+            let mut partial = full;
+            partial.metadata.clear();
+            let mut buf = Vec::with_capacity(partial.encoded_len());
+            partial.encode(&mut buf)?;
+            out.push(Bytes::from(buf));
+        } else {
+            let base = cortexpb::PreallocWriteRequestMessage {
+                timeseries: Vec::new(),
+                source: req.source,
+                metadata: Vec::new(),
+                skip_label_validation: req.skip_label_validation,
+                skip_label_count_validation: req.skip_label_count_validation,
+            };
+            let base_len = base.encoded_len();
+            let mut next = base.clone();
+            let mut next_size = base_len;
+            for (i, ts) in req.timeseries.iter().enumerate() {
+                let wire = match raw_timeseries.get(i).and_then(Option::as_ref) {
+                    Some(raw) => cortexpb::PreallocSeriesWire::Raw(raw.clone()),
+                    None => cortexpb::PreallocSeriesWire::Owned(ts.clone()),
+                };
+                let series_len = match &wire {
+                    cortexpb::PreallocSeriesWire::Raw(raw) => raw.len(),
+                    cortexpb::PreallocSeriesWire::Owned(ts) => ts.encoded_len(),
+                };
+                let series_field_size = embedded_message_field_size(series_len);
+                if next_size + series_field_size > max_size && !next.timeseries.is_empty() {
+                    let mut buf = Vec::with_capacity(next.encoded_len());
+                    next.encode(&mut buf)?;
+                    out.push(Bytes::from(buf));
+                    next = base.clone();
+                    next_size = base_len;
+                }
+                next_size += series_field_size;
+                next.timeseries.push(wire);
+            }
+            if !next.timeseries.is_empty() {
+                let mut buf = Vec::with_capacity(next.encoded_len());
+                next.encode(&mut buf)?;
+                out.push(Bytes::from(buf));
+            }
+        }
+    }
+
+    for part in split_metadata_by_max_marshal_size(req, req_size, max_size) {
+        let mut buf = Vec::with_capacity(part.encoded_len());
+        part.encode(&mut buf)?;
+        out.push(Bytes::from(buf));
+    }
+    Ok((out, req_size))
 }
 
 const SCRATCH_RETAIN_BYTES: usize = 1 << 20;

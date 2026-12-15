@@ -83,9 +83,18 @@ pub struct QueryStats {
     pub peak_estimated_memory_bytes: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QueryErrorKind {
+    #[default]
+    Other,
+    Timeout,
+    Canceled,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct QueryResult {
     pub error: Option<String>,
+    pub error_kind: QueryErrorKind,
     pub not_supported_reason: Option<String>,
     pub value: Value,
     pub warnings: Vec<String>,
