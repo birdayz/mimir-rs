@@ -80,16 +80,26 @@ pub fn parse_strfmt_datetime(s: &str) -> Result<DateTime<Utc>, String> {
     }
     let time_part = &tail[1..];
     let tb = time_part.as_bytes();
-    if tb.len() < 5
-        || !tb[0..2].iter().all(u8::is_ascii_digit)
-        || tb[2] != b':'
-        || !tb[3..5].iter().all(u8::is_ascii_digit)
+    // Go time/format.go:1145-1149: stdHour ("15") uses getnum(value, false) -> 1 or 2 digits;
+    // minute ("04") and second ("05") remain strictly 2 digits.
+    let hour_len = if tb.len() >= 2 && tb[0].is_ascii_digit() && tb[1].is_ascii_digit() {
+        2
+    } else if !tb.is_empty() && tb[0].is_ascii_digit() {
+        1
+    } else {
+        return Err(go_date_only_parse_error(s));
+    };
+    if tb.len() < hour_len + 3
+        || tb[hour_len] != b':'
+        || !tb[hour_len + 1..hour_len + 3]
+            .iter()
+            .all(u8::is_ascii_digit)
     {
         return Err(go_date_only_parse_error(s));
     }
-    let hour: u32 = time_part[0..2].parse().unwrap_or(99);
-    let min: u32 = time_part[3..5].parse().unwrap_or(99);
-    let after_hm = &time_part[5..];
+    let hour: u32 = time_part[..hour_len].parse().unwrap_or(99);
+    let min: u32 = time_part[hour_len + 1..hour_len + 3].parse().unwrap_or(99);
+    let after_hm = &time_part[hour_len + 3..];
     // Go time/format.go:1150-1165, 1494-1517: after seconds, accept optional '.' or ','
     // followed by 1+ digits, consuming all digits and truncating to nanoseconds.
     fn parse_optional_frac(input: &str) -> (u32, usize, &str) {
@@ -606,6 +616,27 @@ mod tests {
             parse_strfmt_datetime("2030-05-01").unwrap(),
             Utc.with_ymd_and_hms(2030, 5, 1, 0, 0, 0).unwrap()
         );
+        // Single-digit hour (Go stdHour "15"): local with fraction, offset, reduced-precision.
+        assert_eq!(
+            parse_strfmt_datetime("2030-05-01T9:20:30.125").unwrap(),
+            Utc.with_ymd_and_hms(2030, 5, 1, 9, 20, 30).unwrap()
+                + chrono::Duration::milliseconds(125)
+        );
+        assert_eq!(
+            parse_strfmt_datetime("2030-05-01T9:20:30+02:00").unwrap(),
+            Utc.with_ymd_and_hms(2030, 5, 1, 7, 20, 30).unwrap()
+        );
+        assert_eq!(
+            parse_strfmt_datetime("2030-05-01T9:20Z").unwrap(),
+            Utc.with_ymd_and_hms(2030, 5, 1, 9, 20, 0).unwrap()
+        );
+        assert_eq!(
+            parse_strfmt_datetime("2030-05-01 9:20:30").unwrap(),
+            Utc.with_ymd_and_hms(2030, 5, 1, 9, 20, 30).unwrap()
+        );
+        // Single-digit minute/second must still be rejected.
+        assert!(parse_strfmt_datetime("2030-05-01T09:5:30Z").is_err());
+        assert!(parse_strfmt_datetime("2030-05-01T09:20:5Z").is_err());
         assert_eq!(
             parse_strfmt_datetime("2030-05-01 10:20:30").unwrap(),
             Utc.with_ymd_and_hms(2030, 5, 1, 10, 20, 30).unwrap()

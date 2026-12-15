@@ -811,7 +811,7 @@ fn split_uri_scheme(s: &str) -> std::result::Result<(Option<&str>, &str), ()> {
 }
 
 /// Go `net/url/url.go:parseHost`.
-fn valid_go_host(host: &str) -> bool {
+fn valid_go_host(host: &str, scheme: &str) -> bool {
     if host.starts_with('[') {
         let Some(i) = host.rfind(']') else {
             return false;
@@ -820,14 +820,28 @@ fn valid_go_host(host: &str) -> bool {
             return false;
         }
         if let Some(zone) = host[..i].find("%25") {
-            return valid_go_unescape(&host[..zone], GoUrlEncoding::Host)
+            if !(valid_go_unescape(&host[..zone], GoUrlEncoding::Host)
                 && valid_go_unescape(&host[zone..i], GoUrlEncoding::Zone)
-                && valid_go_unescape(&host[i..], GoUrlEncoding::Host);
+                && valid_go_unescape(&host[i..], GoUrlEncoding::Host))
+            {
+                return false;
+            }
+            let ip_part = &host[1..zone];
+            let zone_part = &host[zone + 3..i];
+            return !zone_part.is_empty() && ip_part.parse::<std::net::Ipv6Addr>().is_ok();
         }
-        return valid_go_unescape(host, GoUrlEncoding::Host);
+        if !valid_go_unescape(host, GoUrlEncoding::Host) {
+            return false;
+        }
+        return host[1..i].parse::<std::net::Ipv6Addr>().is_ok();
     }
     if let Some(i) = host.rfind(':') {
         if !valid_go_optional_port(&host[i..]) {
+            return false;
+        }
+        if (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            && host[..i].contains(':')
+        {
             return false;
         }
     }
@@ -835,11 +849,11 @@ fn valid_go_host(host: &str) -> bool {
 }
 
 /// Go `net/url/url.go:parseAuthority`.
-fn valid_go_authority(authority: &str) -> bool {
+fn valid_go_authority(authority: &str, scheme: &str) -> bool {
     let Some(i) = authority.rfind('@') else {
-        return valid_go_host(authority);
+        return valid_go_host(authority, scheme);
     };
-    if !valid_go_host(&authority[i + 1..]) {
+    if !valid_go_host(&authority[i + 1..], scheme) {
         return false;
     }
     let userinfo = &authority[..i];
@@ -875,13 +889,13 @@ fn is_request_uri(raw: &str) -> bool {
         return scheme.is_some();
     }
     // Go net/url/url.go:553 with viaRequest=true: only parse authority when a scheme is present.
-    if scheme.is_some() {
+    if let Some(scheme_str) = scheme {
         if let Some(after_slashes) = rest.strip_prefix("//") {
             let (authority, path) = match after_slashes.find('/') {
                 Some(idx) => (&after_slashes[..idx], &after_slashes[idx..]),
                 None => (after_slashes, ""),
             };
-            if !valid_go_authority(authority) {
+            if !valid_go_authority(authority, scheme_str) {
                 return false;
             }
             rest = path;
@@ -2580,5 +2594,45 @@ mod tests {
             Utc.with_ymd_and_hms(2030, 5, 2, 10, 0, 0).unwrap()
                 + chrono::Duration::milliseconds(123)
         );
+    }
+
+    #[tokio::test]
+    async fn generator_url_rejects_invalid_ipv6_literals_and_http_multiple_colons() {
+        assert!(!is_request_uri("http://[not-an-ip]/"));
+        assert!(!is_request_uri("http://[127.0.0.1]/"));
+        assert!(!is_request_uri("http://[fe80::1%25]/"));
+        assert!(!is_request_uri("http://host:1:2/"));
+        assert!(!is_request_uri("https://host:1:2/"));
+        assert!(!is_request_uri("HTTP://host:1:2/"));
+        assert!(is_request_uri("http://[::1]:9090/"));
+        assert!(is_request_uri("http://[fe80::1%25eth0]:9090/"));
+        assert!(is_request_uri("custom://host:1:2/"));
+
+        use tower::ServiceExt;
+        let app = router(Arc::new(E));
+        for bad in ["http://[not-an-ip]/", "http://host:1:2/"] {
+            let body = format!(r#"[{{"labels":{{"alertname":"a"}},"generatorURL":"{bad}"}}]"#);
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/v2/alerts")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "for {bad}");
+            let raw = String::from_utf8(
+                axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(raw.contains(r#""code":601"#), "expected 601 for {bad}, got {raw}");
+        }
     }
 }

@@ -336,7 +336,7 @@ enum Value {
     KV(KV),
     Pair(Pair),
     Pairs(GoSlice<Pair>),
-    Strings(GoSlice<String>),
+    Strings(GoSlice<Vec<u8>>),
     Alert(Alert),
     Alerts(GoSlice<Alert>),
     Data(Box<Data>),
@@ -405,7 +405,13 @@ impl Value {
             Value::KV(v) => v.to_string(),
             Value::Pair(v) => format!("{}={}", v.name, v.value),
             Value::Pairs(v) => Pairs(v.as_slice().to_vec()).to_string(),
-            Value::Strings(v) => Strings(v.as_slice().to_vec()).to_string(),
+            Value::Strings(v) => Strings(
+                v.as_slice()
+                    .iter()
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .collect(),
+            )
+            .to_string(),
             Value::Alert(v) => format!(
                 "Labels:{}\nAnnotations:{}\nSource:{}",
                 v.labels, v.annotations, v.generator_url
@@ -422,6 +428,27 @@ impl Value {
             escape_html(&raw)
         } else {
             raw
+        }
+    }
+
+    fn render_bytes(&self, html: bool) -> Vec<u8> {
+        match self {
+            Value::String(v) => {
+                if html {
+                    escape_html(v).into_bytes()
+                } else {
+                    v.as_bytes().to_vec()
+                }
+            }
+            Value::SafeHtml(v) => v.as_bytes().to_vec(),
+            Value::RawString { bytes, safe_html } => {
+                if html && !*safe_html {
+                    escape_html_bytes(bytes)
+                } else {
+                    bytes.clone()
+                }
+            }
+            _ => self.render(html).into_bytes(),
         }
     }
 
@@ -458,8 +485,12 @@ impl Value {
             Value::Pairs(pairs) => {
                 let p = Pairs(pairs.as_slice().to_vec());
                 match name {
-                    "Names" => Some(Value::Strings(GoSlice::from_vec(p.names().0))),
-                    "Values" => Some(Value::Strings(GoSlice::from_vec(p.values().0))),
+                    "Names" => Some(Value::Strings(GoSlice::from_vec(
+                        p.names().0.into_iter().map(String::into_bytes).collect(),
+                    ))),
+                    "Values" => Some(Value::Strings(GoSlice::from_vec(
+                        p.values().0.into_iter().map(String::into_bytes).collect(),
+                    ))),
                     _ => None,
                 }
             }
@@ -480,21 +511,38 @@ impl Value {
             (Value::KV(kv), "SortedPairs") => {
                 Ok(Value::Pairs(GoSlice::from_vec(kv.sorted_pairs().0)))
             }
-            (Value::KV(kv), "Names") => Ok(Value::Strings(GoSlice::from_vec(kv.names().0))),
-            (Value::KV(kv), "Values") => Ok(Value::Strings(GoSlice::from_vec(kv.values().0))),
+            (Value::KV(kv), "Names") => Ok(Value::Strings(GoSlice::from_vec(
+                kv.names().0.into_iter().map(String::into_bytes).collect(),
+            ))),
+            (Value::KV(kv), "Values") => Ok(Value::Strings(GoSlice::from_vec(
+                kv.values().0.into_iter().map(String::into_bytes).collect(),
+            ))),
             (Value::KV(kv), "Remove") => {
                 let keys = args.first().map(value_to_strings).unwrap_or_default();
                 Ok(Value::KV(kv.remove(&keys)))
             }
             (Value::Pairs(pairs), "Names") => Ok(Value::Strings(GoSlice::from_vec(
-                Pairs(pairs.as_slice().to_vec()).names().0,
+                Pairs(pairs.as_slice().to_vec())
+                    .names()
+                    .0
+                    .into_iter()
+                    .map(String::into_bytes)
+                    .collect(),
             ))),
             (Value::Pairs(pairs), "Values") => Ok(Value::Strings(GoSlice::from_vec(
-                Pairs(pairs.as_slice().to_vec()).values().0,
+                Pairs(pairs.as_slice().to_vec())
+                    .values()
+                    .0
+                    .into_iter()
+                    .map(String::into_bytes)
+                    .collect(),
             ))),
             (Value::Strings(values), "Join") => {
-                let sep = args.first().map(|v| v.render(false)).unwrap_or_default();
-                Ok(Value::String(values.as_slice().join(&sep)))
+                let sep = args
+                    .first()
+                    .map(|v| v.render_bytes(false))
+                    .unwrap_or_default();
+                Ok(value_from_bytes(join_byte_slices(values.as_slice(), &sep), false))
             }
             (Value::Alerts(alerts), "Firing") => Ok(Value::Alerts(GoSlice::from_vec(
                 Alerts(alerts.as_slice().to_vec()).firing().0,
@@ -510,9 +558,133 @@ impl Value {
     }
 }
 
-fn value_to_strings(value: &Value) -> Vec<String> {
+fn value_from_bytes(bytes: Vec<u8>, safe_html: bool) -> Value {
+    match String::from_utf8(bytes) {
+        Ok(s) if safe_html => Value::SafeHtml(s),
+        Ok(s) => Value::String(s),
+        Err(e) => Value::RawString {
+            bytes: e.into_bytes(),
+            safe_html,
+        },
+    }
+}
+
+fn join_byte_slices(parts: &[Vec<u8>], sep: &[u8]) -> Vec<u8> {
+    let total: usize = parts.iter().map(Vec::len).sum::<usize>()
+        + sep.len().saturating_mul(parts.len().saturating_sub(1));
+    let mut out = Vec::with_capacity(total);
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            out.extend_from_slice(sep);
+        }
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+fn trim_space_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end {
+        if bytes[start].is_ascii_whitespace() {
+            start += 1;
+        } else if let Ok(s) = std::str::from_utf8(&bytes[start..end]) {
+            if let Some(ch) = s.chars().next() {
+                if ch.is_whitespace() {
+                    start += ch.len_utf8();
+                    continue;
+                }
+            }
+            break;
+        } else {
+            // Check if the leading bytes form a valid UTF-8 whitespace char.
+            let max_len = (end - start).min(4);
+            let mut adv = 0;
+            for l in 2..=max_len {
+                if let Ok(s) = std::str::from_utf8(&bytes[start..start + l]) {
+                    if s.chars().next().is_some_and(char::is_whitespace) {
+                        adv = l;
+                    }
+                    break;
+                }
+            }
+            if adv > 0 {
+                start += adv;
+            } else {
+                break;
+            }
+        }
+    }
+    while end > start {
+        if bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        } else if let Ok(s) = std::str::from_utf8(&bytes[start..end]) {
+            if let Some(ch) = s.chars().next_back() {
+                if ch.is_whitespace() {
+                    end -= ch.len_utf8();
+                    continue;
+                }
+            }
+            break;
+        } else {
+            let max_len = (end - start).min(4);
+            let mut dec = 0;
+            for l in 2..=max_len {
+                if let Ok(s) = std::str::from_utf8(&bytes[end - l..end]) {
+                    if s.chars().next_back().is_some_and(char::is_whitespace) {
+                        dec = l;
+                    }
+                    break;
+                }
+            }
+            if dec > 0 {
+                end -= dec;
+            } else {
+                break;
+            }
+        }
+    }
+    bytes[start..end].to_vec()
+}
+
+fn escape_html_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            b'&' => out.extend_from_slice(b"&amp;"),
+            b'<' => out.extend_from_slice(b"&lt;"),
+            b'>' => out.extend_from_slice(b"&gt;"),
+            b'"' => out.extend_from_slice(b"&#34;"),
+            b'\'' => out.extend_from_slice(b"&#39;"),
+            _ => out.push(b),
+        }
+    }
+    out
+}
+
+fn value_to_byte_strings(value: &Value) -> Vec<Vec<u8>> {
     match value {
         Value::Strings(v) => v.as_slice().to_vec(),
+        Value::String(v) | Value::SafeHtml(v) => vec![v.as_bytes().to_vec()],
+        Value::RawString { bytes, .. } => vec![bytes.clone()],
+        Value::Pairs(v) => Pairs(v.as_slice().to_vec())
+            .names()
+            .0
+            .into_iter()
+            .map(String::into_bytes)
+            .collect(),
+        Value::KV(v) => v.0.keys().cloned().map(String::into_bytes).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn value_to_strings(value: &Value) -> Vec<String> {
+    match value {
+        Value::Strings(v) => v
+            .as_slice()
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect(),
         Value::String(v) => vec![v.clone()],
         Value::RawString { bytes, .. } => vec![String::from_utf8_lossy(bytes).into_owned()],
         Value::Pairs(v) => Pairs(v.as_slice().to_vec()).names().0,
@@ -2433,13 +2605,19 @@ impl<'a> RenderContext<'a> {
             "toUpper" => Ok(Value::String(s(0).to_uppercase())),
             "toLower" => Ok(Value::String(s(0).to_lowercase())),
             "title" => Ok(Value::String(title_case(&s(0)))),
-            "trimSpace" => Ok(Value::String(s(0).trim().to_string())),
-            "join" => Ok(Value::String(value_to_strings(&arg(1)).join(&s(0)))),
+            "trimSpace" => Ok(value_from_bytes(
+                trim_space_bytes(&arg(0).render_bytes(false)),
+                false,
+            )),
+            "join" => Ok(value_from_bytes(
+                join_byte_slices(&value_to_byte_strings(&arg(1)), &arg(0).render_bytes(false)),
+                false,
+            )),
             "match" => {
                 let re = Regex::new(&s(0)).map_err(|e| e.to_string())?;
                 Ok(Value::Bool(re.is_match(&s(1))))
             }
-            "safeHtml" | "safeUrl" => Ok(Value::SafeHtml(s(0))),
+            "safeHtml" | "safeUrl" => Ok(value_from_bytes(arg(0).render_bytes(false), true)),
             "urlUnescape" => {
                 let decoded = url::form_urlencoded::parse(s(0).as_bytes())
                     .map(|(k, v)| {
@@ -2460,7 +2638,7 @@ impl<'a> RenderContext<'a> {
                 ))
             }
             "stringSlice" => Ok(Value::Strings(GoSlice::from_vec(
-                args.iter().map(|v| v.render(false)).collect(),
+                args.iter().map(|v| v.render_bytes(false)).collect(),
             ))),
             "urlquery" => {
                 let first = arg(0);
@@ -2624,7 +2802,7 @@ impl<'a> RenderContext<'a> {
                             .as_slice()
                             .get(*i as usize)
                             .cloned()
-                            .map(Value::String)
+                            .map(|b| value_from_bytes(b, false))
                             .unwrap_or(Value::Nil),
                         (
                             Value::String(_) | Value::SafeHtml(_) | Value::RawString { .. },
@@ -2639,20 +2817,17 @@ impl<'a> RenderContext<'a> {
                 }
                 Ok(value)
             }
-            "printf" => Ok(Value::String(printf(&s(0), &args[1..]))),
-            "print" => Ok(Value::String(
-                args.iter()
-                    .map(|v| v.render(false))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            )),
-            "println" => Ok(Value::String(format!(
-                "{}\n",
-                args.iter()
-                    .map(|v| v.render(false))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ))),
+            "printf" => Ok(value_from_bytes(printf_bytes(&s(0), &args[1..]), false)),
+            "print" => {
+                let parts: Vec<Vec<u8>> = args.iter().map(|v| v.render_bytes(false)).collect();
+                Ok(value_from_bytes(join_byte_slices(&parts, b" "), false))
+            }
+            "println" => {
+                let parts: Vec<Vec<u8>> = args.iter().map(|v| v.render_bytes(false)).collect();
+                let mut out = join_byte_slices(&parts, b" ");
+                out.push(b'\n');
+                Ok(value_from_bytes(out, false))
+            }
             "tenantID" => Ok(Value::String(self.template.user.clone())),
             "grafanaExploreURL" => Ok(Value::String(grafana_explore_url(
                 &s(0),
@@ -2737,15 +2912,16 @@ impl<'a> RenderContext<'a> {
                 }
             }
             "list" => Ok(Value::Strings(GoSlice::from_vec(
-                args.iter().map(|v| v.render(false)).collect(),
+                args.iter().map(|v| v.render_bytes(false)).collect(),
             ))),
             "append" => {
                 let mut values = match arg(0) {
                     Value::Strings(v) => v.as_slice().to_vec(),
-                    Value::String(v) => vec![v],
+                    Value::String(v) | Value::SafeHtml(v) => vec![v.into_bytes()],
+                    Value::RawString { bytes, .. } => vec![bytes],
                     _ => Vec::new(),
                 };
-                values.extend(args.iter().skip(1).map(|v| v.render(false)));
+                values.extend(args.iter().skip(1).map(|v| v.render_bytes(false)));
                 Ok(Value::Strings(GoSlice::from_vec(values)))
             }
             "dict" => {
@@ -2803,25 +2979,26 @@ impl<'a> RenderContext<'a> {
     }
 
     fn render_nodes(&mut self, nodes: &[SpannedNode]) -> Result<String, String> {
-        let mut out = String::new();
+        let mut out = Vec::new();
         let _ = self.render_nodes_flow(nodes, &mut out)?;
-        Ok(out)
+        Ok(String::from_utf8(out)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
     }
 
     fn render_nodes_flow(
         &mut self,
         nodes: &[SpannedNode],
-        out: &mut String,
+        out: &mut Vec<u8>,
     ) -> Result<Flow, String> {
         if self.depth > self.max_depth {
             return Err("template nesting depth exceeded".into());
         }
         for spanned in nodes {
             match &spanned.node {
-                Node::Text(text) => out.push_str(text),
+                Node::Text(text) => out.extend_from_slice(text.as_bytes()),
                 Node::Output(expr) => {
-                    let rendered = self.eval(expr)?.render(self.html);
-                    out.push_str(&rendered);
+                    let rendered = self.eval(expr)?.render_bytes(self.html);
+                    out.extend_from_slice(&rendered);
                 }
                 Node::If(branches, else_body) => {
                     if self.depth >= self.max_depth {
@@ -3042,7 +3219,7 @@ fn value_to_iterable(value: Value) -> Vec<(Value, Value)> {
             .iter()
             .cloned()
             .enumerate()
-            .map(|(i, s)| (Value::Int(i as i64), Value::String(s)))
+            .map(|(i, b)| (Value::Int(i as i64), value_from_bytes(b, false)))
             .collect(),
         Value::KV(kv) => kv
             .0
@@ -3323,13 +3500,14 @@ fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
     }
 }
 
-fn printf(format: &str, args: &[Value]) -> String {
-    let mut out = String::new();
+fn printf_bytes(format: &str, args: &[Value]) -> Vec<u8> {
+    let mut out = Vec::new();
     let mut args = args.iter();
     let mut chars = format.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '%' {
-            out.push(c);
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
             continue;
         }
         let mut spec = String::new();
@@ -3342,18 +3520,21 @@ fn printf(format: &str, args: &[Value]) -> String {
         }
         let verb = chars.next().unwrap_or('%');
         if verb == '%' {
-            out.push('%');
+            out.push(b'%');
             continue;
         }
         let value = args.next().cloned().unwrap_or(Value::Nil);
         match verb {
-            's' => out.push_str(&value.render(false)),
-            'q' => out.push_str(&format!("{:?}", value.render(false))),
-            'd' | 'i' => out.push_str(&match value {
-                Value::Int(v) => v.to_string(),
-                Value::Float(v) => (v as i64).to_string(),
-                other => other.render(false),
-            }),
+            's' | 'v' => out.extend_from_slice(&value.render_bytes(false)),
+            'q' => out.extend_from_slice(format!("{:?}", value.render(false)).as_bytes()),
+            'd' | 'i' => out.extend_from_slice(
+                match value {
+                    Value::Int(v) => v.to_string(),
+                    Value::Float(v) => (v as i64).to_string(),
+                    other => other.render(false),
+                }
+                .as_bytes(),
+            ),
             'f' => {
                 let precision = spec.trim_start_matches('.').parse::<usize>().unwrap_or(6);
                 let number = match value {
@@ -3361,14 +3542,14 @@ fn printf(format: &str, args: &[Value]) -> String {
                     Value::Float(v) => v,
                     _ => 0.0,
                 };
-                out.push_str(&format!("{number:.precision$}"));
+                out.extend_from_slice(format!("{number:.precision$}").as_bytes());
             }
-            'v' => out.push_str(&value.render(false)),
-            't' => out.push_str(&value.truthy().to_string()),
+            't' => out.extend_from_slice(value.truthy().to_string().as_bytes()),
             other => {
-                out.push('%');
-                out.push_str(&spec);
-                out.push(other);
+                out.push(b'%');
+                out.extend_from_slice(spec.as_bytes());
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
             }
         }
     }
@@ -3397,7 +3578,13 @@ fn value_to_json(value: &Value) -> serde_json::Value {
                 .collect::<BTreeMap<_, _>>(),
         )
         .unwrap_or(serde_json::Value::Null),
-        Value::Strings(v) => serde_json::to_value(v.as_slice()).unwrap_or(serde_json::Value::Null),
+        Value::Strings(v) => serde_json::to_value(
+            v.as_slice()
+                .iter()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap_or(serde_json::Value::Null),
         Value::Alert(v) => serde_json::json!({
             "status": v.status,
             "labels": v.labels.0,
@@ -3990,7 +4177,7 @@ fn parse_go_layout(layout: &str, value: &str) -> Result<TemplateTime, String> {
                 rem = r;
             }
             GoTimeChunk::Hour24 => {
-                let (v, r) = parse_n_digits(rem, 2, 2).ok_or_else(err)?;
+                let (v, r) = parse_n_digits(rem, 1, 2).ok_or_else(err)?;
                 if v > 23 {
                     return Err(err());
                 }
@@ -5475,5 +5662,70 @@ mod tests {
         assert!(store_template_file(&path, "one").unwrap());
         assert!(!store_template_file(&path, "one").unwrap());
         assert!(store_template_file(&path, "two").unwrap());
+    }
+
+    #[test]
+    fn template_preserves_raw_utf8_bytes_through_string_containers_and_parses_1digit_hour() {
+        let template = Template::new("test").unwrap();
+        let data = test_data(&template);
+
+        // F6: stringSlice, printf %s, print, trimSpace, safeHtml, and output assembly preserve raw bytes.
+        assert_eq!(
+            template
+                .execute_text_string(r#"{{ len (index (stringSlice (slice "é" 0 1)) 0) }}"#, &data)
+                .unwrap(),
+            "1"
+        );
+        assert_eq!(
+            template
+                .execute_text_string(r#"{{ len (printf "%s" (slice "é" 0 1)) }}"#, &data)
+                .unwrap(),
+            "1"
+        );
+        assert_eq!(
+            template
+                .execute_text_string(r#"{{ len (print (slice "é" 0 1)) }}"#, &data)
+                .unwrap(),
+            "1"
+        );
+        assert_eq!(
+            template
+                .execute_text_string(r#"{{ len (trimSpace (slice "é" 0 1)) }}"#, &data)
+                .unwrap(),
+            "1"
+        );
+        assert_eq!(
+            template
+                .execute_text_string(r#"{{ len (safeHtml (slice "é" 0 1)) }}"#, &data)
+                .unwrap(),
+            "1"
+        );
+        // Adjacent partial UTF-8 slices recombine into the original character.
+        assert_eq!(
+            template
+                .execute_text_string(r#"{{ slice "é" 0 1 }}{{ slice "é" 1 2 }}"#, &data)
+                .unwrap(),
+            "é"
+        );
+        assert_eq!(
+            template
+                .execute_text_string(
+                    r#"{{ join "" (stringSlice (slice "é" 0 1) (slice "é" 1 2)) }}"#,
+                    &data
+                )
+                .unwrap(),
+            "é"
+        );
+
+        // F2: Go stdHour "15" accepts 1-digit hours in mustToDate.
+        assert_eq!(
+            template
+                .execute_text_string(
+                    r#"{{ date "2006-01-02T15:04:05.000" (mustToDate "2006-01-02T15:04:05" "2030-05-01T9:20:30.125") }}"#,
+                    &data
+                )
+                .unwrap(),
+            "2030-05-01T09:20:30.125"
+        );
     }
 }

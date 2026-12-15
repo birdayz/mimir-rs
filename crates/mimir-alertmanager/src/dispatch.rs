@@ -1508,56 +1508,6 @@ impl DispatchWorker {
                 entered.notify_one();
                 release.notified().await;
             }
-            let post_wait_now = (self.clock)();
-            let mut refreshed = Vec::with_capacity(notifications.len());
-            let mut locally_resolved_during_wait = BTreeSet::new();
-            for a in notifications.drain(..) {
-                if a.resolved_at(now) {
-                    refreshed.push(a);
-                    continue;
-                }
-                let fp = a.fingerprint();
-                let snap_ver = group.alert_versions.get(&fp).copied().unwrap_or(0);
-                match self
-                    .dispatcher
-                    .current_group_alert_with_version(&group.storage_key, fp)
-                {
-                    None => {
-                        locally_resolved_during_wait.insert(fp);
-                        refreshed.push(a);
-                    }
-                    Some((live, live_ver)) if live_ver != snap_ver => {
-                        if live.resolved_at(post_wait_now) {
-                            locally_resolved_during_wait.insert(fp);
-                            refreshed.push(a);
-                        } else {
-                            let inh = self.inhibitor.inhibited_by(&live.labels, post_wait_now);
-                            let is_inhibited = !inh.is_empty();
-                            self.marker.set_inhibited(fp, inh);
-                            if is_inhibited {
-                                continue;
-                            }
-                            let sil = self.silencer.mutes_at(&live.labels, post_wait_now);
-                            let is_silenced = !sil.is_empty();
-                            self.marker.set_silenced(fp, sil);
-                            if is_silenced {
-                                continue;
-                            }
-                            refreshed.push(live);
-                        }
-                    }
-                    Some((live, _)) => {
-                        if live.resolved_at(post_wait_now) {
-                            locally_resolved_during_wait.insert(fp);
-                        }
-                        refreshed.push(a);
-                    }
-                }
-            }
-            notifications = refreshed;
-            if notifications.is_empty() {
-                return true;
-            }
             let mut pending = Vec::new();
             for (integration, pre_wait_entry) in integrations.iter().zip(pre_wait_entries.iter()) {
                 let receiver = crate::nflog::Receiver {
@@ -1565,21 +1515,100 @@ impl DispatchWorker {
                     integration: integration.name.clone(),
                     idx: integration.index as u32,
                 };
-                // Read nflog once per integration and share that snapshot across both
-                // peer-delivery filtering and DedupStage.needsUpdate.
-                let prev_entry = self
-                    .notification_log
-                    .read()
-                    .query(&receiver, &group.group_key)
-                    .ok();
-                let int_notifications: Vec<Alert> = notifications
-                    .iter()
-                    .filter(|a| {
-                        let fp = a.fingerprint();
-                        if !locally_resolved_during_wait.contains(&fp) {
-                            return true;
+                // Reconcile live alert state & version against the exact nflog snapshot
+                // used by this integration, retrying if a local update raced with the
+                // nflog read (prevents a resolution between live check and nflog query
+                // from emitting a phantom firing notification).
+                let (prev_entry, reconcile_now, live_states) = {
+                    let mut attempt = 0u8;
+                    loop {
+                        let before_vers: Vec<Option<u64>> = notifications
+                            .iter()
+                            .map(|a| {
+                                if a.resolved_at(now) {
+                                    None
+                                } else {
+                                    self.dispatcher
+                                        .current_group_alert_with_version(
+                                            &group.storage_key,
+                                            a.fingerprint(),
+                                        )
+                                        .map(|(_, v)| v)
+                                }
+                            })
+                            .collect();
+                        let entry = self
+                            .notification_log
+                            .read()
+                            .query(&receiver, &group.group_key)
+                            .ok();
+                        let reconcile_now = (self.clock)();
+                        let after: Vec<Option<(Alert, u64)>> = notifications
+                            .iter()
+                            .map(|a| {
+                                if a.resolved_at(now) {
+                                    None
+                                } else {
+                                    self.dispatcher.current_group_alert_with_version(
+                                        &group.storage_key,
+                                        a.fingerprint(),
+                                    )
+                                }
+                            })
+                            .collect();
+                        let after_vers: Vec<Option<u64>> =
+                            after.iter().map(|s| s.as_ref().map(|(_, v)| *v)).collect();
+                        if before_vers == after_vers || attempt >= 4 {
+                            break (entry, reconcile_now, after);
                         }
+                        attempt += 1;
+                    }
+                };
+                let mut int_notifications = Vec::with_capacity(notifications.len());
+                for (a, live_state) in notifications.iter().zip(live_states) {
+                    if a.resolved_at(now) {
+                        int_notifications.push(a.clone());
+                        continue;
+                    }
+                    let fp = a.fingerprint();
+                    let snap_ver = group.alert_versions.get(&fp).copied().unwrap_or(0);
+                    let locally_resolved_at: Option<DateTime<Utc>> = match live_state {
+                        None => Some(now.max(a.starts_at)),
+                        Some((live, live_ver)) if live_ver != snap_ver => {
+                            if live.resolved_at(reconcile_now) {
+                                Some(live.ends_at.max(a.starts_at))
+                            } else {
+                                let inh = self.inhibitor.inhibited_by(&live.labels, reconcile_now);
+                                let is_inhibited = !inh.is_empty();
+                                self.marker.set_inhibited(fp, inh);
+                                if is_inhibited {
+                                    continue;
+                                }
+                                let sil = self.silencer.mutes_at(&live.labels, reconcile_now);
+                                let is_silenced = !sil.is_empty();
+                                self.marker.set_silenced(fp, sil);
+                                if is_silenced {
+                                    continue;
+                                }
+                                int_notifications.push(live);
+                                continue;
+                            }
+                        }
+                        Some((live, _)) => {
+                            if live.resolved_at(reconcile_now) {
+                                Some(live.ends_at.max(a.starts_at))
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(resolved_at) = locally_resolved_at {
                         let h = crate::notify::hash_alert(a);
+                        // Require incident-specific evidence before discarding the backup
+                        // firing: either peer logged firing, or a NEW resolved entry
+                        // arrived during WaitStage with timestamp >= this incident's
+                        // resolution time (excluding late gossip or slow overlapping
+                        // delivery of a prior incident's resolution).
                         let peer_delivered = prev_entry.as_ref().is_some_and(|e| {
                             if e.firing_alerts.contains(&h) {
                                 return true;
@@ -1588,19 +1617,21 @@ impl DispatchWorker {
                                 return false;
                             }
                             let changed_during_wait = pre_wait_entry.as_ref() != Some(e);
-                            let logged_after_start = e
+                            let logged_at_or_after_resolution = e
                                 .timestamp
                                 .as_ref()
                                 .and_then(|t| {
                                     Utc.timestamp_opt(t.seconds, t.nanos.max(0) as u32).single()
                                 })
-                                .is_some_and(|ts| ts >= a.starts_at);
-                            changed_during_wait || logged_after_start
+                                .is_some_and(|ts| ts >= resolved_at);
+                            changed_during_wait && logged_at_or_after_resolution
                         });
-                        !peer_delivered
-                    })
-                    .cloned()
-                    .collect();
+                        if peer_delivered {
+                            continue;
+                        }
+                    }
+                    int_notifications.push(a.clone());
+                }
                 if int_notifications.is_empty() {
                     continue;
                 }
@@ -3334,13 +3365,263 @@ mod tests {
         *clock_val.lock() = t_inc2 + chrono::Duration::seconds(5);
         wait_release.notify_one();
         assert!(t2.await.unwrap());
+        {
+            let delivered = log.lock();
+            assert_eq!(
+                delivered.len(),
+                1,
+                "retained resolved entry from prior incident must not suppress new incident firing: {delivered:?}"
+            );
+            assert_eq!(delivered[0].1, vec![("ReIncident".into(), t_inc2)]);
+        }
+
+        // F4a: late gossip of a PREVIOUS incident's all-resolved entry arriving DURING WaitStage
+        // (changing pre-wait None -> Some(old)) must NOT suppress a new incident's only firing
+        // when the new incident expires and the primary failed.
+        log.lock().clear();
+        let t_f4a = t_inc2 + chrono::Duration::minutes(10);
+        *clock_val.lock() = t_f4a;
+        let a_f4a = Alert {
+            labels: l(&[("grp", "g_f4a"), ("alertname", "LateOldGossip")]),
+            starts_at: t_f4a,
+            ends_at: t_f4a + chrono::Duration::seconds(3),
+            updated_at: t_f4a,
+            ..Default::default()
+        };
+        let a_f4a_hash = crate::notify::hash_alert(&a_f4a);
+        disp.process(vec![a_f4a]);
+        let g_f4a = disp
+            .groups()
+            .into_iter()
+            .find(|g| g.labels.get("grp").map(String::as_str) == Some("g_f4a"))
+            .unwrap();
+        let g_f4a_key = g_f4a.group_key.clone();
+        let d_f4a = tokio::time::Instant::now() + MIN_FLUSH_TIMEOUT;
+        let mut t_f4a_task = {
+            let w = Arc::clone(&worker);
+            tokio::spawn(async move { w.dispatch_group(g_f4a, t_f4a, d_f4a).await })
+        };
+        tokio::select! {
+            _ = wait_entered.notified() => {}
+            res = &mut t_f4a_task => panic!("exited before wait gate: {res:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("wait gate timeout"),
+        }
+        // Old incident's resolved entry (timestamp predating t_f4a) arrives via late gossip
+        // while the new incident expires and the primary fails.
+        nflog
+            .read()
+            .log_at(
+                recv.clone(),
+                g_f4a_key,
+                vec![],
+                vec![a_f4a_hash],
+                None,
+                Duration::from_secs(3600),
+                t_f4a - chrono::Duration::minutes(5),
+            )
+            .unwrap();
+        *clock_val.lock() = t_f4a + chrono::Duration::seconds(5);
+        wait_release.notify_one();
+        assert!(t_f4a_task.await.unwrap());
+        {
+            let delivered = log.lock();
+            assert_eq!(
+                delivered.len(),
+                1,
+                "F4a: late old gossip arriving during wait must not suppress new incident firing: {delivered:?}"
+            );
+            assert_eq!(delivered[0].1, vec![("LateOldGossip".into(), t_f4a)]);
+        }
+
+        // F4b: overlapping slow delivery of a previous incident's resolution logged AFTER the
+        // new incident's startsAt (but before the new incident ends) must NOT suppress the new
+        // incident's only firing.
+        log.lock().clear();
+        let t_f4b = t_f4a + chrono::Duration::minutes(10);
+        *clock_val.lock() = t_f4b;
+        let a_f4b = Alert {
+            labels: l(&[("grp", "g_f4b"), ("alertname", "SlowPrevResolve")]),
+            starts_at: t_f4b,
+            ends_at: t_f4b + chrono::Duration::seconds(4),
+            updated_at: t_f4b,
+            ..Default::default()
+        };
+        let a_f4b_hash = crate::notify::hash_alert(&a_f4b);
+        disp.process(vec![a_f4b]);
+        let g_f4b = disp
+            .groups()
+            .into_iter()
+            .find(|g| g.labels.get("grp").map(String::as_str) == Some("g_f4b"))
+            .unwrap();
+        let g_f4b_key = g_f4b.group_key.clone();
+        let d_f4b = tokio::time::Instant::now() + MIN_FLUSH_TIMEOUT;
+        let mut t_f4b_task = {
+            let w = Arc::clone(&worker);
+            tokio::spawn(async move { w.dispatch_group(g_f4b, t_f4b, d_f4b).await })
+        };
+        tokio::select! {
+            _ = wait_entered.notified() => {}
+            res = &mut t_f4b_task => panic!("exited before wait gate: {res:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("wait gate timeout"),
+        }
+        // Slow resolution of prior incident completes at t_f4b + 1s (after new startsAt,
+        // before new endsAt = t_f4b + 4s); then new incident expires at t_f4b + 5s.
+        nflog
+            .read()
+            .log_at(
+                recv.clone(),
+                g_f4b_key,
+                vec![],
+                vec![a_f4b_hash],
+                None,
+                Duration::from_secs(3600),
+                t_f4b + chrono::Duration::seconds(1),
+            )
+            .unwrap();
+        *clock_val.lock() = t_f4b + chrono::Duration::seconds(5);
+        wait_release.notify_one();
+        assert!(t_f4b_task.await.unwrap());
         let delivered = log.lock();
         assert_eq!(
             delivered.len(),
             1,
-            "retained resolved entry from prior incident must not suppress new incident firing: {delivered:?}"
+            "F4b: overlapping slow delivery of prior resolution must not suppress new incident firing: {delivered:?}"
         );
-        assert_eq!(delivered[0].1, vec![("ReIncident".into(), t_inc2)]);
+        assert_eq!(delivered[0].1, vec![("SlowPrevResolve".into(), t_f4b)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ha_backup_suppresses_phantom_firing_when_resolution_races_with_nflog_query() {
+        struct FixedPeer(usize);
+        impl ClusterPeer for FixedPeer {
+            fn position(&self) -> usize {
+                self.0
+            }
+            fn ready(&self) -> bool {
+                true
+            }
+        }
+        let delivered = Arc::new(parking_lot::Mutex::new(0usize));
+        struct CountingNotifier(Arc<parking_lot::Mutex<usize>>);
+        #[async_trait::async_trait]
+        impl crate::notify::Notifier for CountingNotifier {
+            async fn notify(
+                &self,
+                _ctx: &crate::notify::NotifyContext,
+                _alerts: &[Alert],
+            ) -> crate::notify::Result<bool> {
+                *self.0.lock() += 1;
+                Ok(false)
+            }
+        }
+
+        let base = Utc::now();
+        let clock_val = Arc::new(parking_lot::Mutex::new(base));
+        let clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> = {
+            let c = Arc::clone(&clock_val);
+            Arc::new(move || *c.lock())
+        };
+        let nflog = Arc::new(parking_lot::RwLock::new(crate::nflog::Log::new(
+            Duration::from_secs(3600),
+        )));
+        let mut root = ConfigRoute::default();
+        root.receiver = "r".into();
+        root.group_by = vec!["grp".into()];
+        root.group_wait = Some(Duration::ZERO);
+        root.group_interval = Some(Duration::from_secs(60));
+        root.repeat_interval = Some(Duration::from_secs(3600));
+
+        let disp = Arc::new(Dispatcher::new(Route::new(&root), Default::default()));
+        let wait_entered = Arc::new(tokio::sync::Notify::new());
+        let wait_release = Arc::new(tokio::sync::Notify::new());
+        let worker = Arc::new(
+            DispatchWorker::new(
+                Arc::clone(&disp),
+                Arc::new(crate::provider::mem::MemAlerts::new()),
+                BTreeMap::from([(
+                    "r".to_string(),
+                    vec![crate::notify::Integration::new(
+                        "webhook",
+                        0,
+                        "r",
+                        true,
+                        Arc::new(CountingNotifier(Arc::clone(&delivered))),
+                    )],
+                )]),
+                crate::template::Template::new("test").unwrap(),
+                "http://localhost:9093".into(),
+                Arc::new(crate::inhibit::Marker::new()),
+                Arc::new(crate::silence::Silencer::new(Arc::new(
+                    crate::silence::Silences::new(Duration::from_secs(3600)),
+                ))),
+                Arc::new(crate::inhibit::Inhibitor::new(&[])),
+                Default::default(),
+                Arc::clone(&nflog),
+            )
+            .with_peer(Arc::new(FixedPeer(1)), Duration::from_secs(5))
+            .with_clock(Arc::clone(&clock))
+            .with_wait_gate(Arc::clone(&wait_entered), Arc::clone(&wait_release)),
+        );
+        let recv = crate::nflog::Receiver {
+            group_name: "r".into(),
+            integration: "webhook".into(),
+            idx: 0,
+        };
+        let a = Alert {
+            labels: l(&[("grp", "g_f3"), ("alertname", "RaceResolve")]),
+            starts_at: base,
+            ends_at: base + chrono::Duration::hours(1),
+            updated_at: base,
+            ..Default::default()
+        };
+        let a_hash = crate::notify::hash_alert(&a);
+        disp.process(vec![a.clone()]);
+        let g = disp.groups().remove(0);
+        let gkey = g.group_key.clone();
+        let d = tokio::time::Instant::now() + MIN_FLUSH_TIMEOUT;
+        let mut task = {
+            let w = Arc::clone(&worker);
+            tokio::spawn(async move { w.dispatch_group(g, base, d).await })
+        };
+        tokio::select! {
+            _ = wait_entered.notified() => {}
+            res = &mut task => panic!("exited before wait gate: {res:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("wait gate timeout"),
+        }
+        // Hold nflog write lock across WaitStage release while A is still firing, then
+        // resolve A locally and install the primary's all-resolved entry before releasing
+        // the nflog lock so the worker observes the new nflog entry on its query.
+        {
+            let nflog_guard = nflog.write();
+            wait_release.notify_one();
+            std::thread::sleep(Duration::from_millis(20));
+            let t_res = base + chrono::Duration::seconds(5);
+            *clock_val.lock() = t_res;
+            disp.process(vec![Alert {
+                labels: a.labels.clone(),
+                starts_at: base,
+                ends_at: t_res - chrono::Duration::seconds(1),
+                updated_at: t_res,
+                ..Default::default()
+            }]);
+            nflog_guard
+                .log_at(
+                    recv,
+                    gkey,
+                    vec![],
+                    vec![a_hash],
+                    None,
+                    Duration::from_secs(3600),
+                    t_res,
+                )
+                .unwrap();
+        }
+        assert!(task.await.unwrap());
+        assert_eq!(
+            *delivered.lock(),
+            0,
+            "F3: resolution landing between WaitStage exit and nflog query must not send phantom firing"
+        );
     }
 
     #[test]
