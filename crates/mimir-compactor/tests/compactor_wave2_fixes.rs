@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use futures::stream::BoxStream;
 use mimir_common::services::{Service, ServiceContext};
 use mimir_compactor::block_upload::{
-    block_upload_routes, BlockUploadSettings, BlockUploadState, StaticBlockUploadConfigProvider,
+    block_upload_routes, BlockUploadSettings, StaticBlockUploadConfigProvider,
     UPLOADING_META_FILENAME,
 };
 use mimir_compactor::bucket_compactor::{
@@ -361,18 +361,14 @@ async fn compactor_ring_lifecycler_and_live_block_upload_validations_gauge() {
     upload_cfg
         .validation_enabled
         .insert("tenant-1".to_string(), true);
-    let upload_state = Arc::new(
-        BlockUploadState::new(
-            bucket.clone(),
-            Arc::new(upload_cfg),
-            BlockUploadSettings {
-                data_dir: dir.path().join("upload-data").to_string_lossy().into_owned(),
-                max_validation_concurrency: 1,
-                ..Default::default()
-            },
-        )
-        .with_active_validations(compactor.block_upload_validations()),
-    );
+    let upload_state = Arc::new(compactor.build_block_upload_state(
+        Arc::new(upload_cfg),
+        BlockUploadSettings {
+            data_dir: dir.path().join("upload-data").to_string_lossy().into_owned(),
+            max_validation_concurrency: 1,
+            ..Default::default()
+        },
+    ));
     std::fs::create_dir_all(dir.path().join("upload-data")).unwrap();
 
     let block_id = write_level1_block(&prepare, 0, 7_200_000);
@@ -572,6 +568,11 @@ async fn download_block_fetches_meta_once_first_and_handles_meta_only_and_missin
             1,
             "meta.json must be fetched only once (ignored during download_dir); got {:?}",
             st.gets
+        );
+        let expected_lists = vec![id_full.to_string(), format!("{id_full}/chunks")];
+        assert_eq!(
+            st.lists, expected_lists,
+            "full-block download must list only root and chunks once each (no redundant pre-check list)"
         );
     }
     assert!(full_dest.join(META_FILENAME).exists());

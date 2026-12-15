@@ -18,8 +18,8 @@ use crate::instrumentation::{gather_metrics, InstrumentationServer};
 use crate::logging::log;
 use crate::router::ServerRouter;
 use crate::server::{
-    bind_tcp, run_http, validate_server_config, CountedIo, GrpcService, HttpLoopOptions,
-    PassthroughTarget, ServerState,
+    bind_tcp, run_http, validate_server_config, CountedIo, GrpcService, GrpcStatsService,
+    HttpLoopOptions, PassthroughTarget, ServerState,
 };
 use crate::server_metrics::ServerMetrics;
 
@@ -308,13 +308,17 @@ impl Proxy {
         self.grpc_shutdown = Some(grpc_tx);
         let max_recv = usize::try_from(s.grpc_server_max_recv_msg_size).unwrap_or(usize::MAX);
         let max_send = usize::try_from(s.grpc_server_max_send_msg_size).unwrap_or(usize::MAX);
-        let grpc_service = HttpServer::new(GrpcService {
-            state,
-            metrics: server_metrics.clone(),
-            stats_tracking: s.grpc_server_stats_tracking_enabled,
-        })
-        .max_decoding_message_size(max_recv)
-        .max_encoding_message_size(max_send);
+        let grpc_service = GrpcStatsService::new(
+            HttpServer::new(GrpcService {
+                state,
+                metrics: server_metrics.clone(),
+                stats_tracking: s.grpc_server_stats_tracking_enabled,
+            })
+            .max_decoding_message_size(max_recv)
+            .max_encoding_message_size(max_send),
+            server_metrics.clone(),
+            s.grpc_server_stats_tracking_enabled,
+        );
         let mut grpc_server = TonicServer::builder();
         if s.grpc_server_max_concurrent_streams > 0 {
             grpc_server = grpc_server.max_concurrent_streams(Some(

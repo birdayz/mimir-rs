@@ -620,6 +620,15 @@ impl MultitenantCompactor {
         Arc::clone(&self.metrics.block_upload_validations)
     }
 
+    pub fn build_block_upload_state(
+        &self,
+        cfg_provider: Arc<dyn crate::block_upload::BlockUploadConfigProvider>,
+        settings: crate::block_upload::BlockUploadSettings,
+    ) -> crate::block_upload::BlockUploadState {
+        crate::block_upload::BlockUploadState::new(self.bucket.clone(), cfg_provider, settings)
+            .with_active_validations(self.block_upload_validations())
+    }
+
     pub fn new(
         cfg: Config,
         registry: Arc<Registry>,

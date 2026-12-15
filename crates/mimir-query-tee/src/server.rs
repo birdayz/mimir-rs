@@ -783,31 +783,96 @@ impl Drop for GrpcInflightGuard {
     }
 }
 
-#[tonic::async_trait]
-impl Http for GrpcService {
-    async fn handle(
-        &self,
-        request: TonicRequest<HttpRequest>,
-    ) -> Result<TonicResponse<HttpResponse>, Status> {
-        let conn_id = request
-            .extensions()
-            .get::<GrpcConnInfo>()
-            .map(|info| info.conn_id);
-        let request = request.into_inner();
-        let m = &self.metrics;
-        let labels = ["gRPC", HTTPGRPC_HANDLE_METHOD];
-        let start = Instant::now();
+struct TrackedGrpcBody {
+    inner: tonic::body::BoxBody,
+    guard: Option<GrpcInflightGuard>,
+}
+
+impl HttpBody for TrackedGrpcBody {
+    type Data = Bytes;
+    type Error = Status;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        if matches!(polled, Poll::Ready(None) | Poll::Ready(Some(Err(_)))) {
+            self.guard.take();
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Wraps a tonic gRPC service so inflight-request and per-connection stream tracking
+/// spans the entire RPC lifetime (from stream open before unary request decoding through
+/// response body completion, decode rejection, or client cancellation), matching Go's
+/// gRPC server stats handler (dskit/middleware/grpc_stats.go).
+#[derive(Clone)]
+pub struct GrpcStatsService<S> {
+    inner: S,
+    metrics: Arc<ServerMetrics>,
+    stats_tracking: bool,
+}
+
+impl<S> GrpcStatsService<S> {
+    pub fn new(inner: S, metrics: Arc<ServerMetrics>, stats_tracking: bool) -> Self {
+        Self {
+            inner,
+            metrics,
+            stats_tracking,
+        }
+    }
+}
+
+impl<S: tonic::server::NamedService> tonic::server::NamedService for GrpcStatsService<S> {
+    const NAME: &'static str = S::NAME;
+}
+
+impl<S> tower::Service<http::Request<tonic::body::BoxBody>> for GrpcStatsService<S>
+where
+    S: tower::Service<
+            http::Request<tonic::body::BoxBody>,
+            Response = http::Response<tonic::body::BoxBody>,
+        > + Send
+        + 'static,
+    S::Error: Send + 'static,
+    S::Future: Send + 'static,
+{
+    type Response = http::Response<tonic::body::BoxBody>;
+    type Error = S::Error;
+    type Future =
+        Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: http::Request<tonic::body::BoxBody>) -> Self::Future {
         let guard = if self.stats_tracking {
-            let inflight = m.inflight_requests.with_label_values(&labels);
+            let conn_id = req
+                .extensions()
+                .get::<GrpcConnInfo>()
+                .map(|info| info.conn_id)
+                .unwrap_or(0);
+            let method = req.uri().path();
+            let inflight = self
+                .metrics
+                .inflight_requests
+                .with_label_values(&["gRPC", method]);
             inflight.inc();
-            let stream = m.grpc_stream_tracker.as_ref().map(|tracker| {
-                let id = conn_id.unwrap_or(0);
-                tracker.open_stream(id);
-                (Arc::clone(tracker), id)
+            let stream = self.metrics.grpc_stream_tracker.as_ref().map(|tracker| {
+                tracker.open_stream(conn_id);
+                (Arc::clone(tracker), conn_id)
             });
-            m.received_message_size
-                .with_label_values(&labels)
-                .observe(request.encoded_len() as f64);
             Some(GrpcInflightGuard {
                 inflight: Some(inflight),
                 stream,
@@ -815,6 +880,37 @@ impl Http for GrpcService {
         } else {
             None
         };
+        let fut = self.inner.call(req);
+        Box::pin(async move {
+            let resp = fut.await?;
+            match guard {
+                Some(guard) => Ok(resp.map(|body| {
+                    tonic::body::BoxBody::new(TrackedGrpcBody {
+                        inner: body,
+                        guard: Some(guard),
+                    })
+                })),
+                None => Ok(resp),
+            }
+        })
+    }
+}
+
+#[tonic::async_trait]
+impl Http for GrpcService {
+    async fn handle(
+        &self,
+        request: TonicRequest<HttpRequest>,
+    ) -> Result<TonicResponse<HttpResponse>, Status> {
+        let request = request.into_inner();
+        let m = &self.metrics;
+        let labels = ["gRPC", HTTPGRPC_HANDLE_METHOD];
+        let start = Instant::now();
+        if self.stats_tracking {
+            m.received_message_size
+                .with_label_values(&labels)
+                .observe(request.encoded_len() as f64);
+        }
         let result = self.state.handle_grpc(request).await;
         if self.stats_tracking {
             if let Ok(resp) = &result {
@@ -823,7 +919,6 @@ impl Http for GrpcService {
                     .observe(resp.encoded_len() as f64);
             }
         }
-        drop(guard);
         let status_label = match &result {
             Ok(_) => "OK".to_string(),
             Err(status) => mimir_proto::grpcutilpb::extract_http_response(status.as_ref())

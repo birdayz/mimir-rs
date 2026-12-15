@@ -668,6 +668,28 @@ pub(crate) fn init_compactor(
     overrides: Overrides,
     memberlist: Option<Arc<MemberlistKv>>,
     runtime_config: Option<Arc<mimir_config::RuntimeConfigManager>>,
+    logger: Arc<dyn Logger>,
+    registry: &Registry,
+) -> Result<CompactorModule> {
+    let bucket = BucketClient::new_client(&cfg.blocks_storage.bucket, "compactor", Some(registry))
+        .context("creating compactor bucket client")?;
+    init_compactor_with_bucket(
+        cfg,
+        bucket,
+        overrides,
+        memberlist,
+        runtime_config,
+        logger,
+        registry,
+    )
+}
+
+pub(crate) fn init_compactor_with_bucket(
+    cfg: &MimirConfig,
+    bucket: BucketClient,
+    overrides: Overrides,
+    memberlist: Option<Arc<MemberlistKv>>,
+    runtime_config: Option<Arc<mimir_config::RuntimeConfigManager>>,
     _logger: Arc<dyn Logger>,
     registry: &Registry,
 ) -> Result<CompactorModule> {
@@ -680,8 +702,6 @@ pub(crate) fn init_compactor(
             mimir_common::netutil::get_first_address_of(&names, inet6)
         })?;
     }
-    let bucket = BucketClient::new_client(&cfg.blocks_storage.bucket, "compactor", Some(registry))
-        .context("creating compactor bucket client")?;
     let cfg_provider = Arc::new(OverridesCompactorConfig {
         overrides: overrides.clone(),
     });
@@ -717,14 +737,10 @@ pub(crate) fn init_compactor(
     http_state.ring = Some(ring_status);
     let (federation, max_tenants) = cfg.tenant_federation_config();
     let block_upload_state = Arc::new(
-        BlockUploadState::new(
-            bucket.clone(),
-            cfg_provider.clone(),
-            block_upload_settings(&compactor_cfg),
-        )
-        .with_active_validations(compactor.block_upload_validations())
-        .with_auth(cfg.multitenancy_enabled, &cfg.no_auth_tenant)
-        .with_tenant_config_provider(Arc::clone(&sse_provider)),
+        compactor
+            .build_block_upload_state(cfg_provider.clone(), block_upload_settings(&compactor_cfg))
+            .with_auth(cfg.multitenancy_enabled, &cfg.no_auth_tenant)
+            .with_tenant_config_provider(Arc::clone(&sse_provider)),
     );
     Ok(CompactorModule {
         compactor,
@@ -1203,5 +1219,244 @@ mod tests {
         assert_eq!(g.cluster_validation.label, "cluster-a");
         let d = scheduler_client_config(&MimirConfig::default());
         assert_eq!(d.lanes, vec!["compact+plan", "plan"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn init_compactor_wires_live_block_upload_validations_gauge_through_router() {
+        use futures::stream::BoxStream;
+        use mimir_compactor::block_upload::UPLOADING_META_FILENAME;
+        use mimir_compactor::bucket_compactor::block_meta_from_tsdb_dir;
+        use object_store::path::Path as ObjPath;
+        use object_store::{
+            GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+            PutMultipartOpts, PutOptions, PutPayload, PutResult,
+        };
+        use tokio::sync::Notify;
+        use tower::ServiceExt;
+
+        struct BlockingIndexStore {
+            inner: Arc<object_store::memory::InMemory>,
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        impl std::fmt::Display for BlockingIndexStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("BlockingIndexStore")
+            }
+        }
+        impl std::fmt::Debug for BlockingIndexStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("BlockingIndexStore")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectStore for BlockingIndexStore {
+            async fn put_opts(
+                &self,
+                location: &ObjPath,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+            async fn put_multipart_opts(
+                &self,
+                location: &ObjPath,
+                opts: PutMultipartOpts,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+            async fn get_opts(
+                &self,
+                location: &ObjPath,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                if !options.head && location.as_ref().ends_with("/index") {
+                    self.entered.notify_waiters();
+                    self.release.notified().await;
+                }
+                self.inner.get_opts(location, options).await
+            }
+            async fn head(&self, location: &ObjPath) -> object_store::Result<ObjectMeta> {
+                self.inner.head(location).await
+            }
+            async fn delete(&self, location: &ObjPath) -> object_store::Result<()> {
+                self.inner.delete(location).await
+            }
+            fn list(&self, prefix: Option<&ObjPath>) -> BoxStream<'_, object_store::Result<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&ObjPath>,
+            ) -> object_store::Result<ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+            async fn copy(&self, from: &ObjPath, to: &ObjPath) -> object_store::Result<()> {
+                self.inner.copy(from, to).await
+            }
+            async fn copy_if_not_exists(&self, from: &ObjPath, to: &ObjPath) -> object_store::Result<()> {
+                self.inner.copy_if_not_exists(from, to).await
+            }
+        }
+
+        let gauge_val = |reg: &Registry| -> Option<f64> {
+            reg.gather()
+                .into_iter()
+                .find(|mf| mf.get_name() == "cortex_block_upload_validations_in_progress")
+                .and_then(|mf| mf.get_metric().first().map(|m| m.get_gauge().get_value()))
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let prepare = dir.path().join("prepare");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&prepare).unwrap();
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let store = Arc::new(BlockingIndexStore {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let bucket = BucketClient::from_object_store(store, "compactor-test", "INMEMORY");
+
+        let cfg = cfg_from_yaml(&format!(
+            "multitenancy_enabled: true\ncompactor:\n  data_dir: {}\n  max_block_upload_validation_concurrency: 1\n  sharding_ring:\n    instance_addr: 127.0.0.1\n    kvstore:\n      store: inmemory\n",
+            data.display()
+        ));
+        let mut limits = mimir_config::LimitsConfig::default();
+        limits.compactor_block_upload_enabled = true;
+        limits.compactor_block_upload_validation_enabled = true;
+        let logger: Arc<dyn Logger> = Arc::new(mimir_common::logging::StructuredLogger::new(
+            mimir_common::logging::LogFormat::Logfmt,
+            mimir_common::logging::LogLevel::Error,
+            Box::new(std::io::sink()),
+        ));
+        let reg = Registry::new();
+        let module = init_compactor_with_bucket(
+            &cfg,
+            bucket.clone(),
+            Overrides::new(limits),
+            None,
+            None,
+            logger,
+            &reg,
+        )
+        .unwrap();
+
+        assert_eq!(gauge_val(&reg), Some(0.0));
+
+        // Build a real TSDB block and upload its uploading-meta.json + index to the tenant bucket.
+        let mut chunk = mimir_tsdb::chunkenc::XorChunk::new();
+        {
+            let mut app = chunk.appender().unwrap();
+            app.append(0, 1_000, 1.0).unwrap();
+            app.append(0, 2_000, 2.0).unwrap();
+        }
+        let block_id = mimir_tsdb::compact::write_block_from_series(
+            &prepare,
+            0,
+            7_200_000,
+            vec![mimir_tsdb::compact::CompactionSeries {
+                labels: mimir_tsdb::labels::Labels::from_pairs([("__name__", "up"), ("job", "t")]),
+                chunks: vec![mimir_tsdb::chunks_block::ChunkMeta {
+                    ref_id: 0,
+                    min_time: 1_000,
+                    max_time: 2_000,
+                    chunk: Some(mimir_tsdb::chunkenc::EncodedChunk::Xor(chunk)),
+                }],
+                tombstones: Vec::new(),
+            }],
+            mimir_tsdb::block::BlockMetaCompaction {
+                level: 1,
+                ..Default::default()
+            },
+            false,
+            0,
+        )
+        .unwrap()
+        .expect("block written")
+        .ulid;
+        let bdir = prepare.join(block_id.to_string());
+        let bmeta = block_meta_from_tsdb_dir(&bdir).unwrap();
+        let user_bucket = bucket.for_user("tenant-1");
+        user_bucket
+            .upload(
+                &format!("{block_id}/{UPLOADING_META_FILENAME}"),
+                serde_json::to_vec(&bmeta).unwrap(),
+            )
+            .await
+            .unwrap();
+        user_bucket
+            .upload(
+                &format!("{block_id}/index"),
+                std::fs::read(bdir.join("index")).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let app = router(&module);
+        let entered_wait = entered.notified();
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/upload/block/{block_id}/finish"))
+                    .header("X-Scope-OrgID", "tenant-1")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+
+        tokio::time::timeout(Duration::from_secs(5), entered_wait)
+            .await
+            .expect("validation task should reach blocked index download");
+        assert_eq!(
+            gauge_val(&reg),
+            Some(1.0),
+            "production init_compactor wiring must export gauge=1 during live validation"
+        );
+
+        // Second concurrent finish must return 429 and keep gauge=1.
+        let block_id_2 = ulid::Ulid::new();
+        let mut bmeta_2 = bmeta.clone();
+        bmeta_2.ulid = block_id_2;
+        user_bucket
+            .upload(
+                &format!("{block_id_2}/{UPLOADING_META_FILENAME}"),
+                serde_json::to_vec(&bmeta_2).unwrap(),
+            )
+            .await
+            .unwrap();
+        let resp_429 = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/upload/block/{block_id_2}/finish"))
+                    .header("X-Scope-OrgID", "tenant-1")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_429.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(gauge_val(&reg), Some(1.0));
+
+        release.notify_waiters();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while gauge_val(&reg) != Some(0.0) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "exported gauge did not return to 0"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }

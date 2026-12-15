@@ -1,9 +1,9 @@
 //! Ported from github.com/grafana/dskit/server/metrics.go, dskit/middleware/instrument.go,
 //! and dskit/middleware/grpc_stats.go
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex};
 
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::{Gauge as ProtoGauge, Metric, MetricFamily, MetricType};
@@ -16,7 +16,7 @@ use crate::config::QUERYTEE_METRICS_NAMESPACE;
 /// concurrent stream count across all active connections at scrape time.
 pub struct StreamTracker {
     desc: Desc,
-    conns: RwLock<HashMap<u64, Arc<AtomicI64>>>,
+    conns: Mutex<HashMap<u64, i64>>,
 }
 
 impl StreamTracker {
@@ -30,62 +30,28 @@ impl StreamTracker {
         ));
         Self {
             desc,
-            conns: RwLock::new(HashMap::new()),
+            conns: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn open_stream(&self, conn_id: u64) {
-        let existing = self
-            .conns
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&conn_id)
-            .cloned();
-        let entry = match existing {
-            Some(entry) => entry,
-            None => {
-                let mut map = self.conns.write().unwrap_or_else(|e| e.into_inner());
-                Arc::clone(
-                    map.entry(conn_id)
-                        .or_insert_with(|| Arc::new(AtomicI64::new(0))),
-                )
-            }
-        };
-        entry.fetch_add(1, Ordering::Relaxed);
+        let mut map = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+        *map.entry(conn_id).or_insert(0) += 1;
     }
 
     pub fn close_stream(&self, conn_id: u64) {
-        let existing = self
-            .conns
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&conn_id)
-            .cloned();
-        let Some(entry) = existing else {
-            return;
-        };
-        let remaining = entry.fetch_sub(1, Ordering::Relaxed) - 1;
-        if remaining <= 0 {
-            let mut map = self.conns.write().unwrap_or_else(|e| e.into_inner());
-            if map
-                .get(&conn_id)
-                .is_none_or(|c| c.load(Ordering::Relaxed) <= 0)
-            {
-                map.remove(&conn_id);
+        let mut map = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Entry::Occupied(mut entry) = map.entry(conn_id) {
+            *entry.get_mut() -= 1;
+            if *entry.get() <= 0 {
+                entry.remove();
             }
         }
     }
 
     pub fn max_streams(&self) -> i64 {
-        let map = self.conns.read().unwrap_or_else(|e| e.into_inner());
-        let mut max = 0i64;
-        for count in map.values() {
-            let v = count.load(Ordering::Relaxed);
-            if v > max {
-                max = v;
-            }
-        }
-        max
+        let map = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+        map.values().copied().max().unwrap_or(0).max(0)
     }
 }
 

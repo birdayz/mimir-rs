@@ -343,6 +343,32 @@ pub struct Ruler {
     membership: parking_lot::RwLock<Option<RulerRingMembership>>,
     clients: parking_lot::RwLock<Option<Arc<dyn RulerClientPool>>>,
     notifier: parking_lot::RwLock<Option<Arc<dyn crate::notifier::AlertNotifier>>>,
+    active_blocking_syncs: Arc<std::sync::atomic::AtomicUsize>,
+    blocking_sync_done: Arc<tokio::sync::Notify>,
+}
+
+struct BlockingSyncGuard {
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    done: Arc<tokio::sync::Notify>,
+}
+
+impl BlockingSyncGuard {
+    fn new(active: Arc<std::sync::atomic::AtomicUsize>, done: Arc<tokio::sync::Notify>) -> Self {
+        active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self { active, done }
+    }
+}
+
+impl Drop for BlockingSyncGuard {
+    fn drop(&mut self) {
+        if self
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            self.done.notify_waiters();
+        }
+    }
 }
 
 impl Ruler {
@@ -376,6 +402,8 @@ impl Ruler {
             membership: parking_lot::RwLock::new(None),
             clients: parking_lot::RwLock::new(Some(default_clients)),
             notifier: parking_lot::RwLock::new(None),
+            active_blocking_syncs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            blocking_sync_done: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -478,8 +506,33 @@ impl Ruler {
     pub async fn shutdown(&self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         *self.running.lock() = false;
+        // Fence in-flight sync closures immediately so they cannot map additional tenants or
+        // install managers while shutdown drains.
+        self.manager.mark_stopping();
         for task in self.tasks.lock().drain(..) {
             task.abort();
+        }
+        // Wait for any already-running spawn_blocking sync jobs to finish before manager cleanup.
+        while self
+            .active_blocking_syncs
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            let notified = self.blocking_sync_done.notified();
+            if self
+                .active_blocking_syncs
+                .load(std::sync::atomic::Ordering::Acquire)
+                == 0
+            {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                break;
+            }
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         self.scheduler.shutdown(remaining).await;
@@ -500,6 +553,7 @@ impl Ruler {
                 return;
             }
             *self.running.lock() = false;
+            self.manager.mark_stopping();
             for task in self.tasks.lock().drain(..) {
                 task.abort();
             }
@@ -738,10 +792,18 @@ impl Ruler {
         configs = filter_rule_groups_by_not_missing(&configs, &missing);
         configs = filter_rule_groups_by_enabled(&configs, self.limits.as_ref());
         configs = apply_rule_group_limits(&configs, self.limits.as_ref(), &self.cfg);
+        if self.manager.is_stopped() {
+            return Ok(());
+        }
         if user_ids.is_empty() {
             if tokio::runtime::Handle::try_current().is_ok() {
                 let manager = Arc::clone(&self.manager);
+                let sync_guard = BlockingSyncGuard::new(
+                    Arc::clone(&self.active_blocking_syncs),
+                    Arc::clone(&self.blocking_sync_done),
+                );
                 tokio::task::spawn_blocking(move || {
+                    let _guard = sync_guard;
                     manager.sync_full_rule_groups(&configs);
                 })
                 .await
@@ -755,7 +817,12 @@ impl Ruler {
             }
             if tokio::runtime::Handle::try_current().is_ok() {
                 let manager = Arc::clone(&self.manager);
+                let sync_guard = BlockingSyncGuard::new(
+                    Arc::clone(&self.active_blocking_syncs),
+                    Arc::clone(&self.blocking_sync_done),
+                );
                 tokio::task::spawn_blocking(move || {
+                    let _guard = sync_guard;
                     manager.sync_partial_rule_groups(&configs);
                 })
                 .await

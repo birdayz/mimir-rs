@@ -59,7 +59,7 @@ fn decode_json_result(
 ) -> Result<Vec<RuleSample>, String> {
     match result_type {
         "scalar" => {
-            let (timestamp, value) = parse_json_sample_pair(result)?;
+            let (timestamp, value) = parse_json_scalar(result)?;
             Ok(vec![RuleSample::float(Labels::empty(), value, timestamp)])
         }
         "vector" => {
@@ -86,14 +86,16 @@ fn decode_json_result(
                     }
                     Some(_) => return Err("metric field must be a JSON object".to_string()),
                 };
-                // Match Go model.Sample.UnmarshalJSON: unmarshal BOTH "value" and "histogram"
-                // when present and non-null before selecting one.
+                // Match Go model.Sample.UnmarshalJSON: unmarshal BOTH "value" (SamplePair) and
+                // "histogram" (SampleHistogramPair) whenever present. Explicit "histogram": null
+                // dispatches to SampleHistogramPair.UnmarshalJSON and is rejected, whereas
+                // explicit "value": null into fixed-size array [2]json.Unmarshaler is a no-op.
                 let decoded_value = match obj.get("value") {
                     None | Some(serde_json::Value::Null) => None,
                     Some(pair) => Some(parse_json_sample_pair(pair)?),
                 };
                 let decoded_histogram_ts = match obj.get("histogram") {
-                    None | Some(serde_json::Value::Null) => None,
+                    None => None,
                     Some(pair) => Some(parse_json_histogram_pair(pair)?),
                 };
                 // Match Go jsonDecoder.vectorToPromQLVector: for a validly decoded histogram
@@ -135,7 +137,11 @@ fn parse_json_float_string(value: &serde_json::Value) -> Result<f64, String> {
     }
 }
 
+/// Ported from github.com/prometheus/common/model/value_histogram.go (SampleHistogramPair.UnmarshalJSON).
 fn parse_json_histogram_pair(value: &serde_json::Value) -> Result<i64, String> {
+    if value.is_null() {
+        return Err("wrong number of fields: 0 != 2".to_string());
+    }
     let arr = value
         .as_array()
         .ok_or_else(|| "histogram sample pair is not an array".to_string())?;
@@ -149,10 +155,12 @@ fn parse_json_histogram_pair(value: &serde_json::Value) -> Result<i64, String> {
     let hist = arr[1]
         .as_object()
         .ok_or_else(|| "histogram sample value must be an object".to_string())?;
-    if let Some(count) = hist.get("count").filter(|v| !v.is_null()) {
+    // Count and Sum are value-typed FloatString fields: present null dispatches to
+    // FloatString.UnmarshalJSON and is rejected as an unquoted token.
+    if let Some(count) = hist.get("count") {
         let _ = parse_json_float_string(count)?;
     }
-    if let Some(sum) = hist.get("sum").filter(|v| !v.is_null()) {
+    if let Some(sum) = hist.get("sum") {
         let _ = parse_json_float_string(sum)?;
     }
     if let Some(buckets) = hist.get("buckets").filter(|v| !v.is_null()) {
@@ -169,11 +177,13 @@ fn parse_json_histogram_pair(value: &serde_json::Value) -> Result<i64, String> {
             if fields.len() != 4 {
                 return Err(format!("wrong number of fields: {} != 4", fields.len()));
             }
-            let boundary = fields[0]
-                .as_i64()
-                .ok_or_else(|| "histogram bucket boundary must be an integer".to_string())?;
-            if i32::try_from(boundary).is_err() {
-                return Err("histogram bucket boundary out of i32 range".to_string());
+            if !fields[0].is_null() {
+                let boundary = fields[0]
+                    .as_i64()
+                    .ok_or_else(|| "histogram bucket boundary must be an integer".to_string())?;
+                if i32::try_from(boundary).is_err() {
+                    return Err("histogram bucket boundary out of i32 range".to_string());
+                }
             }
             let _ = parse_json_float_string(&fields[1])?;
             let _ = parse_json_float_string(&fields[2])?;
@@ -183,25 +193,46 @@ fn parse_json_histogram_pair(value: &serde_json::Value) -> Result<i64, String> {
     Ok(timestamp)
 }
 
+/// Ported from github.com/prometheus/common/model/value.go (Scalar.UnmarshalJSON).
+/// Decodes into fixed-size [2]any{&Timestamp, &f} (excess items discarded), then
+/// requires f to parse as float64 (so short arrays and null fail).
+fn parse_json_scalar(value: &serde_json::Value) -> Result<(i64, f64), String> {
+    let values = value
+        .as_array()
+        .ok_or_else(|| "scalar value is not an array".to_string())?;
+    if values.len() < 2 {
+        return Err("error parsing sample value: empty string".to_string());
+    }
+    let timestamp = parse_json_timestamp(&values[0])?;
+    let sample_value = parse_json_sample_value(&values[1])?;
+    Ok((timestamp, sample_value))
+}
+
+/// Ported from github.com/prometheus/common/model/value_float.go (SamplePair.UnmarshalJSON).
+/// Decodes into fixed-size [2]json.Unmarshaler{&Timestamp, &Value}: short arrays leave
+/// remaining fields at zero and excess elements beyond index 1 are ignored.
 fn parse_json_sample_pair(value: &serde_json::Value) -> Result<(i64, f64), String> {
     let values = value
         .as_array()
         .ok_or_else(|| "sample pair is not an array".to_string())?;
-    if values.len() != 2 {
-        return Err("sample pair must contain timestamp and value".to_string());
-    }
-    let timestamp = parse_json_timestamp(&values[0])?;
-    let sample_value = parse_json_value(&values[1])?;
+    let timestamp = match values.first() {
+        Some(ts) => parse_json_timestamp(ts)?,
+        None => 0,
+    };
+    let sample_value = match values.get(1) {
+        Some(val) => parse_json_sample_value(val)?,
+        None => 0.0,
+    };
     Ok((timestamp, sample_value))
 }
 
+/// Ported from github.com/prometheus/common/model/time.go (Time.UnmarshalJSON).
+/// Parses raw numeric JSON tokens only (rejects quoted strings and null).
 fn parse_json_timestamp(value: &serde_json::Value) -> Result<i64, String> {
-    let text = match value {
-        serde_json::Value::Number(number) => number.to_string(),
-        serde_json::Value::String(text) => text.clone(),
-        _ => return Err("invalid sample timestamp".to_string()),
+    let serde_json::Value::Number(number) = value else {
+        return Err("invalid sample timestamp".to_string());
     };
-    parse_timestamp_seconds(&text)
+    parse_timestamp_seconds(&number.to_string())
 }
 
 pub fn parse_timestamp_seconds(value: &str) -> Result<i64, String> {
@@ -209,9 +240,11 @@ pub fn parse_timestamp_seconds(value: &str) -> Result<i64, String> {
         Some(rest) => (true, rest),
         None => (false, value),
     };
-    let (seconds, fraction) = unsigned
-        .split_once('.')
-        .map_or((unsigned, ""), |(seconds, fraction)| (seconds, fraction));
+    let (seconds, fraction) = match unsigned.split_once('.') {
+        Some((_, "")) => return Err(format!("invalid timestamp: {value}")),
+        Some((seconds, fraction)) => (seconds, fraction),
+        None => (unsigned, ""),
+    };
     let seconds: i64 = seconds
         .parse()
         .map_err(|err: std::num::ParseIntError| err.to_string())?;
@@ -236,16 +269,11 @@ pub fn parse_timestamp_seconds(value: &str) -> Result<i64, String> {
     Ok(result)
 }
 
-fn parse_json_value(value: &serde_json::Value) -> Result<f64, String> {
-    let text = match value {
-        serde_json::Value::String(text) => text.as_str(),
-        serde_json::Value::Number(number) => {
-            return number
-                .as_f64()
-                .ok_or_else(|| "invalid sample value".to_string())
-        }
-        _ => return Err("invalid sample value".to_string()),
-    };
+/// Ported from github.com/prometheus/common/model/value_float.go (SampleValue.UnmarshalJSON).
+fn parse_json_sample_value(value: &serde_json::Value) -> Result<f64, String> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| "sample value must be a quoted string".to_string())?;
     match text {
         "NaN" => Ok(f64::NAN),
         "+Inf" | "Inf" => Ok(f64::INFINITY),

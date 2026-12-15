@@ -786,3 +786,168 @@ async fn grpc_concurrent_streams_by_conn_max_tracks_per_conn_max_cancellation_an
 
     backend_task.abort();
 }
+
+#[test]
+fn stream_tracker_last_close_racing_replacement_open_never_orphans_count() {
+    let tracker = Arc::new(mimir_query_tee::server_metrics::StreamTracker::new());
+    for _ in 0..2000 {
+        tracker.open_stream(42);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let t_close = Arc::clone(&tracker);
+        let b_close = Arc::clone(&barrier);
+        let closer = std::thread::spawn(move || {
+            b_close.wait();
+            t_close.close_stream(42);
+        });
+        let t_open = Arc::clone(&tracker);
+        let b_open = Arc::clone(&barrier);
+        let opener = std::thread::spawn(move || {
+            b_open.wait();
+            t_open.open_stream(42);
+        });
+        closer.join().unwrap();
+        opener.join().unwrap();
+        assert_eq!(
+            tracker.max_streams(),
+            1,
+            "replacement open racing last close must leave max_streams=1 while replacement is open"
+        );
+        tracker.close_stream(42);
+        assert_eq!(
+            tracker.max_streams(),
+            0,
+            "closing replacement stream must drain max_streams back to 0"
+        );
+    }
+}
+
+#[tokio::test]
+async fn grpc_stream_tracking_counts_streams_before_unary_decode_and_cleans_up_on_cancel_or_decode_error() {
+    let (backend_url, _captured) = spawn_backend().await;
+    let mut cfg = config(&[backend_url], true);
+    cfg.server.server.grpc_server_stats_tracking_enabled = true;
+    cfg.server.server.grpc_collect_max_streams_by_conn = true;
+    let reg = Arc::new(prometheus::Registry::new());
+    let mut proxy = start(cfg, Some(reg.clone())).await;
+    let grpc_addr = proxy.grpc_addr().unwrap();
+
+    // Open a raw HTTP/2 connection so we can send headers + a partial gRPC frame
+    // without ending the request stream (blocking tonic's unary decoder before GrpcService::handle runs).
+    let stream = tokio::net::TcpStream::connect(grpc_addr).await.unwrap();
+    let io = hyper_util::rt::TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        io,
+    )
+    .await
+    .unwrap();
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    struct ChannelBody {
+        rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    }
+    impl hyper::body::Body for ChannelBody {
+        type Data = bytes::Bytes;
+        type Error = std::convert::Infallible;
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            match self.rx.poll_recv(cx) {
+                std::task::Poll::Ready(Some(chunk)) => {
+                    std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))))
+                }
+                std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        }
+    }
+
+    // 1. Partial/stalled unary body: stream is active before protobuf decode finishes.
+    let (tx_partial, rx_partial) = tokio::sync::mpsc::channel::<bytes::Bytes>(4);
+    // Send a 5-byte gRPC frame header declaring a 100-byte payload, with only 2 bytes sent so far.
+    tx_partial
+        .send(bytes::Bytes::from_static(&[0, 0, 0, 0, 100, 1, 2]))
+        .await
+        .unwrap();
+    let req = http::Request::builder()
+        .method("POST")
+        .uri("/httpgrpc.HTTP/Handle")
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(ChannelBody { rx: rx_partial })
+        .unwrap();
+    let pending_resp = tokio::spawn(sender.send_request(req));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max") != Some(1.0)
+        || grpc_inflight_value(&reg) != 1.0
+    {
+        assert!(
+            Instant::now() < deadline,
+            "stalled pre-decode unary stream was not counted: max={:?}, inflight={}",
+            metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max"),
+            grpc_inflight_value(&reg)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 2. End the truncated stream => unary decoder rejects the malformed frame, and both gauges must drain to 0.
+    drop(tx_partial);
+    let resp = pending_resp.await.unwrap().unwrap();
+    let _ = http_body_util::BodyExt::collect(resp.into_body()).await;
+    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    while metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max") != Some(0.0)
+        || grpc_inflight_value(&reg) != 0.0
+    {
+        assert!(
+            Instant::now() < drain_deadline,
+            "decode-rejected stream leaked counts: max={:?}, inflight={}",
+            metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max"),
+            grpc_inflight_value(&reg)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 3. Cancellation mid-body must also decrement both gauges cleanly.
+    let (tx_cancel, rx_cancel) = tokio::sync::mpsc::channel::<bytes::Bytes>(4);
+    tx_cancel
+        .send(bytes::Bytes::from_static(&[0, 0, 0, 0, 100, 1, 2]))
+        .await
+        .unwrap();
+    let req2 = http::Request::builder()
+        .method("POST")
+        .uri("/httpgrpc.HTTP/Handle")
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(ChannelBody { rx: rx_cancel })
+        .unwrap();
+    let cancel_fut = tokio::spawn(sender.send_request(req2));
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max") != Some(1.0)
+        || grpc_inflight_value(&reg) != 1.0
+    {
+        assert!(Instant::now() < deadline2, "second pre-decode stream not counted");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    cancel_fut.abort();
+    drop(tx_cancel);
+    drop(sender);
+    conn_task.abort();
+    let drain_deadline2 = Instant::now() + Duration::from_secs(5);
+    while metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max") != Some(0.0)
+        || grpc_inflight_value(&reg) != 0.0
+    {
+        assert!(
+            Instant::now() < drain_deadline2,
+            "cancelled pre-decode stream leaked counts: max={:?}, inflight={}",
+            metric_gauge_value(&reg, "grpc_concurrent_streams_by_conn_max"),
+            grpc_inflight_value(&reg)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    proxy.stop().await;
+}

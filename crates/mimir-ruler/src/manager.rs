@@ -855,6 +855,10 @@ impl ManagerMetrics {
         self.users.write().remove(user);
     }
 
+    pub fn has_user_registry(&self, user: &str) -> bool {
+        self.users.read().contains_key(user)
+    }
+
     pub fn gather_per_user(&self) -> Vec<(String, Vec<prometheus::proto::MetricFamily>)> {
         self.users
             .read()
@@ -899,6 +903,10 @@ pub struct DefaultMultiTenantManager {
     pub eval_metrics: Option<crate::query::RuleEvalMetrics>,
     pub user_managers: RwLock<HashMap<String, TenantManager>>,
     tenant_removals: RwLock<HashMap<String, u64>>,
+    tenant_sync_epochs: RwLock<HashMap<String, u64>>,
+    mapper_lock: parking_lot::Mutex<()>,
+    stopped: std::sync::atomic::AtomicBool,
+    lifecycle_gen: std::sync::atomic::AtomicU64,
     pub notifiers: RwLock<HashSet<String>>,
     pub alert_notifier: RwLock<Option<Arc<dyn crate::notifier::AlertNotifier>>>,
     pub manager_metrics: ManagerMetrics,
@@ -937,6 +945,10 @@ impl DefaultMultiTenantManager {
             eval_metrics: registry.map(|registry| crate::query::RuleEvalMetrics::new(Some(registry))),
             user_managers: RwLock::new(HashMap::new()),
             tenant_removals: RwLock::new(HashMap::new()),
+            tenant_sync_epochs: RwLock::new(HashMap::new()),
+            mapper_lock: parking_lot::Mutex::new(()),
+            stopped: std::sync::atomic::AtomicBool::new(false),
+            lifecycle_gen: std::sync::atomic::AtomicU64::new(0),
             notifiers: RwLock::new(HashSet::new()),
             alert_notifier: RwLock::new(None),
             manager_metrics: ManagerMetrics::new(registry),
@@ -950,34 +962,76 @@ impl DefaultMultiTenantManager {
         *self.alert_notifier.write() = notifier;
     }
 
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Marks the manager as stopping and advances its lifecycle epoch so in-flight
+    /// blocking sync jobs cannot map further tenants or publish managers during/after shutdown.
+    pub fn mark_stopping(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.lifecycle_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
     fn bump_tenant_removal(&self, user: &str) {
         let mut removals = self.tenant_removals.write();
         let entry = removals.entry(user.to_string()).or_insert(0);
         *entry = entry.wrapping_add(1);
     }
 
+    fn tenant_removal_gen(&self, user: &str) -> u64 {
+        self.tenant_removals.read().get(user).copied().unwrap_or(0)
+    }
+
+    fn bump_tenant_sync_epoch(&self, user: &str) -> u64 {
+        let mut epochs = self.tenant_sync_epochs.write();
+        let entry = epochs.entry(user.to_string()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+
+    fn tenant_sync_epoch(&self, user: &str) -> u64 {
+        self.tenant_sync_epochs
+            .read()
+            .get(user)
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub fn stop_user_manager(&self, user: &str) {
-        let removed = {
+        let (removed, sync_epoch) = {
             let mut managers = self.user_managers.write();
             self.bump_tenant_removal(user);
+            let sync_epoch = self.tenant_sync_epoch(user);
             let removed = managers.remove(user);
             self.manager_metrics
                 .managers_total
                 .set(managers.len() as f64);
-            removed
+            (removed, sync_epoch)
         };
-        self.finish_stop_user_manager(user, removed);
+        self.finish_stop_user_manager(user, removed, Some(sync_epoch));
     }
 
     pub fn sync_full_rule_groups(&self, rule_groups: &RuleGroupsByUser) {
+        let start_lifecycle = self.lifecycle_gen.load(std::sync::atomic::Ordering::Acquire);
+        if self.is_stopped() {
+            return;
+        }
         let mut cloned = rule_groups.clone();
         if !self.cfg.tenant_federation.enabled {
             remove_federated_rule_groups(&mut cloned);
         }
         let (filtered, _empty) = filter_rule_groups_by_not_empty_users(&cloned);
-        self.sync_rules_to_manager(&filtered);
-        let removed_managers: Vec<(String, TenantManager)> = {
+        self.sync_rules_to_manager(&filtered, start_lifecycle);
+        let removed_managers: Vec<(String, TenantManager, u64)> = {
             let mut managers = self.user_managers.write();
+            if self.is_stopped()
+                || self.lifecycle_gen.load(std::sync::atomic::Ordering::Acquire) != start_lifecycle
+            {
+                return;
+            }
             let users_to_remove: Vec<String> = managers
                 .keys()
                 .filter(|user| !filtered.contains_key(*user))
@@ -986,8 +1040,9 @@ impl DefaultMultiTenantManager {
             let mut removed = Vec::with_capacity(users_to_remove.len());
             for user in users_to_remove {
                 self.bump_tenant_removal(&user);
+                let sync_epoch = self.tenant_sync_epoch(&user);
                 if let Some(manager) = managers.remove(&user) {
-                    removed.push((user, manager));
+                    removed.push((user, manager, sync_epoch));
                 }
             }
             self.manager_metrics
@@ -995,41 +1050,56 @@ impl DefaultMultiTenantManager {
                 .set(managers.len() as f64);
             removed
         };
-        for (user, manager) in removed_managers {
-            self.finish_stop_user_manager(&user, Some(manager));
+        for (user, manager, sync_epoch) in removed_managers {
+            self.finish_stop_user_manager(&user, Some(manager), Some(sync_epoch));
         }
     }
 
     pub fn sync_partial_rule_groups(&self, rule_groups: &RuleGroupsByUser) {
+        let start_lifecycle = self.lifecycle_gen.load(std::sync::atomic::Ordering::Acquire);
+        if self.is_stopped() {
+            return;
+        }
         let mut cloned = rule_groups.clone();
         if !self.cfg.tenant_federation.enabled {
             remove_federated_rule_groups(&mut cloned);
         }
         let (filtered, removed) = filter_rule_groups_by_not_empty_users(&cloned);
-        self.sync_rules_to_manager(&filtered);
-        let removed_managers: Vec<(String, Option<TenantManager>)> = {
+        self.sync_rules_to_manager(&filtered, start_lifecycle);
+        let removed_managers: Vec<(String, Option<TenantManager>, u64)> = {
             let mut managers = self.user_managers.write();
+            if self.is_stopped()
+                || self.lifecycle_gen.load(std::sync::atomic::Ordering::Acquire) != start_lifecycle
+            {
+                return;
+            }
             let mut out = Vec::with_capacity(removed.len());
             for user in removed {
                 self.bump_tenant_removal(&user);
+                let sync_epoch = self.tenant_sync_epoch(&user);
                 let manager = managers.remove(&user);
-                out.push((user, manager));
+                out.push((user, manager, sync_epoch));
             }
             self.manager_metrics
                 .managers_total
                 .set(managers.len() as f64);
             out
         };
-        for (user, manager) in removed_managers {
-            self.finish_stop_user_manager(&user, manager);
+        for (user, manager, sync_epoch) in removed_managers {
+            self.finish_stop_user_manager(&user, manager, Some(sync_epoch));
         }
     }
 
-    fn sync_rules_to_manager(&self, rule_groups: &RuleGroupsByUser) {
+    fn sync_rules_to_manager(&self, rule_groups: &RuleGroupsByUser, start_lifecycle: u64) {
         let mut users: Vec<&String> = rule_groups.keys().collect();
         users.sort();
         for user in users {
-            self.sync_rules_for_user(user, &rule_groups[user]);
+            if self.is_stopped()
+                || self.lifecycle_gen.load(std::sync::atomic::Ordering::Acquire) != start_lifecycle
+            {
+                return;
+            }
+            self.sync_rules_for_user(user, &rule_groups[user], start_lifecycle);
         }
     }
 
@@ -1107,55 +1177,109 @@ impl DefaultMultiTenantManager {
         manager.groups = new_groups;
     }
 
-    fn sync_rules_for_user(&self, user: &str, groups: &[RuleGroupDesc]) {
+    fn sync_rules_for_user(&self, user: &str, groups: &[RuleGroupDesc], start_lifecycle: u64) {
+        if self.is_stopped()
+            || self.lifecycle_gen.load(std::sync::atomic::Ordering::Acquire) != start_lifecycle
+        {
+            return;
+        }
+        let my_sync_epoch = self.bump_tenant_sync_epoch(user);
+        let start_removal_gen = self.tenant_removal_gen(user);
         let formatted: Vec<FormattedRuleGroup> =
             groups.iter().map(FormattedRuleGroup::from_proto).collect();
-        match self.mapper.map_rules(user, &formatted) {
+
+        // Guard disk rule mapping with a short lock and lifecycle/epoch fences so overlapping
+        // same-tenant syncs or shutdown can never clobber newer files on disk.
+        let map_result = {
+            let _guard = self.mapper_lock.lock();
+            if self.is_stopped()
+                || self.lifecycle_gen.load(std::sync::atomic::Ordering::Acquire) != start_lifecycle
+                || self.tenant_sync_epoch(user) != my_sync_epoch
+                || self.tenant_removal_gen(user) != start_removal_gen
+            {
+                return;
+            }
+            self.mapper.map_rules(user, &formatted)
+        };
+
+        match map_result {
             Ok((updated, _files)) => {
                 let default_offset = self.limits.ruler_evaluation_delay(user);
-                let (unchanged, start_removal_gen) = {
+                let unchanged = {
                     let mut managers = self.user_managers.write();
-                    let removal_gen = self.tenant_removals.read().get(user).copied().unwrap_or(0);
+                    if self.is_stopped()
+                        || self.lifecycle_gen.load(std::sync::atomic::Ordering::Acquire)
+                            != start_lifecycle
+                        || self.tenant_sync_epoch(user) != my_sync_epoch
+                        || self.tenant_removal_gen(user) != start_removal_gen
+                    {
+                        return;
+                    }
                     if let Some(manager) = managers.get_mut(user) {
                         for group in &mut manager.groups {
                             group.default_query_offset = default_offset;
                         }
-                        let unchanged = !updated
+                        !updated
                             && manager.config_updates_total > 0
-                            && manager.last_reload_successful;
-                        (unchanged, removal_gen)
+                            && manager.last_reload_successful
                     } else {
-                        (false, removal_gen)
+                        false
                     }
                 };
-                if unchanged {
-                    return;
-                }
 
-                // Prepare notifier (including any TLS CA file I/O) outside user_managers locks so
-                // slow setup for one tenant never stalls unrelated tenants' rule lookups, and
-                // propagate errors before installing a manager (matching Go pkg/ruler/manager.go).
+                // Prepare or refresh the notifier outside user_managers locks so slow setup for one
+                // tenant never stalls unrelated tenants' rule lookups, AND run it even when rule
+                // files are unchanged so notifier-only override changes (e.g. Alertmanager URL
+                // updates on idle/recording-only tenants) are applied on periodic sync (F8).
                 let notifier = self.alert_notifier.read().clone();
-                if let Some(ref notifier) = notifier {
-                    if let Err(error) = notifier.ensure_tenant(user) {
-                        if let Some(manager) = self.user_managers.write().get_mut(user) {
-                            manager.last_reload_successful = false;
+                let prepared_version = if let Some(ref notifier) = notifier {
+                    match notifier.ensure_tenant_versioned(user) {
+                        Ok(version) => version,
+                        Err(error) => {
+                            let superseded = self.is_stopped()
+                                || self.lifecycle_gen.load(std::sync::atomic::Ordering::Acquire)
+                                    != start_lifecycle
+                                || self.tenant_sync_epoch(user) != my_sync_epoch
+                                || self.tenant_removal_gen(user) != start_removal_gen;
+                            if !superseded {
+                                if let Some(manager) = self.user_managers.write().get_mut(user) {
+                                    manager.last_reload_successful = false;
+                                }
+                                self.manager_metrics
+                                    .last_reload_successful
+                                    .with_label_values(&[user])
+                                    .set(0.0);
+                                tracing::error!(%error, user, "unable to create rule manager notifier");
+                            }
+                            return;
                         }
-                        self.manager_metrics
-                            .last_reload_successful
-                            .with_label_values(&[user])
-                            .set(0.0);
-                        tracing::error!(%error, user, "unable to create rule manager notifier");
-                        return;
                     }
-                }
+                } else {
+                    None
+                };
 
-                let superseded_by_removal = {
+                let rollback_needed = {
                     let mut managers = self.user_managers.write();
-                    let current_removal_gen =
-                        self.tenant_removals.read().get(user).copied().unwrap_or(0);
-                    if current_removal_gen != start_removal_gen {
-                        true
+                    let current_sync_epoch = self.tenant_sync_epoch(user);
+                    let current_removal_gen = self.tenant_removal_gen(user);
+                    let superseded_by_newer_sync = current_sync_epoch != my_sync_epoch;
+                    let superseded_by_stop_or_removal = self.is_stopped()
+                        || self.lifecycle_gen.load(std::sync::atomic::Ordering::Acquire)
+                            != start_lifecycle
+                        || current_removal_gen != start_removal_gen;
+
+                    if superseded_by_newer_sync {
+                        // A newer sync for this tenant owns disk, notifier, and publication (F10/F12).
+                        false
+                    } else if superseded_by_stop_or_removal {
+                        // Superseded by removal or shutdown with no newer sync; only roll back our
+                        // own prepared notifier if no manager is present for this tenant (F9/F12/F21).
+                        !managers.contains_key(user)
+                    } else if unchanged {
+                        if notifier.is_some() {
+                            self.notifiers.write().insert(user.to_string());
+                        }
+                        false
                     } else {
                         let manager = match managers.entry(user.to_string()) {
                             Entry::Occupied(entry) => entry.into_mut(),
@@ -1194,13 +1318,35 @@ impl DefaultMultiTenantManager {
                         false
                     }
                 };
-                if superseded_by_removal {
+                if rollback_needed {
                     if let Some(notifier) = notifier {
-                        notifier.remove_tenant(user);
+                        match prepared_version {
+                            Some(version) => notifier.remove_tenant_if_version(user, version),
+                            None => {
+                                if self.tenant_sync_epoch(user) == my_sync_epoch
+                                    && !self.user_managers.read().contains_key(user)
+                                {
+                                    notifier.remove_tenant(user);
+                                }
+                            }
+                        }
+                    }
+                    let _guard = self.mapper_lock.lock();
+                    if self.tenant_sync_epoch(user) == my_sync_epoch
+                        && !self.user_managers.read().contains_key(user)
+                    {
+                        self.mapper.cleanup_user(user);
                     }
                 }
             }
             Err(error) => {
+                if self.is_stopped()
+                    || self.lifecycle_gen.load(std::sync::atomic::Ordering::Acquire)
+                        != start_lifecycle
+                    || self.tenant_sync_epoch(user) != my_sync_epoch
+                {
+                    return;
+                }
                 if let Some(manager) = self.user_managers.write().get_mut(user) {
                     manager.last_reload_successful = false;
                 }
@@ -1213,17 +1359,35 @@ impl DefaultMultiTenantManager {
         }
     }
 
-    fn finish_stop_user_manager(&self, user: &str, manager: Option<TenantManager>) {
+    fn finish_stop_user_manager(
+        &self,
+        user: &str,
+        manager: Option<TenantManager>,
+        expected_sync_epoch: Option<u64>,
+    ) {
         if let Some(manager) = manager {
             if let Some(task) = manager.task {
                 task.abort();
+            }
+        }
+        // If a newer sync has already re-started this tenant, do not delete its resources.
+        if let Some(expected) = expected_sync_epoch {
+            if self.tenant_sync_epoch(user) != expected {
+                return;
             }
         }
         if let Some(notifier) = self.alert_notifier.read().clone() {
             notifier.remove_tenant(user);
         }
         self.notifiers.write().remove(user);
-        self.mapper.cleanup_user(user);
+        {
+            let _guard = self.mapper_lock.lock();
+            if expected_sync_epoch.is_none_or(|e| self.tenant_sync_epoch(user) == e)
+                && !self.user_managers.read().contains_key(user)
+            {
+                self.mapper.cleanup_user(user);
+            }
+        }
         let _ = self
             .manager_metrics
             .last_reload_successful
@@ -1240,6 +1404,10 @@ impl DefaultMultiTenantManager {
     }
 
     pub fn start(&self) {
+        self.stopped
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.lifecycle_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let mut running = self.running.write();
         if *running {
             return;
@@ -1253,16 +1421,21 @@ impl DefaultMultiTenantManager {
     }
 
     pub fn stop(&self) {
+        self.mark_stopping();
         *self.running.write() = false;
         let removed_managers: Vec<(String, TenantManager)> = {
             let mut managers = self.user_managers.write();
             let drained: Vec<(String, TenantManager)> = managers.drain().collect();
+            for (user, _) in &drained {
+                self.bump_tenant_removal(user);
+            }
             self.manager_metrics.managers_total.set(0.0);
             drained
         };
         for (user, manager) in removed_managers {
-            self.finish_stop_user_manager(&user, Some(manager));
+            self.finish_stop_user_manager(&user, Some(manager), None);
         }
+        let _guard = self.mapper_lock.lock();
         self.mapper.cleanup();
         self.notifiers.write().clear();
     }
