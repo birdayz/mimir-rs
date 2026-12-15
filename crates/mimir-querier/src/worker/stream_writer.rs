@@ -477,6 +477,14 @@ impl TonicFrontendClient {
     }
 }
 
+fn tonic_status_grpc_code(status: &tonic::Status) -> i32 {
+    if status.code() == tonic::Code::Cancelled && status.message().contains("Timeout expired") {
+        tonic::Code::DeadlineExceeded as i32
+    } else {
+        status.code() as i32
+    }
+}
+
 #[async_trait]
 impl FrontendClient for TonicFrontendClient {
     async fn query_result(
@@ -500,7 +508,7 @@ impl FrontendClient for TonicFrontendClient {
         if let Some(span) = span {
             let code = match &res {
                 Ok(_) => 0,
-                Err(status) => status.code() as i32,
+                Err(status) => tonic_status_grpc_code(status),
             };
             span.finish(code);
         }
@@ -523,7 +531,7 @@ impl FrontendClient for TonicFrontendClient {
         if let Some(span) = span {
             let code = match &res {
                 Ok(_) => 0,
-                Err(status) => status.code() as i32,
+                Err(status) => tonic_status_grpc_code(status),
             };
             span.finish(code);
         }
@@ -583,7 +591,7 @@ impl FrontendClient for TonicFrontendClient {
             if let Some(span) = span {
                 let code = match &outcome {
                     Ok(_) => 0,
-                    Err(status) => status.code() as i32,
+                    Err(status) => tonic_status_grpc_code(status),
                 };
                 span.finish(code);
             }
@@ -1089,11 +1097,22 @@ mod abort_on_drop_tests {
         }));
 
         // 3c. WorkerContext deadline expiry while stream is open -> exports DEADLINE_EXCEEDED!
+        let deadline_channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let deadline_client =
+            TonicFrontendClient::new(GrpcCompressionChannel::new(deadline_channel, "", 1 << 20, 1 << 20))
+                .with_cluster_validation_label("prod")
+                .with_server_addr(&addr.to_string())
+                .with_stall_timeout(Duration::from_secs(5))
+                .with_tracing_override(Arc::clone(&rt));
         let exp_ctx = WorkerContext::background()
             .with_org_id("tenant-a")
             .with_timeout(Duration::from_millis(40))
             .with_trace_context(parent.clone());
-        let s_exp = stalled_client.query_result_stream(&exp_ctx).await.unwrap();
+        let s_exp = deadline_client.query_result_stream(&exp_ctx).await.unwrap();
         let _ = s_exp.close_and_recv().await;
         let exp_wait = std::time::Instant::now() + Duration::from_secs(2);
         while spans.lock().len() < 5 && std::time::Instant::now() < exp_wait {

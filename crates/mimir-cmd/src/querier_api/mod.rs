@@ -412,8 +412,7 @@ async fn dispatch(
                 stream_ctx.cancel_with(
                     worker_ctx.cause().unwrap_or_else(|| "context canceled".to_string()),
                 );
-                ApiError::new(ErrorType::Canceled, "query was canceled in query execution")
-                    .response()
+                query::cancelled_error(&stream_ctx).response()
             }
             response = work => response,
         },
@@ -547,9 +546,8 @@ where
     F: FnOnce() -> Response + Send + 'static,
 {
     let trace_ctx = mimir_common::tracing::current_propagation_context();
-    match tokio::task::spawn_blocking(move || match trace_ctx {
-        Some(tc) => mimir_common::tracing::with_sync_trace_context(tc, f),
-        None => f(),
+    match tokio::task::spawn_blocking(move || {
+        mimir_common::tracing::with_sync_trace_context(trace_ctx.unwrap_or_default(), f)
     })
     .await
     {
@@ -684,9 +682,22 @@ fn httpgrpc_max_response_bytes(cfg: &mimir_config::MimirConfig) -> usize {
     worker.max(1) as usize
 }
 
+fn worker_cancelled_api_error(worker_ctx: &WorkerContext) -> ApiError {
+    if worker_ctx.is_deadline_exceeded()
+        || worker_ctx
+            .cause()
+            .as_deref()
+            .is_some_and(|c| c.to_ascii_lowercase().contains("deadline exceeded"))
+    {
+        ApiError::new(ErrorType::Timeout, "query timed out in query execution")
+    } else {
+        ApiError::new(ErrorType::Canceled, "query was canceled in query execution")
+    }
+}
+
 /// Buffers `response` into a unary httpgrpc response. A body exceeding `max_body_bytes` becomes an
 /// HTTP 413 and a body that fails mid-stream an HTTP 500, never a 200 with a truncated body. A body
-/// that stalls is abandoned with the canceled-query response as soon as `worker_ctx` is cancelled.
+/// that stalls is abandoned with the timeout/canceled-query response as soon as `worker_ctx` ends.
 async fn into_httpgrpc_response(
     response: Response,
     max_body_bytes: usize,
@@ -721,10 +732,8 @@ async fn into_httpgrpc_response(
                 biased;
                 _ = worker_ctx.canceled() => {
                     drop(body);
-                    let canceled =
-                        ApiError::new(ErrorType::Canceled, "query was canceled in query execution")
-                            .response();
-                    return Box::pin(into_httpgrpc_response(canceled, max_body_bytes, None)).await;
+                    let err_resp = worker_cancelled_api_error(worker_ctx).response();
+                    return Box::pin(into_httpgrpc_response(err_resp, max_body_bytes, None)).await;
                 }
                 frame = http_body_util::BodyExt::frame(&mut body) => frame,
             },

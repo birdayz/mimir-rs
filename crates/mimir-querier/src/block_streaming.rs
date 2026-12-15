@@ -81,12 +81,26 @@ impl From<LimitError> for StreamError {
     }
 }
 
+/// Returns the current monotonic instant using Tokio's clock when running inside a Tokio
+/// runtime (so paused-clock tests advance deadlines deterministically) and `std::time::Instant::now()`
+/// outside a Tokio runtime.
+pub fn now_instant() -> std::time::Instant {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::time::Instant::now().into_std()
+    } else {
+        std::time::Instant::now()
+    }
+}
+
 #[derive(Default)]
 struct ContextState {
     canceled: bool,
     cause: Option<String>,
+    cancel_origin: u8,
     deadline: Option<std::time::Instant>,
     deadline_cause: Option<String>,
+    deadline_origin: u8,
+    deadline_timer: Option<tokio::task::AbortHandle>,
 }
 
 struct ContextShared {
@@ -117,38 +131,43 @@ impl ContextShared {
     }
 
     fn check_deadline(&self) {
-        let expired_cause = {
+        let expired = {
             let state = self.lock_state();
-            if !state.canceled
-                && state
-                    .deadline
-                    .is_some_and(|dl| std::time::Instant::now() >= dl)
-            {
-                Some(
+            if !state.canceled && state.deadline.is_some_and(|dl| now_instant() >= dl) {
+                Some((
                     state
                         .deadline_cause
                         .clone()
                         .unwrap_or_else(|| DEADLINE_EXCEEDED.to_string()),
-                )
+                    state.deadline_origin,
+                ))
             } else {
                 None
             }
         };
-        if let Some(cause) = expired_cause {
-            self.cancel(cause);
+        if let Some((cause, origin)) = expired {
+            self.cancel_inner(cause, origin);
         }
     }
 
     fn cancel(&self, cause: String) {
-        let first = {
+        self.cancel_inner(cause, 0);
+    }
+
+    fn cancel_inner(&self, cause: String, origin: u8) {
+        let (first, timer) = {
             let mut state = self.lock_state();
             let first = !state.canceled;
             if first {
                 state.cause = Some(cause.clone());
+                state.cancel_origin = origin;
                 state.canceled = true;
             }
-            first
+            (first, state.deadline_timer.take())
         };
+        if let Some(timer) = timer {
+            timer.abort();
+        }
         self.condvar.notify_all();
         self.notify.notify_waiters();
         if first {
@@ -162,8 +181,16 @@ impl ContextShared {
                 &mut *self.children.lock().unwrap_or_else(|err| err.into_inner()),
             );
             for child in children.iter().filter_map(Weak::upgrade) {
-                child.cancel(cause.clone());
+                child.cancel_inner(cause.clone(), origin);
             }
+        }
+    }
+}
+
+impl Drop for ContextShared {
+    fn drop(&mut self) {
+        if let Some(timer) = self.lock_state().deadline_timer.take() {
+            timer.abort();
         }
     }
 }
@@ -1032,35 +1059,80 @@ impl StreamContext {
     /// Tightens this context's deadline to the earliest of its current deadline and `deadline`,
     /// arming expiration for waiters.
     pub fn set_deadline(&self, deadline: std::time::Instant) {
-        self.set_deadline_inner(deadline, None);
+        self.set_deadline_inner(deadline, None, 0);
     }
 
     pub fn set_deadline_with_cause(&self, deadline: std::time::Instant, cause: impl Into<String>) {
-        self.set_deadline_inner(deadline, Some(cause.into()));
+        self.set_deadline_inner(deadline, Some(cause.into()), 0);
     }
 
-    fn set_deadline_inner(&self, deadline: std::time::Instant, cause: Option<String>) {
-        let effective = {
+    pub fn set_deadline_with_cause_and_origin(
+        &self,
+        deadline: std::time::Instant,
+        cause: impl Into<String>,
+        origin: u8,
+    ) {
+        self.set_deadline_inner(deadline, Some(cause.into()), origin);
+    }
+
+    fn set_deadline_inner(
+        &self,
+        deadline: std::time::Instant,
+        cause: Option<String>,
+        origin: u8,
+    ) {
+        let mut expired_now = None;
+        let mut old_timer = None;
+        let mut arm_dl = None;
+        {
             let mut state = self.inner.lock_state();
-            match state.deadline {
-                Some(existing) if existing < deadline => existing,
+            let tightened = match state.deadline {
+                Some(existing) if existing < deadline => false,
+                Some(existing) if existing == deadline => {
+                    if state.deadline_cause.is_none() && cause.is_some() {
+                        state.deadline_cause = cause;
+                        state.deadline_origin = origin;
+                    }
+                    false
+                }
                 _ => {
                     state.deadline = Some(deadline);
                     state.deadline_cause = cause;
-                    deadline
+                    state.deadline_origin = origin;
+                    true
+                }
+            };
+            if !state.canceled && tightened {
+                if now_instant() >= deadline {
+                    expired_now = Some((
+                        state
+                            .deadline_cause
+                            .clone()
+                            .unwrap_or_else(|| DEADLINE_EXCEEDED.to_string()),
+                        state.deadline_origin,
+                    ));
+                } else {
+                    old_timer = state.deadline_timer.take();
+                    arm_dl = Some(deadline);
                 }
             }
-        };
-        self.inner.check_deadline();
-        if !self.is_cancelled() {
-            self.arm_deadline_timer(effective);
+        }
+        if let Some(timer) = old_timer {
+            timer.abort();
+        }
+        if let Some((cause, origin)) = expired_now {
+            self.inner.cancel_inner(cause, origin);
+            return;
+        }
+        if let Some(dl) = arm_dl {
+            self.arm_deadline_timer(dl);
         }
     }
 
     fn arm_deadline_timer(&self, deadline: std::time::Instant) {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let weak = Arc::downgrade(&self.inner);
-            handle.spawn(async move {
+            let jh = handle.spawn(async move {
                 if weak.upgrade().is_none_or(|inner| inner.lock_state().canceled) {
                     return;
                 }
@@ -1069,6 +1141,18 @@ impl StreamContext {
                     inner.check_deadline();
                 }
             });
+            let abort = jh.abort_handle();
+            let mut state = self.inner.lock_state();
+            if state.canceled || state.deadline != Some(deadline) {
+                drop(state);
+                abort.abort();
+            } else {
+                let prev = state.deadline_timer.replace(abort);
+                drop(state);
+                if let Some(prev) = prev {
+                    prev.abort();
+                }
+            }
         }
     }
 
@@ -1080,25 +1164,32 @@ impl StreamContext {
     }
 
     pub fn with_timeout(&self, timeout: Duration) -> Self {
-        self.with_deadline(std::time::Instant::now() + timeout)
+        self.with_deadline(now_instant() + timeout)
     }
 
     pub fn deadline(&self) -> Option<std::time::Instant> {
         self.inner.lock_state().deadline
     }
 
+    pub fn deadline_with_cause(&self) -> Option<(std::time::Instant, Option<String>)> {
+        let state = self.inner.lock_state();
+        state.deadline.map(|dl| (dl, state.deadline_cause.clone()))
+    }
+
     pub fn remaining_timeout(&self) -> Option<Duration> {
         self.deadline()
-            .map(|dl| dl.saturating_duration_since(std::time::Instant::now()))
+            .map(|dl| dl.saturating_duration_since(now_instant()))
     }
 
     pub fn attach_child(&self, child: &StreamContext) {
         let parent_deadline = {
             let state = self.inner.lock_state();
-            state.deadline.map(|dl| (dl, state.deadline_cause.clone()))
+            state
+                .deadline
+                .map(|dl| (dl, state.deadline_cause.clone(), state.deadline_origin))
         };
-        if let Some((parent_dl, parent_cause)) = parent_deadline {
-            child.set_deadline_inner(parent_dl, parent_cause);
+        if let Some((parent_dl, parent_cause, parent_origin)) = parent_deadline {
+            child.set_deadline_inner(parent_dl, parent_cause, parent_origin);
         }
         {
             let mut children = self
@@ -1118,7 +1209,14 @@ impl StreamContext {
         // Checked after registering: a concurrent cancel either sees the child in its list or
         // has already set the flag.
         if self.is_cancelled() {
-            child.cancel_with(self.cause().unwrap_or_else(|| CANCELLED.to_string()));
+            let (cause, origin) = {
+                let state = self.inner.lock_state();
+                (
+                    state.cause.clone().unwrap_or_else(|| CANCELLED.to_string()),
+                    state.cancel_origin,
+                )
+            };
+            child.cancel_with_origin(cause, origin);
         }
     }
 
@@ -1136,12 +1234,22 @@ impl StreamContext {
             .or_else(|| state.canceled.then(|| CANCELLED.to_string()))
     }
 
+    pub fn cancel_origin(&self) -> Option<u8> {
+        self.inner.check_deadline();
+        let state = self.inner.lock_state();
+        state.canceled.then_some(state.cancel_origin)
+    }
+
     pub fn cancel(&self) {
         self.cancel_with(CANCELLED);
     }
 
     pub fn cancel_with(&self, cause: impl Into<String>) {
         self.inner.cancel(cause.into());
+    }
+
+    pub fn cancel_with_origin(&self, cause: impl Into<String>, origin: u8) {
+        self.inner.cancel_inner(cause.into(), origin);
     }
 
     /// Completes once the context is cancelled or its deadline expires.
@@ -1158,7 +1266,9 @@ impl StreamContext {
                     _ = notified => {}
                     _ = tokio::time::sleep_until(tokio::time::Instant::from_std(dl)) => {
                         self.inner.check_deadline();
-                        return;
+                        if self.is_cancelled() {
+                            return;
+                        }
                     }
                 }
             } else {
@@ -1174,7 +1284,7 @@ impl StreamContext {
             return true;
         }
         let wait_dur = match guard.deadline {
-            Some(dl) => dur.min(dl.saturating_duration_since(std::time::Instant::now())),
+            Some(dl) => dur.min(dl.saturating_duration_since(now_instant())),
             None => dur,
         };
         if wait_dur.is_zero() && guard.deadline.is_some() {
@@ -1234,5 +1344,93 @@ mod stream_context_deadline_tests {
         handle.join().unwrap();
         assert!(canceled);
         assert_eq!(cause.as_deref(), Some("context deadline exceeded"));
+    }
+
+    #[tokio::test]
+    async fn deadline_timer_is_disarmed_on_cancel_drop_and_not_rearmed_for_looser_deadlines() {
+        let ctx = StreamContext::background();
+        let dl1 = now_instant() + Duration::from_secs(3600);
+        ctx.set_deadline(dl1);
+        let timer1 = ctx
+            .inner
+            .lock_state()
+            .deadline_timer
+            .clone()
+            .expect("timer armed for initial deadline");
+        assert!(!timer1.is_finished());
+
+        // Looser or equal deadline must NOT replace or spawn a second timer.
+        ctx.set_deadline(dl1 + Duration::from_secs(600));
+        ctx.set_deadline(dl1);
+        assert!(!timer1.is_finished(), "unchanged effective deadline must keep existing timer");
+
+        // Tighter deadline replaces and aborts the old timer.
+        let dl2 = now_instant() + Duration::from_secs(1800);
+        ctx.set_deadline(dl2);
+        tokio::task::yield_now().await;
+        assert!(timer1.is_finished(), "tightening deadline must abort old timer");
+        let timer2 = ctx
+            .inner
+            .lock_state()
+            .deadline_timer
+            .clone()
+            .expect("new timer armed for tighter deadline");
+        assert!(!timer2.is_finished());
+
+        // Canceling aborts the active timer immediately.
+        ctx.cancel();
+        tokio::task::yield_now().await;
+        assert!(timer2.is_finished(), "cancel must abort active deadline timer");
+        assert!(ctx.inner.lock_state().deadline_timer.is_none());
+
+        // Dropping the last handle to a bounded context aborts its timer immediately.
+        let timer_drop = {
+            let scoped = StreamContext::background();
+            scoped.set_deadline(now_instant() + Duration::from_secs(3600));
+            let handle = scoped
+                .inner
+                .lock_state()
+                .deadline_timer
+                .clone()
+                .expect("timer armed");
+            handle
+        };
+        tokio::task::yield_now().await;
+        assert!(timer_drop.is_finished(), "dropping StreamContext must abort its timer");
+    }
+
+    #[test]
+    fn child_inherits_and_observes_custom_deadline_cause_without_tokio_runtime() {
+        // Run completely outside any Tokio runtime so only synchronous check_deadline observes expiry.
+        let parent = StreamContext::background();
+        let soon = std::time::Instant::now() + Duration::from_millis(25);
+        parent.set_deadline_with_cause_and_origin(soon, "context deadline exceeded: query timed out", 1);
+
+        let child = parent.child();
+        // Applying a looser deadline to the child must preserve the parent's winning cause & origin.
+        child.set_deadline(soon + Duration::from_secs(10));
+        assert_eq!(child.deadline(), Some(soon));
+
+        // Let the child observe expiry BEFORE parent.is_cancelled() is ever polled.
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(child.is_cancelled());
+        assert_eq!(
+            child.cause().as_deref(),
+            Some("context deadline exceeded: query timed out")
+        );
+        assert_eq!(child.cancel_origin(), Some(1));
+
+        // Applying a tighter deadline with a different cause replaces the winning cause.
+        let parent2 = StreamContext::background();
+        let far = std::time::Instant::now() + Duration::from_secs(60);
+        parent2.set_deadline_with_cause_and_origin(far, "parent custom cause", 2);
+        let child2 = parent2.child();
+        let tight = std::time::Instant::now() + Duration::from_millis(20);
+        child2.set_deadline_with_cause_and_origin(tight, "child tighter cause", 3);
+        assert_eq!(child2.deadline(), Some(tight));
+        std::thread::sleep(Duration::from_millis(35));
+        assert!(child2.is_cancelled());
+        assert_eq!(child2.cause().as_deref(), Some("child tighter cause"));
+        assert_eq!(child2.cancel_origin(), Some(3));
     }
 }

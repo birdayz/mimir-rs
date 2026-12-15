@@ -2808,3 +2808,431 @@ async fn metadata_endpoint_propagates_read_consistency_context_to_ingester() {
         let _ = ring_svc.await_terminated().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_deadline_expiry_returns_503_timeout_while_explicit_cancel_returns_499_across_dispatch_and_httpgrpc() {
+    use mimir_proto::httpgrpcpb::{Header as HttpGrpcHeader, HttpRequest};
+    use mimir_querier::remote_read::{Query as RrQuery, ReadRequest, RemoteLabelMatcher};
+    use mimir_querier::worker::context::WorkerContext;
+    use mimir_storage::lazyquery::{Context as LazyContext, LabelHints, Querier, Queryable, SelectHints};
+    use mimir_storage::series::{
+        Annotations, ConcreteSeriesSet, Series, SeriesIterator, SeriesSet, ValueType,
+    };
+    use mimir_tsdb::labels::Labels;
+    use mimir_tsdb::matcher::LabelMatcher;
+    use prost::Message as _;
+
+    struct StallingQueryable {
+        stall_in_select: bool,
+        stall_in_series_next: bool,
+    }
+    struct StallingQuerier {
+        stall_in_select: bool,
+        stall_in_series_next: bool,
+    }
+    struct StallingSeriesSet {
+        emitted_first: bool,
+    }
+    struct OneIter(bool);
+    impl SeriesIterator for OneIter {
+        fn next(&mut self) -> ValueType {
+            if self.0 {
+                self.0 = false;
+                ValueType::Float
+            } else {
+                ValueType::None
+            }
+        }
+        fn seek(&mut self, t: i64) -> ValueType {
+            if self.0 && t <= 1000 {
+                self.0 = false;
+                ValueType::Float
+            } else {
+                ValueType::None
+            }
+        }
+        fn at(&self) -> (i64, f64) {
+            (1000, 1.0)
+        }
+        fn at_histogram(&self) -> (i64, mimir_storage::series::Histogram) {
+            unreachable!()
+        }
+        fn at_float_histogram(&self) -> (i64, mimir_storage::series::FloatHistogram) {
+            unreachable!()
+        }
+        fn at_t(&self) -> i64 {
+            1000
+        }
+        fn err(&self) -> Option<String> {
+            None
+        }
+    }
+    struct DummySeries;
+    impl Series for DummySeries {
+        fn labels(&self) -> Labels {
+            Labels::from_pairs(vec![("__name__", "up")])
+        }
+        fn iterator(&self) -> Box<dyn SeriesIterator> {
+            Box::new(OneIter(true))
+        }
+    }
+    impl SeriesSet for StallingSeriesSet {
+        fn next(&mut self) -> bool {
+            if !self.emitted_first {
+                self.emitted_first = true;
+                return true;
+            }
+            // Stall the body reader past the 80ms worker deadline/cancel so into_httpgrpc_response's
+            // own worker_ctx.canceled() arm MUST fire while awaiting the next frame.
+            std::thread::sleep(Duration::from_millis(400));
+            false
+        }
+        fn at(&mut self) -> Option<Arc<dyn Series>> {
+            self.emitted_first
+                .then(|| Arc::new(DummySeries) as Arc<dyn Series>)
+        }
+        fn err(&self) -> Option<String> {
+            None
+        }
+        fn warnings(&self) -> Annotations {
+            Annotations::new()
+        }
+    }
+    impl Queryable for StallingQueryable {
+        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+            Ok(Box::new(StallingQuerier {
+                stall_in_select: self.stall_in_select,
+                stall_in_series_next: self.stall_in_series_next,
+            }))
+        }
+    }
+    impl Querier for StallingQuerier {
+        fn select(
+            &self,
+            ctx: &LazyContext,
+            _sort: bool,
+            _hints: Option<&SelectHints>,
+            _matchers: &[LabelMatcher],
+        ) -> Box<dyn SeriesSet> {
+            let cancel = mimir_querier::query_context::query_cancellation(&ctx.propagation);
+            if self.stall_in_select {
+                if let Some(cancel) = &cancel {
+                    cancel.wait_timeout(Duration::from_secs(5));
+                }
+                return Box::new(ConcreteSeriesSet::from_sorted_series(Vec::new()));
+            }
+            if self.stall_in_series_next {
+                return Box::new(StallingSeriesSet {
+                    emitted_first: false,
+                });
+            }
+            Box::new(ConcreteSeriesSet::from_sorted_series(Vec::new()))
+        }
+        fn label_values(
+            &self,
+            _: &LazyContext,
+            _: &str,
+            _: Option<&LabelHints>,
+            _: &[LabelMatcher],
+        ) -> Result<(Vec<String>, Annotations), String> {
+            Ok((Vec::new(), Annotations::new()))
+        }
+        fn label_names(
+            &self,
+            _: &LazyContext,
+            _: Option<&LabelHints>,
+            _: &[LabelMatcher],
+        ) -> Result<(Vec<String>, Annotations), String> {
+            Ok((Vec::new(), Annotations::new()))
+        }
+        fn close(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let make_module = |stall_in_select: bool, stall_in_series_next: bool| {
+        let h = harness_from(
+            MimirConfig::default(),
+            LimitsConfig::default(),
+            "mimir",
+            Arc::new(StallingQueryable {
+                stall_in_select,
+                stall_in_series_next,
+            }),
+            Arc::new(Seen::default()),
+            false,
+            false,
+        );
+        let mut module = (*h.module).clone();
+        module.query_timeout = Duration::from_secs(30);
+        Arc::new(module)
+    };
+
+    let http_query_req = || HttpRequest {
+        method: "GET".to_string(),
+        url: "/prometheus/api/v1/query?query=up&time=1&timeout=20s".to_string(),
+        headers: vec![HttpGrpcHeader {
+            key: "X-Scope-OrgID".to_string(),
+            values: vec!["tenant-a".to_string()],
+        }],
+        body: Bytes::new(),
+    };
+
+    // 1. Already-expired worker deadline -> 503 Timeout (both route_query_request_with_context and httpgrpc).
+    let module_stall = make_module(true, false);
+    let already_expired =
+        WorkerContext::background().with_deadline(Instant::now() - Duration::from_secs(1));
+    assert!(already_expired.is_deadline_exceeded());
+    let axum_resp = capture(
+        route_query_request_with_context(
+            Arc::clone(&module_stall),
+            request(
+                "GET",
+                "/prometheus/api/v1/query?query=up&time=1&timeout=20s",
+                Some("tenant-a"),
+                None,
+            ),
+            Some(already_expired.clone()),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(axum_resp.status, 503, "{}", axum_resp.text());
+    assert!(axum_resp.text().contains("\"errorType\":\"timeout\""), "{}", axum_resp.text());
+    assert!(axum_resp.text().contains("query timed out in query execution"), "{}", axum_resp.text());
+
+    let grpc_expired = serve_query_http_with_context(
+        Arc::clone(&module_stall),
+        &http_query_req(),
+        Some(already_expired),
+    )
+    .await;
+    let grpc_expired_body = String::from_utf8_lossy(&grpc_expired.body);
+    assert_eq!(grpc_expired.code, 503, "{grpc_expired_body}");
+    assert!(grpc_expired_body.contains("\"errorType\":\"timeout\""), "{grpc_expired_body}");
+    assert!(grpc_expired_body.contains("query timed out in query execution"), "{grpc_expired_body}");
+
+    // 2. Worker deadline shorter than query timeout expiring while selector stalls -> 503 Timeout.
+    let short_worker = WorkerContext::background().with_timeout(Duration::from_millis(60));
+    let grpc_inflight = serve_query_http_with_context(
+        Arc::clone(&module_stall),
+        &http_query_req(),
+        Some(short_worker),
+    )
+    .await;
+    let grpc_inflight_body = String::from_utf8_lossy(&grpc_inflight.body);
+    assert_eq!(grpc_inflight.code, 503, "{grpc_inflight_body}");
+    assert!(grpc_inflight_body.contains("\"errorType\":\"timeout\""), "{grpc_inflight_body}");
+
+    // 3. Explicit worker cancellation -> 499 Canceled (both dispatch and httpgrpc).
+    let explicit_cancel = WorkerContext::background();
+    explicit_cancel.cancel("context canceled");
+    let grpc_canceled = serve_query_http_with_context(
+        Arc::clone(&module_stall),
+        &http_query_req(),
+        Some(explicit_cancel),
+    )
+    .await;
+    let grpc_canceled_body = String::from_utf8_lossy(&grpc_canceled.body);
+    assert_eq!(grpc_canceled.code, 499, "{grpc_canceled_body}");
+    assert!(grpc_canceled_body.contains("\"errorType\":\"canceled\""), "{grpc_canceled_body}");
+    assert!(grpc_canceled_body.contains("query was canceled in query execution"), "{grpc_canceled_body}");
+
+    // 4. Stalled streamed body inside into_httpgrpc_response: expiry -> 503, explicit cancel -> 499.
+    let rr_pb = ReadRequest {
+        queries: vec![RrQuery {
+            start_timestamp_ms: 0,
+            end_timestamp_ms: 30_000,
+            matchers: vec![RemoteLabelMatcher {
+                r#type: 0,
+                name: "__name__".to_string(),
+                value: "up".to_string(),
+            }],
+            hints: None,
+        }],
+        accepted_response_types: vec![1],
+    };
+    let rr_body = Bytes::from(
+        snap::raw::Encoder::new()
+            .compress_vec(&rr_pb.encode_to_vec())
+            .unwrap(),
+    );
+    let make_rr = || HttpRequest {
+        method: "POST".to_string(),
+        url: "/prometheus/api/v1/read".to_string(),
+        headers: vec![
+            HttpGrpcHeader {
+                key: "X-Scope-OrgID".to_string(),
+                values: vec!["tenant-a".to_string()],
+            },
+            HttpGrpcHeader {
+                key: "Content-Type".to_string(),
+                values: vec!["application/x-protobuf".to_string()],
+            },
+        ],
+        body: rr_body.clone(),
+    };
+    let module_body_stall = make_module(false, true);
+    let body_exp_worker = WorkerContext::background().with_timeout(Duration::from_millis(80));
+    let body_exp_resp = serve_query_http_with_context(
+        Arc::clone(&module_body_stall),
+        &make_rr(),
+        Some(body_exp_worker),
+    )
+    .await;
+    let body_exp_text = String::from_utf8_lossy(&body_exp_resp.body);
+    assert_eq!(body_exp_resp.code, 503, "{body_exp_text}");
+    assert!(body_exp_text.contains("\"errorType\":\"timeout\""), "{body_exp_text}");
+
+    let body_cancel_worker = WorkerContext::background();
+    let cancel_trigger = body_cancel_worker.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        cancel_trigger.cancel("client disconnected");
+    });
+    let body_cancel_resp = serve_query_http_with_context(
+        Arc::clone(&module_body_stall),
+        &make_rr(),
+        Some(body_cancel_worker),
+    )
+    .await;
+    let body_cancel_text = String::from_utf8_lossy(&body_cancel_resp.body);
+    assert_eq!(body_cancel_resp.code, 499, "{body_cancel_text}");
+    assert!(body_cancel_text.contains("\"errorType\":\"canceled\""), "{body_cancel_text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn classic_and_streaming_engines_classify_expired_stream_deadline_directly_and_clear_slot() {
+    use mimir_querier::block_streaming::StreamContext;
+    use mimir_querier::error_translate_queryable::{
+        restore_last_error_classification, take_last_error_classification, ErrorClassification,
+    };
+    use mimir_storage::lazyquery::{Context as LazyContext, LabelHints, Querier, Queryable, SelectHints};
+    use mimir_storage::series::{Annotations, Series, SeriesSet};
+    use mimir_tsdb::matcher::LabelMatcher;
+
+    struct ExpireOnSelectQueryable;
+    struct ExpireOnSelectQuerier;
+    struct ErrSeriesSet(String);
+    impl SeriesSet for ErrSeriesSet {
+        fn next(&mut self) -> bool {
+            false
+        }
+        fn at(&mut self) -> Option<Arc<dyn Series>> {
+            None
+        }
+        fn err(&self) -> Option<String> {
+            Some(self.0.clone())
+        }
+        fn warnings(&self) -> Annotations {
+            Annotations::new()
+        }
+    }
+    impl Queryable for ExpireOnSelectQueryable {
+        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+            Ok(Box::new(ExpireOnSelectQuerier))
+        }
+    }
+    impl Querier for ExpireOnSelectQuerier {
+        fn select(
+            &self,
+            ctx: &LazyContext,
+            _: bool,
+            _: Option<&SelectHints>,
+            _: &[LabelMatcher],
+        ) -> Box<dyn SeriesSet> {
+            // Simulate a backend error arriving right as the StreamContext deadline expires
+            // (with a stale non-timeout classification recorded on this worker thread).
+            if let Some(cancel) = mimir_querier::query_context::query_cancellation(&ctx.propagation) {
+                cancel.set_deadline(std::time::Instant::now() - Duration::from_millis(5));
+                assert!(cancel.is_cancelled());
+            }
+            restore_last_error_classification(Some(ErrorClassification {
+                status: 400,
+                error_type: "bad_data",
+            }));
+            Box::new(ErrSeriesSet("backend read failed after deadline".to_string()))
+        }
+        fn label_values(
+            &self,
+            _: &LazyContext,
+            _: &str,
+            _: Option<&LabelHints>,
+            _: &[LabelMatcher],
+        ) -> Result<(Vec<String>, Annotations), String> {
+            Ok((Vec::new(), Annotations::new()))
+        }
+        fn label_names(
+            &self,
+            _: &LazyContext,
+            _: Option<&LabelHints>,
+            _: &[LabelMatcher],
+        ) -> Result<(Vec<String>, Annotations), String> {
+            Ok((Vec::new(), Annotations::new()))
+        }
+        fn close(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    for engine in ["prometheus", "mimir"] {
+        let h = harness_from(
+            MimirConfig::default(),
+            LimitsConfig::default(),
+            engine,
+            Arc::new(ExpireOnSelectQueryable),
+            Arc::new(Seen::default()),
+            false,
+            false,
+        );
+        let mut module = (*h.module).clone();
+        // Zero configured timeout + no ?timeout= ensures the outer Tokio timer is NOT armed;
+        // classification MUST come from evaluate_classic / evaluate_streaming_with_fallback!
+        module.query_timeout = Duration::ZERO;
+        let module = Arc::new(module);
+
+        let stream_ctx = StreamContext::background();
+        let propagation = mimir_querier::query_context::with_query_cancellation(
+            &mimir_common::propagation::Context::background(),
+            stream_ctx.clone(),
+        );
+        let api_req = Arc::new(ApiRequest {
+            method: axum::http::Method::GET,
+            headers: axum::http::HeaderMap::new(),
+            form: super::form::Form::parse(
+                &axum::http::Method::GET,
+                &axum::http::HeaderMap::new(),
+                Some("query=up&time=1"),
+                &[],
+            ),
+            body: Bytes::new(),
+            label_name: String::new(),
+            propagation,
+        });
+
+        let (resp, remaining_cls) = tokio::task::spawn_blocking(move || {
+            let resp = super::query::handle_query_blocking_for_test(&module, "tenant-a", &api_req, false);
+            let cls = take_last_error_classification();
+            (resp, cls)
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            remaining_cls.is_none(),
+            "{engine}: cancelled engine path must clear thread-local error classification slot"
+        );
+        let captured = capture(resp).await;
+        assert_eq!(captured.status, 503, "{engine}: {}", captured.text());
+        assert!(
+            captured.text().contains("\"errorType\":\"timeout\""),
+            "{engine}: {}",
+            captured.text()
+        );
+        assert!(
+            captured.text().contains("query timed out in query execution"),
+            "{engine}: {}",
+            captured.text()
+        );
+    }
+}

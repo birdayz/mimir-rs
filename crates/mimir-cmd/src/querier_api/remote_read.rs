@@ -230,17 +230,12 @@ pub(crate) fn handle_remote_read(module: &Arc<QuerierModule>, tenant: &str, requ
         let stream = futures::stream::try_unfold(
             (stream_body, query_ctx, trace_ctx),
             |(mut body, query_ctx, trace_ctx)| async move {
-                let active_trace = trace_ctx
-                    .clone()
-                    .or_else(mimir_common::tracing::current_propagation_context);
+                let active_trace = trace_ctx.clone().unwrap_or_default();
                 let (res, body, query_ctx, trace_ctx) = tokio::task::spawn_blocking(move || {
                     let mut buf = vec![0u8; 64 * 1024];
-                    let res = match active_trace {
-                        Some(tc) => mimir_common::tracing::with_sync_trace_context(tc, || {
-                            query_ctx.sync_scope(|| body.read(&mut buf))
-                        }),
-                        None => query_ctx.sync_scope(|| body.read(&mut buf)),
-                    };
+                    let res = mimir_common::tracing::with_sync_trace_context(active_trace, || {
+                        query_ctx.sync_scope(|| body.read(&mut buf))
+                    });
                     let chunk = res.map(|n| {
                         buf.truncate(n);
                         Bytes::from(buf)

@@ -297,19 +297,30 @@ impl RingContext {
     }
 
     pub fn with_timeout(&self, timeout: Duration) -> (Self, CancelCauseFunc) {
-        self.with_timeout_inner(timeout, None)
+        self.with_deadline_inner(tokio::time::Instant::now() + timeout, None)
     }
 
     pub fn with_timeout_cause(&self, timeout: Duration, cause: BoxDynError) -> (Self, CancelCauseFunc) {
-        self.with_timeout_inner(timeout, Some(cause))
+        self.with_deadline_inner(tokio::time::Instant::now() + timeout, Some(cause))
     }
 
-    fn with_timeout_inner(
+    pub fn with_deadline(&self, deadline: tokio::time::Instant) -> (Self, CancelCauseFunc) {
+        self.with_deadline_inner(deadline, None)
+    }
+
+    pub fn with_deadline_cause(
         &self,
-        timeout: Duration,
+        deadline: tokio::time::Instant,
+        cause: BoxDynError,
+    ) -> (Self, CancelCauseFunc) {
+        self.with_deadline_inner(deadline, Some(cause))
+    }
+
+    fn with_deadline_inner(
+        &self,
+        dl: tokio::time::Instant,
         deadline_cause: Option<BoxDynError>,
     ) -> (Self, CancelCauseFunc) {
-        let dl = tokio::time::Instant::now() + timeout;
         let (effective_dl, effective_cause) = match self.state.deadline {
             Some(pdl) if pdl < dl => (pdl, self.state.deadline_cause.clone()),
             _ => (dl, deadline_cause),

@@ -90,7 +90,7 @@ fn effective_timeout(param_nanos: Option<i64>, configured: Duration) -> Option<D
 }
 
 /// The error of a query whose request context was cancelled: by its timeout or otherwise.
-fn cancelled_error(cancel: &mimir_querier::block_streaming::StreamContext) -> ApiError {
+pub(crate) fn cancelled_error(cancel: &mimir_querier::block_streaming::StreamContext) -> ApiError {
     if matches!(
         cancel.cause().as_deref(),
         Some(QUERY_TIMED_OUT_CAUSE) | Some(mimir_querier::block_streaming::DEADLINE_EXCEEDED)
@@ -183,7 +183,7 @@ pub(crate) async fn handle_query(
         module.query_timeout,
     );
     if let Some(timeout) = timeout {
-        cancel.set_deadline(std::time::Instant::now() + timeout);
+        cancel.set_deadline(mimir_querier::block_streaming::now_instant() + timeout);
     }
     let module = Arc::clone(module);
     let tenant = tenant.to_string();
@@ -197,10 +197,7 @@ pub(crate) async fn handle_query(
             }
             handle_query_blocking(&module, &tenant, &request, range)
         };
-        match trace_ctx {
-            Some(tc) => mimir_common::tracing::with_sync_trace_context(tc, run),
-            None => run(),
-        }
+        mimir_common::tracing::with_sync_trace_context(trace_ctx.unwrap_or_default(), run)
     });
     let joined = match timeout {
         Some(timeout) => match tokio::time::timeout(timeout, work).await {
@@ -217,6 +214,16 @@ pub(crate) async fn handle_query(
         Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
         Err(_) => ApiError::new(ErrorType::Canceled, "query was canceled in query execution").response(),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn handle_query_blocking_for_test(
+    module: &Arc<QuerierModule>,
+    tenant: &str,
+    request: &ApiRequest,
+    range: bool,
+) -> Response {
+    handle_query_blocking(module, tenant, request, range)
 }
 
 fn handle_query_blocking(module: &Arc<QuerierModule>, tenant: &str, request: &ApiRequest, range: bool) -> Response {

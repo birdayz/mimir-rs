@@ -676,6 +676,7 @@ impl<'a> RemoteReadSamples<'a> {
                 .collect::<Vec<Option<Result<QueryResult, String>>>>(),
         );
         let query_ctx = mimir_proto::client::streaming::QueryContextSnapshot::capture();
+        let trace_ctx = mimir_common::tracing::current_propagation_context();
         let runtime = tokio::runtime::Handle::try_current().ok();
         std::thread::scope(|scope| {
             for _ in 0..workers {
@@ -683,17 +684,24 @@ impl<'a> RemoteReadSamples<'a> {
                 let results = &results;
                 let stats = &self.stats;
                 let query_ctx = &query_ctx;
+                let trace_ctx = trace_ctx.clone();
                 let runtime = runtime.clone();
                 scope.spawn(move || {
                     let _entered = runtime.as_ref().map(tokio::runtime::Handle::enter);
-                    query_ctx.sync_scope(|| loop {
-                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if idx >= jobs {
-                            break;
-                        }
-                        let result = query_sample_result(self.queryable, stats, &request.queries[idx]);
-                        results.lock()[idx] = Some(result);
-                    })
+                    mimir_common::tracing::with_sync_trace_context(
+                        trace_ctx.unwrap_or_default(),
+                        || {
+                            query_ctx.sync_scope(|| loop {
+                                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if idx >= jobs {
+                                    break;
+                                }
+                                let result =
+                                    query_sample_result(self.queryable, stats, &request.queries[idx]);
+                                results.lock()[idx] = Some(result);
+                            })
+                        },
+                    )
                 });
             }
         });
@@ -1068,4 +1076,129 @@ pub fn serialize_read_response<M: Message>(response: &M) -> Result<Vec<u8>, Stri
 #[allow(dead_code)]
 fn _annotations(a: &Annotations) -> usize {
     a.len()
+}
+
+#[cfg(test)]
+mod samples_trace_propagation_tests {
+    use super::*;
+    use mimir_common::tracing::TraceContext;
+    use mimir_storage::series::ConcreteSeriesSet;
+
+    type CapturedSamples = Arc<parking_lot::Mutex<Vec<(std::thread::ThreadId, Option<TraceContext>)>>>;
+
+    struct CaptureSamplesQueryable {
+        captured: CapturedSamples,
+    }
+
+    struct CaptureSamplesQuerier {
+        captured: CapturedSamples,
+    }
+
+    impl RemoteReadQueryable for CaptureSamplesQueryable {
+        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn RemoteReadQuerier>, String> {
+            Ok(Box::new(CaptureSamplesQuerier {
+                captured: Arc::clone(&self.captured),
+            }))
+        }
+
+        fn chunk_querier(
+            &self,
+            _mint: i64,
+            _maxt: i64,
+        ) -> Result<Box<dyn RemoteReadChunkQuerier>, String> {
+            unreachable!("default SAMPLES read must not use chunk_querier")
+        }
+    }
+
+    impl RemoteReadQuerier for CaptureSamplesQuerier {
+        fn select(
+            &self,
+            _sort_series: bool,
+            _hints: &mimir_storage::lazyquery::SelectHints,
+            _matchers: &[LabelMatcher],
+        ) -> Box<dyn SeriesSet> {
+            self.captured.lock().push((
+                std::thread::current().id(),
+                mimir_common::tracing::current_propagation_context(),
+            ));
+            Box::new(ConcreteSeriesSet::from_sorted_series(Vec::new()))
+        }
+
+        fn close(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn encoded_default_samples_request() -> Vec<u8> {
+        let req = ReadRequest {
+            queries: vec![Query {
+                start_timestamp_ms: 0,
+                end_timestamp_ms: 10_000,
+                matchers: vec![RemoteLabelMatcher {
+                    r#type: 0,
+                    name: "job".to_string(),
+                    value: "demo".to_string(),
+                }],
+                hints: None,
+            }],
+            accepted_response_types: Vec::new(), // omitted => default SAMPLES
+        };
+        snap::raw::Encoder::new()
+            .compress_vec(&req.encode_to_vec())
+            .unwrap()
+    }
+
+    #[test]
+    fn default_samples_remote_read_propagates_trace_and_baggage_only_across_scoped_worker() {
+        let caller_tid = std::thread::current().id();
+        let body = encoded_default_samples_request();
+
+        // 1. Traced request with valid trace/span + tracestate + baggage.
+        let traced = TraceContext {
+            trace_id: [0x55; 16],
+            span_id: [0x66; 8],
+            sampled: true,
+            trace_flags: 0x01,
+            remote: false,
+            jaeger_debug_id: None,
+            tracestate: Some("v=1".to_string()),
+            baggage: Some("tenant=samples,role=reader".to_string()),
+        };
+        let captured = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let q = CaptureSamplesQueryable {
+            captured: Arc::clone(&captured),
+        };
+        let resp = mimir_common::tracing::with_sync_trace_context(traced.clone(), || {
+            handle_remote_read_streaming(&body, &q, MAX_REMOTE_READ_FRAME_BYTES, 2, None)
+        });
+        assert_eq!(resp.status, 200);
+        assert!(resp.body_stream.is_none());
+        let seen = captured.lock().clone();
+        assert_eq!(seen.len(), 1);
+        assert_ne!(seen[0].0, caller_tid, "SAMPLES query runs on a scoped worker thread");
+        assert_eq!(seen[0].1.as_ref(), Some(&traced));
+
+        // 2. Baggage-only request (invalid trace/span IDs, non-empty baggage).
+        let baggage_only = TraceContext {
+            baggage: Some("env=baggage-only".to_string()),
+            ..TraceContext::default()
+        };
+        captured.lock().clear();
+        let resp = mimir_common::tracing::with_sync_trace_context(baggage_only.clone(), || {
+            handle_remote_read_streaming(&body, &q, MAX_REMOTE_READ_FRAME_BYTES, 2, None)
+        });
+        assert_eq!(resp.status, 200);
+        let seen = captured.lock().clone();
+        assert_eq!(seen.len(), 1);
+        assert_ne!(seen[0].0, caller_tid);
+        assert_eq!(seen[0].1.as_ref(), Some(&baggage_only));
+
+        // 3. Untraced request stays None.
+        captured.lock().clear();
+        let resp = handle_remote_read_streaming(&body, &q, MAX_REMOTE_READ_FRAME_BYTES, 2, None);
+        assert_eq!(resp.status, 200);
+        let seen = captured.lock().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].1, None);
+    }
 }

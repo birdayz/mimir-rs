@@ -48,6 +48,7 @@ where
     let slots: Vec<parking_lot::Mutex<Slot<T>>> =
         jobs.iter().map(|_| parking_lot::Mutex::new(None)).collect();
     let query_ctx = mimir_proto::client::streaming::QueryContextSnapshot::capture();
+    let trace_ctx = mimir_common::tracing::current_propagation_context();
     let runtime = tokio::runtime::Handle::try_current().ok();
     let fan_out = || std::thread::scope(|scope| {
         for _ in 0..workers {
@@ -55,19 +56,25 @@ where
             let slots = &slots;
             let f = &f;
             let query_ctx = &query_ctx;
+            let trace_ctx = trace_ctx.clone();
             let runtime = runtime.clone();
             scope.spawn(move || {
                 let _entered = runtime.as_ref().map(tokio::runtime::Handle::enter);
-                query_ctx.sync_scope(|| loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if i >= jobs.len() {
-                        break;
-                    }
-                    let result = f(&jobs[i]);
-                    let classification =
-                        crate::error_translate_queryable::take_last_error_classification();
-                    *slots[i].lock() = Some((result, classification));
-                })
+                mimir_common::tracing::with_sync_trace_context(
+                    trace_ctx.unwrap_or_default(),
+                    || {
+                        query_ctx.sync_scope(|| loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            if i >= jobs.len() {
+                                break;
+                            }
+                            let result = f(&jobs[i]);
+                            let classification =
+                                crate::error_translate_queryable::take_last_error_classification();
+                            *slots[i].lock() = Some((result, classification));
+                        })
+                    },
+                )
             });
         }
     });
@@ -790,5 +797,169 @@ mod run_bounded_tests {
         };
         let (names, _) = q.label_names(&no_conflict_ctx, None, &[]).unwrap();
         assert_eq!(names, vec!["__name__", "__tenant_id__", "job"]);
+    }
+
+    #[test]
+    fn federated_parallel_select_propagates_trace_and_baggage_to_concurrent_workers() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use mimir_common::tracing::TraceContext;
+        use mimir_storage::lazyquery::{Context as LazyContext, LabelHints, Querier, Queryable, SelectHints};
+        use mimir_storage::series::{Annotations, ConcreteSeriesSet, SeriesSet};
+        use mimir_tsdb::matcher::LabelMatcher;
+
+        struct BoundedRendezvous {
+            arrived: AtomicUsize,
+            met: AtomicBool,
+        }
+        impl BoundedRendezvous {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    arrived: AtomicUsize::new(0),
+                    met: AtomicBool::new(false),
+                })
+            }
+            fn meet(&self) {
+                self.arrived.fetch_add(1, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if self.arrived.load(Ordering::SeqCst) >= 2 {
+                        self.met.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+
+        type CapturedTenants =
+            Arc<parking_lot::Mutex<Vec<(String, std::thread::ThreadId, Option<TraceContext>)>>>;
+
+        struct CaptureQueryable {
+            rendezvous: Arc<BoundedRendezvous>,
+            seen: CapturedTenants,
+        }
+        struct CaptureQuerier {
+            rendezvous: Arc<BoundedRendezvous>,
+            seen: CapturedTenants,
+        }
+        impl Queryable for CaptureQueryable {
+            fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+                Ok(Box::new(CaptureQuerier {
+                    rendezvous: Arc::clone(&self.rendezvous),
+                    seen: Arc::clone(&self.seen),
+                }))
+            }
+        }
+        impl Querier for CaptureQuerier {
+            fn select(
+                &self,
+                ctx: &LazyContext,
+                _: bool,
+                _: Option<&SelectHints>,
+                _: &[LabelMatcher],
+            ) -> Box<dyn SeriesSet> {
+                self.rendezvous.meet();
+                self.seen.lock().push((
+                    ctx.tenant_id.clone().unwrap_or_default(),
+                    std::thread::current().id(),
+                    mimir_common::tracing::current_propagation_context(),
+                ));
+                Box::new(ConcreteSeriesSet::from_sorted_series(Vec::new()))
+            }
+            fn label_values(
+                &self,
+                _: &LazyContext,
+                _: &str,
+                _: Option<&LabelHints>,
+                _: &[LabelMatcher],
+            ) -> Result<(Vec<String>, Annotations), String> {
+                Ok((Vec::new(), Annotations::new()))
+            }
+            fn label_names(
+                &self,
+                _: &LazyContext,
+                _: Option<&LabelHints>,
+                _: &[LabelMatcher],
+            ) -> Result<(Vec<String>, Annotations), String> {
+                Ok((Vec::new(), Annotations::new()))
+            }
+            fn close(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let caller_tid = std::thread::current().id();
+        let fed_ctx = LazyContext {
+            tenant_id: Some("tenant-a|tenant-b".to_string()),
+            ..Default::default()
+        };
+
+        // 1. Traced request across 2 concurrent federated workers.
+        let traced = TraceContext {
+            trace_id: [0x71; 16],
+            span_id: [0x72; 8],
+            sampled: true,
+            trace_flags: 0x01,
+            remote: false,
+            jaeger_debug_id: None,
+            tracestate: Some("fed=1".to_string()),
+            baggage: Some("scope=federated".to_string()),
+        };
+        let rv1 = BoundedRendezvous::new();
+        let seen1 = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let fed1 = super::FederatedMergeQueryable::new(
+            Arc::new(CaptureQueryable {
+                rendezvous: Arc::clone(&rv1),
+                seen: Arc::clone(&seen1),
+            }),
+            crate::tenantfederation::DEFAULT_TENANT_LABEL,
+            0,
+        )
+        .with_max_concurrency(2);
+        let q1 = fed1.querier(0, 1000).unwrap();
+        let _ss = mimir_common::tracing::with_sync_trace_context(traced.clone(), || {
+            q1.select(&fed_ctx, false, None, &[])
+        });
+        assert!(rv1.met.load(Ordering::SeqCst), "both tenants must run concurrently on parallel workers");
+        let mut records = seen1.lock().clone();
+        records.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].0, "tenant-a");
+        assert_eq!(records[1].0, "tenant-b");
+        assert_ne!(records[0].1, caller_tid);
+        assert_ne!(records[1].1, caller_tid);
+        assert_ne!(records[0].1, records[1].1);
+        assert_eq!(records[0].2.as_ref(), Some(&traced));
+        assert_eq!(records[1].2.as_ref(), Some(&traced));
+
+        // 2. Baggage-only request across 2 concurrent federated workers.
+        let baggage_only = TraceContext {
+            baggage: Some("tenant-bag=only".to_string()),
+            ..TraceContext::default()
+        };
+        let rv2 = BoundedRendezvous::new();
+        let seen2 = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let fed2 = super::FederatedMergeQueryable::new(
+            Arc::new(CaptureQueryable {
+                rendezvous: Arc::clone(&rv2),
+                seen: Arc::clone(&seen2),
+            }),
+            crate::tenantfederation::DEFAULT_TENANT_LABEL,
+            0,
+        )
+        .with_max_concurrency(2);
+        let q2 = fed2.querier(0, 1000).unwrap();
+        let _ss = mimir_common::tracing::with_sync_trace_context(baggage_only.clone(), || {
+            q2.select(&fed_ctx, false, None, &[])
+        });
+        assert!(rv2.met.load(Ordering::SeqCst));
+        let mut records2 = seen2.lock().clone();
+        records2.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(records2.len(), 2);
+        assert_eq!(records2[0].2.as_ref(), Some(&baggage_only));
+        assert_eq!(records2[1].2.as_ref(), Some(&baggage_only));
     }
 }

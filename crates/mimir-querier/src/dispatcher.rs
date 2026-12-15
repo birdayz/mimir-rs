@@ -306,41 +306,32 @@ impl mimir_streamingpromql::operators::selectors::Storage for QueryableStorage {
 
 /// Cancels the query's stream context when the request finishes, so store-gateway streams opened
 /// for it are aborted even when the queriers using them are never closed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum CancelCause {
-    Parent(String),
-    LocalTimeout,
-}
+const CANCEL_ORIGIN_PARENT: u8 = 0;
+const CANCEL_ORIGIN_LOCAL_TIMEOUT: u8 = 1;
 
 #[derive(Clone)]
 struct QueryCancelToken {
     ctx: crate::block_streaming::StreamContext,
-    cause: Arc<std::sync::OnceLock<CancelCause>>,
 }
 
 impl QueryCancelToken {
     fn background() -> Self {
         Self {
             ctx: crate::block_streaming::StreamContext::background(),
-            cause: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
     fn cancel_parent(&self, cause: String) {
-        let _ = self.cause.set(CancelCause::Parent(cause.clone()));
-        self.ctx.cancel_with(cause);
+        self.ctx.cancel_with_origin(cause, CANCEL_ORIGIN_PARENT);
     }
 
     fn cancel_local_timeout(&self) {
-        if self.cause.set(CancelCause::LocalTimeout).is_ok() {
-            self.ctx.cancel_with(LOCAL_QUERY_TIMEOUT);
-        }
+        self.ctx
+            .cancel_with_origin(LOCAL_QUERY_TIMEOUT, CANCEL_ORIGIN_LOCAL_TIMEOUT);
     }
 
     fn is_local_timeout(&self) -> bool {
-        matches!(self.cause.get(), Some(CancelCause::LocalTimeout))
-            || (self.cause.get().is_none()
-                && self.ctx.cause().as_deref() == Some(LOCAL_QUERY_TIMEOUT))
+        self.ctx.cancel_origin() == Some(CANCEL_ORIGIN_LOCAL_TIMEOUT)
     }
 }
 
@@ -357,7 +348,8 @@ impl QueryCancelGuard {
     /// Internal error without rewriting inherited deadlines or storage timeouts.
     fn new(worker_ctx: &WorkerContext, timeout: std::time::Duration) -> Self {
         let token = QueryCancelToken::background();
-        let local_deadline = (!timeout.is_zero()).then(|| std::time::Instant::now() + timeout);
+        let local_deadline =
+            (!timeout.is_zero()).then(|| crate::block_streaming::now_instant() + timeout);
         let parent_deadline = worker_ctx.deadline();
         let effective_deadline = match (parent_deadline, local_deadline) {
             (Some(parent), Some(local)) => Some(parent.min(local)),
@@ -381,9 +373,11 @@ impl QueryCancelGuard {
         } else {
             if let Some(effective_dl) = effective_deadline {
                 if local_is_effective {
-                    token
-                        .ctx
-                        .set_deadline_with_cause(effective_dl, LOCAL_QUERY_TIMEOUT);
+                    token.ctx.set_deadline_with_cause_and_origin(
+                        effective_dl,
+                        LOCAL_QUERY_TIMEOUT,
+                        CANCEL_ORIGIN_LOCAL_TIMEOUT,
+                    );
                 } else {
                     token.ctx.set_deadline(effective_dl);
                 }
@@ -394,10 +388,10 @@ impl QueryCancelGuard {
                 watcher = Some(handle.spawn(async move {
                     let deadline = async {
                         match local_deadline {
-                            Some(dl) => {
+                            Some(dl) if local_is_effective => {
                                 tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await
                             }
-                            None => std::future::pending::<()>().await,
+                            _ => std::future::pending::<()>().await,
                         }
                     };
                     tokio::select! {
@@ -409,10 +403,10 @@ impl QueryCancelGuard {
                                     .unwrap_or_else(|| "context canceled".to_string()),
                             );
                         }
-                        _ = watch_token.ctx.cancelled() => {}
                         _ = deadline => {
                             watch_token.cancel_local_timeout();
                         }
+                        _ = watch_token.ctx.cancelled() => {}
                     }
                 }));
             }
@@ -2053,19 +2047,31 @@ mod timeout_classification_tests {
         assert_eq!(guard_worker.token.ctx.deadline(), Some(short_worker_dl));
         drop(guard_worker);
 
-        // Local timeout shorter than worker deadline -> local timeout wins.
-        let long_worker_dl = Instant::now() + Duration::from_secs(60);
+        // Local timeout shorter than worker deadline -> local timeout wins (bracketed lower + upper).
+        let long_worker_dl = crate::block_streaming::now_instant() + Duration::from_secs(60);
         let bounded_long = WorkerContext::background().with_deadline(long_worker_dl);
-        let guard_min = QueryCancelGuard::new(&bounded_long, Duration::from_secs(3));
+        let min_before = crate::block_streaming::now_instant();
+        let guard_min = QueryCancelGuard::new(&bounded_long, Duration::from_secs(12));
+        let min_after = crate::block_streaming::now_instant();
         let min_dl = guard_min.token.ctx.deadline().expect("min deadline seeded");
+        assert!(min_dl >= min_before + Duration::from_secs(12));
+        assert!(min_dl <= min_after + Duration::from_secs(12));
         assert!(min_dl < long_worker_dl);
-        assert!(min_dl <= Instant::now() + Duration::from_secs(4));
         drop(guard_min);
 
-        // Local timeout expiration still classifies as Internal LOCAL_QUERY_TIMEOUT.
-        let guard_expire_local = QueryCancelGuard::new(&unbounded, Duration::from_millis(20));
+        // Local timeout expiration still classifies as Internal LOCAL_QUERY_TIMEOUT even if a
+        // late parent cancellation arrives before classification (F8 / F30).
+        let late_parent = WorkerContext::background();
+        let guard_expire_local = QueryCancelGuard::new(&late_parent, Duration::from_millis(20));
         guard_expire_local.token.ctx.cancelled().await;
         assert!(guard_expire_local.token.is_local_timeout());
+        late_parent.cancel("late parent cancel");
+        guard_expire_local.token.cancel_parent("late parent cancel".to_string());
+        tokio::task::yield_now().await;
+        assert!(
+            guard_expire_local.token.is_local_timeout(),
+            "late parent cancellation must not reclassify an already-won local timeout"
+        );
         let err = cancellation_error(&guard_expire_local.token).expect("local timeout error");
         let err_str = err.to_string();
         let (typ, msg) = split_storage_error(&err_str).expect("storage error marker");

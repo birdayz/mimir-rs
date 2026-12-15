@@ -1319,8 +1319,14 @@ async fn test_dispatcher_query_timeout_aborts_a_stalled_storage_stream() {
     }
     assert_eq!(1, entered.load(Ordering::SeqCst), "must enter stalled storage before deadline");
     // Advance paused runtime clock past the 5s local deadline only after storage entry.
+    let wall_before_advance = std::time::Instant::now();
     tokio::time::advance(Duration::from_secs(6)).await;
     handler.await.expect("handler");
+    assert!(
+        wall_before_advance.elapsed() < Duration::from_secs(2),
+        "paused virtual clock advance must cancel immediately without waiting for 5s real wall clock (took {:?})",
+        wall_before_advance.elapsed()
+    );
     assert_eq!(1, entered.load(Ordering::SeqCst));
     assert_eq!(1, exited.load(Ordering::SeqCst), "stalled storage stream must unwind cleanly");
     let messages = stream.messages();

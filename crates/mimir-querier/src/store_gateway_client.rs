@@ -45,7 +45,6 @@ struct StoreGatewayClientSpanInner {
     full_method: &'static str,
     server_addr: String,
     start_ns: u64,
-    #[cfg(test)]
     runtime_override: Option<Arc<mimir_common::tracing::TracingRuntime>>,
 }
 
@@ -70,7 +69,6 @@ impl StoreGatewayClientSpan {
             ),
             code != 0,
         );
-        #[cfg(test)]
         if let Some(rt) = inner.runtime_override {
             mimir_common::tracing::export_span_with_runtime(&rt, exported);
             return;
@@ -98,7 +96,7 @@ fn inject_store_gateway_trace_with_runtime(
     full_method: &'static str,
     server_addr: &str,
     runtime: Option<&mimir_common::tracing::TracingRuntime>,
-    #[cfg(test)] runtime_override: Option<Arc<mimir_common::tracing::TracingRuntime>>,
+    runtime_override: Option<Arc<mimir_common::tracing::TracingRuntime>>,
 ) -> Option<StoreGatewayClientSpan> {
     let rt = runtime.filter(|t| t.enabled)?;
     let parent = mimir_common::tracing::current_propagation_context().unwrap_or_default();
@@ -117,7 +115,6 @@ fn inject_store_gateway_trace_with_runtime(
             full_method,
             server_addr: server_addr.to_string(),
             start_ns: mimir_common::tracing::now_unix_nanos(),
-            #[cfg(test)]
             runtime_override,
         }),
     })
@@ -130,7 +127,6 @@ struct StoreGatewayGrpcClient {
     invalid_cluster_validation: RequestInvalidClusterValidationLabels,
     server_addr: String,
     request_timeout: Option<Duration>,
-    #[cfg(test)]
     tracing_override: Option<Arc<mimir_common::tracing::TracingRuntime>>,
 }
 
@@ -149,7 +145,6 @@ impl StoreGatewayGrpcClient {
             invalid_cluster_validation,
             server_addr,
             request_timeout: None,
-            #[cfg(test)]
             tracing_override: None,
         }
     }
@@ -173,19 +168,15 @@ impl StoreGatewayGrpcClient {
         } else if let Some(timeout) = self.request_timeout.filter(|d| !d.is_zero()) {
             request.set_timeout(timeout);
         }
-        #[cfg(test)]
         let rt_ref = self
             .tracing_override
             .as_deref()
             .or_else(|| mimir_common::tracing::global_tracing());
-        #[cfg(not(test))]
-        let rt_ref = mimir_common::tracing::global_tracing();
         let span = inject_store_gateway_trace_with_runtime(
             request.metadata_mut(),
             full_method,
             &self.server_addr,
             rt_ref,
-            #[cfg(test)]
             self.tracing_override.clone(),
         );
         (request, span)
@@ -597,9 +588,19 @@ pub struct StoreGatewayClientFactory {
     pub invalid_cluster_validation: RequestInvalidClusterValidationLabels,
     pub transferred_bytes: CounterVec,
     pub client_cfg: mimir_proto::grpcclient::Config,
+    tracing_override: Option<Arc<mimir_common::tracing::TracingRuntime>>,
 }
 
 impl StoreGatewayClientFactory {
+    #[doc(hidden)]
+    pub fn with_tracing_override(
+        mut self,
+        rt: Arc<mimir_common::tracing::TracingRuntime>,
+    ) -> Self {
+        self.tracing_override = Some(rt);
+        self
+    }
+
     fn build_concrete(&self, instance: &InstanceDesc) -> Result<StoreGatewayClient, String> {
         let channel = crate::grpc_client::channel(&instance.addr, &self.client_cfg)?;
         let transferred_bytes = self
@@ -614,12 +615,13 @@ impl StoreGatewayClientFactory {
             self.client_cfg.max_recv_msg_size,
             self.client_cfg.max_send_msg_size,
         );
-        let store = StoreGatewayGrpcClient::new(
+        let mut store = StoreGatewayGrpcClient::new(
             transport.clone(),
             self.client_cfg.cluster_validation_label.clone(),
             self.invalid_cluster_validation.clone(),
             instance.addr.clone(),
         );
+        store.tracing_override = self.tracing_override.clone();
         Ok(StoreGatewayClient {
             inner: store,
             transport,
@@ -699,6 +701,7 @@ pub fn new_store_gateway_client_factory(
         invalid_cluster_validation,
         transferred_bytes,
         client_cfg,
+        tracing_override: None,
     }
 }
 
@@ -1282,20 +1285,16 @@ impl BlocksStoreClient for StoreGatewayClient {
                     .insert(METADATA_CLUSTER_VALIDATION_LABEL_KEY, v);
             }
         }
-        #[cfg(test)]
         let rt_ref = self
             .inner
             .tracing_override
             .as_deref()
             .or_else(|| mimir_common::tracing::global_tracing());
-        #[cfg(not(test))]
-        let rt_ref = mimir_common::tracing::global_tracing();
         let span = inject_store_gateway_trace_with_runtime(
             req.metadata_mut(),
             METHOD,
             &self.inner.server_addr,
             rt_ref,
-            #[cfg(test)]
             self.inner.tracing_override.clone(),
         );
         let guard = self.stream_guard(METHOD, Instant::now());
