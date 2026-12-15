@@ -1312,15 +1312,14 @@ mod tests {
         );
         let _ = fast_server.finish();
 
-        // 2. Shared deadline across POST (200ms -> 405) + fallback GET (headers at 100ms,
-        // body delayed 100ms => 200ms each < 300ms, combined 400ms > 300ms): GET must NOT get
-        // a fresh 300ms budget, and GET must actually be sent.
+        // 2. Shared deadline across POST (200ms -> 405) + fallback GET (headers flushed
+        // immediately at ~200ms, body delayed 200ms => 200ms each < 300ms, combined 400ms > 300ms):
+        // GET headers arrive well inside the deadline and body read must fail on the shared budget.
         let slow_get_body_server = BoundedMockServer::start(|idx, _req, stream| {
             if idx == 0 {
                 std::thread::sleep(Duration::from_millis(200));
                 write_http_response(stream, "405 Method Not Allowed", "use get");
             } else {
-                std::thread::sleep(Duration::from_millis(100));
                 let body = r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#;
                 let headers = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1328,7 +1327,7 @@ mod tests {
                 );
                 let _ = stream.write_all(headers.as_bytes());
                 let _ = stream.flush();
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(200));
                 let _ = stream.write_all(body.as_bytes());
                 let _ = stream.flush();
             }
