@@ -5,10 +5,25 @@
 use mimir_proto::httpgrpcpb::{Header, HttpRequest};
 
 use crate::propagation::{Context, ContextKey};
-use crate::tracing::{extract_from_headers, global_tracing, TraceContext};
+use crate::tracing::{extract_from_exact_headers, global_tracing, PropagatorSet, TraceContext};
 
 fn trace_context_key() -> ContextKey<TraceContext> {
     ContextKey::new("tracing.TraceContext")
+}
+
+/// Extracts TraceContext from an httpgrpc request using exact key, first non-empty value
+/// semantics matching Go's `HttpgrpcHeadersCarrier.Get`.
+pub fn extract_from_httpgrpc_request(
+    request: &HttpRequest,
+    propagators: &PropagatorSet,
+) -> TraceContext {
+    let headers = request.headers.iter().filter_map(|header| {
+        header
+            .values
+            .first()
+            .map(|value| (header.key.as_str(), value.as_str()))
+    });
+    extract_from_exact_headers(headers, propagators)
 }
 
 /// Extracts the current tracing span context from an httpgrpc request using the globally
@@ -18,15 +33,7 @@ fn trace_context_key() -> ContextKey<TraceContext> {
 /// ContextWithSpanFromRequest.
 pub fn context_with_span_from_request(ctx: &Context, request: &HttpRequest) -> (Context, bool) {
     let trace_context = match global_tracing().filter(|runtime| runtime.enabled) {
-        Some(runtime) => {
-            let headers = request.headers.iter().flat_map(|header| {
-                header
-                    .values
-                    .iter()
-                    .map(move |value| (header.key.as_str(), value.as_str()))
-            });
-            extract_from_headers(headers, &runtime.propagators)
-        }
+        Some(runtime) => extract_from_httpgrpc_request(request, &runtime.propagators),
         None => TraceContext::default(),
     };
     let valid = trace_context.is_valid();
@@ -55,8 +62,8 @@ impl HttpgrpcHeadersCarrier {
 
     pub fn get(&self, key: &str) -> String {
         for header in &self.0.headers {
-            if header.key == key {
-                return header.values.first().cloned().unwrap_or_default();
+            if header.key == key && !header.values.is_empty() {
+                return header.values[0].clone();
             }
         }
         String::new()
@@ -121,5 +128,55 @@ impl From<HttpRequest> for HttpgrpcHeadersCarrier {
 impl From<HttpgrpcHeadersCarrier> for HttpRequest {
     fn from(carrier: HttpgrpcHeadersCarrier) -> Self {
         carrier.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn carrier_get_skips_empty_values_and_matches_exact_key() {
+        let req = HttpRequest {
+            headers: vec![
+                Header {
+                    key: "Traceparent".to_string(),
+                    values: vec![
+                        "00-11111111111111111111111111111111-9999999999999999-01".to_string(),
+                    ],
+                },
+                Header {
+                    key: "traceparent".to_string(),
+                    values: vec![],
+                },
+                Header {
+                    key: "traceparent".to_string(),
+                    values: vec![
+                        "00-11111111111111111111111111111111-2222222222222222-01".to_string(),
+                        "00-11111111111111111111111111111111-3333333333333333-01".to_string(),
+                    ],
+                },
+                Header {
+                    key: "Baggage".to_string(),
+                    values: vec!["caller=old".to_string()],
+                },
+                Header {
+                    key: "baggage".to_string(),
+                    values: vec!["frontend=new".to_string(), "second=ignored".to_string()],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let carrier = HttpgrpcHeadersCarrier::new(req.clone());
+        assert_eq!(
+            carrier.get("traceparent"),
+            "00-11111111111111111111111111111111-2222222222222222-01"
+        );
+        assert_eq!(carrier.get("baggage"), "frontend=new");
+
+        let extracted = extract_from_httpgrpc_request(&req, &PropagatorSet::default());
+        assert_eq!(extracted.span_id_hex(), "2222222222222222");
+        assert_eq!(extracted.baggage.as_deref(), Some("frontend=new"));
     }
 }

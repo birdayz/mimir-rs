@@ -297,11 +297,25 @@ impl SamplerKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropagatorKind {
+    TraceContext,
+    Baggage,
+    Jaeger,
+}
+
+#[derive(Clone, Debug, Eq)]
 pub struct PropagatorSet {
     pub tracecontext: bool,
     pub baggage: bool,
     pub jaeger: bool,
+    order: Vec<PropagatorKind>,
+}
+
+impl PartialEq for PropagatorSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.ordered() == other.ordered()
+    }
 }
 
 impl Default for PropagatorSet {
@@ -310,6 +324,11 @@ impl Default for PropagatorSet {
             tracecontext: true,
             baggage: true,
             jaeger: true,
+            order: vec![
+                PropagatorKind::TraceContext,
+                PropagatorKind::Baggage,
+                PropagatorKind::Jaeger,
+            ],
         }
     }
 }
@@ -320,37 +339,92 @@ impl PropagatorSet {
             tracecontext: false,
             baggage: false,
             jaeger: false,
+            order: Vec::new(),
         }
+    }
+
+    pub const fn tracecontext_only() -> Self {
+        Self {
+            tracecontext: true,
+            baggage: false,
+            jaeger: false,
+            order: Vec::new(),
+        }
+    }
+
+    /// Parses a comma-separated `OTEL_PROPAGATORS` specification preserving configured order,
+    /// matching Go `dskit/tracing.OTelPropagatorsFromEnv()`.
+    pub fn from_spec(raw: &str) -> Self {
+        if raw.is_empty() {
+            return Self::default();
+        }
+        let mut set = Self::none();
+        for p in raw.split(',') {
+            match p.trim() {
+                "tracecontext" => {
+                    set.tracecontext = true;
+                    set.order.push(PropagatorKind::TraceContext);
+                }
+                "baggage" => {
+                    set.baggage = true;
+                    set.order.push(PropagatorKind::Baggage);
+                }
+                "jaeger" => {
+                    set.jaeger = true;
+                    set.order.push(PropagatorKind::Jaeger);
+                }
+                "none" => {
+                    return Self::none();
+                }
+                _ => {}
+            }
+        }
+        set
     }
 
     pub fn from_env() -> Self {
         let Ok(raw) = std::env::var("OTEL_PROPAGATORS") else {
             return Self::default();
         };
-        if raw.is_empty() {
-            return Self::default();
-        }
-        let mut set = Self {
-            tracecontext: false,
-            baggage: false,
-            jaeger: false,
+        Self::from_spec(&raw)
+    }
+
+    /// Returns enabled propagators in their configured composite execution order.
+    pub fn ordered(&self) -> Vec<PropagatorKind> {
+        let is_enabled = |kind: PropagatorKind| match kind {
+            PropagatorKind::TraceContext => self.tracecontext,
+            PropagatorKind::Baggage => self.baggage,
+            PropagatorKind::Jaeger => self.jaeger,
         };
-        for p in raw.split(',') {
-            match p.trim() {
-                "tracecontext" => set.tracecontext = true,
-                "baggage" => set.baggage = true,
-                "jaeger" => set.jaeger = true,
-                "none" => {
-                    return Self {
-                        tracecontext: false,
-                        baggage: false,
-                        jaeger: false,
-                    };
+        if !self.order.is_empty() {
+            let mut out: Vec<PropagatorKind> = self
+                .order
+                .iter()
+                .copied()
+                .filter(|k| is_enabled(*k))
+                .collect();
+            for kind in [
+                PropagatorKind::TraceContext,
+                PropagatorKind::Baggage,
+                PropagatorKind::Jaeger,
+            ] {
+                if is_enabled(kind) && !out.contains(&kind) {
+                    out.push(kind);
                 }
-                _ => {}
             }
+            return out;
         }
-        set
+        let mut out = Vec::with_capacity(3);
+        if self.tracecontext {
+            out.push(PropagatorKind::TraceContext);
+        }
+        if self.baggage {
+            out.push(PropagatorKind::Baggage);
+        }
+        if self.jaeger {
+            out.push(PropagatorKind::Jaeger);
+        }
+        out
     }
 }
 
@@ -807,8 +881,71 @@ pub fn parse_uber_trace_id(header: &str) -> Option<TraceContext> {
     sc.is_valid().then_some(sc)
 }
 
-/// Extracts TraceContext from case-insensitive header pairs using Go's composite propagator
-/// order (tracecontext, baggage, jaeger + Jaeger-Debug-Id).
+fn apply_propagators(
+    traceparent: Option<&str>,
+    tracestate: Option<&str>,
+    baggage: Option<String>,
+    uber_trace_id: Option<&str>,
+    jaeger_debug_id: Option<&str>,
+    propagators: &PropagatorSet,
+) -> TraceContext {
+    let mut ctx = TraceContext::default();
+
+    for kind in propagators.ordered() {
+        match kind {
+            PropagatorKind::TraceContext => {
+                if let Some(tp) = traceparent {
+                    if let Some(mut parsed) = parse_traceparent(tp) {
+                        parsed.tracestate = tracestate
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        parsed.baggage = ctx.baggage.take();
+                        parsed.jaeger_debug_id = ctx.jaeger_debug_id.take();
+                        ctx = parsed;
+                    }
+                }
+            }
+            PropagatorKind::Baggage => {
+                if let Some(ref b) = baggage {
+                    if !b.is_empty() {
+                        ctx.baggage = Some(b.clone());
+                    }
+                }
+            }
+            PropagatorKind::Jaeger => {
+                if let Some(utid) = uber_trace_id {
+                    if let Some(parsed) = parse_uber_trace_id(utid) {
+                        if ctx.is_valid()
+                            && ctx.remote
+                            && ctx.trace_id == parsed.trace_id
+                            && ctx.span_id == parsed.span_id
+                        {
+                            if parsed.jaeger_debug_id.is_some() && ctx.jaeger_debug_id.is_none() {
+                                ctx.jaeger_debug_id = parsed.jaeger_debug_id;
+                            }
+                        } else {
+                            let preserved_baggage = ctx.baggage.take();
+                            let preserved_debug_id = ctx.jaeger_debug_id.take();
+                            ctx = parsed;
+                            ctx.baggage = preserved_baggage;
+                            if ctx.jaeger_debug_id.is_none() {
+                                ctx.jaeger_debug_id = preserved_debug_id;
+                            }
+                        }
+                    }
+                }
+                if let Some(dbg) = jaeger_debug_id.filter(|s| !s.is_empty()) {
+                    ctx.jaeger_debug_id = Some(dbg.to_string());
+                }
+            }
+        }
+    }
+
+    ctx
+}
+
+/// Extracts TraceContext from case-insensitive HTTP header pairs in configured composite
+/// propagator order (default: tracecontext, baggage, jaeger + Jaeger-Debug-Id).
 pub fn extract_from_headers<'a>(
     headers: impl Iterator<Item = (&'a str, &'a str)>,
     propagators: &PropagatorSet,
@@ -831,46 +968,61 @@ pub fn extract_from_headers<'a>(
             }
         } else if k.eq_ignore_ascii_case("uber-trace-id") && uber_trace_id.is_none() {
             uber_trace_id = Some(v);
-        } else if k.eq_ignore_ascii_case("jaeger-debug-id") && jaeger_debug_id.is_none() && !v.is_empty() {
+        } else if k.eq_ignore_ascii_case("jaeger-debug-id")
+            && jaeger_debug_id.is_none()
+            && !v.is_empty()
+        {
             jaeger_debug_id = Some(v);
         }
     }
 
-    let mut ctx = TraceContext::default();
+    let baggage = (!baggage_values.is_empty()).then(|| baggage_values.join(","));
+    apply_propagators(
+        traceparent,
+        tracestate,
+        baggage,
+        uber_trace_id,
+        jaeger_debug_id,
+        propagators,
+    )
+}
 
-    if propagators.tracecontext {
-        if let Some(tp) = traceparent {
-            if let Some(mut parsed) = parse_traceparent(tp) {
-                parsed.tracestate = tracestate.map(str::to_string);
-                ctx = parsed;
-            }
+/// Extracts TraceContext using exact case-sensitive key matching and first-value semantics,
+/// matching Go's `HttpgrpcHeadersCarrier.Get` and `MetadataMapTracingCarrier.Get`
+/// (which do not implement `ValuesGetter` and do not fold canonical HTTP header casing).
+pub fn extract_from_exact_headers<'a>(
+    headers: impl Iterator<Item = (&'a str, &'a str)>,
+    propagators: &PropagatorSet,
+) -> TraceContext {
+    let mut traceparent: Option<&str> = None;
+    let mut tracestate: Option<&str> = None;
+    let mut baggage: Option<&str> = None;
+    let mut uber_trace_id: Option<&str> = None;
+    let mut jaeger_debug_id: Option<&str> = None;
+
+    for (k, v) in headers {
+        match k {
+            "traceparent" if traceparent.is_none() => traceparent = Some(v),
+            "tracestate" if tracestate.is_none() => tracestate = Some(v),
+            "baggage" if baggage.is_none() => baggage = Some(v),
+            "uber-trace-id" if uber_trace_id.is_none() => uber_trace_id = Some(v),
+            "jaeger-debug-id" if jaeger_debug_id.is_none() => jaeger_debug_id = Some(v),
+            _ => {}
         }
     }
 
-    if propagators.baggage && !baggage_values.is_empty() {
-        ctx.baggage = Some(baggage_values.join(","));
-    }
-
-    if propagators.jaeger {
-        if let Some(utid) = uber_trace_id {
-            if let Some(parsed) = parse_uber_trace_id(utid) {
-                if ctx.is_valid() && ctx.trace_id == parsed.trace_id && ctx.span_id == parsed.span_id {
-                    if parsed.jaeger_debug_id.is_some() && ctx.jaeger_debug_id.is_none() {
-                        ctx.jaeger_debug_id = parsed.jaeger_debug_id;
-                    }
-                } else {
-                    let preserved_baggage = ctx.baggage.take();
-                    ctx = parsed;
-                    ctx.baggage = preserved_baggage;
-                }
-            }
-        }
-        if let Some(dbg) = jaeger_debug_id {
-            ctx.jaeger_debug_id = Some(dbg.to_string());
-        }
-    }
-
-    ctx
+    let baggage = baggage
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    apply_propagators(
+        traceparent,
+        tracestate,
+        baggage,
+        uber_trace_id,
+        jaeger_debug_id,
+        propagators,
+    )
 }
 
 /// Extracts W3C TraceContext from raw headers regardless of global tracing state
@@ -878,11 +1030,7 @@ pub fn extract_from_headers<'a>(
 pub fn extract_w3c_trace_context<'a>(
     headers: impl Iterator<Item = (&'a str, &'a str)>,
 ) -> TraceContext {
-    let w3c_only = PropagatorSet {
-        tracecontext: true,
-        baggage: false,
-        jaeger: false,
-    };
+    let w3c_only = PropagatorSet::tracecontext_only();
     extract_from_headers(headers, &w3c_only)
 }
 
@@ -2293,5 +2441,115 @@ mod tests {
         assert!(client_bytes.windows(6).any(|w| w == b"client"));
         let producer_bytes = encode_jaeger_thrift_batch_binary(&mk_span(4), &[]);
         assert!(producer_bytes.windows(8).any(|w| w == b"producer"));
+    }
+
+    #[test]
+    fn propagator_set_from_spec_preserves_order_and_handles_none() {
+        assert_eq!(
+            PropagatorSet::from_spec("").ordered(),
+            vec![
+                PropagatorKind::TraceContext,
+                PropagatorKind::Baggage,
+                PropagatorKind::Jaeger,
+            ]
+        );
+        assert_eq!(
+            PropagatorSet::from_spec("jaeger,tracecontext").ordered(),
+            vec![PropagatorKind::Jaeger, PropagatorKind::TraceContext]
+        );
+        assert_eq!(
+            PropagatorSet::from_spec("tracecontext, jaeger").ordered(),
+            vec![PropagatorKind::TraceContext, PropagatorKind::Jaeger]
+        );
+        assert_eq!(PropagatorSet::from_spec("none").ordered(), Vec::new());
+        assert_eq!(
+            PropagatorSet::from_spec("tracecontext,none,jaeger").ordered(),
+            Vec::new()
+        );
+        assert_ne!(
+            PropagatorSet::from_spec("jaeger,tracecontext"),
+            PropagatorSet::from_spec("tracecontext,jaeger")
+        );
+        assert_eq!(
+            PropagatorSet::tracecontext_only(),
+            PropagatorSet::from_spec("tracecontext")
+        );
+    }
+
+    #[test]
+    fn extract_respects_configured_propagator_order_on_conflicting_parents() {
+        let headers = [
+            (
+                "traceparent",
+                "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1111111111111111-01",
+            ),
+            ("tracestate", "vendor=w3c"),
+            (
+                "uber-trace-id",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:2222222222222222:0:1",
+            ),
+            ("baggage", "k=v"),
+            ("jaeger-debug-id", "dbg-9"),
+        ];
+
+        let jaeger_then_w3c = PropagatorSet::from_spec("jaeger,tracecontext,baggage");
+        for ctx in [
+            extract_from_headers(headers.into_iter(), &jaeger_then_w3c),
+            extract_from_exact_headers(headers.into_iter(), &jaeger_then_w3c),
+        ] {
+            assert_eq!(ctx.trace_id_hex(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+            assert_eq!(ctx.span_id_hex(), "1111111111111111");
+            assert_eq!(ctx.tracestate.as_deref(), Some("vendor=w3c"));
+            assert_eq!(ctx.baggage.as_deref(), Some("k=v"));
+            assert_eq!(ctx.jaeger_debug_id.as_deref(), Some("dbg-9"));
+        }
+
+        let w3c_then_jaeger = PropagatorSet::from_spec("tracecontext,jaeger,baggage");
+        for ctx in [
+            extract_from_headers(headers.into_iter(), &w3c_then_jaeger),
+            extract_from_exact_headers(headers.into_iter(), &w3c_then_jaeger),
+        ] {
+            assert_eq!(ctx.trace_id_hex(), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+            assert_eq!(ctx.span_id_hex(), "2222222222222222");
+            assert_eq!(ctx.tracestate, None);
+            assert_eq!(ctx.baggage.as_deref(), Some("k=v"));
+            assert_eq!(ctx.jaeger_debug_id.as_deref(), Some("dbg-9"));
+        }
+    }
+
+    #[test]
+    fn extract_from_exact_headers_uses_exact_keys_and_first_value_only() {
+        let headers = [
+            (
+                "Traceparent",
+                "00-11111111111111111111111111111111-9999999999999999-01",
+            ),
+            ("Baggage", "caller=old"),
+            (
+                "traceparent",
+                "00-11111111111111111111111111111111-2222222222222222-01",
+            ),
+            (
+                "traceparent",
+                "00-11111111111111111111111111111111-3333333333333333-01",
+            ),
+            ("baggage", "frontend=new"),
+            ("baggage", "second=ignored"),
+        ];
+        let ctx = extract_from_exact_headers(headers.into_iter(), &PropagatorSet::default());
+        assert_eq!(ctx.span_id_hex(), "2222222222222222");
+        assert_eq!(ctx.baggage.as_deref(), Some("frontend=new"));
+
+        // First exact value of "" stops lookup (matches Go carrier.Get returning "").
+        let empty_first = [
+            ("traceparent", ""),
+            (
+                "traceparent",
+                "00-11111111111111111111111111111111-2222222222222222-01",
+            ),
+        ];
+        let ctx_empty =
+            extract_from_exact_headers(empty_first.into_iter(), &PropagatorSet::default());
+        assert!(!ctx_empty.is_valid());
     }
 }

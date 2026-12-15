@@ -735,11 +735,7 @@ impl IngesterShardedBatchConsumer {
                 tracked_buffers,
                 total_series,
             } = arena;
-            let propagators = mimir_common::tracing::PropagatorSet {
-                tracecontext: true,
-                baggage: false,
-                jaeger: false,
-            };
+            let propagators = mimir_common::tracing::PropagatorSet::tracecontext_only();
             let topic_name = &self.kafka_cfg.topic;
             let mut tmp_ex: Vec<crate::push::ConvertedExemplarResult> =
                 Vec::new();

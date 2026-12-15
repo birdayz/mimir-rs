@@ -534,11 +534,7 @@ pub struct TracedKafkaRecord {
 pub struct SampledOnlyPropagator;
 
 const KAFKA_TRACECONTEXT_PROPAGATORS: mimir_common::tracing::PropagatorSet =
-    mimir_common::tracing::PropagatorSet {
-        tracecontext: true,
-        baggage: false,
-        jaeger: false,
-    };
+    mimir_common::tracing::PropagatorSet::tracecontext_only();
 
 impl SampledOnlyPropagator {
     pub fn inject(&self, ctx: Option<&TraceSpanContext>, headers: &mut Vec<(String, Bytes)>) {

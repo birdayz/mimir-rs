@@ -3735,11 +3735,8 @@ mod tests {
                 .body(Vec::new())
                 .unwrap();
             req.extensions_mut().insert(active_trace.clone());
-            req.extensions_mut().insert(mimir_common::tracing::PropagatorSet {
-                tracecontext: false,
-                baggage: false,
-                jaeger: true,
-            });
+            req.extensions_mut()
+                .insert(mimir_common::tracing::PropagatorSet::from_spec("jaeger"));
 
             let ctx = request_context(&req).expect("request_context");
             let grpc_req = to_grpc_request(&req);

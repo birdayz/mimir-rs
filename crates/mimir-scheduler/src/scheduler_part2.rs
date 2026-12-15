@@ -1222,22 +1222,16 @@ pub(crate) fn parent_span_context_for_message(
 ) -> tracing::TraceContext {
     match &msg.payload {
         Some(schedulerpb::frontend_to_scheduler::Payload::HttpRequest(request)) => {
-            let headers = request.headers.iter().flat_map(|header| {
-                header
-                    .values
-                    .iter()
-                    .map(move |value| (header.key.as_str(), value.as_str()))
-            });
-            tracing::extract_from_headers(headers, propagators)
+            mimir_common::httpgrpcutil::extract_from_httpgrpc_request(request, propagators)
         }
         Some(schedulerpb::frontend_to_scheduler::Payload::ProtobufRequest(request)) => {
             let metadata = schedulerpb::metadata_slice_to_map(&request.metadata);
-            let headers = metadata.iter().flat_map(|(key, values)| {
+            let headers = metadata.iter().filter_map(|(key, values)| {
                 values
-                    .iter()
-                    .map(move |value| (key.as_str(), value.as_str()))
+                    .first()
+                    .map(|value| (key.as_str(), value.as_str()))
             });
-            tracing::extract_from_headers(headers, propagators)
+            tracing::extract_from_exact_headers(headers, propagators)
         }
         None => mimir_common::tracing::TraceContext::default(),
     }
@@ -1452,5 +1446,132 @@ mod frontend_addr_tests {
         for addr in ["127.0.0.1", "frontend.svc", "[::1]"] {
             assert!(!frontend_addr_has_explicit_port(addr), "{addr}");
         }
+    }
+
+    #[test]
+    fn parent_span_context_uses_exact_keys_and_first_value_for_http_and_protobuf() {
+        use mimir_common::tracing::PropagatorSet;
+        use mimir_proto::httpgrpcpb::{Header, HttpRequest};
+        use mimir_proto::schedulerpb::{
+            frontend_to_scheduler, FrontendToScheduler, MetadataItem, ProtobufRequest,
+        };
+
+        let caller_tp = "00-11111111111111111111111111111111-9999999999999999-01";
+        let frontend_tp = "00-11111111111111111111111111111111-2222222222222222-01";
+        let http_msg = FrontendToScheduler {
+            payload: Some(frontend_to_scheduler::Payload::HttpRequest(HttpRequest {
+                method: "GET".to_string(),
+                url: "/prometheus/api/v1/query".to_string(),
+                headers: vec![
+                    Header {
+                        key: "Traceparent".to_string(),
+                        values: vec![caller_tp.to_string()],
+                    },
+                    Header {
+                        key: "Baggage".to_string(),
+                        values: vec!["caller=upstream".to_string()],
+                    },
+                    Header {
+                        key: "traceparent".to_string(),
+                        values: vec![],
+                    },
+                    Header {
+                        key: "traceparent".to_string(),
+                        values: vec![frontend_tp.to_string()],
+                    },
+                    Header {
+                        key: "baggage".to_string(),
+                        values: vec!["frontend=local".to_string(), "extra=ignored".to_string()],
+                    },
+                ],
+                body: Default::default(),
+            })),
+            ..Default::default()
+        };
+
+        for propagators in [
+            PropagatorSet::from_spec("tracecontext,baggage"),
+            PropagatorSet::default(),
+        ] {
+            let extracted = super::parent_span_context_for_message(&http_msg, &propagators);
+            assert!(extracted.is_valid());
+            assert_eq!(extracted.span_id_hex(), "2222222222222222");
+            assert_eq!(extracted.baggage.as_deref(), Some("frontend=local"));
+        }
+
+        let w3c_only = PropagatorSet::from_spec("tracecontext");
+        let extracted_w3c = super::parent_span_context_for_message(&http_msg, &w3c_only);
+        assert_eq!(extracted_w3c.span_id_hex(), "2222222222222222");
+        assert_eq!(extracted_w3c.baggage, None);
+
+        let proto_msg = FrontendToScheduler {
+            payload: Some(frontend_to_scheduler::Payload::ProtobufRequest(
+                ProtobufRequest {
+                    payload: None,
+                    metadata: vec![
+                        MetadataItem {
+                            key: "Traceparent".to_string(),
+                            value: vec![caller_tp.to_string()],
+                        },
+                        MetadataItem {
+                            key: "Baggage".to_string(),
+                            value: vec!["caller=upstream".to_string()],
+                        },
+                        MetadataItem {
+                            key: "traceparent".to_string(),
+                            value: vec![frontend_tp.to_string(), caller_tp.to_string()],
+                        },
+                        MetadataItem {
+                            key: "baggage".to_string(),
+                            value: vec!["frontend=local".to_string(), "second=ignored".to_string()],
+                        },
+                    ],
+                },
+            )),
+            ..Default::default()
+        };
+        let proto_extracted =
+            super::parent_span_context_for_message(&proto_msg, &PropagatorSet::default());
+        assert_eq!(proto_extracted.span_id_hex(), "2222222222222222");
+        assert_eq!(proto_extracted.baggage.as_deref(), Some("frontend=local"));
+
+        // Reversed propagator order on conflicting lowercase W3C and Jaeger headers.
+        let conflict_msg = FrontendToScheduler {
+            payload: Some(frontend_to_scheduler::Payload::HttpRequest(HttpRequest {
+                headers: vec![
+                    Header {
+                        key: "traceparent".to_string(),
+                        values: vec![
+                            "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1111111111111111-01".to_string(),
+                        ],
+                    },
+                    Header {
+                        key: "tracestate".to_string(),
+                        values: vec!["vendor=w3c".to_string()],
+                    },
+                    Header {
+                        key: "uber-trace-id".to_string(),
+                        values: vec![
+                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:2222222222222222:0:1".to_string(),
+                        ],
+                    },
+                ],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let w3c_wins = super::parent_span_context_for_message(
+            &conflict_msg,
+            &PropagatorSet::from_spec("jaeger,tracecontext"),
+        );
+        assert_eq!(w3c_wins.span_id_hex(), "1111111111111111");
+        assert_eq!(w3c_wins.tracestate.as_deref(), Some("vendor=w3c"));
+
+        let jaeger_wins = super::parent_span_context_for_message(
+            &conflict_msg,
+            &PropagatorSet::from_spec("tracecontext,jaeger"),
+        );
+        assert_eq!(jaeger_wins.span_id_hex(), "2222222222222222");
+        assert_eq!(jaeger_wins.tracestate, None);
     }
 }

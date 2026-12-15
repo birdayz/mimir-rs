@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use mimir_common::propagation::{Context as PropagationContext, ContextKey};
-use mimir_common::tracing::{PropagatorSet, TraceContext};
+use mimir_common::tracing::{PropagatorKind, PropagatorSet, TraceContext};
 use mimir_proto::httpgrpcpb::{Header, HttpRequest};
 use mimir_proto::prost_types::Any;
 use mimir_proto::querierpb::EvaluateQueryRequest;
@@ -115,6 +115,41 @@ fn effective_propagators(propagation: &PropagationContext) -> PropagatorSet {
     }
 }
 
+fn trace_headers_for_propagators(
+    trace: &TraceContext,
+    propagators: &PropagatorSet,
+) -> Vec<(&'static str, String)> {
+    let mut headers = Vec::new();
+    // Matches Go dskit/tracing.OTelPropagatorsFromEnv() configured composite order
+    // (JaegerDebuggingPropagator.Inject is a no-op).
+    for kind in propagators.ordered() {
+        match kind {
+            PropagatorKind::TraceContext => {
+                if trace.is_valid() {
+                    // Matches Go go.opentelemetry.io/otel/propagation.TraceContext.Inject order:
+                    // tracestate (when non-empty) then traceparent.
+                    if let Some(tracestate) = trace.tracestate.as_deref().filter(|s| !s.is_empty())
+                    {
+                        headers.push(("tracestate", tracestate.to_string()));
+                    }
+                    headers.push(("traceparent", trace.to_traceparent()));
+                }
+            }
+            PropagatorKind::Baggage => {
+                if let Some(baggage) = trace.baggage.as_deref().filter(|s| !s.is_empty()) {
+                    headers.push(("baggage", baggage.to_string()));
+                }
+            }
+            PropagatorKind::Jaeger => {
+                if trace.is_valid() {
+                    headers.push(("uber-trace-id", trace.to_uber_trace_id()));
+                }
+            }
+        }
+    }
+    headers
+}
+
 fn trace_headers(ctx: &crate::v2::frontend::RequestContext) -> Vec<(&'static str, String)> {
     let Some(propagation) = ctx.propagation_context() else {
         return Vec::new();
@@ -123,26 +158,7 @@ fn trace_headers(ctx: &crate::v2::frontend::RequestContext) -> Vec<(&'static str
         return Vec::new();
     };
     let propagators = effective_propagators(&propagation);
-    let mut headers = Vec::new();
-    // Matches Go dskit/tracing.OTelPropagatorsFromEnv() composite order:
-    // TraceContext, Baggage, Jaeger (JaegerDebuggingPropagator.Inject is a no-op).
-    if propagators.tracecontext && trace.is_valid() {
-        // Matches Go go.opentelemetry.io/otel/propagation.TraceContext.Inject order:
-        // tracestate (when non-empty) then traceparent.
-        if let Some(tracestate) = trace.tracestate.as_deref().filter(|s| !s.is_empty()) {
-            headers.push(("tracestate", tracestate.to_string()));
-        }
-        headers.push(("traceparent", trace.to_traceparent()));
-    }
-    if propagators.baggage {
-        if let Some(baggage) = trace.baggage.as_deref().filter(|s| !s.is_empty()) {
-            headers.push(("baggage", baggage.to_string()));
-        }
-    }
-    if propagators.jaeger && trace.is_valid() {
-        headers.push(("uber-trace-id", trace.to_uber_trace_id()));
-    }
-    headers
+    trace_headers_for_propagators(trace, &propagators)
 }
 
 fn inject_http_trace_headers(ctx: &crate::v2::frontend::RequestContext, request: &mut HttpRequest) {
@@ -289,11 +305,7 @@ mod tests {
         let ctx = crate::v2::frontend::RequestContext::background().with_propagation_context(
             propagation_context_with_propagators(
                 trace.clone(),
-                PropagatorSet {
-                    tracecontext: true,
-                    baggage: false,
-                    jaeger: false,
-                },
+                PropagatorSet::from_spec("tracecontext"),
             ),
         );
         let http_req = HttpRequest {
@@ -338,11 +350,7 @@ mod tests {
         };
 
         // OTEL_PROPAGATORS=jaeger: ordinary non-debug span emits uber-trace-id and NO traceparent/baggage.
-        let jaeger_only = PropagatorSet {
-            tracecontext: false,
-            baggage: false,
-            jaeger: true,
-        };
+        let jaeger_only = PropagatorSet::from_spec("jaeger");
         let ctx_jaeger = crate::v2::frontend::RequestContext::background()
             .with_propagation_context(propagation_context_with_propagators(
                 ordinary_span.clone(),
@@ -393,5 +401,39 @@ mod tests {
         assert_eq!(go_carrier_get(&out.headers, "uber-trace-id"), None);
         assert_eq!(out.headers.len(), 1);
         assert_eq!(out.headers[0].key, "Uber-Trace-Id");
+    }
+
+    #[test]
+    fn enqueue_http_request_preserves_configured_propagator_injection_order() {
+        let trace = TraceContext {
+            trace_id: [0x11; 16],
+            span_id: [0x22; 8],
+            sampled: true,
+            tracestate: Some("vendor=1".to_string()),
+            baggage: Some("region=west".to_string()),
+            ..Default::default()
+        };
+        let ctx = crate::v2::frontend::RequestContext::background().with_propagation_context(
+            propagation_context_with_propagators(
+                trace.clone(),
+                PropagatorSet::from_spec("jaeger,tracecontext"),
+            ),
+        );
+        let http_req = HttpRequest {
+            method: "GET".to_string(),
+            url: "/prometheus/api/v1/metadata".to_string(),
+            headers: Vec::new(),
+            body: Default::default(),
+        };
+        let mut req = FrontendRequest::new(11, String::new(), "tenant-1".to_string(), false, ctx);
+        req.payload = FrontendRequestPayload::Http(Arc::new(http_req));
+        let msg = FrontendToSchedulerAdapter
+            .frontend_to_scheduler_enqueue_request(&req, "127.0.0.1:9095")
+            .unwrap();
+        let Some(frontend_to_scheduler::Payload::HttpRequest(out)) = msg.payload else {
+            panic!("expected HttpRequest payload");
+        };
+        let keys: Vec<&str> = out.headers.iter().map(|h| h.key.as_str()).collect();
+        assert_eq!(keys, vec!["uber-trace-id", "tracestate", "traceparent"]);
     }
 }
