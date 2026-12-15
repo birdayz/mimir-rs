@@ -1274,25 +1274,41 @@ fn test_chained_series_overlapping_float_and_nan_conflict_resolution() {
         ],
     });
 
-    for order in [
-        vec![Arc::clone(&s1), Arc::clone(&s2)],
-        vec![Arc::clone(&s2), Arc::clone(&s1)],
-    ] {
-        let chained = ChainedSeries::new(lbls.clone(), order);
-        let mut iter = chained.iterator();
-        let mut got = Vec::new();
-        while iter.next() == ValueType::Float {
-            got.push(iter.at());
-        }
-        assert_eq!(iter.err(), None);
-        assert_eq!(got.len(), 5);
-        assert_eq!(got[0], (100, 12.0));
-        assert_eq!(got[1], (200, 7.5));
-        assert_eq!(got[2], (300, -10.0));
-        assert_eq!(got[3], (400, -1.0));
-        assert_eq!(got[4].0, 500);
-        assert!(got[4].1.is_nan() && !mimir_tsdb::chunkenc::is_stale_nan(got[4].1));
+    // Match Go Prometheus storage.ChainedSeriesMerge (prometheus/storage/merge.go:621-689,707-709):
+    // compares timestamps only, pushing curr on equal timestamp and popping the heap top.
+    // With two series sharing identical timestamps, the heap iterator (second series) wins each timestamp.
+    let chained_12 = ChainedSeries::new(lbls.clone(), vec![Arc::clone(&s1), Arc::clone(&s2)]);
+    let mut iter = chained_12.iterator();
+    let mut got = Vec::new();
+    while iter.next() == ValueType::Float {
+        got.push(iter.at());
     }
+    assert_eq!(iter.err(), None);
+    assert_eq!(got.len(), 5);
+    assert_eq!(got[0], (100, 12.0));
+    assert_eq!(got[1], (200, 7.5));
+    assert_eq!(got[2].0, 300);
+    assert!(mimir_tsdb::chunkenc::is_stale_nan(got[2].1));
+    assert_eq!(got[3], (400, -1.0));
+    assert_eq!(got[4].0, 500);
+    assert!(got[4].1.is_nan() && !mimir_tsdb::chunkenc::is_stale_nan(got[4].1));
+
+    let chained_21 = ChainedSeries::new(lbls.clone(), vec![Arc::clone(&s2), Arc::clone(&s1)]);
+    let mut iter = chained_21.iterator();
+    let mut got = Vec::new();
+    while iter.next() == ValueType::Float {
+        got.push(iter.at());
+    }
+    assert_eq!(iter.err(), None);
+    assert_eq!(got.len(), 5);
+    assert_eq!(got[0], (100, 5.0));
+    assert_eq!(got[1].0, 200);
+    assert!(mimir_tsdb::chunkenc::is_stale_nan(got[1].1));
+    assert_eq!(got[2], (300, -10.0));
+    assert_eq!(got[3].0, 400);
+    assert!(got[3].1.is_nan() && !mimir_tsdb::chunkenc::is_stale_nan(got[3].1));
+    assert_eq!(got[4].0, 500);
+    assert!(mimir_tsdb::chunkenc::is_stale_nan(got[4].1));
 }
 
 #[test]
@@ -1401,11 +1417,13 @@ fn test_chained_series_histogram_conflict_and_counter_reset_hints() {
         out[1].1.counter_reset_hint,
         CounterResetHint::UnknownCounterReset as i32
     );
+    // Advancing s1 from 200->300 pops and skips s0's duplicate at 200 before returning to s1,
+    // setting iteratorChanged=true (prometheus/storage/merge.go:659-689) -> UnknownCounterReset.
     assert_eq!(out[2].0, 300);
     assert_eq!(out[2].1.count, 10);
     assert_eq!(
         out[2].1.counter_reset_hint,
-        CounterResetHint::NotCounterReset as i32
+        CounterResetHint::UnknownCounterReset as i32
     );
     assert_eq!(out[3].0, 400);
     assert_eq!(out[3].1.count, 11);
@@ -1418,9 +1436,14 @@ fn test_chained_series_histogram_conflict_and_counter_reset_hints() {
         out[4].1.counter_reset_hint,
         CounterResetHint::GaugeType as i32
     );
+    // At t=600, s0 advances to 600 == heap top s1(600), pushes s0, and pops s1 (count=99, Unknown).
     assert_eq!(out[5].0, 600);
-    assert_eq!(out[5].1.count, 15);
-    assert_eq!(out[5].1.sum, 60.0);
+    assert_eq!(out[5].1.count, 99);
+    assert!(mimir_tsdb::chunkenc::is_stale_nan(out[5].1.sum));
+    assert_eq!(
+        out[5].1.counter_reset_hint,
+        CounterResetHint::UnknownCounterReset as i32
+    );
 
     let g0: Arc<dyn Series> = Arc::new(MultiHistSeries {
         labels: lbls.clone(),

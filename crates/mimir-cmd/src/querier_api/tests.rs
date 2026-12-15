@@ -132,9 +132,9 @@ fn series(pairs: &[&str], samples: &[(i64, f64)]) -> (Labels, Vec<SamplePair>) {
 }
 
 pub(super) struct Harness {
-    module: Arc<QuerierModule>,
+    pub(super) module: Arc<QuerierModule>,
     seen: Arc<Seen>,
-    registry: prometheus::Registry,
+    pub(super) registry: prometheus::Registry,
 }
 
 fn histogram_samples(registry: &prometheus::Registry, name: &str) -> (u64, f64) {
@@ -218,6 +218,14 @@ fn harness_from(
     }
 }
 
+pub(super) fn harness_with_queryable(
+    cfg: MimirConfig,
+    limits: LimitsConfig,
+    queryable: Arc<dyn Queryable>,
+) -> Harness {
+    harness_from(cfg, limits, "mimir", queryable, Arc::new(Seen::default()), false, false)
+}
+
 pub(super) fn harness() -> Harness {
     harness_with(MimirConfig::default(), LimitsConfig::default(), "mimir", None, false)
 }
@@ -235,7 +243,7 @@ pub(super) struct Captured {
 }
 
 impl Captured {
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
     fn content_type(&self) -> &str {
@@ -246,14 +254,14 @@ impl Captured {
     }
 }
 
-async fn capture(response: Response) -> Captured {
+pub(super) async fn capture(response: Response) -> Captured {
     let status = response.status().as_u16();
     let headers = response.headers().clone();
     let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec();
     Captured { status, headers, body }
 }
 
-fn request(method: &str, uri: &str, org: Option<&str>, body: Option<(&str, Vec<u8>)>) -> Request {
+pub(super) fn request(method: &str, uri: &str, org: Option<&str>, body: Option<(&str, Vec<u8>)>) -> Request {
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(org) = org {
         builder = builder.header("X-Scope-OrgID", org);
@@ -875,7 +883,7 @@ async fn search_routes_are_feature_gated() {
     assert!(unsupported.text().contains("\"errorType\":\"internal\""), "{}", unsupported.text());
 }
 
-fn read_request(response_types: Vec<i32>) -> Vec<u8> {
+pub(super) fn read_request(response_types: Vec<i32>) -> Vec<u8> {
     use mimir_querier::remote_read::{Query, ReadRequest, RemoteLabelMatcher};
     let request = ReadRequest {
         queries: vec![Query {

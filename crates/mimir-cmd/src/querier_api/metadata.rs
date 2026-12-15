@@ -40,8 +40,12 @@ impl mimir_querier::tenantfederation::merge_metadata::MetadataSupplier for Tenan
                     tenant_id: Some(tenant_id.to_string()),
                     propagation: self.propagation.clone(),
                 };
-                DistributorAdapter::with_tenant(Arc::clone(distributor), tenant_id.to_string())
-                    .metrics_metadata(&ctx, self.request)
+                DistributorAdapter::for_module(
+                    self.module,
+                    Arc::clone(distributor),
+                    tenant_id.to_string(),
+                )
+                .metrics_metadata(&ctx, self.request)
                     .map_err(|e| e.to_string())
             }
             None => Ok(Vec::new()),

@@ -2586,90 +2586,155 @@ mod time_since_logging_tests {
 
     #[test]
     fn internal_query_timeout_frame_from_querier_renders_http_500_prometheus_json_through_frontend() {
-        use crate::querymiddleware::engine::frontend_error_to_api_error;
-        use crate::querymiddleware::{APIErrorType, MiddlewareError};
+        use crate::querymiddleware::codec::Codec;
+        use crate::querymiddleware::engine::EngineQueryRequestRoundTripperHandler;
+        use crate::querymiddleware::roundtrip::MetricsQueryHandler;
+        use crate::querymiddleware::tripperware::context_from_request;
         use crate::v2::frontend::{
-            context_with_user, Config as FrontendV2Config, Frontend, ProtobufResponseStream,
+            Config as FrontendV2Config, Frontend, FrontendError, ProtobufResponseStream,
             RequestContext,
         };
+        use crate::v2::remoteexec::{
+            register_remote_execution_materializers, ProtobufFrontend, ResponseStream,
+        };
+        use mimir_proto::cortexpb::QueryErrorType;
         use mimir_proto::frontendv2pb::query_result_stream_request::Data;
         use mimir_proto::frontendv2pb::QueryResultStreamRequest;
-        use mimir_proto::cortexpb::QueryErrorType;
-        use mimir_proto::querierpb::Error as QuerierError;
+        use mimir_proto::querierpb::{Error as QuerierError, EvaluateQueryRequest};
 
-        let rt = tokio::runtime::Builder::new_current_thread()
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .build()
             .unwrap();
-        let frontend_err = rt.block_on(async {
-            let frontend = Frontend::new(
-                FrontendV2Config::default(),
-                Arc::new(|_: &str| Duration::ZERO),
-                None,
-            )
-            .unwrap();
-            let ctx = context_with_user(&RequestContext::background(), "tenant-a");
-            let (request, stream_ctx, _) = frontend.create_new_request(&ctx).unwrap();
-            let mut request = request.clone_request_shell();
-            let pb_stream = Arc::new(ProtobufResponseStream::new(
-                ctx.clone(),
-                stream_ctx,
-                request.query_id,
-                "tenant-a".to_string(),
-                Arc::clone(&frontend),
-            ));
-            request.protobuf_response_stream = Some(Arc::clone(&pb_stream));
-            let req_arc = Arc::new(request);
+        let frontend = Frontend::new(
+            FrontendV2Config::default(),
+            Arc::new(|_: &str| Duration::ZERO),
+            None,
+        )
+        .unwrap();
 
-            // Simulate querier sending the local querier.timeout Internal error frame.
-            let frame = QueryResultStreamRequest {
-                query_id: req_arc.query_id,
-                data: Some(Data::Error(QuerierError {
-                    r#type: QueryErrorType::Internal as i32,
-                    message: "context deadline exceeded: query timed out".to_string(),
-                })),
-            };
-            let recv = {
-                let frontend = Arc::clone(&frontend);
-                let req_arc = Arc::clone(&req_arc);
-                tokio::spawn(async move {
-                    frontend
-                        .receive_result_for_protobuf_request_async(
+        struct TimeoutFrameFrontend {
+            frontend: Arc<Frontend>,
+            recv_handles: parking_lot::Mutex<
+                Vec<tokio::task::JoinHandle<Result<(), FrontendError>>>,
+            >,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtobufFrontend for TimeoutFrameFrontend {
+            async fn do_protobuf_request(
+                &self,
+                ctx: &RequestContext,
+                _request: EvaluateQueryRequest,
+                _min_t: std::time::SystemTime,
+                _max_t: std::time::SystemTime,
+            ) -> Result<Arc<dyn ResponseStream>, FrontendError> {
+                let (request, stream_ctx, _) = self.frontend.create_new_request(ctx)?;
+                let mut request = request.clone_request_shell();
+                let pb_stream = Arc::new(ProtobufResponseStream::new(
+                    ctx.clone(),
+                    stream_ctx,
+                    request.query_id,
+                    "tenant-a".to_string(),
+                    Arc::clone(&self.frontend),
+                ));
+                request.protobuf_response_stream = Some(Arc::clone(&pb_stream));
+                let req_arc = Arc::new(request);
+                let frame = QueryResultStreamRequest {
+                    query_id: req_arc.query_id,
+                    data: Some(Data::Error(QuerierError {
+                        r#type: QueryErrorType::Internal as i32,
+                        message: "context deadline exceeded: query timed out".to_string(),
+                    })),
+                };
+                let frontend = Arc::clone(&self.frontend);
+                let handle = tokio::spawn(async move {
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        frontend.receive_result_for_protobuf_request_async(
                             &req_arc,
                             frame,
                             futures::stream::empty(),
-                        )
-                        .await
-                })
-            };
-            let err = pb_stream
-                .next_async(&ctx)
-                .await
-                .expect_err("error frame must surface as FrontendError");
-            recv.await.unwrap().unwrap();
-            err
-        });
-
-        struct FakeQuerierRt(crate::v2::frontend::FrontendError);
-        impl RoundTripper for FakeQuerierRt {
-            fn round_trip(&self, _request: Request<Vec<u8>>) -> Result<HandlerResponse, BoxError> {
-                let api_err = frontend_error_to_api_error(self.0.clone(), APIErrorType::Exec);
-                Err(Box::new(MiddlewareError::from_api(api_err)))
+                        ),
+                    )
+                    .await
+                    .expect("timed out delivering Internal timeout frame to ProtobufResponseStream")
+                });
+                self.recv_handles.lock().push(handle);
+                Ok(pb_stream)
             }
         }
+
+        let pb_frontend = Arc::new(TimeoutFrameFrontend {
+            frontend: Arc::clone(&frontend),
+            recv_handles: parking_lot::Mutex::new(Vec::new()),
+        });
+        let mut planner = mimir_streamingpromql::engine::QueryPlanner::try_new(
+            mimir_streamingpromql::EngineOptions::default(),
+        )
+        .unwrap();
+        planner.set_query_plan_version_provider(Arc::new(
+            mimir_streamingpromql::planning::passes::maximum_supported_version_query_plan_version_provider(),
+        ));
+        planner.register_query_plan_optimization_pass(Arc::new(
+            mimir_streamingpromql::optimize::plan::remoteexec::OptimizationPass::new(),
+        ));
+        let engine = mimir_streamingpromql::Engine::new_with_planner(
+            mimir_streamingpromql::EngineOptions::default(),
+            mimir_streamingpromql::QueryLimits::default(),
+            planner,
+        )
+        .unwrap();
+        register_remote_execution_materializers(
+            &engine,
+            Arc::clone(&pb_frontend) as Arc<dyn ProtobufFrontend>,
+            crate::v2::Config::default(),
+            rt.handle().clone(),
+        )
+        .unwrap();
+        let codec = Codec::new(Duration::from_secs(300), "json".to_string(), &[]);
+        let mqe_handler = Arc::new(EngineQueryRequestRoundTripperHandler::new(
+            engine,
+            codec.clone(),
+            false,
+            rt.handle().clone(),
+        ));
+
+        struct MqeRoundTripper {
+            codec: Codec,
+            mqe: Arc<EngineQueryRequestRoundTripperHandler>,
+        }
+        impl RoundTripper for MqeRoundTripper {
+            fn round_trip(&self, request: Request<Vec<u8>>) -> Result<HandlerResponse, BoxError> {
+                let ctx = context_from_request(&request);
+                let decoded = self
+                    .codec
+                    .decode_metrics_query_request(&request)
+                    .map_err(|e| Box::new(e) as BoxError)?;
+                self.mqe
+                    .do_req(&ctx, &decoded)
+                    .map(|_| HandlerResponse::new(StatusCode::OK, Vec::new()))
+                    .map_err(|e| Box::new(e) as BoxError)
+            }
+        }
+
         struct LocalNullLogger;
         impl Logger for LocalNullLogger {
             fn log(&self, _: LogLevel, _: &[(&str, &str)]) {}
         }
         let handler = Handler::new(
             HandlerConfig::default(),
-            Arc::new(FakeQuerierRt(frontend_err)),
+            Arc::new(MqeRoundTripper {
+                codec,
+                mqe: mqe_handler,
+            }),
             Arc::new(LocalNullLogger),
             None,
         );
         let req = Request::builder()
             .method("GET")
-            .uri("/prometheus/api/v1/query?query=up")
+            .uri("/prometheus/api/v1/query?query=up&time=1000")
             .header(mimir_common::tenant::ORG_ID_HEADER_NAME, "tenant-a")
             .body(Vec::new())
             .unwrap();
@@ -2683,5 +2748,17 @@ mod time_since_logging_tests {
             String::from_utf8(resp.into_body()).unwrap(),
             r#"{"status":"error","errorType":"internal","error":"context deadline exceeded: query timed out"}"#
         );
+
+        let handles: Vec<_> = pb_frontend.recv_handles.lock().drain(..).collect();
+        assert_eq!(handles.len(), 1, "expected MQE to execute one remote protobuf request");
+        rt.block_on(async {
+            for h in handles {
+                tokio::time::timeout(Duration::from_secs(5), h)
+                    .await
+                    .expect("timed out joining receiver task")
+                    .expect("receiver task panicked")
+                    .expect("receiver returned unexpected error");
+            }
+        });
     }
 }

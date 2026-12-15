@@ -306,23 +306,39 @@ impl mimir_streamingpromql::operators::selectors::Storage for QueryableStorage {
 
 /// Cancels the query's stream context when the request finishes, so store-gateway streams opened
 /// for it are aborted even when the queriers using them are never closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CancelCause {
+    Parent(String),
+    LocalTimeout,
+}
+
 #[derive(Clone)]
 struct QueryCancelToken {
     ctx: crate::block_streaming::StreamContext,
-    local_timeout: Arc<std::sync::atomic::AtomicBool>,
+    cause: Arc<std::sync::OnceLock<CancelCause>>,
 }
 
 impl QueryCancelToken {
     fn background() -> Self {
         Self {
             ctx: crate::block_streaming::StreamContext::background(),
-            local_timeout: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cause: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    fn cancel_parent(&self, cause: String) {
+        let _ = self.cause.set(CancelCause::Parent(cause.clone()));
+        self.ctx.cancel_with(cause);
+    }
+
+    fn cancel_local_timeout(&self) {
+        if self.cause.set(CancelCause::LocalTimeout).is_ok() {
+            self.ctx.cancel_with(LOCAL_QUERY_TIMEOUT);
         }
     }
 
     fn is_local_timeout(&self) -> bool {
-        self.local_timeout
-            .load(std::sync::atomic::Ordering::Acquire)
+        matches!(self.cause.get(), Some(CancelCause::LocalTimeout))
     }
 }
 
@@ -341,15 +357,14 @@ impl QueryCancelGuard {
         let token = QueryCancelToken::background();
         let mut watcher = None;
         if worker_ctx.is_canceled() {
-            token.ctx.cancel_with(
+            token.cancel_parent(
                 worker_ctx
                     .cause()
                     .unwrap_or_else(|| "context canceled".to_string()),
             );
         } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let worker_ctx = worker_ctx.clone();
-            let stream_ctx = token.ctx.clone();
-            let local_timeout = Arc::clone(&token.local_timeout);
+            let watch_token = token.clone();
             watcher = Some(handle.spawn(async move {
                 let deadline = async {
                     if timeout.is_zero() {
@@ -359,18 +374,18 @@ impl QueryCancelGuard {
                     }
                 };
                 tokio::select! {
+                    biased;
                     _ = worker_ctx.canceled() => {
-                        stream_ctx.cancel_with(
+                        watch_token.cancel_parent(
                             worker_ctx
                                 .cause()
                                 .unwrap_or_else(|| "context canceled".to_string()),
                         );
                     }
+                    _ = watch_token.ctx.cancelled() => {}
                     _ = deadline => {
-                        local_timeout.store(true, std::sync::atomic::Ordering::Release);
-                        stream_ctx.cancel_with(LOCAL_QUERY_TIMEOUT);
+                        watch_token.cancel_local_timeout();
                     }
-                    _ = stream_ctx.cancelled() => {}
                 }
             }));
         }
@@ -1188,12 +1203,19 @@ impl Dispatcher {
             node_indices_by_request: req.nodes.iter().map(|node| node.node_index).collect(),
         };
         if let Err(err) = evaluate_requests(&mut evaluator, &mut observer, cancel) {
-            if cancel.is_local_timeout() {
+            let err_str = err.to_string();
+            if let Some((typ, message)) = split_storage_error(&err_str) {
+                if cancel.is_local_timeout() && message.contains(LOCAL_QUERY_TIMEOUT) {
+                    observer
+                        .writer
+                        .write_typed_error(QueryErrorType::Internal, LOCAL_QUERY_TIMEOUT);
+                } else {
+                    observer.writer.write_typed_error(typ, message);
+                }
+            } else if cancel.is_local_timeout() && err_str.contains(LOCAL_QUERY_TIMEOUT) {
                 observer
                     .writer
                     .write_typed_error(QueryErrorType::Internal, LOCAL_QUERY_TIMEOUT);
-            } else if let Some((typ, message)) = split_storage_error(&err.to_string()) {
-                observer.writer.write_typed_error(typ, message);
             } else {
                 observer.writer.write_error(APIErrorType::Exec, &err);
             }
@@ -1948,19 +1970,18 @@ mod timeout_classification_tests {
     fn timeout_classification_distinguishes_local_timer_from_inherited_and_storage_timeouts() {
         // 1. Local querier.timeout firing -> Internal ("context deadline exceeded: query timed out").
         let local = QueryCancelToken::background();
-        local
-            .local_timeout
-            .store(true, std::sync::atomic::Ordering::Release);
-        local.ctx.cancel_with(LOCAL_QUERY_TIMEOUT);
+        local.cancel_local_timeout();
         let err = cancellation_error(&local).expect("local timeout error");
         let err_str = err.to_string();
         let (typ, msg) = split_storage_error(&err_str).expect("storage error marker");
         assert_eq!(typ, QueryErrorType::Internal);
         assert_eq!(msg, "context deadline exceeded: query timed out");
 
-        // 2. Inherited parent context deadline -> Timeout (NOT rewritten to local Internal).
+        // 2. Inherited parent context deadline wins first even if local timeout fires later.
         let inherited = QueryCancelToken::background();
-        inherited.ctx.cancel_with("context deadline exceeded");
+        inherited.cancel_parent("context deadline exceeded".to_string());
+        inherited.cancel_local_timeout();
+        assert!(!inherited.is_local_timeout());
         let inh_err = cancellation_error(&inherited).expect("inherited deadline error");
         let inh_str = inh_err.to_string();
         let (inh_typ, inh_msg) = split_storage_error(&inh_str).expect("storage error marker");

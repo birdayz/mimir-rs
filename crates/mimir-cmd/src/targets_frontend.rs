@@ -991,6 +991,8 @@ fn build_cardinality_cache(
 pub(crate) struct QueryFrontendEngine {
     pub memory_tracker_factory: Arc<InflightMemoryConsumptionTracker>,
     pub engine: Option<mimir_streamingpromql::Engine>,
+    #[allow(dead_code)]
+    pub classic_engine: Option<Arc<mimir_promql::engine::Engine>>,
     /// Go `opts.RangeQuerySplittingAndCaching.{SplitEnabled,CacheEnabled}`.
     pub split_enabled: bool,
     pub cache_enabled: bool,
@@ -1171,12 +1173,13 @@ fn query_frontend_engine<L: querymiddleware::Limits + 'static>(
     };
     match combined.query_engine.as_str() {
         mimir_frontend::PROMETHEUS_ENGINE => {
-            prometheus_engine();
+            let classic = Arc::new(prometheus_engine());
             Ok(QueryFrontendEngine {
                 memory_tracker_factory: InflightMemoryConsumptionTracker::new_unlimited(Some(
                     engine_registry,
                 )),
                 engine: None,
+                classic_engine: Some(classic),
                 split_enabled,
                 cache_enabled,
                 split_counters: None,
@@ -1212,12 +1215,15 @@ fn query_frontend_engine<L: querymiddleware::Limits + 'static>(
             } else {
                 None
             };
-            if combined.enable_query_engine_fallback {
-                prometheus_engine();
+            let classic_engine = if combined.enable_query_engine_fallback {
+                let classic = Arc::new(prometheus_engine());
                 engine = engine
                     .with_fallback_metrics(engine_registry)
                     .map_err(init_err)?;
-            }
+                Some(classic)
+            } else {
+                None
+            };
             if mqe.range_vector_splitting.enabled {
                 // Go passes no intermediate results cache client to the query-frontend's engine:
                 // only operators evaluated in queriers read and write it.
@@ -1239,6 +1245,7 @@ fn query_frontend_engine<L: querymiddleware::Limits + 'static>(
             Ok(QueryFrontendEngine {
                 memory_tracker_factory: factory,
                 engine: Some(engine),
+                classic_engine,
                 split_enabled,
                 cache_enabled,
                 split_counters,
@@ -4261,7 +4268,7 @@ mod tests {
             false,
             1024 * 1024,
             "/prometheus",
-            Arc::new(cfg_fed),
+            Arc::new(cfg_fed.clone()),
         );
 
         // 4 tenants > max_tenants(3) -> 422 plain text + nosniff + Vary: Accept-Encoding.
@@ -4357,9 +4364,10 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         let body = String::from_utf8(to_bytes(resp.into_body(), 1024 * 1024).await.unwrap().to_vec())
             .unwrap();
-        assert!(
-            !body.contains("'|'"),
-            "must split before validating bytes, got: {body:?}"
+        assert_eq!(
+            body,
+            "tenant ID '\u{fffd}' contains unsupported character '\u{ff}'\n",
+            "must split on '|' before validating bytes and identify the invalid 0xff byte"
         );
 
         // Valid 3 tenants (including duplicate raw IDs that normalize to 3) -> 200 OK
@@ -4488,16 +4496,99 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Successful no-auth federated request with spoofed X-Scope-OrgID and unsorted duplicate
+        // configured tenants MUST forward normalized X-Scope-OrgID and TenantIds extension.
+        type CapturedNoAuth = Arc<std::sync::Mutex<Option<(Option<String>, Option<Vec<String>>)>>>;
+        struct CaptureNoAuthRt {
+            captured: CapturedNoAuth,
+        }
+        impl mimir_frontend::transport::RoundTripper for CaptureNoAuthRt {
+            fn round_trip(
+                &self,
+                request: http::Request<Vec<u8>>,
+            ) -> std::result::Result<
+                mimir_frontend::transport::HandlerResponse,
+                mimir_frontend::transport::BoxError,
+            > {
+                let hdr = request
+                    .headers()
+                    .get(tenant::ORG_ID_HEADER_NAME)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let ext = request
+                    .extensions()
+                    .get::<mimir_frontend::transport::TenantIds>()
+                    .map(|t| t.0.clone());
+                *self.captured.lock().unwrap() = Some((hdr, ext));
+                Ok(mimir_frontend::transport::HandlerResponse::new(
+                    StatusCode::OK,
+                    b"{}".to_vec(),
+                ))
+            }
+        }
+        let captured_noauth = Arc::new(std::sync::Mutex::new(None));
+        let capture_handler = Arc::new(Handler::new(
+            mimir_frontend::transport::HandlerConfig::default(),
+            Arc::new(CaptureNoAuthRt {
+                captured: Arc::clone(&captured_noauth),
+            }),
+            Arc::new(TestLogger),
+            None,
+        ));
+        let router_noauth_fed = frontend_router(
+            capture_handler,
+            false,
+            "tenant-b|tenant-a|tenant-b".to_string(),
+            false,
+            1024 * 1024,
+            "/prometheus",
+            Arc::new(cfg_fed),
+        );
+        let resp = router_noauth_fed
+            .oneshot(
+                Request::builder()
+                    .uri("/prometheus/api/v1/query?query=up")
+                    .header("X-Scope-OrgID", "spoofed-tenant")
+                    .body(AxumBody::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let (got_hdr, got_ext) = captured_noauth
+            .lock()
+            .unwrap()
+            .take()
+            .expect("downstream round tripper must run");
+        assert_eq!(got_hdr.as_deref(), Some("tenant-a|tenant-b"));
+        assert_eq!(
+            got_ext,
+            Some(vec!["tenant-a".to_string(), "tenant-b".to_string()])
+        );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn query_result_stream_rpc_clean_completion_and_cancel_rejection() {
         use mimir_frontend::v2::frontend::{
-            context_with_user, Config as FrontendV2Config, Frontend, ProtobufResponseStream,
+            context_with_user, Config as FrontendV2Config, Frontend, FrontendError,
+            ProtobufResponseStream,
+        };
+        use mimir_frontend::v2::remoteexec::{
+            ProtobufFrontend, RemoteExecutionGroupEvaluator, RemoteExecutionQueryContext,
+            ResponseStream,
         };
         use mimir_proto::frontendv2pb::frontend_for_querier_client::FrontendForQuerierClient;
         use mimir_proto::frontendv2pb::QueryResultStreamRequest;
-        use mimir_proto::querierpb::EvaluateQueryResponse;
+        use mimir_proto::querierpb::evaluate_query_response::Message as EvalRespMessage;
+        use mimir_proto::client::streaming::MemoryConsumptionTracker;
+        use mimir_proto::querierpb::{
+            EvaluateQueryRequest, EvaluateQueryResponse, EvaluateQueryResponseEvaluationCompleted,
+            EvaluateQueryResponseScalarValue,
+        };
+        use mimir_streamingpromql::optimize::plan::remoteexec::GroupEvaluator;
+        use mimir_streamingpromql::planning::QueryParameters;
+        use mimir_streamingpromql::types::QueryTimeRange;
         use tokio::net::TcpListener;
         use tokio_stream::wrappers::TcpListenerStream;
 
@@ -4525,46 +4616,121 @@ mod tests {
         });
 
         let endpoint = format!("http://{addr}");
-        let mut client = FrontendForQuerierClient::connect(endpoint).await.unwrap();
+        let client = FrontendForQuerierClient::connect(endpoint).await.unwrap();
         let ctx = context_with_user(&RequestContext::background(), "tenant-a");
+        let rt_handle = tokio::runtime::Handle::current();
 
-        // Case 1: Valid first frame delivered to consumer, consumer calls close_completed() before
-        // client EOF -> real QueryResultStream RPC returns gRPC OK.
-        let (req1, stream_ctx1, _) = frontend.create_new_request(&ctx).unwrap();
-        let mut req1_shell = req1.clone_request_shell();
-        let pb_stream1 = Arc::new(ProtobufResponseStream::new(
-            ctx.clone(),
-            stream_ctx1,
-            req1_shell.query_id,
-            "tenant-a".to_string(),
-            Arc::clone(&frontend),
-        ));
-        req1_shell.protobuf_response_stream = Some(Arc::clone(&pb_stream1));
-        frontend
-            .requests_in_progress()
-            .put(Arc::new(req1_shell.clone_request_shell()));
-
-        let (tx1, rx1) = tokio::sync::mpsc::channel::<QueryResultStreamRequest>(2);
-        let valid_first = QueryResultStreamRequest {
-            query_id: req1_shell.query_id,
-            data: Some(Data::EvaluateQueryResponse(EvaluateQueryResponse::default())),
+        let register_stream = |frontend: &Arc<Frontend>, ctx: &RequestContext| {
+            let (req, stream_ctx, _) = frontend.create_new_request(ctx).unwrap();
+            let mut shell = req.clone_request_shell();
+            let pb_stream = Arc::new(ProtobufResponseStream::new(
+                ctx.clone(),
+                stream_ctx,
+                shell.query_id,
+                "tenant-a".to_string(),
+                Arc::clone(frontend),
+            ));
+            shell.protobuf_response_stream = Some(Arc::clone(&pb_stream));
+            let query_id = shell.query_id;
+            frontend
+                .requests_in_progress()
+                .put(Arc::new(shell.clone_request_shell()));
+            (query_id, pb_stream, Arc::new(shell))
         };
-        tx1.send(valid_first).await.unwrap();
+
+        let assert_stream_closed_status = |res: std::result::Result<tonic::Response<_>, tonic::Status>, label: &str| {
+            let err = res.expect_err(&format!("{label}: must fail, not return gRPC OK"));
+            assert_eq!(
+                err.code(),
+                tonic::Code::Internal,
+                "{label}: expected Internal mapped from StreamClosed, got {err:?}"
+            );
+            assert!(
+                err.message().contains("stream closed"),
+                "{label}: expected 'stream closed' status message, got {err:?}"
+            );
+        };
+
+        struct SingleStreamFrontend(Arc<ProtobufResponseStream>);
+        #[async_trait::async_trait]
+        impl ProtobufFrontend for SingleStreamFrontend {
+            async fn do_protobuf_request(
+                &self,
+                _ctx: &RequestContext,
+                _request: EvaluateQueryRequest,
+                _min_t: std::time::SystemTime,
+                _max_t: std::time::SystemTime,
+            ) -> std::result::Result<Arc<dyn ResponseStream>, FrontendError> {
+                Ok(Arc::clone(&self.0) as Arc<dyn ResponseStream>)
+            }
+        }
+
+        let make_scalar_node = || -> Box<dyn mimir_streamingpromql::planning::Node> {
+            Box::new(mimir_streamingpromql::planning::core::NumberLiteral::default())
+        };
+
+        // Case 1 (F3): Drive a real ScalarValue + EvaluationCompleted sequence through the REAL
+        // RemoteExecutionGroupEvaluator (with eager_load=true) over real tonic QueryResultStream
+        // while keeping the client sender open (NO manual close_completed() in the test!).
+        let (qid1, pb_stream1, _) = register_stream(&frontend, &ctx);
+        let (tx1, rx1) = tokio::sync::mpsc::channel::<QueryResultStreamRequest>(4);
+        tx1.send(QueryResultStreamRequest {
+            query_id: qid1,
+            data: Some(Data::EvaluateQueryResponse(EvaluateQueryResponse {
+                message: Some(EvalRespMessage::ScalarValue(
+                    EvaluateQueryResponseScalarValue {
+                        node_index: 0,
+                        ..Default::default()
+                    },
+                )),
+            })),
+        })
+        .await
+        .unwrap();
+        tx1.send(QueryResultStreamRequest {
+            query_id: qid1,
+            data: Some(Data::EvaluateQueryResponse(EvaluateQueryResponse {
+                message: Some(EvalRespMessage::EvaluationCompleted(
+                    EvaluateQueryResponseEvaluationCompleted::default(),
+                )),
+            })),
+        })
+        .await
+        .unwrap();
         let mut grpc_req1 = tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(rx1));
         grpc_req1
             .metadata_mut()
             .insert("x-scope-orgid", "tenant-a".parse().unwrap());
-
         let mut client1 = client.clone();
         let rpc1 = tokio::spawn(async move { client1.query_result_stream(grpc_req1).await });
 
-        let delivered = tokio::time::timeout(Duration::from_secs(5), pb_stream1.next_async(&ctx))
+        let eval1 = RemoteExecutionGroupEvaluator::new(
+            Arc::new(SingleStreamFrontend(Arc::clone(&pb_stream1))),
+            mimir_frontend::v2::Config::default(),
+            true,
+            QueryParameters::default(),
+            Arc::new(MemoryConsumptionTracker::unlimited()),
+            Some(Arc::new(RemoteExecutionQueryContext::new(
+                ctx.clone(),
+                Default::default(),
+                Default::default(),
+                None,
+            )) as mimir_streamingpromql::planning::QueryContext),
+            rt_handle.clone(),
+        );
+        let mut scalar1 = eval1
+            .create_scalar_execution(make_scalar_node(), QueryTimeRange::new_instant(1000))
+            .unwrap();
+        let consumer1 = tokio::task::spawn_blocking(move || {
+            scalar1.start().unwrap();
+            let _ = scalar1.get_values().unwrap();
+            let _ = scalar1.finished_reading().unwrap();
+            scalar1.close();
+        });
+        tokio::time::timeout(Duration::from_secs(5), consumer1)
             .await
-            .expect("timed out waiting for first frame delivery")
-            .expect("first frame must deliver");
-        assert!(matches!(delivered.data, Some(Data::EvaluateQueryResponse(_))));
-        pb_stream1.close_completed();
-
+            .expect("timed out driving real remoteexec consumer")
+            .expect("consumer1 join");
         let rpc1_res = tokio::time::timeout(Duration::from_secs(5), rpc1)
             .await
             .expect("timed out waiting for QueryResultStream completion")
@@ -4572,89 +4738,257 @@ mod tests {
         drop(tx1);
         assert!(
             rpc1_res.is_ok(),
-            "post-delivery clean completion must return gRPC OK, got {:?}",
+            "real remoteexec EvaluationCompleted must return gRPC OK with sender open, got {:?}",
             rpc1_res.err()
         );
 
-        // Case 2: Consumer cancels (plain close()) BEFORE first frame is delivered -> real
-        // QueryResultStream RPC MUST return an error (must NOT acknowledge undelivered frame).
-        let (req2, stream_ctx2, _) = frontend.create_new_request(&ctx).unwrap();
-        let mut req2_shell = req2.clone_request_shell();
-        let pb_stream2 = Arc::new(ProtobufResponseStream::new(
-            ctx.clone(),
-            stream_ctx2,
-            req2_shell.query_id,
-            "tenant-a".to_string(),
-            Arc::clone(&frontend),
-        ));
-        req2_shell.protobuf_response_stream = Some(Arc::clone(&pb_stream2));
-        frontend
-            .requests_in_progress()
-            .put(Arc::new(req2_shell.clone_request_shell()));
-        pb_stream2.close();
+        // Case 1b (F14): Real remoteexec consumer abandons partial result (calls close() after
+        // consuming one non-terminal ScalarValue without reading EvaluationCompleted) while
+        // client sender stays open -> MUST fail with StreamClosed, NOT return OK.
+        let (qid1b, pb_stream1b, _) = register_stream(&frontend, &ctx);
+        let (tx1b, rx1b) = tokio::sync::mpsc::channel::<QueryResultStreamRequest>(4);
+        tx1b.send(QueryResultStreamRequest {
+            query_id: qid1b,
+            data: Some(Data::EvaluateQueryResponse(EvaluateQueryResponse {
+                message: Some(EvalRespMessage::ScalarValue(
+                    EvaluateQueryResponseScalarValue {
+                        node_index: 0,
+                        ..Default::default()
+                    },
+                )),
+            })),
+        })
+        .await
+        .unwrap();
+        let mut grpc_req1b = tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(rx1b));
+        grpc_req1b
+            .metadata_mut()
+            .insert("x-scope-orgid", "tenant-a".parse().unwrap());
+        let mut client1b = client.clone();
+        let rpc1b = tokio::spawn(async move { client1b.query_result_stream(grpc_req1b).await });
 
-        let mut grpc_req2 = tonic::Request::new(futures::stream::iter(vec![
-            QueryResultStreamRequest {
-                query_id: req2_shell.query_id,
-                data: Some(Data::EvaluateQueryResponse(EvaluateQueryResponse::default())),
-            },
-        ]));
+        let eval1b = RemoteExecutionGroupEvaluator::new(
+            Arc::new(SingleStreamFrontend(Arc::clone(&pb_stream1b))),
+            mimir_frontend::v2::Config::default(),
+            true,
+            QueryParameters::default(),
+            Arc::new(MemoryConsumptionTracker::unlimited()),
+            Some(Arc::new(RemoteExecutionQueryContext::new(
+                ctx.clone(),
+                Default::default(),
+                Default::default(),
+                None,
+            )) as mimir_streamingpromql::planning::QueryContext),
+            rt_handle.clone(),
+        );
+        let mut scalar1b = eval1b
+            .create_scalar_execution(make_scalar_node(), QueryTimeRange::new_instant(1000))
+            .unwrap();
+        let consumer1b = tokio::task::spawn_blocking(move || {
+            scalar1b.start().unwrap();
+            let _ = scalar1b.get_values().unwrap();
+            // Abandon without calling finished_reading() / reading EvaluationCompleted.
+            scalar1b.close();
+        });
+        tokio::time::timeout(Duration::from_secs(5), consumer1b)
+            .await
+            .expect("timed out driving abandoned consumer")
+            .expect("consumer1b join");
+        let rpc1b_res = tokio::time::timeout(Duration::from_secs(5), rpc1b)
+            .await
+            .expect("timed out waiting for abandoned QueryResultStream")
+            .expect("rpc1b join");
+        drop(tx1b);
+        assert_stream_closed_status(rpc1b_res, "abandoned partial remoteexec");
+
+        // Case 2 (F4): Ordinary post-delivery close() while sender stays open -> StreamClosed.
+        let (qid2, pb_stream2, _) = register_stream(&frontend, &ctx);
+        let (tx2, rx2) = tokio::sync::mpsc::channel::<QueryResultStreamRequest>(2);
+        tx2.send(QueryResultStreamRequest {
+            query_id: qid2,
+            data: Some(Data::EvaluateQueryResponse(EvaluateQueryResponse::default())),
+        })
+        .await
+        .unwrap();
+        let mut grpc_req2 = tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(rx2));
         grpc_req2
             .metadata_mut()
             .insert("x-scope-orgid", "tenant-a".parse().unwrap());
-        let rpc2_res = tokio::time::timeout(
-            Duration::from_secs(5),
-            client.query_result_stream(grpc_req2),
-        )
-        .await
-        .expect("timed out waiting for canceled QueryResultStream");
-        assert!(
-            rpc2_res.is_err(),
-            "undelivered first frame on closed stream must NOT return gRPC OK"
-        );
+        let mut client2 = client.clone();
+        let rpc2 = tokio::spawn(async move { client2.query_result_stream(grpc_req2).await });
+        let _ = tokio::time::timeout(Duration::from_secs(5), pb_stream2.next_async(&ctx))
+            .await
+            .expect("timed out delivering frame 2")
+            .unwrap();
+        pb_stream2.close();
+        // Calling close_completed() AFTER plain close() must NOT reclassify the immutable close reason.
+        pb_stream2.close_completed();
+        let rpc2_res = tokio::time::timeout(Duration::from_secs(5), rpc2)
+            .await
+            .expect("timed out waiting for post-delivery cancel")
+            .expect("rpc2 join");
+        drop(tx2);
+        assert_stream_closed_status(rpc2_res, "ordinary post-delivery close");
 
-        // Case 3: Simultaneous ready EOF + non-completed close at receiver -> EOF wins biased select.
-        let (req3, stream_ctx3, _) = frontend.create_new_request(&ctx).unwrap();
-        let mut req3_shell = req3.clone_request_shell();
-        let pb_stream3 = Arc::new(ProtobufResponseStream::new(
-            ctx.clone(),
-            stream_ctx3,
-            req3_shell.query_id,
-            "tenant-a".to_string(),
-            Arc::clone(&frontend),
-        ));
-        req3_shell.protobuf_response_stream = Some(Arc::clone(&pb_stream3));
-        let req3_arc = Arc::new(req3_shell);
-        let first3 = QueryResultStreamRequest {
-            query_id: req3_arc.query_id,
+        // Case 3 (F4): close_completed() BEFORE frame 1 is delivered (sender open) -> StreamClosed.
+        let (qid3, pb_stream3, _) = register_stream(&frontend, &ctx);
+        let (tx3, rx3) = tokio::sync::mpsc::channel::<QueryResultStreamRequest>(2);
+        tx3.send(QueryResultStreamRequest {
+            query_id: qid3,
+            data: Some(Data::EvaluateQueryResponse(EvaluateQueryResponse::default())),
+        })
+        .await
+        .unwrap();
+        let mut grpc_req3 = tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(rx3));
+        grpc_req3
+            .metadata_mut()
+            .insert("x-scope-orgid", "tenant-a".parse().unwrap());
+        let started3 = pb_stream3.response_started_notify();
+        let mut started3_wait = std::pin::pin!(started3.notified());
+        started3_wait.as_mut().enable();
+        let mut client3 = client.clone();
+        let rpc3 = tokio::spawn(async move { client3.query_result_stream(grpc_req3).await });
+        tokio::time::timeout(Duration::from_secs(5), started3_wait)
+            .await
+            .expect("timed out waiting for response_started on case 3");
+        let deadline3 = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !pb_stream3.has_buffered_message() {
+            assert!(
+                tokio::time::Instant::now() < deadline3,
+                "timed out waiting for frame 3 to buffer"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        pb_stream3.close_completed();
+        let rpc3_res = tokio::time::timeout(Duration::from_secs(5), rpc3)
+            .await
+            .expect("timed out waiting for undelivered close_completed")
+            .expect("rpc3 join");
+        drop(tx3);
+        assert_stream_closed_status(rpc3_res, "close_completed before delivery");
+
+        // Case 4 (F4): Frame 1 delivered, frame 2 buffered in slot, close_completed() called while
+        // sender stays open -> StreamClosed (pending unread frame).
+        let (qid4, pb_stream4, _) = register_stream(&frontend, &ctx);
+        let (tx4, rx4) = tokio::sync::mpsc::channel::<QueryResultStreamRequest>(2);
+        tx4.send(QueryResultStreamRequest {
+            query_id: qid4,
+            data: Some(Data::EvaluateQueryResponse(EvaluateQueryResponse::default())),
+        })
+        .await
+        .unwrap();
+        tx4.send(QueryResultStreamRequest {
+            query_id: qid4,
+            data: Some(Data::EvaluateQueryResponse(EvaluateQueryResponse::default())),
+        })
+        .await
+        .unwrap();
+        let mut grpc_req4 = tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(rx4));
+        grpc_req4
+            .metadata_mut()
+            .insert("x-scope-orgid", "tenant-a".parse().unwrap());
+        let mut client4 = client.clone();
+        let rpc4 = tokio::spawn(async move { client4.query_result_stream(grpc_req4).await });
+        let _ = tokio::time::timeout(Duration::from_secs(5), pb_stream4.next_async(&ctx))
+            .await
+            .expect("timed out delivering frame 4.1")
+            .unwrap();
+        // Wait until frame 2 is actually written into the 1-slot buffer.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !pb_stream4.has_buffered_message() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for frame 4.2 to buffer"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        pb_stream4.close_completed();
+        let rpc4_res = tokio::time::timeout(Duration::from_secs(5), rpc4)
+            .await
+            .expect("timed out waiting for pending-frame close_completed")
+            .expect("rpc4 join");
+        drop(tx4);
+        assert_stream_closed_status(rpc4_res, "close_completed with pending next frame");
+
+        // Case 5 (F13): Frame 1 buffered in slot BEFORE delivery, consumer closes AND peer sends
+        // EOF simultaneously -> MUST return StreamClosed (must NOT acknowledge unread frame).
+        let (qid5, pb_stream5, req5_arc) = register_stream(&frontend, &ctx);
+        let first5 = QueryResultStreamRequest {
+            query_id: qid5,
             data: Some(Data::EvaluateQueryResponse(EvaluateQueryResponse::default())),
         };
-        let (tx3, rx3) = tokio::sync::mpsc::channel(1);
-        let recv3 = {
+        let (tx5, rx5) = tokio::sync::mpsc::channel(1);
+        let started5 = pb_stream5.response_started_notify();
+        let mut started5_wait = std::pin::pin!(started5.notified());
+        started5_wait.as_mut().enable();
+        let recv5 = {
             let frontend = Arc::clone(&frontend);
-            let req3_arc = Arc::clone(&req3_arc);
+            let req5_arc = Arc::clone(&req5_arc);
             tokio::spawn(async move {
                 frontend
                     .receive_result_for_protobuf_request_async(
-                        &req3_arc,
-                        first3,
-                        tokio_stream::wrappers::ReceiverStream::new(rx3),
+                        &req5_arc,
+                        first5,
+                        tokio_stream::wrappers::ReceiverStream::new(rx5),
                     )
                     .await
             })
         };
-        let _ = tokio::time::timeout(Duration::from_secs(5), pb_stream3.next_async(&ctx))
+        tokio::time::timeout(Duration::from_secs(5), started5_wait)
             .await
-            .expect("timed out waiting for frame 3")
-            .unwrap();
-        // Close sender (EOF ready) and non-completed stream close simultaneously.
-        drop(tx3);
-        pb_stream3.close();
-        let res3 = tokio::time::timeout(Duration::from_secs(5), recv3)
+            .expect("timed out waiting for response_started on case 5");
+        let deadline5 = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !pb_stream5.has_buffered_message() {
+            assert!(
+                tokio::time::Instant::now() < deadline5,
+                "timed out waiting for frame 5 to buffer"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Close reader without ever taking frame 1, and half-close sender simultaneously.
+        pb_stream5.close();
+        drop(tx5);
+        let res5 = tokio::time::timeout(Duration::from_secs(5), recv5)
             .await
-            .expect("timed out waiting for EOF receiver")
+            .expect("timed out waiting for case 5 receiver")
             .unwrap();
-        assert!(res3.is_ok(), "ready EOF must win biased select, got {res3:?}");
+        assert_eq!(
+            res5,
+            Err(FrontendError::StreamClosed),
+            "ready EOF with closed undelivered slot must return StreamClosed"
+        );
+
+        // Case 6: Frame 1 delivered + peer EOF simultaneously with close -> Ok(()).
+        let (qid6, pb_stream6, req6_arc) = register_stream(&frontend, &ctx);
+        let first6 = QueryResultStreamRequest {
+            query_id: qid6,
+            data: Some(Data::EvaluateQueryResponse(EvaluateQueryResponse::default())),
+        };
+        let (tx6, rx6) = tokio::sync::mpsc::channel(1);
+        let recv6 = {
+            let frontend = Arc::clone(&frontend);
+            let req6_arc = Arc::clone(&req6_arc);
+            tokio::spawn(async move {
+                frontend
+                    .receive_result_for_protobuf_request_async(
+                        &req6_arc,
+                        first6,
+                        tokio_stream::wrappers::ReceiverStream::new(rx6),
+                    )
+                    .await
+            })
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), pb_stream6.next_async(&ctx))
+            .await
+            .expect("timed out delivering frame 6")
+            .unwrap();
+        drop(tx6);
+        pb_stream6.close();
+        let res6 = tokio::time::timeout(Duration::from_secs(5), recv6)
+            .await
+            .expect("timed out waiting for case 6 receiver")
+            .unwrap();
+        assert!(res6.is_ok(), "delivered frame + ready EOF must return Ok, got {res6:?}");
 
         let _ = shutdown_tx.send(());
         let _ = server_task.await;
@@ -4754,6 +5088,62 @@ mod tests {
         )
         .expect("build prometheus query_frontend_engine");
         assert!(engine.engine.is_none());
+        let classic = engine
+            .classic_engine
+            .expect("query_frontend_engine must retain the constructed classic PromQL engine");
+
+        struct EmptyPromqlQueryable;
+        impl mimir_promql::engine::storage::Queryable for EmptyPromqlQueryable {
+            fn querier(
+                &self,
+                _: i64,
+                _: i64,
+            ) -> std::result::Result<Box<dyn mimir_promql::engine::storage::Querier>, String> {
+                Err("unused".to_string())
+            }
+        }
+        let empty_q: Arc<dyn mimir_promql::engine::storage::Queryable> =
+            Arc::new(EmptyPromqlQueryable);
+
+        // Parse both expressions through the ACTUAL classic engine produced by query_frontend_engine.
+        let exp_expr = "limitk(2, wt_gauge)";
+        let fill_expr = "wt_gauge + on(job) group_left() fill(0) wt_gauge_right";
+        assert!(
+            classic
+                .new_instant_query(Arc::clone(&empty_q), None, exp_expr, 1_000_000)
+                .is_ok(),
+            "classic frontend engine must parse experimental function limitk"
+        );
+        assert!(
+            classic
+                .new_instant_query(Arc::clone(&empty_q), None, fill_expr, 1_000_000)
+                .is_ok(),
+            "classic frontend engine must parse binop fill modifier"
+        );
+
+        // Negative controls: disabling either EngineOpts flag rejects its respective expression.
+        let no_exp = mimir_promql::engine::Engine::new(mimir_promql::engine::EngineOpts {
+            enable_experimental_functions: false,
+            enable_binop_fill_modifiers: true,
+            ..mimir_promql::engine::EngineOpts::default()
+        });
+        assert!(
+            no_exp
+                .new_instant_query(Arc::clone(&empty_q), None, exp_expr, 1_000_000)
+                .is_err(),
+            "disabling enable_experimental_functions must reject limitk"
+        );
+        let no_fill = mimir_promql::engine::Engine::new(mimir_promql::engine::EngineOpts {
+            enable_experimental_functions: true,
+            enable_binop_fill_modifiers: false,
+            ..mimir_promql::engine::EngineOpts::default()
+        });
+        assert!(
+            no_fill
+                .new_instant_query(Arc::clone(&empty_q), None, fill_expr, 1_000_000)
+                .is_err(),
+            "disabling enable_binop_fill_modifiers must reject fill(0)"
+        );
 
         let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         struct CaptureQueryRt(Arc<std::sync::Mutex<Vec<String>>>);

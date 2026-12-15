@@ -626,7 +626,7 @@ pub(crate) async fn serve_query_http_with_context(
     for header in &request.headers {
         if let Ok(name) = axum::http::HeaderName::from_bytes(header.key.as_bytes()) {
             for value in &header.values {
-                if let Ok(value) = HeaderValue::from_str(value) {
+                if let Ok(value) = HeaderValue::from_bytes(value.as_bytes()) {
                     headers.append(name.clone(), value);
                 }
             }

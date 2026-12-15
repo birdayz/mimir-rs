@@ -1066,6 +1066,7 @@ pub(crate) async fn handle_query_exemplars(module: &Arc<QuerierModule>, tenant: 
         return ApiError::new(ErrorType::Execution, "exemplar querying requires a distributor").response();
     };
     let querier = DistributorExemplarQueryable {
+        module: Arc::clone(module),
         distributor: Arc::clone(distributor),
         propagation: request.propagation.clone(),
     };
@@ -1157,6 +1158,7 @@ impl<Q: mimir_querier::tenantfederation::ExemplarQuerier> mimir_querier::labelac
 
 /// Port of pkg/querier/distributor_queryable.go distributorExemplarQueryable.
 struct DistributorExemplarQueryable {
+    module: Arc<QuerierModule>,
     distributor: Arc<mimir_distributor::distributor::Distributor>,
     propagation: mimir_common::propagation::Context,
 }
@@ -1165,6 +1167,7 @@ impl TenantExemplarQueryable for DistributorExemplarQueryable {
     type Querier = DistributorExemplarQuerier;
     fn exemplar_querier(&self, tenant: &str) -> Result<Self::Querier, String> {
         Ok(DistributorExemplarQuerier {
+            module: Arc::clone(&self.module),
             distributor: Arc::clone(&self.distributor),
             tenant: tenant.to_string(),
             propagation: self.propagation.clone(),
@@ -1173,6 +1176,7 @@ impl TenantExemplarQueryable for DistributorExemplarQueryable {
 }
 
 struct DistributorExemplarQuerier {
+    module: Arc<QuerierModule>,
     distributor: Arc<mimir_distributor::distributor::Distributor>,
     tenant: String,
     propagation: mimir_common::propagation::Context,
@@ -1187,11 +1191,15 @@ impl mimir_querier::tenantfederation::ExemplarQuerier for DistributorExemplarQue
             .collect();
         let matcher_refs: Vec<&[PromLabelMatcher]> = prom_matchers.iter().map(Vec::as_slice).collect();
         let query_ctx = query_context_with_propagation(tenant, &self.propagation);
-        let query = crate::targets_querier::instrumented_distributor_query(&self.distributor);
+        let query = crate::targets_querier::instrumented_distributor_query_for_module(
+            &self.module,
+            &self.distributor,
+        );
         let started = std::time::Instant::now();
         let res = block_on(query.query_exemplars(&query_ctx, start_ms, end_ms, &matcher_refs));
         let elapsed = started.elapsed();
-        crate::targets_querier::observe_distributor_query_duration(
+        crate::targets_querier::observe_distributor_query_duration_for_module(
+            &self.module,
             &self.distributor,
             "Distributor.QueryExemplars",
             res.is_ok(),

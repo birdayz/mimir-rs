@@ -1394,75 +1394,7 @@ impl BufferedSample {
         }
     }
 
-    /// Deterministic conflict resolution for duplicate timestamps across overlapping
-    /// blocks/compartments, returning true if `self` strictly beats `other`.
-    fn beats(&self, other: &Self) -> bool {
-        fn float_beats(candidate: f64, existing: f64) -> bool {
-            let cand_nan = candidate.is_nan();
-            let exist_nan = existing.is_nan();
-            match (cand_nan, exist_nan) {
-                (false, true) => true,
-                (true, false) => false,
-                (true, true) => {
-                    let cand_stale = mimir_tsdb::chunkenc::is_stale_nan(candidate);
-                    let exist_stale = mimir_tsdb::chunkenc::is_stale_nan(existing);
-                    match (cand_stale, exist_stale) {
-                        (false, true) => true,
-                        (true, false) => false,
-                        _ => false,
-                    }
-                }
-                (false, false) => candidate > existing,
-            }
-        }
 
-        match (self, other) {
-            (Self::Float { value: cand, .. }, Self::Float { value: exist, .. }) => {
-                float_beats(*cand, *exist)
-            }
-            (
-                Self::Histogram {
-                    histogram: cand, ..
-                },
-                Self::Histogram {
-                    histogram: exist, ..
-                },
-            ) => {
-                if cand.sum.is_nan() || exist.sum.is_nan() {
-                    return float_beats(cand.sum, exist.sum);
-                }
-                if cand.count == exist.count {
-                    float_beats(cand.sum, exist.sum)
-                } else {
-                    cand.count > exist.count
-                }
-            }
-            (
-                Self::FloatHistogram {
-                    histogram: cand, ..
-                },
-                Self::FloatHistogram {
-                    histogram: exist, ..
-                },
-            ) => {
-                if cand.sum.is_nan() || exist.sum.is_nan() {
-                    return float_beats(cand.sum, exist.sum);
-                }
-                if cand.count.is_nan() || exist.count.is_nan() {
-                    return float_beats(cand.count, exist.count);
-                }
-                if cand.count == exist.count {
-                    float_beats(cand.sum, exist.sum)
-                } else {
-                    cand.count > exist.count
-                }
-            }
-            (Self::FloatHistogram { .. }, _) => true,
-            (_, Self::FloatHistogram { .. }) => false,
-            (Self::Histogram { .. }, _) => true,
-            (_, Self::Histogram { .. }) => false,
-        }
-    }
 }
 
 fn prom_histogram_to_float(
@@ -1707,81 +1639,135 @@ impl Series for ChainedSeries {
     }
 }
 
+/// Exact port of Go Prometheus `storage.ChainedSeriesMerge` (`chainSampleIterator` +
+/// `samplesIteratorHeap` in `prometheus/storage/merge.go:571-721`): compares timestamps
+/// only, keeps a single reusable cursor min-heap (zero per-sample allocations), and clears
+/// counter-reset hints whenever the active iterator changed since the previous sample.
 fn merge_chained_samples(sources: &[Vec<BufferedSample>]) -> Vec<BufferedSample> {
     if sources.len() <= 1 {
         return sources.first().cloned().unwrap_or_default();
     }
-    let mut positions = vec![0_usize; sources.len()];
-    let mut out: Vec<BufferedSample> = Vec::new();
-    let mut prev_source_idx: Option<usize> = None;
-    let mut prev_had_tied_other = false;
+
+    #[derive(Clone, Copy)]
+    struct Cursor {
+        src: usize,
+        /// Next unread index in `sources[src]`; `0` means not yet advanced, `k > 0` means
+        /// currently positioned at `sources[src][k - 1]`.
+        next_pos: usize,
+    }
+
+    impl Cursor {
+        fn advance(&mut self, sources: &[Vec<BufferedSample>]) -> bool {
+            if self.next_pos < sources[self.src].len() {
+                self.next_pos += 1;
+                true
+            } else {
+                false
+            }
+        }
+
+        fn current<'a>(&self, sources: &'a [Vec<BufferedSample>]) -> &'a BufferedSample {
+            &sources[self.src][self.next_pos - 1]
+        }
+
+        fn t(&self, sources: &[Vec<BufferedSample>]) -> i64 {
+            self.current(sources).t()
+        }
+    }
+
+    // Exact Go `container/heap` Push/Pop with `Less(i, j) = h[i].AtT() < h[j].AtT()`.
+    fn heap_push(h: &mut Vec<Cursor>, item: Cursor, sources: &[Vec<BufferedSample>]) {
+        h.push(item);
+        let mut j = h.len() - 1;
+        while j > 0 {
+            let i = (j - 1) / 2;
+            if h[j].t(sources) >= h[i].t(sources) {
+                break;
+            }
+            h.swap(i, j);
+            j = i;
+        }
+    }
+
+    fn heap_pop(h: &mut Vec<Cursor>, sources: &[Vec<BufferedSample>]) -> Cursor {
+        let last = h.len() - 1;
+        h.swap(0, last);
+        let popped = h.pop().expect("non-empty heap");
+        let n = h.len();
+        let mut i = 0;
+        loop {
+            let j1 = 2 * i + 1;
+            if j1 >= n {
+                break;
+            }
+            let mut j = j1;
+            let j2 = j1 + 1;
+            if j2 < n && h[j2].t(sources) < h[j1].t(sources) {
+                j = j2;
+            }
+            if h[j].t(sources) >= h[i].t(sources) {
+                break;
+            }
+            h.swap(i, j);
+            i = j;
+        }
+        popped
+    }
+
+    let total_cap: usize = sources.iter().map(Vec::len).sum();
+    let mut out: Vec<BufferedSample> = Vec::with_capacity(total_cap);
+    let mut heap: Vec<Cursor> = Vec::with_capacity(sources.len());
+    let mut curr = Cursor {
+        src: 0,
+        next_pos: 0,
+    };
+    for src in 1..sources.len() {
+        let mut c = Cursor { src, next_pos: 0 };
+        if c.advance(sources) {
+            heap_push(&mut heap, c, sources);
+        }
+    }
+
+    let mut last_t = i64::MIN;
+    let mut first_step = true;
     loop {
-        let mut min_t: Option<i64> = None;
-        for (src_idx, samples) in sources.iter().enumerate() {
-            let Some(sample) = samples.get(positions[src_idx]) else {
-                continue;
-            };
-            min_t = Some(match min_t {
-                None => sample.t(),
-                Some(cur) => cur.min(sample.t()),
-            });
-        }
-        let Some(t) = min_t else {
-            break;
+        let mut iterator_changed = first_step;
+        first_step = false;
+        let curr_t = loop {
+            if !curr.advance(sources) {
+                if heap.is_empty() {
+                    return out;
+                }
+            } else {
+                let t = curr.t(sources);
+                if t == last_t {
+                    continue;
+                }
+                if heap.is_empty() {
+                    break t;
+                }
+                let next_t = heap[0].t(sources);
+                if t < next_t {
+                    break t;
+                }
+                heap_push(&mut heap, curr, sources);
+            }
+            curr = heap_pop(&mut heap, sources);
+            iterator_changed = true;
+            let t = curr.t(sources);
+            if t != last_t {
+                break t;
+            }
         };
 
-        let mut candidates: Vec<(usize, &BufferedSample)> = Vec::new();
-        for (src_idx, samples) in sources.iter().enumerate() {
-            let Some(sample) = samples.get(positions[src_idx]) else {
-                continue;
-            };
-            if sample.t() == t {
-                positions[src_idx] += 1;
-                candidates.push((src_idx, sample));
-            }
-        }
-
-        // Find the deterministic maximum value across all candidates at timestamp `t`.
-        let mut best_sample = candidates[0].1;
-        for &(_, cand) in &candidates[1..] {
-            if cand.beats(best_sample) {
-                best_sample = cand;
-            }
-        }
-        // Collect all candidates tied for the maximum value (neither beats the other).
-        let tied: Vec<(usize, &BufferedSample)> = candidates
-            .iter()
-            .copied()
-            .filter(|&(_, cand)| !cand.beats(best_sample) && !best_sample.beats(cand))
-            .collect();
-
-        // Match Go Prometheus storage.ChainedSeriesMerge (storage/merge.go:572-580,659-689,707-709):
-        // on an equal-value tie across sources, the heap switches away from the current iterator,
-        // leaving the duplicate on the heap to be skipped on the next step (marking the following
-        // sample non-consecutive as well). On a strict value win, retain the winning iterator.
-        let (win_src, win_sample, tied_other) = if tied.len() > 1 {
-            let avoid = prev_source_idx.unwrap_or(0);
-            let picked = tied
-                .iter()
-                .copied()
-                .find(|&(src_idx, _)| src_idx != avoid)
-                .unwrap_or(tied[0]);
-            (picked.0, picked.1, true)
-        } else {
-            (tied[0].0, tied[0].1, false)
-        };
-
-        let consecutive =
-            !out.is_empty() && !prev_had_tied_other && prev_source_idx == Some(win_src);
-        let mut chosen = win_sample.clone();
+        let consecutive = !iterator_changed;
+        let mut chosen = curr.current(sources).clone();
         if !consecutive {
             chosen.reset_counter_reset_hint_on_switch();
         }
-        prev_source_idx = Some(win_src);
-        prev_had_tied_other = tied_other;
+        last_t = curr_t;
         out.push(chosen);
     }
-    out
 }
 
 pub struct MergedSeriesSet {
@@ -4584,8 +4570,10 @@ mod fan_out_tests {
             ]
         );
 
-        // 3. Strict winners in BOTH directions at shared timestamp:
-        // Left strictly wins consecutive timestamps -> retains CounterReset.
+        // 3. Conflicting values at shared timestamp follow Go storage.ChainedSeriesMerge
+        // (prometheus/storage/merge.go:621-689,707-709): timestamps only, NOT sample values.
+        // A starts current with B on the heap at t=10. Advancing A to t=10 pushes A and pops B,
+        // yielding B's count=6 with Unknown even though A had count=10/CounterReset.
         let left_a = vec![mk(0, 5, not_reset), mk(10, 10, reset)];
         let left_b = vec![mk(10, 6, not_reset)];
         let got_left: Vec<(i64, u64, i32)> = merge_chained_samples(&[left_a, left_b])
@@ -4597,12 +4585,17 @@ mod fan_out_tests {
                 _ => panic!("expected histogram"),
             })
             .collect();
-        assert_eq!(got_left, vec![(0, 5, unknown), (10, 10, reset as i32)]);
+        assert_eq!(got_left, vec![(0, 5, unknown), (10, 6, unknown)]);
 
-        // Right strictly wins at first shared timestamp after left -> switches to right (Unknown),
-        // then retains NotCounterReset on right's next consecutive sample.
+        // B wins t=10 via the timestamp heap; advancing B to t=20 first pops and skips A's
+        // duplicate at t=10 before returning to B, setting iteratorChanged so t=20 is Unknown;
+        // B's subsequent sample at t=30 is consecutive and retains NotCounterReset.
         let right_a = vec![mk(0, 5, not_reset), mk(10, 6, not_reset)];
-        let right_b = vec![mk(10, 12, not_reset), mk(20, 15, not_reset)];
+        let right_b = vec![
+            mk(10, 12, not_reset),
+            mk(20, 15, not_reset),
+            mk(30, 18, not_reset),
+        ];
         let got_right: Vec<(i64, u64, i32)> = merge_chained_samples(&[right_a, right_b])
             .iter()
             .map(|s| match s {
@@ -4614,7 +4607,12 @@ mod fan_out_tests {
             .collect();
         assert_eq!(
             got_right,
-            vec![(0, 5, unknown), (10, 12, unknown), (20, 15, not_reset as i32)]
+            vec![
+                (0, 5, unknown),
+                (10, 12, unknown),
+                (20, 15, unknown),
+                (30, 18, not_reset as i32),
+            ]
         );
     }
 }

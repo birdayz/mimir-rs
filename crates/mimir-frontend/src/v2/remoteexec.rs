@@ -532,7 +532,7 @@ impl GroupInner {
                 Err(err) => break Err(err),
             }
         };
-        self.on_all_streams_finished();
+        self.on_all_streams_finished(result.is_ok());
         result
     }
 
@@ -610,14 +610,18 @@ impl GroupInner {
             all_finished(&state)
         };
         if all {
-            self.on_all_streams_finished();
+            self.on_all_streams_finished(false);
         }
     }
 
-    fn on_all_streams_finished(&self) {
+    fn on_all_streams_finished(&self, completed: bool) {
         let stream = self.state.lock().stream.take();
         if let Some(stream) = stream {
-            stream.close_completed();
+            if completed {
+                stream.close_completed();
+            } else {
+                stream.close();
+            }
         }
     }
 }

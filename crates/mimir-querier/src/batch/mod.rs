@@ -1207,6 +1207,7 @@ mod next_float_batch_tests {
         let reset = CounterResetHint::CounterReset;
         let not_reset = CounterResetHint::NotCounterReset;
         let unknown = CounterResetHint::UnknownCounterReset;
+        let gauge = CounterResetHint::GaugeType;
 
         // Left iterator A wins consecutive timestamps despite losing duplicate in B:
         // A's explicit CounterReset must NOT be erased.
@@ -1227,9 +1228,15 @@ mod next_float_batch_tests {
         assert_eq!(got_left, vec![(0, 5, unknown), (10, 10, reset)]);
 
         // Right iterator B wins consecutive timestamps despite losing duplicates in A:
-        // B's explicit CounterReset must NOT be erased, and switching to A at t=20 resets to Unknown.
-        let a_right = vec![mk(0, 2, unknown), mk(10, 4, not_reset), mk(20, 6, not_reset)];
-        let b_right = vec![mk(0, 7, unknown), mk(10, 11, reset)];
+        // B's explicit CounterReset must NOT be erased, switching to A at t=20 resets counter to
+        // Unknown, and switching onto a GaugeType histogram at t=30 preserves GaugeType.
+        let a_right = vec![
+            mk(0, 2, unknown),
+            mk(10, 4, not_reset),
+            mk(20, 6, not_reset),
+            mk(30, 3, gauge),
+        ];
+        let b_right = vec![mk(0, 7, unknown), mk(10, 11, reset), mk(30, 9, gauge)];
         let merged_right = merge_sample_vectors(&[a_right, b_right]);
         let got_right: Vec<(i64, u64, CounterResetHint)> = merged_right
             .iter()
@@ -1244,8 +1251,39 @@ mod next_float_batch_tests {
             .collect();
         assert_eq!(
             got_right,
-            vec![(0, 7, unknown), (10, 11, reset), (20, 6, unknown)]
+            vec![
+                (0, 7, unknown),
+                (10, 11, reset),
+                (20, 6, unknown),
+                (30, 9, gauge),
+            ]
         );
+
+        // Same GaugeType switch exemption for float histograms.
+        let mk_f = |timestamp: i64, count: f64, hint: CounterResetHint| Sample::FloatHistogram {
+            timestamp,
+            start_timestamp: 0,
+            histogram: Box::new(mimir_tsdb::chunkenc::FloatHistogram {
+                counter_reset_hint: hint,
+                count,
+                sum: count,
+                ..Default::default()
+            }),
+        };
+        let fa = vec![mk_f(0, 5.0, unknown), mk_f(10, 2.0, gauge)];
+        let fb = vec![mk_f(10, 9.0, gauge)];
+        let got_f: Vec<(i64, u64, CounterResetHint)> = merge_sample_vectors(&[fa, fb])
+            .iter()
+            .map(|s| match s {
+                Sample::FloatHistogram {
+                    timestamp,
+                    histogram,
+                    ..
+                } => (*timestamp, histogram.count as u64, histogram.counter_reset_hint),
+                _ => panic!("expected float histogram"),
+            })
+            .collect();
+        assert_eq!(got_f, vec![(0, 5, unknown), (10, 9, gauge)]);
     }
 
     #[test]

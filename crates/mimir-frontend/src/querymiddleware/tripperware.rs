@@ -1880,6 +1880,13 @@ mod prom2_compat_tests {
 
             let headers = captured.0.lock().unwrap();
             assert_eq!(headers.len(), 1);
+            assert_eq!(
+                headers[0]
+                    .get(super::super::codec::READ_CONSISTENCY_HEADER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("eventual"),
+                "HttpMetricsHandler must preserve X-Read-Consistency"
+            );
             let got = headers[0]
                 .get(hdr_name)
                 .and_then(|v| std::str::from_utf8(v.as_bytes()).ok());
@@ -1933,6 +1940,13 @@ mod prom2_compat_tests {
 
             let headers = captured.0.lock().unwrap();
             assert_eq!(headers.len(), 1);
+            assert_eq!(
+                headers[0]
+                    .get(super::super::codec::READ_CONSISTENCY_HEADER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("eventual"),
+                "LabelsQueryOptimizer must preserve X-Read-Consistency"
+            );
             let got = headers[0]
                 .get(hdr_name)
                 .and_then(|v| std::str::from_utf8(v.as_bytes()).ok());
@@ -1950,9 +1964,10 @@ mod prom2_compat_tests {
             .enable_all()
             .build()
             .unwrap();
-        let seen_mqe_headers: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        type CapturedMqeHeaders = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+        let seen_mqe_headers: CapturedMqeHeaders = Arc::new(Mutex::new(Vec::new()));
         struct CaptureProtobufFrontend {
-            seen: Arc<Mutex<Vec<Option<String>>>>,
+            seen: CapturedMqeHeaders,
         }
         #[async_trait::async_trait]
         impl crate::v2::remoteexec::ProtobufFrontend for CaptureProtobufFrontend {
@@ -1965,11 +1980,15 @@ mod prom2_compat_tests {
             ) -> Result<Arc<dyn crate::v2::remoteexec::ResponseStream>, crate::v2::frontend::FrontendError>
             {
                 let headers = ctx.headers_to_propagate();
+                let level = headers
+                    .get(super::super::codec::READ_CONSISTENCY_HEADER)
+                    .and_then(|v| v.first())
+                    .cloned();
                 let val = headers
                     .get(super::super::codec::READ_CONSISTENCY_MAX_DELAY_HEADER)
                     .and_then(|v| v.first())
                     .cloned();
-                self.seen.lock().unwrap().push(val);
+                self.seen.lock().unwrap().push((level, val));
                 Err(crate::v2::frontend::FrontendError::Api(
                     crate::v2::frontend::ApiError::new(
                         crate::v2::frontend::ApiErrorKind::Internal,
@@ -2031,9 +2050,14 @@ mod prom2_compat_tests {
             let _ = mqe_handler.do_req(&ctx, &decoded);
             let seen = seen_mqe_headers.lock().unwrap();
             assert!(!seen.is_empty(), "MQE remote execution path must run");
-            let last = seen.last().cloned().flatten();
+            let (level, delay) = seen.last().cloned().unwrap();
             assert_eq!(
-                last.as_deref(),
+                level.as_deref(),
+                Some("eventual"),
+                "MQE remote execution must preserve X-Read-Consistency"
+            );
+            assert_eq!(
+                delay.as_deref(),
                 expected,
                 "MQE remote execution mismatch for {:?}",
                 String::from_utf8_lossy(raw_bytes)

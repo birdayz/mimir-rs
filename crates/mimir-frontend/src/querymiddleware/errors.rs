@@ -352,10 +352,25 @@ mod tests {
             parse_positive_go_duration("1.5s"),
             Some(Duration::from_millis(1500))
         );
-        // Zero, negative, malformed, and i64-overflow inputs are rejected/ignored.
+        // Exact signed boundaries for parse_go_duration_nanos (Go time.Duration = int64 ns).
+        assert_eq!(parse_go_duration_nanos("9223372036854775807ns").unwrap(), i64::MAX);
+        assert_eq!(parse_go_duration_nanos("-9223372036854775808ns").unwrap(), i64::MIN);
+        assert_eq!(parse_go_duration_nanos("-5s").unwrap(), -5_000_000_000);
+        assert!(parse_go_duration_nanos("9223372036854775808ns").is_err());
+        assert!(parse_go_duration_nanos("-9223372036854775809ns").is_err());
+        // Component-sum overflow (each component individually fits, sum exceeds i64::MAX).
+        assert!(parse_go_duration_nanos("9223372036854775800ns8ns").is_err());
+        assert!(parse_go_duration_nanos("-9223372036854775800ns9ns").is_err());
+        // Positive filter rejects zero, negative, and overflow while accepting i64::MAX.
+        assert_eq!(
+            parse_positive_go_duration("9223372036854775807ns"),
+            Some(Duration::from_nanos(i64::MAX as u64))
+        );
+        assert_eq!(parse_positive_go_duration("9223372036854775808ns"), None);
         assert_eq!(parse_positive_go_duration("0s"), None);
         assert_eq!(parse_positive_go_duration("0"), None);
         assert_eq!(parse_positive_go_duration("-5s"), None);
+        assert_eq!(parse_positive_go_duration("-9223372036854775808ns"), None);
         assert_eq!(parse_positive_go_duration("3000000h"), None);
         assert!(parse_go_duration("3000000h").is_err());
         assert!(parse_go_duration("99999999999999999999999999999ns").is_err());
