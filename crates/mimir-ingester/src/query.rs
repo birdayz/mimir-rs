@@ -21,8 +21,9 @@ use mimir_proto::cortexpb;
 use mimir_proto::ingesterpb;
 use mimir_proto::prost::Message;
 use mimir_proto::query_stream_enc::{
-    encode_metrics_for_label_matchers_response, estimate_query_stream_timeseries_batch_len,
-    raw_chunk_wire_upper_bound_len, series_chunks_payload_len, QueryStreamBatchBuilder, RawChunk,
+    encode_metrics_for_label_matchers_response, estimate_metrics_for_label_matchers_response_len,
+    estimate_query_stream_timeseries_batch_len, series_chunks_payload_len,
+    series_chunks_payload_len_iter, varint_len, QueryStreamBatchBuilder, RawChunk,
 };
 use mimir_storage::ingest::partition_offset_watcher::OffsetWatcherError;
 use mimir_storage::ingest::reader::ReaderError;
@@ -67,13 +68,30 @@ pub type QueryStreamBox = std::pin::Pin<
 >;
 pub type RawQueryStreamBox =
     std::pin::Pin<Box<dyn futures::Stream<Item = Result<Bytes, Status>> + Send + 'static>>;
+/// Label-batch reservation for the lazy streaming path, which learns each
+/// series' labels only as it is visited. 384 B/series covers typical ~10-label
+/// series; paths that hold the labels up front size batches with
+/// `estimate_query_stream_timeseries_batch_len` instead.
+const LAZY_LABEL_BATCH_RESERVE_BYTES: usize = QUERY_STREAM_BATCH_SIZE * 384;
+
 #[derive(Default)]
 struct RawChunkBatch {
     payload_bytes: usize,
     series: usize,
+    /// Exact wire bytes of the chunk entries not yet pushed, when the caller
+    /// knows them. Caps the batch-start reservation so a small stream never
+    /// reserves `first_entry * limit`.
+    remaining_wire_bytes: Option<usize>,
 }
 
 impl RawChunkBatch {
+    fn with_remaining_wire_bytes(remaining_wire_bytes: usize) -> Self {
+        Self {
+            remaining_wire_bytes: Some(remaining_wire_bytes),
+            ..Self::default()
+        }
+    }
+
     fn push_with<W>(
         &mut self,
         builder: &mut QueryStreamBatchBuilder,
@@ -87,30 +105,41 @@ impl RawChunkBatch {
         let full = (self.payload_bytes > 0
             && self.payload_bytes + size > QUERY_STREAM_BATCH_MESSAGE_SIZE)
             || self.series >= limit;
-        let entry_len = 1 + mimir_proto::query_stream_enc::varint_len(size as u64) + size;
+        let entry_len = 1 + varint_len(size as u64) + size;
         let previous = if full {
-            *self = Self::default();
-            let previous = builder.finish();
-            Some(previous)
+            self.payload_bytes = 0;
+            self.series = 0;
+            Some(builder.finish())
         } else {
             None
         };
         if self.series == 0 {
-            // Starting a batch: reserve the whole batch's worth of capacity
-            // up front so the per-entry reserves below never grow the buffer.
-            // The batch budget is capped at the 1 MiB message limit; the
-            // per-entry reserve still guarantees correctness for larger entries.
-            // +16 covers the series_index field and varint-width differences
-            // between the first entry (used for this estimate) and later ones.
-            let batch_budget = entry_len
+            // Starting a batch: reserve the batch's capacity once, estimated
+            // as `limit` entries like this one (+16 for series_index and
+            // varint-width differences) and capped by the 1 MiB message budget
+            // plus per-entry tag/length headers. When the caller knows the
+            // exact bytes still to come, never reserve more than that. Later
+            // entries larger than the estimate still grow via the per-entry
+            // reserve, so this is a sizing heuristic, not a correctness bound.
+            let mut batch_budget = entry_len
                 .saturating_add(16)
                 .saturating_mul(limit)
-                .min(QUERY_STREAM_BATCH_MESSAGE_SIZE.saturating_add(entry_len));
-            builder.reserve(batch_budget);
+                .min(
+                    QUERY_STREAM_BATCH_MESSAGE_SIZE
+                        .saturating_add(QUERY_STREAM_BATCH_MESSAGE_SIZE / 64)
+                        .saturating_add(entry_len),
+                );
+            if let Some(remaining) = self.remaining_wire_bytes {
+                batch_budget = batch_budget.min(remaining);
+            }
+            builder.reserve(batch_budget.max(entry_len));
         } else {
             builder.reserve(entry_len);
         }
         write(builder);
+        if let Some(remaining) = self.remaining_wire_bytes.as_mut() {
+            *remaining = remaining.saturating_sub(entry_len);
+        }
         self.payload_bytes += size;
         self.series += 1;
         previous
@@ -132,6 +161,92 @@ impl RawChunkBatch {
     fn finish(self, builder: &mut QueryStreamBatchBuilder) -> Option<Bytes> {
         (self.payload_bytes != 0).then(|| builder.finish())
     }
+}
+
+fn raw_chunks_of(cs: &QueryChunkSeries) -> impl Iterator<Item = RawChunk<'_>> + Clone {
+    cs.chunks.iter().filter_map(|cm| {
+        let enc_chunk = cm.chunk.as_ref()?;
+        Some(RawChunk {
+            encoding: tsdb_encoding_to_wire(enc_chunk.encoding()),
+            min_timestamp_ms: cm.min_time,
+            max_timestamp_ms: cm.max_time,
+            data: enc_chunk.as_bytes(),
+        })
+    })
+}
+
+/// Exact wire bytes of every `streaming_series_chunks` entry for `chunk_series`
+/// (O(N_chunks) over chunk metadata; chunk data is not read).
+fn chunk_series_wire_len(chunk_series: &[QueryChunkSeries]) -> usize {
+    chunk_series
+        .iter()
+        .enumerate()
+        .fold(0usize, |total, (series_idx, cs)| {
+            let payload = series_chunks_payload_len_iter(series_idx as u64, raw_chunks_of(cs));
+            total.saturating_add(1 + varint_len(payload as u64) + payload)
+        })
+}
+
+/// Encodes a small `QueryStream` result (the single-message fast path): one
+/// label message followed by the chunk message(s).
+///
+/// The builder is sized once for the estimated label message plus the exact
+/// chunk bytes, so for typical label sets both messages are written into a
+/// single allocation. Returns the messages and the number of samples.
+fn encode_single_message_query_stream(
+    chunk_series: &[QueryChunkSeries],
+    batch_limit: usize,
+) -> Result<(smallvec::SmallVec<[Bytes; 2]>, usize), IngesterError> {
+    let label_wire_bytes = estimate_query_stream_timeseries_batch_len(
+        chunk_series
+            .iter()
+            .map(|cs| (cs.labels.as_bytes(), cs.chunks.len() as i64)),
+        true,
+    );
+    let chunk_wire_bytes = chunk_series_wire_len(chunk_series);
+    let mut builder =
+        QueryStreamBatchBuilder::with_capacity(label_wire_bytes.saturating_add(chunk_wire_bytes));
+    for cs in chunk_series {
+        builder
+            .push_series_stringlabels(cs.labels.as_bytes(), cs.chunks.len() as i64)
+            .map_err(|e| IngesterError::Internal {
+                message: format!("encoding QueryStreamSeries: {e}"),
+            })?;
+    }
+    builder.set_end_of_series_stream();
+
+    let mut responses: smallvec::SmallVec<[Bytes; 2]> = smallvec::SmallVec::new();
+    responses.push(builder.finish());
+
+    let mut num_samples = 0usize;
+    let mut chunk_batch = RawChunkBatch::with_remaining_wire_bytes(chunk_wire_bytes);
+    let mut raw_chunks: smallvec::SmallVec<[RawChunk<'_>; 4]> = smallvec::SmallVec::new();
+    for (series_idx, cs) in chunk_series.iter().enumerate() {
+        raw_chunks.clear();
+        for cm in &cs.chunks {
+            let Some(ref enc_chunk) = cm.chunk else {
+                return Err(IngesterError::Internal {
+                    message: "unfilled chunk returned from TSDB chunk querier".to_string(),
+                });
+            };
+            num_samples += enc_chunk.num_samples();
+            raw_chunks.push(RawChunk {
+                encoding: tsdb_encoding_to_wire(enc_chunk.encoding()),
+                min_timestamp_ms: cm.min_time,
+                max_timestamp_ms: cm.max_time,
+                data: enc_chunk.as_bytes(),
+            });
+        }
+        if let Some(bytes) =
+            chunk_batch.push(&mut builder, series_idx as u64, &raw_chunks, batch_limit)
+        {
+            responses.push(bytes);
+        }
+    }
+    if let Some(bytes) = chunk_batch.finish(&mut builder) {
+        responses.push(bytes);
+    }
+    Ok((responses, num_samples))
 }
 
 pub const LABEL_NAMES_AND_VALUES_TARGET_SIZE_BYTES: usize = 1024 * 1024;
@@ -1745,13 +1860,10 @@ impl Ingester {
                         };
                         let mut num_series = 0usize;
                         let mut num_samples = 0usize;
-                        // Cover one label batch plus one chunk batch up front so
-                        // switching from labels to chunks never reallocs.
-                        let initial_batch_capacity = (QUERY_STREAM_BATCH_SIZE * 384
-                            + batch_limit.min(1024).saturating_mul(256 + 16))
-                        .max(64 * 1024);
-                        let mut builder =
-                            QueryStreamBatchBuilder::with_capacity(initial_batch_capacity);
+                        // Label batches reserve LAZY_LABEL_BATCH_RESERVE_BYTES and
+                        // chunk batches reserve in RawChunkBatch::push_with, each when
+                        // the batch starts.
+                        let mut builder = QueryStreamBatchBuilder::new();
                         let mut series_in_batch = 0usize;
                         let mut chunk_batch = RawChunkBatch::default();
                         let mut receiver_closed = false;
@@ -1772,10 +1884,9 @@ impl Ingester {
                                     num_series += 1;
                                     if series_in_batch == 0 {
                                         // After finish(), only the previous batch's spare
-                                        // capacity is retained. Reserve a full label batch
-                                        // up front so 128-series batches do not realloc.
-                                        // 384B/series covers typical 10-label series.
-                                        builder.reserve(QUERY_STREAM_BATCH_SIZE * 384);
+                                        // capacity is retained; reserve the next label batch
+                                        // so typical 128-series batches do not grow.
+                                        builder.reserve(LAZY_LABEL_BATCH_RESERVE_BYTES);
                                     }
                                     if builder
                                         .push_series_stringlabels(
@@ -1819,7 +1930,7 @@ impl Ingester {
                                         max_timestamp_ms: c.max_time,
                                         data: c.data,
                                     });
-                                    let size = mimir_proto::query_stream_enc::series_chunks_payload_len_iter(
+                                    let size = series_chunks_payload_len_iter(
                                         series_idx as u64,
                                         raw_iter.clone(),
                                     );
@@ -1906,101 +2017,21 @@ impl Ingester {
             && total_chunks <= batch_limit
             && est_chunk_bytes < QUERY_STREAM_BATCH_MESSAGE_SIZE
         {
-            // Estimate the label-batch size from label slice lengths only (no
-            // second pass over label bytes) so the common single-message case
-            // is written with one allocation.
-            let series_wire_bytes = estimate_query_stream_timeseries_batch_len(
-                chunk_series
-                    .iter()
-                    .map(|cs| (cs.labels.as_bytes(), cs.chunks.len() as i64)),
-                true,
-            );
-            let mut builder = QueryStreamBatchBuilder::with_capacity(
-                series_wire_bytes.max(est_chunk_bytes + num_series * 128).max(256),
-            );
-            if num_series == 0 {
-                self.metrics
-                    .queried_series
-                    .with_label_values(&["merged_blocks"])
-                    .observe(0.0);
-                self.metrics.queried_samples.observe(0.0);
-                permit.finish(false);
-                builder.set_end_of_series_stream();
-                return Ok(Box::pin(tokio_stream::iter(std::iter::once(Ok(
-                    builder.finish(),
-                )))));
-            }
-
-            for cs in &chunk_series {
-                builder
-                    .push_series_stringlabels(cs.labels.as_bytes(), cs.chunks.len() as i64)
-                    .map_err(|e| IngesterError::Internal {
-                        message: format!("encoding QueryStreamSeries: {e}"),
-                    })?;
-            }
-            builder.set_end_of_series_stream();
-
-            let mut responses: smallvec::SmallVec<[Result<Bytes, Status>; 2]> =
-                smallvec::SmallVec::new();
-            responses.push(Ok(builder.finish()));
-
-            let mut num_samples = 0usize;
-            let mut chunk_batch = RawChunkBatch::default();
-            let mut raw_chunks: smallvec::SmallVec<[RawChunk<'_>; 4]> = smallvec::SmallVec::new();
-            // The label message above retained only its spare capacity. Pre-size the
-            // chunk batch with an O(N_chunks) length-only upper bound so the common
-            // single-message case allocates once, then encode it below.
-            if total_chunks > 0 {
-                let mut chunk_wire_bytes = 0usize;
-                for (series_idx, cs) in chunk_series.iter().enumerate() {
-                    // entry tag + payload varint + optional series_index field.
-                    chunk_wire_bytes += 1 + 10 + if series_idx != 0 { 11 } else { 0 };
-                    for cm in &cs.chunks {
-                        let Some(ref enc_chunk) = cm.chunk else {
-                            continue;
-                        };
-                        chunk_wire_bytes +=
-                            raw_chunk_wire_upper_bound_len(enc_chunk.as_bytes().len());
-                    }
-                }
-                builder.reserve(chunk_wire_bytes);
-            }
-
-            for (series_idx, cs) in chunk_series.iter().enumerate() {
-                raw_chunks.clear();
-                for cm in &cs.chunks {
-                    let Some(ref enc_chunk) = cm.chunk else {
+            let (responses, num_samples) =
+                match encode_single_message_query_stream(&chunk_series, batch_limit) {
+                    Ok(v) => v,
+                    Err(e) => {
                         permit.finish(false);
-                        return Err(IngesterError::Internal {
-                            message: "unfilled chunk returned from TSDB chunk querier".to_string(),
-                        });
-                    };
-                    num_samples += enc_chunk.num_samples();
-                    raw_chunks.push(RawChunk {
-                        encoding: tsdb_encoding_to_wire(enc_chunk.encoding()),
-                        min_timestamp_ms: cm.min_time,
-                        max_timestamp_ms: cm.max_time,
-                        data: enc_chunk.as_bytes(),
-                    });
-                }
-                if let Some(bytes) =
-                    chunk_batch.push(&mut builder, series_idx as u64, &raw_chunks, batch_limit)
-                {
-                    responses.push(Ok(bytes));
-                }
-            }
-
-            if let Some(bytes) = chunk_batch.finish(&mut builder) {
-                responses.push(Ok(bytes));
-            }
-
+                        return Err(e);
+                    }
+                };
             self.metrics
                 .queried_series
                 .with_label_values(&["merged_blocks"])
                 .observe(num_series as f64);
             self.metrics.queried_samples.observe(num_samples as f64);
             permit.finish(false);
-            return Ok(Box::pin(tokio_stream::iter(responses)));
+            return Ok(Box::pin(tokio_stream::iter(responses.into_iter().map(Ok))));
         }
 
         let (tx, rx) = mpsc::channel(8);
@@ -2025,17 +2056,21 @@ impl Ingester {
         tx: &mpsc::Sender<Result<Bytes, Status>>,
     ) -> Result<(), IngesterError> {
         let num_series = chunk_series.len();
-        // Cover one label batch plus one chunk batch up front so switching from
-        // labels to chunks never reallocs.
-        let initial_batch_capacity = (QUERY_STREAM_BATCH_SIZE * 384
-            + batch_limit.min(1024).saturating_mul(256 + 16))
-        .max(64 * 1024);
-        let mut builder = QueryStreamBatchBuilder::with_capacity(initial_batch_capacity);
+        let chunk_wire_bytes = chunk_series_wire_len(&chunk_series);
+        let mut builder = QueryStreamBatchBuilder::new();
         let mut series_in_batch = 0usize;
-        for cs in chunk_series.iter_mut() {
+        for i in 0..num_series {
             if series_in_batch == 0 {
-                builder.reserve(QUERY_STREAM_BATCH_SIZE * 384);
+                // Size each label batch from its own series' label lengths.
+                let end = (i + QUERY_STREAM_BATCH_SIZE).min(num_series);
+                builder.reserve(estimate_query_stream_timeseries_batch_len(
+                    chunk_series[i..end]
+                        .iter()
+                        .map(|cs| (cs.labels.as_bytes(), cs.chunks.len() as i64)),
+                    end == num_series,
+                ));
             }
+            let cs = &mut chunk_series[i];
             let labels = std::mem::take(&mut cs.labels);
             builder
                 .push_series_stringlabels(labels.as_bytes(), cs.chunks.len() as i64)
@@ -2058,9 +2093,8 @@ impl Ingester {
         }
 
         let mut num_samples = 0usize;
-        let mut chunk_batch = RawChunkBatch::default();
+        let mut chunk_batch = RawChunkBatch::with_remaining_wire_bytes(chunk_wire_bytes);
         let mut raw_chunks: smallvec::SmallVec<[RawChunk<'_>; 4]> = smallvec::SmallVec::new();
-        builder.reserve(batch_limit.min(1024).saturating_mul(256));
 
         for (series_idx, cs) in chunk_series.iter().enumerate() {
             raw_chunks.clear();
@@ -3244,7 +3278,11 @@ impl Ingester {
             if sorted_labels.is_empty() {
                 return Ok(Bytes::new());
             }
-            let mut out = bytes::BytesMut::with_capacity(sorted_labels.len().saturating_mul(192));
+            let mut out = bytes::BytesMut::with_capacity(
+                estimate_metrics_for_label_matchers_response_len(
+                    sorted_labels.iter().map(Labels::as_bytes),
+                ),
+            );
             encode_metrics_for_label_matchers_response(
                 &mut out,
                 sorted_labels.iter().map(Labels::as_bytes),
@@ -6519,6 +6557,187 @@ mod tests {
         let mut empty = RawChunkBatch::default();
         assert!(empty.push(&mut builder, 0, &[], 1).is_none());
         assert!(empty.finish(&mut builder).is_none());
+    }
+
+    /// Counts allocations and reallocations made on the current thread while
+    /// `count_allocs` runs; other test threads are not counted.
+    mod alloc_counter {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        pub struct CountingAlloc;
+
+        thread_local! {
+            static COUNTING: Cell<bool> = const { Cell::new(false) };
+            static ALLOCS: Cell<usize> = const { Cell::new(0) };
+            static REALLOCS: Cell<usize> = const { Cell::new(0) };
+        }
+
+        fn bump(counter: &'static std::thread::LocalKey<Cell<usize>>) {
+            let _ = COUNTING.try_with(|on| {
+                if on.get() {
+                    let _ = counter.try_with(|c| c.set(c.get() + 1));
+                }
+            });
+        }
+
+        // SAFETY: forwards every call unchanged to the system allocator; the
+        // thread-local counters are const-initialised Cells and never allocate.
+        unsafe impl GlobalAlloc for CountingAlloc {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                bump(&ALLOCS);
+                unsafe { System.alloc(layout) }
+            }
+
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                bump(&ALLOCS);
+                unsafe { System.alloc_zeroed(layout) }
+            }
+
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                bump(&REALLOCS);
+                unsafe { System.realloc(ptr, layout, new_size) }
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(ptr, layout) }
+            }
+        }
+
+        #[global_allocator]
+        static GLOBAL: CountingAlloc = CountingAlloc;
+
+        /// Returns `(result, allocs, reallocs)` for `f` on this thread.
+        pub fn count_allocs<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
+            ALLOCS.with(|c| c.set(0));
+            REALLOCS.with(|c| c.set(0));
+            COUNTING.with(|c| c.set(true));
+            let r = f();
+            COUNTING.with(|c| c.set(false));
+            (r, ALLOCS.with(Cell::get), REALLOCS.with(Cell::get))
+        }
+    }
+
+    #[test]
+    fn raw_chunk_batch_reserves_each_batch_once() {
+        let mut builder = QueryStreamBatchBuilder::new();
+        let mut batch = RawChunkBatch::default();
+        let data = vec![0; 10_479];
+        let mut batch_start: Option<(*const u8, usize)> = None;
+        let mut batches = 0;
+        for i in 0..250u64 {
+            let chunk = RawChunk {
+                encoding: 0,
+                min_timestamp_ms: 0,
+                max_timestamp_ms: 0,
+                data: if i == 0 { &data } else { &data[2..] },
+            };
+            let previous = batch.push(&mut builder, i, &[chunk], 1000);
+            if previous.is_some() {
+                batches += 1;
+                batch_start = None;
+            }
+            let now = (builder.as_bytes().as_ptr(), builder.capacity());
+            // Every entry after the first of a batch, including the push that
+            // started this batch right after the split, lands in the buffer
+            // reserved when the batch started.
+            assert_eq!(*batch_start.get_or_insert(now), now, "entry {i} grew the batch buffer");
+        }
+        assert_eq!(batches, 2);
+        assert!(batch.finish(&mut builder).is_some());
+    }
+
+    #[test]
+    fn raw_chunk_batch_reservation_is_capped_by_remaining_bytes() {
+        let data = [0xab; 200];
+        let chunks = [RawChunk {
+            encoding: 4,
+            min_timestamp_ms: 1,
+            max_timestamp_ms: 2,
+            data: &data,
+        }];
+        let size = series_chunks_payload_len(0, &chunks);
+        let entry_len = 1 + varint_len(size as u64) + size;
+
+        // Known tiny stream: reserve exactly the one entry, not entry * limit.
+        let mut builder = QueryStreamBatchBuilder::new();
+        let mut batch = RawChunkBatch::with_remaining_wire_bytes(entry_len);
+        assert!(batch.push(&mut builder, 0, &chunks, 256).is_none());
+        assert_eq!(builder.capacity(), entry_len);
+        let msg = batch.finish(&mut builder).unwrap();
+        assert_eq!(msg.len(), entry_len);
+
+        // Unknown stream length (lazy path): heuristic batch reservation.
+        let mut builder = QueryStreamBatchBuilder::new();
+        let mut batch = RawChunkBatch::default();
+        assert!(batch.push(&mut builder, 0, &chunks, 256).is_none());
+        assert_eq!(builder.capacity(), (entry_len + 16) * 256);
+    }
+
+    fn fast_path_series(num_series: usize, chunks_per_series: usize) -> Vec<QueryChunkSeries> {
+        use mimir_tsdb::chunkenc::{EncodedChunk, XorChunk};
+        use mimir_tsdb::chunks_block::ChunkMeta;
+        (0..num_series)
+            .map(|i| {
+                let pod = format!("svc-api-{i:05}");
+                let labels = Labels::from_pairs([
+                    ("__name__", "http_server_requests_total"),
+                    ("cluster", "prod-us-east-1"),
+                    ("job", "prod-api/service"),
+                    ("namespace", "prod-monitoring"),
+                    ("pod", pod.as_str()),
+                ]);
+                let chunks = (0..chunks_per_series)
+                    .map(|c| {
+                        let mut xor = XorChunk::new();
+                        {
+                            let mut app = xor.appender().unwrap();
+                            for t in 0..120i64 {
+                                app.append(0, c as i64 * 1_000_000 + t * 15_000, t as f64)
+                                    .unwrap();
+                            }
+                        }
+                        ChunkMeta {
+                            ref_id: c as u64,
+                            min_time: c as i64 * 1_000_000,
+                            max_time: c as i64 * 1_000_000 + 119 * 15_000,
+                            chunk: Some(EncodedChunk::Xor(xor)),
+                        }
+                    })
+                    .collect();
+                QueryChunkSeries { labels, chunks }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn single_message_fast_path_writes_into_one_allocation() {
+        for (num_series, chunks_per_series) in [(1, 1), (16, 2), (128, 2)] {
+            let series = fast_path_series(num_series, chunks_per_series);
+            let ((responses, num_samples), allocs, reallocs) =
+                alloc_counter::count_allocs(|| encode_single_message_query_stream(&series, 256).unwrap());
+            // One buffer allocation plus the small shared header BytesMut::split
+            // creates on the first finish(); the buffer never grows.
+            assert_eq!(reallocs, 0, "{num_series} series");
+            assert!(allocs <= 2, "{num_series} series: {allocs} allocations");
+            assert_eq!(responses.len(), 2);
+            assert_eq!(
+                responses[0].as_ptr().wrapping_add(responses[0].len()),
+                responses[1].as_ptr(),
+                "label and chunk messages must share one buffer"
+            );
+            assert_eq!(num_samples, num_series * chunks_per_series * 120);
+
+            let labels = ingesterpb::QueryStreamResponse::decode(responses[0].clone()).unwrap();
+            assert_eq!(labels.streaming_series.len(), num_series);
+            assert!(labels.is_end_of_series_stream);
+            let chunks = ingesterpb::QueryStreamResponse::decode(responses[1].clone()).unwrap();
+            assert_eq!(chunks.streaming_series_chunks.len(), num_series);
+            assert_eq!(
+                chunks.streaming_series_chunks[num_series - 1].series_index,
+                (num_series - 1) as u64
+            );
+        }
     }
 
     #[test]

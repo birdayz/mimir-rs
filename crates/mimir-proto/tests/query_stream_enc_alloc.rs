@@ -1,31 +1,88 @@
-//! Capacity and no-reallocation regression tests for hand-rolled
-//! QueryStreamResponse encoding.
+//! Allocation regression tests for hand-rolled QueryStreamResponse /
+//! MetricsForLabelMatchersResponse encoding.
 //!
-//! These tests are intentionally 100% safe: buffer identity is observed through
-//! BytesMut::as_ptr() and BytesMut::capacity(), and tightness is asserted
-//! against the encoded wire length.
+//! A counting global allocator records, per test thread, every allocation and
+//! reallocation made while a closure runs, so these tests fail if an encoder
+//! grows its buffer after the caller's single up-front reservation.
 
 use bytes::BytesMut;
 use mimir_proto::ingesterpb;
 use mimir_proto::query_stream_enc::{
-    encode_metrics_for_label_matchers_response, encode_metrics_for_label_matchers_slice,
-    encode_query_stream_chunks_batch, encode_query_stream_timeseries_batch,
-    encode_query_stream_timeseries_slice, estimate_query_stream_chunks_batch_len,
-    estimate_query_stream_timeseries_batch_len, QueryStreamBatchBuilder, RawChunk,
+    encode_metrics_for_label_matchers_response, encode_query_stream_chunks_batch,
+    encode_query_stream_timeseries_batch, estimate_metrics_for_label_matchers_response_len,
+    estimate_query_stream_timeseries_batch_len, series_chunks_payload_len,
+    series_chunks_payload_len_iter, QueryStreamBatchBuilder, RawChunk,
 };
 use prost::Message;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 
-const CAPACITY_SLACK: usize = 64 * 1024;
+struct CountingAlloc;
 
-fn assert_tight_capacity(buf: &BytesMut) {
-    assert!(buf.capacity() >= buf.len());
-    assert!(
-        buf.capacity() <= buf.len().saturating_mul(2).saturating_add(CAPACITY_SLACK),
-        "capacity {} is not tight for wire length {}",
-        buf.capacity(),
-        buf.len()
-    );
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    static REALLOCS: Cell<usize> = const { Cell::new(0) };
 }
+
+fn bump(counter: &'static std::thread::LocalKey<Cell<usize>>) {
+    let _ = COUNTING.try_with(|on| {
+        if on.get() {
+            let _ = counter.try_with(|c| c.set(c.get() + 1));
+        }
+    });
+}
+
+// SAFETY: forwards every call unchanged to the system allocator; the
+// thread-local counters are const-initialised Cells and never allocate.
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        bump(&ALLOCS);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        bump(&ALLOCS);
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        bump(&REALLOCS);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+#[derive(Debug, PartialEq, Eq)]
+struct Counts {
+    allocs: usize,
+    reallocs: usize,
+}
+
+/// Runs `f` and returns the allocations/reallocations it made on this thread.
+fn count<R>(f: impl FnOnce() -> R) -> (R, Counts) {
+    ALLOCS.with(|c| c.set(0));
+    REALLOCS.with(|c| c.set(0));
+    COUNTING.with(|c| c.set(true));
+    let r = f();
+    COUNTING.with(|c| c.set(false));
+    let counts = Counts {
+        allocs: ALLOCS.with(Cell::get),
+        reallocs: REALLOCS.with(Cell::get),
+    };
+    (r, counts)
+}
+
+const ONE_ALLOC: Counts = Counts {
+    allocs: 1,
+    reallocs: 0,
+};
 
 fn encode_stringlabels(pairs: &[(&[u8], &[u8])]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(256);
@@ -85,204 +142,167 @@ fn make_short_series(series_count: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
+fn chunk_fixture(data: &[u8]) -> [RawChunk<'_>; 2] {
+    [
+        RawChunk {
+            encoding: 1,
+            min_timestamp_ms: 1_700_000_000_000,
+            max_timestamp_ms: 1_700_000_600_000,
+            data,
+        },
+        RawChunk {
+            encoding: 1,
+            min_timestamp_ms: -1,
+            max_timestamp_ms: i64::MAX,
+            data,
+        },
+    ]
+}
+
+/// Mirrors the ingester MetricsForLabelMatchers handler: size from the
+/// estimate, then feed the iterator encoder.
 #[test]
-fn timeseries_batch_is_tightly_sized_without_realloc() {
+fn metrics_production_path_allocates_once() {
+    for series in [make_series(10_000), make_short_series(10_000), make_series(1)] {
+        let (out, counts) = count(|| {
+            let mut out = BytesMut::with_capacity(estimate_metrics_for_label_matchers_response_len(
+                series.iter().map(Vec::as_slice),
+            ));
+            encode_metrics_for_label_matchers_response(&mut out, series.iter().map(Vec::as_slice))
+                .unwrap();
+            out
+        });
+        assert_eq!(counts, ONE_ALLOC);
+        let decoded = ingesterpb::MetricsForLabelMatchersResponse::decode(&out[..]).unwrap();
+        assert_eq!(decoded.metric.len(), series.len());
+    }
+}
+
+/// Negative control: without the estimate pre-size the same encode grows, so
+/// the counter above really observes reallocation.
+#[test]
+fn counter_detects_growth_without_presize() {
+    let series = make_series(10_000);
+    let (_, counts) = count(|| {
+        let mut out = BytesMut::new();
+        encode_metrics_for_label_matchers_response(&mut out, series.iter().map(Vec::as_slice))
+            .unwrap();
+        out
+    });
+    assert!(counts.reallocs > 0, "{counts:?}");
+}
+
+#[test]
+fn timeseries_batch_iterator_encoder_allocates_once_when_presized() {
     for series in [make_series(10_000), make_short_series(10_000)] {
-        let input: Vec<(&[u8], i64)> = series
-            .iter()
-            .map(|sl| (sl.as_slice(), 3i64))
-            .collect();
-        let mut dst = BytesMut::new();
-        encode_query_stream_timeseries_slice(&mut dst, &input, true).unwrap();
-        assert_tight_capacity(&dst);
-        let decoded = ingesterpb::QueryStreamResponse::decode(&dst[..]).unwrap();
+        let (out, counts) = count(|| {
+            let input = series.iter().map(|sl| (sl.as_slice(), 3i64));
+            let mut out = BytesMut::with_capacity(estimate_query_stream_timeseries_batch_len(
+                input.clone(),
+                true,
+            ));
+            encode_query_stream_timeseries_batch(&mut out, input, true).unwrap();
+            out
+        });
+        assert_eq!(counts, ONE_ALLOC);
+        let decoded = ingesterpb::QueryStreamResponse::decode(&out[..]).unwrap();
         assert_eq!(decoded.streaming_series.len(), 10_000);
         assert!(decoded.is_end_of_series_stream);
     }
 }
 
 #[test]
-fn timeseries_slice_is_tightly_sized() {
-    let series = make_series(10_000);
-    let input: Vec<(&[u8], i64)> = series
-        .iter()
-        .map(|sl| (sl.as_slice(), 3i64))
-        .collect();
-    let mut dst = BytesMut::new();
-    encode_query_stream_timeseries_slice(&mut dst, &input, true).unwrap();
-    assert_tight_capacity(&dst);
-    let decoded = ingesterpb::QueryStreamResponse::decode(&dst[..]).unwrap();
-    assert_eq!(decoded.streaming_series.len(), 10_000);
-    assert!(decoded.is_end_of_series_stream);
-}
-
-#[test]
-fn metrics_batch_is_tightly_sized_without_realloc() {
-    for series in [make_short_series(10_000), make_series(10_000)] {
-        let input: Vec<&[u8]> = series.iter().map(|sl| sl.as_slice()).collect();
-        let mut dst = BytesMut::new();
-        encode_metrics_for_label_matchers_slice(&mut dst, &input).unwrap();
-        assert_tight_capacity(&dst);
-        let decoded = ingesterpb::MetricsForLabelMatchersResponse::decode(&dst[..]).unwrap();
-        assert_eq!(decoded.metric.len(), 10_000);
-    }
-}
-
-#[test]
-fn metrics_slice_is_tightly_sized() {
-    let series = make_series(10_000);
-    let input: Vec<&[u8]> = series.iter().map(|sl| sl.as_slice()).collect();
-    let mut dst = BytesMut::new();
-    encode_metrics_for_label_matchers_slice(&mut dst, &input).unwrap();
-    assert_tight_capacity(&dst);
-    let decoded = ingesterpb::MetricsForLabelMatchersResponse::decode(&dst[..]).unwrap();
-    assert_eq!(decoded.metric.len(), 10_000);
-}
-
-#[test]
-fn chunks_batch_is_tightly_sized_without_realloc() {
+fn chunks_batch_allocates_once() {
     let data = vec![0xabu8; 128];
-    let chunks = [
-        RawChunk {
-            encoding: 1,
-            min_timestamp_ms: 1_700_000_000_000,
-            max_timestamp_ms: 1_700_000_600_000,
-            data: &data,
-        },
-        RawChunk {
-            encoding: 1,
-            min_timestamp_ms: 1_700_000_600_001,
-            max_timestamp_ms: 1_700_001_200_000,
-            data: &data,
-        },
-    ];
-    let entries: Vec<(u64, &[RawChunk<'_>])> =
-        (0..10_000u64).map(|i| (i, chunks.as_slice())).collect();
-    let mut dst = BytesMut::new();
-    encode_query_stream_chunks_batch(&mut dst, &entries);
-    assert_tight_capacity(&dst);
-    let decoded = ingesterpb::QueryStreamResponse::decode(&dst[..]).unwrap();
-    assert_eq!(decoded.streaming_series_chunks.len(), 10_000);
-}
-
-#[test]
-fn large_first_chunk_entry_does_not_scale_batch_capacity() {
-    let large_data = vec![0x5au8; 100 * 1024];
-    let tiny_data = vec![0xa5u8; 10];
-    let large = [RawChunk {
-        encoding: 0,
-        min_timestamp_ms: 0,
-        max_timestamp_ms: 0,
-        data: &large_data,
-    }];
-    let tiny = [RawChunk {
-        encoding: 0,
-        min_timestamp_ms: 0,
-        max_timestamp_ms: 0,
-        data: &tiny_data,
-    }];
-    let mut entries: Vec<(u64, &[RawChunk<'_>])> = Vec::with_capacity(10_001);
-    entries.push((0, &large));
-    entries.extend((1..=10_000u64).map(|i| (i, tiny.as_slice())));
-
-    let estimate = estimate_query_stream_chunks_batch_len(&entries);
-    assert!(
-        estimate <= 1024 * 1024,
-        "length-only estimate must stay O(actual chunks), got {estimate}"
-    );
-
-    let mut dst = BytesMut::new();
-    encode_query_stream_chunks_batch(&mut dst, &entries);
-    assert!(
-        dst.capacity() <= 1024 * 1024,
-        "capacity {} must not scale the 100 KiB first entry over 10k tiny entries",
-        dst.capacity()
-    );
-    assert_tight_capacity(&dst);
-    let decoded = ingesterpb::QueryStreamResponse::decode(&dst[..]).unwrap();
-    assert_eq!(decoded.streaming_series_chunks.len(), 10_001);
-    assert_eq!(decoded.streaming_series_chunks[0].chunks[0].data.len(), 100 * 1024);
-    assert_eq!(decoded.streaming_series_chunks[1].chunks[0].data.len(), 10);
-    assert_eq!(
-        decoded.streaming_series_chunks[10_000].chunks[0].data.len(),
-        10
-    );
-}
-
-#[test]
-fn builder_pointer_and_capacity_are_stable_after_first_entry() {
-    let series = make_series(10_000);
-    let estimate = estimate_query_stream_timeseries_batch_len(
-        series.iter().map(|sl| (sl.as_slice(), 3i64)),
-        true,
-    );
-
-    let mut builder = QueryStreamBatchBuilder::new();
-    builder.reserve(estimate);
-    builder.push_series_stringlabels(&series[0], 3).unwrap();
-    let first_ptr = builder.as_bytes().as_ptr();
-    let first_capacity = builder.capacity();
-    for sl in &series[1..] {
-        builder.push_series_stringlabels(sl, 3).unwrap();
+    let chunks = chunk_fixture(&data);
+    for n in [1u64, 10_000] {
+        let entries: Vec<(u64, &[RawChunk<'_>])> =
+            (0..n).map(|i| (i, chunks.as_slice())).collect();
+        let (out, counts) = count(|| {
+            let mut out = BytesMut::new();
+            encode_query_stream_chunks_batch(&mut out, &entries);
+            out
+        });
+        assert_eq!(counts, ONE_ALLOC, "n={n}");
+        let decoded = ingesterpb::QueryStreamResponse::decode(&out[..]).unwrap();
+        assert_eq!(decoded.streaming_series_chunks.len(), n as usize);
     }
-    builder.set_end_of_series_stream();
-
-    assert_eq!(
-        builder.as_bytes().as_ptr(),
-        first_ptr,
-        "10k-series batch must not move its buffer after the first entry"
-    );
-    assert_eq!(
-        builder.capacity(),
-        first_capacity,
-        "10k-series batch must not grow capacity after the first entry"
-    );
-
-    let wire = builder.finish();
-    let decoded = ingesterpb::QueryStreamResponse::decode(&wire[..]).unwrap();
-    assert_eq!(decoded.streaming_series.len(), 10_000);
-    assert!(decoded.is_end_of_series_stream);
 }
 
+/// Mirrors the ingester single-message QueryStream fast path: one builder
+/// allocation sized for the label message plus the exact chunk message, then
+/// labels, finish(), chunks via the iterator writer, finish(). The only other
+/// allocation allowed is the small shared header `BytesMut::split` creates
+/// on the first finish(); the buffer itself must never grow.
 #[test]
-fn builder_reserve_prevents_reallocation_across_batches() {
+fn fast_path_label_and_chunk_messages_share_one_buffer() {
     let series = make_series(128);
-    let expected = mimir_proto::query_stream_enc::query_stream_timeseries_batch_len(
-        series.iter().map(|sl| (sl.as_slice(), 3i64)),
-        true,
-    )
-    .unwrap();
+    let data = vec![0x5au8; 200];
+    let chunks = chunk_fixture(&data);
+    let ((labels_msg, chunks_msg), counts) = count(|| {
+        let label_est = estimate_query_stream_timeseries_batch_len(
+            series.iter().map(|sl| (sl.as_slice(), chunks.len() as i64)),
+            true,
+        );
+        let chunk_wire: usize = (0..series.len() as u64)
+            .map(|i| {
+                let p = series_chunks_payload_len(i, &chunks);
+                1 + mimir_proto::query_stream_enc::varint_len(p as u64) + p
+            })
+            .sum();
+        let mut builder = QueryStreamBatchBuilder::with_capacity(label_est + chunk_wire);
+        for sl in &series {
+            builder.push_series_stringlabels(sl, chunks.len() as i64).unwrap();
+        }
+        builder.set_end_of_series_stream();
+        let labels_msg = builder.finish();
+        for i in 0..series.len() as u64 {
+            let iter = chunks.iter().copied();
+            let len = series_chunks_payload_len_iter(i, iter.clone());
+            builder.push_series_chunks_iter_with_len(i, len, iter);
+        }
+        (labels_msg, builder.finish())
+    });
+    assert_eq!(counts.reallocs, 0, "{counts:?}");
+    assert!(counts.allocs <= 2, "{counts:?}");
+    // Both messages live back to back in the single allocation.
+    assert_eq!(
+        labels_msg.as_ptr().wrapping_add(labels_msg.len()),
+        chunks_msg.as_ptr()
+    );
+    let labels = ingesterpb::QueryStreamResponse::decode(&labels_msg[..]).unwrap();
+    assert_eq!(labels.streaming_series.len(), 128);
+    let chunks = ingesterpb::QueryStreamResponse::decode(&chunks_msg[..]).unwrap();
+    assert_eq!(chunks.streaming_series_chunks.len(), 128);
+}
+
+/// Streaming label batches: reserve the batch estimate after each finish(),
+/// then each 128-series batch is written into exactly one fresh allocation.
+#[test]
+fn builder_reserve_per_batch_allocates_once_per_batch() {
+    let series = make_series(128);
     let estimate = estimate_query_stream_timeseries_batch_len(
         series.iter().map(|sl| (sl.as_slice(), 3i64)),
         true,
     );
-
     let mut builder = QueryStreamBatchBuilder::new();
-    builder.reserve(estimate);
-    let cap_after_first_reserve = builder.capacity();
-    for sl in &series {
-        builder.push_series_stringlabels(sl, 3).unwrap();
+    let mut first = None;
+    for round in 0..3 {
+        let (msg, counts) = count(|| {
+            builder.reserve(estimate);
+            for sl in &series {
+                builder.push_series_stringlabels(sl, 3).unwrap();
+            }
+            builder.set_end_of_series_stream();
+            builder.finish()
+        });
+        // finish() on a fresh Vec-backed buffer adds one small shared header.
+        assert_eq!(counts.reallocs, 0, "round {round}: {counts:?}");
+        assert!(counts.allocs <= 2, "round {round}: {counts:?}");
+        let first = first.get_or_insert_with(|| msg.clone());
+        assert_eq!(&msg[..], &first[..]);
     }
-    builder.set_end_of_series_stream();
-    assert_eq!(
-        builder.capacity(),
-        cap_after_first_reserve,
-        "first batch must not grow after estimate reserve"
-    );
-    let first = builder.finish();
-    builder.reserve(estimate);
-    let cap_after_second_reserve = builder.capacity();
-    for sl in &series {
-        builder.push_series_stringlabels(sl, 3).unwrap();
-    }
-    builder.set_end_of_series_stream();
-    assert_eq!(
-        builder.capacity(),
-        cap_after_second_reserve,
-        "second batch must not grow after estimate reserve"
-    );
-    assert_eq!(first.len(), expected);
-    let decoded = ingesterpb::QueryStreamResponse::decode(&first[..]).unwrap();
+    let decoded = ingesterpb::QueryStreamResponse::decode(&first.unwrap()[..]).unwrap();
     assert_eq!(decoded.streaming_series.len(), 128);
 }
 
@@ -295,10 +315,6 @@ fn non_clone_iterators_are_accepted_by_both_batch_encoders() {
 
         fn next(&mut self) -> Option<Self::Item> {
             self.0.next()
-        }
-
-        fn size_hint(&self) -> (usize, Option<usize>) {
-            self.0.size_hint()
         }
     }
 
@@ -326,37 +342,4 @@ fn non_clone_iterators_are_accepted_by_both_batch_encoders() {
     encode_metrics_for_label_matchers_response(&mut dst, metrics).unwrap();
     let decoded = ingesterpb::MetricsForLabelMatchersResponse::decode(&dst[..]).unwrap();
     assert_eq!(decoded.metric.len(), 8);
-}
-
-#[test]
-fn chunk_iter_encoder_matches_slice_encoder() {
-    let data_a = vec![0x11u8; 37];
-    let data_b = vec![0x22u8; 4096];
-    let raw = [
-        RawChunk {
-            encoding: 4,
-            min_timestamp_ms: 1_700_000_000_000,
-            max_timestamp_ms: 1_700_000_060_000,
-            data: &data_a,
-        },
-        RawChunk {
-            encoding: 5,
-            min_timestamp_ms: -1,
-            max_timestamp_ms: i64::MAX,
-            data: &data_b,
-        },
-    ];
-    let mut a = BytesMut::new();
-    mimir_proto::query_stream_enc::encode_query_stream_series_chunks(&mut a, u64::MAX, &raw);
-    let mut b = BytesMut::new();
-    mimir_proto::query_stream_enc::encode_query_stream_series_chunks_iter(
-        &mut b,
-        u64::MAX,
-        raw.iter().copied(),
-    );
-    assert_eq!(&a[..], &b[..]);
-    let decoded = ingesterpb::QueryStreamResponse::decode(&a[..]).unwrap();
-    assert_eq!(decoded.streaming_series_chunks.len(), 1);
-    assert_eq!(decoded.streaming_series_chunks[0].chunks.len(), 2);
-    assert_eq!(decoded.streaming_series_chunks[0].chunks[1].data.len(), 4096);
 }

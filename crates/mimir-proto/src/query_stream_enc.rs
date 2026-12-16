@@ -139,7 +139,7 @@ fn write_label_pair(dst: &mut BytesMut, name: &[u8], val: &[u8], pair_payload_le
 
 /// Returns the exact protobuf payload length of one raw TSDB chunk.
 #[inline(always)]
-pub fn raw_chunk_payload_len(chunk: &RawChunk<'_>) -> usize {
+fn raw_chunk_payload_len(chunk: &RawChunk<'_>) -> usize {
     let mut len = 0usize;
     if chunk.min_timestamp_ms != 0 {
         len += 1 + varint_len(chunk.min_timestamp_ms as u64);
@@ -179,91 +179,15 @@ fn write_raw_chunk(dst: &mut BytesMut, chunk: &RawChunk<'_>, payload_len: usize)
     }
 }
 
+/// Spare capacity `write_stringlabels_entry` guarantees before writing one entry.
+///
+/// 3 + 2*L + 28 covers the outer tag, the 2-byte length placeholder, the
+/// optional chunk_count field (<= 11 bytes) and the worst-case expansion of
+/// every label pair (each pair writes at most twice its stringlabels bytes).
+/// Slice lengths are at most isize::MAX; the saturating ops keep it total.
 #[inline(always)]
-fn stringlabels_payload_len(
-    stringlabels: &[u8],
-    chunk_count: Option<i64>,
-) -> Result<usize, QueryStreamEncodeError> {
-    let sl_len = stringlabels.len();
-    let cc_len = match chunk_count {
-        Some(cc) if cc != 0 => 1 + varint_len(cc as u64),
-        _ => 0,
-    };
-    // Fast path: for non-empty label parts < 128 bytes the protobuf LabelPair entry
-    // is exactly 4 bytes longer than its stringlabels encoding, so only a pair
-    // count is needed: stringlabels.len() + 4 * pairs. This walks length bytes only.
-    let mut rest = stringlabels;
-    let mut pairs = 0usize;
-    while !rest.is_empty() {
-        let klen = rest[0] as usize;
-        if klen == 0 || klen >= 128 || rest.len() < klen + 2 {
-            return stringlabels_payload_len_slow(stringlabels, chunk_count);
-        }
-        let vlen = rest[klen + 1] as usize;
-        // The slow path (and LabelPair writer) treats 1..=127 as a 1-byte
-        // stringlabels length; 255 is a 4-byte escape and must not be mistaken
-        // for a 1-byte length. Guard both sides before applying the fast-path
-        // identity payload = stringlabels bytes + 4 per pair.
-        if vlen == 0 || vlen >= 128 || klen + vlen >= 124 {
-            return stringlabels_payload_len_slow(stringlabels, chunk_count);
-        }
-        let next = klen + 2 + vlen;
-        if rest.len() < next {
-            return Err(QueryStreamEncodeError::TruncatedStringLabels);
-        }
-        rest = &rest[next..];
-        pairs += 1;
-    }
-    Ok(sl_len + pairs * 4 + cc_len)
-}
-
-#[cold]
-#[inline(never)]
-fn stringlabels_payload_len_slow(
-    stringlabels: &[u8],
-    chunk_count: Option<i64>,
-) -> Result<usize, QueryStreamEncodeError> {
-    let sl_len = stringlabels.len();
-    let mut pos = 0usize;
-    let mut payload_len = 0usize;
-    while pos < sl_len {
-        let (klen, kstart) = decode_stringlabel_len(stringlabels, pos)?;
-        let Some(kend) = kstart.checked_add(klen).filter(|&e| e <= sl_len) else {
-            return Err(QueryStreamEncodeError::TruncatedStringLabels);
-        };
-        let (vlen, vstart) = decode_stringlabel_len(stringlabels, kend)?;
-        let Some(vend) = vstart.checked_add(vlen).filter(|&e| e <= sl_len) else {
-            return Err(QueryStreamEncodeError::TruncatedStringLabels);
-        };
-        let pair_len = label_pair_payload_len(klen, vlen);
-        payload_len += 1 + varint_len(pair_len as u64) + pair_len;
-        pos = vend;
-    }
-    if let Some(cc) = chunk_count {
-        if cc != 0 {
-            payload_len += 1 + varint_len(cc as u64);
-        }
-    }
-    Ok(payload_len)
-}
-
-/// Exact protobuf wire length of one QueryStreamResponse.streaming_series entry
-/// (field 3 tag + length varint + payload) for a raw stringlabels series.
-pub fn encoded_stringlabels_series_len(
-    stringlabels: &[u8],
-    chunk_count: i64,
-) -> Result<usize, QueryStreamEncodeError> {
-    let payload_len = stringlabels_payload_len(stringlabels, Some(chunk_count))?;
-    Ok(1 + varint_len(payload_len as u64) + payload_len)
-}
-
-/// Exact protobuf wire length of one MetricsForLabelMatchersResponse.metric entry
-/// (field 1 tag + length varint + payload) for a raw stringlabels metric.
-pub fn encoded_metric_stringlabels_len(
-    stringlabels: &[u8],
-) -> Result<usize, QueryStreamEncodeError> {
-    let payload_len = stringlabels_payload_len(stringlabels, None)?;
-    Ok(1 + varint_len(payload_len as u64) + payload_len)
+const fn stringlabels_entry_scratch_len(sl_len: usize) -> usize {
+    sl_len.saturating_mul(2).saturating_add(31)
 }
 
 #[inline(always)]
@@ -278,11 +202,9 @@ fn write_stringlabels_entry(
     // 2-byte placeholder can shrink by one byte at the end, so an exact
     // wire-size reservation would let the final pair write one byte past
     // capacity for payloads that land below 128 bytes on the 2-byte path.
-    // 3 + 2*L + 28 covers the 2-byte placeholder, the optional chunk_count
-    // field (<= 11 bytes) and any pair expansion.
-    // Slice lengths are at most isize::MAX, so this cannot overflow; the
-    // saturating operations keep the capacity guarantee true for every value.
-    let max_needed = sl_len.saturating_mul(2).saturating_add(31);
+    // Batch callers that pre-size with the `estimate_*` helpers include this
+    // scratch for the largest entry, so this check normally does not grow.
+    let max_needed = stringlabels_entry_scratch_len(sl_len);
     if max_needed > dst.capacity().saturating_sub(dst.len()) {
         dst.reserve(max_needed);
     }
@@ -326,6 +248,8 @@ fn write_stringlabels_entry(
                     let pair_len = 4 + klen + vlen;
                     if pair_len < 128 {
                         let total = 6 + klen + vlen;
+                        // The scratch reserve above makes this branch cold;
+                        // the unsafe write below relies only on this check.
                         if BufMut::chunk_mut(dst).len() < total {
                             write_label_pair(
                                 dst,
@@ -335,7 +259,7 @@ fn write_stringlabels_entry(
                             );
                             continue;
                         }
-                        // SAFETY: `max_needed >= 3 + 2*sl_len + 28` guarantees spare capacity >= `total`.
+                        // SAFETY: the check above guarantees spare capacity >= `total`.
                         // `BufMut::chunk_mut` returns `&mut UninitSlice` covering spare capacity
                         // `[dst.len()..dst.capacity()]` with valid Stacked-Borrows provenance.
                         unsafe {
@@ -411,30 +335,54 @@ fn write_stringlabels_entry(
     Ok(())
 }
 
-/// O(1) estimate of the exact wire size of one stringlabels entry.
+/// Typical-case wire size of one stringlabels entry, from lengths only.
 ///
-/// Reads only the slice length and chunk count: unlike the exact length helper,
-/// this never touches the label bytes. It is deliberately tighter than the
-/// length-derived upper bound, so batch encoders can reserve once without a
-/// second full pass over every label byte.
+/// Reads only the slice length and chunk count, never the label bytes. This
+/// is an estimate, not a bound: typical label pairs carry ~4 bytes of protobuf
+/// overhead per ~20+ stringlabels bytes, which 1.25x + 8 covers. Stringlabels
+/// made mostly of tiny pairs can exceed it, which only costs a buffer grow.
 #[inline(always)]
 fn stringlabels_entry_estimate_len(stringlabels_len: usize, chunk_count: Option<i64>) -> usize {
     let cc_len = match chunk_count {
         Some(cc) if cc != 0 => 1 + varint_len(cc as u64),
         _ => 0,
     };
-    // Typical label sets carry ~4 bytes of protobuf overhead per label pair;
-    // 1.25x + 8 covers ordinary series while staying close enough to the wire
-    // size to avoid touching extra pages. Unusual all-tiny-pair stringlabels
-    // may exceed this estimate, which only costs a reserve.
-    stringlabels_len + (stringlabels_len >> 2) + 8 + cc_len
+    stringlabels_len
+        .saturating_add(stringlabels_len >> 2)
+        .saturating_add(8)
+        .saturating_add(cc_len)
 }
 
-/// O(N_series) capacity estimate for a `QueryStreamResponse` stringlabels batch.
+/// Sums per-entry estimates and adds the scratch the largest entry needs on
+/// top of its own estimate, so the per-entry capacity check in
+/// `write_stringlabels_entry` does not grow a buffer pre-sized with this value
+/// as long as every entry stays within its estimate.
+fn estimate_stringlabels_batch_len<I>(entries: I) -> usize
+where
+    I: IntoIterator<Item = (usize, Option<i64>)>,
+{
+    let mut total = 0usize;
+    let mut max_sl_len = None::<usize>;
+    for (sl_len, chunk_count) in entries {
+        total = total.saturating_add(stringlabels_entry_estimate_len(sl_len, chunk_count));
+        max_sl_len = Some(max_sl_len.map_or(sl_len, |m| m.max(sl_len)));
+    }
+    match max_sl_len {
+        None => 0,
+        Some(max) => total.saturating_add(
+            stringlabels_entry_scratch_len(max)
+                .saturating_sub(stringlabels_entry_estimate_len(max, None)),
+        ),
+    }
+}
+
+/// Capacity estimate for a `QueryStreamResponse` holding `series` as
+/// stringlabels entries (plus the end-of-series marker when requested).
 ///
-/// Uses only `stringlabels.len()` and `chunk_count` (no label-byte scan).
-/// `write_stringlabels_entry` still verifies/grows capacity per entry, so a
-/// heuristic underestimate only costs a rare realloc, never correctness.
+/// O(N_series) over slice lengths only; see `stringlabels_entry_estimate_len`
+/// for when it can fall short. Pre-size the buffer with this value before
+/// `encode_query_stream_timeseries_batch` or a run of
+/// `QueryStreamBatchBuilder::push_series_stringlabels` calls.
 pub fn estimate_query_stream_timeseries_batch_len<'a, I>(
     series: I,
     is_end_of_series_stream: bool,
@@ -442,24 +390,26 @@ pub fn estimate_query_stream_timeseries_batch_len<'a, I>(
 where
     I: IntoIterator<Item = (&'a [u8], i64)>,
 {
-    let mut est = 256usize;
-    for (stringlabels, chunk_count) in series {
-        est += stringlabels_entry_estimate_len(stringlabels.len(), Some(chunk_count));
-    }
+    let est = estimate_stringlabels_batch_len(
+        series
+            .into_iter()
+            .map(|(stringlabels, chunk_count)| (stringlabels.len(), Some(chunk_count))),
+    );
     if is_end_of_series_stream {
-        est += 2;
+        est.saturating_add(2)
+    } else {
+        est
     }
-    est
 }
 
-#[inline(always)]
-fn encode_stringlabels_message_single_pass(
-    dst: &mut BytesMut,
-    outer_tag: u8,
-    stringlabels: &[u8],
-    chunk_count: Option<i64>,
-) -> Result<(), QueryStreamEncodeError> {
-    write_stringlabels_entry(dst, outer_tag, stringlabels, chunk_count)
+/// Capacity estimate for a `MetricsForLabelMatchersResponse` holding
+/// `metrics`. Pre-size the buffer with this value before
+/// `encode_metrics_for_label_matchers_response`.
+pub fn estimate_metrics_for_label_matchers_response_len<'a, I>(metrics: I) -> usize
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    estimate_stringlabels_batch_len(metrics.into_iter().map(|sl| (sl.len(), None)))
 }
 
 /// Appends one `QueryStreamResponse.streaming_series` entry (field 3) encoded directly from
@@ -469,7 +419,7 @@ pub fn encode_query_stream_series_stringlabels(
     stringlabels: &[u8],
     chunk_count: i64,
 ) -> Result<(), QueryStreamEncodeError> {
-    encode_stringlabels_message_single_pass(dst, 0x1a, stringlabels, Some(chunk_count))
+    write_stringlabels_entry(dst, 0x1a, stringlabels, Some(chunk_count))
 }
 
 /// Appends one `MetricsForLabelMatchersResponse.metric` entry (field 1, tag `0x0a`) encoded
@@ -478,34 +428,15 @@ pub fn encode_metric_stringlabels(
     dst: &mut BytesMut,
     stringlabels: &[u8],
 ) -> Result<(), QueryStreamEncodeError> {
-    encode_stringlabels_message_single_pass(dst, 0x0a, stringlabels, None)
-}
-
-/// Exact protobuf wire length of a `MetricsForLabelMatchersResponse` containing
-/// `metrics` (one field-1 entry per raw `stringlabels` metric).
-pub fn metrics_for_label_matchers_response_len<'a, I>(
-    metrics: I,
-) -> Result<usize, QueryStreamEncodeError>
-where
-    I: IntoIterator<Item = &'a [u8]>,
-{
-    let mut total = 0usize;
-    for sl in metrics {
-        total += encoded_metric_stringlabels_len(sl)?;
-    }
-    Ok(total)
-}
-
-/// Length-only capacity estimate for a `MetricsForLabelMatchersResponse`.
-#[inline(always)]
-fn stringlabels_batch_estimate_len(sl_len: usize) -> usize {
-    sl_len.saturating_add(sl_len >> 1).saturating_add(20)
+    write_stringlabels_entry(dst, 0x0a, stringlabels, None)
 }
 
 /// Encodes a sequence of raw `stringlabels` byte slices into a single
 /// `MetricsForLabelMatchersResponse` protobuf message in `dst`.
 ///
-/// One-shot iterators are supported: the reserve is only a `size_hint` estimate.
+/// Makes no up-front reservation of its own (one-shot iterators are fine):
+/// pre-size `dst` with `estimate_metrics_for_label_matchers_response_len` to
+/// encode typical label sets into a single allocation.
 pub fn encode_metrics_for_label_matchers_response<'a, I>(
     dst: &mut BytesMut,
     metrics: I,
@@ -513,45 +444,10 @@ pub fn encode_metrics_for_label_matchers_response<'a, I>(
 where
     I: IntoIterator<Item = &'a [u8]>,
 {
-    let iter = metrics.into_iter();
-    dst.reserve(iter.size_hint().0.min(16_384).saturating_mul(280));
-    for sl in iter {
-        write_stringlabels_entry(dst, 0x0a, sl, None)?;
-    }
-    Ok(())
-}
-
-/// Encodes a slice of raw `stringlabels` metrics into one
-/// `MetricsForLabelMatchersResponse`, reserving from a length-only bound.
-pub fn encode_metrics_for_label_matchers_slice(
-    dst: &mut BytesMut,
-    metrics: &[&[u8]],
-) -> Result<(), QueryStreamEncodeError> {
-    let estimate = metrics.iter().fold(0usize, |total, sl| {
-        total.saturating_add(stringlabels_batch_estimate_len(sl.len()))
-    });
-    dst.reserve(estimate);
     for sl in metrics {
         write_stringlabels_entry(dst, 0x0a, sl, None)?;
     }
     Ok(())
-}
-
-/// Exact protobuf wire length of one `QueryStreamResponse.streaming_series` entry
-/// (field 3 tag + length varint + payload) for an iterator of `(name, val)` pairs.
-pub fn encoded_query_stream_series_pairs_len<'a, I>(labels: I, chunk_count: i64) -> usize
-where
-    I: IntoIterator<Item = (&'a [u8], &'a [u8])>,
-{
-    let mut payload_len = 0usize;
-    for (name, val) in labels {
-        let pair_len = label_pair_payload_len(name.len(), val.len());
-        payload_len += 1 + varint_len(pair_len as u64) + pair_len;
-    }
-    if chunk_count != 0 {
-        payload_len += 1 + varint_len(chunk_count as u64);
-    }
-    1 + varint_len(payload_len as u64) + payload_len
 }
 
 /// Appends one `QueryStreamResponse.streaming_series` entry (field 3) encoded directly from an
@@ -612,104 +508,7 @@ pub fn encoded_series_chunks_len(series_index: u64, chunks: &[RawChunk<'_>]) -> 
 /// Size of QueryStreamSeriesChunks itself (Go's seriesChunks.Size() batch budget).
 #[inline]
 pub fn series_chunks_payload_len(series_index: u64, chunks: &[RawChunk<'_>]) -> usize {
-    let mut sc_payload_len = if series_index != 0 {
-        1 + varint_len(series_index)
-    } else {
-        0
-    };
-    for c in chunks {
-        let clen = raw_chunk_payload_len(c);
-        sc_payload_len += 1 + varint_len(clen as u64) + clen;
-    }
-    sc_payload_len
-}
-
-/// Appends one `QueryStreamResponse.streaming_series_chunks` entry (field 5) directly from raw
-/// chunk metadata + `&[u8]` chunk bytes into `dst`.
-pub fn encode_query_stream_series_chunks(
-    dst: &mut BytesMut,
-    series_index: u64,
-    chunks: &[RawChunk<'_>],
-) {
-    let sc_payload_len = series_chunks_payload_len(series_index, chunks);
-    dst.reserve(1 + varint_len(sc_payload_len as u64) + sc_payload_len);
-    dst.put_u8(0x2a); // field 5 (QueryStreamResponse.streaming_series_chunks), wire type 2
-    write_varint(dst, sc_payload_len as u64);
-
-    if series_index != 0 {
-        dst.put_u8(0x08); // field 1 (QueryStreamSeriesChunks.series_index), wire type 0
-        write_varint(dst, series_index);
-    }
-    for c in chunks {
-        let clen = raw_chunk_payload_len(c);
-        write_raw_chunk(dst, c, clen);
-    }
-}
-
-/// Exact protobuf wire length of a `QueryStreamResponse` containing `series`
-/// (one field-3 `stringlabels` entry per item), including the trailing
-/// `is_end_of_series_stream` marker when requested.
-pub fn query_stream_timeseries_batch_len<'a, I>(
-    series: I,
-    is_end_of_series_stream: bool,
-) -> Result<usize, QueryStreamEncodeError>
-where
-    I: IntoIterator<Item = (&'a [u8], i64)>,
-{
-    let mut total = 0usize;
-    for (stringlabels, chunk_count) in series {
-        total += encoded_stringlabels_series_len(stringlabels, chunk_count)?;
-    }
-    if is_end_of_series_stream {
-        total += 2;
-    }
-    Ok(total)
-}
-
-/// Encodes a batch of `(stringlabels_bytes, chunk_count)` series into a single `QueryStreamResponse`
-/// protobuf message in `dst`.
-///
-/// One-shot iterators are supported: the reserve is only a `size_hint` estimate.
-pub fn encode_query_stream_timeseries_batch<'a, I>(
-    dst: &mut BytesMut,
-    series: I,
-    is_end_of_series_stream: bool,
-) -> Result<(), QueryStreamEncodeError>
-where
-    I: IntoIterator<Item = (&'a [u8], i64)>,
-{
-    let iter = series.into_iter();
-    dst.reserve(iter.size_hint().0.min(16_384).saturating_mul(280));
-    for (stringlabels, chunk_count) in iter {
-        write_stringlabels_entry(dst, 0x1a, stringlabels, Some(chunk_count))?;
-    }
-    if is_end_of_series_stream {
-        dst.extend_from_slice(&[0x20, 0x01]);
-    }
-    Ok(())
-}
-
-/// Encodes a slice of `(stringlabels, chunk_count)` series into one
-/// `QueryStreamResponse`, reserving from a length-only bound.
-pub fn encode_query_stream_timeseries_slice(
-    dst: &mut BytesMut,
-    series: &[(&[u8], i64)],
-    is_end_of_series_stream: bool,
-) -> Result<(), QueryStreamEncodeError> {
-    let mut estimate = series.iter().fold(0usize, |total, (sl, _)| {
-        total.saturating_add(stringlabels_batch_estimate_len(sl.len()))
-    });
-    if is_end_of_series_stream {
-        estimate = estimate.saturating_add(2);
-    }
-    dst.reserve(estimate);
-    for (stringlabels, chunk_count) in series {
-        write_stringlabels_entry(dst, 0x1a, stringlabels, Some(*chunk_count))?;
-    }
-    if is_end_of_series_stream {
-        dst.extend_from_slice(&[0x20, 0x01]);
-    }
-    Ok(())
+    series_chunks_payload_len_iter(series_index, chunks.iter().copied())
 }
 
 /// Exact payload length of one `QueryStreamSeriesChunks` entry from an iterator of raw chunks.
@@ -730,48 +529,32 @@ where
     payload_len
 }
 
-/// Appends one `QueryStreamResponse.streaming_series_chunks` entry (field 5) from an iterator
-/// of raw chunks using single-pass varint backpatching.
-pub fn encode_query_stream_series_chunks_iter<'a, I>(
+/// Appends one `QueryStreamResponse.streaming_series_chunks` entry (field 5) directly from raw
+/// chunk metadata + `&[u8]` chunk bytes into `dst`.
+pub fn encode_query_stream_series_chunks(
     dst: &mut BytesMut,
     series_index: u64,
-    chunks: I,
-) where
-    I: IntoIterator<Item = RawChunk<'a>>,
-{
-    let iter = chunks.into_iter();
-    let (lower, _) = iter.size_hint();
-    dst.reserve(lower.saturating_mul(2).saturating_add(16));
-    dst.put_u8(0x2a); // field 5 (QueryStreamResponse.streaming_series_chunks), wire type 2
-    let len_pos = dst.len();
-    dst.put_u16(0);
-    let body_start = dst.len();
-    if series_index != 0 {
-        dst.put_u8(0x08); // field 1 (QueryStreamSeriesChunks.series_index), wire type 0
-        write_varint(dst, series_index);
-    }
-    for chunk in iter {
-        let clen = raw_chunk_payload_len(&chunk);
-        write_raw_chunk(dst, &chunk, clen);
-    }
-    let payload_len = dst.len() - body_start;
-    backpatch_len_prefixed(dst, len_pos, body_start, payload_len);
+    chunks: &[RawChunk<'_>],
+) {
+    let sc_payload_len = series_chunks_payload_len(series_index, chunks);
+    dst.reserve(1 + varint_len(sc_payload_len as u64) + sc_payload_len);
+    write_series_chunks(dst, series_index, sc_payload_len, chunks.iter().copied());
 }
 
-/// Writes one `QueryStreamResponse.streaming_series_chunks` entry (field 5) from an
-/// iterator of raw chunks. The caller must have reserved the exact entry length
-/// (e.g. via `series_chunks_payload_len_iter`).
+/// Writes one `QueryStreamResponse.streaming_series_chunks` entry (field 5).
+///
+/// `payload_len` is written verbatim as the entry's length prefix, so it must
+/// equal `series_chunks_payload_len_iter(series_index, chunks)` for exactly the
+/// items `chunks` yields here; any mismatch produces a corrupt message
+/// (checked by a debug assertion). Capacity is grown as needed.
 #[inline]
-pub fn write_series_chunks_iter<'a, I>(
-    dst: &mut BytesMut,
-    series_index: u64,
-    payload_len: usize,
-    chunks: I,
-) where
+fn write_series_chunks<'a, I>(dst: &mut BytesMut, series_index: u64, payload_len: usize, chunks: I)
+where
     I: IntoIterator<Item = RawChunk<'a>>,
 {
     dst.put_u8(0x2a); // field 5 (QueryStreamResponse.streaming_series_chunks), wire type 2
     write_varint(dst, payload_len as u64);
+    let body_start = dst.len();
     if series_index != 0 {
         dst.put_u8(0x08); // field 1 (QueryStreamSeriesChunks.series_index), wire type 0
         write_varint(dst, series_index);
@@ -780,75 +563,51 @@ pub fn write_series_chunks_iter<'a, I>(
         let clen = raw_chunk_payload_len(&chunk);
         write_raw_chunk(dst, &chunk, clen);
     }
+    debug_assert_eq!(
+        dst.len() - body_start,
+        payload_len,
+        "streaming_series_chunks payload_len does not match the bytes written"
+    );
 }
 
-/// Exact protobuf wire length of a `QueryStreamResponse` containing `series_chunks`
-/// (one field-5 entry per item).
-pub fn query_stream_chunks_batch_len(series_chunks: &[(u64, &[RawChunk<'_>])]) -> usize {
-    series_chunks
-        .iter()
-        .map(|(series_index, chunks)| encoded_series_chunks_len(*series_index, chunks))
-        .sum()
-}
-
-/// O(1) length-only upper bound for one raw TSDB chunk on the wire.
+/// Encodes a batch of `(stringlabels_bytes, chunk_count)` series into a single `QueryStreamResponse`
+/// protobuf message in `dst`.
 ///
-/// Reads only `data.len()`; no per-field varint-length pass.
-#[inline(always)]
-pub fn raw_chunk_wire_upper_bound_len(data_len: usize) -> usize {
-    // chunk tag + payload varint + min/max/encoding fields + data tag/len/bytes.
-    1 + 10 + 3 * 11 + 1 + 10 + data_len
-}
-
-/// O(N_chunks) capacity estimate for a `QueryStreamResponse` chunk batch.
-///
-/// Each entry costs at most `12 + sum(28 + chunk data len)` bytes, computed with
-/// pure integer additions over slice lengths. Summing per-entry bounds instead
-/// of scaling the first entry keeps a large first entry from inflating the
-/// capacity for all following entries.
-pub fn estimate_query_stream_chunks_batch_len(series_chunks: &[(u64, &[RawChunk<'_>])]) -> usize {
-    series_chunks.iter().fold(0usize, |total, (_, chunks)| {
-        let entry = chunks.iter().fold(0usize, |entry, chunk| {
-            entry.saturating_add(chunk.data.len().saturating_add(28))
-        });
-        total.saturating_add(entry.saturating_add(12))
-    })
+/// Makes no up-front reservation of its own (one-shot iterators are fine):
+/// pre-size `dst` with `estimate_query_stream_timeseries_batch_len` to encode
+/// typical label sets into a single allocation.
+pub fn encode_query_stream_timeseries_batch<'a, I>(
+    dst: &mut BytesMut,
+    series: I,
+    is_end_of_series_stream: bool,
+) -> Result<(), QueryStreamEncodeError>
+where
+    I: IntoIterator<Item = (&'a [u8], i64)>,
+{
+    for (stringlabels, chunk_count) in series {
+        write_stringlabels_entry(dst, 0x1a, stringlabels, Some(chunk_count))?;
+    }
+    if is_end_of_series_stream {
+        dst.extend_from_slice(&[0x20, 0x01]);
+    }
+    Ok(())
 }
 
 /// Encodes a batch of `(series_index, chunks)` entries into a single `QueryStreamResponse`
-/// protobuf message in `dst`, reserving once from an O(N_chunks) length-only estimate.
+/// protobuf message in `dst`.
+///
+/// Reserves the exact wire length once up front (an O(N_chunks) pass over
+/// chunk metadata and data lengths), so the batch is written without growing.
 pub fn encode_query_stream_chunks_batch(
     dst: &mut BytesMut,
     series_chunks: &[(u64, &[RawChunk<'_>])],
 ) {
-    dst.reserve(estimate_query_stream_chunks_batch_len(series_chunks));
+    let total = series_chunks.iter().fold(0usize, |total, (series_index, chunks)| {
+        total.saturating_add(encoded_series_chunks_len(*series_index, chunks))
+    });
+    dst.reserve(total);
     for (series_index, chunks) in series_chunks {
-        // Reserve a generous per-entry upper bound from the length-only chunk
-        // estimate, then compute the exact payload length while writing.
-        let mut payload_len = if *series_index != 0 {
-            1 + varint_len(*series_index)
-        } else {
-            0
-        };
-        for c in *chunks {
-            payload_len += raw_chunk_wire_upper_bound_len(c.data.len());
-        }
-        let entry_len = 1 + varint_len(payload_len as u64) + payload_len;
-        dst.reserve(entry_len);
-        dst.put_u8(0x2a); // field 5 (QueryStreamResponse.streaming_series_chunks), wire type 2
-        let len_pos = dst.len();
-        dst.put_u16(0);
-        let body_start = dst.len();
-        if *series_index != 0 {
-            dst.put_u8(0x08); // field 1 (QueryStreamSeriesChunks.series_index), wire type 0
-            write_varint(dst, *series_index);
-        }
-        for c in *chunks {
-            let clen = raw_chunk_payload_len(c);
-            write_raw_chunk(dst, c, clen);
-        }
-        let actual_payload_len = dst.len() - body_start;
-        backpatch_len_prefixed(dst, len_pos, body_start, actual_payload_len);
+        encode_query_stream_series_chunks(dst, *series_index, chunks);
     }
 }
 
@@ -938,16 +697,12 @@ impl QueryStreamBatchBuilder {
         encode_query_stream_series_chunks(&mut self.buf, series_index, chunks);
     }
 
-    /// Appends one `streaming_series_chunks` entry from an iterator of raw chunks.
-    #[inline]
-    pub fn push_series_chunks_iter<'a, I>(&mut self, series_index: u64, chunks: I)
-    where
-        I: IntoIterator<Item = RawChunk<'a>>,
-    {
-        encode_query_stream_series_chunks_iter(&mut self.buf, series_index, chunks);
-    }
-
-    /// Appends one `streaming_series_chunks` entry with a precomputed payload length.
+    /// Appends one `streaming_series_chunks` entry from an iterator of raw chunks
+    /// whose payload length the caller already computed.
+    ///
+    /// `payload_len` must equal `series_chunks_payload_len_iter(series_index, chunks)`
+    /// for exactly the items `chunks` yields here, or the output is corrupt
+    /// (checked by a debug assertion).
     #[inline]
     pub fn push_series_chunks_iter_with_len<'a, I>(
         &mut self,
@@ -957,7 +712,7 @@ impl QueryStreamBatchBuilder {
     ) where
         I: IntoIterator<Item = RawChunk<'a>>,
     {
-        write_series_chunks_iter(&mut self.buf, series_index, payload_len, chunks);
+        write_series_chunks(&mut self.buf, series_index, payload_len, chunks);
     }
 
     /// Splits off the encoded protobuf message as `Bytes`, retaining buffer capacity for reuse.
@@ -1249,46 +1004,85 @@ mod tests {
             .collect()
     }
 
+    fn prost_response(series: &[(&[u8], i64)], end: bool) -> Vec<u8> {
+        ingesterpb::QueryStreamResponse {
+            streaming_series: series
+                .iter()
+                .map(|(sl, cc)| ingesterpb::QueryStreamSeries {
+                    labels: decode_stringlabels(sl),
+                    chunk_count: *cc,
+                })
+                .collect(),
+            is_end_of_series_stream: end,
+            streaming_series_chunks: Vec::new(),
+        }
+        .encode_to_vec()
+    }
+
+    fn decode_stringlabels(sl: &[u8]) -> Vec<cortexpb::LabelPair> {
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos < sl.len() {
+            let (klen, kstart) = decode_stringlabel_len(sl, pos).unwrap();
+            let (vlen, vstart) = decode_stringlabel_len(sl, kstart + klen).unwrap();
+            out.push(cortexpb::LabelPair {
+                name: Bytes::copy_from_slice(&sl[kstart..kstart + klen]),
+                value: Bytes::copy_from_slice(&sl[vstart..vstart + vlen]),
+            });
+            pos = vstart + vlen;
+        }
+        out
+    }
+
     #[test]
-    fn test_batch_exact_reserve_avoids_reallocation() {
+    fn test_timeseries_batch_estimate_presize_does_not_grow() {
         for typical in [false, true] {
             let series = make_stringlabels_batch(10_000, typical);
             let input: Vec<(&[u8], i64)> = series
                 .iter()
                 .map(|sl| (sl.as_slice(), 3i64))
                 .collect();
-            let expected_len =
-                query_stream_timeseries_batch_len(input.iter().copied(), true).unwrap();
-
-            let mut dst = BytesMut::new();
-            encode_query_stream_timeseries_slice(&mut dst, &input, true).unwrap();
-            assert_eq!(dst.len(), expected_len);
-            assert!(dst.capacity() >= expected_len);
-            assert!(dst.capacity() < expected_len.saturating_mul(2));
-
-            let decoded = ingesterpb::QueryStreamResponse::decode(&dst[..]).unwrap();
-            assert_eq!(decoded.streaming_series.len(), 10_000);
-            assert!(decoded.is_end_of_series_stream);
+            let estimate = estimate_query_stream_timeseries_batch_len(input.iter().copied(), true);
+            let mut dst = BytesMut::with_capacity(estimate);
+            let (ptr, cap) = (dst.as_ptr(), dst.capacity());
+            encode_query_stream_timeseries_batch(&mut dst, input.iter().copied(), true).unwrap();
+            assert_eq!(dst.as_ptr(), ptr, "typical={typical}: buffer moved");
+            assert_eq!(dst.capacity(), cap, "typical={typical}: buffer grew");
+            assert_eq!(&dst[..], &prost_response(&input, true)[..]);
         }
     }
 
     #[test]
-    fn test_metrics_batch_exact_reserve() {
-        let metrics = make_stringlabels_batch(10_000, true);
-        let input: Vec<&[u8]> = metrics.iter().map(|sl| sl.as_slice()).collect();
-        let expected =
-            metrics_for_label_matchers_response_len(input.iter().copied()).unwrap();
-        let mut dst = BytesMut::new();
-        encode_metrics_for_label_matchers_slice(&mut dst, &input).unwrap();
-        assert_eq!(dst.len(), expected);
-        assert!(dst.capacity() >= expected);
-        assert!(dst.capacity() < expected.saturating_mul(2));
-        let decoded = ingesterpb::MetricsForLabelMatchersResponse::decode(&dst[..]).unwrap();
-        assert_eq!(decoded.metric.len(), 10_000);
+    fn test_metrics_estimate_presize_does_not_grow() {
+        for typical in [false, true] {
+            let metrics = make_stringlabels_batch(10_000, typical);
+            let estimate = estimate_metrics_for_label_matchers_response_len(
+                metrics.iter().map(Vec::as_slice),
+            );
+            let mut dst = BytesMut::with_capacity(estimate);
+            let (ptr, cap) = (dst.as_ptr(), dst.capacity());
+            encode_metrics_for_label_matchers_response(&mut dst, metrics.iter().map(Vec::as_slice))
+                .unwrap();
+            assert_eq!(dst.as_ptr(), ptr, "typical={typical}: buffer moved");
+            assert_eq!(dst.capacity(), cap, "typical={typical}: buffer grew");
+            let prost_wire = ingesterpb::MetricsForLabelMatchersResponse {
+                metric: metrics
+                    .iter()
+                    .map(|sl| cortexpb::Metric {
+                        labels: decode_stringlabels(sl),
+                    })
+                    .collect(),
+            }
+            .encode_to_vec();
+            assert_eq!(&dst[..], &prost_wire[..]);
+        }
+        assert_eq!(estimate_metrics_for_label_matchers_response_len(std::iter::empty()), 0);
+        assert_eq!(estimate_query_stream_timeseries_batch_len(std::iter::empty(), false), 0);
+        assert_eq!(estimate_query_stream_timeseries_batch_len(std::iter::empty(), true), 2);
     }
 
     #[test]
-    fn test_chunks_batch_exact_reserve() {
+    fn test_chunks_batch_reserves_exact_wire_len_once() {
         let data = vec![0xabu8; 128];
         let chunks = [
             RawChunk {
@@ -1299,64 +1093,71 @@ mod tests {
             },
             RawChunk {
                 encoding: 1,
-                min_timestamp_ms: 1_700_000_600_001,
-                max_timestamp_ms: 1_700_001_200_000,
+                min_timestamp_ms: -1,
+                max_timestamp_ms: i64::MAX,
                 data: &data,
             },
         ];
-        let entries: Vec<(u64, &[RawChunk<'_>])> =
-            (0..10_000u64).map(|i| (i, chunks.as_slice())).collect();
-        let expected = query_stream_chunks_batch_len(&entries);
-        let mut dst = BytesMut::new();
-        encode_query_stream_chunks_batch(&mut dst, &entries);
-        assert_eq!(dst.len(), expected);
-        assert!(dst.capacity() >= expected);
-        assert!(dst.capacity() < expected.saturating_mul(2));
-        let decoded = ingesterpb::QueryStreamResponse::decode(&dst[..]).unwrap();
-        assert_eq!(decoded.streaming_series_chunks.len(), 10_000);
+        for n in [1u64, 2, 10_000] {
+            let entries: Vec<(u64, &[RawChunk<'_>])> =
+                (0..n).map(|i| (i, chunks.as_slice())).collect();
+            let mut dst = BytesMut::new();
+            encode_query_stream_chunks_batch(&mut dst, &entries);
+            let prost_wire = ingesterpb::QueryStreamResponse {
+                streaming_series: Vec::new(),
+                is_end_of_series_stream: false,
+                streaming_series_chunks: entries
+                    .iter()
+                    .map(|(i, cs)| ingesterpb::QueryStreamSeriesChunks {
+                        series_index: *i,
+                        chunks: cs
+                            .iter()
+                            .map(|c| ingesterpb::Chunk {
+                                start_timestamp_ms: c.min_timestamp_ms,
+                                end_timestamp_ms: c.max_timestamp_ms,
+                                encoding: c.encoding,
+                                data: Bytes::copy_from_slice(c.data),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            }
+            .encode_to_vec();
+            assert_eq!(&dst[..], &prost_wire[..], "n={n}");
+            // A single exact reserve on an empty buffer: capacity == wire length.
+            assert_eq!(dst.capacity(), prost_wire.len(), "n={n}");
+        }
     }
 
     #[test]
     fn test_builder_reserve_then_finish_avoids_mid_batch_growth() {
         let series = make_stringlabels_batch(128, true);
-        let expected = query_stream_timeseries_batch_len(
-            series.iter().map(|sl| (sl.as_slice(), 3i64)),
-            true,
-        )
-        .unwrap();
-        let estimate = estimate_query_stream_timeseries_batch_len(
-            series.iter().map(|sl| (sl.as_slice(), 3i64)),
-            true,
-        );
-        let mut builder = QueryStreamBatchBuilder::with_capacity(64 * 1024);
-        builder.reserve(estimate);
-        for sl in &series {
-            builder.push_series_stringlabels(sl, 3).unwrap();
+        let input: Vec<(&[u8], i64)> = series.iter().map(|sl| (sl.as_slice(), 3i64)).collect();
+        let expected = prost_response(&input, true);
+        let estimate = estimate_query_stream_timeseries_batch_len(input.iter().copied(), true);
+        let mut builder = QueryStreamBatchBuilder::new();
+        for round in 0..2 {
+            // After finish(), only spare capacity is retained; reserve() before
+            // the next batch restores a single batch-sized allocation.
+            builder.reserve(estimate);
+            let cap = builder.capacity();
+            builder.push_series_stringlabels(input[0].0, 3).unwrap();
+            let ptr = builder.as_bytes().as_ptr();
+            for (sl, cc) in &input[1..] {
+                builder.push_series_stringlabels(sl, *cc).unwrap();
+            }
+            builder.set_end_of_series_stream();
+            assert_eq!(builder.capacity(), cap, "round {round}: batch grew");
+            assert_eq!(builder.as_bytes().as_ptr(), ptr, "round {round}: batch moved");
+            assert_eq!(&builder.finish()[..], &expected[..]);
         }
-        builder.set_end_of_series_stream();
-        assert!(builder.capacity() >= expected);
-        assert!(builder.capacity() < expected.saturating_mul(2));
-        let first = builder.finish();
-        assert_eq!(first.len(), expected);
-
-        // After finish, only spare capacity is retained. Calling reserve() before the
-        // next batch restores a single batch-sized allocation.
-        assert!(builder.capacity() <= estimate);
-        builder.reserve(estimate);
-        assert!(builder.capacity() >= estimate);
-        for sl in &series {
-            builder.push_series_stringlabels(sl, 3).unwrap();
-        }
-        builder.set_end_of_series_stream();
-        assert!(builder.capacity() >= expected);
-        assert!(builder.capacity() < expected.saturating_mul(2));
-        assert_eq!(&builder.finish()[..], &first[..]);
     }
 
     #[test]
     fn test_varint_width_matches_exact_payload_for_all_stringlabels() {
         // Exhaustively validate the 1-byte/2-byte length-varint selection for
-        // short label parts across the 128-byte boundary, including empty parts.
+        // short label parts across the 128-byte boundary, including empty parts,
+        // with every chunk_count width (0 omits the field; i64::MIN takes 11 bytes).
         for klen in 0usize..8 {
             for vlen in 0usize..8 {
                 for count in 1usize..12 {
@@ -1367,10 +1168,8 @@ mod tests {
                         pairs.push((k.as_slice(), v.as_slice()));
                     }
                     let sl = encode_stringlabels(&pairs);
-                    let payload_len = stringlabels_payload_len(&sl, None).unwrap();
                     let mut dst = BytesMut::new();
                     encode_metric_stringlabels(&mut dst, &sl).unwrap();
-                    let mut expected = BytesMut::new();
                     let msg = ingesterpb::MetricsForLabelMatchersResponse {
                         metric: vec![cortexpb::Metric {
                             labels: pairs
@@ -1382,13 +1181,23 @@ mod tests {
                                 .collect(),
                         }],
                     };
-                    expected.extend_from_slice(&msg.encode_to_vec());
-                    assert_eq!(&dst[..], &expected[..], "klen={klen} vlen={vlen} count={count}");
-                    assert_eq!(
-                        dst.len(),
-                        1 + varint_len(payload_len as u64) + payload_len,
-                        "length helper mismatch"
-                    );
+                    assert_eq!(&dst[..], &msg.encode_to_vec()[..], "klen={klen} vlen={vlen} count={count}");
+
+                    for cc in [0i64, 1, 127, 128, i64::MAX, i64::MIN] {
+                        let mut dst = BytesMut::new();
+                        encode_query_stream_series_stringlabels(&mut dst, &sl, cc).unwrap();
+                        let expected = ingesterpb::QueryStreamResponse {
+                            streaming_series: vec![make_prost_series(&pairs, cc)],
+                            is_end_of_series_stream: false,
+                            streaming_series_chunks: Vec::new(),
+                        }
+                        .encode_to_vec();
+                        assert_eq!(
+                            &dst[..],
+                            &expected[..],
+                            "klen={klen} vlen={vlen} count={count} cc={cc}"
+                        );
+                    }
                 }
             }
         }
@@ -1398,10 +1207,8 @@ mod tests {
             let k = vec![b'k'; 20];
             let v = vec![b'v'; vlen];
             let sl = encode_stringlabels(&[(&k, &v)]);
-            let payload_len = stringlabels_payload_len(&sl, Some(i64::MIN)).unwrap();
             let mut dst = BytesMut::new();
             encode_query_stream_series_stringlabels(&mut dst, &sl, i64::MIN).unwrap();
-            let mut expected = BytesMut::new();
             let msg = ingesterpb::QueryStreamResponse {
                 streaming_series: vec![ingesterpb::QueryStreamSeries {
                     labels: vec![cortexpb::LabelPair {
@@ -1413,13 +1220,33 @@ mod tests {
                 is_end_of_series_stream: false,
                 streaming_series_chunks: Vec::new(),
             };
-            expected.extend_from_slice(&msg.encode_to_vec());
-            assert_eq!(&dst[..], &expected[..], "vlen={vlen}");
-            assert_eq!(
-                dst.len(),
-                1 + varint_len(payload_len as u64) + payload_len,
-                "length helper mismatch vlen={vlen}"
-            );
+            assert_eq!(&dst[..], &msg.encode_to_vec()[..], "vlen={vlen}");
+        }
+    }
+
+    #[test]
+    fn test_one_byte_length_choice_near_128_with_chunk_count() {
+        // Single pair of total stringlabels length L = 2 + k + v; sweep L across
+        // the sl_len < 64 cut-off and payloads across 127/128 for every
+        // chunk_count width.
+        for k in 1usize..=40 {
+            for v in 1usize..=40 {
+                let kb = vec![b'k'; k];
+                let vb = vec![b'v'; v];
+                let pairs = [(kb.as_slice(), vb.as_slice()), (kb.as_slice(), vb.as_slice())];
+                let sl = encode_stringlabels(&pairs);
+                for cc in [0i64, 1, 127, 128, i64::MAX, i64::MIN] {
+                    let mut dst = BytesMut::new();
+                    encode_query_stream_series_stringlabels(&mut dst, &sl, cc).unwrap();
+                    let expected = ingesterpb::QueryStreamResponse {
+                        streaming_series: vec![make_prost_series(&pairs, cc)],
+                        is_end_of_series_stream: false,
+                        streaming_series_chunks: Vec::new(),
+                    }
+                    .encode_to_vec();
+                    assert_eq!(&dst[..], &expected[..], "k={k} v={v} cc={cc}");
+                }
+            }
         }
     }
 
@@ -1439,15 +1266,15 @@ mod tests {
         assert_eq!(decoded.streaming_series.len(), 1_000);
     }
 
+    type Pair = (Vec<u8>, Vec<u8>);
+    type PairList = Vec<Pair>;
+
     /// Builds a 65-byte stringlabels entry whose encoded payload is 101 bytes.
     ///
     /// 65 * 2 >= 128 forces the 2-byte length placeholder, but the 101-byte
     /// payload only needs a 1-byte length. The tail therefore shrinks by one
     /// byte, so writing the last pair must not rely on an exact-wire-size
     /// reservation.
-    type Pair = (Vec<u8>, Vec<u8>);
-    type PairList = Vec<Pair>;
-
     fn make_shrinking_two_byte_len_entry() -> (Vec<u8>, PairList) {
         let mut pairs: PairList = (0..8)
             .map(|i| (vec![b'a' + i as u8], vec![b'0' + i as u8; 4]))
@@ -1460,7 +1287,10 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         assert_eq!(sl.len(), 65);
-        assert_eq!(stringlabels_payload_len(&sl, Some(0)).unwrap(), 101);
+        assert_eq!(decode_stringlabels(&sl).len(), pairs.len());
+        let as_slices: Vec<(&[u8], &[u8])> =
+            pairs.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+        assert_eq!(make_prost_series(&as_slices, 0).encoded_len(), 101);
         assert!(sl.len() * 2 >= 128);
         (sl, pairs)
     }
@@ -1469,7 +1299,7 @@ mod tests {
     fn test_shrinking_two_byte_len_entry_tight_buffer_no_overflow() {
         let (sl, pairs) = make_shrinking_two_byte_len_entry();
         for cc in [0i64, 3] {
-            let exact = encoded_stringlabels_series_len(&sl, cc).unwrap();
+            let exact = prost_response(&[(sl.as_slice(), cc)], false).len();
             let mut dst = BytesMut::with_capacity(exact);
             write_stringlabels_entry(&mut dst, 0x1a, &sl, Some(cc)).unwrap();
             assert_eq!(dst.len(), exact);
@@ -1494,7 +1324,7 @@ mod tests {
         let (sl, _) = make_shrinking_two_byte_len_entry();
         let short = encode_stringlabels(&[(b"__name__", b"up")]);
         let batch = [(short.as_slice(), 0i64), (sl.as_slice(), 3i64)];
-        let exact = query_stream_timeseries_batch_len(batch.iter().copied(), false).unwrap();
+        let exact = prost_response(&batch, false).len();
         let mut dst = BytesMut::with_capacity(exact);
         encode_query_stream_timeseries_batch(&mut dst, batch.iter().copied(), false).unwrap();
         assert_eq!(dst.len(), exact);
@@ -1514,106 +1344,75 @@ mod tests {
         assert_eq!(decoded.streaming_series.len(), 1);
     }
 
-    #[derive(Clone)]
-    struct SharedCursorChunks<'a> {
-        chunks: &'a [RawChunk<'a>],
-        cursor: std::rc::Rc<std::cell::Cell<usize>>,
-    }
-
-    impl<'a> Iterator for SharedCursorChunks<'a> {
-        type Item = RawChunk<'a>;
-
-        fn next(&mut self) -> Option<Self::Item> {
-            let idx = self.cursor.get();
-            let chunk = self.chunks.get(idx).copied()?;
-            self.cursor.set(idx + 1);
-            Some(chunk)
-        }
-    }
-
-    #[test]
-    fn test_chunks_iter_single_pass_clone_shared_cursor() {
-        use std::cell::Cell;
-        use std::rc::Rc;
-
-        let small = [0x11u8; 37];
-        let boundary = [0x22u8; 128];
-        let large = [0x33u8; 4096];
-        let raw = [
+    fn chunks_parity_fixture<'a>(small: &'a [u8], boundary: &'a [u8], large: &'a [u8]) -> [RawChunk<'a>; 3] {
+        [
             RawChunk {
                 encoding: 1,
                 min_timestamp_ms: 1_700_000_000_000,
                 max_timestamp_ms: 1_700_000_060_000,
-                data: &small,
+                data: small,
             },
             RawChunk {
                 encoding: 4,
                 min_timestamp_ms: -1,
                 max_timestamp_ms: i64::MAX,
-                data: &boundary,
+                data: boundary,
             },
             RawChunk {
                 encoding: 9,
                 min_timestamp_ms: i64::MIN,
                 max_timestamp_ms: 0,
-                data: &large,
+                data: large,
             },
-        ];
-        let prost_msg = ingesterpb::QueryStreamResponse {
-            streaming_series: Vec::new(),
-            is_end_of_series_stream: false,
-            streaming_series_chunks: vec![ingesterpb::QueryStreamSeriesChunks {
-                series_index: u64::MAX,
-                chunks: raw
-                    .iter()
-                    .map(|c| ingesterpb::Chunk {
-                        start_timestamp_ms: c.min_timestamp_ms,
-                        end_timestamp_ms: c.max_timestamp_ms,
-                        encoding: c.encoding,
-                        data: Bytes::copy_from_slice(c.data),
-                    })
-                    .collect(),
-            }],
-        };
-        let expected = prost_msg.encode_to_vec();
+        ]
+    }
 
-        let cursor = Rc::new(Cell::new(0usize));
-        let iter = SharedCursorChunks {
-            chunks: &raw,
-            cursor: Rc::clone(&cursor),
-        };
-        let mut dst = BytesMut::new();
-        encode_query_stream_series_chunks_iter(&mut dst, u64::MAX, iter);
-        assert_eq!(&dst[..], &expected[..]);
-        assert_eq!(
-            ingesterpb::QueryStreamResponse::decode(&dst[..]).unwrap(),
-            prost_msg
-        );
-        assert_eq!(cursor.get(), raw.len());
+    #[test]
+    fn test_chunks_iter_with_len_matches_prost_and_slice_encoder() {
+        let (small, boundary, large) = ([0x11u8; 37], [0x22u8; 128], [0x33u8; 4096]);
+        let raw = chunks_parity_fixture(&small, &boundary, &large);
+        for series_index in [0u64, 1, u64::MAX] {
+            let expected = ingesterpb::QueryStreamResponse {
+                streaming_series: Vec::new(),
+                is_end_of_series_stream: false,
+                streaming_series_chunks: vec![ingesterpb::QueryStreamSeriesChunks {
+                    series_index,
+                    chunks: raw
+                        .iter()
+                        .map(|c| ingesterpb::Chunk {
+                            start_timestamp_ms: c.min_timestamp_ms,
+                            end_timestamp_ms: c.max_timestamp_ms,
+                            encoding: c.encoding,
+                            data: Bytes::copy_from_slice(c.data),
+                        })
+                        .collect(),
+                }],
+            }
+            .encode_to_vec();
 
+            // Production shape: size from a clone of a mapped slice iterator,
+            // then write from the original.
+            let iter = raw.iter().copied();
+            let len = series_chunks_payload_len_iter(series_index, iter.clone());
+            let mut builder = QueryStreamBatchBuilder::new();
+            builder.push_series_chunks_iter_with_len(series_index, len, iter);
+            assert_eq!(&builder.finish()[..], &expected[..], "series_index={series_index}");
+
+            let mut slice = BytesMut::new();
+            encode_query_stream_series_chunks(&mut slice, series_index, &raw);
+            assert_eq!(&slice[..], &expected[..], "series_index={series_index}");
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "payload_len does not match")]
+    fn test_chunks_iter_with_wrong_len_is_caught_in_debug() {
+        let (small, boundary, large) = ([0x11u8; 37], [0x22u8; 128], [0x33u8; 4096]);
+        let raw = chunks_parity_fixture(&small, &boundary, &large);
+        let len = series_chunks_payload_len(7, &raw);
         let mut builder = QueryStreamBatchBuilder::new();
-        builder.push_series_chunks_iter(
-            u64::MAX,
-            SharedCursorChunks {
-                chunks: &raw,
-                cursor: Rc::new(Cell::new(0usize)),
-            },
-        );
-        assert_eq!(&builder.finish()[..], &expected[..]);
-
-        let mut one_shot_idx = 0usize;
-        let one_shot = std::iter::from_fn(|| {
-            let chunk = raw.get(one_shot_idx).copied()?;
-            one_shot_idx += 1;
-            Some(chunk)
-        });
-        let mut one_shot_dst = BytesMut::new();
-        encode_query_stream_series_chunks_iter(&mut one_shot_dst, u64::MAX, one_shot);
-        assert_eq!(&one_shot_dst[..], &expected[..]);
-        assert_eq!(
-            ingesterpb::QueryStreamResponse::decode(&one_shot_dst[..]).unwrap(),
-            prost_msg
-        );
+        builder.push_series_chunks_iter_with_len(7, len - 1, raw.iter().copied());
     }
 
     #[test]
