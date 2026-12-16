@@ -1126,78 +1126,81 @@ impl SeriesLabelsDeduplicator {
                 hash_sorted_str_pairs(pairs.iter().copied())
             };
 
-            let equals = |existing: &PromLabels| match &prepared {
-                Some(labels) => existing == labels,
-                None => prom_labels_eq_str_pairs(existing, pairs),
-            };
-
             let mut state = self.state.lock();
-            let mut found = None;
-            if let Some(existing) = state.unique_series.get(&fingerprint) {
-                if equals(existing.as_prom_labels()) {
-                    self.metrics.series_labels_deduplicated.inc();
-                    found = Some(existing.clone());
-                }
-            } else {
-                let labels = match &prepared {
-                    Some(labels) => labels.clone(),
-                    None => labels_from_str_pairs(pairs),
-                };
-                tracker.increase_memory_consumption_for_labels(&labels)?;
-                #[cfg(test)]
-                self.label_build_count.fetch_add(1, Ordering::Relaxed);
-                let shared = SharedPromLabels::new(labels);
-                state.unique_series.insert(fingerprint, shared.clone());
-                drop(state);
-                let canonical = self.canonical_hash(&shared, fingerprint);
-                out.push((shared, canonical));
-                after_each(index, out.last().unwrap())?;
-                continue;
-            }
-
-            if found.is_none() {
-                if let Some(bucket) = state
-                    .conflict_series
-                    .as_ref()
-                    .and_then(|conflicts| conflicts.get(&fingerprint))
-                {
-                    for existing in bucket {
-                        if equals(existing.as_prom_labels()) {
-                            self.metrics.series_labels_deduplicated.inc();
-                            found = Some(existing.clone());
-                            break;
-                        }
-                    }
-                }
-            }
-
-            let shared = match found {
-                Some(shared) => shared,
-                None => {
-                    let labels = match &prepared {
-                        Some(labels) => labels.clone(),
-                        None => labels_from_str_pairs(pairs),
-                    };
-                    tracker.increase_memory_consumption_for_labels(&labels)?;
-                    #[cfg(test)]
-                    self.label_build_count.fetch_add(1, Ordering::Relaxed);
-                    let shared = SharedPromLabels::new(labels);
-                    let conflicts = state
-                        .conflict_series
-                        .get_or_insert_with(|| HashMap::with_hasher(FastU64BuildHasher));
-                    conflicts
-                        .entry(fingerprint)
-                        .or_default()
-                        .push(shared.clone());
-                    shared
-                }
-            };
+            let shared = self.deduplicate_str_pairs_batch_entry(
+                &mut state,
+                fingerprint,
+                prepared.as_ref(),
+                pairs,
+                tracker,
+            );
             drop(state);
+            let shared = shared.map_err(E::from)?;
             let canonical = self.canonical_hash(&shared, fingerprint);
             out.push((shared, canonical));
             after_each(index, out.last().unwrap())?;
         }
         Ok(())
+    }
+
+    fn deduplicate_str_pairs_batch_entry(
+        &self,
+        state: &mut DeduplicatorState,
+        fingerprint: u64,
+        prepared: Option<&PromLabels>,
+        pairs: &[(&str, &str)],
+        tracker: &MemoryConsumptionTracker,
+    ) -> Result<SharedPromLabels, LimitError> {
+        let equals = |existing: &PromLabels| match prepared {
+            Some(labels) => existing == labels,
+            None => prom_labels_eq_str_pairs(existing, pairs),
+        };
+        let build_labels = || match prepared {
+            Some(labels) => labels.clone(),
+            None => labels_from_str_pairs(pairs),
+        };
+
+        if let Some(existing) = state.unique_series.get(&fingerprint) {
+            if equals(existing.as_prom_labels()) {
+                self.metrics.series_labels_deduplicated.inc();
+                return Ok(existing.clone());
+            }
+        } else {
+            let labels = build_labels();
+            tracker.increase_memory_consumption_for_labels(&labels)?;
+            #[cfg(test)]
+            self.label_build_count.fetch_add(1, Ordering::Relaxed);
+            let shared = SharedPromLabels::new(labels);
+            state.unique_series.insert(fingerprint, shared.clone());
+            return Ok(shared);
+        }
+
+        if let Some(bucket) = state
+            .conflict_series
+            .as_ref()
+            .and_then(|conflicts| conflicts.get(&fingerprint))
+        {
+            for existing in bucket {
+                if equals(existing.as_prom_labels()) {
+                    self.metrics.series_labels_deduplicated.inc();
+                    return Ok(existing.clone());
+                }
+            }
+        }
+
+        let labels = build_labels();
+        tracker.increase_memory_consumption_for_labels(&labels)?;
+        #[cfg(test)]
+        self.label_build_count.fetch_add(1, Ordering::Relaxed);
+        let shared = SharedPromLabels::new(labels);
+        let conflicts = state
+            .conflict_series
+            .get_or_insert_with(|| HashMap::with_hasher(FastU64BuildHasher));
+        conflicts
+            .entry(fingerprint)
+            .or_default()
+            .push(shared.clone());
+        Ok(shared)
     }
 
     fn canonical_hash(&self, shared: &SharedPromLabels, fingerprint: u64) -> u64 {

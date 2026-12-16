@@ -438,57 +438,124 @@ fn batch_output_is_appended_in_input_order_and_deterministic() {
     assert_eq!(out[1].1, out[3].1);
 }
 
+struct ReentrantLimitError {
+    message: String,
+    series_count: usize,
+}
+
+thread_local! {
+    static REENTRANT_HASH_DEDUP: std::cell::RefCell<Option<Arc<SeriesLabelsDeduplicator>>> =
+        const { std::cell::RefCell::new(None) };
+    static REENTRANT_ERROR_DEDUP: std::cell::RefCell<Option<Arc<SeriesLabelsDeduplicator>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl From<LimitError> for ReentrantLimitError {
+    fn from(err: LimitError) -> Self {
+        let series_count = REENTRANT_ERROR_DEDUP.with(|dedup| {
+            dedup
+                .borrow()
+                .as_ref()
+                .expect("re-entrant error conversion deduplicator")
+                .series_count()
+        });
+        Self {
+            message: err.0,
+            series_count,
+        }
+    }
+}
+
+fn run_with_deadlock_timeout(name: &str, f: impl FnOnce() + Send + 'static) {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        f();
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap_or_else(|_| panic!("{name} deadlocked"));
+}
+
 #[test]
 fn callbacks_and_custom_hashers_may_reenter_series_count_without_deadlock() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let dedup = std::sync::Arc::new(SeriesLabelsDeduplicator::new(
-        SeriesDeduplicatorMetrics::new(None),
-    ));
-    let tracker = MemoryConsumptionTracker::unlimited();
-    let callback_called = Arc::new(AtomicBool::new(false));
-    let callback_called_inner = Arc::clone(&callback_called);
-    let dedup_for_callback = Arc::clone(&dedup);
-    let batches: Vec<&[(&str, &str)]> = vec![&[("__name__", "one"), ("job", "api")]];
-    let mut out = Vec::new();
-    dedup
-        .deduplicate_str_pairs_batch_with(&batches, &tracker, &mut out, move |_, _| {
-            assert_eq!(dedup_for_callback.series_count(), 1);
-            callback_called_inner.store(true, Ordering::Release);
-            Ok::<(), LimitError>(())
-        })
-        .unwrap();
-    assert!(callback_called.load(Ordering::Acquire));
+    run_with_deadlock_timeout("custom hasher", || {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_in_hash = Arc::clone(&calls);
+        let dedup = Arc::new(SeriesLabelsDeduplicator::with_hash_func(
+            SeriesDeduplicatorMetrics::new(None),
+            Box::new(move |_| {
+                REENTRANT_HASH_DEDUP.with(|slot| {
+                    assert_eq!(
+                        slot.borrow()
+                            .as_ref()
+                            .expect("re-entrant hash deduplicator")
+                            .series_count(),
+                        0
+                    );
+                });
+                calls_in_hash.fetch_add(1, Ordering::SeqCst);
+                42
+            }),
+        ));
+        REENTRANT_HASH_DEDUP.with(|slot| {
+            *slot.borrow_mut() = Some(Arc::clone(&dedup));
+        });
 
-    let hash_dedup = std::sync::Arc::new(SeriesLabelsDeduplicator::with_hash_func(
-        SeriesDeduplicatorMetrics::new(None),
-        Box::new(|_| 42),
-    ));
-    let hash_seen = Arc::new(AtomicBool::new(false));
-    let hash_seen_for_callback = Arc::clone(&hash_seen);
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let dedup_for_hash = Arc::clone(&hash_dedup);
-    std::thread::spawn(move || {
-        let _ = entered_tx.send(());
         let mut out = Vec::new();
-        hash_dedup
+        dedup
+            .deduplicate_str_pairs_batch(
+                &[&[("__name__", "one"), ("job", "api")]],
+                &MemoryConsumptionTracker::unlimited(),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    });
+
+    run_with_deadlock_timeout("custom error conversion", || {
+        let dedup = Arc::new(SeriesLabelsDeduplicator::new(
+            SeriesDeduplicatorMetrics::new(None),
+        ));
+        REENTRANT_ERROR_DEDUP.with(|slot| {
+            *slot.borrow_mut() = Some(Arc::clone(&dedup));
+        });
+        let pairs: Vec<(&str, &str)> = vec![("__name__", "first")];
+        let limit = pair_size(&pairs) - 1;
+        let tracker = MemoryConsumptionTracker::new(limit, None);
+        let batches: Vec<&[(&str, &str)]> = vec![&pairs];
+        let mut out = Vec::new();
+        let err: ReentrantLimitError = dedup
+            .deduplicate_str_pairs_batch_with(&batches, &tracker, &mut out, |_, _| {
+                Ok::<(), ReentrantLimitError>(())
+            })
+            .unwrap_err();
+        assert_eq!(err.series_count, 0);
+        assert!(err.message.contains("memory"));
+    });
+
+    run_with_deadlock_timeout("after_each", || {
+        let dedup = Arc::new(SeriesLabelsDeduplicator::new(
+            SeriesDeduplicatorMetrics::new(None),
+        ));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_in_callback = Arc::clone(&calls);
+        let dedup_in_callback = Arc::clone(&dedup);
+        let mut out = Vec::new();
+        dedup
             .deduplicate_str_pairs_batch_with(
-                &[&[("__name__", "two"), ("job", "api")]],
+                &[&[("__name__", "one"), ("job", "api")]],
                 &MemoryConsumptionTracker::unlimited(),
                 &mut out,
                 move |_, _| {
-                    let _ = dedup_for_hash.series_count();
-                    hash_seen_for_callback.store(true, Ordering::Release);
+                    assert_eq!(dedup_in_callback.series_count(), 1);
+                    calls_in_callback.fetch_add(1, Ordering::SeqCst);
                     Ok::<(), LimitError>(())
                 },
             )
             .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     });
-    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !hash_seen.load(Ordering::Acquire) {
-        assert!(std::time::Instant::now() < deadline, "deadlock detected");
-        std::thread::yield_now();
-    }
 }

@@ -262,6 +262,10 @@ impl RawSeriesResponse {
                     decode_store_label_pairs(entry, pairs, series_depth)?;
                     ranges.push(start..pairs.len());
                 }
+                2 => {
+                    check_field_wire_type(tag, wire_type, WireType::Varint)?;
+                    let _ = cursor.read_varint()?;
+                }
                 _ => cursor.skip_field(wire_type, tag, batch_depth)?,
             }
         }

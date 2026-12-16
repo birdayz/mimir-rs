@@ -1180,6 +1180,24 @@ fn wire_test_assert_query_reject(frame: Vec<u8>) {
 }
 
 #[test]
+fn standalone_label_parsers_reject_length_delimited_tag_two() {
+    let mut pairs = Vec::new();
+    let mut ranges = Vec::new();
+    let store_batch = wire_test_wrong(2, ProstWireType::LengthDelimited);
+    assert!(
+        RawSeriesResponse::decode_all_series_pairs_from_batch_payload(
+            &store_batch,
+            &mut pairs,
+            &mut ranges,
+        )
+        .is_err()
+    );
+
+    let query_series = wire_test_wrong(2, ProstWireType::LengthDelimited);
+    assert!(query_stream_dec::lossy_label_pairs(&query_series).is_err());
+}
+
+#[test]
 fn known_fields_with_wrong_wire_types_are_rejected_at_all_levels() {
     for tag in [2, 4, 5, 6, 7, 8] {
         wire_test_assert_store_reject(wire_test_wrong(tag, ProstWireType::Varint));

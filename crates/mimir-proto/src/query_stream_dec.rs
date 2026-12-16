@@ -476,6 +476,10 @@ pub fn lossy_label_pairs(payload: &[u8]) -> RawDecodeResult<Vec<(String, String)
                     String::from_utf8_lossy(value).into_owned(),
                 ));
             }
+            2 => {
+                check_field_wire_type(tag, wire_type, WireType::Varint)?;
+                let _ = cursor.read_varint()?;
+            }
             _ => cursor.skip_field(wire_type, tag, series_depth)?,
         }
     }
