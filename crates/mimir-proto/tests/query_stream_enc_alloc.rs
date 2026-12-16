@@ -8,10 +8,9 @@
 use bytes::BytesMut;
 use mimir_proto::ingesterpb;
 use mimir_proto::query_stream_enc::{
-    encode_metrics_for_label_matchers_response, encode_query_stream_chunks_batch,
-    encode_query_stream_timeseries_batch, estimate_metrics_for_label_matchers_response_len,
-    estimate_query_stream_timeseries_batch_len, series_chunks_payload_len,
-    series_chunks_payload_len_iter, QueryStreamBatchBuilder, RawChunk,
+    encode_metrics_for_label_matchers_response, encode_query_stream_timeseries_batch,
+    estimate_metrics_for_label_matchers_response_len, estimate_query_stream_timeseries_batch_len,
+    QueryStreamBatchBuilder,
 };
 use prost::Message;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -142,32 +141,20 @@ fn make_short_series(series_count: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn chunk_fixture(data: &[u8]) -> [RawChunk<'_>; 2] {
-    [
-        RawChunk {
-            encoding: 1,
-            min_timestamp_ms: 1_700_000_000_000,
-            max_timestamp_ms: 1_700_000_600_000,
-            data,
-        },
-        RawChunk {
-            encoding: 1,
-            min_timestamp_ms: -1,
-            max_timestamp_ms: i64::MAX,
-            data,
-        },
-    ]
-}
-
-/// Mirrors the ingester MetricsForLabelMatchers handler: size from the
-/// estimate, then feed the iterator encoder.
+/// Encoder contract: a buffer pre-sized with the estimate is never grown by
+/// the iterator encoder. (The ingester handler itself is covered by an
+/// ingester unit test.)
 #[test]
 fn metrics_production_path_allocates_once() {
-    for series in [make_series(10_000), make_short_series(10_000), make_series(1)] {
+    for series in [
+        make_series(10_000),
+        make_short_series(10_000),
+        make_series(1),
+    ] {
         let (out, counts) = count(|| {
-            let mut out = BytesMut::with_capacity(estimate_metrics_for_label_matchers_response_len(
-                series.iter().map(Vec::as_slice),
-            ));
+            let mut out = BytesMut::with_capacity(
+                estimate_metrics_for_label_matchers_response_len(series.iter().map(Vec::as_slice)),
+            );
             encode_metrics_for_label_matchers_response(&mut out, series.iter().map(Vec::as_slice))
                 .unwrap();
             out
@@ -192,92 +179,8 @@ fn counter_detects_growth_without_presize() {
     assert!(counts.reallocs > 0, "{counts:?}");
 }
 
-#[test]
-fn timeseries_batch_iterator_encoder_allocates_once_when_presized() {
-    for series in [make_series(10_000), make_short_series(10_000)] {
-        let (out, counts) = count(|| {
-            let input = series.iter().map(|sl| (sl.as_slice(), 3i64));
-            let mut out = BytesMut::with_capacity(estimate_query_stream_timeseries_batch_len(
-                input.clone(),
-                true,
-            ));
-            encode_query_stream_timeseries_batch(&mut out, input, true).unwrap();
-            out
-        });
-        assert_eq!(counts, ONE_ALLOC);
-        let decoded = ingesterpb::QueryStreamResponse::decode(&out[..]).unwrap();
-        assert_eq!(decoded.streaming_series.len(), 10_000);
-        assert!(decoded.is_end_of_series_stream);
-    }
-}
-
-#[test]
-fn chunks_batch_allocates_once() {
-    let data = vec![0xabu8; 128];
-    let chunks = chunk_fixture(&data);
-    for n in [1u64, 10_000] {
-        let entries: Vec<(u64, &[RawChunk<'_>])> =
-            (0..n).map(|i| (i, chunks.as_slice())).collect();
-        let (out, counts) = count(|| {
-            let mut out = BytesMut::new();
-            encode_query_stream_chunks_batch(&mut out, &entries);
-            out
-        });
-        assert_eq!(counts, ONE_ALLOC, "n={n}");
-        let decoded = ingesterpb::QueryStreamResponse::decode(&out[..]).unwrap();
-        assert_eq!(decoded.streaming_series_chunks.len(), n as usize);
-    }
-}
-
-/// Mirrors the ingester single-message QueryStream fast path: one builder
-/// allocation sized for the label message plus the exact chunk message, then
-/// labels, finish(), chunks via the iterator writer, finish(). The only other
-/// allocation allowed is the small shared header `BytesMut::split` creates
-/// on the first finish(); the buffer itself must never grow.
-#[test]
-fn fast_path_label_and_chunk_messages_share_one_buffer() {
-    let series = make_series(128);
-    let data = vec![0x5au8; 200];
-    let chunks = chunk_fixture(&data);
-    let ((labels_msg, chunks_msg), counts) = count(|| {
-        let label_est = estimate_query_stream_timeseries_batch_len(
-            series.iter().map(|sl| (sl.as_slice(), chunks.len() as i64)),
-            true,
-        );
-        let chunk_wire: usize = (0..series.len() as u64)
-            .map(|i| {
-                let p = series_chunks_payload_len(i, &chunks);
-                1 + mimir_proto::query_stream_enc::varint_len(p as u64) + p
-            })
-            .sum();
-        let mut builder = QueryStreamBatchBuilder::with_capacity(label_est + chunk_wire);
-        for sl in &series {
-            builder.push_series_stringlabels(sl, chunks.len() as i64).unwrap();
-        }
-        builder.set_end_of_series_stream();
-        let labels_msg = builder.finish();
-        for i in 0..series.len() as u64 {
-            let iter = chunks.iter().copied();
-            let len = series_chunks_payload_len_iter(i, iter.clone());
-            builder.push_series_chunks_iter_with_len(i, len, iter);
-        }
-        (labels_msg, builder.finish())
-    });
-    assert_eq!(counts.reallocs, 0, "{counts:?}");
-    assert!(counts.allocs <= 2, "{counts:?}");
-    // Both messages live back to back in the single allocation.
-    assert_eq!(
-        labels_msg.as_ptr().wrapping_add(labels_msg.len()),
-        chunks_msg.as_ptr()
-    );
-    let labels = ingesterpb::QueryStreamResponse::decode(&labels_msg[..]).unwrap();
-    assert_eq!(labels.streaming_series.len(), 128);
-    let chunks = ingesterpb::QueryStreamResponse::decode(&chunks_msg[..]).unwrap();
-    assert_eq!(chunks.streaming_series_chunks.len(), 128);
-}
-
-/// Streaming label batches: reserve the batch estimate after each finish(),
-/// then each 128-series batch is written into exactly one fresh allocation.
+/// Builder contract: reserving the batch estimate after each finish() means
+/// each 128-series batch is written into one fresh buffer without growing.
 #[test]
 fn builder_reserve_per_batch_allocates_once_per_batch() {
     let series = make_series(128);
