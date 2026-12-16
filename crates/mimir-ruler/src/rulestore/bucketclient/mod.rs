@@ -52,6 +52,7 @@ impl LocalBucket {
         Ok(listing
             .common_prefixes
             .iter()
+            .chain(listing.objects.iter().map(|o| &o.location))
             .filter_map(|p| p.parts().last().map(|part| part.as_ref().to_string()))
             .collect())
     }

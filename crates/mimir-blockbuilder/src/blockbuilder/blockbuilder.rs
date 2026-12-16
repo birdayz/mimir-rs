@@ -3,7 +3,7 @@
 //! Ported from github.com/grafana/mimir/pkg/blockbuilder/blockbuilder.go
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -76,6 +76,10 @@ impl<C: crate::schedulerpb::SchedulerServiceClient + Clone> SchedulerClientTrait
 /// reached.
 pub const DEFAULT_SHUTDOWN_NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Go `NewKafkaReaderClient`: `kgo.FetchMaxPartitionBytes(50_000_000)`; the block-builder reads a
+/// single partition, so one poll never carries more than this.
+pub const KAFKA_FETCH_MAX_PARTITION_BYTES: i32 = 50_000_000;
+
 pub struct BlockBuilder {
     pub cfg: Arc<BlockBuilderConfig>,
     pub limits: Arc<Overrides>,
@@ -89,6 +93,7 @@ pub struct BlockBuilder {
     pub service: Arc<dyn Service>,
     shutdown_no_progress_timeout: Duration,
     job_progress: Arc<AtomicU64>,
+    fetch_max_bytes: Arc<AtomicI32>,
 }
 
 impl BlockBuilder {
@@ -204,9 +209,16 @@ impl BlockBuilder {
                 service,
                 shutdown_no_progress_timeout,
                 job_progress: Arc::new(AtomicU64::new(0)),
+                fetch_max_bytes: Arc::new(AtomicI32::new(KAFKA_FETCH_MAX_PARTITION_BYTES)),
             }
         });
         Ok(builder)
+    }
+
+    /// Lowers the per-fetch byte cap so tests can force a job to span many Kafka fetches. Records
+    /// are still handed to the consumer in Go-sized polls, independent of this cap.
+    pub fn set_fetch_max_bytes(&self, bytes: i32) {
+        self.fetch_max_bytes.store(bytes, Ordering::Relaxed);
     }
 
     pub fn service(&self) -> Arc<dyn Service> {
@@ -441,6 +453,7 @@ impl BlockBuilder {
             let end_offset = range.range.end_offset;
             let consumer_ctx = cancel_rx.clone();
             let progress = self.job_progress.clone();
+            let fetch_max_bytes = self.fetch_max_bytes.load(Ordering::Relaxed);
             let handle = tokio::spawn(async move {
                 let keepalive = tx.clone();
                 let consumer = ChannelConsumer { tx };
@@ -452,6 +465,8 @@ impl BlockBuilder {
                     end_offset,
                     consumer,
                     None,
+                    false,
+                    fetch_max_bytes,
                     &progress,
                     &consumer_ctx,
                 )
@@ -477,6 +492,7 @@ impl BlockBuilder {
                 |record| {
                     let batch = Arc::clone(&batch);
                     let consumer = Arc::clone(&consumer);
+                    let builder = Arc::clone(builder);
                     async move {
                         let mut pending = batch.lock().await;
                         pending.push(record);
@@ -484,6 +500,11 @@ impl BlockBuilder {
                             let records = std::mem::take(&mut *pending);
                             drop(pending);
                             consumer.consume(records).await?;
+                            // Go multi_cluster_merge.go: the merge goroutine owns the builder and
+                            // runs early head compaction at the batch-flush cadence.
+                            if let Err(err) = builder.compact_to_reduce_in_memory_series() {
+                                error!(%err, "failed to run early head compaction");
+                            }
                         }
                         Ok(())
                     }
@@ -544,6 +565,8 @@ impl BlockBuilder {
             end_offset,
             consumer,
             Some(Arc::clone(builder)),
+            true,
+            self.fetch_max_bytes.load(Ordering::Relaxed),
             &self.job_progress,
             ctx,
         )
@@ -668,6 +691,8 @@ async fn consume_range_with_client<C: RecordConsumer>(
     end_offset: i64,
     consumer: C,
     builder: Option<Arc<TsdbBuilder>>,
+    batch_across_fetches: bool,
+    fetch_max_bytes: i32,
     progress: &AtomicU64,
     ctx: &tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
@@ -675,6 +700,8 @@ async fn consume_range_with_client<C: RecordConsumer>(
     let mut last_consumed_offset = start_offset - 1;
     let mut first_rec_offset = -1i64;
     let max_wait = Duration::from_nanos(cfg.fetch_max_wait.as_nanos().max(0) as u64);
+    let mut pending: Vec<FetchedRecord> = Vec::new();
+    let mut pending_bytes = 0usize;
     while last_consumed_offset < end_offset - 1 {
         if *ctx.borrow() {
             return Err("context canceled".into());
@@ -690,7 +717,7 @@ async fn consume_range_with_client<C: RecordConsumer>(
             last_consumed_offset + 1,
             max_wait,
             1,
-            1024 * 1024,
+            fetch_max_bytes,
         );
         tokio::pin!(fetch_fut);
         let fetch = tokio::select! {
@@ -706,8 +733,26 @@ async fn consume_range_with_client<C: RecordConsumer>(
         }
         let was_empty = records.is_empty();
         if !was_empty {
-            consumer.consume(records, ctx).await?;
             progress.fetch_add(1, Ordering::Relaxed);
+        }
+        if batch_across_fetches {
+            // Go hands each poll (up to 50 MB) to a single `PusherConsumer.Consume`, i.e. one
+            // appender. Keep feeding the same batch across our smaller fetches so a newer fetch
+            // does not commit and push the head's min-time past older records of the same poll.
+            pending_bytes += records
+                .iter()
+                .map(|r| r.key.len() + r.value.len())
+                .sum::<usize>();
+            pending.extend(records);
+            let finished = reached_end || last_consumed_offset >= end_offset - 1;
+            if !pending.is_empty()
+                && (finished || was_empty || pending_bytes >= KAFKA_FETCH_MAX_PARTITION_BYTES as usize)
+            {
+                pending_bytes = 0;
+                consumer.consume(std::mem::take(&mut pending), ctx).await?;
+            }
+        } else if !was_empty {
+            consumer.consume(records, ctx).await?;
         }
         if reached_end {
             break;

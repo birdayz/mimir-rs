@@ -963,14 +963,41 @@ pub fn validate_tenant_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// tenant.TenantID on the X-Scope-OrgID header: a single, valid tenant
-/// (metadata after ':' trimmed). None when the header is absent or invalid.
 /// dskit middleware.AuthenticateUser: a missing or empty `X-Scope-OrgID` is rejected with
-/// `401 no org id` before any route handler runs.
+/// `401 no org id` once a route matched, before its handler runs.
 pub fn missing_org_id_response(headers: &HeaderMap) -> Option<Response<Body>> {
     match headers.get("X-Scope-OrgID") {
         Some(v) if !v.as_bytes().is_empty() => None,
         _ => Some(http_error(StatusCode::UNAUTHORIZED, ERR_NO_ORG_ID)),
+    }
+}
+
+/// tenant.TenantID on the X-Scope-OrgID header: a single, valid tenant
+/// (metadata after ':' trimmed). None when the header is absent or invalid.
+/// Whether `path` (without query) and `method` select one of the config API handlers, i.e. the
+/// routes Go registers per path and method; only those run behind the authentication middleware.
+pub fn config_route_matches(method: &axum::http::Method, path: &str) -> bool {
+    use axum::http::Method;
+    let Some(rest) = path
+        .strip_prefix("/prometheus/config/v1/rules")
+        .or_else(|| path.strip_prefix("/config/v1/rules"))
+    else {
+        return false;
+    };
+    let segments: Vec<&str> = if rest.is_empty() {
+        Vec::new()
+    } else if let Some(r) = rest.strip_prefix('/') {
+        r.split('/').collect()
+    } else {
+        return false;
+    };
+    if segments.iter().any(|s| s.is_empty()) || segments.len() > 2 {
+        return false;
+    }
+    match segments.len() {
+        0 => *method == Method::GET,
+        1 => [Method::GET, Method::POST, Method::DELETE].contains(method),
+        _ => [Method::GET, Method::DELETE].contains(method),
     }
 }
 

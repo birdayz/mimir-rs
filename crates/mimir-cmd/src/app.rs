@@ -111,6 +111,17 @@ pub fn init_logging(outcome: &CliOutcome) -> Arc<LogSink> {
 }
 
 /// Runs the configured Mimir application until SIGTERM/SIGINT or `/ingester/shutdown`.
+/// DistributorService and QueryFrontendTopicOffsetsReaders depend on IngesterRing +
+/// IngesterPartitionRing, so a distributor, query-frontend, querier or ruler target runs the
+/// ingester rings (never the ingester service or its lifecyclers) as internal dependencies.
+pub(crate) fn needs_ingester_rings(cfg: &MimirConfig) -> bool {
+    cfg.is_ingester_enabled()
+        || cfg.is_distributor_enabled()
+        || cfg.is_query_frontend_enabled()
+        || cfg.is_querier_enabled()
+        || crate::targets_ruler::ruler_needs_distributor_service(cfg)
+}
+
 pub async fn run_mimir(outcome: CliOutcome) -> Result<()> {
     let cfg = outcome
         .config
@@ -192,14 +203,7 @@ pub async fn run_mimir(outcome: CliOutcome) -> Result<()> {
     );
 
     let ingester_enabled = cfg.is_ingester_enabled();
-    // DistributorService and QueryFrontendTopicOffsetsReaders depend on IngesterRing +
-    // IngesterPartitionRing, so a distributor, query-frontend, querier or ruler target runs the
-    // ingester rings (never the ingester service or its lifecyclers) as internal dependencies.
-    let needs_ingester = ingester_enabled
-        || cfg.is_distributor_enabled()
-        || cfg.is_query_frontend_enabled()
-        || cfg.is_querier_enabled()
-        || crate::targets_ruler::ruler_needs_distributor_service(&cfg);
+    let needs_ingester = needs_ingester_rings(&cfg);
     let service_ctx = ServiceContext::background();
     let modules = ModuleStates::new();
     let server_state = StateCell::new(State::New);

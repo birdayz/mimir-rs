@@ -403,6 +403,51 @@ fn _ctx(_: ServiceContext, _: State) {}
 mod tests {
     use super::*;
 
+    struct NopLogger;
+    impl mimir_common::logging::Logger for NopLogger {
+        fn log(&self, _level: mimir_common::logging::LogLevel, _kvs: &[(&str, &str)]) {}
+    }
+
+    fn adapter() -> BlockBuilderSchedulerProtoAdapter {
+        let scheduler = mimir_blockbuilder::scheduler::new_scheduler(
+            Default::default(),
+            Arc::new(NopLogger),
+            None,
+        )
+        .unwrap();
+        BlockBuilderSchedulerProtoAdapter { scheduler }
+    }
+
+    fn assign_request(
+    ) -> tonic::Request<mimir_proto::blockbuilderschedulerpb::AssignJobRequest> {
+        tonic::Request::new(mimir_proto::blockbuilderschedulerpb::AssignJobRequest {
+            worker_id: "w0".into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn assign_job_adapter_maps_observation_and_empty_queue_like_go() {
+        use mimir_proto::blockbuilderschedulerpb::block_builder_scheduler_server::BlockBuilderScheduler as _;
+        let adapter = adapter();
+        *adapter.scheduler.observation_state.lock() =
+            mimir_blockbuilder::scheduler::ObservationState::Observing;
+        let status = adapter.assign_job(assign_request()).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(status.message(), "observation period not complete");
+
+        *adapter.scheduler.observation_state.lock() =
+            mimir_blockbuilder::scheduler::ObservationState::Complete;
+        *adapter.scheduler.jobs.lock() = Some(Arc::new(mimir_blockbuilder::scheduler::JobQueue::new(
+            std::time::Duration::from_secs(3600),
+            Arc::new(mimir_blockbuilder::scheduler::NoOpJobCreationPolicy),
+            2,
+            mimir_blockbuilder::scheduler::new_scheduler_metrics(None, false, 1),
+        )));
+        let status = adapter.assign_job(assign_request()).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unknown);
+        assert_eq!(status.message(), "no job available");
+    }
+
     #[test]
     fn block_builder_scheduler_grpc_client_flags_are_wired() {
         let p = "-block-builder.scheduler.grpc-client-config";

@@ -128,6 +128,22 @@ fn test_bucket_list_all_users_is_non_recursive() {
     assert_eq!(bucket.delimited_lists.load(Ordering::SeqCst), 1);
 }
 
+// objstore `Iter` also yields objects directly under the prefix; Go's ListAllUsers lists them too.
+#[test]
+fn test_bucket_list_all_users_includes_direct_objects() {
+    use object_store::ObjectStore as _;
+    let bucket = Arc::new(InMemory::new());
+    let store = BucketRuleStore::new(LocalBucket::new(bucket.clone()));
+    futures::executor::block_on(store.set_rule_group("user-1", "namespace", &desc("user-1", "namespace", "group")))
+        .unwrap();
+    futures::executor::block_on(bucket.put(&object_store::path::Path::from("rules/foo"), vec![1u8].into()))
+        .unwrap();
+    assert_eq!(
+        futures::executor::block_on(store.list_all_users(Options::default())).unwrap(),
+        vec!["foo".to_string(), "user-1".to_string()]
+    );
+}
+
 // Upstream: pkg/ruler/rulestore/bucketclient/bucket_client_test.go::TestLoadRules
 #[test]
 fn test_bucket_load_rules() {

@@ -778,7 +778,7 @@ impl RulesLimits for RulerLimits {
             .ruler_max_rule_evaluation_results
     }
     fn name_validation_scheme(&self, user: &str) -> mimir_tsdb::labels::ValidationScheme {
-        match self.overrides.for_tenant(user).name_validation_scheme {
+        match self.overrides.name_validation_scheme(user) {
             mimir_config::NameValidationScheme::Utf8 => {
                 mimir_tsdb::labels::ValidationScheme::Utf8
             }
@@ -2193,13 +2193,6 @@ async fn route_ruler_config(
     req: Request,
 ) -> Response {
     let (parts, body) = req.into_parts();
-    if let Some(rejection) = mimir_ruler::api::missing_org_id_response(&parts.headers) {
-        return rejection;
-    }
-    let body = axum::body::to_bytes(body, usize::MAX)
-        .await
-        .unwrap_or_default();
-    let body = String::from_utf8_lossy(&body).into_owned();
     let raw_path = parts.uri.path();
     let path = if !prometheus_http_prefix.is_empty() {
         raw_path
@@ -2209,6 +2202,17 @@ async fn route_ruler_config(
     } else {
         raw_path
     };
+    // dskit authentication runs once a route and method matched; unmatched requests keep their
+    // 404/405.
+    if mimir_ruler::api::config_route_matches(&parts.method, path) {
+        if let Some(rejection) = mimir_ruler::api::missing_org_id_response(&parts.headers) {
+            return rejection;
+        }
+    }
+    let body = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .unwrap_or_default();
+    let body = String::from_utf8_lossy(&body).into_owned();
     mimir_ruler::api::handle_request(api, &parts.method, path, &parts.headers, &body).await
 }
 
@@ -2251,6 +2255,10 @@ pub(crate) fn add_grpc_services(
         .max_encoding_message_size(usize::MAX),
     )
 }
+
+#[cfg(test)]
+#[path = "targets_ruler_wiring_tests.rs"]
+mod wiring_tests;
 
 #[cfg(test)]
 mod tests {

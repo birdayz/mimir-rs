@@ -633,7 +633,9 @@ impl Drop for ActiveLoopGuard {
 
 #[derive(Clone)]
 struct SendLoopMetrics {
-    latency_summary: mimir_common::summary::Summary,
+    latency_summary: mimir_common::summary::SummaryVec,
+    user: String,
+    url: String,
     latency_histogram: prometheus::Histogram,
     errors: prometheus::Counter,
     sent: prometheus::Counter,
@@ -644,7 +646,9 @@ struct SendLoopMetrics {
 impl SendLoopMetrics {
     fn resolve(metrics: &NotifierMetrics, user: &str, url: &str) -> Self {
         Self {
-            latency_summary: metrics.latency_summary.with_label_values(&[user, url]),
+            latency_summary: metrics.latency_summary.clone(),
+            user: user.to_string(),
+            url: url.to_string(),
             latency_histogram: metrics.latency_histogram.with_label_values(&[user, url]),
             errors: metrics.errors.with_label_values(&[user, url]),
             sent: metrics.sent.with_label_values(&[user, url]),
@@ -884,7 +888,11 @@ impl SendLoopWorker {
         match result {
             Ok(()) => {
                 let latency = begin.elapsed().as_secs_f64();
-                self.url_metrics.latency_summary.observe(latency);
+                // sendloop.go sendOne: the summary child exists only once a send has succeeded.
+                self.url_metrics
+                    .latency_summary
+                    .with_label_values(&[&self.url_metrics.user, &self.url_metrics.url])
+                    .observe(latency);
                 self.url_metrics.latency_histogram.observe(latency);
                 self.url_metrics.sent.inc_by(alerts.len() as f64);
                 true

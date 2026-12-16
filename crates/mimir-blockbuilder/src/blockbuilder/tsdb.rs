@@ -105,13 +105,15 @@ pub fn new_tsdb_builder(
     }
 }
 
-fn labels_from_proto(labels: &[cortexpb::LabelPair]) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = labels
+fn labels_from_proto(
+    labels: &[cortexpb::LabelPair],
+) -> Vec<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> {
+    let mut out: Vec<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> = labels
         .iter()
         .map(|l| {
             (
-                String::from_utf8_lossy(&l.name).into_owned(),
-                String::from_utf8_lossy(&l.value).into_owned(),
+                String::from_utf8_lossy(&l.name),
+                String::from_utf8_lossy(&l.value),
             )
         })
         .collect();
@@ -448,7 +450,7 @@ impl TsdbBuilder {
             let labels = labels_from_proto(&ts.labels);
             let pairs: Vec<(&str, &str)> = labels
                 .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .map(|(k, v)| (k.as_ref(), v.as_ref()))
                 .collect();
             let mut series_ref: Option<u64> = None;
             let mut ingest_created_timestamp = ts.created_timestamp > 0;
@@ -1084,7 +1086,7 @@ pub fn block_meta_for_upload(
             mimir_storage::OUT_OF_ORDER_EXTERNAL_LABEL_VALUE.to_string(),
         );
     }
-    let mut parents: Vec<mimir_storage::BlockDesc> = meta
+    let parents: Vec<mimir_storage::BlockDesc> = meta
         .compaction
         .parents
         .iter()
@@ -1094,15 +1096,6 @@ pub fn block_meta_for_upload(
             max_time: p.max_time,
         })
         .collect();
-    if parents.is_empty() && meta.compaction.from_out_of_order() {
-        // Prometheus `CompactOOO` records the OOO compaction head, whose `Meta()` is the zero
-        // BlockMeta, as the single parent.
-        parents.push(mimir_storage::BlockDesc {
-            ulid: ulid::Ulid::nil(),
-            min_time: 0,
-            max_time: 0,
-        });
-    }
     ShipperBlockMeta {
         ulid: meta.ulid,
         min_time: meta.min_time,

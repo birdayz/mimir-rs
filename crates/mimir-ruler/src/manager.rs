@@ -153,7 +153,11 @@ impl RulesLimits for ConfigLimits {
         self.for_user(user).ruler_max_rule_evaluation_results
     }
     fn name_validation_scheme(&self, user: &str) -> ValidationScheme {
-        match self.for_user(user).name_validation_scheme {
+        let scheme = match self.for_user(user).name_validation_scheme {
+            mimir_config::NameValidationScheme::Unset => self.defaults.name_validation_scheme,
+            scheme => scheme,
+        };
+        match scheme {
             mimir_config::NameValidationScheme::Utf8 => ValidationScheme::Utf8,
             _ => ValidationScheme::Legacy,
         }
