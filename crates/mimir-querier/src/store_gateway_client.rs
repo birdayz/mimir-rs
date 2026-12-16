@@ -1229,6 +1229,12 @@ pub trait BlocksStoreClient: Send + Sync {
             .await
             .map(|response| (response, None))
     }
+    /// Whether this client can produce raw SeriesResponse frames without a
+    /// compatibility re-encode. Callers must choose the raw path from local
+    /// capability only, never from the remote's status response.
+    fn supports_raw_series(&self) -> bool {
+        false
+    }
     async fn series_raw_with_metrics(
         &self,
         _request: SeriesRequest,
@@ -1254,6 +1260,10 @@ pub trait BlocksStoreClient: Send + Sync {
 
 #[async_trait]
 impl BlocksStoreClient for StoreGatewayClient {
+    fn supports_raw_series(&self) -> bool {
+        true
+    }
+
     async fn series_with_metrics(
         &self,
         request: SeriesRequest,

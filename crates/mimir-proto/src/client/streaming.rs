@@ -1089,15 +1089,17 @@ impl SeriesLabelsDeduplicator {
         self.deduplicate_str_pairs_batch_with(batches, tracker, out, |_, _| Ok(()))
     }
 
-    pub fn deduplicate_str_pairs_batch_with(
+    pub fn deduplicate_str_pairs_batch_with<E>(
         &self,
         batches: &[&[(&str, &str)]],
         tracker: &MemoryConsumptionTracker,
         out: &mut Vec<(SharedPromLabels, u64)>,
-        mut after_each: impl FnMut(usize, &(SharedPromLabels, u64)) -> Result<(), LimitError>,
-    ) -> Result<(), LimitError> {
+        mut after_each: impl FnMut(usize, &(SharedPromLabels, u64)) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<LimitError>,
+    {
         out.reserve(batches.len());
-        let mut state = self.state.lock();
         for (index, pairs) in batches.iter().enumerate() {
             self.metrics.series_labels_total.inc();
             let sorted = are_str_pairs_sorted_by_name(pairs);
@@ -1114,6 +1116,8 @@ impl SeriesLabelsDeduplicator {
                 }
                 PromLabels { labels }
             });
+            // Hash before locking: a custom hash function is caller code and may call back
+            // into this deduplicator (e.g. series_count()).
             let fingerprint = if let Some(hash_func) = &self.custom_hash_func {
                 hash_func(prepared.as_ref().unwrap())
             } else if let Some(labels) = &prepared {
@@ -1127,6 +1131,7 @@ impl SeriesLabelsDeduplicator {
                 None => prom_labels_eq_str_pairs(existing, pairs),
             };
 
+            let mut state = self.state.lock();
             let mut found = None;
             if let Some(existing) = state.unique_series.get(&fingerprint) {
                 if equals(existing.as_prom_labels()) {
@@ -1142,8 +1147,9 @@ impl SeriesLabelsDeduplicator {
                 #[cfg(test)]
                 self.label_build_count.fetch_add(1, Ordering::Relaxed);
                 let shared = SharedPromLabels::new(labels);
-                let canonical = self.canonical_hash(&shared, fingerprint);
                 state.unique_series.insert(fingerprint, shared.clone());
+                drop(state);
+                let canonical = self.canonical_hash(&shared, fingerprint);
                 out.push((shared, canonical));
                 after_each(index, out.last().unwrap())?;
                 continue;
@@ -1186,6 +1192,7 @@ impl SeriesLabelsDeduplicator {
                     shared
                 }
             };
+            drop(state);
             let canonical = self.canonical_hash(&shared, fingerprint);
             out.push((shared, canonical));
             after_each(index, out.last().unwrap())?;

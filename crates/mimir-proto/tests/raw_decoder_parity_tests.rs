@@ -1136,3 +1136,278 @@ fn raw_decode_frame_round_trip() {
     assert_eq!(frame, query_frame);
     assert!(parsed.is_end_of_series_stream);
 }
+
+fn wire_test_key(field: u32, wire_type: ProstWireType, out: &mut Vec<u8>) {
+    encode_key(field, wire_type, out);
+}
+
+fn wire_test_wrong(field: u32, wire_type: ProstWireType) -> Vec<u8> {
+    let mut out = Vec::new();
+    wire_test_key(field, wire_type, &mut out);
+    match wire_type {
+        ProstWireType::Varint => encode_varint(1, &mut out),
+        ProstWireType::SixtyFourBit => out.extend_from_slice(&1u64.to_le_bytes()),
+        ProstWireType::ThirtyTwoBit => out.extend_from_slice(&1u32.to_le_bytes()),
+        ProstWireType::LengthDelimited => encode_varint(0, &mut out),
+        ProstWireType::StartGroup => {
+            encode_key(field, ProstWireType::EndGroup, &mut out);
+        }
+        ProstWireType::EndGroup => {}
+    }
+    out
+}
+
+fn wire_test_assert_store_reject(frame: Vec<u8>) {
+    assert!(
+        storepb::SeriesResponse::decode(frame.as_slice()).is_err(),
+        "prost must reject wrong wire type: {frame:02x?}"
+    );
+    assert!(
+        RawSeriesResponse::decode(Bytes::from(frame.clone())).is_err(),
+        "raw must reject wrong wire type: {frame:02x?}"
+    );
+}
+
+fn wire_test_assert_query_reject(frame: Vec<u8>) {
+    assert!(
+        ingesterpb::QueryStreamResponse::decode(frame.as_slice()).is_err(),
+        "prost must reject wrong wire type: {frame:02x?}"
+    );
+    assert!(
+        RawQueryStreamFrame::decode(Bytes::from(frame.clone())).is_err(),
+        "raw must reject wrong wire type: {frame:02x?}"
+    );
+}
+
+#[test]
+fn known_fields_with_wrong_wire_types_are_rejected_at_all_levels() {
+    for tag in [2, 4, 5, 6, 7, 8] {
+        wire_test_assert_store_reject(wire_test_wrong(tag, ProstWireType::Varint));
+        wire_test_assert_store_reject(wire_test_wrong(tag, ProstWireType::SixtyFourBit));
+        wire_test_assert_store_reject(wire_test_wrong(tag, ProstWireType::ThirtyTwoBit));
+    }
+    wire_test_assert_query_reject(wire_test_wrong(3, ProstWireType::Varint));
+    wire_test_assert_query_reject(wire_test_wrong(4, ProstWireType::LengthDelimited));
+    wire_test_assert_query_reject(wire_test_wrong(5, ProstWireType::ThirtyTwoBit));
+
+    // Unknown field numbers retain arbitrary wire types and must still be skipped.
+    for frame in [
+        wire_test_wrong(99, ProstWireType::Varint),
+        wire_test_wrong(98, ProstWireType::SixtyFourBit),
+        wire_test_wrong(97, ProstWireType::ThirtyTwoBit),
+        wire_test_wrong(96, ProstWireType::LengthDelimited),
+    ] {
+        assert!(storepb::SeriesResponse::decode(frame.as_slice()).is_ok());
+        assert!(RawSeriesResponse::decode(Bytes::from(frame.clone())).is_ok());
+        assert!(ingesterpb::QueryStreamResponse::decode(frame.as_slice()).is_ok());
+        assert!(RawQueryStreamFrame::decode(Bytes::from(frame)).is_ok());
+    }
+
+    // StreamingSeriesBatch.series and is_end_of_series_stream.
+    wire_test_assert_store_reject({
+        let mut batch = wire_test_wrong(1, ProstWireType::Varint);
+        batch.extend(wire_test_wrong(2, ProstWireType::LengthDelimited));
+        let mut frame = Vec::new();
+        ld(5, &batch, &mut frame);
+        frame
+    });
+    // StreamingChunksBatch.series.
+    wire_test_assert_store_reject({
+        let mut frame = Vec::new();
+        ld(6, &wire_test_wrong(1, ProstWireType::Varint), &mut frame);
+        frame
+    });
+    // StreamingChunks.series_index and chunks.
+    wire_test_assert_store_reject({
+        let mut entry = wire_test_wrong(1, ProstWireType::LengthDelimited);
+        entry.extend(wire_test_wrong(2, ProstWireType::Varint));
+        let mut batch = Vec::new();
+        ld(1, &entry, &mut batch);
+        let mut frame = Vec::new();
+        ld(6, &batch, &mut frame);
+        frame
+    });
+    // AggrChunk.min_time and raw.
+    wire_test_assert_store_reject({
+        let mut agg = wire_test_wrong(1, ProstWireType::LengthDelimited);
+        agg.extend(wire_test_wrong(3, ProstWireType::Varint));
+        let mut entry = Vec::new();
+        ld(2, &agg, &mut entry);
+        let mut batch = Vec::new();
+        ld(1, &entry, &mut batch);
+        let mut frame = Vec::new();
+        ld(6, &batch, &mut frame);
+        frame
+    });
+    // Chunk.type and data.
+    wire_test_assert_store_reject({
+        let mut chunk = wire_test_wrong(1, ProstWireType::LengthDelimited);
+        chunk.extend(wire_test_wrong(2, ProstWireType::Varint));
+        let mut agg = Vec::new();
+        ld(3, &chunk, &mut agg);
+        let mut entry = Vec::new();
+        ld(2, &agg, &mut entry);
+        let mut batch = Vec::new();
+        ld(1, &entry, &mut batch);
+        let mut frame = Vec::new();
+        ld(6, &batch, &mut frame);
+        frame
+    });
+    // ResponseHints.queried_blocks and Block.id.
+    wire_test_assert_store_reject({
+        let mut frame = Vec::new();
+        ld(8, &wire_test_wrong(1, ProstWireType::Varint), &mut frame);
+        frame
+    });
+    wire_test_assert_store_reject({
+        let block = wire_test_wrong(1, ProstWireType::Varint);
+        let mut hints = Vec::new();
+        ld(1, &block, &mut hints);
+        let mut frame = Vec::new();
+        ld(8, &hints, &mut frame);
+        frame
+    });
+    // Stats.fetched_index_bytes.
+    wire_test_assert_store_reject({
+        let mut frame = Vec::new();
+        ld(
+            4,
+            &wire_test_wrong(1, ProstWireType::LengthDelimited),
+            &mut frame,
+        );
+        frame
+    });
+
+    // QueryStreamSeries.labels and chunk_count.
+    wire_test_assert_query_reject({
+        let mut series = wire_test_wrong(1, ProstWireType::Varint);
+        series.extend(wire_test_wrong(2, ProstWireType::LengthDelimited));
+        let mut frame = Vec::new();
+        ld(3, &series, &mut frame);
+        frame
+    });
+    // LabelPair bytes fields.
+    wire_test_assert_query_reject({
+        let mut label = wire_test_wrong(1, ProstWireType::Varint);
+        label.extend(wire_test_wrong(2, ProstWireType::SixtyFourBit));
+        let mut series = Vec::new();
+        ld(1, &label, &mut series);
+        let mut frame = Vec::new();
+        ld(3, &series, &mut frame);
+        frame
+    });
+    // QueryStreamSeriesChunks.series_index and chunks.
+    wire_test_assert_query_reject({
+        let mut entry = wire_test_wrong(1, ProstWireType::LengthDelimited);
+        entry.extend(wire_test_wrong(2, ProstWireType::Varint));
+        let mut frame = Vec::new();
+        ld(5, &entry, &mut frame);
+        frame
+    });
+    // Query Chunk fields.
+    wire_test_assert_query_reject({
+        let mut chunk = wire_test_wrong(1, ProstWireType::LengthDelimited);
+        chunk.extend(wire_test_wrong(4, ProstWireType::Varint));
+        let mut entry = Vec::new();
+        ld(2, &chunk, &mut entry);
+        let mut frame = Vec::new();
+        ld(5, &entry, &mut frame);
+        frame
+    });
+}
+
+fn wire_test_group(tag: u32, depth: usize) -> Vec<u8> {
+    assert!(depth > 0);
+    let mut out = Vec::new();
+    encode_key(tag, ProstWireType::StartGroup, &mut out);
+    if depth > 1 {
+        out.extend_from_slice(&wire_test_group(tag, depth - 1));
+    }
+    encode_key(tag, ProstWireType::EndGroup, &mut out);
+    out
+}
+
+#[test]
+fn recursion_limit_100_passes_and_101_fails_top_and_nested() {
+    // Top-level unknown groups: 100 nested groups pass, 101 fails.
+    let frame = wire_test_group(99, 100);
+    assert!(storepb::SeriesResponse::decode(frame.as_slice()).is_ok());
+    assert!(RawSeriesResponse::decode(Bytes::from(frame.clone())).is_ok());
+    assert!(ingesterpb::QueryStreamResponse::decode(frame.as_slice()).is_ok());
+    assert!(RawQueryStreamFrame::decode(Bytes::from(frame)).is_ok());
+    let frame = wire_test_group(99, 101);
+    assert!(storepb::SeriesResponse::decode(frame.as_slice()).is_err());
+    assert!(RawSeriesResponse::decode(Bytes::from(frame.clone())).is_err());
+    assert!(ingesterpb::QueryStreamResponse::decode(frame.as_slice()).is_err());
+    assert!(RawQueryStreamFrame::decode(Bytes::from(frame)).is_err());
+
+    // The same budget is shared into Store LabelAdapter and QueryStream LabelPair.
+    let mut label = Vec::new();
+    ld(1, b"name", &mut label);
+    ld(2, b"value", &mut label);
+    label.extend(wire_test_group(99, 97));
+    let mut series = Vec::new();
+    ld(1, &label, &mut series);
+    let mut batch = Vec::new();
+    ld(1, &series, &mut batch);
+    let mut frame = Vec::new();
+    ld(5, &batch, &mut frame);
+    assert!(storepb::SeriesResponse::decode(frame.as_slice()).is_ok());
+    assert!(RawSeriesResponse::decode(Bytes::from(frame)).is_ok());
+
+    let mut label = Vec::new();
+    ld(1, b"name", &mut label);
+    label.extend(wire_test_group(99, 98));
+    let mut series = Vec::new();
+    ld(1, &label, &mut series);
+    let mut batch = Vec::new();
+    ld(1, &series, &mut batch);
+    let mut frame = Vec::new();
+    ld(5, &batch, &mut frame);
+    assert!(storepb::SeriesResponse::decode(frame.as_slice()).is_err());
+    assert!(RawSeriesResponse::decode(Bytes::from(frame)).is_err());
+
+    let mut label = Vec::new();
+    ld(1, b"name", &mut label);
+    ld(2, b"value", &mut label);
+    label.extend(wire_test_group(99, 98));
+    let mut series = Vec::new();
+    ld(1, &label, &mut series);
+    let mut frame = Vec::new();
+    ld(3, &series, &mut frame);
+    assert!(ingesterpb::QueryStreamResponse::decode(frame.as_slice()).is_ok());
+    assert!(RawQueryStreamFrame::decode(Bytes::from(frame)).is_ok());
+
+    let mut label = Vec::new();
+    ld(1, b"name", &mut label);
+    label.extend(wire_test_group(99, 99));
+    let mut series = Vec::new();
+    ld(1, &label, &mut series);
+    let mut frame = Vec::new();
+    ld(3, &series, &mut frame);
+    assert!(ingesterpb::QueryStreamResponse::decode(frame.as_slice()).is_err());
+    assert!(RawQueryStreamFrame::decode(Bytes::from(frame)).is_err());
+}
+
+#[test]
+fn all_empty_series_decode_without_eager_label_pair_reserve() {
+    let series = vec![storepb::StreamingSeries { labels: Vec::new() }; 100_000];
+    let frame = store_response_with(storepb::series_response::Result::StreamingSeries(
+        storepb::StreamingSeriesBatch {
+            series,
+            is_end_of_series_stream: true,
+        },
+    ));
+    let raw = RawSeriesResponse::decode(frame).unwrap();
+    let mut pairs = Vec::new();
+    let mut ranges = Vec::new();
+    raw.decode_all_series_pairs(&mut pairs, &mut ranges)
+        .unwrap();
+    assert_eq!(ranges.len(), 100_000);
+    assert!(pairs.is_empty());
+    assert!(
+        pairs.capacity() < 100_000,
+        "speculative pair reserve must stay bounded: {}",
+        pairs.capacity()
+    );
+}

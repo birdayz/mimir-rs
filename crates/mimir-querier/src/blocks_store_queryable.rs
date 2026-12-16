@@ -872,16 +872,17 @@ impl Drop for BlocksStoreQuerier {
     }
 }
 
+fn convert_block_hint_id_to_ulid(id: &str) -> Result<Ulid, QueryError> {
+    Ulid::from_string(id)
+        .map_err(|err| QueryError::new(format!("failed to parse block ID {id}: {err}")))
+}
+
 fn convert_block_hints_to_ulids(
     hints: &[mimir_proto::storepb::Block],
 ) -> Result<Vec<Ulid>, QueryError> {
     hints
         .iter()
-        .map(|block| {
-            Ulid::from_string(&block.id).map_err(|err| {
-                QueryError::new(format!("failed to parse block ID {}: {err}", block.id))
-            })
-        })
+        .map(|block| convert_block_hint_id_to_ulid(&block.id))
         .collect()
 }
 
@@ -3897,14 +3898,16 @@ fn receive_series(
                 let batches: Vec<&[(&str, &str)]> =
                     ranges.iter().map(|r| &flat_pairs[r.clone()]).collect();
                 let mut deduped = Vec::with_capacity(batch_len);
-                ctx.deduplicator
-                    .deduplicate_str_pairs_batch_with(
-                        &batches,
-                        &ctx.memory_tracker,
-                        &mut deduped,
-                        |_, (_, fingerprint)| ctx.query_limiter.add_series_hash(*fingerprint),
-                    )
-                    .map_err(QueryError::from)?;
+                ctx.deduplicator.deduplicate_str_pairs_batch_with(
+                    &batches,
+                    &ctx.memory_tracker,
+                    &mut deduped,
+                    |_, (shared, fingerprint)| {
+                        ctx.query_limiter.add_series_hash(*fingerprint)?;
+                        shared.try_valid_stringlabels().map_err(QueryError::new)?;
+                        Ok::<(), QueryError>(())
+                    },
+                )?;
                 if series.len() + batch_len > accounted_len {
                     let new_len = (series.len() + batch_len).next_power_of_two();
                     let mut next = Vec::with_capacity(new_len);
@@ -4000,10 +4003,7 @@ fn raw_aggr_chunk_into_owned(
 
 fn convert_block_hints_to_ulids_from_ids(ids: &[&str]) -> Result<Vec<Ulid>, QueryError> {
     ids.iter()
-        .map(|id| {
-            Ulid::from_string(id)
-                .map_err(|_| QueryError::new(format!("invalid block ID in response hints: {id}")))
-        })
+        .map(|id| convert_block_hint_id_to_ulid(id))
         .collect()
 }
 
@@ -6027,5 +6027,75 @@ mod chained_sample_iterator_tests {
         assert_eq!((n, vt), (3, ValueType::None));
         assert_eq!(it.err().as_deref(), Some("boom"));
         assert_eq!(it.seek(0), ValueType::None);
+    }
+}
+
+#[cfg(test)]
+mod streaming_series_accounting_tests {
+    use super::*;
+    use mimir_proto::compat::MAX_STRINGLABEL_LEN;
+
+    #[test]
+    fn raw_response_hints_ulid_error_preserves_parse_cause() {
+        let bad = "not-a-ulid";
+        let parse_err = Ulid::from_string(bad).unwrap_err();
+        let err = convert_block_hints_to_ulids_from_ids(&[bad]).unwrap_err();
+        assert_eq!(
+            err.message(),
+            format!("failed to parse block ID {bad}: {parse_err}")
+        );
+        assert!(err.message().contains(&parse_err.to_string()));
+    }
+
+    #[test]
+    fn oversized_first_series_stops_before_charging_or_deduplicating_second() {
+        let oversized_value = "x".repeat(MAX_STRINGLABEL_LEN + 1);
+        let first: Vec<(&str, &str)> =
+            vec![("__name__", "first"), ("huge", oversized_value.as_str())];
+        let second: Vec<(&str, &str)> = vec![("__name__", "second")];
+        let batches: Vec<&[(&str, &str)]> = vec![&first, &second];
+
+        let dedup_metrics = mimir_proto::client::streaming::SeriesDeduplicatorMetrics::new(None);
+        let dedup =
+            mimir_proto::client::streaming::SeriesLabelsDeduplicator::new(dedup_metrics.clone());
+        let tracker = mimir_proto::client::streaming::MemoryConsumptionTracker::unlimited();
+        let limiter = mimir_proto::client::streaming::QueryLimiter::new(10, 0, 0, 0);
+        let mut deduped = Vec::with_capacity(2);
+        let err: QueryError = dedup
+            .deduplicate_str_pairs_batch_with(
+                &batches,
+                &tracker,
+                &mut deduped,
+                |_, (shared, fingerprint)| {
+                    limiter.add_series_hash(*fingerprint)?;
+                    shared.try_valid_stringlabels().map_err(QueryError::new)?;
+                    Ok::<(), QueryError>(())
+                },
+            )
+            .unwrap_err();
+
+        assert_eq!(err.message(), "string too long to encode as label");
+        assert_eq!(dedup_metrics.series_labels_total.get(), 1.0);
+        assert_eq!(dedup_metrics.series_labels_deduplicated.get(), 0.0);
+        assert_eq!(dedup.series_count(), 1);
+        assert_eq!(deduped.len(), 1);
+        assert!(deduped[0].0.try_valid_stringlabels().is_err());
+        assert_eq!(
+            tracker.current_estimated_memory_consumption_bytes(),
+            mimir_proto::compat::PromLabels {
+                labels: vec![
+                    mimir_proto::compat::PromLabel {
+                        name: "__name__".to_string(),
+                        value: "first".to_string(),
+                    },
+                    mimir_proto::compat::PromLabel {
+                        name: "huge".to_string(),
+                        value: oversized_value.clone(),
+                    },
+                ],
+            }
+            .byte_size() as u64
+        );
+        assert_eq!(limiter.unique_series_count(), 1);
     }
 }

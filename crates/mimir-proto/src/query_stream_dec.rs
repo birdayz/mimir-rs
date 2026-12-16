@@ -4,7 +4,10 @@
 //! that frame, while chunk payloads are Bytes sub-slices. The decoder mirrors prost's parsing
 //! rules for all fields of QueryStreamResponse.
 
-use crate::raw_wire::{RawDecodeError, RawDecodeResult, WireCursor, WireType};
+use crate::raw_wire::{
+    check_field_wire_type, enter_nested_message, RawDecodeError, RawDecodeResult, WireCursor,
+    WireType, RECURSION_LIMIT,
+};
 use bytes::{Buf, Bytes};
 use prost::Message as _;
 
@@ -58,25 +61,34 @@ impl RawQueryStreamFrame {
         let mut parsed = RawQueryStreamResponse::default();
         while !cursor.is_empty() {
             let (tag, wire_type) = cursor.read_key()?;
-            match (tag, wire_type) {
-                (TAG_STREAMING_SERIES, WireType::LengthDelimited) => {
+            match tag {
+                TAG_STREAMING_SERIES => {
+                    check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
+                    let nested_depth = enter_nested_message(RECURSION_LIMIT)?;
                     let payload = cursor.read_len_delimited()?;
                     let start = payload.as_ptr() as usize - frame.as_ptr() as usize;
-                    let series =
-                        decode_query_stream_series(payload, start, &mut parsed.label_ranges)?;
+                    let series = decode_query_stream_series(
+                        payload,
+                        start,
+                        &mut parsed.label_ranges,
+                        nested_depth,
+                    )?;
                     parsed.streaming_series.push(series);
                 }
-                (TAG_IS_END_OF_SERIES_STREAM, WireType::Varint) => {
+                TAG_IS_END_OF_SERIES_STREAM => {
+                    check_field_wire_type(tag, wire_type, WireType::Varint)?;
                     let value = cursor.read_varint()?;
                     parsed.is_end_of_series_stream = value != 0;
                 }
-                (TAG_STREAMING_SERIES_CHUNKS, WireType::LengthDelimited) => {
+                TAG_STREAMING_SERIES_CHUNKS => {
+                    check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
+                    let nested_depth = enter_nested_message(RECURSION_LIMIT)?;
                     let payload = cursor.read_len_delimited()?;
                     parsed
                         .streaming_series_chunks
-                        .push(decode_query_stream_chunks(&frame, payload)?);
+                        .push(decode_query_stream_chunks(&frame, payload, nested_depth)?);
                 }
-                _ => cursor.skip_field(wire_type, tag, 0)?,
+                _ => cursor.skip_field(wire_type, tag, RECURSION_LIMIT)?,
             }
         }
         parsed.encoded_len = raw_query_stream_response_encoded_len(&parsed, &frame);
@@ -156,7 +168,8 @@ impl RawQueryStreamFrame {
             let mut labels = Vec::new();
             for pair in &parsed.label_ranges[series.label_ranges_start..series.label_ranges_end] {
                 let (name, value) =
-                    decode_label_pair_bytes(&frame[pair.clone()]).unwrap_or((b"", b""));
+                    decode_label_pair_bytes(&frame[pair.clone()], RECURSION_LIMIT - 2)
+                        .unwrap_or((b"", b""));
                 labels.push(crate::cortexpb::LabelPair {
                     name: Bytes::copy_from_slice(name),
                     value: Bytes::copy_from_slice(value),
@@ -196,7 +209,10 @@ impl RawQueryStreamFrame {
             for pair in
                 &self.parsed.label_ranges[series.label_ranges_start..series.label_ranges_end]
             {
-                out.push(decode_label_pair(&self.frame[pair.clone()])?);
+                out.push(decode_label_pair(
+                    &self.frame[pair.clone()],
+                    RECURSION_LIMIT - 2,
+                )?);
             }
             ranges.push(start..out.len());
         }
@@ -217,14 +233,18 @@ impl RawQueryStreamFrame {
             .ok_or_else(|| RawDecodeError::new("series index out of range"))?;
         let start = out.len();
         for pair in &self.parsed.label_ranges[series.label_ranges_start..series.label_ranges_end] {
-            out.push(decode_label_pair(&self.frame[pair.clone()])?);
+            out.push(decode_label_pair(
+                &self.frame[pair.clone()],
+                RECURSION_LIMIT - 2,
+            )?);
         }
         Ok(out.len() - start)
     }
 
     pub fn has_invalid_utf8_labels(&self) -> RawDecodeResult<bool> {
         for pair in &self.parsed.label_ranges {
-            let (name, value) = decode_label_pair_bytes(&self.frame[pair.clone()])?;
+            let (name, value) =
+                decode_label_pair_bytes(&self.frame[pair.clone()], RECURSION_LIMIT - 2)?;
             if std::str::from_utf8(name).is_err() || std::str::from_utf8(value).is_err() {
                 return Ok(true);
             }
@@ -247,6 +267,7 @@ fn decode_query_stream_series(
     payload: &[u8],
     frame_start: usize,
     label_ranges: &mut Vec<std::ops::Range<usize>>,
+    remaining_depth: usize,
 ) -> RawDecodeResult<RawQueryStreamSeries> {
     let mut cursor = WireCursor::new(payload);
     let start_index = label_ranges.len();
@@ -254,16 +275,21 @@ fn decode_query_stream_series(
     let mut payload_len = 0usize;
     while !cursor.is_empty() {
         let (tag, wire_type) = cursor.read_key()?;
-        match (tag, wire_type) {
-            (1, WireType::LengthDelimited) => {
+        match tag {
+            1 => {
+                check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
+                let nested_depth = enter_nested_message(remaining_depth)?;
                 let label = cursor.read_len_delimited()?;
                 let start = label.as_ptr() as usize - payload.as_ptr() as usize;
-                let label_len = label_pair_encoded_len(label)?;
+                let label_len = label_pair_encoded_len(label, nested_depth)?;
                 payload_len += 1 + crate::raw_wire::varint_len(label_len as u64) + label_len;
                 label_ranges.push(frame_start + start..frame_start + start + label.len());
             }
-            (2, WireType::Varint) => chunk_count = cursor.read_varint()? as i64,
-            _ => cursor.skip_field(wire_type, tag, 0)?,
+            2 => {
+                check_field_wire_type(tag, wire_type, WireType::Varint)?;
+                chunk_count = cursor.read_varint()? as i64;
+            }
+            _ => cursor.skip_field(wire_type, tag, remaining_depth)?,
         }
     }
     if chunk_count != 0 {
@@ -277,8 +303,8 @@ fn decode_query_stream_series(
     })
 }
 
-fn label_pair_encoded_len(payload: &[u8]) -> RawDecodeResult<usize> {
-    let (name, value) = decode_label_pair_bytes(payload)?;
+fn label_pair_encoded_len(payload: &[u8], remaining_depth: usize) -> RawDecodeResult<usize> {
+    let (name, value) = decode_label_pair_bytes(payload, remaining_depth)?;
     let mut len = 0usize;
     if !name.is_empty() {
         len += 1 + crate::raw_wire::varint_len(name.len() as u64) + name.len();
@@ -289,23 +315,32 @@ fn label_pair_encoded_len(payload: &[u8]) -> RawDecodeResult<usize> {
     Ok(len)
 }
 
-fn decode_label_pair_bytes(payload: &[u8]) -> RawDecodeResult<(&[u8], &[u8])> {
+fn decode_label_pair_bytes(
+    payload: &[u8],
+    remaining_depth: usize,
+) -> RawDecodeResult<(&[u8], &[u8])> {
     let mut cursor = WireCursor::new(payload);
     let mut name: &[u8] = b"";
     let mut value: &[u8] = b"";
     while !cursor.is_empty() {
         let (tag, wire_type) = cursor.read_key()?;
-        match (tag, wire_type) {
-            (1, WireType::LengthDelimited) => name = cursor.read_len_delimited()?,
-            (2, WireType::LengthDelimited) => value = cursor.read_len_delimited()?,
-            _ => cursor.skip_field(wire_type, tag, 0)?,
+        match tag {
+            1 => {
+                check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
+                name = cursor.read_len_delimited()?;
+            }
+            2 => {
+                check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
+                value = cursor.read_len_delimited()?;
+            }
+            _ => cursor.skip_field(wire_type, tag, remaining_depth)?,
         }
     }
     Ok((name, value))
 }
 
-fn decode_label_pair(payload: &[u8]) -> RawDecodeResult<(&str, &str)> {
-    let (name, value) = decode_label_pair_bytes(payload)?;
+fn decode_label_pair(payload: &[u8], remaining_depth: usize) -> RawDecodeResult<(&str, &str)> {
+    let (name, value) = decode_label_pair_bytes(payload, remaining_depth)?;
     Ok((
         std::str::from_utf8(name)
             .map_err(|_| RawDecodeError::new("invalid UTF-8 in QueryStream label name"))?,
@@ -317,19 +352,25 @@ fn decode_label_pair(payload: &[u8]) -> RawDecodeResult<(&str, &str)> {
 fn decode_query_stream_chunks(
     frame: &Bytes,
     payload: &[u8],
+    remaining_depth: usize,
 ) -> RawDecodeResult<RawQueryStreamSeriesChunks> {
     let mut cursor = WireCursor::new(payload);
     let mut series_index = 0u64;
     let mut chunks = Vec::new();
     while !cursor.is_empty() {
         let (tag, wire_type) = cursor.read_key()?;
-        match (tag, wire_type) {
-            (1, WireType::Varint) => series_index = cursor.read_varint()?,
-            (2, WireType::LengthDelimited) => {
-                let chunk = cursor.read_len_delimited()?;
-                chunks.push(decode_query_chunk(frame, chunk)?);
+        match tag {
+            1 => {
+                check_field_wire_type(tag, wire_type, WireType::Varint)?;
+                series_index = cursor.read_varint()?;
             }
-            _ => cursor.skip_field(wire_type, tag, 0)?,
+            2 => {
+                check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
+                let nested_depth = enter_nested_message(remaining_depth)?;
+                let chunk = cursor.read_len_delimited()?;
+                chunks.push(decode_query_chunk(frame, chunk, nested_depth)?);
+            }
+            _ => cursor.skip_field(wire_type, tag, remaining_depth)?,
         }
     }
     let encoded_len = query_series_chunks_encoded_len(&RawQueryStreamSeriesChunks {
@@ -344,7 +385,11 @@ fn decode_query_stream_chunks(
     })
 }
 
-fn decode_query_chunk(frame: &Bytes, payload: &[u8]) -> RawDecodeResult<RawQueryChunk> {
+fn decode_query_chunk(
+    frame: &Bytes,
+    payload: &[u8],
+    remaining_depth: usize,
+) -> RawDecodeResult<RawQueryChunk> {
     let mut cursor = WireCursor::new(payload);
     let mut start_timestamp_ms = 0i64;
     let mut end_timestamp_ms = 0i64;
@@ -352,16 +397,26 @@ fn decode_query_chunk(frame: &Bytes, payload: &[u8]) -> RawDecodeResult<RawQuery
     let mut data = Bytes::new();
     while !cursor.is_empty() {
         let (tag, wire_type) = cursor.read_key()?;
-        match (tag, wire_type) {
-            (1, WireType::Varint) => start_timestamp_ms = cursor.read_varint()? as i64,
-            (2, WireType::Varint) => end_timestamp_ms = cursor.read_varint()? as i64,
-            (3, WireType::Varint) => encoding = cursor.read_varint()? as i32,
-            (4, WireType::LengthDelimited) => {
+        match tag {
+            1 => {
+                check_field_wire_type(tag, wire_type, WireType::Varint)?;
+                start_timestamp_ms = cursor.read_varint()? as i64;
+            }
+            2 => {
+                check_field_wire_type(tag, wire_type, WireType::Varint)?;
+                end_timestamp_ms = cursor.read_varint()? as i64;
+            }
+            3 => {
+                check_field_wire_type(tag, wire_type, WireType::Varint)?;
+                encoding = cursor.read_varint()? as i32;
+            }
+            4 => {
+                check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
                 let bytes = cursor.read_len_delimited()?;
                 let start = bytes.as_ptr() as usize - frame.as_ptr() as usize;
                 data = frame.slice(start..start + bytes.len());
             }
-            _ => cursor.skip_field(wire_type, tag, 0)?,
+            _ => cursor.skip_field(wire_type, tag, remaining_depth)?,
         }
     }
     Ok(RawQueryChunk {
@@ -407,18 +462,21 @@ pub fn query_chunk_encoded_len(chunk: &RawQueryChunk) -> usize {
 pub fn lossy_label_pairs(payload: &[u8]) -> RawDecodeResult<Vec<(String, String)>> {
     let mut cursor = WireCursor::new(payload);
     let mut out = Vec::new();
+    let series_depth = enter_nested_message(RECURSION_LIMIT)?;
     while !cursor.is_empty() {
         let (tag, wire_type) = cursor.read_key()?;
-        match (tag, wire_type) {
-            (1, WireType::LengthDelimited) => {
+        match tag {
+            1 => {
+                check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
+                let label_depth = enter_nested_message(series_depth)?;
                 let label = cursor.read_len_delimited()?;
-                let (name, value) = decode_label_pair_bytes(label)?;
+                let (name, value) = decode_label_pair_bytes(label, label_depth)?;
                 out.push((
                     String::from_utf8_lossy(name).into_owned(),
                     String::from_utf8_lossy(value).into_owned(),
                 ));
             }
-            _ => cursor.skip_field(wire_type, tag, 0)?,
+            _ => cursor.skip_field(wire_type, tag, series_depth)?,
         }
     }
     Ok(out)

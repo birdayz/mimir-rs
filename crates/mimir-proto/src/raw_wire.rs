@@ -17,6 +17,31 @@ impl RawDecodeError {
 
 pub type RawDecodeResult<T> = Result<T, RawDecodeError>;
 
+/// Matches prost 0.13.5's default recursion limit.
+pub const RECURSION_LIMIT: usize = 100;
+
+#[inline]
+pub fn enter_nested_message(remaining_depth: usize) -> RawDecodeResult<usize> {
+    remaining_depth
+        .checked_sub(1)
+        .ok_or_else(|| RawDecodeError::new("recursion limit reached"))
+}
+
+#[inline]
+pub fn check_field_wire_type(
+    tag: u32,
+    actual: WireType,
+    expected: WireType,
+) -> RawDecodeResult<()> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(RawDecodeError::new(format!(
+            "invalid wire type for field {tag}: {actual:?} (expected {expected:?})"
+        )))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum WireType {
@@ -120,8 +145,13 @@ impl<'a> WireCursor<'a> {
         Ok(&self.buf[start..self.pos])
     }
 
-    pub fn skip_field(&mut self, wire_type: WireType, tag: u32, depth: u32) -> RawDecodeResult<()> {
-        if depth > 100 {
+    pub fn skip_field(
+        &mut self,
+        wire_type: WireType,
+        tag: u32,
+        remaining_depth: usize,
+    ) -> RawDecodeResult<()> {
+        if remaining_depth == 0 {
             return Err(RawDecodeError::new("recursion limit reached"));
         }
         match wire_type {
@@ -144,7 +174,8 @@ impl<'a> WireCursor<'a> {
                     }
                     break;
                 }
-                self.skip_field(inner_wire_type, inner_tag, depth + 1)?;
+                let nested_depth = enter_nested_message(remaining_depth)?;
+                self.skip_field(inner_wire_type, inner_tag, nested_depth)?;
             },
             WireType::EndGroup => {
                 return Err(RawDecodeError::new("unexpected end group tag"));
@@ -203,15 +234,17 @@ mod tests {
         ];
         let mut cursor = WireCursor::new(&bytes);
         assert_eq!(cursor.read_key().unwrap(), (1, WireType::Varint));
-        cursor.skip_field(WireType::Varint, 1, 0).unwrap();
+        cursor.skip_field(WireType::Varint, 1, 100).unwrap();
         assert_eq!(cursor.read_key().unwrap(), (2, WireType::SixtyFourBit));
-        cursor.skip_field(WireType::SixtyFourBit, 2, 0).unwrap();
+        cursor.skip_field(WireType::SixtyFourBit, 2, 100).unwrap();
         assert_eq!(cursor.read_key().unwrap(), (3, WireType::LengthDelimited));
-        cursor.skip_field(WireType::LengthDelimited, 3, 0).unwrap();
+        cursor
+            .skip_field(WireType::LengthDelimited, 3, 100)
+            .unwrap();
         assert_eq!(cursor.read_key().unwrap(), (4, WireType::StartGroup));
-        cursor.skip_field(WireType::StartGroup, 4, 0).unwrap();
+        cursor.skip_field(WireType::StartGroup, 4, 100).unwrap();
         assert_eq!(cursor.read_key().unwrap(), (5, WireType::ThirtyTwoBit));
-        cursor.skip_field(WireType::ThirtyTwoBit, 5, 0).unwrap();
+        cursor.skip_field(WireType::ThirtyTwoBit, 5, 100).unwrap();
         assert!(cursor.is_empty());
         assert!(WireCursor::new(&[0x1a, 5, b'a'])
             .read_len_delimited()

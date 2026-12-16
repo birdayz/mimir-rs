@@ -4,6 +4,8 @@
 //! entry points over identical inputs, checking labels, fingerprints, metrics,
 //! memory accounting, and collision handling.
 
+use std::sync::Arc;
+
 use mimir_proto::client::streaming::{
     LimitError, MemoryConsumptionTracker, SeriesDeduplicatorMetrics, SeriesLabelsDeduplicator,
 };
@@ -434,4 +436,59 @@ fn batch_output_is_appended_in_input_order_and_deterministic() {
     }
     assert!(SharedPromLabels::ptr_eq(&out[1].0, &out[3].0));
     assert_eq!(out[1].1, out[3].1);
+}
+
+#[test]
+fn callbacks_and_custom_hashers_may_reenter_series_count_without_deadlock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let dedup = std::sync::Arc::new(SeriesLabelsDeduplicator::new(
+        SeriesDeduplicatorMetrics::new(None),
+    ));
+    let tracker = MemoryConsumptionTracker::unlimited();
+    let callback_called = Arc::new(AtomicBool::new(false));
+    let callback_called_inner = Arc::clone(&callback_called);
+    let dedup_for_callback = Arc::clone(&dedup);
+    let batches: Vec<&[(&str, &str)]> = vec![&[("__name__", "one"), ("job", "api")]];
+    let mut out = Vec::new();
+    dedup
+        .deduplicate_str_pairs_batch_with(&batches, &tracker, &mut out, move |_, _| {
+            assert_eq!(dedup_for_callback.series_count(), 1);
+            callback_called_inner.store(true, Ordering::Release);
+            Ok::<(), LimitError>(())
+        })
+        .unwrap();
+    assert!(callback_called.load(Ordering::Acquire));
+
+    let hash_dedup = std::sync::Arc::new(SeriesLabelsDeduplicator::with_hash_func(
+        SeriesDeduplicatorMetrics::new(None),
+        Box::new(|_| 42),
+    ));
+    let hash_seen = Arc::new(AtomicBool::new(false));
+    let hash_seen_for_callback = Arc::clone(&hash_seen);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let dedup_for_hash = Arc::clone(&hash_dedup);
+    std::thread::spawn(move || {
+        let _ = entered_tx.send(());
+        let mut out = Vec::new();
+        hash_dedup
+            .deduplicate_str_pairs_batch_with(
+                &[&[("__name__", "two"), ("job", "api")]],
+                &MemoryConsumptionTracker::unlimited(),
+                &mut out,
+                move |_, _| {
+                    let _ = dedup_for_hash.series_count();
+                    hash_seen_for_callback.store(true, Ordering::Release);
+                    Ok::<(), LimitError>(())
+                },
+            )
+            .unwrap();
+    });
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !hash_seen.load(Ordering::Acquire) {
+        assert!(std::time::Instant::now() < deadline, "deadlock detected");
+        std::thread::yield_now();
+    }
 }

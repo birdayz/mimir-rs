@@ -476,6 +476,24 @@ struct WireQueryStreamClient {
     empty_eos_ok: Arc<std::sync::atomic::AtomicBool>,
 }
 
+impl WireQueryStreamClient {
+    fn observe_response(
+        &mut self,
+        streaming_series: usize,
+        streaming_series_chunks: usize,
+        is_end_of_series_stream: bool,
+    ) {
+        if streaming_series != 0 || streaming_series_chunks != 0 {
+            self.saw_any_series = true;
+        }
+        if is_end_of_series_stream && !self.saw_any_series {
+            self.empty_eos_ok
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.inner.finish_ok();
+        }
+    }
+}
+
 #[tonic::async_trait]
 impl mimir_proto::client::streaming::QueryStreamClient for WireQueryStreamClient {
     async fn recv(
@@ -486,14 +504,29 @@ impl mimir_proto::client::streaming::QueryStreamClient for WireQueryStreamClient
     > {
         let res = self.inner.recv().await?;
         if let Some(msg) = &res {
-            if !msg.streaming_series.is_empty() || !msg.streaming_series_chunks.is_empty() {
-                self.saw_any_series = true;
-            }
-            if msg.is_end_of_series_stream && !self.saw_any_series {
-                self.empty_eos_ok
-                    .store(true, std::sync::atomic::Ordering::Release);
-                self.inner.finish_ok();
-            }
+            self.observe_response(
+                msg.streaming_series.len(),
+                msg.streaming_series_chunks.len(),
+                msg.is_end_of_series_stream,
+            );
+        }
+        Ok(res)
+    }
+
+    async fn recv_raw(
+        &mut self,
+    ) -> std::result::Result<
+        Option<mimir_proto::query_stream_dec::RawQueryStreamFrame>,
+        mimir_proto::client::streaming::StreamError,
+    > {
+        let res = self.inner.recv_raw().await?;
+        if let Some(frame) = &res {
+            let parsed = frame.parsed();
+            self.observe_response(
+                parsed.streaming_series.len(),
+                parsed.streaming_series_chunks.len(),
+                parsed.is_end_of_series_stream,
+            );
         }
         Ok(res)
     }
@@ -6359,34 +6392,26 @@ impl BlocksStoreClient for RemoteStoreClient {
         context: mimir_querier::store_gateway_client::StoreGatewayRequestContext,
     ) -> Result<Box<dyn SeriesStream>, QueryError> {
         let cancel = context.cancellation.clone();
-        let raw = open_remote(
-            cancel.as_ref(),
-            self.inner
-                .series_raw_with_metrics(request.clone(), context.clone()),
-        );
-        match raw {
-            Ok((response, metrics)) => Ok(Box::new(RemoteSeriesStream {
+        if self.inner.supports_raw_series() {
+            let (response, metrics) = open_remote(
+                cancel.as_ref(),
+                self.inner.series_raw_with_metrics(request, context),
+            )?;
+            return Ok(Box::new(RemoteSeriesStream {
                 stream: Some(response.into_inner()),
                 metrics,
                 cancel,
-            })),
-            Err(err)
-                if err
-                    .status()
-                    .is_some_and(|status| status.code() == tonic::Code::Unimplemented) =>
-            {
-                let (response, metrics) = open_remote(
-                    cancel.as_ref(),
-                    self.inner.series_with_metrics(request, context),
-                )?;
-                Ok(Box::new(CompatRemoteSeriesStream {
-                    stream: Some(response.into_inner()),
-                    metrics,
-                    cancel,
-                }))
-            }
-            Err(err) => Err(err),
+            }));
         }
+        let (response, metrics) = open_remote(
+            cancel.as_ref(),
+            self.inner.series_with_metrics(request, context),
+        )?;
+        Ok(Box::new(CompatRemoteSeriesStream {
+            stream: Some(response.into_inner()),
+            metrics,
+            cancel,
+        }))
     }
 
     fn label_names(

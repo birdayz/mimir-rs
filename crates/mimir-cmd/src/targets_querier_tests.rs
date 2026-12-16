@@ -2522,3 +2522,254 @@ async fn local_rule_queryable_delivers_read_consistency_to_storage_for_both_engi
         assert!(seen[4].1.is_none(), "{engine}: unset restore select");
     }
 }
+
+#[tokio::test]
+async fn wire_query_stream_client_recv_raw_forwards_without_reencode_and_observes_empty_eos() {
+    use bytes::{BufMut, Bytes};
+    use mimir_proto::client::streaming::QueryStreamClient;
+    use mimir_proto::ingesterpb;
+    use mimir_proto::prost::encoding::encode_key;
+    use mimir_proto::prost::{encoding::WireType, Message as _};
+
+    fn framed_body(frames: &[Bytes]) -> tonic::body::BoxBody {
+        let mut body = Vec::new();
+        for frame in frames {
+            body.push(0);
+            body.put_u32(frame.len() as u32);
+            body.extend_from_slice(frame);
+        }
+        tonic::body::boxed(http_body_util::Full::new(Bytes::from(body)))
+    }
+
+    fn response_frame(response: ingesterpb::QueryStreamResponse) -> Bytes {
+        let mut bytes = response.encode_to_vec();
+        // Unknown fields must survive verbatim through the raw forwarding path.
+        encode_key(100, WireType::LengthDelimited, &mut bytes);
+        bytes.extend_from_slice(&[3, b'r', b'a', b'w']);
+        Bytes::from(bytes)
+    }
+
+    fn raw_client(
+        frames: Vec<Bytes>,
+    ) -> (WireQueryStreamClient, Arc<std::sync::atomic::AtomicBool>) {
+        let streaming = tonic::codec::Streaming::new_response(
+            mimir_proto::query_stream_dec::RawQueryStreamDecoder,
+            framed_body(&frames),
+            http::StatusCode::OK,
+            None,
+            Some(usize::MAX),
+        );
+        let empty_eos_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        (
+            WireQueryStreamClient {
+                inner: crate::ingester_query_client::TracedQueryStreamClient::new(
+                    streaming,
+                    mimir_ring::ring::replication_set_tracker::RingContext::background(),
+                    None,
+                ),
+                saw_any_series: false,
+                empty_eos_ok: Arc::clone(&empty_eos_ok),
+            },
+            empty_eos_ok,
+        )
+    }
+
+    let data = response_frame(ingesterpb::QueryStreamResponse {
+        streaming_series: vec![ingesterpb::QueryStreamSeries {
+            labels: vec![mimir_proto::cortexpb::LabelPair::from_static(
+                "__name__",
+                "wire_metric",
+            )],
+            chunk_count: 1,
+        }],
+        streaming_series_chunks: vec![ingesterpb::QueryStreamSeriesChunks {
+            series_index: 0,
+            chunks: vec![ingesterpb::Chunk {
+                data: Bytes::from_static(b"raw-payload"),
+                ..Default::default()
+            }],
+        }],
+        ..Default::default()
+    });
+    let eos = response_frame(ingesterpb::QueryStreamResponse {
+        is_end_of_series_stream: true,
+        ..Default::default()
+    });
+
+    let (mut client, empty_eos_ok) = raw_client(vec![data.clone(), eos.clone()]);
+    let mut first = client.recv_raw().await.unwrap().unwrap();
+    assert_eq!(first.frame(), &data);
+    assert!(
+        first.take_owned_chunks().is_none(),
+        "recv_raw must not fall back to recv/from_decoded"
+    );
+    let mut second = client.recv_raw().await.unwrap().unwrap();
+    assert_eq!(second.frame(), &eos);
+    assert!(second.take_owned_chunks().is_none());
+    assert!(!empty_eos_ok.load(std::sync::atomic::Ordering::Acquire));
+
+    let (mut empty_client, empty_eos_ok) = raw_client(vec![eos]);
+    let mut frame = empty_client.recv_raw().await.unwrap().unwrap();
+    assert!(frame.parsed().is_end_of_series_stream);
+    assert!(frame.take_owned_chunks().is_none());
+    assert!(empty_eos_ok.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn remote_unimplemented_does_not_issue_compat_rpc() {
+    use mimir_proto::storepb::{
+        LabelNamesRequest, LabelNamesResponse, LabelValuesRequest, LabelValuesResponse,
+        SearchLabelNamesRequest, SearchLabelValuesRequest, SearchResultBatch, SeriesRequest,
+        SeriesResponse,
+    };
+    use mimir_querier::store_gateway_client::{
+        BlocksStoreClient, StoreGatewayRequestContext, StreamMetricsGuard,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct Calls {
+        raw: AtomicUsize,
+        compat: AtomicUsize,
+    }
+
+    struct EmptySeriesDecoder;
+
+    impl tonic::codec::Decoder for EmptySeriesDecoder {
+        type Item = SeriesResponse;
+        type Error = tonic::Status;
+
+        fn decode(
+            &mut self,
+            _src: &mut tonic::codec::DecodeBuf<'_>,
+        ) -> Result<Option<Self::Item>, Self::Error> {
+            Ok(None)
+        }
+    }
+
+    struct UnimplementedRaw {
+        calls: Arc<Calls>,
+    }
+
+    #[async_trait::async_trait]
+    impl BlocksStoreClient for UnimplementedRaw {
+        fn supports_raw_series(&self) -> bool {
+            true
+        }
+
+        async fn series(
+            &self,
+            _: SeriesRequest,
+            _: StoreGatewayRequestContext,
+        ) -> Result<tonic::Response<tonic::codec::Streaming<SeriesResponse>>, tonic::Status>
+        {
+            Ok(tonic::Response::new(tonic::codec::Streaming::new_empty(
+                EmptySeriesDecoder,
+                tonic::body::boxed(http_body_util::Full::new(bytes::Bytes::new())),
+            )))
+        }
+
+        async fn series_raw_with_metrics(
+            &self,
+            _: SeriesRequest,
+            _: StoreGatewayRequestContext,
+        ) -> Result<
+            (
+                tonic::Response<
+                    tonic::codec::Streaming<mimir_proto::storepb_dec::RawSeriesResponse>,
+                >,
+                Option<StreamMetricsGuard>,
+            ),
+            tonic::Status,
+        > {
+            self.calls.raw.fetch_add(1, Ordering::SeqCst);
+            Err(tonic::Status::unimplemented("remote does not support raw"))
+        }
+
+        async fn series_with_metrics(
+            &self,
+            _: SeriesRequest,
+            _: StoreGatewayRequestContext,
+        ) -> Result<
+            (
+                tonic::Response<tonic::codec::Streaming<SeriesResponse>>,
+                Option<StreamMetricsGuard>,
+            ),
+            tonic::Status,
+        > {
+            self.calls.compat.fetch_add(1, Ordering::SeqCst);
+            self.series(
+                SeriesRequest::default(),
+                StoreGatewayRequestContext::default(),
+            )
+            .await
+            .map(|response| (response, None))
+        }
+
+        async fn label_names(
+            &self,
+            _: LabelNamesRequest,
+            _: StoreGatewayRequestContext,
+        ) -> Result<LabelNamesResponse, tonic::Status> {
+            Ok(LabelNamesResponse::default())
+        }
+
+        async fn label_values(
+            &self,
+            _: LabelValuesRequest,
+            _: StoreGatewayRequestContext,
+        ) -> Result<LabelValuesResponse, tonic::Status> {
+            Ok(LabelValuesResponse::default())
+        }
+
+        async fn search_label_names(
+            &self,
+            _: SearchLabelNamesRequest,
+            _: StoreGatewayRequestContext,
+        ) -> Result<tonic::Response<tonic::codec::Streaming<SearchResultBatch>>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn search_label_values(
+            &self,
+            _: SearchLabelValuesRequest,
+            _: StoreGatewayRequestContext,
+        ) -> Result<tonic::Response<tonic::codec::Streaming<SearchResultBatch>>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        fn remote_address(&self) -> String {
+            "127.0.0.1:1".to_string()
+        }
+
+        fn remote_zone(&self) -> String {
+            "zone-a".to_string()
+        }
+    }
+
+    let calls = Arc::new(Calls::default());
+    let client = RemoteStoreClient {
+        inner: Arc::new(UnimplementedRaw {
+            calls: Arc::clone(&calls),
+        }),
+        remote_address: "127.0.0.1:1".to_string(),
+        remote_zone: "zone-a".to_string(),
+    };
+    let err = match client.series(
+        SeriesRequest::default(),
+        StoreGatewayRequestContext::default(),
+    ) {
+        Ok(_) => panic!("raw UNIMPLEMENTED must be returned to caller"),
+        Err(err) => err,
+    };
+    assert_eq!(err.status().unwrap().code(), tonic::Code::Unimplemented);
+    assert_eq!(calls.raw.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        calls.compat.load(Ordering::SeqCst),
+        0,
+        "remote UNIMPLEMENTED must not trigger a second compat RPC"
+    );
+}
