@@ -1,0 +1,873 @@
+//! Zero-copy raw protobuf decoder for storepb::SeriesResponse.
+//!
+//! The decoder retains one gRPC frame as Bytes. Labels are validated UTF-8 slices into
+//! that frame and chunks are Bytes sub-slices, so no per-label or per-chunk buffer is
+//! allocated. The parsing rules mirror the prost-generated SeriesResponse implementation.
+
+use crate::raw_wire::{RawDecodeError, RawDecodeResult, WireCursor, WireType};
+use bytes::{Buf, Bytes};
+use prost::Message as _;
+
+pub const TAG_WARNING: u32 = 2;
+pub const TAG_STATS: u32 = 4;
+pub const TAG_STREAMING_SERIES: u32 = 5;
+pub const TAG_STREAMING_CHUNKS: u32 = 6;
+pub const TAG_STREAMING_CHUNKS_ESTIMATE: u32 = 7;
+pub const TAG_RESPONSE_HINTS: u32 = 8;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RawStats {
+    pub fetched_index_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawBlock {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RawSeriesResponseHints {
+    pub queried_blocks: Vec<RawBlock>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RawStreamingChunksEstimate {
+    pub estimated_chunk_count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawAggrChunk {
+    pub min_time: i64,
+    pub max_time: i64,
+    pub raw_type: i32,
+    pub data: Bytes,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawStreamingChunks {
+    pub series_index: u64,
+    pub chunks: Vec<RawAggrChunk>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawSeriesResult {
+    Warning(String),
+    Stats(RawStats),
+    StreamingSeries { is_end_of_series_stream: bool },
+    StreamingChunks(Vec<RawStreamingChunks>),
+    StreamingChunksEstimate(RawStreamingChunksEstimate),
+    ResponseHints(RawSeriesResponseHints),
+}
+
+/// A complete SeriesResponse gRPC payload with zero-copy access to the active result.
+#[derive(Clone, Debug)]
+pub struct RawSeriesResponse {
+    frame: Bytes,
+    result: Option<RawSeriesResult>,
+    series: Vec<std::ops::Range<usize>>,
+    encoded_len: usize,
+    compat: Option<Box<crate::storepb::SeriesResponse>>,
+}
+
+impl RawSeriesResponse {
+    #[inline]
+    pub fn decode(frame: Bytes) -> RawDecodeResult<Self> {
+        let mut cursor = WireCursor::new(&frame);
+        let mut result = None;
+        let mut series = Vec::new();
+        let mut series_encoded_len = Vec::new();
+        while !cursor.is_empty() {
+            let (tag, wire_type) = cursor.read_key()?;
+            match (tag, wire_type) {
+                (TAG_WARNING, WireType::LengthDelimited) => {
+                    let payload = cursor.read_len_delimited()?;
+                    let warning = std::str::from_utf8(payload)
+                        .map_err(|_| {
+                            RawDecodeError::new("invalid string value: data is not UTF-8 encoded")
+                        })?
+                        .to_string();
+                    result = Some(RawSeriesResult::Warning(warning));
+                    series.clear();
+                    series_encoded_len.clear();
+                }
+                (TAG_STATS, WireType::LengthDelimited) => {
+                    let payload = cursor.read_len_delimited()?;
+                    let stats = match &mut result {
+                        Some(RawSeriesResult::Stats(stats)) => {
+                            decode_stats_into(payload, stats)?;
+                            RawSeriesResult::Stats(stats.clone())
+                        }
+                        _ => {
+                            let mut stats = RawStats::default();
+                            decode_stats_into(payload, &mut stats)?;
+                            RawSeriesResult::Stats(stats)
+                        }
+                    };
+                    result = Some(stats);
+                    series.clear();
+                    series_encoded_len.clear();
+                }
+                (TAG_STREAMING_SERIES, WireType::LengthDelimited) => {
+                    let payload = cursor.read_len_delimited()?;
+                    let (decoded, decoded_lens, end) =
+                        decode_streaming_series_batch(payload, &frame)?;
+                    match &mut result {
+                        Some(RawSeriesResult::StreamingSeries {
+                            is_end_of_series_stream,
+                        }) => {
+                            series.extend(decoded);
+                            series_encoded_len.extend(decoded_lens);
+                            if let Some(end) = end {
+                                *is_end_of_series_stream = end;
+                            }
+                        }
+                        _ => {
+                            series = decoded;
+                            series_encoded_len = decoded_lens;
+                            result = Some(RawSeriesResult::StreamingSeries {
+                                is_end_of_series_stream: end.unwrap_or(false),
+                            });
+                        }
+                    }
+                }
+                (TAG_STREAMING_CHUNKS, WireType::LengthDelimited) => {
+                    let payload = cursor.read_len_delimited()?;
+                    let chunks = decode_streaming_chunks(&frame, payload)?;
+                    match &mut result {
+                        Some(RawSeriesResult::StreamingChunks(existing)) => {
+                            existing.extend(chunks);
+                        }
+                        _ => {
+                            result = Some(RawSeriesResult::StreamingChunks(chunks));
+                        }
+                    }
+                    series.clear();
+                    series_encoded_len.clear();
+                }
+                (TAG_STREAMING_CHUNKS_ESTIMATE, WireType::LengthDelimited) => {
+                    let payload = cursor.read_len_delimited()?;
+                    let estimate = match &mut result {
+                        Some(RawSeriesResult::StreamingChunksEstimate(estimate)) => {
+                            decode_estimate_into(payload, estimate)?;
+                            RawStreamingChunksEstimate {
+                                estimated_chunk_count: estimate.estimated_chunk_count,
+                            }
+                        }
+                        _ => {
+                            let mut estimate = RawStreamingChunksEstimate::default();
+                            decode_estimate_into(payload, &mut estimate)?;
+                            estimate
+                        }
+                    };
+                    result = Some(RawSeriesResult::StreamingChunksEstimate(estimate));
+                    series.clear();
+                    series_encoded_len.clear();
+                }
+                (TAG_RESPONSE_HINTS, WireType::LengthDelimited) => {
+                    let payload = cursor.read_len_delimited()?;
+                    let mut hints = match result {
+                        Some(RawSeriesResult::ResponseHints(hints)) => hints,
+                        _ => RawSeriesResponseHints::default(),
+                    };
+                    decode_hints_into(payload, &mut hints)?;
+                    result = Some(RawSeriesResult::ResponseHints(hints));
+                    series.clear();
+                    series_encoded_len.clear();
+                }
+                _ => cursor.skip_field(wire_type, tag, 0)?,
+            }
+        }
+        let encoded_len = raw_series_response_encoded_len(result.as_ref(), &series_encoded_len);
+        Ok(Self {
+            frame,
+            result,
+            series,
+            encoded_len,
+            compat: None,
+        })
+    }
+
+    #[inline]
+    pub fn result(&self) -> Option<&RawSeriesResult> {
+        self.result.as_ref()
+    }
+
+    #[inline]
+    pub fn take_result(self) -> Option<RawSeriesResult> {
+        self.result
+    }
+
+    #[inline]
+    pub fn frame(&self) -> &Bytes {
+        &self.frame
+    }
+
+    #[inline]
+    pub fn series_len(&self) -> usize {
+        self.series.len()
+    }
+
+    /// Decodes all series in this StreamingSeriesBatch into one flat pair vector.
+    /// ranges[i] indexes into pairs for series i.
+    pub fn decode_all_series_pairs<'a>(
+        &'a self,
+        pairs: &mut Vec<(&'a str, &'a str)>,
+        ranges: &mut Vec<std::ops::Range<usize>>,
+    ) -> RawDecodeResult<()> {
+        ranges.clear();
+        ranges.reserve(self.series.len());
+        pairs.reserve(self.series.len().saturating_mul(8));
+        for range in &self.series {
+            let start = pairs.len();
+            decode_store_label_pairs(&self.frame[range.clone()], pairs)?;
+            ranges.push(start..pairs.len());
+        }
+        Ok(())
+    }
+
+    /// Decodes a StreamingSeriesBatch payload into one flat pair vector. For compatibility
+    /// with the raw frame decoder API.
+    pub fn decode_all_series_pairs_from_batch_payload<'a>(
+        payload: &'a [u8],
+        pairs: &mut Vec<(&'a str, &'a str)>,
+        ranges: &mut Vec<std::ops::Range<usize>>,
+    ) -> RawDecodeResult<()> {
+        let mut cursor = WireCursor::new(payload);
+        ranges.clear();
+        while !cursor.is_empty() {
+            let (tag, wire_type) = cursor.read_key()?;
+            match (tag, wire_type) {
+                (1, WireType::LengthDelimited) => {
+                    let entry = cursor.read_len_delimited()?;
+                    let start = pairs.len();
+                    decode_store_label_pairs(entry, pairs)?;
+                    ranges.push(start..pairs.len());
+                }
+                _ => cursor.skip_field(wire_type, tag, 0)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Decodes one streaming series into out, returning the number of label pairs.
+    /// The pairs borrow from this response's frame.
+    pub fn decode_series_pairs<'a>(
+        &'a self,
+        index: usize,
+        out: &mut Vec<(&'a str, &'a str)>,
+    ) -> RawDecodeResult<usize> {
+        let range = self
+            .series
+            .get(index)
+            .ok_or_else(|| RawDecodeError::new("series index out of range"))?;
+        let bytes = &self.frame[range.clone()];
+        let mut cursor = WireCursor::new(bytes);
+        let start = out.len();
+        while !cursor.is_empty() {
+            let (tag, wire_type) = cursor.read_key()?;
+            match (tag, wire_type) {
+                (1, WireType::LengthDelimited) => {
+                    let label = cursor.read_len_delimited()?;
+                    let (name, value) = decode_label(label)?;
+                    out.push((name, value));
+                }
+                _ => cursor.skip_field(wire_type, tag, 0)?,
+            }
+        }
+        Ok(out.len() - start)
+    }
+
+    /// Encoded size of all known fields, matching prost::Message::encoded_len.
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
+        self.encoded_len
+    }
+
+    #[inline]
+    pub fn into_frame(self) -> Bytes {
+        self.frame
+    }
+
+    /// Wraps a decoded test/compat response. The raw view retains exactly the same values;
+    /// compat chunks keep their original Vec allocation for the reader's fast handoff.
+    pub fn from_decoded(msg: crate::storepb::SeriesResponse) -> Self {
+        let mut encoded = bytes::BytesMut::new();
+        let _ = msg.encode(&mut encoded);
+        let mut raw = Self::decode(encoded.freeze()).unwrap_or_else(|_| Self::empty_fallback());
+        raw.compat = Some(Box::new(msg));
+        raw
+    }
+
+    fn empty_fallback() -> Self {
+        Self {
+            frame: Bytes::new(),
+            result: None,
+            series: Vec::new(),
+            encoded_len: 0,
+            compat: None,
+        }
+    }
+
+    #[inline]
+    pub fn take_compat(&mut self) -> Option<crate::storepb::SeriesResponse> {
+        self.compat.take().map(|msg| *msg)
+    }
+
+    /// Converts to the generated protobuf representation, preserving label and chunk values.
+    pub fn into_owned(self) -> crate::storepb::SeriesResponse {
+        if let Some(msg) = self.compat {
+            return *msg;
+        }
+        let Self {
+            frame,
+            result,
+            series,
+            ..
+        } = self;
+        if let Some(RawSeriesResult::StreamingSeries {
+            is_end_of_series_stream,
+        }) = result
+        {
+            let mut owned_series = Vec::with_capacity(series.len());
+            for range in series {
+                let mut pairs = Vec::new();
+                let _ = decode_store_label_pairs(&frame[range], &mut pairs);
+                owned_series.push(crate::storepb::StreamingSeries {
+                    labels: pairs
+                        .into_iter()
+                        .map(|(name, value)| crate::compat::LabelAdapter {
+                            name: name.to_string(),
+                            value: value.to_string(),
+                        })
+                        .collect(),
+                });
+            }
+            return crate::storepb::SeriesResponse {
+                result: Some(crate::storepb::series_response::Result::StreamingSeries(
+                    crate::storepb::StreamingSeriesBatch {
+                        series: owned_series,
+                        is_end_of_series_stream,
+                    },
+                )),
+            };
+        }
+        crate::storepb::SeriesResponse {
+            result: decode_result_to_owned(result),
+        }
+    }
+}
+
+fn decode_store_label_pairs<'a>(
+    payload: &'a [u8],
+    out: &mut Vec<(&'a str, &'a str)>,
+) -> RawDecodeResult<()> {
+    let mut cursor = WireCursor::new(payload);
+    while !cursor.is_empty() {
+        let (tag, wire_type) = cursor.read_key()?;
+        match (tag, wire_type) {
+            (1, WireType::LengthDelimited) => {
+                let label = cursor.read_len_delimited()?;
+                out.push(decode_label(label)?);
+            }
+            _ => cursor.skip_field(wire_type, tag, 0)?,
+        }
+    }
+    Ok(())
+}
+
+fn streaming_series_encoded_len(payload: &[u8]) -> RawDecodeResult<usize> {
+    let mut cursor = WireCursor::new(payload);
+    let mut len = 0usize;
+    while !cursor.is_empty() {
+        let (tag, wire_type) = cursor.read_key()?;
+        match (tag, wire_type) {
+            (1, WireType::LengthDelimited) => {
+                let label = cursor.read_len_delimited()?;
+                let label_len = label_adapter_encoded_len(label)?;
+                len += 1 + crate::raw_wire::varint_len(label_len as u64) + label_len;
+            }
+            _ => cursor.skip_field(wire_type, tag, 0)?,
+        }
+    }
+    Ok(len)
+}
+
+fn label_adapter_encoded_len(payload: &[u8]) -> RawDecodeResult<usize> {
+    let mut cursor = WireCursor::new(payload);
+    let mut name = "";
+    let mut value = "";
+    while !cursor.is_empty() {
+        let (tag, wire_type) = cursor.read_key()?;
+        match (tag, wire_type) {
+            (1, WireType::LengthDelimited) => {
+                name = std::str::from_utf8(cursor.read_len_delimited()?).map_err(|_| {
+                    RawDecodeError::new("invalid string value: data is not UTF-8 encoded")
+                })?;
+            }
+            (2, WireType::LengthDelimited) => {
+                value = std::str::from_utf8(cursor.read_len_delimited()?).map_err(|_| {
+                    RawDecodeError::new("invalid string value: data is not UTF-8 encoded")
+                })?;
+            }
+            _ => cursor.skip_field(wire_type, tag, 0)?,
+        }
+    }
+    let mut len = 0usize;
+    if !name.is_empty() {
+        len += 1 + crate::raw_wire::varint_len(name.len() as u64) + name.len();
+    }
+    if !value.is_empty() {
+        len += 1 + crate::raw_wire::varint_len(value.len() as u64) + value.len();
+    }
+    Ok(len)
+}
+
+type DecodedSeriesBatch = (Vec<std::ops::Range<usize>>, Vec<usize>, Option<bool>);
+
+fn decode_streaming_series_batch(
+    payload: &[u8],
+    frame: &Bytes,
+) -> RawDecodeResult<DecodedSeriesBatch> {
+    let mut cursor = WireCursor::new(payload);
+    let mut series = Vec::new();
+    let mut encoded_lens = Vec::new();
+    let mut end = None;
+    while !cursor.is_empty() {
+        let (tag, wire_type) = cursor.read_key()?;
+        match (tag, wire_type) {
+            (1, WireType::LengthDelimited) => {
+                let entry = cursor.read_len_delimited()?;
+                encoded_lens.push(streaming_series_encoded_len(entry)?);
+                let start = entry.as_ptr() as usize - frame.as_ptr() as usize;
+                series.push(start..start + entry.len());
+            }
+            (2, WireType::Varint) => end = Some(cursor.read_varint()? != 0),
+            _ => cursor.skip_field(wire_type, tag, 0)?,
+        }
+    }
+    Ok((series, encoded_lens, end))
+}
+
+fn decode_label(payload: &[u8]) -> RawDecodeResult<(&str, &str)> {
+    let mut cursor = WireCursor::new(payload);
+    let mut name = "";
+    let mut value = "";
+    while !cursor.is_empty() {
+        let (tag, wire_type) = cursor.read_key()?;
+        match (tag, wire_type) {
+            (1, WireType::LengthDelimited) => {
+                let bytes = cursor.read_len_delimited()?;
+                name = std::str::from_utf8(bytes).map_err(|_| {
+                    RawDecodeError::new("invalid string value: data is not UTF-8 encoded")
+                })?;
+            }
+            (2, WireType::LengthDelimited) => {
+                let bytes = cursor.read_len_delimited()?;
+                value = std::str::from_utf8(bytes).map_err(|_| {
+                    RawDecodeError::new("invalid string value: data is not UTF-8 encoded")
+                })?;
+            }
+            _ => cursor.skip_field(wire_type, tag, 0)?,
+        }
+    }
+    Ok((name, value))
+}
+
+fn decode_stats_into(payload: &[u8], stats: &mut RawStats) -> RawDecodeResult<()> {
+    let mut cursor = WireCursor::new(payload);
+    while !cursor.is_empty() {
+        let (tag, wire_type) = cursor.read_key()?;
+        match (tag, wire_type) {
+            (1, WireType::Varint) => stats.fetched_index_bytes = cursor.read_varint()?,
+            _ => cursor.skip_field(wire_type, tag, 0)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_estimate_into(
+    payload: &[u8],
+    estimate: &mut RawStreamingChunksEstimate,
+) -> RawDecodeResult<()> {
+    let mut cursor = WireCursor::new(payload);
+    while !cursor.is_empty() {
+        let (tag, wire_type) = cursor.read_key()?;
+        match (tag, wire_type) {
+            (1, WireType::Varint) => {
+                estimate.estimated_chunk_count = cursor.read_varint()?;
+            }
+            _ => cursor.skip_field(wire_type, tag, 0)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_hints_into(payload: &[u8], hints: &mut RawSeriesResponseHints) -> RawDecodeResult<()> {
+    let mut cursor = WireCursor::new(payload);
+    while !cursor.is_empty() {
+        let (tag, wire_type) = cursor.read_key()?;
+        match (tag, wire_type) {
+            (1, WireType::LengthDelimited) => {
+                let block = cursor.read_len_delimited()?;
+                hints.queried_blocks.push(decode_block(block)?);
+            }
+            _ => cursor.skip_field(wire_type, tag, 0)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_block(payload: &[u8]) -> RawDecodeResult<RawBlock> {
+    let mut cursor = WireCursor::new(payload);
+    let mut id = String::new();
+    while !cursor.is_empty() {
+        let (tag, wire_type) = cursor.read_key()?;
+        match (tag, wire_type) {
+            (1, WireType::LengthDelimited) => {
+                let bytes = cursor.read_len_delimited()?;
+                id = std::str::from_utf8(bytes)
+                    .map_err(|_| {
+                        RawDecodeError::new("invalid string value: data is not UTF-8 encoded")
+                    })?
+                    .to_string();
+            }
+            _ => cursor.skip_field(wire_type, tag, 0)?,
+        }
+    }
+    Ok(RawBlock { id })
+}
+
+fn decode_streaming_chunks(
+    frame: &Bytes,
+    payload: &[u8],
+) -> RawDecodeResult<Vec<RawStreamingChunks>> {
+    let mut cursor = WireCursor::new(payload);
+    let mut out = Vec::new();
+    while !cursor.is_empty() {
+        let (tag, wire_type) = cursor.read_key()?;
+        match (tag, wire_type) {
+            (1, WireType::LengthDelimited) => {
+                let entry = cursor.read_len_delimited()?;
+                out.push(decode_streaming_chunks_entry(frame, entry)?);
+            }
+            _ => cursor.skip_field(wire_type, tag, 0)?,
+        }
+    }
+    Ok(out)
+}
+
+fn decode_streaming_chunks_entry(
+    frame: &Bytes,
+    payload: &[u8],
+) -> RawDecodeResult<RawStreamingChunks> {
+    let mut cursor = WireCursor::new(payload);
+    let mut series_index = 0u64;
+    let mut chunks = Vec::new();
+    while !cursor.is_empty() {
+        let (tag, wire_type) = cursor.read_key()?;
+        match (tag, wire_type) {
+            (1, WireType::Varint) => series_index = cursor.read_varint()?,
+            (2, WireType::LengthDelimited) => {
+                let chunk = cursor.read_len_delimited()?;
+                chunks.push(decode_aggr_chunk(frame, chunk)?);
+            }
+            _ => cursor.skip_field(wire_type, tag, 0)?,
+        }
+    }
+    Ok(RawStreamingChunks {
+        series_index,
+        chunks,
+    })
+}
+
+fn decode_aggr_chunk(frame: &Bytes, payload: &[u8]) -> RawDecodeResult<RawAggrChunk> {
+    let mut cursor = WireCursor::new(payload);
+    let mut min_time = None;
+    let mut max_time = None;
+    let mut raw_type = None;
+    let mut data: Option<Bytes> = None;
+    while !cursor.is_empty() {
+        let (tag, wire_type) = cursor.read_key()?;
+        match (tag, wire_type) {
+            (1, WireType::Varint) => min_time = Some(cursor.read_varint()? as i64),
+            (2, WireType::Varint) => max_time = Some(cursor.read_varint()? as i64),
+            (3, WireType::LengthDelimited) => {
+                let raw = cursor.read_len_delimited()?;
+                let (typ, bytes) = decode_raw_chunk(frame, raw)?;
+                if let Some(typ) = typ {
+                    raw_type = Some(typ);
+                }
+                if let Some(bytes) = bytes {
+                    data = Some(bytes);
+                }
+            }
+            _ => cursor.skip_field(wire_type, tag, 0)?,
+        }
+    }
+    Ok(RawAggrChunk {
+        min_time: min_time.unwrap_or(0),
+        max_time: max_time.unwrap_or(0),
+        raw_type: raw_type.unwrap_or(0),
+        data: data.unwrap_or_default(),
+    })
+}
+
+fn decode_raw_chunk(
+    frame: &Bytes,
+    payload: &[u8],
+) -> RawDecodeResult<(Option<i32>, Option<Bytes>)> {
+    let mut cursor = WireCursor::new(payload);
+    let mut typ = None;
+    let mut data = None;
+    while !cursor.is_empty() {
+        let (tag, wire_type) = cursor.read_key()?;
+        match (tag, wire_type) {
+            (1, WireType::Varint) => typ = Some(cursor.read_varint()? as i32),
+            (2, WireType::LengthDelimited) => {
+                let bytes = cursor.read_len_delimited()?;
+                let start = bytes.as_ptr() as usize - frame.as_ptr() as usize;
+                data = Some(frame.slice(start..start + bytes.len()));
+            }
+            _ => cursor.skip_field(wire_type, tag, 0)?,
+        }
+    }
+    Ok((typ, data))
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RawSeriesFrameDecoder;
+
+impl RawSeriesFrameDecoder {
+    #[inline]
+    pub fn decode(frame: Bytes) -> RawDecodeResult<RawSeriesResponse> {
+        RawSeriesResponse::decode(frame)
+    }
+}
+
+/// Tonic codec for gatewaypb.StoreGateway/Series receiving raw frames.
+#[derive(Clone, Debug, Default)]
+pub struct RawSeriesCodec<Req = crate::storepb::SeriesRequest> {
+    _pd: std::marker::PhantomData<Req>,
+}
+
+impl<Req> RawSeriesCodec<Req> {
+    pub fn new() -> Self {
+        Self {
+            _pd: std::marker::PhantomData,
+        }
+    }
+}
+
+pub struct RawSeriesEncoder<Req>(std::marker::PhantomData<Req>);
+
+impl<Req> Default for RawSeriesEncoder<Req> {
+    fn default() -> Self {
+        Self(std::marker::PhantomData)
+    }
+}
+
+impl<Req> tonic::codec::Encoder for RawSeriesEncoder<Req>
+where
+    Req: prost::Message + Send + 'static,
+{
+    type Item = Req;
+    type Error = tonic::Status;
+
+    fn encode(
+        &mut self,
+        item: Self::Item,
+        dst: &mut tonic::codec::EncodeBuf<'_>,
+    ) -> Result<(), Self::Error> {
+        item.encode(dst)
+            .map_err(|e| tonic::Status::internal(e.to_string()))
+    }
+}
+
+pub struct RawSeriesDecoder;
+
+impl tonic::codec::Decoder for RawSeriesDecoder {
+    type Item = RawSeriesResponse;
+    type Error = tonic::Status;
+
+    fn decode(
+        &mut self,
+        src: &mut tonic::codec::DecodeBuf<'_>,
+    ) -> Result<Option<Self::Item>, Self::Error> {
+        let frame = src.copy_to_bytes(src.remaining());
+        RawSeriesResponse::decode(frame)
+            .map(Some)
+            .map_err(|e| tonic::Status::internal(e.to_string()))
+    }
+}
+
+impl<Req> tonic::codec::Codec for RawSeriesCodec<Req>
+where
+    Req: prost::Message + Send + 'static,
+{
+    type Encode = Req;
+    type Decode = RawSeriesResponse;
+    type Encoder = RawSeriesEncoder<Req>;
+    type Decoder = RawSeriesDecoder;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        RawSeriesEncoder::default()
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        RawSeriesDecoder
+    }
+}
+
+#[inline]
+pub fn decode_result_to_owned(
+    result: Option<RawSeriesResult>,
+) -> Option<crate::storepb::series_response::Result> {
+    use crate::storepb::series_response::Result as R;
+    Some(match result? {
+        RawSeriesResult::Warning(w) => R::Warning(w),
+        RawSeriesResult::Stats(s) => R::Stats(crate::storepb::Stats {
+            fetched_index_bytes: s.fetched_index_bytes,
+        }),
+        RawSeriesResult::StreamingSeries {
+            is_end_of_series_stream,
+        } => R::StreamingSeries(crate::storepb::StreamingSeriesBatch {
+            series: Vec::new(),
+            is_end_of_series_stream,
+        }),
+        RawSeriesResult::StreamingChunks(entries) => {
+            R::StreamingChunks(crate::storepb::StreamingChunksBatch {
+                series: entries
+                    .into_iter()
+                    .map(|entry| crate::storepb::StreamingChunks {
+                        series_index: entry.series_index,
+                        chunks: entry
+                            .chunks
+                            .into_iter()
+                            .map(|chunk| crate::storepb::AggrChunk {
+                                min_time: chunk.min_time,
+                                max_time: chunk.max_time,
+                                raw: crate::storepb::Chunk {
+                                    r#type: chunk.raw_type,
+                                    data: chunk.data,
+                                },
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            })
+        }
+        RawSeriesResult::StreamingChunksEstimate(est) => {
+            R::StreamingChunksEstimate(crate::storepb::StreamingChunksEstimate {
+                estimated_chunk_count: est.estimated_chunk_count,
+            })
+        }
+        RawSeriesResult::ResponseHints(hints) => {
+            R::ResponseHints(crate::storepb::SeriesResponseHints {
+                queried_blocks: hints
+                    .queried_blocks
+                    .into_iter()
+                    .map(|block| crate::storepb::Block { id: block.id })
+                    .collect(),
+            })
+        }
+    })
+}
+
+#[inline]
+pub fn chunk_data_is_zero_copy(frame: &Bytes, data: &Bytes) -> bool {
+    if data.is_empty() {
+        return true;
+    }
+    let start = frame.as_ptr() as usize;
+    let end = start + frame.len();
+    let ptr = data.as_ptr() as usize;
+    ptr >= start && ptr + data.len() <= end
+}
+
+/// Encodes one RawAggrChunk exactly as prost AggrChunk::encoded_len.
+#[inline]
+pub fn raw_aggr_chunk_encoded_len(chunk: &RawAggrChunk) -> usize {
+    let mut len = 0usize;
+    if chunk.min_time != 0 {
+        len += 1 + crate::raw_wire::varint_len(chunk.min_time as u64);
+    }
+    if chunk.max_time != 0 {
+        len += 1 + crate::raw_wire::varint_len(chunk.max_time as u64);
+    }
+    let mut raw = 0usize;
+    if chunk.raw_type != 0 {
+        raw += 1 + crate::raw_wire::varint_len(chunk.raw_type as i64 as u64);
+    }
+    if !chunk.data.is_empty() {
+        raw += 1 + crate::raw_wire::varint_len(chunk.data.len() as u64) + chunk.data.len();
+    }
+    len + 1 + crate::raw_wire::varint_len(raw as u64) + raw
+}
+
+fn raw_series_response_encoded_len(
+    result: Option<&RawSeriesResult>,
+    series_encoded_len: &[usize],
+) -> usize {
+    match result {
+        None => 0,
+        Some(RawSeriesResult::Warning(w)) => {
+            let payload = w.len();
+            1 + crate::raw_wire::varint_len(payload as u64) + payload
+        }
+        Some(RawSeriesResult::Stats(stats)) => {
+            let payload = if stats.fetched_index_bytes != 0 {
+                1 + crate::raw_wire::varint_len(stats.fetched_index_bytes)
+            } else {
+                0
+            };
+            1 + crate::raw_wire::varint_len(payload as u64) + payload
+        }
+        Some(RawSeriesResult::StreamingSeries {
+            is_end_of_series_stream,
+        }) => {
+            let mut payload = 0usize;
+            for entry_len in series_encoded_len {
+                payload += 1 + crate::raw_wire::varint_len(*entry_len as u64) + entry_len;
+            }
+            if *is_end_of_series_stream {
+                payload += 2;
+            }
+            1 + crate::raw_wire::varint_len(payload as u64) + payload
+        }
+        Some(RawSeriesResult::StreamingChunks(entries)) => {
+            let mut payload = 0usize;
+            for entry in entries {
+                let mut entry_len = 0usize;
+                if entry.series_index != 0 {
+                    entry_len += 1 + crate::raw_wire::varint_len(entry.series_index);
+                }
+                for chunk in &entry.chunks {
+                    let chunk_len = raw_aggr_chunk_encoded_len(chunk);
+                    entry_len += 1 + crate::raw_wire::varint_len(chunk_len as u64) + chunk_len;
+                }
+                payload += 1 + crate::raw_wire::varint_len(entry_len as u64) + entry_len;
+            }
+            1 + crate::raw_wire::varint_len(payload as u64) + payload
+        }
+        Some(RawSeriesResult::StreamingChunksEstimate(est)) => {
+            let payload = if est.estimated_chunk_count != 0 {
+                1 + crate::raw_wire::varint_len(est.estimated_chunk_count)
+            } else {
+                0
+            };
+            1 + crate::raw_wire::varint_len(payload as u64) + payload
+        }
+        Some(RawSeriesResult::ResponseHints(hints)) => {
+            let mut payload = 0usize;
+            for block in &hints.queried_blocks {
+                let block_len = if block.id.is_empty() {
+                    0
+                } else {
+                    1 + crate::raw_wire::varint_len(block.id.len() as u64) + block.id.len()
+                };
+                payload += 1 + crate::raw_wire::varint_len(block_len as u64) + block_len;
+            }
+            1 + crate::raw_wire::varint_len(payload as u64) + payload
+        }
+    }
+}

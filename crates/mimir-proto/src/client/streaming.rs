@@ -14,16 +14,16 @@ use parking_lot::Mutex;
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::{Gauge as ProtoGauge, Metric as ProtoMetric, MetricFamily, MetricType as PromMetricType};
 use prometheus::{Counter, CounterVec, Opts, Registry};
-use prost::Message as _;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use std::hash::{BuildHasher, Hasher};
 
 use crate::compat::{
     are_label_adapters_sorted_by_name, are_label_pairs_sorted_by_name,
-    from_label_adapters_to_labels_with_copy, from_label_pairs_to_labels, hash_label_adapters,
-    hash_label_pairs, prom_labels_eq_adapters, prom_labels_eq_pairs, LabelAdapter, PromLabels,
-    SharedPromLabels,
+    are_str_pairs_sorted_by_name, from_label_adapters_to_labels_with_copy,
+    from_label_pairs_to_labels, hash_label_adapters, hash_label_pairs, hash_sorted_str_pairs,
+    prom_labels_eq_adapters, prom_labels_eq_pairs, prom_labels_eq_str_pairs, LabelAdapter,
+    PromLabels, SharedPromLabels,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -893,6 +893,18 @@ impl Default for DeduplicatorState {
 /// Ported from `limiter.SeriesLabelsDeduplicator` in `pkg/util/limiter/series_labels_deduplicator.go`.
 type LabelsHashFunc = Box<dyn Fn(&PromLabels) -> u64 + Send + Sync>;
 
+#[inline]
+fn labels_from_str_pairs(pairs: &[(&str, &str)]) -> PromLabels {
+    let labels: Vec<_> = pairs
+        .iter()
+        .map(|&(name, value)| crate::compat::PromLabel {
+            name: name.to_string(),
+            value: value.to_string(),
+        })
+        .collect();
+    PromLabels { labels }
+}
+
 pub struct SeriesLabelsDeduplicator {
     state: Mutex<DeduplicatorState>,
     custom_hash_func: Option<LabelsHashFunc>,
@@ -1055,6 +1067,148 @@ impl SeriesLabelsDeduplicator {
         )
     }
 
+
+    /// Deduplicates borrowed string pairs with one lock acquisition for the whole batch.
+    ///
+    /// Results are appended to out in input order. The caller-owned post callback is invoked
+    /// after each successful result so query-limit errors retain the same per-series ordering
+    /// as calling deduplicate_adapters_shared individually.
+    pub fn deduplicate_str_pairs_batch(
+        &self,
+        batches: &[&[(&str, &str)]],
+        tracker: &MemoryConsumptionTracker,
+        out: &mut Vec<(SharedPromLabels, u64)>,
+    ) -> Result<(), LimitError> {
+        self.deduplicate_str_pairs_batch_with(batches, tracker, out, |_, _| Ok(()))
+    }
+
+    pub fn deduplicate_str_pairs_batch_with(
+        &self,
+        batches: &[&[(&str, &str)]],
+        tracker: &MemoryConsumptionTracker,
+        out: &mut Vec<(SharedPromLabels, u64)>,
+        mut after_each: impl FnMut(usize, &(SharedPromLabels, u64)) -> Result<(), LimitError>,
+    ) -> Result<(), LimitError> {
+        out.reserve(batches.len());
+        let mut state = self.state.lock();
+        for (index, pairs) in batches.iter().enumerate() {
+            self.metrics.series_labels_total.inc();
+            let sorted = are_str_pairs_sorted_by_name(pairs);
+            let prepared = (self.custom_hash_func.is_some() || !sorted).then(|| {
+                let mut labels: Vec<_> = pairs
+                    .iter()
+                    .map(|&(name, value)| crate::compat::PromLabel {
+                        name: name.to_string(),
+                        value: value.to_string(),
+                    })
+                    .collect();
+                if !labels.windows(2).all(|w| w[0].name <= w[1].name) {
+                    labels.sort_by(|a, b| a.name.cmp(&b.name));
+                }
+                PromLabels { labels }
+            });
+            let fingerprint = if let Some(hash_func) = &self.custom_hash_func {
+                hash_func(prepared.as_ref().unwrap())
+            } else if let Some(labels) = &prepared {
+                labels.hash()
+            } else {
+                hash_sorted_str_pairs(pairs.iter().copied())
+            };
+
+            let equals = |existing: &PromLabels| match &prepared {
+                Some(labels) => existing == labels,
+                None => prom_labels_eq_str_pairs(existing, pairs),
+            };
+
+            let mut found = None;
+            if let Some(existing) = state.unique_series.get(&fingerprint) {
+                if equals(existing.as_prom_labels()) {
+                    self.metrics.series_labels_deduplicated.inc();
+                    found = Some(existing.clone());
+                }
+            } else {
+                let labels = match &prepared {
+                    Some(labels) => labels.clone(),
+                    None => labels_from_str_pairs(pairs),
+                };
+                tracker.increase_memory_consumption_for_labels(&labels)?;
+                #[cfg(test)]
+                self.label_build_count.fetch_add(1, Ordering::Relaxed);
+                let shared = SharedPromLabels::new(labels);
+                let canonical = self.canonical_hash(&shared, fingerprint);
+                state.unique_series.insert(fingerprint, shared.clone());
+                out.push((shared, canonical));
+                after_each(index, out.last().unwrap())?;
+                continue;
+            }
+
+            if found.is_none() {
+                if let Some(bucket) = state
+                    .conflict_series
+                    .as_ref()
+                    .and_then(|conflicts| conflicts.get(&fingerprint))
+                {
+                    for existing in bucket {
+                        if equals(existing.as_prom_labels()) {
+                            self.metrics.series_labels_deduplicated.inc();
+                            found = Some(existing.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let shared = match found {
+                Some(shared) => shared,
+                None => {
+                    let labels = match &prepared {
+                        Some(labels) => labels.clone(),
+                        None => labels_from_str_pairs(pairs),
+                    };
+                    tracker.increase_memory_consumption_for_labels(&labels)?;
+                    #[cfg(test)]
+                    self.label_build_count.fetch_add(1, Ordering::Relaxed);
+                    let shared = SharedPromLabels::new(labels);
+                    let conflicts = state
+                        .conflict_series
+                        .get_or_insert_with(|| HashMap::with_hasher(FastU64BuildHasher));
+                    conflicts
+                        .entry(fingerprint)
+                        .or_default()
+                        .push(shared.clone());
+                    shared
+                }
+            };
+            let canonical = self.canonical_hash(&shared, fingerprint);
+            out.push((shared, canonical));
+            after_each(index, out.last().unwrap())?;
+        }
+        Ok(())
+    }
+
+    fn canonical_hash(&self, shared: &SharedPromLabels, fingerprint: u64) -> u64 {
+        if self.custom_hash_func.is_some() {
+            shared.hash()
+        } else {
+            fingerprint
+        }
+    }
+
+    pub fn deduplicate_str_pairs_shared(
+        &self,
+        pairs: &[(&str, &str)],
+        tracker: &MemoryConsumptionTracker,
+    ) -> Result<(SharedPromLabels, u64), LimitError> {
+        let mut out = Vec::with_capacity(1);
+        self.deduplicate_str_pairs_batch(std::slice::from_ref(&pairs), tracker, &mut out)?;
+        Ok(out.pop().unwrap_or_else(|| {
+            (
+                SharedPromLabels::empty(),
+                hash_sorted_str_pairs(std::iter::empty()),
+            )
+        }))
+    }
+
     pub fn deduplicate(
         &self,
         new_labels: PromLabels,
@@ -1208,12 +1362,60 @@ pub fn series_labels_deduplicator_from_context(
 #[tonic::async_trait]
 pub trait QueryStreamClient: Send + 'static {
     async fn recv(&mut self) -> Result<Option<ingesterpb::QueryStreamResponse>, StreamError>;
+    async fn recv_raw(
+        &mut self,
+    ) -> Result<Option<crate::query_stream_dec::RawQueryStreamFrame>, StreamError> {
+        match self.recv().await {
+            Ok(Some(msg)) => Ok(Some(
+                crate::query_stream_dec::RawQueryStreamFrame::from_decoded(msg),
+            )),
+            Ok(None) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
     fn close_send(&mut self);
 }
 
 #[tonic::async_trait]
 impl QueryStreamClient for tonic::codec::Streaming<ingesterpb::QueryStreamResponse> {
     async fn recv(&mut self) -> Result<Option<ingesterpb::QueryStreamResponse>, StreamError> {
+        match self.message().await {
+            Ok(Some(msg)) => Ok(Some(msg)),
+            Ok(None) => Ok(None),
+            Err(status) => {
+                if status.code() == tonic::Code::Cancelled {
+                    Err(StreamError::Canceled(status.message().to_string()))
+                } else {
+                    Err(StreamError::Other(status.to_string()))
+                }
+            }
+        }
+    }
+
+    fn close_send(&mut self) {}
+}
+
+#[tonic::async_trait]
+impl QueryStreamClient
+    for tonic::codec::Streaming<crate::query_stream_dec::RawQueryStreamFrame>
+{
+    async fn recv(&mut self) -> Result<Option<ingesterpb::QueryStreamResponse>, StreamError> {
+        match self.message().await {
+            Ok(Some(msg)) => Ok(Some(msg.into_owned())),
+            Ok(None) => Ok(None),
+            Err(status) => {
+                if status.code() == tonic::Code::Cancelled {
+                    Err(StreamError::Canceled(status.message().to_string()))
+                } else {
+                    Err(StreamError::Other(status.to_string()))
+                }
+            }
+        }
+    }
+
+    async fn recv_raw(
+        &mut self,
+    ) -> Result<Option<crate::query_stream_dec::RawQueryStreamFrame>, StreamError> {
         match self.message().await {
             Ok(Some(msg)) => Ok(Some(msg)),
             Ok(None) => Ok(None),
@@ -1278,13 +1480,15 @@ pub struct SeriesChunksStreamReader {
     local_cancel_tx: Arc<watch::Sender<bool>>,
     local_cancel_rx: Option<watch::Receiver<bool>>,
 
-    series_message_rx: Option<mpsc::Receiver<ingesterpb::QueryStreamResponse>>,
+    series_message_rx: Option<mpsc::Receiver<crate::query_stream_dec::RawQueryStreamFrame>>,
     error_rx: Option<oneshot::Receiver<Option<StreamError>>>,
     err: Option<StreamError>,
     has_buffered_message: bool,
     last_message_size: u64,
-    series_batch: Vec<ingesterpb::QueryStreamSeriesChunks>,
+    raw_series_batch: Vec<crate::query_stream_dec::RawQueryStreamSeriesChunks>,
+    owned_series_batch: Vec<ingesterpb::QueryStreamSeriesChunks>,
     series_batch_offset: usize,
+    raw_batch: bool,
 }
 
 impl SeriesChunksStreamReader {
@@ -1313,8 +1517,10 @@ impl SeriesChunksStreamReader {
             err: None,
             has_buffered_message: false,
             last_message_size: 0,
-            series_batch: Vec::new(),
+            raw_series_batch: Vec::new(),
+            owned_series_batch: Vec::new(),
             series_batch_offset: 0,
+            raw_batch: false,
         }
     }
 
@@ -1346,7 +1552,8 @@ impl SeriesChunksStreamReader {
     pub fn abort(&mut self) {
         let _ = self.local_cancel_tx.send(true);
         self.free_buffer();
-        self.series_batch.clear();
+        self.raw_series_batch.clear();
+        self.owned_series_batch.clear();
         self.series_batch_offset = 0;
         self.series_message_rx = None;
         self.error_rx = None;
@@ -1436,7 +1643,7 @@ impl SeriesChunksStreamReader {
         local_cancel: &mut watch::Receiver<bool>,
         expected_series_count: usize,
         query_limiter: &QueryLimiter,
-        msg_tx: mpsc::Sender<ingesterpb::QueryStreamResponse>,
+        msg_tx: mpsc::Sender<crate::query_stream_dec::RawQueryStreamFrame>,
     ) -> Result<(), StreamError> {
         let mut total_series = 0usize;
 
@@ -1450,7 +1657,7 @@ impl SeriesChunksStreamReader {
                     "aborted stream because the stream reader was closed: context canceled".to_string(),
                 )),
                 _ = msg_tx.closed() => return Ok(()),
-                recv = client.recv() => recv,
+                recv = client.recv_raw() => recv,
             };
             match recv {
                 Ok(None) => {
@@ -1471,11 +1678,12 @@ impl SeriesChunksStreamReader {
                     return Err(err);
                 }
                 Ok(Some(msg)) => {
-                    if msg.streaming_series_chunks.is_empty() {
+                    let parsed = msg.parsed();
+                    if parsed.streaming_series_chunks.is_empty() {
                         continue;
                     }
 
-                    total_series += msg.streaming_series_chunks.len();
+                    total_series += parsed.streaming_series_chunks.len();
                     if total_series > expected_series_count {
                         return Err(StreamError::Other(format!(
                             "expected to receive only {expected_series_count} series, but received at least {total_series} series"
@@ -1483,9 +1691,9 @@ impl SeriesChunksStreamReader {
                     }
 
                     let mut chunk_bytes = 0usize;
-                    for s in &msg.streaming_series_chunks {
+                    for s in &parsed.streaming_series_chunks {
                         for c in &s.chunks {
-                            chunk_bytes += c.encoded_len();
+                            chunk_bytes += crate::query_stream_dec::query_chunk_encoded_len(c);
                         }
                     }
 
@@ -1550,21 +1758,34 @@ impl SeriesChunksStreamReader {
         &mut self,
         series_index: u64,
     ) -> Result<Vec<ingesterpb::Chunk>, StreamError> {
-        if self.series_batch_offset >= self.series_batch.len() {
+        if self.series_batch_offset >= self.current_batch_len() {
             self.read_next_batch(series_index).await?;
         }
 
-        let series = std::mem::take(&mut self.series_batch[self.series_batch_offset]);
+        let (actual_series_index, chunks) = if self.raw_batch {
+            let series = std::mem::take(&mut self.raw_series_batch[self.series_batch_offset]);
+            (
+                series.series_index,
+                series
+                    .chunks
+                    .into_iter()
+                    .map(crate::query_stream_dec::owned_chunk)
+                    .collect(),
+            )
+        } else {
+            let series = std::mem::take(&mut self.owned_series_batch[self.series_batch_offset]);
+            (series.series_index, series.chunks)
+        };
         self.series_batch_offset += 1;
-        if self.series_batch_offset >= self.series_batch.len() {
-            self.series_batch.clear();
+        if self.series_batch_offset >= self.current_batch_len() {
+            self.raw_series_batch.clear();
+            self.owned_series_batch.clear();
             self.series_batch_offset = 0;
         }
 
-        if series.series_index != series_index {
+        if actual_series_index != series_index {
             return Err(StreamError::Other(format!(
-                "attempted to read series at index {series_index} from ingester chunks stream, but the stream has series with index {}",
-                series.series_index
+                "attempted to read series at index {series_index} from ingester chunks stream, but the stream has series with index {actual_series_index}"
             )));
         }
 
@@ -1587,7 +1808,15 @@ impl SeriesChunksStreamReader {
             }
         }
 
-        Ok(series.chunks)
+        Ok(chunks)
+    }
+
+    fn current_batch_len(&self) -> usize {
+        if self.raw_batch {
+            self.raw_series_batch.len()
+        } else {
+            self.owned_series_batch.len()
+        }
     }
 
     async fn read_next_batch(&mut self, series_index: u64) -> Result<(), StreamError> {
@@ -1621,7 +1850,17 @@ impl SeriesChunksStreamReader {
 
         let size = msg.encoded_len() as u64;
         self.set_last_message_size(size)?;
-        self.series_batch = msg.streaming_series_chunks;
+        let mut msg = msg;
+        if let Some(owned) = msg.take_owned_chunks() {
+            self.raw_batch = false;
+            self.owned_series_batch = owned;
+            self.raw_series_batch.clear();
+        } else {
+            self.raw_batch = true;
+            self.raw_series_batch =
+                std::mem::take(&mut msg.parsed_mut().streaming_series_chunks);
+            self.owned_series_batch.clear();
+        }
         self.series_batch_offset = 0;
         Ok(())
     }
@@ -1691,6 +1930,8 @@ pub fn merge_histogram_sets(
 
 #[cfg(test)]
 mod dedup_shared_tests {
+    use prost::Message as _;
+
     use super::*;
 
     #[test]

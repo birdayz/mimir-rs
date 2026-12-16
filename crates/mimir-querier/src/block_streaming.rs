@@ -14,12 +14,12 @@ use mimir_config::CompartmentsConfig;
 use mimir_proto::client::streaming::{
     LimitError, MemoryConsumptionSource, MemoryConsumptionTracker, QueryLimiter,
 };
-use mimir_proto::storepb::{series_response, AggrChunk, SeriesResponse};
+use mimir_proto::storepb::{AggrChunk, SeriesResponse};
+use mimir_proto::storepb_dec::{RawSeriesResponse, RawSeriesResult, RawStreamingChunks};
 use mimir_storage::series::{
     new_err_iterator, Annotations, Labels, Series, SeriesIterator, SeriesSet,
 };
 use prometheus::{Counter, Registry};
-use prost::Message as _;
 
 use crate::block::new_block_querier_series_iterator;
 use crate::stats::SafeStats;
@@ -302,8 +302,8 @@ impl BlocksStoreQueryableMetrics {
 pub trait StoreGatewayStreamClient: Send {
     /// Returns the next response, or None on EOF.
     fn recv(&mut self) -> Result<Option<SeriesResponse>, StreamError>;
-    /// Like `recv`, but implementations should return promptly once `ctx` is cancelled.
-    /// The default only checks for cancellation before blocking in `recv`.
+
+    /// Like recv, but implementations should return promptly once ctx is cancelled.
     fn recv_with_cancel(
         &mut self,
         ctx: &StreamContext,
@@ -316,6 +316,31 @@ pub trait StoreGatewayStreamClient: Send {
         }
         self.recv()
     }
+
+    /// Raw-frame fast path used by production gRPC clients.
+    fn recv_raw(&mut self) -> Result<Option<RawSeriesResponse>, StreamError> {
+        match self.recv()? {
+            Some(msg) => Ok(Some(RawSeriesResponse::from_decoded(msg))),
+            None => Ok(None),
+        }
+    }
+
+    fn recv_raw_with_cancel(
+        &mut self,
+        ctx: &StreamContext,
+    ) -> Result<Option<RawSeriesResponse>, StreamError> {
+        if ctx.is_cancelled() {
+            return Err(StreamError::canceled(format!(
+                "aborted stream because query was cancelled: {}",
+                ctx.cause().unwrap_or_else(|| CANCELLED.to_string())
+            )));
+        }
+        match self.recv_with_cancel(ctx)? {
+            Some(msg) => Ok(Some(RawSeriesResponse::from_decoded(msg))),
+            None => Ok(None),
+        }
+    }
+
     fn close_send(&mut self) -> Result<(), StreamError> {
         Ok(())
     }
@@ -325,7 +350,21 @@ pub trait StoreGatewayStreamClient: Send {
 struct BatchState {
     aborted: bool,
     last_message_bytes: u64,
-    chunks_batch: VecDeque<mimir_proto::storepb::StreamingChunks>,
+    chunks_batch: VecDeque<PendingSeriesChunks>,
+}
+
+enum PendingSeriesChunks {
+    Raw(RawStreamingChunks),
+    Owned(mimir_proto::storepb::StreamingChunks),
+}
+
+impl PendingSeriesChunks {
+    fn series_index(&self) -> u64 {
+        match self {
+            Self::Raw(chunks) => chunks.series_index,
+            Self::Owned(chunks) => chunks.series_index,
+        }
+    }
 }
 
 pub struct StoreGatewayStreamReader {
@@ -340,8 +379,8 @@ pub struct StoreGatewayStreamReader {
     started: AtomicBool,
     estimate_tx: Mutex<Option<QueueSender<u64>>>,
     estimate_rx: Mutex<Option<QueueReceiver<u64>>>,
-    series_tx: Mutex<Option<QueueSender<SeriesResponse>>>,
-    series_rx: Mutex<Option<QueueReceiver<SeriesResponse>>>,
+    series_tx: Mutex<Option<QueueSender<RawSeriesResponse>>>,
+    series_rx: Mutex<Option<QueueReceiver<RawSeriesResponse>>>,
     error_tx: Mutex<Option<QueueSender<StreamError>>>,
     error_rx: Mutex<Option<QueueReceiver<StreamError>>>,
     batch_state: Mutex<BatchState>,
@@ -553,10 +592,10 @@ impl StoreGatewayStreamReader {
                 self.read_next_batch(series_index)?;
             }
         };
-        if chunks.series_index != series_index {
+        let actual_series_index = chunks.series_index();
+        if actual_series_index != series_index {
             return Err(StreamError::new(format!(
-                "attempted to read series at index {series_index} from store-gateway chunks stream, but the stream has series with index {}",
-                chunks.series_index
+                "attempted to read series at index {series_index} from store-gateway chunks stream, but the stream has series with index {actual_series_index}"
             )));
         }
         if series_index as usize == self.expected_series_count.saturating_sub(1) {
@@ -575,7 +614,14 @@ impl StoreGatewayStreamReader {
                 });
             }
         }
-        Ok(chunks.chunks)
+        match chunks {
+            PendingSeriesChunks::Raw(chunks) => Ok(chunks
+                .chunks
+                .into_iter()
+                .map(raw_into_aggr_chunk)
+                .collect()),
+            PendingSeriesChunks::Owned(chunks) => Ok(chunks.chunks),
+        }
     }
 
     fn read_next_batch(&self, series_index: u64) -> Result<(), StreamError> {
@@ -609,6 +655,8 @@ impl StoreGatewayStreamReader {
             )));
         };
         let bytes = message.encoded_len() as u64;
+        let mut message = message;
+        let compat = message.take_compat();
         let mut state = self.lock_batch()?;
         if state.aborted || self.ctx.is_cancelled() {
             return Err(self.cancelled_error());
@@ -621,8 +669,18 @@ impl StoreGatewayStreamReader {
             )
             .map_err(StreamError::from)?;
         state.last_message_bytes = bytes;
-        if let Some(series_response::Result::StreamingChunks(batch)) = message.result {
-            state.chunks_batch = batch.series.into();
+        if let Some(compat) = compat {
+            if let Some(mimir_proto::storepb::series_response::Result::StreamingChunks(batch)) =
+                compat.result
+            {
+                state.chunks_batch = batch
+                    .series
+                    .into_iter()
+                    .map(PendingSeriesChunks::Owned)
+                    .collect();
+            }
+        } else if let Some(RawSeriesResult::StreamingChunks(batch)) = message.take_result() {
+            state.chunks_batch = batch.into_iter().map(PendingSeriesChunks::Raw).collect();
         }
         Ok(())
     }
@@ -643,7 +701,7 @@ struct StreamWorker {
     metrics: Arc<BlocksStoreQueryableMetrics>,
     log: Arc<dyn Logger>,
     estimate_tx: Option<QueueSender<u64>>,
-    series_tx: Option<QueueSender<SeriesResponse>>,
+    series_tx: Option<QueueSender<RawSeriesResponse>>,
     error_tx: Option<QueueSender<StreamError>>,
 }
 
@@ -697,14 +755,14 @@ impl StreamWorker {
         let Some(message) = self.recv_message(*total_series)? else {
             return Ok(());
         };
-        let estimate = match &message.result {
-            Some(series_response::Result::StreamingChunksEstimate(estimate)) => {
+        let estimate = match message.result() {
+            Some(RawSeriesResult::StreamingChunksEstimate(estimate)) => {
                 estimate.estimated_chunk_count
             }
             _ => {
                 return Err(StreamError::new(format!(
                     "expected to receive chunks estimate, but got message of type {}",
-                    message_type(&message)
+                    raw_message_type(message.result())
                 )))
             }
         };
@@ -713,19 +771,19 @@ impl StreamWorker {
             let Some(message) = self.recv_message(*total_series)? else {
                 return Ok(());
             };
-            let batch = match &message.result {
-                Some(series_response::Result::StreamingChunks(batch)) => batch,
+            let batch = match message.result() {
+                Some(RawSeriesResult::StreamingChunks(batch)) => batch,
                 _ => {
                     return Err(StreamError::new(format!(
                         "expected to receive streaming chunks, but got message of type {}",
-                        message_type(&message)
+                        raw_message_type(message.result())
                     )))
                 }
             };
-            if batch.series.is_empty() {
+            if batch.is_empty() {
                 continue;
             }
-            *total_series += batch.series.len();
+            *total_series += batch.len();
             if *total_series > self.expected_series_count {
                 return Err(StreamError::new(format!(
                     "expected to receive only {} series, but received at least {} series",
@@ -734,10 +792,10 @@ impl StreamWorker {
             }
             let mut chunk_bytes = 0usize;
             let mut num_chunks = 0usize;
-            for series in &batch.series {
+            for series in batch {
                 num_chunks += series.chunks.len();
                 for chunk in &series.chunks {
-                    chunk_bytes += chunk.encoded_len();
+                    chunk_bytes += mimir_proto::storepb_dec::raw_aggr_chunk_encoded_len(chunk);
                 }
             }
             *total_chunks += num_chunks;
@@ -756,11 +814,11 @@ impl StreamWorker {
     fn recv_message(
         &mut self,
         total_series: usize,
-    ) -> Result<Option<SeriesResponse>, StreamError> {
+    ) -> Result<Option<RawSeriesResponse>, StreamError> {
         if self.ctx.is_cancelled() {
             return Err(self.cancelled_error());
         }
-        match self.client.recv_with_cancel(&self.ctx) {
+        match self.client.recv_raw_with_cancel(&self.ctx) {
             Ok(Some(message)) => Ok(Some(message)),
             Ok(None) => {
                 if total_series < self.expected_series_count {
@@ -795,7 +853,7 @@ impl StreamWorker {
         })
     }
 
-    fn send_batch(&self, message: SeriesResponse) -> Result<(), StreamError> {
+    fn send_batch(&self, message: RawSeriesResponse) -> Result<(), StreamError> {
         if self.ctx.is_cancelled() {
             return Err(self.cancelled_error());
         }
@@ -813,21 +871,32 @@ impl StreamWorker {
         ))
     }
 }
-fn message_type(message: &SeriesResponse) -> &'static str {
-    match message.result {
-        Some(series_response::Result::Warning(_)) => "*storepb.SeriesResponse_Warning",
-        Some(series_response::Result::Stats(_)) => "*storepb.SeriesResponse_Stats",
-        Some(series_response::Result::StreamingSeries(_)) => {
+fn raw_message_type(message: Option<&RawSeriesResult>) -> &'static str {
+    match message {
+        Some(RawSeriesResult::Warning(_)) => "*storepb.SeriesResponse_Warning",
+        Some(RawSeriesResult::Stats(_)) => "*storepb.SeriesResponse_Stats",
+        Some(RawSeriesResult::StreamingSeries { .. }) => {
             "*storepb.SeriesResponse_StreamingSeries"
         }
-        Some(series_response::Result::StreamingChunks(_)) => {
+        Some(RawSeriesResult::StreamingChunks(_)) => {
             "*storepb.SeriesResponse_StreamingChunks"
         }
-        Some(series_response::Result::StreamingChunksEstimate(_)) => {
+        Some(RawSeriesResult::StreamingChunksEstimate(_)) => {
             "*storepb.SeriesResponse_StreamingChunksEstimate"
         }
-        Some(series_response::Result::ResponseHints(_)) => "*storepb.SeriesResponse_Hints",
+        Some(RawSeriesResult::ResponseHints(_)) => "*storepb.SeriesResponse_Hints",
         None => "<nil>",
+    }
+}
+
+fn raw_into_aggr_chunk(chunk: mimir_proto::storepb_dec::RawAggrChunk) -> AggrChunk {
+    AggrChunk {
+        min_time: chunk.min_time,
+        max_time: chunk.max_time,
+        raw: mimir_proto::storepb::Chunk {
+            r#type: chunk.raw_type,
+            data: chunk.data,
+        },
     }
 }
 

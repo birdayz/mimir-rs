@@ -37,6 +37,7 @@ use mimir_proto::ingesterpb::{
     MetricsMetadataRequest, MetricsMetadataResponse, QueryRequest, SearchResultBatch,
     UserStatsRequest, UserStatsResponse, UsersStatsResponse,
 };
+use mimir_proto::query_stream_dec::RawQueryStreamFrame;
 use mimir_proto::ringpb::InstanceDesc;
 use mimir_ring::ring::replication_set_tracker::RingContext;
 use mimir_querier::api::ReadConsistencyContext;
@@ -282,7 +283,7 @@ pub(crate) async fn until_done<T>(
 }
 
 pub(crate) struct TracedQueryStreamClient {
-    inner: tonic::codec::Streaming<ingesterpb::QueryStreamResponse>,
+    inner: tonic::codec::Streaming<RawQueryStreamFrame>,
     ctx: RingContext,
     span: Option<IngesterClientSpan>,
     saw_any_series: bool,
@@ -290,7 +291,7 @@ pub(crate) struct TracedQueryStreamClient {
 
 impl TracedQueryStreamClient {
     pub(crate) fn new(
-        inner: tonic::codec::Streaming<ingesterpb::QueryStreamResponse>,
+        inner: tonic::codec::Streaming<RawQueryStreamFrame>,
         ctx: RingContext,
         span: Option<IngesterClientSpan>,
     ) -> Self {
@@ -315,6 +316,15 @@ impl QueryStreamClient for TracedQueryStreamClient {
         &mut self,
     ) -> Result<Option<ingesterpb::QueryStreamResponse>, mimir_proto::client::streaming::StreamError>
     {
+        Ok(self
+            .recv_raw()
+            .await?
+            .map(RawQueryStreamFrame::into_owned))
+    }
+
+    async fn recv_raw(
+        &mut self,
+    ) -> Result<Option<RawQueryStreamFrame>, mimir_proto::client::streaming::StreamError> {
         use mimir_proto::client::streaming::StreamError;
         let next = tokio::select! {
             biased;
@@ -328,11 +338,16 @@ impl QueryStreamClient for TracedQueryStreamClient {
         };
         match next {
             Ok(Some(msg)) => {
-                if !msg.streaming_series.is_empty() || !msg.streaming_series_chunks.is_empty() {
-                    self.saw_any_series = true;
-                }
-                if msg.is_end_of_series_stream && !self.saw_any_series {
-                    self.finish_ok();
+                {
+                    let parsed = msg.parsed();
+                    if !parsed.streaming_series.is_empty()
+                        || !parsed.streaming_series_chunks.is_empty()
+                    {
+                        self.saw_any_series = true;
+                    }
+                    if parsed.is_end_of_series_stream && !self.saw_any_series {
+                        self.finish_ok();
+                    }
                 }
                 Ok(Some(msg))
             }
@@ -1062,7 +1077,7 @@ impl IngesterQueryClient for GrpcIngesterQueryClient {
                 ctx,
                 "/cortex.Ingester/QueryStream",
             )?;
-            match until_done(ctx, client.query_stream(request)).await {
+            match until_done(ctx, client.query_stream_raw(request)).await {
                 Ok(r) => Ok(Box::new(TracedQueryStreamClient::new(
                     r.into_inner(),
                     ctx.clone(),

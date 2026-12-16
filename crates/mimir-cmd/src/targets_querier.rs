@@ -745,7 +745,7 @@ impl mimir_distributor::query::IngesterQueryClient for WireInstrumentedIngesterQ
                 }
             };
             let mut client = self.client.clone();
-            match crate::ingester_query_client::until_done(ctx, client.query_stream(request)).await {
+            match crate::ingester_query_client::until_done(ctx, client.query_stream_raw(request)).await {
                 Ok(resp) => {
                     let traced = crate::ingester_query_client::TracedQueryStreamClient::new(
                         resp.into_inner(),
@@ -5956,13 +5956,13 @@ struct RemoteStoreClient {
     remote_zone: String,
 }
 
-struct RemoteSeriesStream {
+struct CompatRemoteSeriesStream {
     stream: Option<tonic::codec::Streaming<mimir_proto::storepb::SeriesResponse>>,
     metrics: Option<mimir_querier::store_gateway_client::StreamMetricsGuard>,
     cancel: Option<mimir_querier::block_streaming::StreamContext>,
 }
 
-impl SeriesStream for RemoteSeriesStream {
+impl SeriesStream for CompatRemoteSeriesStream {
     fn recv(&mut self) -> Result<Option<mimir_proto::storepb::SeriesResponse>, QueryError> {
         recv_remote(&mut self.stream, &mut self.metrics, self.cancel.as_ref(), None)
     }
@@ -5972,6 +5972,39 @@ impl SeriesStream for RemoteSeriesStream {
         ctx: &mimir_querier::block_streaming::StreamContext,
     ) -> Result<Option<mimir_proto::storepb::SeriesResponse>, QueryError> {
         recv_remote(&mut self.stream, &mut self.metrics, self.cancel.as_ref(), Some(ctx))
+    }
+
+    fn close(&mut self) -> Result<(), QueryError> {
+        self.stream = None;
+        Ok(())
+    }
+}
+
+struct RemoteSeriesStream {
+    stream: Option<tonic::codec::Streaming<mimir_proto::storepb_dec::RawSeriesResponse>>,
+    metrics: Option<mimir_querier::store_gateway_client::StreamMetricsGuard>,
+    cancel: Option<mimir_querier::block_streaming::StreamContext>,
+}
+
+impl SeriesStream for RemoteSeriesStream {
+    fn recv(&mut self) -> Result<Option<mimir_proto::storepb::SeriesResponse>, QueryError> {
+        Ok(recv_remote_raw(&mut self.stream, &mut self.metrics, self.cancel.as_ref(), None)?
+            .map(|raw| raw.into_owned()))
+    }
+
+    fn recv_with_cancel(
+        &mut self,
+        ctx: &mimir_querier::block_streaming::StreamContext,
+    ) -> Result<Option<mimir_proto::storepb::SeriesResponse>, QueryError> {
+        Ok(recv_remote_raw(&mut self.stream, &mut self.metrics, self.cancel.as_ref(), Some(ctx))?
+            .map(|raw| raw.into_owned()))
+    }
+
+    fn recv_raw_with_cancel(
+        &mut self,
+        ctx: &mimir_querier::block_streaming::StreamContext,
+    ) -> Result<Option<mimir_proto::storepb_dec::RawSeriesResponse>, QueryError> {
+        recv_remote_raw(&mut self.stream, &mut self.metrics, self.cancel.as_ref(), Some(ctx))
     }
 
     fn close(&mut self) -> Result<(), QueryError> {
@@ -6049,6 +6082,15 @@ fn recv_remote<T: Send + 'static>(
     own_cancel: Option<&mimir_querier::block_streaming::StreamContext>,
     ctx: Option<&mimir_querier::block_streaming::StreamContext>,
 ) -> Result<Option<T>, QueryError> {
+    recv_remote_raw(stream, metrics, own_cancel, ctx)
+}
+
+fn recv_remote_raw<T: Send + 'static>(
+    stream: &mut Option<tonic::codec::Streaming<T>>,
+    metrics: &mut Option<mimir_querier::store_gateway_client::StreamMetricsGuard>,
+    own_cancel: Option<&mimir_querier::block_streaming::StreamContext>,
+    ctx: Option<&mimir_querier::block_streaming::StreamContext>,
+) -> Result<Option<T>, QueryError> {
     let Some(inner) = stream.as_mut() else {
         return Ok(None);
     };
@@ -6107,13 +6149,33 @@ impl BlocksStoreClient for RemoteStoreClient {
         context: mimir_querier::store_gateway_client::StoreGatewayRequestContext,
     ) -> Result<Box<dyn SeriesStream>, QueryError> {
         let cancel = context.cancellation.clone();
-        let (response, metrics) =
-            open_remote(cancel.as_ref(), self.inner.series_with_metrics(request, context))?;
-        Ok(Box::new(RemoteSeriesStream {
-            stream: Some(response.into_inner()),
-            metrics,
-            cancel,
-        }))
+        let raw = open_remote(
+            cancel.as_ref(),
+            self.inner.series_raw_with_metrics(request.clone(), context.clone()),
+        );
+        match raw {
+            Ok((response, metrics)) => Ok(Box::new(RemoteSeriesStream {
+                stream: Some(response.into_inner()),
+                metrics,
+                cancel,
+            })),
+            Err(err)
+                if err
+                    .status()
+                    .is_some_and(|status| status.code() == tonic::Code::Unimplemented) =>
+            {
+                let (response, metrics) = open_remote(
+                    cancel.as_ref(),
+                    self.inner.series_with_metrics(request, context),
+                )?;
+                Ok(Box::new(CompatRemoteSeriesStream {
+                    stream: Some(response.into_inner()),
+                    metrics,
+                    cancel,
+                }))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn label_names(

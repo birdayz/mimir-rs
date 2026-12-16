@@ -94,6 +94,24 @@ pub mod store_gateway_client {
             self.inner.server_streaming(req, path, codec).await
         }
 
+        pub async fn series_raw(
+            &mut self,
+            request: impl tonic::IntoRequest<crate::storepb::SeriesRequest>,
+        ) -> std::result::Result<
+            tonic::Response<tonic::codec::Streaming<crate::storepb_dec::RawSeriesResponse>>,
+            tonic::Status,
+        > {
+            self.inner.ready().await.map_err(|e| {
+                tonic::Status::unknown(format!("Service was not ready: {e}"))
+            })?;
+            let codec = crate::storepb_dec::RawSeriesCodec::new();
+            let path = http::uri::PathAndQuery::from_static("/gatewaypb.StoreGateway/Series");
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("gatewaypb.StoreGateway", "Series"));
+            self.inner.server_streaming(req, path, codec).await
+        }
+
         pub async fn label_names(
             &mut self,
             request: impl tonic::IntoRequest<crate::storepb::LabelNamesRequest>,

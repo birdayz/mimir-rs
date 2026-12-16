@@ -500,6 +500,24 @@ pub mod ingester_client {
             self.inner.server_streaming(req, path, codec).await
         }
 
+        pub async fn query_stream_raw(
+            &mut self,
+            request: impl tonic::IntoRequest<super::QueryRequest>,
+        ) -> std::result::Result<
+            tonic::Response<tonic::codec::Streaming<crate::query_stream_dec::RawQueryStreamFrame>>,
+            tonic::Status,
+        > {
+            self.inner.ready().await.map_err(|e| {
+                tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
+            })?;
+            let codec = crate::query_stream_dec::RawQueryStreamCodec::new();
+            let path = http::uri::PathAndQuery::from_static("/cortex.Ingester/QueryStream");
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("cortex.Ingester", "QueryStream"));
+            self.inner.server_streaming(req, path, codec).await
+        }
+
         pub async fn query_exemplars(
             &mut self,
             request: impl tonic::IntoRequest<super::ExemplarQueryRequest>,

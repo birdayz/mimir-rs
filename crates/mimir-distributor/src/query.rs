@@ -36,6 +36,8 @@ use mimir_proto::ingesterpb::{
     MetricsMetadataRequest, MetricsMetadataResponse, QueryRequest,
     UserStatsRequest, UserStatsResponse, UsersStatsResponse,
 };
+use mimir_proto::prost::Message as _;
+use mimir_proto::query_stream_dec::{RawQueryStreamFrame, RawQueryStreamSeries};
 use mimir_proto::ringpb::{InstanceDesc, InstanceState};
 use mimir_ring::partition_ring::{
     PartitionInstanceRing, PartitionInstanceRings, StaticPartitionRingReader,
@@ -1109,16 +1111,28 @@ struct InstrumentedQueryStream {
     observer: StreamDurationObserver,
 }
 
-#[tonic::async_trait]
-impl QueryStreamClient for InstrumentedQueryStream {
-    async fn recv(&mut self) -> Result<Option<ingesterpb::QueryStreamResponse>, StreamError> {
-        let res = self.inner.recv().await;
-        match &res {
+impl InstrumentedQueryStream {
+    fn observe<T>(&mut self, res: &Result<Option<T>, StreamError>) {
+        match res {
             Ok(Some(_)) => {}
             Ok(None) => self.observer.finish(None),
             Err(StreamError::Canceled(_)) => self.observer.finish_with_label("Canceled"),
             Err(err) => self.observer.finish(Some(err)),
         }
+    }
+}
+
+#[tonic::async_trait]
+impl QueryStreamClient for InstrumentedQueryStream {
+    async fn recv(&mut self) -> Result<Option<ingesterpb::QueryStreamResponse>, StreamError> {
+        let res = self.inner.recv().await;
+        self.observe(&res);
+        res
+    }
+
+    async fn recv_raw(&mut self) -> Result<Option<RawQueryStreamFrame>, StreamError> {
+        let res = self.inner.recv_raw().await;
+        self.observe(&res);
         res
     }
 
@@ -2675,6 +2689,98 @@ struct QueryOneIngesterStreamArgs {
     deduplicator: Arc<SeriesLabelsDeduplicator>,
 }
 
+fn deduplicate_raw_query_stream_series(
+    batches: &[&[(&str, &str)]],
+    raw_series: &[RawQueryStreamSeries],
+    deduplicator: &SeriesLabelsDeduplicator,
+    query_limiter: &QueryLimiter,
+    memory_tracker: &MemoryConsumptionTracker,
+    series: &mut Vec<SharedPromLabels>,
+) -> Result<(), QueryError> {
+    let mut deduped = Vec::with_capacity(batches.len());
+    deduplicator
+        .deduplicate_str_pairs_batch_with(
+            batches,
+            memory_tracker,
+            &mut deduped,
+            |index, (_, fingerprint)| {
+                query_limiter.add_series_hash(*fingerprint)?;
+                let chunks = raw_series[index].chunk_count.max(0) as usize;
+                query_limiter.add_chunks(chunks)?;
+                query_limiter.add_estimated_chunks(chunks)
+            },
+        )
+        .map_err(|e| QueryError::limit(e.0))?;
+    series.extend(deduped.into_iter().map(|(shared, _)| shared));
+    Ok(())
+}
+
+fn add_raw_query_stream_series(
+    resp: &RawQueryStreamFrame,
+    deduplicator: &SeriesLabelsDeduplicator,
+    query_limiter: &QueryLimiter,
+    memory_tracker: &MemoryConsumptionTracker,
+    series: &mut Vec<SharedPromLabels>,
+) -> Result<(), QueryError> {
+    let raw_series = &resp.parsed().streaming_series;
+    if raw_series.is_empty() {
+        return Ok(());
+    }
+    series.reserve(raw_series.len());
+
+    let mut flat_pairs = Vec::new();
+    let mut ranges = Vec::new();
+    if resp
+        .decode_all_series_pairs(&mut flat_pairs, &mut ranges)
+        .is_ok()
+    {
+        let batches: Vec<&[(&str, &str)]> =
+            ranges.iter().map(|r| &flat_pairs[r.clone()]).collect();
+        deduplicate_raw_query_stream_series(
+            &batches,
+            raw_series,
+            deduplicator,
+            query_limiter,
+            memory_tracker,
+            series,
+        )?;
+        return Ok(());
+    }
+
+    // QueryStream LabelPair fields are proto bytes. Preserve the old generated-protobuf
+    // behavior, which converted them to strings lossily, when strict UTF-8 decoding fails.
+    let mut lossy_pairs = Vec::new();
+    let mut lossy_ranges = Vec::new();
+    for s in raw_series {
+        let start = lossy_pairs.len();
+        for range in &resp.parsed().label_ranges[s.label_ranges_start..s.label_ranges_end] {
+            let pair = cortexpb::LabelPair::decode(resp.frame().slice(range.clone()))
+                .map_err(|e| QueryError::message(format!("failed to decode QueryStream label pair: {e}")))?;
+            lossy_pairs.push((
+                String::from_utf8_lossy(&pair.name).into_owned(),
+                String::from_utf8_lossy(&pair.value).into_owned(),
+            ));
+        }
+        lossy_ranges.push(start..lossy_pairs.len());
+    }
+    let lossy_flat_pairs: Vec<(&str, &str)> = lossy_pairs
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let batches: Vec<&[(&str, &str)]> = lossy_ranges
+        .iter()
+        .map(|r| &lossy_flat_pairs[r.clone()])
+        .collect();
+    deduplicate_raw_query_stream_series(
+        &batches,
+        raw_series,
+        deduplicator,
+        query_limiter,
+        memory_tracker,
+        series,
+    )
+}
+
 async fn query_one_ingester_stream(
     args: QueryOneIngesterStreamArgs,
 ) -> Result<SharedIngesterQueryResult, QueryError> {
@@ -2703,7 +2809,7 @@ async fn query_one_ingester_stream(
                 drop(stream);
                 return Err(QueryError::canceled());
             }
-            res = stream.recv() => res,
+            res = stream.recv_raw() => res,
         };
         let resp = match recv {
             Ok(Some(resp)) => resp,
@@ -2718,26 +2824,14 @@ async fn query_one_ingester_stream(
             Err(e) => return Err(QueryError::from(e)),
         };
 
-        if !resp.streaming_series.is_empty() {
-            series.reserve(resp.streaming_series.len());
-            for s in &resp.streaming_series {
-                let (unique, fingerprint) = deduplicator
-                    .deduplicate_label_pairs_shared(&s.labels, &memory_tracker)
-                    .map_err(|e| QueryError::limit(e.0))?;
-                query_limiter
-                    .add_series_hash(fingerprint)
-                    .map_err(|e| QueryError::limit(e.0))?;
-                let chunks = s.chunk_count.max(0) as usize;
-                query_limiter
-                    .add_chunks(chunks)
-                    .map_err(|e| QueryError::limit(e.0))?;
-                query_limiter
-                    .add_estimated_chunks(chunks)
-                    .map_err(|e| QueryError::limit(e.0))?;
-                series.push(unique);
-            }
-        }
-        if resp.is_end_of_series_stream {
+        add_raw_query_stream_series(
+            &resp,
+            &deduplicator,
+            &query_limiter,
+            &memory_tracker,
+            &mut series,
+        )?;
+        if resp.parsed().is_end_of_series_stream {
             let streaming_series_count = series.len();
             if streaming_series_count == 0 {
                 return Ok(SharedIngesterQueryResult {

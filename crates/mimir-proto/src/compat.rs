@@ -141,6 +141,60 @@ pub struct PromLabel {
     pub value: String,
 }
 
+/// Sealed, validated Prometheus `stringlabels` buffer.
+///
+/// Values can only be produced by encoding valid UTF-8 string pairs, so consumers may skip
+/// framing and UTF-8 validation when wrapping the bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidStringLabels(Bytes);
+
+impl ValidStringLabels {
+    /// Returns the shared empty `stringlabels` value.
+    pub fn empty() -> Self {
+        static EMPTY: OnceLock<ValidStringLabels> = OnceLock::new();
+        EMPTY.get_or_init(|| Self(Bytes::new())).clone()
+    }
+
+    /// Encodes valid `(name, value)` string pairs using Prometheus `stringlabels` framing.
+    pub fn from_pairs<'a>(
+        pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self, &'static str> {
+        let mut pairs: Vec<(&str, &str)> = pairs.into_iter().collect();
+        pairs.sort_by(|a, b| a.0.cmp(b.0));
+        let mut data = Vec::new();
+        for (name, value) in pairs {
+            if name.len() > MAX_STRINGLABEL_LEN || value.len() > MAX_STRINGLABEL_LEN {
+                return Err("string too long to encode as label");
+            }
+            push_stringlabel_bytes(&mut data, name.as_bytes());
+            push_stringlabel_bytes(&mut data, value.as_bytes());
+        }
+        if data.is_empty() {
+            return Ok(Self::empty());
+        }
+        Ok(Self(Bytes::from(data)))
+    }
+
+    /// Encodes `PromLabels::try_encode_stringlabels_bytes` output without re-validation.
+    pub fn try_from_prom_labels(labels: &PromLabels) -> Result<Self, &'static str> {
+        let bytes = labels.try_encode_stringlabels_bytes()?;
+        if bytes.is_empty() {
+            return Ok(Self::empty());
+        }
+        Ok(Self(bytes))
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    #[inline]
+    pub fn into_bytes(self) -> Bytes {
+        self.0
+    }
+}
+
 /// Prometheus `labels.Labels` representation with optional contiguous backing buffer (`CopyLabels`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PromLabels {
@@ -396,6 +450,26 @@ pub fn hash_label_pairs(ls: &[cortexpb::LabelPair]) -> u64 {
     }
 }
 
+
+#[inline]
+pub fn are_str_pairs_sorted_by_name(pairs: &[(&str, &str)]) -> bool {
+    pairs.windows(2).all(|w| w[0].0 <= w[1].0)
+}
+
+/// Exact Prometheus stringlabels hash over an iterator already in canonical name order.
+pub fn hash_sorted_str_pairs<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> u64 {
+    hash_stringlabels_iter(pairs.map(|(n, v)| (n.as_bytes(), v.as_bytes())))
+}
+
+pub fn prom_labels_eq_str_pairs(labels: &PromLabels, pairs: &[(&str, &str)]) -> bool {
+    labels.labels.len() == pairs.len()
+        && labels
+            .labels
+            .iter()
+            .zip(pairs.iter())
+            .all(|(label, &(name, value))| label.name == name && label.value == value)
+}
+
 pub fn prom_labels_eq_adapters(a: &PromLabels, b: &[LabelAdapter]) -> bool {
     a.labels.len() == b.len()
         && a.labels
@@ -430,7 +504,7 @@ pub fn from_label_pairs_to_labels(ls: &[cortexpb::LabelPair]) -> PromLabels {
 #[derive(Debug)]
 struct SharedPromLabelsInner {
     labels: PromLabels,
-    stringlabels: Option<Bytes>,
+    stringlabels: Option<ValidStringLabels>,
 }
 
 /// Reference-counted `PromLabels` with pre-encoded `stringlabels` bytes for zero-copy sharing
@@ -442,7 +516,7 @@ pub struct SharedPromLabels {
 
 impl SharedPromLabels {
     pub fn new(labels: PromLabels) -> Self {
-        let stringlabels = labels.try_encode_stringlabels_bytes().ok();
+        let stringlabels = ValidStringLabels::try_from_prom_labels(&labels).ok();
         Self {
             inner: Arc::new(SharedPromLabelsInner {
                 labels,
@@ -457,7 +531,7 @@ impl SharedPromLabels {
             inner: Arc::clone(EMPTY.get_or_init(|| {
                 Arc::new(SharedPromLabelsInner {
                     labels: PromLabels::default(),
-                    stringlabels: Some(Bytes::new()),
+                    stringlabels: Some(ValidStringLabels::empty()),
                 })
             })),
         }
@@ -469,11 +543,17 @@ impl SharedPromLabels {
     }
 
     #[inline]
-    pub fn try_stringlabels_bytes(&self) -> Result<Bytes, &'static str> {
+    pub fn try_valid_stringlabels(&self) -> Result<ValidStringLabels, &'static str> {
         self.inner
             .stringlabels
             .clone()
             .ok_or("string too long to encode as label")
+    }
+
+    #[inline]
+    pub fn try_stringlabels_bytes(&self) -> Result<Bytes, &'static str> {
+        self.try_valid_stringlabels()
+            .map(ValidStringLabels::into_bytes)
     }
 
     #[inline]
@@ -1763,7 +1843,79 @@ mod shared_labels_tests {
         };
         assert!(oversized.try_encode_stringlabels_bytes().is_err());
         let oversized_shared = SharedPromLabels::new(oversized);
+        assert_eq!(
+            oversized_shared.try_valid_stringlabels().unwrap_err(),
+            "string too long to encode as label"
+        );
         assert!(oversized_shared.try_stringlabels_bytes().is_err());
+    }
+
+    #[test]
+    fn valid_stringlabels_encodes_exact_prometheus_framing() {
+        let empty_from_pairs = ValidStringLabels::from_pairs(std::iter::empty()).unwrap();
+        assert_eq!(empty_from_pairs, ValidStringLabels::empty());
+        assert!(empty_from_pairs.as_bytes().is_empty());
+        assert_eq!(
+            ValidStringLabels::try_from_prom_labels(&PromLabels::default()).unwrap(),
+            ValidStringLabels::empty()
+        );
+
+        let v254 = "a".repeat(254);
+        let v255 = "b".repeat(255);
+        let v300 = "c".repeat(300);
+        let pairs = [
+            ("__name__", "up"),
+            ("empty", ""),
+            ("k254", v254.as_str()),
+            ("k255", v255.as_str()),
+            ("k300", v300.as_str()),
+        ];
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&[8]);
+        expected.extend_from_slice(b"__name__");
+        expected.extend_from_slice(&[2]);
+        expected.extend_from_slice(b"up");
+        expected.extend_from_slice(&[5]);
+        expected.extend_from_slice(b"empty");
+        expected.extend_from_slice(&[0]);
+        expected.extend_from_slice(&[4]);
+        expected.extend_from_slice(b"k254");
+        expected.extend_from_slice(&[254]);
+        expected.extend_from_slice(v254.as_bytes());
+        expected.extend_from_slice(&[4]);
+        expected.extend_from_slice(b"k255");
+        expected.extend_from_slice(&[255, 255, 0, 0]);
+        expected.extend_from_slice(v255.as_bytes());
+        expected.extend_from_slice(&[4]);
+        expected.extend_from_slice(b"k300");
+        expected.extend_from_slice(&[255, 44, 1, 0]);
+        expected.extend_from_slice(v300.as_bytes());
+
+        let from_pairs = ValidStringLabels::from_pairs(pairs).unwrap();
+        assert_eq!(from_pairs.as_bytes(), expected.as_slice());
+
+        let prom = PromLabels {
+            labels: pairs
+                .iter()
+                .map(|(name, value)| PromLabel {
+                    name: (*name).to_string(),
+                    value: (*value).to_string(),
+                })
+                .collect(),
+        };
+        let from_prom = ValidStringLabels::try_from_prom_labels(&prom).unwrap();
+        assert_eq!(from_prom, from_pairs);
+        assert_eq!(from_prom.into_bytes().as_ref(), expected.as_slice());
+
+        let shared = SharedPromLabels::new(prom);
+        assert_eq!(
+            shared.try_valid_stringlabels().unwrap().as_bytes(),
+            expected.as_slice()
+        );
+        assert_eq!(
+            shared.try_stringlabels_bytes().unwrap().as_ref(),
+            expected.as_slice()
+        );
     }
 
     #[test]

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use bytes::Bytes;
+use mimir_proto::compat::ValidStringLabels;
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use smallvec::SmallVec;
@@ -306,6 +307,14 @@ impl Labels {
             pos = vend;
         }
         Ok(Self { data })
+    }
+
+    /// Constructs `Labels` from sealed, already-validated `stringlabels` bytes.
+    #[inline]
+    pub fn from_valid_stringlabels(data: ValidStringLabels) -> Self {
+        Self {
+            data: data.into_bytes(),
+        }
     }
 
     /// Wraps pre-encoded `stringlabels` bytes directly without validating UTF-8 or framing.
@@ -4675,6 +4684,33 @@ mod tests {
         assert_eq!(xxh64(&buf, 0), expected.hash());
         let decoded: Vec<(&str, &str)> = iter_stringlabels(&buf).collect();
         assert_eq!(decoded, pairs);
+    }
+
+    #[test]
+    fn valid_stringlabels_constructor_matches_validated_decoder() {
+        let long_value = "v".repeat(300);
+        let valid = ValidStringLabels::from_pairs([
+            ("__name__", "http_requests_total"),
+            ("empty", ""),
+            ("job", "api"),
+            ("long", long_value.as_str()),
+        ])
+        .unwrap();
+
+        let valid_ptr = valid.as_bytes().as_ptr();
+        let from_valid = Labels::from_valid_stringlabels(valid.clone());
+        assert_eq!(from_valid.as_bytes().as_ptr(), valid_ptr);
+
+        let from_raw =
+            Labels::try_from_raw_stringlabels_bytes(valid.into_bytes()).expect("valid framing");
+        assert_eq!(from_valid, from_raw);
+        assert_eq!(from_valid.len(), 4);
+        assert_eq!(from_valid.get("long"), long_value);
+        assert_eq!(from_valid.get("empty"), "");
+
+        let empty = ValidStringLabels::empty();
+        assert!(empty.as_bytes().is_empty());
+        assert_eq!(Labels::from_valid_stringlabels(empty), Labels::empty());
     }
 
     #[test]

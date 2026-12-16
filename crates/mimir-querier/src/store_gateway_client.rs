@@ -19,6 +19,7 @@ use mimir_common::grpc_compression::GrpcCompressionChannel;
 use mimir_common::logging::{LogLevel, Logger};
 use mimir_common::services::{timer_service, ManagedBasicService, Service as _, ServiceContext};
 use mimir_proto::ringpb::{InstanceDesc, InstanceState};
+use mimir_proto::storepb_dec::RawSeriesResponse;
 use mimir_proto::storegatewaypb::store_gateway_client::StoreGatewayClient as RawStoreGatewayClient;
 use tower::Service;
 
@@ -208,6 +209,28 @@ impl StoreGatewayGrpcClient {
             .extensions_mut()
             .insert(StreamGuardAttachment(guard));
         self.inner.series(request).await.map_err(wrap_store_gateway_status)
+    }
+
+    async fn series_raw_with_guard_inner(
+        &mut self,
+        request: SeriesRequest,
+        context: &StoreGatewayRequestContext,
+        guard: Arc<StreamMetricsGuardInner>,
+    ) -> Result<tonic::Response<tonic::codec::Streaming<RawSeriesResponse>>, Status> {
+        let (mut request, span) = self.prepare_request(
+            request,
+            outgoing_metadata(context),
+            context.deadline(),
+            SERIES_OPERATION,
+        );
+        guard.set_span(span);
+        request
+            .extensions_mut()
+            .insert(StreamGuardAttachment(guard));
+        self.inner
+            .series_raw(request)
+            .await
+            .map_err(wrap_store_gateway_status)
     }
 
     async fn label_names(
@@ -930,6 +953,35 @@ impl StoreGatewayClient {
         }
     }
 
+    pub async fn series_raw_with_metrics(
+        &self,
+        request: SeriesRequest,
+        context: &StoreGatewayRequestContext,
+    ) -> Result<
+        (
+            tonic::Response<tonic::codec::Streaming<RawSeriesResponse>>,
+            Option<StreamMetricsGuard>,
+        ),
+        Status,
+    > {
+        let mut inner = self.inner.clone();
+        let guard = Arc::new(StreamMetricsGuardInner::new(
+            self.request_duration.clone(),
+            SERIES_OPERATION,
+            Instant::now(),
+        ));
+        match inner
+            .series_raw_with_guard_inner(request, context, Arc::clone(&guard))
+            .await
+        {
+            Ok(response) => Ok((response, Some(StreamMetricsGuard::from_inner(guard)))),
+            Err(status) => {
+                guard.finish_err(&status);
+                Err(status)
+            }
+        }
+    }
+
     pub async fn search_label_names_with_metrics(
         &self,
         request: SearchLabelNamesRequest,
@@ -1168,6 +1220,21 @@ pub trait BlocksStoreClient: Send + Sync {
             .await
             .map(|response| (response, None))
     }
+    async fn series_raw_with_metrics(
+        &self,
+        _request: SeriesRequest,
+        _context: StoreGatewayRequestContext,
+    ) -> Result<
+        (
+            tonic::Response<tonic::codec::Streaming<RawSeriesResponse>>,
+            Option<StreamMetricsGuard>,
+        ),
+        Status,
+    > {
+        Err(Status::unimplemented(
+            "raw series streaming is not implemented for this client",
+        ))
+    }
     fn remote_address(&self) -> String;
     fn remote_zone(&self) -> String;
     /// Runs `/grpc.health.v1.Health/Check` with org `"0"`, matching Go `dskit/ring/client/pool.go:305-318`.
@@ -1190,6 +1257,20 @@ impl BlocksStoreClient for StoreGatewayClient {
         Status,
     > {
         StoreGatewayClient::series_with_metrics(self, request, &context).await
+    }
+
+    async fn series_raw_with_metrics(
+        &self,
+        request: SeriesRequest,
+        context: StoreGatewayRequestContext,
+    ) -> Result<
+        (
+            tonic::Response<tonic::codec::Streaming<RawSeriesResponse>>,
+            Option<StreamMetricsGuard>,
+        ),
+        Status,
+    > {
+        StoreGatewayClient::series_raw_with_metrics(self, request, &context).await
     }
 
     async fn search_label_names_with_metrics(

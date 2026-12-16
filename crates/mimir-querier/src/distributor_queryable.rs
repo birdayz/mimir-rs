@@ -15,7 +15,7 @@ use mimir_proto::client::mimir_util::accumulate_chunks;
 use mimir_proto::client::streaming::{
     QueryMetrics, SeriesChunksStreamCancelHandle, SeriesChunksStreamReader,
 };
-use mimir_proto::compat::PromLabels;
+use mimir_proto::compat::{PromLabels, ValidStringLabels};
 use mimir_proto::ingesterpb::Chunk;
 use mimir_storage::chunk::prometheus_chunk::new_from_encoding_id_and_bytes;
 use mimir_storage::lazyquery::{
@@ -250,10 +250,8 @@ fn err_series_set(err: impl Into<String>) -> Box<dyn SeriesSet> {
 }
 
 fn labels_from_prom(labels: &PromLabels) -> Result<Labels, String> {
-    let raw = labels
-        .try_encode_stringlabels_bytes()
-        .map_err(str::to_string)?;
-    Labels::try_from_raw_stringlabels_bytes(raw).map_err(|e| e.to_string())
+    let valid = ValidStringLabels::try_from_prom_labels(labels).map_err(str::to_string)?;
+    Ok(Labels::from_valid_stringlabels(valid))
 }
 
 fn label_matcher_to_prom(matcher: &LabelMatcher) -> Result<PromLabelMatcher, String> {
@@ -808,14 +806,11 @@ impl<D> DistributorQuerier<D> {
         let mut series: Vec<Arc<dyn Series>> = Vec::with_capacity(result.streaming_series.len());
         let last = result.streaming_series.len().saturating_sub(1);
         for (idx, streaming) in result.streaming_series.into_iter().enumerate() {
-            let raw = match streaming.labels.try_stringlabels_bytes() {
-                Ok(b) => b,
+            let raw = match streaming.labels.try_valid_stringlabels() {
+                Ok(l) => l,
                 Err(e) => return err_series_set(e),
             };
-            let labels = match Labels::try_from_raw_stringlabels_bytes(raw) {
-                Ok(l) => l,
-                Err(e) => return err_series_set(e.to_string()),
-            };
+            let labels = Labels::from_valid_stringlabels(raw);
             series.push(Arc::new(StreamingChunkSeries {
                 labels,
                 sources: streaming.sources,

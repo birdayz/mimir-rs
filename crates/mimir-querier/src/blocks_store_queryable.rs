@@ -9,6 +9,8 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+use prost::Message as _;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::blocks_store_search::{
@@ -26,6 +28,7 @@ use mimir_proto::storepb::{
     LabelValuesRequest, LabelValuesRequestHints, LabelValuesResponse, SearchLabelNamesRequest,
     SearchLabelValuesRequest, SearchResultBatch, SeriesRequest, SeriesRequestHints, SeriesResponse,
 };
+use mimir_proto::storepb_dec::RawSeriesResponse;
 use mimir_storage::lazyquery::{
     new_empty_search_result_set, new_err_search_result_set, SearchHints, SearchParams,
     SearchResultSet, SelectHints,
@@ -642,6 +645,24 @@ pub trait SeriesStream: Send {
             return Err(cancelled_query_error(ctx));
         }
         self.recv()
+    }
+    /// Raw-frame fast path. Implementations backed by the production gRPC client override
+    /// this; test and compatibility implementations use the generated response path.
+    fn recv_raw_with_cancel(
+        &mut self,
+        ctx: &crate::block_streaming::StreamContext,
+    ) -> Result<Option<RawSeriesResponse>, QueryError> {
+        match self.recv_with_cancel(ctx)? {
+            Some(msg) => {
+                let mut buf = bytes::BytesMut::new();
+                msg.encode(&mut buf)
+                    .map_err(|e| QueryError::new(format!("encode SeriesResponse: {e}")))?;
+                RawSeriesResponse::decode(buf.freeze())
+                    .map(Some)
+                    .map_err(|e| QueryError::new(e.to_string()))
+            }
+            None => Ok(None),
+        }
     }
     fn close(&mut self) -> Result<(), QueryError> {
         Ok(())
@@ -1428,7 +1449,7 @@ struct BufferedSeries {
     query_limiter: Option<Arc<mimir_proto::client::streaming::QueryLimiter>>,
     stats: Option<Arc<SafeStats>>,
     series_index: usize,
-    accounted: Arc<std::sync::atomic::AtomicBool>,
+    accounted: Arc<[std::sync::atomic::AtomicBool]>,
 }
 
 impl BufferedSeries {
@@ -1443,7 +1464,9 @@ impl BufferedSeries {
         if !self.chunks.is_empty() {
             if !self
                 .accounted
-                .swap(true, std::sync::atomic::Ordering::AcqRel)
+                .get(self.series_index)
+                .map(|slot| slot.swap(true, std::sync::atomic::Ordering::AcqRel))
+                .unwrap_or(false)
             {
                 let chunk_bytes: usize =
                     self.chunks.iter().map(|chunk| chunk.raw.data.len()).sum();
@@ -2119,7 +2142,7 @@ fn merge_group(group: Vec<Arc<dyn Series>>) -> Arc<dyn Series> {
                 query_limiter: None,
                 stats: None,
                 series_index: 0,
-                accounted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                accounted: Arc::new([std::sync::atomic::AtomicBool::new(false)]),
             })
         });
     }
@@ -3758,6 +3781,15 @@ impl crate::block_streaming::StoreGatewayStreamClient for SeriesStreamClientAdap
             .map_err(stream_error_from_query_error)
     }
 
+    fn recv_raw_with_cancel(
+        &mut self,
+        ctx: &crate::block_streaming::StreamContext,
+    ) -> Result<Option<RawSeriesResponse>, crate::block_streaming::StreamError> {
+        self.0
+            .recv_raw_with_cancel(ctx)
+            .map_err(stream_error_from_query_error)
+    }
+
     fn close_send(&mut self) -> Result<(), crate::block_streaming::StreamError> {
         self.0
             .close()
@@ -3787,6 +3819,8 @@ fn receive_series(
     let mut chunks = HashMap::new();
     let mut estimate = 0usize;
     let mut eos = false;
+    let mut accounted: Arc<[std::sync::atomic::AtomicBool]> = Arc::from([]);
+    let mut accounted_len = 0usize;
     loop {
         if ctx.cancellation.is_cancelled() {
             return Err(QueryError::from_context_cause(
@@ -3796,43 +3830,62 @@ fn receive_series(
                 QueryErrorKind::Canceled,
             ));
         }
-        let Some(message) = stream.recv_with_cancel(&ctx.cancellation)? else {
+        let Some(message) = stream.recv_raw_with_cancel(&ctx.cancellation)? else {
             break;
         };
-        match message.result {
-            Some(mimir_proto::storepb::series_response::Result::Warning(warning)) => {
+        match message.result() {
+            Some(mimir_proto::storepb_dec::RawSeriesResult::Warning(warning)) => {
                 if !warning.is_empty() {
-                    warnings.add(warning);
+                    warnings.add(warning.clone());
                 }
             }
-            Some(mimir_proto::storepb::series_response::Result::ResponseHints(hints)) => {
-                queried_blocks.extend(convert_block_hints_to_ulids(&hints.queried_blocks)?);
+            Some(mimir_proto::storepb_dec::RawSeriesResult::ResponseHints(hints)) => {
+                let ids: Vec<_> = hints
+                    .queried_blocks
+                    .iter()
+                    .map(|block| block.id.as_str())
+                    .collect();
+                queried_blocks.extend(convert_block_hints_to_ulids_from_ids(&ids)?);
             }
-            Some(mimir_proto::storepb::series_response::Result::Stats(stats)) => {
+            Some(mimir_proto::storepb_dec::RawSeriesResult::Stats(stats)) => {
                 ctx.stats.add_fetched_index_bytes(stats.fetched_index_bytes);
             }
-            Some(mimir_proto::storepb::series_response::Result::StreamingSeries(batch)) => {
-                for item in batch.series {
-                    let (shared, fingerprint) =
-                        if mimir_proto::compat::are_label_names_sorted_and_unique(&item.labels) {
-                            ctx.deduplicator
-                                .deduplicate_adapters_shared(&item.labels, &ctx.memory_tracker)
-                                .map_err(QueryError::from)?
-                        } else {
-                            let mut sorted = item.labels;
-                            sorted.sort_by(|a, b| a.name.cmp(&b.name));
-                            ctx.deduplicator
-                                .deduplicate_adapters_shared(&sorted, &ctx.memory_tracker)
-                                .map_err(QueryError::from)?
-                        };
-                    ctx.query_limiter
-                        .add_series_hash(fingerprint)
-                        .map_err(QueryError::from)?;
-                    let raw_labels = shared
-                        .try_stringlabels_bytes()
-                        .map_err(QueryError::new)?;
-                    let labels = Labels::try_from_raw_stringlabels_bytes(raw_labels)
-                        .map_err(|e| QueryError::new(e.to_string()))?;
+            Some(mimir_proto::storepb_dec::RawSeriesResult::StreamingSeries {
+                is_end_of_series_stream,
+            }) => {
+                let batch_len = message.series_len();
+                let mut flat_pairs = Vec::new();
+                let mut ranges = Vec::new();
+                message
+                    .decode_all_series_pairs(&mut flat_pairs, &mut ranges)
+                    .map_err(|e| QueryError::new(e.to_string()))?;
+                let batches: Vec<&[(&str, &str)]> =
+                    ranges.iter().map(|r| &flat_pairs[r.clone()]).collect();
+                let mut deduped = Vec::with_capacity(batch_len);
+                ctx.deduplicator
+                    .deduplicate_str_pairs_batch_with(
+                        &batches,
+                        &ctx.memory_tracker,
+                        &mut deduped,
+                        |_, (_, fingerprint)| {
+                            ctx.query_limiter.add_series_hash(*fingerprint)
+                        },
+                    )
+                    .map_err(QueryError::from)?;
+                if series.len() + batch_len > accounted_len {
+                    let new_len = (series.len() + batch_len).next_power_of_two();
+                    let mut next = Vec::with_capacity(new_len);
+                    next.resize_with(new_len, || std::sync::atomic::AtomicBool::new(false));
+                    accounted = next.into();
+                    accounted_len = new_len;
+                    for slot in accounted.iter() {
+                        slot.store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                for (shared, _) in deduped {
+                    let labels = Labels::from_valid_stringlabels(
+                        shared.try_valid_stringlabels().map_err(QueryError::new)?,
+                    );
                     series.push(BufferedSeries {
                         labels,
                         chunks: Vec::new(),
@@ -3840,26 +3893,24 @@ fn receive_series(
                         query_limiter: Some(Arc::clone(&ctx.query_limiter)),
                         stats: Some(Arc::clone(&ctx.stats)),
                         series_index: series.len(),
-                        accounted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        accounted: Arc::clone(&accounted),
                     });
                 }
-                if batch.is_end_of_series_stream {
+                if *is_end_of_series_stream {
                     eos = true;
                     if !skip_chunks && !series.is_empty() {
                         break;
                     }
                 }
             }
-            Some(mimir_proto::storepb::series_response::Result::StreamingChunksEstimate(est)) => {
+            Some(mimir_proto::storepb_dec::RawSeriesResult::StreamingChunksEstimate(est)) => {
                 estimate = est.estimated_chunk_count as usize;
             }
-            Some(mimir_proto::storepb::series_response::Result::StreamingChunks(batch)) => {
-                for item in batch.series {
+            Some(mimir_proto::storepb_dec::RawSeriesResult::StreamingChunks(batch)) => {
+                for item in batch {
                     *chunks_received += item.chunks.len();
-                    chunks
-                        .entry(item.series_index as usize)
-                        .or_insert_with(Vec::new)
-                        .extend(item.chunks);
+                    let entry = chunks.entry(item.series_index as usize).or_insert_with(Vec::new);
+                    entry.extend(item.chunks.iter().cloned().map(raw_aggr_chunk_into_owned));
                 }
             }
             None => {}
@@ -3897,6 +3948,29 @@ fn receive_series(
         }
     }
     Ok((series, queried_blocks, warnings, estimate, None))
+}
+
+fn raw_aggr_chunk_into_owned(
+    chunk: mimir_proto::storepb_dec::RawAggrChunk,
+) -> mimir_proto::storepb::AggrChunk {
+    mimir_proto::storepb::AggrChunk {
+        min_time: chunk.min_time,
+        max_time: chunk.max_time,
+        raw: mimir_proto::storepb::Chunk {
+            r#type: chunk.raw_type,
+            data: chunk.data,
+        },
+    }
+}
+
+fn convert_block_hints_to_ulids_from_ids(ids: &[&str]) -> Result<Vec<Ulid>, QueryError> {
+    ids.iter()
+        .map(|id| {
+            Ulid::from_string(id).map_err(|_| {
+                QueryError::new(format!("invalid block ID in response hints: {id}"))
+            })
+        })
+        .collect()
 }
 
 struct BufferedSeriesSet {
