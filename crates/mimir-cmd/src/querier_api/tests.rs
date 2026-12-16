@@ -3405,26 +3405,82 @@ async fn direct_querier_http_1ns_timeout_matches_go_per_engine() {
     let forced_body: serde_json::Value = serde_json::from_str(&forced_fb.text()).unwrap();
     assert_eq!(forced_body["errorType"], "timeout", "{forced_body}");
 
-    // 3. PromQL regex parse error containing literal "context deadline exceeded" -> 400 bad_data, NOT 500/503!
-    let bad_regex = capture(
-        route_query_request(
-            Arc::clone(&module),
-            request(
-                "GET",
-                "/prometheus/api/v1/query?query=up%7Bjob%3D~%22context+deadline+exceeded%5B%22%7D&time=1000",
-                Some("tenant-fb"),
-                None,
-            ),
+    // 3. Ordinary EXECUTION error containing literal "context deadline exceeded" (not a parse/
+    // constructor error): original errorType and message MUST survive untouched on both engines!
+    let label_replace_uri = "/prometheus/api/v1/query?query=label_replace(vector(1)%2C%22dst%22%2C%22%241%22%2C%22src%22%2C%22context+deadline+exceeded%5B%22)&time=1000";
+    let expected_exec_msg = "invalid regular expression in label_replace(): context deadline exceeded[";
+    let storage_err_msg = "upstream backend failure: context deadline exceeded";
+    for engine in ["mimir", "prometheus"] {
+        let seen_exec = Arc::new(Seen::default());
+        let h_exec = harness_from(
+            MimirConfig::default(),
+            LimitsConfig::default(),
+            engine,
+            Arc::new(FakeQueryable {
+                seen: Arc::clone(&seen_exec),
+                series: Vec::new(),
+                select_err: Some(storage_err_msg.to_string()),
+            }),
+            seen_exec,
+            false,
+            false,
+        );
+        let mut mod_exec = (*h_exec.module).clone();
+        mod_exec.query_timeout = Duration::from_secs(5);
+        let mod_exec = Arc::new(mod_exec);
+
+        // 3a. Ordinary PromQL execution error (label_replace invalid regex at eval time) -> 422 execution.
+        let resp = capture(
+            route_query_request(
+                Arc::clone(&mod_exec),
+                request("GET", label_replace_uri, Some("tenant-exec-err"), None),
+            )
+            .await,
         )
-        .await,
-    )
-    .await;
-    assert_eq!(
-        bad_regex.status,
-        400,
-        "PromQL regex error containing 'context deadline exceeded' must return 400 bad_data: {}",
-        bad_regex.text()
-    );
-    let bad_body: serde_json::Value = serde_json::from_str(&bad_regex.text()).unwrap();
-    assert_eq!(bad_body["errorType"], "bad_data", "{bad_body}");
+        .await;
+        assert_eq!(
+            resp.status,
+            422,
+            "{engine}: ordinary execution error containing 'context deadline exceeded' must stay 422 execution: {}",
+            resp.text()
+        );
+        let body: serde_json::Value = serde_json::from_str(&resp.text()).unwrap();
+        assert_eq!(body["status"], "error", "{engine}: {body}");
+        assert_eq!(body["errorType"], "execution", "{engine}: {body}");
+        assert_eq!(
+            body["error"],
+            expected_exec_msg,
+            "{engine}: original execution error message must survive untouched: {body}"
+        );
+
+        // 3b. Storage execution error containing 'context deadline exceeded' -> 500 internal with message untouched (NOT 503 timeout).
+        let storage_resp = capture(
+            route_query_request(
+                Arc::clone(&mod_exec),
+                request(
+                    "GET",
+                    "/prometheus/api/v1/query?query=up&time=1000",
+                    Some("tenant-exec-err"),
+                    None,
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            storage_resp.status,
+            500,
+            "{engine}: storage error containing 'context deadline exceeded' must stay 500 internal (not 503 timeout): {}",
+            storage_resp.text()
+        );
+        let storage_body: serde_json::Value = serde_json::from_str(&storage_resp.text()).unwrap();
+        assert_eq!(storage_body["status"], "error", "{engine}: {storage_body}");
+        assert_eq!(storage_body["errorType"], "internal", "{engine}: {storage_body}");
+        assert!(
+            storage_body["error"]
+                .as_str()
+                .is_some_and(|s| s.contains(storage_err_msg)),
+            "{engine}: original storage error message must survive untouched: {storage_body}"
+        );
+    }
 }

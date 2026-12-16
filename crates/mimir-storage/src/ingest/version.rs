@@ -344,7 +344,7 @@ pub fn split_write_request_by_max_marshal_size(
     }
 
     let ts_reqs = split_timeseries_by_max_marshal_size(req, req_size, max_size);
-    let md_reqs = split_metadata_by_max_marshal_size(req, req_size, max_size);
+    let md_reqs = split_metadata_by_max_marshal_size(req, max_size);
 
     if md_reqs.is_empty() {
         return ts_reqs;
@@ -400,34 +400,34 @@ fn split_timeseries_by_max_marshal_size(
 
 fn split_metadata_by_max_marshal_size(
     req: &cortexpb::WriteRequest,
-    req_size: usize,
     max_size: usize,
 ) -> Vec<cortexpb::WriteRequest> {
     if req.metadata.is_empty() {
         return Vec::new();
     }
-    let ts_size: usize = req
-        .timeseries
+    let base = new_partial_write_request(req);
+    let base_size = base.encoded_len();
+    let md_size: usize = req
+        .metadata
         .iter()
-        .map(|ts| embedded_message_field_size(ts.encoded_len()))
+        .map(|m| embedded_message_field_size(m.encoded_len()))
         .sum();
-    let req_size_without_ts = req_size.saturating_sub(ts_size);
-    if req_size_without_ts <= max_size {
-        let mut partial = new_partial_write_request(req);
+    if base_size + md_size <= max_size {
+        let mut partial = base;
         partial.metadata = req.metadata.clone();
         return vec![partial];
     }
 
     let mut out = Vec::new();
-    let mut next_req = new_partial_write_request(req);
-    let mut next_req_size = next_req.encoded_len();
+    let mut next_req = base.clone();
+    let mut next_req_size = base_size;
 
     for m in &req.metadata {
         let md_field_size = embedded_message_field_size(m.encoded_len());
         if next_req_size + md_field_size > max_size && !next_req.metadata.is_empty() {
             out.push(next_req);
-            next_req = new_partial_write_request(req);
-            next_req_size = next_req.encoded_len();
+            next_req = base.clone();
+            next_req_size = base_size;
         }
         next_req_size += md_field_size;
         next_req.metadata.push(m.clone());
@@ -719,7 +719,7 @@ fn serialize_rw1_split_with_raw(
         }
     }
 
-    for part in split_metadata_by_max_marshal_size(req, req_size, max_size) {
+    for part in split_metadata_by_max_marshal_size(req, max_size) {
         let mut buf = Vec::with_capacity(part.encoded_len());
         part.encode(&mut buf)?;
         out.push(Bytes::from(buf));
@@ -2054,6 +2054,84 @@ mod tests {
             assert_eq!(size, req.encoded_len());
             let (_, size) = ser.to_records("t", 0, "x", &req, 700).unwrap();
             assert_eq!(size, req.encoded_len());
+        }
+    }
+
+    #[test]
+    fn v0_v1_metadata_only_record_size_respects_max_size_with_shorter_raw_series() {
+        // Canonical prost encodes repeated sint64 positive_deltas (field 12) as packed:
+        // tag 0x62 + len 0x01 + zigzag(1)=0x02 (3 bytes).
+        // Valid unpacked proto3 wire encoding is tag 0x60 + zigzag(1)=0x02 (2 bytes) — 1 byte shorter.
+        let unpacked_hist = [0x60u8, 0x02]; // field 12 varint (unpacked sint64), zigzag(1) = 2
+        let mut raw_ts = vec![(4 << 3) | 2, unpacked_hist.len() as u8]; // TimeSeries.histograms field 4
+        raw_ts.extend_from_slice(&unpacked_hist);
+
+        let ts = cortexpb::TimeSeries::decode(raw_ts.as_slice()).unwrap();
+        assert_eq!(ts.histograms.len(), 1);
+        assert_eq!(ts.histograms[0].positive_deltas, vec![1]);
+        assert!(
+            raw_ts.len() < ts.encoded_len(),
+            "expected unpacked raw series ({}) to be shorter than canonical ({})",
+            raw_ts.len(),
+            ts.encoded_len()
+        );
+
+        let m1 = cortexpb::MetricMetadata {
+            r#type: 1,
+            metric_family_name: "metric_alpha".to_string(),
+            help: "help alpha payload".to_string(),
+            unit: "bytes".to_string(),
+        };
+        let m2 = cortexpb::MetricMetadata {
+            r#type: 2,
+            metric_family_name: "metric_beta".to_string(),
+            help: "help beta payload".to_string(),
+            unit: "seconds".to_string(),
+        };
+
+        let md_only = cortexpb::WriteRequest {
+            metadata: vec![m1.clone(), m2.clone()],
+            ..Default::default()
+        };
+        let md_only_size = md_only.encoded_len();
+        // Boundary: the two metadata entries together total max_size + 1.
+        let max_size = md_only_size - 1;
+        assert!(
+            embedded_message_field_size(raw_ts.len()) <= max_size,
+            "single series should fit in max_size"
+        );
+
+        let req = cortexpb::WriteRequest {
+            timeseries: vec![ts.clone()],
+            metadata: vec![m1.clone(), m2.clone()],
+            ..Default::default()
+        };
+        let raw_slots = [Some(Bytes::from(raw_ts))];
+
+        for version in [RecordVersion::V0, RecordVersion::V1] {
+            let (records, _) = RecordSerializer::new(version)
+                .to_records_with_raw("ingest", 0, "tenant-a", &req, Some(&raw_slots), max_size)
+                .unwrap();
+            assert_eq!(
+                records.len(),
+                3,
+                "version={version:?}: expected 1 series + 2 split metadata records, got {}",
+                records.len()
+            );
+            let mut decoded_series = Vec::new();
+            let mut decoded_md = Vec::new();
+            for rec in &records {
+                assert!(
+                    rec.value.len() <= max_size,
+                    "version={version:?}: emitted record len {} exceeded max_size {max_size}",
+                    rec.value.len()
+                );
+                let part = cortexpb::WriteRequest::decode(rec.value.as_ref()).unwrap();
+                decoded_series.extend(part.timeseries);
+                decoded_md.extend(part.metadata);
+            }
+            assert_eq!(decoded_series, vec![ts.clone()]);
+            assert_eq!(decoded_md, vec![m1.clone(), m2.clone()]);
         }
     }
 }

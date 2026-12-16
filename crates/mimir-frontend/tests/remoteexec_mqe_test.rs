@@ -979,14 +979,25 @@ async fn frontend_querier_timeout_cancels_stalled_remoteexec_with_zero_retries_a
     use mimir_frontend::querymiddleware::retry::{new_retry_middleware, RecordingRetryObserver};
     use mimir_frontend::v2::frontend::FrontendError;
     use mimir_frontend::v2::remoteexec::{ProtobufFrontend, ResponseStream};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant, SystemTime};
+    use tokio::sync::Notify;
 
-    struct StalledStream;
+    const FAKE_GUARD_TIMEOUT: Duration = Duration::from_secs(3);
+
+    struct StalledStream {
+        entered: Arc<AtomicBool>,
+        entered_notify: Arc<Notify>,
+    }
     #[async_trait::async_trait]
     impl ResponseStream for StalledStream {
         async fn next(&self, _ctx: &RequestContext) -> Result<QueryResultStreamRequest, FrontendError> {
-            std::future::pending().await
+            self.entered.store(true, Ordering::SeqCst);
+            self.entered_notify.notify_waiters();
+            tokio::time::sleep(FAKE_GUARD_TIMEOUT).await;
+            Err(FrontendError::internal(
+                "fake stalled stream guard expired without cancellation",
+            ))
         }
         fn close(&self) {}
     }
@@ -994,6 +1005,8 @@ async fn frontend_querier_timeout_cancels_stalled_remoteexec_with_zero_retries_a
     struct StalledFrontend {
         stall_stream_read: bool,
         calls: Arc<AtomicUsize>,
+        entered: Arc<AtomicBool>,
+        entered_notify: Arc<Notify>,
     }
     #[async_trait::async_trait]
     impl ProtobufFrontend for StalledFrontend {
@@ -1006,15 +1019,25 @@ async fn frontend_querier_timeout_cancels_stalled_remoteexec_with_zero_retries_a
         ) -> Result<Arc<dyn ResponseStream>, FrontendError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.stall_stream_read {
-                Ok(Arc::new(StalledStream))
+                Ok(Arc::new(StalledStream {
+                    entered: Arc::clone(&self.entered),
+                    entered_notify: Arc::clone(&self.entered_notify),
+                }))
             } else {
-                std::future::pending().await
+                self.entered.store(true, Ordering::SeqCst);
+                self.entered_notify.notify_waiters();
+                tokio::time::sleep(FAKE_GUARD_TIMEOUT).await;
+                Err(FrontendError::internal(
+                    "fake stalled dispatch guard expired without cancellation",
+                ))
             }
         }
     }
 
     for stall_stream_read in [false, true] {
         let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_notify = Arc::new(Notify::new());
         let mut engine = engine(Planner { sharding: false, spin_off: None, total_shards: 0 }, Arc::new(MockLimits::default()));
         engine.set_timeout(Some(Duration::from_millis(80)));
         let cfg = Config {
@@ -1026,6 +1049,8 @@ async fn frontend_querier_timeout_cancels_stalled_remoteexec_with_zero_retries_a
             Arc::new(StalledFrontend {
                 stall_stream_read,
                 calls: Arc::clone(&calls),
+                entered: Arc::clone(&entered),
+                entered_notify: Arc::clone(&entered_notify),
             }),
             cfg,
             tokio::runtime::Handle::current(),
@@ -1046,8 +1071,20 @@ async fn frontend_querier_timeout_cancels_stalled_remoteexec_with_zero_retries_a
         let req = instant_request("sum(up)");
 
         let started = Instant::now();
-        let err = tokio::task::spawn_blocking(move || wrapped.do_req(&ctx, &req))
+        let waiter_notified = entered_notify.notified();
+        let join = tokio::task::spawn_blocking(move || wrapped.do_req(&ctx, &req));
+        if !entered.load(Ordering::SeqCst) {
+            tokio::time::timeout(Duration::from_secs(2), waiter_notified)
+                .await
+                .expect("stalled remoteexec did not enter dispatch/read");
+        }
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "stall_stream_read={stall_stream_read}: expected synchronization on entry to dispatch/read"
+        );
+        let err = tokio::time::timeout(Duration::from_secs(5), join)
             .await
+            .expect("stalled remoteexec hung past outer test guard")
             .unwrap()
             .expect_err("stalled remoteexec must fail at querier.timeout deadline");
         assert!(
@@ -1097,5 +1134,31 @@ async fn frontend_querier_timeout_cancels_stalled_remoteexec_with_zero_retries_a
         api_err.error_type,
         APIErrorType::Timeout,
         "invalid regex containing 'context deadline exceeded' must NEVER be classified as Timeout: {api_err:?}"
+    );
+
+    // Verify engine timeout starts AFTER planning (Go Evaluator.Evaluate): even with a 1ns
+    // timeout, a planner 400 error (e.g. range-vector instant query) stays BadData, NEVER Timeout!
+    let mut tiny_engine = self::engine(
+        Planner { sharding: false, spin_off: None, total_shards: 0 },
+        Arc::new(MockLimits::default()),
+    );
+    tiny_engine.set_timeout(Some(Duration::from_nanos(1)));
+    let tiny_handler = Arc::new(EngineQueryRequestRoundTripperHandler::new(
+        tiny_engine,
+        Codec::default(),
+        false,
+        tokio::runtime::Handle::current(),
+    ));
+    let ctx = middleware_context(4, Some("q-plan-400"));
+    let bad_plan_req = range_request("up[5m]", Duration::from_secs(600), 60_000);
+    let err = tokio::task::spawn_blocking(move || tiny_handler.do_req(&ctx, &bad_plan_req))
+        .await
+        .unwrap()
+        .expect_err("range vector instant query must fail in planning");
+    let api_err = err.api_error.expect("APIError expected");
+    assert_eq!(
+        api_err.error_type,
+        APIErrorType::BadData,
+        "planner 400 error must NEVER be turned into 503 Timeout even under 1ns timeout: {api_err:?}"
     );
 }

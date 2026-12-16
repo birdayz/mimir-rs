@@ -950,8 +950,12 @@ pub(crate) fn init(
     let http_prefix = alertmanager_http_prefix(cfg)?;
     am_cfg.validate().map_err(|e| anyhow!("{e}"))?;
     let store = alert_store(cfg, registry, Arc::new(overrides.clone()))?;
-    let fallback = MultitenantAlertmanager::compute_fallback_config(&am_cfg.fallback_config_file)
-        .map_err(|e| anyhow!("{e}"))?;
+    mimir_alertmanager::config::set_utf8_strict_mode(am_cfg.utf8_strict_mode);
+    let fallback = mimir_alertmanager::config::with_utf8_strict_mode(
+        am_cfg.utf8_strict_mode,
+        || MultitenantAlertmanager::compute_fallback_config(&am_cfg.fallback_config_file),
+    )
+    .map_err(|e| anyhow!("{e}"))?;
     let am = Arc::new(
         MultitenantAlertmanager::new(am_cfg, store, Some(fallback))
             .map_err(|e| anyhow!("{e}"))?,
@@ -2507,5 +2511,109 @@ receivers:
                 "expected grpc-status={expected_grpc_status} for {method} {url}"
             );
         }
+    }
+
+    #[test]
+    fn init_validates_fallback_config_with_configured_utf8_strict_mode() {
+        struct NopLogger;
+        impl Logger for NopLogger {
+            fn log(&self, _level: mimir_common::logging::LogLevel, _kvs: &[(&str, &str)]) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let fallback_path = dir.path().join("fallback.yaml");
+        let store_path = dir.path().join("store");
+        std::fs::create_dir_all(&store_path).unwrap();
+        std::fs::write(
+            &fallback_path,
+            "route:
+  receiver: default-receiver
+  routes:
+    - receiver: default-receiver
+      matchers:
+        - service.name=prod
+receivers:
+  - name: default-receiver
+",
+        )
+        .unwrap();
+
+        let make_cfg = |utf8_strict: bool, data_subdir: &str| {
+            let mut cfg = MimirConfig::default();
+            let yaml = format!(
+                "target: alertmanager
+alertmanager:
+  data_dir: {data_dir:?}
+  fallback_config_file: {fallback:?}
+  utf8_strict_mode: {utf8_strict}
+  sharding_ring:
+    instance_addr: 127.0.0.1
+    kvstore:
+      store: inmemory
+alertmanager_storage:
+  backend: local
+  local:
+    path: {store:?}
+",
+                data_dir = dir.path().join(data_subdir).to_string_lossy(),
+                fallback = fallback_path.to_string_lossy(),
+                store = store_path.to_string_lossy(),
+            );
+            cfg.load_config_from_bytes(yaml.as_bytes(), false).unwrap();
+            cfg
+        };
+
+        // Classic mode MUST reject dotted matcher service.name=prod in the fallback config.
+        let classic_cfg = make_cfg(false, "data-classic");
+        let classic_err = match init(
+            &classic_cfg,
+            mimir_config::Overrides::new(mimir_config::LimitsConfig::default()),
+            Arc::new(NopLogger),
+            &Registry::new(),
+            None,
+            None,
+            9095,
+        ) {
+            Ok(_) => panic!("classic mode must reject service.name=prod in fallback config"),
+            Err(err) => err,
+        };
+        assert!(
+            classic_err.to_string().contains("fallback config"),
+            "expected fallback config validation error in classic mode, got: {classic_err}"
+        );
+
+        // UTF-8 strict mode MUST accept service.name=prod in the fallback config cleanly.
+        let strict_cfg = make_cfg(true, "data-strict");
+        let strict_mod = init(
+            &strict_cfg,
+            mimir_config::Overrides::new(mimir_config::LimitsConfig::default()),
+            Arc::new(NopLogger),
+            &Registry::new(),
+            None,
+            None,
+            9095,
+        )
+        .expect("utf8 strict mode must accept service.name=prod in fallback config");
+        assert!(strict_mod.alertmanager.cfg.utf8_strict_mode);
+
+        // Re-check classic mode AFTER strict mode has initialized to ensure startup
+        // explicitly configures classic mode before validating the fallback file.
+        let classic_again_cfg = make_cfg(false, "data-classic-again");
+        let classic_again_err = match init(
+            &classic_again_cfg,
+            mimir_config::Overrides::new(mimir_config::LimitsConfig::default()),
+            Arc::new(NopLogger),
+            &Registry::new(),
+            None,
+            None,
+            9095,
+        ) {
+            Ok(_) => panic!("classic mode must still reject service.name=prod after strict init"),
+            Err(err) => err,
+        };
+        assert!(
+            classic_again_err.to_string().contains("fallback config"),
+            "expected fallback config validation error on second classic init, got: {classic_again_err}"
+        );
     }
 }

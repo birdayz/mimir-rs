@@ -2030,6 +2030,14 @@ impl SingleClusterPartitionReader {
     }
 
     pub fn enforce_read_max_delay(&self, max_delay: Duration) -> Result<(), ReaderError> {
+        self.enforce_read_max_delay_at(max_delay, SystemTime::now())
+    }
+
+    fn enforce_read_max_delay_at(
+        &self,
+        max_delay: Duration,
+        now: SystemTime,
+    ) -> Result<(), ReaderError> {
         if max_delay.is_zero() {
             return Ok(());
         }
@@ -2037,11 +2045,13 @@ impl SingleClusterPartitionReader {
         if ts_ms == UNSET_TS_MS {
             return Ok(());
         }
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-        if (now_ms as i128 - ts_ms as i128) > max_delay.as_millis() as i128 {
+        let now_ns: i128 = match now.duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_nanos() as i128,
+            Err(e) => -(e.duration().as_nanos() as i128),
+        };
+        let ts_ns: i128 = (ts_ms as i128) * 1_000_000;
+        let lag_ns = now_ns - ts_ns;
+        if lag_ns > 0 && (lag_ns as u128) > max_delay.as_nanos() {
             return Err(ReaderError::MaxDelayExceeded);
         }
         Ok(())
@@ -4396,5 +4406,59 @@ mod tests {
         }
         drop(reader2_keepalive);
         srv.abort();
+    }
+
+    #[test]
+    fn enforce_read_max_delay_submillisecond_precision() {
+        struct NoOpConsumer;
+        impl RecordBatchConsumer for NoOpConsumer {
+            fn consume(
+                &self,
+                _records: Vec<FetchedRecord>,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let cfg = KafkaConfig {
+            address: StringSliceCSV(vec!["127.0.0.1:9092".to_string()]),
+            topic: "ingest".to_string(),
+            ..Default::default()
+        };
+        let reader = SingleClusterPartitionReader::new(
+            cfg,
+            0,
+            "ingester-0",
+            None,
+            Arc::new(NoOpConsumer),
+            None,
+        )
+        .unwrap();
+
+        let ts_ms: i64 = 1_700_000_000_000;
+        let ts = UNIX_EPOCH + Duration::from_millis(ts_ms as u64);
+        let limit = Duration::from_micros(10);
+
+        // Unset timestamp (at partition end) always succeeds.
+        assert!(reader.enforce_read_max_delay_at(limit, ts + Duration::from_micros(900)).is_ok());
+
+        reader.set_highest_consumed_timestamp_before_partition_end_ms_for_test(ts_ms);
+
+        // Within the same single millisecond as ts_ms:
+        // 5us <= 10us passes; 10us == 10us passes; 11us and 900us > 10us fail.
+        assert!(reader.enforce_read_max_delay_at(limit, ts + Duration::from_micros(5)).is_ok());
+        assert!(reader.enforce_read_max_delay_at(limit, ts + Duration::from_micros(10)).is_ok());
+        assert!(matches!(
+            reader.enforce_read_max_delay_at(limit, ts + Duration::from_micros(11)),
+            Err(ReaderError::MaxDelayExceeded)
+        ));
+        assert!(matches!(
+            reader.enforce_read_max_delay_at(limit, ts + Duration::from_micros(900)),
+            Err(ReaderError::MaxDelayExceeded)
+        ));
+
+        // Zero max_delay disables enforcement; future record timestamps pass.
+        assert!(reader.enforce_read_max_delay_at(Duration::ZERO, ts + Duration::from_secs(60)).is_ok());
+        assert!(reader.enforce_read_max_delay_at(limit, ts - Duration::from_micros(5)).is_ok());
     }
 }

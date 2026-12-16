@@ -483,7 +483,7 @@ impl Default for RequestContextInner {
             values: Mutex::new(HashMap::new()),
             canceled: AtomicBool::new(false),
             cause: Mutex::new(None),
-            deadline: None,
+            deadline: Mutex::new(None),
             notify: Notify::new(),
             children: Mutex::new(Vec::new()),
         }
@@ -494,7 +494,7 @@ struct RequestContextInner {
     values: Mutex<HashMap<String, ContextValue>>,
     canceled: AtomicBool,
     cause: Mutex<Option<CancelCause>>,
-    deadline: Option<Instant>,
+    deadline: Mutex<Option<Instant>>,
     notify: Notify,
     children: Mutex<Vec<Weak<RequestContextInner>>>,
 }
@@ -518,7 +518,7 @@ impl RequestContext {
             values: Mutex::new(HashMap::new()),
             canceled: AtomicBool::new(false),
             cause: Mutex::new(None),
-            deadline: None,
+            deadline: Mutex::new(None),
             notify: Notify::new(),
             children: Mutex::new(Vec::new()),
         }))
@@ -546,11 +546,21 @@ impl RequestContext {
     }
 
     pub fn child(&self) -> Self {
-        self.child_with_deadline(self.0.deadline)
+        let deadline = *self.0.deadline.lock();
+        self.child_with_deadline(deadline)
     }
 
     pub fn with_deadline(&self, deadline: Instant) -> Self {
         self.child_with_deadline(Some(deadline))
+    }
+
+    pub fn set_deadline(&self, deadline: Instant) {
+        let mut slot = self.0.deadline.lock();
+        if slot.is_none_or(|existing| deadline < existing) {
+            *slot = Some(deadline);
+            drop(slot);
+            self.0.notify.notify_waiters();
+        }
     }
 
     fn child_with_deadline(&self, deadline: Option<Instant>) -> Self {
@@ -558,7 +568,7 @@ impl RequestContext {
             values: Mutex::new(self.0.values.lock().clone()),
             canceled: AtomicBool::new(false),
             cause: Mutex::new(None),
-            deadline,
+            deadline: Mutex::new(deadline),
             notify: Notify::new(),
             children: Mutex::new(Vec::new()),
         }));
@@ -592,21 +602,14 @@ impl RequestContext {
 
     pub fn is_cancelled(&self) -> bool {
         self.0.canceled.load(Ordering::Acquire)
-            || self
-                .0
-                .deadline
-                .is_some_and(|deadline| Instant::now() >= deadline)
+            || (*self.0.deadline.lock()).is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     pub fn cause(&self) -> CancelCause {
         if let Some(cause) = self.0.cause.lock().clone() {
             return cause;
         }
-        if self
-            .0
-            .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
+        if (*self.0.deadline.lock()).is_some_and(|deadline| Instant::now() >= deadline) {
             return FrontendError::DeadlineExceeded;
         }
         FrontendError::Canceled("context canceled".to_string())
@@ -621,7 +624,8 @@ impl RequestContext {
             if self.is_cancelled() {
                 return;
             }
-            match self.0.deadline {
+            let deadline = *self.0.deadline.lock();
+            match deadline {
                 Some(deadline) => {
                     tokio::select! {
                         _ = notified => {}
@@ -1416,14 +1420,26 @@ impl Frontend {
                 ctx: cancellation_ctx.clone(),
             };
             let limiter = parallelism_limiter(&cancellation_ctx);
-            let permit = match limiter.begin_request().await {
-                Ok(permit) => permit,
-                Err(err) => {
+            let permit = tokio::select! {
+                biased;
+                () = cancellation_ctx.cancelled() => {
+                    let cause = cancellation_ctx.cause();
                     response_stream_for_worker
-                        .write_enqueue_error(FrontendError::message(err.to_string()))
+                        .write_enqueue_error(FrontendError::message(format!(
+                            "could not acquire work: {cause}"
+                        )))
                         .await;
                     return;
                 }
+                res = limiter.begin_request() => match res {
+                    Ok(permit) => permit,
+                    Err(err) => {
+                        response_stream_for_worker
+                            .write_enqueue_error(FrontendError::message(err.to_string()))
+                            .await;
+                        return;
+                    }
+                },
             };
             let _permit = permit;
             let cancel_ch = match reservation {

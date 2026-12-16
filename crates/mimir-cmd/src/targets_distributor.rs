@@ -4746,10 +4746,12 @@ distributor:
             }
             snap::raw::Encoder::new().compress_vec(&wr).unwrap()
         };
+        let long_env = "prefix_value_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_end";
+        assert!(long_env.len() > mimir_config::LABEL_VALUE_HASH_LEN + 10);
         let snappy_body = encode_rw1(&[encode_series(&[
             ("__name__", "wt_neg_zero"),
             ("drop_me", "gone"),
-            ("env", "this_value_is_way_too_long_for_the_limit"),
+            ("env", long_env),
         ])]);
         let neg_zero_pattern: [u8; 9] = [0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80];
 
@@ -4867,10 +4869,13 @@ distributor:
         );
         assert_eq!(decoded.timeseries.len(), 1);
 
-        // 5. Label validation Truncate rewrites label value -> MUST invalidate raw bytes AND send truncated value on wire!
+        // 5a. Label validation Truncate (prefix+hash) -> MUST invalidate raw bytes AND send exact prefix+hash value on wire!
+        let max_len = mimir_config::LABEL_VALUE_HASH_LEN + 9;
+        let expected_hash = mimir_distributor::validate::hash_label_value(long_env.as_bytes());
+        let expected_trunc = format!("{}{}", &long_env[..9], expected_hash);
         let mut l_trunc = mimir_config::LimitsConfig::default();
         l_trunc.max_global_exemplars_per_user = 1000;
-        l_trunc.max_label_value_length = 20;
+        l_trunc.max_label_value_length = max_len as i64;
         l_trunc.label_value_length_over_limit_strategy =
             mimir_config::LabelValueLengthOverLimitStrategy::Truncate;
         let (has_nz, decoded) = run_case(l_trunc, Some(true)).await;
@@ -4885,9 +4890,32 @@ distributor:
             .expect("env label present")
             .value_str()
             .unwrap();
+        assert_eq!(
+            env_val, expected_trunc,
+            "expected exact prefix+hash Truncate value on wire"
+        );
+
+        // 5b. Label validation Drop (hash-only) -> MUST invalidate raw bytes AND send exact hash-only value on wire!
+        let mut l_val_drop = mimir_config::LimitsConfig::default();
+        l_val_drop.max_global_exemplars_per_user = 1000;
+        l_val_drop.max_label_value_length = max_len as i64;
+        l_val_drop.label_value_length_over_limit_strategy =
+            mimir_config::LabelValueLengthOverLimitStrategy::Drop;
+        let (has_nz, decoded) = run_case(l_val_drop, Some(true)).await;
         assert!(
-            env_val.starts_with("(hash:") && env_val != "this_value_is_way_too_long_for_the_limit",
-            "expected truncate_and_hash rewritten env label on wire, got {env_val:?}"
+            !has_nz,
+            "label validation drop must invalidate prealloc cache and omit raw -0.0 field 1"
+        );
+        let env_val = decoded.timeseries[0]
+            .labels
+            .iter()
+            .find(|l| l.name.as_ref() == b"env")
+            .expect("env label present")
+            .value_str()
+            .unwrap();
+        assert_eq!(
+            env_val, expected_hash,
+            "expected exact hash-only Drop value on wire"
         );
 
         // 6. drop_labels drops a label -> MUST invalidate raw bytes AND omit the dropped label on wire!

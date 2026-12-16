@@ -1602,18 +1602,20 @@ async fn prealloc_raw_rw1_survives_ha_dedupe_partial_active_series_rejection_and
         Arc::new(SinglePool(Arc::new(WireCapturingIngester(Arc::clone(&ha_wires)))));
     ha_prep.distributor.now = Arc::new(|| UNIX_EPOCH + Duration::from_millis(FIXED_NOW_MS as u64));
 
+    // 1a. Per-sample HA dedupe: place rejected replica FIRST to force sort_by_accepted_with_raw
+    // to swap raw_timeseries slots in lockstep with req.timeseries!
     let ha_body = encode_rw1_snappy(&[
-        encode_neg_zero_series(&[("__name__", "non_ha_untouched")]),
-        encode_neg_zero_series(&[
-            ("__name__", "ha_primary"),
-            ("__replica__", "r1"),
-            ("cluster", "c1"),
-        ]),
         encode_neg_zero_series(&[
             ("__name__", "ha_secondary_deduped"),
             ("__replica__", "r2"),
             ("cluster", "c1"),
         ]),
+        encode_neg_zero_series(&[
+            ("__name__", "ha_primary"),
+            ("__replica__", "r1"),
+            ("cluster", "c1"),
+        ]),
+        encode_neg_zero_series(&[("__name__", "non_ha_untouched")]),
     ]);
     let ha_handler = HttpPushHandler {
         distributor: Arc::new(ha_prep.distributor.clone()),
@@ -1639,13 +1641,22 @@ async fn prealloc_raw_rw1_survives_ha_dedupe_partial_active_series_rejection_and
     let wire = ha_wires.lock().unwrap().pop().expect("ingester wire");
     let decoded = cortexpb::WriteRequest::decode(wire.as_slice()).unwrap();
     assert_eq!(decoded.timeseries.len(), 2, "deduped series must be dropped");
-    let neg_zero_count = wire
-        .windows(neg_zero_pattern.len())
-        .filter(|w| *w == neg_zero_pattern)
-        .count();
+    assert!(
+        !decoded
+            .timeseries
+            .iter()
+            .any(|ts| ts.labels.iter().any(|l| l.value.as_ref() == b"ha_secondary_deduped")),
+        "rejected HA replica must be dropped"
+    );
+    let non_ha = decoded
+        .timeseries
+        .iter()
+        .find(|ts| ts.labels.iter().any(|l| l.value.as_ref() == b"non_ha_untouched"))
+        .expect("non_ha_untouched present");
     assert_eq!(
-        neg_zero_count, 1,
-        "untouched non-HA series must keep raw -0.0 bytes while modified HA primary re-marshals"
+        non_ha.samples[0].value.to_bits(),
+        (-0.0_f64).to_bits(),
+        "untouched non-HA series swapped from tail must preserve raw -0.0 sample bits"
     );
     let ha_primary = decoded
         .timeseries
@@ -1658,6 +1669,129 @@ async fn prealloc_raw_rw1_survives_ha_dedupe_partial_active_series_rejection_and
             .iter()
             .any(|l| l.name.as_ref() == b"__replica__"),
         "ha_primary must have __replica__ stripped"
+    );
+    assert_eq!(
+        ha_primary.samples[0].value.to_bits(),
+        0.0_f64.to_bits(),
+        "modified HA primary must re-marshal and drop raw -0.0 sample bits"
+    );
+
+    // 1b. Per-request HA dedupe (ha_tracker_per_sample_dedupe = false):
+    // primary strips __replica__ and clears raw slot; non-HA keeps raw -0.0; secondary is deduped.
+    let mut ha_req_limits = prepare_default_limits();
+    ha_req_limits.max_global_exemplars_per_user = 1000;
+    ha_req_limits.accept_ha_samples = true;
+    ha_req_limits.ha_tracker_per_sample_dedupe = false;
+    ha_req_limits.ha_cluster_label = "cluster".to_string();
+    ha_req_limits.ha_replica_label = "__replica__".to_string();
+    let ha_req_wires = Arc::new(Mutex::new(Vec::new()));
+    let mut ha_req_prep = prepare(PrepConfig {
+        num_distributors: 1,
+        num_ingesters: 1,
+        happy_ingesters: 1,
+        replication_factor: 1,
+        limits: ha_req_limits,
+        ha_tracker: Some(Arc::new(FixedHaTracker)),
+        ..PrepConfig::default()
+    })
+    .remove(0);
+    ha_req_prep.distributor.ingester_pool =
+        Arc::new(SinglePool(Arc::new(WireCapturingIngester(Arc::clone(&ha_req_wires)))));
+    ha_req_prep.distributor.now = Arc::new(|| UNIX_EPOCH + Duration::from_millis(FIXED_NOW_MS as u64));
+
+    let make_ha_req_router = || {
+        router(HttpPushHandler {
+            distributor: Arc::new(ha_req_prep.distributor.clone()),
+            metrics: Arc::new(ha_req_prep.distributor.push_metrics.clone()),
+            retry: mimir_distributor::push::RetryConfig::default(),
+            max_request_size: 1024 * 1024,
+            allow_skip_label_name_validation: false,
+            allow_skip_label_count_validation: false,
+        })
+    };
+
+    // Primary HA request -> __replica__ stripped, raw slot invalidated (+0.0 bits).
+    let primary_req_body = encode_rw1_snappy(&[encode_neg_zero_series(&[
+        ("__name__", "ha_req_primary"),
+        ("__replica__", "r1"),
+        ("cluster", "c1"),
+    ])]);
+    let resp = make_ha_req_router()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/push")
+                .header("x-scope-orgid", "tenant-ha-req")
+                .header("content-type", "application/x-protobuf")
+                .body(Body::from(primary_req_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let wire = ha_req_wires.lock().unwrap().pop().expect("primary wire");
+    let decoded = cortexpb::WriteRequest::decode(wire.as_slice()).unwrap();
+    assert_eq!(decoded.timeseries.len(), 1);
+    let ts = &decoded.timeseries[0];
+    assert!(ts.labels.iter().any(|l| l.value.as_ref() == b"ha_req_primary"));
+    assert!(!ts.labels.iter().any(|l| l.name.as_ref() == b"__replica__"));
+    assert_eq!(
+        ts.samples[0].value.to_bits(),
+        0.0_f64.to_bits(),
+        "per-request HA primary must invalidate raw slot and re-marshal without -0.0"
+    );
+
+    // Non-HA request -> untouched, raw -0.0 preserved.
+    let non_ha_req_body = encode_rw1_snappy(&[encode_neg_zero_series(&[(
+        "__name__",
+        "non_ha_req_untouched",
+    )])]);
+    let resp = make_ha_req_router()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/push")
+                .header("x-scope-orgid", "tenant-ha-req")
+                .header("content-type", "application/x-protobuf")
+                .body(Body::from(non_ha_req_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let wire = ha_req_wires.lock().unwrap().pop().expect("non-ha wire");
+    let decoded = cortexpb::WriteRequest::decode(wire.as_slice()).unwrap();
+    assert_eq!(decoded.timeseries.len(), 1);
+    let ts = &decoded.timeseries[0];
+    assert!(ts.labels.iter().any(|l| l.value.as_ref() == b"non_ha_req_untouched"));
+    assert_eq!(
+        ts.samples[0].value.to_bits(),
+        (-0.0_f64).to_bits(),
+        "per-request non-HA series must preserve raw -0.0 sample bits"
+    );
+
+    // Secondary HA request -> deduped (202 Accepted), nothing sent to ingester.
+    let secondary_req_body = encode_rw1_snappy(&[encode_neg_zero_series(&[
+        ("__name__", "ha_req_secondary"),
+        ("__replica__", "r2"),
+        ("cluster", "c1"),
+    ])]);
+    let resp = make_ha_req_router()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/push")
+                .header("x-scope-orgid", "tenant-ha-req")
+                .header("content-type", "application/x-protobuf")
+                .body(Body::from(secondary_req_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    assert!(
+        ha_req_wires.lock().unwrap().is_empty(),
+        "deduped per-request HA batch must not be forwarded to ingester"
     );
 
     // 2. Partial active-series rejection survival: reject series B, keep series A untouched -> preserves -0.0!

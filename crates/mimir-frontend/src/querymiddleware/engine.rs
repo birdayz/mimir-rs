@@ -170,25 +170,7 @@ impl EngineQueryRequestRoundTripperHandler {
             }
         }
 
-        // Go pkg/streamingpromql/evaluator.go:73-78: propagate engine timeout into the
-        // evaluation context so stalled remoteexec dispatches and stream reads cancel immediately.
-        let (eval_request, _timeout_guard) = match self.engine.timeout().filter(|d| !d.is_zero()) {
-            Some(timeout) => {
-                let deadline = std::time::Instant::now() + timeout;
-                let child = request.with_deadline(deadline);
-                let watched = child.clone();
-                let handle = self.runtime.spawn(async move {
-                    tokio::select! {
-                        () = tokio::time::sleep(timeout) => {
-                            watched.cancel(FrontendError::DeadlineExceeded);
-                        }
-                        () = watched.cancelled() => {}
-                    }
-                });
-                (child, AbortOnDrop(Some(handle)))
-            }
-            None => (request.clone(), AbortOnDrop(None)),
-        };
+        let eval_request = request.child();
         let request = &eval_request;
         let explain = req.get_explain();
         let stats_param = match req {
@@ -233,15 +215,25 @@ impl EngineQueryRequestRoundTripperHandler {
             }
         };
         let mut q = created.map_err(|err| {
-            let kind = if request.is_cancelled()
-                && matches!(request.cause(), FrontendError::DeadlineExceeded)
-            {
-                QueryErrorKind::Timeout
-            } else {
-                QueryErrorKind::Other
-            };
-            convert_to_api_error(&qctx, &err, kind, APIErrorType::Internal)
+            convert_to_api_error(&qctx, &err, QueryErrorKind::Other, APIErrorType::Internal)
         })?;
+        // Go pkg/streamingpromql/evaluator.go:73-78: start engine timeout only after planning
+        // so planner 400 errors are never turned into 503 timeouts.
+        let _timeout_guard = match self.engine.timeout().filter(|d| !d.is_zero()) {
+            Some(timeout) => {
+                let deadline = std::time::Instant::now() + timeout;
+                eval_request.set_deadline(deadline);
+                let watched = eval_request.clone();
+                let handle = self.runtime.spawn(async move {
+                    watched.cancelled().await;
+                    if watched.is_cancelled() {
+                        watched.cancel(watched.cause());
+                    }
+                });
+                AbortOnDrop(Some(handle))
+            }
+            None => AbortOnDrop(None),
+        };
         let _cancel_watch = q.cancellation_token().map(|flag| {
             let watched = request.clone();
             if watched.is_cancelled() {

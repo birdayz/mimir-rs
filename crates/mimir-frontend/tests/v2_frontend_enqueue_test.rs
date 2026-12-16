@@ -598,3 +598,52 @@ async fn test_scheduler_worker_sends_init_before_waiting_for_response() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_protobuf_cancel_while_waiting_for_parallelism_permit_drains_inflight() {
+    let tf = setup(false, ok_reply(), None).await;
+    let limiter = Arc::new(mimir_frontend::querymiddleware::limits::ParallelismLimiter::new(1));
+    let held_permit = limiter
+        .begin_request()
+        .await
+        .expect("acquire sole parallelism permit");
+
+    let caller = context_with_parallelism_limiter(&request_ctx(), Arc::clone(&limiter));
+    let stream = tf
+        .frontend
+        .do_protobuf_request(
+            &caller,
+            EvaluateQueryRequest::default(),
+            SystemTime::now(),
+            SystemTime::now(),
+        )
+        .await
+        .expect("do protobuf");
+
+    assert_eq!(tf.frontend.inflight_request_count().get(), 1.0);
+    // Let the spawned worker enter the permit wait before canceling.
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        tf.frontend.inflight_request_count().get(),
+        1.0,
+        "queued worker must remain inflight while waiting on held permit"
+    );
+
+    caller.cancel(FrontendError::message("caller canceled while waiting for permit"));
+
+    // In-flight count MUST drain to 0 WHILE held_permit is STILL held.
+    wait_for(|| tf.frontend.inflight_request_count().get() == 0.0).await;
+    assert_eq!(tf.frontend.inflight_request_count().get(), 0.0);
+
+    let err = stream
+        .next_message(&request_ctx())
+        .expect_err("canceled permit waiter must surface error");
+    assert!(
+        err.to_string().contains("caller canceled while waiting for permit"),
+        "expected cancellation cause on stream, got: {err:?}"
+    );
+
+    // Release permit only AFTER verifying in-flight count drained to 0.
+    drop(held_permit);
+}
