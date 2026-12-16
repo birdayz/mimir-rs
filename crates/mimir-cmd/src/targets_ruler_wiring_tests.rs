@@ -52,12 +52,58 @@ ruler:
   backend: filesystem
   filesystem:
     dir: {}
+blocks_storage:
+  backend: filesystem
+  filesystem:
+    dir: {}
+  bucket_store:
+    sync_dir: {}
+  tsdb:
+    dir: {}
+store_gateway:
+  sharding_ring:
+    kvstore:
+      store: inmemory
+ingester:
+  ring:
+    kvstore:
+      store: inmemory
 ",
-        dir.join("storage").display()
+        dir.join("storage").display(),
+        dir.join("blocks").display(),
+        dir.join("sync").display(),
+        dir.join("tsdb").display()
     )
 }
 
 async fn build_ruler(cfg: &MimirConfig) -> anyhow::Result<crate::targets_runtime::WaveTargets> {
+    build_ruler_with_ring(cfg, None).await
+}
+
+fn in_memory_ingester_ring(cfg: &MimirConfig) -> Arc<mimir_ring::ring::Ring> {
+    let kv = mimir_ring::kv::build_kv_client_with_multi_config_provider(
+        &cfg.ingester.ring.kvstore,
+        mimir_ring::ring::model::ring_desc_codec(),
+        None,
+        None::<&mimir_ring::kv::Registerer>,
+        None,
+    )
+    .unwrap();
+    mimir_ring::ring::Ring::with_store_and_strategy(
+        mimir_ring::ring::RingSettings::try_from_config(&cfg.ingester.ring).unwrap(),
+        "ingester",
+        "ring",
+        kv,
+        Arc::new(mimir_ring::ring::replication_strategy::DefaultReplicationStrategy),
+        None,
+    )
+    .unwrap()
+}
+
+async fn build_ruler_with_ring(
+    cfg: &MimirConfig,
+    ingester_ring: Option<Arc<mimir_ring::ring::Ring>>,
+) -> anyhow::Result<crate::targets_runtime::WaveTargets> {
     let registry = Registry::new();
     let logger: Arc<dyn Logger> = Arc::new(NopLogger);
     build(WaveConfig {
@@ -65,7 +111,7 @@ async fn build_ruler(cfg: &MimirConfig) -> anyhow::Result<crate::targets_runtime
         overrides: Overrides::new(LimitsConfig::default()),
         runtime_config: None,
         memberlist: None,
-        ingester_ring: None,
+        ingester_ring,
         ingester_partition_ring: None,
         ingester_partition_ring_watchers: None,
         registry: &registry,
@@ -135,6 +181,15 @@ async fn local_query_ruler_requires_distributor_and_store_queryable() {
         err.to_string().contains("distributor requires the ingester ring"),
         "{err:#}"
     );
+
+    let targets = build_ruler_with_ring(&cfg, Some(in_memory_ingester_ring(&cfg)))
+        .await
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(targets.distributor.is_some());
+    assert!(targets.querier.is_none());
+    let names = service_names(&targets);
+    assert!(names.contains(&"store-queryable".to_string()), "{names:?}");
+    assert!(names.contains(&"distributor".to_string()), "{names:?}");
 }
 
 async fn remote_ruler_router(dir: &std::path::Path) -> axum::Router {
@@ -207,6 +262,36 @@ async fn ruler_routes_reject_missing_org_with_401_and_unmatched_routes_keep_thei
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     let resp = send(&app, "POST", "/prometheus/api/v1/rules", None, None, String::new()).await;
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+// Unmatched config routes answer 404/405 without ever polling the request body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unmatched_config_requests_do_not_read_an_unbounded_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = remote_ruler_router(dir.path()).await;
+
+    for (method, uri, status) in [
+        ("PUT", "/prometheus/config/v1/rules/ns", StatusCode::METHOD_NOT_ALLOWED),
+        ("POST", "/prometheus/config/v1/rules", StatusCode::METHOD_NOT_ALLOWED),
+        ("GET", "/prometheus/config/v1/rules/a/b/c", StatusCode::NOT_FOUND),
+    ] {
+        let endless = futures::stream::repeat_with(|| {
+            Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(&[b'x'; 1024]))
+        });
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::from_stream(endless))
+            .unwrap();
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            app.clone().oneshot(req),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{method} {uri} waited for its body"))
+        .unwrap();
+        assert_eq!(resp.status(), status, "{method} {uri}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

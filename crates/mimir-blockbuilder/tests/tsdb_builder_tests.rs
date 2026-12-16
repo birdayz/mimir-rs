@@ -921,3 +921,53 @@ fn test_sparse_header_file_contents() {
         .any(|offset| offset.value == "foo"));
     assert!(name_values.last_val_offset > 0);
 }
+
+// Parallel ingestion writers create distinct series of one tenant concurrently; the last series
+// slot must go to exactly one of them.
+#[test]
+fn test_tsdb_builder_parallel_writers_cannot_both_claim_the_last_series_slot() {
+    const WRITERS: usize = 8;
+    let dir = TempDir::new().unwrap();
+    let limits = LimitsConfig {
+        max_global_series_per_user: 1,
+        ..Default::default()
+    };
+    let mut cfg = builder_config(dir.path());
+    cfg.apply_max_global_series_per_user_below = 50;
+    let overrides = Arc::new(Overrides::new(limits));
+    let builder = Arc::new(new_tsdb_builder(
+        0,
+        Arc::new(cfg),
+        overrides,
+        TsdbBuilderMetrics::default(),
+    ));
+    let ts = 2 * 3_600_000 + 1_800_000;
+    for round in 0..100 {
+        let tenant = format!("user{round}");
+        let barrier = Arc::new(std::sync::Barrier::new(WRITERS));
+        let threads: Vec<_> = (0..WRITERS)
+            .map(|writer| {
+                let builder = Arc::clone(&builder);
+                let barrier = Arc::clone(&barrier);
+                let tenant = tenant.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let _ = builder.push_to_storage_and_release_request(
+                        &tenant,
+                        &float_req(&format!("foo{writer}"), ts, 1.0, 0),
+                    );
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let db = builder
+            .get_or_create_tsdb(TsdbTenant {
+                partition_id: 0,
+                tenant_id: tenant.clone(),
+            })
+            .unwrap();
+        assert_eq!(db.db.head().num_series(), 1, "round {round}");
+    }
+}

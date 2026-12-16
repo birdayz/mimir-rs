@@ -173,6 +173,11 @@ pub trait SeriesLifecycleCallback: Send + Sync {
     fn post_creation(&self, ref_id: u64, labels: &Labels);
     fn post_deletion(&self, deleted: &[(u64, Labels)]);
 
+    /// Called when a series creation that passed `pre_creation` ends without inserting a new
+    /// series (the series already existed, or symbol interning failed). Lets callbacks that
+    /// reserve quota in `pre_creation` release it.
+    fn creation_aborted(&self) {}
+
     #[doc(hidden)]
     fn chunk_end_time_variance_override(&self) -> Option<f64> {
         None
@@ -206,6 +211,12 @@ impl SeriesLifecycleCallback for ChunkEndTimeVarianceCallback {
     fn post_deletion(&self, deleted: &[(u64, Labels)]) {
         if let Some(ref inner) = self.inner {
             inner.post_deletion(deleted);
+        }
+    }
+
+    fn creation_aborted(&self) {
+        if let Some(ref inner) = self.inner {
+            inner.creation_aborted();
         }
     }
 
@@ -8628,7 +8639,13 @@ impl Head {
                         h == hash && entry.labels.eq_sorted_pairs(pairs)
                     })
                 {
-                    return Ok((Arc::clone(existing), false));
+                    let existing = Arc::clone(existing);
+                    drop(stripe);
+                    drop(creation_guard);
+                    if let Some(ref cb) = cb_opt {
+                        cb.creation_aborted();
+                    }
+                    return Ok((existing, false));
                 }
                 self.series.pending_tombstones.is_pending(hash)
             };
@@ -8638,7 +8655,16 @@ impl Head {
                 continue;
             }
 
-            let symbol_labels = self.intern_sorted_pairs_read_first(pairs)?;
+            let symbol_labels = match self.intern_sorted_pairs_read_first(pairs) {
+                Ok(symbols) => symbols,
+                Err(err) => {
+                    drop(creation_guard);
+                    if let Some(ref cb) = cb_opt {
+                        cb.creation_aborted();
+                    }
+                    return Err(err);
+                }
+            };
             let ref_id = self.last_series_id.fetch_add(1, Ordering::AcqRel) + 1;
             let entry = Arc::new(SeriesEntry::new(ref_id, hash, labels.clone(), init_pending));
             match self.series.insert_unless_pending(Arc::clone(&entry)) {
@@ -8659,7 +8685,13 @@ impl Head {
                     }
                     return Ok((entry, true));
                 }
-                Err(Some(existing)) => return Ok((existing, false)),
+                Err(Some(existing)) => {
+                    drop(creation_guard);
+                    if let Some(ref cb) = cb_opt {
+                        cb.creation_aborted();
+                    }
+                    return Ok((existing, false));
+                }
                 Err(None) => {
                     drop(creation_guard);
                     self.series.pending_tombstones.wait_while_pending(hash);
@@ -8700,7 +8732,13 @@ impl Head {
                         h == hash && entry.labels.as_bytes() == encoded_labels
                     })
                 {
-                    return Ok((Arc::clone(existing), false));
+                    let existing = Arc::clone(existing);
+                    drop(stripe);
+                    drop(creation_guard);
+                    if let Some(ref cb) = cb_opt {
+                        cb.creation_aborted();
+                    }
+                    return Ok((existing, false));
                 }
                 self.series.pending_tombstones.is_pending(hash)
             };
@@ -8710,7 +8748,16 @@ impl Head {
                 continue;
             }
 
-            let symbol_labels = self.intern_encoded_labels_read_first(encoded_labels)?;
+            let symbol_labels = match self.intern_encoded_labels_read_first(encoded_labels) {
+                Ok(symbols) => symbols,
+                Err(err) => {
+                    drop(creation_guard);
+                    if let Some(ref cb) = cb_opt {
+                        cb.creation_aborted();
+                    }
+                    return Err(err);
+                }
+            };
             let ref_id = self.last_series_id.fetch_add(1, Ordering::AcqRel) + 1;
             let entry = Arc::new(SeriesEntry::new(ref_id, hash, labels.clone(), init_pending));
             match self.series.insert_unless_pending(Arc::clone(&entry)) {
@@ -8733,7 +8780,13 @@ impl Head {
                     }
                     return Ok((entry, true));
                 }
-                Err(Some(existing)) => return Ok((existing, false)),
+                Err(Some(existing)) => {
+                    drop(creation_guard);
+                    if let Some(ref cb) = cb_opt {
+                        cb.creation_aborted();
+                    }
+                    return Ok((existing, false));
+                }
                 Err(None) => {
                     drop(creation_guard);
                     self.series.pending_tombstones.wait_while_pending(hash);

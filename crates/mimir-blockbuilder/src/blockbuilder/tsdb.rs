@@ -49,21 +49,42 @@ struct BuilderLifecycleCallback {
     tenant_series: Arc<AtomicI64>,
     instance_series_count: Arc<AtomicI64>,
     max_global_series_limit: i64,
+    /// Series slots claimed in `pre_creation` whose creation has not finished yet. Parallel
+    /// ingestion writers claim slots under this lock, so two creations can never both take the
+    /// last tenant slot.
+    claimed: Mutex<i64>,
 }
 
 impl SeriesLifecycleCallback for BuilderLifecycleCallback {
     fn pre_creation(&self, _pairs: &[(&str, &str)]) -> Result<(), HeadError> {
-        if self.max_global_series_limit > 0
-            && self.tenant_series.load(Ordering::Relaxed) >= self.max_global_series_limit
-        {
-            return Err(HeadError::MaxInMemorySeriesReached);
+        if self.max_global_series_limit > 0 {
+            let mut claimed = self.claimed.lock();
+            if self.tenant_series.load(Ordering::Relaxed) + *claimed
+                >= self.max_global_series_limit
+            {
+                return Err(HeadError::MaxInMemorySeriesReached);
+            }
+            *claimed += 1;
         }
         Ok(())
     }
 
     fn post_creation(&self, _ref_id: u64, _labels: &Labels) {
-        self.tenant_series.fetch_add(1, Ordering::Relaxed);
+        if self.max_global_series_limit > 0 {
+            let mut claimed = self.claimed.lock();
+            *claimed = (*claimed - 1).max(0);
+            self.tenant_series.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.tenant_series.fetch_add(1, Ordering::Relaxed);
+        }
         self.instance_series_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn creation_aborted(&self) {
+        if self.max_global_series_limit > 0 {
+            let mut claimed = self.claimed.lock();
+            *claimed = (*claimed - 1).max(0);
+        }
     }
 
     fn post_deletion(&self, deleted: &[(u64, Labels)]) {
@@ -411,6 +432,7 @@ impl TsdbBuilder {
             tenant_series: Arc::new(AtomicI64::new(0)),
             instance_series_count: self.series_count.clone(),
             max_global_series_limit,
+            claimed: Mutex::new(0),
         });
         let mut opts = opts;
         opts.head.series_lifecycle_callback = Some(lifecycle);

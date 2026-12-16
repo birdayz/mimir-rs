@@ -2204,10 +2204,14 @@ async fn route_ruler_config(
     };
     // dskit authentication runs once a route and method matched; unmatched requests keep their
     // 404/405.
-    if mimir_ruler::api::config_route_matches(&parts.method, path) {
-        if let Some(rejection) = mimir_ruler::api::missing_org_id_response(&parts.headers) {
-            return rejection;
-        }
+    // The 404/405 outcome never consumes the body, so it is dropped unread.
+    if !mimir_ruler::api::config_route_matches(&parts.method, path) {
+        drop(body);
+        return mimir_ruler::api::handle_request(api, &parts.method, path, &parts.headers, "")
+            .await;
+    }
+    if let Some(rejection) = mimir_ruler::api::missing_org_id_response(&parts.headers) {
+        return rejection;
     }
     let body = axum::body::to_bytes(body, usize::MAX)
         .await

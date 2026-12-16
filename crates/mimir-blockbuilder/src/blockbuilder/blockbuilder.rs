@@ -215,8 +215,8 @@ impl BlockBuilder {
         Ok(builder)
     }
 
-    /// Lowers the per-fetch byte cap so tests can force a job to span many Kafka fetches. Records
-    /// are still handed to the consumer in Go-sized polls, independent of this cap.
+    /// Lowers the per-fetch byte cap so tests can force a job to span many Kafka fetches; each
+    /// fetch is one poll and one consumer call, as in Go.
     pub fn set_fetch_max_bytes(&self, bytes: i32) {
         self.fetch_max_bytes.store(bytes, Ordering::Relaxed);
     }
@@ -388,6 +388,21 @@ impl BlockBuilder {
             return Ok(());
         }
         if self.cfg.compartments.enabled {
+            if let [only] = active_ranges.as_slice() {
+                // Go consumeMultiCluster: a single nonempty range is consumed directly on its own
+                // cluster, without the timestamp merge and its batching.
+                return self
+                    .consume_partition_section(
+                        builder,
+                        spec.topic.as_str(),
+                        spec.partition,
+                        only.range.start_offset,
+                        only.range.end_offset,
+                        only.cluster_id as usize,
+                        ctx,
+                    )
+                    .await;
+            }
             self.consume_multi_cluster(builder, spec, &active_ranges, ctx)
                 .await
         } else {
@@ -465,7 +480,6 @@ impl BlockBuilder {
                     end_offset,
                     consumer,
                     None,
-                    false,
                     fetch_max_bytes,
                     &progress,
                     &consumer_ctx,
@@ -565,7 +579,6 @@ impl BlockBuilder {
             end_offset,
             consumer,
             Some(Arc::clone(builder)),
-            true,
             self.fetch_max_bytes.load(Ordering::Relaxed),
             &self.job_progress,
             ctx,
@@ -691,7 +704,6 @@ async fn consume_range_with_client<C: RecordConsumer>(
     end_offset: i64,
     consumer: C,
     builder: Option<Arc<TsdbBuilder>>,
-    batch_across_fetches: bool,
     fetch_max_bytes: i32,
     progress: &AtomicU64,
     ctx: &tokio::sync::watch::Receiver<bool>,
@@ -700,8 +712,6 @@ async fn consume_range_with_client<C: RecordConsumer>(
     let mut last_consumed_offset = start_offset - 1;
     let mut first_rec_offset = -1i64;
     let max_wait = Duration::from_nanos(cfg.fetch_max_wait.as_nanos().max(0) as u64);
-    let mut pending: Vec<FetchedRecord> = Vec::new();
-    let mut pending_bytes = 0usize;
     while last_consumed_offset < end_offset - 1 {
         if *ctx.borrow() {
             return Err("context canceled".into());
@@ -735,23 +745,8 @@ async fn consume_range_with_client<C: RecordConsumer>(
         if !was_empty {
             progress.fetch_add(1, Ordering::Relaxed);
         }
-        if batch_across_fetches {
-            // Go hands each poll (up to 50 MB) to a single `PusherConsumer.Consume`, i.e. one
-            // appender. Keep feeding the same batch across our smaller fetches so a newer fetch
-            // does not commit and push the head's min-time past older records of the same poll.
-            pending_bytes += records
-                .iter()
-                .map(|r| r.key.len() + r.value.len())
-                .sum::<usize>();
-            pending.extend(records);
-            let finished = reached_end || last_consumed_offset >= end_offset - 1;
-            if !pending.is_empty()
-                && (finished || was_empty || pending_bytes >= KAFKA_FETCH_MAX_PARTITION_BYTES as usize)
-            {
-                pending_bytes = 0;
-                consumer.consume(std::mem::take(&mut pending), ctx).await?;
-            }
-        } else if !was_empty {
+        // Go passes every PollFetches result to its own PusherConsumer.Consume call.
+        if !was_empty {
             consumer.consume(records, ctx).await?;
         }
         if reached_end {
