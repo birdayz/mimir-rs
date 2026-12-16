@@ -40,6 +40,8 @@ use mimir_query_tee::{mimir_read_routes, Proxy, ProxyConfig};
 use prometheus::Registry;
 
 fn main() {
+    mimir_common::raise_nofile_rlimit();
+
     let mut cfg = ProxyConfig::default();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_cli(&mut cfg, &args) {

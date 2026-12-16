@@ -359,6 +359,25 @@ impl Engine for AlertmanagerEngine {
                 "Failed to create silence: end time can't be in the past".into(),
             ));
         }
+        // Go silence/silence.go validateMatcher: compat.IsValidLabelName is
+        // classic ASCII in classic mode and any non-empty valid UTF-8 in
+        // strict mode.
+        let utf8_strict = self.is_utf8_strict_mode();
+        for (i, m) in silence.silence.matchers.iter().enumerate() {
+            let valid = if utf8_strict {
+                !m.name.is_empty()
+            } else {
+                let mut b = m.name.bytes();
+                matches!(b.next(), Some(c) if c.is_ascii_alphabetic() || c == b'_')
+                    && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            };
+            if !valid {
+                return Err(ApiError::BadRequest(format!(
+                    "invalid silence: invalid label matcher {i} in set 0: invalid label name {:?}",
+                    m.name
+                )));
+            }
+        }
         let proto = to_proto_silence(&silence).map_err(ApiError::BadRequest)?;
         self.silences.set_at(proto, now).map_err(|e| match e {
             crate::silence::Error::NotFound => ApiError::NotFound(e.to_string()),
@@ -1051,5 +1070,42 @@ receivers:
         assert_eq!(esc.len(), 1);
         assert_eq!(esc[0].name, "a\"b");
         assert_eq!(esc[0].value, "c\nd");
+    }
+    #[tokio::test]
+    async fn post_silence_rejects_classic_label_name_in_classic_mode_only() {
+        let silence = |name: &str| PostableSilence {
+            id: String::new(),
+            silence: Silence {
+                matchers: vec![Matcher {
+                    name: name.into(),
+                    value: "prod".into(),
+                    is_regex: false,
+                    is_equal: true,
+                }],
+                starts_at: Utc::now() - chrono::Duration::minutes(5),
+                ends_at: Utc::now() + chrono::Duration::hours(1),
+                created_by: "me".into(),
+                comment: "c".into(),
+                annotations: BTreeMap::new(),
+            },
+        };
+        let p = Arc::new(MemAlerts::new());
+        let (mut classic, _d1) = engine_with(p.clone());
+        classic.utf8_strict_mode = Some(false);
+        let err = classic
+            .set_silence(silence("service.name"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            r#"bad request: invalid silence: invalid label matcher 0 in set 0: invalid label name "service.name""#
+        );
+
+        let (mut strict, _d2) = engine_with(p);
+        strict.utf8_strict_mode = Some(true);
+        strict
+            .set_silence(silence("service.name"))
+            .await
+            .expect("UTF-8 strict mode accepts dotted label names");
     }
 }

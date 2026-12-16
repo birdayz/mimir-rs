@@ -185,6 +185,9 @@ struct GroupState {
     next_version: u64,
     last_notify: Option<DateTime<Utc>>,
     next_flush: Option<DateTime<Utc>>,
+    /// Go `resetTimer(0)` on a newly created aggregation group whose first
+    /// alert is already older than group_wait.
+    flush_immediately: bool,
     created: DateTime<Utc>,
     acknowledged_resolved: BTreeMap<Fingerprint, (DateTime<Utc>, DateTime<Utc>)>,
 }
@@ -386,6 +389,12 @@ impl Dispatcher {
                             continue;
                         }
                     }
+                    // Go dispatch.go:552: a group whose first alert already
+                    // started more than group_wait ago flushes immediately.
+                    let flush_immediately = alert.starts_at
+                        + chrono::Duration::from_std(route.opts.group_wait)
+                            .unwrap_or_default()
+                        < now;
                     groups.insert(
                         key.clone(),
                         GroupState {
@@ -396,6 +405,7 @@ impl Dispatcher {
                             next_version: 0,
                             last_notify: None,
                             next_flush: None,
+                            flush_immediately,
                             created: Utc::now(),
                             acknowledged_resolved: BTreeMap::new(),
                         },
@@ -503,20 +513,24 @@ impl Dispatcher {
         let mut due_keys = Vec::new();
         for (key, g) in groups.iter() {
             let route = self.route_by_index(g.route).unwrap_or(&self.route);
-            let due = match g.next_flush {
-                Some(next) => now >= next,
-                None => match g.last_notify {
-                    None => {
-                        now.signed_duration_since(g.created)
-                            .to_std()
-                            .unwrap_or_default()
-                            >= route.opts.group_wait
-                    }
-                    Some(t) => {
-                        now.signed_duration_since(t).to_std().unwrap_or_default()
-                            >= route.opts.group_interval
-                    }
-                },
+            let due = if g.flush_immediately {
+                true
+            } else {
+                match g.next_flush {
+                    Some(next) => now >= next,
+                    None => match g.last_notify {
+                        None => {
+                            now.signed_duration_since(g.created)
+                                .to_std()
+                                .unwrap_or_default()
+                                >= route.opts.group_wait
+                        }
+                        Some(t) => {
+                            now.signed_duration_since(t).to_std().unwrap_or_default()
+                                >= route.opts.group_interval
+                        }
+                    },
+                }
             };
             if due {
                 due_keys.push(key.clone());
@@ -546,6 +560,7 @@ impl Dispatcher {
         if let Some(g) = self.groups.write().get_mut(&storage_key) {
             g.last_notify = Some(at);
             g.next_flush = None;
+            g.flush_immediately = false;
         }
     }
 
@@ -558,6 +573,7 @@ impl Dispatcher {
         if let Some(g) = self.groups.write().get_mut(&storage_key) {
             g.last_notify = Some(at);
             g.next_flush = Some(at + chrono::Duration::from_std(interval).unwrap_or_default());
+            g.flush_immediately = false;
         }
     }
 
@@ -3638,6 +3654,44 @@ mod tests {
         let m = route.matches(&Labels::new());
         assert_eq!(m.len(), 2);
     }
+    /// Go dispatch.go:552: groups for alerts that already started more than
+    /// group_wait ago are flushed immediately; recent alerts wait group_wait.
+    #[test]
+    fn new_group_flushes_immediately_when_alert_predates_group_wait() {
+        let mut root = ConfigRoute::default();
+        root.receiver = "r".into();
+        root.group_by = vec!["alertname".into()];
+        root.group_wait = Some(Duration::from_secs(30));
+        let now = Utc::now();
+
+        let old = Dispatcher::new(Route::new(&root), Default::default());
+        old.process(vec![Alert {
+            starts_at: now - chrono::Duration::seconds(60),
+            ends_at: now + chrono::Duration::hours(1),
+            ..alert("old")
+        }]);
+        assert_eq!(old.due_groups(Utc::now()).len(), 1);
+
+        let recent = Dispatcher::new(Route::new(&root), Default::default());
+        recent.process(vec![Alert {
+            starts_at: now,
+            ends_at: now + chrono::Duration::hours(1),
+            ..alert("recent")
+        }]);
+        assert!(recent.due_groups(Utc::now()).is_empty());
+        assert!(
+            recent
+                .due_groups(Utc::now() + chrono::Duration::seconds(29))
+                .is_empty()
+        );
+        assert_eq!(
+            recent
+                .due_groups(Utc::now() + chrono::Duration::seconds(31))
+                .len(),
+            1
+        );
+    }
+
     #[test]
     fn due_groups_respect_wait_and_mute() {
         let mut root = ConfigRoute::default();

@@ -60,6 +60,8 @@ pub mod propagation;
 pub mod queue;
 pub mod requestbuffers;
 pub mod rootqueryid;
+pub mod rlimit;
+pub use rlimit::raise_nofile_rlimit;
 pub mod rw2util;
 pub mod services;
 pub mod shard;

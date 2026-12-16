@@ -2070,6 +2070,7 @@ dependencies = [
  "prost 0.13.5",
  "rand 0.8.8",
  "reqwest",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "serde",

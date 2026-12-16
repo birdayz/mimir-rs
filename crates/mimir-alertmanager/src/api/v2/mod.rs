@@ -562,7 +562,7 @@ const MAX_POST_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// (Go `go-openapi/runtime/request.go:HasBody` + `middleware/validation.go`).
 async fn extract_json_post_body(
     req: axum::extract::Request,
-) -> std::result::Result<Bytes, Box<Response>> {
+) -> std::result::Result<(Bytes, bool), Box<Response>> {
     use axum::body::HttpBody;
     use futures::StreamExt;
 
@@ -580,6 +580,7 @@ async fn extract_json_post_body(
             }
             return axum::body::to_bytes(body, MAX_POST_BODY_BYTES)
                 .await
+                .map(|b| (b, true))
                 .map_err(|e| {
                     Box::new(openapi_error(
                         StatusCode::PAYLOAD_TOO_LARGE,
@@ -588,7 +589,7 @@ async fn extract_json_post_body(
                     ))
                 });
         }
-        return Ok(Bytes::new());
+        return Ok((Bytes::new(), false));
     }
 
     if let Some(exact) = body.size_hint().exact() {
@@ -598,6 +599,7 @@ async fn extract_json_post_body(
             }
             return axum::body::to_bytes(body, MAX_POST_BODY_BYTES)
                 .await
+                .map(|b| (b, true))
                 .map_err(|e| {
                     Box::new(openapi_error(
                         StatusCode::PAYLOAD_TOO_LARGE,
@@ -606,7 +608,7 @@ async fn extract_json_post_body(
                     ))
                 });
         }
-        return Ok(Bytes::new());
+        return Ok((Bytes::new(), false));
     }
 
     // Streaming/chunked body with unknown length: peek first non-empty chunk before buffering.
@@ -629,7 +631,7 @@ async fn extract_json_post_body(
         }
     }
     let Some(first) = first_chunk else {
-        return Ok(Bytes::new());
+        return Ok((Bytes::new(), false));
     };
     if let Some(resp) = check_json_content_type_header(&parts.headers) {
         return Err(Box::new(resp));
@@ -660,7 +662,7 @@ async fn extract_json_post_body(
         }
         out.extend_from_slice(&chunk);
     }
-    Ok(Bytes::from(out))
+    Ok((Bytes::from(out), true))
 }
 
 /// Go `encoding/json/scanner.go:isSpace`: ONLY space, tab, CR, LF (excludes form feed).
@@ -1765,12 +1767,16 @@ async fn post_alerts<E: Engine + 'static>(
     req: axum::extract::Request,
 ) -> Response {
     let req_headers = req.headers().clone();
-    let body = match extract_json_post_body(req).await {
-        Ok(b) => b,
+    let (body, has_body) = match extract_json_post_body(req).await {
+        Ok(v) => v,
         Err(resp) => return *resp,
     };
-    if let Some(resp) = check_accept_json(&req_headers) {
-        return resp;
+    // Go middleware/context.go: a body's content type is the default offer,
+    // so POSTs with a body never fail Accept negotiation.
+    if !has_body {
+        if let Some(resp) = check_accept_json(&req_headers) {
+            return resp;
+        }
     }
     let wire = match decode_single_json_value::<WirePostableAlerts>(&body, "alerts") {
         Ok(Some(w)) => w.0,
@@ -1852,12 +1858,14 @@ async fn post_silences<E: Engine + 'static>(
     req: axum::extract::Request,
 ) -> Response {
     let req_headers = req.headers().clone();
-    let body = match extract_json_post_body(req).await {
-        Ok(b) => b,
+    let (body, has_body) = match extract_json_post_body(req).await {
+        Ok(v) => v,
         Err(resp) => return *resp,
     };
-    if let Some(resp) = check_accept_json(&req_headers) {
-        return resp;
+    if !has_body {
+        if let Some(resp) = check_accept_json(&req_headers) {
+            return resp;
+        }
     }
     let wire = match decode_single_json_value::<WirePostableSilence>(&body, "silence") {
         Ok(Some(w)) => w,
@@ -2836,6 +2844,84 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "accept={ok_accept:?}");
+        }
+    }
+
+    // Go middleware/context.go only falls back to "*/*" for requests without
+    // a body. A bodyful POST negotiates against its own content type, while
+    // GET, DELETE and bodyless POSTs still return 406.
+    #[tokio::test]
+    async fn accept_negotiation_uses_body_content_type_for_bodyful_posts() {
+        use tower::ServiceExt;
+        let app = router(Arc::new(E));
+        let post_alert = r#"[{"labels":{"alertname":"a"}}]"#;
+        let post_silence = r#"{"matchers":[{"name":"a","value":"b","isRegex":false}],"startsAt":"2030-01-01T00:00:00Z","endsAt":"2030-01-01T01:00:00Z","createdBy":"me","comment":"c"}"#;
+        for (uri, body) in [
+            ("/api/v2/alerts", post_alert),
+            ("/api/v2/silences", post_silence),
+        ] {
+            for accept in ["application/xml", "text/html"] {
+                let resp = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri(uri)
+                            .header("content-type", "application/json")
+                            .header("accept", accept)
+                            .body(axum::body::Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_ne!(
+                    resp.status(),
+                    StatusCode::NOT_ACCEPTABLE,
+                    "POST {uri} must not return 406"
+                );
+            }
+        }
+        for uri in ["/api/v2/alerts", "/api/v2/silences"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("accept", "application/xml")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_ACCEPTABLE,
+                "bodyless POST {uri}"
+            );
+        }
+        for (method, uri) in [
+            ("GET", "/api/v2/alerts"),
+            ("GET", "/api/v2/silences"),
+            ("DELETE", "/api/v2/silence/00000000-0000-0000-0000-000000000000"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("accept", "application/xml")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_ACCEPTABLE,
+                "{method} {uri}"
+            );
         }
     }
 }

@@ -95,6 +95,8 @@ use mimir_common::logging::check_fatal;
 use mimir_config::CliAction;
 
 fn main() {
+    mimir_common::raise_nofile_rlimit();
+
     #[cfg(target_os = "linux")]
     {
         mimir_common::register_allocator_purge_hook(purge_jemalloc_arenas);
