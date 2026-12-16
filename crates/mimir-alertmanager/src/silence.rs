@@ -158,6 +158,16 @@ impl Silences {
         self.set_mut_at(&mut silence, now)
     }
     pub fn set_mut_at(&self, silence: &mut Silence, now: DateTime<Utc>) -> Result<String> {
+        self.set_mut_at_with_mode(silence, now, crate::config::utf8_strict_mode())
+    }
+    /// API-facing entry point that uses the tenant's effective matcher mode
+    /// instead of the process-global default.
+    pub fn set_mut_at_with_mode(
+        &self,
+        silence: &mut Silence,
+        now: DateTime<Utc>,
+        utf8_strict: bool,
+    ) -> Result<String> {
         if silence
             .starts_at
             .as_ref()
@@ -166,7 +176,7 @@ impl Silences {
             silence.starts_at = Some(ts(now));
         }
         postprocess(silence);
-        validate(silence)?;
+        validate_with_mode(silence, utf8_strict)?;
         let mut inner = self.inner.write();
         let prev = inner.entries.get(&silence.id).cloned();
         if !silence.id.is_empty() && prev.is_none() {
@@ -576,6 +586,12 @@ pub fn postprocess(s: &mut Silence) {
     }
 }
 pub fn validate(s: &Silence) -> Result<()> {
+    validate_with_mode(s, crate::config::utf8_strict_mode())
+}
+
+/// Go `validateSilence` with the label-name mode selected by
+/// `compat.InitFromFlags`.
+pub fn validate_with_mode(s: &Silence, utf8_strict: bool) -> Result<()> {
     let mut s = s.clone();
     postprocess(&mut s);
     if s.matcher_sets.is_empty() {
@@ -589,7 +605,7 @@ pub fn validate(s: &Silence) -> Result<()> {
         }
         let mut all_empty = true;
         for (j, m) in set.matchers.iter().enumerate() {
-            validate_matcher(m).map_err(|e| {
+            validate_matcher(m, utf8_strict).map_err(|e| {
                 Error::InvalidSilence(format!("invalid label matcher {j} in set {i}: {e}"))
             })?;
             all_empty &= matcher_matches_empty(m);
@@ -619,18 +635,38 @@ pub fn validate(s: &Silence) -> Result<()> {
     }
     Ok(())
 }
-fn validate_matcher(m: &Matcher) -> std::result::Result<(), String> {
-    let name = m.name.trim_matches('"');
-    if name.is_empty() {
-        return Err("invalid label name".into());
+fn validate_matcher(m: &Matcher, utf8_strict: bool) -> std::result::Result<(), String> {
+    // Go compat.IsValidLabelName runs on the raw matcher name, before any
+    // quote trimming. Strict mode accepts a bare quote character because it
+    // is non-empty valid UTF-8; classic mode only accepts
+    // [a-zA-Z_][a-zA-Z0-9_]*.
+    let valid = if utf8_strict {
+        !m.name.is_empty()
+    } else {
+        let mut b = m.name.bytes();
+        matches!(b.next(), Some(c) if c.is_ascii_alphabetic() || c == b'_')
+            && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    };
+    if !valid {
+        return Err(format!(
+            "invalid label name {}",
+            crate::util::go_quote(&m.name)
+        ));
     }
     match MatcherType::try_from(m.r#type)
         .map_err(|_| format!("unknown matcher type {}", m.r#type))?
     {
+        // Go model.LabelValue.IsValid accepts every valid UTF-8 value,
+        // including the empty string.
         MatcherType::Equal | MatcherType::NotEqual => Ok(()),
         MatcherType::Regexp | MatcherType::NotRegexp => Regex::new(&m.pattern)
             .map(|_| ())
-            .map_err(|e| format!("invalid regular expression {:?}: {e}", m.pattern)),
+            .map_err(|e| {
+                format!(
+                    "invalid regular expression {}: {e}",
+                    crate::util::go_quote(&m.pattern)
+                )
+            }),
     }
 }
 fn matcher_matches_empty(m: &Matcher) -> bool {
@@ -1045,6 +1081,62 @@ mod tests {
         assert!(silence_matches(&x, &[("c".into(), "d".into())].into()));
         assert!(!silence_matches(&x, &[("c".into(), "e".into())].into()));
     }
+    #[test]
+    fn validation_order_and_raw_quote_name_match_go() {
+        let now = Utc::now();
+        let mut x = sil("", now, now + chrono::Duration::hours(1));
+        x.matchers = vec![
+            Matcher {
+                r#type: MatcherType::Regexp as i32,
+                name: "ok".into(),
+                pattern: "[".into(),
+            },
+            Matcher {
+                r#type: MatcherType::Equal as i32,
+                name: "service.name".into(),
+                pattern: "prod".into(),
+            },
+        ];
+        x.matcher_sets = vec![MatcherSet {
+            matchers: x.matchers.clone(),
+        }];
+        let err = validate_with_mode(&x, false).unwrap_err().to_string();
+        assert!(
+            err.starts_with("invalid silence: invalid label matcher 0 in set 0: invalid regular expression"),
+            "{err}"
+        );
+        assert!(err.contains(r#""[""#), "{err}");
+
+        // Raw name validation happens before the quote-trimming used for
+        // lookup: strict mode accepts a single quote character.
+        let mut q = sil("", now, now + chrono::Duration::hours(1));
+        q.matchers = vec![Matcher {
+            r#type: MatcherType::Equal as i32,
+            name: "\"".into(),
+            pattern: "v".into(),
+        }];
+        q.matcher_sets = vec![MatcherSet {
+            matchers: q.matchers.clone(),
+        }];
+        assert!(validate_with_mode(&q, true).is_ok());
+        assert!(validate_with_mode(&q, false).is_err());
+
+        // Go %q: NUL is \x00, not Rust Debug's \0.
+        let mut nul = sil("", now, now + chrono::Duration::hours(1));
+        nul.matchers = vec![Matcher {
+            r#type: MatcherType::Equal as i32,
+            name: "bad\0name".into(),
+            pattern: "v".into(),
+        }];
+        nul.matcher_sets = vec![MatcherSet {
+            matchers: nul.matchers.clone(),
+        }];
+        assert_eq!(
+            validate_with_mode(&nul, false).unwrap_err().to_string(),
+            r#"invalid silence: invalid label matcher 0 in set 0: invalid label name "bad\x00name""#
+        );
+    }
+
     #[test]
     fn matcher_validation_rejects_bad_regex() {
         let now = Utc::now();

@@ -217,7 +217,7 @@ impl StreamBinaryReader {
 
         let mut file_pool_factory = Arc::new(FilePoolDecbufFactory::new(
             &local_index_header_path,
-            cfg.max_idle_file_handles as usize,
+            cfg.max_idle_file_handles,
             Arc::clone(&metrics.file_pool),
         ));
         let (mut index_header_toc, mut index_header_version) =
@@ -238,7 +238,7 @@ impl StreamBinaryReader {
                 })?;
             file_pool_factory = Arc::new(FilePoolDecbufFactory::new(
                 &local_index_header_path,
-                cfg.max_idle_file_handles as usize,
+                cfg.max_idle_file_handles,
                 Arc::clone(&metrics.file_pool),
             ));
             match toc_from_index_header(file_pool_factory.as_ref()) {

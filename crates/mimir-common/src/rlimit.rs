@@ -1,76 +1,115 @@
-//! Go 1.19+ `syscall/rlimit.go` startup parity for `RLIMIT_NOFILE`.
+//! Go 1.27 `syscall/rlimit.go` startup parity for `RLIMIT_NOFILE`.
 //!
-//! Ported from Go stdlib syscall/rlimit.go, rlimit_darwin.go and rlimit_stub.go.
+//! Ported from Go stdlib `syscall/rlimit.go`, `rlimit_darwin.go` and
+//! `rlimit_stub.go` (Go 1.27.3). Go raises the soft limit to `max - 1`
+//! when `max > 0` and `cur < max - 1`, then ignores `setrlimit` failures.
+//!
+//! Child processes: Go saves the inherited pair and restores it while
+//! forking. This crate has a zero-`unsafe` policy, which rules out
+//! `std::os::unix::process::CommandExt::pre_exec`; `mimir-common` only
+//! spawns `ip route` (`sockaddr.rs`), which does not use `select(2)`, so
+//! letting it inherit the raised soft limit is harmless.
+
+/// Inherited `(soft, hard)` `RLIMIT_NOFILE`, captured before the first
+/// successful `raise_nofile_rlimit` call.
+pub type RlimitPair = (u64, u64);
 
 #[cfg(not(unix))]
 pub fn raise_nofile_rlimit() {}
 
+#[cfg(not(unix))]
+pub fn orig_nofile_rlimit() -> Option<RlimitPair> {
+    None
+}
+
 #[cfg(unix)]
-pub use unix::raise_nofile_rlimit;
+pub use unix::{orig_nofile_rlimit, raise_nofile_rlimit};
 
 #[cfg(unix)]
 mod unix {
-    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+    use super::RlimitPair;
+    use nix::sys::resource::{getrlimit, setrlimit, Resource, RLIM_INFINITY};
+    use std::sync::OnceLock;
 
-    /// macOS `kern.maxfilesperproc` value Go clamps to when the hard limit is
-    /// infinite, and the fallback used when the clamped limit is rejected.
-    const MACOS_MAXFILESPERPROC: u64 = 1_048_576;
+    static ORIG_NOFILE_RLIMIT: OnceLock<RlimitPair> = OnceLock::new();
+
+    /// macOS fallback for `kern.maxfilesperproc`. nix 0.26 has no safe
+    /// `sysctl` wrapper, and spawning `sysctl` at startup is not an option,
+    /// so we use the value Go would read on current macOS releases. Go reads
+    /// the live kernel value; this is a documented approximation.
     #[cfg(target_os = "macos")]
-    const MACOS_FALLBACK: u64 = 10_240;
+    const MACOS_MAXFILESPERPROC: u64 = 1_048_576;
+
+    /// The original `(soft, hard)` pair, if the initial read succeeded.
+    pub fn orig_nofile_rlimit() -> Option<RlimitPair> {
+        ORIG_NOFILE_RLIMIT.get().copied()
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum TargetPlatform {
+        #[cfg(not(target_os = "macos"))]
         Unix,
+        #[cfg(target_os = "macos")]
         MacOs,
     }
 
-    /// Compute the soft `RLIMIT_NOFILE` Go would install.
+    /// Compute the soft `RLIMIT_NOFILE` Go 1.27 would install.
     ///
-    /// Go sets `Cur = Max`, then on macOS `adjustFileLimit` clamps `Cur` to
-    /// `kern.maxfilesperproc` when it is infinite or larger. `None` means
-    /// `Cur == Max`, where Go leaves the limit untouched.
+    /// `None` means Go leaves the limit untouched. On Linux an unlimited
+    /// hard limit is left alone instead of installing `RLIM_INFINITY - 1`;
+    /// this is the one intentional divergence and keeps an already
+    /// unlimited process unlimited without manufacturing a huge soft value.
     fn nofile_target_current(
-        current: Option<u64>,
-        maximum: Option<u64>,
+        current: u64,
+        maximum: u64,
         platform: TargetPlatform,
-    ) -> Option<Option<u64>> {
-        if current == maximum {
+    ) -> Option<u64> {
+        if maximum == 0 {
             return None;
         }
-        let mut target = maximum;
-        if platform == TargetPlatform::MacOs
-            && target.is_none_or(|value| value > MACOS_MAXFILESPERPROC)
+        #[cfg(not(target_os = "macos"))]
         {
-            target = Some(MACOS_MAXFILESPERPROC);
+            let _ = current;
+            let _ = platform;
+            if maximum == RLIM_INFINITY {
+                return None;
+            }
+            if current >= maximum - 1 {
+                return None;
+            }
+            Some(maximum - 1)
         }
-        Some(target)
+        #[cfg(target_os = "macos")]
+        {
+            if maximum == RLIM_INFINITY {
+                // Go clamps `Cur = Max - 1` to `kern.maxfilesperproc`.
+                return (current < RLIM_INFINITY - 1).then_some(MACOS_MAXFILESPERPROC);
+            }
+            if current >= maximum - 1 {
+                return None;
+            }
+            let mut target = maximum - 1;
+            if target > MACOS_MAXFILESPERPROC {
+                target = MACOS_MAXFILESPERPROC;
+            }
+            Some(target)
+        }
     }
 
-    /// Go `syscall.init` raises the soft `RLIMIT_NOFILE` to the hard limit
-    /// when they differ, then ignores setrlimit failures.
+    /// Go `syscall.init`: raise the soft `RLIMIT_NOFILE` to `max - 1`
+    /// when it differs, then ignore `setrlimit` failures. A failed
+    /// `getrlimit` (e.g. denied `prlimit64`) leaves the limit untouched.
     pub fn raise_nofile_rlimit() {
-        let lim = getrlimit(Resource::Nofile);
-        let Some(current) = nofile_target_current(lim.current, lim.maximum, target_platform()) else {
+        let Ok((current, maximum)) = getrlimit(Resource::RLIMIT_NOFILE) else {
             return;
         };
-        let target = Rlimit {
-            current,
-            maximum: lim.maximum,
-        };
-        let Err(err) = setrlimit(Resource::Nofile, target) else {
+        // First successful read wins: later calls must not overwrite the
+        // inherited pair with values this function already changed.
+        let _ = ORIG_NOFILE_RLIMIT.set((current, maximum));
+        let Some(target) = nofile_target_current(current, maximum, target_platform()) else {
             return;
         };
-        #[cfg(target_os = "macos")]
-        if err == rustix::io::Errno::INVAL {
-            // Older macOS rejects the sysctl-derived limit with EINVAL.
-            let retry = Rlimit {
-                current: Some(MACOS_FALLBACK),
-                maximum: target.maximum,
-            };
-            let _ = setrlimit(Resource::Nofile, retry);
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = err;
+        let _ = setrlimit(Resource::RLIMIT_NOFILE, target, maximum);
     }
 
     #[cfg(target_os = "macos")]
@@ -87,76 +126,73 @@ mod unix {
     mod tests {
         use super::*;
 
+        #[cfg(not(target_os = "macos"))]
         #[test]
-        fn linux_target_is_hard_limit() {
-            // Linux: adjustFileLimit is a no-op, so Cur becomes Max.
+        fn linux_target_is_hard_limit_minus_one() {
             assert_eq!(
-                nofile_target_current(Some(1024), Some(65_536), TargetPlatform::Unix),
-                Some(Some(65_536))
+                nofile_target_current(1024, 65_536, TargetPlatform::Unix),
+                Some(65_535)
             );
             assert_eq!(
-                nofile_target_current(Some(1024), None, TargetPlatform::Unix),
-                Some(None)
+                nofile_target_current(1024, 524_288, TargetPlatform::Unix),
+                Some(524_287)
             );
-        }
-
-        #[test]
-        fn equal_limits_are_left_alone() {
+            // An unlimited hard limit is left alone.
             assert_eq!(
-                nofile_target_current(Some(1024), Some(1024), TargetPlatform::Unix),
-                None
-            );
-            assert_eq!(
-                nofile_target_current(
-                    Some(MACOS_MAXFILESPERPROC),
-                    Some(MACOS_MAXFILESPERPROC),
-                    TargetPlatform::MacOs
-                ),
-                None
-            );
-            // Cur == Max is left alone even if Max exceeds the macOS cap.
-            assert_eq!(
-                nofile_target_current(
-                    Some(2_097_152),
-                    Some(2_097_152),
-                    TargetPlatform::MacOs
-                ),
+                nofile_target_current(1024, RLIM_INFINITY, TargetPlatform::Unix),
                 None
             );
         }
 
         #[test]
-        fn macos_clamps_unlimited_and_oversized_hard_limits() {
+        fn limits_at_or_above_max_minus_one_are_left_alone() {
+            let platform = target_platform();
+            assert_eq!(nofile_target_current(65_535, 65_536, platform), None);
+            assert_eq!(nofile_target_current(1024, 1024, platform), None);
+            #[cfg(target_os = "macos")]
             assert_eq!(
-                nofile_target_current(Some(1024), None, TargetPlatform::MacOs),
-                Some(Some(MACOS_MAXFILESPERPROC))
+                nofile_target_current(2_097_152, 2_097_152, TargetPlatform::MacOs),
+                None
+            );
+            // `Max > 0` and no underflow when Max == 1.
+            assert_eq!(nofile_target_current(0, 0, platform), None);
+            assert_eq!(nofile_target_current(0, 1, platform), None);
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn macos_clamps_to_maxfilesperproc_fallback() {
+            assert_eq!(
+                nofile_target_current(1024, RLIM_INFINITY, TargetPlatform::MacOs),
+                Some(MACOS_MAXFILESPERPROC)
             );
             assert_eq!(
-                nofile_target_current(
-                    Some(1024),
-                    Some(2_097_152),
-                    TargetPlatform::MacOs
-                ),
-                Some(Some(MACOS_MAXFILESPERPROC))
+                nofile_target_current(1024, 2_097_152, TargetPlatform::MacOs),
+                Some(MACOS_MAXFILESPERPROC)
             );
             assert_eq!(
-                nofile_target_current(Some(1024), Some(65_536), TargetPlatform::MacOs),
-                Some(Some(65_536))
+                nofile_target_current(1024, 65_536, TargetPlatform::MacOs),
+                Some(65_535)
+            );
+            assert_eq!(
+                nofile_target_current(RLIM_INFINITY, RLIM_INFINITY, TargetPlatform::MacOs),
+                None
             );
         }
 
         #[test]
-        fn raises_or_preserves_nofile_soft_limit() {
-            let before = getrlimit(Resource::Nofile);
+        fn raises_or_preserves_nofile_soft_limit_without_panicking() {
+            let before = getrlimit(Resource::RLIMIT_NOFILE).expect("getrlimit must be fallible");
             raise_nofile_rlimit();
-            let after = getrlimit(Resource::Nofile);
-            if before.current != before.maximum {
-                if let (Some(old), Some(new)) = (before.current, after.current) {
-                    assert!(new >= old);
+            let after = getrlimit(Resource::RLIMIT_NOFILE).expect("getrlimit must succeed");
+            assert!(orig_nofile_rlimit().is_some());
+            assert_eq!(after.1, before.1, "the hard limit must never change");
+            match nofile_target_current(before.0, before.1, target_platform()) {
+                Some(target) => {
+                    // setrlimit may still be denied; either outcome is safe.
+                    assert!(after.0 == target || after.0 == before.0);
                 }
-            }
-            if before.maximum.is_some() {
-                assert_eq!(after.maximum, before.maximum);
+                None => assert_eq!(after.0, before.0),
             }
         }
     }

@@ -106,7 +106,7 @@ pub type Result<T> = std::result::Result<T, IndexHeaderError>;
 /// Go: indexheader.Config.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
-    pub max_idle_file_handles: u32,
+    pub max_idle_file_handles: usize,
     pub lazy_loading_enabled: bool,
     pub lazy_loading_idle_timeout: Duration,
     pub lazy_loading_concurrency: i32,

@@ -359,27 +359,16 @@ impl Engine for AlertmanagerEngine {
                 "Failed to create silence: end time can't be in the past".into(),
             ));
         }
-        // Go silence/silence.go validateMatcher: compat.IsValidLabelName is
-        // classic ASCII in classic mode and any non-empty valid UTF-8 in
-        // strict mode.
+        // Go validateSilence validates each matcher completely (name first,
+        // then regex/value) before moving to the next matcher, so a bad
+        // regex at index 0 is reported before a bad name at index 1. The
+        // mode-aware name check therefore lives in the store's per-matcher
+        // validator (silence.rs) to keep that order exact.
         let utf8_strict = self.is_utf8_strict_mode();
-        for (i, m) in silence.silence.matchers.iter().enumerate() {
-            let valid = if utf8_strict {
-                !m.name.is_empty()
-            } else {
-                let mut b = m.name.bytes();
-                matches!(b.next(), Some(c) if c.is_ascii_alphabetic() || c == b'_')
-                    && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
-            };
-            if !valid {
-                return Err(ApiError::BadRequest(format!(
-                    "invalid silence: invalid label matcher {i} in set 0: invalid label name {:?}",
-                    m.name
-                )));
-            }
-        }
-        let proto = to_proto_silence(&silence).map_err(ApiError::BadRequest)?;
-        self.silences.set_at(proto, now).map_err(|e| match e {
+        let mut proto = to_proto_silence(&silence).map_err(ApiError::BadRequest)?;
+        self.silences
+            .set_mut_at_with_mode(&mut proto, now, utf8_strict)
+            .map_err(|e| match e {
             crate::silence::Error::NotFound => ApiError::NotFound(e.to_string()),
             _ => ApiError::BadRequest(e.to_string()),
         })
@@ -1071,6 +1060,79 @@ receivers:
         assert_eq!(esc[0].name, "a\"b");
         assert_eq!(esc[0].value, "c\nd");
     }
+    #[tokio::test]
+    async fn silence_validation_is_per_matcher_and_uses_go_percent_q() {
+        let silence = |matchers: Vec<Matcher>| PostableSilence {
+            id: String::new(),
+            silence: Silence {
+                matchers,
+                starts_at: Utc::now() - chrono::Duration::minutes(5),
+                ends_at: Utc::now() + chrono::Duration::hours(1),
+                created_by: "me".into(),
+                comment: "c".into(),
+                annotations: BTreeMap::new(),
+            },
+        };
+        let p = Arc::new(MemAlerts::new());
+        let (mut engine, _d) = engine_with(p);
+        engine.utf8_strict_mode = Some(false);
+
+        // A bad regex at index 0 must be reported before a classic-mode
+        // bad name at index 1: Go validates each matcher completely.
+        let err = engine
+            .set_silence(silence(vec![
+                Matcher {
+                    name: "ok".into(),
+                    value: "[".into(),
+                    is_regex: true,
+                    is_equal: true,
+                },
+                Matcher {
+                    name: "service.name".into(),
+                    value: "prod".into(),
+                    is_regex: false,
+                    is_equal: true,
+                },
+            ]))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("invalid label matcher 0 in set 0: invalid regular expression"),
+            "{err}"
+        );
+        assert!(err.contains(r#""[""#), "{err}");
+
+        // Go %q renders NUL as \x00, not Rust Debug's \0.
+        let err = engine
+            .set_silence(silence(vec![Matcher {
+                name: "bad\0name".into(),
+                value: "v".into(),
+                is_regex: false,
+                is_equal: true,
+            }]))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "bad request: invalid silence: invalid label matcher 0 in set 0: invalid label name \"bad\\x00name\""
+        );
+
+        // Raw-name validation: a single quote character is valid non-empty
+        // UTF-8 in strict mode (Go's trim-less compat.IsValidLabelName).
+        engine.utf8_strict_mode = Some(true);
+        engine
+            .set_silence(silence(vec![Matcher {
+                name: "\"".into(),
+                value: "v".into(),
+                is_regex: false,
+                is_equal: true,
+            }]))
+            .await
+            .expect("strict mode accepts a bare quote label name");
+    }
+
     #[tokio::test]
     async fn post_silence_rejects_classic_label_name_in_classic_mode_only() {
         let silence = |name: &str| PostableSilence {

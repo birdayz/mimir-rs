@@ -511,43 +511,96 @@ fn split_outside_quotes(s: &str, sep: char) -> Vec<&str> {
     parts
 }
 
-/// Go `go-openapi/runtime/middleware/negotiate.go` + `errors.InvalidResponseFormat`:
-/// all Alertmanager v2 API routes produce `application/json`. If an `Accept` header is present
-/// and rejects `application/json` (e.g. `Accept: application/xml`), return 406 Not Acceptable.
-fn check_accept_json(headers: &axum::http::HeaderMap) -> Option<Response> {
+/// Go `negotiate.ContentType` for a single `application/json` offer.
+///
+/// Returns true when the request's `Accept` is satisfiable. Mirrors the
+/// vendored go-openapi v0.30 negotiation:
+/// - no `Accept` header at all -> the first (and only) offer wins;
+/// - a present but empty/malformed/unparseable `Accept` yields no offer
+///   and `ContentType` returns `""`, i.e. 406. In particular a bare
+///   `Accept: *` is not the `*/*` media range and matches nothing;
+/// - `q=0` entries are exclusions; the highest q-value wins, ties broken
+///   by specificity, then by the earliest listed accept entry.
+fn accepts_json(headers: &axum::http::HeaderMap) -> bool {
     let values: Vec<&str> = headers
         .get_all(axum::http::header::ACCEPT)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
         .collect();
     if values.is_empty() {
-        return None;
+        return true;
     }
-    for header_val in values {
-        for item in split_outside_quotes(header_val, ',') {
-            let item = item.trim();
-            if item.is_empty() {
-                continue;
-            }
-            let mut parts = split_outside_quotes(item, ';').into_iter();
-            let media = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-            let mut q = 1.0_f64;
-            for param in parts {
-                if let Some((k, v)) = param.split_once('=') {
-                    if k.trim().eq_ignore_ascii_case("q") {
-                        q = v.trim().parse::<f64>().unwrap_or(0.0);
-                    }
+    let joined = values.join(", ");
+    let mut best_q = -1.0_f64;
+    let mut best_specificity = 0usize;
+    let mut found = false;
+    for raw in split_outside_quotes(&joined, ',') {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let mut parts = split_outside_quotes(raw, ';').into_iter();
+        let media = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        let Some((typ, subtype)) = media.split_once('/') else {
+            continue;
+        };
+        if typ.is_empty() || subtype.is_empty() {
+            continue;
+        }
+        let mut q = 1.0_f64;
+        for param in parts {
+            if let Some((k, v)) = param.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("q") {
+                    let v = v.trim();
+                    let v = v
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .unwrap_or(v);
+                    // Go boundedQ: a malformed q is ignored (the media
+                    // range keeps its default quality 1); in-range values
+                    // are clamped to [0, 1].
+                    q = match v.parse::<f64>() {
+                        Ok(parsed) if parsed.is_finite() => parsed.clamp(0.0, 1.0),
+                        _ => 1.0,
+                    };
                 }
             }
-            if q <= 0.0 {
-                continue;
-            }
-            if matches!(media.as_str(), "*/*" | "*" | "application/*" | "application/json") {
-                return None;
-            }
         }
+        if q == 0.0 {
+            continue;
+        }
+        // Bare "*" has no subtype and can never match; "*/*" and
+        // "application/*" are the valid wildcard ranges.
+        let matches = (typ == "*" && subtype == "*")
+            || (typ == "application" && subtype == "*")
+            || (typ == "application" && subtype == "json");
+        if !matches {
+            continue;
+        }
+        let specificity = if subtype == "*" { 0 } else { 2 };
+        if !found || q > best_q || (q == best_q && specificity > best_specificity) {
+            found = true;
+            best_q = q;
+            best_specificity = specificity;
+        }
+    }
+    found && best_q > 0.0
+}
+
+/// Go `middleware.BindValidRequest`: body presence drives both content-type
+/// validation and the response offer. When a body is present, the request
+/// content type is the default offer, so a bodyful request never fails
+/// `Accept`; without a body the offer is `*/*`. This decision is shared by
+/// every v2 route (GET/DELETE included), not only POST.
+fn check_accept_for_body(
+    headers: &axum::http::HeaderMap,
+    has_body: bool,
+) -> Option<Response> {
+    if has_body {
+        return None;
+    }
+    if accepts_json(headers) {
+        return None;
     }
     Some(openapi_error(
         StatusCode::NOT_ACCEPTABLE,
@@ -560,7 +613,7 @@ const MAX_POST_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Check body presence and validate Content-Type BEFORE buffering the full payload
 /// (Go `go-openapi/runtime/request.go:HasBody` + `middleware/validation.go`).
-async fn extract_json_post_body(
+async fn extract_json_body(
     req: axum::extract::Request,
 ) -> std::result::Result<(Bytes, bool), Box<Response>> {
     use axum::body::HttpBody;
@@ -1720,6 +1773,33 @@ fn validate_wire_silence(s: &WirePostableSilence) -> Option<Response> {
     None
 }
 
+/// `runtime.HasBody` for a request whose body is not consumed here.
+fn request_has_body(req: &axum::extract::Request) -> bool {
+    use axum::body::HttpBody;
+    if let Some(cl) = req
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        return cl > 0;
+    }
+    req.body().size_hint().exact().is_some_and(|n| n > 0)
+}
+
+/// `BindValidRequest` negotiation for routes that do not bind a body. The
+/// body's content type is validated first (415/400) and acts as the default
+/// offer; otherwise the request is negotiated against `*/*`.
+fn check_request_negotiation(req: &axum::extract::Request) -> Option<Response> {
+    let has_body = request_has_body(req);
+    if has_body {
+        if let Some(resp) = check_json_content_type_header(req.headers()) {
+            return Some(resp);
+        }
+    }
+    check_accept_for_body(req.headers(), has_body)
+}
+
 pub fn router<E: Engine + 'static>(engine: Arc<E>) -> Router {
     Router::new()
         .route("/", get(|| async { StatusCode::OK }))
@@ -1751,10 +1831,10 @@ pub fn router<E: Engine + 'static>(engine: Arc<E>) -> Router {
 }
 async fn get_alerts<E: Engine + 'static>(
     State(e): State<Arc<E>>,
-    headers: axum::http::HeaderMap,
     RawQuery(q): RawQuery,
+    req: axum::extract::Request,
 ) -> Response {
-    if let Some(resp) = check_accept_json(&headers) {
+    if let Some(resp) = check_request_negotiation(&req) {
         return resp;
     }
     match e.alerts(AlertQuery::from_query(q.as_deref())).await {
@@ -1767,16 +1847,14 @@ async fn post_alerts<E: Engine + 'static>(
     req: axum::extract::Request,
 ) -> Response {
     let req_headers = req.headers().clone();
-    let (body, has_body) = match extract_json_post_body(req).await {
+    let (body, has_body) = match extract_json_body(req).await {
         Ok(v) => v,
         Err(resp) => return *resp,
     };
     // Go middleware/context.go: a body's content type is the default offer,
     // so POSTs with a body never fail Accept negotiation.
-    if !has_body {
-        if let Some(resp) = check_accept_json(&req_headers) {
-            return resp;
-        }
+    if let Some(resp) = check_accept_for_body(&req_headers, has_body) {
+        return resp;
     }
     let wire = match decode_single_json_value::<WirePostableAlerts>(&body, "alerts") {
         Ok(Some(w)) => w.0,
@@ -1810,10 +1888,10 @@ async fn post_alerts<E: Engine + 'static>(
 }
 async fn get_alert_groups<E: Engine + 'static>(
     State(e): State<Arc<E>>,
-    headers: axum::http::HeaderMap,
     RawQuery(q): RawQuery,
+    req: axum::extract::Request,
 ) -> Response {
-    if let Some(resp) = check_accept_json(&headers) {
+    if let Some(resp) = check_request_negotiation(&req) {
         return resp;
     }
     match e
@@ -1826,10 +1904,10 @@ async fn get_alert_groups<E: Engine + 'static>(
 }
 async fn get_silences<E: Engine + 'static>(
     State(e): State<Arc<E>>,
-    headers: axum::http::HeaderMap,
     RawQuery(q): RawQuery,
+    req: axum::extract::Request,
 ) -> Response {
-    if let Some(resp) = check_accept_json(&headers) {
+    if let Some(resp) = check_request_negotiation(&req) {
         return resp;
     }
     match e.silences(SilenceQuery::from_query(q.as_deref())).await {
@@ -1839,10 +1917,10 @@ async fn get_silences<E: Engine + 'static>(
 }
 async fn get_silence<E: Engine + 'static>(
     State(e): State<Arc<E>>,
-    headers: axum::http::HeaderMap,
     Path(id): Path<String>,
+    req: axum::extract::Request,
 ) -> Response {
-    if let Some(resp) = check_accept_json(&headers) {
+    if let Some(resp) = check_request_negotiation(&req) {
         return resp;
     }
     if let Some(resp) = validate_uuid_path(&id) {
@@ -1858,14 +1936,12 @@ async fn post_silences<E: Engine + 'static>(
     req: axum::extract::Request,
 ) -> Response {
     let req_headers = req.headers().clone();
-    let (body, has_body) = match extract_json_post_body(req).await {
+    let (body, has_body) = match extract_json_body(req).await {
         Ok(v) => v,
         Err(resp) => return *resp,
     };
-    if !has_body {
-        if let Some(resp) = check_accept_json(&req_headers) {
-            return resp;
-        }
+    if let Some(resp) = check_accept_for_body(&req_headers, has_body) {
+        return resp;
     }
     let wire = match decode_single_json_value::<WirePostableSilence>(&body, "silence") {
         Ok(Some(w)) => w,
@@ -1910,10 +1986,10 @@ async fn post_silences<E: Engine + 'static>(
 }
 async fn delete_silence<E: Engine + 'static>(
     State(e): State<Arc<E>>,
-    headers: axum::http::HeaderMap,
     Path(id): Path<String>,
+    req: axum::extract::Request,
 ) -> Response {
-    if let Some(resp) = check_accept_json(&headers) {
+    if let Some(resp) = check_request_negotiation(&req) {
         return resp;
     }
     if let Some(resp) = validate_uuid_path(&id) {
@@ -1926,10 +2002,10 @@ async fn delete_silence<E: Engine + 'static>(
 }
 async fn get_receivers<E: Engine + 'static>(
     State(e): State<Arc<E>>,
-    headers: axum::http::HeaderMap,
     RawQuery(q): RawQuery,
+    req: axum::extract::Request,
 ) -> Response {
-    if let Some(resp) = check_accept_json(&headers) {
+    if let Some(resp) = check_request_negotiation(&req) {
         return resp;
     }
     let pairs = query_pairs(q.as_deref());
@@ -1940,9 +2016,9 @@ async fn get_receivers<E: Engine + 'static>(
 }
 async fn get_status<E: Engine + 'static>(
     State(e): State<Arc<E>>,
-    headers: axum::http::HeaderMap,
+    req: axum::extract::Request,
 ) -> Response {
-    if let Some(resp) = check_accept_json(&headers) {
+    if let Some(resp) = check_request_negotiation(&req) {
         return resp;
     }
     match e.status().await {
@@ -2587,6 +2663,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn post_silence_http_error_body_matches_go_validation_order_and_percent_q() {
+        use tower::ServiceExt;
+        let silences = Arc::new(crate::silence::Silences::new(std::time::Duration::from_secs(
+            3600,
+        )));
+        let cfg = crate::config::Config::load("route:\n  receiver: r\nreceivers:\n- name: r\n")
+            .unwrap();
+        let disp = Arc::new(crate::dispatch::Dispatcher::new(
+            crate::dispatch::Route::new(cfg.route.as_ref().unwrap()),
+            cfg.intervener(),
+        ));
+        let mut engine = engine::AlertmanagerEngine::new(
+            Arc::new(crate::provider::mem::MemAlerts::new()),
+            Arc::clone(&silences),
+            disp,
+            Arc::new(parking_lot::RwLock::new(cfg)),
+        );
+        engine.utf8_strict_mode = Some(false);
+        let app = router(Arc::new(engine));
+        let starts = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+        let ends = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+
+        let body = format!(
+            r#"{{"matchers":[{{"name":"ok","value":"[","isRegex":true}},{{"name":"service.name","value":"prod","isRegex":false}}],"startsAt":"{starts}","endsAt":"{ends}","createdBy":"u","comment":"c"}}"#
+        );
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/silences")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let raw = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            raw.starts_with(
+                r#""invalid silence: invalid label matcher 0 in set 0: invalid regular expression"#
+            ),
+            "{raw}"
+        );
+        assert!(raw.contains(r#"\"[\""#), "{raw}");
+        assert!(!raw.contains("service.name"), "{raw}");
+
+        let nul_body = format!(
+            r#"{{"matchers":[{{"name":"bad\u0000name","value":"v","isRegex":false}}],"startsAt":"{starts}","endsAt":"{ends}","createdBy":"u","comment":"c"}}"#
+        );
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/silences")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(nul_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let raw = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(
+            raw,
+            format!(
+                "{q}invalid silence: invalid label matcher 0 in set 0: invalid label name {b}{q}bad{b}{b}x00name{b}{q}{q}\n",
+                q = '"',
+                b = '\\',
+            ),
+        );
+    }
+
+    #[tokio::test]
     async fn post_go_json_binding_case_folding_duplicates_nulls_and_single_value_framing() {
         // F3, F5, F41: verify actual bound models through a capturing Engine.
         use tower::ServiceExt;
@@ -2844,6 +3007,104 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "accept={ok_accept:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn accept_negotiation_is_shared_across_v2_routes() {
+        use tower::ServiceExt;
+        let app = router(Arc::new(E));
+        let json_body = r#"[{"labels":{"alertname":"a"}}]"#;
+
+        // A bodyful GET negotiates against its body's content type, so an
+        // unsupported Accept does NOT produce 406 (Go BindValidRequest).
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/api/v2/alerts")
+                    .header("content-type", "application/json")
+                    .header("accept", "text/html")
+                    .body(axum::body::Body::from(json_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // A bare "Accept: *" is not "*/*": Go parses no usable media range
+        // and returns 406 for bodyless requests.
+        for (method, uri) in [
+            ("GET", "/api/v2/alerts"),
+            ("DELETE", "/api/v2/silence/00000000-0000-0000-0000-000000000000"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("accept", "*")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_ACCEPTABLE, "{method} {uri}");
+        }
+
+        // Explicit empty Accept header is a present header that parses to
+        // no offer -> 406, while a completely absent header -> 200.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/api/v2/alerts")
+                    .header("accept", "")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_ACCEPTABLE);
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/api/v2/alerts")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // POST /v2/alerts and /v2/silences share the same body-aware path:
+        // body present + unsupported Accept is accepted, bodyless is 406.
+        for (uri, body) in [
+            ("/api/v2/alerts", json_body),
+            (
+                "/api/v2/silences",
+                r#"{"matchers":[{"name":"a","value":"b","isRegex":false}],"startsAt":"2030-01-01T00:00:00Z","endsAt":"2030-01-01T01:00:00Z","createdBy":"me","comment":"c"}"#,
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .header("accept", "text/html")
+                        .body(axum::body::Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_ne!(resp.status(), StatusCode::NOT_ACCEPTABLE, "POST {uri}");
         }
     }
 
