@@ -1592,7 +1592,6 @@ impl Series for ChainedSeries {
     fn iterator(&self) -> Box<dyn SeriesIterator> {
         match self.sources.len() {
             0 => empty_series_iterator(),
-            1 => self.sources[0].iterator(),
             _ => Box::new(ChainedSampleIterator::new(
                 self.sources.iter().map(|source| source.iterator()).collect(),
             )),
@@ -1627,7 +1626,7 @@ struct ChainedSampleIterator {
 impl ChainedSampleIterator {
     fn new(iterators: Vec<Box<dyn SeriesIterator>>) -> Self {
         Self {
-            heap: Vec::with_capacity(iterators.len()),
+            heap: Vec::with_capacity(if iterators.len() > 1 { iterators.len() } else { 0 }),
             iterators,
             seek_scratch: Vec::new(),
             curr: None,
@@ -5550,10 +5549,271 @@ mod chained_sample_iterator_tests {
     }
 
     #[test]
-    fn chained_series_with_zero_or_one_source_does_not_wrap() {
+    fn chained_series_with_zero_sources_is_empty() {
         let empty = ChainedSeries::new(Labels::empty(), Vec::new());
         let mut it = empty.iterator();
         assert_eq!(it.next(), ValueType::None);
         assert!(it.err().is_none());
+    }
+
+    struct SamplesSeries(Vec<BufferedSample>);
+
+    impl Series for SamplesSeries {
+        fn labels(&self) -> Labels {
+            Labels::empty()
+        }
+
+        fn iterator(&self) -> Box<dyn SeriesIterator> {
+            boxed(std::slice::from_ref(&self.0)).pop().expect("one iterator")
+        }
+    }
+
+    fn singleton(samples: &[BufferedSample]) -> Box<dyn SeriesIterator> {
+        ChainedSeries::new(
+            Labels::empty(),
+            vec![Arc::new(SamplesSeries(samples.to_vec())) as Arc<dyn Series>],
+        )
+        .iterator()
+    }
+
+    #[test]
+    fn singleton_chained_series_matches_go_chain_on_random_next_seek_batch() {
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        for round in 0..4000 {
+            let source = random_sources(&mut rng, round % 3 != 0).swap_remove(0);
+            let mut lazy = singleton(&source);
+            let mut go = GoChain::new(boxed(std::slice::from_ref(&source)));
+            for step in 0..40 {
+                let (a, b) = match rng.below(4) {
+                    0 => {
+                        let target = rng.below(70) as i64 - 3;
+                        (lazy.seek(target), go.seek(target))
+                    }
+                    1 => {
+                        let len = 1 + rng.below(9) as usize;
+                        let stop = rng.below(80) as i64 - 3;
+                        let mut lazy_buf = vec![(0, 0.0); len];
+                        let mut go_buf = vec![(0, 0.0); len];
+                        let (ln, lvt) = lazy.next_float_batch(&mut lazy_buf, stop);
+                        let (gn, gvt) = go.next_float_batch(&mut go_buf, stop);
+                        assert_eq!((ln, lvt), (gn, gvt), "round {round} step {step}: shape");
+                        let bits = |buf: &[(i64, f64)]| -> Vec<(i64, u64)> {
+                            buf.iter().map(|(t, v)| (*t, v.to_bits())).collect()
+                        };
+                        assert_eq!(bits(&lazy_buf[..ln]), bits(&go_buf[..gn]));
+                        (lvt, gvt)
+                    }
+                    _ => (lazy.next(), go.next()),
+                };
+                assert_eq!(a, b, "round {round} step {step}: value type");
+                if a != ValueType::None {
+                    assert_eq!(observe(&*lazy, a), observe(&go, b), "round {round} step {step}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn singleton_chained_series_drops_duplicates_and_downgrades_first_hint_but_keeps_gauge() {
+        let h = |t: i64, count: u64, hint: CounterResetHint| BufferedSample::Histogram {
+            t,
+            st: 0,
+            histogram: PromHistogram {
+                counter_reset_hint: hint as i32,
+                count,
+                ..Default::default()
+            },
+        };
+        let source = vec![
+            h(1, 1, CounterResetHint::NotCounterReset),
+            h(1, 2, CounterResetHint::CounterReset),
+            h(2, 3, CounterResetHint::CounterReset),
+            h(3, 4, CounterResetHint::GaugeType),
+            h(4, 5, CounterResetHint::NotCounterReset),
+        ];
+        let collect = |it: &mut dyn SeriesIterator| -> Vec<(i64, u64, i32)> {
+            let mut out = Vec::new();
+            while it.next() == ValueType::Histogram {
+                let (t, h) = it.at_histogram();
+                out.push((t, h.count, h.counter_reset_hint));
+            }
+            out
+        };
+        let unknown = CounterResetHint::UnknownCounterReset as i32;
+        let expected = vec![
+            (1, 1, unknown),
+            (2, 3, CounterResetHint::CounterReset as i32),
+            (3, 4, CounterResetHint::GaugeType as i32),
+            (4, 5, CounterResetHint::NotCounterReset as i32),
+        ];
+        assert_eq!(collect(&mut *singleton(&source)), expected);
+        assert_eq!(collect(&mut GoChain::new(boxed(std::slice::from_ref(&source)))), expected);
+
+        // An advancing seek restarts the chain: the sample landed on is not consecutive, so a
+        // non-gauge hint is downgraded; GaugeType is not.
+        let mut it = singleton(&source);
+        assert_eq!(it.seek(2), ValueType::Histogram);
+        assert_eq!(it.at_histogram().1.counter_reset_hint, unknown);
+        assert_eq!(it.next(), ValueType::Histogram);
+        assert_eq!(it.at_histogram().1.counter_reset_hint, CounterResetHint::GaugeType as i32);
+        let mut it = singleton(&source);
+        assert_eq!(it.seek(3), ValueType::Histogram);
+        assert_eq!(it.at_histogram().1.counter_reset_hint, CounterResetHint::GaugeType as i32);
+        assert_eq!(
+            it.at_float_histogram().1.counter_reset_hint,
+            CounterResetHint::GaugeType as i32
+        );
+    }
+
+    struct CountingIterator {
+        inner: BufferedSeriesIterator,
+        nexts: Arc<std::sync::atomic::AtomicUsize>,
+        seeks: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl SeriesIterator for CountingIterator {
+        fn next(&mut self) -> ValueType {
+            self.nexts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.next()
+        }
+        fn seek(&mut self, timestamp: i64) -> ValueType {
+            self.seeks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.seek(timestamp)
+        }
+        fn at(&self) -> (i64, f64) {
+            self.inner.at()
+        }
+        fn at_histogram(&self) -> (i64, PromHistogram) {
+            self.inner.at_histogram()
+        }
+        fn at_float_histogram(&self) -> (i64, PromFloatHistogram) {
+            self.inner.at_float_histogram()
+        }
+        fn at_t(&self) -> i64 {
+            self.inner.at_t()
+        }
+        fn at_st(&self) -> i64 {
+            self.inner.at_st()
+        }
+        fn err(&self) -> Option<String> {
+            self.inner.err()
+        }
+    }
+
+    fn floats(range: std::ops::Range<i64>) -> Vec<BufferedSample> {
+        range
+            .map(|t| BufferedSample::Float {
+                t,
+                st: 0,
+                value: t as f64,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn chained_next_float_batch_stops_at_competing_timestamp_and_never_reseeks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let counted = |samples: Vec<BufferedSample>| {
+            let nexts = Arc::new(AtomicUsize::new(0));
+            let seeks = Arc::new(AtomicUsize::new(0));
+            let it = CountingIterator {
+                inner: BufferedSeriesIterator {
+                    samples,
+                    pos: 0,
+                    current: None,
+                    err: None,
+                },
+                nexts: Arc::clone(&nexts),
+                seeks: Arc::clone(&seeks),
+            };
+            (Box::new(it) as Box<dyn SeriesIterator>, nexts, seeks)
+        };
+        let (a, a_nexts, a_seeks) = counted(floats(0..100));
+        let (b, b_nexts, b_seeks) = counted(floats(50..51));
+        let mut it = ChainedSampleIterator::new(vec![a, b]);
+        let mut buf = vec![(0_i64, 0.0_f64); 1000];
+        let (n, vt) = it.next_float_batch(&mut buf, 40);
+        assert_eq!((n, vt), (41, ValueType::Float));
+        assert_eq!(a_nexts.load(Ordering::Relaxed), 41, "reads stop at the stop bound");
+        assert_eq!(b_nexts.load(Ordering::Relaxed), 1, "competing head is read once");
+
+        let (n, vt) = it.next_float_batch(&mut buf, i64::MAX);
+        assert_eq!((n, vt), (59, ValueType::None));
+        assert_eq!(buf[0].0, 41);
+        assert_eq!(buf[n - 1].0, 99);
+        assert_eq!(a_seeks.load(Ordering::Relaxed), 0);
+        assert_eq!(b_seeks.load(Ordering::Relaxed), 0);
+        assert_eq!(b_nexts.load(Ordering::Relaxed), 2);
+        assert_eq!(a_nexts.load(Ordering::Relaxed), 101);
+    }
+
+    struct FailAfter {
+        inner: BufferedSeriesIterator,
+        remaining: usize,
+    }
+
+    impl SeriesIterator for FailAfter {
+        fn next(&mut self) -> ValueType {
+            if self.remaining == 0 {
+                self.inner.err = Some("boom".to_string());
+                self.inner.current = None;
+                return ValueType::None;
+            }
+            self.remaining -= 1;
+            self.inner.next()
+        }
+        fn seek(&mut self, timestamp: i64) -> ValueType {
+            self.inner.seek(timestamp)
+        }
+        fn at(&self) -> (i64, f64) {
+            self.inner.at()
+        }
+        fn at_histogram(&self) -> (i64, PromHistogram) {
+            self.inner.at_histogram()
+        }
+        fn at_float_histogram(&self) -> (i64, PromFloatHistogram) {
+            self.inner.at_float_histogram()
+        }
+        fn at_t(&self) -> i64 {
+            self.inner.at_t()
+        }
+        fn at_st(&self) -> i64 {
+            self.inner.at_st()
+        }
+        fn err(&self) -> Option<String> {
+            self.inner.err()
+        }
+    }
+
+    #[test]
+    fn chained_child_failing_after_valid_prefix_surfaces_prefix_then_terminal_error() {
+        let failing = || -> Box<dyn SeriesIterator> {
+            Box::new(FailAfter {
+                inner: BufferedSeriesIterator {
+                    samples: floats(1..4),
+                    pos: 0,
+                    current: None,
+                    err: None,
+                },
+                remaining: 3,
+            })
+        };
+        let healthy = || boxed(&[floats(10..13)]).pop().expect("iterator");
+
+        let mut it = ChainedSampleIterator::new(vec![failing(), healthy()]);
+        let mut got = Vec::new();
+        while it.next() == ValueType::Float {
+            got.push(it.at_t());
+        }
+        assert_eq!(got, vec![1, 2, 3]);
+        assert_eq!(it.err().as_deref(), Some("boom"));
+        assert_eq!(it.next(), ValueType::None);
+
+        let mut it = ChainedSampleIterator::new(vec![failing(), healthy()]);
+        let mut buf = [(0_i64, 0.0_f64); 16];
+        let (n, vt) = it.next_float_batch(&mut buf, i64::MAX);
+        assert_eq!((n, vt), (3, ValueType::None));
+        assert_eq!(it.err().as_deref(), Some("boom"));
+        assert_eq!(it.seek(0), ValueType::None);
     }
 }
