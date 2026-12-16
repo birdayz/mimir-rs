@@ -340,6 +340,10 @@ enum Value {
     Alert(Alert),
     Alerts(GoSlice<Alert>),
     Data(Box<Data>),
+    /// Go `[]any` as returned by `list`.
+    List(Vec<Value>),
+    /// Go `map[string]any` as returned by `dict`.
+    Map(BTreeMap<String, Value>),
 }
 
 impl Value {
@@ -365,6 +369,8 @@ impl Value {
             Value::Pairs(v) => !v.is_empty(),
             Value::Strings(v) => !v.is_empty(),
             Value::Alerts(v) => !v.is_empty(),
+            Value::List(v) => !v.is_empty(),
+            Value::Map(v) => !v.is_empty(),
         }
     }
 
@@ -383,6 +389,20 @@ impl Value {
             Value::Alert(_) => "Alert",
             Value::Alerts(_) => "Alerts",
             Value::Data(_) => "Data",
+            Value::List(_) => "[]interface {}",
+            Value::Map(_) => "map[string]interface {}",
+        }
+    }
+
+    /// Go method set of the value's type.
+    fn has_method(&self, name: &str) -> bool {
+        match self {
+            Value::KV(_) => matches!(name, "SortedPairs" | "Names" | "Values" | "Remove"),
+            Value::Pairs(_) => matches!(name, "Names" | "Values"),
+            Value::Strings(_) => name == "Join",
+            Value::Alerts(_) => matches!(name, "Firing" | "Resolved"),
+            Value::Time(_) => time_has_method(name),
+            _ => false,
         }
     }
 
@@ -391,7 +411,7 @@ impl Value {
             Value::Nil => String::new(),
             Value::Bool(v) => v.to_string(),
             Value::Int(v) => v.to_string(),
-            Value::Float(v) => v.to_string(),
+            Value::Float(v) => go_format_g(*v, None, false),
             Value::String(v) => v.clone(),
             Value::SafeHtml(v) => return v.clone(),
             Value::RawString { bytes, safe_html } => {
@@ -405,13 +425,25 @@ impl Value {
             Value::KV(v) => v.to_string(),
             Value::Pair(v) => format!("{}={}", v.name, v.value),
             Value::Pairs(v) => Pairs(v.as_slice().to_vec()).to_string(),
-            Value::Strings(v) => Strings(
+            Value::Strings(v) => format!(
+                "[{}]",
                 v.as_slice()
                     .iter()
                     .map(|b| String::from_utf8_lossy(b).into_owned())
-                    .collect(),
-            )
-            .to_string(),
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            Value::List(v) => format!(
+                "[{}]",
+                v.iter().map(|i| i.render(false)).collect::<Vec<_>>().join(" ")
+            ),
+            Value::Map(v) => format!(
+                "map[{}]",
+                v.iter()
+                    .map(|(k, i)| format!("{k}:{}", i.render(false)))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
             Value::Alert(v) => format!(
                 "Labels:{}\nAnnotations:{}\nSource:{}",
                 v.labels, v.annotations, v.generator_url
@@ -502,6 +534,7 @@ impl Value {
                     _ => None,
                 }
             }
+            Value::Map(m) => Some(m.get(name).cloned().unwrap_or(Value::Nil)),
             _ => None,
         }
     }
@@ -550,6 +583,7 @@ impl Value {
             (Value::Alerts(alerts), "Resolved") => Ok(Value::Alerts(GoSlice::from_vec(
                 Alerts(alerts.as_slice().to_vec()).resolved().0,
             ))),
+            (Value::Time(t), method) if time_has_method(method) => time_method(t, method, args),
             _ => Err(format!(
                 "can't evaluate method {method} on {}",
                 self.type_name()
@@ -674,6 +708,7 @@ fn value_to_byte_strings(value: &Value) -> Vec<Vec<u8>> {
             .map(String::into_bytes)
             .collect(),
         Value::KV(v) => v.0.keys().cloned().map(String::into_bytes).collect(),
+        Value::List(v) => v.iter().map(|i| i.render_bytes(false)).collect(),
         _ => Vec::new(),
     }
 }
@@ -689,6 +724,7 @@ fn value_to_strings(value: &Value) -> Vec<String> {
         Value::RawString { bytes, .. } => vec![String::from_utf8_lossy(bytes).into_owned()],
         Value::Pairs(v) => Pairs(v.as_slice().to_vec()).names().0,
         Value::KV(v) => v.0.keys().cloned().collect(),
+        Value::List(v) => v.iter().map(|i| i.render(false)).collect(),
         _ => Vec::new(),
     }
 }
@@ -708,12 +744,26 @@ fn escape_html(s: &str) -> String {
     out
 }
 
+/// Go text/template JSEscapeString.
 fn escape_js(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '"' => out.push_str("\\\""),
+            '<' => out.push_str("\\u003C"),
+            '>' => out.push_str("\\u003E"),
+            '&' => out.push_str("\\u0026"),
+            '=' => out.push_str("\\u003D"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u00{:02X}", c as u32)),
+            c if !c.is_ascii() && (c.is_control() || c.is_whitespace() && c != ' ') => {
+                out.push_str(&format!("\\u{:04X}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -2581,12 +2631,14 @@ impl<'a> RenderContext<'a> {
     fn eval_path(&self, root: &Value, segments: &[String]) -> Result<Value, String> {
         let mut value = root.clone();
         for segment in segments {
-            if is_method_name(segment) {
+            if value.has_method(segment) {
                 value = value.call(segment, &[])?;
                 continue;
             }
             value = match value.field(segment) {
                 Some(next) => next,
+                // Go map[string]string lookups of a missing key yield "".
+                None if matches!(value, Value::KV(_)) => Value::String(String::new()),
                 None => {
                     return Err(format!(
                         "can't evaluate field {segment} in type {}",
@@ -2671,6 +2723,8 @@ impl<'a> RenderContext<'a> {
                 Value::Pairs(v) => v.len() as i64,
                 Value::Strings(v) => v.len() as i64,
                 Value::Alerts(v) => v.len() as i64,
+                Value::List(v) => v.len() as i64,
+                Value::Map(v) => v.len() as i64,
                 _ => 0,
             })),
             "slice" => {
@@ -2775,35 +2829,41 @@ impl<'a> RenderContext<'a> {
                             .cloned()
                             .map(Value::String)
                             .unwrap_or(Value::Nil),
-                        (Value::Alerts(alerts), Value::Int(i)) if *i >= 0 => alerts
-                            .as_slice()
-                            .get(*i as usize)
-                            .cloned()
-                            .map(Value::Alert)
-                            .unwrap_or(Value::Nil),
+                        (Value::Alerts(alerts), Value::Int(i)) if *i >= 0 && (*i as usize) < alerts.len() => {
+                            Value::Alert(alerts.as_slice()[*i as usize].clone())
+                        }
+                        (Value::List(items), Value::Int(i)) if *i >= 0 && (*i as usize) < items.len() => {
+                            items[*i as usize].clone()
+                        }
+                        (Value::Map(m), Value::String(key)) => {
+                            m.get(key).cloned().unwrap_or(Value::Nil)
+                        }
                         (Value::Alert(alert), Value::String(key)) => alert
                             .labels
                             .get(key)
                             .cloned()
                             .map(Value::String)
                             .unwrap_or(Value::Nil),
-                        (Value::Pairs(pairs), Value::Int(i)) if *i >= 0 => pairs
-                            .as_slice()
-                            .get(*i as usize)
-                            .cloned()
-                            .map(Value::Pair)
-                            .unwrap_or(Value::Nil),
+                        (Value::Pairs(pairs), Value::Int(i)) if *i >= 0 && (*i as usize) < pairs.len() => {
+                            Value::Pair(pairs.as_slice()[*i as usize].clone())
+                        }
                         (Value::Pair(pair), Value::String(field)) => match field.as_str() {
                             "Name" => Value::String(pair.name.clone()),
                             "Value" => Value::String(pair.value.clone()),
                             _ => Value::Nil,
                         },
-                        (Value::Strings(values), Value::Int(i)) if *i >= 0 => values
-                            .as_slice()
-                            .get(*i as usize)
-                            .cloned()
-                            .map(|b| value_from_bytes(b, false))
-                            .unwrap_or(Value::Nil),
+                        (Value::Strings(values), Value::Int(i)) if *i >= 0 && (*i as usize) < values.len() => {
+                            value_from_bytes(values.as_slice()[*i as usize].clone(), false)
+                        }
+                        (
+                            Value::Alerts(_)
+                            | Value::Pairs(_)
+                            | Value::Strings(_)
+                            | Value::List(_),
+                            Value::Int(i),
+                        ) => {
+                            return Err(format!("error calling index: index out of range: {i}"));
+                        }
                         (
                             Value::String(_) | Value::SafeHtml(_) | Value::RawString { .. },
                             Value::Int(i),
@@ -2819,8 +2879,15 @@ impl<'a> RenderContext<'a> {
             }
             "printf" => Ok(value_from_bytes(printf_bytes(&s(0), &args[1..]), false)),
             "print" => {
-                let parts: Vec<Vec<u8>> = args.iter().map(|v| v.render_bytes(false)).collect();
-                Ok(value_from_bytes(join_byte_slices(&parts, b" "), false))
+                // Go fmt.Sprint: a space only between operands when neither is a string.
+                let mut out: Vec<u8> = Vec::new();
+                for (i, v) in args.iter().enumerate() {
+                    if i > 0 && v.string_bytes().is_none() && args[i - 1].string_bytes().is_none() {
+                        out.push(b' ');
+                    }
+                    out.extend(v.render_bytes(false));
+                }
+                Ok(value_from_bytes(out, false))
             }
             "println" => {
                 let parts: Vec<Vec<u8>> = args.iter().map(|v| v.render_bytes(false)).collect();
@@ -2838,11 +2905,10 @@ impl<'a> RenderContext<'a> {
             ))),
             "queryFromGeneratorURL" => query_from_generator_url(&s(0)).map(Value::String),
             "date" => {
-                let formatted = match arg(1) {
-                    Value::Time(t) => format_go_layout(&t, &s(0)),
-                    other => format_go_time(&other.render(false), &s(0)),
-                };
-                Ok(Value::String(formatted))
+                match arg(1) {
+                    Value::Time(t) => Ok(Value::String(format_go_layout(&t, &s(0)))),
+                    other => Err(wrong_time_arg(&other)),
+                }
             }
             "toDate" => Ok(Value::Time(
                 parse_go_layout(&s(0), &s(1)).unwrap_or_else(|_| TemplateTime::from_utc(go_zero_time())),
@@ -2851,9 +2917,7 @@ impl<'a> RenderContext<'a> {
             "tz" => {
                 let time = match arg(1) {
                     Value::Time(t) => t.utc(),
-                    other => parse_time_value(&other.render(false))
-                        .ok_or_else(|| "invalid time".to_string())?
-                        .utc(),
+                    other => return Err(wrong_time_arg(&other)),
                 };
                 let tz_name = s(0);
                 let location = crate::timeinterval::Location::load(&tz_name)?;
@@ -2873,12 +2937,17 @@ impl<'a> RenderContext<'a> {
                     time.map(|t| (Utc::now() - t).num_seconds()).unwrap_or(0),
                 ))
             }
-            "humanizeDuration" => Ok(Value::String(humanize_duration(match arg(0) {
-                Value::Int(v) => v as f64,
-                Value::Float(v) => v,
-                Value::String(v) => v.parse().unwrap_or(0.0),
-                _ => 0.0,
-            }))),
+            "humanizeDuration" => {
+                let seconds = match arg(0) {
+                    Value::Int(v) => v as f64,
+                    Value::Float(v) => v,
+                    Value::String(v) => v
+                        .parse::<f64>()
+                        .map_err(|e| format!("strconv.ParseFloat: parsing {v:?}: {e}"))?,
+                    other => return Err(format!("can't convert {} to float", other.type_name())),
+                };
+                Ok(Value::String(humanize_duration(seconds)))
+            }
             "toJson" => Ok(Value::String(
                 serde_json::to_string(
                     &args
@@ -2911,18 +2980,17 @@ impl<'a> RenderContext<'a> {
                     }),
                 }
             }
-            "list" => Ok(Value::Strings(GoSlice::from_vec(
-                args.iter().map(|v| v.render_bytes(false)).collect(),
-            ))),
+            "list" => Ok(Value::List(args.to_vec())),
             "append" => {
                 let mut values = match arg(0) {
-                    Value::Strings(v) => v.as_slice().to_vec(),
-                    Value::String(v) | Value::SafeHtml(v) => vec![v.into_bytes()],
-                    Value::RawString { bytes, .. } => vec![bytes],
+                    Value::List(v) => v,
+                    Value::Strings(v) => v.as_slice().iter().map(|b| value_from_bytes(b.clone(), false)).collect(),
+                    Value::String(v) | Value::SafeHtml(v) => vec![Value::String(v)],
+                    Value::RawString { bytes, safe_html } => vec![value_from_bytes(bytes, safe_html)],
                     _ => Vec::new(),
                 };
-                values.extend(args.iter().skip(1).map(|v| v.render_bytes(false)));
-                Ok(Value::Strings(GoSlice::from_vec(values)))
+                values.extend(args.iter().skip(1).cloned());
+                Ok(Value::List(values))
             }
             "dict" => {
                 if !args.len().is_multiple_of(2) {
@@ -2930,9 +2998,12 @@ impl<'a> RenderContext<'a> {
                 }
                 let mut map = BTreeMap::new();
                 for pair in args.chunks(2) {
-                    map.insert(pair[0].render(false), pair[1].render(false));
+                    if pair[0].string_bytes().is_none() {
+                        return Err("dict keys must be strings".into());
+                    }
+                    map.insert(pair[0].render(false), pair[1].clone());
                 }
-                Ok(Value::KV(KV(map)))
+                Ok(Value::Map(map))
             }
             "routeLabels" => self.resolve_route_label(&s(0), depth).map(Value::String),
             other => Err(format!("function {other:?} not defined")),
@@ -3226,15 +3297,14 @@ fn value_to_iterable(value: Value) -> Vec<(Value, Value)> {
             .into_iter()
             .map(|(k, v)| (Value::String(k), Value::String(v)))
             .collect(),
+        Value::List(items) => items
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (Value::Int(i as i64), v))
+            .collect(),
+        Value::Map(m) => m.into_iter().map(|(k, v)| (Value::String(k), v)).collect(),
         _ => Vec::new(),
     }
-}
-
-fn is_method_name(name: &str) -> bool {
-    matches!(
-        name,
-        "SortedPairs" | "Names" | "Values" | "Remove" | "Join" | "Firing" | "Resolved"
-    )
 }
 
 /// Exact Alertmanager template function registry:
@@ -3500,58 +3570,526 @@ fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
     }
 }
 
+fn wrong_time_arg(value: &Value) -> String {
+    format!(
+        "wrong type for value; expected time.Time; got {}",
+        go_type_name(value)
+    )
+}
+
+fn go_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Nil => "<nil>",
+        Value::Bool(_) => "bool",
+        Value::Int(_) => "int",
+        Value::Float(_) => "float64",
+        Value::String(_) | Value::SafeHtml(_) | Value::RawString { .. } => "string",
+        other => other.type_name(),
+    }
+}
+
+const TIME_METHODS: &[&str] = &[
+    "Format",
+    "Year",
+    "Month",
+    "Day",
+    "Hour",
+    "Minute",
+    "Second",
+    "Nanosecond",
+    "YearDay",
+    "Weekday",
+    "Unix",
+    "UnixNano",
+    "UnixMilli",
+    "UnixMicro",
+    "String",
+    "UTC",
+    "IsZero",
+    "Before",
+    "After",
+    "Equal",
+];
+
+fn time_has_method(name: &str) -> bool {
+    TIME_METHODS.contains(&name)
+}
+
+/// The subset of Go time.Time methods usable from templates.
+fn time_method(t: &TemplateTime, method: &str, args: &[Value]) -> Result<Value, String> {
+    let want = |n: usize| -> Result<(), String> {
+        if args.len() == n {
+            Ok(())
+        } else {
+            Err(format!(
+                "wrong number of args for {method}: want {n} got {}",
+                args.len()
+            ))
+        }
+    };
+    let other_time = |args: &[Value]| -> Result<DateTime<Utc>, String> {
+        match args.first() {
+            Some(Value::Time(o)) => Ok(o.utc()),
+            Some(other) => Err(wrong_time_arg(other)),
+            None => Err(format!("wrong number of args for {method}: want 1 got 0")),
+        }
+    };
+    let dt = &t.dt;
+    Ok(match method {
+        "Format" => {
+            want(1)?;
+            Value::String(format_go_layout(t, &args[0].render(false)))
+        }
+        "Year" => {
+            want(0)?;
+            Value::Int(i64::from(dt.year()))
+        }
+        "Month" => {
+            want(0)?;
+            Value::String(dt.format("%B").to_string())
+        }
+        "Day" => {
+            want(0)?;
+            Value::Int(i64::from(dt.day()))
+        }
+        "Hour" => {
+            want(0)?;
+            Value::Int(i64::from(dt.hour()))
+        }
+        "Minute" => {
+            want(0)?;
+            Value::Int(i64::from(dt.minute()))
+        }
+        "Second" => {
+            want(0)?;
+            Value::Int(i64::from(dt.second()))
+        }
+        "Nanosecond" => {
+            want(0)?;
+            Value::Int(i64::from(dt.timestamp_subsec_nanos()))
+        }
+        "YearDay" => {
+            want(0)?;
+            Value::Int(i64::from(dt.ordinal()))
+        }
+        "Weekday" => {
+            want(0)?;
+            Value::String(dt.format("%A").to_string())
+        }
+        "Unix" => {
+            want(0)?;
+            Value::Int(dt.timestamp())
+        }
+        "UnixNano" => {
+            want(0)?;
+            Value::Int(dt.timestamp_nanos_opt().unwrap_or_default())
+        }
+        "UnixMilli" => {
+            want(0)?;
+            Value::Int(dt.timestamp_millis())
+        }
+        "UnixMicro" => {
+            want(0)?;
+            Value::Int(dt.timestamp_micros())
+        }
+        "String" => {
+            want(0)?;
+            Value::String(t.go_string())
+        }
+        "UTC" => {
+            want(0)?;
+            Value::Time(TemplateTime::from_utc(t.utc()))
+        }
+        "IsZero" => {
+            want(0)?;
+            Value::Bool(t.utc() == go_zero_time())
+        }
+        "Before" => {
+            want(1)?;
+            Value::Bool(t.utc() < other_time(args)?)
+        }
+        "After" => {
+            want(1)?;
+            Value::Bool(t.utc() > other_time(args)?)
+        }
+        "Equal" => {
+            want(1)?;
+            Value::Bool(t.utc() == other_time(args)?)
+        }
+        _ => return Err(format!("can't evaluate method {method} on time")),
+    })
+}
+
+/// Decimal digits (shortest round-trip, or rounded to prec significant digits)
+/// of a finite positive number and the position of the decimal point.
+fn float_digits(v: f64, prec: Option<usize>) -> (Vec<u8>, i32) {
+    let s = match prec {
+        None => format!("{v:e}"),
+        Some(p) => format!("{v:.*e}", p.saturating_sub(1)),
+    };
+    let (mantissa, exp) = s.split_once('e').unwrap_or((s.as_str(), "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let mut digits: Vec<u8> = mantissa.bytes().filter(u8::is_ascii_digit).collect();
+    while digits.len() > 1 && digits.last() == Some(&b'0') {
+        digits.pop();
+    }
+    (digits, exp + 1)
+}
+
+fn fmt_exp_digits(digits: &[u8], dp: i32, prec: usize, upper: bool) -> String {
+    let mut out = String::new();
+    out.push(digits.first().copied().unwrap_or(b'0') as char);
+    if prec > 0 {
+        out.push('.');
+        for i in 1..=prec {
+            out.push(digits.get(i).copied().unwrap_or(b'0') as char);
+        }
+    }
+    out.push(if upper { 'E' } else { 'e' });
+    let exp = dp - 1;
+    out.push(if exp < 0 { '-' } else { '+' });
+    out.push_str(&format!("{:02}", exp.abs()));
+    out
+}
+
+fn fmt_fixed_digits(digits: &[u8], dp: i32, prec: usize) -> String {
+    let mut out = String::new();
+    if dp > 0 {
+        for i in 0..dp as usize {
+            out.push(digits.get(i).copied().unwrap_or(b'0') as char);
+        }
+    } else {
+        out.push('0');
+    }
+    if prec > 0 {
+        out.push('.');
+        for i in 0..prec as i32 {
+            let j = dp + i;
+            out.push(if j >= 0 {
+                digits.get(j as usize).copied().unwrap_or(b'0') as char
+            } else {
+                '0'
+            });
+        }
+    }
+    out
+}
+
+/// Go strconv.FormatFloat(v, 'g', prec, 64); prec None is the shortest form.
+fn go_format_g(v: f64, prec: Option<usize>, upper: bool) -> String {
+    if v.is_nan() {
+        return "NaN".into();
+    }
+    if v.is_infinite() {
+        return if v > 0.0 { "+Inf".into() } else { "-Inf".into() };
+    }
+    let mut out = String::new();
+    if v.is_sign_negative() {
+        out.push('-');
+    }
+    let a = v.abs();
+    if a == 0.0 {
+        out.push('0');
+        return out;
+    }
+    let shortest = prec.is_none();
+    let prec = prec.map(|p| p.max(1));
+    let (digits, dp) = float_digits(a, prec);
+    let nd = digits.len() as i32;
+    let mut p = prec.map_or(nd, |p| p as i32);
+    let mut eprec = p;
+    if eprec > nd && nd >= dp {
+        eprec = nd;
+    }
+    if shortest {
+        eprec = 6;
+    }
+    let exp = dp - 1;
+    if exp < -4 || exp >= eprec {
+        if p > nd {
+            p = nd;
+        }
+        out.push_str(&fmt_exp_digits(&digits, dp, (p - 1).max(0) as usize, upper));
+    } else {
+        if p > dp {
+            p = nd;
+        }
+        out.push_str(&fmt_fixed_digits(&digits, dp, (p - dp).max(0) as usize));
+    }
+    out
+}
+
+/// Go strconv.FormatFloat(|v|, 'e', prec, 64) for a finite positive number.
+fn go_format_e(a: f64, prec: usize, upper: bool) -> String {
+    let s = format!("{a:.prec$e}");
+    let (mantissa, exp) = s.split_once('e').unwrap_or((s.as_str(), "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    format!(
+        "{mantissa}{}{}{:02}",
+        if upper { 'E' } else { 'e' },
+        if exp < 0 { '-' } else { '+' },
+        exp.abs()
+    )
+}
+
+#[derive(Default, Clone)]
+struct FmtFlags {
+    minus: bool,
+    plus: bool,
+    sharp: bool,
+    space: bool,
+    zero: bool,
+    width: Option<usize>,
+    prec: Option<usize>,
+}
+
+fn fmt_pad(s: String, f: &FmtFlags) -> String {
+    let width = f.width.unwrap_or(0);
+    let len = s.chars().count();
+    if len >= width {
+        return s;
+    }
+    let fill = " ".repeat(width - len);
+    if f.minus {
+        s + &fill
+    } else {
+        fill + &s
+    }
+}
+
+fn fmt_number(sign: &str, body: &str, f: &FmtFlags, zero_pad: bool) -> String {
+    let width = f.width.unwrap_or(0);
+    let len = sign.chars().count() + body.chars().count();
+    if f.zero && zero_pad && !f.minus && len < width {
+        format!("{sign}{}{body}", "0".repeat(width - len))
+    } else {
+        fmt_pad(format!("{sign}{body}"), f)
+    }
+}
+
+fn fmt_sign(neg: bool, f: &FmtFlags) -> &'static str {
+    if neg {
+        "-"
+    } else if f.plus {
+        "+"
+    } else if f.space {
+        " "
+    } else {
+        ""
+    }
+}
+
+fn fmt_int(v: i64, verb: char, f: &FmtFlags) -> Option<String> {
+    let mag = v.unsigned_abs();
+    let (mut digits, prefix) = match verb {
+        'd' | 'v' => (mag.to_string(), ""),
+        'b' => (format!("{mag:b}"), "0b"),
+        'o' => (format!("{mag:o}"), "0"),
+        'O' => (format!("{mag:o}"), "0o"),
+        'x' => (format!("{mag:x}"), "0x"),
+        'X' => (format!("{mag:X}"), "0X"),
+        'c' => {
+            let c = char::from_u32(u32::try_from(v).unwrap_or(0xFFFD)).unwrap_or('\u{FFFD}');
+            return Some(fmt_pad(c.to_string(), f));
+        }
+        'q' => {
+            let c = char::from_u32(u32::try_from(v).unwrap_or(0xFFFD)).unwrap_or('\u{FFFD}');
+            return Some(fmt_pad(format!("{:?}", c), f));
+        }
+        'U' => return Some(fmt_pad(format!("U+{mag:04X}"), f)),
+        _ => return None,
+    };
+    if let Some(p) = f.prec {
+        if p == 0 && mag == 0 {
+            digits.clear();
+        }
+        while digits.len() < p {
+            digits.insert(0, '0');
+        }
+    }
+    let use_prefix = (f.sharp && !matches!(verb, 'd' | 'v')) || verb == 'O';
+    let body = if use_prefix {
+        format!("{prefix}{digits}")
+    } else {
+        digits
+    };
+    Some(fmt_number(fmt_sign(v < 0, f), &body, f, f.prec.is_none()))
+}
+
+fn fmt_float(v: f64, verb: char, f: &FmtFlags) -> Option<String> {
+    if !matches!(verb, 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'v') {
+        return None;
+    }
+    if v.is_nan() || v.is_infinite() {
+        let sign = if v.is_nan() {
+            if f.plus { "+" } else if f.space { " " } else { "" }
+        } else if v > 0.0 {
+            "+"
+        } else {
+            "-"
+        };
+        let body = if v.is_nan() { "NaN" } else { "Inf" };
+        return Some(fmt_number(sign, body, f, false));
+    }
+    let neg = v.is_sign_negative();
+    let a = v.abs();
+    let body = match verb {
+        'e' | 'E' => go_format_e(a, f.prec.unwrap_or(6), verb == 'E'),
+        'f' | 'F' => format!("{a:.*}", f.prec.unwrap_or(6)),
+        _ => go_format_g(a, f.prec, verb == 'G'),
+    };
+    Some(fmt_number(fmt_sign(neg, f), &body, f, true))
+}
+
+fn fmt_string(bytes: &[u8], verb: char, f: &FmtFlags) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes).into_owned();
+    match verb {
+        's' | 'v' => {
+            let text = match f.prec {
+                Some(p) => text.chars().take(p).collect(),
+                None => text,
+            };
+            Some(fmt_pad(text, f))
+        }
+        'q' => {
+            let text: String = match f.prec {
+                Some(p) => text.chars().take(p).collect(),
+                None => text,
+            };
+            Some(fmt_pad(go_quote(&text), f))
+        }
+        'x' | 'X' => {
+            let hex: String = bytes
+                .iter()
+                .map(|b| {
+                    if verb == 'x' {
+                        format!("{b:02x}")
+                    } else {
+                        format!("{b:02X}")
+                    }
+                })
+                .collect();
+            Some(fmt_pad(hex, f))
+        }
+        _ => None,
+    }
+}
+
+fn go_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn fmt_value(verb: char, arg: &Value, f: &FmtFlags) -> Option<String> {
+    match arg {
+        Value::Int(v) => fmt_int(*v, verb, f),
+        Value::Float(v) => fmt_float(*v, verb, f),
+        Value::Bool(b) => matches!(verb, 't' | 'v').then(|| fmt_pad(b.to_string(), f)),
+        Value::Nil => (verb == 'v').then(|| fmt_pad("<nil>".into(), f)),
+        other => match other.string_bytes() {
+            Some(bytes) => fmt_string(bytes, verb, f),
+            None => matches!(verb, 'v' | 's').then(|| fmt_pad(other.render(false), f)),
+        },
+    }
+}
+
+/// Go fmt.Sprintf over template values.
 fn printf_bytes(format: &str, args: &[Value]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut args = args.iter();
-    let mut chars = format.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '%' {
-            let mut buf = [0u8; 4];
-            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+    let bytes = format.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut next_arg = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            out.push(bytes[i]);
+            i += 1;
             continue;
         }
-        let mut spec = String::new();
-        while let Some(&next) = chars.peek() {
-            if next.is_ascii_alphabetic() || next == '%' {
-                break;
+        i += 1;
+        let mut f = FmtFlags::default();
+        while let Some(&b) = bytes.get(i) {
+            match b {
+                b'-' => {
+                    f.minus = true;
+                    f.zero = false;
+                }
+                b'+' => f.plus = true,
+                b'#' => f.sharp = true,
+                b' ' => f.space = true,
+                b'0' => f.zero = !f.minus,
+                _ => break,
             }
-            spec.push(next);
-            chars.next();
+            i += 1;
         }
-        let verb = chars.next().unwrap_or('%');
+        let mut width = 0usize;
+        let mut has_width = false;
+        while let Some(&b) = bytes.get(i).filter(|b| b.is_ascii_digit()) {
+            width = width.saturating_mul(10).saturating_add(usize::from(b - b'0'));
+            has_width = true;
+            i += 1;
+        }
+        if has_width {
+            f.width = Some(width);
+        }
+        if bytes.get(i) == Some(&b'.') {
+            i += 1;
+            let mut p = 0usize;
+            while let Some(&b) = bytes.get(i).filter(|b| b.is_ascii_digit()) {
+                p = p.saturating_mul(10).saturating_add(usize::from(b - b'0'));
+                i += 1;
+            }
+            f.prec = Some(p);
+        }
+        let Some(rest) = format.get(i..).filter(|r| !r.is_empty()) else {
+            out.extend_from_slice(b"%!(NOVERB)");
+            break;
+        };
+        let verb = rest.chars().next().unwrap_or('%');
+        i += verb.len_utf8();
         if verb == '%' {
             out.push(b'%');
             continue;
         }
-        let value = args.next().cloned().unwrap_or(Value::Nil);
-        match verb {
-            's' | 'v' => out.extend_from_slice(&value.render_bytes(false)),
-            'q' => out.extend_from_slice(format!("{:?}", value.render(false)).as_bytes()),
-            'd' | 'i' => out.extend_from_slice(
-                match value {
-                    Value::Int(v) => v.to_string(),
-                    Value::Float(v) => (v as i64).to_string(),
-                    other => other.render(false),
+        let Some(arg) = args.get(next_arg) else {
+            out.extend_from_slice(format!("%!{verb}(MISSING)").as_bytes());
+            continue;
+        };
+        next_arg += 1;
+        match fmt_value(verb, arg, &f) {
+            Some(text) => {
+                if let (Some(raw), 's' | 'v', None, None) =
+                    (arg.string_bytes(), verb, f.width, f.prec)
+                {
+                    out.extend_from_slice(raw);
+                } else {
+                    out.extend_from_slice(text.as_bytes());
                 }
-                .as_bytes(),
+            }
+            None => out.extend_from_slice(
+                format!("%!{verb}({}={})", go_type_name(arg), arg.render(false)).as_bytes(),
             ),
-            'f' => {
-                let precision = spec.trim_start_matches('.').parse::<usize>().unwrap_or(6);
-                let number = match value {
-                    Value::Int(v) => v as f64,
-                    Value::Float(v) => v,
-                    _ => 0.0,
-                };
-                out.extend_from_slice(format!("{number:.precision$}").as_bytes());
-            }
-            't' => out.extend_from_slice(value.truthy().to_string().as_bytes()),
-            other => {
-                out.push(b'%');
-                out.extend_from_slice(spec.as_bytes());
-                let mut buf = [0u8; 4];
-                out.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
-            }
         }
+    }
+    if next_arg < args.len() {
+        let extra: Vec<String> = args[next_arg..]
+            .iter()
+            .map(|a| format!("{}={}", go_type_name(a), a.render(false)))
+            .collect();
+        out.extend_from_slice(format!("%!(EXTRA {})", extra.join(", ")).as_bytes());
     }
     out
 }
@@ -3600,6 +4138,10 @@ fn value_to_json(value: &Value) -> serde_json::Value {
                 .map(|a| value_to_json(&Value::Alert(a.clone())))
                 .collect(),
         ),
+        Value::List(v) => serde_json::Value::Array(v.iter().map(value_to_json).collect()),
+        Value::Map(v) => serde_json::Value::Object(
+            v.iter().map(|(k, i)| (k.clone(), value_to_json(i))).collect(),
+        ),
         Value::Data(v) => serde_json::json!({
             "receiver": v.receiver,
             "status": v.status,
@@ -3627,43 +4169,47 @@ fn title_case(s: &str) -> String {
     out
 }
 
-fn humanize_duration(seconds: f64) -> String {
-    if seconds < 0.0 {
-        return format!("-{}", humanize_duration(-seconds));
+/// Go prometheus/common helpers/templates HumanizeDuration.
+fn humanize_duration(v: f64) -> String {
+    if v.is_nan() || v.is_infinite() {
+        return go_format_g(v, Some(4), false);
     }
-    let units = [
-        ("y", 365.0 * 24.0 * 3600.0),
-        ("w", 7.0 * 24.0 * 3600.0),
-        ("d", 24.0 * 3600.0),
-        ("h", 3600.0),
-        ("m", 60.0),
-        ("s", 1.0),
-        ("ms", 0.001),
-    ];
-    let mut remaining = seconds;
-    let mut parts = Vec::new();
-    for (name, size) in units {
-        if remaining >= size || (name == "s" && parts.is_empty()) {
-            let count = (remaining / size).floor();
-            remaining -= count * size;
-            if count > 0.0 || name == "s" {
-                let value = if count.fract() == 0.0 {
-                    format!("{count:.0}")
-                } else {
-                    format!("{count:.2}")
-                };
-                parts.push(format!("{value}{name}"));
-            }
+    if v == 0.0 {
+        return format!("{}s", go_format_g(v, Some(4), false));
+    }
+    let mut v = v;
+    if v.abs() >= 1.0 {
+        let sign = if v < 0.0 {
+            v = -v;
+            "-"
+        } else {
+            ""
+        };
+        let duration = v as i64;
+        let seconds = duration % 60;
+        let minutes = (duration / 60) % 60;
+        let hours = (duration / 60 / 60) % 24;
+        let days = duration / 60 / 60 / 24;
+        if days != 0 {
+            return format!("{sign}{days}d {hours}h {minutes}m {seconds}s");
         }
-        if parts.len() == 2 {
+        if hours != 0 {
+            return format!("{sign}{hours}h {minutes}m {seconds}s");
+        }
+        if minutes != 0 {
+            return format!("{sign}{minutes}m {seconds}s");
+        }
+        return format!("{sign}{}s", go_format_g(v, Some(4), false));
+    }
+    let mut prefix = "";
+    for p in ["m", "u", "n", "p", "f", "a", "z", "y"] {
+        if v.abs() >= 1.0 {
             break;
         }
+        prefix = p;
+        v *= 1000.0;
     }
-    if parts.is_empty() {
-        "0s".into()
-    } else {
-        parts.join(" ")
-    }
+    format!("{}{prefix}s", go_format_g(v, Some(4), false))
 }
 
 fn go_zero_time() -> DateTime<Utc> {
@@ -4430,12 +4976,6 @@ fn parse_time_value(s: &str) -> Option<TemplateTime> {
         };
         TemplateTime { dt, tz_name }
     })
-}
-
-fn format_go_time(value: &str, layout: &str) -> String {
-    parse_time_value(value)
-        .map(|t| format_go_layout(&t, layout))
-        .unwrap_or_default()
 }
 
 pub fn grafana_explore_url(
@@ -5728,4 +6268,120 @@ mod tests {
             "2030-05-01T09:20:30.125"
         );
     }
+
+    fn go_exec(template: &str) -> Result<String, TemplateError> {
+        let t = Template::new("test").unwrap();
+        let mut data = t.data(
+            "receiver",
+            &BTreeMap::from([("alertname".to_string(), "WtAlert".to_string()), ("job".to_string(), "t014".to_string())]),
+            &BTreeMap::new(),
+            "",
+            &[Alert {
+                status: "firing".into(),
+                labels: KV::default(),
+                annotations: KV::default(),
+                starts_at: DateTime::<Utc>::UNIX_EPOCH,
+                ends_at: crate::util::go_zero_time(),
+                generator_url: String::new(),
+                fingerprint: "abc".into(),
+            }],
+        );
+        data.external_url = "http://am".into();
+        t.execute_text_string(template, &data)
+    }
+
+    #[test]
+    fn time_methods_work_on_alert_timestamps_and_date_helpers() {
+        assert_eq!(
+            go_exec(r#"{{ range .Alerts }}{{ .StartsAt.Format "2006-01-02T15:04:05Z07:00" }}{{ end }}"#).unwrap(),
+            "1970-01-01T00:00:00Z"
+        );
+        assert_eq!(go_exec(r#"{{ range .Alerts }}{{ .EndsAt.Format "2006" }}{{ end }}"#).unwrap(), "0001");
+        assert_eq!(go_exec(r#"{{ (index .Alerts 0).StartsAt.Year }}"#).unwrap(), "1970");
+        assert_eq!(go_exec(r#"{{ (tz "UTC" (index .Alerts 0).StartsAt).Format "15:04 MST" }}"#).unwrap(), "00:00 UTC");
+        assert_eq!(go_exec(r#"{{ (toDate "2006-01-02" "2024-05-06").Year }}"#).unwrap(), "2024");
+        assert_eq!(go_exec(r#"{{ (mustToDate "2006-01-02" "2024-05-06").Format "Jan 2" }}"#).unwrap(), "May 6");
+        assert_eq!(go_exec(r#"{{ (toDate "2006-01-02" "garbage").IsZero }}"#).unwrap(), "true");
+        assert_eq!(go_exec(r#"{{ (index .Alerts 0).StartsAt.Unix }}"#).unwrap(), "0");
+    }
+
+    #[test]
+    fn missing_map_keys_are_empty_and_real_errors_propagate() {
+        assert_eq!(go_exec("[{{ .CommonLabels.nonexist }}]").unwrap(), "[]");
+        assert_eq!(
+            go_exec("{{ with .CommonAnnotations.summary }}{{ . }}{{ else }}none{{ end }}").unwrap(),
+            "none"
+        );
+        for broken in [
+            "{{ .Alerts.Nope }}",
+            "{{ index .Alerts 5 }}",
+            "{{ nosuchfunc }}",
+            r#"{{ template "default.title" . }}"#,
+            r#"{{ date "2006-01-02" .GroupLabels.x }}"#,
+            "{{ .GroupLabels.alertname | len }} {{ .Data }}",
+            "{{ \"unterminated\n\" }}",
+        ] {
+            assert!(go_exec(broken).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn printf_follows_go_fmt() {
+        for (template, expected) in [
+            (r#"{{ printf "%03d" 2 }}"#, "002"),
+            (r#"{{ printf "%10s|" "WtAlert" }}"#, "   WtAlert|"),
+            (r#"{{ printf "%-5d|" 42 }}"#, "42   |"),
+            (r#"{{ printf "%+d" 5 }}"#, "+5"),
+            (r#"{{ printf "%5.2f" 3.14159 }}"#, " 3.14"),
+            (r#"{{ printf "%x %X %o %c %U" 255 255 8 65 65 }}"#, "ff FF 10 A U+0041"),
+            (r#"{{ printf "%e" 1234.5678 }}"#, "1.234568e+03"),
+            (r#"{{ printf "%g %v" 100000.0 1000000.0 }}"#, "100000 1e+06"),
+            (r#"{{ printf "%q %v %t" "a\"b" "s" true }}"#, r#""a\"b" s true"#),
+            (r#"{{ printf "%d%%" 5 }}"#, "5%"),
+            (r#"{{ printf "%d" "x" }}"#, "%!d(string=x)"),
+            (r#"{{ printf "%d %d" 1 }}"#, "1 %!d(MISSING)"),
+            (r#"{{ printf "x" 1 }}"#, "x%!(EXTRA int=1)"),
+        ] {
+            assert_eq!(go_exec(template).unwrap(), expected, "{template}");
+        }
+    }
+
+    #[test]
+    fn print_js_and_humanize_duration_follow_go() {
+        assert_eq!(go_exec(r#"{{ print 1 2 "a" "b" 3 }}"#).unwrap(), "1 2ab3");
+        assert_eq!(go_exec(r#"{{ js "a'b" }}"#).unwrap(), r"a\'b");
+        assert_eq!(go_exec(r#"{{ js "<x>&=" }}"#).unwrap(), r"\u003Cx\u003E\u0026\u003D");
+        for (input, expected) in [
+            ("3725.5", "1h 2m 5s"),
+            ("90061", "1d 1h 1m 1s"),
+            ("90", "1m 30s"),
+            ("5", "5s"),
+            ("1.5", "1.5s"),
+            ("0.0123", "12.3ms"),
+            ("0", "0s"),
+            ("-90", "-1m 30s"),
+        ] {
+            assert_eq!(
+                go_exec(&format!("{{{{ humanizeDuration {input} }}}}")).unwrap(),
+                expected,
+                "{input}"
+            );
+        }
+        assert!(go_exec(r#"{{ humanizeDuration "abc" }}"#).is_err());
+    }
+
+    #[test]
+    fn lists_dicts_and_strings_render_and_encode_like_go() {
+        assert_eq!(go_exec("{{ list 1 2 3 }}").unwrap(), "[1 2 3]");
+        assert_eq!(go_exec(r#"{{ toJson (list 1 "a" true) }}"#).unwrap(), r#"[1,"a",true]"#);
+        assert_eq!(go_exec(r#"{{ toJson (dict "a" 1 "b" "x") }}"#).unwrap(), r#"{"a":1,"b":"x"}"#);
+        assert_eq!(go_exec(r#"{{ (dict "a" 1).a }}"#).unwrap(), "1");
+        assert!(go_exec("{{ dict 1 2 }}").is_err());
+        assert_eq!(go_exec("{{ .GroupLabels.Values }}").unwrap(), "[WtAlert t014]");
+        assert_eq!(go_exec("{{ .GroupLabels.Names }}").unwrap(), "[alertname job]");
+        assert_eq!(go_exec(r#"{{ .GroupLabels.Values.Join "," }}"#).unwrap(), "WtAlert,t014");
+        assert_eq!(go_exec("{{ .GroupLabels }}").unwrap(), "alertname=WtAlert, job=t014");
+        assert_eq!(go_exec(r#"{{ range $i, $e := list "x" "y" }}{{ $i }}{{ $e }}{{ end }}"#).unwrap(), "0x1y");
+    }
+
 }

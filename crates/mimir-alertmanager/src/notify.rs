@@ -883,20 +883,22 @@ impl TemplateData {
 }
 
 pub trait TemplateRenderer: Send + Sync {
-    fn render(&self, text: &str, data: &TemplateData) -> String;
-    /// Like [`Self::render`] but reports template errors instead of swallowing them.
-    fn try_render(&self, text: &str, data: &TemplateData) -> std::result::Result<String, String> {
-        Ok(self.render(text, data))
-    }
-    fn render_html(&self, text: &str, data: &TemplateData) -> String {
-        self.render(text, data)
+    /// Go `ExecuteTextString`; template errors are reported, never swallowed.
+    fn try_render(&self, text: &str, data: &TemplateData) -> std::result::Result<String, String>;
+    /// Go `ExecuteHTMLString`.
+    fn try_render_html(
+        &self,
+        text: &str,
+        data: &TemplateData,
+    ) -> std::result::Result<String, String> {
+        self.try_render(text, data)
     }
 }
 #[derive(Debug, Default, Clone)]
 pub struct PlainTemplate;
 impl TemplateRenderer for PlainTemplate {
-    fn render(&self, text: &str, _data: &TemplateData) -> String {
-        text.into()
+    fn try_render(&self, text: &str, _data: &TemplateData) -> std::result::Result<String, String> {
+        Ok(text.into())
     }
 }
 
@@ -942,19 +944,18 @@ impl From<&TemplateData> for crate::template::Data {
     }
 }
 impl TemplateRenderer for AlertmanagerTemplate {
-    fn render(&self, text: &str, data: &TemplateData) -> String {
-        self.template
-            .execute_text_string(text, &data.into())
-            .unwrap_or_default()
-    }
-    fn render_html(&self, text: &str, data: &TemplateData) -> String {
-        self.template
-            .execute_html_string(text, &data.into())
-            .unwrap_or_default()
-    }
     fn try_render(&self, text: &str, data: &TemplateData) -> std::result::Result<String, String> {
         self.template
             .execute_text_string(text, &data.into())
+            .map_err(|e| e.to_string())
+    }
+    fn try_render_html(
+        &self,
+        text: &str,
+        data: &TemplateData,
+    ) -> std::result::Result<String, String> {
+        self.template
+            .execute_html_string(text, &data.into())
             .map_err(|e| e.to_string())
     }
 }
@@ -997,8 +998,50 @@ impl NotifyContext {
     }
 }
 
-fn render(ctx: &NotifyContext, data: &TemplateData, text: &str) -> String {
-    ctx.renderer.render(text, data)
+/// Go `notify.TmplText` / `notify.TmplHTML`: the first template error is
+/// sticky, later calls return "" and the notifier aborts through [`Tmpl::check`]
+/// before anything is sent.
+struct Tmpl<'a> {
+    ctx: &'a NotifyContext,
+    data: &'a TemplateData,
+    err: parking_lot::Mutex<Option<String>>,
+}
+impl<'a> Tmpl<'a> {
+    fn new(ctx: &'a NotifyContext, data: &'a TemplateData) -> Self {
+        Self {
+            ctx,
+            data,
+            err: parking_lot::Mutex::new(None),
+        }
+    }
+    fn text(&self, text: &str) -> String {
+        self.run(|| self.ctx.renderer.try_render(text, self.data))
+    }
+    fn html(&self, text: &str) -> String {
+        self.run(|| self.ctx.renderer.try_render_html(text, self.data))
+    }
+    fn run(&self, f: impl FnOnce() -> std::result::Result<String, String>) -> String {
+        let mut err = self.err.lock();
+        if err.is_some() {
+            return String::new();
+        }
+        match f() {
+            Ok(s) => s,
+            Err(e) => {
+                *err = Some(e);
+                String::new()
+            }
+        }
+    }
+    fn error(&self) -> Option<String> {
+        self.err.lock().clone()
+    }
+    fn check(&self) -> Result<()> {
+        match self.error() {
+            Some(e) => Err(NotifyError::Failed(format!("templating error: {e}"))),
+            None => Ok(()),
+        }
+    }
 }
 
 fn url_str(v: &Option<crate::config::SecretUrl>) -> String {
@@ -1044,15 +1087,55 @@ async fn post_json_plain(
         .map_err(|e| NotifyError::Recoverable(redact_url(&e.to_string())))?;
     Ok(response)
 }
+/// Go `notify.Retrier{}`: 2xx succeeds, 5xx retries, everything else is final.
 async fn check_response(response: reqwest::Response) -> Result<bool> {
+    check_response_codes(response, &[], true, false).await
+}
+/// Go `notify.Retrier{RetryCodes: ...}.Check`. `wrap_reason` mirrors
+/// `NewErrorWithReason`: the error then carries the `status <code>` marker the
+/// dispatcher maps to a failure reason, otherwise the reason stays `other`.
+async fn check_response_codes(
+    response: reqwest::Response,
+    retry_codes: &[u16],
+    wrap_reason: bool,
+    pagerduty_details: bool,
+) -> Result<bool> {
     let status = response.status().as_u16();
     let body = response.text().await.unwrap_or_default();
     if (200..300).contains(&status) {
-        Ok(false)
-    } else if status == 429 || status >= 500 {
-        Err(NotifyError::Recoverable(format!("status {status}: {body}")))
+        return Ok(false);
+    }
+    let details = if pagerduty_details {
+        pagerduty_error_details(status, &body)
     } else {
-        Err(NotifyError::Failed(format!("status {status}: {body}")))
+        body
+    };
+    let msg = if wrap_reason {
+        format!("status {status}: {details}")
+    } else {
+        format!("unexpected status code {status}: {details}")
+    };
+    if status / 100 == 5 || retry_codes.contains(&status) {
+        Err(NotifyError::Recoverable(msg))
+    } else {
+        Err(NotifyError::Failed(msg))
+    }
+}
+/// Go `pagerduty.errDetails`.
+fn pagerduty_error_details(status: u16, body: &str) -> String {
+    if status != 400 {
+        return String::new();
+    }
+    #[derive(serde::Deserialize)]
+    struct Pgr {
+        #[serde(default)]
+        message: String,
+        #[serde(default)]
+        errors: Vec<String>,
+    }
+    match serde_json::from_str::<Pgr>(body) {
+        Ok(p) => format!("{}: {}", p.message, p.errors.join(",")),
+        Err(_) => String::new(),
     }
 }
 fn redact_url(s: &str) -> String {
@@ -1061,12 +1144,19 @@ fn redact_url(s: &str) -> String {
         .replace_all(s, "[REDACTED]")
         .into_owned()
 }
+/// Go `notify.TruncateInRunes`: the last kept rune is replaced by the `…`
+/// truncation marker, except for tiny limits.
 fn truncate_runes(s: &str, max: usize) -> (String, bool) {
-    if s.chars().count() > max {
-        (s.chars().take(max).collect(), true)
-    } else {
-        (s.into(), false)
+    let count = s.chars().count();
+    if count <= max {
+        return (s.into(), false);
     }
+    if max <= 3 {
+        return (s.chars().take(max).collect(), true);
+    }
+    let mut out: String = s.chars().take(max - 1).collect();
+    out.push('…');
+    (out, true)
 }
 
 /// Go `notify.UserAgentHeader = version.ComponentUserAgent("Alertmanager")`.
@@ -1216,11 +1306,9 @@ impl Notifier for Webhook {
         } else {
             alerts.len()
         };
-        let url = render(
-            ctx,
-            &data,
-            &file_or(&self.config.url.0, &self.config.url_file)?,
-        );
+        let tt = Tmpl::new(ctx, &data);
+        let url = tt.text(&file_or(&self.config.url.0, &self.config.url_file)?);
+        tt.check()?;
         let msg = WebhookMessage {
             data: ctx.data(&alerts[..n]),
             version: "4".into(),
@@ -1317,12 +1405,26 @@ impl Notifier for Slack {
     }
     async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(ctx, &data, s);
+        let tt = Tmpl::new(ctx, &data);
+        let r = |s: &str| tt.text(s);
         let md = if self.config.mrkdwn_in.is_empty() {
             vec!["fallback".into(), "pretext".into(), "text".into()]
         } else {
             self.config.mrkdwn_in.clone()
         };
+        // Go evaluates the attachment scalars first, then fields and actions,
+        // then the request fields; the first template error blanks everything
+        // after it but Slack still sends (slack.go never checks the error).
+        let title = truncate_runes(&r(&self.config.title), 1024).0;
+        let title_link = r(&self.config.title_link);
+        let pretext = r(&self.config.pretext);
+        let text = r(&self.config.text);
+        let fallback = r(&self.config.fallback);
+        let callback_id = r(&self.config.callback_id);
+        let image_url = r(&self.config.image_url);
+        let thumb_url = r(&self.config.thumb_url);
+        let footer = r(&self.config.footer);
+        let color = r(&self.config.color);
         let fields = self
             .config
             .fields
@@ -1353,16 +1455,16 @@ impl Notifier for Slack {
             })
             .collect();
         let att = SlackAttachment {
-            title: truncate_runes(&r(&self.config.title), 150).0,
-            title_link: r(&self.config.title_link),
-            pretext: r(&self.config.pretext),
-            text: r(&self.config.text),
-            fallback: r(&self.config.fallback),
-            callback_id: r(&self.config.callback_id),
-            image_url: r(&self.config.image_url),
-            thumb_url: r(&self.config.thumb_url),
-            footer: r(&self.config.footer),
-            color: r(&self.config.color),
+            title,
+            title_link,
+            pretext,
+            text,
+            fallback,
+            callback_id,
+            image_url,
+            thumb_url,
+            footer,
+            color,
             mrkdwn_in: md,
             fields,
             actions,
@@ -1394,13 +1496,15 @@ impl Notifier for Slack {
     }
 }
 
+const PAGERDUTY_API_V1: &str = "https://events.pagerduty.com/generic/2010-04-15/create_event.json";
+const PAGERDUTY_MAX_EVENT_SIZE: usize = 512000;
+const PAGERDUTY_MAX_DESCRIPTION_RUNES: usize = 1024;
+
 #[derive(Debug, Serialize)]
 struct PagerDutyPayload {
     summary: String,
     source: String,
     severity: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    timestamp: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     class: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -1410,6 +1514,9 @@ struct PagerDutyPayload {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     custom_details: BTreeMap<String, Value>,
 }
+/// Go `pagerDutyMessage`, shared by the v1 and v2 event APIs. Field order and
+/// omission rules follow the Go struct tags, so `event_action` and `payload`
+/// are always present (empty / null on v1).
 #[derive(Debug, Serialize)]
 struct PagerDutyMessage {
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -1420,11 +1527,12 @@ struct PagerDutyMessage {
     dedup_key: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     incident_key: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     event_type: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     description: String,
     event_action: String,
-    payload: PagerDutyPayload,
+    payload: Option<PagerDutyPayload>,
     #[serde(skip_serializing_if = "String::is_empty")]
     client: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -1439,16 +1547,154 @@ struct PagerDutyMessage {
 pub struct PagerDuty {
     pub config: PagerdutyConfig,
     pub client: ReceiverClient,
+    /// Go `Notifier.apiV1`: the hard-coded v1 endpoint, set only for `service_key` configs.
+    pub api_v1: String,
 }
 impl PagerDuty {
     pub fn new(config: PagerdutyConfig) -> Self {
+        let api_v1 = if !config.service_key.is_empty() || !config.service_key_file.is_empty() {
+            PAGERDUTY_API_V1.to_string()
+        } else {
+            String::new()
+        };
         Self {
             config,
             client: ReceiverClient::new(),
+            api_v1,
         }
     }
     pub fn dedup_key(&self, group_key: &str) -> String {
         group_key_sha256(group_key)
+    }
+    fn encode_message(&self, msg: &mut PagerDutyMessage) -> Result<Value> {
+        let mut body =
+            serde_json::to_value(&*msg).map_err(|e| NotifyError::Failed(e.to_string()))?;
+        let len = serde_json::to_vec(&body).map(|v| v.len()).unwrap_or(0);
+        if len > PAGERDUTY_MAX_EVENT_SIZE {
+            let truncated = json!({"error": "Custom details have been removed because the original event exceeds the maximum size of 512kB"});
+            let truncated: BTreeMap<String, Value> = serde_json::from_value(truncated)
+                .map_err(|e| NotifyError::Failed(e.to_string()))?;
+            if !self.api_v1.is_empty() {
+                msg.details = truncated;
+            } else if let Some(p) = msg.payload.as_mut() {
+                p.custom_details = truncated;
+            }
+            body = serde_json::to_value(&*msg).map_err(|e| NotifyError::Failed(e.to_string()))?;
+        }
+        Ok(body)
+    }
+    async fn notify_v1(
+        &self,
+        ctx: &NotifyContext,
+        data: &TemplateData,
+        event_type: &str,
+        details: BTreeMap<String, Value>,
+    ) -> Result<bool> {
+        let tt = Tmpl::new(ctx, data);
+        let description = truncate_runes(&tt.text(&self.config.description), PAGERDUTY_MAX_DESCRIPTION_RUNES).0;
+        let service_key = file_or(self.config.service_key.expose(), &self.config.service_key_file)?;
+        let mut msg = PagerDutyMessage {
+            routing_key: String::new(),
+            service_key: tt.text(&service_key),
+            dedup_key: String::new(),
+            incident_key: self.dedup_key(&ctx.group_key),
+            event_type: event_type.into(),
+            description,
+            event_action: String::new(),
+            payload: None,
+            client: String::new(),
+            client_url: String::new(),
+            details,
+            images: Vec::new(),
+            links: Vec::new(),
+        };
+        if event_type == "trigger" {
+            msg.client = tt.text(&self.config.client);
+            msg.client_url = tt.text(&self.config.client_url);
+        }
+        if let Some(e) = tt.error() {
+            return Err(NotifyError::Failed(format!(
+                "failed to template PagerDuty v1 message: {e}"
+            )));
+        }
+        if msg.service_key.is_empty() {
+            return Err(NotifyError::Failed("service key cannot be empty".into()));
+        }
+        let body = self.encode_message(&mut msg)?;
+        let response = post_json(&self.client, &self.api_v1, &body)
+            .await
+            .map_err(|e| NotifyError::Recoverable(format!("failed to post message to PagerDuty v1: {e}")))?;
+        check_response_codes(response, &[403], false, true).await
+    }
+    async fn notify_v2(
+        &self,
+        ctx: &NotifyContext,
+        data: &TemplateData,
+        event_type: &str,
+        details: BTreeMap<String, Value>,
+    ) -> Result<bool> {
+        let tt = Tmpl::new(ctx, data);
+        let severity = if self.config.severity.is_empty() {
+            "error"
+        } else {
+            self.config.severity.as_str()
+        };
+        let summary = truncate_runes(&tt.text(&self.config.description), PAGERDUTY_MAX_DESCRIPTION_RUNES).0;
+        let routing_key = file_or(self.config.routing_key.expose(), &self.config.routing_key_file)?;
+        let mut msg = PagerDutyMessage {
+            routing_key: tt.text(&routing_key),
+            service_key: String::new(),
+            dedup_key: self.dedup_key(&ctx.group_key),
+            incident_key: String::new(),
+            event_type: String::new(),
+            description: String::new(),
+            event_action: event_type.into(),
+            payload: Some(PagerDutyPayload {
+                summary,
+                source: tt.text(&self.config.source),
+                severity: tt.text(severity),
+                class: tt.text(&self.config.class),
+                component: tt.text(&self.config.component),
+                group: tt.text(&self.config.group),
+                custom_details: details,
+            }),
+            client: tt.text(&self.config.client),
+            client_url: tt.text(&self.config.client_url),
+            details: BTreeMap::new(),
+            images: Vec::new(),
+            links: Vec::new(),
+        };
+        for i in &self.config.images {
+            let (src, alt, href) = (tt.text(&i.src), tt.text(&i.alt), tt.text(&i.href));
+            if !src.is_empty() {
+                msg.images.push(json!({"src": src, "alt": alt, "href": href}));
+            }
+        }
+        for l in &self.config.links {
+            let (href, text) = (tt.text(&l.href), tt.text(&l.text));
+            if !href.is_empty() {
+                msg.links.push(json!({"href": href, "text": text}));
+            }
+        }
+        if let Some(e) = tt.error() {
+            return Err(NotifyError::Failed(format!(
+                "failed to template PagerDuty v2 message: {e}"
+            )));
+        }
+        if msg.routing_key.is_empty() {
+            return Err(NotifyError::Failed("routing key cannot be empty".into()));
+        }
+        let body = self.encode_message(&mut msg)?;
+        let url = self
+            .config
+            .url
+            .as_ref()
+            .map(|u| u.as_str().to_string())
+            .unwrap_or_default();
+        let response = post_json(&self.client, &url, &body)
+            .await
+            .map_err(|e| NotifyError::Recoverable(format!("failed to post message to PagerDuty: {e}")))?;
+        check_response_codes(response, &[429], true, true).await
     }
 }
 #[async_trait]
@@ -1458,71 +1704,43 @@ impl Notifier for PagerDuty {
     }
     async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(ctx, &data, s);
-        let resolved = data.status == "resolved";
-        let action = if resolved { "resolve" } else { "trigger" };
-        let details: BTreeMap<String, serde_json::Value> = self
-            .config
-            .details
-            .iter()
-            .map(|(k, v)| {
-                let mut render_ok = |s: &str| Ok(r(s));
-                (
-                    r(k),
-                    deep_copy_with_template(v, &mut render_ok).unwrap_or_else(|_| v.clone()),
-                )
-            })
-            .collect();
-        let msg = PagerDutyMessage {
-            routing_key: r(self.config.routing_key.expose()),
-            service_key: r(self.config.service_key.expose()),
-            dedup_key: self.dedup_key(&ctx.group_key),
-            incident_key: self.dedup_key(&ctx.group_key),
-            event_type: "alert".into(),
-            description: r(&self.config.description),
-            event_action: action.into(),
-            payload: PagerDutyPayload {
-                summary: r(&self.config.description),
-                source: r(&self.config.source),
-                severity: if self.config.severity.is_empty() {
-                    if resolved {
-                        "info".into()
-                    } else {
-                        "critical".into()
-                    }
-                } else {
-                    r(&self.config.severity)
-                },
-                timestamp: Utc::now().to_rfc3339(),
-                class: r(&self.config.class),
-                component: r(&self.config.component),
-                group: r(&self.config.group),
-                custom_details: details.clone(),
-            },
-            client: r(&self.config.client),
-            client_url: r(&self.config.client_url),
-            details,
-            images: self
-                .config
-                .images
-                .iter()
-                .map(|i| json!({"src":r(&i.src),"alt":r(&i.alt),"href":r(&i.href)}))
-                .collect(),
-            links: self
-                .config
-                .links
-                .iter()
-                .map(|l| json!({"href":r(&l.href),"text":r(&l.text)}))
-                .collect(),
+        let event_type = if data.status == "resolved" {
+            "resolve"
+        } else {
+            "trigger"
         };
-        let url = self
-            .config
-            .url
-            .as_ref()
-            .map(|u| u.as_str().to_string())
-            .unwrap_or_default();
-        let body = serde_json::to_value(&msg).map_err(|e| NotifyError::Failed(e.to_string()))?;
-        check_response(post_json(&self.client, &url, &body).await?).await
+        let dt = Tmpl::new(ctx, &data);
+        let mut details = BTreeMap::new();
+        for (k, v) in &self.config.details {
+            let mut render_text = |text: &str| {
+                let out = dt.text(text);
+                match dt.error() {
+                    Some(e) => Err(e),
+                    None => Ok(out),
+                }
+            };
+            let rendered = deep_copy_with_template(v, &mut render_text)
+                .map_err(|e| NotifyError::Failed(format!("failed to render details: {e}")))?;
+            details.insert(k.clone(), rendered);
+        }
+        let run = async {
+            if self.api_v1.is_empty() {
+                self.notify_v2(ctx, &data, event_type, details).await
+            } else {
+                self.notify_v1(ctx, &data, event_type, details).await
+            }
+        };
+        if self.config.timeout.is_zero() {
+            run.await
+        } else {
+            match tokio::time::timeout(self.config.timeout, run).await {
+                Ok(result) => result,
+                Err(_) => Err(NotifyError::Recoverable(format!(
+                    "configured pagerduty timeout reached ({:?})",
+                    self.config.timeout
+                ))),
+            }
+        }
     }
 }
 
@@ -1547,7 +1765,7 @@ struct OpsGenieMessage {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     actions: Vec<String>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, PartialEq, Eq)]
 struct OpsGenieResponder {
     #[serde(skip_serializing_if = "String::is_empty")]
     id: String,
@@ -1571,6 +1789,104 @@ impl OpsGenie {
     pub fn alias(&self, group_key: &str) -> String {
         group_key_sha256(group_key)
     }
+    /// Go `createRequests`: the ordered `(method, url, body)` list for one notification.
+    fn create_requests(
+        &self,
+        ctx: &NotifyContext,
+        data: &TemplateData,
+        tt: &Tmpl<'_>,
+    ) -> Result<Vec<(reqwest::Method, String, Value)>> {
+        let base = self
+            .config
+            .api_url
+            .as_ref()
+            .map(|u| u.as_str().to_string())
+            .unwrap_or_default();
+        let alias = self.alias(&ctx.group_key);
+        let mut details = data.common_labels.clone();
+        for (k, v) in &self.config.details {
+            details.insert(k.clone(), tt.text(v));
+        }
+        let mut requests = Vec::new();
+        if data.status == "resolved" {
+            let url = url_with_path_suffix(&base, &format!("v2/alerts/{alias}/close"))
+                + "?identifierType=alias";
+            requests.push((
+                reqwest::Method::POST,
+                url,
+                json!({"source": tt.text(&self.config.source)}),
+            ));
+            return Ok(requests);
+        }
+        let message = truncate_runes(&tt.text(&self.config.message), 130).0;
+        let mut responders = Vec::new();
+        for r in &self.config.responders {
+            let responder = OpsGenieResponder {
+                id: tt.text(&r.id),
+                name: tt.text(&r.name),
+                username: tt.text(&r.username),
+                r#type: tt.text(&r.r#type),
+            };
+            if responder.id.is_empty()
+                && responder.name.is_empty()
+                && responder.username.is_empty()
+                && responder.r#type.is_empty()
+            {
+                continue;
+            }
+            if responder.r#type == "teams" {
+                for team in safe_split(&responder.name, ",") {
+                    responders.push(OpsGenieResponder {
+                        id: String::new(),
+                        name: tt.text(&team),
+                        username: String::new(),
+                        r#type: tt.text("team"),
+                    });
+                }
+                continue;
+            }
+            responders.push(responder);
+        }
+        let msg = OpsGenieMessage {
+            alias: alias.clone(),
+            message: message.clone(),
+            description: tt.text(&self.config.description),
+            details,
+            source: tt.text(&self.config.source),
+            responders,
+            tags: safe_split(&tt.text(&self.config.tags), ","),
+            note: tt.text(&self.config.note),
+            priority: tt.text(&self.config.priority),
+            entity: tt.text(&self.config.entity),
+            actions: safe_split(&tt.text(&self.config.actions), ","),
+        };
+        let description = msg.description.clone();
+        requests.push((
+            reqwest::Method::POST,
+            url_with_path_suffix(&base, "v2/alerts"),
+            serde_json::to_value(&msg).map_err(|e| NotifyError::Failed(e.to_string()))?,
+        ));
+        if self.config.update_alerts {
+            let message_url = url_with_path_suffix(&base, &format!("v2/alerts/{alias}/message"))
+                + "?identifierType=alias";
+            let message_body = if message.is_empty() {
+                json!({})
+            } else {
+                json!({"message": message})
+            };
+            requests.push((reqwest::Method::PUT, message_url, message_body));
+            let description_url =
+                url_with_path_suffix(&base, &format!("v2/alerts/{alias}/description"))
+                    + "?identifierType=alias";
+            let description_body = if description.is_empty() {
+                json!({})
+            } else {
+                json!({"description": description})
+            };
+            requests.push((reqwest::Method::PUT, description_url, description_body));
+        }
+        Ok(requests)
+    }
 }
 #[async_trait]
 impl Notifier for OpsGenie {
@@ -1579,62 +1895,56 @@ impl Notifier for OpsGenie {
     }
     async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(ctx, &data, s);
-        let base = self
-            .config
-            .api_url
-            .as_ref()
-            .map(|u| u.as_str().to_string())
-            .unwrap_or_default();
-        let resolved = data.status == "resolved";
-        let alias = self.alias(&ctx.group_key);
-        let url = if resolved {
-            format!("{base}v2/alerts/{}/close?identifierType=alias", alias)
+        let tt = Tmpl::new(ctx, &data);
+        let requests = self.create_requests(ctx, &data, &tt)?;
+        let api_key = if self.config.api_key.is_empty() {
+            let content = std::fs::read_to_string(&self.config.api_key_file)
+                .map_err(|e| NotifyError::Failed(format!("read key_file error: {e}")))?;
+            tt.text(&content).trim().to_string()
         } else {
-            format!("{base}v2/alerts")
+            tt.text(self.config.api_key.expose())
         };
-        let mut details = data.common_labels.clone();
-        for (k, v) in &self.config.details {
-            details.insert(k.clone(), r(v));
+        if let Some(e) = tt.error() {
+            return Err(NotifyError::Failed(format!("templating error: {e}")));
         }
-        let responders = self
-            .config
-            .responders
-            .iter()
-            .map(|x| OpsGenieResponder {
-                id: r(&x.id),
-                name: r(&x.name),
-                username: r(&x.username),
-                r#type: r(&x.r#type),
-            })
-            .collect();
-        let body = if resolved {
-            json!({"source":r(&self.config.source)})
-        } else {
-            serde_json::to_value(OpsGenieMessage {
-                alias: alias.clone(),
-                message: truncate_runes(&r(&self.config.message), 130).0,
-                description: r(&self.config.description),
-                details,
-                source: r(&self.config.source),
-                responders,
-                tags: split(&r(&self.config.tags)),
-                note: r(&self.config.note),
-                priority: r(&self.config.priority),
-                entity: r(&self.config.entity),
-                actions: split(&r(&self.config.actions)),
-            })
-            .map_err(|e| NotifyError::Failed(e.to_string()))?
-        };
-        check_response(post_json(&self.client, &url, &body).await?).await
+        for (method, url, body) in requests {
+            let builder = if method == reqwest::Method::PUT {
+                self.client.put(&url).await?
+            } else {
+                self.client.post(&url).await?
+            };
+            let response = builder
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::AUTHORIZATION, format!("GenieKey {api_key}"))
+                .header(reqwest::header::USER_AGENT, USER_AGENT_HEADER)
+                .body(serde_json::to_vec(&body).map_err(|e| NotifyError::Failed(e.to_string()))?)
+                .send()
+                .await
+                .map_err(|e| NotifyError::Recoverable(redact_url(&e.to_string())))?;
+            check_response_codes(response, &[429], true, false).await?;
+        }
+        Ok(false)
     }
 }
-fn split(s: &str) -> Vec<String> {
-    s.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+/// Go `safeSplit`: split the trimmed string and drop empty elements (the
+/// elements themselves keep their surrounding whitespace).
+fn safe_split(s: &str, sep: &str) -> Vec<String> {
+    s.trim()
+        .split(sep)
+        .filter(|x| !x.is_empty())
         .map(String::from)
         .collect()
+}
+/// Go `url.URL.Path += suffix` followed by `String()`.
+fn url_with_path_suffix(base: &str, suffix: &str) -> String {
+    match url::Url::parse(base) {
+        Ok(mut u) => {
+            let path = format!("{}{suffix}", u.path());
+            u.set_path(&path);
+            u.to_string()
+        }
+        Err(_) => format!("{base}{suffix}"),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1669,7 +1979,8 @@ impl Notifier for VictorOps {
     }
     async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(ctx, &data, s);
+        let tt = Tmpl::new(ctx, &data);
+        let r = |s: &str| tt.text(s);
         let mut custom = BTreeMap::new();
         for (k, v) in &self.config.custom_fields {
             custom.insert(k.clone(), r(v));
@@ -1695,6 +2006,7 @@ impl Notifier for VictorOps {
         let key = r(self.config.api_key.expose());
         let url = format!("{base}{key}/{}", r(&self.config.routing_key));
         let body = serde_json::to_value(&msg).map_err(|e| NotifyError::Failed(e.to_string()))?;
+        tt.check()?;
         check_response(post_json(&self.client, &url, &body).await?).await
     }
 }
@@ -1702,12 +2014,15 @@ impl Notifier for VictorOps {
 pub struct Pushover {
     pub config: PushoverConfig,
     pub client: ReceiverClient,
+    /// Go `Notifier.apiURL`, overridable for tests.
+    pub api_url: String,
 }
 impl Pushover {
     pub fn new(config: PushoverConfig) -> Self {
         Self {
             config,
             client: ReceiverClient::new(),
+            api_url: "https://api.pushover.net/1/messages.json".into(),
         }
     }
 }
@@ -1718,10 +2033,16 @@ impl Notifier for Pushover {
     }
     async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(ctx, &data, s);
+        let tt = Tmpl::new(ctx, &data);
+        let r = |s: &str| tt.text(s);
         let token = file_or(self.config.token.expose(), &self.config.token_file)?;
         let user = file_or(self.config.user_key.expose(), &self.config.user_key_file)?;
-        let mut msg = truncate_runes(&r(&self.config.message), 1024).0;
+        let message = if self.config.html {
+            tt.html(&self.config.message)
+        } else {
+            r(&self.config.message)
+        };
+        let mut msg = truncate_runes(&message, 1024).0;
         if msg.trim().is_empty() {
             msg = "(no details)".into();
         }
@@ -1750,16 +2071,21 @@ impl Notifier for Pushover {
         if !self.config.ttl.is_zero() {
             q.push(("ttl".into(), self.config.ttl.as_secs().to_string()));
         }
+        tt.check()?;
+        q.sort_by(|a, b| a.0.cmp(&b.0));
         let query = q
             .iter()
             .map(|(k, v)| format!("{}={}", urlencoding(k), urlencoding(v)))
             .collect::<Vec<_>>()
             .join("&");
-        let url = format!("https://api.pushover.net/1/messages.json?{query}");
+        let url = format!("{}?{query}", self.api_url);
         let resp = self
             .client
             .post(&url)
             .await?
+            .header(reqwest::header::USER_AGENT, USER_AGENT_HEADER)
+            .header(reqwest::header::CONTENT_TYPE, "text/plain")
+            .body("")
             .send()
             .await
             .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
@@ -1814,7 +2140,8 @@ impl Notifier for WeChat {
     }
     async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(ctx, &data, s);
+        let tt = Tmpl::new(ctx, &data);
+        let r = |s: &str| tt.text(s);
         let base = self
             .config
             .api_url
@@ -1920,7 +2247,8 @@ impl Notifier for Telegram {
     }
     async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(ctx, &data, s);
+        let tt = Tmpl::new(ctx, &data);
+        let r = |s: &str| tt.text(s);
         let base = self
             .config
             .api_url
@@ -1934,13 +2262,40 @@ impl Notifier for Telegram {
             file_or("", &self.config.chat_id_file)?
         };
         let url = format!("{}/bot{}/sendMessage", base.trim_end_matches('/'), token);
-        let mut body = json!({"chat_id":chat,"text":r(&self.config.message),"parse_mode":self.config.parse_mode,"disable_notification":self.config.disable_notifications});
-        if self.config.message_thread_id != 0 {
-            body["message_thread_id"] = json!(self.config.message_thread_id);
-        }
+        let text = if self.config.parse_mode == "HTML" {
+            let text = tt.html(&self.config.message);
+            tt.check()?;
+            if text.chars().count() > 4096 {
+                "Alertmanager notification could not be sent: message length exceeds Telegram limits.\n\t\t\tPlease check the template used for producing the message content.".to_string()
+            } else {
+                text
+            }
+        } else {
+            let text = truncate_runes(&r(&self.config.message), 4096).0;
+            tt.check()?;
+            text
+        };
         // Go notify/telegram/telegram.go delegates to gopkg.in/telebot.v3, which
-        // sets Content-Type: application/json without Alertmanager/ User-Agent.
-        check_response(post_json_plain(&self.client, &url, &body).await?).await
+        // sends every parameter as a string and always disables the web page preview.
+        let mut body = json!({"chat_id":chat,"text":text,"disable_web_page_preview":"true"});
+        if !self.config.parse_mode.is_empty() {
+            body["parse_mode"] = json!(self.config.parse_mode);
+        }
+        if self.config.disable_notifications {
+            body["disable_notification"] = json!("true");
+        }
+        if self.config.message_thread_id != 0 {
+            body["message_thread_id"] = json!(self.config.message_thread_id.to_string());
+        }
+        let response = post_json_plain(&self.client, &url, &body).await?;
+        let status = response.status().as_u16();
+        if (200..300).contains(&status) {
+            return Ok(false);
+        }
+        let details = response.text().await.unwrap_or_default();
+        Err(NotifyError::Recoverable(format!(
+            "telegram: API error, code {status}: {details}"
+        )))
     }
 }
 
@@ -1963,7 +2318,8 @@ impl Notifier for Webex {
     }
     async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(ctx, &data, s);
+        let tt = Tmpl::new(ctx, &data);
+        let r = |s: &str| tt.text(s);
         let url = self
             .config
             .api_url
@@ -1971,6 +2327,7 @@ impl Notifier for Webex {
             .map(|u| u.as_str().to_string())
             .unwrap_or_default();
         let body = json!({"markdown":r(&self.config.message),"roomId":r(&self.config.room_id)});
+        tt.check()?;
         check_response(post_json(&self.client, &url, &body).await?).await
     }
 }
@@ -1994,7 +2351,8 @@ impl Notifier for MSTeams {
     }
     async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(ctx, &data, s);
+        let tt = Tmpl::new(ctx, &data);
+        let r = |s: &str| tt.text(s);
         let color = if data.status == "resolved" {
             "00FF00"
         } else {
@@ -2006,6 +2364,7 @@ impl Notifier for MSTeams {
             file_or("", &self.config.webhook_url_file)?
         };
         let body = json!({"@context":"http://schema.org/extensions","type":"MessageCard","title":r(&self.config.title),"summary":r(&self.config.summary),"text":r(&self.config.text),"themeColor":color});
+        tt.check()?;
         check_response(post_json(&self.client, &url, &body).await?).await
     }
 }
@@ -2028,7 +2387,8 @@ impl Notifier for MSTeamsV2 {
     }
     async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(ctx, &data, s);
+        let tt = Tmpl::new(ctx, &data);
+        let r = |s: &str| tt.text(s);
         let color = if data.status == "resolved" {
             "Good"
         } else if data.status == "firing" {
@@ -2042,6 +2402,7 @@ impl Notifier for MSTeamsV2 {
             file_or("", &self.config.webhook_url_file)?
         };
         let body = json!({"type":"message","attachments":[{"contentType":"application/vnd.microsoft.card.adaptive","contentUrl":null,"content":{"$schema":"http://adaptivecards.io/schemas/adaptive-card.json","type":"AdaptiveCard","version":"1.2","body":[{"type":"TextBlock","text":r(&self.config.title),"weight":"Bolder","size":"Medium","wrap":true,"style":"heading","color":color},{"type":"TextBlock","text":r(&self.config.text),"wrap":true}],"msteams":{"width":"full"}}}]});
+        tt.check()?;
         check_response(post_json(&self.client, &url, &body).await?).await
     }
 }
@@ -2065,7 +2426,8 @@ impl Notifier for Discord {
     }
     async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(ctx, &data, s);
+        let tt = Tmpl::new(ctx, &data);
+        let r = |s: &str| tt.text(s);
         let color = if data.status == "resolved" {
             0x00ff00
         } else if data.status == "firing" {
@@ -2079,6 +2441,7 @@ impl Notifier for Discord {
             file_or("", &self.config.webhook_url_file)?
         };
         let body = json!({"content":truncate_runes(&r(&self.config.content),2000).0,"username":self.config.username,"avatar_url":self.config.avatar_url,"embeds":[{"title":truncate_runes(&r(&self.config.title),256).0,"description":truncate_runes(&r(&self.config.message),4096).0,"color":color}]});
+        tt.check()?;
         check_response(post_json(&self.client, &url, &body).await?).await
     }
 }
@@ -2102,7 +2465,8 @@ impl Notifier for Rocketchat {
     }
     async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(ctx, &data, s);
+        let tt = Tmpl::new(ctx, &data);
+        let r = |s: &str| tt.text(s);
         let base = self
             .config
             .api_url
@@ -2118,6 +2482,7 @@ impl Notifier for Rocketchat {
             .collect();
         let body = json!({"channel":r(&self.config.channel),"text":r(&self.config.text),"parseUrls":true,"alias":"","emoji":r(&self.config.emoji),"avatar":r(&self.config.icon_url),"attachments":[{"title":truncate_runes(&r(&self.config.title),250).0,"title_link":r(&self.config.title_link),"text":r(&self.config.text),"image_url":r(&self.config.image_url),"thumb_url":r(&self.config.thumb_url),"color":r(&self.config.color),"fields":fields,"actions":actions}],"actions":actions});
         let url = format!("{}api/v1/chat.postMessage", base);
+        tt.check()?;
         check_response(post_json(&self.client, &url, &body).await?).await
     }
 }
@@ -2141,7 +2506,8 @@ impl Notifier for Mattermost {
     }
     async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(ctx, &data, s);
+        let tt = Tmpl::new(ctx, &data);
+        let r = |s: &str| tt.text(s);
         let url = if let Some(u) = &self.config.webhook_url {
             url_str(&Some(u.clone()))
         } else {
@@ -2160,6 +2526,7 @@ impl Notifier for Mattermost {
         if let Some(p) = &self.config.priority {
             body["priority"] = json!({"priority":r(&p.priority),"requested_ack":p.requested_ack,"persistent_notifications":p.persistent_notifications});
         }
+        tt.check()?;
         check_response(post_json(&self.client, &url, &body).await?).await
     }
 }
@@ -2212,7 +2579,7 @@ impl Notifier for Incidentio {
             .send()
             .await
             .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
-        check_response(resp).await
+        check_response_codes(resp, &[429], true, false).await
     }
 }
 
@@ -2220,12 +2587,312 @@ pub struct Jira {
     pub config: JiraConfig,
     pub client: ReceiverClient,
 }
+/// Go `issue` as far as the notifier reads it back from a search.
+struct JiraIssue {
+    key: String,
+    status_category_key: Option<String>,
+}
+const JIRA_MAX_SUMMARY_RUNES: usize = 255;
+const JIRA_MAX_DESCRIPTION_RUNES: usize = 32767;
+
+/// Go `url.URL.JoinPath`: join with a single slash and clean the result.
+fn join_url_path(base: &str, elem: &str) -> String {
+    match url::Url::parse(base) {
+        Ok(mut u) => {
+            let mut parts: Vec<&str> = Vec::new();
+            let joined = format!("{}/{elem}", u.path());
+            for seg in joined.split('/') {
+                match seg {
+                    "" | "." => {}
+                    ".." => {
+                        parts.pop();
+                    }
+                    s => parts.push(s),
+                }
+            }
+            u.set_path(&format!("/{}", parts.join("/")));
+            u.to_string()
+        }
+        Err(_) => format!("{}/{}", base.trim_end_matches('/'), elem.trim_start_matches('/')),
+    }
+}
+/// Go `%q` / `strconv.Quote`.
+fn go_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{7}' => out.push_str("\\a"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{b}' => out.push_str("\\v"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
 impl Jira {
     pub fn new(config: JiraConfig) -> Self {
         Self {
             config,
             client: ReceiverClient::new(),
         }
+    }
+    fn base(&self) -> String {
+        self.config
+            .api_url
+            .as_ref()
+            .map(|u| u.as_str().to_string())
+            .unwrap_or_default()
+    }
+    fn is_api_v3(&self) -> bool {
+        url::Url::parse(&self.base())
+            .map(|u| u.path().trim_end_matches('/').ends_with("/3"))
+            .unwrap_or(false)
+    }
+    /// Go `doAPIRequestFullPath`: returns the response body; transport errors are
+    /// final, 5xx and 429 are retried.
+    async fn do_request(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        body: Option<&Value>,
+    ) -> Result<Vec<u8>> {
+        let builder = match method {
+            reqwest::Method::PUT => self.client.put(url).await?,
+            reqwest::Method::GET => self.client.get(url).await?,
+            _ => self.client.post(url).await?,
+        };
+        let mut builder = builder
+            .header(reqwest::header::USER_AGENT, "Go-http-client/1.1")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::ACCEPT_LANGUAGE, "en");
+        if let Some(body) = body {
+            builder = builder
+                .body(serde_json::to_vec(body).map_err(|e| NotifyError::Failed(e.to_string()))?);
+        }
+        let response = builder
+            .send()
+            .await
+            .map_err(|e| NotifyError::Failed(redact_url(&e.to_string())))?;
+        let status = response.status().as_u16();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| NotifyError::Failed(e.to_string()))?;
+        if (200..300).contains(&status) {
+            return Ok(bytes.to_vec());
+        }
+        let msg = format!(
+            "status {status}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        if status / 100 == 5 || status == 429 {
+            Err(NotifyError::Recoverable(msg))
+        } else {
+            Err(NotifyError::Failed(msg))
+        }
+    }
+    async fn api_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Vec<u8>> {
+        self.do_request(method, &join_url_path(&self.base(), path), body)
+            .await
+    }
+    fn prepare_issue_request_body(&self, tt: &Tmpl<'_>, group_id: &str) -> Result<Value> {
+        let text = |s: &str| -> std::result::Result<String, String> {
+            let out = tt.text(s);
+            match tt.error() {
+                Some(e) => Err(e),
+                None => Ok(out),
+            }
+        };
+        let ctx_err = |what: &str, e: String| NotifyError::Failed(format!("{what}: {e}"));
+        let summary = text(&self.config.summary.template).map_err(|e| ctx_err("summary template", e))?;
+        let project = text(&self.config.project).map_err(|e| ctx_err("project template", e))?;
+        let issue_type =
+            text(&self.config.issue_type).map_err(|e| ctx_err("issue_type template", e))?;
+        let mut custom = serde_json::Map::new();
+        for (key, value) in &self.config.fields {
+            let mut render_text = |s: &str| text(s);
+            let rendered = deep_copy_with_template(value, &mut render_text)
+                .map_err(|e| ctx_err("fields template", e))?;
+            custom.insert(key.clone(), rendered);
+        }
+        let summary = truncate_runes(&summary, JIRA_MAX_SUMMARY_RUNES).0;
+        let description = text(&self.config.description.template)
+            .map_err(|e| ctx_err("description template", e))?;
+        let description = truncate_runes(&description, JIRA_MAX_DESCRIPTION_RUNES).0;
+        let mut fields = serde_json::Map::new();
+        fields.insert("summary".into(), json!(summary));
+        if self.is_api_v3() {
+            let trimmed = description.trim();
+            if !trimmed.is_empty() {
+                let raw: Value = serde_json::from_str(trimmed).map_err(|_| {
+                    NotifyError::Failed("description template: invalid JSON for API v3".into())
+                })?;
+                fields.insert("description".into(), raw);
+            }
+        } else if !description.is_empty() {
+            fields.insert("description".into(), json!(description));
+        }
+        fields.insert("issuetype".into(), json!({"name": issue_type}));
+        let mut labels = Vec::with_capacity(self.config.labels.len() + 1);
+        for (i, label) in self.config.labels.iter().enumerate() {
+            labels.push(text(label).map_err(|e| ctx_err(&format!("labels[{i}] template"), e))?);
+        }
+        labels.push(format!("ALERT{{{group_id}}}"));
+        labels.sort();
+        fields.insert("labels".into(), json!(labels));
+        let priority = text(&self.config.priority).map_err(|e| ctx_err("priority template", e))?;
+        if !priority.is_empty() {
+            fields.insert("priority".into(), json!({"name": priority}));
+        }
+        fields.insert("project".into(), json!({"key": project}));
+        for (k, v) in custom {
+            fields.insert(k, v);
+        }
+        Ok(json!({"fields": Value::Object(fields)}))
+    }
+    async fn search_existing_issue(
+        &self,
+        tt: &Tmpl<'_>,
+        group_id: &str,
+        firing: bool,
+    ) -> Result<Option<JiraIssue>> {
+        let mut jql = String::new();
+        if !self.config.wont_fix_resolution.is_empty() {
+            jql.push_str(&format!(
+                "(resolution is EMPTY or resolution != {}) and ",
+                go_quote(&self.config.wont_fix_resolution)
+            ));
+        }
+        let reopen_minutes = (self.config.reopen_duration.as_secs() / 60) as i64;
+        if firing && !self.config.reopen_transition.is_empty() && reopen_minutes > 0 {
+            jql.push_str(&format!(
+                "(resolutiondate is EMPTY OR resolutiondate >= -{reopen_minutes}m) and "
+            ));
+        } else {
+            jql.push_str("statusCategory != Done and ");
+        }
+        let alert_label = format!("ALERT{{{group_id}}}");
+        let project = tt.text(&self.config.project);
+        if let Some(e) = tt.error() {
+            return Err(NotifyError::Failed(format!(
+                "failed to look up existing issues: invalid project template or value: {e}"
+            )));
+        }
+        jql.push_str(&format!(
+            "project={} and labels={} order by status ASC,resolutiondate DESC",
+            go_quote(&project),
+            go_quote(&alert_label)
+        ));
+        let request = json!({"fields": ["status"], "jql": jql, "maxResults": 2});
+        let base = self.base();
+        let host_is_cloud = url::Url::parse(&base)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.ends_with("atlassian.net")))
+            .unwrap_or(false);
+        let search_url = if self.config.api_type == "cloud"
+            || (self.config.api_type == "auto" && host_is_cloud)
+        {
+            join_url_path(&base, "/search/jql").replacen("/rest/api/2/", "/rest/api/3/", 1)
+        } else {
+            join_url_path(&base, "/search")
+        };
+        let response = self
+            .do_request(reqwest::Method::POST, &search_url, Some(&request))
+            .await
+            .map_err(|e| wrap_error("failed to look up existing issues: HTTP request to JIRA API", e))?;
+        let parsed: Value = serde_json::from_slice(&response)
+            .map_err(|e| NotifyError::Failed(format!("failed to look up existing issues: {e}")))?;
+        Ok(parsed
+            .get("issues")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .map(|i| JiraIssue {
+                key: i
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                status_category_key: i
+                    .pointer("/fields/status/statusCategory/key")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+            }))
+    }
+    async fn transition_issue(&self, issue: Option<&JiraIssue>, firing: bool) -> Result<()> {
+        let Some(issue) = issue else {
+            return Ok(());
+        };
+        let Some(category) = issue.status_category_key.as_deref() else {
+            return Ok(());
+        };
+        if issue.key.is_empty() {
+            return Ok(());
+        }
+        let transition = if firing {
+            if category != "done" {
+                return Ok(());
+            }
+            &self.config.reopen_transition
+        } else {
+            if category == "done" {
+                return Ok(());
+            }
+            &self.config.resolve_transition
+        };
+        if transition.is_empty() {
+            return Ok(());
+        }
+        let path = format!("issue/{}/transitions", issue.key);
+        let listing = self.api_request(reqwest::Method::GET, &path, None).await?;
+        let parsed: Value = serde_json::from_slice(&listing)
+            .map_err(|e| NotifyError::Failed(e.to_string()))?;
+        let id = parsed
+            .get("transitions")
+            .and_then(Value::as_array)
+            .and_then(|all| {
+                all.iter().find_map(|t| {
+                    (t.get("name").and_then(Value::as_str) == Some(transition.as_str()))
+                        .then(|| t.get("id").and_then(Value::as_str).unwrap_or_default())
+                })
+            })
+            .ok_or_else(|| {
+                NotifyError::Failed(format!(
+                    "can't find transition {transition} for issue {}",
+                    issue.key
+                ))
+            })?
+            .to_string();
+        self.api_request(
+            reqwest::Method::POST,
+            &path,
+            Some(&json!({"transition": {"id": id}})),
+        )
+        .await?;
+        Ok(())
+    }
+}
+fn wrap_error(context: &str, err: NotifyError) -> NotifyError {
+    match err {
+        NotifyError::Recoverable(m) => NotifyError::Recoverable(format!("{context}: {m}")),
+        NotifyError::Failed(m) => NotifyError::Failed(format!("{context}: {m}")),
+        other => other,
     }
 }
 #[async_trait]
@@ -2235,99 +2902,35 @@ impl Notifier for Jira {
     }
     async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(ctx, &data, s);
-        let base = self
-            .config
-            .api_url
-            .as_ref()
-            .map(|u| u.as_str().to_string())
-            .unwrap_or_default();
-        let group = ctx.group_key.clone();
-        let mut labels = self.config.labels.iter().map(|x| r(x)).collect::<Vec<_>>();
-        labels.push(format!("ALERT{{{group}}}"));
-        labels.sort();
-        let mut fields = self.config.fields.clone();
-        fields.insert("project".into(), json!({"key":r(&self.config.project)}));
-        fields.insert(
-            "issuetype".into(),
-            json!({"name":r(&self.config.issue_type)}),
-        );
-        fields.insert(
-            "summary".into(),
-            json!(truncate_runes(&r(&self.config.summary.template), 255).0),
-        );
-        fields.insert(
-            "description".into(),
-            json!(r(&self.config.description.template)),
-        );
-        fields.insert("labels".into(), json!(labels));
-        if !self.config.priority.is_empty() {
-            fields.insert("priority".into(), json!({"name":r(&self.config.priority)}));
-        }
-        let jql=format!("project=\"{}\" and labels=\"ALERT{{{group}}}\" order by status ASC,resolutiondate DESC",r(&self.config.project));
-        let search = json!({"jql":jql,"maxResults":2,"fields":["status"]});
-        let search_url = if self.config.api_type == "cloud"
-            || (self.config.api_type == "auto" && base.contains("atlassian.net"))
-        {
-            base.replace("/rest/api/2/", "/rest/api/3/") + "/search/jql"
-        } else {
-            format!("{base}/search")
-        };
-        let resp = self
-            .client
-            .post(&search_url)
-            .await?
-            .header(reqwest::header::ACCEPT_LANGUAGE, "en")
-            .json(&search)
-            .send()
-            .await
-            .map_err(|e| NotifyError::Recoverable(redact_url(&e.to_string())))?;
-        if !resp.status().is_success() {
-            return check_response(resp).await;
-        }
-        let v: Value = resp
-            .json()
-            .await
-            .map_err(|e| NotifyError::Failed(e.to_string()))?;
-        let issue = v
-            .get("issues")
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(|i| i.get("key"))
-            .and_then(Value::as_str)
-            .map(String::from);
-        if issue.is_none() && data.status == "resolved" {
-            return Ok(false);
-        }
-        let body = json!({"fields":fields});
-        match issue {
-            Some(key) => {
-                let url = format!("{base}/issue/{key}");
-                let resp = self
-                    .client
-                    .put(&url)
-                    .await?
-                    .header(reqwest::header::ACCEPT_LANGUAGE, "en")
-                    .json(&body)
-                    .send()
-                    .await
-                    .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
-                check_response(resp).await
-            }
+        let tt = Tmpl::new(ctx, &data);
+        let firing = data.status != "resolved";
+        let group_id = group_key_sha256(&ctx.group_key);
+        let existing = self.search_existing_issue(&tt, &group_id, firing).await?;
+        let (method, path) = match &existing {
             None => {
-                let url = format!("{base}/issue");
-                let resp = self
-                    .client
-                    .post(&url)
-                    .await?
-                    .header(reqwest::header::ACCEPT_LANGUAGE, "en")
-                    .json(&body)
-                    .send()
-                    .await
-                    .map_err(|e| NotifyError::Recoverable(redact_url(&e.to_string())))?;
-                check_response(resp).await
+                if !firing {
+                    return Ok(false);
+                }
+                (reqwest::Method::POST, "issue".to_string())
+            }
+            Some(issue) => (reqwest::Method::PUT, format!("issue/{}", issue.key)),
+        };
+        let mut body = self.prepare_issue_request_body(&tt, &group_id)?;
+        if method == reqwest::Method::PUT {
+            if let Some(fields) = body.get_mut("fields").and_then(Value::as_object_mut) {
+                if self.config.description.enable_update == Some(false) {
+                    fields.remove("description");
+                }
+                if self.config.summary.enable_update == Some(false) {
+                    fields.remove("summary");
+                }
             }
         }
+        self.api_request(method.clone(), &path, Some(&body))
+            .await
+            .map_err(|e| wrap_error(&format!("failed to {method} request to {path:?}"), e))?;
+        self.transition_issue(existing.as_ref(), firing).await?;
+        Ok(false)
     }
 }
 
@@ -3092,7 +3695,8 @@ impl Notifier for Sns {
     }
     async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
         let data = ctx.data(alerts);
-        let r = |s: &str| render(ctx, &data, s);
+        let tt = Tmpl::new(ctx, &data);
+        let r = |s: &str| tt.text(s);
         let attrs = self
             .config
             .attributes
@@ -3387,22 +3991,10 @@ async fn smtp_starttls<S>(
     mut stream: S,
     rd: &mut Vec<u8>,
     config: &EmailConfig,
-    ehlo_response: &str,
 ) -> Result<tokio_rustls::client::TlsStream<S>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let supports_starttls = ehlo_response.lines().any(|line| {
-        line.strip_prefix("250-")
-            .or_else(|| line.strip_prefix("250 "))
-            .is_some_and(|rest| rest.trim().eq_ignore_ascii_case("STARTTLS"))
-    });
-    if !supports_starttls {
-        return Err(NotifyError::Failed(format!(
-            "'require_tls' is true (default) but \"{}\" does not advertise the STARTTLS extension",
-            config.smarthost
-        )));
-    }
     smtp_cmd(&mut stream, rd, "STARTTLS", 220).await?;
     // Never let plaintext pipelined after the STARTTLS reply be read as if
     // it came over TLS.
@@ -3418,21 +4010,250 @@ where
         .map_err(|e| NotifyError::Recoverable(format!("send STARTTLS command: {e}")))
 }
 
+/// The extensions a server advertised in its EHLO reply (Go \`smtp.Client.ext\`):
+/// every line after the greeting, split at the first space.
+#[derive(Debug, Default, Clone)]
+struct SmtpExtensions(BTreeMap<String, String>);
+impl SmtpExtensions {
+    fn parse(ehlo_reply: &str) -> Self {
+        let mut ext = BTreeMap::new();
+        for line in ehlo_reply.split("\r\n").skip(1) {
+            let text = line.get(4..).unwrap_or_default();
+            let (k, v) = text.split_once(' ').unwrap_or((text, ""));
+            ext.insert(k.to_string(), v.to_string());
+        }
+        Self(ext)
+    }
+    fn get(&self, name: &str) -> Option<&str> {
+        self.0.get(&name.to_uppercase()).map(String::as_str)
+    }
+}
+
+/// Go \`smtp.Auth\` implementations used by the email notifier.
+enum SmtpAuth {
+    Plain {
+        identity: String,
+        username: String,
+        password: String,
+    },
+    Login {
+        username: String,
+        password: String,
+    },
+    CramMd5 {
+        username: String,
+        secret: String,
+    },
+}
+impl SmtpAuth {
+    fn type_name(&self) -> &'static str {
+        match self {
+            Self::Plain { .. } => "*smtp.plainAuth",
+            Self::Login { .. } => "*email.loginAuth",
+            Self::CramMd5 { .. } => "*smtp.cramMD5Auth",
+        }
+    }
+    /// Go \`Auth.Start\`: mechanism name and optional initial response.
+    fn start(&self, config: &EmailConfig, tls: bool) -> Result<(&'static str, Option<Vec<u8>>)> {
+        match self {
+            Self::Plain {
+                identity,
+                username,
+                password,
+            } => {
+                let local = matches!(config.smarthost.host.as_str(), "localhost" | "127.0.0.1" | "::1");
+                if !tls && !local {
+                    return Err(NotifyError::Recoverable(format!(
+                        "{} auth: unencrypted connection",
+                        self.type_name()
+                    )));
+                }
+                Ok((
+                    "PLAIN",
+                    Some(format!("{identity}\0{username}\0{password}").into_bytes()),
+                ))
+            }
+            Self::Login { .. } => Ok(("LOGIN", Some(Vec::new()))),
+            Self::CramMd5 { .. } => Ok(("CRAM-MD5", None)),
+        }
+    }
+    /// Go \`Auth.Next\`.
+    fn next(&self, from_server: &[u8], more: bool) -> std::result::Result<Option<Vec<u8>>, String> {
+        if !more {
+            return Ok(None);
+        }
+        match self {
+            Self::Plain { .. } => Err("unexpected server challenge".into()),
+            Self::Login { username, password } => {
+                match String::from_utf8_lossy(from_server).to_lowercase().as_str() {
+                    "username:" => Ok(Some(username.clone().into_bytes())),
+                    "password:" => Ok(Some(password.clone().into_bytes())),
+                    _ => Err("unexpected server challenge".into()),
+                }
+            }
+            Self::CramMd5 { username, secret } => {
+                use hmac::{Hmac, Mac};
+                let mut mac = Hmac::<md5::Md5>::new_from_slice(secret.as_bytes())
+                    .map_err(|e| e.to_string())?;
+                mac.update(from_server);
+                let digest = mac.finalize().into_bytes();
+                Ok(Some(
+                    format!("{username} {}", hex::encode(digest)).into_bytes(),
+                ))
+            }
+        }
+    }
+}
+
+impl Email {
+    fn password(&self) -> Result<String> {
+        if !self.config.auth_password_file.is_empty() {
+            let content = std::fs::read_to_string(&self.config.auth_password_file).map_err(|e| {
+                NotifyError::Failed(format!(
+                    "could not read {}: {e}",
+                    self.config.auth_password_file
+                ))
+            })?;
+            return Ok(content.trim().to_string());
+        }
+        Ok(self.config.auth_password.expose().to_string())
+    }
+    fn auth_secret(&self) -> Result<String> {
+        if !self.config.auth_secret_file.is_empty() {
+            let content = std::fs::read_to_string(&self.config.auth_secret_file).map_err(|e| {
+                NotifyError::Failed(format!(
+                    "could not read {}: {e}",
+                    self.config.auth_secret_file
+                ))
+            })?;
+            return Ok(content.trim().to_string());
+        }
+        Ok(self.config.auth_secret.expose().to_string())
+    }
+    /// Go \`Email.auth\`: the first server-advertised mechanism we can build.
+    fn auth(&self, mechs: &str) -> Result<Option<SmtpAuth>> {
+        let username = self.config.auth_username.clone();
+        if username.is_empty() {
+            return Ok(None);
+        }
+        let mut errs: Vec<String> = Vec::new();
+        for mech in mechs.split(' ') {
+            match mech {
+                "CRAM-MD5" => match self.auth_secret() {
+                    Err(e) => errs.push(e.to_string()),
+                    Ok(secret) if secret.is_empty() => {
+                        errs.push("missing secret for CRAM-MD5 auth mechanism".into())
+                    }
+                    Ok(secret) => return Ok(Some(SmtpAuth::CramMd5 { username, secret })),
+                },
+                "PLAIN" => match self.password() {
+                    Err(e) => errs.push(e.to_string()),
+                    Ok(password) if password.is_empty() => {
+                        errs.push("missing password for PLAIN auth mechanism".into())
+                    }
+                    Ok(password) => {
+                        return Ok(Some(SmtpAuth::Plain {
+                            identity: self.config.auth_identity.clone(),
+                            username,
+                            password,
+                        }))
+                    }
+                },
+                "LOGIN" => match self.password() {
+                    Err(e) => errs.push(e.to_string()),
+                    Ok(password) if password.is_empty() => {
+                        errs.push("missing password for LOGIN auth mechanism".into())
+                    }
+                    Ok(password) => return Ok(Some(SmtpAuth::Login { username, password })),
+                },
+                other => errs.push(format!("unknown auth mechanism: {other}")),
+            }
+        }
+        Err(NotifyError::Recoverable(format!(
+            "find auth mechanism: {}",
+            errs.join("\n")
+        )))
+    }
+}
+
+/// Go \`smtp.Client.Auth\`.
+async fn smtp_authenticate<S>(
+    stream: &mut S,
+    rd: &mut Vec<u8>,
+    config: &EmailConfig,
+    auth: &SmtpAuth,
+    tls: bool,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let fail = |msg: String| NotifyError::Recoverable(format!("{} auth: {msg}", auth.type_name()));
+    let (mech, initial) = auth.start(config, tls)?;
+    let command = format!("AUTH {mech} {}", b64.encode(initial.unwrap_or_default()));
+    let mut reply = smtp_raw_cmd(stream, rd, command.trim()).await?;
+    loop {
+        let text = reply
+            .lines
+            .iter()
+            .map(|l| l.get(4..).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let challenge = match reply.code {
+            334 => b64.decode(text.as_bytes()).map_err(|e| e.to_string()),
+            235 => Ok(text.clone().into_bytes()),
+            code => Err(format!("{code:03} {text}")),
+        };
+        let response = match challenge {
+            Ok(msg) => auth.next(&msg, reply.code == 334),
+            Err(e) => Err(e),
+        };
+        match response {
+            Err(e) => {
+                let _ = smtp_cmd(stream, rd, "*", 501).await;
+                let _ = smtp_cmd(stream, rd, "QUIT", 221).await;
+                return Err(fail(e));
+            }
+            Ok(None) => return Ok(()),
+            Ok(Some(resp)) => {
+                reply = smtp_raw_cmd(stream, rd, &b64.encode(resp)).await?;
+            }
+        }
+    }
+}
+
+async fn smtp_raw_cmd<S>(stream: &mut S, rd: &mut Vec<u8>, cmd: &str) -> Result<SmtpReply>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    smtp_validate_line(cmd)?;
+    stream
+        .write_all(format!("{cmd}\r\n").as_bytes())
+        .await
+        .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
+    smtp_read_reply(stream, rd).await
+}
+
+struct SmtpEnvelope<'a> {
+    from: &'a str,
+    to: &'a [String],
+    message: &'a str,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn smtp_send_authenticated<S>(
     mut stream: S,
     mut rd: Vec<u8>,
-    config: &EmailConfig,
-    from: &str,
-    to: &str,
-    message: &str,
-    hello: &str,
+    email: &Email,
+    ext: &SmtpExtensions,
+    envelope: &SmtpEnvelope<'_>,
     encrypted: bool,
 ) -> Result<bool>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    smtp_deliver(&mut stream, &mut rd, config, from, to, message, hello, encrypted).await?;
+    smtp_deliver(&mut stream, &mut rd, email, ext, envelope, encrypted).await?;
     // The message is accepted once DATA got its 250: QUIT is best-effort
     // cleanup detached from the flush deadline, so neither a failing nor a
     // slow QUIT can make RetryStage resend accepted mail (Alertmanager only
@@ -3447,65 +4268,61 @@ where
     Ok(false)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn smtp_deliver<S>(
     stream: &mut S,
     rd: &mut Vec<u8>,
-    config: &EmailConfig,
-    from: &str,
-    to: &str,
-    message: &str,
-    hello: &str,
+    email: &Email,
+    ext: &SmtpExtensions,
+    envelope: &SmtpEnvelope<'_>,
     encrypted: bool,
 ) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    smtp_cmd(stream, rd, &format!("EHLO {hello}"), 250).await?;
-    if !config.auth_username.is_empty() {
-        let local = matches!(config.smarthost.host.as_str(), "localhost" | "127.0.0.1" | "::1");
-        if !encrypted && !local {
-            return Err(NotifyError::Failed("unencrypted connection".into()));
+    let wrap = |context: &str, e: NotifyError| match e {
+        NotifyError::Failed(m) | NotifyError::Recoverable(m) => {
+            NotifyError::Recoverable(format!("{context}: {m}"))
         }
-        let auth = format!(
-            "\0{}\0{}",
-            config.auth_username,
-            config.auth_password.expose()
-        );
-        smtp_cmd(
-            stream,
-            rd,
-            &format!("AUTH PLAIN {}", base64_encode(auth.as_bytes())),
-            235,
-        )
-        .await?;
+        other => other,
+    };
+    if let Some(mechs) = ext.get("AUTH") {
+        if let Some(auth) = email.auth(mechs)? {
+            smtp_authenticate(stream, rd, &email.config, &auth, encrypted).await?;
+        }
     }
-    smtp_cmd(stream, rd, &format!("MAIL FROM:<{from}>"), 250).await?;
-    for addr in to.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        smtp_cmd(stream, rd, &format!("RCPT TO:<{addr}>"), 25).await?;
+    smtp_validate_line(envelope.from)?;
+    let mut mail = format!("MAIL FROM:<{}>", envelope.from);
+    if ext.get("8BITMIME").is_some() {
+        mail.push_str(" BODY=8BITMIME");
     }
-    smtp_cmd(stream, rd, "DATA", 354).await?;
+    if ext.get("SMTPUTF8").is_some() {
+        mail.push_str(" SMTPUTF8");
+    }
+    smtp_cmd(stream, rd, &mail, 250)
+        .await
+        .map_err(|e| wrap("send MAIL command", e))?;
+    for addr in envelope.to {
+        smtp_validate_line(addr)?;
+        smtp_cmd(stream, rd, &format!("RCPT TO:<{addr}>"), 25)
+            .await
+            .map_err(|e| wrap("send RCPT command", e))?;
+    }
+    smtp_cmd(stream, rd, "DATA", 354)
+        .await
+        .map_err(|e| wrap("send DATA command", e))?;
     stream
-        .write_all(&smtp_dot_encode(message.as_bytes()))
+        .write_all(&smtp_dot_encode(envelope.message.as_bytes()))
         .await
         .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
-    smtp_expect(smtp_read_reply(stream, rd).await?, 250)?;
+    smtp_expect(smtp_read_reply(stream, rd).await?, 250)
+        .map_err(|e| wrap("delivery failure", e))?;
     Ok(())
 }
 
-#[async_trait]
-impl Notifier for Email {
-    fn send_resolved(&self) -> bool {
-        self.config.send_resolved
-    }
-    async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
-        let data = ctx.data(alerts);
-        let r = |s: &str| render(ctx, &data, s);
-        let to = r(&self.config.to);
-        let from = r(&self.config.from);
-        let body = r(&self.config.text);
-        smtp_validate_line(&from)?;
-        smtp_validate_line(&to)?;
+impl Email {
+    /// Go `Email.Notify` message assembly: headers, threading, `Date` and the
+    /// `multipart/alternative` body with text and HTML parts.
+    fn build_message(&self, ctx: &NotifyContext, data: &TemplateData, tt: &Tmpl<'_>) -> Result<String> {
         let mut headers = self.config.headers.clone();
         headers
             .entry("Subject".into())
@@ -3517,19 +4334,118 @@ impl Notifier for Email {
             .entry("From".into())
             .or_insert_with(|| self.config.from.clone());
         let mut message = String::new();
-        for (k, v) in &headers {
-            let value = r(v);
-            smtp_validate_line(k)?;
-            smtp_validate_line(&value)?;
-            message.push_str(&format!("{k}: {value}\r\n"));
+        for (header, template) in &headers {
+            let value = ctx
+                .renderer
+                .try_render(template, data)
+                .map_err(|e| NotifyError::Failed(format!("execute {header:?} header template: {e}")))?;
+            smtp_validate_line(header)?;
+            message.push_str(&format!(
+                "{header}: {}\r\n",
+                crate::smtp_mime::q_encode_header(&value)
+            ));
         }
+        let _ = tt;
+        if !headers.contains_key("Message-Id") {
+            message.push_str(&format!(
+                "Message-Id: <{}.{}@{}>\r\n",
+                Utc::now().timestamp_nanos_opt().unwrap_or_default(),
+                rand::random::<u64>(),
+                mimir_config::ingester::default_hostname()
+            ));
+        }
+        if self.config.threading.enabled {
+            let thread_by = if self.config.threading.thread_by_date != "none" {
+                chrono::Local::now().format("%Y-%m-%d").to_string()
+            } else {
+                String::new()
+            };
+            let key_hash = group_key_sha256(&ctx.group_key);
+            let thread_root = format!("<alert-{}-{thread_by}@alertmanager>", &key_hash[..16]);
+            message.push_str(&format!(
+                "References: {thread_root}\r\nIn-Reply-To: {thread_root}\r\n"
+            ));
+        }
+        let boundary = crate::smtp_mime::random_boundary();
         message.push_str(&format!(
-            "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}"
+            "Date: {}\r\nContent-Type: multipart/alternative;  boundary={boundary}\r\nMIME-Version: 1.0\r\n\r\n",
+            chrono::Local::now().format("%a, %d %b %Y %H:%M:%S %z")
         ));
+        let mut first = true;
+        if !self.config.text.is_empty() {
+            let body = ctx
+                .renderer
+                .try_render(&self.config.text, data)
+                .map_err(|e| NotifyError::Failed(format!("execute text template: {e}")))?;
+            message.push_str(&crate::smtp_mime::multipart_part(
+                &boundary,
+                first,
+                &[
+                    ("Content-Transfer-Encoding", "quoted-printable"),
+                    ("Content-Type", "text/plain; charset=UTF-8"),
+                ],
+                &crate::smtp_mime::quoted_printable(body.as_bytes()),
+            ));
+            first = false;
+        }
+        if !self.config.html.is_empty() {
+            let body = ctx
+                .renderer
+                .try_render_html(&self.config.html, data)
+                .map_err(|e| NotifyError::Failed(format!("execute html template: {e}")))?;
+            message.push_str(&crate::smtp_mime::multipart_part(
+                &boundary,
+                first,
+                &[
+                    ("Content-Transfer-Encoding", "quoted-printable"),
+                    ("Content-Type", "text/html; charset=UTF-8"),
+                ],
+                &crate::smtp_mime::quoted_printable(body.as_bytes()),
+            ));
+        }
+        message.push_str(&crate::smtp_mime::multipart_close(&boundary));
+        Ok(message)
+    }
+}
+
+#[async_trait]
+impl Notifier for Email {
+    fn send_resolved(&self) -> bool {
+        self.config.send_resolved
+    }
+    async fn notify(&self, ctx: &NotifyContext, alerts: &[Alert]) -> Result<bool> {
+        let data = ctx.data(alerts);
+        let tt = Tmpl::new(ctx, &data);
+        let from = tt.text(&self.config.from);
+        if let Some(e) = tt.error() {
+            return Err(NotifyError::Failed(format!("execute 'from' template: {e}")));
+        }
+        let to = tt.text(&self.config.to);
+        if let Some(e) = tt.error() {
+            return Err(NotifyError::Failed(format!("execute 'to' template: {e}")));
+        }
+        smtp_validate_line(&from)?;
+        smtp_validate_line(&to)?;
+        let from_addrs = crate::smtp_mime::parse_address_list(&from)
+            .map_err(|e| NotifyError::Failed(format!("parse 'from' addresses: {e}")))?;
+        if from_addrs.len() != 1 {
+            return Err(NotifyError::Failed(format!(
+                "must be exactly one 'from' address (got: {})",
+                from_addrs.len()
+            )));
+        }
+        let to_addrs = crate::smtp_mime::parse_address_list(&to)
+            .map_err(|e| NotifyError::Failed(format!("parse 'to' addresses: {e}")))?;
+        let message = self.build_message(ctx, &data, &tt)?;
+        let envelope = SmtpEnvelope {
+            from: &from_addrs[0],
+            to: &to_addrs,
+            message: &message,
+        };
         let host = self.config.smarthost.as_string();
         let mut stream = TcpStream::connect(&host)
             .await
-            .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
+            .map_err(|e| NotifyError::Recoverable(format!("establish connection to server: {e}")))?;
         let mut rd = Vec::new();
         let hello = if self.config.hello.is_empty() {
             "localhost"
@@ -3551,52 +4467,34 @@ impl Notifier for Email {
                 NotifyError::Recoverable(format!("establish TLS connection to server: {e}"))
             })?;
             smtp_expect(smtp_read_reply(&mut tls, &mut rd).await?, 220)?;
-            return smtp_send_authenticated(
-                tls,
-                rd,
-                &self.config,
-                &from,
-                &to,
-                &message,
-                hello,
-                true,
-            )
-            .await;
+            let ehlo = smtp_cmd(&mut tls, &mut rd, &format!("EHLO {hello}"), 250)
+                .await
+                .map_err(|e| wrap_error("send EHLO command", e))?;
+            let ext = SmtpExtensions::parse(&ehlo);
+            return smtp_send_authenticated(tls, rd, self, &ext, &envelope, true).await;
         }
         smtp_expect(smtp_read_reply(&mut stream, &mut rd).await?, 220)?;
-        let ehlo = smtp_cmd(&mut stream, &mut rd, &format!("EHLO {hello}"), 250).await?;
+        let ehlo = smtp_cmd(&mut stream, &mut rd, &format!("EHLO {hello}"), 250)
+            .await
+            .map_err(|e| wrap_error("send EHLO command", e))?;
+        let ext = SmtpExtensions::parse(&ehlo);
         if require_tls {
-            let tls = smtp_starttls(stream, &mut rd, &self.config, &ehlo).await?;
-            return smtp_send_authenticated(
-                tls,
-                Vec::new(),
-                &self.config,
-                &from,
-                &to,
-                &message,
-                hello,
-                true,
-            )
-            .await;
+            if ext.get("STARTTLS").is_none() {
+                return Err(NotifyError::Recoverable(format!(
+                    "'require_tls' is true (default) but \"{}\" does not advertise the STARTTLS extension",
+                    self.config.smarthost
+                )));
+            }
+            let mut tls = smtp_starttls(stream, &mut rd, &self.config).await?;
+            let ehlo = smtp_cmd(&mut tls, &mut rd, &format!("EHLO {hello}"), 250)
+                .await
+                .map_err(|e| wrap_error("send EHLO command", e))?;
+            let ext = SmtpExtensions::parse(&ehlo);
+            return smtp_send_authenticated(tls, rd, self, &ext, &envelope, true).await;
         }
-        smtp_send_authenticated(
-            stream,
-            rd,
-            &self.config,
-            &from,
-            &to,
-            &message,
-            hello,
-            false,
-        )
-        .await
+        smtp_send_authenticated(stream, rd, self, &ext, &envelope, false).await
     }
 }
-fn base64_encode(data: &[u8]) -> String {
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD.encode(data)
-}
-
 /// Fanout executes all receiver integrations concurrently-ish and joins errors.
 pub async fn fanout(
     integrations: &[Integration],
@@ -3807,11 +4705,13 @@ mod tests {
         ctx.group_labels
             .insert("alertname".into(), "TestAlert".into());
         ctx.renderer = Arc::new(AlertmanagerTemplate::new(template));
-        let rendered = render(
-            &ctx,
-            &ctx.data(&[alert("TestAlert")]),
-            "{{ .Receiver }} {{ .GroupLabels.alertname }}",
-        );
+        let rendered = ctx
+            .renderer
+            .try_render(
+                "{{ .Receiver }} {{ .GroupLabels.alertname }}",
+                &ctx.data(&[alert("TestAlert")]),
+            )
+            .unwrap();
         assert_eq!(rendered, "receiver-a TestAlert");
     }
 
@@ -5024,12 +5924,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn smtp_injection_in_rendered_envelope_or_header_is_rejected_before_sending() {
+    async fn smtp_injection_in_rendered_envelope_is_rejected_before_sending() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        for (to, header) in [
-            ("to@example.com\r\nRCPT TO:<evil@example.com>", "ok"),
-            ("to@example.com", "x\r\nBcc: evil@example.com"),
-        ] {
+        for (to, header) in [("to@example.com\r\nRCPT TO:<evil@example.com>", "ok")] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -5193,7 +6090,8 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert!(seen.contains("first\r\n..hidden\r\nlast\r\n.\r\n"), "{seen:?}");
+        assert!(seen.contains("first\r\n..hidden\r\nlast\r\n--"), "{seen:?}");
+        assert!(seen.contains("--\r\n.\r\n"), "{seen:?}");
         assert!(!seen.contains("\r\r\n"), "{seen:?}");
         let commands: Vec<_> = seen
             .split("\r\n")
@@ -5202,7 +6100,7 @@ mod tests {
         assert_eq!(commands.first().copied(), Some("EHLO localhost"));
         assert_eq!(
             commands[commands.len() - 4..],
-            ["MAIL FROM:<from@example.com>", "RCPT TO:<to@example.com>", "DATA", "QUIT"]
+            ["MAIL FROM:<from@example.com> BODY=8BITMIME", "RCPT TO:<to@example.com>", "DATA", "QUIT"]
         );
     }
 
@@ -6381,4 +7279,922 @@ mod tests {
             Err("template error".to_string())
         );
     }
+
+    // ---- Receiver parity regressions against Go Alertmanager v0.32 ----
+
+    fn real_ctx(group_key: &str) -> NotifyContext {
+        let mut ctx = NotifyContext::new(group_key, "r");
+        ctx.renderer = Arc::new(AlertmanagerTemplate::new(
+            crate::template::Template::new("tenant").unwrap(),
+        ));
+        ctx
+    }
+    fn resolved_alert(name: &str) -> Alert {
+        let mut a = alert(name);
+        a.starts_at = Utc::now() - chrono::Duration::hours(2);
+        a.ends_at = Utc::now() - chrono::Duration::hours(1);
+        a
+    }
+    fn request_line(request: &str) -> &str {
+        request.lines().next().unwrap_or_default()
+    }
+    fn json_body(request: &str) -> Value {
+        serde_json::from_str(request_body(request)).unwrap()
+    }
+    fn query_param(request: &str, key: &str) -> Option<String> {
+        let target = request_line(request).split(' ').nth(1)?;
+        url::Url::parse(&format!("http://x{target}"))
+            .ok()?
+            .query_pairs()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.into_owned())
+    }
+
+    #[tokio::test]
+    async fn opsgenie_sends_genie_key_on_every_request_and_keeps_tag_whitespace() {
+        let (addr, seen) = spawn_http_mock(false, |_| http_ok()).await;
+        let cfg: OpsGenieConfig = serde_yaml::from_str(&format!(
+            "api_key: OGKEY\napi_url: http://{addr}/\nupdate_alerts: true\nmessage: m\ndescription: d\nsource: s\ntags: 't1,t2, t3 ,x'\npriority: P3\n"
+        ))
+        .unwrap();
+        OpsGenie::new(cfg)
+            .notify(&NotifyContext::new("group", "r"), &[alert("A")])
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        let alias = group_key_sha256("group");
+        assert_eq!(seen.len(), 3);
+        assert!(request_line(&seen[0]).starts_with("POST /v2/alerts HTTP"));
+        assert!(request_line(&seen[1]).starts_with(&format!(
+            "PUT /v2/alerts/{alias}/message?identifierType=alias HTTP"
+        )));
+        assert!(request_line(&seen[2]).starts_with(&format!(
+            "PUT /v2/alerts/{alias}/description?identifierType=alias HTTP"
+        )));
+        for request in seen.iter() {
+            assert_eq!(header_values(request, "authorization"), ["GenieKey OGKEY"]);
+            assert_eq!(header_values(request, "content-type"), ["application/json"]);
+            assert_eq!(header_values(request, "user-agent"), [USER_AGENT_HEADER]);
+        }
+        let create = json_body(&seen[0]);
+        assert_eq!(create["tags"], json!(["t1", "t2", " t3 ", "x"]));
+        assert_eq!(create["priority"], "P3");
+        assert_eq!(create["alias"], alias);
+        assert_eq!(json_body(&seen[1]), json!({"message": "m"}));
+        assert_eq!(json_body(&seen[2]), json!({"description": "d"}));
+    }
+
+    #[tokio::test]
+    async fn opsgenie_close_request_is_authenticated_and_uses_alias_identifier() {
+        let (addr, seen) = spawn_http_mock(false, |_| http_ok()).await;
+        let cfg: OpsGenieConfig = serde_yaml::from_str(&format!(
+            "api_key: OGKEY\napi_url: http://{addr}/\nsource: s\nupdate_alerts: true\n"
+        ))
+        .unwrap();
+        OpsGenie::new(cfg)
+            .notify(&NotifyContext::new("group", "r"), &[resolved_alert("A")])
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(request_line(&seen[0]).starts_with(&format!(
+            "POST /v2/alerts/{}/close?identifierType=alias HTTP",
+            group_key_sha256("group")
+        )));
+        assert_eq!(header_values(&seen[0], "authorization"), ["GenieKey OGKEY"]);
+        assert_eq!(json_body(&seen[0]), json!({"source": "s"}));
+    }
+
+    #[tokio::test]
+    async fn opsgenie_templates_priority_responders_and_aborts_on_template_errors() {
+        let (addr, seen) = spawn_http_mock(false, |_| http_ok()).await;
+        let cfg: OpsGenieConfig = serde_yaml::from_str(&format!(
+            "api_key: K\napi_url: http://{addr}/\nmessage: m\ndescription: d\nsource: s\npriority: '{{{{ if eq .CommonLabels.severity \"critical\" }}}}P1{{{{ else }}}}P3{{{{ end }}}}'\nresponders:\n- name: 'a, b'\n  type: teams\n- type: user\n"
+        ))
+        .unwrap();
+        let mut a = alert("A");
+        a.labels.insert("severity".into(), "warning".into());
+        OpsGenie::new(cfg.clone())
+            .notify(&real_ctx("group"), &[a])
+            .await
+            .unwrap();
+        let body = json_body(&seen.lock().unwrap()[0]);
+        assert_eq!(body["priority"], "P3");
+        assert_eq!(
+            body["responders"],
+            json!([
+                {"name": "a", "type": "team"},
+                {"name": " b", "type": "team"},
+                {"type": "user"}
+            ])
+        );
+
+        let mut bad = cfg;
+        bad.message = "{{ .Alerts.Nope }}".into();
+        let err = OpsGenie::new(bad)
+            .notify(&real_ctx("group"), &[alert("A")])
+            .await
+            .unwrap_err();
+        assert!(!err.recoverable(), "{err}");
+        assert!(err.to_string().contains("templating error"), "{err}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "nothing may be sent");
+    }
+
+    #[tokio::test]
+    async fn pagerduty_v2_body_has_no_v1_fields_no_timestamp_and_defaults_severity_to_error() {
+        let (addr, seen) = spawn_http_mock(false, |_| http_ok()).await;
+        let cfg: PagerdutyConfig = serde_yaml::from_str(&format!(
+            "routing_key: RK\nurl: http://{addr}/v2/enqueue\ndescription: desc\nsource: src\nclient: c\nclient_url: cu\nclass: cl\ndetails:\n  state: '{{{{ .Status }}}}'\nimages:\n- src: ''\n- src: http://img\n  alt: a\nlinks:\n- href: http://l\n  text: t\n"
+        ))
+        .unwrap();
+        let pd = PagerDuty::new(cfg);
+        pd.notify(&real_ctx("group"), &[alert("A")]).await.unwrap();
+        pd.notify(&real_ctx("group"), &[resolved_alert("A")])
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        let dedup = group_key_sha256("group");
+        assert_eq!(
+            json_body(&seen[0]),
+            json!({
+                "routing_key": "RK",
+                "dedup_key": dedup,
+                "event_action": "trigger",
+                "payload": {
+                    "summary": "desc",
+                    "source": "src",
+                    "severity": "error",
+                    "class": "cl",
+                    "custom_details": {"state": "firing"}
+                },
+                "client": "c",
+                "client_url": "cu",
+                "images": [{"src": "http://img", "alt": "a", "href": ""}],
+                "links": [{"href": "http://l", "text": "t"}]
+            })
+        );
+        let resolved = json_body(&seen[1]);
+        assert_eq!(resolved["event_action"], "resolve");
+        assert_eq!(resolved["payload"]["severity"], "error");
+        assert!(resolved["payload"].get("timestamp").is_none());
+    }
+
+    #[tokio::test]
+    async fn pagerduty_v1_uses_trigger_event_type_and_ignores_v2_fields() {
+        let (addr, seen) = spawn_http_mock(false, |_| http_ok()).await;
+        let cfg: PagerdutyConfig = serde_yaml::from_str(
+            "service_key: SK\nurl: http://ignored.invalid/\ndescription: desc\nclient: c\nclient_url: cu\nseverity: critical\ndetails:\n  k: v\n",
+        )
+        .unwrap();
+        let mut pd = PagerDuty::new(cfg);
+        assert_eq!(
+            pd.api_v1,
+            "https://events.pagerduty.com/generic/2010-04-15/create_event.json"
+        );
+        pd.api_v1 = format!("http://{addr}/v1");
+        pd.notify(&NotifyContext::new("group", "r"), &[alert("A")])
+            .await
+            .unwrap();
+        pd.notify(&NotifyContext::new("group", "r"), &[resolved_alert("A")])
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            json_body(&seen[0]),
+            json!({
+                "service_key": "SK",
+                "incident_key": group_key_sha256("group"),
+                "event_type": "trigger",
+                "description": "desc",
+                "event_action": "",
+                "payload": null,
+                "client": "c",
+                "client_url": "cu",
+                "details": {"k": "v"}
+            })
+        );
+        let resolve = json_body(&seen[1]);
+        assert_eq!(resolve["event_type"], "resolve");
+        assert!(resolve.get("client").is_none() && resolve.get("client_url").is_none());
+        assert!(resolve.get("dedup_key").is_none());
+    }
+
+    async fn retry_outcome(kind: &str, status: u16) -> NotifyError {
+        let (addr, _seen) = spawn_http_mock(false, move |_| {
+            http_reply(&format!("{status} Status"), "", "{}")
+        })
+        .await;
+        let ctx = NotifyContext::new("group", "r");
+        let alerts = [alert("A")];
+        let result: Result<bool> = match kind {
+            "webhook" => {
+                Webhook::new(WebhookConfig {
+                    url: crate::config::SecretTemplateUrl(format!("http://{addr}/")),
+                    ..Default::default()
+                })
+                .notify(&ctx, &alerts)
+                .await
+            }
+            "opsgenie" => {
+                let cfg: OpsGenieConfig = serde_yaml::from_str(&format!(
+                    "api_key: K\napi_url: http://{addr}/\nmessage: m\n"
+                ))
+                .unwrap();
+                OpsGenie::new(cfg).notify(&ctx, &alerts).await
+            }
+            "pagerduty-v2" => {
+                let cfg: PagerdutyConfig =
+                    serde_yaml::from_str(&format!("routing_key: K\nurl: http://{addr}/\n")).unwrap();
+                PagerDuty::new(cfg).notify(&ctx, &alerts).await
+            }
+            "pagerduty-v1" => {
+                let cfg: PagerdutyConfig = serde_yaml::from_str("service_key: K\n").unwrap();
+                let mut pd = PagerDuty::new(cfg);
+                pd.api_v1 = format!("http://{addr}/");
+                pd.notify(&ctx, &alerts).await
+            }
+            "telegram" => {
+                let cfg: TelegramConfig = serde_yaml::from_str(&format!(
+                    "api_url: http://{addr}\nbot_token: t\nchat_id: 1\nmessage: m\n"
+                ))
+                .unwrap();
+                Telegram::new(cfg).notify(&ctx, &alerts).await
+            }
+            "discord" => {
+                let cfg: DiscordConfig =
+                    serde_yaml::from_str(&format!("webhook_url: http://{addr}/\nmessage: m\n"))
+                        .unwrap();
+                Discord::new(cfg).notify(&ctx, &alerts).await
+            }
+            "victorops" => {
+                let cfg: VictorOpsConfig = serde_yaml::from_str(&format!(
+                    "api_url: http://{addr}/\napi_key: k\nrouting_key: r\n"
+                ))
+                .unwrap();
+                VictorOps::new(cfg).notify(&ctx, &alerts).await
+            }
+            "webex" => {
+                let cfg: WebexConfig = serde_yaml::from_str(&format!(
+                    "api_url: http://{addr}/\nroom_id: r\nmessage: m\n"
+                ))
+                .unwrap();
+                Webex::new(cfg).notify(&ctx, &alerts).await
+            }
+            other => unreachable!("{other}"),
+        };
+        result.unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn retry_matrix_matches_go_retriers() {
+        let cases: &[(&str, u16, bool)] = &[
+            ("webhook", 429, false),
+            ("webhook", 500, true),
+            ("webhook", 400, false),
+            ("discord", 429, false),
+            ("victorops", 429, false),
+            ("webex", 429, false),
+            ("opsgenie", 429, true),
+            ("opsgenie", 503, true),
+            ("opsgenie", 400, false),
+            ("pagerduty-v2", 429, true),
+            ("pagerduty-v2", 403, false),
+            ("pagerduty-v1", 403, true),
+            ("pagerduty-v1", 429, false),
+            ("pagerduty-v1", 500, true),
+            ("telegram", 400, true),
+            ("telegram", 401, true),
+            ("telegram", 404, true),
+            ("telegram", 429, true),
+            ("telegram", 500, true),
+        ];
+        for (kind, status, expected) in cases {
+            let err = retry_outcome(kind, *status).await;
+            assert_eq!(err.recoverable(), *expected, "{kind} {status}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn failure_reason_marker_is_kept_only_where_go_wraps_the_error() {
+        // Go wraps webhook/opsgenie/pagerduty-v2 errors with a failure reason;
+        // Telegram and PagerDuty v1 stay on the default "other" reason.
+        let wrapped = retry_outcome("opsgenie", 429).await.to_string();
+        assert!(wrapped.contains("status 429"), "{wrapped}");
+        for kind in ["telegram", "pagerduty-v1"] {
+            let unwrapped = retry_outcome(kind, 500).await.to_string();
+            assert!(!unwrapped.contains("status 500"), "{kind}: {unwrapped}");
+        }
+    }
+
+    #[tokio::test]
+    async fn telegram_html_mode_escapes_interpolations_and_sends_string_parameters() {
+        let (addr, seen) = spawn_http_mock(false, |_| http_ok()).await;
+        let cfg: TelegramConfig = serde_yaml::from_str(&format!(
+            "api_url: http://{addr}\nbot_token: tok\nchat_id: 5\nparse_mode: HTML\nmessage: '{{{{ .CommonLabels.x }}}}'\ndisable_notifications: true\nmessage_thread_id: 7\n"
+        ))
+        .unwrap();
+        let mut a = alert("A");
+        a.labels.insert("x".into(), "<b> & \"q\" it's".into());
+        Telegram::new(cfg)
+            .notify(&real_ctx("group"), &[a])
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(request_line(&seen[0]).starts_with("POST /bottok/sendMessage HTTP"));
+        assert_eq!(
+            json_body(&seen[0]),
+            json!({
+                "chat_id": "5",
+                "text": "&lt;b&gt; &amp; &#34;q&#34; it&#39;s",
+                "parse_mode": "HTML",
+                "disable_web_page_preview": "true",
+                "disable_notification": "true",
+                "message_thread_id": "7"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn telegram_markdown_mode_does_not_escape_and_omits_unset_options() {
+        let (addr, seen) = spawn_http_mock(false, |_| http_ok()).await;
+        let cfg: TelegramConfig = serde_yaml::from_str(&format!(
+            "api_url: http://{addr}\nbot_token: tok\nchat_id: 5\nparse_mode: ''\nmessage: '{{{{ .CommonLabels.x }}}}'\n"
+        ))
+        .unwrap();
+        let mut a = alert("A");
+        a.labels.insert("x".into(), "<b>".into());
+        Telegram::new(cfg)
+            .notify(&real_ctx("group"), &[a])
+            .await
+            .unwrap();
+        assert_eq!(
+            json_body(&seen.lock().unwrap()[0]),
+            json!({"chat_id": "5", "text": "<b>", "disable_web_page_preview": "true"})
+        );
+    }
+
+    #[tokio::test]
+    async fn pushover_html_mode_escapes_interpolations_and_sorts_the_query() {
+        let (addr, seen) = spawn_http_mock(false, |_| http_ok()).await;
+        let cfg: PushoverConfig = serde_yaml::from_str(
+            "token: t\nuser_key: u\nhtml: true\nmessage: '{{ .CommonLabels.x }}'\ntitle: ti\nurl: ''\n",
+        )
+        .unwrap();
+        let mut po = Pushover::new(cfg);
+        po.api_url = format!("http://{addr}/1/messages.json");
+        let mut a = alert("A");
+        a.labels.insert("x".into(), "<high> & \"hot\" it's".into());
+        po.notify(&real_ctx("group"), &[a]).await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            query_param(&seen[0], "message").unwrap(),
+            "&lt;high&gt; &amp; &#34;hot&#34; it&#39;s"
+        );
+        assert_eq!(query_param(&seen[0], "html").unwrap(), "1");
+        let target = request_line(&seen[0]).split(' ').nth(1).unwrap();
+        let keys: Vec<&str> = target
+            .split_once('?')
+            .unwrap()
+            .1
+            .split('&')
+            .map(|kv| kv.split('=').next().unwrap())
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        assert_eq!(keys, sorted);
+        assert_eq!(header_values(&seen[0], "content-type"), ["text/plain"]);
+    }
+
+    fn jira_config(addr: std::net::SocketAddr, extra: &str) -> JiraConfig {
+        serde_yaml::from_str(&format!(
+            "api_url: http://{addr}/rest/api/2/\nproject: WT\nissue_type: Bug\nsummary:\n  template: sum\ndescription:\n  template: desc\n{extra}"
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn jira_creates_issue_with_hashed_group_label_clean_paths_and_templated_fields() {
+        let (addr, seen) = spawn_http_mock(false, |req| {
+            if request_line(req).contains("/search") {
+                http_reply("200 OK", "", "{\"issues\":[]}")
+            } else {
+                http_reply("201 Created", "", "{}")
+            }
+        })
+        .await;
+        let cfg = jira_config(
+            addr,
+            "fields:\n  customfield_10001: '{{ .Status }}'\nlabels:\n- zzz\n- aaa\n",
+        );
+        Jira::new(cfg)
+            .notify(&real_ctx("group-key"), &[alert("A")])
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        let hash = group_key_sha256("group-key");
+        assert_eq!(seen.len(), 2);
+        assert!(
+            request_line(&seen[0]).starts_with("POST /rest/api/2/search HTTP"),
+            "{}",
+            request_line(&seen[0])
+        );
+        assert!(
+            request_line(&seen[1]).starts_with("POST /rest/api/2/issue HTTP"),
+            "{}",
+            request_line(&seen[1])
+        );
+        assert_eq!(
+            json_body(&seen[0]),
+            json!({
+                "fields": ["status"],
+                "jql": format!("statusCategory != Done and project=\"WT\" and labels=\"ALERT{{{hash}}}\" order by status ASC,resolutiondate DESC"),
+                "maxResults": 2
+            })
+        );
+        let issue = json_body(&seen[1]);
+        assert_eq!(
+            issue["fields"]["labels"],
+            json!([format!("ALERT{{{hash}}}"), "aaa", "zzz"])
+        );
+        assert_eq!(issue["fields"]["customfield_10001"], "firing");
+        assert_eq!(issue["fields"]["project"], json!({"key": "WT"}));
+        assert_eq!(issue["fields"]["summary"], "sum");
+        assert_eq!(header_values(&seen[0], "accept-language"), ["en"]);
+    }
+
+    #[tokio::test]
+    async fn jira_jql_keeps_resolution_and_reopen_clauses() {
+        let (addr, seen) =
+            spawn_http_mock(false, |_| http_reply("200 OK", "", "{\"issues\":[]}")).await;
+        let cfg = jira_config(
+            addr,
+            "wont_fix_resolution: \"Won't Fix\"\nreopen_transition: Reopen\nreopen_duration: 1h\n",
+        );
+        Jira::new(cfg)
+            .notify(&NotifyContext::new("g", "r"), &[alert("A")])
+            .await
+            .unwrap();
+        let jql = json_body(&seen.lock().unwrap()[0])["jql"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            jql.starts_with("(resolution is EMPTY or resolution != \"Won't Fix\") and (resolutiondate is EMPTY OR resolutiondate >= -60m) and project=\"WT\""),
+            "{jql}"
+        );
+    }
+
+    #[tokio::test]
+    async fn jira_resolves_existing_issue_through_the_named_transition() {
+        let (addr, seen) = spawn_http_mock(false, |req| {
+            let line = request_line(req);
+            if line.starts_with("POST /rest/api/2/search") {
+                http_reply(
+                    "200 OK",
+                    "",
+                    "{\"issues\":[{\"key\":\"WT-1\",\"fields\":{\"status\":{\"statusCategory\":{\"key\":\"indeterminate\"}}}}]}",
+                )
+            } else if line.starts_with("GET /rest/api/2/issue/WT-1/transitions") {
+                http_reply(
+                    "200 OK",
+                    "",
+                    "{\"transitions\":[{\"id\":\"11\",\"name\":\"Start\"},{\"id\":\"31\",\"name\":\"Done\"}]}",
+                )
+            } else {
+                http_reply("204 No Content", "", "")
+            }
+        })
+        .await;
+        let cfg = jira_config(addr, "resolve_transition: Done\n");
+        Jira::new(cfg)
+            .notify(&NotifyContext::new("g", "r"), &[resolved_alert("A")])
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        let lines: Vec<String> = seen
+            .iter()
+            .map(|r| request_line(r).split(" HTTP").next().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "POST /rest/api/2/search",
+                "PUT /rest/api/2/issue/WT-1",
+                "GET /rest/api/2/issue/WT-1/transitions",
+                "POST /rest/api/2/issue/WT-1/transitions"
+            ]
+        );
+        assert_eq!(json_body(&seen[3]), json!({"transition": {"id": "31"}}));
+    }
+
+    #[tokio::test]
+    async fn jira_does_not_create_issues_for_resolved_groups() {
+        let (addr, seen) =
+            spawn_http_mock(false, |_| http_reply("200 OK", "", "{\"issues\":[]}")).await;
+        Jira::new(jira_config(addr, ""))
+            .notify(&NotifyContext::new("g", "r"), &[resolved_alert("A")])
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn template_errors_abort_the_notification_instead_of_sending_blank_fields() {
+        let (addr, seen) = spawn_http_mock(false, |_| http_ok()).await;
+        for broken in [
+            "{{ .Alerts.Nope }}",
+            "{{ index .Alerts 5 }}",
+            "{{ nosuchfunc }}",
+            "{{ template \"does.not.exist\" . }}",
+        ] {
+            let cfg: DiscordConfig = serde_yaml::from_str(&format!(
+                "webhook_url: http://{addr}/\nmessage: '{broken}'\n"
+            ))
+            .unwrap();
+            let err = Discord::new(cfg)
+                .notify(&real_ctx("group"), &[alert("A")])
+                .await
+                .unwrap_err();
+            assert!(!err.recoverable(), "{broken}: {err}");
+            assert!(
+                err.to_string().contains("templating error"),
+                "{broken}: {err}"
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn slack_still_sends_after_a_template_error_with_every_later_field_blank() {
+        let (addr, seen) = spawn_http_mock(false, |_| http_ok()).await;
+        let cfg: SlackConfig = serde_yaml::from_str(&format!(
+            "api_url: http://{addr}/\ntitle: ok\ntext: '{{{{ .Alerts.Nope }}}}'\nfallback: literal\ncolor: red\nchannel: '#c'\n"
+        ))
+        .unwrap();
+        Slack::new(cfg)
+            .notify(&real_ctx("group"), &[alert("A")])
+            .await
+            .unwrap();
+        let body = json_body(&seen.lock().unwrap()[0]);
+        assert_eq!(body["attachments"][0]["title"], "ok");
+        assert_eq!(body["attachments"][0]["text"], "");
+        assert_eq!(body["attachments"][0]["fallback"], "");
+        assert_eq!(body["attachments"][0]["color"], "");
+        assert_eq!(body["channel"], "");
+    }
+
+    #[tokio::test]
+    async fn missing_map_keys_render_empty_without_blanking_the_template() {
+        let (addr, seen) = spawn_http_mock(false, |_| http_ok()).await;
+        let cfg: SlackConfig = serde_yaml::from_str(&format!(
+            "api_url: http://{addr}/\ntitle: 't[{{{{ .CommonLabels.nonexist }}}}]'\ntext: '{{{{ with .CommonAnnotations.summary }}}}{{{{ . }}}}{{{{ else }}}}none{{{{ end }}}}'\n"
+        ))
+        .unwrap();
+        Slack::new(cfg)
+            .notify(&real_ctx("group"), &[alert("A")])
+            .await
+            .unwrap();
+        let body = json_body(&seen.lock().unwrap()[0]);
+        assert_eq!(body["attachments"][0]["title"], "t[]");
+        assert_eq!(body["attachments"][0]["text"], "none");
+    }
+
+    #[tokio::test]
+    async fn start_and_end_times_format_inside_notification_templates() {
+        let (addr, seen) = spawn_http_mock(false, |_| http_ok()).await;
+        let cfg: SlackConfig = serde_yaml::from_str(&format!(
+            "api_url: http://{addr}/\ntitle: '{{{{ range .Alerts }}}}{{{{ .StartsAt.Format \"2006\" }}}}{{{{ end }}}}'\ntext: '{{{{ range .Alerts }}}}{{{{ .EndsAt.Format \"2006\" }}}}{{{{ end }}}}'\n"
+        ))
+        .unwrap();
+        Slack::new(cfg)
+            .notify(&real_ctx("group"), &[alert("A")])
+            .await
+            .unwrap();
+        let body = json_body(&seen.lock().unwrap()[0]);
+        let year = Utc::now().format("%Y").to_string();
+        assert_eq!(body["attachments"][0]["title"], year.as_str());
+        assert_eq!(body["attachments"][0]["text"], "0001");
+    }
+
+    struct SmtpMock {
+        addr: std::net::SocketAddr,
+        transcript: tokio::sync::oneshot::Receiver<String>,
+    }
+
+    const CRAM_CHALLENGE: &str = "<1896.697170952@postoffice.reston.mci.net>";
+
+    async fn spawn_smtp_mock(extensions: &'static [&'static str]) -> SmtpMock {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, transcript) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut read = BufReader::new(read);
+            let mut log = String::new();
+            write.write_all(b"220 localhost ESMTP\r\n").await.unwrap();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if read.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                log.push_str(&line);
+                let cmd = line.trim_end().to_string();
+                if cmd.starts_with("EHLO") {
+                    let mut reply = String::from("250-localhost\r\n");
+                    for (i, ext) in extensions.iter().enumerate() {
+                        let sep = if i + 1 == extensions.len() { ' ' } else { '-' };
+                        reply.push_str(&format!("250{sep}{ext}\r\n"));
+                    }
+                    if extensions.is_empty() {
+                        reply = "250 localhost\r\n".into();
+                    }
+                    write.write_all(reply.as_bytes()).await.unwrap();
+                } else if cmd == "AUTH CRAM-MD5" {
+                    use base64::Engine;
+                    let challenge =
+                        base64::engine::general_purpose::STANDARD.encode(CRAM_CHALLENGE);
+                    write
+                        .write_all(format!("334 {challenge}\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                    line.clear();
+                    read.read_line(&mut line).await.unwrap();
+                    log.push_str(&line);
+                    write.write_all(b"235 ok\r\n").await.unwrap();
+                } else if cmd == "AUTH LOGIN" {
+                    write.write_all(b"334 VXNlcm5hbWU6\r\n").await.unwrap();
+                    line.clear();
+                    read.read_line(&mut line).await.unwrap();
+                    log.push_str(&line);
+                    write.write_all(b"334 UGFzc3dvcmQ6\r\n").await.unwrap();
+                    line.clear();
+                    read.read_line(&mut line).await.unwrap();
+                    log.push_str(&line);
+                    write.write_all(b"235 ok\r\n").await.unwrap();
+                } else if cmd.starts_with("AUTH PLAIN") {
+                    write.write_all(b"235 ok\r\n").await.unwrap();
+                } else if cmd == "DATA" {
+                    write.write_all(b"354 go\r\n").await.unwrap();
+                    loop {
+                        line.clear();
+                        if read.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        log.push_str(&line);
+                        if line == ".\r\n" {
+                            break;
+                        }
+                    }
+                    write.write_all(b"250 queued\r\n").await.unwrap();
+                } else if cmd == "QUIT" {
+                    write.write_all(b"221 bye\r\n").await.unwrap();
+                    break;
+                } else {
+                    write.write_all(b"250 OK\r\n").await.unwrap();
+                }
+            }
+            let _ = tx.send(log);
+        });
+        SmtpMock { addr, transcript }
+    }
+
+    fn smtp_email(addr: std::net::SocketAddr) -> EmailConfig {
+        EmailConfig {
+            to: "to@example.com".into(),
+            from: "from@example.com".into(),
+            smarthost: crate::config::HostPort {
+                host: "127.0.0.1".into(),
+                port: addr.port().to_string(),
+            },
+            require_tls: Some(false),
+            ..Default::default()
+        }
+    }
+
+    async fn send_email(
+        config: EmailConfig,
+        mock: SmtpMock,
+        ctx: &NotifyContext,
+    ) -> (Result<bool>, String) {
+        let result = Email::new(config).notify(ctx, &[alert("A")]).await;
+        let log = tokio::time::timeout(std::time::Duration::from_secs(5), mock.transcript)
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
+        (result, log)
+    }
+
+    #[tokio::test]
+    async fn email_sends_multipart_alternative_with_date_message_id_and_one_ehlo() {
+        use base64::Engine;
+        let mock = spawn_smtp_mock(&["8BITMIME", "SMTPUTF8", "AUTH CRAM-MD5"]).await;
+        let mut config = smtp_email(mock.addr);
+        config.to = "Ops <ops@example.com>, \"Two, Esq\" <two@example.com>".into();
+        config.auth_username = "user".into();
+        config.auth_secret = crate::config::Secret("secret".into());
+        config.text = "plain {{ .Status }}".into();
+        config.headers = [("Subject".to_string(), "[{{ .Status }}] ü".to_string())].into();
+        let (result, log) = send_email(config, mock, &real_ctx("group")).await;
+        assert!(!result.unwrap());
+        assert_eq!(log.matches("EHLO ").count(), 1, "{log}");
+        assert!(
+            log.contains("MAIL FROM:<from@example.com> BODY=8BITMIME SMTPUTF8\r\n"),
+            "{log}"
+        );
+        assert!(log.contains("RCPT TO:<ops@example.com>\r\n"), "{log}");
+        assert!(log.contains("RCPT TO:<two@example.com>\r\n"), "{log}");
+        let mut mac = <hmac::Hmac<md5::Md5> as hmac::Mac>::new_from_slice(b"secret").unwrap();
+        hmac::Mac::update(&mut mac, CRAM_CHALLENGE.as_bytes());
+        let expected = base64::engine::general_purpose::STANDARD.encode(format!(
+            "user {}",
+            hex::encode(hmac::Mac::finalize(mac).into_bytes())
+        ));
+        assert!(log.contains(&format!("{expected}\r\n")), "{log}");
+        assert!(
+            log.contains("Subject: =?utf-8?q?[firing]_=C3=BC?=\r\n"),
+            "{log}"
+        );
+        assert!(
+            log.contains("To: Ops <ops@example.com>, \"Two, Esq\" <two@example.com>\r\n"),
+            "{log}"
+        );
+        assert!(log.contains("\r\nMessage-Id: <"), "{log}");
+        assert!(log.contains("\r\nDate: "), "{log}");
+        assert!(log.contains("\r\nMIME-Version: 1.0\r\n\r\n"), "{log}");
+        assert!(
+            log.contains("\r\nContent-Type: multipart/alternative;  boundary="),
+            "{log}"
+        );
+        let text_at = log
+            .find("Content-Type: text/plain; charset=UTF-8")
+            .expect("text part");
+        let html_at = log
+            .find("Content-Type: text/html; charset=UTF-8")
+            .expect("html part");
+        assert!(
+            text_at < html_at,
+            "html is the preferred alternative and goes last"
+        );
+        assert!(
+            log.contains("Content-Transfer-Encoding: quoted-printable\r\n"),
+            "{log}"
+        );
+        assert!(log.contains("plain firing"), "{log}");
+        assert!(
+            log[html_at..].contains("DOCTYPE html"),
+            "default html template rendered"
+        );
+        assert!(log.contains("--\r\n.\r\n"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn email_header_values_are_q_encoded_so_line_breaks_cannot_inject_headers() {
+        let mock = spawn_smtp_mock(&[]).await;
+        let mut config = smtp_email(mock.addr);
+        config.html = String::new();
+        config.text = "t".into();
+        config.headers = [(
+            "X-Custom".to_string(),
+            "x\r\nBcc: evil@example.com".to_string(),
+        )]
+        .into();
+        let (result, log) = send_email(config, mock, &NotifyContext::new("group", "r")).await;
+        result.unwrap();
+        assert!(!log.contains("\r\nBcc:"), "{log}");
+        assert!(
+            log.contains("X-Custom: =?utf-8?q?x=0D=0ABcc:_evil@example.com?=\r\n"),
+            "{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn email_authenticates_with_the_first_mechanism_we_can_build() {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mock = spawn_smtp_mock(&["AUTH PLAIN LOGIN"]).await;
+        let mut config = smtp_email(mock.addr);
+        config.auth_username = "user".into();
+        config.auth_password = crate::config::Secret("pw".into());
+        config.auth_identity = "ident".into();
+        let (result, log) = send_email(config, mock, &NotifyContext::new("group", "r")).await;
+        result.unwrap();
+        assert!(
+            log.contains(&format!("AUTH PLAIN {}\r\n", b64.encode("ident\0user\0pw"))),
+            "{log}"
+        );
+
+        let mock = spawn_smtp_mock(&["AUTH LOGIN"]).await;
+        let mut config = smtp_email(mock.addr);
+        config.auth_username = "user".into();
+        config.auth_password = crate::config::Secret("pw".into());
+        let (result, log) = send_email(config, mock, &NotifyContext::new("group", "r")).await;
+        result.unwrap();
+        assert!(log.contains("AUTH LOGIN\r\n"), "{log}");
+        assert!(
+            log.contains(&format!("{}\r\n{}\r\n", b64.encode("user"), b64.encode("pw"))),
+            "{log}"
+        );
+
+        let mock = spawn_smtp_mock(&["AUTH CRAM-MD5"]).await;
+        let mut config = smtp_email(mock.addr);
+        config.auth_username = "user".into();
+        config.auth_password = crate::config::Secret("pw".into());
+        let (result, log) = send_email(config, mock, &NotifyContext::new("group", "r")).await;
+        let err = result.unwrap_err();
+        assert!(err.recoverable(), "{err}");
+        assert!(
+            err.to_string()
+                .contains("missing secret for CRAM-MD5 auth mechanism"),
+            "{err}"
+        );
+        assert!(!log.contains("MAIL FROM"), "{log}");
+    }
+
+    #[test]
+    fn cram_md5_matches_rfc_2195_example() {
+        let auth = SmtpAuth::CramMd5 {
+            username: "tim".into(),
+            secret: "tanstaaftanstaaf".into(),
+        };
+        let response = auth
+            .next(b"<1896.697170952@postoffice.reston.mci.net>", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(response).unwrap(),
+            "tim b913a602c7eda7a495b4e6e7334d3890"
+        );
+    }
+
+    #[tokio::test]
+    async fn email_threading_headers_follow_thread_by_date() {
+        let mock = spawn_smtp_mock(&[]).await;
+        let mut config = smtp_email(mock.addr);
+        config.threading = crate::config::EmailThreading {
+            enabled: true,
+            thread_by_date: "daily".into(),
+        };
+        let (result, log) = send_email(config, mock, &NotifyContext::new("group", "r")).await;
+        result.unwrap();
+        let hash = &group_key_sha256("group")[..16];
+        let day = chrono::Local::now().format("%Y-%m-%d");
+        let root = format!("<alert-{hash}-{day}@alertmanager>");
+        assert!(log.contains(&format!("References: {root}\r\n")), "{log}");
+        assert!(log.contains(&format!("In-Reply-To: {root}\r\n")), "{log}");
+
+        let mock = spawn_smtp_mock(&[]).await;
+        let mut config = smtp_email(mock.addr);
+        config.threading = crate::config::EmailThreading {
+            enabled: true,
+            thread_by_date: "none".into(),
+        };
+        let (result, log) = send_email(config, mock, &NotifyContext::new("group", "r")).await;
+        result.unwrap();
+        assert!(
+            log.contains(&format!("References: <alert-{hash}-@alertmanager>\r\n")),
+            "{log}"
+        );
+
+        let mock = spawn_smtp_mock(&[]).await;
+        let (result, log) = send_email(
+            smtp_email(mock.addr),
+            mock,
+            &NotifyContext::new("group", "r"),
+        )
+        .await;
+        result.unwrap();
+        assert!(
+            !log.contains("References:") && !log.contains("In-Reply-To:"),
+            "{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn email_missing_starttls_is_retried_and_template_errors_are_not() {
+        let mock = spawn_smtp_mock(&["8BITMIME"]).await;
+        let mut config = smtp_email(mock.addr);
+        config.require_tls = Some(true);
+        let (result, _) = send_email(config, mock, &NotifyContext::new("group", "r")).await;
+        let err = result.unwrap_err();
+        assert!(err.recoverable(), "{err}");
+        assert!(
+            err.to_string()
+                .contains("does not advertise the STARTTLS extension"),
+            "{err}"
+        );
+
+        let mut config = smtp_email("127.0.0.1:9".parse().unwrap());
+        config.text = "{{ .Alerts.Nope }}".into();
+        let err = Email::new(config)
+            .notify(&real_ctx("group"), &[alert("A")])
+            .await
+            .unwrap_err();
+        assert!(!err.recoverable(), "{err}");
+        assert!(err.to_string().contains("execute text template"), "{err}");
+    }
+
 }

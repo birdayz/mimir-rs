@@ -29,6 +29,7 @@ pub mod provider;
 pub mod proxy;
 pub mod rate_limited_notifier;
 pub mod silence;
+pub mod smtp_mime;
 pub mod state_persister;
 pub mod state_replication;
 pub mod template;
