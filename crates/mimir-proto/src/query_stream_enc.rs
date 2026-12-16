@@ -1056,7 +1056,8 @@ mod tests {
     #[test]
     fn test_timeseries_batch_prost_parity() {
         for typical in [false, true] {
-            let series = make_stringlabels_batch(10_000, typical);
+            // Miri interprets ~1000x slower; 64 series cover the same unsafe paths.
+            let series = make_stringlabels_batch(if cfg!(miri) { 64 } else { 10_000 }, typical);
             let input: Vec<(&[u8], i64)> = series.iter().map(|sl| (sl.as_slice(), 3i64)).collect();
             let mut dst = BytesMut::new();
             encode_query_stream_timeseries_batch(&mut dst, input.iter().copied(), true).unwrap();
@@ -1067,7 +1068,7 @@ mod tests {
     #[test]
     fn test_metrics_batch_prost_parity_and_empty_estimates() {
         for typical in [false, true] {
-            let metrics = make_stringlabels_batch(10_000, typical);
+            let metrics = make_stringlabels_batch(if cfg!(miri) { 64 } else { 10_000 }, typical);
             let mut dst = BytesMut::new();
             encode_metrics_for_label_matchers_response(&mut dst, metrics.iter().map(Vec::as_slice))
                 .unwrap();
@@ -1113,7 +1114,9 @@ mod tests {
                 data: &data,
             },
         ];
-        for n in [1u64, 2, 10_000] {
+        // Under Miri the 10k-entry case alone took ~16 minutes; 64 entries cover
+        // the same multi-entry path.
+        for n in [1u64, 2, if cfg!(miri) { 64 } else { 10_000 }] {
             let entries: Vec<(u64, &[RawChunk<'_>])> =
                 (0..n).map(|i| (i, chunks.as_slice())).collect();
             let mut dst = BytesMut::new();
@@ -1147,8 +1150,11 @@ mod tests {
         // Exhaustively validate the 1-byte/2-byte length-varint selection for
         // short label parts across the 128-byte boundary, including empty parts,
         // with every chunk_count width (0 omits the field; i64::MIN takes 11 bytes).
-        for klen in 0usize..8 {
-            for vlen in 0usize..8 {
+        // Under Miri, sample every third part length; `count` still sweeps the
+        // payload across the 128-byte boundary.
+        let step = if cfg!(miri) { 3 } else { 1 };
+        for klen in (0usize..8).step_by(step) {
+            for vlen in (0usize..8).step_by(step) {
                 for count in 1usize..12 {
                     let mut pairs = Vec::new();
                     let k = vec![b'k'; klen];
@@ -1221,11 +1227,16 @@ mod tests {
 
     #[test]
     fn test_one_byte_length_choice_near_128_with_chunk_count() {
-        // Single pair of total stringlabels length L = 2 + k + v; sweep L across
+        // Two identical pairs of total stringlabels length L = 4 + 2(k + v); sweep L across
         // the sl_len < 64 cut-off and payloads across 127/128 for every
         // chunk_count width.
         for k in 1usize..=40 {
             for v in 1usize..=40 {
+                // L = 4 + 2(k + v); the 1-byte choice flips for k + v in 27..30
+                // (L < 64 - cc_len / 2). Under Miri, keep only cases around it.
+                if cfg!(miri) && !(25..=32).contains(&(k + v)) {
+                    continue;
+                }
                 let kb = vec![b'k'; k];
                 let vb = vec![b'v'; v];
                 let pairs = [
@@ -1250,7 +1261,8 @@ mod tests {
 
     #[test]
     fn test_short_series_uses_one_byte_length_varint() {
-        let series = make_stringlabels_batch(1_000, false);
+        let n = if cfg!(miri) { 64 } else { 1_000 };
+        let series = make_stringlabels_batch(n, false);
         let mut dst = BytesMut::new();
         encode_query_stream_timeseries_batch(
             &mut dst,
@@ -1261,7 +1273,7 @@ mod tests {
         assert_eq!(dst[0], 0x1a);
         assert!(dst[1] < 128, "short series length must be a 1-byte varint");
         let decoded = ingesterpb::QueryStreamResponse::decode(&dst[..]).unwrap();
-        assert_eq!(decoded.streaming_series.len(), 1_000);
+        assert_eq!(decoded.streaming_series.len(), n);
     }
 
     type Pair = (Vec<u8>, Vec<u8>);
