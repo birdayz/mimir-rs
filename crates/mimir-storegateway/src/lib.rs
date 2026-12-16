@@ -34,6 +34,7 @@ pub(crate) mod runtime;
 pub mod series_chunks;
 pub mod series_refs;
 pub mod series_refs_streaming;
+pub(crate) mod series_sink;
 pub mod sharding_strategy;
 pub mod snappy_gob_codec;
 pub mod stats;

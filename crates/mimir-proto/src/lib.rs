@@ -51,6 +51,7 @@ pub mod split;
 pub mod statspb;
 pub mod storegatewaypb;
 pub mod storepb;
+pub mod storepb_enc;
 pub mod streamingpromqlpb;
 pub mod symbols;
 pub mod timeseries;

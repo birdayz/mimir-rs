@@ -620,19 +620,126 @@ impl mimir_proto::storegatewaypb::store_gateway_server::StoreGateway for StoreGa
     }
 }
 
+const SERIES_PATH: &str = "/gatewaypb.StoreGateway/Series";
+
+#[derive(Clone, Default)]
+struct RawSeriesEncoder;
+
+impl tonic::codec::Encoder for RawSeriesEncoder {
+    type Item = bytes::Bytes;
+    type Error = tonic::Status;
+
+    fn encode(
+        &mut self,
+        item: Self::Item,
+        dst: &mut tonic::codec::EncodeBuf<'_>,
+    ) -> Result<(), Self::Error> {
+        bytes::BufMut::put_slice(dst, &item);
+        Ok(())
+    }
+}
+
+/// Decodes the request exactly like the generated `ProstCodec`; encodes already-encoded
+/// `SeriesResponse` frames as they are.
+#[derive(Default)]
+struct RawSeriesCodec(tonic::codec::ProstCodec<mimir_proto::storepb::SeriesResponse, SeriesRequest>);
+
+impl tonic::codec::Codec for RawSeriesCodec {
+    type Encode = bytes::Bytes;
+    type Decode = SeriesRequest;
+    type Encoder = RawSeriesEncoder;
+    type Decoder = <tonic::codec::ProstCodec<mimir_proto::storepb::SeriesResponse, SeriesRequest> as tonic::codec::Codec>::Decoder;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        RawSeriesEncoder
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        self.0.decoder()
+    }
+}
+
+struct RawSeriesSvc(Arc<mimir_storegateway::gateway::BucketStores>);
+
+impl tonic::server::ServerStreamingService<SeriesRequest> for RawSeriesSvc {
+    type Response = bytes::Bytes;
+    type ResponseStream = mimir_storegateway::bucket_stores::RawSeriesResponseStream;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<tonic::Response<Self::ResponseStream>, tonic::Status>> + Send>,
+    >;
+
+    fn call(&mut self, request: tonic::Request<SeriesRequest>) -> Self::Future {
+        let stores = Arc::clone(&self.0);
+        Box::pin(async move {
+            let tenant = tenant_from_metadata(&request)?;
+            Ok(tonic::Response::new(
+                stores.series_stream_raw(&tenant, request.into_inner()),
+            ))
+        })
+    }
+}
+
+/// Serves `/gatewaypb.StoreGateway/Series` from pre-encoded frames and forwards every other
+/// method to the generated server.
+#[derive(Clone)]
+struct RawSeriesRoute<S> {
+    inner: S,
+    stores: Arc<mimir_storegateway::gateway::BucketStores>,
+}
+
+impl<S: tonic::server::NamedService> tonic::server::NamedService for RawSeriesRoute<S> {
+    const NAME: &'static str = S::NAME;
+}
+
+impl<S> tower::Service<http::Request<tonic::body::BoxBody>> for RawSeriesRoute<S>
+where
+    S: tower::Service<
+            http::Request<tonic::body::BoxBody>,
+            Response = http::Response<tonic::body::BoxBody>,
+            Error = std::convert::Infallible,
+        > + Send
+        + 'static,
+    S::Future: Send + 'static,
+{
+    type Response = http::Response<tonic::body::BoxBody>;
+    type Error = std::convert::Infallible;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: http::Request<tonic::body::BoxBody>) -> Self::Future {
+        if req.uri().path() != SERIES_PATH {
+            return Box::pin(self.inner.call(req));
+        }
+        let stores = Arc::clone(&self.stores);
+        Box::pin(async move {
+            let mut grpc = tonic::server::Grpc::new(RawSeriesCodec::default())
+                .max_decoding_message_size(usize::MAX)
+                .max_encoding_message_size(usize::MAX);
+            Ok(grpc.server_streaming(RawSeriesSvc(stores), req).await)
+        })
+    }
+}
+
 pub(crate) fn add_grpc_services(
     module: &StoreGatewayModule,
     routes: tonic::service::Routes,
 ) -> tonic::service::Routes {
-    routes.add_service(
-        crate::grpc::HttpGrpcStatusFixService::new(
-            mimir_proto::storegatewaypb::store_gateway_server::StoreGatewayServer::new(
-                store_gateway_server(module),
-            )
-            .max_decoding_message_size(usize::MAX)
-            .max_encoding_message_size(usize::MAX),
-        ),
-    )
+    routes.add_service(crate::grpc::HttpGrpcStatusFixService::new(RawSeriesRoute {
+        inner: mimir_proto::storegatewaypb::store_gateway_server::StoreGatewayServer::new(
+            store_gateway_server(module),
+        )
+        .max_decoding_message_size(usize::MAX)
+        .max_encoding_message_size(usize::MAX),
+        stores: Arc::clone(&module.gateway.stores),
+    }))
 }
 
 #[cfg(test)]
@@ -770,6 +877,86 @@ mod tests {
             "{:?}",
             families.iter().map(|f| f.get_name().to_string()).collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn registered_route_streams_series_frames_identical_to_prost_encoding() {
+        use http_body_util::BodyExt;
+        use mimir_proto::prost::Message as _;
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut gateway_cfg = Config::default();
+        gateway_cfg.sharding_ring.instance_id = "test".to_string();
+        gateway_cfg.sharding_ring.instance_addr = "127.0.0.1".to_string();
+        let mut storage_cfg = mimir_config::BlocksStorageConfig::default();
+        storage_cfg.bucket_store.sync_dir = tmp.path().to_string_lossy().into_owned();
+        let gateway = new_store_gateway(
+            gateway_cfg,
+            storage_cfg,
+            Arc::new(BucketClient::new_in_memory("b")),
+            Arc::new(mimir_ring::kv::inmemory::InMemoryKv::new(ring_desc_codec())),
+            Arc::new(overrides()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let store = Arc::new(super::series_fixture::store_with_series(5, 16));
+        gateway
+            .stores
+            .stores
+            .write()
+            .insert("user-1".to_string(), Arc::clone(&store));
+        let service = gateway.service();
+        let module = StoreGatewayModule { gateway, service };
+
+        let req = SeriesRequest {
+            min_time: 0,
+            max_time: 1000,
+            matchers: vec![mimir_proto::storepb::LabelMatcher {
+                name: "__name__".to_string(),
+                value: "metric".to_string(),
+                ..Default::default()
+            }],
+            streaming_chunks_batch_size: 2,
+            ..Default::default()
+        };
+        store.series(&req).unwrap();
+        let expected: Vec<Vec<u8>> = store
+            .series(&req)
+            .unwrap()
+            .iter()
+            .map(|resp| resp.encode_to_vec())
+            .collect();
+        assert!(expected.len() > 4);
+
+        let router = add_grpc_services(&module, tonic::service::Routes::default()).into_axum_router();
+        let payload = req.encode_to_vec();
+        let mut frame = vec![0u8];
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&payload);
+        let http_req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/gatewaypb.StoreGateway/Series")
+            .header("content-type", "application/grpc")
+            .header(GRPC_CONTEXT_METADATA_TENANT_ID, "user-1")
+            .body(axum::body::Body::from(frame))
+            .unwrap();
+        let resp = router.oneshot(http_req).await.unwrap();
+        let collected = resp.into_body().collect().await.unwrap();
+        let trailers = collected.trailers().cloned();
+        assert_eq!(trailers.as_ref().and_then(|t| t.get("grpc-status")).unwrap(), "0");
+        let body = collected.to_bytes();
+        let mut got = Vec::new();
+        let mut rest = &body[..];
+        while !rest.is_empty() {
+            assert_eq!(rest[0], 0, "uncompressed gRPC frame");
+            let len = u32::from_be_bytes(rest[1..5].try_into().unwrap()) as usize;
+            got.push(rest[5..5 + len].to_vec());
+            rest = &rest[5 + len..];
+        }
+        assert_eq!(got, expected);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

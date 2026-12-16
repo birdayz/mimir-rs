@@ -40,17 +40,6 @@ pub const TARGET_QUERY_STREAM_BATCH_MESSAGE_SIZE: usize = 1024 * 1024;
 /// Go `fallbackStreamingBatchSize`.
 pub const FALLBACK_STREAMING_BATCH_SIZE: usize = 256;
 
-macro_rules! send_timed {
-    ($stats:expr, $send:ident, $message:expr) => {{
-        let encode_start = std::time::Instant::now();
-        let message = $message;
-        $stats.streaming_series_encode_response_duration += encode_start.elapsed();
-        let send_start = std::time::Instant::now();
-        let result = $send(message);
-        $stats.streaming_series_send_response_duration += send_start.elapsed();
-        result
-    }};
-}
 
 /// 32-byte, heap-free chunk reference spooled between the series and the chunks phase.
 #[derive(Clone, Copy, Debug)]
@@ -1606,6 +1595,35 @@ impl BucketStore {
         send: &mut dyn FnMut(mimir_proto::storepb::SeriesResponse) -> Result<(), String>,
         is_canceled: &CancelFn,
     ) -> Result<(), String> {
+        self.series_with_out(
+            req,
+            &mut crate::series_sink::StructSeriesSink::new(send),
+            is_canceled,
+        )
+    }
+
+    /// `series_with_sink_cancelable` that hands over each response as pre-encoded protobuf
+    /// bytes, byte-identical to `prost::Message::encode` of the same `SeriesResponse`, without
+    /// materialising per-label strings or per-series message structs.
+    pub fn series_with_raw_sink_cancelable(
+        &self,
+        req: &mimir_proto::storepb::SeriesRequest,
+        send: &mut dyn FnMut(bytes::Bytes) -> Result<(), String>,
+        is_canceled: &CancelFn,
+    ) -> Result<(), String> {
+        self.series_with_out(
+            req,
+            &mut crate::series_sink::RawSeriesSink::new(send),
+            is_canceled,
+        )
+    }
+
+    fn series_with_out(
+        &self,
+        req: &mimir_proto::storepb::SeriesRequest,
+        sink: &mut dyn crate::series_sink::SeriesSink,
+        is_canceled: &CancelFn,
+    ) -> Result<(), String> {
         check_canceled(is_canceled)?;
         let start = std::time::Instant::now();
         let batch_size = if req.streaming_chunks_batch_size == 0 {
@@ -1648,10 +1666,13 @@ impl BucketStore {
             batch_size,
             &request_stats,
             &mut stats,
-            send,
+            sink,
             is_canceled,
         );
         drop(pins);
+        let durations = sink.take_durations();
+        stats.streaming_series_encode_response_duration += durations.encode;
+        stats.streaming_series_send_response_duration += durations.send;
 
         stats.merge(&request_stats.export());
         stats.streaming_series_ambient_time = start.elapsed();
@@ -1676,13 +1697,11 @@ impl BucketStore {
         batch_size: usize,
         request_stats: &Arc<crate::stats::SafeQueryStats>,
         stats: &mut QueryStats,
-        send: &mut dyn FnMut(mimir_proto::storepb::SeriesResponse) -> Result<(), String>,
+        sink: &mut dyn crate::series_sink::SeriesSink,
         is_canceled: &CancelFn,
     ) -> Result<(), String> {
         use mimir_proto::storepb::{
             new_hints_series_response, new_stats_response, new_streaming_chunks_estimate,
-            new_streaming_chunks_response, new_streaming_series_response, StreamingSeries,
-            StreamingSeriesBatch,
         };
 
         let mut hints = mimir_proto::storepb::SeriesResponseHints::default();
@@ -1699,7 +1718,7 @@ impl BucketStore {
                 .or_insert(0) += 1;
         }
         stats.blocks_queried = blocks.len();
-        send_timed!(stats, send, new_hints_series_response(hints))?;
+        sink.send_response(new_hints_series_response(hints))?;
 
         // Labels phase. Go merges the per-block iterators, applies the request limit and
         // then charges the series and chunks limiters once per merged batch, so a series
@@ -1811,7 +1830,7 @@ impl BucketStore {
         let chunks_limiter = (self.chunks_limiter_factory)(
             self.metrics.queries_dropped.with_label_values(&["chunks"]),
         );
-        let mut series_batch: Vec<StreamingSeries> = Vec::with_capacity(batch_size.min(1024));
+        let mut series_batch: Vec<Labels> = Vec::with_capacity(batch_size.min(1024));
         let mut spool_refs: Vec<CompactChunkRef> = Vec::new();
         let mut spool_ends: Vec<u32> = Vec::new();
         let mut window_labels: Vec<Labels> = Vec::new();
@@ -1932,27 +1951,10 @@ impl BucketStore {
                 .reserve(window_chunk_count as u64)
                 .map_err(|err| format!("expand series set: {err}"))?;
             total_series += window_labels.len();
-            let mut prev_label_count = 16usize;
             for lset in window_labels.drain(..) {
-                let mut labels = Vec::with_capacity(prev_label_count);
-                for (name, value) in lset.iter() {
-                    labels.push(mimir_proto::compat::LabelAdapter {
-                        name: name.to_string(),
-                        value: value.to_string(),
-                    });
-                }
-                prev_label_count = labels.len();
-                series_batch.push(StreamingSeries { labels });
+                series_batch.push(lset);
                 if series_batch.len() == batch_size {
-                    let next_cap = batch_size.min(1024);
-                    send_timed!(
-                        stats,
-                        send,
-                        new_streaming_series_response(StreamingSeriesBatch {
-                            series: std::mem::replace(&mut series_batch, Vec::with_capacity(next_cap)),
-                            is_end_of_series_stream: false,
-                        })
-                    )?;
+                    sink.send_series_batch(&mut series_batch, false)?;
                 }
             }
         }
@@ -1966,21 +1968,10 @@ impl BucketStore {
 
         // Go sends stats before the end-of-series-stream message, which carries the remainder.
         let index_stats = request_stats.export();
-        send_timed!(
-            stats,
-            send,
-            new_stats_response(
-                index_stats.postings_touched_size_sum + index_stats.series_processed_size_sum,
-            )
-        )?;
-        send_timed!(
-            stats,
-            send,
-            new_streaming_series_response(StreamingSeriesBatch {
-                series: series_batch,
-                is_end_of_series_stream: true,
-            })
-        )?;
+        sink.send_response(new_stats_response(
+            index_stats.postings_touched_size_sum + index_stats.series_processed_size_sum,
+        ))?;
+        sink.send_series_batch(&mut series_batch, true)?;
 
         if total_series == 0 || req.skip_chunks {
             return Ok(());
@@ -1995,9 +1986,6 @@ impl BucketStore {
         );
         let mut sent_estimate = false;
         let mut series_index = 0u64;
-        let chunks_batch_cap = batch_size.min(1024);
-        let mut chunks_batch: Vec<mimir_proto::storepb::StreamingChunks> =
-            Vec::with_capacity(chunks_batch_cap);
         let mut batch_size_bytes = 0usize;
         let mut series_count = 0usize;
         let mut chunks_count = 0usize;
@@ -2034,7 +2022,7 @@ impl BucketStore {
             if !sent_estimate {
                 let chunks_in_batch: usize = loaded.iter().map(Vec::len).sum();
                 let estimate = (total_series * chunks_in_batch / loaded.len()) as u64;
-                send_timed!(stats, send, new_streaming_chunks_estimate(estimate))?;
+                sink.send_response(new_streaming_chunks_estimate(estimate))?;
                 sent_estimate = true;
             }
             for chunks in loaded {
@@ -2053,46 +2041,27 @@ impl BucketStore {
                 } else {
                     1 + prost::encoding::encoded_len_varint(series_index)
                 };
-                let entry = mimir_proto::storepb::StreamingChunks {
-                    series_index,
-                    chunks,
-                };
+                debug_assert_eq!(
+                    index_len + framed_len,
+                    mimir_proto::storepb_enc::streaming_chunks_payload_len(series_index, &chunks)
+                );
+                sink.push_chunks(series_index, chunks);
                 series_index += 1;
-                debug_assert_eq!(index_len + framed_len, prost::Message::encoded_len(&entry));
                 batch_size_bytes += index_len + framed_len;
-                chunks_batch.push(entry);
                 if batch_size_bytes > self.streaming_chunks_batch_max_bytes
-                    || chunks_batch.len() >= batch_size
+                    || sink.buffered_chunk_series() >= batch_size
                 {
-                    send_timed!(
-                        stats,
-                        send,
-                        new_streaming_chunks_response(mimir_proto::storepb::StreamingChunksBatch {
-                            series: std::mem::replace(
-                                &mut chunks_batch,
-                                Vec::with_capacity(chunks_batch_cap),
-                            ),
-                        })
-                    )?;
+                    sink.flush_chunks()?;
                     batch_size_bytes = 0;
                 }
             }
-            if !chunks_batch.is_empty() {
-                send_timed!(
-                    stats,
-                    send,
-                    new_streaming_chunks_response(mimir_proto::storepb::StreamingChunksBatch {
-                        series: std::mem::replace(
-                            &mut chunks_batch,
-                            Vec::with_capacity(chunks_batch_cap),
-                        ),
-                    })
-                )?;
+            if sink.buffered_chunk_series() > 0 {
+                sink.flush_chunks()?;
                 batch_size_bytes = 0;
             }
         }
         if !sent_estimate {
-            send_timed!(stats, send, new_streaming_chunks_estimate(0))?;
+            sink.send_response(new_streaming_chunks_estimate(0))?;
         }
         stats.merged_series_count += series_count;
         stats.merged_chunks_count += chunks_count;

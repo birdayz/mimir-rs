@@ -181,9 +181,9 @@ const SERIES_STREAM_BUFFER: usize = 4;
 
 /// Blocks on a full response channel but gives up as soon as the store-gateway shuts down, so a
 /// client that stopped reading cannot pin block readers and stall `BucketStores::close_all`.
-fn send_series_unless_shutdown(
-    tx: &tokio::sync::mpsc::Sender<Result<mimir_proto::storepb::SeriesResponse, tonic::Status>>,
-    resp: mimir_proto::storepb::SeriesResponse,
+fn send_series_unless_shutdown<T>(
+    tx: &tokio::sync::mpsc::Sender<Result<T, tonic::Status>>,
+    resp: T,
     shutdown: &std::sync::atomic::AtomicBool,
     notify: &tokio::sync::Notify,
 ) -> Result<(), ()> {
@@ -208,6 +208,10 @@ pub type SeriesResponseStream = std::pin::Pin<
             + Send
             + 'static,
     >,
+>;
+/// Series response stream whose messages are already protobuf-encoded `SeriesResponse` frames.
+pub type RawSeriesResponseStream = std::pin::Pin<
+    Box<dyn tokio_stream::Stream<Item = Result<bytes::Bytes, tonic::Status>> + Send + 'static>,
 >;
 pub const GRPC_CONTEXT_METADATA_BUCKET_INDEX_UPDATED_AT: &str = "__bktidx_updated_at__";
 pub const ERR_BUCKET_STORE_NOT_FOUND: &str = "bucket store not found";
@@ -1276,6 +1280,36 @@ impl BucketStores {
         user_id: &str,
         req: mimir_proto::storepb::SeriesRequest,
     ) -> SeriesResponseStream {
+        self.series_stream_with(user_id, req, |store, req, send, is_canceled| {
+            store.series_with_sink_cancelable(req, send, is_canceled)
+        })
+    }
+
+    /// `series_stream` yielding pre-encoded `SeriesResponse` frames, byte-identical to the
+    /// protobuf encoding of the struct stream's messages.
+    pub fn series_stream_raw(
+        &self,
+        user_id: &str,
+        req: mimir_proto::storepb::SeriesRequest,
+    ) -> RawSeriesResponseStream {
+        self.series_stream_with(user_id, req, |store, req, send, is_canceled| {
+            store.series_with_raw_sink_cancelable(req, send, is_canceled)
+        })
+    }
+
+    fn series_stream_with<T: Send + 'static>(
+        &self,
+        user_id: &str,
+        req: mimir_proto::storepb::SeriesRequest,
+        run_store: fn(
+            &BucketStore,
+            &mimir_proto::storepb::SeriesRequest,
+            &mut dyn FnMut(T) -> Result<(), String>,
+            &crate::bucket::CancelFn,
+        ) -> Result<(), String>,
+    ) -> std::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<T, tonic::Status>> + Send + 'static>,
+    > {
         let (tx, rx) = tokio::sync::mpsc::channel(SERIES_STREAM_BUFFER);
         let terminal = TerminalSlot::default();
         let stream = TerminatingReceiverStream::new(rx, Arc::clone(&terminal));
@@ -1294,7 +1328,8 @@ impl BucketStores {
         let shutdown = Arc::clone(&self.shutdown);
         let shutdown_notify = Arc::clone(&self.shutdown_notify);
         let run = move || {
-            let result = store.series_with_sink_cancelable(
+            let result = run_store(
+                &store,
                 &req,
                 &mut |resp| {
                     send_series_unless_shutdown(&tx, resp, &shutdown, &shutdown_notify)
