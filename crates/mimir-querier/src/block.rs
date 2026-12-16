@@ -364,7 +364,15 @@ pub fn new_block_querier_series_iterator(
     chunks: Vec<storepb::AggrChunk>,
 ) -> Box<dyn SeriesIterator> {
     let _ = reuse;
-    match adapt_store_chunks(&lbls, &chunks) {
+    new_block_querier_series_iterator_from_aggr_chunks(lbls, &chunks)
+}
+
+/// Same as [`new_block_querier_series_iterator`] for callers that keep owning the chunks.
+pub fn new_block_querier_series_iterator_from_aggr_chunks(
+    lbls: Labels,
+    chunks: &[storepb::AggrChunk],
+) -> Box<dyn SeriesIterator> {
+    match adapt_store_chunks(&lbls, chunks) {
         Ok(adapted) => crate::batch::new_chunk_merge_iterator_owned(lbls, adapted),
         Err(err) => mimir_storage::series::new_err_iterator(err.to_string()),
     }

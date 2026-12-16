@@ -966,6 +966,9 @@ impl XorState {
         if self.err.is_some() {
             return false;
         }
+        if self.num_read >= 2 {
+            return self.decode_run(data, |_, _| true);
+        }
         match self.decode_next(data) {
             Ok(true) => {
                 self.has_current = true;

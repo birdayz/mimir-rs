@@ -144,6 +144,7 @@ fn decode_chunk_into(
     out: &mut Vec<Sample>,
 ) -> Result<(), String> {
     let mut iter = chunk.data.new_iterator(reuse.take());
+    let xor_floats = chunk.data.encoding() == mimir_storage::chunk::Encoding::PrometheusXorChunk;
     loop {
         match iter.scan() {
             ValueType::None => break,
@@ -154,6 +155,20 @@ fn decode_chunk_into(
                     start_timestamp: iter.at_st(),
                     value: sample.value,
                 });
+                if xor_floats {
+                    let mut run = [(0_i64, 0.0_f64); 32];
+                    loop {
+                        let n = iter.fill_float_samples(&mut run, i64::MAX);
+                        if n == 0 {
+                            break;
+                        }
+                        out.extend(run[..n].iter().map(|&(timestamp, value)| Sample::Float {
+                            timestamp,
+                            start_timestamp: 0,
+                            value,
+                        }));
+                    }
+                }
             }
             ValueType::Histogram => {
                 let (timestamp, histogram) = iter.at_histogram();
@@ -184,24 +199,28 @@ pub fn partition_chunks(chunks: &mut [ChunkSlice]) -> Vec<Vec<ChunkSlice>> {
     if chunks.is_empty() {
         return Vec::new();
     }
-    if chunks.len() == 1 {
-        return vec![chunks.to_vec()];
+    if chunks.len() > 1 {
+        chunks.sort_by_key(|chunk| chunk.from);
     }
-    chunks.sort_by_key(|chunk| chunk.from);
+    partition_sorted_chunks(chunks.iter().cloned())
+}
+
+fn partition_chunks_owned(mut chunks: Vec<ChunkSlice>) -> Vec<Vec<ChunkSlice>> {
+    if chunks.len() > 1 && !chunks.is_sorted_by_key(|chunk| chunk.from) {
+        chunks.sort_by_key(|chunk| chunk.from);
+    }
+    partition_sorted_chunks(chunks.into_iter())
+}
+
+fn partition_sorted_chunks(chunks: impl Iterator<Item = ChunkSlice>) -> Vec<Vec<ChunkSlice>> {
     let mut groups: Vec<Vec<ChunkSlice>> = Vec::new();
-    for chunk in chunks.iter() {
-        let mut placed = false;
-        for group in &mut groups {
-            if let Some(last) = group.last() {
-                if last.through < chunk.from {
-                    group.push(chunk.clone());
-                    placed = true;
-                    break;
-                }
-            }
-        }
-        if !placed {
-            groups.push(vec![chunk.clone()]);
+    for chunk in chunks {
+        match groups
+            .iter_mut()
+            .find(|group| group.last().is_some_and(|last| last.through < chunk.from))
+        {
+            Some(group) => group.push(chunk),
+            None => groups.push(vec![chunk]),
         }
     }
     groups
@@ -223,21 +242,23 @@ impl MergeIterator {
             current_idx: None,
             err: None,
         };
-        let groups = partition_chunks(&mut chunks);
+        let groups = partition_chunks_owned(std::mem::take(&mut chunks));
         let mut decoded_groups: Vec<Vec<Sample>> = Vec::with_capacity(groups.len());
         let mut reuse_iter: Option<Box<dyn ChunkIterator>> = None;
         for group in &groups {
-            let mut values = Vec::new();
+            let mut values = Vec::with_capacity(group.iter().map(|chunk| chunk.data.len()).sum());
             for chunk in group {
                 if let Err(err) = decode_chunk_into(chunk, &mut reuse_iter, &mut values) {
                     merged.err = Some(err);
                     return merged;
                 }
             }
-            values.sort_by_key(Sample::timestamp);
+            if !values.is_sorted_by_key(Sample::timestamp) {
+                values.sort_by_key(Sample::timestamp);
+            }
             decoded_groups.push(values);
         }
-        merged.samples = merge_sample_vectors(&decoded_groups);
+        merged.samples = merge_sample_vectors_owned(decoded_groups);
         merged
     }
 
@@ -367,7 +388,12 @@ impl NonOverlappingIterator {
                 let vt = iter.scan();
                 if vt != ValueType::None {
                     self.cur_type = vt;
-                    self.cache_fallback_if_needed();
+                    if vt != ValueType::Float
+                        || self.fallback_hist.is_some()
+                        || self.fallback_fhist.is_some()
+                    {
+                        self.cache_fallback_if_needed();
+                    }
                     return vt;
                 }
                 if let Some(err) = iter.err() {
@@ -544,11 +570,113 @@ impl NonOverlappingIterator {
 enum BatchInner {
     NonOverlapping(NonOverlappingIterator),
     Merged(MergeIterator),
+    FloatMerged(FloatMergeIterator),
 }
 
+/// Lazy counterpart of `MergeIterator` for overlapping XOR (float-only) chunks: the same
+/// timestamp-ordered merge of the non-overlapping chunk groups, with the same
+/// `decideTimestampConflict` winner (`left > right`, later group on ties), but decoding on demand
+/// instead of materializing every sample. Floats carry no counter-reset hints and no start
+/// timestamp, so no per-sample state beyond the group heads is needed.
+struct FloatMergeIterator {
+    groups: Vec<NonOverlappingIterator>,
+    heads: Vec<Option<(i64, f64)>>,
+    current: Option<(i64, f64)>,
+    err: Option<String>,
+}
+
+impl FloatMergeIterator {
+    fn new(groups: Vec<Vec<ChunkSlice>>) -> Self {
+        let mut merged = Self {
+            heads: Vec::with_capacity(groups.len()),
+            groups: groups.into_iter().map(NonOverlappingIterator::new).collect(),
+            current: None,
+            err: None,
+        };
+        for idx in 0..merged.groups.len() {
+            merged.heads.push(None);
+            merged.pull(idx);
+        }
+        merged
+    }
+
+    fn pull(&mut self, idx: usize) {
+        let group = &mut self.groups[idx];
+        self.heads[idx] = if group.advance() == ValueType::Float {
+            Some(group.at())
+        } else {
+            if self.err.is_none() {
+                self.err = group.err();
+            }
+            None
+        };
+    }
+
+    fn advance(&mut self) -> ValueType {
+        if self.err.is_some() {
+            self.current = None;
+            return ValueType::None;
+        }
+        let Some(ts) = self.heads.iter().flatten().map(|head| head.0).min() else {
+            self.current = None;
+            return ValueType::None;
+        };
+        let mut winner: Option<(i64, f64)> = None;
+        for idx in 0..self.heads.len() {
+            let Some(head) = self.heads[idx] else {
+                continue;
+            };
+            if head.0 != ts {
+                continue;
+            }
+            winner = match winner {
+                Some(left) if left.1 > head.1 => Some(left),
+                _ => Some(head),
+            };
+            self.pull(idx);
+        }
+        self.current = winner;
+        ValueType::Float
+    }
+
+    fn seek_to(&mut self, timestamp: i64) -> ValueType {
+        if self.err.is_some() {
+            self.current = None;
+            return ValueType::None;
+        }
+        if self.current.is_some_and(|(t, _)| t >= timestamp) {
+            return ValueType::Float;
+        }
+        for idx in 0..self.heads.len() {
+            if !self.heads[idx].is_some_and(|(t, _)| t < timestamp) {
+                continue;
+            }
+            let group = &mut self.groups[idx];
+            self.heads[idx] = if group.seek_to(timestamp) == ValueType::Float {
+                Some(group.at())
+            } else {
+                if self.err.is_none() {
+                    self.err = group.err();
+                }
+                None
+            };
+        }
+        self.advance()
+    }
+}
+
+#[cfg(test)]
 fn merge_sample_vectors(groups: &[Vec<Sample>]) -> Vec<Sample> {
+    merge_sample_vectors_owned(groups.to_vec())
+}
+
+/// Moves the winning sample out of its group instead of cloning it.
+fn merge_sample_vectors_owned(mut groups: Vec<Vec<Sample>>) -> Vec<Sample> {
+    if groups.len() <= 1 {
+        return groups.pop().unwrap_or_default();
+    }
     let mut positions = vec![0_usize; groups.len()];
-    let mut out: Vec<Sample> = Vec::new();
+    let mut out: Vec<Sample> = Vec::with_capacity(groups.iter().map(Vec::len).sum());
     let mut prev_group_idx: Option<usize> = None;
     loop {
         let mut min_ts: Option<i64> = None;
@@ -566,9 +694,10 @@ fn merge_sample_vectors(groups: &[Vec<Sample>]) -> Vec<Sample> {
         // Resolve all candidates at timestamp `ts` left-to-right via decideTimestampConflict
         // before comparing the final winner's iterator ID against the previous emitted output
         // (Go pkg/querier/batch/stream.go:203-270).
-        let mut winner: Option<(usize, &Sample)> = None;
+        let mut winner: Option<(usize, usize)> = None;
         for (idx, group) in groups.iter().enumerate() {
-            let Some(sample) = group.get(positions[idx]) else {
+            let pos = positions[idx];
+            let Some(sample) = group.get(pos) else {
                 continue;
             };
             if sample.timestamp() != ts {
@@ -576,20 +705,27 @@ fn merge_sample_vectors(groups: &[Vec<Sample>]) -> Vec<Sample> {
             }
             positions[idx] += 1;
             winner = match winner {
-                None => Some((idx, sample)),
-                Some((win_idx, win_sample)) => {
-                    if win_sample.left_wins_over(sample) {
-                        Some((win_idx, win_sample))
+                None => Some((idx, pos)),
+                Some((win_idx, win_pos)) => {
+                    if groups[win_idx][win_pos].left_wins_over(sample) {
+                        Some((win_idx, win_pos))
                     } else {
-                        Some((idx, sample))
+                        Some((idx, pos))
                     }
                 }
             };
         }
-        let Some((win_idx, win_sample)) = winner else {
+        let Some((win_idx, win_pos)) = winner else {
             continue;
         };
-        let mut chosen = win_sample.clone();
+        let mut chosen = std::mem::replace(
+            &mut groups[win_idx][win_pos],
+            Sample::Float {
+                timestamp: 0,
+                start_timestamp: 0,
+                value: 0.0,
+            },
+        );
         if prev_group_idx.is_some_and(|prev| prev != win_idx) {
             chosen.reset_counter_reset_hint_on_switch();
         }
@@ -609,13 +745,18 @@ impl BatchIterator {
     }
 
     pub fn from_chunks(_labels: Labels, mut chunks: Vec<ChunkSlice>) -> Self {
-        if chunks.len() > 1 {
+        if chunks.len() > 1 && !chunks.is_sorted_by_key(|chunk| chunk.from) {
             chunks.sort_by_key(|chunk| chunk.from);
         }
         let non_overlapping = chunks.iter().all(|c| c.from <= c.through)
             && chunks.windows(2).all(|w| w[0].through < w[1].from);
         let inner = if non_overlapping {
             BatchInner::NonOverlapping(NonOverlappingIterator::new(chunks))
+        } else if chunks.iter().all(|c| {
+            c.from <= c.through
+                && c.data.encoding() == mimir_storage::chunk::Encoding::PrometheusXorChunk
+        }) {
+            BatchInner::FloatMerged(FloatMergeIterator::new(partition_chunks_owned(chunks)))
         } else {
             BatchInner::Merged(MergeIterator::new(chunks))
         };
@@ -628,12 +769,13 @@ impl SeriesIterator for BatchIterator {
         match &mut self.inner {
             BatchInner::NonOverlapping(it) => it.advance(),
             BatchInner::Merged(it) => it.advance(),
+            BatchInner::FloatMerged(it) => it.advance(),
         }
     }
     fn next_float_batch(&mut self, dst: &mut [(i64, f64)], stop_after_t: i64) -> (usize, ValueType) {
         match &mut self.inner {
             BatchInner::NonOverlapping(it) => it.next_float_batch(dst, stop_after_t),
-            BatchInner::Merged(_) => {
+            BatchInner::Merged(_) | BatchInner::FloatMerged(_) => {
                 let mut n = 0;
                 while n < dst.len() {
                     let vt = self.next();
@@ -655,11 +797,13 @@ impl SeriesIterator for BatchIterator {
         match &mut self.inner {
             BatchInner::NonOverlapping(it) => it.seek_to(timestamp),
             BatchInner::Merged(it) => it.seek_to(timestamp),
+            BatchInner::FloatMerged(it) => it.seek_to(timestamp),
         }
     }
     fn at(&self) -> (i64, f64) {
         match &self.inner {
             BatchInner::NonOverlapping(it) => it.at(),
+            BatchInner::FloatMerged(it) => it.current.unwrap_or((0, 0.0)),
             BatchInner::Merged(it) => match it.current_sample() {
                 Some(Sample::Float {
                     timestamp, value, ..
@@ -671,6 +815,7 @@ impl SeriesIterator for BatchIterator {
     fn at_histogram(&self) -> (i64, mimir_proto::compat::PromHistogram) {
         match &self.inner {
             BatchInner::NonOverlapping(it) => it.at_histogram(),
+            BatchInner::FloatMerged(_) => (0, Default::default()),
             BatchInner::Merged(it) => match it.current_sample() {
                 Some(Sample::Histogram {
                     timestamp,
@@ -687,6 +832,7 @@ impl SeriesIterator for BatchIterator {
     fn at_float_histogram(&self) -> (i64, mimir_proto::compat::PromFloatHistogram) {
         match &self.inner {
             BatchInner::NonOverlapping(it) => it.at_float_histogram(),
+            BatchInner::FloatMerged(_) => (0, Default::default()),
             BatchInner::Merged(it) => match it.current_sample() {
                 Some(Sample::FloatHistogram {
                     timestamp,
@@ -711,6 +857,7 @@ impl SeriesIterator for BatchIterator {
     fn at_tsdb_float_histogram(&self) -> (i64, mimir_tsdb::chunkenc::FloatHistogram) {
         match &self.inner {
             BatchInner::NonOverlapping(it) => it.at_tsdb_float_histogram(),
+            BatchInner::FloatMerged(_) => (0, Default::default()),
             BatchInner::Merged(it) => match it.current_sample() {
                 Some(Sample::FloatHistogram {
                     timestamp,
@@ -729,12 +876,14 @@ impl SeriesIterator for BatchIterator {
     fn at_t(&self) -> i64 {
         match &self.inner {
             BatchInner::NonOverlapping(it) => it.at_t(),
+            BatchInner::FloatMerged(it) => it.current.map_or(0, |(t, _)| t),
             BatchInner::Merged(it) => it.current_sample().map_or(0, Sample::timestamp),
         }
     }
     fn at_st(&self) -> i64 {
         match &self.inner {
             BatchInner::NonOverlapping(it) => it.at_st(),
+            BatchInner::FloatMerged(_) => 0,
             BatchInner::Merged(it) => it.current_sample().map_or(0, Sample::start_timestamp),
         }
     }
@@ -742,6 +891,7 @@ impl SeriesIterator for BatchIterator {
         match &self.inner {
             BatchInner::NonOverlapping(it) => it.err(),
             BatchInner::Merged(it) => it.err.clone(),
+            BatchInner::FloatMerged(it) => it.err.clone(),
         }
     }
 }
@@ -1165,7 +1315,8 @@ mod next_float_batch_tests {
             assert_eq!(counters.same_box_reused.load(Ordering::Relaxed), 1);
         }
 
-        // 4. MergeIterator (overlapping chunks) hands off Some(reuse) across groups/chunks.
+        // 4. FloatMergeIterator (overlapping XOR chunks) decodes the groups lazily and interleaved:
+        // each group opens its first chunk fresh and only reuses its own finished iterator.
         {
             let counters = Arc::new(ReuseCounters::default());
             let chunks = vec![
@@ -1184,9 +1335,9 @@ mod next_float_batch_tests {
                 vec![0, 1_000, 2_000, 3_000, 4_000, 5_000, 6_000, 10_000, 11_000, 12_000, 13_000, 14_000]
             );
             assert_eq!(counters.total_calls.load(Ordering::Relaxed), 3);
-            assert_eq!(counters.some_reuse_calls.load(Ordering::Relaxed), 2);
-            assert_eq!(counters.reset_accepted.load(Ordering::Relaxed), 2);
-            assert_eq!(counters.same_box_reused.load(Ordering::Relaxed), 2);
+            assert_eq!(counters.some_reuse_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(counters.reset_accepted.load(Ordering::Relaxed), 1);
+            assert_eq!(counters.same_box_reused.load(Ordering::Relaxed), 1);
             assert_eq!(counters.reset_rejected.load(Ordering::Relaxed), 0);
         }
     }
@@ -1370,5 +1521,278 @@ mod next_float_batch_tests {
             got_float.push((t, fh.count as u64, fh.counter_reset_hint));
         }
         assert_eq!(got_float, expected);
+    }
+}
+
+#[cfg(test)]
+mod merge_equivalence_tests {
+    use super::*;
+    use mimir_tsdb::chunkenc::{CounterResetHint, Histogram};
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    /// The pre-optimisation implementation: clones the winner out of borrowed groups.
+    fn merge_sample_vectors_reference(groups: &[Vec<Sample>]) -> Vec<Sample> {
+        let mut positions = vec![0_usize; groups.len()];
+        let mut out: Vec<Sample> = Vec::new();
+        let mut prev_group_idx: Option<usize> = None;
+        loop {
+            let mut min_ts: Option<i64> = None;
+            for (idx, group) in groups.iter().enumerate() {
+                let Some(sample) = group.get(positions[idx]) else {
+                    continue;
+                };
+                min_ts = Some(match min_ts {
+                    None => sample.timestamp(),
+                    Some(cur) => cur.min(sample.timestamp()),
+                });
+            }
+            let Some(ts) = min_ts else { break };
+            let mut winner: Option<(usize, &Sample)> = None;
+            for (idx, group) in groups.iter().enumerate() {
+                let Some(sample) = group.get(positions[idx]) else {
+                    continue;
+                };
+                if sample.timestamp() != ts {
+                    continue;
+                }
+                positions[idx] += 1;
+                winner = match winner {
+                    None => Some((idx, sample)),
+                    Some((win_idx, win_sample)) => {
+                        if win_sample.left_wins_over(sample) {
+                            Some((win_idx, win_sample))
+                        } else {
+                            Some((idx, sample))
+                        }
+                    }
+                };
+            }
+            let Some((win_idx, win_sample)) = winner else {
+                continue;
+            };
+            let mut chosen = win_sample.clone();
+            if prev_group_idx.is_some_and(|prev| prev != win_idx) {
+                chosen.reset_counter_reset_hint_on_switch();
+            }
+            prev_group_idx = Some(win_idx);
+            out.push(chosen);
+        }
+        out
+    }
+
+    fn hint(rng: &mut Rng) -> CounterResetHint {
+        [
+            CounterResetHint::UnknownCounterReset,
+            CounterResetHint::CounterReset,
+            CounterResetHint::NotCounterReset,
+            CounterResetHint::GaugeType,
+        ][rng.below(4) as usize]
+    }
+
+    #[test]
+    fn owned_merge_matches_cloning_reference() {
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        for round in 0..5000 {
+            let n_groups = rng.below(5) as usize;
+            let groups: Vec<Vec<Sample>> = (0..n_groups)
+                .map(|_| {
+                    let mut t = rng.below(6) as i64;
+                    (0..rng.below(25))
+                        .map(|_| {
+                            t += rng.below(3) as i64;
+                            match if round % 2 == 0 { 0 } else { rng.below(3) } {
+                                0 => Sample::Float {
+                                    timestamp: t,
+                                    start_timestamp: rng.below(3) as i64,
+                                    value: rng.below(4) as f64 - 1.0,
+                                },
+                                1 => Sample::Histogram {
+                                    timestamp: t,
+                                    start_timestamp: 0,
+                                    histogram: Box::new(Histogram {
+                                        counter_reset_hint: hint(&mut rng),
+                                        count: rng.below(4),
+                                        sum: rng.below(4) as f64,
+                                        ..Default::default()
+                                    }),
+                                },
+                                _ => Sample::FloatHistogram {
+                                    timestamp: t,
+                                    start_timestamp: 0,
+                                    histogram: Box::new(mimir_tsdb::chunkenc::FloatHistogram {
+                                        counter_reset_hint: hint(&mut rng),
+                                        count: rng.below(4) as f64,
+                                        sum: rng.below(4) as f64,
+                                        ..Default::default()
+                                    }),
+                                },
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            assert_eq!(
+                merge_sample_vectors_owned(groups.clone()),
+                merge_sample_vectors_reference(&groups),
+                "round {round}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_xor_chunks_decode_to_sorted_union() {
+        let mut rng = Rng(0xC2B2_AE3D_27D4_EB4F);
+        let value = |t: i64| (t % 11) as f64 * 0.5 + (t / 7) as f64;
+        for round in 0..300 {
+            let mut chunks = Vec::new();
+            let mut union = std::collections::BTreeSet::new();
+            for _ in 0..(1 + rng.below(5)) {
+                let mut t = rng.below(60) as i64;
+                let mut samples = Vec::new();
+                for _ in 0..(1 + rng.below(150)) {
+                    t += 1 + rng.below(4) as i64;
+                    samples.push(t);
+                }
+                for piece in samples.chunks(1 + rng.below(40) as usize) {
+                    let mut data = mimir_storage::chunk::new_for_encoding(
+                        mimir_storage::chunk::Encoding::PrometheusXorChunk,
+                    )
+                    .expect("xor chunk");
+                    for &t in piece {
+                        data.add(SamplePair {
+                            timestamp: t,
+                            value: value(t),
+                        })
+                        .expect("add");
+                        union.insert(t);
+                    }
+                    chunks.push(ChunkSlice::new(piece[0], piece[piece.len() - 1], data));
+                }
+            }
+            let expected: Vec<(i64, u64)> =
+                union.iter().map(|&t| (t, value(t).to_bits())).collect();
+            let mut by_next = BatchIterator::from_chunks(Labels::empty(), chunks.clone());
+            let mut got = Vec::new();
+            while by_next.next() == ValueType::Float {
+                let (t, v) = by_next.at();
+                got.push((t, v.to_bits()));
+            }
+            assert!(by_next.err().is_none());
+            assert_eq!(got, expected, "round {round}: next/at");
+            let mut by_batch = BatchIterator::from_chunks(Labels::empty(), chunks);
+            let mut got = Vec::new();
+            let mut buf = [(0_i64, 0.0_f64); 16];
+            loop {
+                let (n, vt) = by_batch.next_float_batch(&mut buf, i64::MAX);
+                got.extend(buf[..n].iter().map(|&(t, v)| (t, v.to_bits())));
+                if vt != ValueType::Float {
+                    break;
+                }
+            }
+            assert_eq!(got, expected, "round {round}: next_float_batch");
+        }
+    }
+
+    #[test]
+    fn lazy_float_merge_matches_eager_merge_under_random_next_seek_batch() {
+        let mut rng = Rng(0x1656_67B1_9E37_79F9);
+        for round in 0..600 {
+            let mut chunks = Vec::new();
+            for _ in 0..(1 + rng.below(5)) {
+                let mut t = rng.below(60) as i64;
+                let mut samples = Vec::new();
+                for _ in 0..(1 + rng.below(120)) {
+                    t += rng.below(4) as i64 + i64::from(round % 3 != 0);
+                    samples.push((t, rng.below(5) as f64 - 2.0));
+                }
+                for piece in samples.chunks(1 + rng.below(30) as usize) {
+                    let mut data = mimir_storage::chunk::new_for_encoding(
+                        mimir_storage::chunk::Encoding::PrometheusXorChunk,
+                    )
+                    .expect("xor chunk");
+                    for &(timestamp, value) in piece {
+                        data.add(SamplePair { timestamp, value }).expect("add");
+                    }
+                    chunks.push(ChunkSlice::new(piece[0].0, piece[piece.len() - 1].0, data));
+                }
+            }
+            chunks.sort_by_key(|chunk| chunk.from);
+            let mut lazy = BatchIterator::from_chunks(Labels::empty(), chunks.clone());
+            let mut eager = BatchIterator {
+                inner: BatchInner::Merged(MergeIterator::new(chunks)),
+            };
+            for step in 0..60 {
+                let (a, b) = match rng.below(5) {
+                    0 | 1 => {
+                        let target = rng.below(300) as i64;
+                        (lazy.seek(target), eager.seek(target))
+                    }
+                    2 => {
+                        let len = 1 + rng.below(20) as usize;
+                        let stop = rng.below(300) as i64;
+                        let mut lazy_buf = vec![(0_i64, 0.0_f64); len];
+                        let mut eager_buf = vec![(0_i64, 0.0_f64); len];
+                        let (ln, lvt) = lazy.next_float_batch(&mut lazy_buf, stop);
+                        let (en, evt) = eager.next_float_batch(&mut eager_buf, stop);
+                        assert_eq!((ln, lvt), (en, evt), "round {round} step {step}");
+                        assert_eq!(lazy_buf[..ln], eager_buf[..en], "round {round} step {step}");
+                        (lvt, evt)
+                    }
+                    _ => (lazy.next(), eager.next()),
+                };
+                assert_eq!(a, b, "round {round} step {step}: value type");
+                if a == ValueType::Float {
+                    assert_eq!(lazy.at(), eager.at(), "round {round} step {step}");
+                    assert_eq!(lazy.at_t(), eager.at_t());
+                    assert_eq!(lazy.at_st(), eager.at_st());
+                }
+            }
+            assert_eq!(lazy.err(), eager.err());
+        }
+    }
+
+    #[test]
+    fn owned_partition_matches_borrowed_partition() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mk = |from: i64, through: i64| {
+            let mut data = mimir_storage::chunk::new_for_encoding(
+                mimir_storage::chunk::Encoding::PrometheusXorChunk,
+            )
+            .expect("xor chunk");
+            data.add(SamplePair {
+                timestamp: from,
+                value: 1.0,
+            })
+            .expect("add");
+            ChunkSlice::new(from, through, data)
+        };
+        for round in 0..2000 {
+            let chunks: Vec<ChunkSlice> = (0..rng.below(12))
+                .map(|_| {
+                    let from = rng.below(40) as i64;
+                    mk(from, from + rng.below(12) as i64)
+                })
+                .collect();
+            let mut borrowed_input = chunks.clone();
+            let borrowed = partition_chunks(&mut borrowed_input);
+            let owned = partition_chunks_owned(chunks);
+            let shape = |groups: &[Vec<ChunkSlice>]| -> Vec<Vec<(i64, i64)>> {
+                groups
+                    .iter()
+                    .map(|group| group.iter().map(|c| (c.from, c.through)).collect())
+                    .collect()
+            };
+            assert_eq!(shape(&owned), shape(&borrowed), "round {round}");
+        }
     }
 }

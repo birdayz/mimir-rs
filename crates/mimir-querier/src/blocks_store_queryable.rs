@@ -41,7 +41,9 @@ use prometheus::{Counter, Histogram, HistogramOpts, Registry};
 use tonic::{Code, Status};
 use ulid::Ulid;
 
-use crate::block::{convert_matchers_to_label_matcher, new_block_querier_series_iterator};
+use crate::block::{
+    convert_matchers_to_label_matcher, new_block_querier_series_iterator_from_aggr_chunks,
+};
 use crate::block_streaming::{
     BlocksStoreQueryableMetrics as StreamingMetrics, StoreGatewayStreamReader,
 };
@@ -1332,6 +1334,7 @@ impl BlocksStoreQuerier {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone)]
 enum BufferedSample {
     Float {
@@ -1351,6 +1354,7 @@ enum BufferedSample {
     },
 }
 
+#[cfg(test)]
 impl BufferedSample {
     fn t(&self) -> i64 {
         match self {
@@ -1376,6 +1380,7 @@ impl BufferedSample {
         }
     }
 
+    #[cfg(test)]
     fn reset_counter_reset_hint_on_switch(&mut self) {
         let gauge = mimir_proto::compat::CounterResetHint::GaugeType as i32;
         let unknown = mimir_proto::compat::CounterResetHint::UnknownCounterReset as i32;
@@ -1418,7 +1423,6 @@ fn prom_histogram_to_float(
 #[derive(Clone)]
 struct BufferedSeries {
     labels: Labels,
-    samples: Vec<BufferedSample>,
     chunks: Vec<mimir_proto::storepb::AggrChunk>,
     stream_reader: Option<Arc<StoreGatewayStreamReader>>,
     query_limiter: Option<Arc<mimir_proto::client::streaming::QueryLimiter>>,
@@ -1434,7 +1438,7 @@ impl BufferedSeries {
                 Ok(chunks) => chunks,
                 Err(err) => return mimir_storage::series::new_err_iterator(err.to_string()),
             };
-            return new_block_querier_series_iterator(None, self.labels.clone(), chunks);
+            return new_block_querier_series_iterator_from_aggr_chunks(self.labels.clone(), &chunks);
         }
         if !self.chunks.is_empty() {
             if !self
@@ -1456,19 +1460,21 @@ impl BufferedSeries {
                     stats.add_fetched_chunk_bytes(chunk_bytes as u64);
                 }
             }
-            return new_block_querier_series_iterator(
-                None,
+            return new_block_querier_series_iterator_from_aggr_chunks(
                 self.labels.clone(),
-                self.chunks.clone(),
+                &self.chunks,
             );
         }
-        Box::new(BufferedSeriesIterator {
-            samples: self.samples.clone(),
-            pos: 0,
-            current: None,
-            err: None,
-        })
+        empty_series_iterator()
     }
+}
+
+fn empty_series_iterator() -> Box<dyn SeriesIterator> {
+    mimir_storage::series::new_concrete_series_iterator(mimir_storage::series::ConcreteSeries::new(
+        Labels::empty(),
+        Vec::new(),
+        Vec::new(),
+    ))
 }
 
 impl Series for BufferedSeries {
@@ -1483,6 +1489,7 @@ impl Series for BufferedSeries {
     }
 }
 
+#[cfg(test)]
 struct BufferedSeriesIterator {
     samples: Vec<BufferedSample>,
     pos: usize,
@@ -1490,6 +1497,7 @@ struct BufferedSeriesIterator {
     err: Option<String>,
 }
 
+#[cfg(test)]
 impl SeriesIterator for BufferedSeriesIterator {
     fn next(&mut self) -> ValueType {
         if self.err.is_some() || self.pos >= self.samples.len() {
@@ -1582,63 +1590,349 @@ impl Series for ChainedSeries {
         self.labels.clone()
     }
     fn iterator(&self) -> Box<dyn SeriesIterator> {
-        let mut per_source: Vec<Vec<BufferedSample>> = Vec::with_capacity(self.sources.len());
-        let mut err = None;
-        for source in &self.sources {
-            let mut iter = source.iterator();
-            let mut source_samples = Vec::new();
-            loop {
-                match iter.next() {
-                    ValueType::None => break,
-                    ValueType::Float => {
-                        let (t, value) = iter.at();
-                        source_samples.push(BufferedSample::Float {
-                            t,
-                            st: iter.at_st(),
-                            value,
-                        });
-                    }
-                    ValueType::FloatHistogram => {
-                        let (t, histogram) = iter.at_float_histogram();
-                        source_samples.push(BufferedSample::FloatHistogram {
-                            t,
-                            st: iter.at_st(),
-                            histogram,
-                        });
-                    }
-                    ValueType::Histogram => {
-                        let (t, histogram) = iter.at_histogram();
-                        source_samples.push(BufferedSample::Histogram {
-                            t,
-                            st: iter.at_st(),
-                            histogram,
-                        });
-                    }
-                }
-            }
-            if err.is_none() {
-                err = iter.err();
-            }
-            if err.is_some() {
-                break;
-            }
-            source_samples.sort_by_key(BufferedSample::t);
-            per_source.push(source_samples);
+        match self.sources.len() {
+            0 => empty_series_iterator(),
+            1 => self.sources[0].iterator(),
+            _ => Box::new(ChainedSampleIterator::new(
+                self.sources.iter().map(|source| source.iterator()).collect(),
+            )),
         }
-        let samples = if err.is_some() {
-            Vec::new()
-        } else {
-            merge_chained_samples(&per_source)
-        };
-        Box::new(BufferedSeriesIterator {
-            samples,
-            pos: 0,
-            current: None,
-            err,
-        })
     }
 }
 
+#[derive(Clone, Copy)]
+struct ChainHeapEntry {
+    t: i64,
+    idx: usize,
+    vt: ValueType,
+}
+
+/// Lazy port of Go Prometheus `chainSampleIterator` (`prometheus/storage/merge.go`): a cursor
+/// min-heap over the source iterators that compares timestamps only, drops samples repeating the
+/// previous timestamp, and downgrades counter-reset hints whenever the active iterator changed
+/// since the previous sample. Positions of non-active iterators are cached in the heap entries,
+/// so a switch never re-seeks the source it switches to.
+struct ChainedSampleIterator {
+    iterators: Vec<Box<dyn SeriesIterator>>,
+    heap: Vec<ChainHeapEntry>,
+    seek_scratch: Vec<Option<(i64, ValueType)>>,
+    curr: Option<usize>,
+    cur_vt: ValueType,
+    last_t: i64,
+    consecutive: bool,
+    started: bool,
+    err: Option<String>,
+}
+
+impl ChainedSampleIterator {
+    fn new(iterators: Vec<Box<dyn SeriesIterator>>) -> Self {
+        Self {
+            heap: Vec::with_capacity(iterators.len()),
+            iterators,
+            seek_scratch: Vec::new(),
+            curr: None,
+            cur_vt: ValueType::None,
+            last_t: i64::MIN,
+            consecutive: false,
+            started: false,
+            err: None,
+        }
+    }
+
+    // Exact Go `container/heap` Push with `Less(i, j) = h[i].AtT() < h[j].AtT()`.
+    fn heap_push(&mut self, item: ChainHeapEntry) {
+        let h = &mut self.heap;
+        h.push(item);
+        let mut j = h.len() - 1;
+        while j > 0 {
+            let i = (j - 1) / 2;
+            if h[j].t >= h[i].t {
+                break;
+            }
+            h.swap(i, j);
+            j = i;
+        }
+    }
+
+    // Exact Go `container/heap` Pop.
+    fn heap_pop(&mut self) -> ChainHeapEntry {
+        let h = &mut self.heap;
+        let last = h.len() - 1;
+        h.swap(0, last);
+        let popped = h.pop().expect("non-empty heap");
+        let n = h.len();
+        let mut i = 0;
+        loop {
+            let j1 = 2 * i + 1;
+            if j1 >= n {
+                break;
+            }
+            let mut j = j1;
+            let j2 = j1 + 1;
+            if j2 < n && h[j2].t < h[j1].t {
+                j = j2;
+            }
+            if h[j].t >= h[i].t {
+                break;
+            }
+            h.swap(i, j);
+            i = j;
+        }
+        popped
+    }
+
+    fn fail(&mut self, err: String) -> ValueType {
+        self.err = Some(err);
+        self.curr = None;
+        self.cur_vt = ValueType::None;
+        ValueType::None
+    }
+
+    fn downgrade_counter_reset_hint(&self, hint: &mut i32) {
+        if !self.consecutive && *hint != mimir_proto::compat::CounterResetHint::GaugeType as i32 {
+            *hint = mimir_proto::compat::CounterResetHint::UnknownCounterReset as i32;
+        }
+    }
+}
+
+impl ChainedSampleIterator {
+    /// One `chainSampleIterator.Next` step. `pending` is the result of an already performed
+    /// `next()` on the active source (its position is the freshly produced sample), which lets
+    /// `next_float_batch` hand the sample that ended a batched run to the heap logic.
+    fn advance(&mut self, mut pending: Option<ValueType>) -> ValueType {
+        if self.err.is_some() {
+            return ValueType::None;
+        }
+        let mut iterator_changed = false;
+        if !self.started {
+            self.started = true;
+            iterator_changed = true;
+            self.curr = Some(0);
+            for idx in 1..self.iterators.len() {
+                let vt = self.iterators[idx].next();
+                if vt == ValueType::None {
+                    if let Some(err) = self.iterators[idx].err() {
+                        return self.fail(err);
+                    }
+                } else {
+                    let t = self.iterators[idx].at_t();
+                    self.heap_push(ChainHeapEntry { t, idx, vt });
+                }
+            }
+        }
+        let Some(mut curr) = self.curr else {
+            return ValueType::None;
+        };
+        let mut curr_t;
+        let mut curr_vt;
+        loop {
+            curr_vt = match pending.take() {
+                Some(vt) => vt,
+                None => self.iterators[curr].next(),
+            };
+            if curr_vt == ValueType::None {
+                if let Some(err) = self.iterators[curr].err() {
+                    return self.fail(err);
+                }
+                if self.heap.is_empty() {
+                    self.curr = None;
+                    self.cur_vt = ValueType::None;
+                    return ValueType::None;
+                }
+            } else {
+                curr_t = self.iterators[curr].at_t();
+                if curr_t == self.last_t {
+                    continue;
+                }
+                if self.heap.is_empty() || curr_t < self.heap[0].t {
+                    break;
+                }
+                self.heap_push(ChainHeapEntry {
+                    t: curr_t,
+                    idx: curr,
+                    vt: curr_vt,
+                });
+            }
+            let top = self.heap_pop();
+            curr = top.idx;
+            iterator_changed = true;
+            curr_t = top.t;
+            curr_vt = top.vt;
+            if curr_t != self.last_t {
+                break;
+            }
+        }
+        self.curr = Some(curr);
+        self.cur_vt = curr_vt;
+        self.consecutive = !iterator_changed;
+        self.last_t = curr_t;
+        curr_vt
+    }
+}
+
+impl SeriesIterator for ChainedSampleIterator {
+    fn next(&mut self) -> ValueType {
+        self.advance(None)
+    }
+
+    /// Lets the active source decode its float run up to the next timestamp held by the heap in
+    /// one go; only the sample that ends the run goes through the heap logic. Equivalent to the
+    /// default `next()` / `at()` loop.
+    fn next_float_batch(&mut self, dst: &mut [(i64, f64)], stop_after_t: i64) -> (usize, ValueType) {
+        let mut n = 0;
+        while n < dst.len() {
+            let curr = match self.curr {
+                Some(curr) if self.err.is_none() && self.started => curr,
+                _ => {
+                    let vt = self.advance(None);
+                    if vt != ValueType::Float {
+                        return (n, vt);
+                    }
+                    dst[n] = self.at();
+                    n += 1;
+                    if dst[n - 1].0 >= stop_after_t {
+                        return (n, ValueType::Float);
+                    }
+                    continue;
+                }
+            };
+            let bound = self
+                .heap
+                .first()
+                .map_or(stop_after_t, |top| top.t.min(stop_after_t));
+            let (k, vt) = self.iterators[curr].next_float_batch(&mut dst[n..], bound);
+            let ended_on_bound = vt == ValueType::Float && k > 0 && dst[n + k - 1].0 >= bound;
+            let run = if ended_on_bound { k - 1 } else { k };
+            let mut kept = 0;
+            let mut prev = self.last_t;
+            for i in 0..run {
+                let sample = dst[n + i];
+                if sample.0 != prev {
+                    dst[n + kept] = sample;
+                    kept += 1;
+                    prev = sample.0;
+                }
+            }
+            if kept > 0 {
+                self.last_t = prev;
+                self.cur_vt = ValueType::Float;
+                n += kept;
+            }
+            let pending = if ended_on_bound {
+                Some(ValueType::Float)
+            } else if vt != ValueType::Float {
+                Some(vt)
+            } else if k == 0 {
+                Some(self.iterators[curr].next())
+            } else {
+                None
+            };
+            let Some(pending) = pending else {
+                continue;
+            };
+            let vt = self.advance(Some(pending));
+            if vt != ValueType::Float {
+                return (n, vt);
+            }
+            dst[n] = self.at();
+            n += 1;
+            if dst[n - 1].0 >= stop_after_t {
+                return (n, ValueType::Float);
+            }
+        }
+        (n, ValueType::Float)
+    }
+
+    fn seek(&mut self, timestamp: i64) -> ValueType {
+        if self.err.is_some() {
+            return ValueType::None;
+        }
+        if self.curr.is_some() && self.last_t >= timestamp {
+            return self.cur_vt;
+        }
+        self.started = true;
+        self.consecutive = false;
+        let n = self.iterators.len();
+        self.seek_scratch.clear();
+        self.seek_scratch.resize(n, None);
+        for entry in &self.heap {
+            self.seek_scratch[entry.idx] = Some((entry.t, entry.vt));
+        }
+        if let Some(curr) = self.curr {
+            self.seek_scratch[curr] = Some((self.last_t, self.cur_vt));
+        }
+        self.heap.clear();
+        for idx in 0..n {
+            let (t, vt) = match self.seek_scratch[idx] {
+                Some((t, vt)) if t >= timestamp => (t, vt),
+                _ => {
+                    let vt = self.iterators[idx].seek(timestamp);
+                    if vt == ValueType::None {
+                        if let Some(err) = self.iterators[idx].err() {
+                            return self.fail(err);
+                        }
+                        continue;
+                    }
+                    (self.iterators[idx].at_t(), vt)
+                }
+            };
+            self.heap_push(ChainHeapEntry { t, idx, vt });
+        }
+        if self.heap.is_empty() {
+            self.curr = None;
+            self.cur_vt = ValueType::None;
+            return ValueType::None;
+        }
+        let top = self.heap_pop();
+        self.curr = Some(top.idx);
+        self.cur_vt = top.vt;
+        self.last_t = top.t;
+        top.vt
+    }
+
+    fn at(&self) -> (i64, f64) {
+        self.curr.map_or((0, 0.0), |curr| self.iterators[curr].at())
+    }
+
+    fn at_histogram(&self) -> (i64, mimir_proto::compat::PromHistogram) {
+        let Some(curr) = self.curr else {
+            return (0, Default::default());
+        };
+        let (t, mut histogram) = self.iterators[curr].at_histogram();
+        self.downgrade_counter_reset_hint(&mut histogram.counter_reset_hint);
+        (t, histogram)
+    }
+
+    fn at_float_histogram(&self) -> (i64, mimir_proto::compat::PromFloatHistogram) {
+        let Some(curr) = self.curr else {
+            return (0, Default::default());
+        };
+        let (t, mut histogram) = if self.cur_vt == ValueType::Histogram {
+            let (t, histogram) = self.iterators[curr].at_histogram();
+            (t, prom_histogram_to_float(&histogram))
+        } else {
+            self.iterators[curr].at_float_histogram()
+        };
+        self.downgrade_counter_reset_hint(&mut histogram.counter_reset_hint);
+        (t, histogram)
+    }
+
+    fn at_t(&self) -> i64 {
+        self.curr.map_or(0, |curr| self.iterators[curr].at_t())
+    }
+
+    fn at_st(&self) -> i64 {
+        self.curr.map_or(0, |curr| self.iterators[curr].at_st())
+    }
+
+    fn err(&self) -> Option<String> {
+        self.err
+            .clone()
+            .or_else(|| self.iterators.iter().find_map(|iter| iter.err()))
+    }
+}
+
+#[cfg(test)]
 /// Exact port of Go Prometheus `storage.ChainedSeriesMerge` (`chainSampleIterator` +
 /// `samplesIteratorHeap` in `prometheus/storage/merge.go:571-721`): compares timestamps
 /// only, keeps a single reusable cursor min-heap (zero per-sample allocations), and clears
@@ -1821,7 +2115,6 @@ fn merge_group(group: Vec<Arc<dyn Series>>) -> Arc<dyn Series> {
         return group.into_iter().next().unwrap_or_else(|| {
             Arc::new(BufferedSeries {
                 labels: Labels::empty(),
-                samples: Vec::new(),
                 chunks: Vec::new(),
                 stream_reader: None,
                 query_limiter: None,
@@ -3543,7 +3836,6 @@ fn receive_series(
                         .map_err(|e| QueryError::new(e.to_string()))?;
                     series.push(BufferedSeries {
                         labels,
-                        samples: Vec::new(),
                         chunks: Vec::new(),
                         stream_reader: None,
                         query_limiter: Some(Arc::clone(&ctx.query_limiter)),
@@ -4735,5 +5027,533 @@ mod fan_out_tests {
         rv2.assert_concurrent("untraced store batch must meet reused helper worker");
         assert!(failed2.is_none());
         assert_eq!(captured2, vec![None, None]);
+    }
+}
+
+#[cfg(test)]
+mod chained_sample_iterator_tests {
+    use super::*;
+    use mimir_proto::compat::{CounterResetHint, PromFloatHistogram, PromHistogram};
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    fn hint(rng: &mut Rng) -> i32 {
+        [
+            CounterResetHint::UnknownCounterReset,
+            CounterResetHint::CounterReset,
+            CounterResetHint::NotCounterReset,
+            CounterResetHint::GaugeType,
+        ][rng.below(4) as usize] as i32
+    }
+
+    fn random_sources(rng: &mut Rng, with_histograms: bool) -> Vec<Vec<BufferedSample>> {
+        let n_sources = 2 + rng.below(3) as usize;
+        let floats = [0.0, -0.0, 1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 7.0];
+        (0..n_sources)
+            .map(|_| {
+                let mut t = rng.below(8) as i64;
+                let len = rng.below(30) as usize;
+                let kind = if with_histograms { rng.below(4) } else { 0 };
+                let mut out = Vec::with_capacity(len);
+                for _ in 0..len {
+                    t += rng.below(4) as i64;
+                    let st = rng.below(3) as i64;
+                    out.push(match kind {
+                        1 => BufferedSample::Histogram {
+                            t,
+                            st,
+                            histogram: PromHistogram {
+                                counter_reset_hint: hint(rng),
+                                count: rng.below(5),
+                                sum: rng.below(5) as f64,
+                                positive_buckets: vec![rng.below(4) as i64],
+                                ..Default::default()
+                            },
+                        },
+                        2 => BufferedSample::FloatHistogram {
+                            t,
+                            st,
+                            histogram: PromFloatHistogram {
+                                counter_reset_hint: hint(rng),
+                                count: rng.below(5) as f64,
+                                sum: rng.below(5) as f64,
+                                positive_buckets: vec![rng.below(4) as f64],
+                                ..Default::default()
+                            },
+                        },
+                        3 if rng.below(2) == 0 => BufferedSample::Histogram {
+                            t,
+                            st,
+                            histogram: PromHistogram {
+                                counter_reset_hint: hint(rng),
+                                count: rng.below(5),
+                                ..Default::default()
+                            },
+                        },
+                        _ => BufferedSample::Float {
+                            t,
+                            st,
+                            value: floats[rng.below(floats.len() as u64) as usize],
+                        },
+                    });
+                }
+                out
+            })
+            .collect()
+    }
+
+    fn boxed(sources: &[Vec<BufferedSample>]) -> Vec<Box<dyn SeriesIterator>> {
+        sources
+            .iter()
+            .map(|samples| {
+                Box::new(BufferedSeriesIterator {
+                    samples: samples.clone(),
+                    pos: 0,
+                    current: None,
+                    err: None,
+                }) as Box<dyn SeriesIterator>
+            })
+            .collect()
+    }
+
+    /// Everything observable at the current position of an iterator.
+    #[derive(Debug, PartialEq)]
+    enum Observed {
+        None,
+        Float(i64, i64, u64),
+        Histogram(i64, i64, i32, u64, u64, Vec<i64>),
+        FloatHistogram(i64, i64, i32, u64, u64, Vec<u64>),
+    }
+
+    fn observe(it: &dyn SeriesIterator, vt: ValueType) -> Observed {
+        match vt {
+            ValueType::None => Observed::None,
+            ValueType::Float => {
+                let (t, v) = it.at();
+                assert_eq!(t, it.at_t());
+                Observed::Float(t, it.at_st(), v.to_bits())
+            }
+            ValueType::Histogram => {
+                let (t, h) = it.at_histogram();
+                assert_eq!(t, it.at_t());
+                Observed::Histogram(
+                    t,
+                    it.at_st(),
+                    h.counter_reset_hint,
+                    h.count,
+                    h.sum.to_bits(),
+                    h.positive_buckets,
+                )
+            }
+            ValueType::FloatHistogram => {
+                let (t, h) = it.at_float_histogram();
+                assert_eq!(t, it.at_t());
+                Observed::FloatHistogram(
+                    t,
+                    it.at_st(),
+                    h.counter_reset_hint,
+                    h.count.to_bits(),
+                    h.sum.to_bits(),
+                    h.positive_buckets.iter().map(|b| b.to_bits()).collect(),
+                )
+            }
+        }
+    }
+
+    /// Literal port of Go `chainSampleIterator` that re-seeks sources and reads live `AtT`.
+    struct GoChain {
+        its: Vec<Box<dyn SeriesIterator>>,
+        h: Option<Vec<usize>>,
+        curr: Option<usize>,
+        last_t: i64,
+        consecutive: bool,
+    }
+
+    impl GoChain {
+        fn new(its: Vec<Box<dyn SeriesIterator>>) -> Self {
+            Self {
+                its,
+                h: None,
+                curr: None,
+                last_t: i64::MIN,
+                consecutive: false,
+            }
+        }
+
+        fn push(&mut self, x: usize) {
+            let mut h = self.h.take().unwrap_or_default();
+            h.push(x);
+            let mut j = h.len() - 1;
+            loop {
+                if j == 0 {
+                    break;
+                }
+                let i = (j - 1) / 2;
+                if self.its[h[j]].at_t() >= self.its[h[i]].at_t() {
+                    break;
+                }
+                h.swap(i, j);
+                j = i;
+            }
+            self.h = Some(h);
+        }
+
+        fn pop(&mut self) -> usize {
+            let mut h = self.h.take().expect("heap");
+            let n = h.len() - 1;
+            h.swap(0, n);
+            let mut i = 0;
+            loop {
+                let j1 = 2 * i + 1;
+                if j1 >= n {
+                    break;
+                }
+                let mut j = j1;
+                let j2 = j1 + 1;
+                if j2 < n && self.its[h[j2]].at_t() < self.its[h[j1]].at_t() {
+                    j = j2;
+                }
+                if self.its[h[j]].at_t() >= self.its[h[i]].at_t() {
+                    break;
+                }
+                h.swap(i, j);
+                i = j;
+            }
+            let x = h.pop().expect("pop");
+            self.h = Some(h);
+            x
+        }
+
+        fn heap_len(&self) -> usize {
+            self.h.as_ref().map_or(0, Vec::len)
+        }
+    }
+
+    impl SeriesIterator for GoChain {
+        fn seek(&mut self, t: i64) -> ValueType {
+            if let Some(curr) = self.curr {
+                if self.last_t >= t {
+                    return self.its[curr].seek(self.last_t);
+                }
+            }
+            self.consecutive = false;
+            self.h = Some(Vec::new());
+            for idx in 0..self.its.len() {
+                if self.its[idx].seek(t) == ValueType::None {
+                    continue;
+                }
+                self.push(idx);
+            }
+            if self.heap_len() > 0 {
+                let curr = self.pop();
+                self.curr = Some(curr);
+                self.last_t = self.its[curr].at_t();
+                return self.its[curr].seek(self.last_t);
+            }
+            self.curr = None;
+            ValueType::None
+        }
+
+        fn next(&mut self) -> ValueType {
+            let mut iterator_changed = false;
+            if self.h.is_none() {
+                iterator_changed = true;
+                self.h = Some(Vec::new());
+                self.curr = Some(0);
+                for idx in 1..self.its.len() {
+                    if self.its[idx].next() != ValueType::None {
+                        self.push(idx);
+                    }
+                }
+            }
+            let Some(mut curr) = self.curr else {
+                return ValueType::None;
+            };
+            let mut curr_t;
+            let mut vt;
+            loop {
+                vt = self.its[curr].next();
+                if vt == ValueType::None {
+                    if self.heap_len() == 0 {
+                        self.curr = None;
+                        return ValueType::None;
+                    }
+                } else {
+                    curr_t = self.its[curr].at_t();
+                    if curr_t == self.last_t {
+                        continue;
+                    }
+                    if self.heap_len() == 0 {
+                        break;
+                    }
+                    let next_t = self.its[self.h.as_ref().expect("heap")[0]].at_t();
+                    if curr_t < next_t {
+                        break;
+                    }
+                    self.push(curr);
+                }
+                curr = self.pop();
+                self.curr = Some(curr);
+                iterator_changed = true;
+                curr_t = self.its[curr].at_t();
+                vt = self.its[curr].seek(curr_t);
+                if curr_t != self.last_t {
+                    break;
+                }
+            }
+            self.curr = Some(curr);
+            self.consecutive = !iterator_changed;
+            self.last_t = curr_t;
+            vt
+        }
+
+        fn at(&self) -> (i64, f64) {
+            self.its[self.curr.expect("curr")].at()
+        }
+
+        fn at_histogram(&self) -> (i64, PromHistogram) {
+            let (t, mut h) = self.its[self.curr.expect("curr")].at_histogram();
+            if !self.consecutive && h.counter_reset_hint != CounterResetHint::GaugeType as i32 {
+                h.counter_reset_hint = CounterResetHint::UnknownCounterReset as i32;
+            }
+            (t, h)
+        }
+
+        fn at_float_histogram(&self) -> (i64, PromFloatHistogram) {
+            let curr = self.curr.expect("curr");
+            let (t, mut h) = self.its[curr].at_float_histogram();
+            if !self.consecutive && h.counter_reset_hint != CounterResetHint::GaugeType as i32 {
+                h.counter_reset_hint = CounterResetHint::UnknownCounterReset as i32;
+            }
+            (t, h)
+        }
+
+        fn at_t(&self) -> i64 {
+            self.its[self.curr.expect("curr")].at_t()
+        }
+
+        fn at_st(&self) -> i64 {
+            self.its[self.curr.expect("curr")].at_st()
+        }
+
+        fn err(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn chained_iterator_next_matches_materialized_go_port() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for round in 0..4000 {
+            let sources = random_sources(&mut rng, round % 3 != 0);
+            let expected = merge_chained_samples(&sources);
+            let mut lazy = ChainedSampleIterator::new(boxed(&sources));
+            let mut got = Vec::new();
+            loop {
+                let vt = lazy.next();
+                if vt == ValueType::None {
+                    break;
+                }
+                got.push(observe(&lazy, vt));
+            }
+            assert!(lazy.err().is_none());
+            assert_eq!(lazy.next(), ValueType::None);
+            let want: Vec<Observed> = expected
+                .iter()
+                .map(|sample| {
+                    let reference = BufferedSeriesIterator {
+                        samples: vec![sample.clone()],
+                        pos: 0,
+                        current: None,
+                        err: None,
+                    };
+                    let mut reference = reference;
+                    let vt = reference.next();
+                    observe(&reference, vt)
+                })
+                .collect();
+            assert_eq!(got, want, "round {round}: sources diverge");
+        }
+    }
+
+    #[test]
+    fn chained_iterator_next_and_seek_match_literal_go_chain() {
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        for round in 0..6000 {
+            let sources = random_sources(&mut rng, round % 3 != 0);
+            let mut lazy = ChainedSampleIterator::new(boxed(&sources));
+            let mut go = GoChain::new(boxed(&sources));
+            for step in 0..60 {
+                let (a, b) = match rng.below(5) {
+                    0 | 1 => {
+                        let target = rng.below(70) as i64 - 3;
+                        (lazy.seek(target), go.seek(target))
+                    }
+                    2 => {
+                        let len = 1 + rng.below(9) as usize;
+                        let stop = rng.below(80) as i64 - 3;
+                        let mut lazy_buf = vec![(0, 0.0); len];
+                        let mut go_buf = vec![(0, 0.0); len];
+                        let (ln, lvt) = lazy.next_float_batch(&mut lazy_buf, stop);
+                        let (gn, gvt) = go.next_float_batch(&mut go_buf, stop);
+                        assert_eq!((ln, lvt), (gn, gvt), "round {round} step {step}: batch shape");
+                        let bits = |buf: &[(i64, f64)]| -> Vec<(i64, u64)> {
+                            buf.iter().map(|(t, v)| (*t, v.to_bits())).collect()
+                        };
+                        assert_eq!(
+                            bits(&lazy_buf[..ln]),
+                            bits(&go_buf[..gn]),
+                            "round {round} step {step}: batch samples"
+                        );
+                        (lvt, gvt)
+                    }
+                    _ => (lazy.next(), go.next()),
+                };
+                assert_eq!(a, b, "round {round} step {step}: value type");
+                if a == ValueType::None {
+                    continue;
+                }
+                assert_eq!(observe(&lazy, a), observe(&go, b), "round {round} step {step}");
+            }
+        }
+    }
+
+    fn xor_source(rng: &mut Rng, base: i64, len: usize) -> Vec<mimir_proto::storepb::AggrChunk> {
+        let mut t = base;
+        let mut samples: Vec<(i64, f64)> = Vec::with_capacity(len);
+        for i in 0..len {
+            t += 1 + rng.below(3) as i64;
+            samples.push((t, (i / 3) as f64 + rng.below(3) as f64));
+        }
+        samples
+            .chunks(7)
+            .map(|chunk| {
+                let mut data =
+                    mimir_storage::chunk::new_for_encoding(mimir_storage::chunk::Encoding::PrometheusXorChunk)
+                        .expect("xor chunk");
+                for &(timestamp, value) in chunk {
+                    data.add(mimir_storage::chunk::SamplePair { timestamp, value })
+                        .expect("add sample");
+                }
+                mimir_proto::storepb::AggrChunk {
+                    min_time: chunk[0].0,
+                    max_time: chunk[chunk.len() - 1].0,
+                    raw: mimir_proto::storepb::Chunk {
+                        r#type: mimir_proto::storepb::chunk::Encoding::Chunk_XOR as i32,
+                        data: data.marshal().expect("marshal").into(),
+                    },
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn chained_iterator_over_xor_chunk_sources_matches_literal_go_chain() {
+        let mut rng = Rng(0xA076_1D64_78BD_642F);
+        for round in 0..400 {
+            let n_sources = 2 + rng.below(3) as usize;
+            let sources: Vec<Vec<mimir_proto::storepb::AggrChunk>> = (0..n_sources)
+                .map(|_| {
+                    let base = rng.below(30) as i64 * if round % 2 == 0 { 1 } else { 10 };
+                    let len = rng.below(80) as usize;
+                    if len == 0 {
+                        Vec::new()
+                    } else {
+                        xor_source(&mut rng, base, len)
+                    }
+                })
+                .collect();
+            let make = || -> Vec<Box<dyn SeriesIterator>> {
+                sources
+                    .iter()
+                    .map(|chunks| {
+                        new_block_querier_series_iterator_from_aggr_chunks(Labels::empty(), chunks)
+                    })
+                    .collect()
+            };
+            let mut lazy = ChainedSampleIterator::new(make());
+            let mut go = GoChain::new(make());
+            for step in 0..80 {
+                let (a, b) = match rng.below(6) {
+                    0 => {
+                        let target = rng.below(200) as i64;
+                        (lazy.seek(target), go.seek(target))
+                    }
+                    1..=3 => {
+                        let len = 1 + rng.below(40) as usize;
+                        let stop = rng.below(250) as i64;
+                        let mut lazy_buf = vec![(0, 0.0); len];
+                        let mut go_buf = vec![(0, 0.0); len];
+                        let (ln, lvt) = lazy.next_float_batch(&mut lazy_buf, stop);
+                        let (gn, gvt) = go.next_float_batch(&mut go_buf, stop);
+                        assert_eq!((ln, lvt), (gn, gvt), "round {round} step {step}: batch shape");
+                        assert_eq!(
+                            lazy_buf[..ln]
+                                .iter()
+                                .map(|(t, v)| (*t, v.to_bits()))
+                                .collect::<Vec<_>>(),
+                            go_buf[..gn]
+                                .iter()
+                                .map(|(t, v)| (*t, v.to_bits()))
+                                .collect::<Vec<_>>(),
+                            "round {round} step {step}: batch samples"
+                        );
+                        (lvt, gvt)
+                    }
+                    _ => (lazy.next(), go.next()),
+                };
+                assert_eq!(a, b, "round {round} step {step}: value type");
+                if a != ValueType::None {
+                    assert_eq!(observe(&lazy, a), observe(&go, b), "round {round} step {step}");
+                }
+            }
+            assert!(lazy.err().is_none());
+        }
+    }
+
+    #[test]
+    fn chained_iterator_surfaces_source_errors_and_stops() {
+        for failing in 0..3 {
+            let healthy = |t: i64| {
+                Box::new(BufferedSeriesIterator {
+                    samples: vec![BufferedSample::Float {
+                        t,
+                        st: 0,
+                        value: 1.0,
+                    }],
+                    pos: 0,
+                    current: None,
+                    err: None,
+                }) as Box<dyn SeriesIterator>
+            };
+            let mut its: Vec<Box<dyn SeriesIterator>> = vec![healthy(1), healthy(2), healthy(3)];
+            its[failing] = mimir_storage::series::new_err_iterator("boom");
+            let mut it = ChainedSampleIterator::new(its);
+            assert_eq!(it.next(), ValueType::None);
+            assert_eq!(it.next(), ValueType::None);
+            assert_eq!(it.seek(0), ValueType::None);
+            assert_eq!(it.err().as_deref(), Some("boom"));
+        }
+    }
+
+    #[test]
+    fn chained_series_with_zero_or_one_source_does_not_wrap() {
+        let empty = ChainedSeries::new(Labels::empty(), Vec::new());
+        let mut it = empty.iterator();
+        assert_eq!(it.next(), ValueType::None);
+        assert!(it.err().is_none());
     }
 }
