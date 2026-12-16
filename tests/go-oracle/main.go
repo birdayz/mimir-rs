@@ -141,6 +141,8 @@ func main() {
 		out, err = cmdAlertmanagerEncode(input)
 	case "alertmanager-decode":
 		out, err = cmdAlertmanagerDecode(input)
+	case "am-stdlib-parity":
+		out, err = cmdAMStdlibParity(input)
 	case "prom-query":
 		out, err = cmdPromQuery(input)
 	case "prom-query-exact":

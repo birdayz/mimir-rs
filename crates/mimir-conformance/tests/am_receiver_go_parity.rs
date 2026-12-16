@@ -1,68 +1,32 @@
-//! Differential tests: the receiver building blocks that port Go standard-library
-//! behaviour (`net/mail`, `time.ParseDuration`, `fmt`/`text/template`, `html/template`)
-//! are run against the real Go implementation on identical inputs.
-//!
-//! Needs a Go toolchain (`go` on PATH, `$GO`, or `/usr/local/go/bin/go`), like the other
-//! conformance tests; a missing toolchain fails the test.
+//! Tier-1 Go-oracle differential tests for the Alertmanager receiver building blocks
+//! that port Go standard-library behaviour (`net/mail`, `time.ParseDuration`,
+//! `fmt`/`text/template`, `html/template`). Cases run against the real Go
+//! implementation through `target/go-oracle`'s `am-stdlib-parity` subcommand.
 
 use std::collections::BTreeMap;
-use std::io::Write;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
 
 use mimir_alertmanager::config::duration;
 use mimir_alertmanager::smtp_mime::parse_address_list;
 use mimir_alertmanager::template::Template;
+use mimir_conformance::oracle::{ensure_go_oracle_built, invoke_oracle};
+use serde::Serialize;
 
-fn go_bin() -> PathBuf {
-    if let Some(go) = std::env::var_os("GO") {
-        return go.into();
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let candidate = dir.join("go");
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-    }
-    let fallback = PathBuf::from("/usr/local/go/bin/go");
-    assert!(
-        fallback.is_file(),
-        "the Go toolchain is required for the differential receiver tests"
-    );
-    fallback
+#[derive(Serialize)]
+struct StdlibParityCase<'a> {
+    kind: &'a str,
+    input: &'a str,
 }
 
 fn go_results(cases: &[(&str, String)]) -> Vec<String> {
-    let input = serde_json::Value::Array(
-        cases
-            .iter()
-            .map(|(kind, input)| serde_json::json!({"kind": kind, "input": input}))
-            .collect(),
-    );
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/go_oracle");
-    let mut child = Command::new(go_bin())
-        .args(["run", "."])
-        .current_dir(&dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn go");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(input.to_string().as_bytes())
-        .expect("write cases");
-    let output = child.wait_with_output().expect("go run");
-    assert!(
-        output.status.success(),
-        "go oracle failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).expect("oracle output")
+    ensure_go_oracle_built().expect("build go-oracle");
+    let input: Vec<StdlibParityCase<'_>> = cases
+        .iter()
+        .map(|(kind, input)| StdlibParityCase {
+            kind,
+            input: input.as_str(),
+        })
+        .collect();
+    invoke_oracle("am-stdlib-parity", &input).expect("go-oracle am-stdlib-parity")
 }
 
 fn rust_template(html: bool, src: &str) -> String {
