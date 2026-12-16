@@ -272,11 +272,14 @@ fn single_range_job_consumes_every_poll_separately() {
 }
 
 fn free_compartment_prefix() -> u16 {
+    use std::sync::atomic::{AtomicU16, Ordering};
     // Each write compartment N listens on `<prefix>N`; 32000..32700 stays clear of the
     // conformance port pool (15000..32000) and of the ephemeral range.
+    static NEXT_OFFSET: AtomicU16 = AtomicU16::new(0);
     const PREFIX_LOW: u16 = 3200;
     const PREFIX_SPAN: u16 = 70;
-    let start = (std::process::id() as u16) % PREFIX_SPAN;
+    let offset = NEXT_OFFSET.fetch_add(1, Ordering::Relaxed);
+    let start = (std::process::id() as u16).wrapping_add(offset) % PREFIX_SPAN;
     for step in 0..PREFIX_SPAN {
         let prefix = PREFIX_LOW + (start + step) % PREFIX_SPAN;
         let base = prefix * 10;
