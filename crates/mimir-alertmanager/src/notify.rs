@@ -119,6 +119,10 @@ impl ReceiverClient {
     pub async fn get_without_authorization(&self, url: &str) -> Result<reqwest::RequestBuilder> {
         self.request(reqwest::Method::GET, url, false).await
     }
+
+    pub async fn put_without_authorization(&self, url: &str) -> Result<reqwest::RequestBuilder> {
+        self.request(reqwest::Method::PUT, url, false).await
+    }
 }
 
 pub struct ConfiguredClient {
@@ -1809,8 +1813,7 @@ impl OpsGenie {
         }
         let mut requests = Vec::new();
         if data.status == "resolved" {
-            let url = url_with_path_suffix(&base, &format!("v2/alerts/{alias}/close"))
-                + "?identifierType=alias";
+            let url = url_with_alias_query(&base, &format!("v2/alerts/{alias}/close"));
             requests.push((
                 reqwest::Method::POST,
                 url,
@@ -1867,8 +1870,7 @@ impl OpsGenie {
             serde_json::to_value(&msg).map_err(|e| NotifyError::Failed(e.to_string()))?,
         ));
         if self.config.update_alerts {
-            let message_url = url_with_path_suffix(&base, &format!("v2/alerts/{alias}/message"))
-                + "?identifierType=alias";
+            let message_url = url_with_alias_query(&base, &format!("v2/alerts/{alias}/message"));
             let message_body = if message.is_empty() {
                 json!({})
             } else {
@@ -1876,8 +1878,7 @@ impl OpsGenie {
             };
             requests.push((reqwest::Method::PUT, message_url, message_body));
             let description_url =
-                url_with_path_suffix(&base, &format!("v2/alerts/{alias}/description"))
-                    + "?identifierType=alias";
+                url_with_alias_query(&base, &format!("v2/alerts/{alias}/description"));
             let description_body = if description.is_empty() {
                 json!({})
             } else {
@@ -1909,9 +1910,9 @@ impl Notifier for OpsGenie {
         }
         for (method, url, body) in requests {
             let builder = if method == reqwest::Method::PUT {
-                self.client.put(&url).await?
+                self.client.put_without_authorization(&url).await?
             } else {
-                self.client.post(&url).await?
+                self.client.post_without_authorization(&url).await?
             };
             let response = builder
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -1934,6 +1935,43 @@ fn safe_split(s: &str, sep: &str) -> Vec<String> {
         .filter(|x| !x.is_empty())
         .map(String::from)
         .collect()
+}
+/// Go `u.Path += suffix; q := u.Query(); q.Set("identifierType", "alias");
+/// u.RawQuery = q.Encode()`: the other query parameters survive, sorted by key.
+fn url_with_alias_query(base: &str, suffix: &str) -> String {
+    let Ok(mut u) = url::Url::parse(base) else {
+        return format!("{base}{suffix}?identifierType=alias");
+    };
+    let path = format!("{}{suffix}", u.path());
+    u.set_path(&path);
+    let mut query: Vec<(String, String)> = u
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .filter(|(k, _)| k != "identifierType")
+        .collect();
+    query.push(("identifierType".into(), "alias".into()));
+    query.sort_by(|a, b| a.0.cmp(&b.0));
+    let encoded = query
+        .iter()
+        .map(|(k, v)| format!("{}={}", go_query_escape(k), go_query_escape(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    u.set_query(Some(&encoded));
+    u.to_string()
+}
+/// Go `url.QueryEscape`.
+fn go_query_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 /// Go `url.URL.Path += suffix` followed by `String()`.
 fn url_with_path_suffix(base: &str, suffix: &str) -> String {
@@ -2204,23 +2242,31 @@ impl Notifier for WeChat {
         } else {
             msg.text.content = content
         }
+        tt.check()?;
         let url = format!("{base}message/send?access_token={}", urlencoding(&token));
         let body = serde_json::to_value(&msg).map_err(|e| NotifyError::Failed(e.to_string()))?;
         let resp = post_json(&self.client, &url, &body).await?;
         let status = resp.status();
+        if status.as_u16() != 200 {
+            return Err(NotifyError::Recoverable(format!(
+                "status {}: unexpected status code {}",
+                status.as_u16(),
+                status.as_u16()
+            )));
+        }
         let v: Value = resp
             .json()
             .await
-            .map_err(|e| NotifyError::Failed(e.to_string()))?;
-        if status.is_success() && v.get("errcode").and_then(Value::as_i64).unwrap_or(0) == 0 {
+            .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
+        let code = v.get("errcode").and_then(Value::as_i64).unwrap_or(0);
+        let errmsg = v.get("errmsg").and_then(Value::as_str).unwrap_or_default();
+        if code == 0 {
             Ok(false)
+        } else if code == 42001 {
+            *self.token.lock() = None;
+            Err(NotifyError::Recoverable(errmsg.into()))
         } else {
-            Err(NotifyError::Failed(
-                v.get("errmsg")
-                    .and_then(Value::as_str)
-                    .unwrap_or("wechat error")
-                    .into(),
-            ))
+            Err(NotifyError::Failed(errmsg.into()))
         }
     }
 }
@@ -2255,13 +2301,6 @@ impl Notifier for Telegram {
             .as_ref()
             .map(|u| u.as_str().to_string())
             .unwrap_or_default();
-        let token = file_or(self.config.bot_token.expose(), &self.config.bot_token_file)?;
-        let chat = if self.config.chat_id != 0 {
-            self.config.chat_id.to_string()
-        } else {
-            file_or("", &self.config.chat_id_file)?
-        };
-        let url = format!("{}/bot{}/sendMessage", base.trim_end_matches('/'), token);
         let text = if self.config.parse_mode == "HTML" {
             let text = tt.html(&self.config.message);
             tt.check()?;
@@ -2275,6 +2314,36 @@ impl Notifier for Telegram {
             tt.check()?;
             text
         };
+        let token = if self.config.bot_token_file.is_empty() {
+            self.config.bot_token.expose().to_string()
+        } else {
+            std::fs::read_to_string(&self.config.bot_token_file)
+                .map(|s| s.trim().to_string())
+                .map_err(|e| {
+                    NotifyError::Recoverable(format!(
+                        "could not read {}: {e}",
+                        self.config.bot_token_file
+                    ))
+                })?
+        };
+        let chat = if self.config.chat_id_file.is_empty() {
+            self.config.chat_id.to_string()
+        } else {
+            let content = std::fs::read_to_string(&self.config.chat_id_file).map_err(|e| {
+                NotifyError::Recoverable(format!(
+                    "could not read {}: {e}",
+                    self.config.chat_id_file
+                ))
+            })?;
+            content.trim().parse::<i64>().map_err(|e| {
+                NotifyError::Recoverable(format!(
+                    "could not parse chat_id from {}: {e}",
+                    self.config.chat_id_file
+                ))
+            })?
+            .to_string()
+        };
+        let url = format!("{}/bot{}/sendMessage", base.trim_end_matches('/'), token);
         // Go notify/telegram/telegram.go delegates to gopkg.in/telebot.v3, which
         // sends every parameter as a string and always disables the web page preview.
         let mut body = json!({"chat_id":chat,"text":text,"disable_web_page_preview":"true"});
@@ -2288,14 +2357,54 @@ impl Notifier for Telegram {
             body["message_thread_id"] = json!(self.config.message_thread_id.to_string());
         }
         let response = post_json_plain(&self.client, &url, &body).await?;
-        let status = response.status().as_u16();
-        if (200..300).contains(&status) {
-            return Ok(false);
+        let data = response
+            .bytes()
+            .await
+            .map_err(|e| NotifyError::Recoverable(redact_url(&e.to_string())))?;
+        telegram_check_response(&data).map_err(NotifyError::Recoverable)?;
+        Ok(false)
+    }
+}
+
+/// telebot.v3 `Bot.Raw` + `extractMessage`: the HTTP status is ignored, the
+/// `ok` envelope and the decoded message decide.
+fn telegram_check_response(data: &[u8]) -> std::result::Result<(), String> {
+    let value: Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
+    let Value::Object(envelope) = &value else {
+        return if value.is_null() {
+            Ok(())
+        } else {
+            Err("json: cannot unmarshal into Go value of type struct".into())
+        };
+    };
+    if !matches!(envelope.get("ok"), Some(v) if !v.is_boolean()) {
+        let ok = envelope.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        if !ok {
+            let description = envelope
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let code = envelope.get("error_code").and_then(Value::as_i64).unwrap_or(0);
+            return Err(format!("telegram: {description} ({code})"));
         }
-        let details = response.text().await.unwrap_or_default();
-        Err(NotifyError::Recoverable(format!(
-            "telegram: API error, code {status}: {details}"
-        )))
+    }
+    match envelope.get("result") {
+        None | Some(Value::Null) | Some(Value::Object(_)) => Ok(()),
+        Some(Value::Bool(true)) => Err("telegram: result is True".into()),
+        Some(other) => Err(format!(
+            "json: cannot unmarshal {} into Go struct field of type telebot.Message",
+            go_json_kind(other)
+        )),
+    }
+}
+fn go_json_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
     }
 }
 
@@ -2770,7 +2879,7 @@ impl Jira {
     async fn search_existing_issue(
         &self,
         tt: &Tmpl<'_>,
-        group_id: &str,
+        group_label: &str,
         firing: bool,
     ) -> Result<Option<JiraIssue>> {
         let mut jql = String::new();
@@ -2788,7 +2897,7 @@ impl Jira {
         } else {
             jql.push_str("statusCategory != Done and ");
         }
-        let alert_label = format!("ALERT{{{group_id}}}");
+        let alert_label = format!("ALERT{{{group_label}}}");
         let project = tt.text(&self.config.project);
         if let Some(e) = tt.error() {
             return Err(NotifyError::Failed(format!(
@@ -2905,7 +3014,15 @@ impl Notifier for Jira {
         let tt = Tmpl::new(ctx, &data);
         let firing = data.status != "resolved";
         let group_id = group_key_sha256(&ctx.group_key);
-        let existing = self.search_existing_issue(&tt, &group_id, firing).await?;
+        let mut existing = self.search_existing_issue(&tt, &group_id, firing).await?;
+        if existing.is_none() {
+            // Issues created before the label switched to the group-key hash carry
+            // `ALERT{<raw group key>}`; the PUT below rewrites their labels with the
+            // hashed one, which migrates them.
+            existing = self
+                .search_existing_issue(&tt, &ctx.group_key, firing)
+                .await?;
+        }
         let (method, path) = match &existing {
             None => {
                 if !firing {
@@ -3726,6 +3843,10 @@ impl Notifier for Sns {
             serializer.append_pair("MessageGroupId", &group_id);
             body = serializer.finish();
         }
+        let api_url = r(&self.config.api_url);
+        if let Some(e) = tt.error() {
+            return Err(NotifyError::Recoverable(format!("templating error: {e}")));
+        }
         let region = if self.config.sigv4.region.is_empty() {
             sns_region(&self.config.sigv4.profile)
         } else {
@@ -3736,10 +3857,10 @@ impl Notifier for Sns {
                 "region not configured in sns.sigv4.region or in default credentials chain".into(),
             ));
         }
-        let url = if self.config.api_url.is_empty() {
+        let url = if api_url.is_empty() {
             format!("https://sns.{region}.amazonaws.com/")
         } else {
-            r(&self.config.api_url)
+            api_url
         };
         let credentials = sns_credentials(
             &SnsCredentialsConfig {
@@ -4055,19 +4176,20 @@ impl SmtpAuth {
     }
     /// Go \`Auth.Start\`: mechanism name and optional initial response.
     fn start(&self, config: &EmailConfig, tls: bool) -> Result<(&'static str, Option<Vec<u8>>)> {
+        let local = matches!(config.smarthost.host.as_str(), "localhost" | "127.0.0.1" | "::1");
+        let cleartext_password = matches!(self, Self::Plain { .. } | Self::Login { .. });
+        if cleartext_password && !tls && !local {
+            return Err(NotifyError::Recoverable(format!(
+                "{} auth: unencrypted connection",
+                self.type_name()
+            )));
+        }
         match self {
             Self::Plain {
                 identity,
                 username,
                 password,
             } => {
-                let local = matches!(config.smarthost.host.as_str(), "localhost" | "127.0.0.1" | "::1");
-                if !tls && !local {
-                    return Err(NotifyError::Recoverable(format!(
-                        "{} auth: unencrypted connection",
-                        self.type_name()
-                    )));
-                }
                 Ok((
                     "PLAIN",
                     Some(format!("{identity}\0{username}\0{password}").into_bytes()),
@@ -6117,6 +6239,14 @@ mod tests {
         http_reply("200 OK", "", "")
     }
 
+    fn telegram_ok() -> String {
+        http_reply(
+            "200 OK",
+            "",
+            "{\"ok\":true,\"result\":{\"message_id\":1,\"chat\":{\"id\":5}}}",
+        )
+    }
+
     async fn read_http_request<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Option<String> {
         let mut buf: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -6931,7 +7061,11 @@ mod tests {
             .unwrap();
         {
             let seen = seen.lock().unwrap();
-            assert_eq!(seen.len(), 2, "expected Jira search + create requests");
+            assert_eq!(
+                seen.len(),
+                3,
+                "expected Jira search, legacy-label search and create requests"
+            );
             for raw in seen.iter() {
                 let headers = raw.split("\r\n\r\n").next().unwrap_or("");
                 let ua_values: Vec<&str> = headers
@@ -7002,7 +7136,7 @@ mod tests {
     #[tokio::test]
     async fn telegram_omits_alertmanager_user_agent_and_incidentio_sets_it() {
         // F48/F49: Telegram uses telebot.v3, NOT notify.PostJSON.
-        let (tg_addr, tg_seen) = spawn_http_mock(false, |_| http_ok()).await;
+        let (tg_addr, tg_seen) = spawn_http_mock(false, |_| telegram_ok()).await;
         let tg_cfg = TelegramConfig {
             api_url: Some(crate::config::Url::parse(&format!("http://{tg_addr}")).unwrap()),
             bot_token: crate::config::Secret::from("tok"),
@@ -7588,7 +7722,7 @@ mod tests {
 
     #[tokio::test]
     async fn telegram_html_mode_escapes_interpolations_and_sends_string_parameters() {
-        let (addr, seen) = spawn_http_mock(false, |_| http_ok()).await;
+        let (addr, seen) = spawn_http_mock(false, |_| telegram_ok()).await;
         let cfg: TelegramConfig = serde_yaml::from_str(&format!(
             "api_url: http://{addr}\nbot_token: tok\nchat_id: 5\nparse_mode: HTML\nmessage: '{{{{ .CommonLabels.x }}}}'\ndisable_notifications: true\nmessage_thread_id: 7\n"
         ))
@@ -7616,7 +7750,7 @@ mod tests {
 
     #[tokio::test]
     async fn telegram_markdown_mode_does_not_escape_and_omits_unset_options() {
-        let (addr, seen) = spawn_http_mock(false, |_| http_ok()).await;
+        let (addr, seen) = spawn_http_mock(false, |_| telegram_ok()).await;
         let cfg: TelegramConfig = serde_yaml::from_str(&format!(
             "api_url: http://{addr}\nbot_token: tok\nchat_id: 5\nparse_mode: ''\nmessage: '{{{{ .CommonLabels.x }}}}'\n"
         ))
@@ -7692,16 +7826,25 @@ mod tests {
             .unwrap();
         let seen = seen.lock().unwrap();
         let hash = group_key_sha256("group-key");
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.len(), 3);
         assert!(
             request_line(&seen[0]).starts_with("POST /rest/api/2/search HTTP"),
             "{}",
             request_line(&seen[0])
         );
         assert!(
-            request_line(&seen[1]).starts_with("POST /rest/api/2/issue HTTP"),
+            request_line(&seen[1]).starts_with("POST /rest/api/2/search HTTP"),
             "{}",
             request_line(&seen[1])
+        );
+        assert_eq!(
+            json_body(&seen[1])["jql"],
+            "statusCategory != Done and project=\"WT\" and labels=\"ALERT{group-key}\" order by status ASC,resolutiondate DESC"
+        );
+        assert!(
+            request_line(&seen[2]).starts_with("POST /rest/api/2/issue HTTP"),
+            "{}",
+            request_line(&seen[2])
         );
         assert_eq!(
             json_body(&seen[0]),
@@ -7711,7 +7854,7 @@ mod tests {
                 "maxResults": 2
             })
         );
-        let issue = json_body(&seen[1]);
+        let issue = json_body(&seen[2]);
         assert_eq!(
             issue["fields"]["labels"],
             json!([format!("ALERT{{{hash}}}"), "aaa", "zzz"])
@@ -7795,7 +7938,11 @@ mod tests {
             .notify(&NotifyContext::new("g", "r"), &[resolved_alert("A")])
             .await
             .unwrap();
-        assert_eq!(seen.lock().unwrap().len(), 1);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "hashed and legacy label searches only");
+        assert!(seen
+            .iter()
+            .all(|r| request_line(r).starts_with("POST /rest/api/2/search HTTP")));
     }
 
     #[tokio::test]
@@ -8195,6 +8342,331 @@ mod tests {
             .unwrap_err();
         assert!(!err.recoverable(), "{err}");
         assert!(err.to_string().contains("execute text template"), "{err}");
+    }
+
+
+    #[tokio::test]
+    async fn jira_migrates_an_issue_that_only_has_the_legacy_raw_group_label() {
+        let hash = group_key_sha256("g");
+        let (addr, seen) = spawn_http_mock(false, move |req| {
+            let line = request_line(req);
+            if line.starts_with("POST /rest/api/2/search") {
+                if json_body(req)["jql"]
+                    .as_str()
+                    .is_some_and(|jql| jql.contains("labels=\"ALERT{g}\""))
+                {
+                    http_reply(
+                        "200 OK",
+                        "",
+                        "{\"issues\":[{\"key\":\"WT-9\",\"fields\":{\"status\":{\"statusCategory\":{\"key\":\"indeterminate\"}}}}]}",
+                    )
+                } else {
+                    http_reply("200 OK", "", "{\"issues\":[]}")
+                }
+            } else {
+                http_reply("204 No Content", "", "")
+            }
+        })
+        .await;
+        Jira::new(jira_config(addr, ""))
+            .notify(&NotifyContext::new("g", "r"), &[resolved_alert("A")])
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert!(json_body(&seen[0])["jql"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("labels=\"ALERT{{{hash}}}\"")));
+        assert!(request_line(&seen[2]).starts_with("PUT /rest/api/2/issue/WT-9 HTTP"));
+        assert!(json_body(&seen[2])["fields"]["labels"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(format!("ALERT{{{hash}}}"))));
+    }
+
+    #[tokio::test]
+    async fn opsgenie_genie_key_replaces_inherited_http_authorization() {
+        for http in [
+            "basic_auth:\n  username: u\n  password: p\n",
+            "authorization:\n  type: Bearer\n  credentials: inherited\n",
+            "bearer_token: inherited\n",
+        ] {
+            let (addr, seen) = spawn_http_mock(false, |_| http_ok()).await;
+            let cfg: OpsGenieConfig = serde_yaml::from_str(&format!(
+                "api_key: OGKEY\napi_url: http://{addr}/\nupdate_alerts: true\nmessage: m\ndescription: d\nsource: s\n"
+            ))
+            .unwrap();
+            let http: crate::config::HttpConfig = serde_yaml::from_str(http).unwrap();
+            let mut og = OpsGenie::new(cfg);
+            og.client = ReceiverClient::from_http_config(Some(&http), None).unwrap();
+            og.notify(&NotifyContext::new("group", "r"), &[alert("A")])
+                .await
+                .unwrap();
+            og.notify(&NotifyContext::new("group", "r"), &[resolved_alert("A")])
+                .await
+                .unwrap();
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 4);
+            for request in seen.iter() {
+                assert_eq!(
+                    header_values(request, "authorization"),
+                    ["GenieKey OGKEY"],
+                    "{http:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn opsgenie_identifier_type_joins_the_configured_api_url_query() {
+        let (addr, seen) = spawn_http_mock(false, |_| http_ok()).await;
+        let cfg: OpsGenieConfig = serde_yaml::from_str(&format!(
+            "api_key: K\napi_url: 'http://{addr}/?tenant=ops&identifierType=id#frag'\nupdate_alerts: true\nmessage: m\ndescription: d\nsource: s\n"
+        ))
+        .unwrap();
+        let og = OpsGenie::new(cfg);
+        og.notify(&NotifyContext::new("group", "r"), &[alert("A")])
+            .await
+            .unwrap();
+        og.notify(&NotifyContext::new("group", "r"), &[resolved_alert("A")])
+            .await
+            .unwrap();
+        let alias = group_key_sha256("group");
+        let seen = seen.lock().unwrap();
+        let lines: Vec<&str> = seen
+            .iter()
+            .map(|r| request_line(r).split(" HTTP").next().unwrap())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "POST /v2/alerts?tenant=ops&identifierType=id".to_string(),
+                format!("PUT /v2/alerts/{alias}/message?identifierType=alias&tenant=ops"),
+                format!("PUT /v2/alerts/{alias}/description?identifierType=alias&tenant=ops"),
+                format!("POST /v2/alerts/{alias}/close?identifierType=alias&tenant=ops"),
+            ]
+        );
+    }
+
+    #[test]
+    fn go_query_escape_matches_net_url() {
+        assert_eq!(go_query_escape("a b&c=d~e*f"), "a+b%26c%3Dd~e%2Af");
+    }
+
+    #[tokio::test]
+    async fn smtp_login_auth_refused_over_cleartext_remote() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(b"220 localhost ESMTP\r\n").await.unwrap();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&buf[..n]).to_string();
+                let _ = tx.send(line.clone());
+                if line.starts_with("EHLO") {
+                    socket
+                        .write_all(b"250-localhost\r\n250-AUTH LOGIN\r\n250 OK\r\n")
+                        .await
+                        .unwrap();
+                } else {
+                    socket.write_all(b"250 OK\r\n").await.unwrap();
+                }
+            }
+        });
+        let config = EmailConfig {
+            to: "to@example.com".into(),
+            from: "from@example.com".into(),
+            smarthost: crate::config::HostPort {
+                host: addr.ip().to_string(),
+                port: addr.port().to_string(),
+            },
+            require_tls: Some(false),
+            auth_username: "user".into(),
+            auth_password: crate::config::Secret("pw".into()),
+            ..Default::default()
+        };
+        let err = Email::new(config)
+            .notify(&NotifyContext::new("group", "email"), &[alert("A")])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unencrypted connection"), "{err}");
+        let mut commands = String::new();
+        while let Ok(Some(line)) =
+            tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await
+        {
+            commands.push_str(&line);
+        }
+        assert!(!commands.contains("AUTH LOGIN"), "{commands}");
+    }
+
+    #[tokio::test]
+    async fn email_delivers_to_quoted_local_parts_and_group_members() {
+        let mock = spawn_smtp_mock(&[]).await;
+        let mut config = smtp_email(mock.addr);
+        config.to = "\"ops\"@example.com, Team: a@example.com, \"B\" <b@example.com>;".into();
+        let (result, log) = send_email(config, mock, &NotifyContext::new("group", "r")).await;
+        result.unwrap();
+        for rcpt in ["ops@example.com", "a@example.com", "b@example.com"] {
+            assert!(log.contains(&format!("RCPT TO:<{rcpt}>\r\n")), "{log}");
+        }
+    }
+
+    #[tokio::test]
+    async fn telegram_requires_a_decodable_ok_message_before_acknowledging() {
+        for (body, recoverable_err) in [
+            ("", true),
+            ("<html>login</html>", true),
+            ("{\"ok\":false,\"error_code\":400,\"description\":\"Bad Request: chat not found\"}", true),
+            ("{\"ok\":true,\"result\":true}", true),
+            ("{\"ok\":true,\"result\":{\"message_id\":1,\"chat\":{\"id\":5}}}", false),
+        ] {
+            let body = body.to_string();
+            let (addr, seen) =
+                spawn_http_mock(false, move |_| http_reply("200 OK", "", &body)).await;
+            let cfg: TelegramConfig = serde_yaml::from_str(&format!(
+                "api_url: http://{addr}\nbot_token: tok\nchat_id: 5\nmessage: m\n"
+            ))
+            .unwrap();
+            let result = Telegram::new(cfg)
+                .notify(&real_ctx("group"), &[alert("A")])
+                .await;
+            assert_eq!(seen.lock().unwrap().len(), 1);
+            match (result, recoverable_err) {
+                (Ok(retry), false) => assert!(!retry),
+                (Err(e), true) => assert!(e.recoverable(), "{e}"),
+                (other, _) => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn telegram_credential_file_problems_are_retried_and_chat_ids_are_validated() {
+        let (addr, seen) = spawn_http_mock(false, |_| telegram_ok()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok\n").unwrap();
+        let chat = dir.path().join("chat");
+        std::fs::write(&chat, "not-a-number\n").unwrap();
+        let run = |token_file: String, chat_file: String| {
+            let cfg: TelegramConfig = serde_yaml::from_str(&format!(
+                "api_url: http://{addr}\nbot_token_file: '{token_file}'\nchat_id_file: '{chat_file}'\nmessage: m\n"
+            ))
+            .unwrap();
+            async move {
+                Telegram::new(cfg)
+                    .notify(&real_ctx("group"), &[alert("A")])
+                    .await
+            }
+        };
+        let err = run(missing.display().to_string(), chat.display().to_string())
+            .await
+            .unwrap_err();
+        assert!(err.recoverable(), "{err}");
+        let err = run(token.display().to_string(), missing.display().to_string())
+            .await
+            .unwrap_err();
+        assert!(err.recoverable(), "{err}");
+        let err = run(token.display().to_string(), chat.display().to_string())
+            .await
+            .unwrap_err();
+        assert!(err.recoverable(), "{err}");
+        assert!(err.to_string().contains("could not parse chat_id"), "{err}");
+        assert!(seen.lock().unwrap().is_empty());
+        std::fs::write(&chat, " -100123 \n").unwrap();
+        run(token.display().to_string(), chat.display().to_string())
+            .await
+            .unwrap();
+        assert_eq!(json_body(&seen.lock().unwrap()[0])["chat_id"], "-100123");
+    }
+
+    #[tokio::test]
+    async fn wechat_does_not_post_a_message_after_a_template_error() {
+        let (addr, seen) = spawn_http_mock(false, |req| {
+            if request_line(req).contains("gettoken") {
+                http_reply("200 OK", "", "{\"access_token\":\"T\"}")
+            } else {
+                http_reply("200 OK", "", "{\"errcode\":0}")
+            }
+        })
+        .await;
+        let cfg: WechatConfig = serde_yaml::from_str(&format!(
+            "api_url: http://{addr}/\napi_secret: s\ncorp_id: c\nmessage: '{{{{ .Alerts.Nope }}}}'\nto_user: u\n"
+        ))
+        .unwrap();
+        let err = WeChat::new(cfg)
+            .notify(&real_ctx("group"), &[alert("A")])
+            .await
+            .unwrap_err();
+        assert!(!err.recoverable(), "{err}");
+        assert!(err.to_string().contains("templating error"), "{err}");
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter()
+                .all(|r| !request_line(r).contains("message/send")),
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wechat_retries_http_failures_and_expired_tokens() {
+        for (status, body, expected) in [
+            ("500 Internal Server Error", "{}", true),
+            ("200 OK", "not json", true),
+            ("200 OK", "{\"errcode\":42001,\"errmsg\":\"expired\"}", true),
+            ("200 OK", "{\"errcode\":40001,\"errmsg\":\"bad\"}", false),
+        ] {
+            let reply_body = body.to_string();
+            let (addr, _seen) = spawn_http_mock(false, move |req| {
+                if request_line(req).contains("gettoken") {
+                    http_reply("200 OK", "", "{\"access_token\":\"T\"}")
+                } else {
+                    http_reply(status, "", &reply_body)
+                }
+            })
+            .await;
+            let cfg: WechatConfig = serde_yaml::from_str(&format!(
+                "api_url: http://{addr}/\napi_secret: s\ncorp_id: c\nmessage: m\nto_user: u\n"
+            ))
+            .unwrap();
+            let err = WeChat::new(cfg)
+                .notify(&real_ctx("group"), &[alert("A")])
+                .await
+                .unwrap_err();
+            assert_eq!(err.recoverable(), expected, "{status} {body:?}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sns_publish_input_template_errors_are_retried_without_publishing() {
+        let (addr, seen) = spawn_http_mock(false, |_| http_ok()).await;
+        let config = SnsConfig {
+            api_url: format!("http://{addr}/"),
+            sigv4: crate::config::SigV4Config {
+                region: "us-east-2".into(),
+                access_key: "AKIDEXAMPLE".into(),
+                secret_key: crate::config::Secret("secret".into()),
+                ..Default::default()
+            },
+            topic_arn: "arn:aws:sns:us-east-2:123:topic".into(),
+            message: "{{ .Alerts.Nope }}".into(),
+            ..Default::default()
+        };
+        let err = Sns::new(config)
+            .notify(&real_ctx("group"), &[alert("A")])
+            .await
+            .unwrap_err();
+        assert!(err.recoverable(), "{err}");
+        assert!(err.to_string().contains("templating error"), "{err}");
+        assert!(seen.lock().unwrap().is_empty());
     }
 
 }

@@ -157,109 +157,372 @@ pub fn multipart_close(boundary: &str) -> String {
     format!("\r\n--{boundary}--\r\n")
 }
 
-/// Go `net/mail.ParseAddressList`, reduced to the bare addresses: display
-/// names (quoted or not), angle-addr syntax, comments and empty list elements
-/// are handled; the result is what `MAIL FROM` / `RCPT TO` need.
+/// Go `net/mail.ParseAddressList`, reduced to the bare addresses (`Address.Address`):
+/// a port of Go's `addrParser` (mailboxes, quoted local parts, groups, comments and
+/// obsolete empty list elements). Display names are consumed, not returned.
 pub fn parse_address_list(input: &str) -> Result<Vec<String>, String> {
-    let mut parts: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let (mut in_quote, mut in_angle, mut comment_depth, mut escaped) = (false, false, 0usize, false);
-    for c in input.chars() {
-        if escaped {
-            cur.push(c);
-            escaped = false;
-            continue;
-        }
-        match c {
-            '\\' if in_quote || comment_depth > 0 => {
-                cur.push(c);
-                escaped = true;
-            }
-            '"' if comment_depth == 0 => {
-                in_quote = !in_quote;
-                cur.push(c);
-            }
-            '(' if !in_quote => {
-                comment_depth += 1;
-                cur.push(c);
-            }
-            ')' if !in_quote && comment_depth > 0 => {
-                comment_depth -= 1;
-                cur.push(c);
-            }
-            '<' if !in_quote && comment_depth == 0 => {
-                in_angle = true;
-                cur.push(c);
-            }
-            '>' if !in_quote && comment_depth == 0 => {
-                in_angle = false;
-                cur.push(c);
-            }
-            ',' if !in_quote && !in_angle && comment_depth == 0 => {
-                parts.push(std::mem::take(&mut cur));
-            }
-            _ => cur.push(c),
-        }
-    }
-    parts.push(cur);
-    if in_quote {
-        return Err("mail: unclosed quoted-string".into());
-    }
-    let mut out = Vec::new();
-    for part in parts {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        out.push(parse_single_address(part)?);
-    }
-    if out.is_empty() {
-        return Err("mail: no address".into());
-    }
-    Ok(out)
+    AddrParser { s: input }.parse_address_list()
 }
 
-fn strip_comments(s: &str) -> String {
-    let (mut out, mut depth, mut in_quote) = (String::new(), 0usize, false);
-    for c in s.chars() {
-        match c {
-            '"' if depth == 0 => {
-                in_quote = !in_quote;
+struct AddrParser<'a> {
+    s: &'a str,
+}
+
+fn is_vchar(c: char) -> bool {
+    ('!'..='~').contains(&c) || !c.is_ascii()
+}
+
+fn is_wsp(c: char) -> bool {
+    c == ' ' || c == '\t'
+}
+
+fn is_atext(c: char, dot: bool) -> bool {
+    match c {
+        '.' => dot,
+        '(' | ')' | '<' | '>' | '[' | ']' | ':' | ';' | '@' | '\\' | ',' | '"' => false,
+        c => is_vchar(c),
+    }
+}
+
+fn is_qtext(c: char) -> bool {
+    c != '\\' && c != '"' && is_vchar(c)
+}
+
+fn is_dtext(c: char) -> bool {
+    c != '[' && c != ']' && c != '\\' && is_vchar(c)
+}
+
+impl<'a> AddrParser<'a> {
+    fn empty(&self) -> bool {
+        self.s.is_empty()
+    }
+    fn peek(&self) -> Option<char> {
+        self.s.chars().next()
+    }
+    fn consume(&mut self, c: char) -> bool {
+        if self.peek() == Some(c) {
+            self.s = &self.s[c.len_utf8()..];
+            true
+        } else {
+            false
+        }
+    }
+    fn skip_space(&mut self) {
+        self.s = self.s.trim_start_matches([' ', '\t']);
+    }
+    fn skip_cfws(&mut self) -> bool {
+        self.skip_space();
+        while self.consume('(') {
+            if self.consume_comment().is_none() {
+                return false;
+            }
+            self.skip_space();
+        }
+        true
+    }
+    fn consume_comment(&mut self) -> Option<String> {
+        let mut depth = 1usize;
+        let mut comment = String::new();
+        while !self.empty() && depth > 0 {
+            let mut c = self.peek()?;
+            if c == '\\' && self.s.len() > 1 {
+                self.s = &self.s[1..];
+                c = self.peek()?;
+            } else if c == '(' {
+                depth += 1;
+            } else if c == ')' {
+                depth -= 1;
+            }
+            if depth > 0 {
+                comment.push(c);
+            }
+            self.s = &self.s[c.len_utf8()..];
+        }
+        (depth == 0).then_some(comment)
+    }
+
+    fn parse_address_list(&mut self) -> Result<Vec<String>, String> {
+        let mut list = Vec::new();
+        loop {
+            self.skip_space();
+            if self.consume(',') {
+                continue;
+            }
+            list.extend(self.parse_address(true)?);
+            if !self.skip_cfws() {
+                return Err("mail: misformatted parenthetical comment".into());
+            }
+            if self.empty() {
+                break;
+            }
+            if self.peek() != Some(',') {
+                return Err("mail: expected comma".into());
+            }
+            while self.consume(',') {
+                self.skip_space();
+            }
+            if self.empty() {
+                break;
+            }
+        }
+        Ok(list)
+    }
+
+    fn parse_address(&mut self, handle_group: bool) -> Result<Vec<String>, String> {
+        self.skip_space();
+        if self.empty() {
+            return Err("mail: no address".into());
+        }
+        if let Ok(spec) = self.consume_addr_spec() {
+            self.skip_space();
+            if self.peek() == Some('(') {
+                self.consume_display_name_comment()?;
+            }
+            return Ok(vec![spec]);
+        }
+        let mut display_name = String::new();
+        if self.peek() != Some('<') {
+            display_name = self.consume_phrase()?;
+        }
+        self.skip_space();
+        if handle_group && self.consume(':') {
+            return self.consume_group_list();
+        }
+        if !self.consume('<') {
+            return if display_name.chars().all(|c| is_atext(c, true)) {
+                Err("mail: missing '@' or angle-addr".into())
+            } else {
+                Err("mail: no angle-addr".into())
+            };
+        }
+        let spec = self.consume_addr_spec()?;
+        if !self.consume('>') {
+            return Err("mail: unclosed angle-addr".into());
+        }
+        Ok(vec![spec])
+    }
+
+    fn consume_group_list(&mut self) -> Result<Vec<String>, String> {
+        let mut group = Vec::new();
+        self.skip_space();
+        if self.consume(';') {
+            if !self.skip_cfws() {
+                return Err("mail: misformatted parenthetical comment".into());
+            }
+            return Ok(group);
+        }
+        loop {
+            self.skip_space();
+            group.extend(self.parse_address(false)?);
+            if !self.skip_cfws() {
+                return Err("mail: misformatted parenthetical comment".into());
+            }
+            if self.consume(';') {
+                if !self.skip_cfws() {
+                    return Err("mail: misformatted parenthetical comment".into());
+                }
+                break;
+            }
+            if !self.consume(',') {
+                return Err("mail: expected comma".into());
+            }
+        }
+        Ok(group)
+    }
+
+    fn consume_addr_spec(&mut self) -> Result<String, String> {
+        let orig = self.s;
+        let result = self.addr_spec_inner();
+        if result.is_err() {
+            self.s = orig;
+        }
+        result
+    }
+
+    fn addr_spec_inner(&mut self) -> Result<String, String> {
+        self.skip_space();
+        if self.empty() {
+            return Err("mail: no addr-spec".into());
+        }
+        let local = if self.peek() == Some('"') {
+            let q = self.consume_quoted_string()?;
+            if q.is_empty() {
+                return Err("mail: empty quoted string in addr-spec".into());
+            }
+            q
+        } else {
+            self.consume_atom(true, false)?
+        };
+        if !self.consume('@') {
+            return Err("mail: missing @ in addr-spec".into());
+        }
+        self.skip_space();
+        if self.empty() {
+            return Err("mail: no domain in addr-spec".into());
+        }
+        let domain = if self.peek() == Some('[') {
+            self.consume_domain_literal()?
+        } else {
+            self.consume_atom(true, false)?
+        };
+        Ok(format!("{local}@{domain}"))
+    }
+
+    fn consume_phrase(&mut self) -> Result<String, String> {
+        let mut words: Vec<String> = Vec::new();
+        let mut err: Option<String> = None;
+        loop {
+            if !words.is_empty() && !self.skip_cfws() {
+                return Err("mail: misformatted parenthetical comment".into());
+            }
+            self.skip_space();
+            if self.empty() {
+                break;
+            }
+            let word = if self.peek() == Some('"') {
+                self.consume_quoted_string()
+            } else {
+                self.consume_atom(true, true).and_then(|w| check_encoded_word(&w).map(|()| w))
+            };
+            match word {
+                Ok(w) => words.push(w),
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        if let (Some(e), true) = (err, words.is_empty()) {
+            return Err(format!("mail: missing word in phrase: {e}"));
+        }
+        Ok(words.join(" "))
+    }
+
+    fn consume_quoted_string(&mut self) -> Result<String, String> {
+        let body = &self.s[1..];
+        let mut out = String::new();
+        let mut escaped = false;
+        for (i, c) in body.char_indices() {
+            if escaped {
+                if !is_vchar(c) && !is_wsp(c) {
+                    return Err(format!("mail: bad character in quoted-string: {c:?}"));
+                }
                 out.push(c);
+                escaped = false;
+            } else if is_qtext(c) || is_wsp(c) {
+                out.push(c);
+            } else if c == '"' {
+                self.s = &body[i + 1..];
+                return Ok(out);
+            } else if c == '\\' {
+                escaped = true;
+            } else {
+                return Err(format!("mail: bad character in quoted-string: {c:?}"));
             }
-            '(' if !in_quote => depth += 1,
-            ')' if !in_quote && depth > 0 => depth -= 1,
-            _ if depth == 0 => out.push(c),
-            _ => {}
         }
+        Err("mail: unclosed quoted-string".into())
     }
-    out
+
+    fn consume_atom(&mut self, dot: bool, permissive: bool) -> Result<String, String> {
+        let end = self
+            .s
+            .char_indices()
+            .find(|&(_, c)| !is_atext(c, dot))
+            .map_or(self.s.len(), |(i, _)| i);
+        if end == 0 {
+            return Err("mail: invalid string".into());
+        }
+        let atom = &self.s[..end];
+        self.s = &self.s[end..];
+        if !permissive {
+            if atom.starts_with('.') {
+                return Err("mail: leading dot in atom".into());
+            }
+            if atom.contains("..") {
+                return Err("mail: double dot in atom".into());
+            }
+            if atom.ends_with('.') {
+                return Err("mail: trailing dot in atom".into());
+            }
+        }
+        Ok(atom.to_string())
+    }
+
+    fn consume_domain_literal(&mut self) -> Result<String, String> {
+        if !self.consume('[') {
+            return Err("mail: missing \"[\" in domain-literal".into());
+        }
+        let mut len = 0usize;
+        let dtext = self.s;
+        loop {
+            let Some(c) = self.peek() else {
+                return Err("mail: unclosed domain-literal".into());
+            };
+            if c == ']' {
+                break;
+            }
+            if !is_dtext(c) {
+                return Err(format!("mail: bad character in domain-literal: {c:?}"));
+            }
+            len += c.len_utf8();
+            self.s = &self.s[c.len_utf8()..];
+        }
+        let dtext = &dtext[..len];
+        if !self.consume(']') {
+            return Err("mail: unclosed domain-literal".into());
+        }
+        if let Some(addr) = dtext.strip_prefix("IPv6:") {
+            if addr.parse::<std::net::IpAddr>().is_err() {
+                return Err(format!("mail: invalid IPv6 address in domain-literal: {dtext:?}"));
+            }
+        } else {
+            let v4 = match dtext.parse::<std::net::IpAddr>() {
+                Ok(std::net::IpAddr::V4(_)) => true,
+                Ok(std::net::IpAddr::V6(v6)) => v6.to_ipv4_mapped().is_some(),
+                Err(_) => false,
+            };
+            if !v4 {
+                return Err(format!("mail: invalid IP address in domain-literal: {dtext:?}"));
+            }
+        }
+        Ok(format!("[{dtext}]"))
+    }
+
+    fn consume_display_name_comment(&mut self) -> Result<(), String> {
+        if !self.consume('(') {
+            return Err("mail: comment does not start with (".into());
+        }
+        let comment = self
+            .consume_comment()
+            .ok_or("mail: misformatted parenthetical comment")?;
+        for word in comment.split([' ', '\t']).filter(|w| !w.is_empty()) {
+            check_encoded_word(word)?;
+        }
+        Ok(())
+    }
 }
 
-fn parse_single_address(part: &str) -> Result<String, String> {
-    let part = strip_comments(part);
-    let part = part.trim();
-    let addr = if let Some(start) = part.rfind('<') {
-        let rest = &part[start + 1..];
-        let end = rest.find('>').ok_or("mail: unclosed angle-addr")?;
-        if !rest[end + 1..].trim().is_empty() {
-            return Err("mail: unexpected text after angle-addr".into());
-        }
-        rest[..end].trim().to_string()
-    } else {
-        part.to_string()
+/// Go's RFC 2047 decoder only knows UTF-8, ISO-8859-1 and US-ASCII; any other charset in
+/// an encoded word is an error.
+fn check_encoded_word(word: &str) -> Result<(), String> {
+    let Some(rest) = word.strip_prefix("=?").and_then(|w| w.strip_suffix("?=")) else {
+        return Ok(());
     };
-    let addr = addr.trim_matches('"').to_string();
-    match addr.rsplit_once('@') {
-        Some((local, domain))
-            if !local.is_empty()
-                && !domain.is_empty()
-                && !addr.contains(char::is_whitespace)
-                && !addr.contains(['<', '>', ',']) =>
-        {
-            Ok(addr)
-        }
-        _ => Err(format!("mail: missing '@' or angle-addr in {part:?}")),
+    let mut parts = rest.splitn(3, '?');
+    let (Some(charset), Some(enc), Some(_)) = (parts.next(), parts.next(), parts.next()) else {
+        return Ok(());
+    };
+    if !matches!(enc, "q" | "Q" | "b" | "B") {
+        return Ok(());
+    }
+    let charset = charset.split('*').next().unwrap_or(charset);
+    if ["utf-8", "iso-8859-1", "us-ascii"]
+        .iter()
+        .any(|c| charset.eq_ignore_ascii_case(c))
+    {
+        Ok(())
+    } else {
+        Err(format!("charset not supported: {charset:?}"))
     }
 }
 
@@ -313,6 +576,29 @@ mod tests {
         assert!(parse_address_list("").is_err());
         assert!(parse_address_list("no-at-sign").is_err());
         assert!(parse_address_list("Name <broken@example.com").is_err());
+    }
+
+    #[test]
+    fn address_list_handles_quoted_local_parts_and_groups() {
+        assert_eq!(
+            parse_address_list("\"ops\"@example.com").unwrap(),
+            vec!["ops@example.com"]
+        );
+        assert_eq!(
+            parse_address_list("\"a b\"@example.com, Team: one@example.com, \"Two\" <two@example.com>;, last@example.com")
+                .unwrap(),
+            vec!["a b@example.com", "one@example.com", "two@example.com", "last@example.com"]
+        );
+        assert_eq!(parse_address_list("Empty:;, x@example.com").unwrap(), vec!["x@example.com"]);
+        assert_eq!(
+            parse_address_list("u@[192.0.2.1], <v@example.com>").unwrap(),
+            vec!["u@[192.0.2.1]", "v@example.com"]
+        );
+        assert!(parse_address_list("a@b@example.com").is_err());
+        assert!(parse_address_list("\"\"@example.com").is_err());
+        assert!(parse_address_list("x@[999.1.1.1]").is_err());
+        assert!(parse_address_list("Name <a@example.com> junk").is_err());
+        assert!(parse_address_list("=?koi8-r?q?x?= <a@example.com>").is_err());
     }
 
     #[test]

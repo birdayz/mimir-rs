@@ -323,6 +323,60 @@ impl<T> GoSlice<T> {
     }
 }
 
+/// Go's malloc size classes up to 32 KiB, used to reproduce `append` capacity growth.
+const GO_SIZE_CLASSES: &[usize] = &[
+    8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 288, 320,
+    352, 384, 416, 448, 480, 512, 576, 640, 704, 768, 896, 1024, 1152, 1280, 1408, 1536, 1792,
+    2048, 2304, 2688, 3072, 3200, 3456, 4096, 4864, 5376, 6144, 6528, 6784, 6912, 8192, 9472,
+    9728, 10240, 10880, 12288, 13568, 14336, 16384, 18432, 19072, 20480, 21760, 24576, 27264,
+    28672, 32768,
+];
+
+/// Go `append(s, extra...)` for a `[]any` (16-byte elements): within capacity the
+/// result keeps it, otherwise the runtime's growth rule and size-class rounding apply.
+fn go_append(base: &GoSlice<Value>, extra: &[Value]) -> GoSlice<Value> {
+    const ELEM: usize = 16;
+    let new_len = base.len() + extra.len();
+    let mut items = base.as_slice().to_vec();
+    items.extend_from_slice(extra);
+    let old_cap = base.cap();
+    let cap = if new_len <= old_cap {
+        old_cap
+    } else {
+        let double = old_cap.saturating_mul(2);
+        let mut new_cap = old_cap;
+        if new_len > double {
+            new_cap = new_len;
+        } else if old_cap < 256 {
+            new_cap = double;
+        } else {
+            while new_cap > 0 && new_cap < new_len {
+                new_cap += (new_cap + 3 * 256) / 4;
+            }
+        }
+        let bytes = new_cap.saturating_mul(ELEM);
+        // Go's `roundupsize`: pointerful objects above 512 bytes carry an 8-byte malloc header.
+        let header = if bytes > 512 { 8 } else { 0 };
+        let rounded = if bytes <= 32768 - 8 {
+            match GO_SIZE_CLASSES.iter().find(|&&c| c >= bytes + header) {
+                Some(&c) => c - header,
+                None => bytes,
+            }
+        } else {
+            bytes.div_ceil(8192) * 8192
+        };
+        rounded / ELEM
+    };
+    let cap = cap.max(new_len);
+    items.resize(cap, Value::Nil);
+    GoSlice {
+        backing: Arc::from(items),
+        start: 0,
+        len: new_len,
+        cap,
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Value {
     Nil,
@@ -340,8 +394,8 @@ enum Value {
     Alert(Alert),
     Alerts(GoSlice<Alert>),
     Data(Box<Data>),
-    /// Go `[]any` as returned by `list`.
-    List(Vec<Value>),
+    /// Go `[]any` as returned by `list` and `append`.
+    List(GoSlice<Value>),
     /// Go `map[string]any` as returned by `dict`.
     Map(BTreeMap<String, Value>),
 }
@@ -435,7 +489,11 @@ impl Value {
             ),
             Value::List(v) => format!(
                 "[{}]",
-                v.iter().map(|i| i.render(false)).collect::<Vec<_>>().join(" ")
+                v.as_slice()
+                    .iter()
+                    .map(|i| i.render(false))
+                    .collect::<Vec<_>>()
+                    .join(" ")
             ),
             Value::Map(v) => format!(
                 "map[{}]",
@@ -457,7 +515,7 @@ impl Value {
             Value::Data(v) => format!("{}{}", v.status, v.receiver),
         };
         if html {
-            escape_html(&raw)
+            String::from_utf8_lossy(&escape_html_attr_bytes(raw.as_bytes())).into_owned()
         } else {
             raw
         }
@@ -467,7 +525,7 @@ impl Value {
         match self {
             Value::String(v) => {
                 if html {
-                    escape_html(v).into_bytes()
+                    escape_html_attr_bytes(v.as_bytes())
                 } else {
                     v.as_bytes().to_vec()
                 }
@@ -475,7 +533,7 @@ impl Value {
             Value::SafeHtml(v) => v.as_bytes().to_vec(),
             Value::RawString { bytes, safe_html } => {
                 if html && !*safe_html {
-                    escape_html_bytes(bytes)
+                    escape_html_attr_bytes(bytes)
                 } else {
                     bytes.clone()
                 }
@@ -681,21 +739,6 @@ fn trim_space_bytes(bytes: &[u8]) -> Vec<u8> {
     bytes[start..end].to_vec()
 }
 
-fn escape_html_bytes(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    for &b in bytes {
-        match b {
-            b'&' => out.extend_from_slice(b"&amp;"),
-            b'<' => out.extend_from_slice(b"&lt;"),
-            b'>' => out.extend_from_slice(b"&gt;"),
-            b'"' => out.extend_from_slice(b"&#34;"),
-            b'\'' => out.extend_from_slice(b"&#39;"),
-            _ => out.push(b),
-        }
-    }
-    out
-}
-
 fn value_to_byte_strings(value: &Value) -> Vec<Vec<u8>> {
     match value {
         Value::Strings(v) => v.as_slice().to_vec(),
@@ -708,7 +751,7 @@ fn value_to_byte_strings(value: &Value) -> Vec<Vec<u8>> {
             .map(String::into_bytes)
             .collect(),
         Value::KV(v) => v.0.keys().cloned().map(String::into_bytes).collect(),
-        Value::List(v) => v.iter().map(|i| i.render_bytes(false)).collect(),
+        Value::List(v) => v.as_slice().iter().map(|i| i.render_bytes(false)).collect(),
         _ => Vec::new(),
     }
 }
@@ -724,7 +767,7 @@ fn value_to_strings(value: &Value) -> Vec<String> {
         Value::RawString { bytes, .. } => vec![String::from_utf8_lossy(bytes).into_owned()],
         Value::Pairs(v) => Pairs(v.as_slice().to_vec()).names().0,
         Value::KV(v) => v.0.keys().cloned().collect(),
-        Value::List(v) => v.iter().map(|i| i.render(false)).collect(),
+        Value::List(v) => v.as_slice().iter().map(|i| i.render(false)).collect(),
         _ => Vec::new(),
     }
 }
@@ -742,6 +785,397 @@ fn escape_html(s: &str) -> String {
         }
     }
     out
+}
+
+/// html/template's `htmlReplacementTable`: the five markup characters plus `+` and NUL.
+fn escape_html_attr_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            0 => out.extend_from_slice("\u{FFFD}".as_bytes()),
+            b'"' => out.extend_from_slice(b"&#34;"),
+            b'&' => out.extend_from_slice(b"&amp;"),
+            b'\'' => out.extend_from_slice(b"&#39;"),
+            b'+' => out.extend_from_slice(b"&#43;"),
+            b'<' => out.extend_from_slice(b"&lt;"),
+            b'>' => out.extend_from_slice(b"&gt;"),
+            b => out.push(b),
+        }
+    }
+    out
+}
+
+/// html/template's `htmlNospaceReplacementTable`, for unquoted attribute values.
+fn escape_html_nospace_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            0 => out.extend_from_slice(b"&#xfffd;"),
+            b'\t' => out.extend_from_slice(b"&#9;"),
+            b'\n' => out.extend_from_slice(b"&#10;"),
+            0x0b => out.extend_from_slice(b"&#11;"),
+            0x0c => out.extend_from_slice(b"&#12;"),
+            b'\r' => out.extend_from_slice(b"&#13;"),
+            b' ' => out.extend_from_slice(b"&#32;"),
+            b'"' => out.extend_from_slice(b"&#34;"),
+            b'&' => out.extend_from_slice(b"&amp;"),
+            b'\'' => out.extend_from_slice(b"&#39;"),
+            b'+' => out.extend_from_slice(b"&#43;"),
+            b'<' => out.extend_from_slice(b"&lt;"),
+            b'=' => out.extend_from_slice(b"&#61;"),
+            b'>' => out.extend_from_slice(b"&gt;"),
+            b'`' => out.extend_from_slice(b"&#96;"),
+            b => out.push(b),
+        }
+    }
+    out
+}
+
+/// html/template `processURLOnto`: percent-encode everything but unreserved
+/// characters (and, when normalising, reserved characters and `%`).
+fn escape_url_bytes(bytes: &[u8], normalize: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        let keep = match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => true,
+            b'!' | b'#' | b'$' | b'&' | b'*' | b'+' | b',' | b'/' | b':' | b';' | b'='
+            | b'?' | b'@' | b'[' | b']' => normalize,
+            b'%' => normalize,
+            _ => false,
+        };
+        if keep {
+            out.push(b);
+        } else {
+            out.extend_from_slice(format!("%{b:02x}").as_bytes());
+        }
+    }
+    out
+}
+
+/// html/template `isSafeURL`: a scheme other than http, https and mailto is refused.
+fn is_safe_url(s: &[u8]) -> bool {
+    match s.iter().position(|&b| b == b':') {
+        Some(colon) if !s[..colon].contains(&b'/') => {
+            let scheme = &s[..colon];
+            scheme.eq_ignore_ascii_case(b"http")
+                || scheme.eq_ignore_ascii_case(b"https")
+                || scheme.eq_ignore_ascii_case(b"mailto")
+        }
+        _ => true,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HtmlState {
+    Text,
+    Lt,
+    Bang,
+    BangDash,
+    Comment,
+    BogusComment,
+    TagName,
+    EndTag,
+    InTag,
+    AttrName,
+    AfterAttrName,
+    BeforeValue,
+    DoubleQuoted,
+    SingleQuoted,
+    Unquoted,
+    RawText(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttrKind {
+    Plain,
+    Url,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UrlPart {
+    None,
+    Start,
+    PreQuery,
+    QueryOrFragment,
+}
+
+/// The slice of Go `html/template`'s escaper context this renderer tracks: text,
+/// comments, plain and URL attribute values. Interpolation anywhere else (tags, attribute
+/// names, scripts, styles, event handlers, `srcset`) is refused instead of guessed.
+#[derive(Debug, Clone)]
+struct HtmlContext {
+    state: HtmlState,
+    tag: String,
+    attr: String,
+    kind: AttrKind,
+    url: UrlPart,
+    tail: String,
+}
+
+impl Default for HtmlContext {
+    fn default() -> Self {
+        Self {
+            state: HtmlState::Text,
+            tag: String::new(),
+            attr: String::new(),
+            kind: AttrKind::Plain,
+            url: UrlPart::None,
+            tail: String::new(),
+        }
+    }
+}
+
+fn classify_attr(name: &str) -> AttrKind {
+    let name = name.to_ascii_lowercase();
+    let name = name.strip_prefix("data-").unwrap_or(&name);
+    let name = name.rsplit(':').next().unwrap_or(name);
+    if name.starts_with("on") || name == "style" || name == "srcset" {
+        return AttrKind::Unsupported;
+    }
+    match name {
+        "action" | "archive" | "background" | "cite" | "classid" | "codebase" | "data"
+        | "formaction" | "href" | "icon" | "longdesc" | "manifest" | "poster" | "profile"
+        | "src" | "usemap" | "xmlns" => AttrKind::Url,
+        _ if name.contains("src") || name.contains("uri") || name.contains("url") => {
+            AttrKind::Url
+        }
+        _ => AttrKind::Plain,
+    }
+}
+
+impl HtmlContext {
+    fn finish_tag(&mut self) {
+        self.state = match self.tag.as_str() {
+            "script" => HtmlState::RawText("script"),
+            "style" => HtmlState::RawText("style"),
+            _ => HtmlState::Text,
+        };
+        self.tail.clear();
+        self.kind = AttrKind::Plain;
+        self.url = UrlPart::None;
+    }
+
+    fn begin_value(&mut self) {
+        self.kind = classify_attr(&self.attr);
+        self.url = if self.kind == AttrKind::Url {
+            UrlPart::Start
+        } else {
+            UrlPart::None
+        };
+    }
+
+    fn end_value(&mut self) {
+        self.state = HtmlState::InTag;
+        self.kind = AttrKind::Plain;
+        self.url = UrlPart::None;
+    }
+
+    fn value_char(&mut self, c: char) {
+        if self.kind == AttrKind::Url {
+            if matches!(c, '?' | '#') {
+                self.url = UrlPart::QueryOrFragment;
+            } else if self.url == UrlPart::Start {
+                self.url = UrlPart::PreQuery;
+            }
+        }
+    }
+
+    /// Advance over literal template text.
+    fn feed(&mut self, text: &str) {
+        for c in text.chars() {
+            self.step(c);
+        }
+    }
+
+    fn step(&mut self, c: char) {
+        use HtmlState::*;
+        match self.state {
+            Text => {
+                if c == '<' {
+                    self.state = Lt;
+                }
+            }
+            Lt => {
+                if c == '!' {
+                    self.state = Bang;
+                } else if c == '/' {
+                    self.state = EndTag;
+                } else if c.is_ascii_alphabetic() {
+                    self.tag.clear();
+                    self.tag.push(c.to_ascii_lowercase());
+                    self.state = TagName;
+                } else if c != '<' {
+                    self.state = Text;
+                }
+            }
+            Bang => {
+                self.state = if c == '-' { BangDash } else if c == '>' { Text } else { BogusComment };
+            }
+            BangDash => {
+                self.tail.clear();
+                self.state = if c == '-' { Comment } else if c == '>' { Text } else { BogusComment };
+            }
+            Comment => {
+                self.tail.push(c);
+                if self.tail.len() > 3 {
+                    let cut = self.tail.len() - 3;
+                    self.tail.drain(..cut);
+                }
+                if self.tail == "-->" {
+                    self.tail.clear();
+                    self.state = Text;
+                }
+            }
+            BogusComment | EndTag => {
+                if c == '>' {
+                    self.state = Text;
+                }
+            }
+            TagName => {
+                if c.is_whitespace() || c == '/' {
+                    self.state = InTag;
+                } else if c == '>' {
+                    self.finish_tag();
+                } else {
+                    self.tag.push(c.to_ascii_lowercase());
+                }
+            }
+            InTag => {
+                if c == '>' {
+                    self.finish_tag();
+                } else if !(c.is_whitespace() || c == '/') {
+                    self.attr.clear();
+                    self.attr.push(c.to_ascii_lowercase());
+                    self.state = AttrName;
+                }
+            }
+            AttrName => {
+                if c == '=' {
+                    self.state = BeforeValue;
+                } else if c.is_whitespace() {
+                    self.state = AfterAttrName;
+                } else if c == '>' {
+                    self.finish_tag();
+                } else if c == '/' {
+                    self.state = InTag;
+                } else {
+                    self.attr.push(c.to_ascii_lowercase());
+                }
+            }
+            AfterAttrName => {
+                if c == '=' {
+                    self.state = BeforeValue;
+                } else if c == '>' {
+                    self.finish_tag();
+                } else if !c.is_whitespace() {
+                    self.attr.clear();
+                    self.attr.push(c.to_ascii_lowercase());
+                    self.state = AttrName;
+                }
+            }
+            BeforeValue => {
+                if c.is_whitespace() {
+                    return;
+                }
+                self.begin_value();
+                match c {
+                    '"' => self.state = DoubleQuoted,
+                    '\'' => self.state = SingleQuoted,
+                    '>' => self.finish_tag(),
+                    _ => {
+                        self.state = Unquoted;
+                        self.value_char(c);
+                    }
+                }
+            }
+            DoubleQuoted => {
+                if c == '"' {
+                    self.end_value();
+                } else {
+                    self.value_char(c);
+                }
+            }
+            SingleQuoted => {
+                if c == '\'' {
+                    self.end_value();
+                } else {
+                    self.value_char(c);
+                }
+            }
+            Unquoted => {
+                if c.is_whitespace() {
+                    self.end_value();
+                } else if c == '>' {
+                    self.finish_tag();
+                } else {
+                    self.value_char(c);
+                }
+            }
+            RawText(end) => {
+                self.tail.push(c.to_ascii_lowercase());
+                let marker = format!("</{end}");
+                if self.tail.ends_with(&marker) {
+                    self.tail.clear();
+                    self.state = EndTag;
+                } else if self.tail.len() > marker.len() {
+                    let cut = self.tail.len() - marker.len();
+                    self.tail.drain(..cut);
+                }
+            }
+        }
+    }
+
+    /// Escape an interpolated value for the current context, advancing the context
+    /// as Go's escaper does after an action.
+    fn escape(&mut self, value: &Value) -> Result<Vec<u8>, String> {
+        use HtmlState::*;
+        if self.state == BeforeValue {
+            self.begin_value();
+            self.state = Unquoted;
+        }
+        match self.state {
+            Text => Ok(value.render_bytes(true)),
+            Comment | BogusComment => Ok(Vec::new()),
+            DoubleQuoted | SingleQuoted | Unquoted => {
+                let raw = value.render_bytes(false);
+                let quoted = self.state != Unquoted;
+                let finish = |bytes: Vec<u8>| {
+                    if quoted {
+                        escape_html_attr_bytes(&bytes)
+                    } else {
+                        escape_html_nospace_bytes(&bytes)
+                    }
+                };
+                match self.kind {
+                    AttrKind::Unsupported => Err(format!(
+                        "html/template: interpolation in the {:?} attribute is not supported",
+                        self.attr
+                    )),
+                    AttrKind::Plain => Ok(finish(raw)),
+                    AttrKind::Url => {
+                        let out = match self.url {
+                            UrlPart::Start => {
+                                let filtered = if is_safe_url(&raw) {
+                                    raw
+                                } else {
+                                    b"#ZgotmplZ".to_vec()
+                                };
+                                self.url = UrlPart::PreQuery;
+                                escape_url_bytes(&filtered, true)
+                            }
+                            UrlPart::PreQuery | UrlPart::None => escape_url_bytes(&raw, true),
+                            UrlPart::QueryOrFragment => escape_url_bytes(&raw, false),
+                        };
+                        Ok(finish(out))
+                    }
+                }
+            }
+            other => Err(format!(
+                "html/template: interpolation in the {other:?} context is not supported"
+            )),
+        }
+    }
 }
 
 /// Go text/template JSEscapeString.
@@ -2421,6 +2855,7 @@ struct RenderContext<'a> {
     root: Value,
     dot: Value,
     html: bool,
+    html_ctx: HtmlContext,
     depth: usize,
     max_depth: usize,
     route_resolver: &'a mut RouteLabelResolver,
@@ -2443,6 +2878,7 @@ impl<'a> RenderContext<'a> {
             root: root.clone(),
             dot: root,
             html,
+            html_ctx: HtmlContext::default(),
             depth,
             max_depth,
             route_resolver,
@@ -2745,6 +3181,7 @@ impl<'a> RenderContext<'a> {
                     Value::Strings(v) => (v.len(), v.cap()),
                     Value::Alerts(v) => (v.len(), v.cap()),
                     Value::Pairs(v) => (v.len(), v.cap()),
+                    Value::List(v) => (v.len(), v.cap()),
                     _ => return Err(format!("can't slice item of type {}", target.type_name())),
                 };
                 let idx_args = &args[1..];
@@ -2816,7 +3253,11 @@ impl<'a> RenderContext<'a> {
                         Some(max) => v.slice3(low, high, max),
                         None => v.slice2(low, high),
                     })),
-                    _ => unreachable!(),
+                    Value::List(v) => Ok(Value::List(match third_max {
+                        Some(max) => v.slice3(low, high, max),
+                        None => v.slice2(low, high),
+                    })),
+                    _ => Err(format!("can't slice item of type {}", target.type_name())),
                 }
             }
             "call" => Err("can't call non-function".into()),
@@ -2833,7 +3274,7 @@ impl<'a> RenderContext<'a> {
                             Value::Alert(alerts.as_slice()[*i as usize].clone())
                         }
                         (Value::List(items), Value::Int(i)) if *i >= 0 && (*i as usize) < items.len() => {
-                            items[*i as usize].clone()
+                            items.as_slice()[*i as usize].clone()
                         }
                         (Value::Map(m), Value::String(key)) => {
                             m.get(key).cloned().unwrap_or(Value::Nil)
@@ -2877,7 +3318,19 @@ impl<'a> RenderContext<'a> {
                 }
                 Ok(value)
             }
-            "printf" => Ok(value_from_bytes(printf_bytes(&s(0), &args[1..]), false)),
+            "printf" => {
+                let Some(format) = args.first() else {
+                    return Err("wrong number of args for printf: want at least 1 got 0".into());
+                };
+                let Some(raw) = format.string_bytes() else {
+                    return Err(format!(
+                        "wrong type for value; expected string; got {}",
+                        format.type_name()
+                    ));
+                };
+                let format = String::from_utf8_lossy(raw);
+                Ok(value_from_bytes(printf_bytes(&format, &args[1..])?, false))
+            }
             "print" => {
                 // Go fmt.Sprint: a space only between operands when neither is a string.
                 let mut out: Vec<u8> = Vec::new();
@@ -2980,17 +3433,25 @@ impl<'a> RenderContext<'a> {
                     }),
                 }
             }
-            "list" => Ok(Value::List(args.to_vec())),
+            "list" => Ok(Value::List(GoSlice::from_vec(args.to_vec()))),
             "append" => {
-                let mut values = match arg(0) {
+                let base = match arg(0) {
                     Value::List(v) => v,
-                    Value::Strings(v) => v.as_slice().iter().map(|b| value_from_bytes(b.clone(), false)).collect(),
-                    Value::String(v) | Value::SafeHtml(v) => vec![Value::String(v)],
-                    Value::RawString { bytes, safe_html } => vec![value_from_bytes(bytes, safe_html)],
-                    _ => Vec::new(),
+                    Value::Strings(v) => GoSlice::from_vec(
+                        v.as_slice()
+                            .iter()
+                            .map(|b| value_from_bytes(b.clone(), false))
+                            .collect(),
+                    ),
+                    Value::String(v) | Value::SafeHtml(v) => {
+                        GoSlice::from_vec(vec![Value::String(v)])
+                    }
+                    Value::RawString { bytes, safe_html } => {
+                        GoSlice::from_vec(vec![value_from_bytes(bytes, safe_html)])
+                    }
+                    _ => GoSlice::from_vec(Vec::new()),
                 };
-                values.extend(args.iter().skip(1).cloned());
-                Ok(Value::List(values))
+                Ok(Value::List(go_append(&base, &args[args.len().min(1)..])))
             }
             "dict" => {
                 if !args.len().is_multiple_of(2) {
@@ -3066,9 +3527,19 @@ impl<'a> RenderContext<'a> {
         }
         for spanned in nodes {
             match &spanned.node {
-                Node::Text(text) => out.extend_from_slice(text.as_bytes()),
+                Node::Text(text) => {
+                    if self.html {
+                        self.html_ctx.feed(text);
+                    }
+                    out.extend_from_slice(text.as_bytes());
+                }
                 Node::Output(expr) => {
-                    let rendered = self.eval(expr)?.render_bytes(self.html);
+                    let value = self.eval(expr)?;
+                    let rendered = if self.html {
+                        self.html_ctx.escape(&value)?
+                    } else {
+                        value.render_bytes(false)
+                    };
                     out.extend_from_slice(&rendered);
                 }
                 Node::If(branches, else_body) => {
@@ -3256,7 +3727,10 @@ impl<'a> RenderContext<'a> {
                         self.max_depth,
                         self.route_resolver,
                     );
-                    let _ = child.render_nodes_flow(body, out)?;
+                    child.html_ctx = self.html_ctx.clone();
+                    let flow = child.render_nodes_flow(body, out);
+                    self.html_ctx = child.html_ctx;
+                    let _ = flow?;
                 }
                 Node::Break => return Ok(Flow::Break),
                 Node::Continue => return Ok(Flow::Continue),
@@ -3298,7 +3772,9 @@ fn value_to_iterable(value: Value) -> Vec<(Value, Value)> {
             .map(|(k, v)| (Value::String(k), Value::String(v)))
             .collect(),
         Value::List(items) => items
-            .into_iter()
+            .as_slice()
+            .iter()
+            .cloned()
             .enumerate()
             .map(|(i, v)| (Value::Int(i as i64), v))
             .collect(),
@@ -3903,8 +4379,8 @@ fn fmt_int(v: i64, verb: char, f: &FmtFlags) -> Option<String> {
         if p == 0 && mag == 0 {
             digits.clear();
         }
-        while digits.len() < p {
-            digits.insert(0, '0');
+        if digits.len() < p {
+            digits.insert_str(0, &"0".repeat(p - digits.len()));
         }
     }
     let use_prefix = (f.sharp && !matches!(verb, 'd' | 'v')) || verb == 'O';
@@ -4007,8 +4483,28 @@ fn fmt_value(verb: char, arg: &Value, f: &FmtFlags) -> Option<String> {
     }
 }
 
+/// Upper bound on what one `printf` call may render, so a tenant template cannot
+/// pad its way into exhausting the shared process.
+const PRINTF_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Go `fmt` `tooLarge`: digits are only consumed while the number stays <= 1e6.
+fn parse_fmt_num(bytes: &[u8], i: &mut usize) -> Option<usize> {
+    let mut num = 0usize;
+    let mut present = false;
+    while let Some(&b) = bytes.get(*i).filter(|b| b.is_ascii_digit()) {
+        if num > 1_000_000 {
+            *i = bytes.len();
+            return None;
+        }
+        num = num * 10 + usize::from(b - b'0');
+        present = true;
+        *i += 1;
+    }
+    present.then_some(num)
+}
+
 /// Go fmt.Sprintf over template values.
-fn printf_bytes(format: &str, args: &[Value]) -> Vec<u8> {
+fn printf_bytes(format: &str, args: &[Value]) -> Result<Vec<u8>, String> {
     let bytes = format.as_bytes();
     let mut out: Vec<u8> = Vec::new();
     let mut next_arg = 0usize;
@@ -4035,24 +4531,10 @@ fn printf_bytes(format: &str, args: &[Value]) -> Vec<u8> {
             }
             i += 1;
         }
-        let mut width = 0usize;
-        let mut has_width = false;
-        while let Some(&b) = bytes.get(i).filter(|b| b.is_ascii_digit()) {
-            width = width.saturating_mul(10).saturating_add(usize::from(b - b'0'));
-            has_width = true;
-            i += 1;
-        }
-        if has_width {
-            f.width = Some(width);
-        }
+        f.width = parse_fmt_num(bytes, &mut i);
         if bytes.get(i) == Some(&b'.') {
             i += 1;
-            let mut p = 0usize;
-            while let Some(&b) = bytes.get(i).filter(|b| b.is_ascii_digit()) {
-                p = p.saturating_mul(10).saturating_add(usize::from(b - b'0'));
-                i += 1;
-            }
-            f.prec = Some(p);
+            f.prec = Some(parse_fmt_num(bytes, &mut i).unwrap_or(0));
         }
         let Some(rest) = format.get(i..).filter(|r| !r.is_empty()) else {
             out.extend_from_slice(b"%!(NOVERB)");
@@ -4069,6 +4551,12 @@ fn printf_bytes(format: &str, args: &[Value]) -> Vec<u8> {
             continue;
         };
         next_arg += 1;
+        let remaining = PRINTF_MAX_OUTPUT_BYTES.saturating_sub(out.len());
+        if f.width.unwrap_or(0).max(f.prec.unwrap_or(0)) > remaining {
+            return Err(format!(
+                "printf: output exceeds {PRINTF_MAX_OUTPUT_BYTES} bytes"
+            ));
+        }
         match fmt_value(verb, arg, &f) {
             Some(text) => {
                 if let (Some(raw), 's' | 'v', None, None) =
@@ -4083,6 +4571,11 @@ fn printf_bytes(format: &str, args: &[Value]) -> Vec<u8> {
                 format!("%!{verb}({}={})", go_type_name(arg), arg.render(false)).as_bytes(),
             ),
         }
+        if out.len() > PRINTF_MAX_OUTPUT_BYTES {
+            return Err(format!(
+                "printf: output exceeds {PRINTF_MAX_OUTPUT_BYTES} bytes"
+            ));
+        }
     }
     if next_arg < args.len() {
         let extra: Vec<String> = args[next_arg..]
@@ -4091,7 +4584,7 @@ fn printf_bytes(format: &str, args: &[Value]) -> Vec<u8> {
             .collect();
         out.extend_from_slice(format!("%!(EXTRA {})", extra.join(", ")).as_bytes());
     }
-    out
+    Ok(out)
 }
 
 fn value_to_json(value: &Value) -> serde_json::Value {
@@ -4138,7 +4631,7 @@ fn value_to_json(value: &Value) -> serde_json::Value {
                 .map(|a| value_to_json(&Value::Alert(a.clone())))
                 .collect(),
         ),
-        Value::List(v) => serde_json::Value::Array(v.iter().map(value_to_json).collect()),
+        Value::List(v) => serde_json::Value::Array(v.as_slice().iter().map(value_to_json).collect()),
         Value::Map(v) => serde_json::Value::Object(
             v.iter().map(|(k, i)| (k.clone(), value_to_json(i))).collect(),
         ),
@@ -6154,6 +6647,99 @@ mod tests {
             .execute_text_string("{{ with .CommonLabels }}{{ . }}{{ end }}", &data)
             .unwrap()
             .is_empty());
+    }
+
+
+    #[test]
+    fn printf_widths_precisions_and_output_are_bounded() {
+        let template = Template::new("test").unwrap();
+        let data = test_data(&template);
+        let run = |src: &str| template.execute_text_string(src, &data);
+        assert_eq!(
+            run(r#"{{ printf "%9999999999s|" "x" }}"#).unwrap(),
+            "%!(NOVERB)%!(EXTRA string=x)"
+        );
+        assert_eq!(
+            run(r#"{{ printf "ab%.9999999999dcd" 1 }}"#).unwrap(),
+            "ab%!(NOVERB)%!(EXTRA int=1)"
+        );
+        assert_eq!(run(r#"{{ printf "%5s|%-5s|%05d|%.3d" "x" "y" 42 7 }}"#).unwrap(), "    x|y    |00042|007");
+        assert!(run(r#"{{ printf "%5000000s" "x" }}"#).is_err());
+        assert!(run(r#"{{ printf "%.5000000f" 1.5 }}"#).is_err());
+        let many = "%1000000s".repeat(5);
+        let err = run(&format!(r#"{{{{ printf "{many}" "a" "b" "c" "d" "e" }}}}"#)).unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        assert_eq!(run(r#"{{ len (printf "%1000000s" "x") }}"#).unwrap(), "1000000");
+    }
+
+    #[test]
+    fn printf_without_a_format_is_an_error_not_a_panic() {
+        let template = Template::new("test").unwrap();
+        let data = test_data(&template);
+        let err = template.execute_text_string("{{ printf }}", &data).unwrap_err();
+        assert!(err.to_string().contains("wrong number of args for printf"), "{err}");
+        let err = template.execute_text_string("{{ printf 5 }}", &data).unwrap_err();
+        assert!(err.to_string().contains("expected string"), "{err}");
+    }
+
+    #[test]
+    fn lists_can_be_sliced_and_appended_with_go_capacity() {
+        let template = Template::new("test").unwrap();
+        let data = test_data(&template);
+        let run = |src: &str| template.execute_text_string(src, &data).unwrap();
+        assert_eq!(run("{{ slice (list 1 2) 1 }}"), "[2]");
+        assert_eq!(run("{{ index (slice (list 1 2 3) 1 3) 1 }}"), "3");
+        assert_eq!(run("{{ len (slice (append (list 1 2) 3) 0 2) }}"), "2");
+        assert_eq!(run("{{ len (slice (append (list 1 2) 3) 0 4) }}"), "4");
+        assert_eq!(run("{{ len (slice (list 1 2 3) 0 2 3) }}"), "2");
+        assert!(template.execute_text_string("{{ slice (list 1 2) 3 }}", &data).is_err());
+        assert!(template.execute_text_string("{{ slice (list 1 2) 0 1 5 }}", &data).is_err());
+    }
+
+    #[test]
+    fn html_interpolation_is_escaped_for_its_context() {
+        let template = Template::new("test").unwrap();
+        let data = test_data(&template);
+        let html = |src: &str| template.execute_html_string(src, &data);
+        assert_eq!(
+            html(r#"<a href="{{ "javascript:alert(1)" }}">x</a>"#).unwrap(),
+            r##"<a href="#ZgotmplZ">x</a>"##
+        );
+        assert_eq!(
+            html(r#"<a href="{{ "https://x/a b?q=1&r=2" }}">x</a>"#).unwrap(),
+            r#"<a href="https://x/a%20b?q=1&amp;r=2">x</a>"#
+        );
+        assert_eq!(
+            html(r#"<a href="/p?next={{ "a b&c" }}">x</a>"#).unwrap(),
+            r#"<a href="/p?next=a%20b%26c">x</a>"#
+        );
+        assert_eq!(
+            html(r#"<a href={{ "mailto:a@b" }} class={{ "x y" }}>x</a>"#).unwrap(),
+            "<a href=mailto:a@b class=x&#32;y>x</a>"
+        );
+        assert_eq!(
+            html(r#"<p title="{{ "\"q\" 'a'" }}">{{ "<b>+" }}</p>"#).unwrap(),
+            r#"<p title="&#34;q&#34; &#39;a&#39;">&lt;b&gt;&#43;</p>"#
+        );
+        assert_eq!(
+            html(r#"<a href="{{ template "u" . }}">x</a>{{ define "u" }}{{ "javascript:x" }}{{ end }}"#)
+                .unwrap(),
+            r##"<a href="#ZgotmplZ">x</a>"##
+        );
+        for unsupported in [
+            r#"<script>var x = {{ "1" }};</script>"#,
+            r#"<style>p { color: {{ "red" }} }</style>"#,
+            r#"<div onclick="{{ "x" }}">"#,
+            r#"<div style="{{ "x" }}">"#,
+            r#"<{{ "div" }}>"#,
+            r#"<div {{ "x" }}>"#,
+        ] {
+            assert!(html(unsupported).is_err(), "{unsupported}");
+        }
+        assert_eq!(
+            html(r#"<p>a < b</p><script>x</script>{{ "<i>" }}"#).unwrap(),
+            "<p>a < b</p><script>x</script>&lt;i&gt;"
+        );
     }
 
     #[test]
