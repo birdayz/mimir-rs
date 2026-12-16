@@ -235,26 +235,39 @@ impl SeriesHashCache {
     /// Drops every hash of a block that is no longer served, returning its share of each
     /// generation's budget instead of leaving it to age out through the generation rotation.
     /// Queries still holding the block's handle read what they have and stop inserting.
+    ///
+    /// Callers must evict after the block's last reader drained: a query that is still pinned
+    /// could otherwise create a fresh entry for the evicted block and leave it charged.
     pub fn evict_block(&self, user_id: &str, block_id: &str) {
-        let key = BlockCacheKey {
-            user_id: user_id.to_string(),
-            block_id: block_id.to_string(),
-        };
+        self.evict_matching(|key| key.user_id == user_id && key.block_id == block_id);
+    }
+
+    /// `evict_block` for every block of one tenant, including blocks no longer in any block set.
+    pub fn evict_tenant(&self, user_id: &str) {
+        self.evict_matching(|key| key.user_id == user_id);
+    }
+
+    fn evict_matching(&self, matches: impl Fn(&BlockCacheKey) -> bool) {
         let generations = self.generations.read().clone();
         for generation in generations.iter() {
-            let Some(block) = generation.blocks.write().remove(&key) else {
-                continue;
+            let removed: Vec<Arc<BlockCacheGeneration>> = {
+                let mut blocks = generation.blocks.write();
+                let keys: Vec<BlockCacheKey> =
+                    blocks.keys().filter(|key| matches(key)).cloned().collect();
+                keys.iter().filter_map(|key| blocks.remove(key)).collect()
             };
-            block.freeze();
-            let entries = block.frozen.get().map_or(0, |map| map.len() as u64);
-            let mut length = generation.length.load(Ordering::Acquire);
-            while let Err(actual) = generation.length.compare_exchange_weak(
-                length,
-                length.saturating_sub(entries),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                length = actual;
+            for block in removed {
+                block.freeze();
+                let entries = block.frozen.get().map_or(0, |map| map.len() as u64);
+                let mut length = generation.length.load(Ordering::Acquire);
+                while let Err(actual) = generation.length.compare_exchange_weak(
+                    length,
+                    length.saturating_sub(entries),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    length = actual;
+                }
             }
         }
     }

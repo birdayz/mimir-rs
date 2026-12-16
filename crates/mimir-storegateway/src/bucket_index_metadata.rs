@@ -17,6 +17,20 @@ pub const CORRUPTED_BUCKET_INDEX: &str = "corrupted-bucket-index";
 pub const LOADED: &str = "loaded";
 pub const NO_BUCKET_INDEX: &str = "no-bucket-index";
 
+/// Go `ResetTx`: a fetch fills this scratch vector and `publish_synced` swaps it in at the end,
+/// so a scrape never observes zeros or partial counts mid-sync.
+fn new_staged_synced() -> GaugeVec {
+    let staged = crate::must(
+        GaugeVec::new(
+            prometheus::Opts::new("blocks_meta_synced", "staged"),
+            &["state"],
+        ),
+        "staged synced gauge vec",
+    );
+    init_synced_states(&staged);
+    staged
+}
+
 /// Go `block.NewFetcherMetrics(reg, {{corruptedBucketIndex}, {noBucketIndex}, {minTimeExcludedMeta}})`:
 /// every state is exported with 0 even when no block is in it.
 fn init_synced_states(synced: &GaugeVec) {
@@ -206,6 +220,21 @@ impl BucketIndexBlockMetadataFetcherMetrics {
         self.sync_failures.get()
     }
 
+    /// Go `Submit`: publishes every staged state, so states the sync did not touch drop to 0.
+    fn publish_synced(&self, staged: &GaugeVec) {
+        use prometheus::core::Collector;
+        for family in staged.collect() {
+            for metric in family.get_metric() {
+                let Some(label) = metric.get_label().first() else {
+                    continue;
+                };
+                self.synced
+                    .with_label_values(&[label.get_value()])
+                    .set(metric.get_gauge().get_value());
+            }
+        }
+    }
+
     pub fn synced_value(&self, state: &str) -> f64 {
         self.synced.with_label_values(&[state]).get()
     }
@@ -229,37 +258,32 @@ impl BucketIndexBlockMetadataFetcher {
     pub async fn fetch(&self) -> Result<(HashMap<Ulid, BlockMeta>, Vec<BlockMeta>), String> {
         let start = std::time::Instant::now();
         self.metrics.syncs.inc();
-        self.metrics.synced.reset();
-        init_synced_states(&self.metrics.synced);
+        let staged = new_staged_synced();
         let mut metas = HashMap::new();
         let mut partials = Vec::new();
         let idx = match self.loader.fetch_index().await {
             Ok(idx) => idx,
             Err(BucketIndexError::IndexNotFound) => {
-                self.metrics
-                    .synced
-                    .with_label_values(&[NO_BUCKET_INDEX])
-                    .set(1.0);
+                staged.with_label_values(&[NO_BUCKET_INDEX]).set(1.0);
+                self.metrics.publish_synced(&staged);
                 self.metrics
                     .sync_duration
                     .observe(start.elapsed().as_secs_f64());
                 return Ok((metas, partials));
             }
             Err(BucketIndexError::IndexCorrupted(_)) => {
-                self.metrics
-                    .synced
-                    .with_label_values(&[CORRUPTED_BUCKET_INDEX])
-                    .set(1.0);
+                staged.with_label_values(&[CORRUPTED_BUCKET_INDEX]).set(1.0);
+                self.metrics.publish_synced(&staged);
                 self.metrics
                     .sync_duration
                     .observe(start.elapsed().as_secs_f64());
                 return Ok((metas, partials));
             }
             Err(err) => {
-                self.metrics
-                    .synced
+                staged
                     .with_label_values(&[mimir_storage::tsdb_blocks::block::fetcher::FAILED_META])
                     .set(1.0);
+                self.metrics.publish_synced(&staged);
                 self.metrics.sync_failures.inc();
                 self.metrics
                     .sync_duration
@@ -299,15 +323,21 @@ impl BucketIndexBlockMetadataFetcher {
             metas.insert(block.id, block.thanos_meta());
         }
         for filter in &self.filters {
-            filter
-                .filter_with_bucket_index(&mut metas, &idx, &self.metrics.synced)
+            if let Err(err) = filter
+                .filter_with_bucket_index(&mut metas, &idx, &staged)
                 .await
-                .map_err(|e| e.to_string())?;
+            {
+                self.metrics.sync_failures.inc();
+                self.metrics
+                    .sync_duration
+                    .observe(start.elapsed().as_secs_f64());
+                return Err(err.to_string());
+            }
         }
-        self.metrics
-            .synced
+        staged
             .with_label_values(&[LOADED])
             .set(metas.len() as f64);
+        self.metrics.publish_synced(&staged);
         deletion_marks.retain(|id, _| metas.contains_key(id));
         let _ = (&self.user_id, partials.drain(..), deletion_marks);
         self.metrics
@@ -381,5 +411,120 @@ mod perf_w3_synced_states_tests {
             let expected = if state == "no-bucket-index" { 1.0 } else { 0.0 };
             assert_eq!(expected, value, "{state}");
         }
+    }
+
+    struct ProbeFilter {
+        metrics: Arc<BucketIndexBlockMetadataFetcherMetrics>,
+        seen_loaded: parking_lot::Mutex<Vec<f64>>,
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl MetadataFilter for ProbeFilter {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        async fn filter(
+            &self,
+            _metas: &mut HashMap<Ulid, BlockMeta>,
+            synced: &GaugeVec,
+        ) -> Result<(), mimir_storage::tsdb_blocks::block::fetcher::MetaFetcherError> {
+            self.seen_loaded.lock().push(self.metrics.synced_value(LOADED));
+            synced.with_label_values(&["duplicate"]).set(7.0);
+            if self.fail {
+                return Err(mimir_storage::tsdb_blocks::block::fetcher::MetaFetcherError::MetaCorrupted);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn synced_keeps_the_previous_snapshot_during_a_sync_and_after_a_filter_error() {
+        let registry = Registry::new();
+        let metrics = Arc::new(BucketIndexBlockMetadataFetcherMetrics::new(Some(&registry)));
+        let bucket = mimir_storage::BucketClient::new_in_memory("test");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let index = Index {
+            version: 1,
+            blocks: vec![
+                Block {
+                    id: Ulid::new(),
+                    min_time: 0,
+                    max_time: 10,
+                    ..Default::default()
+                },
+                Block {
+                    id: Ulid::new(),
+                    min_time: 10,
+                    max_time: 20,
+                    ..Default::default()
+                },
+                Block {
+                    id: Ulid::new(),
+                    min_time: 20,
+                    max_time: 30,
+                    ..Default::default()
+                },
+            ]
+            .into(),
+            updated_at: 1,
+            ..Default::default()
+        };
+        runtime
+            .block_on(mimir_storage::tsdb_blocks::bucketindex::write_index(
+                &bucket, "tenant", &index,
+            ))
+            .unwrap();
+        let loader = Arc::new(BucketIndexLoader::new("tenant", bucket));
+
+        let first = BucketIndexBlockMetadataFetcher::new(
+            "tenant",
+            Arc::clone(&loader),
+            Arc::clone(&metrics),
+            Vec::new(),
+        );
+        assert_eq!(3, runtime.block_on(first.fetch()).unwrap().0.len());
+        assert_eq!(3.0, metrics.synced_value(LOADED));
+
+        let probe = Arc::new(ProbeFilter {
+            metrics: Arc::clone(&metrics),
+            seen_loaded: parking_lot::Mutex::new(Vec::new()),
+            fail: false,
+        });
+        let second = BucketIndexBlockMetadataFetcher::new(
+            "tenant",
+            Arc::clone(&loader),
+            Arc::clone(&metrics),
+            vec![probe.clone()],
+        );
+        runtime.block_on(second.fetch()).unwrap();
+        assert_eq!(vec![3.0], *probe.seen_loaded.lock(), "mid-sync scrape saw a reset gauge");
+        assert_eq!(7.0, metrics.synced_value("duplicate"));
+
+        let failing = Arc::new(ProbeFilter {
+            metrics: Arc::clone(&metrics),
+            seen_loaded: parking_lot::Mutex::new(Vec::new()),
+            fail: true,
+        });
+        let third = BucketIndexBlockMetadataFetcher::new(
+            "tenant",
+            loader,
+            Arc::clone(&metrics),
+            vec![failing],
+        );
+        let failures_before = metrics.sync_failures();
+        assert!(runtime.block_on(third.fetch()).is_err());
+        assert_eq!(failures_before + 1, metrics.sync_failures());
+        let after = exported_states(&registry);
+        assert_eq!(
+            after.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            GO_STATES
+        );
+        assert_eq!(3.0, metrics.synced_value(LOADED));
+        assert_eq!(7.0, metrics.synced_value("duplicate"));
     }
 }

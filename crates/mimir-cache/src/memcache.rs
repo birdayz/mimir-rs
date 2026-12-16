@@ -2689,3 +2689,68 @@ mod perf_w2_memcache_tests {
     }
 }
 
+
+#[cfg(test)]
+mod group_keys_by_server_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct NamedAddr(String);
+
+    impl NetAddr for NamedAddr {
+        fn network(&self) -> &str {
+            "tcp"
+        }
+
+        fn as_string(&self) -> String {
+            self.0.clone()
+        }
+    }
+
+    /// Hands out a fresh `Arc` on every pick, so grouping cannot rely on pointer identity.
+    struct FreshArcSelector;
+
+    impl ServerSelector for FreshArcSelector {
+        fn pick_server(&self, key: &str) -> Result<Arc<dyn NetAddr>, MemcacheError> {
+            let owner = key.trim_start_matches('k').parse::<usize>().unwrap() % 3;
+            Ok(Arc::new(NamedAddr(format!("server-{owner}"))))
+        }
+
+        fn each(
+            &self,
+            _f: &mut dyn FnMut(Arc<dyn NetAddr>) -> Result<(), MemcacheError>,
+        ) -> Result<(), MemcacheError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn distinct_arcs_naming_one_server_share_a_group() {
+        let client = Client::unstarted(Arc::new(FreshArcSelector), 1);
+        let keys: Vec<String> = (0..12).map(|i| format!("k{i}")).collect();
+        let groups = client.group_keys_by_server(&keys).unwrap();
+
+        let got: Vec<(String, Vec<&str>)> = groups
+            .iter()
+            .map(|(addr, keys)| (addr.as_string(), keys.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("server-0".to_string(), vec!["k0", "k3", "k6", "k9"]),
+                ("server-1".to_string(), vec!["k1", "k4", "k7", "k10"]),
+                ("server-2".to_string(), vec!["k2", "k5", "k8", "k11"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn illegal_keys_are_rejected_before_any_grouping() {
+        let client = Client::unstarted(Arc::new(FreshArcSelector), 1);
+        let keys = vec!["k0".to_string(), "bad key".to_string()];
+        assert!(matches!(
+            client.group_keys_by_server(&keys),
+            Err(MemcacheError::MalformedKey)
+        ));
+    }
+}

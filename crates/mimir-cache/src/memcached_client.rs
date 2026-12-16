@@ -67,6 +67,48 @@ impl UpdatableServerSelector for MemcachedJumpHashSelector {
     }
 }
 
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl std::hash::Hasher for IdentityHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 << 8) | u64::from(byte);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
+
+/// Bytes of the values a batch retains: one value per distinct key, the last record winning,
+/// as in the map Go dskit returns. Duplicate records for a key are rare, so a pass over cheap
+/// key hashes decides whether the exact accounting is needed at all.
+fn distinct_value_bytes(items: &[(String, Vec<u8>)]) -> usize {
+    let raw: usize = items.iter().map(|(_, value)| value.len()).sum();
+    if items.len() < 2 {
+        return raw;
+    }
+    let mut seen: std::collections::HashSet<u64, std::hash::BuildHasherDefault<IdentityHasher>> =
+        std::collections::HashSet::with_capacity_and_hasher(items.len(), Default::default());
+    let may_repeat = items
+        .iter()
+        .any(|(key, _)| !seen.insert(xxhash_rust::xxh64::xxh64(key.as_bytes(), 0)));
+    if !may_repeat {
+        return raw;
+    }
+    let mut last: HashMap<&str, usize> = HashMap::with_capacity(items.len());
+    for (key, value) in items {
+        last.insert(key.as_str(), value.len());
+    }
+    last.values().sum()
+}
+
 /// Go `memcachedClientBackend`.
 #[async_trait]
 pub trait MemcachedClientBackend: Send + Sync {
@@ -1065,7 +1107,7 @@ impl MemcachedClient {
                 &["msg", "failed to get multiple items from memcached"],
             ),
             Ok(items) => {
-                let total: usize = items.iter().map(|(_, value)| value.len()).sum();
+                let total = distinct_value_bytes(items);
                 self.metrics.observe_data_size(OP_GET_MULTI, total as f64);
                 self.metrics
                     .observe_duration(OP_GET_MULTI, start.elapsed().as_secs_f64());
@@ -1933,5 +1975,25 @@ mod tests {
         let empty = client.get_multi_single(&ctx, &[], &[]).await.unwrap();
         assert!(empty.is_empty());
         client.stop_client();
+    }
+}
+
+#[cfg(test)]
+mod distinct_value_bytes_tests {
+    use super::distinct_value_bytes;
+
+    #[test]
+    fn counts_each_key_once_with_the_last_value() {
+        let items = vec![
+            ("a".to_string(), vec![0u8; 3]),
+            ("b".to_string(), vec![0u8; 5]),
+            ("a".to_string(), vec![0u8; 3]),
+        ];
+        assert_eq!(8, distinct_value_bytes(&items));
+        let items = vec![("a".to_string(), vec![0u8; 3]), ("a".to_string(), vec![0u8; 4])];
+        assert_eq!(4, distinct_value_bytes(&items));
+        let distinct = vec![("a".to_string(), vec![0u8; 3]), ("b".to_string(), vec![0u8; 5])];
+        assert_eq!(8, distinct_value_bytes(&distinct));
+        assert_eq!(0, distinct_value_bytes(&[]));
     }
 }

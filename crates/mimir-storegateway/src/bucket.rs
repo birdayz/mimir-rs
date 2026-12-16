@@ -1481,9 +1481,10 @@ impl BucketStore {
     /// Go removeBlock: drops the block from the set and closes its index-header reader.
     pub fn remove_block(&self, id: Ulid) -> Result<(), String> {
         if let Some(block) = self.block_set.remove(id) {
+            let close_result = block.close_and_wait();
             self.series_hash_cache
                 .evict_block(&block.user_id, &block.meta.ulid.to_string());
-            block.close_and_wait()?;
+            close_result?;
         }
         Ok(())
     }
@@ -1501,7 +1502,10 @@ impl BucketStore {
             if let Err(err) = block.close_and_wait() {
                 first_err.get_or_insert(err);
             }
+            self.series_hash_cache
+                .evict_block(&block.user_id, &block.meta.ulid.to_string());
         }
+        self.series_hash_cache.evict_tenant(&self.user_id);
         first_err.map_or(Ok(()), Err)
     }
 

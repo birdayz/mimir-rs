@@ -132,9 +132,10 @@ impl BucketStore {
             return Ok(());
         };
         self.metrics.block_drops.inc();
+        let close_result = block.close_and_wait();
         self.series_hash_cache
             .evict_block(&block.user_id, &block.meta.ulid.to_string());
-        if let Err(err) = block.close_and_wait() {
+        if let Err(err) = close_result {
             tracing::warn!(block = %id, %err, "closing the index-header reader failed");
         }
         if let Some(pool) = &self.index_reader_pool {
