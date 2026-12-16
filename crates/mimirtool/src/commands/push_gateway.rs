@@ -201,7 +201,7 @@ const PROCESS_METRICS: &[(&str, &str, prometheus::proto::MetricType)] = &[
     ),
 ];
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 const MAX_PROC_NETSTAT_BYTES: u64 = 1024 * 1024;
 
 #[cfg(any(target_os = "linux", test))]
@@ -242,7 +242,7 @@ fn parse_proc_netstat_ipext_octets(content: &str) -> Option<(f64, f64)> {
     Some((in_octets, out_octets))
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn read_bounded_proc_netstat(path: &std::path::Path) -> std::io::Result<String> {
     use std::io::Read;
     let file = std::fs::File::open(path)?;

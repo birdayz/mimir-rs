@@ -94,6 +94,9 @@ just qa                                            # Go oracle, check, clippy, t
 just conformance                                   # Go-vs-Rust differential suites
 ```
 
+All crates inherit the lint settings in [`Cargo.toml`](Cargo.toml). New crates
+should opt in with `[lints]` and `workspace = true` in their manifest.
+
 ## Why it uses less CPU and memory
 
 Go Mimir pays for a garbage collector and for per-series object graphs. With `GOGC=100`, `RssAnon`

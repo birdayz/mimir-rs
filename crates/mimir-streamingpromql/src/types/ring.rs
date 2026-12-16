@@ -877,9 +877,8 @@ impl HPointRingBuffer {
                 .into());
             }
             new_slice.resize(new_slice.capacity(), HPoint::default());
-            for i in 0..self.size {
-                new_slice[i] =
-                    self.backing[(self.first_index + i) & (self.backing.len() - 1)].clone();
+            for (i, point) in new_slice[..self.size].iter_mut().enumerate() {
+                *point = self.backing[(self.first_index + i) & (self.backing.len() - 1)].clone();
             }
             for point in self.backing.iter_mut() {
                 *point = HPoint::default();

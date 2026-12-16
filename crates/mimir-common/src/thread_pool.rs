@@ -356,8 +356,8 @@ mod tests {
             let ptr = SyncMutPtr(results.as_mut_ptr());
             let num_jobs = (round % 17) + 1;
             pool.scoped_execute(num_jobs, |idx| {
-                // SAFETY: each `idx` is disjoint and `< num_jobs <= 64`.
                 let base = ptr;
+                // SAFETY: each `idx` is disjoint and `< num_jobs <= 64`.
                 unsafe {
                     *base.0.add(idx) = idx + round;
                 }

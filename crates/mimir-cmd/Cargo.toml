@@ -8,6 +8,9 @@ license.workspace = true
 name = "mimir"
 path = "src/main.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
 mimir-common = { path = "../mimir-common" }
 mimir-config = { path = "../mimir-config" }

@@ -3311,8 +3311,7 @@ impl Distributor {
             .labels_histogram
             .as_ref()
             .map(|h| h.with_label_values(&[]));
-        for idx in 0..req.timeseries.len() {
-            let ts = &mut req.timeseries[idx];
+        for (idx, ts) in req.timeseries.iter_mut().enumerate() {
             if let Some(histogram) = &labels_histogram {
                 histogram.observe(ts.labels.len() as f64);
             }

@@ -3193,8 +3193,8 @@ fn func_histogram_quantiles(
     };
     let mut annos = Annotations::new();
     let mut qs = Vec::new();
-    for i in 2..v.len() {
-        let q = v[i][0].f;
+    for (i, quantile) in v.iter().enumerate().skip(2) {
+        let q = quantile[0].f;
         if let Some(a) = validate_quantile(q, &args.0[i]) {
             annos.add(a);
         }
