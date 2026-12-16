@@ -341,7 +341,9 @@ async fn config_api_unknown_fields_and_go_compatible_pagination_tokens() {
         rule_path: dir.path().join("mapped").to_string_lossy().into_owned(),
         ..Default::default()
     };
-    let limits = Arc::new(TestLimits::default());
+    let mut test_limits = TestLimits::default();
+    test_limits.defaults.name_validation_scheme = mimir_tsdb::labels::ValidationScheme::Utf8;
+    let limits = Arc::new(test_limits);
     let manager = Arc::new(DefaultMultiTenantManager::new(
         cfg.clone(),
         limits.clone(),

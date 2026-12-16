@@ -115,7 +115,7 @@ fn query_scheduler_uses_ring(cfg: &MimirConfig) -> bool {
 pub(crate) fn needs_memberlist(cfg: &MimirConfig) -> bool {
     if (cfg.is_distributor_enabled()
         || cfg.is_querier_enabled()
-        || cfg.is_ruler_enabled()
+        || targets_ruler::ruler_needs_distributor_service(cfg)
         || cfg.is_query_frontend_enabled())
         && (kv_uses_memberlist(&cfg.ingester.ring.kvstore)
             || (cfg.ingest_storage.enabled
@@ -189,7 +189,7 @@ pub(crate) fn needs_memberlist(cfg: &MimirConfig) -> bool {
         return true;
     }
 
-    if (cfg.is_querier_enabled() || cfg.is_ruler_enabled())
+    if (cfg.is_querier_enabled() || targets_ruler::ruler_needs_store_queryable(cfg))
         && kv_section_uses_memberlist(cfg, "store_gateway", &["sharding_ring"])
     {
         return true;
@@ -275,7 +275,7 @@ fn usage_tracker_wiring(cfg: &MimirConfig) -> (bool, bool) {
     let rings = targeted
         || cfg.is_distributor_enabled()
         || cfg.is_querier_enabled()
-        || cfg.is_ruler_enabled();
+        || targets_ruler::ruler_needs_distributor_service(cfg);
     (rings, targeted)
 }
 
@@ -321,7 +321,7 @@ pub(crate) async fn build(wc: WaveConfig<'_>) -> Result<WaveTargets> {
 
     let distributor = if cfg.is_distributor_enabled()
         || cfg.is_querier_enabled()
-        || cfg.is_ruler_enabled()
+        || targets_ruler::ruler_needs_distributor_service(cfg)
     {
         let access = IngesterRingAccess {
             ring: wc
@@ -451,7 +451,7 @@ pub(crate) async fn build(wc: WaveConfig<'_>) -> Result<WaveTargets> {
     };
 
     let mut internal_ruler_querier = None;
-    if cfg.is_ruler_enabled() && !cfg.is_querier_enabled() {
+    if targets_ruler::ruler_needs_store_queryable(cfg) && !cfg.is_querier_enabled() {
         internal_ruler_querier = Some(targets_querier::init(
             cfg,
             wc.overrides.clone(),

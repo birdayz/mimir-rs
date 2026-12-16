@@ -327,7 +327,7 @@ impl mimir_proto::blockbuilderschedulerpb::block_builder_scheduler_server::Block
             Err(JobError::Message(msg)) if msg == "observation period not complete" => {
                 Err(tonic::Status::failed_precondition(msg))
             }
-            Err(JobError::NoJobAvailable) => Err(tonic::Status::not_found("no job available")),
+            Err(JobError::NoJobAvailable) => Err(tonic::Status::unknown("no job available")),
             Err(err) => Err(tonic::Status::internal(err.to_string())),
         }
     }

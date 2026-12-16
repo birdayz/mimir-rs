@@ -36,6 +36,98 @@ fn test_bucket_list_rules() {
     assert_eq!(listed[0].name, "group");
 }
 
+// Go `ListAllUsers` iterates the rules prefix non-recursively: the tenant listing is one
+// delimiter-based request, not a listing of every rule group of every tenant.
+#[test]
+fn test_bucket_list_all_users_is_non_recursive() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct CountingStore {
+        inner: InMemory,
+        recursive_lists: AtomicUsize,
+        delimited_lists: AtomicUsize,
+    }
+
+    impl std::fmt::Display for CountingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CountingStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for CountingStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOpts,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+        async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
+            self.inner.delete(location).await
+        }
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'_, object_store::Result<object_store::ObjectMeta>> {
+            self.recursive_lists.fetch_add(1, Ordering::SeqCst);
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.delimited_lists.fetch_add(1, Ordering::SeqCst);
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+        ) -> object_store::Result<()> {
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+        ) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
+    let bucket = Arc::new(CountingStore {
+        inner: InMemory::new(),
+        recursive_lists: AtomicUsize::new(0),
+        delimited_lists: AtomicUsize::new(0),
+    });
+    let store = BucketRuleStore::new(LocalBucket::new(bucket.clone()));
+    for (user, group) in [("user-b", "g1"), ("user-a", "g1"), ("user-a", "g2")] {
+        futures::executor::block_on(store.set_rule_group(user, "namespace", &desc(user, "namespace", group)))
+            .unwrap();
+    }
+    let users = futures::executor::block_on(store.list_all_users(Options::default())).unwrap();
+    assert_eq!(users, vec!["user-a".to_string(), "user-b".to_string()]);
+    assert_eq!(bucket.recursive_lists.load(Ordering::SeqCst), 0);
+    assert_eq!(bucket.delimited_lists.load(Ordering::SeqCst), 1);
+}
+
 // Upstream: pkg/ruler/rulestore/bucketclient/bucket_client_test.go::TestLoadRules
 #[test]
 fn test_bucket_load_rules() {

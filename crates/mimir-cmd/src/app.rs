@@ -199,7 +199,7 @@ pub async fn run_mimir(outcome: CliOutcome) -> Result<()> {
         || cfg.is_distributor_enabled()
         || cfg.is_query_frontend_enabled()
         || cfg.is_querier_enabled()
-        || cfg.is_ruler_enabled();
+        || crate::targets_ruler::ruler_needs_distributor_service(&cfg);
     let service_ctx = ServiceContext::background();
     let modules = ModuleStates::new();
     let server_state = StateCell::new(State::New);

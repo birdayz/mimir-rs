@@ -280,6 +280,54 @@ fn default_post_rules(payload: &str) -> (StatusCode, String) {
     )
 }
 
+// Mimir's default `-validation.name-validation-scheme` is legacy: names that are only valid
+// UTF-8 must be rejected, otherwise a mixed Go + Rust ruler ring loads groups Go cannot evaluate.
+#[test]
+fn api_rejects_non_legacy_recording_rule_and_label_names_by_default() {
+    let (status, body) = default_post_rules(
+        "name: g
+rules:
+- record: 1bad name
+  expr: vector(1)
+",
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("invalid recording rule name: 1bad name"), "{body}");
+
+    let (status, body) = default_post_rules(
+        "name: g
+rules:
+- record: a
+  expr: vector(1)
+  labels:
+    bad label: x
+",
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("invalid label name: bad label"), "{body}");
+}
+
+// dskit middleware.AuthenticateUser answers a missing org id with `401 no org id` before any
+// ruler handler runs.
+#[test]
+fn missing_org_id_is_rejected_with_401_text() {
+    use crate::api::missing_org_id_response;
+    let response = missing_org_id_response(&HeaderMap::new()).expect("missing header is rejected");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response.headers().get("Content-Type").unwrap(),
+        "text/plain; charset=utf-8"
+    );
+    let body = futures::executor::block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+        .unwrap();
+    assert_eq!(&body[..], b"no org id\n");
+
+    let mut empty = HeaderMap::new();
+    empty.insert("X-Scope-OrgID", HeaderValue::from_static(""));
+    assert!(missing_org_id_response(&empty).is_some());
+    assert!(missing_org_id_response(&headers("tenant")).is_none());
+}
+
 #[test]
 fn api_create_rule_group_rejects_invalid_annotation_template() {
     let (status, body) = default_post_rules(

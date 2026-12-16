@@ -22,6 +22,7 @@ use crate::rulestore::{Options, RuleStoreError};
 
 pub const STATUS_CLIENT_CLOSED_REQUEST: u16 = 499;
 pub const ERR_NO_VALID_ORG_ID: &str = "no valid org id found";
+pub const ERR_NO_ORG_ID: &str = "no org id";
 pub const ERR_TENANT_RULE_EVALUATION_DISABLED: &str = "all rule evaluation is disabled for user";
 pub const ERR_RULES_EVALUATION_DISABLED: &str = "rules evaluation is disabled for user";
 pub const ERR_ALERTING_RULES_EVALUATION_DISABLED: &str =
@@ -964,6 +965,15 @@ pub fn validate_tenant_id(id: &str) -> Result<(), String> {
 
 /// tenant.TenantID on the X-Scope-OrgID header: a single, valid tenant
 /// (metadata after ':' trimmed). None when the header is absent or invalid.
+/// dskit middleware.AuthenticateUser: a missing or empty `X-Scope-OrgID` is rejected with
+/// `401 no org id` before any route handler runs.
+pub fn missing_org_id_response(headers: &HeaderMap) -> Option<Response<Body>> {
+    match headers.get("X-Scope-OrgID") {
+        Some(v) if !v.as_bytes().is_empty() => None,
+        _ => Some(http_error(StatusCode::UNAUTHORIZED, ERR_NO_ORG_ID)),
+    }
+}
+
 pub fn request_user(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get("X-Scope-OrgID").and_then(|v| v.to_str().ok())?;
     if raw.is_empty() || raw.contains('|') {

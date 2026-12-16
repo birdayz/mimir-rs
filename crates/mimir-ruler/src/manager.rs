@@ -69,7 +69,7 @@ pub trait RulesLimits: Send + Sync {
         0
     }
     fn name_validation_scheme(&self, _user: &str) -> ValidationScheme {
-        ValidationScheme::Utf8
+        ValidationScheme::Legacy
     }
 }
 
@@ -154,8 +154,8 @@ impl RulesLimits for ConfigLimits {
     }
     fn name_validation_scheme(&self, user: &str) -> ValidationScheme {
         match self.for_user(user).name_validation_scheme {
-            mimir_config::NameValidationScheme::Legacy => ValidationScheme::Legacy,
-            _ => ValidationScheme::Utf8,
+            mimir_config::NameValidationScheme::Utf8 => ValidationScheme::Utf8,
+            _ => ValidationScheme::Legacy,
         }
     }
 }

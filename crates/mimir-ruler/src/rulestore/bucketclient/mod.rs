@@ -40,6 +40,22 @@ impl LocalBucket {
         Ok(out)
     }
 
+    /// Non-recursive listing: immediate child "directories" of `prefix` (delimiter `/`),
+    /// without the trailing delimiter, relative to `prefix`.
+    pub async fn iter_dir(&self, prefix: &str) -> Result<Vec<String>, RuleStoreError> {
+        let path = ObjectPath::from(prefix.trim_end_matches('/'));
+        let listing = self
+            .store
+            .list_with_delimiter(Some(&path))
+            .await
+            .map_err(|e| RuleStoreError::Other(e.to_string()))?;
+        Ok(listing
+            .common_prefixes
+            .iter()
+            .filter_map(|p| p.parts().last().map(|part| part.as_ref().to_string()))
+            .collect())
+    }
+
     pub async fn get(&self, key: &str) -> Result<Vec<u8>, RuleStoreError> {
         let bytes = self
             .store
@@ -92,14 +108,7 @@ impl BucketRuleStore {
 #[async_trait]
 impl RuleStore for BucketRuleStore {
     async fn list_all_users(&self, _opts: Options) -> Result<Vec<String>, RuleStoreError> {
-        let prefix = format!("{RULES_PREFIX}/");
-        let keys = self.bucket.list(&prefix).await?;
-        let mut users: Vec<String> = keys
-            .iter()
-            .filter_map(|key| key.strip_prefix(&prefix))
-            .filter_map(|key| key.split('/').next())
-            .map(str::to_string)
-            .collect();
+        let mut users = self.bucket.iter_dir(&format!("{RULES_PREFIX}/")).await?;
         users.sort();
         users.dedup();
         Ok(users)

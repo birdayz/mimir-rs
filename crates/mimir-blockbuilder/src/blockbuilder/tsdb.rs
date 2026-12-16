@@ -1084,6 +1084,25 @@ pub fn block_meta_for_upload(
             mimir_storage::OUT_OF_ORDER_EXTERNAL_LABEL_VALUE.to_string(),
         );
     }
+    let mut parents: Vec<mimir_storage::BlockDesc> = meta
+        .compaction
+        .parents
+        .iter()
+        .map(|p| mimir_storage::BlockDesc {
+            ulid: p.ulid,
+            min_time: p.min_time,
+            max_time: p.max_time,
+        })
+        .collect();
+    if parents.is_empty() && meta.compaction.from_out_of_order() {
+        // Prometheus `CompactOOO` records the OOO compaction head, whose `Meta()` is the zero
+        // BlockMeta, as the single parent.
+        parents.push(mimir_storage::BlockDesc {
+            ulid: ulid::Ulid::nil(),
+            min_time: 0,
+            max_time: 0,
+        });
+    }
     ShipperBlockMeta {
         ulid: meta.ulid,
         min_time: meta.min_time,
@@ -1100,14 +1119,14 @@ pub fn block_meta_for_upload(
             level: meta.compaction.level,
             sources: meta.compaction.sources.clone(),
             deletable: meta.compaction.deletable,
-            parents: Vec::new(),
+            parents,
             failed: meta.compaction.failed,
             hints: meta.compaction.hints.clone(),
         },
         version: meta.version,
         out_of_order: meta.out_of_order,
         thanos: ShipperThanosMeta {
-            version: 1,
+            version: 0,
             labels,
             downsample: Default::default(),
             source: SourceType::BlockBuilder,

@@ -264,6 +264,58 @@ async fn removed_group_stale_markers_use_stop_time() {
     assert_eq!(sample.timestamp_ms, stopped_ms - 5_000);
 }
 
+// Go counts every PusherAppender.Commit, including the stale-marker cleanup of a removed group.
+#[tokio::test]
+async fn failed_stale_marker_push_is_counted_in_write_requests_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = prometheus::Registry::new();
+    let pusher = RecordingPusher::default();
+    let manager = manager_for(
+        config_for(dir.path()),
+        Some(&registry),
+        Some(Arc::new(pusher.clone()) as Arc<dyn RulePusher>),
+    );
+    let mut desc = group("g1", "u", vec![rule("r", "", "up")]);
+    desc.interval = GoDuration(10_000_000_000);
+    manager.sync_full_rule_groups(&single_user("u", vec![desc]));
+
+    let mut evaluated = manager.user_managers.read()["u"].groups[0].snapshot();
+    evaluated
+        .eval(
+            &FixedQueryable,
+            Some(&pusher),
+            100_000,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            "http://ruler.example",
+        )
+        .await;
+    manager.user_managers.write().get_mut("u").unwrap().groups[0] = evaluated;
+    manager.sync_full_rule_groups(&single_user(
+        "u",
+        vec![group("other", "u", vec![rule("o", "", "up")])],
+    ));
+    let pending = manager.user_managers.read()["u"].pending_stale.clone();
+    assert_eq!(pending.len(), 1);
+
+    *pusher.error.lock() = Some("push failed".to_string());
+    flush_due_stale_series(&manager, pending[0].due_ms).await;
+
+    let families = families(&registry);
+    let failed: f64 = families["cortex_ruler_write_requests_failed_total"]
+        .get_metric()
+        .iter()
+        .map(|m| m.get_counter().get_value())
+        .sum();
+    assert_eq!(failed, 1.0);
+    let total: f64 = families["cortex_ruler_write_requests_total"]
+        .get_metric()
+        .iter()
+        .map(|m| m.get_counter().get_value())
+        .sum();
+    assert!(total >= 1.0);
+}
+
 #[test]
 fn manager_metrics_export_all_aggregated_families_per_user() {
     let registry = prometheus::Registry::new();

@@ -440,6 +440,46 @@ pub(crate) fn has_explicit_ruler_storage(cfg: &MimirConfig) -> bool {
     ruler_storage_config(cfg).map_or(true, |c| !c.is_defaults())
 }
 
+/// Go `Config.rulerLocalWritesEnabled`.
+fn ruler_local_writes_enabled(cfg: &MimirConfig) -> bool {
+    extra_bool(
+        cfg,
+        &["ruler", "rule_evaluation_write_enabled"],
+        "ruler.rule-evaluation-write-enabled",
+        true,
+    ) && extra_str(
+        cfg,
+        &["ruler", "distributor", "address"],
+        "ruler.distributor.address",
+        "",
+    )
+    .is_empty()
+}
+
+/// True when the ruler queries through a remote query-frontend (`ruler.query_frontend.address`)
+/// instead of the in-process querier (Go skips `StoreQueryable` and the query planner then).
+pub(crate) fn ruler_uses_remote_querier(cfg: &MimirConfig) -> bool {
+    !extra_str(
+        cfg,
+        &["ruler", "query_frontend", "address"],
+        "ruler.query-frontend.address",
+        "",
+    )
+    .is_empty()
+}
+
+/// Go `rulerDeps` (modules.go): the ruler pulls in `DistributorService` (and with it the ingester
+/// rings) only for local queries or local rule-evaluation writes.
+pub(crate) fn ruler_needs_distributor_service(cfg: &MimirConfig) -> bool {
+    cfg.is_ruler_enabled()
+        && (!ruler_uses_remote_querier(cfg) || ruler_local_writes_enabled(cfg))
+}
+
+/// Go `rulerDeps`: `StoreQueryable` (store-gateway ring client) only without a remote query-frontend.
+pub(crate) fn ruler_needs_store_queryable(cfg: &MimirConfig) -> bool {
+    cfg.is_ruler_enabled() && !ruler_uses_remote_querier(cfg)
+}
+
 fn should_init_ruler_storage(cfg: &MimirConfig) -> bool {
     if cfg.is_module_explicitly_targeted("all") {
         has_explicit_ruler_storage(cfg)
@@ -461,7 +501,7 @@ fn rule_store(cfg: &MimirConfig, registry: &Registry) -> Result<Arc<dyn RuleStor
     store_cfg
         .validate()
         .map_err(|e| anyhow!("ruler storage: {e}"))?;
-    let bucket = BucketClient::new_client(&store_cfg.bucket, "ruler", Some(registry))
+    let bucket = BucketClient::new_client(&store_cfg.bucket, "ruler-storage", Some(registry))
         .map_err(|e| anyhow!("ruler storage bucket: {e}"))?;
     let store: Arc<dyn RuleStore> = Arc::new(BucketBackedRuleStore { bucket });
     Ok(store)
@@ -503,16 +543,16 @@ impl RuleStore for BucketBackedRuleStore {
             "{}/",
             mimir_ruler::rulestore::bucketclient::RULES_PREFIX
         );
-        let keys = self
+        let entries = self
             .bucket
-            .list_all(&prefix)
+            .iter_dir(&prefix)
             .await
             .map_err(|e| RuleStoreError::Other(e.to_string()))?;
-        let mut users: Vec<String> = keys
+        let mut users: Vec<String> = entries
             .iter()
             .filter_map(|key| key.strip_prefix(&prefix))
-            .filter_map(|key| key.split('/').next())
-            .map(str::to_string)
+            .map(|key| key.trim_end_matches('/').to_string())
+            .filter(|key| !key.is_empty())
             .collect();
         users.sort();
         users.dedup();
@@ -739,10 +779,10 @@ impl RulesLimits for RulerLimits {
     }
     fn name_validation_scheme(&self, user: &str) -> mimir_tsdb::labels::ValidationScheme {
         match self.overrides.for_tenant(user).name_validation_scheme {
-            mimir_config::NameValidationScheme::Legacy => {
-                mimir_tsdb::labels::ValidationScheme::Legacy
+            mimir_config::NameValidationScheme::Utf8 => {
+                mimir_tsdb::labels::ValidationScheme::Utf8
             }
-            _ => mimir_tsdb::labels::ValidationScheme::Utf8,
+            _ => mimir_tsdb::labels::ValidationScheme::Legacy,
         }
     }
 }
@@ -1838,6 +1878,9 @@ pub(crate) fn router(module: &RulerModule, serve_buildinfo: bool) -> Router {
             get(move |headers: HeaderMap, RawQuery(query): RawQuery| {
                 let api = Arc::clone(&api_rules);
                 async move {
+                    if let Some(rejection) = mimir_ruler::api::missing_org_id_response(&headers) {
+                        return rejection;
+                    }
                     let user = mimir_ruler::api::request_user(&headers).unwrap_or_default();
                     let query = mimir_ruler::api::query_map(query.as_deref());
                     api.prometheus_rules(&user, &query).await
@@ -1849,6 +1892,9 @@ pub(crate) fn router(module: &RulerModule, serve_buildinfo: bool) -> Router {
             get(move |headers: HeaderMap| {
                 let api = Arc::clone(&api_alerts);
                 async move {
+                    if let Some(rejection) = mimir_ruler::api::missing_org_id_response(&headers) {
+                        return rejection;
+                    }
                     let user = mimir_ruler::api::request_user(&headers).unwrap_or_default();
                     api.prometheus_alerts(&user).await
                 }
@@ -1926,6 +1972,14 @@ pub(crate) fn router(module: &RulerModule, serve_buildinfo: bool) -> Router {
                 }
             }),
         )
+        // pkg/api/api.go newRoute: every ruler route is registered with gzip enabled.
+        .route_layer(axum::middleware::from_fn_with_state(
+            crate::server::gzip::GzipConfig {
+                level: module.config.api_response_compression_level().unwrap_or(-1),
+                cost_attribution_path: None,
+            },
+            crate::server::gzip::gzip_handler,
+        ))
 }
 
 fn ruler_html_escape(s: &str) -> String {
@@ -2139,6 +2193,9 @@ async fn route_ruler_config(
     req: Request,
 ) -> Response {
     let (parts, body) = req.into_parts();
+    if let Some(rejection) = mimir_ruler::api::missing_org_id_response(&parts.headers) {
+        return rejection;
+    }
     let body = axum::body::to_bytes(body, usize::MAX)
         .await
         .unwrap_or_default();
@@ -2230,6 +2287,90 @@ mod tests {
         assert_eq!(sc.bucket.backend_cfg.backend, "s3");
         assert_eq!(sc.bucket.backend_cfg.s3.bucket_name, "b");
         assert!(has_explicit_ruler_storage(&cfg));
+    }
+
+    #[test]
+    fn ruler_with_local_query_and_writes_needs_ingester_side_modules() {
+        let cfg = cfg_from_args(&["-target=ruler"]);
+        assert!(ruler_needs_distributor_service(&cfg));
+        assert!(ruler_needs_store_queryable(&cfg));
+    }
+
+    // Go `rulerDeps` (pkg/mimir/modules.go): DistributorService and StoreQueryable are only
+    // dependencies of the ruler when it does not use a remote query-frontend / distributor.
+    #[test]
+    fn ruler_with_remote_query_frontend_and_distributor_skips_ingester_side_modules() {
+        let cfg = cfg_from_args(&[
+            "-target=ruler",
+            "-ruler.query-frontend.address=query-frontend:9095",
+            "-ruler.distributor.address=distributor:9095",
+        ]);
+        assert!(!ruler_needs_distributor_service(&cfg));
+        assert!(!ruler_needs_store_queryable(&cfg));
+    }
+
+    #[test]
+    fn ruler_with_remote_query_frontend_but_local_writes_still_needs_distributor_service() {
+        let cfg = cfg_from_args(&[
+            "-target=ruler",
+            "-ruler.query-frontend.address=query-frontend:9095",
+        ]);
+        assert!(ruler_needs_distributor_service(&cfg));
+        assert!(!ruler_needs_store_queryable(&cfg));
+
+        let cfg = cfg_from_args(&[
+            "-target=ruler",
+            "-ruler.query-frontend.address=query-frontend:9095",
+            "-ruler.rule-evaluation-write-enabled=false",
+        ]);
+        assert!(!ruler_needs_distributor_service(&cfg));
+    }
+
+    #[test]
+    fn ruler_modules_are_not_needed_for_other_targets() {
+        let cfg = cfg_from_args(&["-target=querier"]);
+        assert!(!ruler_needs_distributor_service(&cfg));
+        assert!(!ruler_needs_store_queryable(&cfg));
+    }
+
+    #[test]
+    fn ruler_limits_default_to_legacy_name_validation() {
+        use mimir_ruler::manager::RulesLimits;
+        let limits = RulerLimits {
+            overrides: Overrides::new(mimir_config::LimitsConfig::default()),
+        };
+        assert_eq!(
+            limits.name_validation_scheme("tenant"),
+            mimir_tsdb::labels::ValidationScheme::Legacy
+        );
+    }
+
+    #[tokio::test]
+    async fn bucket_rule_store_lists_tenants_from_top_level_prefixes() {
+        let dir = tempfile::tempdir().unwrap();
+        for (user, namespace, group) in [
+            ("user-b", "ns", "g1"),
+            ("user-a", "ns", "g1"),
+            ("user-a", "other", "g2"),
+        ] {
+            let key = mimir_ruler::rulestore::bucketclient::get_rule_group_object_key(
+                namespace, group,
+            );
+            let path = dir.path().join("rules").join(user).join(key);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        let cfg = cfg_from_args(&[
+            "-target=ruler",
+            "-ruler-storage.backend=filesystem",
+            &format!("-ruler-storage.filesystem.dir={}", dir.path().display()),
+        ]);
+        let store = rule_store(&cfg, &Registry::new()).unwrap();
+        let users = store
+            .list_all_users(Options { disable_cache: true })
+            .await
+            .unwrap();
+        assert_eq!(users, vec!["user-a".to_string(), "user-b".to_string()]);
     }
 
     #[test]

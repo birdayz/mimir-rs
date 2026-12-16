@@ -16,7 +16,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use crate::engine::stale_nan;
 use crate::manager::{current_unix_millis, DefaultMultiTenantManager};
 use crate::notifier::AlertNotifier;
-use crate::query::{RuleSample, RuleWrite, TenantRulePusher, TenantRuleQueryable};
+use crate::query::{RulePusher, RuleSample, RuleWrite, TenantRulePusher, TenantRuleQueryable};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TaskStop {
@@ -492,6 +492,11 @@ pub async fn flush_due_stale_series(manager: &DefaultMultiTenantManager, now_ms:
             .into_iter()
             .map(|l| RuleSample::float(l, stale_nan(), ts))
             .collect();
+        let pusher = TenantRulePusher {
+            inner: Arc::clone(pusher),
+            tenant: user.clone(),
+            metrics: manager.eval_metrics.clone(),
+        };
         if let Err(err) = pusher.push_for_tenant(&user, RuleWrite { samples }).await {
             tracing::warn!(user, %err, "Stale sample appending for previous configuration failed");
         }

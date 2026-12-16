@@ -9,9 +9,9 @@ use std::time::{Duration, SystemTime};
 
 use mimir_common::services::{basic_service, Service, ServiceError};
 use mimir_config::{GoDuration, Overrides};
-use mimir_proto::zerocopy::WriteRequestScratch;
 use mimir_storage::ingest::{
-    decode_fetched_record, FetchedRecord, IngestKafkaClient, KafkaReaderClient,
+    FetchedRecord, IngestKafkaClient, KafkaReaderClient, PreCommitNotifier, Pusher,
+    PusherConsumer, PusherError,
 };
 use mimir_storage::{BucketClient, ShipperMetrics, TSDBMetrics};
 use parking_lot::Mutex;
@@ -200,7 +200,7 @@ impl BlockBuilder {
                 block_builder_metrics: new_block_builder_metrics(reg),
                 tsdb_builder_metrics: new_tsdb_builder_metrics(reg),
                 tsdb_metrics,
-                pusher_consumer_metrics: mimir_storage::ingest::PusherConsumerMetrics::new(None),
+                pusher_consumer_metrics: mimir_storage::ingest::PusherConsumerMetrics::new(reg),
                 service,
                 shutdown_no_progress_timeout,
                 job_progress: Arc::new(AtomicU64::new(0)),
@@ -468,27 +468,36 @@ impl BlockBuilder {
             });
             handles.push(handle);
         }
-        let mut batch: Vec<FetchedRecord> = Vec::new();
-        let merge_result = crate::blockbuilder::multi_cluster_merge::merge_sources_by_timestamp(
-            &cancel_rx,
-            &mut sources,
-            |record| {
-                batch.push(record);
-                if batch.len() >= 1000 {
-                    let records = std::mem::take(&mut batch);
-                    consume_records(builder, records)?;
-                }
-                Ok(())
-            },
-        )
-        .await;
+        let consumer = self.pusher_consumer(builder);
+        let batch = Arc::new(tokio::sync::Mutex::new(Vec::<FetchedRecord>::new()));
+        let merge_result =
+            crate::blockbuilder::multi_cluster_merge::merge_sources_by_timestamp_async(
+                &cancel_rx,
+                &mut sources,
+                |record| {
+                    let batch = Arc::clone(&batch);
+                    let consumer = Arc::clone(&consumer);
+                    async move {
+                        let mut pending = batch.lock().await;
+                        pending.push(record);
+                        if pending.len() >= 1000 {
+                            let records = std::mem::take(&mut *pending);
+                            drop(pending);
+                            consumer.consume(records).await?;
+                        }
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+        let batch = std::mem::take(&mut *batch.lock().await);
         // A producer failure (or merge failure) must unblock sibling producers
         // before joining them; they may be blocked sending into a full channel.
         if merge_result.is_err() {
             let _ = cancel_tx.send(true);
         }
         if merge_result.is_ok() && !batch.is_empty() {
-            if let Err(err) = consume_records(builder, batch) {
+            if let Err(err) = consumer.consume(batch).await {
                 let _ = cancel_tx.send(true);
                 for handle in handles {
                     let _ = handle.await;
@@ -525,7 +534,7 @@ impl BlockBuilder {
             .cfg
             .clone();
         let consumer = BuilderConsumerPtr {
-            builder: Arc::clone(builder),
+            consumer: self.pusher_consumer(builder),
         };
         consume_range_with_client(
             cluster_cfg,
@@ -539,6 +548,50 @@ impl BlockBuilder {
             ctx,
         )
         .await
+    }
+
+    /// Go `ingest.NewPusherConsumer(builder, b.cfg.Kafka, ...)`: records are batched into shared
+    /// appenders (`ingestion_concurrency_*`) instead of one appender per record.
+    fn pusher_consumer(&self, builder: &Arc<TsdbBuilder>) -> Arc<PusherConsumer> {
+        Arc::new(PusherConsumer::new(
+            Arc::new(BuilderPusher {
+                builder: Arc::clone(builder),
+            }),
+            self.cfg.kafka.clone(),
+            self.pusher_consumer_metrics.clone(),
+        ))
+    }
+}
+
+struct BuilderPusher {
+    builder: Arc<TsdbBuilder>,
+}
+
+impl PreCommitNotifier for BuilderPusher {
+    fn notify_pre_commit(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async { self.builder.notify_pre_commit() })
+    }
+}
+
+impl Pusher for BuilderPusher {
+    fn push_to_storage_and_release_request(
+        &self,
+        tenant_id: &str,
+        request: mimir_proto::cortexpb::WriteRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), PusherError>> + Send + '_>>
+    {
+        let builder = Arc::clone(&self.builder);
+        let tenant_id = tenant_id.to_string();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                builder.push_to_storage_and_release_request(&tenant_id, &request)
+            })
+            .await
+            .map_err(|err| PusherError::server(format!("push to storage task failed: {err}")))?
+            .map_err(PusherError::server)
+        })
     }
 }
 
@@ -566,7 +619,7 @@ impl RecordConsumer for ChannelConsumer {
 }
 
 struct BuilderConsumerPtr {
-    builder: Arc<TsdbBuilder>,
+    consumer: Arc<PusherConsumer>,
 }
 
 #[async_trait::async_trait]
@@ -576,26 +629,8 @@ impl RecordConsumer for BuilderConsumerPtr {
         records: Vec<FetchedRecord>,
         _ctx: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), String> {
-        consume_records(&self.builder, records)
+        self.consumer.consume(records).await
     }
-}
-
-fn consume_records(
-    builder: &Arc<TsdbBuilder>,
-    records: Vec<FetchedRecord>,
-) -> Result<(), String> {
-    let mut scratch = WriteRequestScratch::new();
-    for record in records {
-        let decoded = match decode_fetched_record(&record, &mut scratch) {
-            Ok(d) => d,
-            Err(err) => {
-                error!(offset = record.offset, err = %err, "failed to parse write request; skipping");
-                continue;
-            }
-        };
-        builder.push_borrowed_to_storage(decoded.tenant, &decoded.write_request)?;
-    }
-    Ok(())
 }
 
 fn take_records_before_end(
@@ -1126,6 +1161,87 @@ mod tests {
         }
     }
 
+    fn series_record(tenant: &str, offset: i64, start_s: i64, count: i64) -> FetchedRecord {
+        use mimir_proto::cortexpb::{LabelPair, Sample, TimeSeries, WriteRequest};
+        use mimir_proto::prost::Message;
+        const BASE_MS: i64 = 1_699_999_200_000;
+        let req = WriteRequest {
+            timeseries: vec![TimeSeries {
+                labels: vec![LabelPair::from_strs("__name__", "ooo_series")],
+                samples: (start_s..start_s + count)
+                    .map(|s| Sample {
+                        value: s as f64,
+                        timestamp_ms: BASE_MS + s * 1000,
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        FetchedRecord {
+            offset,
+            timestamp_ms: offset,
+            key: bytes::Bytes::from(tenant.to_string()),
+            value: bytes::Bytes::from(req.encode_to_vec()),
+            headers: Vec::new(),
+        }
+    }
+
+    fn consume_newest_first(concurrency_max: i64) -> (f64, u64) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BlockBuilderConfig {
+            data_dir: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let limits = mimir_config::LimitsConfig {
+            out_of_order_time_window: mimir_config::ModelDuration::from_mins(2),
+            ..Default::default()
+        };
+        let metrics = TsdbBuilderMetrics::default();
+        let builder = Arc::new(new_tsdb_builder(
+            0,
+            Arc::new(cfg),
+            Arc::new(Overrides::new(limits)),
+            metrics.clone(),
+        ));
+        let records = (0..6)
+            .map(|i| series_record("tenant", i, (5 - i) * 60, 60))
+            .collect::<Vec<_>>();
+        let mut kafka = BlockBuilderConfig::default().kafka;
+        kafka.ingestion_concurrency_max = concurrency_max;
+        let consumer = PusherConsumer::new(
+            Arc::new(BuilderPusher {
+                builder: Arc::clone(&builder),
+            }),
+            kafka,
+            mimir_storage::ingest::PusherConsumerMetrics::new(None),
+        );
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(consumer.consume(records))
+            .unwrap();
+        let discarded = metrics
+            .process_samples_discarded
+            .with_label_values(&["0"])
+            .get();
+        let metas = builder.compact_and_upload(|_, _, _| Ok(())).unwrap();
+        let samples = metas.iter().map(|m| m.stats.num_samples).sum();
+        (discarded, samples)
+    }
+
+    /// Go feeds the records of a fetch through `ingest.NewPusherConsumer`, which batches series of
+    /// several records into one appender. Appending them one record at a time (concurrency 0)
+    /// makes every record after the newest one fall outside the out-of-order window and get dropped.
+    #[test]
+    fn newest_first_records_share_an_appender_and_are_not_dropped_as_out_of_order() {
+        let sequential = consume_newest_first(0);
+        let batched = consume_newest_first(8);
+        assert!(batched.1 > sequential.1, "{sequential:?} vs {batched:?}");
+        assert!(batched.0 < sequential.0, "{sequential:?} vs {batched:?}");
+    }
+
     #[test]
     fn consume_records_skips_undecodable_record() {
         let dir = tempfile::tempdir().unwrap();
@@ -1149,7 +1265,19 @@ mod tests {
             corrupt,
             write_record("tenant", "after", 2),
         ];
-        consume_records(&builder, records).unwrap();
+        let consumer = PusherConsumer::new(
+            Arc::new(BuilderPusher {
+                builder: Arc::clone(&builder),
+            }),
+            BlockBuilderConfig::default().kafka,
+            mimir_storage::ingest::PusherConsumerMetrics::new(None),
+        );
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(consumer.consume(records))
+            .unwrap();
         let metas = builder.compact_and_upload(|_, _, _| Ok(())).unwrap();
         let samples: u64 = metas.iter().map(|m| m.stats.num_samples).sum();
         assert_eq!(samples, 2);

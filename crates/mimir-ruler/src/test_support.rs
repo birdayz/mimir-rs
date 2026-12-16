@@ -184,6 +184,7 @@ pub struct TestLimitValues {
     pub protected_namespaces: Vec<String>,
     pub min_interval: std::time::Duration,
     pub max_results: i64,
+    pub name_validation_scheme: mimir_tsdb::labels::ValidationScheme,
 }
 
 impl Default for TestLimitValues {
@@ -200,6 +201,7 @@ impl Default for TestLimitValues {
             protected_namespaces: Vec::new(),
             min_interval: std::time::Duration::ZERO,
             max_results: 0,
+            name_validation_scheme: mimir_tsdb::labels::ValidationScheme::Legacy,
         }
     }
 }
@@ -267,6 +269,9 @@ impl RulesLimits for TestLimits {
     }
     fn ruler_max_rule_evaluation_results(&self, user: &str) -> i64 {
         self.for_user(user).max_results
+    }
+    fn name_validation_scheme(&self, user: &str) -> mimir_tsdb::labels::ValidationScheme {
+        self.for_user(user).name_validation_scheme
     }
 }
 
