@@ -1114,7 +1114,9 @@ mod tests {
                 data: &data,
             },
         ];
-        for n in [1u64, 2, 10_000] {
+        // Under Miri the 10k-entry case alone took ~16 minutes; 64 entries cover
+        // the same multi-entry path.
+        for n in [1u64, 2, if cfg!(miri) { 64 } else { 10_000 }] {
             let entries: Vec<(u64, &[RawChunk<'_>])> =
                 (0..n).map(|i| (i, chunks.as_slice())).collect();
             let mut dst = BytesMut::new();
@@ -1225,7 +1227,7 @@ mod tests {
 
     #[test]
     fn test_one_byte_length_choice_near_128_with_chunk_count() {
-        // Single pair of total stringlabels length L = 2 + k + v; sweep L across
+        // Two identical pairs of total stringlabels length L = 4 + 2(k + v); sweep L across
         // the sl_len < 64 cut-off and payloads across 127/128 for every
         // chunk_count width.
         for k in 1usize..=40 {
