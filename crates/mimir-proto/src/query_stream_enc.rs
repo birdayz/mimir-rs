@@ -731,17 +731,31 @@ where
 }
 
 /// Appends one `QueryStreamResponse.streaming_series_chunks` entry (field 5) from an iterator
-/// of raw chunks, reserving the exact encoded entry size once up front.
+/// of raw chunks using single-pass varint backpatching.
 pub fn encode_query_stream_series_chunks_iter<'a, I>(
     dst: &mut BytesMut,
     series_index: u64,
     chunks: I,
 ) where
-    I: IntoIterator<Item = RawChunk<'a>> + Clone,
+    I: IntoIterator<Item = RawChunk<'a>>,
 {
-    let payload_len = series_chunks_payload_len_iter(series_index, chunks.clone());
-    dst.reserve(1 + varint_len(payload_len as u64) + payload_len);
-    write_series_chunks_iter(dst, series_index, payload_len, chunks);
+    let iter = chunks.into_iter();
+    let (lower, _) = iter.size_hint();
+    dst.reserve(lower.saturating_mul(2).saturating_add(16));
+    dst.put_u8(0x2a); // field 5 (QueryStreamResponse.streaming_series_chunks), wire type 2
+    let len_pos = dst.len();
+    dst.put_u16(0);
+    let body_start = dst.len();
+    if series_index != 0 {
+        dst.put_u8(0x08); // field 1 (QueryStreamSeriesChunks.series_index), wire type 0
+        write_varint(dst, series_index);
+    }
+    for chunk in iter {
+        let clen = raw_chunk_payload_len(&chunk);
+        write_raw_chunk(dst, &chunk, clen);
+    }
+    let payload_len = dst.len() - body_start;
+    backpatch_len_prefixed(dst, len_pos, body_start, payload_len);
 }
 
 /// Writes one `QueryStreamResponse.streaming_series_chunks` entry (field 5) from an
@@ -928,7 +942,7 @@ impl QueryStreamBatchBuilder {
     #[inline]
     pub fn push_series_chunks_iter<'a, I>(&mut self, series_index: u64, chunks: I)
     where
-        I: IntoIterator<Item = RawChunk<'a>> + Clone,
+        I: IntoIterator<Item = RawChunk<'a>>,
     {
         encode_query_stream_series_chunks_iter(&mut self.buf, series_index, chunks);
     }
@@ -1498,6 +1512,108 @@ mod tests {
         builder.push_series_stringlabels(&sl, 0).unwrap();
         let decoded = ingesterpb::QueryStreamResponse::decode(builder.finish()).unwrap();
         assert_eq!(decoded.streaming_series.len(), 1);
+    }
+
+    #[derive(Clone)]
+    struct SharedCursorChunks<'a> {
+        chunks: &'a [RawChunk<'a>],
+        cursor: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl<'a> Iterator for SharedCursorChunks<'a> {
+        type Item = RawChunk<'a>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            let idx = self.cursor.get();
+            let chunk = self.chunks.get(idx).copied()?;
+            self.cursor.set(idx + 1);
+            Some(chunk)
+        }
+    }
+
+    #[test]
+    fn test_chunks_iter_single_pass_clone_shared_cursor() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let small = [0x11u8; 37];
+        let boundary = [0x22u8; 128];
+        let large = [0x33u8; 4096];
+        let raw = [
+            RawChunk {
+                encoding: 1,
+                min_timestamp_ms: 1_700_000_000_000,
+                max_timestamp_ms: 1_700_000_060_000,
+                data: &small,
+            },
+            RawChunk {
+                encoding: 4,
+                min_timestamp_ms: -1,
+                max_timestamp_ms: i64::MAX,
+                data: &boundary,
+            },
+            RawChunk {
+                encoding: 9,
+                min_timestamp_ms: i64::MIN,
+                max_timestamp_ms: 0,
+                data: &large,
+            },
+        ];
+        let prost_msg = ingesterpb::QueryStreamResponse {
+            streaming_series: Vec::new(),
+            is_end_of_series_stream: false,
+            streaming_series_chunks: vec![ingesterpb::QueryStreamSeriesChunks {
+                series_index: u64::MAX,
+                chunks: raw
+                    .iter()
+                    .map(|c| ingesterpb::Chunk {
+                        start_timestamp_ms: c.min_timestamp_ms,
+                        end_timestamp_ms: c.max_timestamp_ms,
+                        encoding: c.encoding,
+                        data: Bytes::copy_from_slice(c.data),
+                    })
+                    .collect(),
+            }],
+        };
+        let expected = prost_msg.encode_to_vec();
+
+        let cursor = Rc::new(Cell::new(0usize));
+        let iter = SharedCursorChunks {
+            chunks: &raw,
+            cursor: Rc::clone(&cursor),
+        };
+        let mut dst = BytesMut::new();
+        encode_query_stream_series_chunks_iter(&mut dst, u64::MAX, iter);
+        assert_eq!(&dst[..], &expected[..]);
+        assert_eq!(
+            ingesterpb::QueryStreamResponse::decode(&dst[..]).unwrap(),
+            prost_msg
+        );
+        assert_eq!(cursor.get(), raw.len());
+
+        let mut builder = QueryStreamBatchBuilder::new();
+        builder.push_series_chunks_iter(
+            u64::MAX,
+            SharedCursorChunks {
+                chunks: &raw,
+                cursor: Rc::new(Cell::new(0usize)),
+            },
+        );
+        assert_eq!(&builder.finish()[..], &expected[..]);
+
+        let mut one_shot_idx = 0usize;
+        let one_shot = std::iter::from_fn(|| {
+            let chunk = raw.get(one_shot_idx).copied()?;
+            one_shot_idx += 1;
+            Some(chunk)
+        });
+        let mut one_shot_dst = BytesMut::new();
+        encode_query_stream_series_chunks_iter(&mut one_shot_dst, u64::MAX, one_shot);
+        assert_eq!(&one_shot_dst[..], &expected[..]);
+        assert_eq!(
+            ingesterpb::QueryStreamResponse::decode(&one_shot_dst[..]).unwrap(),
+            prost_msg
+        );
     }
 
     #[test]
