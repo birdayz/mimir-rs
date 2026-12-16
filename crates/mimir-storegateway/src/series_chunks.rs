@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mimir_common::pool::{Interface, SafeSlabPool, SyncPool, TrackedPool};
+use mimir_common::pool::{Interface, SafeSlabPool, TrackedPool};
 use mimir_common::services::ServiceContext;
 use mimir_proto::storepb::AggrChunk;
 use mimir_tsdb::labels::Labels;
@@ -20,8 +20,47 @@ pub const seriesChunksSlabSize: usize = 1000;
 pub const chunkBytesSlabSize: usize = 160 * 1024;
 pub const seriesBytesSlabSize: usize = 16 * 1024;
 
+/// Slabs a global slice pool keeps for reuse. Go's `sync.Pool` is emptied by the GC; an unbounded
+/// stack would keep every slab of the busiest moment the process ever saw.
+const MAX_POOLED_SLABS: usize = 128;
+
+/// `mimir_common::pool::SyncPool` that drops what it cannot retain.
+#[derive(Debug)]
+pub struct BoundedSyncPool {
+    values: Mutex<Vec<Box<dyn std::any::Any + Send>>>,
+    max: usize,
+}
+
+impl BoundedSyncPool {
+    pub fn new(max: usize) -> Self {
+        Self {
+            values: Mutex::new(Vec::new()),
+            max,
+        }
+    }
+
+    pub fn retained(&self) -> usize {
+        self.values.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+}
+
+impl Interface for BoundedSyncPool {
+    fn put(&self, value: Box<dyn std::any::Any + Send>) {
+        let mut values = self.values.lock().unwrap_or_else(|p| p.into_inner());
+        if values.len() < self.max {
+            values.push(value);
+        }
+    }
+
+    fn get(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        self.values.lock().unwrap_or_else(|p| p.into_inner()).pop()
+    }
+}
+
 fn new_tracked_pool() -> Arc<TrackedPool> {
-    Arc::new(TrackedPool::new(Arc::new(SyncPool::default())))
+    Arc::new(TrackedPool::new(Arc::new(BoundedSyncPool::new(
+        MAX_POOLED_SLABS,
+    ))))
 }
 
 static SERIES_CHUNKS_SLICE_POOL: OnceLock<Arc<TrackedPool>> = OnceLock::new();
@@ -784,4 +823,36 @@ pub fn newPreloadingAndStatsTrackingSetIterator<Set: Clone + Default + Send + 's
             });
         },
     ))
+}
+
+#[cfg(test)]
+mod perf_w3_pool_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_pool_retains_at_most_max_values_and_reuses_them() {
+        let pool = BoundedSyncPool::new(3);
+        for i in 0..10u8 {
+            pool.put(Box::new(vec![i; 4]));
+        }
+        assert_eq!(3, pool.retained());
+        let first = pool.get().unwrap().downcast::<Vec<u8>>().unwrap();
+        assert_eq!(*first, vec![2u8; 4]);
+        assert_eq!(2, pool.retained());
+        while pool.get().is_some() {}
+        assert_eq!(0, pool.retained());
+    }
+
+    #[test]
+    fn global_slice_pools_are_bounded() {
+        let pool = chunkBytesSlicePool();
+        for _ in 0..(MAX_POOLED_SLABS * 4) {
+            pool.put(Box::new(Vec::<u8>::with_capacity(8)));
+        }
+        let mut drained = 0;
+        while pool.get().is_some() {
+            drained += 1;
+        }
+        assert!(drained <= MAX_POOLED_SLABS, "drained {drained}");
+    }
 }

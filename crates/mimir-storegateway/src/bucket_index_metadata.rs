@@ -16,6 +16,29 @@ use crate::metadata_fetcher_filters::MetadataFilter;
 pub const CORRUPTED_BUCKET_INDEX: &str = "corrupted-bucket-index";
 pub const LOADED: &str = "loaded";
 pub const NO_BUCKET_INDEX: &str = "no-bucket-index";
+
+/// Go `block.NewFetcherMetrics(reg, {{corruptedBucketIndex}, {noBucketIndex}, {minTimeExcludedMeta}})`:
+/// every state is exported with 0 even when no block is in it.
+fn init_synced_states(synced: &GaugeVec) {
+    use mimir_storage::tsdb_blocks::block::fetcher as f;
+    for state in [
+        f::CORRUPTED_META,
+        f::NO_META,
+        f::LOADED_META,
+        f::FAILED_META,
+        f::LABEL_EXCLUDED_META,
+        f::TIME_EXCLUDED_META,
+        f::DUPLICATE_META,
+        f::MARKED_FOR_DELETION_META,
+        f::MARKED_FOR_NO_COMPACTION_META,
+        f::LOOKBACK_EXCLUDED_META,
+        CORRUPTED_BUCKET_INDEX,
+        NO_BUCKET_INDEX,
+        crate::metadata_fetcher_filters::MIN_TIME_EXCLUDED_META,
+    ] {
+        synced.with_label_values(&[state]).set(0.0);
+    }
+}
 pub const MARKED_FOR_DELETION: &str = "marked-for-deletion";
 
 #[derive(Clone, Debug, Default)]
@@ -149,13 +172,7 @@ impl BucketIndexBlockMetadataFetcherMetrics {
                 "synced fallback",
             )
         });
-        for state in [
-            mimir_storage::tsdb_blocks::block::fetcher::CORRUPTED_META,
-            NO_BUCKET_INDEX,
-            "min-time-excluded",
-        ] {
-            synced.with_label_values(&[state]).set(0.0);
-        }
+        init_synced_states(&synced);
         if let Some(registry) = registry {
             let _ = registry.register(Box::new(syncs.clone()));
             let _ = registry.register(Box::new(sync_failures.clone()));
@@ -213,6 +230,7 @@ impl BucketIndexBlockMetadataFetcher {
         let start = std::time::Instant::now();
         self.metrics.syncs.inc();
         self.metrics.synced.reset();
+        init_synced_states(&self.metrics.synced);
         let mut metas = HashMap::new();
         let mut partials = Vec::new();
         let idx = match self.loader.fetch_index().await {
@@ -296,5 +314,72 @@ impl BucketIndexBlockMetadataFetcher {
             .sync_duration
             .observe(start.elapsed().as_secs_f64());
         Ok((metas, Vec::new()))
+    }
+}
+
+#[cfg(test)]
+mod perf_w3_synced_states_tests {
+    use super::*;
+
+    const GO_STATES: [&str; 13] = [
+        "corrupted-bucket-index",
+        "corrupted-meta-json",
+        "duplicate",
+        "failed",
+        "label-excluded",
+        "loaded",
+        "lookback-excluded",
+        "marked-for-deletion",
+        "marked-for-no-compact",
+        "min-time-excluded",
+        "no-bucket-index",
+        "no-meta-json",
+        "time-excluded",
+    ];
+
+    fn exported_states(registry: &Registry) -> Vec<(String, f64)> {
+        let mut states: Vec<(String, f64)> = registry
+            .gather()
+            .iter()
+            .filter(|family| family.get_name() == "blocks_meta_synced")
+            .flat_map(|family| family.get_metric().iter())
+            .map(|metric| {
+                (
+                    metric.get_label()[0].get_value().to_string(),
+                    metric.get_gauge().get_value(),
+                )
+            })
+            .collect();
+        states.sort_by(|a, b| a.0.cmp(&b.0));
+        states
+    }
+
+    #[test]
+    fn synced_exports_all_thirteen_states_before_and_after_a_sync() {
+        let registry = Registry::new();
+        let metrics = Arc::new(BucketIndexBlockMetadataFetcherMetrics::new(Some(&registry)));
+        let names: Vec<String> = exported_states(&registry).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, GO_STATES);
+
+        let loader = Arc::new(BucketIndexLoader::new(
+            "tenant",
+            mimir_storage::BucketClient::new_in_memory("test"),
+        ));
+        let fetcher = BucketIndexBlockMetadataFetcher::new("tenant", loader, metrics, Vec::new());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(fetcher.fetch()).unwrap();
+
+        let after = exported_states(&registry);
+        assert_eq!(
+            after.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            GO_STATES
+        );
+        for (state, value) in after {
+            let expected = if state == "no-bucket-index" { 1.0 } else { 0.0 };
+            assert_eq!(expected, value, "{state}");
+        }
     }
 }

@@ -479,12 +479,12 @@ impl RemoteIndexCache {
         let mut hits = HashMap::with_capacity(results.len());
         let mut misses = Vec::with_capacity(ids.len().saturating_sub(results.len()));
         for (id, key) in ids.iter().zip(keys.iter()) {
-            if hits.contains_key(id) {
+            let std::collections::hash_map::Entry::Vacant(slot) = hits.entry(*id) else {
                 continue;
-            }
+            };
             match results.remove(key) {
                 Some(value) => {
-                    hits.insert(*id, value);
+                    slot.insert(value);
                 }
                 None => misses.push(*id),
             }

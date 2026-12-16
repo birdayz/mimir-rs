@@ -242,75 +242,38 @@ impl BucketStoreMetrics {
             .inc_by(s.series_hash_cache_requests as f64);
         self.series_hash_cache_hits
             .inc_by(s.series_hash_cache_hits as f64);
-        self.result_series_count
-            .observe(s.merged_series_count as f64);
     }
 
+    /// Go `recordPostingsStats` + `recordSeriesStats` (bucket.go): shared by Series, LabelNames
+    /// and LabelValues. Chunk stats are Series-only, see `record_series_only`.
     pub fn record_postings(&self, s: &crate::stats::QueryStats) {
-        for (data_type, stage, touched, fetched) in [
-            ("postings", "", s.postings_touched, s.postings_fetched),
-            (
-                "series",
-                "processed",
-                s.series_processed,
-                s.series_fetched,
-            ),
-            (
-                "series",
-                "returned",
-                s.series_processed.saturating_sub(s.series_omitted),
-                s.series_fetched,
-            ),
-            (
-                "chunks",
-                "processed",
-                s.chunks_touched,
-                s.chunks_fetched,
-            ),
-            (
-                "chunks",
-                "returned",
-                s.chunks_touched,
-                s.chunks_fetched,
-            ),
-        ] {
-            self.series_data_touched
-                .with_label_values(&[data_type, stage])
-                .observe(touched as f64);
-            self.series_data_fetched
-                .with_label_values(&[data_type, stage])
-                .observe(fetched as f64);
-        }
+        self.series_data_touched
+            .with_label_values(&["postings", ""])
+            .observe(s.postings_touched as f64);
+        self.series_data_fetched
+            .with_label_values(&["postings", ""])
+            .observe(s.postings_fetched as f64);
         self.series_data_size_touched
             .with_label_values(&["postings", ""])
             .observe(s.postings_touched_size_sum as f64);
         self.series_data_size_fetched
             .with_label_values(&["postings", ""])
             .observe(s.postings_fetched_size_sum as f64);
+        self.series_data_touched
+            .with_label_values(&["series", "processed"])
+            .observe(s.series_processed as f64);
+        self.series_data_touched
+            .with_label_values(&["series", "returned"])
+            .observe(s.series_processed.saturating_sub(s.series_omitted) as f64);
+        self.series_data_fetched
+            .with_label_values(&["series", ""])
+            .observe(s.series_fetched as f64);
         self.series_data_size_touched
             .with_label_values(&["series", ""])
             .observe(s.series_processed_size_sum as f64);
         self.series_data_size_fetched
             .with_label_values(&["series", ""])
             .observe(s.series_fetched_size_sum as f64);
-        self.series_data_size_touched
-            .with_label_values(&["chunks", "processed"])
-            .observe(s.chunks_touched_size_sum as f64);
-        self.series_data_size_touched
-            .with_label_values(&["chunks", "returned"])
-            .observe(s.chunks_touched_size_sum as f64);
-        self.series_data_size_fetched
-            .with_label_values(&["chunks", "fetched"])
-            .observe(s.chunks_fetched_size_sum as f64);
-        self.series_data_size_fetched
-            .with_label_values(&["chunks", "refetched"])
-            .observe(s.chunks_refetched_size_sum as f64);
-        self.series_data_fetched
-            .with_label_values(&["chunks", "fetched"])
-            .observe(s.chunks_fetched as f64);
-        self.series_data_fetched
-            .with_label_values(&["chunks", "refetched"])
-            .observe(s.chunks_refetched as f64);
     }
 
     pub fn record_blocks_queried(&self, s: &crate::stats::QueryStats) {
@@ -367,6 +330,26 @@ impl BucketStoreMetrics {
     }
 
     pub fn record_series_only(&self, route: &str, s: &crate::stats::QueryStats) {
+        self.series_data_fetched
+            .with_label_values(&["chunks", "fetched"])
+            .observe(s.chunks_fetched as f64);
+        self.series_data_size_fetched
+            .with_label_values(&["chunks", "fetched"])
+            .observe(s.chunks_fetched_size_sum as f64);
+        self.series_data_fetched
+            .with_label_values(&["chunks", "refetched"])
+            .observe(s.chunks_refetched as f64);
+        self.series_data_size_fetched
+            .with_label_values(&["chunks", "refetched"])
+            .observe(s.chunks_refetched_size_sum as f64);
+        for stage in ["processed", "returned"] {
+            self.series_data_touched
+                .with_label_values(&["chunks", stage])
+                .observe(s.chunks_touched as f64);
+            self.series_data_size_touched
+                .with_label_values(&["chunks", stage])
+                .observe(s.chunks_touched_size_sum as f64);
+        }
         self.streaming_series_request_duration_by_stage
             .with_label_values(&[route, "encode"])
             .observe(s.streaming_series_encode_response_duration.as_secs_f64());
@@ -516,5 +499,96 @@ mod indexheader_component_label_tests {
             .iter()
             .any(|lp| lp.get_name() == "component" && lp.get_value() == "store-gateway"));
         assert_eq!(v2.get_gauge().get_value(), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod perf_w3_metrics_tests {
+    use super::*;
+    use crate::stats::QueryStats;
+
+    fn samples(registry: &Registry, name: &str, labels: &[(&str, &str)]) -> (u64, f64) {
+        let mut count = 0;
+        let mut sum = 0.0;
+        for family in registry.gather().iter().filter(|f| f.get_name() == name) {
+            for metric in family.get_metric() {
+                let matches = labels.iter().all(|(k, v)| {
+                    metric
+                        .get_label()
+                        .iter()
+                        .any(|l| l.get_name() == *k && l.get_value() == *v)
+                });
+                if matches {
+                    count += metric.get_summary().get_sample_count();
+                    sum += metric.get_summary().get_sample_sum();
+                }
+            }
+        }
+        (count, sum)
+    }
+
+    fn stats() -> QueryStats {
+        QueryStats {
+            postings_touched: 3,
+            postings_fetched: 2,
+            series_processed: 9,
+            series_omitted: 1,
+            series_fetched: 4,
+            chunks_touched: 7,
+            chunks_fetched: 5,
+            chunks_refetched: 1,
+            merged_series_count: 8,
+            ..Default::default()
+        }
+    }
+
+    fn series_call(metrics: &BucketStoreMetrics, s: &QueryStats) {
+        metrics.observe_series(s);
+        metrics.record_postings(s);
+        metrics.record_streaming("/gatewaypb.StoreGateway/Series", s);
+        metrics.record_series_only("/gatewaypb.StoreGateway/Series", s);
+    }
+
+    fn label_call(metrics: &BucketStoreMetrics, s: &QueryStats) {
+        metrics.observe_series(s);
+        metrics.record_postings(s);
+        metrics.record_streaming("/gatewaypb.StoreGateway/LabelValues", s);
+    }
+
+    #[test]
+    fn series_result_series_is_observed_once_and_only_by_series() {
+        let registry = Registry::new();
+        let metrics = BucketStoreMetrics::new(Some(&registry));
+        let s = stats();
+        series_call(&metrics, &s);
+        assert_eq!((1, 8.0), samples(&registry, "cortex_bucket_store_series_result_series", &[]));
+        label_call(&metrics, &s);
+        label_call(&metrics, &s);
+        assert_eq!((1, 8.0), samples(&registry, "cortex_bucket_store_series_result_series", &[]));
+    }
+
+    #[test]
+    fn series_data_fetched_uses_the_go_stage_labels_and_chunks_are_series_only() {
+        let registry = Registry::new();
+        let metrics = BucketStoreMetrics::new(Some(&registry));
+        let s = stats();
+        label_call(&metrics, &s);
+        let fetched = "cortex_bucket_store_series_data_fetched";
+        assert_eq!((1, 2.0), samples(&registry, fetched, &[("data_type", "postings"), ("stage", "")]));
+        assert_eq!((1, 4.0), samples(&registry, fetched, &[("data_type", "series"), ("stage", "")]));
+        assert_eq!((0, 0.0), samples(&registry, fetched, &[("data_type", "series"), ("stage", "processed")]));
+        assert_eq!((0, 0.0), samples(&registry, fetched, &[("data_type", "series"), ("stage", "returned")]));
+        assert_eq!((0, 0.0), samples(&registry, fetched, &[("data_type", "chunks")]));
+        let touched = "cortex_bucket_store_series_data_touched";
+        assert_eq!((1, 9.0), samples(&registry, touched, &[("data_type", "series"), ("stage", "processed")]));
+        assert_eq!((1, 8.0), samples(&registry, touched, &[("data_type", "series"), ("stage", "returned")]));
+        assert_eq!((0, 0.0), samples(&registry, touched, &[("data_type", "chunks")]));
+
+        series_call(&metrics, &s);
+        assert_eq!((1, 5.0), samples(&registry, fetched, &[("data_type", "chunks"), ("stage", "fetched")]));
+        assert_eq!((1, 1.0), samples(&registry, fetched, &[("data_type", "chunks"), ("stage", "refetched")]));
+        assert_eq!((1, 7.0), samples(&registry, touched, &[("data_type", "chunks"), ("stage", "processed")]));
+        assert_eq!((1, 7.0), samples(&registry, touched, &[("data_type", "chunks"), ("stage", "returned")]));
+        assert_eq!((2, 4.0 * 2.0), samples(&registry, fetched, &[("data_type", "series"), ("stage", "")]));
     }
 }

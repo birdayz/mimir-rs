@@ -776,6 +776,44 @@ impl cachedSeriesHasher {
             _owned_cache: None,
         }
     }
+
+    /// Batched `seriesHasher.Hash`: one cache lookup pass and one store pass for the whole
+    /// batch, with the same request/hit accounting as one `Hash` call per series. `out[i]`
+    /// is the hash of `ids[i]`, whose labels are `lsets(i)`.
+    pub fn hash_many<'a>(
+        &self,
+        ids: &[SeriesId],
+        lsets: impl Fn(usize) -> &'a Labels,
+        stats: &mut QueryStats,
+        out: &mut Vec<u64>,
+    ) {
+        stats.series_hash_cache_requests += ids.len();
+        let mut cached = Vec::new();
+        let hits = match &self.cache {
+            Some(cache) => cache.fetch_many(ids, &mut cached),
+            None => {
+                cached.resize(ids.len(), None);
+                0
+            }
+        };
+        stats.series_hash_cache_hits += hits;
+        out.clear();
+        out.reserve(ids.len());
+        let mut computed = Vec::with_capacity(ids.len() - hits);
+        for (i, id) in ids.iter().enumerate() {
+            match cached[i] {
+                Some(hash) => out.push(hash),
+                None => {
+                    let hash = lsets(i).stable_hash();
+                    computed.push((*id, hash));
+                    out.push(hash);
+                }
+            }
+        }
+        if let Some(cache) = &self.cache {
+            cache.store_many(&computed);
+        }
+    }
 }
 
 impl seriesHasher for cachedSeriesHasher {

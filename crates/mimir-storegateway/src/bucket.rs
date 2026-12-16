@@ -1481,6 +1481,8 @@ impl BucketStore {
     /// Go removeBlock: drops the block from the set and closes its index-header reader.
     pub fn remove_block(&self, id: Ulid) -> Result<(), String> {
         if let Some(block) = self.block_set.remove(id) {
+            self.series_hash_cache
+                .evict_block(&block.user_id, &block.meta.ulid.to_string());
             block.close_and_wait()?;
         }
         Ok(())

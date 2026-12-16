@@ -508,3 +508,54 @@ async fn test_meta_fetcher_cache_metrics() {
         assert_eq!(0.0, metric_value(&reg, "blocks_meta_disk_loads", &[]));
     }
 }
+
+#[tokio::test]
+async fn test_meta_fetcher_missing_meta_json_is_not_an_object_store_failure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = mimir_config::BucketConfig {
+        backend_cfg: mimir_config::StorageBackendConfig {
+            backend: "filesystem".to_string(),
+            filesystem: mimir_config::FilesystemConfig {
+                dir: dir.path().to_string_lossy().into_owned(),
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let bucket_reg = Registry::new();
+    let bucket = BucketClient::new_client(&cfg, "compactor", Some(&bucket_reg)).expect("bucket");
+    let fetcher_reg = Registry::new();
+    let fetcher_dir = tempfile::tempdir().expect("tempdir");
+    let f = MetaFetcher::new(
+        bucket.clone(),
+        4,
+        fetcher_dir.path(),
+        Some(&fetcher_reg),
+        vec![],
+        Duration::ZERO,
+    )
+    .expect("fetcher");
+
+    let with_meta = Ulid::from_parts(10_000, 1);
+    let without_meta = Ulid::from_parts(20_000, 2);
+    upload_mock_block(&bucket, with_meta).await;
+    upload_mock_block(&bucket, without_meta).await;
+    bucket
+        .delete(&format!("{without_meta}/{META_FILENAME}"))
+        .await
+        .expect("delete meta");
+
+    let (metas, partials) = f.fetch().await.expect("fetch");
+    assert_eq!(1, metas.len());
+    assert_eq!(1, partials.len());
+    assert_eq!(1.0, synced(&fetcher_reg, "no-meta-json"));
+    assert_eq!(
+        0.0,
+        metric_value(
+            &bucket_reg,
+            "thanos_objstore_bucket_operation_failures_total",
+            &[("operation", "get")],
+        ),
+        "a missing meta.json is an expected error"
+    );
+}

@@ -94,6 +94,11 @@ impl BlockCacheGeneration {
     }
 
     fn insert(&self, series_id: u64, hash: u64, max_entries: u64) {
+        self.insert_many(&[(series_id, hash)], max_entries);
+    }
+
+    /// Inserts every entry under a single write-lock acquisition.
+    fn insert_many(&self, entries: &[(u64, u64)], max_entries: u64) {
         if self.frozen.get().is_some() {
             return;
         }
@@ -101,27 +106,29 @@ impl BlockCacheGeneration {
         let Some(map) = guard.as_mut() else {
             return;
         };
-        if let Some(existing) = map.get_mut(&series_id) {
-            *existing = hash;
-            return;
-        }
-        let mut length = self.length.load(Ordering::Acquire);
-        let admitted = loop {
-            if length >= max_entries {
-                break false;
+        for &(series_id, hash) in entries {
+            if let Some(existing) = map.get_mut(&series_id) {
+                *existing = hash;
+                continue;
             }
-            match self.length.compare_exchange_weak(
-                length,
-                length + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break true,
-                Err(actual) => length = actual,
+            let mut length = self.length.load(Ordering::Acquire);
+            let admitted = loop {
+                if length >= max_entries {
+                    break false;
+                }
+                match self.length.compare_exchange_weak(
+                    length,
+                    length + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break true,
+                    Err(actual) => length = actual,
+                }
+            };
+            if admitted {
+                map.insert(series_id, hash);
             }
-        };
-        if admitted {
-            map.insert(series_id, hash);
         }
     }
 }
@@ -213,6 +220,42 @@ impl SeriesHashCache {
                 key,
                 max_entries: self.max_entries_per_generation,
             })),
+        }
+    }
+
+    /// Number of hashes currently admitted across all generations.
+    pub fn entry_count(&self) -> u64 {
+        self.generations
+            .read()
+            .iter()
+            .map(|generation| generation.length.load(Ordering::Acquire))
+            .sum()
+    }
+
+    /// Drops every hash of a block that is no longer served, returning its share of each
+    /// generation's budget instead of leaving it to age out through the generation rotation.
+    /// Queries still holding the block's handle read what they have and stop inserting.
+    pub fn evict_block(&self, user_id: &str, block_id: &str) {
+        let key = BlockCacheKey {
+            user_id: user_id.to_string(),
+            block_id: block_id.to_string(),
+        };
+        let generations = self.generations.read().clone();
+        for generation in generations.iter() {
+            let Some(block) = generation.blocks.write().remove(&key) else {
+                continue;
+            };
+            block.freeze();
+            let entries = block.frozen.get().map_or(0, |map| map.len() as u64);
+            let mut length = generation.length.load(Ordering::Acquire);
+            while let Err(actual) = generation.length.compare_exchange_weak(
+                length,
+                length.saturating_sub(entries),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                length = actual;
+            }
         }
     }
 
@@ -391,6 +434,58 @@ impl BlockSeriesHashCache {
             .into_iter()
             .chain(self.older.iter().flatten())
             .find_map(|generation| generation.fetch(series_id))
+    }
+
+    /// Looks up every id of `ids` (newest generation first, like `fetch`), taking one lock per
+    /// generation instead of one per id. `out[i]` is the hash of `ids[i]`; returns the hit count.
+    pub fn fetch_many(&self, ids: &[u64], out: &mut Vec<Option<u64>>) -> usize {
+        out.clear();
+        out.resize(ids.len(), None);
+        let Some(current) = self.current.as_ref() else {
+            return 0;
+        };
+        let mut hits = 0usize;
+        for generation in current
+            .block
+            .get()
+            .into_iter()
+            .chain(self.older.iter().flatten())
+        {
+            generation.with_map_or((), |map| {
+                for (slot, id) in out.iter_mut().zip(ids) {
+                    if slot.is_none() {
+                        if let Some(&hash) = map.get(id) {
+                            *slot = Some(hash);
+                            hits += 1;
+                        }
+                    }
+                }
+            });
+            if hits == ids.len() {
+                break;
+            }
+        }
+        hits
+    }
+
+    /// `store` for many entries under a single lock acquisition.
+    pub fn store_many(&self, entries: &[(u64, u64)]) {
+        if entries.is_empty() {
+            return;
+        }
+        let Some(current) = &self.current else {
+            return;
+        };
+        let Some(gen0) = current.gen0.upgrade() else {
+            return;
+        };
+        if current.block.get().is_none() && gen0.length.load(Ordering::Relaxed) >= current.max_entries
+        {
+            return;
+        }
+        if let Some(block) = current.block(&gen0) {
+            block.insert_many(entries, current.max_entries);
+        }
     }
 
     /// Drops the postings whose cached hash falls outside the shard, keeping cache misses.
@@ -691,3 +786,83 @@ mod perf_w2_hashcache_tests {
     }
 }
 
+
+#[cfg(test)]
+mod perf_w3_hashcache_tests {
+    use super::*;
+
+    #[test]
+    fn fetch_many_and_store_many_match_per_id_fetch_and_store() {
+        let cache = SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * 4 * 64);
+        let block = cache.get_block_cache("tenant", "blk");
+        let entries: Vec<(u64, u64)> = (0..40u64).map(|id| (id * 3, id * 7919 + 1)).collect();
+        block.store_many(&entries);
+        block.store_many(&[]);
+
+        let ids: Vec<u64> = (0..130u64).collect();
+        let mut got = Vec::new();
+        let hits = block.fetch_many(&ids, &mut got);
+        assert_eq!(got.len(), ids.len());
+        let mut expected_hits = 0;
+        for (id, found) in ids.iter().zip(&got) {
+            assert_eq!(*found, block.fetch(*id), "id {id}");
+            expected_hits += usize::from(found.is_some());
+        }
+        assert_eq!(hits, expected_hits);
+        assert_eq!(hits, entries.len());
+
+        let disabled = BlockSeriesHashCache::disabled();
+        assert_eq!(0, disabled.fetch_many(&ids, &mut got));
+        assert!(got.iter().all(Option::is_none));
+        disabled.store_many(&entries);
+    }
+
+    #[test]
+    fn fetch_many_prefers_newer_generations_and_reads_rotated_ones() {
+        let per_gen = 8u64;
+        let cache = SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * per_gen);
+        let old = cache.get_block_cache("tenant", "blk");
+        old.store_many(&(0..per_gen).map(|id| (id, 100 + id)).collect::<Vec<_>>());
+        let newer = cache.get_block_cache("tenant", "blk");
+        newer.store_many(&[(2, 999)]);
+        let after_rotation = cache.get_block_cache("tenant", "blk");
+        let mut got = Vec::new();
+        after_rotation.fetch_many(&[0, 2, 100], &mut got);
+        assert_eq!(got, vec![Some(100), Some(999), None]);
+    }
+
+    #[test]
+    fn store_many_respects_the_generation_budget() {
+        let cache = SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * 5);
+        let block = cache.get_block_cache("tenant", "blk");
+        block.store_many(&(0..20u64).map(|id| (id, id)).collect::<Vec<_>>());
+        assert_eq!(5, cache.entry_count());
+        let mut got = Vec::new();
+        assert_eq!(5, block.fetch_many(&(0..20u64).collect::<Vec<_>>(), &mut got));
+    }
+
+    #[test]
+    fn evict_block_returns_its_budget_and_stops_inflight_inserts() {
+        let cache = SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * 100);
+        let doomed = cache.get_block_cache("tenant", "doomed");
+        let kept = cache.get_block_cache("tenant", "kept");
+        doomed.store_many(&(0..30u64).map(|id| (id, id)).collect::<Vec<_>>());
+        kept.store_many(&(0..10u64).map(|id| (id, id)).collect::<Vec<_>>());
+        assert_eq!(40, cache.entry_count());
+        assert_eq!(2, cache.tracked_block_count());
+
+        cache.evict_block("tenant", "doomed");
+        assert_eq!(10, cache.entry_count());
+        assert_eq!(1, cache.tracked_block_count());
+
+        // A query that still holds the evicted block reads what it has and cannot grow the cache.
+        assert_eq!(Some(3), doomed.fetch(3));
+        doomed.store(500, 500);
+        assert_eq!(10, cache.entry_count());
+        assert_eq!(None, cache.get_block_cache("tenant", "doomed").fetch(3));
+        assert_eq!(Some(4), kept.fetch(4));
+
+        cache.evict_block("tenant", "never-seen");
+        assert_eq!(10, cache.entry_count());
+    }
+}

@@ -308,6 +308,8 @@ pub struct MemcacheOptions {
     pub explicit_allocator: bool,
 }
 
+type ServerKeyGroups<'a> = Vec<(Arc<dyn NetAddr>, Vec<&'a str>)>;
+
 const SUBRANGE_POOL_SHARDS: usize = 8;
 const SUBRANGE_POOL_MAX_PER_SHARD: usize = 64;
 const SUBRANGE_MIN_BYTES: usize = 14_000;
@@ -1148,19 +1150,9 @@ impl Client {
             .await?;
             return Ok(results);
         }
-        let mut key_map: HashMap<String, (Arc<dyn NetAddr>, Vec<&str>)> = HashMap::new();
-        for key in keys {
-            if !legal_key(key) {
-                return Err(MemcacheError::MalformedKey);
-            }
-            let addr = self.selector.pick_server(key)?;
-            let entry = key_map
-                .entry(addr.as_string())
-                .or_insert_with(|| (Arc::clone(&addr), Vec::new()));
-            entry.1.push(key.as_str());
-        }
-        if key_map.len() == 1 {
-            let (_, (addr, server_keys)) = key_map.into_iter().next().unwrap();
+        let mut groups = self.group_keys_by_server(keys)?;
+        if groups.len() == 1 {
+            let (addr, server_keys) = groups.pop().unwrap();
             let mut results = HashMap::with_capacity(server_keys.len());
             self.get_multi_single_addr(ctx, &addr, &server_keys, &options, |item| {
                 results.insert(item.key.clone(), Arc::new(item));
@@ -1170,8 +1162,8 @@ impl Client {
         }
 
         let results = Arc::new(Mutex::new(HashMap::with_capacity(keys.len())));
-        let mut futures = Vec::with_capacity(key_map.len());
-        for (_, (addr, server_keys)) in key_map {
+        let mut futures = Vec::with_capacity(groups.len());
+        for (addr, server_keys) in groups {
             let options = MemcacheOptions {
                 alloc: options.alloc.clone(),
                 explicit_allocator: options.explicit_allocator,
@@ -1221,6 +1213,20 @@ impl Client {
         keys: &[String],
         opts: &[MemcacheOption],
     ) -> Result<HashMap<String, Vec<u8>>, MemcacheError> {
+        let pairs = self.get_multi_value_pairs(ctx, keys, opts).await?;
+        let mut out = HashMap::with_capacity(pairs.len());
+        out.extend(pairs);
+        Ok(out)
+    }
+
+    /// `get_multi_values` without the intermediate map: one `(key, value)` per hit, so callers
+    /// that merge several batches hash every key once, when they build their final map.
+    pub async fn get_multi_value_pairs(
+        &self,
+        ctx: &CacheContext,
+        keys: &[String],
+        opts: &[MemcacheOption],
+    ) -> Result<Vec<(String, Vec<u8>)>, MemcacheError> {
         if let Some(err) = ctx.err() {
             return Err(MemcacheError::Other(format!("memcache GetMulti: {err}")));
         }
@@ -1231,80 +1237,89 @@ impl Client {
                 return Err(MemcacheError::MalformedKey);
             }
             if keys.is_empty() {
-                return Ok(HashMap::new());
+                return Ok(Vec::new());
             }
-            let mut results = HashMap::with_capacity(keys.len());
+            let mut results = Vec::with_capacity(keys.len());
             self.get_multi_single_addr(ctx, &addr, keys, &options, |item| {
-                results.insert(item.key, item.value);
+                results.push((item.key, item.value));
             })
             .await?;
             return Ok(results);
         }
-        let mut key_map: HashMap<String, (Arc<dyn NetAddr>, Vec<&str>)> = HashMap::new();
-        for key in keys {
-            if !legal_key(key) {
-                return Err(MemcacheError::MalformedKey);
-            }
-            let addr = self.selector.pick_server(key)?;
-            let entry = key_map
-                .entry(addr.as_string())
-                .or_insert_with(|| (Arc::clone(&addr), Vec::new()));
-            entry.1.push(key.as_str());
-        }
-        if key_map.len() == 1 {
-            let (_, (addr, server_keys)) = key_map.into_iter().next().unwrap();
-            let mut results = HashMap::with_capacity(server_keys.len());
+        let mut groups = self.group_keys_by_server(keys)?;
+        if groups.len() == 1 {
+            let (addr, server_keys) = groups.pop().unwrap();
+            let mut results = Vec::with_capacity(server_keys.len());
             self.get_multi_single_addr(ctx, &addr, &server_keys, &options, |item| {
-                results.insert(item.key, item.value);
+                results.push((item.key, item.value));
             })
             .await?;
             return Ok(results);
         }
 
-        let results: Arc<Mutex<HashMap<String, Vec<u8>>>> =
-            Arc::new(Mutex::new(HashMap::with_capacity(keys.len())));
-        let mut futures = Vec::with_capacity(key_map.len());
-        for (_, (addr, server_keys)) in key_map {
+        let mut futures = Vec::with_capacity(groups.len());
+        for (addr, server_keys) in groups {
             let options = MemcacheOptions {
                 alloc: options.alloc.clone(),
                 explicit_allocator: options.explicit_allocator,
             };
-            let results = Arc::clone(&results);
             let ctx = ctx.clone();
             futures.push(async move {
                 let mut local = Vec::with_capacity(server_keys.len());
                 let result = self
                     .get_from_addr(&ctx, &addr, &server_keys, &options, &mut |item| {
-                        local.push(item)
+                        local.push((item.key, item.value))
                     })
                     .await;
-                if result.is_ok() {
-                    let mut results = results.lock();
-                    for item in local {
-                        results.insert(item.key, item.value);
-                    }
-                }
-                result
+                (result, local)
             });
         }
 
         let mut last_err = None;
-        for result in futures::future::join_all(futures).await {
-            if let Err(err) = result {
-                last_err = Some(err);
+        let mut out = Vec::with_capacity(keys.len());
+        for (result, local) in futures::future::join_all(futures).await {
+            match result {
+                Ok(()) => out.extend(local),
+                Err(err) => last_err = Some(err),
             }
         }
         if let Some(err) = ctx.err() {
             return Err(MemcacheError::Other(format!("memcache GetMulti: {err}")));
         }
-
-        let out = Arc::try_unwrap(results)
-            .map_err(|_| MemcacheError::Other("memcache: result contention".to_string()))?
-            .into_inner();
         if let Some(err) = last_err {
             return Err(err);
         }
         Ok(out)
+    }
+
+    /// Groups `keys` by the server that owns them (first-seen order). Servers are matched by
+    /// `Arc` identity first, which the selectors hand out, before comparing address strings.
+    fn group_keys_by_server<'a>(
+        &self,
+        keys: &'a [String],
+    ) -> Result<ServerKeyGroups<'a>, MemcacheError> {
+        let mut groups: ServerKeyGroups<'a> = Vec::new();
+        for key in keys {
+            if !legal_key(key) {
+                return Err(MemcacheError::MalformedKey);
+            }
+            let addr = self.selector.pick_server(key)?;
+            let at = match groups.iter().position(|(known, _)| Arc::ptr_eq(known, &addr)) {
+                Some(at) => at,
+                None => {
+                    let name = addr.as_string();
+                    match groups.iter().position(|(known, _)| known.as_string() == name) {
+                        Some(at) => at,
+                        None => {
+                            groups.push((addr, Vec::new()));
+                            groups.len() - 1
+                        }
+                    }
+                }
+            };
+            groups[at].1.push(key.as_str());
+        }
+        Ok(groups)
     }
 
     /// Go `Client.FlushAll`.

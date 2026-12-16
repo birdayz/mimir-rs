@@ -413,7 +413,7 @@ fn preload_series_coalesces_ranges_populates_index_cache_and_observes_series_byt
 
     let (series_bytes, _) = family_samples(&registry, "cortex_bucket_store_series_data_size_fetched_bytes", "series", None);
     assert!(series_bytes > 0.0, "series-bytes must be observed, got {series_bytes}");
-    let (fetched, _) = family_samples(&registry, "cortex_bucket_store_series_data_fetched", "series", Some("processed"));
+    let (fetched, _) = family_samples(&registry, "cortex_bucket_store_series_data_fetched", "series", Some(""));
     assert_eq!(200.0, fetched, "every series is fetched from the bucket exactly once");
 
     let totals = |cache: &RemoteIndexCache| {

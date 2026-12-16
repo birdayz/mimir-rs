@@ -18,8 +18,8 @@ use crate::cache::{
     apply_options, log_debug, log_error, log_warn, Cache, CacheContext, CacheError, Option, Options,
 };
 use crate::memcache::{
-    self, ConnectTimeoutError, Item, MemcacheClient, MemcacheError, MemcacheOption, ServerSelector,
-    DEFAULT_TIMEOUT,
+    self, ConnectTimeoutError, Item, MemcacheClient, MemcacheError, MemcacheOption, NetAddr,
+    ServerSelector, DEFAULT_TIMEOUT,
 };
 use crate::memcached_client_metrics::{
     new_client_metrics, ClientMetrics, MetricsRegistry, BACKEND_VALUE_MEMCACHED,
@@ -88,6 +88,17 @@ pub trait MemcachedClientBackend: Send + Sync {
                 .collect()
         })
     }
+    /// `get_multi_values` as `(key, value)` pairs, so batches can be merged without hashing.
+    async fn get_multi_value_pairs(
+        &self,
+        ctx: &CacheContext,
+        keys: &[String],
+        opts: &[MemcacheOption],
+    ) -> Result<Vec<(String, Vec<u8>)>, MemcacheError> {
+        self.get_multi_values(ctx, keys, opts)
+            .await
+            .map(|map| map.into_iter().collect())
+    }
     async fn set(&self, item: &Item) -> Result<(), MemcacheError>;
     async fn add(&self, item: &Item) -> Result<(), MemcacheError>;
     async fn delete(&self, key: &str) -> Result<(), MemcacheError>;
@@ -116,6 +127,14 @@ impl MemcachedClientBackend for MemcacheClient {
         opts: &[MemcacheOption],
     ) -> Result<HashMap<String, Vec<u8>>, MemcacheError> {
         MemcacheClient::get_multi_values(self, ctx, keys, opts).await
+    }
+    async fn get_multi_value_pairs(
+        &self,
+        ctx: &CacheContext,
+        keys: &[String],
+        opts: &[MemcacheOption],
+    ) -> Result<Vec<(String, Vec<u8>)>, MemcacheError> {
+        MemcacheClient::get_multi_value_pairs(self, ctx, keys, opts).await
     }
 
     async fn set(&self, item: &Item) -> Result<(), MemcacheError> {
@@ -959,7 +978,7 @@ impl MemcachedClient {
         ctx: &CacheContext,
         keys: &[String],
         opts: &[MemcacheOption],
-    ) -> Result<(HashMap<String, Vec<u8>>, std::option::Option<MemcacheError>), CacheError> {
+    ) -> Result<(Vec<(String, Vec<u8>)>, std::option::Option<MemcacheError>), CacheError> {
         if self.config.max_get_multi_batch_size == 0
             || keys.len() <= self.config.max_get_multi_batch_size
         {
@@ -969,10 +988,10 @@ impl MemcachedClient {
                 })?),
                 None => None,
             };
-            let result = self.get_multi_values_single(ctx, keys, opts).await;
+            let result = self.get_multi_value_pairs_single(ctx, keys, opts).await;
             return match result {
                 Ok(items) => Ok((items, None)),
-                Err(err) => Ok((HashMap::new(), Some(err))),
+                Err(err) => Ok((Vec::new(), Some(err))),
             };
         }
 
@@ -999,20 +1018,20 @@ impl MemcachedClient {
                     Some(gate) => match gate.start(&ctx).await {
                         Ok(guard) => Some(guard),
                         Err(err) => {
-                            return (HashMap::new(), Some(MemcacheError::Other(err.to_string())));
+                            return (Vec::new(), Some(MemcacheError::Other(err.to_string())));
                         }
                     },
                     None => None,
                 };
-                let result = self.get_multi_values_single(&ctx, batch_keys, &opts).await;
+                let result = self.get_multi_value_pairs_single(&ctx, batch_keys, &opts).await;
                 match result {
                     Ok(items) => (items, None),
-                    Err(err) => (HashMap::new(), Some(err)),
+                    Err(err) => (Vec::new(), Some(err)),
                 }
             });
         }
 
-        let mut batches: Vec<HashMap<String, Vec<u8>>> = Vec::with_capacity(num_results);
+        let mut batches: Vec<Vec<(String, Vec<u8>)>> = Vec::with_capacity(num_results);
         let mut last_err = None;
         for (batch, err) in futures::future::join_all(futures).await {
             match err {
@@ -1022,23 +1041,23 @@ impl MemcachedClient {
         }
         let mut iter = batches.into_iter();
         let mut out = iter.next().unwrap_or_default();
-        let rest: Vec<HashMap<String, Vec<u8>>> = iter.collect();
-        out.reserve(rest.iter().map(HashMap::len).sum());
+        let rest: Vec<Vec<(String, Vec<u8>)>> = iter.collect();
+        out.reserve(rest.iter().map(Vec::len).sum());
         for batch in rest {
             out.extend(batch);
         }
         Ok((out, last_err))
     }
 
-    async fn get_multi_values_single(
+    async fn get_multi_value_pairs_single(
         &self,
         ctx: &CacheContext,
         keys: &[String],
         opts: &[MemcacheOption],
-    ) -> Result<HashMap<String, Vec<u8>>, MemcacheError> {
+    ) -> Result<Vec<(String, Vec<u8>)>, MemcacheError> {
         let start = Instant::now();
         self.metrics.inc_operation(OP_GET_MULTI);
-        let items = self.client.get_multi_values(ctx, keys, opts).await;
+        let items = self.client.get_multi_value_pairs(ctx, keys, opts).await;
         match &items {
             Err(err) => self.track_error(
                 OP_GET_MULTI,
@@ -1046,7 +1065,7 @@ impl MemcachedClient {
                 &["msg", "failed to get multiple items from memcached"],
             ),
             Ok(items) => {
-                let total: usize = items.values().map(Vec::len).sum();
+                let total: usize = items.iter().map(|(_, value)| value.len()).sum();
                 self.metrics.observe_data_size(OP_GET_MULTI, total as f64);
                 self.metrics
                     .observe_duration(OP_GET_MULTI, start.elapsed().as_secs_f64());
@@ -1081,19 +1100,32 @@ impl MemcachedClient {
     }
 
     fn sort_keys_by_server(&self, keys: &[String]) -> Vec<String> {
-        let mut bucketed: HashMap<String, Vec<String>> = HashMap::new();
-        for key in keys {
+        let mut groups: Vec<(Arc<dyn NetAddr>, Vec<usize>)> = Vec::new();
+        for (idx, key) in keys.iter().enumerate() {
             let addr = match self.selector.pick_server(key) {
-                Ok(addr) => addr.as_string(),
+                Ok(addr) => addr,
                 Err(_) => return keys.to_vec(),
             };
-            bucketed.entry(addr).or_default().push(key.clone());
+            let at = match groups.iter().position(|(known, _)| Arc::ptr_eq(known, &addr)) {
+                Some(at) => at,
+                None => {
+                    let name = addr.as_string();
+                    match groups.iter().position(|(known, _)| known.as_string() == name) {
+                        Some(at) => at,
+                        None => {
+                            groups.push((addr, Vec::new()));
+                            groups.len() - 1
+                        }
+                    }
+                }
+            };
+            groups[at].1.push(idx);
         }
         self.metrics
-            .observe_servers_touched(OP_GET_MULTI, bucketed.len() as f64);
+            .observe_servers_touched(OP_GET_MULTI, groups.len() as f64);
         let mut out = Vec::with_capacity(keys.len());
-        for values in bucketed.into_values() {
-            out.extend(values);
+        for (_, indices) in groups {
+            out.extend(indices.into_iter().map(|idx| keys[idx].clone()));
         }
         out
     }
@@ -1135,10 +1167,12 @@ impl MemcachedClient {
         }
         self.metrics.requests.inc_by(keys.len() as f64);
         let options = to_memcache_options(opts);
-        let (hits, err) = match self.get_multi_values_batched(ctx, keys, &options).await {
+        let (pairs, err) = match self.get_multi_values_batched(ctx, keys, &options).await {
             Ok(result) => result,
             Err(err) => return (HashMap::new(), Some(err)),
         };
+        let mut hits = HashMap::with_capacity(pairs.len());
+        hits.extend(pairs);
         self.metrics.hits.inc_by(hits.len() as f64);
         (hits, err.map(CacheError::Memcache))
     }

@@ -175,6 +175,8 @@ struct FetchResponse {
 /// Ported from MetaFetcher in pkg/storage/tsdb/block/fetcher.go.
 pub struct MetaFetcher {
     bucket: BucketClient,
+    /// Go `ReaderWithExpectedErrs(IsObjNotFoundErr)` for `meta.json`: a 404 is not a failure.
+    meta_bucket: BucketClient,
     concurrency: usize,
     cache_dir: PathBuf,
     metrics: FetcherMetrics,
@@ -202,6 +204,7 @@ impl MetaFetcher {
             fs::create_dir_all(&cache_dir)?;
         }
         Ok(Self {
+            meta_bucket: bucket.with_expected_not_found(),
             bucket,
             concurrency: concurrency.max(1),
             cache_dir,
@@ -412,7 +415,7 @@ impl MetaFetcher {
         }
 
         let meta_file = format!("{id}/{META_FILENAME}");
-        let content = match self.bucket.download(&meta_file).await {
+        let content = match self.meta_bucket.download(&meta_file).await {
             Ok(b) => b,
             Err(err) if err.is_not_found() => return Err(MetaFetcherError::MetaNotFound),
             Err(err) => return Err(MetaFetcherError::Bucket(err)),
