@@ -2,11 +2,18 @@
 //!
 //! Ported from github.com/grafana/mimir/pkg/usagetracker/tracker_test.go
 
+#[path = "../../mimir-storage/tests/upstream_storage_part2_helpers.rs"]
+mod kafka;
+
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use kafka::{FakeKafkaCluster, HookAction};
+use kafka_protocol::error::ResponseError;
+use kafka_protocol::messages::create_topics_response::CreatableTopicResult;
+use kafka_protocol::messages::CreateTopicsResponse;
 use mimir_proto::ringpb::{Desc, InstanceDesc, InstanceState, PartitionRingDesc};
 use mimir_ring::kv::inmemory::{InMemoryKv, InMemoryStore};
 use mimir_ring::kv::KvClient;
@@ -18,7 +25,10 @@ use mimir_ring::ring::{Ring, RingSettings};
 use mimir_storage::bucket::BucketClient;
 use mimir_usagetracker::config::Config;
 use mimir_usagetracker::partition_handler::{KafkaRecord, PartitionBroker};
-use mimir_usagetracker::tracker::{instance_partitions, new_partition_ring_watcher, UsageTracker};
+use mimir_usagetracker::tracker::{
+    instance_partitions, new_partition_ring_watcher, BrokerFactory, UsageTracker,
+};
+use prometheus::Registry;
 
 const PARTITIONS: i32 = 16;
 
@@ -118,6 +128,17 @@ fn test_tracker_with_overrides(
     overrides: Arc<mimir_config::Overrides>,
     configure: impl FnOnce(&mut Config),
 ) -> Arc<UsageTracker> {
+    test_tracker_with_registry(fixture, instance_id, zone, overrides, None, configure)
+}
+
+fn test_tracker_with_registry(
+    fixture: &Fixture,
+    instance_id: &str,
+    zone: &str,
+    overrides: Arc<mimir_config::Overrides>,
+    registry: Option<Arc<Registry>>,
+    configure: impl FnOnce(&mut Config),
+) -> Arc<UsageTracker> {
     let mut cfg = Config {
         partitions: i64::from(PARTITIONS),
         ..Config::default()
@@ -143,8 +164,8 @@ fn test_tracker_with_overrides(
         instance_ring.clone(),
         Duration::from_secs(60),
     ));
-    let broker_factory: Arc<dyn Fn(i32) -> Arc<dyn PartitionBroker> + Send + Sync> =
-        Arc::new(|_| Arc::new(FakeBroker));
+    let broker_factory: BrokerFactory =
+        Arc::new(|_| Ok(Arc::new(FakeBroker) as Arc<dyn PartitionBroker>));
     UsageTracker::new(
         cfg,
         instance_ring,
@@ -155,7 +176,7 @@ fn test_tracker_with_overrides(
         Arc::clone(&fixture.bucket),
         broker_factory,
         overrides,
-        None,
+        registry,
     )
     .unwrap()
 }
@@ -349,27 +370,259 @@ async fn test_usage_tracker_enforces_overrides_limits() {
     a0.stop_and_await_terminated().await;
 }
 
-// Go creates the events and snapshots-metadata topics at startup when auto-create is enabled.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_usage_tracker_creates_kafka_topics_at_startup() {
-    let f = fixture();
-    let events = test_tracker(&f, "usage-tracker-zone-a-0", "zone-a", |cfg| {
-        cfg.events_storage_writer.auto_create_topic_enabled = true;
-        cfg.events_storage_writer.address.set("127.0.0.1:1");
-    });
-    let err = events.start_and_await_running().await.unwrap_err();
-    assert!(
-        err.contains("failed to create Kafka topic for usage-tracker events"),
-        "{err}"
-    );
+type CreateTopicRequests = Arc<Mutex<Vec<(String, i32)>>>;
 
-    let snapshots = test_tracker(&f, "usage-tracker-zone-a-0", "zone-a", |cfg| {
-        cfg.snapshots_metadata_writer.auto_create_topic_enabled = true;
-        cfg.snapshots_metadata_writer.address.set("127.0.0.1:1");
-    });
-    let err = snapshots.start_and_await_running().await.unwrap_err();
-    assert!(
-        err.contains("failed to create Kafka topic for usage-tracker snapshots metadata"),
-        "{err}"
+/// Records every (topic, partitions) CreateTopics asks for and lets the cluster handle it.
+fn record_create_topics(cluster: &FakeKafkaCluster) -> CreateTopicRequests {
+    let seen: CreateTopicRequests = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    *cluster.hooks.create_topics.lock() = Some(Arc::new(move |req| {
+        let sink = Arc::clone(&sink);
+        Box::pin(async move {
+            for topic in &req.topics {
+                sink.lock()
+                    .unwrap()
+                    .push((topic.name.0.as_str().to_string(), topic.num_partitions));
+            }
+            HookAction::PassThrough
+        })
+    }));
+    seen
+}
+
+fn kafka_topics_config(cfg: &mut Config, events: &FakeKafkaCluster, snapshots: &FakeKafkaCluster) {
+    cfg.events_storage_writer.auto_create_topic_enabled = true;
+    cfg.events_storage_writer.address.set(&events.addr);
+    cfg.events_storage_writer.topic = "ut-events-topic".to_string();
+    cfg.events_storage_writer.auto_create_topic_default_partitions = 16;
+    cfg.snapshots_metadata_writer.auto_create_topic_enabled = true;
+    cfg.snapshots_metadata_writer.address.set(&snapshots.addr);
+    cfg.snapshots_metadata_writer.topic = "ut-snapshots-topic".to_string();
+    cfg.snapshots_metadata_writer.auto_create_topic_default_partitions = 8;
+}
+
+// Go creates the events and snapshots-metadata topics at startup when auto-create is enabled, each
+// on its own writer's cluster with its own name and partition count; topics that already exist
+// are fine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_usage_tracker_creates_both_configured_topics_at_startup() {
+    let events_kafka = FakeKafkaCluster::start(0, "").await;
+    let snapshots_kafka = FakeKafkaCluster::start(0, "").await;
+    let events_seen = record_create_topics(&events_kafka);
+    let snapshots_seen = record_create_topics(&snapshots_kafka);
+
+    for round in 0..2 {
+        let f = fixture();
+        register_instance(&f.instance_kv, "usage-tracker-zone-a-0", "zone-a", 1).await;
+        let t = test_tracker(&f, "usage-tracker-zone-a-0", "zone-a", |cfg| {
+            kafka_topics_config(cfg, &events_kafka, &snapshots_kafka)
+        });
+        t.start_and_await_running()
+            .await
+            .unwrap_or_else(|e| panic!("startup round {round}: {e}"));
+        t.stop_and_await_terminated().await;
+
+        if round == 0 {
+            assert_eq!(vec!["ut-events-topic".to_string()], events_kafka.list_topics());
+            assert_eq!(
+                vec!["ut-snapshots-topic".to_string()],
+                snapshots_kafka.list_topics()
+            );
+        }
+    }
+
+    assert_eq!(
+        vec![("ut-events-topic".to_string(), 16); 2],
+        *events_seen.lock().unwrap(),
+        "the events topic is requested with its own name and partition count on every start"
     );
+    assert_eq!(
+        vec![("ut-snapshots-topic".to_string(), 8); 2],
+        *snapshots_seen.lock().unwrap()
+    );
+    assert_eq!(vec!["ut-events-topic".to_string()], events_kafka.list_topics());
+    assert_eq!(
+        vec!["ut-snapshots-topic".to_string()],
+        snapshots_kafka.list_topics()
+    );
+    events_kafka.close();
+    snapshots_kafka.close();
+}
+
+// The broker's refusal reaches the operator with Kafka's own error text (franz-go kerr), for each
+// of the two writers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_usage_tracker_topic_creation_failure_carries_kafka_error_text() {
+    for events_fails in [true, false] {
+        let events_kafka = FakeKafkaCluster::start(0, "").await;
+        let snapshots_kafka = FakeKafkaCluster::start(0, "").await;
+        let denied = if events_fails { &events_kafka } else { &snapshots_kafka };
+        *denied.hooks.create_topics.lock() = Some(Arc::new(|req| {
+            Box::pin(async move {
+                let mut resp = CreateTopicsResponse::default();
+                for topic in &req.topics {
+                    let mut tr = CreatableTopicResult::default();
+                    tr.name = topic.name.clone();
+                    tr.error_code = ResponseError::TopicAuthorizationFailed.code();
+                    resp.topics.push(tr);
+                }
+                HookAction::Respond(resp)
+            })
+        }));
+
+        let f = fixture();
+        register_instance(&f.instance_kv, "usage-tracker-zone-a-0", "zone-a", 1).await;
+        let t = test_tracker(&f, "usage-tracker-zone-a-0", "zone-a", |cfg| {
+            kafka_topics_config(cfg, &events_kafka, &snapshots_kafka)
+        });
+        let err = t.start_and_await_running().await.unwrap_err();
+        let (what, topic) = if events_fails {
+            ("events", "ut-events-topic")
+        } else {
+            ("snapshots metadata", "ut-snapshots-topic")
+        };
+        let want = format!(
+            "failed to create Kafka topic for usage-tracker {what}: failed to create topic {topic}: TOPIC_AUTHORIZATION_FAILED: Not authorized to access topics: [Topic authorization failed.]"
+        );
+        assert!(err.contains(&want), "{err}");
+        events_kafka.close();
+        snapshots_kafka.close();
+    }
+}
+
+type Samples = Vec<(BTreeMap<String, String>, f64)>;
+
+fn samples(reg: &Registry, family: &str) -> Samples {
+    let mut out = Vec::new();
+    for mf in reg.gather() {
+        if mf.get_name() != family {
+            continue;
+        }
+        for m in mf.get_metric() {
+            let labels = m
+                .get_label()
+                .iter()
+                .map(|l| (l.get_name().to_string(), l.get_value().to_string()))
+                .collect();
+            let value = if m.has_gauge() {
+                m.get_gauge().get_value()
+            } else if m.has_counter() {
+                m.get_counter().get_value()
+            } else {
+                0.0
+            };
+            out.push((labels, value));
+        }
+    }
+    out
+}
+
+fn for_partition(samples: &Samples, partition: i32) -> Samples {
+    samples
+        .iter()
+        .filter(|(l, _)| l.get("partition").map(String::as_str) == Some(partition.to_string().as_str()))
+        .cloned()
+        .collect()
+}
+
+async fn wait_for_samples(reg: &Registry, family: &str, partition: i32) -> Samples {
+    for _ in 0..500 {
+        let got = for_partition(&samples(reg, family), partition);
+        if !got.is_empty() {
+            return got;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no {family} samples for partition {partition}");
+}
+
+// The tracker exposes per-partition handler, store and lifecycler metrics through its real
+// registerer and removes them when a partition is released; re-acquiring the partition registers
+// fresh ones without touching the other partitions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_usage_tracker_partition_metrics_follow_partition_ownership() {
+    let f = fixture();
+    register_instance(&f.instance_kv, "usage-tracker-zone-a-0", "zone-a", 1).await;
+    let registry = Arc::new(Registry::new());
+    let a0 = test_tracker_with_registry(
+        &f,
+        "usage-tracker-zone-a-0",
+        "zone-a",
+        Arc::new(mimir_config::Overrides::new(mimir_config::LimitsConfig::default())),
+        Some(Arc::clone(&registry)),
+        |cfg| {
+            cfg.partitions = 4;
+            cfg.max_partitions_to_create_per_reconcile = 4;
+        },
+    );
+    a0.start_and_await_running().await.unwrap();
+    a0.reconcile_partitions().await.unwrap();
+    assert_eq!(4, a0.partitions.read().len());
+
+    let tenant_series: [(i32, u64); 2] = [(1, 3), (2, 5)];
+    for (pid, count) in tenant_series {
+        let mut hashes: Vec<u64> = (1..=count).collect();
+        a0.running_partition(pid)
+            .unwrap()
+            .store()
+            .track_series("tenant-x", &mut hashes, SystemTime::now())
+            .unwrap();
+    }
+
+    for pid in 0..4 {
+        let loaded = wait_for_samples(&registry, "cortex_usage_tracker_snapshot_load_failed_at_startup", pid).await;
+        assert_eq!(1, loaded.len(), "partition {pid}: {loaded:?}");
+        assert_eq!(0.0, loaded[0].1);
+        wait_for_samples(&registry, "cortex_partition_ring_lifecycler_reconciles_total", pid).await;
+    }
+    for (pid, count) in tenant_series {
+        let active = for_partition(&samples(&registry, "cortex_usage_tracker_active_series"), pid);
+        assert_eq!(1, active.len(), "{active:?}");
+        assert_eq!("tenant-x", active[0].0["user"]);
+        assert_eq!(count as f64, active[0].1);
+    }
+
+    // Release partition 1.
+    let released = a0.running_partition(1).unwrap();
+    released.stop_and_await_terminated().await;
+    a0.partitions.write().remove(&1);
+    for family in [
+        "cortex_usage_tracker_snapshot_load_failed_at_startup",
+        "cortex_partition_ring_lifecycler_reconciles_total",
+        "cortex_usage_tracker_active_series",
+    ] {
+        assert!(
+            for_partition(&samples(&registry, family), 1).is_empty(),
+            "{family} of the released partition must be gone"
+        );
+    }
+    let still = for_partition(&samples(&registry, "cortex_usage_tracker_active_series"), 2);
+    assert_eq!(5.0, still[0].1, "partition 2 is undisturbed");
+    wait_for_samples(&registry, "cortex_partition_ring_lifecycler_reconciles_total", 2).await;
+
+    // Re-acquire it: a new handler must register again and its metrics must be scraped.
+    a0.reconcile_partitions().await.unwrap();
+    assert_eq!(4, a0.partitions.read().len());
+    let loaded = wait_for_samples(&registry, "cortex_usage_tracker_snapshot_load_failed_at_startup", 1).await;
+    assert_eq!(1, loaded.len());
+    wait_for_samples(&registry, "cortex_partition_ring_lifecycler_reconciles_total", 1).await;
+    assert!(
+        for_partition(&samples(&registry, "cortex_usage_tracker_active_series"), 1).is_empty(),
+        "the new handler starts with an empty store"
+    );
+    let still = for_partition(&samples(&registry, "cortex_usage_tracker_active_series"), 2);
+    assert_eq!(5.0, still[0].1);
+
+    a0.stop_and_await_terminated().await;
+    for family in [
+        "cortex_usage_tracker_snapshot_load_failed_at_startup",
+        "cortex_usage_tracker_active_series",
+    ] {
+        assert!(
+            samples(&registry, family)
+                .iter()
+                .all(|(l, _)| !l.contains_key("partition")),
+            "{family} must be gone after the tracker stopped"
+        );
+    }
 }

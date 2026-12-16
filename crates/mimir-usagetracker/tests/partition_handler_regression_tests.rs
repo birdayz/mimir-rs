@@ -654,9 +654,11 @@ async fn test_startup_error_mentioning_timeout_text_still_fails() {
     assert!(err.contains("failed to get snapshot file"), "{err}");
 }
 
-// F21: the snapshot checkpoint must not skip peer events that were not yet applied.
+// F21/F17: the snapshot record carries the last published event offset exactly like Go, so the
+// snapshot waits until the consumer applied every event up to it instead of checkpointing past an
+// unapplied peer event.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_snapshot_checkpoint_does_not_skip_unconsumed_peer_events() {
+async fn test_snapshot_waits_for_unconsumed_peer_events_before_checkpointing_published_offset() {
     let broker = MockBroker::new(Duration::ZERO);
     let bucket = Arc::new(BucketClient::new_in_memory("snapshots"));
     broker.fetch_closed.store(true, Ordering::SeqCst);
@@ -673,17 +675,33 @@ async fn test_snapshot_checkpoint_does_not_skip_unconsumed_peer_events() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(2, broker.events_len(), "own event must be published at offset 1");
-    a.publish_snapshot().await.unwrap();
+
+    let snapshotting = {
+        let a = Arc::clone(&a);
+        tokio::spawn(async move { a.publish_snapshot().await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !snapshotting.is_finished(),
+        "the snapshot must wait for the peer event at offset 0 to be applied"
+    );
+    assert!(broker.snapshots.lock().unwrap().is_empty());
+
+    broker.fetch_closed.store(false, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(10), snapshotting)
+        .await
+        .expect("snapshot did not resume once the consumer caught up")
+        .unwrap()
+        .unwrap();
     stop(&a).await;
 
     let record =
         SnapshotRecord::decode(broker.snapshots.lock().unwrap()[0].value.as_slice()).unwrap();
     assert_eq!(
-        0, record.last_event_offset_published_before_snapshot,
-        "peer event at offset 0 was never applied, so no replay checkpoint may skip it"
+        1, record.last_event_offset_published_before_snapshot,
+        "the record carries the published offset, and only after every event up to it was applied"
     );
 
-    broker.fetch_closed.store(false, Ordering::SeqCst);
     let b = new_handler(broker.clone(), bucket, "usage-tracker-zone-c-0", |_| {});
     start_expect_ok(&b).await;
     assert_eq!(
@@ -693,6 +711,41 @@ async fn test_snapshot_checkpoint_does_not_skip_unconsumed_peer_events() {
         ]),
         b.store().series_counts_for_tests()
     );
+    stop(&b).await;
+}
+
+// F20: a positive local producer offset is persisted exactly, also when a later peer event was
+// applied after it, and a restoring instance resumes from it without losing either side.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_snapshot_checkpoint_is_exact_positive_published_offset_after_later_peer_event() {
+    let broker = MockBroker::new(Duration::ZERO);
+    let bucket = Arc::new(BucketClient::new_in_memory("snapshots"));
+    let a = new_handler(broker.clone(), bucket.clone(), "usage-tracker-zone-a-0", |_| {});
+    start_expect_ok(&a).await;
+    broker.push_event(peer("series_created"), series_created_event("peer-tenant", &[1, 2]));
+    a.store()
+        .track_series("own-tenant", &mut [10, 11], SystemTime::now())
+        .unwrap();
+    for _ in 0..250 {
+        if broker.events_len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(2, broker.events_len(), "own event must be published at offset 1");
+    broker.push_event(peer("series_created"), series_created_event("peer-tenant", &[3]));
+    let want = BTreeMap::from([("own-tenant".to_string(), 2), ("peer-tenant".to_string(), 3)]);
+    assert_eq!(want, wait_for(&a, &want).await);
+
+    a.publish_snapshot().await.unwrap();
+    stop(&a).await;
+    let record =
+        SnapshotRecord::decode(broker.snapshots.lock().unwrap()[0].value.as_slice()).unwrap();
+    assert_eq!(1, record.last_event_offset_published_before_snapshot);
+
+    let b = new_handler(broker.clone(), bucket, "usage-tracker-zone-c-0", |_| {});
+    start_expect_ok(&b).await;
+    assert_eq!(want, b.store().series_counts_for_tests());
     stop(&b).await;
 }
 

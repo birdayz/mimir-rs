@@ -14,6 +14,7 @@ use mimir_common::services::{
     ServiceError, State,
 };
 use mimir_storage::bucket::BucketClient;
+use mimir_storage::ingest::labeled_registry::{register_labeled_children, LabeledChildren};
 use mimir_storage::ingest::{KafkaClient, KafkaReaderClient, KafkaWriterClient};
 use parking_lot::Mutex;
 use prometheus::{Counter, CounterVec, Gauge, Opts, Registry};
@@ -26,6 +27,9 @@ use crate::tracker_store::{Events, Limiter, TrackerStore};
 use crate::usagetrackerpb::{SeriesCreatedEvent, SnapshotEvent, SnapshotFile, SnapshotRecord};
 
 const KAFKA_LIST_OFFSET_END: i64 = -1;
+
+/// Longest a snapshot waits for the consumer to apply the events it checkpoints.
+const SNAPSHOT_EVENTS_APPLIED_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub const INSTANCE_RECORD_HEADER: &str = "instance";
 pub const EVENT_TYPE_RECORD_HEADER: &str = "event_type";
@@ -104,6 +108,12 @@ pub trait PartitionBroker: Send + Sync {
     ) -> Result<Vec<KafkaRecord>, String> {
         self.fetch(partition, offset, max_records, max_wait).await
     }
+    /// Registries holding the broker's own metrics (e.g. its Kafka reader clients). The partition
+    /// handler exposes them with the `partition` label while it runs and removes them when it
+    /// stops.
+    fn metrics_registries(&self) -> Vec<Registry> {
+        Vec::new()
+    }
     async fn close(&self);
 }
 
@@ -116,6 +126,7 @@ pub struct KafkaPartitionBroker {
     snapshots_topic: String,
     compression: mimir_storage::ingest::KafkaCompression,
     fetch_max_wait: Duration,
+    metrics: Vec<Registry>,
 }
 
 impl KafkaPartitionBroker {
@@ -139,7 +150,13 @@ impl KafkaPartitionBroker {
             snapshots_topic,
             compression,
             fetch_max_wait,
+            metrics: Vec::new(),
         }
+    }
+
+    pub fn with_metrics_registries(mut self, metrics: Vec<Registry>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     fn writer(&self, partition: i32) -> (&Arc<KafkaWriterClient>, &str) {
@@ -341,6 +358,10 @@ impl PartitionBroker for KafkaPartitionBroker {
             .map_err(|e| e.to_string())
     }
 
+    fn metrics_registries(&self) -> Vec<Registry> {
+        self.metrics.clone()
+    }
+
     async fn close(&self) {
         self.events_reader.close().await;
         self.snapshots_reader.close().await;
@@ -357,6 +378,12 @@ pub struct PartitionHandler {
     broker: Arc<dyn PartitionBroker>,
     bucket: Arc<BucketClient>,
     registry: Option<Arc<Registry>>,
+    /// Go's per-handler `reg`: the handler's own counters and the partition lifecycler's metrics.
+    /// Together with the broker's registries it is exposed through `registry` as one collector
+    /// with the `partition` label while the handler runs.
+    metrics_registry: Registry,
+    partition_collector: Mutex<Option<LabeledChildren>>,
+    store_collector_registered: AtomicBool,
 
     snapshots_tx: tokio::sync::mpsc::Sender<(i64, SnapshotEvent)>,
     snapshots_rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<(i64, SnapshotEvent)>>,
@@ -411,7 +438,8 @@ impl PartitionHandler {
         );
         let (snapshots_tx, snapshot_rx) =
             tokio::sync::mpsc::channel(cfg.num_shards.max(1) as usize);
-        let metrics = PartitionMetrics::new(partition_id);
+        let metrics_registry = Registry::new();
+        let metrics = PartitionMetrics::new(&metrics_registry);
         let handler = Arc::new(PartitionHandler {
             cfg,
             partition_id,
@@ -420,6 +448,9 @@ impl PartitionHandler {
             broker,
             bucket,
             registry,
+            metrics_registry,
+            partition_collector: Mutex::new(None),
+            store_collector_registered: AtomicBool::new(false),
             snapshots_tx,
             snapshots_rx: tokio::sync::Mutex::new(snapshot_rx),
             pending_rx: tokio::sync::Mutex::new(pending_rx),
@@ -486,6 +517,12 @@ impl PartitionHandler {
         &self.store
     }
 
+    /// Registry for metrics owned by this handler's partition (the partition lifecycler's
+    /// counters). It is exported with the `partition` label only while the handler runs.
+    pub fn metrics_registry(&self) -> &Registry {
+        &self.metrics_registry
+    }
+
     pub fn state(&self) -> State {
         self.service.get().map(|s| s.state()).unwrap_or(State::New)
     }
@@ -528,8 +565,18 @@ impl PartitionHandler {
         *self.lifecycler.lock() = Some(lifecycler);
     }
 
+    /// A failed start never reaches the stopping hook, so every registration made on the way is
+    /// rolled back here and nothing of a half-started handler stays scrapeable.
     async fn start(&self, ctx: ServiceContext) -> Result<(), ServiceError> {
-        self.register_metrics();
+        let res = self.start_inner(ctx).await;
+        if res.is_err() {
+            self.unregister_metrics();
+        }
+        res
+    }
+
+    async fn start_inner(&self, ctx: ServiceContext) -> Result<(), ServiceError> {
+        self.register_collector()?;
         if let Err(err) = self.try_load_snapshot_and_events(ctx.clone()).await {
             self.snapshot_load_failed_at_startup.set(1.0);
             match err {
@@ -544,6 +591,7 @@ impl PartitionHandler {
             }
         }
         self.store.update_limits();
+        self.register_store_collector()?;
         let lifecycler = self.lifecycler.lock().clone();
         if let Some(lifecycler) = lifecycler {
             let svc = lifecycler.into_service();
@@ -582,40 +630,65 @@ impl PartitionHandler {
         Ok(())
     }
 
-    fn partition_collectors(&self) -> Vec<Box<dyn prometheus::core::Collector>> {
-        vec![
-            Box::new(self.snapshot_load_failed_at_startup.clone()),
-            Box::new(self.event_fetch_failures.clone()),
-            Box::new(self.series_created_events_received.clone()),
-            Box::new(self.series_created_events_total_errors.clone()),
-            Box::new(self.series_created_events_publish_failures.clone()),
-            Box::new(self.snapshot_events_received.clone()),
-            Box::new(self.snapshot_events_total_errors.clone()),
-            Box::new(self.snapshot_events_publish_failures.clone()),
-            Box::new(crate::tracker_store_collector::PartitionTrackerStoreCollector::for_partition(
+    fn store_collector(&self) -> Box<dyn prometheus::core::Collector> {
+        Box::new(
+            crate::tracker_store_collector::PartitionTrackerStoreCollector::for_partition(
                 Arc::clone(&self.store),
                 self.partition_id,
-            )),
-        ]
+            ),
+        )
     }
 
-    fn register_metrics(&self) {
-        let Some(reg) = &self.registry else {
-            return;
+    /// Go `registerer.Register(p.collector)`: the partition's child registries as one collector.
+    fn register_collector(&self) -> Result<(), ServiceError> {
+        let Some(parent) = &self.registry else {
+            return Ok(());
         };
-        for collector in self.partition_collectors() {
-            if let Err(err) = reg.register(collector) {
-                warn!(partition = self.partition_id, err = %err, "unable to register partition handler collector");
-            }
-        }
+        let mut children = vec![self.metrics_registry.clone()];
+        children.extend(self.broker.metrics_registries());
+        let partition = self.partition_id.to_string();
+        let handle = register_labeled_children(
+            parent,
+            children,
+            &[("partition", partition.as_str())],
+            Some(crate::kafka_metrics::double_underscore),
+        )
+        .map_err(|e| {
+            ServiceError::failure(format!(
+                "unable to register partition handler collector as Prometheus collector: {e}"
+            ))
+        })?;
+        *self.partition_collector.lock() = Some(handle);
+        Ok(())
     }
 
+    /// Go `partitionRegisterer.Register(p.store)`, done only after the snapshot and events were
+    /// loaded so a scrape never sees a partially restored store.
+    fn register_store_collector(&self) -> Result<(), ServiceError> {
+        let Some(parent) = &self.registry else {
+            return Ok(());
+        };
+        parent.register(self.store_collector()).map_err(|e| {
+            ServiceError::failure(format!(
+                "unable to register tracker store as Prometheus collector: {e}"
+            ))
+        })?;
+        self.store_collector_registered
+            .store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Removes only what this handler registered, so a replacement handler for the same
+    /// partition is never affected.
     fn unregister_metrics(&self) {
-        let Some(reg) = &self.registry else {
+        let Some(parent) = &self.registry else {
             return;
         };
-        for collector in self.partition_collectors() {
-            let _ = reg.unregister(collector);
+        if self.store_collector_registered.swap(false, Ordering::AcqRel) {
+            let _ = parent.unregister(self.store_collector());
+        }
+        if let Some(handle) = self.partition_collector.lock().take() {
+            handle.unregister(parent);
         }
     }
 
@@ -958,11 +1031,12 @@ impl PartitionHandler {
         let mut file_data_len = 0usize;
         let t0 = SystemTime::now();
         // Go records the last series-created event this instance published
-        // (partitionHandler.lastPublishedEventOffset); never replay-skip events that were not yet applied.
-        let first_snapshot_event_offset = self
-            .last_published_event_offset
-            .load(Ordering::Acquire)
-            .min(self.applied_event_offset());
+        // (partitionHandler.lastPublishedEventOffset) in the snapshot record, and a restoring peer
+        // resumes right after it. Wait until every event up to that watermark is applied here, so the
+        // snapshot covers it and the checkpoint can never skip an event the snapshot lacks.
+        let first_snapshot_event_offset = self.last_published_event_offset.load(Ordering::Acquire);
+        self.wait_for_events_applied(first_snapshot_event_offset)
+            .await?;
         let mut last_snapshot_event_offset = 0i64;
 
         for s in 0..self.store.num_shards() {
@@ -996,6 +1070,20 @@ impl PartitionHandler {
         self.broker
             .produce(-self.partition_id - 1, Vec::new(), data)
             .await?;
+        Ok(())
+    }
+
+    async fn wait_for_events_applied(&self, watermark: i64) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        while self.applied_event_offset() < watermark {
+            if started.elapsed() >= SNAPSHOT_EVENTS_APPLIED_TIMEOUT {
+                return Err(format!(
+                    "events up to offset {watermark} were not applied within {SNAPSHOT_EVENTS_APPLIED_TIMEOUT:?} (applied up to {}), not publishing a snapshot that could skip them",
+                    self.applied_event_offset()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         Ok(())
     }
 
@@ -1265,29 +1353,31 @@ struct PartitionMetrics {
 }
 
 impl PartitionMetrics {
-    /// Every family carries the constant `partition` label like Go's `WrapCollectorWith(partitionLabels, reg)`.
-    fn new(partition_id: i32) -> Self {
-        let opts = |name: &str, help: &str| {
-            Opts::new(name, help).const_label("partition", partition_id.to_string())
-        };
+    /// Registers into the handler's own registry; the `partition` label is added when that registry
+    /// is exported, like Go's `WrapCollectorWith(partitionLabels, reg)`.
+    fn new(reg: &Registry) -> Self {
         let counter = |name: &str, help: &str| {
-            Counter::with_opts(opts(name, help)).unwrap_or_else(|_| {
-                Counter::with_opts(Opts::new("invalid_c", "invalid")).expect("fallback")
-            })
+            let c = Counter::new(name, help).unwrap_or_else(|_| {
+                Counter::new("invalid_c", "invalid").expect("fallback")
+            });
+            let _ = reg.register(Box::new(c.clone()));
+            c
         };
         let counter_vec = |name: &str, help: &str| {
-            CounterVec::new(opts(name, help), &["error"]).unwrap_or_else(|_| {
+            let c = CounterVec::new(Opts::new(name, help), &["error"]).unwrap_or_else(|_| {
                 CounterVec::new(Opts::new("invalid_cv", "invalid"), &["error"]).expect("fallback")
-            })
+            });
+            let _ = reg.register(Box::new(c.clone()));
+            c
         };
+        let snapshot_load_failed_at_startup = Gauge::new(
+            "cortex_usage_tracker_snapshot_load_failed_at_startup",
+            "Set to 1 when the partition handler failed to load the snapshot and events within the snapshot interval at startup; reset to 0 after 10 minutes.",
+        )
+        .unwrap_or_else(|_| Gauge::new("invalid_g", "invalid").expect("fallback"));
+        let _ = reg.register(Box::new(snapshot_load_failed_at_startup.clone()));
         Self {
-            snapshot_load_failed_at_startup: Gauge::with_opts(opts(
-                "cortex_usage_tracker_snapshot_load_failed_at_startup",
-                "Set to 1 when the partition handler failed to load the snapshot and events within the snapshot interval at startup; reset to 0 after 10 minutes.",
-            ))
-            .unwrap_or_else(|_| {
-                Gauge::with_opts(Opts::new("invalid_g", "invalid")).expect("fallback")
-            }),
+            snapshot_load_failed_at_startup,
             event_fetch_failures: counter(
                 "cortex_usage_tracker_event_fetch_failures_total",
                 "Total number of failures while fetching events from Kafka.",

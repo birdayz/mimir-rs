@@ -381,9 +381,19 @@ impl KvClient for MetricsKvClient {
         cancel: ServiceContext,
         f: WatchPrefixFn,
     ) -> BoxFuture<'a, ()> {
+        self.watch_prefix_ready(prefix, cancel, Box::new(|| {}), f)
+    }
+
+    fn watch_prefix_ready<'a>(
+        &'a self,
+        prefix: &'a str,
+        cancel: ServiceContext,
+        ready: super::WatchReadyFn,
+        f: WatchPrefixFn,
+    ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let start = Instant::now();
-            self.c.watch_prefix(prefix, cancel, f).await;
+            self.c.watch_prefix_ready(prefix, cancel, ready, f).await;
             self.observe("WatchPrefix", &error_code(None), start);
         })
     }

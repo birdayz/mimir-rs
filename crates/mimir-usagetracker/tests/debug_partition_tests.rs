@@ -361,8 +361,14 @@ fn test_usage_tracker_pages_close_script_tags() {
         tenant: String::new(),
         shards: Vec::new(),
     });
-    for page in [partitions, partition] {
-        assert!(page.contains("</script>"), "{page}");
+    for (page, scripts) in [(partitions, 1), (partition, 2)] {
         assert!(!page.contains("<\\/script>"), "{page}");
+        let opened = page.matches("<script").count();
+        assert_eq!(scripts, opened, "bootstrap (and inline) script expected: {page}");
+        assert_eq!(
+            opened,
+            page.matches("</script>").count(),
+            "every script tag must be closed: {page}"
+        );
     }
 }

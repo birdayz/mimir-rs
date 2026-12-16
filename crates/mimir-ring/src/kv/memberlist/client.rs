@@ -4004,6 +4004,16 @@ impl KvClient for MemberlistKvClient {
         &'a self,
         prefix: &'a str,
         cancel: ServiceContext,
+        f: Box<dyn FnMut(&str, Box<dyn Any + Send + Sync>) -> bool + Send>,
+    ) -> BoxFuture<'a, ()> {
+        self.watch_prefix_ready(prefix, cancel, Box::new(|| {}), f)
+    }
+
+    fn watch_prefix_ready<'a>(
+        &'a self,
+        prefix: &'a str,
+        cancel: ServiceContext,
+        ready: crate::kv::WatchReadyFn,
         mut f: Box<dyn FnMut(&str, Box<dyn Any + Send + Sync>) -> bool + Send>,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
@@ -4024,6 +4034,7 @@ impl KvClient for MemberlistKvClient {
                 prefix: prefix.to_string(),
                 id: watcher_id,
             };
+            ready();
             loop {
                 tokio::select! {
                     _ = cancel.canceled() => break,

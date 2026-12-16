@@ -880,7 +880,10 @@ pub async fn create_topics(cfg: &KafkaConfig, topics: &[&str]) -> Result<(), Str
                 tracing::info!(task = "autocreate_topic", topic = %topic, "skipped Kafka topic creation because it already exists");
                 continue;
             }
-            return Err(format!("failed to create topic {topic}: {err:?}"));
+            return Err(format!(
+                "failed to create topic {topic}: {}",
+                super::kerr::message(err)
+            ));
         }
         tracing::info!(
             task = "autocreate_topic",

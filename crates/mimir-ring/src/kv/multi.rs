@@ -583,9 +583,20 @@ impl KvClient for MultiKv {
         &'a self,
         prefix: &'a str,
         cancel: ServiceContext,
+        f: Box<dyn FnMut(&str, Box<dyn Any + Send + Sync>) -> bool + Send>,
+    ) -> BoxFuture<'a, ()> {
+        self.watch_prefix_ready(prefix, cancel, Box::new(|| {}), f)
+    }
+
+    fn watch_prefix_ready<'a>(
+        &'a self,
+        prefix: &'a str,
+        cancel: ServiceContext,
+        ready: super::WatchReadyFn,
         mut f: Box<dyn FnMut(&str, Box<dyn Any + Send + Sync>) -> bool + Send>,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            let mut ready = Some(ready);
             let shared_f = Arc::new(Mutex::new(
                 move |k: &str, val: Box<dyn Any + Send + Sync>| f(k, val),
             ));
@@ -603,11 +614,16 @@ impl KvClient for MultiKv {
                 let stopped_by_cb = Arc::new(AtomicBool::new(false));
                 let stopped_flag = stopped_by_cb.clone();
                 let cb_ref = shared_f.clone();
+                let ready_fn: super::WatchReadyFn = match ready.take() {
+                    Some(r) => r,
+                    None => Box::new(|| {}),
+                };
                 primary
                     .client
-                    .watch_prefix(
+                    .watch_prefix_ready(
                         prefix,
                         child_ctx.clone(),
+                        ready_fn,
                         Box::new(move |k, v| {
                             let cont = (cb_ref.lock())(k, v);
                             if !cont {

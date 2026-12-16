@@ -45,6 +45,12 @@ pub const SNAPSHOT_CLEANUP_IDLE_TIMEOUT_FACTOR: i64 = 10;
 
 pub type SharedUsageTracker = Arc<UsageTracker>;
 
+/// Builds the Kafka broker of one partition handler. Called once per owned partition: every
+/// handler owns its Kafka reader clients, like Go's `newPartitionHandler`, so their metrics and
+/// lifetime follow the partition.
+pub type BrokerFactory =
+    Arc<dyn Fn(i32) -> Result<Arc<dyn PartitionBroker>, String> + Send + Sync>;
+
 pub struct UsageTracker {
     pub cfg: Config,
     pub instance_id: i32,
@@ -59,7 +65,7 @@ pub struct UsageTracker {
     pub lost_partitions: Mutex<HashMap<i32, SystemTime>>,
     pub new_shard: Factory,
     pub snapshots_bucket: Arc<mimir_storage::bucket::BucketClient>,
-    pub broker_factory: Arc<dyn Fn(i32) -> Arc<dyn PartitionBroker> + Send + Sync>,
+    pub broker_factory: BrokerFactory,
     pub overrides: Arc<mimir_config::Overrides>,
     pub registerer: Option<Arc<Registry>>,
     pub snapshots_cleanups_total: Option<Counter>,
@@ -141,7 +147,7 @@ impl UsageTracker {
         instance_kv_client: Arc<dyn KvClient>,
         partition_watcher: Arc<PartitionRingWatcher>,
         snapshots_bucket: Arc<mimir_storage::bucket::BucketClient>,
-        broker_factory: Arc<dyn Fn(i32) -> Arc<dyn PartitionBroker> + Send + Sync>,
+        broker_factory: BrokerFactory,
         overrides: Arc<mimir_config::Overrides>,
         registerer: Option<Arc<Registry>>,
     ) -> Result<Arc<Self>, String> {
@@ -560,7 +566,8 @@ impl UsageTracker {
                 skipped += 1;
                 continue;
             }
-            let broker = (self.broker_factory)(pid);
+            let broker = (self.broker_factory)(pid)
+                .map_err(|e| format!("unable to create Kafka clients for partition {pid}: {e}"))?;
             let handler = PartitionHandler::new(
                 pid,
                 Arc::new(self.cfg.clone()),
@@ -576,7 +583,7 @@ impl UsageTracker {
                 pid,
                 &format!("{}/{pid}", self.cfg.instance_ring.instance_id),
                 Arc::clone(&self.partition_kv_client),
-                self.registerer.as_deref(),
+                Some(handler.metrics_registry()),
             )?;
             handler.set_lifecycler(lifecycler);
             handler
@@ -1001,9 +1008,9 @@ pub fn new_partition_lifecycler(
     reg: Option<&Registry>,
 ) -> Result<Arc<PartitionInstanceLifecycler>, String> {
     let params = cfg.to_lifecycler_config(partition_id, instance_id);
-    let partition_reg = reg.map(|r| {
-        cortex_registerer(r).wrap_with([("partition", partition_id.to_string())])
-    });
+    // The partition label is added when the handler exports its registry (Go registers the
+    // lifecycler into the handler's `reg`, wrapped with the partition label as a whole).
+    let partition_reg = reg.map(cortex_registerer);
     PartitionInstanceLifecycler::new(
         PartitionInstanceLifecyclerConfig {
             partition_id: params.partition_id,

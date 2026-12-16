@@ -2,7 +2,7 @@
 //!
 //! Ported from github.com/grafana/mimir/pkg/distributor/ha_tracker.go.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -381,6 +381,11 @@ pub struct DefaultHaTracker {
 
     compute_update_timeout_jitter: Mutex<Option<Box<UpdateTimeoutJitterFn>>>,
     elected_replica_metric: std::sync::atomic::AtomicBool,
+    /// Keys the KV watch delivered while a snapshot sync was in flight (`Some` only during one).
+    /// The watch is newer than the snapshot for these keys, so the sync must not overwrite or
+    /// evict them. Held across every watch event and the sync's apply phase to keep them atomic.
+    watch_touched: Mutex<Option<HashSet<String>>>,
+    watch_retry_backoff: Mutex<(Duration, Duration)>,
 }
 
 impl std::fmt::Debug for DefaultHaTracker {
@@ -491,7 +496,18 @@ impl DefaultHaTracker {
                 "Number of failed replicaDesc type assertions in the HA tracker.",
             ),
             compute_update_timeout_jitter: Mutex::new(None),
+            watch_touched: Mutex::new(None),
+            watch_retry_backoff: Mutex::new((Duration::from_secs(1), Duration::from_secs(60))),
         }
+    }
+
+    /// Bounds of the exponential delay before the KV watch is re-established and the cache
+    /// resynchronised after it terminated or a snapshot failed.
+    pub fn set_watch_retry_backoff(&self, min: Duration, max: Duration) {
+        *self
+            .watch_retry_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = (min, max.max(min));
     }
 
     pub fn from_config(
@@ -612,43 +628,189 @@ impl DefaultHaTracker {
         }
     }
 
-    /// Starts watching KV for HA replica changes and keeps the local cache in sync.
+    /// Starts the supervised KV watch that keeps the local cache in sync.
     ///
-    /// Like Go's `loop`, this is a single `WatchPrefix`: the initial listing happens once in
-    /// [`Self::sync_state_on_start`] and the cleanup loop; the watch never re-lists the prefix.
+    /// Like Go's `loop` this is a single `WatchPrefix` that never re-lists the prefix while it
+    /// is healthy. Unlike Go, the watch is supervised: it is subscribed first and the cache is
+    /// then synchronised from a complete KV snapshot, so no election between listing and
+    /// subscribing is missed. When the watch terminates without the service being stopped (for
+    /// instance etcd rejecting the credentials) it is re-established with cancellable backoff and
+    /// the cache is resynchronised, which also evicts keys that were deleted meanwhile.
     pub fn start_watching(
         self: &Arc<Self>,
         ctx: mimir_common::services::ServiceContext,
     ) -> tokio::task::JoinHandle<()> {
         let tracker = Arc::clone(self);
-        let client = Arc::clone(&self.client);
-        tokio::spawn(async move {
-            let callback_tracker = Arc::clone(&tracker);
-            let watch = client.watch_prefix(
+        tokio::spawn(async move { tracker.supervise_watch(ctx).await })
+    }
+
+    fn on_watch_event(&self, key: &str, value: Box<dyn std::any::Any + Send + Sync>) {
+        let mut touched = self.watch_touched.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = touched.as_mut() {
+            set.insert(key.to_string());
+        }
+        if mimir_ring::kv::is_key_deleted(value.as_ref()) {
+            if let Some((user, cluster)) = key.split_once('/') {
+                self.cleanup_deleted_replica(user, cluster);
+            }
+            return;
+        }
+        match value.downcast::<ReplicaDesc>() {
+            Ok(replica) => self.process_kv_store_entry(key, &replica),
+            Err(_) => {
+                self.replicas_desc_failed_type_assertions.inc();
+            }
+        }
+    }
+
+    async fn supervise_watch(self: Arc<Self>, ctx: mimir_common::services::ServiceContext) {
+        let (min_backoff, max_backoff) = *self
+            .watch_retry_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut delay = min_backoff;
+        while !ctx.is_canceled() {
+            let session_start = std::time::Instant::now();
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+            let callback_tracker = Arc::clone(&self);
+            let client = Arc::clone(&self.client);
+            let watch = client.watch_prefix_ready(
                 "",
                 ctx.clone(),
+                Box::new(move || {
+                    let _ = ready_tx.send(());
+                }),
                 Box::new(move |key, value| {
-                    if mimir_ring::kv::is_key_deleted(value.as_ref()) {
-                        if let Some((user, cluster)) = key.split_once('/') {
-                            callback_tracker.cleanup_deleted_replica(user, cluster);
-                        }
-                        return true;
-                    }
-                    match value.downcast::<ReplicaDesc>() {
-                        Ok(replica) => callback_tracker.process_kv_store_entry(key, &replica),
-                        Err(_) => {
-                            callback_tracker.replicas_desc_failed_type_assertions.inc();
-                        }
-                    }
+                    callback_tracker.on_watch_event(key, value);
                     true
                 }),
             );
             tokio::pin!(watch);
-            tokio::select! {
-                _ = ctx.canceled() => {}
-                _ = &mut watch => {}
+
+            let mut sync_delay = min_backoff;
+            let subscribed = tokio::select! {
+                _ = ctx.canceled() => return,
+                _ = &mut watch => false,
+                ready = ready_rx => ready.is_ok(),
+            };
+            let mut watch_alive = subscribed;
+            while watch_alive {
+                tokio::select! {
+                    _ = ctx.canceled() => return,
+                    _ = &mut watch => watch_alive = false,
+                    res = self.resync_from_kv() => match res {
+                        Ok(()) => break,
+                        Err(err) => {
+                            tracing::warn!(%err, "HA tracker KV sync failed, retrying");
+                            tokio::select! {
+                                _ = ctx.canceled() => return,
+                                _ = &mut watch => watch_alive = false,
+                                _ = tokio::time::sleep(sync_delay) => {}
+                            }
+                            sync_delay = (sync_delay * 2).min(max_backoff);
+                        }
+                    },
+                }
             }
-        })
+            if watch_alive {
+                tokio::select! {
+                    _ = ctx.canceled() => return,
+                    _ = &mut watch => {}
+                }
+            }
+            if ctx.is_canceled() {
+                return;
+            }
+            tracing::warn!("HA tracker KV watch terminated unexpectedly, resubscribing");
+            if session_start.elapsed() > max_backoff {
+                delay = min_backoff;
+            }
+            tokio::select! {
+                _ = ctx.canceled() => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            delay = (delay * 2).min(max_backoff);
+        }
+    }
+
+    /// Lists every key and reads its value. Any list or get failure fails the whole snapshot, so
+    /// an incomplete snapshot can never be mistaken for absent keys. Returns the keys present
+    /// (including ones whose value has an unexpected type) and the decoded entries.
+    async fn snapshot_kv(&self) -> Result<(HashSet<String>, Vec<(String, ReplicaDesc)>), HaTrackerError> {
+        let keys = self.client.list("").await?;
+        let mut present = HashSet::with_capacity(keys.len());
+        let mut entries = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(value) = self.client.get(&key).await? {
+                present.insert(key.clone());
+                match value.downcast::<ReplicaDesc>() {
+                    Ok(desc) => entries.push((key, *desc)),
+                    Err(_) => {
+                        self.replicas_desc_failed_type_assertions.inc();
+                    }
+                }
+            }
+        }
+        Ok((present, entries))
+    }
+
+    fn cached_keys(&self) -> HashSet<String> {
+        let clusters = self.clusters.read().unwrap_or_else(|e| e.into_inner());
+        clusters
+            .iter()
+            .flat_map(|(user, by_cluster)| {
+                by_cluster
+                    .keys()
+                    .map(move |cluster| format!("{user}/{cluster}"))
+            })
+            .collect()
+    }
+
+    /// Makes the cache match a complete KV snapshot: stores present entries and evicts cached keys
+    /// that no longer exist in KV (physically deleted while no watch event reached us). Keys the
+    /// watch delivered after the sync began are left to the watch, and a failed snapshot changes
+    /// nothing.
+    pub async fn resync_from_kv(&self) -> Result<(), HaTrackerError> {
+        struct StopTracking<'a>(&'a Mutex<Option<HashSet<String>>>);
+        impl Drop for StopTracking<'_> {
+            fn drop(&mut self) {
+                *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        *self.watch_touched.lock().unwrap_or_else(|e| e.into_inner()) = Some(HashSet::new());
+        let _stop_tracking = StopTracking(&self.watch_touched);
+        let cached_before = self.cached_keys();
+        let snapshot = self.snapshot_kv().await;
+
+        let mut guard = self.watch_touched.lock().unwrap_or_else(|e| e.into_inner());
+        let touched = guard.take().unwrap_or_default();
+        let result = match snapshot {
+            Ok((present, entries)) => {
+                for (key, desc) in &entries {
+                    if touched.contains(key) {
+                        continue;
+                    }
+                    if let Some((user, cluster)) = key.split_once('/') {
+                        if desc.deleted_at > 0 {
+                            self.cleanup_deleted_replica(user, cluster);
+                        } else {
+                            self.update_cache(user, cluster, desc);
+                        }
+                    }
+                }
+                for key in cached_before {
+                    if !present.contains(&key) && !touched.contains(&key) {
+                        if let Some((user, cluster)) = key.split_once('/') {
+                            self.cleanup_deleted_replica(user, cluster);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Err(err) => Err(err),
+        };
+        drop(guard);
+        result
     }
 
     /// Returns the per-user timeout tuple used by checkReplica/updateKVStore.
@@ -832,6 +994,9 @@ impl DefaultHaTracker {
 
     pub async fn cleanup_old_replicas(&self, deadline_ms: i64) {
         self.cleanup_runs.inc();
+        if let Err(err) = self.resync_from_kv().await {
+            tracing::warn!(%err, "HA tracker cache reconciliation failed");
+        }
         let keys = match self.client.list("").await {
             Ok(keys) => keys,
             Err(_) => return,

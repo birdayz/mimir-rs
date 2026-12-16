@@ -481,6 +481,7 @@ pub struct ConsulKv {
     codec: Arc<dyn Codec>,
     request_duration: HistogramVec,
     long_poll_duration: Duration,
+    body_limits: ConsulBodyLimits,
 }
 
 pub(super) fn new_request_histogram() -> Result<HistogramVec, KvError> {
@@ -495,30 +496,84 @@ pub(super) fn new_request_histogram() -> Result<HistogramVec, KvError> {
     .map_err(|e| KvError::Other(format!("creating consul_request_duration_seconds: {e}")))
 }
 
-/// Reads the response body, transparently inflating it when Consul answered with
-/// `Content-Encoding: gzip` (Go's net/http transport does this for the `Accept-Encoding: gzip`
-/// it adds on its own).
-async fn read_body(resp: reqwest::Response) -> Result<Vec<u8>, KvError> {
+/// Upper bounds for one Consul response: the bytes read off the wire, and the bytes left after
+/// inflating a `Content-Encoding: gzip` body. Go imposes none, but an unbounded read lets a
+/// hostile or misbehaving endpoint exhaust the process memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsulBodyLimits {
+    pub wire_bytes: usize,
+    pub decoded_bytes: usize,
+}
+
+impl Default for ConsulBodyLimits {
+    fn default() -> Self {
+        Self {
+            wire_bytes: 64 << 20,
+            decoded_bytes: 256 << 20,
+        }
+    }
+}
+
+/// Inflates every gzip member of `wire` (Go's `gzip.NewReader` is multistream), stopping as soon
+/// as more than `limit` decoded bytes were produced.
+fn inflate_bounded(wire: &[u8], limit: usize) -> Result<Vec<u8>, KvError> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    let mut decoder = flate2::read::MultiGzDecoder::new(wire).take(limit as u64 + 1);
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|e| KvError::Http(format!("gzip: {e}")))?;
+    if out.len() > limit {
+        return Err(KvError::Http(format!(
+            "gzip: decoded response exceeds {limit} bytes"
+        )));
+    }
+    Ok(out)
+}
+
+/// Reads the response body incrementally under `limits`, transparently inflating it when Consul
+/// answered with `Content-Encoding: gzip` (Go's net/http transport does this for the
+/// `Accept-Encoding: gzip` it adds on its own).
+async fn read_body(
+    mut resp: reqwest::Response,
+    limits: ConsulBodyLimits,
+) -> Result<Vec<u8>, KvError> {
     let gzip = resp
         .headers()
         .get(CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| KvError::Http(e.to_string()))?;
-    if !gzip {
-        return Ok(bytes.to_vec());
+    if resp
+        .content_length()
+        .is_some_and(|len| len > limits.wire_bytes as u64)
+    {
+        return Err(KvError::Http(format!(
+            "response body exceeds {} bytes",
+            limits.wire_bytes
+        )));
     }
-    let mut out = Vec::new();
-    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&bytes[..]), &mut out)
-        .map_err(|e| KvError::Http(format!("gzip: {e}")))?;
-    Ok(out)
+    let mut wire = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| KvError::Http(e.to_string()))?
+    {
+        if wire.len() + chunk.len() > limits.wire_bytes {
+            return Err(KvError::Http(format!(
+                "response body exceeds {} bytes",
+                limits.wire_bytes
+            )));
+        }
+        wire.extend_from_slice(&chunk);
+    }
+    if !gzip {
+        return Ok(wire);
+    }
+    inflate_bounded(&wire, limits.decoded_bytes)
 }
 
-async fn response_text(resp: reqwest::Response) -> String {
-    read_body(resp)
+async fn response_text(resp: reqwest::Response, limits: ConsulBodyLimits) -> String {
+    read_body(resp, limits)
         .await
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default()
@@ -681,7 +736,14 @@ impl ConsulKv {
             codec,
             request_duration,
             long_poll_duration: LONG_POLL_DURATION,
+            body_limits: ConsulBodyLimits::default(),
         })
+    }
+
+    #[doc(hidden)]
+    pub fn with_body_limits(mut self, limits: ConsulBodyLimits) -> Self {
+        self.body_limits = limits;
+        self
     }
 
     fn create_rate_limiter(&self) -> Option<SimpleRateLimiter> {
@@ -820,14 +882,14 @@ impl ConsulKv {
             return Ok((None, last_index));
         }
         if status.as_u16() != 200 {
-            let body = response_text(resp).await;
+            let body = response_text(resp, self.body_limits).await;
             return Err(KvError::Http(format!(
                 "Unexpected response code: {} ({body})",
                 status.as_u16()
             )));
         }
 
-        let pairs: Vec<ConsulKvPair> = serde_json::from_slice(&read_body(resp).await?)
+        let pairs: Vec<ConsulKvPair> = serde_json::from_slice(&read_body(resp, self.body_limits).await?)
             .map_err(|e| KvError::Http(format!("decode consul get response: {e}")))?;
         Ok((pairs.into_iter().next(), last_index))
     }
@@ -884,14 +946,14 @@ impl ConsulKv {
             return Ok((Vec::new(), last_index));
         }
         if status.as_u16() != 200 {
-            let body = response_text(resp).await;
+            let body = response_text(resp, self.body_limits).await;
             return Err(KvError::Http(format!(
                 "Unexpected response code: {} ({body})",
                 status.as_u16()
             )));
         }
 
-        let pairs: Vec<ConsulKvPair> = serde_json::from_slice(&read_body(resp).await?)
+        let pairs: Vec<ConsulKvPair> = serde_json::from_slice(&read_body(resp, self.body_limits).await?)
             .map_err(|e| KvError::Http(format!("decode consul list response: {e}")))?;
         Ok((pairs, last_index))
     }
@@ -936,13 +998,13 @@ impl ConsulKv {
 
         let status = resp.status();
         if status.as_u16() != 200 {
-            let body = response_text(resp).await;
+            let body = response_text(resp, self.body_limits).await;
             return Err(KvError::Http(format!(
                 "Unexpected response code: {} ({body})",
                 status.as_u16()
             )));
         }
-        let body = read_body(resp)
+        let body = read_body(resp, self.body_limits)
             .await
             .map_err(|e| KvError::Http(format!("Failed to read response: {e}")))?;
         Ok(String::from_utf8_lossy(&body).contains("true"))
@@ -966,13 +1028,13 @@ impl ConsulKv {
             .map_err(|e| KvError::Http(e.to_string()))?;
         let status = resp.status();
         if status.as_u16() != 200 {
-            let body = response_text(resp).await;
+            let body = response_text(resp, self.body_limits).await;
             return Err(KvError::Http(format!(
                 "Unexpected response code: {} ({body})",
                 status.as_u16()
             )));
         }
-        let _ = read_body(resp)
+        let _ = read_body(resp, self.body_limits)
             .await
             .map_err(|e| KvError::Http(format!("Failed to read response: {e}")))?;
         Ok(())

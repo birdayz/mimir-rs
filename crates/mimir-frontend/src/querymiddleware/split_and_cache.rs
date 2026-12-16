@@ -344,11 +344,19 @@ impl SplitAndCacheMiddleware {
         let hits = cache
             .get_multi(&CacheContext::background(), &hashed_keys, &[])
             .await;
-        for (index, key) in keys.iter().enumerate() {
-            let Some(bytes) = hits.get(&hashed_keys[index]) else {
+        // Like Go's hashedKeysIdx: when several requests share a key the last index owns the
+        // cached entry, and every returned entry is accounted once.
+        let hashed_keys_idx: std::collections::HashMap<&str, usize> = hashed_keys
+            .iter()
+            .enumerate()
+            .map(|(index, key)| (key.as_str(), index))
+            .collect();
+        found_keys = hits.len();
+        for (found_key, bytes) in hits.iter() {
+            let Some(&index) = hashed_keys_idx.get(found_key.as_str()) else {
                 continue;
             };
-            found_keys += 1;
+            let key = &keys[index];
             let Ok(cached) = CachedResponse::decode(bytes.as_slice()) else {
                 continue;
             };

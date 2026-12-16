@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -27,8 +27,13 @@ pub struct TestServer {
     requests: Arc<Mutex<Vec<CapturedRequest>>>,
     status: Arc<Mutex<u16>>,
     body: Arc<Mutex<Vec<u8>>>,
+    script: Script,
     shutdown: Arc<Mutex<bool>>,
 }
+
+/// Per-request responses (status, body, delay before answering) consumed in arrival order before
+/// falling back to the fixed status and body.
+type Script = Arc<Mutex<VecDeque<(u16, Vec<u8>, Duration)>>>;
 
 impl TestServer {
     pub fn start(status: u16, body: impl Into<Vec<u8>>) -> Self {
@@ -37,8 +42,10 @@ impl TestServer {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let status = Arc::new(Mutex::new(status));
         let body = Arc::new(Mutex::new(body.into()));
+        let script: Script = Arc::new(Mutex::new(VecDeque::new()));
         let shutdown = Arc::new(Mutex::new(false));
         let reqs = requests.clone();
+        let scr = script.clone();
         let stat = status.clone();
         let bod = body.clone();
         let shut = shutdown.clone();
@@ -53,7 +60,8 @@ impl TestServer {
                         let reqs = reqs.clone();
                         let stat = stat.clone();
                         let bod = bod.clone();
-                        thread::spawn(move || handle_connection(stream, reqs, stat, bod));
+                        let scr = scr.clone();
+                        thread::spawn(move || handle_connection(stream, reqs, stat, bod, scr));
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
@@ -67,8 +75,13 @@ impl TestServer {
             requests,
             status,
             body,
+            script,
             shutdown,
         }
+    }
+
+    pub fn set_script(&self, responses: Vec<(u16, Vec<u8>, Duration)>) {
+        *self.script.lock().unwrap() = responses.into();
     }
 
     pub fn set_status(&self, status: u16) {
@@ -113,6 +126,7 @@ fn handle_connection(
     requests: Arc<Mutex<Vec<CapturedRequest>>>,
     status: Arc<Mutex<u16>>,
     body: Arc<Mutex<Vec<u8>>>,
+    script: Script,
 ) {
     stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
     let mut buf = Vec::new();
@@ -172,11 +186,20 @@ fn handle_connection(
         body: body_bytes,
     });
 
-    let status = *status.lock().unwrap();
-    let response_body = body.lock().unwrap().clone();
+    let scripted = script.lock().unwrap().pop_front();
+    let (status, response_body) = match scripted {
+        Some((status, body, delay)) => {
+            thread::sleep(delay);
+            (status, body)
+        }
+        None => (*status.lock().unwrap(), body.lock().unwrap().clone()),
+    };
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
+        405 => "Method Not Allowed",
+        501 => "Not Implemented",
         500 => "Internal Server Error",
         _ => "Status",
     };

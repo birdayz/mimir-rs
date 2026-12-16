@@ -77,15 +77,26 @@ impl KvClient for PrefixedKvClient {
         &'a self,
         prefix: &'a str,
         cancel: ServiceContext,
+        f: Box<dyn FnMut(&str, Box<dyn Any + Send + Sync>) -> bool + Send>,
+    ) -> BoxFuture<'a, ()> {
+        self.watch_prefix_ready(prefix, cancel, Box::new(|| {}), f)
+    }
+
+    fn watch_prefix_ready<'a>(
+        &'a self,
+        prefix: &'a str,
+        cancel: ServiceContext,
+        ready: super::WatchReadyFn,
         mut f: Box<dyn FnMut(&str, Box<dyn Any + Send + Sync>) -> bool + Send>,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let full = format!("{}{}", self.prefix, prefix);
             let own_prefix = self.prefix.clone();
             self.inner
-                .watch_prefix(
+                .watch_prefix_ready(
                     &full,
                     cancel,
+                    ready,
                     Box::new(move |k, v| {
                         let stripped = k.strip_prefix(&own_prefix).unwrap_or(k);
                         f(stripped, v)

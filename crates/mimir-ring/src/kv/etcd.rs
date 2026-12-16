@@ -187,14 +187,23 @@ impl EtcdKv {
         }
     }
 
-    async fn watch<F>(&self, key: &str, prefix: bool, cancel: ServiceContext, mut callback: F)
-    where
+    async fn watch<F>(
+        &self,
+        key: &str,
+        prefix: bool,
+        cancel: ServiceContext,
+        mut ready: Option<super::WatchReadyFn>,
+        mut callback: F,
+    ) where
         F: FnMut(&str, Value) -> bool + Send,
     {
         let rpc = match &self.backend {
             Backend::Native(rpc) => rpc,
             Backend::Mock(mock) => {
                 let mut rx = mock.watch(cancel.clone(), key, prefix);
+                if let Some(r) = ready.take() {
+                    r();
+                }
                 while let Some(response) = rx.recv().await {
                     if response.canceled {
                         break;
@@ -286,6 +295,11 @@ impl EtcdKv {
                                 break Some(e);
                             }
                         };
+                        if wr.created {
+                            if let Some(r) = ready.take() {
+                                r();
+                            }
+                        }
                         if wr.canceled {
                             if wr.compact_revision > 0 {
                                 // Recover a consistent snapshot before following its next revision.
@@ -507,7 +521,7 @@ impl KvClient for EtcdKv {
         cancel: ServiceContext,
         mut f: Box<dyn FnMut(Value) -> bool + Send>,
     ) -> BoxFuture<'a, ()> {
-        Box::pin(self.watch(key, false, cancel, move |_, v| f(v)))
+        Box::pin(self.watch(key, false, cancel, None, move |_, v| f(v)))
     }
 
     fn watch_prefix<'a>(
@@ -516,6 +530,16 @@ impl KvClient for EtcdKv {
         cancel: ServiceContext,
         f: Box<dyn FnMut(&str, Value) -> bool + Send>,
     ) -> BoxFuture<'a, ()> {
-        Box::pin(self.watch(prefix, true, cancel, f))
+        Box::pin(self.watch(prefix, true, cancel, None, f))
+    }
+
+    fn watch_prefix_ready<'a>(
+        &'a self,
+        prefix: &'a str,
+        cancel: ServiceContext,
+        ready: super::WatchReadyFn,
+        f: Box<dyn FnMut(&str, Value) -> bool + Send>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(self.watch(prefix, true, cancel, Some(ready), f))
     }
 }
