@@ -273,6 +273,9 @@ impl Client {
                 .map_err(|e| e.to_string())?;
             let status = resp.status();
             if matches!(status.as_u16(), 403 | 405 | 501) {
+                // Go's Do reads the whole response before DoGetFallback retries, all under the
+                // same deadline; a body that fails for another reason does not stop the retry.
+                let _ = resp.bytes().await;
                 let mut get_url = url.clone();
                 get_url.set_query(Some(&encoded));
                 let resp = self

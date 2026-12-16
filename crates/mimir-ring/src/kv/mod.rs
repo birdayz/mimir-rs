@@ -329,12 +329,15 @@ pub trait KvClient: Send + Sync {
         f: WatchPrefixFn,
     ) -> BoxFuture<'a, ()>;
 
-    /// [`KvClient::watch_prefix`] that calls `ready` once the subscription is established, so
-    /// callers can snapshot the store knowing no later change can be missed.
+    /// [`KvClient::watch_prefix`] for callers that snapshot the store: `ready` is called once
+    /// the subscription is established, so a snapshot taken afterwards cannot miss a later change.
     ///
-    /// The default signals on the first poll, which is exact for backends that replay the
-    /// current state on subscription (consul, in-memory); backends that subscribe asynchronously
-    /// (etcd, memberlist) override it.
+    /// Every change from then on reaches `f`, including removals, which are delivered as
+    /// [`KeyDeleted`]. A subscription that can no longer guarantee that (a notification queue
+    /// overflowed, the backing store was switched, the history was compacted) returns without
+    /// being canceled; the caller must resubscribe and take a fresh snapshot.
+    ///
+    /// The default is only for stores that never lose or hide a change.
     fn watch_prefix_ready<'a>(
         &'a self,
         prefix: &'a str,

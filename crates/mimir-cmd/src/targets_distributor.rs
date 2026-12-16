@@ -547,20 +547,25 @@ fn ha_tracker_service(
     update_timeout: Duration,
 ) -> Arc<ManagedBasicService> {
     let start_tracker = Arc::clone(&tracker);
+    let watcher: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::default();
+    let start_watcher = Arc::clone(&watcher);
     basic_service(
-        Some(Box::new(move |_ctx: ServiceContext| {
+        Some(Box::new(move |ctx: ServiceContext| {
             let tracker = Arc::clone(&start_tracker);
+            let watcher = Arc::clone(&start_watcher);
             Box::pin(async move {
+                let handle = tracker.start_watching(ctx.clone());
+                *watcher.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
                 tracker
-                    .sync_state_on_start()
+                    .wait_initial_sync(&ctx)
                     .await
                     .map_err(|e| ServiceError::failure(e.to_string()))
             }) as ServiceBoxFuture<'static, Result<(), ServiceError>>
         })),
         Some(Box::new(move |ctx: ServiceContext| {
             let tracker = Arc::clone(&tracker);
+            let watcher = Arc::clone(&watcher);
             Box::pin(async move {
-                let watcher = tracker.start_watching(ctx.clone());
                 let mut cleanup = tokio::time::interval(mimir_common::time::duration_with_jitter(
                     HA_TRACKER_CLEANUP_CYCLE_PERIOD,
                     HA_TRACKER_CLEANUP_CYCLE_JITTER_VARIANCE,
@@ -581,7 +586,10 @@ fn ha_tracker_service(
                         }
                     }
                 }
-                let _ = watcher.await;
+                let handle = watcher.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(handle) = handle {
+                    let _ = handle.await;
+                }
                 Ok(())
             }) as ServiceBoxFuture<'static, Result<(), ServiceError>>
         })),

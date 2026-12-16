@@ -34,6 +34,8 @@ enum Event {
     Disconnect,
 }
 
+type GetGate = (String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
 /// In-memory store whose prefix watch only replays what the test emits, and only subscribes once
 /// the test lets it (`gate`), like a real backend that connects asynchronously.
 struct ScriptedKv {
@@ -43,6 +45,8 @@ struct ScriptedKv {
     list_calls: AtomicUsize,
     fail_list: AtomicBool,
     fail_get: Mutex<Option<String>>,
+    /// Holds the next `get` of this key (after announcing it) until released.
+    get_gate: Mutex<Option<GetGate>>,
     events: Mutex<Option<mpsc::UnboundedSender<Event>>>,
 }
 
@@ -55,6 +59,7 @@ impl ScriptedKv {
             list_calls: AtomicUsize::new(0),
             fail_list: AtomicBool::new(false),
             fail_get: Mutex::new(None),
+            get_gate: Mutex::new(None),
             events: Mutex::new(None),
         })
     }
@@ -98,7 +103,12 @@ impl KvClient for ScriptedKv {
         if self.fail_list.load(Ordering::SeqCst) {
             return Box::pin(async { Err(KvError::Other("list failed".into())) });
         }
-        self.inner.list(prefix)
+        let inner = self.inner.list(prefix);
+        Box::pin(async move {
+            let mut keys = inner.await?;
+            keys.sort();
+            Ok(keys)
+        })
     }
 
     fn get<'a>(
@@ -107,6 +117,21 @@ impl KvClient for ScriptedKv {
     ) -> BoxFuture<'a, Result<Option<Box<dyn Any + Send + Sync>>, KvError>> {
         if self.fail_get.lock().unwrap().as_deref() == Some(key) {
             return Box::pin(async { Err(KvError::Other("get failed".into())) });
+        }
+        let gate = {
+            let mut gate = self.get_gate.lock().unwrap();
+            if gate.as_ref().map(|(k, _, _)| k.as_str()) == Some(key) {
+                gate.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, reached, release)) = gate {
+            return Box::pin(async move {
+                reached.notify_one();
+                release.notified().await;
+                self.inner.get(key).await
+            });
         }
         self.inner.get(key)
     }
@@ -183,6 +208,10 @@ async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
 }
 
 fn tracker(kv: &Arc<ScriptedKv>, max_clusters: i64) -> Arc<DefaultHaTracker> {
+    tracker_for(Arc::clone(kv) as Arc<dyn KvClient>, max_clusters)
+}
+
+fn tracker_for(client: Arc<dyn KvClient>, max_clusters: i64) -> Arc<DefaultHaTracker> {
     let limits = HaTrackerLimitsConfig {
         max_clusters,
         update_timeout: Duration::from_secs(15),
@@ -196,7 +225,7 @@ fn tracker(kv: &Arc<ScriptedKv>, max_clusters: i64) -> Arc<DefaultHaTracker> {
             ..HATrackerConfig::default()
         },
         Arc::new(limits),
-        Arc::clone(kv) as Arc<dyn KvClient>,
+        client,
         None,
     ));
     t.set_watch_retry_backoff(Duration::from_millis(10), Duration::from_millis(40));
@@ -365,4 +394,115 @@ async fn deletion_event_still_evicts_immediately() {
     wait_until("eviction", || elected(&t, "user", "a").is_none()).await;
     ctx.cancel();
     watch.await.unwrap();
+}
+
+fn replica(name: &str) -> ReplicaDesc {
+    ReplicaDesc {
+        replica: name.to_string(),
+        received_at: now_ms(),
+        deleted_at: 0,
+        elected_at: now_ms(),
+        elected_changes: 0,
+    }
+}
+
+// A snapshot that already read an old value must neither overwrite what a watch event or a local
+// election wrote meanwhile, nor resurrect a key the watch deleted; a concurrent second resync
+// waits for the first instead of consuming its record of changes.
+#[tokio::test]
+async fn in_flight_snapshot_never_undoes_newer_changes() {
+    let kv = ScriptedKv::new(0);
+    let t = tracker(&kv, 100);
+    for key in ["user/a", "user/b", "user/c", "user/d"] {
+        kv.put(key, "r1", 0).await;
+    }
+    t.sync_state_on_start().await.unwrap();
+
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *kv.get_gate.lock().unwrap() = Some(("user/d".into(), reached.clone(), release.clone()));
+    let first = {
+        let t = Arc::clone(&t);
+        tokio::spawn(async move { t.resync_from_kv().await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), reached.notified())
+        .await
+        .expect("the snapshot never reached the gated read");
+    let second = {
+        let t = Arc::clone(&t);
+        tokio::spawn(async move { t.resync_from_kv().await })
+    };
+
+    kv.put("user/a", "r2", 0).await;
+    t.process_kv_store_entry("user/a", &replica("r2"));
+    kv.put("user/b", "local", 0).await;
+    t.update_cache("user", "b", &replica("local"));
+    kv.inner.delete("user/c").await.unwrap();
+    t.cleanup_deleted_replica("user", "c");
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!second.is_finished(), "a second resync must wait for the first to complete");
+
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), first).await.unwrap().unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), second).await.unwrap().unwrap().unwrap();
+    assert_eq!(Some("r2".to_string()), elected(&t, "user", "a"));
+    assert_eq!(Some("local".to_string()), elected(&t, "user", "b"));
+    assert_eq!(None, elected(&t, "user", "c"));
+    assert_eq!(Some("r1".to_string()), elected(&t, "user", "d"));
+}
+
+// Reconnect snapshots must treat a stored tombstone like a deletion.
+#[tokio::test]
+async fn tombstone_first_seen_in_a_snapshot_evicts_the_cluster() {
+    let kv = ScriptedKv::new(0);
+    let t = tracker(&kv, 1);
+    kv.put("user/a", "r1", 0).await;
+    t.sync_state_on_start().await.unwrap();
+    assert!(elected(&t, "user", "a").is_some());
+
+    kv.put("user/a", "r1", now_ms()).await;
+    t.resync_from_kv().await.unwrap();
+    assert_eq!(None, elected(&t, "user", "a"));
+    assert_eq!(0, t.debug_user_cluster_count("user"));
+}
+
+// A physical delete on a live watch of the real backends reaches the tracker without a
+// resynchronisation.
+#[tokio::test]
+async fn physical_delete_on_a_live_watch_evicts_immediately() {
+    let (etcd, mock) = mimir_ring::kv::etcd::EtcdKv::new_in_memory_client(replica_desc_codec());
+    let etcd = Arc::new(etcd);
+    let inmemory = Arc::new(InMemoryKv::new(replica_desc_codec()));
+    for name in ["inmemory", "etcd"] {
+        let client: Arc<dyn KvClient> = if name == "etcd" {
+            Arc::clone(&etcd) as Arc<dyn KvClient>
+        } else {
+            Arc::clone(&inmemory) as Arc<dyn KvClient>
+        };
+        let t = tracker_for(Arc::clone(&client), 1);
+        mimir_ring::kv::cas_typed::<ReplicaDesc, _>(client.as_ref(), "user/a", |_| {
+            Ok(Some((replica("r1"), true)))
+        })
+        .await
+        .unwrap();
+        let ctx = ServiceContext::background();
+        let watch = t.start_watching(ctx.clone());
+        t.wait_initial_sync(&ctx).await.unwrap();
+        wait_until("cluster a", || elected(&t, "user", "a").is_some()).await;
+
+        if name == "etcd" {
+            mock.delete("user/a", false);
+        } else {
+            inmemory.delete("user/a").await.unwrap();
+        }
+        let started = std::time::Instant::now();
+        wait_until(&format!("{name}: eviction"), || elected(&t, "user", "a").is_none()).await;
+        assert!(started.elapsed() < Duration::from_secs(5), "{name}");
+        let now = now_ms();
+        t.check_replica("user", "b", "r1", now, now).await.unwrap();
+
+        ctx.cancel();
+        watch.await.unwrap();
+    }
 }

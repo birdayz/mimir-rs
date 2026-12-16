@@ -84,6 +84,8 @@ mod bounded {
         status: u16,
         gzip: bool,
         stream: bool,
+        /// Keep the chunked body open after the last chunk, like a peer that never finishes.
+        hold_open: bool,
         body: Vec<u8>,
     }
 
@@ -93,9 +95,16 @@ mod bounded {
             .header("X-Consul-Index", "1");
         let b = if r.gzip { b.header("Content-Encoding", "gzip") } else { b };
         if r.stream {
+            use futures::StreamExt;
             let chunks: Vec<Result<Vec<u8>, std::io::Error>> =
                 r.body.chunks(4096).map(|c| Ok(c.to_vec())).collect();
-            b.body(Body::from_stream(futures::stream::iter(chunks))).unwrap()
+            let stream = futures::stream::iter(chunks);
+            if r.hold_open {
+                b.body(Body::from_stream(stream.chain(futures::stream::pending())))
+                    .unwrap()
+            } else {
+                b.body(Body::from_stream(stream)).unwrap()
+            }
         } else {
             b.body(Body::from(r.body)).unwrap()
         }
@@ -108,7 +117,7 @@ mod bounded {
     }
 
     fn ok_gz(body: &[u8]) -> Reply {
-        Reply { status: 200, gzip: true, stream: false, body: gz(body) }
+        Reply { status: 200, gzip: true, stream: false, hold_open: false, body: gz(body) }
     }
 
     fn pairs_json() -> String {
@@ -213,6 +222,18 @@ mod bounded {
         let e = err_text(kv.delete("some/key").await);
         assert!(e.contains("decoded response exceeds"), "{e}");
 
+        // A valid over-limit member followed by garbage: the size error must come from the first
+        // member, before the malformed suffix is ever decoded.
+        let mut over_then_garbage = gz(&over);
+        over_then_garbage.extend_from_slice(b"\x1f\x8b\x08not a gzip member");
+        let kv = kv_for(
+            Reply { body: over_then_garbage, ..ok_gz(b"") },
+            Some(limits),
+        )
+        .await;
+        let e = err_text(kv.delete("some/key").await);
+        assert!(e.contains("decoded response exceeds"), "{e}");
+
         let bomb = gz(&vec![0u8; 8 << 20]);
         assert!(bomb.len() < limits.wire_bytes);
         let kv = kv_for(Reply { body: bomb, ..ok_gz(b"") }, Some(limits)).await;
@@ -234,6 +255,30 @@ mod bounded {
     }
 
     #[tokio::test]
+    async fn wire_limit_rejects_before_the_stream_ends() {
+        let limits = ConsulBodyLimits { wire_bytes: 64 << 10, decoded_bytes: 1 << 20 };
+        let kv = kv_for(
+            Reply {
+                status: 200,
+                gzip: false,
+                stream: true,
+                hold_open: true,
+                body: vec![b'x'; 256 << 10],
+            },
+            Some(limits),
+        )
+        .await;
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            kv.delete("some/key"),
+        )
+        .await
+        .expect("the oversized body must be rejected without waiting for the stream to end");
+        let e = err_text(res);
+        assert!(e.contains("response body exceeds"), "{e}");
+    }
+
+    #[tokio::test]
     async fn wire_size_is_bounded_with_and_without_content_length() {
         let limits = ConsulBodyLimits { wire_bytes: 64 << 10, decoded_bytes: 1 << 20 };
         for stream in [false, true] {
@@ -241,6 +286,7 @@ mod bounded {
                 status: 200,
                 gzip: false,
                 stream,
+                hold_open: false,
                 body: vec![b'x'; n],
             };
             let kv = kv_for(plain(64 << 10), Some(limits)).await;

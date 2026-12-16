@@ -1258,9 +1258,36 @@ impl KvClient for ConsulKv {
         &'a self,
         prefix: &'a str,
         cancel: ServiceContext,
-        mut f: Box<dyn FnMut(&str, Box<dyn Any + Send + Sync>) -> bool + Send>,
+        f: Box<dyn FnMut(&str, Box<dyn Any + Send + Sync>) -> bool + Send>,
+    ) -> BoxFuture<'a, ()> {
+        self.watch_prefix_deletes(prefix, cancel, false, f)
+    }
+
+    fn watch_prefix_ready<'a>(
+        &'a self,
+        prefix: &'a str,
+        cancel: ServiceContext,
+        ready: crate::kv::WatchReadyFn,
+        f: Box<dyn FnMut(&str, Box<dyn Any + Send + Sync>) -> bool + Send>,
+    ) -> BoxFuture<'a, ()> {
+        ready();
+        self.watch_prefix_deletes(prefix, cancel, true, f)
+    }
+}
+
+impl ConsulKv {
+    /// Consul's blocking list always returns every live key, so removals are detected by diffing
+    /// against the previous response; plain `watch_prefix` keeps dskit's behaviour of never
+    /// reporting them.
+    fn watch_prefix_deletes<'a>(
+        &'a self,
+        prefix: &'a str,
+        cancel: ServiceContext,
+        deliver_deletes: bool,
+        mut f: crate::kv::WatchPrefixFn,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut backoff = Backoff::new(BackoffConfig {
                 min_backoff: Duration::from_secs(1),
                 max_backoff: Duration::from_secs(60),
@@ -1298,6 +1325,17 @@ impl KvClient for ConsulKv {
                 let (new_index, skip) = check_last_index(index, meta_last_index);
                 if skip {
                     continue;
+                }
+
+                if deliver_deletes {
+                    let live: std::collections::HashSet<String> =
+                        pairs.iter().map(|p| p.key.clone()).collect();
+                    for gone in known.difference(&live) {
+                        if !f(gone, Box::new(crate::kv::KeyDeleted)) {
+                            return;
+                        }
+                    }
+                    known = live;
                 }
 
                 for kvp in pairs {

@@ -249,6 +249,16 @@ fn new_handler(
     instance_id: &str,
     configure: impl FnOnce(&mut Config),
 ) -> Arc<PartitionHandler> {
+    new_handler_with_registry(broker, bucket, instance_id, None, configure)
+}
+
+fn new_handler_with_registry(
+    broker: Arc<MockBroker>,
+    bucket: Arc<BucketClient>,
+    instance_id: &str,
+    registry: Option<Arc<prometheus::Registry>>,
+    configure: impl FnOnce(&mut Config),
+) -> Arc<PartitionHandler> {
     let mut cfg = Config {
         idle_timeout: Duration::from_secs(20 * 60),
         ..Config::default()
@@ -273,7 +283,7 @@ fn new_handler(
         )
         .unwrap(),
         instance_id.to_string(),
-        None,
+        registry,
     )
 }
 
@@ -880,4 +890,118 @@ async fn test_shutdown_does_not_drain_queued_events() {
     stop_within(&h, Duration::from_secs(1)).await;
     let calls = broker.produce_calls.load(Ordering::SeqCst);
     assert!(calls < 10, "{calls} produce calls after shutdown began");
+}
+
+// A shard snapshot event that fails to load must keep the applied watermark below its offset, so a
+// snapshot published meanwhile cannot checkpoint past state this instance never applied; the
+// retry advances the watermark once the file becomes readable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_failed_shard_load_does_not_advance_applied_offset() {
+    let source_bucket = Arc::new(BucketClient::new_in_memory("source"));
+    let snap = make_snapshot(&source_bucket, "tenant-1", &[1, 2, 3]).await;
+    let broker = MockBroker::new(Duration::ZERO);
+    let bucket = Arc::new(BucketClient::new_in_memory("late"));
+    let h = new_handler(broker.clone(), bucket.clone(), "usage-tracker-zone-a-0", |_| {});
+    start_expect_ok(&h).await;
+
+    broker.push_event(peer("series_created"), series_created_event("peer-tenant", &[1]));
+    broker.push_event(peer("snapshot"), snapshot_event(&snap.filename));
+    broker.push_event(peer("series_created"), series_created_event("peer-tenant", &[2]));
+    let want = BTreeMap::from([("peer-tenant".to_string(), 2)]);
+    assert_eq!(want, wait_for(&h, &want).await);
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        0,
+        h.applied_event_offset_for_tests(),
+        "the failed shard load at offset 1 must stay unapplied although the cursor is at 3"
+    );
+
+    bucket.upload(&snap.filename, snap.file.clone()).await.unwrap();
+    let want = BTreeMap::from([("peer-tenant".to_string(), 2), ("tenant-1".to_string(), 3)]);
+    assert_eq!(want, wait_for(&h, &want).await);
+    for _ in 0..250 {
+        if h.applied_event_offset_for_tests() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(2, h.applied_event_offset_for_tests());
+    stop(&h).await;
+}
+
+fn family_sample_count(reg: &prometheus::Registry, family: &str) -> usize {
+    reg.gather()
+        .iter()
+        .filter(|mf| mf.get_name() == family)
+        .map(|mf| mf.get_metric().len())
+        .sum()
+}
+
+// A start that fails after the handler's own collector was registered (here: the tracker store
+// collector conflicts with an incumbent) must roll that collector back, leave the incumbent
+// registered, and let a replacement start once the conflict is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_failed_start_rolls_back_registered_collectors() {
+    use mimir_usagetracker::tracker_store_collector::PartitionTrackerStoreCollector;
+
+    let registry = Arc::new(prometheus::Registry::new());
+    let bucket = Arc::new(BucketClient::new_in_memory("snapshots"));
+    let incumbent = new_handler(
+        MockBroker::new(Duration::ZERO),
+        bucket.clone(),
+        "usage-tracker-zone-c-0",
+        |_| {},
+    );
+    incumbent
+        .store()
+        .track_series("tenant-1", &mut [1, 2], SystemTime::now())
+        .unwrap();
+    registry
+        .register(Box::new(PartitionTrackerStoreCollector::for_partition(
+            incumbent.store().clone(),
+            0,
+        )))
+        .unwrap();
+    assert_eq!(1, family_sample_count(&registry, "cortex_usage_tracker_active_series"));
+
+    let h = new_handler_with_registry(
+        MockBroker::new(Duration::ZERO),
+        bucket.clone(),
+        "usage-tracker-zone-a-0",
+        Some(registry.clone()),
+        |_| {},
+    );
+    let err = start_expect_err(&h).await;
+    assert!(err.contains("unable to register tracker store"), "{err}");
+    assert_eq!(
+        0,
+        family_sample_count(&registry, "cortex_usage_tracker_snapshot_load_failed_at_startup"),
+        "the failed handler's collector must be unregistered"
+    );
+    assert_eq!(
+        1,
+        family_sample_count(&registry, "cortex_usage_tracker_active_series"),
+        "the incumbent store collector must survive"
+    );
+
+    assert!(registry
+        .unregister(Box::new(PartitionTrackerStoreCollector::for_partition(
+            incumbent.store().clone(),
+            0,
+        )))
+        .is_ok());
+    let replacement = new_handler_with_registry(
+        MockBroker::new(Duration::ZERO),
+        bucket,
+        "usage-tracker-zone-b-0",
+        Some(registry.clone()),
+        |_| {},
+    );
+    start_expect_ok(&replacement).await;
+    assert_eq!(
+        1,
+        family_sample_count(&registry, "cortex_usage_tracker_snapshot_load_failed_at_startup")
+    );
+    stop(&replacement).await;
 }

@@ -5,7 +5,7 @@
 #[path = "../../mimir-storage/tests/upstream_storage_part2_helpers.rs"]
 mod kafka;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -32,8 +32,29 @@ use prometheus::Registry;
 
 const PARTITIONS: i32 = 16;
 
+/// Carries per-partition Kafka reader metric registries built exactly like the production broker
+/// factory does, so the handler's ownership of them can be observed.
 #[derive(Default)]
-struct FakeBroker;
+struct FakeBroker {
+    reader_registries: Vec<Registry>,
+}
+
+impl FakeBroker {
+    fn with_reader_metrics() -> Self {
+        use mimir_storage::ingest::kprom::KpromMetrics;
+        use mimir_usagetracker::kafka_metrics::{
+            EVENTS_KAFKA_READER_COMPONENT, READER_METRICS_PREFIX, SNAPSHOTS_KAFKA_READER_COMPONENT,
+        };
+        let mut reader_registries = Vec::new();
+        for component in [EVENTS_KAFKA_READER_COMPONENT, SNAPSHOTS_KAFKA_READER_COMPONENT] {
+            let reg = Registry::new();
+            let _ = KpromMetrics::new(READER_METRICS_PREFIX, component, Some(&reg));
+            reader_registries.push(reg);
+        }
+        Self { reader_registries }
+    }
+}
+
 #[async_trait]
 impl PartitionBroker for FakeBroker {
     async fn produce(
@@ -58,6 +79,9 @@ impl PartitionBroker for FakeBroker {
         _max_wait: Duration,
     ) -> Result<Vec<KafkaRecord>, String> {
         Ok(vec![])
+    }
+    fn metrics_registries(&self) -> Vec<Registry> {
+        self.reader_registries.clone()
     }
     async fn close(&self) {}
 }
@@ -165,7 +189,7 @@ fn test_tracker_with_registry(
         Duration::from_secs(60),
     ));
     let broker_factory: BrokerFactory =
-        Arc::new(|_| Ok(Arc::new(FakeBroker) as Arc<dyn PartitionBroker>));
+        Arc::new(|_| Ok(Arc::new(FakeBroker::with_reader_metrics()) as Arc<dyn PartitionBroker>));
     UsageTracker::new(
         cfg,
         instance_ring,
@@ -517,6 +541,32 @@ fn samples(reg: &Registry, family: &str) -> Samples {
     out
 }
 
+/// Components of the production reader metric families (`cortex_usage_tracker_kafka_reader__*`)
+/// exposed for `partition`.
+fn reader_components(reg: &Registry, partition: i32) -> BTreeSet<String> {
+    let partition = partition.to_string();
+    let mut out = BTreeSet::new();
+    for mf in reg.gather() {
+        if !mf.get_name().starts_with("cortex_usage_tracker_kafka_reader__") {
+            continue;
+        }
+        for m in mf.get_metric() {
+            let get = |name: &str| {
+                m.get_label()
+                    .iter()
+                    .find(|l| l.get_name() == name)
+                    .map(|l| l.get_value().to_string())
+            };
+            if get("partition").as_deref() == Some(partition.as_str()) {
+                if let Some(component) = get("component") {
+                    out.insert(component);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn for_partition(samples: &Samples, partition: i32) -> Samples {
     samples
         .iter()
@@ -582,6 +632,17 @@ async fn test_usage_tracker_partition_metrics_follow_partition_ownership() {
         assert_eq!(count as f64, active[0].1);
     }
 
+    for pid in 0..4 {
+        assert_eq!(
+            BTreeSet::from([
+                "usage-tracker-events-reader".to_string(),
+                "usage-tracker-snapshots-metadata-reader".to_string()
+            ]),
+            reader_components(&registry, pid),
+            "partition {pid} must expose both Kafka reader components"
+        );
+    }
+
     // Release partition 1.
     let released = a0.running_partition(1).unwrap();
     released.stop_and_await_terminated().await;
@@ -596,6 +657,11 @@ async fn test_usage_tracker_partition_metrics_follow_partition_ownership() {
             "{family} of the released partition must be gone"
         );
     }
+    assert!(
+        reader_components(&registry, 1).is_empty(),
+        "the released partition's Kafka reader metrics must be gone"
+    );
+    assert_eq!(2, reader_components(&registry, 2).len(), "partition 2 keeps its reader metrics");
     let still = for_partition(&samples(&registry, "cortex_usage_tracker_active_series"), 2);
     assert_eq!(5.0, still[0].1, "partition 2 is undisturbed");
     wait_for_samples(&registry, "cortex_partition_ring_lifecycler_reconciles_total", 2).await;
@@ -606,6 +672,11 @@ async fn test_usage_tracker_partition_metrics_follow_partition_ownership() {
     let loaded = wait_for_samples(&registry, "cortex_usage_tracker_snapshot_load_failed_at_startup", 1).await;
     assert_eq!(1, loaded.len());
     wait_for_samples(&registry, "cortex_partition_ring_lifecycler_reconciles_total", 1).await;
+    assert_eq!(
+        2,
+        reader_components(&registry, 1).len(),
+        "the re-acquired partition registers fresh Kafka reader metrics"
+    );
     assert!(
         for_partition(&samples(&registry, "cortex_usage_tracker_active_series"), 1).is_empty(),
         "the new handler starts with an empty store"

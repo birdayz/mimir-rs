@@ -226,6 +226,9 @@ struct WatcherEntry {
 struct PrefixWatcherEntry {
     id: usize,
     tx: mpsc::Sender<String>,
+    /// Signaled when a notification could not be queued; a supervised watch then ends so its
+    /// caller resnapshots instead of silently missing the change.
+    overflowed: Arc<tokio::sync::Notify>,
 }
 
 static NEXT_PREFIX_WATCHER_ID: AtomicUsize = AtomicUsize::new(1);
@@ -2925,6 +2928,7 @@ impl MemberlistKv {
             if key.starts_with(prefix.as_str()) {
                 for pw in list {
                     if pw.tx.try_send(key.to_string()).is_err() {
+                        pw.overflowed.notify_one();
                         self.metrics
                             .watch_prefix_dropped_notifications
                             .with_label_values(&[prefix])
@@ -4006,7 +4010,7 @@ impl KvClient for MemberlistKvClient {
         cancel: ServiceContext,
         f: Box<dyn FnMut(&str, Box<dyn Any + Send + Sync>) -> bool + Send>,
     ) -> BoxFuture<'a, ()> {
-        self.watch_prefix_ready(prefix, cancel, Box::new(|| {}), f)
+        self.watch_prefix_session(prefix, cancel, None, f)
     }
 
     fn watch_prefix_ready<'a>(
@@ -4014,7 +4018,19 @@ impl KvClient for MemberlistKvClient {
         prefix: &'a str,
         cancel: ServiceContext,
         ready: crate::kv::WatchReadyFn,
-        mut f: Box<dyn FnMut(&str, Box<dyn Any + Send + Sync>) -> bool + Send>,
+        f: Box<dyn FnMut(&str, Box<dyn Any + Send + Sync>) -> bool + Send>,
+    ) -> BoxFuture<'a, ()> {
+        self.watch_prefix_session(prefix, cancel, Some(ready), f)
+    }
+}
+
+impl MemberlistKvClient {
+    fn watch_prefix_session<'a>(
+        &'a self,
+        prefix: &'a str,
+        cancel: ServiceContext,
+        ready: Option<crate::kv::WatchReadyFn>,
+        mut f: crate::kv::WatchPrefixFn,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             if self.await_kv_running_or_stopping(Some(&cancel)).await.is_err() {
@@ -4022,25 +4038,35 @@ impl KvClient for MemberlistKvClient {
             }
             let buf_size = self.kv.cfg.watch_prefix_buffer_size.max(1) as usize;
             let (tx, mut rx) = mpsc::channel(buf_size);
+            let overflowed = Arc::new(tokio::sync::Notify::new());
+            let supervised = ready.is_some();
             let watcher_id = NEXT_PREFIX_WATCHER_ID.fetch_add(1, Ordering::Relaxed);
             self.kv
                 .prefix_watchers
                 .lock()
                 .entry(prefix.to_string())
                 .or_default()
-                .push(PrefixWatcherEntry { id: watcher_id, tx });
+                .push(PrefixWatcherEntry {
+                    id: watcher_id,
+                    tx,
+                    overflowed: Arc::clone(&overflowed),
+                });
             let _guard = PrefixWatcherGuard {
                 kv: Arc::clone(&self.kv),
                 prefix: prefix.to_string(),
                 id: watcher_id,
             };
-            ready();
+            if let Some(ready) = ready {
+                ready();
+            }
             loop {
                 tokio::select! {
                     _ = cancel.canceled() => break,
                     _ = self.kv.shutdown_ctx.canceled() => break,
+                    _ = overflowed.notified(), if supervised => break,
                     maybe_key = rx.recv() => {
                         let Some(key) = maybe_key else { break };
+
                         if let Some((val, _)) = self.kv.get_value(&key) {
                             if !f(&key, val) {
                                 break;

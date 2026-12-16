@@ -197,6 +197,7 @@ impl EtcdKv {
     ) where
         F: FnMut(&str, Value) -> bool + Send,
     {
+        let deliver_deletes = prefix && ready.is_some();
         let rpc = match &self.backend {
             Backend::Native(rpc) => rpc,
             Backend::Mock(mock) => {
@@ -210,6 +211,11 @@ impl EtcdKv {
                     }
                     for e in response.events {
                         if prefix && e.event_type == MockEventType::Delete {
+                            if deliver_deletes
+                                && !callback(&String::from_utf8_lossy(&e.kv.key), Box::new(super::KeyDeleted))
+                            {
+                                return;
+                            }
                             continue;
                         }
                         if let Ok(value) = self.codec.decode(&e.kv.value) {
@@ -301,6 +307,11 @@ impl EtcdKv {
                             }
                         }
                         if wr.canceled {
+                            if wr.compact_revision > 0 && deliver_deletes {
+                                // Removals in the compacted range are unrecoverable: end the
+                                // session so the caller resnapshots.
+                                return;
+                            }
                             if wr.compact_revision > 0 {
                                 // Recover a consistent snapshot before following its next revision.
                                 let snapshot = tokio::select! { _ = cancel.canceled() => return, r = self.range(key, prefix, false) => r };
@@ -345,6 +356,13 @@ impl EtcdKv {
                                     && (event.event_type == 1
                                         || (kv.version == 0 && kv.value.is_empty()))
                                 {
+                                    if deliver_deletes {
+                                        if let Ok(key) = std::str::from_utf8(&kv.key) {
+                                            if !callback(key, Box::new(super::KeyDeleted)) {
+                                                return;
+                                            }
+                                        }
+                                    }
                                     continue;
                                 }
                                 if !self.deliver(kv, &mut callback) {

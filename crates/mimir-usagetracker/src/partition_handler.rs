@@ -2,7 +2,7 @@
 //!
 //! Ported from github.com/grafana/mimir/pkg/usagetracker/partition_handler.go
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -388,6 +388,10 @@ pub struct PartitionHandler {
     snapshots_tx: tokio::sync::mpsc::Sender<(i64, SnapshotEvent)>,
     snapshots_rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<(i64, SnapshotEvent)>>,
     pending_snapshot_offsets: Mutex<BTreeSet<i64>>,
+    /// Shard snapshot events that could not be loaded (or queued). Their offsets stay in
+    /// `pending_snapshot_offsets`, so the applied watermark never moves past state this instance
+    /// lacks; they are retried until loaded or older than the idle timeout.
+    failed_snapshot_events: Mutex<BTreeMap<i64, SnapshotEvent>>,
     pending_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
 
     ignore_snapshot_events_until: AtomicI64,
@@ -455,6 +459,7 @@ impl PartitionHandler {
             snapshots_rx: tokio::sync::Mutex::new(snapshot_rx),
             pending_rx: tokio::sync::Mutex::new(pending_rx),
             pending_snapshot_offsets: Mutex::new(BTreeSet::new()),
+            failed_snapshot_events: Mutex::new(BTreeMap::new()),
             ignore_snapshot_events_until: AtomicI64::new(0),
             loaded_last_snapshot_timestamp: Mutex::new(None),
             snapshot_load_failed_at_startup: metrics.snapshot_load_failed_at_startup,
@@ -770,21 +775,80 @@ impl PartitionHandler {
 
     async fn load_snapshots_from_events(self: Arc<Self>, ctx: ServiceContext) {
         let mut rx = self.snapshots_rx.lock().await;
+        let retry_every = self
+            .cfg
+            .snapshots_load_backoff
+            .min_period
+            .as_std()
+            .unwrap_or_default()
+            .max(Duration::from_millis(10));
+        let mut retry_tick = tokio::time::interval(retry_every);
+        retry_tick.tick().await;
         loop {
             tokio::select! {
                 _ = ctx.canceled() => break,
+                _ = retry_tick.tick() => self.retry_failed_snapshot_events(&ctx).await,
                 event = rx.recv() => match event {
                     Some((offset, ev)) => {
-                        tokio::select! {
+                        let loaded = tokio::select! {
                             _ = ctx.canceled() => break,
-                            _ = self.load_snapshot_event(&ctx, ev) => {}
-                        }
-                        self.pending_snapshot_offsets.lock().remove(&offset);
+                            res = self.load_snapshot_event(&ctx, ev.clone()) => res,
+                        };
+                        self.settle_snapshot_event(offset, ev, loaded);
                     }
                     None => break,
                 },
             }
         }
+    }
+
+    /// Only a successful load (or an event too old to matter) lets the offset leave the pending
+    /// set; a failure keeps it there so the checkpoint cannot skip the missing state.
+    fn settle_snapshot_event(&self, offset: i64, ev: SnapshotEvent, loaded: Result<(), String>) {
+        match loaded {
+            Ok(()) => {
+                self.failed_snapshot_events.lock().remove(&offset);
+                self.pending_snapshot_offsets.lock().remove(&offset);
+            }
+            Err(err) => {
+                error!(offset, err = %err, "failed to load shard snapshot event, will retry");
+                self.failed_snapshot_events.lock().insert(offset, ev);
+            }
+        }
+    }
+
+    async fn retry_failed_snapshot_events(&self, ctx: &ServiceContext) {
+        let due: Vec<(i64, SnapshotEvent)> = self
+            .failed_snapshot_events
+            .lock()
+            .iter()
+            .map(|(offset, ev)| (*offset, ev.clone()))
+            .collect();
+        for (offset, ev) in due {
+            if self.snapshot_event_expired(&ev) {
+                self.failed_snapshot_events.lock().remove(&offset);
+                self.pending_snapshot_offsets.lock().remove(&offset);
+                continue;
+            }
+            let loaded = tokio::select! {
+                _ = ctx.canceled() => return,
+                res = self.load_snapshot_event(ctx, ev.clone()) => res,
+            };
+            self.settle_snapshot_event(offset, ev, loaded);
+        }
+    }
+
+    fn snapshot_event_expired(&self, ev: &SnapshotEvent) -> bool {
+        let event_time = UNIX_EPOCH + Duration::from_millis(ev.timestamp.max(0) as u64);
+        SystemTime::now()
+            .duration_since(event_time)
+            .unwrap_or_default()
+            > self.cfg.idle_timeout
+    }
+
+    #[doc(hidden)]
+    pub fn applied_event_offset_for_tests(&self) -> i64 {
+        self.applied_event_offset()
     }
 
     async fn publish_snapshots(self: Arc<Self>, ctx: ServiceContext) {
@@ -895,12 +959,7 @@ impl PartitionHandler {
                 .inc();
             return Ok(());
         }
-        let event_time = UNIX_EPOCH + Duration::from_millis(ev.timestamp.max(0) as u64);
-        if SystemTime::now()
-            .duration_since(event_time)
-            .unwrap_or_default()
-            > self.cfg.idle_timeout
-        {
+        if self.snapshot_event_expired(&ev) {
             return Ok(());
         }
         match sync_ctx {
@@ -912,9 +971,10 @@ impl PartitionHandler {
             }),
             None => {
                 self.pending_snapshot_offsets.lock().insert(record.offset);
-                if self.snapshots_tx.try_send((record.offset, ev)).is_err() {
-                    self.pending_snapshot_offsets.lock().remove(&record.offset);
-                    debug!(offset = record.offset, "dropping shard snapshot event, channel is full");
+                if let Err(err) = self.snapshots_tx.try_send((record.offset, ev)) {
+                    let (_, ev) = err.into_inner();
+                    self.failed_snapshot_events.lock().insert(record.offset, ev);
+                    debug!(offset = record.offset, "shard snapshot event queue is full, retrying it later");
                 }
                 Ok(())
             }

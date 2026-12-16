@@ -605,3 +605,95 @@
         assert!(kv_enabled.get_codec(PROPAGATION_DELAY_TRACKER_CODEC_ID).is_some());
         kv_disabled.shutdown().await;
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prefix_notification_overflow_ends_supervised_watch_only() {
+        for supervised in [true, false] {
+            let mut cfg = local_cfg(if supervised { "overflow-sup" } else { "overflow-plain" });
+            cfg.watch_prefix_buffer_size = 1;
+            let codec = crate::ring::model::ring_desc_codec();
+            let kv = MemberlistKv::start(cfg, vec![Arc::clone(&codec)], "test", None)
+                .await
+                .unwrap();
+            let client = Arc::new(MemberlistKvClient::new(Arc::clone(&kv), codec).unwrap());
+
+            let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let callback: crate::kv::WatchPrefixFn = {
+                let release = Arc::clone(&release);
+                let entered = Arc::clone(&entered);
+                Box::new(move |_, _| {
+                    entered.store(true, Ordering::SeqCst);
+                    while !release.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    true
+                })
+            };
+            let ctx = ServiceContext::background();
+            let watch = {
+                let client = Arc::clone(&client);
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    if supervised {
+                        client.watch_prefix_ready("pref/", ctx, Box::new(|| {}), callback).await;
+                    } else {
+                        client.watch_prefix("pref/", ctx, callback).await;
+                    }
+                })
+            };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while kv.prefix_watchers.lock().get("pref/").map_or(0, Vec::len) != 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            for (i, key) in ["pref/a", "pref/b", "pref/c"].into_iter().enumerate() {
+                client
+                    .cas(
+                        key,
+                        Box::new(move |_| {
+                            let mut desc = mimir_proto::ringpb::Desc::default();
+                            desc.ingesters.insert(
+                                key.to_string(),
+                                mimir_proto::ringpb::InstanceDesc {
+                                    id: key.to_string(),
+                                    timestamp: 1000,
+                                    state: mimir_proto::ringpb::InstanceState::Active as i32,
+                                    ..Default::default()
+                                },
+                            );
+                            Ok(crate::kv::CasOutcome::Update(Box::new(desc)))
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                kv.send_key_notifications();
+                if i == 0 {
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        while !entered.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                }
+            }
+            release.store(true, Ordering::SeqCst);
+
+            if supervised {
+                tokio::time::timeout(Duration::from_secs(5), watch)
+                    .await
+                    .expect("a lost notification must end the supervised watch")
+                    .unwrap();
+            } else {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert!(!watch.is_finished(), "a plain watch keeps going after an overflow");
+                ctx.cancel();
+                watch.await.unwrap();
+            }
+            kv.shutdown().await;
+        }
+    }

@@ -381,11 +381,30 @@ pub struct DefaultHaTracker {
 
     compute_update_timeout_jitter: Mutex<Option<Box<UpdateTimeoutJitterFn>>>,
     elected_replica_metric: std::sync::atomic::AtomicBool,
-    /// Keys the KV watch delivered while a snapshot sync was in flight (`Some` only during one).
-    /// The watch is newer than the snapshot for these keys, so the sync must not overwrite or
-    /// evict them. Held across every watch event and the sync's apply phase to keep them atomic.
-    watch_touched: Mutex<Option<HashSet<String>>>,
+    /// Keys written to the cache (watch event, local CAS, eviction) while a snapshot sync was in
+    /// flight. They are newer than the snapshot, so the sync must neither overwrite nor evict
+    /// them. Every cache write takes this lock first, as does the sync's apply phase, which keeps
+    /// the check and the write atomic.
+    change_log: Mutex<ChangeLog>,
+    /// Serialises complete snapshot syncs so concurrent ones cannot consume each other's record
+    /// of changes.
+    resync_lock: tokio::sync::Mutex<()>,
+    initial_sync: tokio::sync::watch::Sender<bool>,
     watch_retry_backoff: Mutex<(Duration, Duration)>,
+}
+
+#[derive(Default)]
+struct ChangeLog {
+    tracking: bool,
+    touched: HashSet<String>,
+}
+
+impl ChangeLog {
+    fn record(&mut self, user: &str, cluster: &str) {
+        if self.tracking {
+            self.touched.insert(format!("{user}/{cluster}"));
+        }
+    }
 }
 
 impl std::fmt::Debug for DefaultHaTracker {
@@ -496,7 +515,9 @@ impl DefaultHaTracker {
                 "Number of failed replicaDesc type assertions in the HA tracker.",
             ),
             compute_update_timeout_jitter: Mutex::new(None),
-            watch_touched: Mutex::new(None),
+            change_log: Mutex::new(ChangeLog::default()),
+            resync_lock: tokio::sync::Mutex::new(()),
+            initial_sync: tokio::sync::watch::channel(false).0,
             watch_retry_backoff: Mutex::new((Duration::from_secs(1), Duration::from_secs(60))),
         }
     }
@@ -558,6 +579,12 @@ impl DefaultHaTracker {
     }
 
     pub fn update_cache(&self, user: &str, cluster: &str, desc: &ReplicaDesc) {
+        let mut log = self.change_log.lock().unwrap_or_else(|e| e.into_inner());
+        log.record(user, cluster);
+        self.update_cache_locked(user, cluster, desc);
+    }
+
+    fn update_cache_locked(&self, user: &str, cluster: &str, desc: &ReplicaDesc) {
         let mut clusters = self.clusters.write().unwrap_or_else(|e| e.into_inner());
         let user_clusters = clusters.entry(user.to_string()).or_default();
         let entry = user_clusters.entry(cluster.to_string()).or_default();
@@ -609,6 +636,12 @@ impl DefaultHaTracker {
     }
 
     pub fn cleanup_deleted_replica(&self, user: &str, cluster: &str) {
+        let mut log = self.change_log.lock().unwrap_or_else(|e| e.into_inner());
+        log.record(user, cluster);
+        self.cleanup_deleted_replica_locked(user, cluster);
+    }
+
+    fn cleanup_deleted_replica_locked(&self, user: &str, cluster: &str) {
         self.elected_replica_status
             .remove_user_cluster(user, cluster);
         self.elected_replica_changes
@@ -645,10 +678,6 @@ impl DefaultHaTracker {
     }
 
     fn on_watch_event(&self, key: &str, value: Box<dyn std::any::Any + Send + Sync>) {
-        let mut touched = self.watch_touched.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(set) = touched.as_mut() {
-            set.insert(key.to_string());
-        }
         if mimir_ring::kv::is_key_deleted(value.as_ref()) {
             if let Some((user, cluster)) = key.split_once('/') {
                 self.cleanup_deleted_replica(user, cluster);
@@ -699,7 +728,10 @@ impl DefaultHaTracker {
                     _ = ctx.canceled() => return,
                     _ = &mut watch => watch_alive = false,
                     res = self.resync_from_kv() => match res {
-                        Ok(()) => break,
+                        Ok(()) => {
+                            self.initial_sync.send_replace(true);
+                            break;
+                        }
                         Err(err) => {
                             tracing::warn!(%err, "HA tracker KV sync failed, retrying");
                             tokio::select! {
@@ -771,46 +803,71 @@ impl DefaultHaTracker {
     /// watch delivered after the sync began are left to the watch, and a failed snapshot changes
     /// nothing.
     pub async fn resync_from_kv(&self) -> Result<(), HaTrackerError> {
-        struct StopTracking<'a>(&'a Mutex<Option<HashSet<String>>>);
+        struct StopTracking<'a>(&'a Mutex<ChangeLog>);
         impl Drop for StopTracking<'_> {
             fn drop(&mut self) {
-                *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let mut log = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                log.tracking = false;
+                log.touched.clear();
             }
         }
-        *self.watch_touched.lock().unwrap_or_else(|e| e.into_inner()) = Some(HashSet::new());
-        let _stop_tracking = StopTracking(&self.watch_touched);
+        let _serialised = self.resync_lock.lock().await;
+        {
+            let mut log = self.change_log.lock().unwrap_or_else(|e| e.into_inner());
+            log.tracking = true;
+            log.touched.clear();
+        }
+        let _stop_tracking = StopTracking(&self.change_log);
         let cached_before = self.cached_keys();
-        let snapshot = self.snapshot_kv().await;
+        let (present, entries) = self.snapshot_kv().await?;
 
-        let mut guard = self.watch_touched.lock().unwrap_or_else(|e| e.into_inner());
-        let touched = guard.take().unwrap_or_default();
-        let result = match snapshot {
-            Ok((present, entries)) => {
-                for (key, desc) in &entries {
-                    if touched.contains(key) {
-                        continue;
-                    }
-                    if let Some((user, cluster)) = key.split_once('/') {
-                        if desc.deleted_at > 0 {
-                            self.cleanup_deleted_replica(user, cluster);
-                        } else {
-                            self.update_cache(user, cluster, desc);
-                        }
-                    }
-                }
-                for key in cached_before {
-                    if !present.contains(&key) && !touched.contains(&key) {
-                        if let Some((user, cluster)) = key.split_once('/') {
-                            self.cleanup_deleted_replica(user, cluster);
-                        }
-                    }
-                }
-                Ok(())
+        let log = self.change_log.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, desc) in &entries {
+            if log.touched.contains(key) {
+                continue;
             }
-            Err(err) => Err(err),
-        };
-        drop(guard);
-        result
+            if let Some((user, cluster)) = key.split_once('/') {
+                if desc.deleted_at > 0 {
+                    self.cleanup_deleted_replica_locked(user, cluster);
+                } else {
+                    self.update_cache_locked(user, cluster, desc);
+                }
+            }
+        }
+        for key in cached_before {
+            if !present.contains(&key) && !log.touched.contains(&key) {
+                if let Some((user, cluster)) = key.split_once('/') {
+                    self.cleanup_deleted_replica_locked(user, cluster);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits until the supervised watch (see [`Self::start_watching`]) is subscribed and the
+    /// cache holds a complete KV snapshot, the HA tracker's readiness condition.
+    pub async fn wait_initial_sync(
+        &self,
+        ctx: &mimir_common::services::ServiceContext,
+    ) -> Result<(), HaTrackerError> {
+        let mut rx = self.initial_sync.subscribe();
+        loop {
+            if *rx.borrow_and_update() {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = ctx.canceled() => {
+                    return Err(HaTrackerError::Message(
+                        "canceled before the HA tracker KV state was synchronised".to_string(),
+                    ));
+                }
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return Err(HaTrackerError::Message("HA tracker dropped".to_string()));
+                    }
+                }
+            }
+        }
     }
 
     /// Returns the per-user timeout tuple used by checkReplica/updateKVStore.
@@ -820,21 +877,7 @@ impl DefaultHaTracker {
     }
 
     pub async fn sync_state_on_start(&self) -> Result<(), HaTrackerError> {
-        let keys = self.client.list("").await?;
-        if keys.is_empty() {
-            return Ok(());
-        }
-        for key in keys {
-            match self.client.get(&key).await {
-                Ok(Some(value)) => match value.downcast::<ReplicaDesc>() {
-                    Ok(desc) => self.process_kv_store_entry(&key, &desc),
-                    Err(_) => continue,
-                },
-                Ok(None) => {}
-                Err(_) => return Ok(()),
-            }
-        }
-        Ok(())
+        self.resync_from_kv().await
     }
 
     pub fn within_update_timeout_for(&self, user: &str, now_ms: i64, received_at_ms: i64) -> bool {

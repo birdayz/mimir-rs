@@ -327,7 +327,32 @@ impl KvClient for InMemoryKv {
         &'a self,
         prefix: &'a str,
         cancel: ServiceContext,
-        mut f: Box<dyn FnMut(&str, Box<dyn Any + Send + Sync>) -> bool + Send>,
+        f: Box<dyn FnMut(&str, Box<dyn Any + Send + Sync>) -> bool + Send>,
+    ) -> BoxFuture<'a, ()> {
+        self.watch_prefix_deletes(prefix, cancel, false, f)
+    }
+
+    fn watch_prefix_ready<'a>(
+        &'a self,
+        prefix: &'a str,
+        cancel: ServiceContext,
+        ready: super::WatchReadyFn,
+        f: Box<dyn FnMut(&str, Box<dyn Any + Send + Sync>) -> bool + Send>,
+    ) -> BoxFuture<'a, ()> {
+        ready();
+        self.watch_prefix_deletes(prefix, cancel, true, f)
+    }
+}
+
+type ChangedEntry = (String, u64, Vec<u8>);
+
+impl InMemoryKv {
+    fn watch_prefix_deletes<'a>(
+        &'a self,
+        prefix: &'a str,
+        cancel: ServiceContext,
+        deliver_deletes: bool,
+        mut f: super::WatchPrefixFn,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let mut last_seen: HashMap<String, u64> = HashMap::new();
@@ -338,8 +363,17 @@ impl KvClient for InMemoryKv {
                 }
 
                 let _ = rx.borrow_and_update();
-                let changed: Vec<(String, u64, Vec<u8>)> = {
+                let (changed, removed): (Vec<ChangedEntry>, Vec<String>) = {
                     let st = self.store.inner.lock();
+                    let removed: Vec<String> = if deliver_deletes {
+                        last_seen
+                            .keys()
+                            .filter(|k| !st.kvps.contains_key(k.as_str()))
+                            .cloned()
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     let mut out = Vec::new();
                     for (k, entry) in &st.kvps {
                         if k.starts_with(prefix) {
@@ -349,8 +383,18 @@ impl KvClient for InMemoryKv {
                             }
                         }
                     }
-                    out
+                    (out, removed)
                 };
+
+                for key in &removed {
+                    last_seen.remove(key);
+                    if !f(key, Box::new(super::KeyDeleted)) {
+                        return;
+                    }
+                }
+                if !removed.is_empty() {
+                    continue;
+                }
 
                 if !changed.is_empty() {
                     for (k, idx, bytes) in changed {

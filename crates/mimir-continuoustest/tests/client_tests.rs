@@ -704,3 +704,25 @@ async fn test_query_fallback_shares_one_read_timeout() {
     let c = Client::new(cfg, nop_logger(), None).unwrap();
     c.query("up", 0, &[]).await.unwrap();
 }
+
+// Go's Do reads the rejected POST's body under the query deadline before it retries with GET, so a
+// body that stalls past the deadline fails the query without a GET being sent.
+#[tokio::test]
+async fn test_query_fallback_waits_for_rejected_post_body_under_the_deadline() {
+    let server = TestServer::start(200, Vec::new());
+    server.set_script(vec![
+        (405, b"nope".to_vec(), Duration::ZERO),
+        (200, VECTOR_OK.to_vec(), Duration::ZERO),
+    ]);
+    server.set_body_delays(vec![Duration::from_millis(1500)]);
+    let mut cfg = prefixed_cfg(&server, "");
+    cfg.read_timeout = Duration::from_millis(400);
+    let c = Client::new(cfg, nop_logger(), None).unwrap();
+    let err = c.query("up", 0, &[]).await.unwrap_err();
+    assert!(err.contains("deadline exceeded"), "{err}");
+    let reqs = server.wait_for_requests(1);
+    assert_eq!(1, reqs.len(), "no GET fallback before the POST body arrived");
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    assert_eq!(1, server.requests().len());
+    assert_eq!("POST", server.requests()[0].method);
+}

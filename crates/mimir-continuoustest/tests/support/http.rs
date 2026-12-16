@@ -28,6 +28,7 @@ pub struct TestServer {
     status: Arc<Mutex<u16>>,
     body: Arc<Mutex<Vec<u8>>>,
     script: Script,
+    body_delays: Arc<Mutex<VecDeque<Duration>>>,
     shutdown: Arc<Mutex<bool>>,
 }
 
@@ -43,9 +44,11 @@ impl TestServer {
         let status = Arc::new(Mutex::new(status));
         let body = Arc::new(Mutex::new(body.into()));
         let script: Script = Arc::new(Mutex::new(VecDeque::new()));
+        let body_delays = Arc::new(Mutex::new(VecDeque::new()));
         let shutdown = Arc::new(Mutex::new(false));
         let reqs = requests.clone();
         let scr = script.clone();
+        let delays = body_delays.clone();
         let stat = status.clone();
         let bod = body.clone();
         let shut = shutdown.clone();
@@ -61,7 +64,10 @@ impl TestServer {
                         let stat = stat.clone();
                         let bod = bod.clone();
                         let scr = scr.clone();
-                        thread::spawn(move || handle_connection(stream, reqs, stat, bod, scr));
+                        let delays = delays.clone();
+                        thread::spawn(move || {
+                            handle_connection(stream, reqs, stat, bod, scr, delays)
+                        });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
@@ -76,8 +82,14 @@ impl TestServer {
             status,
             body,
             script,
+            body_delays,
             shutdown,
         }
+    }
+
+    /// Per-request pause between the response headers and the body, consumed in arrival order.
+    pub fn set_body_delays(&self, delays: Vec<Duration>) {
+        *self.body_delays.lock().unwrap() = delays.into();
     }
 
     pub fn set_script(&self, responses: Vec<(u16, Vec<u8>, Duration)>) {
@@ -127,6 +139,7 @@ fn handle_connection(
     status: Arc<Mutex<u16>>,
     body: Arc<Mutex<Vec<u8>>>,
     script: Script,
+    body_delays: Arc<Mutex<VecDeque<Duration>>>,
 ) {
     stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
     let mut buf = Vec::new();
@@ -213,6 +226,10 @@ fn handle_connection(
     response.extend_from_slice(b"Connection: close");
     response.extend_from_slice(&separator);
     let _ = stream.write_all(&response);
+    let _ = stream.flush();
+    if let Some(delay) = body_delays.lock().unwrap().pop_front() {
+        thread::sleep(delay);
+    }
     let _ = stream.write_all(&response_body);
     let _ = stream.flush();
 }

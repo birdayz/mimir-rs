@@ -585,7 +585,7 @@ impl KvClient for MultiKv {
         cancel: ServiceContext,
         f: Box<dyn FnMut(&str, Box<dyn Any + Send + Sync>) -> bool + Send>,
     ) -> BoxFuture<'a, ()> {
-        self.watch_prefix_ready(prefix, cancel, Box::new(|| {}), f)
+        self.watch_prefix_session(prefix, cancel, None, f)
     }
 
     fn watch_prefix_ready<'a>(
@@ -593,10 +593,26 @@ impl KvClient for MultiKv {
         prefix: &'a str,
         cancel: ServiceContext,
         ready: super::WatchReadyFn,
-        mut f: Box<dyn FnMut(&str, Box<dyn Any + Send + Sync>) -> bool + Send>,
+        f: Box<dyn FnMut(&str, Box<dyn Any + Send + Sync>) -> bool + Send>,
+    ) -> BoxFuture<'a, ()> {
+        self.watch_prefix_session(prefix, cancel, Some(ready), f)
+    }
+}
+
+impl MultiKv {
+    /// Plain watches (`ready` is `None`) follow the primary across switches, like dskit. A
+    /// supervised watch instead ends on a switch: the new primary's watch only reports changes
+    /// from now on, so the caller must resubscribe and snapshot the new store.
+    fn watch_prefix_session<'a>(
+        &'a self,
+        prefix: &'a str,
+        cancel: ServiceContext,
+        ready: Option<super::WatchReadyFn>,
+        mut f: super::WatchPrefixFn,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            let mut ready = Some(ready);
+            let supervised = ready.is_some();
+            let mut ready = ready;
             let shared_f = Arc::new(Mutex::new(
                 move |k: &str, val: Box<dyn Any + Send + Sync>| f(k, val),
             ));
@@ -638,7 +654,7 @@ impl KvClient for MultiKv {
                 if stopped_by_cb.load(Ordering::Acquire) || cancel.is_canceled() {
                     return;
                 }
-                if !child_ctx.is_canceled() {
+                if supervised || !child_ctx.is_canceled() {
                     return;
                 }
             }
