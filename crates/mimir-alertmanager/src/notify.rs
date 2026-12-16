@@ -1734,16 +1734,15 @@ impl Notifier for PagerDuty {
                 self.notify_v1(ctx, &data, event_type, details).await
             }
         };
-        if self.config.timeout.is_zero() {
-            run.await
-        } else {
-            match tokio::time::timeout(self.config.timeout, run).await {
+        match crate::config::duration::deadline(self.config.timeout) {
+            None => run.await,
+            Some(deadline) => match tokio::time::timeout(deadline, run).await {
                 Ok(result) => result,
                 Err(_) => Err(NotifyError::Recoverable(format!(
-                    "configured pagerduty timeout reached ({:?})",
-                    self.config.timeout
+                    "configured pagerduty timeout reached ({})",
+                    crate::config::format_go_duration(self.config.timeout.0)
                 ))),
-            }
+            },
         }
     }
 }
@@ -2095,8 +2094,14 @@ impl Notifier for Pushover {
             ("url".into(), truncate_runes(&r(&self.config.url), 512).0),
             ("url_title".into(), r(&self.config.url_title)),
             ("priority".into(), r(&self.config.priority)),
-            ("retry".into(), self.config.retry.as_secs().to_string()),
-            ("expire".into(), self.config.expire.as_secs().to_string()),
+            (
+                "retry".into(),
+                crate::config::duration::go_seconds(self.config.retry).to_string(),
+            ),
+            (
+                "expire".into(),
+                crate::config::duration::go_seconds(self.config.expire).to_string(),
+            ),
             ("device".into(), r(&self.config.device)),
             ("sound".into(), r(&self.config.sound)),
         ];
@@ -2106,8 +2111,9 @@ impl Notifier for Pushover {
         if self.config.monospace {
             q.push(("monospace".into(), "1".into()));
         }
-        if !self.config.ttl.is_zero() {
-            q.push(("ttl".into(), self.config.ttl.as_secs().to_string()));
+        let ttl_seconds = crate::config::duration::go_seconds(self.config.ttl);
+        if ttl_seconds > 0 {
+            q.push(("ttl".into(), ttl_seconds.to_string()));
         }
         tt.check()?;
         q.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2202,26 +2208,48 @@ impl Notifier for WeChat {
                     self.config.api_secret.expose(),
                     &self.config.api_secret_file,
                 )?;
+                let corp_secret = r(&secret);
+                let corp_id = r(&self.config.corp_id);
+                tt.check()?;
                 let url = format!(
                     "{base}gettoken?corpsecret={}&corpid={}",
-                    urlencoding(&r(&secret)),
-                    urlencoding(&r(&self.config.corp_id))
+                    urlencoding(&corp_secret),
+                    urlencoding(&corp_id)
                 );
-                let v: Value = self
+                let body = self
                     .client
                     .get(&url)
                     .await?
                     .send()
                     .await
                     .map_err(|e| NotifyError::Recoverable(e.to_string()))?
-                    .json()
+                    .bytes()
                     .await
                     .map_err(|e| NotifyError::Failed(e.to_string()))?;
-                let t = v
-                    .get("access_token")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| NotifyError::Failed("invalid APISecret for CorpID".into()))?
-                    .to_string();
+                let v: Value = serde_json::from_slice(&body)
+                    .map_err(|e| NotifyError::Failed(e.to_string()))?;
+                let t = match &v {
+                    Value::Null => String::new(),
+                    Value::Object(m) => match go_json_field(m, "access_token") {
+                        None | Some(Value::Null) => String::new(),
+                        Some(Value::String(t)) => t.clone(),
+                        Some(other) => {
+                            return Err(NotifyError::Failed(format!(
+                                "json: cannot unmarshal {} into Go struct field token.access_token of type string",
+                                go_json_kind(other)
+                            )))
+                        }
+                    },
+                    other => {
+                        return Err(NotifyError::Failed(format!(
+                            "json: cannot unmarshal {} into Go value of type wechat.token",
+                            go_json_kind(other)
+                        )))
+                    }
+                };
+                if t.is_empty() {
+                    return Err(NotifyError::Failed("invalid APISecret for CorpID".into()));
+                }
                 *self.token.lock() = Some((t.clone(), Utc::now()));
                 t
             }
@@ -2254,12 +2282,14 @@ impl Notifier for WeChat {
                 status.as_u16()
             )));
         }
-        let v: Value = resp
-            .json()
+        let body = resp
+            .bytes()
             .await
             .map_err(|e| NotifyError::Recoverable(e.to_string()))?;
-        let code = v.get("errcode").and_then(Value::as_i64).unwrap_or(0);
-        let errmsg = v.get("errmsg").and_then(Value::as_str).unwrap_or_default();
+        let v: Value =
+            serde_json::from_slice(&body).map_err(|e| NotifyError::Recoverable(e.to_string()))?;
+        let (code, errmsg) = wechat_decode_response(&v).map_err(NotifyError::Recoverable)?;
+        let errmsg = errmsg.as_str();
         if code == 0 {
             Ok(false)
         } else if code == 42001 {
@@ -2270,6 +2300,47 @@ impl Notifier for WeChat {
         }
     }
 }
+/// `weChatResponse{Code int \`errcode\`; Error string \`errmsg\`}` decoded like `encoding/json`:
+/// missing and null fields keep their zero value, a mistyped one fails the decode.
+fn wechat_decode_response(v: &Value) -> std::result::Result<(i64, String), String> {
+    let mismatch = |field: &str, got: &Value, ty: &str| {
+        format!(
+            "json: cannot unmarshal {} into Go struct field weChatResponse.{field} of type {ty}",
+            go_json_kind(got)
+        )
+    };
+    let obj = match v {
+        Value::Null => return Ok((0, String::new())),
+        Value::Object(m) => m,
+        other => {
+            return Err(format!(
+                "json: cannot unmarshal {} into Go value of type wechat.weChatResponse",
+                go_json_kind(other)
+            ))
+        }
+    };
+    let code = match go_json_field(obj, "errcode") {
+        None | Some(Value::Null) => 0,
+        Some(n) if n.is_i64() => n.as_i64().unwrap_or(0),
+        Some(other) => return Err(mismatch("errcode", other, "int")),
+    };
+    let msg = match go_json_field(obj, "errmsg") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(m)) => m.clone(),
+        Some(other) => return Err(mismatch("errmsg", other, "string")),
+    };
+    Ok((code, msg))
+}
+
+/// `encoding/json` field lookup: exact key first, then a case-insensitive match.
+fn go_json_field<'a>(map: &'a serde_json::Map<String, Value>, name: &str) -> Option<&'a Value> {
+    map.get(name).or_else(|| {
+        map.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v)
+    })
+}
+
 fn urlencoding(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
@@ -2357,42 +2428,302 @@ impl Notifier for Telegram {
             body["message_thread_id"] = json!(self.config.message_thread_id.to_string());
         }
         let response = post_json_plain(&self.client, &url, &body).await?;
-        let data = response
-            .bytes()
-            .await
-            .map_err(|e| NotifyError::Recoverable(redact_url(&e.to_string())))?;
+        let data = read_body_capped(response, TELEGRAM_MAX_RESPONSE_BYTES).await?;
         telegram_check_response(&data).map_err(NotifyError::Recoverable)?;
         Ok(false)
     }
 }
 
+/// A configured endpoint chooses the size of its reply, so reads stop at this cap.
+const TELEGRAM_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+async fn read_body_capped(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| NotifyError::Recoverable(redact_url(&e.to_string())))?
+    {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(NotifyError::Recoverable(format!(
+                "response body exceeds {limit} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+#[derive(Clone, Copy)]
+enum GoKind {
+    Int,
+    Str,
+    Bool,
+    Obj,
+    Arr,
+    Msg,
+    User,
+    Chat,
+    UserArr,
+    StrArr,
+    Any,
+}
+
+const TELEGRAM_MESSAGE_FIELDS: &[(&str, GoKind, &str)] = &[
+    ("message_id", GoKind::Int, "int"),
+    ("message_thread_id", GoKind::Int, "int"),
+    ("from", GoKind::User, "*User"),
+    ("date", GoKind::Int, "int64"),
+    ("chat", GoKind::Chat, "*Chat"),
+    ("sender_chat", GoKind::Chat, "*Chat"),
+    ("forward_from", GoKind::User, "*User"),
+    ("forward_from_chat", GoKind::Chat, "*Chat"),
+    ("forward_from_message_id", GoKind::Int, "int"),
+    ("forward_signature", GoKind::Str, "string"),
+    ("forward_sender_name", GoKind::Str, "string"),
+    ("forward_date", GoKind::Int, "int"),
+    ("forward_origin", GoKind::Obj, "*MessageOrigin"),
+    ("is_automatic_forward", GoKind::Bool, "bool"),
+    ("reply_to_message", GoKind::Msg, "*Message"),
+    ("story", GoKind::Obj, "*Story"),
+    ("external_reply", GoKind::Obj, "*ExternalReplyInfo"),
+    ("quote", GoKind::Obj, "*TextQuote"),
+    ("via_bot", GoKind::User, "*User"),
+    ("reply_to_story", GoKind::Obj, "*Story"),
+    ("edit_date", GoKind::Int, "int64"),
+    ("is_topic_message", GoKind::Bool, "bool"),
+    ("has_protected_content", GoKind::Bool, "bool"),
+    ("media_group_id", GoKind::Str, "string"),
+    ("author_signature", GoKind::Str, "string"),
+    ("text", GoKind::Str, "string"),
+    ("entities", GoKind::Arr, "Entities"),
+    ("link_preview_options", GoKind::Obj, "*PreviewOptions"),
+    ("caption", GoKind::Str, "string"),
+    ("caption_entities", GoKind::Arr, "Entities"),
+    ("audio", GoKind::Obj, "*Audio"),
+    ("document", GoKind::Obj, "*Document"),
+    ("photo", GoKind::Any, "*Photo"),
+    ("sticker", GoKind::Obj, "*Sticker"),
+    ("voice", GoKind::Obj, "*Voice"),
+    ("video_note", GoKind::Obj, "*VideoNote"),
+    ("video", GoKind::Obj, "*Video"),
+    ("animation", GoKind::Obj, "*Animation"),
+    ("contact", GoKind::Obj, "*Contact"),
+    ("location", GoKind::Obj, "*Location"),
+    ("venue", GoKind::Obj, "*Venue"),
+    ("poll", GoKind::Obj, "*Poll"),
+    ("game", GoKind::Obj, "*Game"),
+    ("dice", GoKind::Obj, "*Dice"),
+    ("giveaway", GoKind::Obj, "*Giveaway"),
+    ("giveaway_winners", GoKind::Obj, "*GiveawayWinners"),
+    ("giveaway_created", GoKind::Obj, "*GiveawayCreated"),
+    ("giveaway_completed", GoKind::Obj, "*GiveawayCompleted"),
+    ("new_chat_member", GoKind::User, "*User"),
+    ("left_chat_member", GoKind::User, "*User"),
+    ("new_chat_title", GoKind::Str, "string"),
+    ("new_chat_photo", GoKind::Any, "*Photo"),
+    ("new_chat_members", GoKind::UserArr, "[]User"),
+    ("delete_chat_photo", GoKind::Bool, "bool"),
+    ("group_chat_created", GoKind::Bool, "bool"),
+    ("supergroup_chat_created", GoKind::Bool, "bool"),
+    ("channel_chat_created", GoKind::Bool, "bool"),
+    ("migrate_to_chat_id", GoKind::Int, "int64"),
+    ("migrate_from_chat_id", GoKind::Int, "int64"),
+    ("pinned_message", GoKind::Msg, "*Message"),
+    ("invoice", GoKind::Obj, "*Invoice"),
+    ("successful_payment", GoKind::Obj, "*Payment"),
+    ("users_shared", GoKind::Obj, "*RecipientShared"),
+    ("chat_shared", GoKind::Obj, "*RecipientShared"),
+    ("connected_website", GoKind::Str, "string"),
+    ("video_chat_started", GoKind::Obj, "*VideoChatStarted"),
+    ("video_chat_ended", GoKind::Obj, "*VideoChatEnded"),
+    ("video_chat_participants_invited", GoKind::Obj, "*VideoChatParticipants"),
+    ("video_chat_scheduled", GoKind::Obj, "*VideoChatScheduled"),
+    ("web_app_data", GoKind::Obj, "*WebAppData"),
+    ("proximity_alert_triggered", GoKind::Obj, "*ProximityAlert"),
+    ("message_auto_delete_timer_changed", GoKind::Obj, "*AutoDeleteTimer"),
+    ("reply_markup", GoKind::Obj, "*ReplyMarkup"),
+    ("boost_added", GoKind::Obj, "*BoostAdded"),
+    ("sender_boost_count", GoKind::Int, "int"),
+    ("forum_topic_created", GoKind::Obj, "*Topic"),
+    ("forum_topic_closed", GoKind::Obj, "*struct{}"),
+    ("forum_topic_reopened", GoKind::Obj, "*Topic"),
+    ("forum_topic_edited", GoKind::Obj, "*Topic"),
+    ("general_topic_hidden", GoKind::Obj, "*struct{}"),
+    ("general_topic_unhidden", GoKind::Obj, "*struct{}"),
+    ("has_media_spoiler", GoKind::Bool, "bool"),
+    ("write_access_allowed", GoKind::Obj, "*WriteAccessAllowed"),
+];
+
+const TELEGRAM_USER_FIELDS: &[(&str, GoKind, &str)] = &[
+    ("id", GoKind::Int, "int64"),
+    ("first_name", GoKind::Str, "string"),
+    ("last_name", GoKind::Str, "string"),
+    ("is_forum", GoKind::Bool, "bool"),
+    ("username", GoKind::Str, "string"),
+    ("language_code", GoKind::Str, "string"),
+    ("is_bot", GoKind::Bool, "bool"),
+    ("is_premium", GoKind::Bool, "bool"),
+    ("added_to_attachment_menu", GoKind::Bool, "bool"),
+    ("active_usernames", GoKind::StrArr, "[]string"),
+    ("emoji_status_custom_emoji_id", GoKind::Str, "string"),
+    ("can_join_groups", GoKind::Bool, "bool"),
+    ("can_read_all_group_messages", GoKind::Bool, "bool"),
+    ("supports_inline_queries", GoKind::Bool, "bool"),
+];
+
+const TELEGRAM_CHAT_FIELDS: &[(&str, GoKind, &str)] = &[
+    ("id", GoKind::Int, "int64"),
+    ("type", GoKind::Str, "ChatType"),
+    ("title", GoKind::Str, "string"),
+    ("first_name", GoKind::Str, "string"),
+    ("last_name", GoKind::Str, "string"),
+    ("username", GoKind::Str, "string"),
+    ("bio", GoKind::Str, "string"),
+    ("photo", GoKind::Obj, "*ChatPhoto"),
+    ("description", GoKind::Str, "string"),
+    ("invite_link", GoKind::Str, "string"),
+    ("pinned_message", GoKind::Msg, "*Message"),
+    ("permissions", GoKind::Obj, "*Rights"),
+    ("available_reactions", GoKind::Arr, "[]Reaction"),
+    ("slow_mode_delay", GoKind::Int, "int"),
+    ("sticker_set_name", GoKind::Str, "string"),
+    ("can_set_sticker_set", GoKind::Bool, "bool"),
+    ("custom_emoji_sticker_set_name", GoKind::Str, "string"),
+    ("linked_chat_id", GoKind::Int, "int64"),
+    ("location", GoKind::Obj, "*ChatLocation"),
+    ("has_private_forwards", GoKind::Bool, "bool"),
+    ("has_protected_content", GoKind::Bool, "bool"),
+    ("has_restricted_voice_and_video_messages", GoKind::Bool, "bool"),
+    ("has_hidden_members", GoKind::Bool, "bool"),
+    ("has_aggressive_anti_spam_enabled", GoKind::Bool, "bool"),
+    ("emoji_status_custom_emoji_id", GoKind::Str, "string"),
+    ("emoji_status_expiration_date", GoKind::Int, "int64"),
+    ("background_custom_emoji_id", GoKind::Str, "string"),
+    ("accent_color_id", GoKind::Int, "int"),
+    ("profile_accent_color_id", GoKind::Int, "int"),
+    ("profile_background_custom_emoji_id", GoKind::Str, "string"),
+    ("has_visible_history", GoKind::Bool, "bool"),
+    ("unrestrict_boost_count", GoKind::Int, "int"),
+];
+
+/// Whether `value` decodes into a Go field of `kind` (`null` always does).
+fn telegram_decode_value(
+    value: &Value,
+    kind: GoKind,
+    ty: &str,
+    path: &str,
+) -> std::result::Result<(), String> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let fits = match kind {
+        GoKind::Int => value.is_i64(),
+        GoKind::Str => value.is_string(),
+        GoKind::Bool => value.is_boolean(),
+        GoKind::Obj => value.is_object(),
+        GoKind::Arr => value.is_array(),
+        GoKind::Any => true,
+        GoKind::Msg | GoKind::User | GoKind::Chat => match value.as_object() {
+            Some(obj) => {
+                let fields = match kind {
+                    GoKind::Msg => TELEGRAM_MESSAGE_FIELDS,
+                    GoKind::User => TELEGRAM_USER_FIELDS,
+                    _ => TELEGRAM_CHAT_FIELDS,
+                };
+                return telegram_decode_object(obj, fields, path);
+            }
+            None => false,
+        },
+        GoKind::UserArr | GoKind::StrArr => match value.as_array() {
+            Some(items) => {
+                let (inner, inner_ty) = if matches!(kind, GoKind::UserArr) {
+                    (GoKind::User, "User")
+                } else {
+                    (GoKind::Str, "string")
+                };
+                for item in items {
+                    telegram_decode_value(item, inner, inner_ty, path)?;
+                }
+                true
+            }
+            None => false,
+        },
+    };
+    if fits {
+        Ok(())
+    } else {
+        Err(format!(
+            "json: cannot unmarshal {} into Go struct field {path} of type {ty}",
+            go_json_kind(value)
+        ))
+    }
+}
+
+fn telegram_decode_object(
+    obj: &serde_json::Map<String, Value>,
+    fields: &[(&str, GoKind, &str)],
+    owner: &str,
+) -> std::result::Result<(), String> {
+    for (key, value) in obj {
+        let field = fields
+            .iter()
+            .find(|(name, _, _)| name == key)
+            .or_else(|| fields.iter().find(|(name, _, _)| name.eq_ignore_ascii_case(key)));
+        if let Some((name, kind, ty)) = field {
+            telegram_decode_value(value, *kind, ty, &format!("{owner}.{name}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// telebot.v3 `Bot.Raw` + `extractMessage`: the HTTP status is ignored, the
-/// `ok` envelope and the decoded message decide.
+/// `ok` envelope and the typed `Message` decide.
 fn telegram_check_response(data: &[u8]) -> std::result::Result<(), String> {
     let value: Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
-    let Value::Object(envelope) = &value else {
-        return if value.is_null() {
-            Ok(())
-        } else {
-            Err("json: cannot unmarshal into Go value of type struct".into())
-        };
+    let empty = serde_json::Map::new();
+    let envelope = match &value {
+        Value::Object(envelope) => envelope,
+        Value::Null => &empty,
+        other => {
+            return Err(format!(
+                "json: cannot unmarshal {} into Go value of type struct",
+                go_json_kind(other)
+            ))
+        }
     };
-    if !matches!(envelope.get("ok"), Some(v) if !v.is_boolean()) {
-        let ok = envelope.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let typed = |name: &str, fits: fn(&Value) -> bool| {
+        go_json_field(envelope, name).is_none_or(|v| v.is_null() || fits(v))
+    };
+    // `extractOk` treats an envelope it cannot decode as success and lets
+    // `extractMessage` decide.
+    let envelope_decodes = typed("ok", Value::is_boolean)
+        && typed("error_code", Value::is_i64)
+        && typed("description", Value::is_string)
+        && typed("parameters", Value::is_object);
+    if envelope_decodes {
+        let ok = go_json_field(envelope, "ok")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         if !ok {
-            let description = envelope
-                .get("description")
+            let description = go_json_field(envelope, "description")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let code = envelope.get("error_code").and_then(Value::as_i64).unwrap_or(0);
+            let code = go_json_field(envelope, "error_code")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
             return Err(format!("telegram: {description} ({code})"));
         }
     }
-    match envelope.get("result") {
-        None | Some(Value::Null) | Some(Value::Object(_)) => Ok(()),
+    match go_json_field(envelope, "result") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Object(message)) => {
+            telegram_decode_object(message, TELEGRAM_MESSAGE_FIELDS, "Message")
+                .map_err(|e| format!("telebot: {e}"))
+        }
         Some(Value::Bool(true)) => Err("telegram: result is True".into()),
         Some(other) => Err(format!(
-            "json: cannot unmarshal {} into Go struct field of type telebot.Message",
+            "telebot: json: cannot unmarshal {} into Go struct field .Result of type telebot.Message",
             go_json_kind(other)
         )),
     }
@@ -2928,21 +3259,8 @@ impl Jira {
             .map_err(|e| wrap_error("failed to look up existing issues: HTTP request to JIRA API", e))?;
         let parsed: Value = serde_json::from_slice(&response)
             .map_err(|e| NotifyError::Failed(format!("failed to look up existing issues: {e}")))?;
-        Ok(parsed
-            .get("issues")
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .map(|i| JiraIssue {
-                key: i
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                status_category_key: i
-                    .pointer("/fields/status/statusCategory/key")
-                    .and_then(Value::as_str)
-                    .map(String::from),
-            }))
+        jira_decode_search_result(&parsed)
+            .map_err(|e| NotifyError::Failed(format!("failed to look up existing issues: {e}")))
     }
     async fn transition_issue(&self, issue: Option<&JiraIssue>, firing: bool) -> Result<()> {
         let Some(issue) = issue else {
@@ -2997,6 +3315,132 @@ impl Jira {
         Ok(())
     }
 }
+/// `issueSearchResult{Issues []issue}` decoded like `encoding/json`: absent and null
+/// fields are empty, a mistyped one fails the whole decode, and only the first issue is used.
+fn jira_decode_search_result(v: &Value) -> std::result::Result<Option<JiraIssue>, String> {
+    let obj = match v {
+        Value::Null => return Ok(None),
+        Value::Object(m) => m,
+        other => {
+            return Err(format!(
+                "json: cannot unmarshal {} into Go value of type jira.issueSearchResult",
+                go_json_kind(other)
+            ))
+        }
+    };
+    let issues = match go_json_field(obj, "issues") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(issues)) => issues,
+        Some(other) => {
+            return Err(format!(
+                "json: cannot unmarshal {} into Go struct field issueSearchResult.issues of type []jira.issue",
+                go_json_kind(other)
+            ))
+        }
+    };
+    let mut first = None;
+    for (i, issue) in issues.iter().enumerate() {
+        let decoded = jira_decode_issue(issue)?;
+        if i == 0 {
+            first = Some(decoded);
+        }
+    }
+    Ok(first)
+}
+
+fn jira_decode_issue(v: &Value) -> std::result::Result<JiraIssue, String> {
+    const PATH: &str = "issueSearchResult.issues";
+    let mismatch = |field: &str, got: &Value, ty: &str| {
+        format!(
+            "json: cannot unmarshal {} into Go struct field {PATH}.{field} of type {ty}",
+            go_json_kind(got)
+        )
+    };
+    let mut issue = JiraIssue {
+        key: String::new(),
+        status_category_key: None,
+    };
+    let obj = match v {
+        Value::Null => return Ok(issue),
+        Value::Object(m) => m,
+        other => return Err(mismatch("", other, "jira.issue")),
+    };
+    match go_json_field(obj, "key") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(key)) => issue.key = key.clone(),
+        Some(other) => return Err(mismatch("key", other, "string")),
+    }
+    if let Some(transition) = go_json_field(obj, "transition") {
+        jira_decode_id_name(transition, "transition")?;
+    }
+    let fields = match go_json_field(obj, "fields") {
+        None | Some(Value::Null) => return Ok(issue),
+        Some(Value::Object(fields)) => fields,
+        Some(other) => return Err(mismatch("fields", other, "jira.issueFields")),
+    };
+    for name in ["issuetype", "priority", "resolution"] {
+        if let Some(v) = go_json_field(fields, name) {
+            jira_decode_id_name(v, name)?;
+        }
+    }
+    let typed = |name: &str, kind: GoKind, ty: &str| match go_json_field(fields, name) {
+        Some(v) => telegram_decode_value(v, kind, ty, &format!("{PATH}.fields.{name}")),
+        None => Ok(()),
+    };
+    typed("labels", GoKind::StrArr, "[]string")?;
+    typed("summary", GoKind::Str, "string")?;
+    typed("project", GoKind::Obj, "jira.issueProject")?;
+    if let Some(Value::Object(project)) = go_json_field(fields, "project") {
+        if let Some(key) = go_json_field(project, "key") {
+            telegram_decode_value(key, GoKind::Str, "string", &format!("{PATH}.fields.project.key"))?;
+        }
+    }
+    match go_json_field(fields, "status") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(status)) => {
+            if let Some(name) = go_json_field(status, "name") {
+                telegram_decode_value(name, GoKind::Str, "string", &format!("{PATH}.fields.status.name"))?;
+            }
+            match go_json_field(status, "statusCategory") {
+                None | Some(Value::Null) => {}
+                Some(Value::Object(category)) => match go_json_field(category, "key") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(key)) => issue.status_category_key = Some(key.clone()),
+                    Some(other) => {
+                        return Err(mismatch("fields.status.statusCategory.key", other, "string"))
+                    }
+                },
+                Some(other) => return Err(mismatch("fields.status.statusCategory", other, "struct")),
+            }
+        }
+        Some(other) => return Err(mismatch("fields.status", other, "jira.issueStatus")),
+    }
+    Ok(issue)
+}
+
+fn jira_decode_id_name(v: &Value, field: &str) -> std::result::Result<(), String> {
+    match v {
+        Value::Null => Ok(()),
+        Value::Object(m) => {
+            for name in ["id", "name"] {
+                if let Some(v) = go_json_field(m, name) {
+                    telegram_decode_value(
+                        v,
+                        GoKind::Str,
+                        "string",
+                        &format!("issueSearchResult.issues.{field}.{name}"),
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "json: cannot unmarshal {} into Go struct field issueSearchResult.issues.{field} of type jira.idNameValue",
+            go_json_kind(other)
+        )),
+    }
+}
+
 fn wrap_error(context: &str, err: NotifyError) -> NotifyError {
     match err {
         NotifyError::Recoverable(m) => NotifyError::Recoverable(format!("{context}: {m}")),
@@ -4413,7 +4857,10 @@ where
         }
     }
     smtp_validate_line(envelope.from)?;
-    let mut mail = format!("MAIL FROM:<{}>", envelope.from);
+    let mut mail = format!(
+        "MAIL FROM:<{}>",
+        crate::smtp_mime::smtp_path_address(envelope.from)
+    );
     if ext.get("8BITMIME").is_some() {
         mail.push_str(" BODY=8BITMIME");
     }
@@ -4425,7 +4872,12 @@ where
         .map_err(|e| wrap("send MAIL command", e))?;
     for addr in envelope.to {
         smtp_validate_line(addr)?;
-        smtp_cmd(stream, rd, &format!("RCPT TO:<{addr}>"), 25)
+        smtp_cmd(
+            stream,
+            rd,
+            &format!("RCPT TO:<{}>", crate::smtp_mime::smtp_path_address(addr)),
+            25,
+        )
             .await
             .map_err(|e| wrap("send RCPT command", e))?;
     }
@@ -8511,26 +8963,52 @@ mod tests {
     async fn email_delivers_to_quoted_local_parts_and_group_members() {
         let mock = spawn_smtp_mock(&[]).await;
         let mut config = smtp_email(mock.addr);
-        config.to = "\"ops\"@example.com, Team: a@example.com, \"B\" <b@example.com>;".into();
+        config.to = "\"ops\"@example.com, Team: a@example.com, \"B\" <b@example.com>;, \"a b\"@example.com, \"x\\\"y\"@example.com".into();
+        config.from = "\"alert mgr\"@example.com".into();
         let (result, log) = send_email(config, mock, &NotifyContext::new("group", "r")).await;
         result.unwrap();
-        for rcpt in ["ops@example.com", "a@example.com", "b@example.com"] {
+        for rcpt in [
+            "ops@example.com",
+            "a@example.com",
+            "b@example.com",
+            "\"a b\"@example.com",
+            "\"x\\\"y\"@example.com",
+        ] {
             assert!(log.contains(&format!("RCPT TO:<{rcpt}>\r\n")), "{log}");
         }
+        assert!(log.contains("MAIL FROM:<\"alert mgr\"@example.com>"), "{log}");
     }
 
     #[tokio::test]
     async fn telegram_requires_a_decodable_ok_message_before_acknowledging() {
-        for (body, recoverable_err) in [
-            ("", true),
-            ("<html>login</html>", true),
-            ("{\"ok\":false,\"error_code\":400,\"description\":\"Bad Request: chat not found\"}", true),
-            ("{\"ok\":true,\"result\":true}", true),
-            ("{\"ok\":true,\"result\":{\"message_id\":1,\"chat\":{\"id\":5}}}", false),
+        for (status, body, recoverable_err) in [
+            ("200 OK", "", true),
+            ("200 OK", "null", true),
+            ("200 OK", "[]", true),
+            ("200 OK", "<html>login</html>", true),
+            ("200 OK", "{\"ok\":false,\"error_code\":400,\"description\":\"Bad Request: chat not found\"}", true),
+            ("200 OK", "{\"ok\":true,\"result\":true}", true),
+            ("200 OK", "{\"ok\":true,\"result\":false}", true),
+            ("200 OK", "{\"ok\":true,\"result\":\"x\"}", true),
+            ("200 OK", "{\"ok\":true,\"result\":[]}", true),
+            ("200 OK", "{\"ok\":true,\"result\":{\"message_id\":\"1\"}}", true),
+            ("200 OK", "{\"ok\":true,\"result\":{\"message_id\":1.5}}", true),
+            ("200 OK", "{\"ok\":true,\"result\":{\"message_id\":1,\"text\":5}}", true),
+            ("200 OK", "{\"ok\":true,\"result\":{\"message_id\":1,\"chat\":{\"id\":\"5\"}}}", true),
+            ("200 OK", "{\"ok\":true,\"result\":{\"message_id\":1,\"from\":{\"is_bot\":\"yes\"}}}", true),
+            ("200 OK", "{\"ok\":true,\"result\":{\"message_id\":1,\"reply_to_message\":{\"message_id\":[]}}}", true),
+            ("200 OK", "{\"ok\":true,\"result\":{\"message_id\":1,\"entities\":{}}}", true),
+            ("200 OK", "{\"ok\":true,\"result\":{\"message_id\":null,\"chat\":null}}", false),
+            ("200 OK", "{\"ok\":true,\"result\":{\"message_id\":1,\"chat\":{\"id\":5},\"unknown\":[1]}}", false),
+            ("200 OK", "{\"ok\":true,\"result\":{\"Message_ID\":1}}", false),
+            ("200 OK", "{\"ok\":true,\"result\":{\"message_id\":1,\"chat\":{\"id\":5}}}", false),
+            ("200 OK", "{\"ok\":\"yes\",\"result\":{\"message_id\":1}}", false),
+            ("500 Internal Server Error", "{\"ok\":true,\"result\":{\"message_id\":1,\"chat\":{\"id\":5}}}", false),
+            ("200 OK", "{\"ok\":true,\"result\":{\"message_id\":1,\"entities\":null}}", false),
         ] {
             let body = body.to_string();
             let (addr, seen) =
-                spawn_http_mock(false, move |_| http_reply("200 OK", "", &body)).await;
+                spawn_http_mock(false, move |_| http_reply(status, "", &body)).await;
             let cfg: TelegramConfig = serde_yaml::from_str(&format!(
                 "api_url: http://{addr}\nbot_token: tok\nchat_id: 5\nmessage: m\n"
             ))
@@ -8586,6 +9064,155 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(json_body(&seen.lock().unwrap()[0])["chat_id"], "-100123");
+    }
+
+    #[tokio::test]
+    async fn telegram_stops_reading_an_oversized_response() {
+        let big = "x".repeat(TELEGRAM_MAX_RESPONSE_BYTES + 1);
+        let (addr, _seen) = spawn_http_mock(false, move |_| http_reply("200 OK", "", &big)).await;
+        let cfg: TelegramConfig = serde_yaml::from_str(&format!(
+            "api_url: http://{addr}\nbot_token: tok\nchat_id: 5\nmessage: m\n"
+        ))
+        .unwrap();
+        let err = Telegram::new(cfg)
+            .notify(&real_ctx("group"), &[alert("A")])
+            .await
+            .unwrap_err();
+        assert!(err.recoverable(), "{err}");
+        assert!(err.to_string().contains("exceeds"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn wechat_credential_template_errors_abort_before_the_token_request() {
+        for (secret, corp) in [("{{ .Alerts.Nope }}", "c"), ("s", "{{ .Alerts.Nope }}")] {
+            let (addr, seen) = spawn_http_mock(false, |_| {
+                http_reply("200 OK", "", "{\"access_token\":\"T\",\"errcode\":0}")
+            })
+            .await;
+            let cfg: WechatConfig = serde_yaml::from_str(&format!(
+                "api_url: http://{addr}/\napi_secret: '{secret}'\ncorp_id: '{corp}'\nmessage: m\nto_user: u\n"
+            ))
+            .unwrap();
+            let err = WeChat::new(cfg)
+                .notify(&real_ctx("group"), &[alert("A")])
+                .await
+                .unwrap_err();
+            assert!(!err.recoverable(), "{err}");
+            assert!(err.to_string().contains("templating error"), "{err}");
+            assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn wechat_rejects_malformed_replies_instead_of_acknowledging() {
+        for (body, ok) in [
+            ("{\"errcode\":\"40001\",\"errmsg\":\"bad\"}", false),
+            ("{\"errcode\":1.5}", false),
+            ("{\"errcode\":0,\"errmsg\":5}", false),
+            ("[]", false),
+            ("\"x\"", false),
+            ("{\"errcode\":[0]}", false),
+            ("null", true),
+            ("{}", true),
+            ("{\"errcode\":null,\"errmsg\":null}", true),
+            ("{\"ERRCODE\":0}", true),
+        ] {
+            let reply = body.to_string();
+            let (addr, _seen) = spawn_http_mock(false, move |req| {
+                if request_line(req).contains("gettoken") {
+                    http_reply("200 OK", "", "{\"access_token\":\"T\"}")
+                } else {
+                    http_reply("200 OK", "", &reply)
+                }
+            })
+            .await;
+            let cfg: WechatConfig = serde_yaml::from_str(&format!(
+                "api_url: http://{addr}/\napi_secret: s\ncorp_id: c\nmessage: m\nto_user: u\n"
+            ))
+            .unwrap();
+            let result = WeChat::new(cfg)
+                .notify(&real_ctx("group"), &[alert("A")])
+                .await;
+            match (result, ok) {
+                (Ok(retry), true) => assert!(!retry, "{body}"),
+                (Err(e), false) => assert!(e.recoverable(), "{body}: {e}"),
+                (other, _) => panic!("{body}: unexpected {other:?}"),
+            }
+        }
+        for token_reply in ["{\"access_token\":5}", "[]", "{}", "null"] {
+            let reply = token_reply.to_string();
+            let (addr, seen) = spawn_http_mock(false, move |_| http_reply("200 OK", "", &reply)).await;
+            let cfg: WechatConfig = serde_yaml::from_str(&format!(
+                "api_url: http://{addr}/\napi_secret: s\ncorp_id: c\nmessage: m\nto_user: u\n"
+            ))
+            .unwrap();
+            let err = WeChat::new(cfg)
+                .notify(&real_ctx("group"), &[alert("A")])
+                .await
+                .unwrap_err();
+            assert!(!err.recoverable(), "{token_reply}: {err}");
+            assert_eq!(seen.lock().unwrap().len(), 1, "{token_reply}");
+        }
+    }
+
+    #[test]
+    fn jira_search_results_decode_like_the_typed_go_struct() {
+        let key = |v: &str| {
+            jira_decode_search_result(&serde_json::from_str(v).unwrap())
+                .map(|i| i.map(|i| (i.key, i.status_category_key)))
+        };
+        assert_eq!(key("null").unwrap(), None);
+        assert_eq!(key("{}").unwrap(), None);
+        assert_eq!(key("{\"issues\":null}").unwrap(), None);
+        assert_eq!(key("{\"issues\":[]}").unwrap(), None);
+        assert!(key("{\"issues\":[{\"key\":\"A-1\"},{\"key\":5}]}").is_err());
+        assert_eq!(
+            key("{\"issues\":[{\"key\":\"A-1\",\"fields\":{\"status\":{\"statusCategory\":{\"key\":\"done\"}}}}]}")
+                .unwrap(),
+            Some(("A-1".into(), Some("done".into())))
+        );
+        assert_eq!(key("{\"issues\":[null]}").unwrap(), Some((String::new(), None)));
+        for bad in [
+            "[]",
+            "\"x\"",
+            "{\"issues\":{}}",
+            "{\"issues\":\"x\"}",
+            "{\"issues\":[[]]}",
+            "{\"issues\":[{\"key\":5}]}",
+            "{\"issues\":[{\"key\":\"A\",\"fields\":[]}]}",
+            "{\"issues\":[{\"key\":\"A\",\"fields\":{\"status\":{\"statusCategory\":{\"key\":1}}}}]}",
+            "{\"issues\":[{\"key\":\"A\",\"fields\":{\"status\":\"x\"}}]}",
+            "{\"issues\":[{\"key\":\"A\",\"fields\":{\"labels\":[1]}}]}",
+            "{\"issues\":[{\"key\":\"A\",\"fields\":{\"priority\":{\"id\":3}}}]}",
+        ] {
+            assert!(key(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn jira_does_not_create_issues_from_malformed_search_replies() {
+        let (addr, seen) = spawn_http_mock(false, |req| {
+            if request_line(req).contains("/search") {
+                http_reply("200 OK", "", "{\"issues\":{}}")
+            } else {
+                http_reply("201 Created", "", "{\"key\":\"A-1\"}")
+            }
+        })
+        .await;
+        let cfg: JiraConfig = serde_yaml::from_str(&format!(
+            "api_url: http://{addr}/rest/api/2/\nproject: P\nissue_type: Bug\n"
+        ))
+        .unwrap();
+        let err = Jira::new(cfg)
+            .notify(&real_ctx("group"), &[alert("A")])
+            .await
+            .unwrap_err();
+        assert!(!err.recoverable(), "{err}");
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().all(|r| !request_line(r).contains("POST /rest/api/2/issue")),
+            "{seen:?}"
+        );
     }
 
     #[tokio::test]

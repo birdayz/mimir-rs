@@ -157,6 +157,30 @@ pub fn multipart_close(boundary: &str) -> String {
     format!("\r\n--{boundary}--\r\n")
 }
 
+/// An address as it goes into an SMTP `MAIL FROM`/`RCPT TO` path: `parse_address_list`
+/// returns the *decoded* local part, which must be quoted again (RFC 5321 4.1.2) unless
+/// it is a plain dot-atom.
+pub fn smtp_path_address(address: &str) -> String {
+    let Some(at) = address.rfind('@') else {
+        return address.to_string();
+    };
+    let (local, domain) = address.split_at(at);
+    if !local.is_empty() && local.split('.').all(|part| !part.is_empty() && part.chars().all(|c| is_atext(c, false))) {
+        return address.to_string();
+    }
+    let mut out = String::with_capacity(address.len() + 2);
+    out.push('"');
+    for c in local.chars() {
+        if matches!(c, '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out.push_str(domain);
+    out
+}
+
 /// Go `net/mail.ParseAddressList`, reduced to the bare addresses (`Address.Address`):
 /// a port of Go's `addrParser` (mailboxes, quoted local parts, groups, comments and
 /// obsolete empty list elements). Display names are consumed, not returned.
@@ -576,6 +600,30 @@ mod tests {
         assert!(parse_address_list("").is_err());
         assert!(parse_address_list("no-at-sign").is_err());
         assert!(parse_address_list("Name <broken@example.com").is_err());
+    }
+
+    #[test]
+    fn smtp_paths_requote_local_parts_that_are_not_dot_atoms() {
+        for (decoded, path) in [
+            ("ops@example.com", "ops@example.com"),
+            ("a.b+c@example.com", "a.b+c@example.com"),
+            ("a b@example.com", "\"a b\"@example.com"),
+            ("a..b@example.com", "\"a..b\"@example.com"),
+            (".a@example.com", "\".a\"@example.com"),
+            ("a,b@example.com", "\"a,b\"@example.com"),
+            ("a\"b@example.com", "\"a\\\"b\"@example.com"),
+            ("a\\b@example.com", "\"a\\\\b\"@example.com"),
+            ("a(b)@example.com", "\"a(b)\"@example.com"),
+            ("ü@example.com", "ü@example.com"),
+            ("u@[192.0.2.1]", "u@[192.0.2.1]"),
+            ("", ""),
+        ] {
+            assert_eq!(smtp_path_address(decoded), path, "{decoded}");
+        }
+        for source in ["\"a b\"@example.com", "\"a\\\"b\"@example.com", "\"a,b\"@example.com"] {
+            let decoded = parse_address_list(source).unwrap();
+            assert_eq!(smtp_path_address(&decoded[0]), source);
+        }
     }
 
     #[test]

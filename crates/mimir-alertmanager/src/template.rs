@@ -15,6 +15,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use parking_lot::{MappedRwLockReadGuard, RwLock, RwLockReadGuard};
+
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, TimeZone, Timelike, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -271,7 +273,7 @@ impl TemplateTime {
 
 #[derive(Debug, Clone)]
 struct GoSlice<T> {
-    backing: Arc<[T]>,
+    backing: Arc<RwLock<Vec<T>>>,
     start: usize,
     len: usize,
     cap: usize,
@@ -281,15 +283,15 @@ impl<T> GoSlice<T> {
     fn from_vec(v: Vec<T>) -> Self {
         let len = v.len();
         Self {
-            backing: Arc::from(v),
+            backing: Arc::new(RwLock::new(v)),
             start: 0,
             len,
             cap: len,
         }
     }
 
-    fn as_slice(&self) -> &[T] {
-        &self.backing[self.start..self.start + self.len]
+    fn as_slice(&self) -> MappedRwLockReadGuard<'_, [T]> {
+        RwLockReadGuard::map(self.backing.read(), |v| &v[self.start..self.start + self.len])
     }
 
     fn len(&self) -> usize {
@@ -332,11 +334,59 @@ const GO_SIZE_CLASSES: &[usize] = &[
     28672, 32768,
 ];
 
-/// Go `append(s, extra...)` for a `[]any` (16-byte elements): within capacity the
-/// result keeps it, otherwise the runtime's growth rule and size-class rounding apply.
-fn go_append(base: &GoSlice<Value>, extra: &[Value]) -> GoSlice<Value> {
+/// Whether `value` (transitively, through every backing element and not only the visible
+/// ones) holds the backing array `target`.
+fn value_reaches_backing(
+    value: &Value,
+    target: &Arc<RwLock<Vec<Value>>>,
+    seen: &mut HashSet<usize>,
+) -> bool {
+    match value {
+        Value::List(list) => {
+            if Arc::ptr_eq(&list.backing, target) {
+                return true;
+            }
+            if !seen.insert(Arc::as_ptr(&list.backing) as usize) {
+                return false;
+            }
+            list.backing
+                .read()
+                .iter()
+                .any(|v| value_reaches_backing(v, target, seen))
+        }
+        Value::Map(map) => map.values().any(|v| value_reaches_backing(v, target, seen)),
+        _ => false,
+    }
+}
+
+/// Go `append(s, extra...)` for a `[]any` (16-byte elements): within capacity the extras
+/// are written into the shared backing array (visible through every alias, the tail past
+/// the new length untouched); otherwise the runtime's growth rule and size-class rounding
+/// apply and a fresh array is allocated.
+fn go_append(base: &GoSlice<Value>, extra: &[Value]) -> Result<GoSlice<Value>, String> {
     const ELEM: usize = 16;
     let new_len = base.len() + extra.len();
+    if new_len <= base.cap() {
+        let mut seen = HashSet::new();
+        if extra
+            .iter()
+            .any(|v| value_reaches_backing(v, &base.backing, &mut seen))
+        {
+            return Err("append: refusing to create a self-referential list".into());
+        }
+        {
+            let mut backing = base.backing.write();
+            for (i, v) in extra.iter().enumerate() {
+                backing[base.start + base.len() + i] = v.clone();
+            }
+        }
+        return Ok(GoSlice {
+            backing: Arc::clone(&base.backing),
+            start: base.start,
+            len: new_len,
+            cap: base.cap(),
+        });
+    }
     let mut items = base.as_slice().to_vec();
     items.extend_from_slice(extra);
     let old_cap = base.cap();
@@ -369,12 +419,12 @@ fn go_append(base: &GoSlice<Value>, extra: &[Value]) -> GoSlice<Value> {
     };
     let cap = cap.max(new_len);
     items.resize(cap, Value::Nil);
-    GoSlice {
-        backing: Arc::from(items),
+    Ok(GoSlice {
+        backing: Arc::new(RwLock::new(items)),
         start: 0,
         len: new_len,
         cap,
-    }
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -460,6 +510,14 @@ impl Value {
         }
     }
 
+    /// Go `fmt` prints a nil element of a list or map as `<nil>`.
+    fn render_nested(&self) -> String {
+        match self {
+            Value::Nil => "<nil>".to_string(),
+            other => other.render(false),
+        }
+    }
+
     fn render(&self, html: bool) -> String {
         let raw = match self {
             Value::Nil => String::new(),
@@ -491,14 +549,14 @@ impl Value {
                 "[{}]",
                 v.as_slice()
                     .iter()
-                    .map(|i| i.render(false))
+                    .map(Value::render_nested)
                     .collect::<Vec<_>>()
                     .join(" ")
             ),
             Value::Map(v) => format!(
                 "map[{}]",
                 v.iter()
-                    .map(|(k, i)| format!("{k}:{}", i.render(false)))
+                    .map(|(k, i)| format!("{k}:{}", i.render_nested()))
                     .collect::<Vec<_>>()
                     .join(" ")
             ),
@@ -633,7 +691,7 @@ impl Value {
                     .first()
                     .map(|v| v.render_bytes(false))
                     .unwrap_or_default();
-                Ok(value_from_bytes(join_byte_slices(values.as_slice(), &sep), false))
+                Ok(value_from_bytes(join_byte_slices(&values.as_slice(), &sep), false))
             }
             (Value::Alerts(alerts), "Firing") => Ok(Value::Alerts(GoSlice::from_vec(
                 Alerts(alerts.as_slice().to_vec()).firing().0,
@@ -889,6 +947,8 @@ enum HtmlState {
 enum AttrKind {
     Plain,
     Url,
+    /// The `content` attribute of a `<meta>` element, whose `url=` part is a URL.
+    MetaContent,
     Unsupported,
 }
 
@@ -910,7 +970,13 @@ struct HtmlContext {
     attr: String,
     kind: AttrKind,
     url: UrlPart,
+    /// ASCII-only scanner window (non-ASCII input is folded to a placeholder byte), so
+    /// byte offsets into it are always character boundaries.
     tail: String,
+    /// Inside a `<meta content>` value: how much of `url\s*=` has been seen, and whether
+    /// the URL part has begun.
+    meta_scan: u8,
+    meta_url: bool,
 }
 
 impl Default for HtmlContext {
@@ -922,14 +988,28 @@ impl Default for HtmlContext {
             kind: AttrKind::Plain,
             url: UrlPart::None,
             tail: String::new(),
+            meta_scan: 0,
+            meta_url: false,
         }
     }
 }
 
-fn classify_attr(name: &str) -> AttrKind {
+/// Go `html/template` `attrType` plus the `<meta content>` special case from `tTag`.
+fn classify_attr(tag: &str, name: &str) -> AttrKind {
     let name = name.to_ascii_lowercase();
-    let name = name.strip_prefix("data-").unwrap_or(&name);
-    let name = name.rsplit(':').next().unwrap_or(name);
+    if tag == "meta" && name == "content" {
+        return AttrKind::MetaContent;
+    }
+    let name: &str = if let Some(rest) = name.strip_prefix("data-") {
+        rest
+    } else if let Some((prefix, short)) = name.split_once(':') {
+        if prefix == "xmlns" {
+            return AttrKind::Url;
+        }
+        short
+    } else {
+        &name
+    };
     if name.starts_with("on") || name == "style" || name == "srcset" {
         return AttrKind::Unsupported;
     }
@@ -957,34 +1037,74 @@ impl HtmlContext {
     }
 
     fn begin_value(&mut self) {
-        self.kind = classify_attr(&self.attr);
+        self.kind = classify_attr(&self.tag, &self.attr);
         self.url = if self.kind == AttrKind::Url {
             UrlPart::Start
         } else {
             UrlPart::None
         };
+        self.meta_scan = 0;
+        self.meta_url = false;
     }
 
     fn end_value(&mut self) {
         self.state = HtmlState::InTag;
         self.kind = AttrKind::Plain;
         self.url = UrlPart::None;
+        self.meta_scan = 0;
+        self.meta_url = false;
     }
 
     fn value_char(&mut self, c: char) {
-        if self.kind == AttrKind::Url {
-            if matches!(c, '?' | '#') {
-                self.url = UrlPart::QueryOrFragment;
-            } else if self.url == UrlPart::Start {
-                self.url = UrlPart::PreQuery;
+        match self.kind {
+            AttrKind::Url => {
+                if matches!(c, '?' | '#') {
+                    self.url = UrlPart::QueryOrFragment;
+                } else if self.url == UrlPart::Start
+                    && !matches!(c, ' ' | '\t' | '\n' | '\x0c' | '\r')
+                {
+                    self.url = UrlPart::PreQuery;
+                }
             }
+            AttrKind::MetaContent => {
+                if self.meta_url {
+                    if c == ';' {
+                        self.meta_url = false;
+                        self.meta_scan = 0;
+                    }
+                    return;
+                }
+                self.meta_scan = match (self.meta_scan, c.to_ascii_lowercase()) {
+                    (_, 'u') => 1,
+                    (1, 'r') => 2,
+                    (2, 'l') => 3,
+                    (3, ' ' | '\t' | '\n' | '\x0c' | '\r') => 3,
+                    (3, '=') => {
+                        self.meta_url = true;
+                        0
+                    }
+                    _ => 0,
+                };
+            }
+            _ => {}
         }
     }
 
-    /// Advance over literal template text.
-    fn feed(&mut self, text: &str) {
+    /// Advance over literal template text, appending what Go's escaper keeps of it:
+    /// everything except HTML comments, which it elides.
+    fn feed_into(&mut self, text: &str, out: &mut Vec<u8>) {
+        let mut buf = [0u8; 4];
         for c in text.chars() {
+            let before = self.state;
             self.step(c);
+            match (before, self.state) {
+                (HtmlState::Comment, _) => {}
+                (HtmlState::BangDash, HtmlState::Comment) => {
+                    // The `<!-` already emitted belongs to the comment.
+                    out.truncate(out.len().saturating_sub(3));
+                }
+                _ => out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes()),
+            }
         }
     }
 
@@ -1017,7 +1137,7 @@ impl HtmlContext {
                 self.state = if c == '-' { Comment } else if c == '>' { Text } else { BogusComment };
             }
             Comment => {
-                self.tail.push(c);
+                self.tail.push(if matches!(c, '-' | '>') { c } else { 'x' });
                 if self.tail.len() > 3 {
                     let cut = self.tail.len() - 3;
                     self.tail.drain(..cut);
@@ -1113,14 +1233,19 @@ impl HtmlContext {
                 }
             }
             RawText(end) => {
-                self.tail.push(c.to_ascii_lowercase());
+                self.tail
+                    .push(if c.is_ascii() { c.to_ascii_lowercase() } else { '\u{1}' });
                 let marker = format!("</{end}");
-                if self.tail.ends_with(&marker) {
-                    self.tail.clear();
-                    self.state = EndTag;
-                } else if self.tail.len() > marker.len() {
-                    let cut = self.tail.len() - marker.len();
+                let window = marker.len() + 1;
+                if self.tail.len() >= window {
+                    let cut = self.tail.len() - window;
                     self.tail.drain(..cut);
+                    if self.tail.starts_with(&marker)
+                        && matches!(c, '>' | ' ' | '\t' | '\n' | '\x0c' | '/')
+                    {
+                        self.tail.clear();
+                        self.state = if c == '>' { Text } else { EndTag };
+                    }
                 }
             }
         }
@@ -1153,6 +1278,13 @@ impl HtmlContext {
                         self.attr
                     )),
                     AttrKind::Plain => Ok(finish(raw)),
+                    AttrKind::MetaContent => {
+                        self.meta_scan = 0;
+                        if self.meta_url && !is_safe_url(&raw) {
+                            return Ok(finish(b"#ZgotmplZ".to_vec()));
+                        }
+                        Ok(finish(raw))
+                    }
                     AttrKind::Url => {
                         let out = match self.url {
                             UrlPart::Start => {
@@ -1161,7 +1293,6 @@ impl HtmlContext {
                                 } else {
                                     b"#ZgotmplZ".to_vec()
                                 };
-                                self.url = UrlPart::PreQuery;
                                 escape_url_bytes(&filtered, true)
                             }
                             UrlPart::PreQuery | UrlPart::None => escape_url_bytes(&raw, true),
@@ -3451,7 +3582,7 @@ impl<'a> RenderContext<'a> {
                     }
                     _ => GoSlice::from_vec(Vec::new()),
                 };
-                Ok(Value::List(go_append(&base, &args[args.len().min(1)..])))
+                Ok(Value::List(go_append(&base, &args[args.len().min(1)..])?))
             }
             "dict" => {
                 if !args.len().is_multiple_of(2) {
@@ -3529,9 +3660,10 @@ impl<'a> RenderContext<'a> {
             match &spanned.node {
                 Node::Text(text) => {
                     if self.html {
-                        self.html_ctx.feed(text);
+                        self.html_ctx.feed_into(text, out);
+                    } else {
+                        out.extend_from_slice(text.as_bytes());
                     }
-                    out.extend_from_slice(text.as_bytes());
                 }
                 Node::Output(expr) => {
                     let value = self.eval(expr)?;
@@ -3787,9 +3919,19 @@ fn value_to_iterable(value: Value) -> Vec<(Value, Value)> {
 /// Go text/template builtins + Alertmanager DefaultFuncs (template/template.go:283-387)
 /// + Mimir WithCustomFunctions (pkg/alertmanager/alertmanager_template.go:80-84).
 fn is_known_function(name: &str) -> bool {
+    is_builtin_function(name)
+        || (!BUILTIN_FUNCS_ONLY.with(std::cell::Cell::get) && is_alertmanager_function(name))
+}
+
+thread_local! {
+    /// Set while validating a field that Go parses on a bare `html/template.New("")`
+    /// (no `FuncMap`), where only the text/template builtins are defined.
+    static BUILTIN_FUNCS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn is_builtin_function(name: &str) -> bool {
     matches!(
         name,
-        // Go text/template builtins
         "and"
             | "call"
             | "html"
@@ -3809,8 +3951,14 @@ fn is_known_function(name: &str) -> bool {
             | "le"
             | "gt"
             | "ge"
-            // Alertmanager DefaultFuncs
-            | "toUpper"
+    )
+}
+
+fn is_alertmanager_function(name: &str) -> bool {
+    matches!(
+        name,
+        // Alertmanager DefaultFuncs
+        "toUpper"
             | "toLower"
             | "title"
             | "trimSpace"
@@ -3999,6 +4147,19 @@ fn validate_nodes_with_limit(
         }
     }
     Ok(())
+}
+
+/// `validate_template_source` against the builtin-only function set of a template parsed
+/// with `template.New("").Parse` and no `FuncMap` (e.g. `ContainsTemplating`).
+pub fn validate_builtin_template_source(filename: &str, source: &str) -> Result<(), String> {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BUILTIN_FUNCS_ONLY.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(BUILTIN_FUNCS_ONLY.with(|c| c.replace(true)));
+    validate_template_source(filename, source)
 }
 
 /// Strictly parse and validate a Go text/template source file in token order,
@@ -4201,7 +4362,7 @@ fn time_method(t: &TemplateTime, method: &str, args: &[Value]) -> Result<Value, 
 fn float_digits(v: f64, prec: Option<usize>) -> (Vec<u8>, i32) {
     let s = match prec {
         None => format!("{v:e}"),
-        Some(p) => format!("{v:.*e}", p.saturating_sub(1)),
+        Some(p) => format!("{v:.*e}", p.saturating_sub(1).min(FLOAT_EXACT_DIGITS)),
     };
     let (mantissa, exp) = s.split_once('e').unwrap_or((s.as_str(), "0"));
     let exp: i32 = exp.parse().unwrap_or(0);
@@ -4295,11 +4456,32 @@ fn go_format_g(v: f64, prec: Option<usize>, upper: bool) -> String {
     out
 }
 
+/// A finite f64 has an exact decimal expansion of at most 1074 fractional digits and 767
+/// significant ones, so any requested precision beyond this is zero padding. Rust's
+/// formatter panics on dynamic precisions above `u16::MAX`; this keeps it far below.
+const FLOAT_EXACT_DIGITS: usize = 1100;
+
+/// Go strconv.FormatFloat(|v|, 'f', prec, 64) for a finite positive number.
+fn go_format_f(a: f64, prec: usize) -> String {
+    let capped = prec.min(FLOAT_EXACT_DIGITS);
+    let mut s = format!("{a:.capped$}");
+    if prec > capped {
+        s.push_str(&"0".repeat(prec - capped));
+    }
+    s
+}
+
 /// Go strconv.FormatFloat(|v|, 'e', prec, 64) for a finite positive number.
 fn go_format_e(a: f64, prec: usize, upper: bool) -> String {
-    let s = format!("{a:.prec$e}");
+    let capped = prec.min(FLOAT_EXACT_DIGITS);
+    let s = format!("{a:.capped$e}");
     let (mantissa, exp) = s.split_once('e').unwrap_or((s.as_str(), "0"));
     let exp: i32 = exp.parse().unwrap_or(0);
+    let mantissa = if prec > capped {
+        format!("{mantissa}{}", "0".repeat(prec - capped))
+    } else {
+        mantissa.to_string()
+    };
     format!(
         "{mantissa}{}{}{:02}",
         if upper { 'E' } else { 'e' },
@@ -4411,7 +4593,7 @@ fn fmt_float(v: f64, verb: char, f: &FmtFlags) -> Option<String> {
     let a = v.abs();
     let body = match verb {
         'e' | 'E' => go_format_e(a, f.prec.unwrap_or(6), verb == 'E'),
-        'f' | 'F' => format!("{a:.*}", f.prec.unwrap_or(6)),
+        'f' | 'F' => go_format_f(a, f.prec.unwrap_or(6)),
         _ => go_format_g(a, f.prec, verb == 'G'),
     };
     Some(fmt_number(fmt_sign(neg, f), &body, f, true))
@@ -4503,15 +4685,30 @@ fn parse_fmt_num(bytes: &[u8], i: &mut usize) -> Option<usize> {
     present.then_some(num)
 }
 
+/// Appends `bytes` to `out` unless that would cross `limit`.
+fn printf_push(out: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<(), String> {
+    if out.len().saturating_add(bytes.len()) > limit {
+        return Err(format!("printf: output exceeds {limit} bytes"));
+    }
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
 /// Go fmt.Sprintf over template values.
 fn printf_bytes(format: &str, args: &[Value]) -> Result<Vec<u8>, String> {
+    printf_bytes_limited(format, args, PRINTF_MAX_OUTPUT_BYTES)
+}
+
+/// `printf_bytes` with an explicit output budget; every byte written, including literals,
+/// diagnostics and EXTRA output, is checked against it before it is appended.
+fn printf_bytes_limited(format: &str, args: &[Value], limit: usize) -> Result<Vec<u8>, String> {
     let bytes = format.as_bytes();
     let mut out: Vec<u8> = Vec::new();
     let mut next_arg = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] != b'%' {
-            out.push(bytes[i]);
+            printf_push(&mut out, &bytes[i..=i], limit)?;
             i += 1;
             continue;
         }
@@ -4537,52 +4734,58 @@ fn printf_bytes(format: &str, args: &[Value]) -> Result<Vec<u8>, String> {
             f.prec = Some(parse_fmt_num(bytes, &mut i).unwrap_or(0));
         }
         let Some(rest) = format.get(i..).filter(|r| !r.is_empty()) else {
-            out.extend_from_slice(b"%!(NOVERB)");
+            printf_push(&mut out, b"%!(NOVERB)", limit)?;
             break;
         };
         let verb = rest.chars().next().unwrap_or('%');
         i += verb.len_utf8();
         if verb == '%' {
-            out.push(b'%');
+            printf_push(&mut out, b"%", limit)?;
             continue;
         }
         let Some(arg) = args.get(next_arg) else {
-            out.extend_from_slice(format!("%!{verb}(MISSING)").as_bytes());
+            printf_push(&mut out, format!("%!{verb}(MISSING)").as_bytes(), limit)?;
             continue;
         };
         next_arg += 1;
-        let remaining = PRINTF_MAX_OUTPUT_BYTES.saturating_sub(out.len());
-        if f.width.unwrap_or(0).max(f.prec.unwrap_or(0)) > remaining {
-            return Err(format!(
-                "printf: output exceeds {PRINTF_MAX_OUTPUT_BYTES} bytes"
-            ));
+        let remaining = limit.saturating_sub(out.len());
+        let hex_len = match (verb, arg.string_bytes()) {
+            ('x' | 'X', Some(raw)) => raw.len().saturating_mul(2),
+            _ => 0,
+        };
+        if f.width.unwrap_or(0).max(f.prec.unwrap_or(0)).max(hex_len) > remaining {
+            return Err(format!("printf: output exceeds {limit} bytes"));
         }
         match fmt_value(verb, arg, &f) {
             Some(text) => {
                 if let (Some(raw), 's' | 'v', None, None) =
                     (arg.string_bytes(), verb, f.width, f.prec)
                 {
-                    out.extend_from_slice(raw);
+                    printf_push(&mut out, raw, limit)?;
                 } else {
-                    out.extend_from_slice(text.as_bytes());
+                    printf_push(&mut out, text.as_bytes(), limit)?;
                 }
             }
-            None => out.extend_from_slice(
+            None => printf_push(
+                &mut out,
                 format!("%!{verb}({}={})", go_type_name(arg), arg.render(false)).as_bytes(),
-            ),
-        }
-        if out.len() > PRINTF_MAX_OUTPUT_BYTES {
-            return Err(format!(
-                "printf: output exceeds {PRINTF_MAX_OUTPUT_BYTES} bytes"
-            ));
+                limit,
+            )?,
         }
     }
     if next_arg < args.len() {
-        let extra: Vec<String> = args[next_arg..]
-            .iter()
-            .map(|a| format!("{}={}", go_type_name(a), a.render(false)))
-            .collect();
-        out.extend_from_slice(format!("%!(EXTRA {})", extra.join(", ")).as_bytes());
+        printf_push(&mut out, b"%!(EXTRA ", limit)?;
+        for (n, a) in args[next_arg..].iter().enumerate() {
+            if n > 0 {
+                printf_push(&mut out, b", ", limit)?;
+            }
+            printf_push(
+                &mut out,
+                format!("{}={}", go_type_name(a), a.render(false)).as_bytes(),
+                limit,
+            )?;
+        }
+        printf_push(&mut out, b")", limit)?;
     }
     Ok(out)
 }
@@ -6673,6 +6876,55 @@ mod tests {
     }
 
     #[test]
+    fn printf_float_precision_never_reaches_rusts_formatter_limit() {
+        let template = Template::new("test").unwrap();
+        let data = test_data(&template);
+        let run = |src: &str| template.execute_text_string(src, &data).unwrap();
+        for prec in [65_535usize, 65_536, 70_000, 1_000_000] {
+            assert_eq!(
+                run(&format!(r#"{{{{ len (printf "%.{prec}f" 1.5) }}}}"#)),
+                (prec + 2).to_string()
+            );
+            assert_eq!(
+                run(&format!(r#"{{{{ len (printf "%.{prec}e" 1.5) }}}}"#)),
+                (prec + 6).to_string()
+            );
+            assert_eq!(
+                run(&format!(r#"{{{{ printf "%.{prec}g" 1.5 }}}}"#)),
+                "1.5"
+            );
+        }
+        assert!(run(r#"{{ printf "%.1000000f" 0.1 }}"#).starts_with(
+            "0.1000000000000000055511151231257827021181583404541015625000"
+        ));
+    }
+
+    #[test]
+    fn printf_budget_covers_literals_diagnostics_and_extra_output() {
+        let limit = 8;
+        let exact = |fmt: &str, args: &[Value]| printf_bytes_limited(fmt, args, limit);
+        assert_eq!(exact("12345678", &[]).unwrap(), b"12345678");
+        assert!(exact("123456789", &[]).is_err());
+        assert_eq!(exact("1234567%%", &[]).unwrap(), b"1234567%");
+        assert!(exact("12345678%%", &[]).is_err());
+        assert!(exact("1234%d%%", &[Value::Int(1)]).is_ok());
+        assert!(exact("12345678%!", &[]).is_err());
+        assert!(exact("123%d", &[]).is_err());
+        assert!(exact("12345%", &[]).is_err());
+        assert!(exact("1234567%", &[]).is_err());
+        assert!(exact("abc", &[Value::Int(1)]).is_err());
+        assert_eq!(
+            printf_bytes_limited("", &[Value::Int(1)], 20).unwrap(),
+            b"%!(EXTRA int=1)"
+        );
+        assert!(printf_bytes_limited("", &[Value::Int(1)], 14).is_err());
+        let big = [Value::String("x".repeat(100))];
+        assert!(printf_bytes_limited("", &big, 50).is_err());
+        assert!(printf_bytes_limited("%x", &big, 200).is_ok());
+        assert!(printf_bytes_limited("%x", &big, 199).is_err());
+    }
+
+    #[test]
     fn printf_without_a_format_is_an_error_not_a_panic() {
         let template = Template::new("test").unwrap();
         let data = test_data(&template);
@@ -6692,6 +6944,20 @@ mod tests {
         assert_eq!(run("{{ len (slice (append (list 1 2) 3) 0 2) }}"), "2");
         assert_eq!(run("{{ len (slice (append (list 1 2) 3) 0 4) }}"), "4");
         assert_eq!(run("{{ len (slice (list 1 2 3) 0 2 3) }}"), "2");
+        assert_eq!(
+            run("{{ $l := list 1 2 3 }}{{ $s := slice $l 0 1 }}{{ $a := append $s 9 }}{{ $l }} {{ $a }} {{ slice $a 0 3 }}"),
+            "[1 9 3] [1 9] [1 9 3]"
+        );
+        assert_eq!(
+            run("{{ $l := list 1 2 3 }}{{ $s := slice $l 0 1 1 }}{{ $a := append $s 9 }}{{ $l }} {{ $a }}"),
+            "[1 2 3] [1 9]"
+        );
+        assert!(template
+            .execute_text_string(
+                "{{ $l := list 1 2 3 }}{{ $s := slice $l 0 1 }}{{ append $s $l }}",
+                &data
+            )
+            .is_err());
         assert!(template.execute_text_string("{{ slice (list 1 2) 3 }}", &data).is_err());
         assert!(template.execute_text_string("{{ slice (list 1 2) 0 1 5 }}", &data).is_err());
     }
@@ -6739,6 +7005,59 @@ mod tests {
         assert_eq!(
             html(r#"<p>a < b</p><script>x</script>{{ "<i>" }}"#).unwrap(),
             "<p>a < b</p><script>x</script>&lt;i&gt;"
+        );
+    }
+
+    #[test]
+    fn html_scanner_survives_unicode_and_matches_go_transitions() {
+        let template = Template::new("test").unwrap();
+        let data = test_data(&template);
+        let html = |src: &str| template.execute_html_string(src, &data);
+        assert_eq!(html("a<!-- 😀é世 -->b{{ \"<\" }}").unwrap(), "ab&lt;");
+        assert_eq!(
+            html("<script>😀é</script>{{ \"<\" }}").unwrap(),
+            "<script>😀é</script>&lt;"
+        );
+        assert_eq!(html("<style>😀</style >{{ \"<\" }}").unwrap(), "<style>😀</style >&lt;");
+        assert_eq!(html("<script>x</script/>{{ \"<\" }}").unwrap(), "<script>x</script/>&lt;");
+        assert!(html("<script>x</scripty>{{ \"<\" }}").is_err());
+        assert!(html("<style>x</styles >{{ \"<\" }}").is_err());
+        assert!(html("<script>x</script{{ \"<\" }}").is_err());
+        assert_eq!(
+            html(r#"<a href=" {{ "javascript:x" }}">"#).unwrap(),
+            r##"<a href=" #ZgotmplZ">"##
+        );
+        assert_eq!(
+            html(r#"<a href="{{ "" }}{{ "javascript:x" }}">"#).unwrap(),
+            r##"<a href="#ZgotmplZ">"##
+        );
+        assert_eq!(
+            html(r#"<a href="{{ "https://a" }}{{ "javascript:x" }}">"#).unwrap(),
+            r##"<a href="https://a#ZgotmplZ">"##
+        );
+        assert_eq!(
+            html(r#"<a href="h{{ "javascript:x" }}">"#).unwrap(),
+            r#"<a href="hjavascript:x">"#
+        );
+        assert_eq!(
+            html(r#"<a xmlns:foo="{{ "javascript:x" }}">"#).unwrap(),
+            r##"<a xmlns:foo="#ZgotmplZ">"##
+        );
+        assert_eq!(
+            html(r#"<meta http-equiv="refresh" content="0; url={{ "javascript:x" }}">"#).unwrap(),
+            r##"<meta http-equiv="refresh" content="0; url=#ZgotmplZ">"##
+        );
+        assert_eq!(
+            html(r#"<meta content="0; URL = {{ "https://ok/a b" }}; x">"#).unwrap(),
+            r#"<meta content="0; URL = https://ok/a b; x">"#
+        );
+        assert_eq!(
+            html(r#"<meta content="{{ "javascript:x" }}; url=/p">"#).unwrap(),
+            r#"<meta content="javascript:x; url=/p">"#
+        );
+        assert_eq!(
+            html(r#"<div content="url={{ "javascript:x" }}">"#).unwrap(),
+            r#"<div content="url=javascript:x">"#
         );
     }
 

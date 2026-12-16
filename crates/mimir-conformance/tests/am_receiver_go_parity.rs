@@ -1,11 +1,13 @@
 //! Tier-1 Go-oracle differential tests for the Alertmanager receiver building blocks
 //! that port Go standard-library behaviour (`net/mail`, `time.ParseDuration`,
-//! `fmt`/`text/template`, `html/template`). Cases run against the real Go
-//! implementation through `target/go-oracle`'s `am-stdlib-parity` subcommand.
+//! `fmt`/`text/template`, `html/template`) and the receiver configuration loader.
+//! Cases run against the real Go implementation through `target/go-oracle`'s
+//! `am-stdlib-parity` subcommand, which also drives the pinned Alertmanager
+//! `config.Load`.
 
 use std::collections::BTreeMap;
 
-use mimir_alertmanager::config::duration;
+use mimir_alertmanager::config::{duration, Config};
 use mimir_alertmanager::smtp_mime::parse_address_list;
 use mimir_alertmanager::template::Template;
 use mimir_conformance::oracle::{ensure_go_oracle_built, invoke_oracle};
@@ -103,6 +105,9 @@ fn time_parse_duration_matches_go() {
         "9223372036854775807ns", "9223372036854775808ns", "-9223372036854775808ns",
         "-9223372036854775809ns", "9223372036854775.807us", "0.000000000000000000001s",
         "100000000000000000000ns", "1.0000000000000000000000001s", "1e3s", "1s2", "s",
+        "9223372036854775808ns9223372036854775808ns", "4611686018427387904ns4611686018427387904ns",
+        "9223372036854775807ns1ns", "-9223372036854775808ns1ns", "-4611686018427387904ns-4611686018427387904ns",
+        "9223372036854775808ns1ns",
     ];
     check(
         inputs.iter().map(|i| ("duration", (*i).to_string())).collect(),
@@ -131,6 +136,19 @@ fn printf_and_list_functions_match_go() {
         r#"{{ printf "extra" 1 2 }}"#,
         r#"{{ printf "%" }}"#,
         r#"{{ printf "%.2s|%.0s|%10.3s" "abcdef" "abc" "abcdef" }}"#,
+        r#"{{ printf "%.65535f" 1.5 | len }}"#,
+        r#"{{ printf "%.65536f" 1.5 | len }}"#,
+        r#"{{ printf "%.70000f" 1.5 | len }}"#,
+        r#"{{ printf "%.70000e" 1.5 | len }}"#,
+        r#"{{ printf "%.70000E" 12345.678 | len }}"#,
+        r#"{{ printf "%.70000g" 1.5 }}"#,
+        r#"{{ printf "%.70000G" 100000000000000000000000000000000000000000.0 }}"#,
+        r#"{{ printf "%.1000000f" 0.1 | len }}"#,
+        r#"{{ printf "%.1100f" 0.1 }}"#,
+        r#"{{ printf "%.1100e" 0.000000000000000000000000000001 }}"#,
+        r#"{{ printf "%.1000f" 0.000000000000000000000000000001 }}"#,
+        r#"{{ printf "%.20g|%.30g|%.800g" 0.1 0.1 0.000000000000000000000000000001 }}"#,
+        r#"{{ printf "%020.70000f" -1.5 | len }}"#,
         "{{ printf }}",
         "{{ printf 5 }}",
         "{{ slice (list 1 2) 1 }}",
@@ -154,6 +172,13 @@ fn printf_and_list_functions_match_go() {
         "{{ len (slice (append (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32) 33) 0 64) }}",
         r#"{{ len (slice (list 1 2 3) 0 3) }}{{ range slice (list "a" "b" "c") 1 }}{{ . }}{{ end }}"#,
         r#"{{ slice "abcdef" 1 3 }}"#,
+        "{{ $l := list 1 2 3 }}{{ $s := slice $l 0 1 }}{{ $a := append $s 9 }}{{ $l }} {{ $a }} {{ slice $a 0 3 }}",
+        "{{ $l := list 1 2 3 }}{{ $s := slice $l 0 1 1 }}{{ $a := append $s 9 }}{{ $l }} {{ $a }} {{ len (slice $a 0 2) }}",
+        "{{ $l := list 1 2 3 }}{{ $s := slice $l 0 1 }}{{ $a := append $s 8 }}{{ $b := append $s 9 }}{{ $l }} {{ $a }} {{ $b }}",
+        "{{ $l := list 1 2 3 4 }}{{ $s := slice $l 1 2 }}{{ $a := append $s 7 8 }}{{ $l }} {{ $a }} {{ slice $a 0 3 }}",
+        "{{ $l := list 1 2 3 }}{{ $a := append $l 4 }}{{ $b := slice $a 0 2 }}{{ $c := append $b 5 }}{{ $l }} {{ $a }} {{ $c }}",
+        "{{ $l := list 1 2 }}{{ $a := append $l 3 }}{{ $b := slice $a 0 1 }}{{ $c := append $b 9 }}{{ $a }} {{ $c }} {{ slice $c 0 4 }}",
+        r#"{{ $l := list "a" "b" "c" }}{{ $s := slice $l 0 0 }}{{ $a := append $s "z" "y" }}{{ $l }} {{ $a }}"#,
     ];
     check(
         sources.iter().map(|s| ("text", (*s).to_string())).collect(),
@@ -185,9 +210,166 @@ fn html_template_contexts_match_go() {
         r#"<p>a</p>{{ "<i>" }}"#,
         r#"<a href="{{ template "u" }}">x</a>{{ define "u" }}{{ "javascript:x" }}{{ end }}"#,
         r#"<a href="{{ template "u" }}">x</a>{{ define "u" }}{{ "https://ok/?x=1 2" }}{{ end }}"#,
+        "<!-- 😀é世 -->{{ \"<\" }}",
+        "<!-- a -- b --😀-->{{ \"<\" }}",
+        "<script>😀é</script>{{ \"<\" }}",
+        "<style>😀</style >{{ \"<\" }}",
+        "<SCRIPT>x</Script/>{{ \"<\" }}",
+        "<script>x</script\t>{{ \"<\" }}",
+        "<script>x</scripty>{{ \"<\" }}",
+        "<script>x</scripty>y</script>{{ \"<\" }}",
+        "<style>x</styles >{{ \"<\" }}",
+        "<script>x</script{{ \"<\" }}",
+        r#"<a href=" {{ "javascript:x" }}">x</a>"#,
+        "<a href=\"\t\n{{ \"javascript:x\" }}\">x</a>",
+        r#"<a href="{{ "" }}{{ "javascript:x" }}">x</a>"#,
+        r#"<a href="{{ "https://a" }}{{ "javascript:x" }}">x</a>"#,
+        r#"<a href="h{{ "javascript:x" }}">x</a>"#,
+        r#"<a href="/{{ "javascript:x" }}">x</a>"#,
+        r#"<a href="?{{ "javascript:x y" }}">x</a>"#,
+        r#"<a href={{ "javascript:x" }}>x</a>"#,
+        r#"<a href=" {{ "x" }}{{ "javascript:y" }}">x</a>"#,
+        r#"<a xmlns:foo="{{ "javascript:x" }}">x</a>"#,
+        r#"<a xmlns="{{ "javascript:x" }}">x</a>"#,
+        r#"<svg xlink:href="{{ "javascript:x" }}"></svg>"#,
+        r#"<a data-url="{{ "javascript:x" }}">x</a>"#,
+        r#"<a g:tweeturi="{{ "javascript:x" }}">x</a>"#,
+        r#"<meta http-equiv="refresh" content="0; url={{ "javascript:x" }}">"#,
+        r#"<meta http-equiv="refresh" content="0; URL = {{ "javascript:x" }}">"#,
+        r#"<meta http-equiv="refresh" content="0; url={{ "https://ok/a b" }}; x">"#,
+        r#"<meta http-equiv="refresh" content="{{ "javascript:x" }}; url=/p">"#,
+        r#"<meta content="url={{ "javascript:x" }};{{ "javascript:y" }}">"#,
+        r#"<div content="url={{ "javascript:x" }}">x</div>"#,
     ];
     check(
         sources.iter().map(|s| ("html", (*s).to_string())).collect(),
         |_, src| rust_template(true, src),
     );
+}
+
+fn receiver_config(receiver_yaml: &str) -> String {
+    format!(
+        "global:\n  smtp_smarthost: mail:25\n  smtp_from: a@example.com\nroute:\n  receiver: r\nreceivers:\n- name: r\n{receiver_yaml}"
+    )
+}
+
+/// What the notifiers act on after admission: the verdict, the effective durations and
+/// the duration lines of the marshalled configuration (what `/api/v2/status` serves).
+fn rust_config_summary(input: &str) -> String {
+    let Ok(config) = Config::load(input) else {
+        return "ERR".to_string();
+    };
+    let mut out = String::from("OK");
+    for receiver in &config.receivers {
+        for webhook in &receiver.webhook_configs {
+            out.push_str(&format!("\nwebhook.timeout={}", webhook.timeout.0));
+        }
+        for pushover in &receiver.pushover_configs {
+            out.push_str(&format!(
+                "\npushover={},{},{}",
+                pushover.retry.0, pushover.expire.0, pushover.ttl.0
+            ));
+        }
+    }
+    for line in config.go_yaml().lines() {
+        let trimmed = line.trim().trim_start_matches("- ").trim();
+        if ["timeout:", "retry:", "expire:", "ttl:"]
+            .iter()
+            .any(|key| trimmed.starts_with(key))
+        {
+            out.push_str(&format!("\nyaml {trimmed}"));
+        }
+    }
+    out
+}
+
+#[test]
+fn receiver_config_admission_matches_pinned_alertmanager_loader() {
+    let webhook = |timeout: &str| {
+        receiver_config(&format!(
+            "  webhook_configs:\n  - url: http://x\n    timeout: {timeout}\n"
+        ))
+    };
+    let pushover = |field: &str, value: &str| {
+        receiver_config(&format!(
+            "  pushover_configs:\n  - user_key: u\n    token: t\n    {field}: {value}\n"
+        ))
+    };
+    let opsgenie = |ty: &str| {
+        receiver_config(&format!(
+            "  opsgenie_configs:\n  - api_key: k\n    api_url: http://x\n    responders:\n    - name: n\n      type: '{ty}'\n"
+        ))
+    };
+    let mut inputs = Vec::new();
+    for timeout in [
+        "30",
+        "1.5s",
+        "1.9",
+        "-1s",
+        "-1",
+        "0",
+        "2m",
+        "1h30m",
+        "1500us",
+        "30ns",
+        "1d",
+        "'30'",
+        "9223372036854775808",
+        "9223372036854775807ns",
+        "0.6ns0.6ns",
+        "4611686018427387904ns4611686018427387904ns",
+        "9223372036854775808ns9223372036854775808ns",
+        "-9223372036854775808ns",
+        "100ms",
+        "1.000000001s",
+    ] {
+        inputs.push(webhook(timeout));
+    }
+    for field in ["retry", "expire", "ttl"] {
+        for value in ["30", "30s", "-1s", "-90s", "1.5ms", "0", "1h1m1s", "1d", "-2562047h47m16.854775808s"] {
+            inputs.push(pushover(field, value));
+        }
+    }
+    for ty in [
+        "team",
+        "TEAM",
+        "teams",
+        "user",
+        "escalation",
+        "schedule",
+        "teamm",
+        "",
+        "{{ .CommonLabels.t }}",
+        "{{ if eq .Status \"firing\" }}user{{ else }}team{{ end }}",
+        "{{ toUpper .Status }}",
+        "{{ .Status | toLower }}",
+        "{{ .Status | printf \"%s\" | html }}",
+        "{{ len .Alerts }}",
+        "{{ range .Alerts }}{{ .Labels.a }}{{ end }}",
+        "{{ safeHtml .Status }}",
+        "{{ .Status ",
+        "{{ if }}",
+        "{{ nosuchfunc 1 }}",
+        "{{ define \"x\" }}a{{ end }}team",
+    ] {
+        inputs.push(opsgenie(ty));
+    }
+    ensure_go_oracle_built().expect("build go-oracle");
+    let cases: Vec<StdlibParityCase<'_>> = inputs
+        .iter()
+        .map(|input| StdlibParityCase {
+            kind: "config",
+            input,
+        })
+        .collect();
+    let expected: Vec<String> =
+        invoke_oracle("am-stdlib-parity", &cases).expect("go-oracle am-stdlib-parity");
+    let mut mismatches = Vec::new();
+    for (input, go) in inputs.iter().zip(expected) {
+        let ours = rust_config_summary(input);
+        if ours != go {
+            mismatches.push(format!("{input}\n  go:   {go:?}\n  rust: {ours:?}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }

@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
+pub use mimir_config::duration::{format_go_duration, GoDuration};
+
 pub const SECRET_TOKEN: &str = "<secret>";
 
 /// Go yaml.v2 `omitempty`: a field is left out when it holds the zero value
@@ -49,6 +51,11 @@ impl GoZero for f64 {
 impl GoZero for Duration {
     fn is_go_zero(&self) -> bool {
         self.is_zero()
+    }
+}
+impl GoZero for GoDuration {
+    fn is_go_zero(&self) -> bool {
+        self.0 == 0
     }
 }
 impl<T> GoZero for Option<T> {
@@ -233,7 +240,8 @@ pub mod duration {
                     return Err(invalid());
                 }
             }
-            total += v;
+            // Go adds in uint64 arithmetic, where 2^63 + 2^63 wraps to zero.
+            total = total.wrapping_add(v);
             if total > LIMIT {
                 return Err(invalid());
             }
@@ -247,32 +255,26 @@ pub mod duration {
         Ok(total as i64)
     }
 
-    /// Go durations are signed; the timeouts built from them treat a non-positive
-    /// value as "no deadline", which is what a zero `Duration` means here.
-    fn from_nanos(ns: i64) -> Duration {
-        Duration::from_nanos(u64::try_from(ns).unwrap_or(0))
-    }
-
-    pub fn parse(s: &str) -> Result<Duration, String> {
-        parse_nanos(s).map(from_nanos)
+    pub fn parse(s: &str) -> Result<GoDuration, String> {
+        parse_nanos(s).map(GoDuration)
     }
 
     /// yaml.v2 decoding into a `time.Duration`: a string goes through
     /// `ParseDuration`, a number is taken verbatim as nanoseconds (floats are
     /// truncated).
-    pub fn from_yaml(v: serde_yaml::Value) -> Result<Duration, String> {
+    pub fn from_yaml(v: serde_yaml::Value) -> Result<GoDuration, String> {
         match v {
             serde_yaml::Value::String(s) => parse(&s),
             serde_yaml::Value::Number(n) => {
                 if let Some(i) = n.as_i64() {
-                    Ok(from_nanos(i))
+                    Ok(GoDuration(i))
                 } else if let Some(u) = n.as_u64() {
                     i64::try_from(u)
-                        .map(from_nanos)
+                        .map(GoDuration)
                         .map_err(|_| "invalid duration".to_string())
                 } else {
                     match n.as_f64() {
-                        Some(f) if f <= i64::MAX as f64 => Ok(from_nanos(f as i64)),
+                        Some(f) if f <= i64::MAX as f64 => Ok(GoDuration(f as i64)),
                         _ => Err("invalid duration".into()),
                     }
                 }
@@ -296,11 +298,25 @@ pub mod duration {
             format!("{}ms", d.as_millis())
         }
     }
-    pub fn serialize<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&format(*d))
+    /// `time.Duration.String()` over the full signed nanosecond count.
+    pub fn serialize<S: Serializer>(d: &GoDuration, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format_go_duration(d.0))
     }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<GoDuration, D::Error> {
         from_yaml(serde_yaml::Value::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+
+    /// Go `int64(d.Seconds())`: `Seconds` goes through float64, which can round a
+    /// sub-second remainder up at very large magnitudes.
+    pub fn go_seconds(d: GoDuration) -> i64 {
+        let sec = d.0 / 1_000_000_000;
+        let nsec = d.0 % 1_000_000_000;
+        (sec as f64 + nsec as f64 / 1e9) as i64
+    }
+
+    /// A configured timeout as a deadline: only a strictly positive value is one.
+    pub fn deadline(d: GoDuration) -> Option<Duration> {
+        (d.0 > 0).then(|| Duration::from_nanos(d.0 as u64))
     }
 }
 /// Pushover's `duration` implements `UnmarshalText`: a number is handed to
@@ -308,7 +324,7 @@ pub mod duration {
 pub mod text_duration {
     use super::*;
     pub use super::duration::serialize;
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<GoDuration, D::Error> {
         match serde_yaml::Value::deserialize(d)? {
             serde_yaml::Value::String(s) => duration::parse(&s).map_err(serde::de::Error::custom),
             serde_yaml::Value::Number(n) => {
@@ -320,13 +336,13 @@ pub mod text_duration {
 }
 pub mod duration_opt {
     use super::*;
-    pub fn serialize<S: Serializer>(d: &Option<Duration>, s: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(d: &Option<GoDuration>, s: S) -> Result<S::Ok, S::Error> {
         match d {
-            Some(d) => s.serialize_str(&duration::format(*d)),
+            Some(d) => s.serialize_str(&format_go_duration(d.0)),
             None => s.serialize_none(),
         }
     }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<GoDuration>, D::Error> {
         match Option::<serde_yaml::Value>::deserialize(d)? {
             None | Some(serde_yaml::Value::Null) => Ok(None),
             Some(v) => duration::from_yaml(v)
@@ -2070,7 +2086,7 @@ receiver_config!(WebhookConfig {
     url_file: String = String::new(),
     max_alerts: u64 = 0,
     #[serde(with = "duration")]
-    timeout: Duration = Duration::ZERO,
+    timeout: GoDuration = GoDuration::ZERO,
     #[serde(skip_serializing_if = "omit")]
     payload: Option<serde_json::Value> = None,
 });
@@ -2256,7 +2272,7 @@ pub struct SlackConfig {
     pub actions: Vec<SlackAction>,
     pub update_message: bool,
     #[serde(default, with = "duration")]
-    pub timeout: Duration,
+    pub timeout: GoDuration,
 }
 impl Default for SlackConfig {
     fn default() -> Self {
@@ -2290,7 +2306,7 @@ impl Default for SlackConfig {
             mrkdwn_in: vec![],
             actions: vec![],
             update_message: false,
-            timeout: Duration::ZERO,
+            timeout: GoDuration::ZERO,
         }
     }
 }
@@ -2348,7 +2364,7 @@ pub struct PagerdutyConfig {
     #[serde(skip_serializing_if = "omit")]
     pub group: String,
     #[serde(default, with = "duration")]
-    pub timeout: Duration,
+    pub timeout: GoDuration,
 }
 impl Default for PagerdutyConfig {
     fn default() -> Self {
@@ -2371,7 +2387,7 @@ impl Default for PagerdutyConfig {
             class: String::new(),
             component: String::new(),
             group: String::new(),
-            timeout: Duration::ZERO,
+            timeout: GoDuration::ZERO,
         }
     }
 }
@@ -2486,11 +2502,11 @@ receiver_config!(PushoverConfig {
     #[serde(skip_serializing_if = "omit")]
     priority: String = "{{ if eq .Status \"firing\" }}2{{ else }}0{{ end }}".into(),
     #[serde(with = "text_duration", skip_serializing_if = "omit")]
-    retry: Duration = Duration::from_secs(60),
+    retry: GoDuration = GoDuration::from_secs(60),
     #[serde(with = "text_duration", skip_serializing_if = "omit")]
-    expire: Duration = Duration::from_secs(3600),
+    expire: GoDuration = GoDuration::from_secs(3600),
     #[serde(with = "text_duration", skip_serializing_if = "omit")]
-    ttl: Duration = Duration::ZERO,
+    ttl: GoDuration = GoDuration::ZERO,
     #[serde(skip_serializing_if = "omit")]
     html: bool = false,
     #[serde(skip_serializing_if = "omit")]
@@ -2812,7 +2828,7 @@ receiver_config!(IncidentioConfig {
     alert_source_token_file: String = String::new(),
     max_alerts: u64 = 0,
     #[serde(with = "duration")]
-    timeout: Duration = Duration::ZERO,
+    timeout: GoDuration = GoDuration::ZERO,
 });
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3573,7 +3589,7 @@ fn normalize_receiver(r: &mut Receiver, g: &GlobalConfig) -> Result<(), String> 
                 ));
             }
             if templated {
-                crate::template::validate_template_source("", &resp.r#type).map_err(|e| {
+                crate::template::validate_builtin_template_source("", &resp.r#type).map_err(|e| {
                     format!(
                         "opsGenieConfig responder {shown} type contains invalid template syntax: {e}"
                     )
@@ -4414,7 +4430,7 @@ receivers:
         )
         .unwrap();
         let w = &c.receivers[0].webhook_configs[0];
-        assert_eq!(w.timeout, Duration::from_secs(120));
+        assert_eq!(w.timeout, GoDuration::from_secs(120));
         assert!(w.payload.is_some());
     }
 
@@ -4825,31 +4841,37 @@ receivers:
         };
         assert_eq!(
             timeout("1.5s").unwrap().receivers[0].webhook_configs[0].timeout,
-            Duration::from_millis(1500)
+            GoDuration::from_millis(1500)
         );
         assert_eq!(
             timeout("30").unwrap().receivers[0].webhook_configs[0].timeout,
-            Duration::from_nanos(30)
+            GoDuration::from_nanos(30)
         );
         assert_eq!(
             timeout("1.9").unwrap().receivers[0].webhook_configs[0].timeout,
-            Duration::from_nanos(1)
+            GoDuration::from_nanos(1)
         );
         assert_eq!(
             timeout("-1s").unwrap().receivers[0].webhook_configs[0].timeout,
-            Duration::ZERO
+            GoDuration::from_secs(-1)
         );
         assert!(timeout("'30'").is_err());
         assert!(timeout("1d").is_err());
         assert!(timeout("9223372036854775808").is_err());
         assert_eq!(
             timeout("0.6ns0.6ns").unwrap().receivers[0].webhook_configs[0].timeout,
-            Duration::ZERO
+            GoDuration::ZERO
         );
         assert!(timeout("9223372036854775808ns").is_err());
         assert_eq!(
             timeout("9223372036854775807ns").unwrap().receivers[0].webhook_configs[0].timeout,
-            Duration::from_nanos(i64::MAX as u64)
+            GoDuration::from_nanos(i64::MAX)
+        );
+        assert!(timeout("4611686018427387904ns4611686018427387904ns").is_err());
+        // Go sums in uint64: 2^63 + 2^63 wraps to zero instead of overflowing.
+        assert_eq!(
+            duration::parse_nanos("9223372036854775808ns9223372036854775808ns"),
+            Ok(0)
         );
         let pushover = |retry: &str| {
             Config::load(&receiver_cfg(&format!(
@@ -4860,8 +4882,62 @@ receivers:
         assert!(pushover("30s").is_ok());
         assert_eq!(
             timeout("100ms").unwrap().receivers[0].webhook_configs[0].timeout,
-            Duration::from_millis(100)
+            GoDuration::from_millis(100)
         );
+    }
+
+    #[test]
+    fn signed_and_sub_millisecond_durations_survive_the_status_round_trip() {
+        let load = |body: &str| Config::load(&receiver_cfg(body)).unwrap();
+        let webhook = |t: &str| {
+            load(&format!(
+                "  webhook_configs:\n  - url_file: /x\n    timeout: {t}\n"
+            ))
+        };
+        for (input, nanos, shown) in [
+            ("30", 30i64, "30ns"),
+            ("1500us", 1_500_000, "1.5ms"),
+            ("-1s", -1_000_000_000, "-1s"),
+            ("2m", 120_000_000_000, "2m0s"),
+            ("1h30m", 5_400_000_000_000, "1h30m0s"),
+            ("1.000000001s", 1_000_000_001, "1.000000001s"),
+        ] {
+            let cfg = webhook(input);
+            assert_eq!(cfg.receivers[0].webhook_configs[0].timeout, GoDuration(nanos), "{input}");
+            let yaml = cfg.go_yaml();
+            assert!(yaml.contains(&format!("timeout: {shown}")), "{input}: {yaml}");
+            let again = Config::load(&yaml).unwrap();
+            assert_eq!(again.receivers[0].webhook_configs[0].timeout, GoDuration(nanos), "{input}");
+        }
+        let cfg = load(
+            "  pushover_configs:\n  - user_key: u\n    token: t\n    retry: -1s\n    expire: -90s\n    ttl: -2s\n",
+        );
+        let p = &cfg.receivers[0].pushover_configs[0];
+        assert_eq!(duration::go_seconds(p.retry), -1);
+        assert_eq!(duration::go_seconds(p.expire), -90);
+        assert_eq!(duration::go_seconds(p.ttl), -2);
+        assert_eq!(duration::deadline(p.ttl), None);
+        assert_eq!(duration::go_seconds(GoDuration(1_999_999_999)), 1);
+        assert_eq!(duration::deadline(GoDuration(30)), Some(Duration::from_nanos(30)));
+        let yaml = cfg.go_yaml();
+        assert!(yaml.contains("retry: -1s") && yaml.contains("expire: -1m30s"), "{yaml}");
+    }
+
+    #[test]
+    fn opsgenie_responder_types_are_parsed_without_alertmanager_functions() {
+        let responder = |ty: &str| {
+            Config::load(&receiver_cfg(&format!(
+                "  opsgenie_configs:\n  - api_key: k\n    api_url: http://x\n    responders:\n    - name: n\n      type: '{ty}'\n"
+            )))
+        };
+        assert!(responder("team").is_ok());
+        assert!(responder("{{ .CommonLabels.type }}").is_ok());
+        assert!(responder("{{ if eq .Status \"firing\" }}user{{ else }}team{{ end }}").is_ok());
+        let err = responder("{{ toUpper .Status }}").unwrap_err().to_string();
+        assert!(err.contains("function \"toUpper\" not defined"), "{err}");
+        assert!(responder("{{ .Status | toLower }}").is_err());
+        assert!(responder("{{ .Status ").is_err());
+        assert!(responder("teamm").is_err());
     }
 
     #[test]

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Differential oracle for the Alertmanager receiver ports: runs the same inputs through
 // the Go standard-library implementations the upstream notifiers are built on
-// (net/mail, time, text/template's fmt, html/template) and prints one result per case.
+// (net/mail, time, text/template's fmt, html/template) and through the pinned
+// Alertmanager configuration loader (config.Load), and prints one result per case.
 package main
 
 import (
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"text/template"
 	"time"
+
+	amconfig "github.com/prometheus/alertmanager/config"
 )
 
 type amStdlibParityCase struct {
@@ -27,8 +30,39 @@ func amStdlibTemplateFuncs() template.FuncMap {
 	}
 }
 
+// amConfigAdmission runs the pinned Alertmanager loader and summarises what the
+// receivers' notifiers act on: acceptance, the effective durations and the
+// duration lines of the marshalled configuration.
+func amConfigAdmission(input string) string {
+	cfg, err := amconfig.Load(input)
+	if err != nil {
+		return "ERR"
+	}
+	var b strings.Builder
+	b.WriteString("OK")
+	for _, r := range cfg.Receivers {
+		for _, w := range r.WebhookConfigs {
+			fmt.Fprintf(&b, "\nwebhook.timeout=%d", int64(w.Timeout))
+		}
+		for _, p := range r.PushoverConfigs {
+			fmt.Fprintf(&b, "\npushover=%d,%d,%d", int64(time.Duration(p.Retry)), int64(time.Duration(p.Expire)), int64(time.Duration(p.TTL)))
+		}
+	}
+	for _, line := range strings.Split(cfg.String(), "\n") {
+		trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "- "))
+		for _, key := range []string{"timeout:", "retry:", "expire:", "ttl:"} {
+			if strings.HasPrefix(trimmed, key) {
+				b.WriteString("\nyaml " + trimmed)
+			}
+		}
+	}
+	return b.String()
+}
+
 func runAMStdlibParityCase(c amStdlibParityCase) string {
 	switch c.Kind {
+	case "config":
+		return amConfigAdmission(c.Input)
 	case "mail":
 		addrs, err := mail.ParseAddressList(c.Input)
 		if err != nil {
