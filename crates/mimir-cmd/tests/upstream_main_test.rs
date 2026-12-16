@@ -1,7 +1,6 @@
 //! 1:1 upstream-ported tests from `cmd/mimir/main_test.go` + full binary end-to-end test.
 
 use std::fs;
-use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -490,8 +489,7 @@ fn test_field_category_overrides_not_stale() {
 }
 
 fn free_tcp_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    mimir_common::test_util::free_test_port()
 }
 
 #[tokio::test]

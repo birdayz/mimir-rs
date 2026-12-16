@@ -2617,7 +2617,7 @@ mod tests {
         assert!(*stopped_rx.borrow());
     }
 
-    static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use crate::TEST_ENV_LOCK;
 
     #[tokio::test]
     async fn build_span_exporter_stays_alive_across_async_yields() {

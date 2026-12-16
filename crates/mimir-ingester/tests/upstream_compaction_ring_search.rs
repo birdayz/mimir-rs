@@ -637,10 +637,20 @@ impl QueryStreamSink for BlockingQueryStreamSink {
             if resp.is_end_of_series_stream {
                 let blocked = self.coordinator.blocked_count.fetch_add(1, Ordering::AcqRel) + 1;
                 if blocked == self.coordinator.total_tasks {
-                    self.coordinator.all_blocked_notify.notify_waiters();
+                    // `notify_one` stores a permit when nobody is waiting yet, so the signal is
+                    // sticky like upstream's `close(allBlockedCh)` and cannot be lost.
+                    self.coordinator.all_blocked_notify.notify_one();
                 }
-                while !self.coordinator.released.load(Ordering::Acquire) {
-                    self.coordinator.release_notify.notified().await;
+                // Register interest before checking the flag so a `notify_waiters` issued
+                // between the check and the await is not missed (upstream: `<-blockCh`).
+                loop {
+                    let notified = self.coordinator.release_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.coordinator.released.load(Ordering::Acquire) {
+                        break;
+                    }
+                    notified.await;
                 }
             }
             Ok(())
@@ -725,7 +735,9 @@ async fn test_ingester_send_streaming_query_series_concurrent_memory_usage() {
         }));
     }
 
-    tokio::time::timeout(Duration::from_secs(30), async {
+    // Upstream waits 30s. 100 concurrent streams over 1000 x 20KiB series take ~8s in a
+    // debug build on an idle machine and blew past 30s under CPU contention, so allow 120s.
+    tokio::time::timeout(Duration::from_secs(120), async {
         while coordinator.blocked_count.load(Ordering::Acquire) < NUM_TASKS as i64 {
             coordinator.all_blocked_notify.notified().await;
         }

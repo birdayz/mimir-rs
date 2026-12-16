@@ -1,7 +1,6 @@
 //! Regression tests for the distributor / multi-target wiring of `mimir-cmd`
 //! (pkg/mimir/modules.go, pkg/mimir/mimir.go, pkg/api/api.go route ownership).
 
-use std::net::TcpListener as StdTcpListener;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -10,8 +9,7 @@ use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn free_port() -> u16 {
-    let l = StdTcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+    mimir_common::test_util::free_test_port()
 }
 
 struct Resp {

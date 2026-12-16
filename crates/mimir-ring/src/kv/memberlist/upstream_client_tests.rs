@@ -36,11 +36,7 @@ fn test_cfg(name: &str) -> MemberlistConfig {
 }
 
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    mimir_common::test_util::free_test_port()
 }
 
 async fn eventually<F, Fut>(timeout: Duration, mut f: F) -> bool

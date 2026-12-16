@@ -1,13 +1,12 @@
 //! End-to-end binary verification of Rust-runtime operational metrics (`mimir_rs_*`).
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+    mimir_common::test_util::free_test_port()
 }
 
 fn http_get(port: u16, path: &str) -> Option<(u16, String)> {

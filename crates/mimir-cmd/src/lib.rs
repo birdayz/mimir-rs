@@ -46,6 +46,12 @@ pub mod targets_storegateway;
 pub mod targets_usage_tracker;
 pub mod usagestats;
 
+/// Serialises unit tests in this crate that mutate process environment variables
+/// (`OTEL_*`, `JAEGER_*`, `NOTIFY_SOCKET`): they all run in the same test binary, so an
+/// unguarded set/restore in one module can clobber another module's values mid-test.
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub use app::{init_logging, run_mimir};
 pub use cli::{
     diff_yaml_values, dump_yaml, effective_config_yaml, parse_cli_for_run, run_cli_test_mode,

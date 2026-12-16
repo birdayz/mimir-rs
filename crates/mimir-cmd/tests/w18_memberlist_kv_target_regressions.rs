@@ -3,7 +3,6 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::net::TcpListener as StdTcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -138,8 +137,7 @@ impl RunningMimir {
 }
 
 fn free_tcp_port() -> u16 {
-    let l = StdTcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+    mimir_common::test_util::free_test_port()
 }
 
 fn write_base_yaml(dir: &Path, body: &str) -> std::path::PathBuf {

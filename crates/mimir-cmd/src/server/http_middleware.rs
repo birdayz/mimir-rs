@@ -817,19 +817,24 @@ mod tests {
 
         static SPANS: std::sync::OnceLock<Arc<Mutex<Vec<ExportedSpan>>>> = std::sync::OnceLock::new();
         let spans = SPANS.get_or_init(|| Arc::new(Mutex::new(Vec::new())));
-        let prev_exp = std::env::var("OTEL_TRACES_EXPORTER").ok();
-        std::env::set_var("OTEL_TRACES_EXPORTER", "otlp");
-        let sink = Arc::clone(spans);
-        let _ = mimir_common::tracing::init_otel_or_jaeger_from_env(
-            "mimir-test",
-            &NoopLogger,
-            Some(Arc::new(move |s: ExportedSpan| {
-                sink.lock().push(s);
-            })),
-        );
-        match prev_exp {
-            Some(v) => std::env::set_var("OTEL_TRACES_EXPORTER", v),
-            None => std::env::remove_var("OTEL_TRACES_EXPORTER"),
+        {
+            let _env_guard = crate::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev_exp = std::env::var("OTEL_TRACES_EXPORTER").ok();
+            std::env::set_var("OTEL_TRACES_EXPORTER", "otlp");
+            let sink = Arc::clone(spans);
+            let _ = mimir_common::tracing::init_otel_or_jaeger_from_env(
+                "mimir-test",
+                &NoopLogger,
+                Some(Arc::new(move |s: ExportedSpan| {
+                    sink.lock().push(s);
+                })),
+            );
+            match prev_exp {
+                Some(v) => std::env::set_var("OTEL_TRACES_EXPORTER", v),
+                None => std::env::remove_var("OTEL_TRACES_EXPORTER"),
+            }
         }
         spans.lock().clear();
 

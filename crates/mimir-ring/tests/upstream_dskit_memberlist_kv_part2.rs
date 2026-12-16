@@ -152,12 +152,8 @@ impl DnsProvider for MockDns {
 }
 
 fn free_ports(count: usize) -> Vec<i64> {
-    let listeners: Vec<std::net::TcpListener> = (0..count)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    listeners
-        .iter()
-        .map(|l| l.local_addr().unwrap().port() as i64)
+    (0..count)
+        .map(|_| mimir_common::test_util::free_test_port() as i64)
         .collect()
 }
 

@@ -7,7 +7,6 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
@@ -52,8 +51,7 @@ impl Logger for NoopLogger {
 }
 
 fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+    mimir_common::test_util::free_test_port()
 }
 
 fn clear_all_tracing_env() {
