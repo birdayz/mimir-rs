@@ -711,7 +711,7 @@ fn silence_matches(s: &Silence, labels: &BTreeMap<String, String>) -> bool {
     sets.iter().any(|set| {
         set.matchers.iter().all(|m| {
             let v = labels
-                .get(m.name.trim_matches('"'))
+                .get(m.name.as_str())
                 .map(String::as_str)
                 .unwrap_or("");
             match MatcherType::try_from(m.r#type) {

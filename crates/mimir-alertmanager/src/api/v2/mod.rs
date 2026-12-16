@@ -397,7 +397,10 @@ fn check_media_type_disposition(s: &str) -> std::result::Result<(), &'static str
 
 /// Go `mime/mediatype.go:ParseMediaType`: exact token, slash-adjacency,
 /// whitespace-around-equals, trailing-semicolon, and equal-duplicate rules.
-fn parse_media_type(v: &str) -> std::result::Result<String, &'static str> {
+/// Returns the lowercased media type and its parsed parameters.
+fn parse_media_type_parts(
+    v: &str,
+) -> std::result::Result<(String, std::collections::HashMap<String, String>), &'static str> {
     let (base, mut rest) = match v.find(';') {
         Some(idx) => (&v[..idx], &v[idx..]),
         None => (v, ""),
@@ -435,7 +438,11 @@ fn parse_media_type(v: &str) -> std::result::Result<String, &'static str> {
         target.insert(key, value);
         rest = next_rest;
     }
-    Ok(mediatype)
+    Ok((mediatype, params))
+}
+
+fn parse_media_type(v: &str) -> std::result::Result<String, &'static str> {
+    parse_media_type_parts(v).map(|(mediatype, _)| mediatype)
 }
 
 /// Go `go-openapi/runtime/headers.go:ContentType` + `middleware/validation.go`
@@ -486,105 +493,105 @@ fn check_json_content_type_header(headers: &axum::http::HeaderMap) -> Option<Res
     None
 }
 
-fn split_outside_quotes(s: &str, sep: char) -> Vec<&str> {
+fn split_accept_bytes(s: &[u8]) -> Vec<&[u8]> {
     let mut parts = Vec::new();
     let mut in_quotes = false;
     let mut escaped = false;
     let mut start = 0usize;
-    for (i, c) in s.char_indices() {
+    for (i, &b) in s.iter().enumerate() {
         if in_quotes {
             if escaped {
                 escaped = false;
-            } else if c == '\\' {
+            } else if b == b'\\' {
                 escaped = true;
-            } else if c == '"' {
+            } else if b == b'"' {
                 in_quotes = false;
             }
-        } else if c == '"' {
+        } else if b == b'"' {
             in_quotes = true;
-        } else if c == sep {
+        } else if b == b',' {
             parts.push(&s[start..i]);
-            start = i + c.len_utf8();
+            start = i + 1;
         }
     }
     parts.push(&s[start..]);
     parts
 }
 
+/// Go `strconv.ParseFloat` for the special values accepted by
+/// `mediatype.boundedQ`, then Go's clamp to [0, 1]. A malformed value is
+/// ignored by the caller, leaving the media range at its default q=1.
+fn parse_go_quality(v: &str) -> Option<f64> {
+    let parsed = match v {
+        "NaN" => f64::NAN,
+        "+Inf" | "Inf" | "Infinity" | "+Infinity" => f64::INFINITY,
+        "-Inf" | "-Infinity" => f64::NEG_INFINITY,
+        _ => v.parse::<f64>().ok()?,
+    };
+    if parsed.is_nan() {
+        // NaN never wins a BestMatch comparison.
+        return Some(0.0);
+    }
+    if parsed < 0.0 {
+        Some(0.0)
+    } else if parsed > 1.0 {
+        Some(1.0)
+    } else {
+        Some(parsed)
+    }
+}
+
 /// Go `negotiate.ContentType` for a single `application/json` offer.
 ///
-/// Returns true when the request's `Accept` is satisfiable. Mirrors the
-/// vendored go-openapi v0.30 negotiation:
-/// - no `Accept` header at all -> the first (and only) offer wins;
-/// - a present but empty/malformed/unparseable `Accept` yields no offer
-///   and `ContentType` returns `""`, i.e. 406. In particular a bare
-///   `Accept: *` is not the `*/*` media range and matches nothing;
-/// - `q=0` entries are exclusions; the highest q-value wins, ties broken
-///   by specificity, then by the earliest listed accept entry.
+/// Header presence is tracked independently of decoding: an absent header
+/// selects the offer, while a present but empty, non-UTF8, malformed, or
+/// non-matching value yields no offer (406). With one offer, BestMatch's
+/// q/specificity/order tie-breaks reduce to "any non-zero-q match".
 fn accepts_json(headers: &axum::http::HeaderMap) -> bool {
-    let values: Vec<&str> = headers
-        .get_all(axum::http::header::ACCEPT)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .collect();
-    if values.is_empty() {
+    let mut present = false;
+    let mut entries: Vec<&[u8]> = Vec::new();
+    for value in headers.get_all(axum::http::header::ACCEPT).iter() {
+        present = true;
+        entries.extend(split_accept_bytes(value.as_bytes()));
+    }
+    if !present {
         return true;
     }
-    let joined = values.join(", ");
-    let mut best_q = -1.0_f64;
-    let mut best_specificity = 0usize;
-    let mut found = false;
-    for raw in split_outside_quotes(&joined, ',') {
+    for raw in entries {
+        let Ok(raw) = std::str::from_utf8(raw) else {
+            continue;
+        };
         let raw = raw.trim();
         if raw.is_empty() {
             continue;
         }
-        let mut parts = split_outside_quotes(raw, ';').into_iter();
-        let media = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-        let Some((typ, subtype)) = media.split_once('/') else {
+        let Ok((media_type, params)) = parse_media_type_parts(raw) else {
+            continue;
+        };
+        let Some((typ, subtype)) = media_type.split_once('/') else {
             continue;
         };
         if typ.is_empty() || subtype.is_empty() {
             continue;
         }
-        let mut q = 1.0_f64;
-        for param in parts {
-            if let Some((k, v)) = param.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("q") {
-                    let v = v.trim();
-                    let v = v
-                        .strip_prefix('"')
-                        .and_then(|s| s.strip_suffix('"'))
-                        .unwrap_or(v);
-                    // Go boundedQ: a malformed q is ignored (the media
-                    // range keeps its default quality 1); in-range values
-                    // are clamped to [0, 1].
-                    q = match v.parse::<f64>() {
-                        Ok(parsed) if parsed.is_finite() => parsed.clamp(0.0, 1.0),
-                        _ => 1.0,
-                    };
-                }
-            }
-        }
-        if q == 0.0 {
+        // Go mediatype.Parse: q is extracted after the complete MIME value
+        // has parsed. A malformed q is ignored (Q stays 1); q=0 is an
+        // exclusion and never matches.
+        let q = params
+            .get("q")
+            .map(|v| parse_go_quality(v).unwrap_or(1.0))
+            .unwrap_or(1.0);
+        if q <= 0.0 || q.is_nan() {
             continue;
         }
-        // Bare "*" has no subtype and can never match; "*/*" and
-        // "application/*" are the valid wildcard ranges.
-        let matches = (typ == "*" && subtype == "*")
-            || (typ == "application" && subtype == "*")
-            || (typ == "application" && subtype == "json");
-        if !matches {
-            continue;
-        }
-        let specificity = if subtype == "*" { 0 } else { 2 };
-        if !found || q > best_q || (q == best_q && specificity > best_specificity) {
-            found = true;
-            best_q = q;
-            best_specificity = specificity;
+        // Go typeAgrees/subtypeAgrees: a wildcard type accepts any subtype;
+        // application/* and application/json match the JSON offer.
+        let matches = typ == "*" || (typ == "application" && (subtype == "*" || subtype == "json"));
+        if matches {
+            return true;
         }
     }
-    found && best_q > 0.0
+    false
 }
 
 /// Go `middleware.BindValidRequest`: body presence drives both content-type
@@ -611,60 +618,30 @@ fn check_accept_for_body(
 
 const MAX_POST_BODY_BYTES: usize = 2 * 1024 * 1024;
 
-/// Check body presence and validate Content-Type BEFORE buffering the full payload
-/// (Go `go-openapi/runtime/request.go:HasBody` + `middleware/validation.go`).
-async fn extract_json_body(
+/// Go `runtime.HasBody` plus its `peekingReader`: decide whether a body is
+/// present before content-type validation, and return the request with the
+/// peeked bytes replayed as its body. Chunked / unknown-length bodies are
+/// probed until the first non-empty chunk, exactly like Go's `Peek(1)`.
+async fn peek_request_body(
     req: axum::extract::Request,
-) -> std::result::Result<(Bytes, bool), Box<Response>> {
-    use axum::body::HttpBody;
+) -> std::result::Result<(bool, axum::extract::Request), Box<Response>> {
     use futures::StreamExt;
 
     let (parts, body) = req.into_parts();
-    let cl_header = parts
-        .headers
-        .get(axum::http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok());
-
-    if let Some(cl) = cl_header {
-        if cl > 0 {
-            if let Some(resp) = check_json_content_type_header(&parts.headers) {
-                return Err(Box::new(resp));
-            }
-            return axum::body::to_bytes(body, MAX_POST_BODY_BYTES)
-                .await
-                .map(|b| (b, true))
-                .map_err(|e| {
-                    Box::new(openapi_error(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        413,
-                        format!("failed to read request body: {e}"),
-                    ))
-                });
+    if let Some(content_length) = parts.headers.get(axum::http::header::CONTENT_LENGTH) {
+        // Go checks Header.Get("Content-Length") != "": any explicitly
+        // supplied non-empty value disables peeking; an empty value is
+        // treated as absent and falls through to the stream probe.
+        if !content_length.as_bytes().is_empty() {
+            let has_body = content_length
+                .to_str()
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some_and(|n| n > 0);
+            return Ok((has_body, axum::extract::Request::from_parts(parts, body)));
         }
-        return Ok((Bytes::new(), false));
     }
 
-    if let Some(exact) = body.size_hint().exact() {
-        if exact > 0 {
-            if let Some(resp) = check_json_content_type_header(&parts.headers) {
-                return Err(Box::new(resp));
-            }
-            return axum::body::to_bytes(body, MAX_POST_BODY_BYTES)
-                .await
-                .map(|b| (b, true))
-                .map_err(|e| {
-                    Box::new(openapi_error(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        413,
-                        format!("failed to read request body: {e}"),
-                    ))
-                });
-        }
-        return Ok((Bytes::new(), false));
-    }
-
-    // Streaming/chunked body with unknown length: peek first non-empty chunk before buffering.
     let mut stream = body.into_data_stream();
     let mut first_chunk: Option<Bytes> = None;
     while let Some(next) = stream.next().await {
@@ -684,38 +661,47 @@ async fn extract_json_body(
         }
     }
     let Some(first) = first_chunk else {
-        return Ok((Bytes::new(), false));
+        return Ok((
+            false,
+            axum::extract::Request::from_parts(
+                parts,
+                axum::body::Body::from_stream(stream),
+            ),
+        ));
     };
-    if let Some(resp) = check_json_content_type_header(&parts.headers) {
+    let replay = futures::stream::iter([Ok::<Bytes, axum::Error>(first)]).chain(stream);
+    Ok((
+        true,
+        axum::extract::Request::from_parts(
+            parts,
+            axum::body::Body::from_stream(replay),
+        ),
+    ))
+}
+
+/// Check body presence and validate Content-Type BEFORE buffering the full payload
+/// (Go `go-openapi/runtime/request.go:HasBody` + `middleware/validation.go`).
+async fn extract_json_body(
+    req: axum::extract::Request,
+) -> std::result::Result<(Bytes, bool), Box<Response>> {
+    let headers = req.headers().clone();
+    let (has_body, req) = peek_request_body(req).await?;
+    if !has_body {
+        return Ok((Bytes::new(), false));
+    }
+    if let Some(resp) = check_json_content_type_header(&headers) {
         return Err(Box::new(resp));
     }
-    let mut out = Vec::with_capacity(first.len());
-    if first.len() > MAX_POST_BODY_BYTES {
-        return Err(Box::new(openapi_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            413,
-            "request body too large",
-        )));
-    }
-    out.extend_from_slice(&first);
-    while let Some(next) = stream.next().await {
-        let chunk = next.map_err(|e| {
+    axum::body::to_bytes(req.into_body(), MAX_POST_BODY_BYTES)
+        .await
+        .map(|b| (b, true))
+        .map_err(|e| {
             Box::new(openapi_error(
-                StatusCode::BAD_REQUEST,
-                400,
-                format!("failed to read request body: {e}"),
-            ))
-        })?;
-        if out.len().saturating_add(chunk.len()) > MAX_POST_BODY_BYTES {
-            return Err(Box::new(openapi_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 413,
-                "request body too large",
-            )));
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok((Bytes::from(out), true))
+                format!("failed to read request body: {e}"),
+            ))
+        })
 }
 
 /// Go `encoding/json/scanner.go:isSpace`: ONLY space, tab, CR, LF (excludes form feed).
@@ -1773,31 +1759,22 @@ fn validate_wire_silence(s: &WirePostableSilence) -> Option<Response> {
     None
 }
 
-/// `runtime.HasBody` for a request whose body is not consumed here.
-fn request_has_body(req: &axum::extract::Request) -> bool {
-    use axum::body::HttpBody;
-    if let Some(cl) = req
-        .headers()
-        .get(axum::http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-    {
-        return cl > 0;
-    }
-    req.body().size_hint().exact().is_some_and(|n| n > 0)
-}
-
 /// `BindValidRequest` negotiation for routes that do not bind a body. The
 /// body's content type is validated first (415/400) and acts as the default
-/// offer; otherwise the request is negotiated against `*/*`.
-fn check_request_negotiation(req: &axum::extract::Request) -> Option<Response> {
-    let has_body = request_has_body(req);
+/// offer; otherwise the request is negotiated against `*/*`. Uses the same
+/// streaming `HasBody` probe as the body-binding POST routes.
+async fn check_request_negotiation(req: axum::extract::Request) -> Option<Response> {
+    let headers = req.headers().clone();
+    let (has_body, _body) = match peek_request_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return Some(*resp),
+    };
     if has_body {
-        if let Some(resp) = check_json_content_type_header(req.headers()) {
+        if let Some(resp) = check_json_content_type_header(&headers) {
             return Some(resp);
         }
     }
-    check_accept_for_body(req.headers(), has_body)
+    check_accept_for_body(&headers, has_body)
 }
 
 pub fn router<E: Engine + 'static>(engine: Arc<E>) -> Router {
@@ -1834,7 +1811,7 @@ async fn get_alerts<E: Engine + 'static>(
     RawQuery(q): RawQuery,
     req: axum::extract::Request,
 ) -> Response {
-    if let Some(resp) = check_request_negotiation(&req) {
+    if let Some(resp) = check_request_negotiation(req).await {
         return resp;
     }
     match e.alerts(AlertQuery::from_query(q.as_deref())).await {
@@ -1891,7 +1868,7 @@ async fn get_alert_groups<E: Engine + 'static>(
     RawQuery(q): RawQuery,
     req: axum::extract::Request,
 ) -> Response {
-    if let Some(resp) = check_request_negotiation(&req) {
+    if let Some(resp) = check_request_negotiation(req).await {
         return resp;
     }
     match e
@@ -1907,7 +1884,7 @@ async fn get_silences<E: Engine + 'static>(
     RawQuery(q): RawQuery,
     req: axum::extract::Request,
 ) -> Response {
-    if let Some(resp) = check_request_negotiation(&req) {
+    if let Some(resp) = check_request_negotiation(req).await {
         return resp;
     }
     match e.silences(SilenceQuery::from_query(q.as_deref())).await {
@@ -1920,7 +1897,7 @@ async fn get_silence<E: Engine + 'static>(
     Path(id): Path<String>,
     req: axum::extract::Request,
 ) -> Response {
-    if let Some(resp) = check_request_negotiation(&req) {
+    if let Some(resp) = check_request_negotiation(req).await {
         return resp;
     }
     if let Some(resp) = validate_uuid_path(&id) {
@@ -1989,7 +1966,7 @@ async fn delete_silence<E: Engine + 'static>(
     Path(id): Path<String>,
     req: axum::extract::Request,
 ) -> Response {
-    if let Some(resp) = check_request_negotiation(&req) {
+    if let Some(resp) = check_request_negotiation(req).await {
         return resp;
     }
     if let Some(resp) = validate_uuid_path(&id) {
@@ -2005,7 +1982,7 @@ async fn get_receivers<E: Engine + 'static>(
     RawQuery(q): RawQuery,
     req: axum::extract::Request,
 ) -> Response {
-    if let Some(resp) = check_request_negotiation(&req) {
+    if let Some(resp) = check_request_negotiation(req).await {
         return resp;
     }
     let pairs = query_pairs(q.as_deref());
@@ -2018,7 +1995,7 @@ async fn get_status<E: Engine + 'static>(
     State(e): State<Arc<E>>,
     req: axum::extract::Request,
 ) -> Response {
-    if let Some(resp) = check_request_negotiation(&req) {
+    if let Some(resp) = check_request_negotiation(req).await {
         return resp;
     }
     match e.status().await {
@@ -2070,8 +2047,10 @@ pub fn to_gettable(
 mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
-    #[derive(Default)]
-    struct E;
+    #[derive(Clone, Default)]
+    struct E {
+        delete_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
     #[async_trait::async_trait]
     impl Engine for E {
         async fn alerts(&self, _: AlertQuery) -> Result<Vec<GettableAlert>> {
@@ -2093,6 +2072,8 @@ mod tests {
             Ok("id".into())
         }
         async fn delete_silence(&self, _: String) -> Result<()> {
+            self.delete_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         }
         async fn receivers(&self, _: Vec<String>) -> Result<Vec<Receiver>> {
@@ -2126,7 +2107,7 @@ mod tests {
     #[tokio::test]
     async fn router_serves_receivers_and_status() {
         use tower::ServiceExt;
-        let app = router(Arc::new(E));
+        let app = router(Arc::new(E::default()));
         let response = app
             .clone()
             .oneshot(
@@ -2189,7 +2170,7 @@ mod tests {
 
         const EXPECTED_GO_V1_BODY: &[u8] = b"{\"status\":\"deprecated\",\"error\":\"The Alertmanager v1 API was deprecated in version 0.16.0 and is removed as of version 0.27.0 - please use the equivalent route in the v2 API\"}\n";
         let capture = Arc::new(WarnCapture::default());
-        let app = router(Arc::new(E));
+        let app = router(Arc::new(E::default()));
         for (method, path) in [
             ("POST", "/api/v1/alerts"),
             ("GET", "/api/v1/alerts"),
@@ -2238,7 +2219,7 @@ mod tests {
     #[tokio::test]
     async fn v2_openapi_validation_status_codes_and_json_bodies() {
         use tower::ServiceExt;
-        let app = router(Arc::new(E));
+        let app = router(Arc::new(E::default()));
 
         let post_raw = |uri: &str, ct: Option<&str>, body: &str| {
             let app = app.clone();
@@ -2778,7 +2759,7 @@ mod tests {
             async fn delete_silence(&self, _: String) -> Result<()> { Ok(()) }
             async fn receivers(&self, _: Vec<String>) -> Result<Vec<Receiver>> { Ok(vec![]) }
             async fn status(&self) -> Result<AlertmanagerStatus> {
-                E.status().await
+                E::default().status().await
             }
         }
 
@@ -2901,7 +2882,7 @@ mod tests {
         assert!(is_request_uri("custom://host:1:2/"));
 
         use tower::ServiceExt;
-        let app = router(Arc::new(E));
+        let app = router(Arc::new(E::default()));
         for bad in ["http://[not-an-ip]/", "http://host:1:2/"] {
             let body = format!(r#"[{{"labels":{{"alertname":"a"}},"generatorURL":"{bad}"}}]"#);
             let resp = app
@@ -2931,7 +2912,7 @@ mod tests {
     #[tokio::test]
     async fn accept_header_content_negotiation_returns_406_on_unsupported_media_type() {
         use tower::ServiceExt;
-        let app = router(Arc::new(E));
+        let app = router(Arc::new(E::default()));
 
         let resp = app
             .clone()
@@ -3011,33 +2992,191 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accept_negotiation_is_shared_across_v2_routes() {
+async fn accept_negotiation_is_shared_across_v2_routes() {
         use tower::ServiceExt;
-        let app = router(Arc::new(E));
-        let json_body = r#"[{"labels":{"alertname":"a"}}]"#;
+        let app = router(Arc::new(E::default()));
+        let stream_body = |chunks: Vec<std::result::Result<&'static [u8], std::io::Error>>| {
+            axum::body::Body::from_stream(futures::stream::iter(chunks))
+        };
+        let non_post_routes = [
+            ("GET", "/api/v2/alerts"),
+            ("GET", "/api/v2/alerts/groups"),
+            ("GET", "/api/v2/silences"),
+            ("GET", "/api/v2/receivers"),
+            ("GET", "/api/v2/status"),
+            ("GET", "/api/v2/silence/00000000-0000-0000-0000-000000000000"),
+            ("DELETE", "/api/v2/silence/00000000-0000-0000-0000-000000000000"),
+        ];
 
-        // A bodyful GET negotiates against its body's content type, so an
-        // unsupported Accept does NOT produce 406 (Go BindValidRequest).
+        // A present but non-UTF8 Accept is not an absent header: every
+        // bodyless non-POST route must return 406.
+        let mut non_utf8 = axum::http::HeaderValue::from_bytes(b"\xff").unwrap();
+        non_utf8.set_sensitive(false);
+        for (method, uri) in non_post_routes {
+            let mut req = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req.headers_mut().append(axum::http::header::ACCEPT, non_utf8.clone());
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_ACCEPTABLE, "{method} {uri}");
+        }
+
+        // An explicitly empty Accept is present but parses to no offer: 406.
+        for (method, uri) in non_post_routes {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("accept", "")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_ACCEPTABLE, "{method} {uri}");
+        }
+
+        // With no Accept header the bodyless non-POST routes reach their
+        // handlers (the stub returns success for these paths).
+        for (method, uri) in [
+            ("GET", "/api/v2/alerts"),
+            ("GET", "/api/v2/alerts/groups"),
+            ("GET", "/api/v2/silences"),
+            ("GET", "/api/v2/receivers"),
+            ("GET", "/api/v2/status"),
+            ("DELETE", "/api/v2/silence/00000000-0000-0000-0000-000000000000"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{method} {uri}");
+        }
+
+        // Unknown-length body: valid JSON + unsupported Accept reaches the
+        // handler on every non-POST route (Go's HasBody peek + body-content-
+        // type default offer). The single-silence GET reaches its handler and
+        // returns the stub's 404 rather than a negotiation error.
+        for (method, uri) in non_post_routes {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .header("accept", "text/html")
+                        .body(stream_body(vec![
+                            Ok(br#"[{"labels":{"alertname":"a"}}]"#),
+                        ]))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let expected = if method == "GET" && uri.contains("/silence/") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(resp.status(), expected, "{method} {uri}");
+        }
+
+        // Unknown-length GET body with unsupported type -> 415 even with an
+        // Accept that would otherwise have been rejected as 406.
         let resp = app
             .clone()
             .oneshot(
                 axum::http::Request::builder()
                     .method("GET")
                     .uri("/api/v2/alerts")
-                    .header("content-type", "application/json")
+                    .header("content-type", "text/plain")
                     .header("accept", "text/html")
-                    .body(axum::body::Body::from(json_body))
+                    .body(stream_body(vec![Ok(b"not-json")]))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 
-        // A bare "Accept: *" is not "*/*": Go parses no usable media range
-        // and returns 406 for bodyless requests.
+        // Unknown-length non-JSON bodies must yield 415 on every non-POST
+        // route, even with an Accept that would otherwise be rejected.
+        for (method, uri) in non_post_routes {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("content-type", "text/plain")
+                        .header("accept", "text/html")
+                        .body(stream_body(vec![Ok(b"not-json")]))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{method} {uri}"
+            );
+        }
+
+        // The DELETE rejection must happen before the engine mutation.
+        let delete_uri = "/api/v2/silence/00000000-0000-0000-0000-000000000000";
+        let tracked = Arc::new(E::default());
+        let tracked_app = router(Arc::clone(&tracked));
+        let resp = tracked_app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri(delete_uri)
+                    .header("content-type", "text/plain")
+                    .body(stream_body(vec![Ok(b"not-json")]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(
+            tracked
+                .delete_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // Unknown-length empty streams are bodyless on every non-POST route,
+        // so an unsupported Accept returns 406 there as well.
+        for (method, uri) in non_post_routes {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("accept", "text/html")
+                        .body(stream_body(vec![Ok(b""), Ok(b"")]))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_ACCEPTABLE, "{method} {uri}");
+        }
+
+        // Bare "Accept: *" is not "*/*": 406 for bodyless non-POST routes.
         for (method, uri) in [
             ("GET", "/api/v2/alerts"),
-            ("DELETE", "/api/v2/silence/00000000-0000-0000-0000-000000000000"),
+            ("DELETE", delete_uri),
         ] {
             let resp = app
                 .clone()
@@ -3053,58 +3192,39 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::NOT_ACCEPTABLE, "{method} {uri}");
         }
+    }
 
-        // Explicit empty Accept header is a present header that parses to
-        // no offer -> 406, while a completely absent header -> 200.
-        let resp = app
-            .clone()
-            .oneshot(
-                axum::http::Request::builder()
-                    .method("GET")
-                    .uri("/api/v2/alerts")
-                    .header("accept", "")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_ACCEPTABLE);
-        let resp = app
-            .clone()
-            .oneshot(
-                axum::http::Request::builder()
-                    .method("GET")
-                    .uri("/api/v2/alerts")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-
-        // POST /v2/alerts and /v2/silences share the same body-aware path:
-        // body present + unsupported Accept is accepted, bodyless is 406.
-        for (uri, body) in [
-            ("/api/v2/alerts", json_body),
-            (
-                "/api/v2/silences",
-                r#"{"matchers":[{"name":"a","value":"b","isRegex":false}],"startsAt":"2030-01-01T00:00:00Z","endsAt":"2030-01-01T01:00:00Z","createdBy":"me","comment":"c"}"#,
-            ),
+    #[tokio::test]
+    async fn accept_media_type_parser_matches_go_for_malformed_and_wildcard_entries() {
+        use tower::ServiceExt;
+        let app = router(Arc::new(E::default()));
+        for (accept, expected) in [
+            ("application/json;broken", StatusCode::NOT_ACCEPTABLE),
+            ("application/json;q=", StatusCode::NOT_ACCEPTABLE),
+            ("application/json;q=0;q=1", StatusCode::NOT_ACCEPTABLE),
+            ("application/json;q=0", StatusCode::NOT_ACCEPTABLE),
+            ("application/json;q=-1", StatusCode::NOT_ACCEPTABLE),
+            ("application/json;q=\"0\"", StatusCode::NOT_ACCEPTABLE),
+            ("application/json;q=-Inf", StatusCode::NOT_ACCEPTABLE),
+            ("application/json;q=bogus", StatusCode::OK),
+            ("*/json", StatusCode::OK),
+            ("*/*", StatusCode::OK),
+            ("application/*", StatusCode::OK),
+            ("application/json", StatusCode::OK),
         ] {
             let resp = app
                 .clone()
                 .oneshot(
                     axum::http::Request::builder()
-                        .method("POST")
-                        .uri(uri)
-                        .header("content-type", "application/json")
-                        .header("accept", "text/html")
-                        .body(axum::body::Body::from(body))
+                        .method("GET")
+                        .uri("/api/v2/alerts")
+                        .header("accept", accept)
+                        .body(axum::body::Body::empty())
                         .unwrap(),
                 )
                 .await
                 .unwrap();
-            assert_ne!(resp.status(), StatusCode::NOT_ACCEPTABLE, "POST {uri}");
+            assert_eq!(resp.status(), expected, "Accept: {accept}");
         }
     }
 
@@ -3114,7 +3234,7 @@ mod tests {
     #[tokio::test]
     async fn accept_negotiation_uses_body_content_type_for_bodyful_posts() {
         use tower::ServiceExt;
-        let app = router(Arc::new(E));
+        let app = router(Arc::new(E::default()));
         let post_alert = r#"[{"labels":{"alertname":"a"}}]"#;
         let post_silence = r#"{"matchers":[{"name":"a","value":"b","isRegex":false}],"startsAt":"2030-01-01T00:00:00Z","endsAt":"2030-01-01T01:00:00Z","createdBy":"me","comment":"c"}"#;
         for (uri, body) in [
@@ -3135,11 +3255,14 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                assert_ne!(
-                    resp.status(),
-                    StatusCode::NOT_ACCEPTABLE,
-                    "POST {uri} must not return 406"
-                );
+                assert_eq!(resp.status(), StatusCode::OK, "POST {uri}");
+                if uri.ends_with("/silences") {
+                    let raw = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                    assert_eq!(value["silenceID"], "id", "POST {uri} stub response");
+                }
             }
         }
         for uri in ["/api/v2/alerts", "/api/v2/silences"] {

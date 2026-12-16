@@ -1122,7 +1122,9 @@ receivers:
         // Raw-name validation: a single quote character is valid non-empty
         // UTF-8 in strict mode (Go's trim-less compat.IsValidLabelName).
         engine.utf8_strict_mode = Some(true);
-        engine
+        let silencer = Arc::new(Silencer::new(Arc::clone(&engine.silences)));
+        engine.silencer = Some(Arc::clone(&silencer));
+        let silence_id = engine
             .set_silence(silence(vec![Matcher {
                 name: "\"".into(),
                 value: "v".into(),
@@ -1131,6 +1133,24 @@ receivers:
             }]))
             .await
             .expect("strict mode accepts a bare quote label name");
+
+        // Matching must use the raw protobuf matcher name, just like Go
+        // silence/silence.go:98 -> labels.Matcher (labels/matcher.go:186).
+        let matching = BTreeMap::from([
+            ("alertname".into(), "quoted-label".into()),
+            ("\"".into(), "v".into()),
+        ]);
+        assert!(silencer.mutes(&matching).contains(&silence_id));
+        let empty_name = BTreeMap::from([
+            ("alertname".into(), "empty-label".into()),
+            (String::new(), "v".into()),
+        ]);
+        assert!(!silencer.mutes(&empty_name).contains(&silence_id));
+        let different_name = BTreeMap::from([
+            ("alertname".into(), "different-label".into()),
+            ("other".into(), "v".into()),
+        ]);
+        assert!(!silencer.mutes(&different_name).contains(&silence_id));
     }
 
     #[tokio::test]

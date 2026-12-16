@@ -845,7 +845,7 @@ fn index_header_config_from(
     {
         let cfg = &bucket_store.index_header;
         mimir_storage::indexheader::Config {
-            max_idle_file_handles: cfg.max_idle_file_handles as usize,
+            max_idle_file_handles: usize::try_from(cfg.max_idle_file_handles).unwrap_or(usize::MAX),
             lazy_loading_enabled: cfg.lazy_loading_enabled,
             lazy_loading_idle_timeout: cfg
                 .lazy_loading_idle_timeout
@@ -1479,9 +1479,15 @@ mod tests {
             usize::MAX
         );
         cfg.index_header.max_idle_file_handles = u32::MAX as u64 + 1;
+        #[cfg(target_pointer_width = "64")]
         assert_eq!(
             index_header_config_from(&cfg).max_idle_file_handles,
             u32::MAX as usize + 1
+        );
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(
+            index_header_config_from(&cfg).max_idle_file_handles,
+            usize::MAX
         );
     }
 }
