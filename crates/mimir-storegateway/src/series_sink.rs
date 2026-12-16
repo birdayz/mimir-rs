@@ -15,6 +15,11 @@ use mimir_proto::storepb_enc::SeriesBatchEncoder;
 use mimir_tsdb::labels::Labels;
 use prost::Message as _;
 
+use crate::bucket::{check_canceled, CancelFn};
+
+/// Series encoded between two cancellation probes.
+const CANCEL_CHECK_EVERY: usize = 64;
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SinkDurations {
     pub(crate) encode: Duration,
@@ -25,7 +30,14 @@ pub(crate) trait SeriesSink {
     /// Hints, stats and estimate messages: tiny, built as structs by every sink.
     fn send_response(&mut self, resp: SeriesResponse) -> Result<(), String>;
     /// Sends `series` as one streaming-series batch and leaves it empty.
-    fn send_series_batch(&mut self, series: &mut Vec<Labels>, is_end: bool) -> Result<(), String>;
+    /// Probes `is_canceled` every `CANCEL_CHECK_EVERY` series and drops the unfinished batch
+    /// (sending nothing) once it is canceled.
+    fn send_series_batch(
+        &mut self,
+        series: &mut Vec<Labels>,
+        is_end: bool,
+        is_canceled: &CancelFn,
+    ) -> Result<(), String>;
     fn push_chunks(&mut self, series_index: u64, chunks: Vec<AggrChunk>);
     fn buffered_chunk_series(&self) -> usize;
     /// Sends the buffered chunks as one streaming-chunks batch; no-op when nothing is buffered.
@@ -66,11 +78,19 @@ impl SeriesSink for StructSeriesSink<'_> {
         timed_send(&mut self.durations, &mut *self.send, resp)
     }
 
-    fn send_series_batch(&mut self, series: &mut Vec<Labels>, is_end: bool) -> Result<(), String> {
+    fn send_series_batch(
+        &mut self,
+        series: &mut Vec<Labels>,
+        is_end: bool,
+        is_canceled: &CancelFn,
+    ) -> Result<(), String> {
         let encode_start = Instant::now();
-        let batch = series
-            .drain(..)
-            .map(|lset| StreamingSeries {
+        let mut batch = Vec::with_capacity(series.len());
+        for (i, lset) in series.drain(..).enumerate() {
+            if i % CANCEL_CHECK_EVERY == 0 {
+                check_canceled(is_canceled)?;
+            }
+            batch.push(StreamingSeries {
                 labels: lset
                     .iter()
                     .map(|(name, value)| mimir_proto::compat::LabelAdapter {
@@ -78,8 +98,8 @@ impl SeriesSink for StructSeriesSink<'_> {
                         value: value.to_string(),
                     })
                     .collect(),
-            })
-            .collect();
+            });
+        }
         let resp = new_streaming_series_response(StreamingSeriesBatch {
             series: batch,
             is_end_of_series_stream: is_end,
@@ -144,10 +164,18 @@ impl SeriesSink for RawSeriesSink<'_> {
         timed_send(&mut self.durations, &mut *self.send, frame)
     }
 
-    fn send_series_batch(&mut self, series: &mut Vec<Labels>, is_end: bool) -> Result<(), String> {
+    fn send_series_batch(
+        &mut self,
+        series: &mut Vec<Labels>,
+        is_end: bool,
+        is_canceled: &CancelFn,
+    ) -> Result<(), String> {
         let encode_start = Instant::now();
         self.enc.begin_series_batch();
-        for lset in series.iter() {
+        for (i, lset) in series.iter().enumerate() {
+            if i % CANCEL_CHECK_EVERY == 0 {
+                check_canceled(is_canceled)?;
+            }
             self.enc.push_series(lset.iter());
         }
         series.clear();

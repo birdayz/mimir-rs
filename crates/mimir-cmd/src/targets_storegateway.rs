@@ -659,6 +659,10 @@ impl tonic::codec::Codec for RawSeriesCodec {
     }
 }
 
+/// Tenants whose `Series` request was served by the raw codec route (test observation only).
+#[cfg(test)]
+static RAW_SERIES_TENANTS: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
 struct RawSeriesSvc(Arc<mimir_storegateway::gateway::BucketStores>);
 
 impl tonic::server::ServerStreamingService<SeriesRequest> for RawSeriesSvc {
@@ -672,6 +676,8 @@ impl tonic::server::ServerStreamingService<SeriesRequest> for RawSeriesSvc {
         let stores = Arc::clone(&self.0);
         Box::pin(async move {
             let tenant = tenant_from_metadata(&request)?;
+            #[cfg(test)]
+            RAW_SERIES_TENANTS.lock().push(tenant.clone());
             Ok(tonic::Response::new(
                 stores.series_stream_raw(&tenant, request.into_inner()),
             ))
@@ -907,7 +913,7 @@ mod tests {
             .stores
             .stores
             .write()
-            .insert("user-1".to_string(), Arc::clone(&store));
+            .insert("user-raw-route".to_string(), Arc::clone(&store));
         let service = gateway.service();
         let module = StoreGatewayModule { gateway, service };
 
@@ -940,7 +946,7 @@ mod tests {
             .method("POST")
             .uri("/gatewaypb.StoreGateway/Series")
             .header("content-type", "application/grpc")
-            .header(GRPC_CONTEXT_METADATA_TENANT_ID, "user-1")
+            .header(GRPC_CONTEXT_METADATA_TENANT_ID, "user-raw-route")
             .body(axum::body::Body::from(frame))
             .unwrap();
         let resp = router.oneshot(http_req).await.unwrap();
@@ -957,6 +963,10 @@ mod tests {
             rest = &rest[5 + len..];
         }
         assert_eq!(got, expected);
+        assert!(
+            RAW_SERIES_TENANTS.lock().iter().any(|t| t == "user-raw-route"),
+            "Series was not served by the raw codec route"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -77,6 +77,45 @@ fn raw_series_frames_match_prost_encoding() {
 }
 
 #[test]
+fn cancellation_mid_batch_aborts_before_encoding_label_batch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let staged = fixture(&dirs);
+    let refs: Vec<&StagedBlock> = staged.iter().collect();
+    let store = store_from_staged(TENANT, &refs);
+    let req = series_request("metric", 0, 800, false, 1000);
+
+    for raw in [false, true] {
+        let sent = AtomicUsize::new(0);
+        let sent_ref = &sent;
+        let canceled = || sent_ref.load(Ordering::SeqCst) >= 2;
+        let result = if raw {
+            store.series_with_raw_sink_cancelable(
+                &req,
+                &mut |_| {
+                    sent_ref.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                &canceled,
+            )
+        } else {
+            store.series_with_sink_cancelable(
+                &req,
+                &mut |_| {
+                    sent_ref.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                &canceled,
+            )
+        };
+        let err = result.expect_err("canceled after hints+stats must abort");
+        assert!(err.contains("context canceled"), "raw={raw}: {err}");
+        assert_eq!(sent.load(Ordering::SeqCst), 2, "raw={raw}: label batch must not be sent");
+    }
+}
+
+#[test]
 fn raw_series_frames_for_empty_result_match_prost_encoding() {
     let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
     let staged = fixture(&dirs);

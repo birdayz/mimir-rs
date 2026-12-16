@@ -4,16 +4,11 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use common::*;
 use mimir_tsdb::labels::Labels;
 use prost::Message as _;
-
-/// Bumped by an optional counting allocator that a local probe can install around this file.
-pub static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
-pub static ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
 
 fn wide_series(count: usize) -> Vec<SeriesSpec> {
     (0..count)
@@ -60,8 +55,6 @@ fn process_cpu_ms() -> f64 {
 struct Measure {
     wall_ms: f64,
     cpu_ms: f64,
-    alloc_bytes: f64,
-    alloc_count: f64,
     out_bytes: usize,
     frames: usize,
 }
@@ -71,8 +64,6 @@ fn measure(mut one: impl FnMut() -> (usize, usize)) -> Measure {
     let mut walls = Vec::new();
     one();
     let cpu0 = process_cpu_ms();
-    let b0 = ALLOC_BYTES.load(Ordering::Relaxed);
-    let c0 = ALLOC_COUNT.load(Ordering::Relaxed);
     let (mut out_bytes, mut frames) = (0, 0);
     for _ in 0..n {
         let start = Instant::now();
@@ -80,14 +71,10 @@ fn measure(mut one: impl FnMut() -> (usize, usize)) -> Measure {
         walls.push(start.elapsed().as_secs_f64() * 1e3);
     }
     let cpu = process_cpu_ms() - cpu0;
-    let bytes = ALLOC_BYTES.load(Ordering::Relaxed) - b0;
-    let count = ALLOC_COUNT.load(Ordering::Relaxed) - c0;
     walls.sort_by(|a, b| a.partial_cmp(b).unwrap());
     Measure {
         wall_ms: walls[walls.len() / 2],
         cpu_ms: cpu / n as f64,
-        alloc_bytes: bytes as f64 / n as f64,
-        alloc_count: count as f64 / n as f64,
         out_bytes,
         frames,
     }
@@ -134,8 +121,8 @@ fn run(name: &str, series: usize, skip_chunks: bool) {
     assert_eq!(prost_path.frames, raw_path.frames);
     for (label, m) in [("struct+prost", &prost_path), ("raw-frames", &raw_path)] {
         println!(
-            "[BENCH sg-enc {name}] {label:<12} series={series} skip_chunks={skip_chunks} wall_median={:.2}ms cpu={:.2}ms/query alloc={:.0}B/query allocs={:.0}/query frames={} out_bytes={}",
-            m.wall_ms, m.cpu_ms, m.alloc_bytes, m.alloc_count, m.frames, m.out_bytes
+            "[BENCH sg-enc {name}] {label:<12} series={series} skip_chunks={skip_chunks} wall_median={:.2}ms cpu={:.2}ms/query frames={} out_bytes={}",
+            m.wall_ms, m.cpu_ms, m.frames, m.out_bytes
         );
     }
 }

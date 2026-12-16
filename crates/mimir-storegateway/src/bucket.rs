@@ -1954,7 +1954,7 @@ impl BucketStore {
             for lset in window_labels.drain(..) {
                 series_batch.push(lset);
                 if series_batch.len() == batch_size {
-                    sink.send_series_batch(&mut series_batch, false)?;
+                    sink.send_series_batch(&mut series_batch, false, is_canceled)?;
                 }
             }
         }
@@ -1971,7 +1971,7 @@ impl BucketStore {
         sink.send_response(new_stats_response(
             index_stats.postings_touched_size_sum + index_stats.series_processed_size_sum,
         ))?;
-        sink.send_series_batch(&mut series_batch, true)?;
+        sink.send_series_batch(&mut series_batch, true, is_canceled)?;
 
         if total_series == 0 || req.skip_chunks {
             return Ok(());
