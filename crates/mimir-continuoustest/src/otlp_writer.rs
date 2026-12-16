@@ -10,7 +10,7 @@ use std::io::Write;
 use mimir_proto::cortexpb::{self, histogram, Exemplar, Histogram, MetricMetadata, TimeSeries};
 use reqwest::header::{HeaderValue, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE};
 
-use crate::client::MAX_ERR_MSG_LEN;
+use crate::client::{build_request_headers, RequestOptions, MAX_ERR_MSG_LEN};
 use crate::config::ClientConfig;
 use crate::otlp::{
     self, exponential_histogram_data_point, metric, number_data_point, AggregationTemporality,
@@ -267,6 +267,7 @@ pub async fn send_write_request(
     );
     let request = http
         .post(url)
+        .headers(build_request_headers(cfg, &RequestOptions::default(), false))
         .header(CONTENT_ENCODING, HeaderValue::from_static("gzip"))
         .header(ACCEPT_ENCODING, HeaderValue::from_static("gzip"))
         .header(

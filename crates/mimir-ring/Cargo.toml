@@ -12,6 +12,7 @@ axum = { workspace = true, features = ["multipart"] }
 base64 = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
+flate2 = { workspace = true }
 futures = { workspace = true }
 hickory-resolver = { workspace = true }
 hyper-util = { version = "0.1", features = ["tokio"] }

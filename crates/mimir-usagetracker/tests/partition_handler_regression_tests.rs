@@ -696,9 +696,10 @@ async fn test_snapshot_checkpoint_does_not_skip_unconsumed_peer_events() {
     stop(&b).await;
 }
 
-// F21: once peer events were consumed, the checkpoint covers them.
+// Go stores lastPublishedEventOffset (the last series-created event this instance published), not the
+// consume cursor: with nothing published the snapshot record carries 0 even after peer events were consumed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_snapshot_checkpoint_covers_consumed_events() {
+async fn test_snapshot_checkpoint_is_last_published_event_offset() {
     let broker = MockBroker::new(Duration::ZERO);
     let bucket = Arc::new(BucketClient::new_in_memory("snapshots"));
     for i in 0..3u64 {
@@ -713,7 +714,7 @@ async fn test_snapshot_checkpoint_covers_consumed_events() {
     a.publish_snapshot().await.unwrap();
     let record =
         SnapshotRecord::decode(broker.snapshots.lock().unwrap()[0].value.as_slice()).unwrap();
-    assert_eq!(3, record.last_event_offset_published_before_snapshot);
+    assert_eq!(0, record.last_event_offset_published_before_snapshot);
     stop(&a).await;
 }
 

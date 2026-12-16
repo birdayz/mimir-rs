@@ -48,7 +48,13 @@ pub(crate) fn apply_request_options(options: &[RequestOption]) -> RequestOptions
 }
 
 /// Builds the HTTP headers added to every request, matching clientRoundTripper.RoundTrip.
-pub fn build_request_headers(cfg: &ClientConfig, options: &RequestOptions) -> HeaderMap {
+/// `read_consistency` mirrors the strong read consistency level Go only puts on the request
+/// context for query and query_range.
+pub fn build_request_headers(
+    cfg: &ClientConfig,
+    options: &RequestOptions,
+    read_consistency: bool,
+) -> HeaderMap {
     let mut headers = HeaderMap::new();
 
     if options.results_cache_disabled {
@@ -94,10 +100,12 @@ pub fn build_request_headers(cfg: &ClientConfig, options: &RequestOptions) -> He
             headers.insert(USER_AGENT, v);
         }
     }
-    headers.insert(
-        READ_CONSISTENCY_HEADER,
-        HeaderValue::from_static(READ_CONSISTENCY_STRONG),
-    );
+    if read_consistency {
+        headers.insert(
+            READ_CONSISTENCY_HEADER,
+            HeaderValue::from_static(READ_CONSISTENCY_STRONG),
+        );
+    }
     if cfg.request_debug {
         headers.insert(
             CHUNK_INFO_LOGGING_HEADER,
@@ -212,20 +220,62 @@ impl Client {
         })
     }
 
+    /// Mirrors the Prometheus API client URL builder: the read base path is kept and the
+    /// endpoint appended with path.Join semantics.
+    fn endpoint_url(&self, endpoint: &str) -> Url {
+        let mut url = self.read_base.clone();
+        let path = format!("{}/{}", url.path().trim_end_matches('/'), endpoint);
+        url.set_path(&path);
+        url
+    }
+
+    /// Mirrors apiClientImpl.DoGetFallback: POST the form-encoded args and fall back to GET
+    /// when the server answers 403, 405 or 501.
+    async fn do_get_fallback(
+        &self,
+        url: Url,
+        mut args: Vec<(&'static str, String)>,
+        options: &RequestOptions,
+    ) -> Result<serde_json::Value, String> {
+        args.sort_by(|a, b| a.0.cmp(b.0));
+        let headers = build_request_headers(&self.cfg, options, true);
+        let resp = self
+            .http
+            .post(url.clone())
+            .headers(headers.clone())
+            .form(&args)
+            .timeout(self.cfg.read_timeout)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        if matches!(status.as_u16(), 403 | 405 | 501) {
+            let mut get_url = url;
+            get_url.query_pairs_mut().extend_pairs(args.iter());
+            return self.finish_json(self.http.get(get_url).headers(headers)).await;
+        }
+        Self::decode_json(resp).await
+    }
+
     async fn get_json(
         &self,
         url: Url,
         options: &RequestOptions,
     ) -> Result<serde_json::Value, String> {
-        let headers = build_request_headers(&self.cfg, options);
-        let resp = self
-            .http
-            .get(url)
-            .headers(headers)
+        let headers = build_request_headers(&self.cfg, options, false);
+        self.finish_json(self.http.get(url).headers(headers)).await
+    }
+
+    async fn finish_json(&self, req: reqwest::RequestBuilder) -> Result<serde_json::Value, String> {
+        let resp = req
             .timeout(self.cfg.read_timeout)
             .send()
             .await
             .map_err(|e| e.to_string())?;
+        Self::decode_json(resp).await
+    }
+
+    async fn decode_json(resp: reqwest::Response) -> Result<serde_json::Value, String> {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -247,16 +297,15 @@ impl Client {
         options: &[RequestOption],
     ) -> Result<Matrix, String> {
         let options = apply_request_options(options);
-        let mut url = self
-            .read_base
-            .join("/api/v1/query_range")
-            .map_err(|e| e.to_string())?;
-        url.query_pairs_mut()
-            .append_pair("query", query)
-            .append_pair("start", &format_time_seconds(start_ms))
-            .append_pair("end", &format_time_seconds(end_ms))
-            .append_pair("step", &format_step(step_ms));
-        let value = self.get_json(url, &options).await?;
+        let args = vec![
+            ("query", query.to_string()),
+            ("start", format_time_seconds(start_ms)),
+            ("end", format_time_seconds(end_ms)),
+            ("step", format_step(step_ms)),
+        ];
+        let value = self
+            .do_get_fallback(self.endpoint_url("api/v1/query_range"), args, &options)
+            .await?;
         match crate::wire::parse_query_response(&value, true)? {
             QueryValue::Matrix(m) => Ok(m),
             QueryValue::Vector(_) => {
@@ -272,18 +321,13 @@ impl Client {
         options: &[RequestOption],
     ) -> Result<Vector, String> {
         let options = apply_request_options(options);
-        let mut url = self
-            .read_base
-            .join("/api/v1/query")
-            .map_err(|e| e.to_string())?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("query", query);
-            if ts_ms != 0 {
-                pairs.append_pair("time", &format_time_seconds(ts_ms));
-            }
+        let mut args = vec![("query", query.to_string())];
+        if ts_ms != 0 {
+            args.push(("time", format_time_seconds(ts_ms)));
         }
-        let value = self.get_json(url, &options).await?;
+        let value = self
+            .do_get_fallback(self.endpoint_url("api/v1/query"), args, &options)
+            .await?;
         match crate::wire::parse_query_response(&value, false)? {
             QueryValue::Vector(v) => Ok(v),
             QueryValue::Matrix(_) => {
@@ -293,13 +337,10 @@ impl Client {
     }
 
     pub async fn metadata(&self, metric_name: &str) -> Result<Metadata, String> {
-        let mut url = self
-            .read_base
-            .join("/api/v1/metadata")
-            .map_err(|e| e.to_string())?;
+        let mut url = self.endpoint_url("api/v1/metadata");
         url.query_pairs_mut()
-            .append_pair("metric", metric_name)
-            .append_pair("limit", "1");
+            .append_pair("limit", "1")
+            .append_pair("metric", metric_name);
         let value = self.get_json(url, &RequestOptions::default()).await?;
         let data = value
             .get("data")

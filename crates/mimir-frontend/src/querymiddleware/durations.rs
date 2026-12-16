@@ -70,6 +70,8 @@ impl DurationEvaluator {
     fn eval_expr(&mut self, expr: &Expr) -> Expr {
         match expr {
             Expr::VectorSelector(v) => {
+                // Like promql.PreprocessExpr, StartOrEnd is kept so split-and-cache re-resolves
+                // start()/end() against the step-aligned bounds.
                 let mut v = (**v).clone();
                 if let Some(offset) = &v.original_offset_expr {
                     v.original_offset_ns = self.eval_duration(offset, true);
@@ -77,10 +79,8 @@ impl DurationEvaluator {
                 }
                 if v.start_or_end == ItemType::Start {
                     v.timestamp = Some(self.start_ms);
-                    v.start_or_end = ItemType::Eof;
                 } else if v.start_or_end == ItemType::End {
                     v.timestamp = Some(self.end_ms);
-                    v.start_or_end = ItemType::Eof;
                 }
                 Expr::VectorSelector(Box::new(v))
             }
@@ -109,10 +109,8 @@ impl DurationEvaluator {
                 }
                 if s.start_or_end == ItemType::Start {
                     s.timestamp = Some(self.start_ms);
-                    s.start_or_end = ItemType::Eof;
                 } else if s.start_or_end == ItemType::End {
                     s.timestamp = Some(self.end_ms);
-                    s.start_or_end = ItemType::Eof;
                 }
                 s.expr = Box::new(self.eval_expr(&s.expr));
                 Expr::Subquery(Box::new(s))

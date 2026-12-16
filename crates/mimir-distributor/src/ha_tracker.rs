@@ -614,10 +614,8 @@ impl DefaultHaTracker {
 
     /// Starts watching KV for HA replica changes and keeps the local cache in sync.
     ///
-    /// The KV abstraction exposes callbacks for changed values, but its
-    /// `watch_prefix` implementations do not deliver a callback when a key
-    /// disappears. Periodically reconcile the key set as well so removals evict
-    /// the cache exactly like the Go watcher's tombstone callback.
+    /// Like Go's `loop`, this is a single `WatchPrefix`: the initial listing happens once in
+    /// [`Self::sync_state_on_start`] and the cleanup loop; the watch never re-lists the prefix.
     pub fn start_watching(
         self: &Arc<Self>,
         ctx: mimir_common::services::ServiceContext,
@@ -646,27 +644,9 @@ impl DefaultHaTracker {
                 }),
             );
             tokio::pin!(watch);
-
-            let mut known_keys: BTreeSet<String> = BTreeSet::new();
-            let mut ticker = tokio::time::interval(Duration::from_millis(250));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = ctx.canceled() => return,
-                    _ = &mut watch => return,
-                    _ = ticker.tick() => {
-                        let Ok(keys) = client.list("").await else {
-                            continue;
-                        };
-                        let current: BTreeSet<String> = keys.into_iter().collect();
-                        for key in known_keys.difference(&current) {
-                            if let Some((user, cluster)) = key.split_once('/') {
-                                tracker.cleanup_deleted_replica(user, cluster);
-                            }
-                        }
-                        known_keys = current;
-                    }
-                }
+            tokio::select! {
+                _ = ctx.canceled() => {}
+                _ = &mut watch => {}
             }
         })
     }

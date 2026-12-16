@@ -129,6 +129,8 @@ fn test_tracker_with_overrides(
     cfg.partition_reconcile_interval = Duration::from_secs(3600);
     cfg.lost_partitions_shutdown_grace_period = Duration::from_secs(1);
     cfg.partition_ring.lifecycler_polling_interval = Duration::from_millis(10);
+    cfg.events_storage_writer.auto_create_topic_enabled = false;
+    cfg.snapshots_metadata_writer.auto_create_topic_enabled = false;
     configure(&mut cfg);
 
     let instance_ring = instance_ring(Arc::clone(&fixture.instance_kv) as Arc<dyn KvClient>, zone);
@@ -345,4 +347,29 @@ async fn test_usage_tracker_enforces_overrides_limits() {
         .get_sorted_users_close_to_limit()
         .contains(&"tenant-2".to_string()));
     a0.stop_and_await_terminated().await;
+}
+
+// Go creates the events and snapshots-metadata topics at startup when auto-create is enabled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_usage_tracker_creates_kafka_topics_at_startup() {
+    let f = fixture();
+    let events = test_tracker(&f, "usage-tracker-zone-a-0", "zone-a", |cfg| {
+        cfg.events_storage_writer.auto_create_topic_enabled = true;
+        cfg.events_storage_writer.address.set("127.0.0.1:1");
+    });
+    let err = events.start_and_await_running().await.unwrap_err();
+    assert!(
+        err.contains("failed to create Kafka topic for usage-tracker events"),
+        "{err}"
+    );
+
+    let snapshots = test_tracker(&f, "usage-tracker-zone-a-0", "zone-a", |cfg| {
+        cfg.snapshots_metadata_writer.auto_create_topic_enabled = true;
+        cfg.snapshots_metadata_writer.address.set("127.0.0.1:1");
+    });
+    let err = snapshots.start_and_await_running().await.unwrap_err();
+    assert!(
+        err.contains("failed to create Kafka topic for usage-tracker snapshots metadata"),
+        "{err}"
+    );
 }

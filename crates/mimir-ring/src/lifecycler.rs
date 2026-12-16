@@ -2237,6 +2237,7 @@ impl Lifecycler {
                     } else {
                         hb_period
                     });
+                    hb_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     hb_interval.tick().await; // consume immediate first tick
 
                     loop {

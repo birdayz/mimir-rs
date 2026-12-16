@@ -6,7 +6,7 @@ use mimir_proto::cortexpb::{MetricMetadata, TimeSeries, WriteRequest};
 use mimir_proto::prost::Message;
 use reqwest::header::{HeaderValue, CONTENT_ENCODING, CONTENT_TYPE};
 
-use crate::client::MAX_ERR_MSG_LEN;
+use crate::client::{build_request_headers, RequestOptions, MAX_ERR_MSG_LEN};
 use crate::config::ClientConfig;
 
 pub async fn send_write_request(
@@ -32,6 +32,7 @@ pub async fn send_write_request(
     );
     let request = http
         .post(url)
+        .headers(build_request_headers(cfg, &RequestOptions::default(), false))
         .header(CONTENT_ENCODING, HeaderValue::from_static("snappy"))
         .header(
             CONTENT_TYPE,

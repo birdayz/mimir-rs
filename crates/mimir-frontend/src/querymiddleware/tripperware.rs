@@ -1310,7 +1310,7 @@ impl MetricsQueryHandler for SplitAndCacheRoundTripper {
                     cache: Some(cache.clone()),
                     min_cache_extent_ms: DEFAULT_MIN_CACHE_EXTENT_MS,
                 };
-                block_on(helper.fetch_cache_extents(
+                block_on(helper.fetch_cache_extents_with_usage(
                     &tenants,
                     &keys,
                     now_ms,
@@ -1318,6 +1318,19 @@ impl MetricsQueryHandler for SplitAndCacheRoundTripper {
                     ttl_ooo,
                     ooo_window,
                 ))
+            })
+            .map(|fetched| {
+                if let Some(details) = ctx.value::<super::querydetails::SharedQueryDetails>(
+                    super::querydetails::QUERY_DETAILS_CONTEXT_KEY,
+                ) {
+                    if let Ok(mut details) = super::querydetails::details_lock(&details) {
+                        details.results_cache_hit_bytes += fetched.used_bytes;
+                        details.results_cache_hit_count += fetched.found_keys as i64;
+                        details.results_cache_miss_count +=
+                            keys.len().saturating_sub(fetched.found_keys) as i64;
+                    }
+                }
+                fetched.extents
             })
             .unwrap_or_else(|| vec![Vec::new(); keys.len()]);
 
@@ -1363,6 +1376,11 @@ impl MetricsQueryHandler for SplitAndCacheRoundTripper {
                 state.downstream_requests.len()
             ];
         }
+        if let Some(query_stats) =
+            ctx.value::<mimir_proto::statspb::SafeStats>(crate::v2::frontend::stats_key())
+        {
+            query_stats.add_split_queries(total as u32);
+        }
 
         let parallelism = tenants.iter()
             .map(|tenant| self.limits.max_query_parallelism(tenant))
@@ -1370,6 +1388,23 @@ impl MetricsQueryHandler for SplitAndCacheRoundTripper {
             .min()
             .unwrap_or(1);
         split_dispatch::execute(ctx, self.next.clone(), &mut states, parallelism, &memory)?;
+        if total > 0 {
+            if let Some(details) = ctx.value::<super::querydetails::SharedQueryDetails>(
+                super::querydetails::QUERY_DETAILS_CONTEXT_KEY,
+            ) {
+                let miss_bytes: usize = states
+                    .iter()
+                    .flat_map(|state| &state.downstream_responses)
+                    .map(|response| match response {
+                        Response::Prometheus(response) => prost::Message::encoded_len(response),
+                        _ => 0,
+                    })
+                    .sum();
+                if let Ok(mut details) = super::querydetails::details_lock(&details) {
+                    details.results_cache_miss_bytes += miss_bytes as i64;
+                }
+            }
+        }
 
         if cache_enabled {
             let helper = SplitAndCacheMiddleware {

@@ -305,6 +305,16 @@ async fn test_client_query_range() {
         .unwrap();
     assert!(matrix.is_empty());
     let reqs = server.wait_for_requests(1);
+    assert_eq!("POST", reqs[0].method);
+    assert_eq!("/api/v1/query_range", reqs[0].path);
+    assert_eq!(
+        "application/x-www-form-urlencoded",
+        reqs[0].header("content-type")
+    );
+    assert_eq!(
+        "end=1000&query=up&start=0&step=10",
+        String::from_utf8_lossy(&reqs[0].body)
+    );
     assert_eq!("strong", reqs[0].header("x-read-consistency"));
     assert_eq!("", reqs[0].header("cache-control"));
 
@@ -455,4 +465,92 @@ async fn test_client_query_headers() {
 
     // Keep the mock type exercised.
     let _ = MockClient::new();
+}
+
+fn multi_tenant_cfg(url: &str, protocol: WriteProtocol) -> ClientConfig {
+    let mut cfg = cfg(url, protocol, 10);
+    cfg.tenant_id = "ct-tenant".into();
+    cfg.basic_auth_user = "u1".into();
+    cfg.basic_auth_password = "p1".into();
+    cfg.user_agent = "wt4-agent/1.0".into();
+    cfg.cluster_validation_label = "lbl".into();
+    cfg.request_debug = true;
+    cfg
+}
+
+fn assert_tenant_headers(req: &support::http::CapturedRequest) {
+    assert_eq!("ct-tenant", req.header("x-scope-orgid"));
+    assert_eq!("Basic dTE6cDE=", req.header("authorization"));
+    assert_eq!("wt4-agent/1.0", req.header("user-agent"));
+    assert_eq!("lbl", req.header("x-cluster"));
+    assert_eq!("series_id", req.header("x-mimir-chunk-info-logger"));
+    assert_eq!("", req.header("x-read-consistency"));
+}
+
+// Upstream: pkg/continuoustest/client.go clientRoundTripper wraps the write and read clients.
+#[tokio::test]
+async fn test_writers_send_tenant_auth_headers() {
+    for protocol in [
+        WriteProtocol::Prometheus,
+        WriteProtocol::Prometheus2,
+        WriteProtocol::OtlpHttp,
+    ] {
+        let server = TestServer::start(200, Vec::new());
+        let c = Client::new(multi_tenant_cfg(&server.url, protocol), nop_logger(), None).unwrap();
+        let series = generate_sine_wave_series("test", 1_700_000_000_000, 1, Vec::new());
+        let metadata = test_metadata("test", cortexpb::metric_metadata::MetricType::Gauge as i32);
+        let (status, err) = c.write_series(&series, &metadata).await;
+        assert_eq!(200, status, "{protocol:?}");
+        assert!(err.is_ok(), "{err:?}");
+        let reqs = server.wait_for_requests(1);
+        assert_eq!(1, reqs.len());
+        assert_eq!("POST", reqs[0].method);
+        assert_tenant_headers(&reqs[0]);
+    }
+}
+
+// Upstream: the Prometheus API client keeps the read base path, POSTs query and query_range and
+// GETs metadata; X-Read-Consistency is only set on query and query_range.
+#[tokio::test]
+async fn test_read_client_keeps_base_path_and_methods() {
+    let server = TestServer::start(
+        200,
+        br#"{"status":"success","data":{"resultType":"vector","result":[]}}"#.to_vec(),
+    );
+    let mut cfg = multi_tenant_cfg(&server.url, WriteProtocol::Prometheus);
+    cfg.read_base_endpoint
+        .set(&format!("{}/prometheus", server.url))
+        .unwrap();
+    let c = Client::new(cfg, nop_logger(), None).unwrap();
+
+    c.query("up", 1_700_000_000_000, &[]).await.unwrap();
+    let reqs = server.wait_for_requests(1);
+    assert_eq!("POST", reqs[0].method);
+    assert_eq!("/prometheus/api/v1/query", reqs[0].path);
+    assert_eq!(
+        "query=up&time=1700000000",
+        String::from_utf8_lossy(&reqs[0].body)
+    );
+    assert_eq!("ct-tenant", reqs[0].header("x-scope-orgid"));
+    assert_eq!("Basic dTE6cDE=", reqs[0].header("authorization"));
+    assert_eq!("wt4-agent/1.0", reqs[0].header("user-agent"));
+    assert_eq!("lbl", reqs[0].header("x-cluster"));
+    assert_eq!("strong", reqs[0].header("x-read-consistency"));
+
+    server.clear();
+    c.query_range("up", 0, 1_000_000, 20_000, &[]).await.unwrap_err();
+    let reqs = server.wait_for_requests(1);
+    assert_eq!("POST", reqs[0].method);
+    assert_eq!("/prometheus/api/v1/query_range", reqs[0].path);
+
+    server.clear();
+    server.set_body(
+        br#"{"status":"success","data":{"up":[{"type":"gauge","help":"h","unit":""}]}}"#.to_vec(),
+    );
+    let md = c.metadata("up").await.unwrap();
+    assert_eq!("gauge", md.r#type);
+    let reqs = server.wait_for_requests(1);
+    assert_eq!("GET", reqs[0].method);
+    assert_eq!("/prometheus/api/v1/metadata?limit=1&metric=up", reqs[0].path);
+    assert_tenant_headers(&reqs[0]);
 }

@@ -63,7 +63,7 @@ fn page_head(title: &str, root: &str, extra_style: &str) -> String {
     <link rel="stylesheet" href="__ROOT__bootstrap-5.1.3.min.css">
     <link rel="stylesheet" href="__ROOT__bootstrap-icons-1.8.1.css">
     <link rel="stylesheet" href="__ROOT__mimir-styles.css">
-    <script src="__ROOT__bootstrap-5.1.3.bundle.min.js"><\/script>
+    <script src="__ROOT__bootstrap-5.1.3.bundle.min.js"></script>
 "##,
     );
     if !extra_style.is_empty() {
@@ -335,7 +335,7 @@ pub fn render_partition_page(c: &PartitionPageContents) -> String {
             h.addEventListener('click', function () { sortBy(h); });
         });
     }
-<\/script>
+</script>
 </body>
 </html>"##,
     );

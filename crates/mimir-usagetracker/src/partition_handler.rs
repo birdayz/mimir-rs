@@ -380,6 +380,7 @@ pub struct PartitionHandler {
     on_consume_event: Mutex<Option<ConsumeEventCallback>>,
     force_update_limits: Arc<tokio::sync::Notify>,
     consume_offset: AtomicI64,
+    last_published_event_offset: AtomicI64,
     lifecycler: Mutex<Option<Arc<mimir_ring::partition_ring::PartitionInstanceLifecycler>>>,
 }
 
@@ -410,7 +411,7 @@ impl PartitionHandler {
         );
         let (snapshots_tx, snapshot_rx) =
             tokio::sync::mpsc::channel(cfg.num_shards.max(1) as usize);
-        let metrics = PartitionMetrics::new(registry.as_deref());
+        let metrics = PartitionMetrics::new(partition_id);
         let handler = Arc::new(PartitionHandler {
             cfg,
             partition_id,
@@ -438,6 +439,7 @@ impl PartitionHandler {
             on_consume_event: Mutex::new(None),
             force_update_limits: Arc::new(tokio::sync::Notify::new()),
             consume_offset: AtomicI64::new(0),
+            last_published_event_offset: AtomicI64::new(0),
             lifecycler: Mutex::new(None),
         });
         let weak = Arc::downgrade(&handler);
@@ -527,9 +529,7 @@ impl PartitionHandler {
     }
 
     async fn start(&self, ctx: ServiceContext) -> Result<(), ServiceError> {
-        if let Some(reg) = &self.registry {
-            let _ = reg;
-        }
+        self.register_metrics();
         if let Err(err) = self.try_load_snapshot_and_events(ctx.clone()).await {
             self.snapshot_load_failed_at_startup.set(1.0);
             match err {
@@ -582,7 +582,45 @@ impl PartitionHandler {
         Ok(())
     }
 
+    fn partition_collectors(&self) -> Vec<Box<dyn prometheus::core::Collector>> {
+        vec![
+            Box::new(self.snapshot_load_failed_at_startup.clone()),
+            Box::new(self.event_fetch_failures.clone()),
+            Box::new(self.series_created_events_received.clone()),
+            Box::new(self.series_created_events_total_errors.clone()),
+            Box::new(self.series_created_events_publish_failures.clone()),
+            Box::new(self.snapshot_events_received.clone()),
+            Box::new(self.snapshot_events_total_errors.clone()),
+            Box::new(self.snapshot_events_publish_failures.clone()),
+            Box::new(crate::tracker_store_collector::PartitionTrackerStoreCollector::for_partition(
+                Arc::clone(&self.store),
+                self.partition_id,
+            )),
+        ]
+    }
+
+    fn register_metrics(&self) {
+        let Some(reg) = &self.registry else {
+            return;
+        };
+        for collector in self.partition_collectors() {
+            if let Err(err) = reg.register(collector) {
+                warn!(partition = self.partition_id, err = %err, "unable to register partition handler collector");
+            }
+        }
+    }
+
+    fn unregister_metrics(&self) {
+        let Some(reg) = &self.registry else {
+            return;
+        };
+        for collector in self.partition_collectors() {
+            let _ = reg.unregister(collector);
+        }
+    }
+
     async fn stop(&self) -> Result<(), ServiceError> {
+        self.unregister_metrics();
         self.stopping.store(true, Ordering::Release);
         let lifecycler = self.lifecycler.lock().clone();
         if let Some(lifecycler) = lifecycler {
@@ -899,7 +937,9 @@ impl PartitionHandler {
                 res = self.broker.produce(self.partition_id, headers, data) => res,
             };
             match produced {
-                Ok(_) => {}
+                Ok(offset) => self
+                    .last_published_event_offset
+                    .store(offset, Ordering::Release),
                 Err(e) => {
                     self.series_created_events_publish_failures.inc();
                     error!(err = %e, "failed to publish series created event");
@@ -917,7 +957,12 @@ impl PartitionHandler {
         let mut file = SnapshotFile::default();
         let mut file_data_len = 0usize;
         let t0 = SystemTime::now();
-        let first_snapshot_event_offset = self.applied_event_offset();
+        // Go records the last series-created event this instance published
+        // (partitionHandler.lastPublishedEventOffset); never replay-skip events that were not yet applied.
+        let first_snapshot_event_offset = self
+            .last_published_event_offset
+            .load(Ordering::Acquire)
+            .min(self.applied_event_offset());
         let mut last_snapshot_event_offset = 0i64;
 
         for s in 0..self.store.num_shards() {
@@ -1220,86 +1265,57 @@ struct PartitionMetrics {
 }
 
 impl PartitionMetrics {
-    fn new(reg: Option<&Registry>) -> Self {
-        let snapshot_load_failed_at_startup = Gauge::with_opts(Opts::new(
-            "cortex_usage_tracker_snapshot_load_failed_at_startup",
-            "Set to 1 when the partition handler failed to load the snapshot and events within the snapshot interval at startup; reset to 0 after 10 minutes.",
-        ))
-        .unwrap_or_else(|_| Gauge::with_opts(Opts::new("invalid_g", "invalid")).expect("fallback"));
-        let event_fetch_failures = Counter::with_opts(Opts::new(
-            "cortex_usage_tracker_event_fetch_failures_total",
-            "Total number of failures while fetching events from Kafka.",
-        ))
-        .unwrap_or_else(|_| {
-            Counter::with_opts(Opts::new("invalid_c", "invalid")).expect("fallback")
-        });
-        let series_created_events_received = Counter::with_opts(Opts::new(
-            "cortex_usage_tracker_series_created_events_received_total",
-            "Total number of series created events received from Kafka.",
-        ))
-        .unwrap_or_else(|_| {
-            Counter::with_opts(Opts::new("invalid_c2", "invalid")).expect("fallback")
-        });
-        let series_created_events_total_errors = CounterVec::new(
-            Opts::new(
+    /// Every family carries the constant `partition` label like Go's `WrapCollectorWith(partitionLabels, reg)`.
+    fn new(partition_id: i32) -> Self {
+        let opts = |name: &str, help: &str| {
+            Opts::new(name, help).const_label("partition", partition_id.to_string())
+        };
+        let counter = |name: &str, help: &str| {
+            Counter::with_opts(opts(name, help)).unwrap_or_else(|_| {
+                Counter::with_opts(Opts::new("invalid_c", "invalid")).expect("fallback")
+            })
+        };
+        let counter_vec = |name: &str, help: &str| {
+            CounterVec::new(opts(name, help), &["error"]).unwrap_or_else(|_| {
+                CounterVec::new(Opts::new("invalid_cv", "invalid"), &["error"]).expect("fallback")
+            })
+        };
+        Self {
+            snapshot_load_failed_at_startup: Gauge::with_opts(opts(
+                "cortex_usage_tracker_snapshot_load_failed_at_startup",
+                "Set to 1 when the partition handler failed to load the snapshot and events within the snapshot interval at startup; reset to 0 after 10 minutes.",
+            ))
+            .unwrap_or_else(|_| {
+                Gauge::with_opts(Opts::new("invalid_g", "invalid")).expect("fallback")
+            }),
+            event_fetch_failures: counter(
+                "cortex_usage_tracker_event_fetch_failures_total",
+                "Total number of failures while fetching events from Kafka.",
+            ),
+            series_created_events_received: counter(
+                "cortex_usage_tracker_series_created_events_received_total",
+                "Total number of series created events received from Kafka.",
+            ),
+            series_created_events_total_errors: counter_vec(
                 "cortex_usage_tracker_series_created_events_errors_total",
                 "Total number of errors while processing series created events from Kafka.",
             ),
-            &["error"],
-        )
-        .unwrap_or_else(|_| {
-            CounterVec::new(Opts::new("invalid_cv", "invalid"), &["error"]).expect("fallback")
-        });
-        let series_created_events_publish_failures = Counter::with_opts(Opts::new(
-            "cortex_usage_tracker_series_created_events_publish_failures_total",
-            "Total number of failures while publishing series created events to Kafka.",
-        ))
-        .unwrap_or_else(|_| {
-            Counter::with_opts(Opts::new("invalid_c3", "invalid")).expect("fallback")
-        });
-        let snapshot_events_received = Counter::with_opts(Opts::new(
-            "cortex_usage_tracker_snapshot_events_received_total",
-            "Total number of snapshot events received from Kafka.",
-        ))
-        .unwrap_or_else(|_| {
-            Counter::with_opts(Opts::new("invalid_c4", "invalid")).expect("fallback")
-        });
-        let snapshot_events_total_errors = CounterVec::new(
-            Opts::new(
+            series_created_events_publish_failures: counter(
+                "cortex_usage_tracker_series_created_events_publish_failures_total",
+                "Total number of failures while publishing series created events to Kafka.",
+            ),
+            snapshot_events_received: counter(
+                "cortex_usage_tracker_snapshot_events_received_total",
+                "Total number of snapshot events received from Kafka.",
+            ),
+            snapshot_events_total_errors: counter_vec(
                 "cortex_usage_tracker_snapshot_events_errors_total",
                 "Total number of errors while processing snapshot events from Kafka.",
             ),
-            &["error"],
-        )
-        .unwrap_or_else(|_| {
-            CounterVec::new(Opts::new("invalid_cv2", "invalid"), &["error"]).expect("fallback")
-        });
-        let snapshot_events_publish_failures = Counter::with_opts(Opts::new(
-            "cortex_usage_tracker_snapshot_events_publish_failures_total",
-            "Total number of failures while publishing snapshot events to Kafka.",
-        ))
-        .unwrap_or_else(|_| {
-            Counter::with_opts(Opts::new("invalid_c5", "invalid")).expect("fallback")
-        });
-        if let Some(reg) = reg {
-            let _ = reg.register(Box::new(snapshot_load_failed_at_startup.clone()));
-            let _ = reg.register(Box::new(event_fetch_failures.clone()));
-            let _ = reg.register(Box::new(series_created_events_received.clone()));
-            let _ = reg.register(Box::new(series_created_events_total_errors.clone()));
-            let _ = reg.register(Box::new(series_created_events_publish_failures.clone()));
-            let _ = reg.register(Box::new(snapshot_events_received.clone()));
-            let _ = reg.register(Box::new(snapshot_events_total_errors.clone()));
-            let _ = reg.register(Box::new(snapshot_events_publish_failures.clone()));
-        }
-        Self {
-            snapshot_load_failed_at_startup,
-            event_fetch_failures,
-            series_created_events_received,
-            series_created_events_total_errors,
-            series_created_events_publish_failures,
-            snapshot_events_received,
-            snapshot_events_total_errors,
-            snapshot_events_publish_failures,
+            snapshot_events_publish_failures: counter(
+                "cortex_usage_tracker_snapshot_events_publish_failures_total",
+                "Total number of failures while publishing snapshot events to Kafka.",
+            ),
         }
     }
 }

@@ -30,7 +30,7 @@ use mimir_common::tls::{go_read_err, parse_server_name, system_roots, CachedRelo
 use mimir_config::ingester::ConsulConfig;
 use prometheus::{HistogramOpts, HistogramVec, Registry};
 use rand::Rng;
-use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE};
 use serde::Deserialize;
 use tokio::sync::Mutex;
 use tokio_rustls::rustls;
@@ -495,6 +495,35 @@ pub(super) fn new_request_histogram() -> Result<HistogramVec, KvError> {
     .map_err(|e| KvError::Other(format!("creating consul_request_duration_seconds: {e}")))
 }
 
+/// Reads the response body, transparently inflating it when Consul answered with
+/// `Content-Encoding: gzip` (Go's net/http transport does this for the `Accept-Encoding: gzip`
+/// it adds on its own).
+async fn read_body(resp: reqwest::Response) -> Result<Vec<u8>, KvError> {
+    let gzip = resp
+        .headers()
+        .get(CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| KvError::Http(e.to_string()))?;
+    if !gzip {
+        return Ok(bytes.to_vec());
+    }
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&bytes[..]), &mut out)
+        .map_err(|e| KvError::Http(format!("gzip: {e}")))?;
+    Ok(out)
+}
+
+async fn response_text(resp: reqwest::Response) -> String {
+    read_body(resp)
+        .await
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default()
+}
+
 impl ConsulKv {
     pub fn new(
         cfg: ConsulConfig,
@@ -609,6 +638,7 @@ impl ConsulKv {
         };
 
         let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
         if !token.is_empty() {
             let val = HeaderValue::from_str(&token)
                 .map_err(|e| KvError::InvalidConfig(format!("invalid consul acl token: {e}")))?;
@@ -790,16 +820,14 @@ impl ConsulKv {
             return Ok((None, last_index));
         }
         if status.as_u16() != 200 {
-            let body = resp.text().await.unwrap_or_default();
+            let body = response_text(resp).await;
             return Err(KvError::Http(format!(
                 "Unexpected response code: {} ({body})",
                 status.as_u16()
             )));
         }
 
-        let pairs: Vec<ConsulKvPair> = resp
-            .json()
-            .await
+        let pairs: Vec<ConsulKvPair> = serde_json::from_slice(&read_body(resp).await?)
             .map_err(|e| KvError::Http(format!("decode consul get response: {e}")))?;
         Ok((pairs.into_iter().next(), last_index))
     }
@@ -856,16 +884,14 @@ impl ConsulKv {
             return Ok((Vec::new(), last_index));
         }
         if status.as_u16() != 200 {
-            let body = resp.text().await.unwrap_or_default();
+            let body = response_text(resp).await;
             return Err(KvError::Http(format!(
                 "Unexpected response code: {} ({body})",
                 status.as_u16()
             )));
         }
 
-        let pairs: Vec<ConsulKvPair> = resp
-            .json()
-            .await
+        let pairs: Vec<ConsulKvPair> = serde_json::from_slice(&read_body(resp).await?)
             .map_err(|e| KvError::Http(format!("decode consul list response: {e}")))?;
         Ok((pairs, last_index))
     }
@@ -910,17 +936,16 @@ impl ConsulKv {
 
         let status = resp.status();
         if status.as_u16() != 200 {
-            let body = resp.text().await.unwrap_or_default();
+            let body = response_text(resp).await;
             return Err(KvError::Http(format!(
                 "Unexpected response code: {} ({body})",
                 status.as_u16()
             )));
         }
-        let body = resp
-            .text()
+        let body = read_body(resp)
             .await
             .map_err(|e| KvError::Http(format!("Failed to read response: {e}")))?;
-        Ok(body.contains("true"))
+        Ok(String::from_utf8_lossy(&body).contains("true"))
     }
 
     async fn delete_raw(&self, key: &str) -> Result<(), KvError> {
@@ -941,14 +966,13 @@ impl ConsulKv {
             .map_err(|e| KvError::Http(e.to_string()))?;
         let status = resp.status();
         if status.as_u16() != 200 {
-            let body = resp.text().await.unwrap_or_default();
+            let body = response_text(resp).await;
             return Err(KvError::Http(format!(
                 "Unexpected response code: {} ({body})",
                 status.as_u16()
             )));
         }
-        let _ = resp
-            .text()
+        let _ = read_body(resp)
             .await
             .map_err(|e| KvError::Http(format!("Failed to read response: {e}")))?;
         Ok(())

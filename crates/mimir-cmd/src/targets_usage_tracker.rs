@@ -28,12 +28,16 @@ use mimir_ring::partition_ring::{
 use mimir_ring::ring::http::{RingPageHandler, StatusPageConfig};
 use mimir_ring::ring::model::ring_desc_codec;
 use mimir_storage::bucket::BucketClient;
+use mimir_storage::ingest::kprom::KpromMetrics;
 use mimir_storage::ingest::{
     KafkaCompression, KafkaReaderClient, KafkaWriterClient, KafkaWriterClientOptions,
 };
 use mimir_usagetracker::config::Config;
 use mimir_usagetracker::partition_handler::{KafkaPartitionBroker, PartitionBroker};
-use mimir_usagetracker::tracker::{new_instance_ring_client, new_partition_ring_watcher, UsageTracker};
+use mimir_usagetracker::kafka_metrics;
+use mimir_usagetracker::tracker::{
+    new_instance_ring_client_with_registry, new_partition_ring_watcher_with_registry, UsageTracker,
+};
 use mimir_usagetracker::tracker_partition_ring::{
     PARTITION_RING_KEY as UT_PARTITION_RING_KEY,
 };
@@ -98,8 +102,12 @@ pub(crate) fn init_instance_ring(
         runtime_config.as_ref().map(runtime_config_provider),
     )
     .context("creating usage-tracker instance ring KV client")?;
-    let ring = new_instance_ring_client(&ut_cfg.instance_ring, Arc::clone(&kv))
-        .map_err(|e| anyhow!("{e}"))?;
+    let ring = new_instance_ring_client_with_registry(
+        &ut_cfg.instance_ring,
+        Arc::clone(&kv),
+        Some(registry),
+    )
+    .map_err(|e| anyhow!("{e}"))?;
     let svc = ring.clone().into_service();
     Ok((ring, svc, kv))
 }
@@ -128,9 +136,10 @@ pub(crate) fn init_partition_ring(
         runtime_config.as_ref().map(runtime_config_provider),
     )
     .context("creating usage-tracker partition ring KV client")?;
-    let watcher = new_partition_ring_watcher(
+    let watcher = new_partition_ring_watcher_with_registry(
         Arc::clone(&watcher_kv),
         PartitionRingOptions::default(),
+        Some(registry),
     );
     let watcher_service = watcher.clone().into_service();
     let multi = MultiPartitionInstanceRing::new(
@@ -164,24 +173,60 @@ pub(crate) fn init_tracker(
         )
         .context("unable to create usage-tracker snapshots storage client")?,
     );
-    let events_writer = KafkaWriterClient::new(
+    let events_writer_reg = Registry::new();
+    let events_writer = KafkaWriterClient::new_with_prefix(
         &ut_cfg.events_storage_writer,
         20,
-        Some(registry),
+        kafka_metrics::WRITER_METRICS_PREFIX,
+        Some(&events_writer_reg),
         KafkaWriterClientOptions::default(),
     )
     .context("failed to create Kafka writer client for usage-tracker")?;
-    let snapshots_writer = KafkaWriterClient::new(
+    kafka_metrics::register_writer_metrics(
+        registry,
+        events_writer_reg,
+        kafka_metrics::EVENTS_KAFKA_WRITER_COMPONENT,
+    )
+    .context("failed to register usage-tracker events Kafka writer metrics")?;
+    let snapshots_writer_reg = Registry::new();
+    let snapshots_writer = KafkaWriterClient::new_with_prefix(
         &ut_cfg.snapshots_metadata_writer,
         20,
-        Some(registry),
+        kafka_metrics::WRITER_METRICS_PREFIX,
+        Some(&snapshots_writer_reg),
         KafkaWriterClientOptions::default(),
     )
     .context("failed to create Kafka writer client for usage-tracker snapshots metadata")?;
-    let events_reader = KafkaReaderClient::new(&ut_cfg.events_storage_reader, None)
-        .context("failed to create Kafka reader client for usage-tracker")?;
-    let snapshots_reader = KafkaReaderClient::new(&ut_cfg.snapshots_metadata_reader, None)
-        .context("failed to create Kafka reader client for usage-tracker snapshots metadata")?;
+    kafka_metrics::register_writer_metrics(
+        registry,
+        snapshots_writer_reg,
+        kafka_metrics::SNAPSHOTS_KAFKA_WRITER_COMPONENT,
+    )
+    .context("failed to register usage-tracker snapshots metadata Kafka writer metrics")?;
+    let events_reader_reg = Registry::new();
+    let events_reader = KafkaReaderClient::new(
+        &ut_cfg.events_storage_reader,
+        Some(KpromMetrics::new(
+            kafka_metrics::READER_METRICS_PREFIX,
+            kafka_metrics::EVENTS_KAFKA_READER_COMPONENT,
+            Some(&events_reader_reg),
+        )),
+    )
+    .context("failed to create Kafka reader client for usage-tracker")?;
+    kafka_metrics::register_reader_metrics(registry, events_reader_reg)
+        .context("failed to register usage-tracker events Kafka reader metrics")?;
+    let snapshots_reader_reg = Registry::new();
+    let snapshots_reader = KafkaReaderClient::new(
+        &ut_cfg.snapshots_metadata_reader,
+        Some(KpromMetrics::new(
+            kafka_metrics::READER_METRICS_PREFIX,
+            kafka_metrics::SNAPSHOTS_KAFKA_READER_COMPONENT,
+            Some(&snapshots_reader_reg),
+        )),
+    )
+    .context("failed to create Kafka reader client for usage-tracker snapshots metadata")?;
+    kafka_metrics::register_reader_metrics(registry, snapshots_reader_reg)
+        .context("failed to register usage-tracker snapshots metadata Kafka reader metrics")?;
     let events_topic = ut_cfg.events_storage_writer.topic.clone();
     let snapshots_topic = ut_cfg.snapshots_metadata_writer.topic.clone();
     let compression = mimir_storage::ingest::kafka_producer_compression_from_config(

@@ -459,3 +459,53 @@ fn test_main() {
     // Upstream TestMain installs goleak's leak detector. Rust tests do not
     // need a process-wide leak harness, so this is a no-op smoke test.
 }
+
+// The partition handler exposes the store through a collector wrapped with the `partition` label.
+#[test]
+fn test_tracker_store_collector_adds_partition_label() {
+    let store = new_store(HashMap::new(), false);
+    store
+        .track_series("tenant-a", &mut [1, 2, 3], SystemTime::now())
+        .unwrap();
+    let registry = prometheus::Registry::new();
+    for partition in [3, 4] {
+        registry
+            .register(Box::new(
+                mimir_usagetracker::tracker_store_collector::PartitionTrackerStoreCollector::for_partition(
+                    Arc::clone(&store),
+                    partition,
+                ),
+            ))
+            .unwrap();
+    }
+    let families = registry.gather();
+    let active = families
+        .iter()
+        .find(|f| f.get_name() == "cortex_usage_tracker_active_series")
+        .expect("active series family");
+    let mut labels: Vec<(String, String)> = active
+        .get_metric()
+        .iter()
+        .map(|m| {
+            let get = |name: &str| {
+                m.get_label()
+                    .iter()
+                    .find(|l| l.get_name() == name)
+                    .map(|l| l.get_value().to_string())
+                    .unwrap_or_default()
+            };
+            (get("partition"), get("user"))
+        })
+        .collect();
+    labels.sort();
+    assert_eq!(
+        vec![
+            ("3".to_string(), "tenant-a".to_string()),
+            ("4".to_string(), "tenant-a".to_string())
+        ],
+        labels
+    );
+    assert!(families
+        .iter()
+        .any(|f| f.get_name() == "cortex_usage_tracker_shard_cleanup_duration_seconds"));
+}

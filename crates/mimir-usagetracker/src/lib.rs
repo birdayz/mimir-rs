@@ -6,6 +6,7 @@
 pub mod clock;
 pub mod config;
 pub mod debug_http;
+pub mod kafka_metrics;
 pub mod partition_handler;
 pub mod tenantshard;
 pub mod tracker;

@@ -14,7 +14,7 @@ use mimir_common::services::{
     ServiceError, State,
 };
 use mimir_proto::ringpb::InstanceState;
-use mimir_ring::kv::KvClient;
+use mimir_ring::kv::{AsRegisterer, KvClient, Registerer};
 use mimir_ring::lifecycler::{
     AutoForgetDelegate, BasicLifecycler, BasicLifecyclerConfig, BasicLifecyclerDelegate,
     InstanceRegisterDelegate, LeaveOnStoppingDelegate,
@@ -155,6 +155,7 @@ impl UsageTracker {
             &cfg.instance_ring,
             cfg.instance_ring.listen_port as u16,
             Arc::clone(&instance_kv_client),
+            registerer.as_deref(),
         )?;
         let should_cleanup = instance_id == 0;
         let make_counter = |name: &str, help: &str| {
@@ -275,6 +276,7 @@ impl UsageTracker {
     }
 
     async fn start(&self) -> Result<(), ServiceError> {
+        self.create_kafka_topics().await?;
         let svc = self.instance_lifecycler.clone().into_service();
         start_and_await_running(ServiceContext::background(), svc.as_ref())
             .await
@@ -282,6 +284,31 @@ impl UsageTracker {
                 ServiceError::failure(format!("unable to start instance lifecycler: {e}"))
             })?;
         self.register_instance_in_ring().await?;
+        Ok(())
+    }
+
+    /// Go creates both topics in NewUsageTracker when the writer's `auto-create-topic-enabled` is set.
+    pub async fn create_kafka_topics(&self) -> Result<(), ServiceError> {
+        let events = &self.cfg.events_storage_writer;
+        if events.auto_create_topic_enabled {
+            mimir_storage::ingest::create_topics(events, &[events.topic.as_str()])
+                .await
+                .map_err(|e| {
+                    ServiceError::failure(format!(
+                        "failed to create Kafka topic for usage-tracker events: {e}"
+                    ))
+                })?;
+        }
+        let snapshots = &self.cfg.snapshots_metadata_writer;
+        if snapshots.auto_create_topic_enabled {
+            mimir_storage::ingest::create_topics(snapshots, &[snapshots.topic.as_str()])
+                .await
+                .map_err(|e| {
+                    ServiceError::failure(format!(
+                        "failed to create Kafka topic for usage-tracker snapshots metadata: {e}"
+                    ))
+                })?;
+        }
         Ok(())
     }
 
@@ -549,6 +576,7 @@ impl UsageTracker {
                 pid,
                 &format!("{}/{pid}", self.cfg.instance_ring.instance_id),
                 Arc::clone(&self.partition_kv_client),
+                self.registerer.as_deref(),
             )?;
             handler.set_lifecycler(lifecycler);
             handler
@@ -871,6 +899,16 @@ pub fn new_instance_ring_client(
     cfg: &InstanceRingConfig,
     kv: Arc<dyn KvClient>,
 ) -> Result<Arc<Ring>, String> {
+    new_instance_ring_client_with_registry(cfg, kv, None)
+}
+
+/// Go `NewInstanceRingClient`: the ring registers its metrics through `cortex_`-prefixed `reg`.
+pub fn new_instance_ring_client_with_registry(
+    cfg: &InstanceRingConfig,
+    kv: Arc<dyn KvClient>,
+    reg: Option<&Registry>,
+) -> Result<Arc<Ring>, String> {
+    let cortex_reg = reg.map(cortex_registerer);
     let settings = RingSettings {
         heartbeat_timeout: cfg.heartbeat_timeout,
         replication_factor: 1,
@@ -884,16 +922,22 @@ pub fn new_instance_ring_client(
         INSTANCE_RING_KEY,
         kv,
         Arc::new(DefaultReplicationStrategy),
-        None,
+        cortex_reg.as_ref().map(|r| r as &dyn AsRegisterer),
     )
     .map_err(|e| e.to_string())
+}
+
+fn cortex_registerer(reg: &Registry) -> Registerer {
+    Registerer::new(reg).wrap_with_prefix("cortex_")
 }
 
 pub fn new_instance_ring_lifecycler(
     cfg: &InstanceRingConfig,
     listen_port: u16,
     kv: Arc<dyn KvClient>,
+    reg: Option<&Registry>,
 ) -> Result<Arc<BasicLifecycler>, String> {
+    let cortex_reg = reg.map(cortex_registerer);
     let params = cfg.to_basic_lifecycler_config(listen_port)?;
     let config = BasicLifecyclerConfig {
         id: params.id,
@@ -922,7 +966,7 @@ pub fn new_instance_ring_lifecycler(
         INSTANCE_RING_KEY,
         kv,
         delegate,
-        None,
+        cortex_reg.as_ref().map(|r| r as &dyn AsRegisterer),
     ))
 }
 
@@ -930,7 +974,23 @@ pub fn new_partition_ring_watcher(
     kv: Arc<dyn KvClient>,
     opts: mimir_ring::partition_ring::PartitionRingOptions,
 ) -> Arc<PartitionRingWatcher> {
-    PartitionRingWatcher::new(PARTITION_RING_NAME, PARTITION_RING_KEY, kv, opts, None)
+    new_partition_ring_watcher_with_registry(kv, opts, None)
+}
+
+/// Go `NewPartitionRingWatcher`: metrics are registered through `cortex_`-prefixed `reg`.
+pub fn new_partition_ring_watcher_with_registry(
+    kv: Arc<dyn KvClient>,
+    opts: mimir_ring::partition_ring::PartitionRingOptions,
+    reg: Option<&Registry>,
+) -> Arc<PartitionRingWatcher> {
+    let cortex_reg = reg.map(cortex_registerer);
+    PartitionRingWatcher::new(
+        PARTITION_RING_NAME,
+        PARTITION_RING_KEY,
+        kv,
+        opts,
+        cortex_reg.as_ref().map(|r| r as &dyn AsRegisterer),
+    )
 }
 
 pub fn new_partition_lifecycler(
@@ -938,8 +998,12 @@ pub fn new_partition_lifecycler(
     partition_id: i32,
     instance_id: &str,
     kv: Arc<dyn KvClient>,
+    reg: Option<&Registry>,
 ) -> Result<Arc<PartitionInstanceLifecycler>, String> {
     let params = cfg.to_lifecycler_config(partition_id, instance_id);
+    let partition_reg = reg.map(|r| {
+        cortex_registerer(r).wrap_with([("partition", partition_id.to_string())])
+    });
     PartitionInstanceLifecycler::new(
         PartitionInstanceLifecyclerConfig {
             partition_id: params.partition_id,
@@ -955,7 +1019,7 @@ pub fn new_partition_lifecycler(
         PARTITION_RING_NAME,
         PARTITION_RING_KEY,
         kv,
-        None,
+        partition_reg.as_ref().map(|r| r as &dyn AsRegisterer),
     )
     .map_err(|e| e.to_string())
 }
