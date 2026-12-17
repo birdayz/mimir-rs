@@ -1119,13 +1119,28 @@ impl Iterator for StreamingXorIterator {
             ValueType::Float
         );
         let data = xor_data(&self.chunk);
-        loop {
+        batch.timestamps[0] = self.st.t;
+        batch.values[0] = self.st.val;
+        batch.length = 1;
+        if size == 1 {
+            return batch;
+        }
+        while batch.length < size && self.st.num_read < 2 {
+            if !self.st.advance_with_data(data) {
+                return batch;
+            }
             batch.timestamps[batch.length] = self.st.t;
             batch.values[batch.length] = self.st.val;
             batch.length += 1;
-            if batch.length >= size || !self.st.advance_with_data(data) {
-                break;
-            }
+        }
+        if batch.length < size {
+            let target = size;
+            self.st.decode_run(data, |t, value_bits| {
+                batch.timestamps[batch.length] = t;
+                batch.values[batch.length] = f64::from_bits(value_bits);
+                batch.length += 1;
+                batch.length == target
+            });
         }
         batch
     }
@@ -3141,6 +3156,10 @@ pub(crate) fn decoded_iterator(chunk: &chunkenc::EncodedChunk) -> Box<dyn Iterat
 pub(crate) fn new_decoded_iterator(chunk: &chunkenc::EncodedChunk) -> Box<dyn Iterator> {
     decoded_iterator(chunk)
 }
+
+#[cfg(test)]
+#[path = "iterator_batch_tests.rs"]
+mod iterator_batch_tests;
 
 #[cfg(test)]
 mod streaming_xor_tests {

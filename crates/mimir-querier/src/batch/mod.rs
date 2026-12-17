@@ -481,22 +481,7 @@ impl SeriesIterator for BatchIterator {
     ) -> (usize, ValueType) {
         match &mut self.inner {
             BatchInner::NonOverlapping(it) => it.next_float_batch(dst, stop_after_t),
-            BatchInner::Merged(_) => {
-                let mut n = 0;
-                while n < dst.len() {
-                    let vt = self.next();
-                    if vt != ValueType::Float {
-                        return (n, vt);
-                    }
-                    let sample = self.at();
-                    dst[n] = sample;
-                    n += 1;
-                    if sample.0 >= stop_after_t {
-                        break;
-                    }
-                }
-                (n, ValueType::Float)
-            }
+            BatchInner::Merged(it) => it.next_float_batch(dst, stop_after_t),
         }
     }
     fn seek(&mut self, timestamp: i64) -> ValueType {
@@ -728,8 +713,13 @@ mod next_float_batch_tests {
         let mut it = BatchIterator::new(Labels::default(), chunks);
         let mut out = Vec::new();
         let mut dst = vec![(0i64, 0f64); cap];
-        loop {
+        let sample_budget = chunks.iter().map(|chunk| chunk.data.len()).sum::<usize>() + 1;
+        for _ in 0..=sample_budget {
             let (n, vt) = it.next_float_batch(&mut dst, stop);
+            assert!(
+                n > 0 || vt != ValueType::Float,
+                "non-terminal batch must consume a sample: stop={stop} cap={cap}"
+            );
             let trace = dst[..n]
                 .iter()
                 .map(|&(t, v)| (ValueType::Float, t, v.to_bits()))
@@ -739,6 +729,7 @@ mod next_float_batch_tests {
                 return out;
             }
         }
+        panic!("next_float_batch did not reach a terminal sample: stop={stop} cap={cap}");
     }
 
     #[test]
@@ -759,8 +750,8 @@ mod next_float_batch_tests {
             vec![float_chunk(0, 100), float_chunk(50_000, 100)],
         ];
         for chunks in &layouts {
-            for cap in [1usize, 5, 12, 64] {
-                for stop in [i64::MIN, 40_000, i64::MAX] {
+            for cap in [1usize, 3, 12, 64, 256] {
+                for stop in [i64::MIN, 0, 40_000, i64::MAX] {
                     let want = reference(chunks, stop, cap);
                     let got = batched(chunks, stop, cap);
                     assert_eq!(want, got, "cap={cap} stop={stop}");
@@ -1132,6 +1123,10 @@ mod next_float_batch_tests {
         assert_eq!(got_float, expected);
     }
 }
+
+#[cfg(test)]
+#[path = "batch_float_tests.rs"]
+mod batch_float_tests;
 
 #[cfg(test)]
 mod go_merge_tests {
