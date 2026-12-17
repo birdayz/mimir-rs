@@ -566,6 +566,12 @@ impl mimir_streamingpromql::operators::selectors::StorageSeriesIterator
         usize,
         mimir_streamingpromql::operators::selectors::ValueType,
     ) {
+        if dst.is_empty() {
+            return (
+                0,
+                mimir_streamingpromql::operators::selectors::ValueType::Float,
+            );
+        }
         let (n, vt) = self.inner.next_float_batch(dst, stop_after_t);
         self.current_type = Self::map_value_type(vt);
         (n, self.current_type)
@@ -2017,162 +2023,8 @@ fn evaluate_requests(
 }
 
 #[cfg(test)]
-mod lazy_batch_tests {
-    use super::*;
-    use crate::batch::{BatchIterator, ChunkSlice};
-    use mimir_storage::chunk::prometheus_chunk::new_from_encoding_id_and_bytes;
-    use mimir_storage::chunk::{
-        new_for_encoding, Encoding, SamplePair, ValueType as StorageValueType,
-    };
-    use mimir_storage::series::SeriesIterator;
-    use mimir_streamingpromql::operators::selectors::{
-        StorageSeriesIterator, ValueType as SelectorValueType,
-    };
-
-    fn default_batch(
-        it: &mut dyn SeriesIterator,
-        dst: &mut [(i64, f64)],
-        stop_after_t: i64,
-    ) -> (usize, StorageValueType) {
-        let mut n = 0;
-        while n < dst.len() {
-            let vt = it.next();
-            if vt != StorageValueType::Float {
-                return (n, vt);
-            }
-            let sample = it.at();
-            dst[n] = sample;
-            n += 1;
-            if sample.0 >= stop_after_t {
-                return (n, StorageValueType::Float);
-            }
-        }
-        (n, StorageValueType::Float)
-    }
-
-    fn histogram_chunk(from: i64, count: usize) -> ChunkSlice {
-        let mut data = new_for_encoding(Encoding::PrometheusHistogramChunk).unwrap();
-        for i in 0..count {
-            let histogram = mimir_tsdb::chunkenc::Histogram {
-                count: i as u64,
-                sum: i as f64,
-                zero_threshold: 0.001,
-                positive_spans: vec![mimir_tsdb::chunkenc::HistogramSpan {
-                    offset: 0,
-                    length: 1,
-                }],
-                positive_buckets: vec![1],
-                ..Default::default()
-            };
-            data.add_histogram(from + i as i64 * 1_000, &histogram)
-                .unwrap();
-        }
-        ChunkSlice::new(from, from + (count as i64 - 1) * 1_000, data)
-    }
-
-    fn truncated_chunk(count: usize, cut: usize) -> ChunkSlice {
-        let mut data = new_for_encoding(Encoding::PrometheusXorChunk).unwrap();
-        for i in 0..count {
-            data.add(SamplePair {
-                timestamp: i as i64 * 1_000,
-                value: i as f64,
-            })
-            .unwrap();
-        }
-        let bytes = data.marshal().unwrap();
-        let truncated = new_from_encoding_id_and_bytes(
-            Encoding::PrometheusXorChunk as u8,
-            &bytes[..bytes.len() - cut],
-        )
-        .unwrap();
-        ChunkSlice::new(0, (count as i64 - 1) * 1_000, truncated)
-    }
-
-    #[test]
-    fn lazy_batch_matches_default_next_at_and_keeps_cursor_and_errors() {
-        let float_chunk = |from: i64, count: usize| {
-            let mut data = new_for_encoding(Encoding::PrometheusXorChunk).unwrap();
-            for i in 0..count {
-                data.add(SamplePair {
-                    timestamp: from + i as i64 * 1_000,
-                    value: (from + i as i64) as f64,
-                })
-                .unwrap();
-            }
-            ChunkSlice::new(from, from + (count as i64 - 1) * 1_000, data)
-        };
-        let layouts = vec![
-            vec![float_chunk(0, 40), float_chunk(0, 40)],
-            vec![
-                float_chunk(0, 40),
-                histogram_chunk(20_000, 20),
-                float_chunk(40_000, 40),
-            ],
-            vec![truncated_chunk(40, 3), float_chunk(500, 40)],
-        ];
-        for chunks in layouts {
-            for cap in [1usize, 3, 12, 64, 256] {
-                for stop in [i64::MIN, 25_000, i64::MAX] {
-                    let mut reference =
-                        BatchIterator::from_chunks(Labels::default(), chunks.clone());
-                    let mut lazy = LazyStorageSeriesIterator {
-                        inner: Box::new(BatchIterator::from_chunks(
-                            Labels::default(),
-                            chunks.clone(),
-                        )),
-                        current_type: SelectorValueType::None,
-                    };
-                    let mut want_dst = vec![(0i64, 0f64); cap];
-                    let mut got_dst = vec![(0i64, 0f64); cap];
-                    for _ in 0..10_000 {
-                        let (want_n, want_vt) = default_batch(&mut reference, &mut want_dst, stop);
-                        let (got_n, got_vt) = lazy.next_float_batch(&mut got_dst, stop);
-                        let expected_type = match want_vt {
-                            StorageValueType::None => SelectorValueType::None,
-                            StorageValueType::Float => SelectorValueType::Float,
-                            StorageValueType::Histogram | StorageValueType::FloatHistogram => {
-                                SelectorValueType::FloatHistogram
-                            }
-                        };
-                        assert_eq!(got_vt, expected_type);
-                        assert_eq!(got_n, want_n);
-                        assert_eq!(lazy.current_type(), expected_type);
-                        for idx in 0..want_n {
-                            assert_eq!(
-                                (got_dst[idx].0, got_dst[idx].1.to_bits()),
-                                (want_dst[idx].0, want_dst[idx].1.to_bits())
-                            );
-                        }
-                        let expected_at_t = if expected_type == SelectorValueType::None {
-                            i64::MIN
-                        } else {
-                            reference.at_t()
-                        };
-                        assert_eq!(lazy.at_t(), expected_at_t);
-                        let expected_at_st = if expected_type == SelectorValueType::None {
-                            i64::MIN
-                        } else {
-                            let st = reference.at_st();
-                            if st != 0 {
-                                st
-                            } else {
-                                reference.at_t()
-                            }
-                        };
-                        assert_eq!(lazy.at_st(), expected_at_st);
-                        assert_eq!(
-                            lazy.err().map(|err| err.to_string()),
-                            reference.err().map(|err| storage_error(&err).to_string())
-                        );
-                        if want_vt != StorageValueType::Float {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
+#[path = "dispatcher_lazy_batch_tests.rs"]
+mod lazy_batch_tests;
 
 #[cfg(test)]
 mod timeout_classification_tests {

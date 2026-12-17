@@ -4694,6 +4694,12 @@ impl StorageSeriesIterator for LazyStorageSeriesIterator {
         usize,
         mimir_streamingpromql::operators::selectors::iterator::ValueType,
     ) {
+        if dst.is_empty() {
+            return (
+                0,
+                mimir_streamingpromql::operators::selectors::iterator::ValueType::Float,
+            );
+        }
         let (n, vt) = self.inner.next_float_batch(dst, stop_after_t);
         self.current_type = Self::map_value_type(vt);
         (n, self.current_type)
@@ -6818,6 +6824,10 @@ pub(crate) fn query_engine_name(cfg: &MimirConfig) -> String {
 #[cfg(test)]
 #[path = "targets_querier_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "targets_querier_lazy_batch_tests.rs"]
+mod lazy_batch_tests;
 
 #[cfg(test)]
 #[path = "querier_stream_leak_tests.rs"]

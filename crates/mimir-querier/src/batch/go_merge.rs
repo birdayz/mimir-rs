@@ -509,15 +509,15 @@ impl GoMergeAdapter {
         self.curr.value_type = src.value_type;
         self.curr.index = src.index;
         self.curr.length = len;
+        self.curr.histogram_values.clear();
+        self.curr.float_histogram_values.clear();
         match src.value_type {
             ValueType::Histogram => {
-                self.curr.histogram_values.clear();
                 self.curr
                     .histogram_values
                     .extend(src.histogram_values.iter().take(len).cloned());
             }
             ValueType::FloatHistogram => {
-                self.curr.float_histogram_values.clear();
                 self.curr
                     .float_histogram_values
                     .extend(src.float_histogram_values.iter().take(len).cloned());
@@ -632,6 +632,11 @@ impl GoMergeAdapter {
             }
         }
         ValueType::None
+    }
+
+    #[cfg(test)]
+    pub(super) fn curr_batch(&self) -> &Batch {
+        &self.curr
     }
 
     pub(super) fn timestamp(&self) -> i64 {
