@@ -358,18 +358,15 @@ impl RangeVectorOperator for RangeVectorSelector {
         tracker: &MemoryConsumptionTracker,
     ) -> Result<Option<InstantVectorSeriesData>, Error> {
         let tr = self.selector.time_range;
-        let instant_one_step = tr.is_instant && tr.step_count == 1 && tr.start_t == tr.end_t;
         if self.selector.anchored
             || self.selector.smoothed
             || self.selector.timestamp.is_some()
-            || tr.interval_milliseconds < 0
-            || (tr.interval_milliseconds == 0 && !instant_one_step)
+            || tr.interval_milliseconds <= 0
             || tr.step_count == 0
             || self.step_idx != 0
             || self.replaying
             || self.iterator.is_none()
-            || (!instant_one_step
-                && tr.start_t + (tr.step_count as i64 - 1) * tr.interval_milliseconds != tr.end_t)
+            || tr.start_t + (tr.step_count as i64 - 1) * tr.interval_milliseconds != tr.end_t
         {
             return Ok(None);
         }
@@ -519,7 +516,7 @@ impl RangeVectorOperator for RangeVectorSelector {
             )?;
         }
         self.step_idx = tr.step_count;
-        self.next_step_t = tr.end_t.saturating_add(tr.interval_milliseconds.max(1));
+        self.next_step_t = tr.end_t + tr.interval_milliseconds;
         self.flush_stats();
         Ok(Some(InstantVectorSeriesData {
             floats: out,

@@ -1,3 +1,7 @@
+//! Rust-only batch-forwarding and empty-slice cursor regressions for
+//! `LazyStorageSeriesIterator` (upstream target wiring: cmd/mimir/main.go,
+//! pkg/querier/querier.go).
+
 use std::sync::{Arc, Mutex};
 
 use mimir_querier::batch::{BatchIterator, ChunkSlice};
@@ -49,6 +53,10 @@ impl SeriesIterator for SpySeriesIterator {
         stop_after_t: i64,
     ) -> (usize, ValueType) {
         self.state.lock().unwrap().push((dst.len(), stop_after_t));
+        if let Some(slot) = dst.first_mut() {
+            *slot = (42, 3.25);
+            return (1, ValueType::Float);
+        }
         (0, ValueType::Float)
     }
 
@@ -88,7 +96,8 @@ fn lazy_storage_series_iterator_empty_batch_does_not_change_cursor_and_forwards_
 
     let mut dst = vec![(0, 0.0); 5];
     let (n, vt) = lazy.next_float_batch(&mut dst, 456);
-    assert_eq!((n, vt), (0, SelectorValueType::Float));
+    assert_eq!((n, vt), (1, SelectorValueType::Float));
+    assert_eq!((dst[0].0, dst[0].1.to_bits()), (42, 3.25_f64.to_bits()));
     assert_eq!(lazy.current_type(), SelectorValueType::Float);
     assert_eq!(*calls.lock().unwrap(), vec![(5, 456)]);
 

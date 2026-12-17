@@ -1,4 +1,5 @@
-//! Regression coverage for `StreamingXorIterator::batch`.
+//! Rust-only regression coverage for `StreamingXorIterator::batch`
+//! (upstream Go reference: vendor/github.com/prometheus/prometheus/tsdb/chunkenc/xor.go).
 //!
 //! The scalar scan path is the oracle. Truncated chunks are compared by the
 //! complete decoder state, not just the visible sample and terminal error.
@@ -66,6 +67,32 @@ fn datasets() -> Vec<Vec<(i64, f64)>> {
         vec![(1_000, 1.5)],
         vec![(1_000, 1.5), (2_000, 2.5)],
         (0..120).map(|i| (i * 15_000, i as f64)).collect(),
+        // Non-constant timestamp deltas: 14-bit, 17-bit, 20-bit and 64-bit DoD jumps.
+        vec![
+            (1_000, 1.0),
+            (2_000, 1.0),
+            (3_005, 1.5),
+            (4_005, 1.5),
+            (15_000, 2.25),
+            (15_001, -3.5),
+            (100_000, 42.0),
+            (100_000 + 200_000, 42.0),
+            (100_000 + 200_000 + 2_000_000, 1e12),
+            (100_000 + 200_000 + 2_000_000 + 1, 1e-12),
+            (i64::MAX / 4, -0.0),
+        ],
+        (0..60)
+            .map(|i| {
+                let jitter = match i % 5 {
+                    0 => 0,
+                    1 => 37,
+                    2 => 5_000,
+                    3 => 70_000,
+                    _ => 900_000,
+                };
+                (10_000 + i * 15_000 + jitter, (i as f64) * 1.375 - 10.0)
+            })
+            .collect(),
         vec![
             (1, f64::NAN),
             (2, f64::from_bits(0x7ff0_0000_0000_0002)),
@@ -143,6 +170,26 @@ fn streaming_batch_matches_scan_across_sizes_cursor_and_truncation() {
         let chunk = truncated(&full, cut);
         for size in [0usize, 1, 2, 3, 12] {
             assert_batches_match_scans(&chunk, size, &format!("cut={cut}"));
+        }
+    }
+
+    let irregular = build(
+        &(0..50)
+            .map(|i| {
+                let gap = match i % 4 {
+                    0 => 100,
+                    1 => 4_500,
+                    2 => 90_000,
+                    _ => 1_500_000,
+                };
+                (1_000 + i * 1_000 + gap, ((i * 7) as f64).sin())
+            })
+            .collect::<Vec<_>>(),
+    );
+    for cut in 1..irregular.as_bytes().len() {
+        let chunk = truncated(&irregular, cut);
+        for size in [0usize, 1, 2, 3, 12] {
+            assert_batches_match_scans(&chunk, size, &format!("irregular cut={cut} size={size}"));
         }
     }
 }

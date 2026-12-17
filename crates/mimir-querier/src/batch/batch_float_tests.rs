@@ -1,4 +1,5 @@
-//! Regression coverage for the merged batch iterator's bulk float path.
+//! Rust-only regression coverage for the merged batch iterator's bulk float path
+//! (upstream Go reference: pkg/querier/batch/{batch,chunk,merge,non_overlapping,stream}.go).
 //!
 //! These tests pin the scalar cursor as the oracle for batch fills, seeks and
 //! deferred errors, and cover histogram payload lifetimes through type switches.
@@ -71,9 +72,18 @@ fn truncated_xor_chunk(from: i64, count: usize, step: i64, cut: usize) -> (Chunk
     .expect("truncated chunk still loads");
     let mut it = data.new_iterator(None);
     let mut valid = Vec::new();
-    while it.scan() == ValueType::Float {
-        valid.push(it.timestamp());
+    let mut terminated = false;
+    for _ in 0..=count {
+        match it.scan() {
+            ValueType::Float => valid.push(it.timestamp()),
+            ValueType::None => {
+                terminated = true;
+                break;
+            }
+            other => panic!("unexpected value type in XOR chunk: {other:?}"),
+        }
     }
+    assert!(terminated, "truncated XOR chunk scan stalled");
     assert!(it.err().is_some(), "chunk must be truncated");
     assert!(!valid.is_empty() && valid.len() < count);
     (ChunkSlice::new(from, samples[count - 1].0, data), valid)
@@ -148,8 +158,25 @@ fn compare_batch_step(
 fn merged_batch_interleaves_batch_seek_and_next_through_both_histogram_types() {
     let chunks = || {
         vec![
-            xor_chunk(&[(0, 0.5), (1, 1.5), (2, 2.5), (3, 3.5), (4, 4.5)]),
-            xor_chunk(&[(1, 10.5), (2, 20.5), (3, 30.5), (5, 50.5)]),
+            xor_chunk(&[
+                (0, 0.5),
+                (1, 1.5),
+                (2, 2.5),
+                (3, 3.5),
+                (4, 4.5),
+                (5, 5.5),
+                (6, 6.5),
+                (7, 7.5),
+            ]),
+            xor_chunk(&[
+                (1, 10.5),
+                (2, 20.5),
+                (3, 30.5),
+                (4, 40.5),
+                (5, 50.5),
+                (6, 60.5),
+                (8, 80.5),
+            ]),
             histogram_chunk(&[(10, 1), (11, 2), (12, 3)]),
             histogram_chunk(&[(11, 4), (12, 5), (13, 6)]),
             xor_chunk(&[(20, 1.0), (21, 2.0), (22, 3.0)]),
@@ -165,34 +192,33 @@ fn merged_batch_interleaves_batch_seek_and_next_through_both_histogram_types() {
     let mut got = BatchIterator::from_chunks(Labels::default(), chunks());
     assert!(matches!(got.inner, BatchInner::Merged(_)));
 
-    // cap=1 leaves one unread sample in the adaptive size-2 batch.
+    // Advance past the initial size-1 and size-2 refills so the adaptive
+    // ramp builds a multi-sample batch (size 4: t=2,3,4,5) with unread tail.
     let mut small = [(0_i64, 0.0_f64); 1];
     let mut want_small = [(0_i64, 0.0_f64); 1];
-    assert_eq!(
-        compare_batch_step(&mut want, &mut got, &mut want_small, &mut small, i64::MAX),
-        (1, ValueType::Float)
-    );
-    assert_eq!(
-        compare_batch_step(&mut want, &mut got, &mut want_small, &mut small, i64::MAX),
-        (1, ValueType::Float)
-    );
-    assert_eq!(got.at_t(), 1);
+    for expected_t in [0_i64, 1, 2] {
+        assert_eq!(
+            compare_batch_step(&mut want, &mut got, &mut want_small, &mut small, i64::MAX),
+            (1, ValueType::Float)
+        );
+        assert_eq!(got.at_t(), expected_t);
+    }
 
-    // seek(current) must not move, seek(forward within batch) must reuse the
-    // buffered t=2 sample, and next() must advance past it normally.
+    // seek(current) must not move, seek(4) stays strictly inside the buffered
+    // batch (t=2..=5), and next() advances to t=5 normally.
     let current = got.at_t();
     assert_eq!(got.seek(current), want.seek(current));
     assert_same_position(&want, &got, ValueType::Float);
-    assert_eq!(got.seek(2), want.seek(2));
+    assert_eq!(got.seek(4), want.seek(4));
     assert_same_position(&want, &got, ValueType::Float);
-    assert_eq!(got.at_t(), 2);
+    assert_eq!(got.at_t(), 4);
     assert_eq!(got.next(), want.next());
     assert_same_position(&want, &got, ValueType::Float);
-    assert_eq!(got.at_t(), 3);
+    assert_eq!(got.at_t(), 5);
 
     // Seek beyond the currently buffered batch, then read through both
     // histogram encodings and every float tail to final EOF.
-    assert_eq!(got.seek(5), want.seek(5));
+    assert_eq!(got.seek(8), want.seek(8));
     assert_same_position(&want, &got, ValueType::Float);
 
     let mut want_dst = [(0_i64, 0.0_f64); 3];

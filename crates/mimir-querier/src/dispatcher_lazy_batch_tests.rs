@@ -1,3 +1,7 @@
+//! Rust-only regression coverage for `dispatcher::LazyStorageSeriesIterator`
+//! batch forwarding and empty-slice cursor preservation (upstream Go reference:
+//! pkg/querier/querier.go, pkg/streamingpromql/operators/selectors/iterator.go).
+
 use super::*;
 use crate::batch::{BatchIterator, ChunkSlice};
 use mimir_storage::chunk::prometheus_chunk::new_from_encoding_id_and_bytes;
@@ -295,7 +299,9 @@ fn empty_lazy_batch_keeps_cursor_before_histogram_and_after_eof() {
     assert_eq!((n, vt), (0, SelectorValueType::Float));
     assert_eq!(snapshot(&mut lazy), on_histogram);
 
-    while lazy.next() != SelectorValueType::None {}
+    assert_eq!(lazy.next(), SelectorValueType::FloatHistogram);
+    assert_eq!(lazy.next(), SelectorValueType::FloatHistogram);
+    assert_eq!(lazy.next(), SelectorValueType::None);
     let at_eof = snapshot(&mut lazy);
     assert_eq!(at_eof.value_type, SelectorValueType::None);
     let (n, vt) = lazy.next_float_batch(&mut [], i64::MIN);

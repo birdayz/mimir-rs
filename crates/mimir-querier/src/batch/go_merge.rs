@@ -674,3 +674,62 @@ impl GoMergeAdapter {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use mimir_storage::chunk::{new_for_encoding, Encoding, SamplePair};
+
+    use super::super::{partition_chunks_owned, ChunkSlice};
+    use super::{GoMergeAdapter, ValueType};
+
+    fn xor_chunk(samples: &[(i64, f64)]) -> ChunkSlice {
+        let mut data = new_for_encoding(Encoding::PrometheusXorChunk).expect("xor chunk");
+        for &(timestamp, value) in samples {
+            data.add(SamplePair { timestamp, value }).expect("add");
+        }
+        ChunkSlice::new(samples[0].0, samples[samples.len() - 1].0, data)
+    }
+
+    #[test]
+    fn within_batch_seek_after_next_float_batch_does_not_refill() {
+        let chunks = vec![
+            xor_chunk(&[
+                (0, 0.5),
+                (1, 1.5),
+                (2, 2.5),
+                (3, 3.5),
+                (4, 4.5),
+                (5, 5.5),
+                (6, 6.5),
+            ]),
+            xor_chunk(&[
+                (1, 10.5),
+                (2, 20.5),
+                (3, 30.5),
+                (4, 40.5),
+                (5, 50.5),
+                (6, 60.5),
+            ]),
+        ];
+        let mut it = GoMergeAdapter::new(partition_chunks_owned(chunks));
+        let mut dst = [(0_i64, 0.0_f64); 1];
+        for _ in 0..3 {
+            let (n, vt) = it.next_float_batch(&mut dst, i64::MAX);
+            assert_eq!((n, vt), (1, ValueType::Float));
+        }
+        assert!(
+            (it.curr.index as usize) + 1 < it.curr.length,
+            "expected unread samples in curr batch: index={} length={}",
+            it.curr.index,
+            it.curr.length
+        );
+        let target_t = it.curr.timestamps[it.curr.length - 1];
+        let ramp_before = it.batch_size;
+        assert_eq!(it.seek(target_t), ValueType::Float);
+        assert_eq!(it.timestamp(), target_t);
+        assert_eq!(
+            it.batch_size, ramp_before,
+            "in-batch seek must not reset batch_size to 1 via underlying refill"
+        );
+    }
+}
