@@ -338,6 +338,7 @@ fn filter_single_map(
     postings: &mut Vec<u64>,
     shard_index: u64,
     shard_count: u64,
+    mut known_owned: Option<&mut Vec<bool>>,
 ) -> (usize, usize) {
     let total = postings.len();
     let mut hits = 0usize;
@@ -346,30 +347,36 @@ fn filter_single_map(
         let mask = shard_count - 1;
         for read_idx in 0..total {
             let id = postings[read_idx];
-            let keep = match map.get(&id) {
+            let (keep, known) = match map.get(&id) {
                 Some(&hash) => {
                     hits += 1;
-                    (hash & mask) == shard_index
+                    ((hash & mask) == shard_index, true)
                 }
-                None => true,
+                None => (true, false),
             };
             if keep {
                 postings[write_idx] = id;
+                if let Some(known_owned) = known_owned.as_deref_mut() {
+                    known_owned.push(known);
+                }
                 write_idx += 1;
             }
         }
     } else {
         for read_idx in 0..total {
             let id = postings[read_idx];
-            let keep = match map.get(&id) {
+            let (keep, known) = match map.get(&id) {
                 Some(&hash) => {
                     hits += 1;
-                    hash % shard_count == shard_index
+                    (hash % shard_count == shard_index, true)
                 }
-                None => true,
+                None => (true, false),
             };
             if keep {
                 postings[write_idx] = id;
+                if let Some(known_owned) = known_owned.as_deref_mut() {
+                    known_owned.push(known);
+                }
                 write_idx += 1;
             }
         }
@@ -513,13 +520,37 @@ impl BlockSeriesHashCache {
         shard_index: u64,
         shard_count: u64,
     ) -> (usize, usize) {
+        self.filter_postings_by_shard_in_place_with_known_owned(
+            postings,
+            shard_index,
+            shard_count,
+            None,
+        )
+    }
+
+    /// Filters using cached hashes and records which surviving postings were already proven
+    /// shard-owned. The boolean is aligned with the returned, filtered postings.
+    pub fn filter_postings_by_shard_in_place_with_known_owned(
+        &self,
+        postings: &mut Vec<u64>,
+        shard_index: u64,
+        shard_count: u64,
+        mut known_owned: Option<&mut Vec<bool>>,
+    ) -> (usize, usize) {
         const DROP: u8 = 2;
 
         let total = postings.len();
+        if let Some(known_owned) = known_owned.as_deref_mut() {
+            known_owned.clear();
+            known_owned.reserve(total);
+        }
         if total == 0 {
             return (0, 0);
         }
         let Some(current) = self.current.as_ref() else {
+            if let Some(known_owned) = known_owned.as_deref_mut() {
+                known_owned.resize(total, false);
+            }
             return (total, 0);
         };
 
@@ -534,12 +565,28 @@ impl BlockSeriesHashCache {
             active_len += 1;
         }
         if active_len == 0 {
+            if let Some(known_owned) = known_owned.as_deref_mut() {
+                known_owned.resize(total, false);
+            }
             return (total, 0);
         }
         if active_len == 1 {
-            return active[0].unwrap().with_map_or((total, 0), |map| {
-                filter_single_map(map, postings, shard_index, shard_count)
-            });
+            let generation = active[0].unwrap();
+            if let Some(map) = generation.frozen.get() {
+                return filter_single_map(map, postings, shard_index, shard_count, known_owned);
+            }
+            let guard = generation.mutable.read();
+            if let Some(map) = guard.as_ref() {
+                return filter_single_map(map, postings, shard_index, shard_count, known_owned);
+            }
+            drop(guard);
+            if let Some(map) = generation.frozen.get() {
+                return filter_single_map(map, postings, shard_index, shard_count, known_owned);
+            }
+            if let Some(known_owned) = known_owned.as_deref_mut() {
+                known_owned.resize(total, false);
+            }
+            return (total, 0);
         }
 
         FILTER_STATE_SCRATCH.with(|cell| {
@@ -562,6 +609,9 @@ impl BlockSeriesHashCache {
             for read_idx in 0..total {
                 if state[read_idx] != DROP {
                     postings[write_idx] = postings[read_idx];
+                    if let Some(known_owned) = known_owned.as_deref_mut() {
+                        known_owned.push(state[read_idx] == 1);
+                    }
                     write_idx += 1;
                 }
             }
@@ -855,6 +905,74 @@ mod perf_w3_hashcache_tests {
     }
 
     #[test]
+    fn rotation_reads_old_new_overlapping_and_missing_ids_with_ownership() {
+        let per_gen = 16u64;
+        let cache = SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * per_gen);
+
+        // Fill generation 0 to its budget, then rotate it into the older generations.
+        let old = cache.get_block_cache("tenant", "blk");
+        old.store_many(&(0..per_gen).map(|id| (id, 100 + id)).collect::<Vec<_>>());
+
+        // Store additional IDs through the rotated handle so BOTH generations hold entries:
+        // old-only ids 0..8 and 12..16, new-only ids 16..20, and overlapping ids 8..12 which
+        // must shadow the old generation.
+        let rotated = cache.get_block_cache("tenant", "blk");
+        assert_eq!(rotated.fetch(0), Some(100));
+        rotated.store_many(
+            &(16..20u64)
+                .map(|id| (id, 200 + id))
+                .chain((8..12u64).map(|id| (id, 300 + id)))
+                .collect::<Vec<_>>(),
+        );
+        let reader = cache.get_block_cache("tenant", "blk");
+
+        let ids: Vec<u64> = (0..20).chain([100, 200]).collect();
+        let mut got = Vec::new();
+        let hits = reader.fetch_many(&ids, &mut got);
+        let expected: Vec<Option<u64>> = (0..8u64)
+            .map(|id| Some(100 + id))
+            .chain((8..12u64).map(|id| Some(300 + id)))
+            .chain((12..16u64).map(|id| Some(100 + id)))
+            .chain((16..20u64).map(|id| Some(200 + id)))
+            .chain([None, None])
+            .collect();
+        assert_eq!(got, expected);
+        assert_eq!(hits, 20);
+
+        // The postings filter must return exactly the surviving ids with matching ownership
+        // flags: cached shard-owned entries are known, cache misses are kept unknown.
+        let shard = mimir_storage::sharding::ShardSelector::new(0, 2);
+        let mut postings = ids.clone();
+        let mut known_owned = Vec::new();
+        let (requests, filter_hits) = reader.filter_postings_by_shard_in_place_with_known_owned(
+            &mut postings,
+            shard.shard_index,
+            shard.shard_count,
+            Some(&mut known_owned),
+        );
+        assert_eq!(requests, ids.len());
+        assert_eq!(filter_hits, 20);
+        let mut expected_postings = Vec::new();
+        let mut expected_owned = Vec::new();
+        for (&id, hash) in ids.iter().zip(&expected) {
+            match hash {
+                Some(hash) => {
+                    if hash & 1 == shard.shard_index {
+                        expected_postings.push(id);
+                        expected_owned.push(true);
+                    }
+                }
+                None => {
+                    expected_postings.push(id);
+                    expected_owned.push(false);
+                }
+            }
+        }
+        assert_eq!(postings, expected_postings);
+        assert_eq!(known_owned, expected_owned);
+    }
+
+    #[test]
     fn store_many_respects_the_generation_budget() {
         let cache = SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * 5);
         let block = cache.get_block_cache("tenant", "blk");
@@ -890,5 +1008,80 @@ mod perf_w3_hashcache_tests {
 
         cache.evict_block("tenant", "never-seen");
         assert_eq!(10, cache.entry_count());
+    }
+}
+
+#[cfg(test)]
+mod known_owned_filter_tests {
+    use super::*;
+
+    #[test]
+    fn known_owned_alignment_matches_filtered_postings_for_single_and_multi_generation() {
+        let per_gen = 64u64;
+        for rotate in [false, true] {
+            let cache =
+                SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * per_gen);
+            let block = cache.get_block_cache("tenant", "blk");
+            for id in 0..per_gen {
+                block.store(id, id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5);
+            }
+            let handle = if rotate {
+                cache.get_block_cache("tenant", "blk")
+            } else {
+                block
+            };
+            let input: Vec<u64> = (0..per_gen + 16).collect();
+            for &shard_count in &[1u64, 3, 4, 7, 16, 17] {
+                for shard_index in 0..shard_count {
+                    let mut postings = input.clone();
+                    let mut known = vec![true; 99];
+                    let (requests, hits) = handle
+                        .filter_postings_by_shard_in_place_with_known_owned(
+                            &mut postings,
+                            shard_index,
+                            shard_count,
+                            Some(&mut known),
+                        );
+                    assert_eq!(requests, input.len());
+                    assert_eq!(known.len(), postings.len());
+                    let expected: Vec<u64> = input
+                        .iter()
+                        .copied()
+                        .filter(|id| match handle.fetch(*id) {
+                            Some(h) => h % shard_count == shard_index,
+                            None => true,
+                        })
+                        .collect();
+                    assert_eq!(postings, expected, "shard {shard_index}/{shard_count}");
+                    for (&id, &known) in postings.iter().zip(&known) {
+                        let owned = handle.fetch(id).map(|h| h % shard_count == shard_index);
+                        assert_eq!(known, owned == Some(true), "id {id}");
+                    }
+                    assert_eq!(
+                        hits,
+                        input
+                            .iter()
+                            .filter(|id| handle.fetch(**id).is_some())
+                            .count()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_input_clears_known_owned_output() {
+        let cache = SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * 64);
+        let block = cache.get_block_cache("tenant", "blk");
+        let mut postings = Vec::new();
+        let mut known = vec![true; 7];
+        let result = block.filter_postings_by_shard_in_place_with_known_owned(
+            &mut postings,
+            0,
+            4,
+            Some(&mut known),
+        );
+        assert_eq!(result, (0, 0));
+        assert!(known.is_empty());
     }
 }

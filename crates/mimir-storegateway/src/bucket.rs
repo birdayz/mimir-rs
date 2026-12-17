@@ -40,7 +40,10 @@ pub const TARGET_QUERY_STREAM_BATCH_MESSAGE_SIZE: usize = 1024 * 1024;
 /// Go `fallbackStreamingBatchSize`.
 pub const FALLBACK_STREAMING_BATCH_SIZE: usize = 256;
 
-/// 32-byte, heap-free chunk reference spooled between the series and the chunks phase.
+/// 32-byte chunk reference spooled between the series and the chunks phase.
+///
+/// One batch writes all of its refs into a single flat `Vec<CompactChunkRef>` arena; each
+/// series only keeps a `(start, len)` range into it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CompactChunkRef {
     pub(crate) block_idx: u32,
@@ -67,24 +70,21 @@ impl CompactChunkRef {
         );
     }
 
-    pub(crate) fn from_metas(
+    pub(crate) fn append_from_metas(
         metas: &[mimir_tsdb::chunks_block::ChunkMeta],
         block_idx: u32,
         min_t: i64,
         max_t: i64,
         stats: &mut QueryStats,
-    ) -> Vec<Self> {
-        let count = metas
-            .iter()
-            .filter(|m| m.overlaps_closed_interval(min_t, max_t))
-            .count();
-        let mut refs = Vec::with_capacity(count);
+        out: &mut Vec<Self>,
+    ) -> Result<(u32, u32), String> {
+        let start = checked_arena_offset(out.len())?;
         for (idx, meta) in metas.iter().enumerate() {
             if !meta.overlaps_closed_interval(min_t, max_t) {
                 continue;
             }
             let chunk_len = crate::series_refs::infer_chunk_length(metas, idx, stats);
-            refs.push(Self {
+            out.push(Self {
                 block_idx,
                 segment_file: crate::series_refs::chunk_segment_file(meta.ref_id),
                 seg_file_offset: crate::series_refs::chunk_offset(meta.ref_id),
@@ -93,7 +93,10 @@ impl CompactChunkRef {
                 max_time: meta.max_time,
             });
         }
-        refs
+        let len = checked_arena_offset(out.len())?
+            .checked_sub(start)
+            .ok_or_else(|| "chunk ref arena length underflow".to_string())?;
+        Ok((start, len))
     }
 
     fn ref_id(&self) -> u64 {
@@ -106,6 +109,23 @@ impl CompactChunkRef {
             .cmp(&other.min_time)
             .then(self.max_time.cmp(&other.max_time))
     }
+}
+
+/// A chunk-ref arena position. Ranges stay `u32` for a compact 8-byte representation;
+/// every conversion from a `usize` length is checked so truncation is impossible.
+pub(crate) fn checked_arena_offset(len: usize) -> Result<u32, String> {
+    u32::try_from(len).map_err(|_| "chunk ref arena exceeds u32::MAX entries".to_string())
+}
+
+/// Resolves a `(start, len)` arena range, rejecting wrapped or out-of-bounds arithmetic
+/// instead of slicing with truncated `u32` offsets.
+pub(crate) fn slice_arena<T>(arena: &[T], start: u32, len: u32) -> Result<&[T], String> {
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| "chunk ref arena range overflow".to_string())?;
+    arena
+        .get(start as usize..end as usize)
+        .ok_or_else(|| "chunk ref arena range out of bounds".to_string())
 }
 
 /// Fast byte-level Prometheus label set comparison matching Go `labels.Compare` / `Labels::cmp`.
@@ -164,7 +184,7 @@ fn cmp_labels_fast(a: &Labels, b: &Labels) -> std::cmp::Ordering {
 struct HeapEntry {
     lset: Labels,
     block_idx: usize,
-    refs: Vec<CompactChunkRef>,
+    refs: (u32, u32),
 }
 
 impl PartialEq for HeapEntry {
@@ -209,7 +229,8 @@ struct LoadCtx<'a> {
 
 struct LoadedBatch {
     next_offset: usize,
-    series: Vec<(Labels, Vec<CompactChunkRef>)>,
+    series: Vec<(Labels, (u32, u32))>,
+    refs: Vec<CompactChunkRef>,
     filter_duration: Duration,
     load_duration: Duration,
 }
@@ -226,6 +247,7 @@ fn load_series_batch(
     start_offset: usize,
     block_idx: u32,
     ctx: &LoadCtx<'_>,
+    from_cache: bool,
     stop: &CancelFn,
 ) -> Result<LoadedBatch, String> {
     let mut local = LocalStatsGuard {
@@ -236,19 +258,24 @@ fn load_series_batch(
     let mut filter_duration = Duration::ZERO;
     let mut load_duration = Duration::ZERO;
     let mut batch_postings: Vec<u64> = Vec::new();
+    let mut known_owned: Vec<bool> = Vec::new();
+    let mut refs_arena: Vec<CompactChunkRef> = Vec::new();
     while offset < postings.len() {
         check_canceled(stop)?;
         let end = (offset + ctx.batch_limit).min(postings.len());
         batch_postings.clear();
         batch_postings.extend_from_slice(&postings[offset..end]);
+        known_owned.clear();
+        refs_arena.clear();
         offset = end;
         if let (Some(shard), Some(hasher)) = (ctx.shard, hasher) {
             let filter_start = std::time::Instant::now();
-            crate::series_refs::filter_postings_by_cached_shard_hash_in_place(
+            crate::series_refs::filter_postings_by_cached_shard_hash_in_place_with_known_owned(
                 &mut batch_postings,
                 shard,
                 hasher,
                 &mut local.stats,
+                &mut known_owned,
             );
             filter_duration += filter_start.elapsed();
             if batch_postings.is_empty() {
@@ -268,9 +295,16 @@ fn load_series_batch(
                 ctx.max_time,
                 ctx.shard,
                 hasher,
+                (ctx.shard.is_some()
+                    && hasher.is_some()
+                    && known_owned.len() == batch_postings.len())
+                .then_some(known_owned.as_slice()),
+                true,
                 ctx.matchers,
                 pending,
+                from_cache,
                 &mut local.stats,
+                &mut refs_arena,
             )
             .map_err(|err| format!("fetch series for block {}: {err}", block.meta.ulid))?;
         load_duration += load_start.elapsed();
@@ -286,6 +320,7 @@ fn load_series_batch(
         return Ok(LoadedBatch {
             next_offset: offset,
             series,
+            refs: refs_arena,
             filter_duration,
             load_duration,
         });
@@ -293,6 +328,7 @@ fn load_series_batch(
     Ok(LoadedBatch {
         next_offset: offset,
         series: Vec::new(),
+        refs: Vec::new(),
         filter_duration,
         load_duration,
     })
@@ -307,14 +343,19 @@ struct BlockSeriesCursor<'a> {
     postings: Vec<u64>,
     postings_len: usize,
     pending: Vec<LabelMatcher>,
+    from_cache: bool,
     next_offset: usize,
-    batch: std::collections::VecDeque<(Labels, Vec<CompactChunkRef>)>,
+    batch: Vec<(Labels, (u32, u32))>,
+    batch_pos: usize,
+    refs: Vec<CompactChunkRef>,
 }
 
 impl BlockSeriesCursor<'_> {
     fn apply(&mut self, loaded: LoadedBatch) {
         self.next_offset = loaded.next_offset;
-        self.batch = loaded.series.into();
+        self.batch = loaded.series;
+        self.batch_pos = 0;
+        self.refs = loaded.refs;
         if self.next_offset >= self.postings.len() && !self.postings.is_empty() {
             self.postings = Vec::new();
             self.pending = Vec::new();
@@ -322,24 +363,94 @@ impl BlockSeriesCursor<'_> {
     }
 
     fn exhausted(&self) -> bool {
-        self.batch.is_empty() && self.next_offset >= self.postings_len
+        self.batch_pos >= self.batch.len() && self.next_offset >= self.postings_len
     }
 
     fn push_front(
         &mut self,
         heap: &mut std::collections::BinaryHeap<std::cmp::Reverse<HeapEntry>>,
     ) {
-        if let Some((lset, refs)) = self.batch.pop_front() {
-            heap.push(std::cmp::Reverse(HeapEntry {
-                lset,
-                block_idx: self.block_idx,
-                refs,
-            }));
+        if self.batch_pos >= self.batch.len() {
+            return;
         }
+        let (lset, refs) =
+            std::mem::replace(&mut self.batch[self.batch_pos], (Labels::empty(), (0, 0)));
+        self.batch_pos += 1;
+        heap.push(std::cmp::Reverse(HeapEntry {
+            lset,
+            block_idx: self.block_idx,
+            refs,
+        }));
+    }
+
+    fn has_buffered_series(&self) -> bool {
+        self.batch_pos < self.batch.len()
+    }
+
+    fn refs(&self, range: (u32, u32)) -> Result<&[CompactChunkRef], String> {
+        slice_arena(&self.refs, range.0, range.1)
+    }
+}
+
+/// A (start, len) range into either the owning cursor's batch arena or the query-level
+/// stable scratch. Stable ranges are what make it safe to refill a cursor while popped
+/// entries of its previous batch are still waiting to be merged.
+#[derive(Clone, Copy, Debug)]
+struct HeldRefs {
+    start: u32,
+    len: u32,
+    stable: bool,
+}
+
+impl HeldRefs {
+    fn cursor(range: (u32, u32)) -> Self {
+        Self {
+            start: range.0,
+            len: range.1,
+            stable: false,
+        }
+    }
+
+    fn range(self) -> (u32, u32) {
+        (self.start, self.len)
     }
 }
 
 /// Refills the (batch-exhausted) cursors `idxs` in parallel and pushes their new front onto `heap`.
+/// Resolves a held chunk-ref range to bytes. Ranges flagged "stable" point into the
+/// query-level snapshot scratch, so they survive refill_cursors replacing a batch.
+fn held_refs<'a>(
+    cursors: &'a [BlockSeriesCursor<'_>],
+    stable: &'a [CompactChunkRef],
+    block_idx: usize,
+    held: HeldRefs,
+) -> Result<&'a [CompactChunkRef], String> {
+    if held.stable {
+        slice_arena(stable, held.start, held.len)
+    } else {
+        cursors[block_idx].refs(held.range())
+    }
+}
+
+/// Copies a cursor-owned range into stable scratch before a refill can drop its batch arena.
+fn snapshot_held(
+    cursors: &[BlockSeriesCursor<'_>],
+    block_idx: usize,
+    held: HeldRefs,
+    stable: &mut Vec<CompactChunkRef>,
+) -> Result<HeldRefs, String> {
+    if held.stable || held.len == 0 {
+        return Ok(held);
+    }
+    let start = checked_arena_offset(stable.len())?;
+    stable.extend_from_slice(cursors[block_idx].refs(held.range())?);
+    Ok(HeldRefs {
+        start,
+        len: held.len,
+        stable: true,
+    })
+}
+
 fn refill_cursors(
     cursors: &mut [BlockSeriesCursor<'_>],
     idxs: &[usize],
@@ -361,6 +472,7 @@ fn refill_cursors(
                 cursor.next_offset,
                 cursor.block_idx as u32,
                 ctx,
+                cursor.from_cache,
                 stop,
             )
         })?
@@ -867,7 +979,7 @@ pub(crate) fn check_canceled(is_canceled: &CancelFn) -> Result<(), String> {
     }
 }
 
-pub type ExpandedPostingsResult = Result<(Vec<u64>, Vec<LabelMatcher>), String>;
+pub(crate) type ExpandedPostingsResult = Result<(Vec<u64>, Vec<LabelMatcher>, bool), String>;
 
 /// Go `expandedPostingsPromise`: the first caller computes, concurrent callers wait for the
 /// result but stop waiting as soon as their own request is canceled.
@@ -1802,8 +1914,11 @@ impl BucketStore {
                 postings: Vec::new(),
                 postings_len: 0,
                 pending: Vec::new(),
+                from_cache: false,
                 next_offset: 0,
-                batch: std::collections::VecDeque::new(),
+                batch: Vec::new(),
+                batch_pos: 0,
+                refs: Vec::new(),
             })
             .collect();
 
@@ -1811,9 +1926,9 @@ impl BucketStore {
             crate::runtime::run_bounded_parallel(&cursors, is_canceled, |cursor, stop| {
                 check_canceled(stop)?;
                 let expand_start = std::time::Instant::now();
-                let (postings, pending) = cursor
+                let (postings, pending, from_cache) = cursor
                     .index
-                    .expanded_postings_promise_cancelable(matchers, request_stats, stop)
+                    .expanded_postings_promise_cancelable_inner(matchers, request_stats, stop)
                     .map_err(|err| {
                         format!("fetch series for block {}: {err}", cursor.block.meta.ulid)
                     })?;
@@ -1827,21 +1942,24 @@ impl BucketStore {
                     0,
                     cursor.block_idx as u32,
                     &ctx,
+                    from_cache,
                     stop,
                 )?;
-                Ok((postings, pending, expand_duration, first))
+                Ok((postings, pending, from_cache, expand_duration, first))
             })?;
         let mut max_expand = Duration::ZERO;
         let mut max_load = Duration::ZERO;
         let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<HeapEntry>> =
             std::collections::BinaryHeap::with_capacity(cursors.len());
-        for (cursor, (postings, pending, expand_duration, first)) in cursors.iter_mut().zip(initial)
+        for (cursor, (postings, pending, from_cache, expand_duration, first)) in
+            cursors.iter_mut().zip(initial)
         {
             max_expand = max_expand.max(expand_duration + first.filter_duration);
             max_load = max_load.max(first.load_duration);
             cursor.postings_len = postings.len();
             cursor.postings = postings;
             cursor.pending = pending;
+            cursor.from_cache = from_cache;
             cursor.apply(first);
             cursor.push_front(&mut heap);
         }
@@ -1863,8 +1981,9 @@ impl BucketStore {
         let mut spool_refs: Vec<CompactChunkRef> = Vec::new();
         let mut spool_ends: Vec<u32> = Vec::new();
         let mut window_labels: Vec<Labels> = Vec::new();
+        let mut held_tmp: Vec<CompactChunkRef> = Vec::new();
         let mut merged_tmp: Vec<CompactChunkRef> = Vec::new();
-        let mut extra: Vec<(usize, Vec<CompactChunkRef>)> = Vec::new();
+        let mut extra: Vec<(usize, HeldRefs)> = Vec::new();
         let mut popped: Vec<usize> = Vec::new();
         let mut needs_refill: Vec<usize> = Vec::new();
         let mut total_series = 0usize;
@@ -1886,6 +2005,10 @@ impl BucketStore {
                 popped.clear();
                 extra.clear();
                 popped.push(block_idx);
+                let mut first_refs = HeldRefs::cursor(refs);
+                // Popped entries borrow their cursor's batch arena, which a refill below
+                // replaces. Snapshot first/extra into the stable scratch before refilling.
+                held_tmp.clear();
                 let mut advanced = 0usize;
                 loop {
                     loop {
@@ -1900,7 +2023,13 @@ impl BucketStore {
                             break;
                         };
                         popped.push(entry.block_idx);
-                        extra.push((entry.block_idx, entry.refs));
+                        let held = snapshot_held(
+                            &cursors,
+                            entry.block_idx,
+                            HeldRefs::cursor(entry.refs),
+                            &mut held_tmp,
+                        )?;
+                        extra.push((entry.block_idx, held));
                     }
                     if advanced == popped.len() {
                         break;
@@ -1908,7 +2037,7 @@ impl BucketStore {
                     needs_refill.clear();
                     for &idx in &popped[advanced..] {
                         let cursor = &mut cursors[idx];
-                        if cursor.batch.is_empty() {
+                        if !cursor.has_buffered_series() {
                             if !cursor.exhausted() {
                                 needs_refill.push(idx);
                             }
@@ -1918,6 +2047,12 @@ impl BucketStore {
                     }
                     advanced = popped.len();
                     if !needs_refill.is_empty() {
+                        first_refs = snapshot_held(&cursors, block_idx, first_refs, &mut held_tmp)?;
+                        for held in extra.iter_mut() {
+                            if needs_refill.contains(&held.0) {
+                                held.1 = snapshot_held(&cursors, held.0, held.1, &mut held_tmp)?;
+                            }
+                        }
                         refill_cursors(
                             &mut cursors,
                             &needs_refill,
@@ -1935,27 +2070,35 @@ impl BucketStore {
                         0
                     }
                 };
-                window_chunk_count += charged_refs(block_idx, refs.len())
+                let first_len = first_refs.len as usize;
+                window_chunk_count += charged_refs(block_idx, first_len)
                     + extra
                         .iter()
-                        .map(|(idx, r)| charged_refs(*idx, r.len()))
+                        .map(|(idx, r)| charged_refs(*idx, r.len as usize))
                         .sum::<usize>();
                 if extra.is_empty() {
                     if !req.skip_chunks {
-                        spool_refs.extend_from_slice(&refs);
+                        spool_refs.extend_from_slice(held_refs(
+                            &cursors, &held_tmp, block_idx, first_refs,
+                        )?);
                     }
                 } else {
-                    let merged_len = refs.len() + extra.iter().map(|(_, r)| r.len()).sum::<usize>();
+                    let merged_len =
+                        first_len + extra.iter().map(|(_, r)| r.len as usize).sum::<usize>();
                     if !req.skip_chunks {
                         // Go `mergeSeriesChunkRefs` takes the later block first on equal
                         // (minTime, maxTime), so the parts are laid out in reverse block order
-                        // before the stable sort.
+                        // before the stable sort. Snapshot any remaining cursor-owned ranges
+                        // first: refills above already replaced their batch arenas.
                         merged_tmp.clear();
                         merged_tmp.reserve(merged_len);
-                        for (_, part_refs) in extra.iter().rev() {
-                            merged_tmp.extend_from_slice(part_refs);
+                        for &(idx, held) in extra.iter().rev() {
+                            merged_tmp
+                                .extend_from_slice(held_refs(&cursors, &held_tmp, idx, held)?);
                         }
-                        merged_tmp.extend_from_slice(&refs);
+                        merged_tmp.extend_from_slice(held_refs(
+                            &cursors, &held_tmp, block_idx, first_refs,
+                        )?);
                         merged_tmp.sort_by(|a, b| a.time_order(b));
                         spool_refs.extend_from_slice(&merged_tmp);
                     }
@@ -1990,6 +2133,7 @@ impl BucketStore {
         drop(heap);
         drop(cursors);
         drop(window_labels);
+        drop(held_tmp);
         drop(merged_tmp);
         drop(extra);
         drop(popped);
@@ -2878,7 +3022,7 @@ mod perf_w2_bucket_tests {
             entries.push(HeapEntry {
                 lset,
                 block_idx: i % 8,
-                refs: Vec::new(),
+                refs: (0, 0),
             });
         }
         // Verify HeapEntry tie-break on block_idx for identical label sets in both directions.
@@ -2886,12 +3030,12 @@ mod perf_w2_bucket_tests {
         let e_low = HeapEntry {
             lset: tie_lset.clone(),
             block_idx: 2,
-            refs: Vec::new(),
+            refs: (0, 0),
         };
         let e_high = HeapEntry {
             lset: tie_lset,
             block_idx: 5,
-            refs: Vec::new(),
+            refs: (0, 0),
         };
         assert_eq!(e_low.cmp(&e_high), std::cmp::Ordering::Less);
         assert_eq!(e_high.cmp(&e_low), std::cmp::Ordering::Greater);
@@ -2924,6 +3068,29 @@ mod perf_w2_bucket_tests {
     }
 
     #[test]
+    fn chunk_ref_arena_offsets_are_checked_at_u32_boundary() {
+        assert_eq!(checked_arena_offset(0).unwrap(), 0);
+        assert_eq!(checked_arena_offset(u32::MAX as usize).unwrap(), u32::MAX);
+        assert!(checked_arena_offset(u32::MAX as usize + 1).is_err());
+        assert!(checked_arena_offset(usize::MAX).is_err());
+
+        let arena = [CompactChunkRef {
+            block_idx: 0,
+            segment_file: 0,
+            seg_file_offset: 0,
+            length: 0,
+            min_time: 0,
+            max_time: 0,
+        }];
+        assert_eq!(slice_arena(&arena, 0, 1).unwrap().len(), 1);
+        assert_eq!(slice_arena(&arena, 1, 0).unwrap().len(), 0);
+        assert!(slice_arena(&arena, 0, 2).is_err());
+        assert!(slice_arena(&arena, u32::MAX, 1).is_err());
+        assert!(slice_arena(&arena, u32::MAX, 2).is_err());
+        assert!(slice_arena(&arena, u32::MAX, u32::MAX).is_err());
+    }
+
+    #[test]
     fn compact_chunk_ref_matches_series_chunk_ref_clamping_and_stats() {
         use mimir_tsdb::chunks_block::ChunkMeta;
 
@@ -2949,7 +3116,17 @@ mod perf_w2_bucket_tests {
         ];
         let mut s_compact = QueryStats::default();
         let mut s_ref = QueryStats::default();
-        let mut compact = CompactChunkRef::from_metas(&metas, 0, 10, 40, &mut s_compact);
+        let mut compact_arena = Vec::new();
+        let compact_range = CompactChunkRef::append_from_metas(
+            &metas,
+            0,
+            10,
+            40,
+            &mut s_compact,
+            &mut compact_arena,
+        )
+        .unwrap();
+        let mut compact = compact_arena.clone();
         let mut legacy =
             crate::series_refs::metas_to_chunk_refs(&metas, Ulid::new(), 10, 40, &mut s_ref);
         assert_eq!(
@@ -2960,6 +3137,7 @@ mod perf_w2_bucket_tests {
             s_compact.chunks_fallback_size_count,
             s_ref.chunks_fallback_size_count
         );
+        assert_eq!(compact_range.1 as usize, legacy.len());
         assert_eq!(compact.len(), legacy.len());
         for (c, l) in compact.iter().zip(legacy.iter()) {
             assert_eq!(c.segment_file, l.segmentFile);
@@ -3002,5 +3180,825 @@ mod perf_w2_bucket_tests {
         crate::series_refs::clamp_last_chunk_length(&mut legacy, &tighten);
         assert_eq!(compact.last().unwrap().length, 40);
         assert_eq!(legacy.last().unwrap().length, 40);
+    }
+}
+
+#[cfg(test)]
+mod perf_w5c_load_series_bench {
+    use super::*;
+
+    fn median_ms(mut samples: Vec<f64>) -> f64 {
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        samples[samples.len() / 2]
+    }
+
+    fn test_meta(id: Ulid) -> BlockMeta {
+        BlockMeta {
+            ulid: id,
+            min_time: 0,
+            max_time: 10_000,
+            stats: Default::default(),
+            compaction: Default::default(),
+            version: 1,
+            out_of_order: false,
+            thanos: mimir_storage::shipper::ThanosMeta {
+                version: 1,
+                labels: Default::default(),
+                source: mimir_storage::shipper::SourceType::Test,
+                segment_files: vec!["000001".to_string()],
+                ..Default::default()
+            },
+        }
+    }
+
+    fn build_index(series: usize) -> (Ulid, Vec<u8>, BlockMeta) {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Ulid::from_parts(42, 42);
+        let path = dir.path().join("index");
+        let mut writer = mimir_tsdb::index::IndexWriter::new(&path).unwrap();
+        let mut all_labels = Vec::with_capacity(series);
+        for i in 0..series {
+            all_labels.push(Labels::from_pairs([
+                ("__name__", "metric"),
+                ("cluster", "prod-eu-west-1"),
+                ("container", "app"),
+                (
+                    "instance",
+                    format!("10.0.{}.{}:9100", i / 250, i % 250).as_str(),
+                ),
+                ("job", "kubernetes-pods"),
+                ("namespace", "mimir-prod"),
+                ("node", format!("node-{}", i % 97).as_str()),
+                ("pod", format!("app-{i:05}-abcde").as_str()),
+                ("version", "v1.2.3"),
+                ("zone", ["a", "b", "c"][i % 3]),
+            ]));
+        }
+        all_labels.sort();
+        let mut symbols: Vec<String> = all_labels
+            .iter()
+            .flat_map(|l| l.iter().flat_map(|(n, v)| [n.to_string(), v.to_string()]))
+            .collect();
+        symbols.sort();
+        symbols.dedup();
+        for symbol in symbols {
+            writer.add_symbol(&symbol).unwrap();
+        }
+        for (i, labels) in all_labels.iter().enumerate() {
+            writer
+                .add_series(
+                    i as u64,
+                    labels,
+                    &[mimir_tsdb::chunks_block::ChunkMeta {
+                        ref_id: 8 + i as u64,
+                        min_time: 0,
+                        max_time: 100,
+                        chunk: None,
+                    }],
+                )
+                .unwrap();
+        }
+        writer.close().unwrap();
+        let index = std::fs::read(path).unwrap();
+        (id, index, test_meta(id))
+    }
+
+    fn build_index_custom(
+        series: &[(Labels, Vec<mimir_tsdb::chunks_block::ChunkMeta>)],
+    ) -> (Ulid, Vec<u8>, BlockMeta) {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Ulid::from_parts(7, 7);
+        let path = dir.path().join("index");
+        let mut writer = mimir_tsdb::index::IndexWriter::new(&path).unwrap();
+        let mut sorted: Vec<&(Labels, Vec<mimir_tsdb::chunks_block::ChunkMeta>)> =
+            series.iter().collect();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut symbols: Vec<String> = sorted
+            .iter()
+            .flat_map(|(l, _)| l.iter().flat_map(|(n, v)| [n.to_string(), v.to_string()]))
+            .collect();
+        symbols.sort();
+        symbols.dedup();
+        for symbol in symbols {
+            writer.add_symbol(&symbol).unwrap();
+        }
+        for (i, (labels, metas)) in sorted.iter().enumerate() {
+            // IndexWriter requires chunk refs to be non-decreasing in series order.
+            let mut metas = (*metas).clone();
+            for (chunk_idx, meta) in metas.iter_mut().enumerate() {
+                meta.ref_id = 8 + (i as u64) * 4 + chunk_idx as u64;
+            }
+            writer.add_series(i as u64, labels, &metas).unwrap();
+        }
+        writer.close().unwrap();
+        let index = std::fs::read(path).unwrap();
+        (id, index, test_meta(id))
+    }
+
+    fn make_block_with_cache(
+        id: Ulid,
+        index: Vec<u8>,
+        meta: BlockMeta,
+        cache: Arc<dyn IndexCache>,
+    ) -> Arc<BucketBlock> {
+        let mut objects = HashMap::new();
+        objects.insert(format!("{id}/index"), index.clone());
+        objects.insert(format!("{id}/chunks/000001"), Vec::new());
+        Arc::new(BucketBlock::new(
+            "bench-user".to_string(),
+            meta,
+            Arc::new(crate::bucket::ObjectBucketReader::new(objects)),
+            "unused".to_string(),
+            cache,
+            Arc::new(crate::bucket_index_reader::IndexBytesHeaderReader::new(index).unwrap()),
+            crate::partitioner::new_gap_based_partitioners(1, 1, 1, None),
+        ))
+    }
+
+    fn make_block(id: Ulid, index: Vec<u8>, meta: BlockMeta) -> Arc<BucketBlock> {
+        make_block_with_cache(id, index, meta, crate::bucket::new_noop_index_cache())
+    }
+
+    fn run_all(
+        block: &BucketBlock,
+        index: &crate::bucket_index_reader::BucketIndexReader,
+        hasher: Option<&crate::series_refs::cachedSeriesHasher>,
+        postings: &[u64],
+        pending: &[LabelMatcher],
+        ctx: &LoadCtx<'_>,
+        shard: Option<&mimir_storage::sharding::ShardSelector>,
+    ) -> usize {
+        let mut offset = 0usize;
+        let mut total = 0usize;
+        while offset < postings.len() {
+            let batch = load_series_batch(
+                block,
+                index,
+                hasher,
+                postings,
+                pending,
+                offset,
+                0,
+                ctx,
+                false,
+                &|| false,
+            )
+            .unwrap();
+            total += batch.series.len();
+            if batch.next_offset == offset {
+                break;
+            }
+            offset = batch.next_offset;
+        }
+        std::hint::black_box((total, shard));
+        total
+    }
+
+    /// Selects only the metric-name group so every other matcher stays pending.
+    #[derive(Clone)]
+    struct SelectNameOnly;
+
+    impl PostingsSelectionStrategy for SelectNameOnly {
+        fn name(&self) -> String {
+            "select-name-only".to_string()
+        }
+
+        fn select_postings(
+            &self,
+            groups: &mut [PostingGroup],
+        ) -> (Vec<PostingGroup>, Vec<PostingGroup>) {
+            let mut selected = Vec::new();
+            let mut omitted = Vec::new();
+            for group in groups.iter() {
+                if group.keys.iter().any(|k| k.name == "__name__") {
+                    selected.push(group.clone());
+                } else {
+                    omitted.push(group.clone());
+                }
+            }
+            (selected, omitted)
+        }
+    }
+
+    fn labels_of(pairs: &[(&str, &str)]) -> Labels {
+        Labels::from_pairs(pairs.iter().map(|(n, v)| (*n, *v)))
+    }
+
+    fn chunk_meta(
+        segment_file: u32,
+        min_time: i64,
+        max_time: i64,
+    ) -> mimir_tsdb::chunks_block::ChunkMeta {
+        mimir_tsdb::chunks_block::ChunkMeta {
+            ref_id: crate::series_refs::chunk_ref(segment_file, 8),
+            min_time,
+            max_time,
+            chunk: None,
+        }
+    }
+
+    fn label_strings(labels: &Labels) -> Vec<(String, String)> {
+        labels
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn load_series_batch_filters_out_of_window_cached_owned_series_and_keeps_accounting() {
+        let b = labels_of(&[("__name__", "metric"), ("instance", "b")]);
+        let shard_index = (b.stable_hash() & 1) ^ 1;
+        let mut suffix = 0usize;
+        let mut pick = |prefix: &str| loop {
+            let labels = labels_of(&[
+                ("__name__", "metric"),
+                ("instance", &format!("{prefix}{suffix}")),
+            ]);
+            suffix += 1;
+            if labels.stable_hash() & 1 == shard_index {
+                return labels;
+            }
+        };
+        let a = pick("a");
+        let c = pick("c");
+        let series = vec![
+            (a.clone(), vec![chunk_meta(1, 500, 600)]),
+            (b.clone(), vec![chunk_meta(2, 0, 100)]),
+            (c.clone(), vec![chunk_meta(3, 0, 100)]),
+        ];
+        let (id, index, meta) = build_index_custom(&series);
+        let block = make_block(id, index, meta);
+        let strategy: Arc<dyn PostingsSelectionStrategy> =
+            Arc::new(crate::bucket_index_postings::WorstCaseFetchedDataStrategy {
+                posting_list_actual_size_factor: 1.0,
+            });
+        let index_reader = block.index_reader(strategy);
+        let matchers =
+            vec![
+                LabelMatcher::new(mimir_tsdb::matcher::MatchType::Equal, "__name__", "metric")
+                    .unwrap(),
+            ];
+        let (postings, pending) = index_reader
+            .expanded_postings_with_pending(&matchers)
+            .unwrap();
+        assert_eq!(postings.len(), 3);
+
+        let shard = mimir_storage::sharding::ShardSelector::new(shard_index, 2);
+        let hasher = crate::series_refs::cachedSeriesHasher::with_capacity(1024);
+        let mut warm_stats = QueryStats::default();
+        for (&id, labels) in postings.iter().zip([&a, &b, &c]) {
+            if labels != &b {
+                use crate::series_refs::seriesHasher as _;
+                hasher.Hash(id, labels, &mut warm_stats);
+            }
+        }
+        assert_eq!(warm_stats.series_hash_cache_hits, 0);
+        assert_eq!(warm_stats.series_hash_cache_requests, 2);
+
+        let run = |request_stats: &Arc<crate::stats::SafeQueryStats>| {
+            let ctx = LoadCtx {
+                min_time: 0,
+                max_time: 100,
+                matchers: &matchers,
+                shard: Some(&shard),
+                batch_limit: 10,
+                request_stats,
+            };
+            load_series_batch(
+                &block,
+                &index_reader,
+                Some(&hasher),
+                &postings,
+                &pending,
+                0,
+                0,
+                &ctx,
+                false,
+                &|| false,
+            )
+            .unwrap()
+        };
+
+        let first_stats = Arc::new(crate::stats::SafeQueryStats::new());
+        let first = run(&first_stats);
+        assert_eq!(
+            first
+                .series
+                .iter()
+                .map(|(labels, _)| label_strings(labels))
+                .collect::<Vec<_>>(),
+            vec![label_strings(&c)]
+        );
+        let first_stats = first_stats.export();
+        assert_eq!(first_stats.series_hash_cache_requests, 5);
+        assert_eq!(first_stats.series_hash_cache_hits, 3);
+
+        let second_stats = Arc::new(crate::stats::SafeQueryStats::new());
+        let second = run(&second_stats);
+        assert_eq!(
+            second
+                .series
+                .iter()
+                .map(|(labels, _)| label_strings(labels))
+                .collect::<Vec<_>>(),
+            vec![label_strings(&c)]
+        );
+        let second_stats = second_stats.export();
+        assert_eq!(second_stats.series_hash_cache_requests, 4);
+        assert_eq!(second_stats.series_hash_cache_hits, 4);
+        assert_eq!(first.series.len(), second.series.len());
+    }
+
+    fn assert_pending_matcher_filters_cached_and_uncached(
+        block: &BucketBlock,
+        strategy: Arc<dyn PostingsSelectionStrategy>,
+    ) {
+        let index_reader = block.index_reader(strategy);
+        let matchers = vec![
+            LabelMatcher::new(mimir_tsdb::matcher::MatchType::Equal, "__name__", "metric").unwrap(),
+            LabelMatcher::new(mimir_tsdb::matcher::MatchType::Equal, "job", "keep").unwrap(),
+        ];
+        let (postings, pending, from_cache) = index_reader
+            .expanded_postings_with_pending_cancelable_inner(&matchers, &|| false)
+            .unwrap();
+        assert!(!from_cache);
+        assert_eq!(pending.len(), 1);
+        let load = |reader: &crate::bucket_index_reader::BucketIndexReader,
+                    postings: &[u64],
+                    pending: &[LabelMatcher],
+                    from_cache: bool| {
+            let stats = Arc::new(crate::stats::SafeQueryStats::new());
+            let ctx = LoadCtx {
+                min_time: 0,
+                max_time: 100,
+                matchers: &matchers,
+                shard: None,
+                batch_limit: 10,
+                request_stats: &stats,
+            };
+            let batch = load_series_batch(
+                block,
+                reader,
+                None,
+                postings,
+                pending,
+                0,
+                0,
+                &ctx,
+                from_cache,
+                &|| false,
+            )
+            .unwrap();
+            batch
+                .series
+                .iter()
+                .map(|(labels, _)| label_strings(labels))
+                .collect::<Vec<_>>()
+        };
+        let expected = vec![label_strings(&labels_of(&[
+            ("__name__", "metric"),
+            ("instance", "a"),
+            ("job", "keep"),
+        ]))];
+        assert_eq!(load(&index_reader, &postings, &pending, false), expected);
+
+        // Second expansion is served from the shared cache (same key) with the same pending
+        // matcher, and must return exactly the same series.
+        let (cached_postings, cached_pending, from_cache) = index_reader
+            .expanded_postings_with_pending_cancelable_inner(&matchers, &|| false)
+            .unwrap();
+        assert!(from_cache);
+        assert_eq!(cached_pending, pending);
+        assert_eq!(
+            load(&index_reader, &cached_postings, &cached_pending, true),
+            expected
+        );
+    }
+
+    #[test]
+    fn cursor_refs_survive_multi_batch_refill() {
+        let series = vec![
+            (
+                labels_of(&[("__name__", "metric"), ("instance", "a")]),
+                vec![chunk_meta(1, 0, 10)],
+            ),
+            (
+                labels_of(&[("__name__", "metric"), ("instance", "b")]),
+                vec![chunk_meta(2, 10, 20)],
+            ),
+        ];
+        let (id, index, meta) = build_index_custom(&series);
+        let block = make_block(id, index, meta);
+        let strategy: Arc<dyn PostingsSelectionStrategy> = Arc::new(SelectNameOnly);
+        let matchers =
+            vec![
+                LabelMatcher::new(mimir_tsdb::matcher::MatchType::Equal, "__name__", "metric")
+                    .unwrap(),
+            ];
+        let mut cursor = BlockSeriesCursor {
+            block_idx: 0,
+            block: &block,
+            index: block.index_reader(strategy),
+            hasher: None,
+            postings: Vec::new(),
+            postings_len: 0,
+            pending: Vec::new(),
+            from_cache: false,
+            next_offset: 0,
+            batch: Vec::new(),
+            batch_pos: 0,
+            refs: Vec::new(),
+        };
+        let stats = Arc::new(crate::stats::SafeQueryStats::new());
+        let ctx = LoadCtx {
+            min_time: 0,
+            max_time: 100,
+            matchers: &matchers,
+            shard: None,
+            batch_limit: 1,
+            request_stats: &stats,
+        };
+        let (postings, pending) = cursor
+            .index
+            .expanded_postings_with_pending(&matchers)
+            .unwrap();
+        assert_eq!(postings.len(), 2);
+        let first = load_series_batch(
+            &block,
+            &cursor.index,
+            None,
+            &postings[..1],
+            &pending,
+            0,
+            0,
+            &ctx,
+            false,
+            &|| false,
+        )
+        .unwrap();
+        let second = load_series_batch(
+            &block,
+            &cursor.index,
+            None,
+            &postings[1..],
+            &pending,
+            0,
+            0,
+            &ctx,
+            false,
+            &|| false,
+        )
+        .unwrap();
+
+        let refs_first = first.refs.clone();
+        let refs_second = second.refs.clone();
+        assert_eq!(first.series[0].1, (0, 1));
+        assert_eq!(second.series[0].1, (0, 1));
+        let key = |refs: &[CompactChunkRef]| {
+            refs.iter()
+                .map(|r| (r.block_idx, r.segment_file, r.seg_file_offset, r.length))
+                .collect::<Vec<_>>()
+        };
+        assert_ne!(key(&refs_first), key(&refs_second));
+
+        cursor.apply(first);
+        let mut heap = std::collections::BinaryHeap::new();
+        cursor.push_front(&mut heap);
+        let Some(std::cmp::Reverse(entry)) = heap.pop() else {
+            panic!("first batch must have one series");
+        };
+        let held = HeldRefs::cursor(entry.refs);
+        let mut stable = Vec::new();
+        let held = snapshot_held(std::slice::from_ref(&cursor), 0, held, &mut stable).unwrap();
+        assert!(held.stable);
+
+        // refill_cursors replaces the batch arena; stable refs must keep pointing at the
+        // first batch while cursor-owned refs would now resolve to the new arena.
+        cursor.apply(second);
+        let mut cursors = [cursor];
+        assert_eq!(
+            key(held_refs(&cursors, &stable, 0, held).unwrap()),
+            key(&refs_first)
+        );
+        let cursor_owned = HeldRefs::cursor((0, 1));
+        assert_eq!(
+            key(held_refs(&cursors, &stable, 0, cursor_owned).unwrap()),
+            key(&refs_second)
+        );
+        assert_eq!(key(&cursors[0].refs), key(&refs_second));
+        cursors[0].refs.clear();
+    }
+
+    #[test]
+    fn load_series_batch_applies_pending_matcher_with_index_header_and_full_index() {
+        let series = vec![
+            (
+                labels_of(&[("__name__", "metric"), ("instance", "a"), ("job", "keep")]),
+                vec![chunk_meta(1, 0, 100)],
+            ),
+            (
+                labels_of(&[("__name__", "metric"), ("instance", "b"), ("job", "drop")]),
+                vec![chunk_meta(2, 0, 100)],
+            ),
+            (
+                labels_of(&[("__name__", "other"), ("instance", "c"), ("job", "keep")]),
+                vec![chunk_meta(3, 0, 100)],
+            ),
+        ];
+        let (id, index, meta) = build_index_custom(&series);
+        let strategy: Arc<dyn PostingsSelectionStrategy> = Arc::new(SelectNameOnly);
+        let block = make_block_with_cache(
+            id,
+            index.clone(),
+            meta.clone(),
+            crate::bucket::new_in_memory_index_cache(),
+        );
+        assert!(block.has_index_header);
+        assert_pending_matcher_filters_cached_and_uncached(&block, strategy.clone());
+
+        let mut full_index_block =
+            make_block_with_cache(id, index, meta, crate::bucket::new_in_memory_index_cache());
+        Arc::get_mut(&mut full_index_block)
+            .unwrap()
+            .has_index_header = false;
+        assert_pending_matcher_filters_cached_and_uncached(&full_index_block, strategy);
+    }
+
+    #[test]
+    fn go_written_e2_equality_key_does_not_leak_into_regex_query() {
+        let eq_labels = labels_of(&[("__name__", "metric"), ("env", "~prod")]);
+        let prod_labels = labels_of(&[("__name__", "metric"), ("env", "prod")]);
+        let series = vec![
+            (eq_labels.clone(), vec![chunk_meta(1, 0, 100)]),
+            (prod_labels.clone(), vec![chunk_meta(2, 0, 100)]),
+        ];
+        let (id, index, meta) = build_index_custom(&series);
+        let block =
+            make_block_with_cache(id, index, meta, crate::bucket::new_in_memory_index_cache());
+        let strategy: Arc<dyn PostingsSelectionStrategy> =
+            Arc::new(crate::bucket_index_postings::WorstCaseFetchedDataStrategy {
+                posting_list_actual_size_factor: 1.0,
+            });
+        let index_reader = block.index_reader(strategy.clone());
+        let load = |reader: &crate::bucket_index_reader::BucketIndexReader,
+                    matchers: &[LabelMatcher],
+                    refs: &[u64],
+                    pending: &[LabelMatcher],
+                    from_cache: bool| {
+            let stats = Arc::new(crate::stats::SafeQueryStats::new());
+            let ctx = LoadCtx {
+                min_time: 0,
+                max_time: 100,
+                matchers,
+                shard: None,
+                batch_limit: 10,
+                request_stats: &stats,
+            };
+            load_series_batch(
+                &block,
+                reader,
+                None,
+                refs,
+                pending,
+                0,
+                0,
+                &ctx,
+                from_cache,
+                &|| false,
+            )
+            .unwrap()
+            .series
+            .iter()
+            .map(|(labels, _)| label_strings(labels))
+            .collect::<Vec<_>>()
+        };
+
+        // Go's unescaped E2 key for env="~prod" is identical to the key for env=~"prod".
+        // Simulate a Go-written cache entry: refs for env="~prod" stored under that key.
+        let eq_matcher =
+            LabelMatcher::new(mimir_tsdb::matcher::MatchType::Equal, "env", "~prod").unwrap();
+        let eq_refs = index_reader.expanded_postings(&[eq_matcher]).unwrap();
+        assert_eq!(eq_refs.len(), 1);
+        let go_key = format!("env=~prod{}", '\0');
+        let mut postings_iter = mimir_tsdb::postings::ListPostings::new(eq_refs.clone());
+        let pending: Vec<LabelMatcher> = Vec::new();
+        let data = crate::postings_codec::diff_varint_snappy_with_matchers_encode(
+            &mut postings_iter,
+            eq_refs.len(),
+            &go_key,
+            &pending,
+        )
+        .unwrap();
+        let fresh_reader = block.index_reader(strategy);
+        block.index_cache.StoreExpandedPostings(
+            &block.user_id,
+            block.meta.ulid,
+            go_key.clone(),
+            "worst-case1.0".to_string(),
+            data,
+        );
+
+        // The regex matcher uses the typed namespace, so it must miss the colliding Go E2
+        // entry, expand cold, and return exactly env="prod".
+        let regex_matchers =
+            vec![
+                LabelMatcher::new(mimir_tsdb::matcher::MatchType::RegexMatch, "env", "prod")
+                    .unwrap(),
+            ];
+        let (refs, pending, from_cache) = fresh_reader
+            .expanded_postings_with_pending_cancelable_inner(&regex_matchers, &|| false)
+            .unwrap();
+        assert!(!from_cache);
+        assert!(pending.is_empty());
+        assert_eq!(
+            load(&fresh_reader, &regex_matchers, &refs, &pending, from_cache),
+            vec![label_strings(&prod_labels)]
+        );
+
+        // The second regex query hits the typed cache and still returns exactly env="prod".
+        let (refs, pending, from_cache) = fresh_reader
+            .expanded_postings_with_pending_cancelable_inner(&regex_matchers, &|| false)
+            .unwrap();
+        assert!(from_cache);
+        assert!(pending.is_empty());
+        assert_eq!(
+            load(&fresh_reader, &regex_matchers, &refs, &pending, from_cache),
+            vec![label_strings(&prod_labels)]
+        );
+
+        // Pure equality matchers keep Go's shared E2 key and strategy name.
+        let equality_matchers =
+            vec![LabelMatcher::new(mimir_tsdb::matcher::MatchType::Equal, "env", "prod").unwrap()];
+        let first = fresh_reader
+            .expanded_postings_with_pending_cancelable_inner(&equality_matchers, &|| false)
+            .unwrap();
+        assert!(!first.2);
+        let shared_key = crate::postings_codec::canonical_label_matchers_key(&[
+            mimir_storage::tsdb_blocks::indexcache::LabelMatcher::new(
+                mimir_storage::tsdb_blocks::indexcache::MatchType::Equal,
+                "env",
+                "prod",
+            ),
+        ]);
+        let (data, hit) = block.index_cache.FetchExpandedPostings(
+            &(),
+            &block.user_id,
+            block.meta.ulid,
+            shared_key,
+            "worst-case1.0".to_string(),
+        );
+        assert!(
+            hit && data.is_some(),
+            "pure equality must use Go's E2 entry"
+        );
+        let (refs, pending, from_cache) = fresh_reader
+            .expanded_postings_with_pending_cancelable_inner(&equality_matchers, &|| false)
+            .unwrap();
+        assert!(from_cache);
+        assert_eq!(
+            load(
+                &fresh_reader,
+                &equality_matchers,
+                &refs,
+                &pending,
+                from_cache
+            ),
+            vec![label_strings(&prod_labels)]
+        );
+        assert_eq!(eq_labels.get("env"), "~prod");
+    }
+
+    #[test]
+    fn perf_w5c_load_series_batch_40k() {
+        if std::env::var("PERF_W5C_BENCH").is_err() {
+            return;
+        }
+        let rounds = std::env::var("PERF_W5C_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(9);
+        let series_count = 40_000;
+        let (id, index, meta) = build_index(series_count);
+        let block = make_block(id, index, meta);
+        let strategy: Arc<dyn PostingsSelectionStrategy> =
+            Arc::new(crate::bucket_index_postings::WorstCaseFetchedDataStrategy {
+                posting_list_actual_size_factor: 1.0,
+            });
+        let index_reader = block.index_reader(strategy);
+        let matcher =
+            LabelMatcher::new(mimir_tsdb::matcher::MatchType::Equal, "__name__", "metric").unwrap();
+        let (postings, pending) = index_reader
+            .expanded_postings_with_pending(std::slice::from_ref(&matcher))
+            .unwrap();
+        assert_eq!(series_count, postings.len());
+
+        let stats = Arc::new(crate::stats::SafeQueryStats::new());
+        let matchers =
+            vec![
+                LabelMatcher::new(mimir_tsdb::matcher::MatchType::Equal, "__name__", "metric")
+                    .unwrap(),
+            ];
+        let unsharded_ctx = LoadCtx {
+            min_time: 0,
+            max_time: 10_000,
+            matchers: &matchers,
+            shard: None,
+            batch_limit: series_count,
+            request_stats: &stats,
+        };
+        let first = run_all(
+            &block,
+            &index_reader,
+            None,
+            &postings,
+            &pending,
+            &unsharded_ctx,
+            None,
+        );
+        assert_eq!(series_count, first);
+        let mut unsharded = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let start = std::time::Instant::now();
+            let got = run_all(
+                &block,
+                &index_reader,
+                None,
+                &postings,
+                &pending,
+                &unsharded_ctx,
+                None,
+            );
+            assert_eq!(series_count, got);
+            unsharded.push(start.elapsed().as_secs_f64() * 1e3);
+        }
+
+        let shard = mimir_storage::sharding::ShardSelector::new(0, 16);
+        // 40k entries must all fit in one generation so the warm run is a 100% prefilter hit.
+        let cache_bytes = 16 * 1024 * 1024;
+        assert!(
+            cache_bytes
+                >= series_count
+                    * crate::hashcache::APPROX_BYTES_PER_ENTRY as usize
+                    * crate::hashcache::NUM_GENERATIONS
+        );
+        let hasher = crate::series_refs::cachedSeriesHasher::with_capacity(cache_bytes);
+        let sharded_ctx = LoadCtx {
+            min_time: 0,
+            max_time: 10_000,
+            matchers: &matchers,
+            shard: Some(&shard),
+            batch_limit: series_count,
+            request_stats: &stats,
+        };
+        let cold_start = std::time::Instant::now();
+        let cold_count = run_all(
+            &block,
+            &index_reader,
+            Some(&hasher),
+            &postings,
+            &pending,
+            &sharded_ctx,
+            Some(&shard),
+        );
+        let cold_ms = cold_start.elapsed().as_secs_f64() * 1e3;
+        assert!(cold_count > 0 && cold_count < series_count);
+
+        let mut prefilter_stats = QueryStats::default();
+        let mut prefilter_postings = postings.clone();
+        let mut known_owned = Vec::new();
+        crate::series_refs::filter_postings_by_cached_shard_hash_in_place_with_known_owned(
+            &mut prefilter_postings,
+            &shard,
+            &hasher,
+            &mut prefilter_stats,
+            &mut known_owned,
+        );
+        assert_eq!(prefilter_stats.series_hash_cache_requests, series_count);
+        assert_eq!(prefilter_stats.series_hash_cache_hits, series_count);
+        assert_eq!(known_owned.len(), cold_count);
+        assert!(known_owned.iter().all(|&known| known));
+
+        let mut sharded = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let start = std::time::Instant::now();
+            let got = run_all(
+                &block,
+                &index_reader,
+                Some(&hasher),
+                &postings,
+                &pending,
+                &sharded_ctx,
+                Some(&shard),
+            );
+            assert_eq!(cold_count, got);
+            sharded.push(start.elapsed().as_secs_f64() * 1e3);
+        }
+        println!(
+            "[BENCH load_series_batch 40k] unsharded_median={:.3}ms shard1of16_cold={:.3}ms shard1of16_warm_median={:.3}ms shard_series={cold_count}",
+            median_ms(unsharded),
+            cold_ms,
+            median_ms(sharded),
+        );
     }
 }
