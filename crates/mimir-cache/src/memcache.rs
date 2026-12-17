@@ -211,6 +211,15 @@ impl ServerSelector for ServerList {
         Ok(Arc::clone(&addrs[idx]))
     }
 
+    fn single_server(&self) -> Option<Arc<dyn NetAddr>> {
+        let addrs = self.addrs.lock();
+        if addrs.len() == 1 {
+            Some(Arc::clone(&addrs[0]))
+        } else {
+            None
+        }
+    }
+
     fn each(
         &self,
         f: &mut dyn FnMut(Arc<dyn NetAddr>) -> Result<(), MemcacheError>,
@@ -2816,3 +2825,6 @@ mod group_keys_by_server_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod perf_w5a_bench;
