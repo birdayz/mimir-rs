@@ -5776,73 +5776,6 @@ mod chained_sample_iterator_tests {
     }
 
     #[test]
-    fn chained_iterator_next_float_batch_matches_scalar_next_at_on_overlap_and_tails() {
-        let f = |points: &[(i64, f64)]| -> Vec<BufferedSample> {
-            points
-                .iter()
-                .map(|&(t, value)| BufferedSample::Float { t, st: 0, value })
-                .collect()
-        };
-        let sources = vec![
-            f(&[
-                (1, 1.0),
-                (2, 2.0),
-                (3, 3.0),
-                (4, 4.0),
-                (5, 5.0),
-                (10, 10.0),
-                (11, 11.0),
-            ]),
-            f(&[
-                (2, 20.0),
-                (3, 30.0),
-                (4, 40.0),
-                (6, 60.0),
-                (7, 70.0),
-                (12, 120.0),
-            ]),
-            f(&[(3, 300.0), (4, 400.0), (5, 500.0), (8, 800.0), (13, 1300.0)]),
-        ];
-
-        for stop_after_t in [i64::MIN, i64::MIN + 1, 4, 6, 10, 50, i64::MAX - 1, i64::MAX] {
-            let mut scalar = ChainedSampleIterator::new(boxed(&sources));
-            let mut expected = Vec::new();
-            loop {
-                let vt = scalar.next();
-                if vt == ValueType::None {
-                    break;
-                }
-                assert_eq!(vt, ValueType::Float);
-                let sample = scalar.at();
-                expected.push(sample);
-                if sample.0 >= stop_after_t {
-                    break;
-                }
-            }
-
-            for len in 1..=8 {
-                let mut batched = ChainedSampleIterator::new(boxed(&sources));
-                let mut got = Vec::new();
-                loop {
-                    let mut buf = vec![(0, 0.0); len];
-                    let (n, vt) = batched.next_float_batch(&mut buf, stop_after_t);
-                    got.extend_from_slice(&buf[..n]);
-                    if vt == ValueType::None {
-                        assert_eq!(got, expected, "stop {stop_after_t} len {len}");
-                        break;
-                    }
-                    assert_eq!(vt, ValueType::Float, "stop {stop_after_t} len {len}");
-                    assert!(n > 0, "batch must make progress");
-                    if buf[n - 1].0 >= stop_after_t {
-                        assert_eq!(got, expected, "stop {stop_after_t} len {len}");
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
     fn chained_iterator_next_and_seek_match_literal_go_chain() {
         let mut rng = Rng(0xD1B5_4A32_D192_ED03);
         for round in 0..6000 {
@@ -6423,3 +6356,7 @@ mod streaming_series_accounting_tests {
         assert_eq!(limiter.unique_series_count(), 1);
     }
 }
+
+#[cfg(test)]
+#[path = "blocks_store_queryable_chained_batch_tests.rs"]
+mod blocks_store_queryable_chained_batch_tests;

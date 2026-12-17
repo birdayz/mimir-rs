@@ -731,5 +731,55 @@ mod tests {
             it.batch_size, ramp_before,
             "in-batch seek must not reset batch_size to 1 via underlying refill"
         );
+        // Subsequent next() must advance cleanly past the in-batch target.
+        assert_eq!(it.next(), ValueType::Float);
+        assert_eq!(it.timestamp(), target_t + 1);
+    }
+
+    #[test]
+    fn batch_stream_moves_empty_float_batch_and_reuses_scratch_deque() {
+        use super::{Batch, BatchStream};
+        use std::collections::VecDeque;
+
+        let mut stream = BatchStream {
+            batches: VecDeque::new(),
+            scratch: VecDeque::new(),
+            prev_iterator_id: -1,
+        };
+        let make_float_batch = |ts: &[i64], vs: &[f64]| {
+            let mut b = Batch::default();
+            b.value_type = ValueType::Float;
+            b.index = 0;
+            b.length = ts.len();
+            b.timestamps[..ts.len()].copy_from_slice(ts);
+            b.values[..vs.len()].copy_from_slice(vs);
+            b
+        };
+        let mut b1 = make_float_batch(&[10, 20, 30], &[1.0, 2.0, 3.0]);
+        stream.merge(&mut b1, 4, 0);
+        // Empty-stream fast path moved b1 directly without populating scratch.
+        assert_eq!(b1.length, 0);
+        assert_eq!(stream.batches.len(), 1);
+        assert_eq!(stream.scratch.capacity(), 0);
+
+        // Warm overlapping merges populate scratch once and reuse both deque capacities.
+        let mut b2 = make_float_batch(&[15, 25, 35], &[1.5, 2.5, 3.5]);
+        stream.merge(&mut b2, 4, 1);
+        let cap_batches = stream.batches.capacity();
+        let cap_scratch = stream.scratch.capacity();
+        assert!(cap_batches > 0 && cap_scratch > 0);
+
+        for round in 0..10 {
+            stream.batches.clear();
+            let mut left = make_float_batch(&[100 + round, 102 + round], &[1.0, 2.0]);
+            stream.merge(&mut left, 4, 0);
+
+            let mut right = make_float_batch(&[101 + round, 103 + round], &[1.5, 2.5]);
+            stream.merge(&mut right, 4, 1);
+            assert_eq!(
+                stream.batches.capacity().max(stream.scratch.capacity()),
+                cap_batches.max(cap_scratch)
+            );
+        }
     }
 }

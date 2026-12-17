@@ -192,8 +192,8 @@ fn merged_batch_interleaves_batch_seek_and_next_through_both_histogram_types() {
     let mut got = BatchIterator::from_chunks(Labels::default(), chunks());
     assert!(matches!(got.inner, BatchInner::Merged(_)));
 
-    // Advance past the initial size-1 and size-2 refills so the adaptive
-    // ramp builds a multi-sample batch (size 4: t=2,3,4,5) with unread tail.
+    // Advance past the initial size-1 and size-2 refills so the merged
+    // batch currently holds [2, 3] with t=3 still unread.
     let mut small = [(0_i64, 0.0_f64); 1];
     let mut want_small = [(0_i64, 0.0_f64); 1];
     for expected_t in [0_i64, 1, 2] {
@@ -204,17 +204,24 @@ fn merged_batch_interleaves_batch_seek_and_next_through_both_histogram_types() {
         assert_eq!(got.at_t(), expected_t);
     }
 
-    // seek(current) must not move, seek(4) stays strictly inside the buffered
-    // batch (t=2..=5), and next() advances to t=5 normally.
+    // Empty destination on a positioned merged iterator must leave cursor untouched.
+    assert_eq!(
+        got.next_float_batch(&mut [], i64::MAX),
+        (0, ValueType::Float)
+    );
+    assert_same_position(&want, &got, ValueType::Float);
+
+    // seek(current) must not move, seek(3) stays inside the buffered [2, 3]
+    // batch, and next() advances to t=4 normally.
     let current = got.at_t();
     assert_eq!(got.seek(current), want.seek(current));
     assert_same_position(&want, &got, ValueType::Float);
-    assert_eq!(got.seek(4), want.seek(4));
+    assert_eq!(got.seek(3), want.seek(3));
     assert_same_position(&want, &got, ValueType::Float);
-    assert_eq!(got.at_t(), 4);
+    assert_eq!(got.at_t(), 3);
     assert_eq!(got.next(), want.next());
     assert_same_position(&want, &got, ValueType::Float);
-    assert_eq!(got.at_t(), 5);
+    assert_eq!(got.at_t(), 4);
 
     // Seek beyond the currently buffered batch, then read through both
     // histogram encodings and every float tail to final EOF.
