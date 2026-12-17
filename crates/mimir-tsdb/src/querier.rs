@@ -98,8 +98,11 @@ impl LazyBlockChunkRange {
     pub const EMPTY: Self = Self { start: 0, len: 0 };
 
     #[inline(always)]
-    pub fn as_slice<'a>(&self, arena: &'a [LazyBlockChunkRef]) -> &'a [LazyBlockChunkRef] {
-        &arena[self.start as usize..(self.start as usize + self.len as usize)]
+    fn as_slice<'a>(&self, arena: &'a [LazyBlockChunkRef]) -> &'a [LazyBlockChunkRef] {
+        (self.start as usize)
+            .checked_add(self.len as usize)
+            .and_then(|end| arena.get(self.start as usize..end))
+            .unwrap_or(&[])
     }
 }
 
@@ -159,19 +162,38 @@ impl LazyBlockChunkArena {
 
     #[inline]
     fn append(&mut self, chks: &[LazyBlockChunkRef]) -> Result<LazyBlockChunkRange, QuerierError> {
-        let start = u32::try_from(self.refs.len()).map_err(|_| {
+        let range = Self::checked_range(self.refs.len(), chks.len())?;
+        self.refs.extend_from_slice(chks);
+        debug_assert_eq!(self.refs.len(), range.start as usize + range.len as usize);
+        Ok(range)
+    }
+
+    fn checked_range(start: usize, len: usize) -> Result<LazyBlockChunkRange, QuerierError> {
+        let start = u32::try_from(start).map_err(|_| {
             QuerierError::Index(IndexError::Corrupt(
                 "lazy block chunk arena exceeds u32::MAX entries".to_string(),
             ))
         })?;
-        let len = u32::try_from(chks.len()).map_err(|_| {
+        let len = u32::try_from(len).map_err(|_| {
             QuerierError::Index(IndexError::Corrupt(
                 "lazy block chunk run exceeds u32::MAX entries".to_string(),
             ))
         })?;
-        self.refs.extend_from_slice(chks);
+        start.checked_add(len).ok_or_else(|| {
+            QuerierError::Index(IndexError::Corrupt(
+                "lazy block chunk arena range exceeds u32::MAX entries".to_string(),
+            ))
+        })?;
         Ok(LazyBlockChunkRange { start, len })
     }
+}
+
+fn lazy_chunk_count(len: usize) -> Result<u32, QuerierError> {
+    u32::try_from(len).map_err(|_| {
+        QuerierError::Index(IndexError::Corrupt(
+            "lazy series chunk count exceeds u32::MAX".to_string(),
+        ))
+    })
 }
 
 /// One linear scan of an interval run: whether it is strictly increasing/disjoint and its
@@ -186,21 +208,29 @@ struct DisjointRun {
     sorted: bool,
 }
 
-fn scan_disjoint_run(ivs: impl IntoIterator<Item = (i64, i64)>) -> DisjointRun {
+fn scan_disjoint_run(ivs: impl IntoIterator<Item = (i64, i64)>) -> Option<DisjointRun> {
     let mut iter = ivs.into_iter();
     let Some((first_min, first_max)) = iter.next() else {
-        return DisjointRun {
+        return Some(DisjointRun {
             non_empty: false,
             first: (0, 0),
             last: (0, 0),
             sorted: true,
-        };
+        });
     };
+    if first_min > first_max {
+        return None;
+    }
     let mut prev_min = first_min;
     let mut prev_max = first_max;
     let mut last = (first_min, first_max);
     let mut sorted = true;
     for (mint, maxt) in iter {
+        // An inverted interval would sort before its own min_time and can never satisfy the
+        // exact sorted-window invariant, so force the exact sort-and-sweep fallback.
+        if mint > maxt {
+            return None;
+        }
         // Matches the sorted-window invariant w[1].0 > w[0].1 used after sorting, which also
         // rejects an equal boundary (mint == prev_max) as overlapping.
         if mint < prev_min || mint <= prev_max {
@@ -210,12 +240,12 @@ fn scan_disjoint_run(ivs: impl IntoIterator<Item = (i64, i64)>) -> DisjointRun {
         prev_max = maxt;
         last = (mint, maxt);
     }
-    DisjointRun {
+    Some(DisjointRun {
         non_empty: true,
         first: (first_min, first_max),
         last,
         sorted,
-    }
+    })
 }
 
 /// Returns true only when the concatenation of two interval runs is provably the same strictly
@@ -228,8 +258,9 @@ fn concat_ivs_strictly_disjoint(
     head: impl IntoIterator<Item = (i64, i64)>,
     block: impl IntoIterator<Item = (i64, i64)>,
 ) -> bool {
-    let h = scan_disjoint_run(head);
-    let b = scan_disjoint_run(block);
+    let (Some(h), Some(b)) = (scan_disjoint_run(head), scan_disjoint_run(block)) else {
+        return false;
+    };
     if !h.sorted || !b.sorted {
         return false;
     }
@@ -1990,7 +2021,10 @@ impl<'a> TsdbQuerier<'a> {
                 let non_overlapping = local_chks.len() <= 1
                     || local_chks.windows(2).all(|w| w[1].min_time > w[0].max_time);
                 let (chunk_count, chks) = if !partial_tomb && (unordered || non_overlapping) {
-                    (local_chks.len() as u32, SingleBlockChks::Lazy(local_chks))
+                    (
+                        lazy_chunk_count(local_chks.len())?,
+                        SingleBlockChks::Lazy(local_chks),
+                    )
                 } else {
                     has_needs_materialize = true;
                     (
@@ -2025,7 +2059,7 @@ impl<'a> TsdbQuerier<'a> {
                         if merged.is_empty() {
                             continue;
                         }
-                        entry.chunk_count = merged.len() as u32;
+                        entry.chunk_count = lazy_chunk_count(merged.len())?;
                     }
                     kept.push(entry);
                 }
@@ -2429,7 +2463,16 @@ impl<'a> TsdbQuerier<'a> {
             };
 
             let (chunk_count, head_entry, head_snapshot, source) = if can_count_without_load {
-                let cnt = (meta.head_ivs.len() + meta.block_chks.len()) as u32;
+                let cnt = lazy_chunk_count(
+                    meta.head_ivs
+                        .len()
+                        .checked_add(meta.block_chks.len())
+                        .ok_or_else(|| {
+                            QuerierError::Index(IndexError::Corrupt(
+                                "lazy series chunk count overflows usize".to_string(),
+                            ))
+                        })?,
+                )?;
                 let source = if meta.block_chks.is_empty() {
                     if let Some(r) = meta.head_ref {
                         LazyChunkSource::Head(r)
@@ -2465,7 +2508,7 @@ impl<'a> TsdbQuerier<'a> {
                     Vec::new()
                 };
                 let chks = combine_head_and_blocks(head_chks, &meta.block_chks, &meta.block_tombs)?;
-                let cnt = chks.len() as u32;
+                let cnt = lazy_chunk_count(chks.len())?;
                 (cnt, None, None, LazyChunkSource::Precomputed(chks))
             };
             if chunk_count == 0 {
@@ -2712,7 +2755,7 @@ impl<'a> TsdbQuerier<'a> {
                         // `head_chks` is already post-merge; check `block_chks` don't overlap each other.
                         let run =
                             scan_disjoint_run(block_chks.iter().map(|c| (c.min_time, c.max_time)));
-                        if run.sorted {
+                        if run.is_some_and(|run| run.sorted) {
                             return true;
                         }
                         let mut ivs: SmallVec<[(i64, i64); 8]> =
@@ -4383,7 +4426,10 @@ mod sort_tests {
 
 #[cfg(test)]
 mod lazy_stream_interval_fastpath_tests {
-    use super::{concat_ivs_strictly_disjoint, scan_disjoint_run};
+    use super::{
+        concat_ivs_strictly_disjoint, lazy_chunk_count, scan_disjoint_run, LazyBlockChunkArena,
+        LazyBlockChunkRef, QuerierError,
+    };
 
     fn exact_concat_disjoint(head: &[(i64, i64)], block: &[(i64, i64)]) -> bool {
         let mut all: Vec<(i64, i64)> = head.iter().chain(block.iter()).copied().collect();
@@ -4457,17 +4503,82 @@ mod lazy_stream_interval_fastpath_tests {
     }
 
     #[test]
+    fn lazy_chunk_arena_and_count_boundaries_are_checked() {
+        let chk = LazyBlockChunkRef {
+            block_idx: 0,
+            series_ref: 0,
+            chunk_ref: 0,
+            min_time: 1,
+            max_time: 2,
+            has_tombstones: false,
+        };
+        let mut arena = LazyBlockChunkArena::with_capacity(0);
+        assert_eq!(lazy_chunk_count(u32::MAX as usize).unwrap(), u32::MAX);
+        assert!(matches!(
+            lazy_chunk_count(u32::MAX as usize + 1),
+            Err(QuerierError::Index(_))
+        ));
+
+        // Start and len each fit u32 but their sum wraps: reject before appending.
+        assert!(matches!(
+            LazyBlockChunkArena::checked_range(u32::MAX as usize - 1, 2),
+            Err(QuerierError::Index(_))
+        ));
+        let range = LazyBlockChunkArena::checked_range(u32::MAX as usize - 1, 1).unwrap();
+        assert_eq!((range.start, range.len), (u32::MAX - 1, 1));
+        let range = arena.append(&[chk]).unwrap();
+        assert_eq!((range.start, range.len), (0, 1));
+        assert_eq!(range.as_slice(&arena.refs).len(), 1);
+
+        // Corrupt/out-of-range ranges must resolve to an empty slice, not panic or wrap.
+        let bad = super::LazyBlockChunkRange {
+            start: u32::MAX,
+            len: u32::MAX,
+        };
+        assert!(bad.as_slice(&arena.refs).is_empty());
+    }
+
+    #[test]
+    fn concat_fastpath_rejects_inverted_intervals_in_both_source_orders() {
+        // Inverted block metadata must force the exact sort-and-sweep fallback in both source
+        // orders, not merely compare false: the pre-fix scan compared 5 < 10 and accepted it.
+        for (head, block) in [
+            (&[(10, 20)][..], &[(15, 5)][..]),
+            (&[(15, 5)][..], &[(10, 20)][..]),
+            (&[(10, 20), (30, 40)][..], &[(15, 5)][..]),
+            (&[(15, 5)][..], &[(10, 20), (30, 40)][..]),
+        ] {
+            assert_eq!(
+                concat_ivs_strictly_disjoint(head.iter().copied(), block.iter().copied()),
+                exact_concat_disjoint(head, block),
+                "fast path must match exact sweep for head={head:?} block={block:?}"
+            );
+            assert!(!concat_ivs_strictly_disjoint(
+                head.iter().copied(),
+                block.iter().copied()
+            ));
+            assert!(
+                scan_disjoint_run(head.iter().copied()).is_none()
+                    || scan_disjoint_run(block.iter().copied()).is_none()
+            );
+        }
+    }
+
+    #[test]
     fn disjoint_run_scan_is_single_pass() {
-        let r = scan_disjoint_run([(1, 2), (3, 4)]);
+        let r = scan_disjoint_run([(1, 2), (3, 4)]).unwrap();
         assert!(r.non_empty && r.sorted);
         assert_eq!(r.first, (1, 2));
         assert_eq!(r.last, (3, 4));
 
-        let r = scan_disjoint_run([(1, 2), (2, 4)]);
+        let r = scan_disjoint_run([(1, 2), (2, 4)]).unwrap();
         assert!(!r.sorted, "equal boundary must count as overlap");
 
-        let r = scan_disjoint_run(std::iter::empty());
+        let r = scan_disjoint_run(std::iter::empty()).unwrap();
         assert!(!r.non_empty && r.sorted);
+
+        assert!(scan_disjoint_run([(15, 5)]).is_none());
+        assert!(scan_disjoint_run([(1, 2), (15, 5)]).is_none());
     }
 }
 
