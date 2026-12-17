@@ -48,3 +48,7 @@ tempfile = { workspace = true }
 [[bench]]
 name = "ingester_hot_paths"
 harness = false
+
+[[bench]]
+name = "ingester_read_hotpath"
+harness = false

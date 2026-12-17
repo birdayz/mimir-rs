@@ -89,6 +89,13 @@ pub fn compress_framed_bytes_mut(input: &[u8], out: &mut BytesMut) -> std::io::R
     compress_framed_buf(input, out)
 }
 
+/// Alias used by the ingester read-path benchmark and callers that spell out the destination
+/// type: compress a Snappy framed stream directly into a `BytesMut`.
+#[inline]
+pub fn compress_framed_into_bytes_mut(input: &[u8], out: &mut BytesMut) -> std::io::Result<()> {
+    compress_framed_bytes_mut(input, out)
+}
+
 /// Compresses `input` using Snappy framing format directly into any `BufMut` (e.g. `BytesMut`
 /// or `Vec<u8>`) using a thread-local `snap::raw::Encoder` without allocating a 64 KiB buffer.
 ///

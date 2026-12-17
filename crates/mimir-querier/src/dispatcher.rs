@@ -503,9 +503,17 @@ impl mimir_streamingpromql::operators::selectors::StorageQuerier for QueryableSt
     }
 }
 
-struct LazyStorageSeries {
+#[doc(hidden)]
+pub struct LazyStorageSeries {
     labels: Labels,
     series: Arc<dyn mimir_storage::series::Series>,
+}
+
+impl LazyStorageSeries {
+    #[doc(hidden)]
+    pub fn new_for_bench(labels: Labels, series: Arc<dyn mimir_storage::series::Series>) -> Self {
+        Self { labels, series }
+    }
 }
 
 impl mimir_streamingpromql::operators::selectors::StorageSeries for LazyStorageSeries {
@@ -527,9 +535,20 @@ impl mimir_streamingpromql::operators::selectors::StorageSeries for LazyStorageS
     }
 }
 
-struct LazyStorageSeriesIterator {
+#[doc(hidden)]
+pub struct LazyStorageSeriesIterator {
     inner: Box<dyn mimir_storage::series::SeriesIterator>,
     current_type: mimir_streamingpromql::operators::selectors::ValueType,
+}
+
+impl LazyStorageSeriesIterator {
+    #[doc(hidden)]
+    pub fn new_for_bench(inner: Box<dyn mimir_storage::series::SeriesIterator>) -> Self {
+        Self {
+            inner,
+            current_type: mimir_streamingpromql::operators::selectors::ValueType::None,
+        }
+    }
 }
 
 impl LazyStorageSeriesIterator {
@@ -608,9 +627,20 @@ impl mimir_streamingpromql::operators::selectors::StorageSeriesIterator
     }
 }
 
-struct LazyStorageSeriesSet {
+#[doc(hidden)]
+pub struct LazyStorageSeriesSet {
     inner: Box<dyn mimir_storage::series::SeriesSet>,
     current: Option<Arc<dyn mimir_streamingpromql::operators::selectors::StorageSeries>>,
+}
+
+impl LazyStorageSeriesSet {
+    #[doc(hidden)]
+    pub fn new_for_bench(inner: Box<dyn mimir_storage::series::SeriesSet>) -> Self {
+        Self {
+            inner,
+            current: None,
+        }
+    }
 }
 
 impl mimir_streamingpromql::operators::selectors::StorageSeriesSet for LazyStorageSeriesSet {
