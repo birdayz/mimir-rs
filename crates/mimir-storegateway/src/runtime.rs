@@ -11,7 +11,17 @@ use std::sync::OnceLock;
 
 thread_local! {
     static IN_BOUNDED_PARALLEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static LAST_HELPERS_SPAWNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+#[cfg(test)]
+fn record_helpers_spawned(helpers: usize) {
+    LAST_HELPERS_SPAWNED.with(|spawned| spawned.set(helpers));
+}
+
+#[cfg(not(test))]
+fn record_helpers_spawned(_helpers: usize) {}
 
 struct BoundedParallelGuard;
 
@@ -135,12 +145,15 @@ where
     F: Fn(&I, &crate::bucket::CancelFn) -> Result<T, String> + Sync,
 {
     if rayon::current_thread_index().is_some() {
+        record_helpers_spawned(0);
         return run_bounded_parallel_with_helpers(items, is_canceled, work, 0);
     }
     let Some(_nesting_guard) = BoundedParallelGuard::enter() else {
+        record_helpers_spawned(0);
         return run_bounded_parallel_with_helpers(items, is_canceled, work, 0);
     };
     if items.len() <= 1 {
+        record_helpers_spawned(0);
         return run_bounded_parallel_with_helpers(items, is_canceled, work, 0);
     }
     let permits = match worker_pool() {
@@ -152,6 +165,7 @@ where
         ),
         None => ExtraWorkerPermits(0),
     };
+    record_helpers_spawned(permits.0);
     let result = run_bounded_parallel_with_helpers(items, is_canceled, work, permits.0);
     drop(permits);
     result
@@ -354,6 +368,11 @@ mod tests {
         })
         .unwrap();
         assert_eq!(out, vec![0]);
+        assert_eq!(
+            LAST_HELPERS_SPAWNED.with(std::cell::Cell::get),
+            0,
+            "nested calls must not spawn helper threads"
+        );
     }
 
     #[test]
@@ -388,7 +407,31 @@ mod tests {
             vec![caller; 4],
             "saturated permits must leave the work inline on the caller"
         );
+        assert_eq!(
+            LAST_HELPERS_SPAWNED.with(std::cell::Cell::get),
+            0,
+            "permit-saturated calls must not spawn helper threads"
+        );
         drop(held);
+    }
+
+    #[test]
+    fn an_eligible_top_level_call_spawns_helpers() {
+        let items: Vec<usize> = (0..64).collect();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let out = run_bounded_parallel(&items, &|| false, |i, _| Ok(*i)).unwrap();
+            assert_eq!(out, items);
+            let helpers = LAST_HELPERS_SPAWNED.with(std::cell::Cell::get);
+            if helpers > 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "an eligible top-level call never spawned helper threads"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]

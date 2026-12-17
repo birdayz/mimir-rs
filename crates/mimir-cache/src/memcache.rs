@@ -2851,8 +2851,34 @@ mod server_list_tests {
         list.set_servers(&["127.0.0.1:11211".to_string(), "127.0.0.1:11212".to_string()])
             .unwrap();
         assert!(list.single_server().is_none());
-        let picked = list.pick_server("key").unwrap().as_string();
-        assert!(picked == "127.0.0.1:11211" || picked == "127.0.0.1:11212");
+        let mut key_a = None;
+        let mut key_b = None;
+        for i in 0..1000 {
+            let key = format!("key-{i}");
+            let picked = list.pick_server(&key).unwrap().as_string();
+            match picked.as_str() {
+                "127.0.0.1:11211" => {
+                    key_a.get_or_insert(key);
+                }
+                "127.0.0.1:11212" => {
+                    key_b.get_or_insert(key);
+                }
+                other => panic!("unexpected server {other}"),
+            }
+            if key_a.is_some() && key_b.is_some() {
+                break;
+            }
+        }
+        let key_a = key_a.expect("no key routed to 127.0.0.1:11211");
+        let key_b = key_b.expect("no key routed to 127.0.0.1:11212");
+        assert_eq!(
+            list.pick_server(&key_a).unwrap().as_string(),
+            "127.0.0.1:11211"
+        );
+        assert_eq!(
+            list.pick_server(&key_b).unwrap().as_string(),
+            "127.0.0.1:11212"
+        );
 
         list.set_servers(&["127.0.0.1:11212".to_string()]).unwrap();
         assert_eq!(list.single_server().unwrap().as_string(), "127.0.0.1:11212");
