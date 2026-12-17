@@ -162,6 +162,7 @@ impl NonOverlappingBatches {
 /// Go `batchStream`.
 struct BatchStream {
     batches: VecDeque<Batch>,
+    scratch: VecDeque<Batch>,
     prev_iterator_id: i32,
 }
 
@@ -269,8 +270,20 @@ impl BatchStream {
 
     /// Go `batchStream.merge`.
     fn merge(&mut self, batch: &mut Batch, size: usize, iterator_id: i32) {
+        if self.batches.is_empty()
+            && batch.value_type == ValueType::Float
+            && batch.index == 0
+            && batch.length > 0
+            && batch.length <= size
+        {
+            batch.index = 0;
+            self.batches.push_back(std::mem::take(batch));
+            self.prev_iterator_id = iterator_id;
+            return;
+        }
+
         let mut builder = StreamBuilder {
-            done: VecDeque::with_capacity(self.batches.len() + 2),
+            done: std::mem::take(&mut self.scratch),
             b: Batch::default(),
             size,
             prev_iterator_id: self.prev_iterator_id,
@@ -326,7 +339,8 @@ impl BatchStream {
         for b in builder.done.iter_mut() {
             b.index = 0;
         }
-        self.batches = builder.done;
+        self.scratch = std::mem::replace(&mut self.batches, builder.done);
+        self.scratch.clear();
     }
 }
 
@@ -348,6 +362,7 @@ impl GoMergeIterator {
             its: groups.into_iter().map(NonOverlappingBatches::new).collect(),
             batches: BatchStream {
                 batches: VecDeque::new(),
+                scratch: VecDeque::new(),
                 prev_iterator_id: -1,
             },
             curr_err: None,
@@ -486,6 +501,31 @@ impl GoMergeAdapter {
         (idx >= 0 && (idx as usize) < self.curr.length).then_some(idx as usize)
     }
 
+    fn copy_curr_from_underlying(&mut self) {
+        let src = self.underlying.batches.curr();
+        let len = src.length;
+        self.curr.timestamps[..len].copy_from_slice(&src.timestamps[..len]);
+        self.curr.values[..len].copy_from_slice(&src.values[..len]);
+        self.curr.value_type = src.value_type;
+        self.curr.index = src.index;
+        self.curr.length = len;
+        match src.value_type {
+            ValueType::Histogram => {
+                self.curr.histogram_values.clear();
+                self.curr
+                    .histogram_values
+                    .extend(src.histogram_values.iter().take(len).cloned());
+            }
+            ValueType::FloatHistogram => {
+                self.curr.float_histogram_values.clear();
+                self.curr
+                    .float_histogram_values
+                    .extend(src.float_histogram_values.iter().take(len).cloned());
+            }
+            ValueType::Float | ValueType::None => {}
+        }
+    }
+
     fn settle(&mut self) -> ValueType {
         let Some(idx) = self.position() else {
             return ValueType::None;
@@ -502,10 +542,68 @@ impl GoMergeAdapter {
         while self.curr.index >= self.curr.length as isize
             && self.underlying.next(self.batch_size) != ValueType::None
         {
-            self.curr = self.underlying.batches.curr().clone();
+            self.copy_curr_from_underlying();
             self.batch_size = (self.batch_size * 2).min(BATCH_SIZE);
         }
         self.settle()
+    }
+
+    pub(super) fn next_float_batch(
+        &mut self,
+        dst: &mut [(i64, f64)],
+        stop_after_t: i64,
+    ) -> (usize, ValueType) {
+        let mut n = 0;
+        while n < dst.len() {
+            self.curr.index += 1;
+            while self.curr.index >= self.curr.length as isize
+                && self.underlying.next(self.batch_size) != ValueType::None
+            {
+                self.copy_curr_from_underlying();
+                self.batch_size = (self.batch_size * 2).min(BATCH_SIZE);
+            }
+            let Some(idx) = self.position() else {
+                return (n, ValueType::None);
+            };
+            if self.curr.value_type != ValueType::Float {
+                if self.underlying.past_barrier(self.curr.timestamps[idx]) {
+                    self.curr.length = 0;
+                    return (n, ValueType::None);
+                }
+                return (n, self.curr.value_type);
+            }
+            let take = (self.curr.length - idx).min(dst.len() - n);
+            let ts = &self.curr.timestamps[idx..idx + take];
+            let vs = &self.curr.values[idx..idx + take];
+            if self.underlying.deferred.is_none() {
+                for k in 0..take {
+                    let t = ts[k];
+                    dst[n] = (t, vs[k]);
+                    n += 1;
+                    if t >= stop_after_t {
+                        self.curr.index = (idx + k) as isize;
+                        return (n, ValueType::Float);
+                    }
+                }
+                self.curr.index = (idx + take - 1) as isize;
+            } else {
+                for k in 0..take {
+                    let t = ts[k];
+                    if self.underlying.past_barrier(t) {
+                        self.curr.length = 0;
+                        return (n, ValueType::None);
+                    }
+                    dst[n] = (t, vs[k]);
+                    n += 1;
+                    if t >= stop_after_t {
+                        self.curr.index = (idx + k) as isize;
+                        return (n, ValueType::Float);
+                    }
+                }
+                self.curr.index = (idx + take - 1) as isize;
+            }
+        }
+        (n, ValueType::Float)
     }
 
     pub(super) fn seek(&mut self, t: i64) -> ValueType {
@@ -528,7 +626,7 @@ impl GoMergeAdapter {
         self.batch_size = 1;
         let typ = self.underlying.seek(t, self.batch_size);
         if typ != ValueType::None {
-            self.curr = self.underlying.batches.curr().clone();
+            self.copy_curr_from_underlying();
             if self.position().is_some() {
                 return self.settle();
             }

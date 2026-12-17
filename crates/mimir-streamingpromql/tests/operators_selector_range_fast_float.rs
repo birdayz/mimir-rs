@@ -105,7 +105,7 @@ fn gen_points(shape: Shape, n: usize, scrape_ms: i64, seed: u64) -> Vec<(i64, f6
 struct Run {
     floats: Vec<Vec<(i64, u64)>>,
     hists: Vec<String>,
-    stats: String,
+    stats: mimir_proto::streamingpromqlpb::types::EncodedOperatorEvaluationStats,
     physical: u64,
 }
 
@@ -124,6 +124,17 @@ fn run(
     fast: bool,
     with_subset: bool,
 ) -> Run {
+    run_with_time_range(data, cfg, func, fast, with_subset, None)
+}
+
+fn run_with_time_range(
+    data: &[Arc<MemorySeries>],
+    cfg: &Config,
+    func: FastFloatRangeFunc,
+    fast: bool,
+    with_subset: bool,
+    time_range_override: Option<QueryTimeRange>,
+) -> Run {
     let storage = Arc::new(
         MemoryStorage::new(
             data.iter()
@@ -132,11 +143,13 @@ fn run(
         )
         .with_time_range_filtering(),
     );
-    let time_range = if cfg.start == cfg.end {
-        QueryTimeRange::new_instant(cfg.start)
-    } else {
-        QueryTimeRange::new_range(cfg.start, cfg.end, cfg.step)
-    };
+    let time_range = time_range_override.unwrap_or_else(|| {
+        if cfg.start == cfg.end {
+            QueryTimeRange::new_instant(cfg.start)
+        } else {
+            QueryTimeRange::new_range(cfg.start, cfg.end, cfg.step)
+        }
+    });
     let tr = tracker();
     let mut selector = Selector::new(
         storage,
@@ -185,7 +198,7 @@ fn run(
     assert!(op.next_series().unwrap_err().is_eos());
     op.finished_reading().unwrap();
     let (stats, _) = op.finalize().unwrap();
-    let stats = format!("{:?}", stats.encode());
+    let stats = stats.encode();
     op.close();
     Run {
         floats,
@@ -296,6 +309,78 @@ fn fast_matches_general_across_shapes_and_configs() {
             compare(&data, cfg, &format!("shape#{} cfg#{i}", shape as usize));
         }
     }
+}
+
+#[test]
+fn instant_zero_interval_fast_path_matches_general_and_terminates() {
+    let data = vec![
+        series("1", gen_points(Shape::Monotonic, 400, 15_000, 11)),
+        series("2", gen_points(Shape::Resets, 300, 15_000, 12)),
+    ];
+    let cfg = Config {
+        start: 1_800_000,
+        end: 1_800_000,
+        step: 1,
+        range: 120_000,
+        offset: 0,
+    };
+    let zero = QueryTimeRange {
+        start_t: cfg.start,
+        end_t: cfg.end,
+        interval_milliseconds: 0,
+        step_count: 1,
+        is_instant: true,
+    };
+    for func in [
+        FastFloatRangeFunc::Rate,
+        FastFloatRangeFunc::Increase,
+        FastFloatRangeFunc::AvgOverTime,
+    ] {
+        let normal_instant = run(&data, &cfg, func, false, false);
+        let zero_fast = run_with_time_range(&data, &cfg, func, true, false, Some(zero));
+        assert_eq!(normal_instant.floats, zero_fast.floats, "{func:?} values");
+        assert_eq!(normal_instant.hists, zero_fast.hists, "{func:?} histograms");
+        assert_eq!(
+            normal_instant.stats.all_series, zero_fast.stats.all_series,
+            "{func:?} all-series stats: normal={:?} zero={:?}",
+            normal_instant.stats.all_series, zero_fast.stats.all_series
+        );
+        assert_eq!(
+            normal_instant.stats.subsets, zero_fast.stats.subsets,
+            "{func:?} subset stats"
+        );
+        assert_eq!(
+            normal_instant.physical, zero_fast.physical,
+            "{func:?} physical"
+        );
+    }
+
+    let storage = Arc::new(
+        MemoryStorage::new(
+            data.iter()
+                .map(|s| Arc::clone(s) as Arc<dyn StorageSeries>)
+                .collect(),
+        )
+        .with_time_range_filtering(),
+    );
+    let tr = tracker();
+    let mut selector = Selector::new(
+        storage,
+        zero,
+        vec![Matcher::new(MatchType::Equal, "__name__", "metric")],
+        Arc::clone(&tr),
+    );
+    selector.range_ms = cfg.range;
+    selector.lookback_delta_ms = 300_000;
+    let mut op = RangeVectorSelector::new(selector, Arc::clone(&tr), 0);
+    op.prepare(&Default::default(), Arc::clone(&tr)).unwrap();
+    op.series_metadata(&Vec::new(), Arc::clone(&tr)).unwrap();
+    op.next_series().unwrap();
+    let fast = op
+        .eval_fast_float_series(FastFloatRangeFunc::Rate, &tr)
+        .unwrap();
+    assert!(fast.is_some());
+    assert!(op.next_step_samples().unwrap_err().is_eos());
 }
 
 #[test]

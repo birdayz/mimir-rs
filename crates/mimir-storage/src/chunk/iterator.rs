@@ -1119,13 +1119,28 @@ impl Iterator for StreamingXorIterator {
             ValueType::Float
         );
         let data = xor_data(&self.chunk);
-        loop {
+        batch.timestamps[0] = self.st.t;
+        batch.values[0] = self.st.val;
+        batch.length = 1;
+        if size == 1 {
+            return batch;
+        }
+        while batch.length < size && self.st.num_read < 2 {
+            if !self.st.advance_with_data(data) {
+                return batch;
+            }
             batch.timestamps[batch.length] = self.st.t;
             batch.values[batch.length] = self.st.val;
             batch.length += 1;
-            if batch.length >= size || !self.st.advance_with_data(data) {
-                break;
-            }
+        }
+        if batch.length < size {
+            let target = size;
+            self.st.decode_run(data, |t, value_bits| {
+                batch.timestamps[batch.length] = t;
+                batch.values[batch.length] = f64::from_bits(value_bits);
+                batch.length += 1;
+                batch.length == target
+            });
         }
         batch
     }
@@ -3304,6 +3319,87 @@ mod streaming_xor_tests {
         assert_eq!(s.batch(0, ValueType::Float).length, 0);
         assert_eq!(s.batch(4, ValueType::None).length, 0);
         assert_eq!(s.batch(4, ValueType::Float).length, 0);
+    }
+
+    #[test]
+    fn streaming_batch_matches_scan_across_sizes_cursor_and_truncation() {
+        let mut cases = datasets();
+        for sample_count in [0usize, 1, 2, 3, 12, 13, 120] {
+            cases.push(
+                (0..sample_count)
+                    .map(|i| (i as i64 * 1_000, i as f64 * 1.1))
+                    .collect(),
+            );
+        }
+        for samples in cases {
+            let chunk = build(&samples);
+            for size in [0usize, 1, 2, 3, 12] {
+                let mut batched = StreamingXorIterator::new(Arc::clone(&chunk));
+                let mut reference = StreamingXorIterator::new(Arc::clone(&chunk));
+                loop {
+                    let expected_vt = reference.scan();
+                    assert_eq!(batched.scan(), expected_vt);
+                    assert_eq!(batched.timestamp(), reference.timestamp());
+                    assert_eq!(bits(batched.value()), bits(reference.value()));
+                    if expected_vt == ValueType::None {
+                        break;
+                    }
+                    let batch = batched.batch(size, expected_vt);
+                    assert_eq!(batch.index, 0);
+                    let mut expected = Vec::new();
+                    let mut cursor = reference.clone();
+                    while expected.len() < size {
+                        expected.push(bits(cursor.value()));
+                        if expected.len() >= size || cursor.scan() == ValueType::None {
+                            break;
+                        }
+                    }
+                    assert_eq!(batch.length, expected.len(), "size={size}");
+                    for (idx, &(t, v)) in expected.iter().enumerate() {
+                        assert_eq!((batch.timestamps[idx], batch.values[idx].to_bits()), (t, v));
+                    }
+                    assert_eq!(bits(batched.value()), bits(cursor.value()));
+                    assert_eq!(batched.timestamp(), cursor.timestamp());
+                    assert_eq!(batched.err(), cursor.err());
+                    reference = cursor;
+                }
+            }
+        }
+
+        let full = build(
+            &(0..60)
+                .map(|i| (i * 1000, i as f64 * 1.25))
+                .collect::<Vec<_>>(),
+        );
+        for cut in 1..full.as_bytes().len() {
+            let chunk = truncated(&full, cut);
+            let mut batched = StreamingXorIterator::new(Arc::clone(&chunk));
+            let mut reference = StreamingXorIterator::new(Arc::clone(&chunk));
+            loop {
+                let expected_vt = reference.scan();
+                assert_eq!(batched.scan(), expected_vt);
+                if expected_vt == ValueType::None {
+                    break;
+                }
+                let batch = batched.batch(12, expected_vt);
+                let mut expected = Vec::new();
+                let mut cursor = reference.clone();
+                while expected.len() < 12 {
+                    expected.push(bits(cursor.value()));
+                    if expected.len() >= 12 || cursor.scan() == ValueType::None {
+                        break;
+                    }
+                }
+                assert_eq!(batch.length, expected.len(), "cut={cut}");
+                for (idx, &(t, v)) in expected.iter().enumerate() {
+                    assert_eq!((batch.timestamps[idx], batch.values[idx].to_bits()), (t, v));
+                }
+                assert_eq!(bits(batched.value()), bits(cursor.value()));
+                assert_eq!(batched.err(), cursor.err(), "cut={cut}");
+                reference = cursor;
+            }
+            assert_eq!(batched.err(), reference.err(), "cut={cut}");
+        }
     }
 
     #[test]

@@ -481,22 +481,7 @@ impl SeriesIterator for BatchIterator {
     ) -> (usize, ValueType) {
         match &mut self.inner {
             BatchInner::NonOverlapping(it) => it.next_float_batch(dst, stop_after_t),
-            BatchInner::Merged(_) => {
-                let mut n = 0;
-                while n < dst.len() {
-                    let vt = self.next();
-                    if vt != ValueType::Float {
-                        return (n, vt);
-                    }
-                    let sample = self.at();
-                    dst[n] = sample;
-                    n += 1;
-                    if sample.0 >= stop_after_t {
-                        break;
-                    }
-                }
-                (n, ValueType::Float)
-            }
+            BatchInner::Merged(it) => it.next_float_batch(dst, stop_after_t),
         }
     }
     fn seek(&mut self, timestamp: i64) -> ValueType {
@@ -759,11 +744,88 @@ mod next_float_batch_tests {
             vec![float_chunk(0, 100), float_chunk(50_000, 100)],
         ];
         for chunks in &layouts {
-            for cap in [1usize, 5, 12, 64] {
-                for stop in [i64::MIN, 40_000, i64::MAX] {
+            for cap in [1usize, 3, 12, 64, 256] {
+                for stop in [i64::MIN, 0, 40_000, i64::MAX] {
                     let want = reference(chunks, stop, cap);
                     let got = batched(chunks, stop, cap);
                     assert_eq!(want, got, "cap={cap} stop={stop}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn merged_batch_leaves_non_float_cursor_and_seek_state_like_next_at() {
+        fn chunks() -> Vec<ChunkSlice> {
+            vec![
+                float_chunk(0, 40),
+                histogram_chunk(20_000, 20),
+                float_chunk(40_000, 40),
+            ]
+        }
+
+        fn check_terminal(
+            want: &BatchIterator,
+            got: &BatchIterator,
+            want_vt: ValueType,
+            got_vt: ValueType,
+        ) {
+            assert_eq!(got_vt, want_vt);
+            assert_eq!(got.at_t(), want.at_t());
+            assert_eq!(got.at_st(), want.at_st());
+            assert_eq!(got.err(), want.err());
+            match want_vt {
+                ValueType::Float => assert_eq!(got.at(), want.at()),
+                ValueType::Histogram => {
+                    assert_eq!(
+                        format!("{:?}", got.at_histogram()),
+                        format!("{:?}", want.at_histogram())
+                    );
+                }
+                ValueType::FloatHistogram => {
+                    assert_eq!(
+                        format!("{:?}", got.at_float_histogram()),
+                        format!("{:?}", want.at_float_histogram())
+                    );
+                }
+                ValueType::None => {}
+            }
+        }
+
+        for cap in [1usize, 3, 12, 64, 256] {
+            for stop in [i64::MIN, 0, 25_000, 35_000, i64::MAX] {
+                for seek in [None, Some(0), Some(4_000), Some(25_000), Some(55_000)] {
+                    let mut want = BatchIterator::new(Labels::default(), &chunks());
+                    let mut got = BatchIterator::new(Labels::default(), &chunks());
+                    if let Some(t) = seek {
+                        assert_eq!(got.seek(t), want.seek(t));
+                    }
+                    let mut dst = vec![(0i64, 0f64); cap];
+                    for _ in 0..10_000 {
+                        let mut expected = Vec::new();
+                        let mut want_vt = ValueType::Float;
+                        while expected.len() < cap {
+                            want_vt = want.next();
+                            if want_vt != ValueType::Float {
+                                break;
+                            }
+                            let (t, v) = want.at();
+                            expected.push((t, v.to_bits()));
+                            if t >= stop {
+                                break;
+                            }
+                        }
+                        let (n, got_vt) = got.next_float_batch(&mut dst, stop);
+                        assert_eq!(got_vt, want_vt, "cap={cap} stop={stop} seek={seek:?}");
+                        assert_eq!(n, expected.len(), "cap={cap} stop={stop} seek={seek:?}");
+                        for (sample, (t, v)) in dst[..n].iter().zip(&expected) {
+                            assert_eq!((sample.0, sample.1.to_bits()), (*t, *v));
+                        }
+                        if got_vt != ValueType::Float {
+                            check_terminal(&want, &got, want_vt, got_vt);
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1262,6 +1324,93 @@ mod go_merge_tests {
             (10, 10, CounterResetHint::UnknownCounterReset as i32)
         );
         assert_eq!(it.next(), ValueType::None);
+    }
+
+    fn assert_same_position(want: &BatchIterator, got: &BatchIterator, vt: ValueType) {
+        assert_eq!(got.at_t(), want.at_t());
+        assert_eq!(got.at_st(), want.at_st());
+        assert_eq!(got.err(), want.err());
+        match vt {
+            ValueType::Float => assert_eq!(got.at(), want.at()),
+            ValueType::Histogram => assert_eq!(
+                format!("{:?}", got.at_histogram()),
+                format!("{:?}", want.at_histogram())
+            ),
+            ValueType::FloatHistogram => assert_eq!(
+                format!("{:?}", got.at_float_histogram()),
+                format!("{:?}", want.at_float_histogram())
+            ),
+            ValueType::None => {}
+        }
+    }
+
+    fn next_float_reference(
+        it: &mut BatchIterator,
+        dst: &mut [(i64, f64)],
+        stop_after_t: i64,
+    ) -> (usize, ValueType) {
+        let mut n = 0;
+        while n < dst.len() {
+            let vt = it.next();
+            if vt != ValueType::Float {
+                return (n, vt);
+            }
+            let sample = it.at();
+            dst[n] = sample;
+            n += 1;
+            if sample.0 >= stop_after_t {
+                return (n, ValueType::Float);
+            }
+        }
+        (n, ValueType::Float)
+    }
+
+    #[test]
+    fn merged_float_batch_matches_next_at_through_deferred_error_barrier() {
+        let (cut, valid) = truncated_xor_chunk(0, 40, 1_000, 3);
+        let healthy = xor_chunk(
+            &(0..40)
+                .map(|i| (500 + i * 1_000, i as f64))
+                .collect::<Vec<_>>(),
+        );
+        let layouts = vec![
+            vec![cut.clone()],
+            vec![cut.clone(), healthy.clone()],
+            vec![cut, healthy],
+        ];
+        for chunks in layouts {
+            for cap in [1usize, 3, 12, 64, 256] {
+                for stop in [
+                    i64::MIN,
+                    valid[valid.len() / 2],
+                    *valid.last().unwrap(),
+                    i64::MAX,
+                ] {
+                    let mut want = BatchIterator::from_chunks(Labels::default(), chunks.clone());
+                    let mut got = BatchIterator::from_chunks(Labels::default(), chunks.clone());
+                    let mut want_dst = vec![(0i64, 0f64); cap];
+                    let mut got_dst = vec![(0i64, 0f64); cap];
+                    for _ in 0..10_000 {
+                        let (want_n, want_vt) =
+                            next_float_reference(&mut want, &mut want_dst, stop);
+                        let (got_n, got_vt) = got.next_float_batch(&mut got_dst, stop);
+                        assert_eq!(got_vt, want_vt, "cap={cap} stop={stop}");
+                        assert_eq!(got_n, want_n, "cap={cap} stop={stop}");
+                        for idx in 0..want_n {
+                            assert_eq!(
+                                (got_dst[idx].0, got_dst[idx].1.to_bits()),
+                                (want_dst[idx].0, want_dst[idx].1.to_bits()),
+                                "cap={cap} stop={stop}"
+                            );
+                        }
+                        assert_same_position(&want, &got, want_vt);
+                        if want_vt != ValueType::Float {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn truncated_xor_chunk(
