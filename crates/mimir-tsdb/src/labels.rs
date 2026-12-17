@@ -182,6 +182,79 @@ fn append_stringlabel_pair_slow(buf: &mut Vec<u8>, name: &[u8], value: &[u8]) {
     buf.extend_from_slice(value);
 }
 
+/// Strings encoded once in the `stringlabels` framing (`[size][bytes]`), so label sets that
+/// reuse them are assembled by copying whole runs instead of re-encoding every size prefix.
+#[derive(Clone, Debug, Default)]
+pub struct EncodedLabelStrings {
+    data: Vec<u8>,
+    bounds: Vec<usize>,
+}
+
+impl EncodedLabelStrings {
+    pub fn with_capacity(strings: usize, bytes: usize) -> Self {
+        let mut bounds = Vec::with_capacity(strings + 1);
+        bounds.push(0);
+        Self {
+            data: Vec::with_capacity(bytes),
+            bounds,
+        }
+    }
+
+    /// Appends `s`; its index is the number of strings pushed before it.
+    #[inline]
+    pub fn push(&mut self, s: &str) {
+        if self.bounds.is_empty() {
+            self.bounds.push(0);
+        }
+        encode_stringlabel_size(&mut self.data, s.len());
+        self.data.extend_from_slice(s.as_bytes());
+        self.bounds.push(self.data.len());
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.bounds.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The encoded `[size][bytes]` run of string `idx`.
+    #[inline(always)]
+    pub fn encoded(&self, idx: usize) -> &[u8] {
+        &self.data[self.bounds[idx]..self.bounds[idx + 1]]
+    }
+
+    /// Builds `Labels` from `(name, value)` string indices already sorted by name. The bytes
+    /// equal `Labels::from_sorted_slice` over the same strings.
+    pub fn labels_from_sorted_indices<I>(&self, pairs: I) -> Labels
+    where
+        I: IntoIterator<Item = (usize, usize)>,
+        I::IntoIter: Clone,
+    {
+        let pairs = pairs.into_iter();
+        let cap: usize = pairs
+            .clone()
+            .map(|(n, v)| {
+                (self.bounds[n + 1] - self.bounds[n]) + (self.bounds[v + 1] - self.bounds[v])
+            })
+            .sum();
+        if cap == 0 {
+            return Labels::empty();
+        }
+        let mut data = Vec::with_capacity(cap);
+        for (n, v) in pairs {
+            data.extend_from_slice(self.encoded(n));
+            data.extend_from_slice(self.encoded(v));
+        }
+        Labels {
+            data: Bytes::from(data),
+        }
+    }
+}
+
 /// Safely iterates over `(name, value)` pairs inside a raw Prometheus `stringlabels` byte slice.
 ///
 /// Validates framing bounds and UTF-8 on each pair, returning `None` on malformed or non-UTF-8 bytes.
@@ -4838,3 +4911,6 @@ mod tests {
         assert_eq!(got, vec![("a", "b")]);
     }
 }
+
+#[cfg(test)]
+mod perf_w6e_encoded_tests;
