@@ -1,11 +1,17 @@
 //! Release-only store-gateway hot-path benchmarks from the bench30-r4 profile.
 //!
+//! Upstream references:
+//!   pkg/storage/tsdb/indexcache/remote.go
+//!   prometheus/tsdb/hashcache/series_hash_cache.go
+//!   pkg/storegateway/bucket.go
+//!
 //! Run on the VM with:
 //!   CARGO_TARGET_DIR=/workspace/mimir-rs/target cargo bench --locked --release --bench sg_hotpaths
 
 #[path = "../tests/common/mod.rs"]
 mod common;
 
+use std::collections::HashMap;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -20,6 +26,8 @@ const POSTINGS: usize = 50_000;
 const SHARDS: u64 = 16;
 const BLOCKS: usize = 4;
 const SERIES_PER_BLOCK: usize = 10_000;
+const SAMPLES_PER_CHUNK: usize = 12;
+const SERIES_HASH_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
 
 fn measure(name: &str, items: usize, mut one: impl FnMut() -> u64) {
     for _ in 0..2 {
@@ -42,6 +50,21 @@ fn measure(name: &str, items: usize, mut one: impl FnMut() -> u64) {
 
 fn bench_series_for_ref_keys() {
     let block = Ulid::from_parts(7, 7).to_string();
+    for user in [
+        TENANT,
+        "tenant-0",
+        "tenant-7",
+        "tenant-12345678901234567890",
+        "tenant:with:colons",
+    ] {
+        for id in [0u64, 1, 9, 10, 99, 100, 999, 1_000, 9_999_999_999, u64::MAX] {
+            assert_eq!(
+                series_for_ref_cache_key(user, &block, id),
+                format!("S:{user}:{block}:{id}"),
+                "user {user:?} id {id}"
+            );
+        }
+    }
     let rounds = 25usize;
     measure("sg_series_for_ref_key_format", KEYS * rounds, || {
         let mut checksum = 0usize;
@@ -57,46 +80,114 @@ fn bench_series_for_ref_keys() {
     });
 }
 
-fn warm_hashcache_single() -> SeriesHashCache {
-    let cache =
-        SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * POSTINGS as u64);
-    let block = cache.get_block_cache(TENANT, "block-0");
-    let entries: Vec<(u64, u64)> = (0..POSTINGS as u64)
-        .map(|id| (id, id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x55AA))
-        .collect();
-    block.store_many(&entries);
-    assert_eq!(cache.entry_count(), POSTINGS as u64);
-    cache
+fn single_generation_fixture() -> Vec<Vec<(u64, u64)>> {
+    vec![(0..POSTINGS as u64)
+        .map(|id| (id, id.wrapping_mul(SERIES_HASH_MULTIPLIER) ^ 0x55AA))
+        .collect()]
 }
 
-fn warm_hashcache_three_generations() -> SeriesHashCache {
-    let cache =
-        SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * POSTINGS as u64);
+fn three_generation_fixture() -> Vec<Vec<(u64, u64)>> {
     let targets = [
         (0..16_667u64).collect::<Vec<_>>(),
         (16_667..33_334u64).collect::<Vec<_>>(),
         (33_334..POSTINGS as u64).collect::<Vec<_>>(),
     ];
-    for (generation, target) in targets.iter().enumerate() {
-        let block = cache.get_block_cache(TENANT, "block-0");
-        let mut entries = Vec::with_capacity(POSTINGS);
-        entries.extend(target.iter().map(|&id| {
-            (
-                id,
-                id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (generation as u64 + 1),
-            )
-        }));
-        entries.extend((target.len()..POSTINGS).map(|offset| {
-            let id = 1_000_000 + generation as u64 * POSTINGS as u64 + offset as u64;
-            (id, id.wrapping_mul(0x9E37_79B9_7F4A_7C15))
-        }));
-        block.store_many(&entries);
-        assert_eq!(block.fetch(target[0]), Some(entries[0].1));
-    }
+    targets
+        .iter()
+        .enumerate()
+        .map(|(generation, target)| {
+            let mut entries = Vec::with_capacity(POSTINGS);
+            entries.extend(target.iter().map(|&id| {
+                (
+                    id,
+                    id.wrapping_mul(SERIES_HASH_MULTIPLIER) ^ (generation as u64 + 1),
+                )
+            }));
+            entries.extend((target.len()..POSTINGS).map(|offset| {
+                let id = 1_000_000 + generation as u64 * POSTINGS as u64 + offset as u64;
+                (id, id.wrapping_mul(SERIES_HASH_MULTIPLIER))
+            }));
+            entries
+        })
+        .collect()
+}
+
+fn warm_hashcache_single(entries: &[(u64, u64)]) -> SeriesHashCache {
+    let cache =
+        SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * POSTINGS as u64);
+    let block = cache.get_block_cache(TENANT, "block-0");
+    block.store_many(entries);
+    assert_eq!(cache.entry_count(), POSTINGS as u64);
     cache
 }
 
-fn bench_hashcache(cache: &SeriesHashCache, name: &str) {
+fn warm_hashcache_three_generations(fixture: &[Vec<(u64, u64)>]) -> SeriesHashCache {
+    assert_eq!(fixture.len(), 3);
+    let cache =
+        SeriesHashCache::new(APPROX_BYTES_PER_ENTRY * NUM_GENERATIONS as u64 * POSTINGS as u64);
+    for entries in fixture {
+        let block = cache.get_block_cache(TENANT, "block-0");
+        block.store_many(entries);
+        assert_eq!(block.fetch(entries[0].0), Some(entries[0].1));
+    }
+    assert_eq!(cache.entry_count(), fixture.len() as u64 * POSTINGS as u64);
+    cache
+}
+
+fn validate_hashcache_filter(cache: &SeriesHashCache, fixture: &[Vec<(u64, u64)>]) {
+    // The fixture is oldest generation first, so newer generations overwrite older hashes
+    // exactly like a lookup walking the active generations newest first.
+    let mut expected_hashes = HashMap::new();
+    for entries in fixture {
+        for &(id, hash) in entries {
+            expected_hashes.insert(id, hash);
+        }
+    }
+    let mut probe: Vec<u64> = expected_hashes.keys().copied().collect();
+    probe.sort_unstable();
+    probe.extend([u64::MAX - 1, u64::MAX]);
+    assert!(probe
+        .iter()
+        .all(|id| !expected_hashes.contains_key(id) || *id < 2_000_000));
+
+    let block = cache.get_block_cache(TENANT, "block-0");
+    for shard in 0..SHARDS {
+        let mut expected_postings = Vec::new();
+        let mut expected_known_owned = Vec::new();
+        let mut expected_hits = 0usize;
+        for &id in &probe {
+            match expected_hashes.get(&id) {
+                Some(&hash) => {
+                    expected_hits += 1;
+                    if hash % SHARDS == shard {
+                        expected_postings.push(id);
+                        expected_known_owned.push(true);
+                    }
+                }
+                None => {
+                    expected_postings.push(id);
+                    expected_known_owned.push(false);
+                }
+            }
+        }
+
+        let mut postings = probe.clone();
+        let mut known_owned = vec![true; 7];
+        let (requests, hits) = block.filter_postings_by_shard_in_place_with_known_owned(
+            &mut postings,
+            shard,
+            SHARDS,
+            Some(&mut known_owned),
+        );
+        assert_eq!(requests, probe.len(), "shard {shard}");
+        assert_eq!(hits, expected_hits, "shard {shard}");
+        assert_eq!(postings, expected_postings, "shard {shard}");
+        assert_eq!(known_owned, expected_known_owned, "shard {shard}");
+    }
+}
+
+fn bench_hashcache(cache: &SeriesHashCache, fixture: &[Vec<(u64, u64)>], name: &str) {
+    validate_hashcache_filter(cache, fixture);
     let block = cache.get_block_cache(TENANT, "block-0");
     let base: Vec<u64> = (0..POSTINGS as u64).collect();
     let mut postings = Vec::with_capacity(POSTINGS);
@@ -172,7 +263,7 @@ fn build_store() -> (
                 block as i64 * 165_000,
                 (block as i64 + 1) * 165_000,
                 wide_series(block, SERIES_PER_BLOCK),
-                12,
+                SAMPLES_PER_CHUNK,
                 0,
             )
         })
@@ -208,7 +299,7 @@ fn stream_checksum(
     checksum.wrapping_add(frames)
 }
 
-fn assert_series_fixture(store: &mimir_storegateway::bucket::BucketStore) {
+fn assert_series_fixture(store: &mimir_storegateway::bucket::BucketStore) -> usize {
     use prost::Message as _;
 
     let req = series_request("http_requests_total", 0, BLOCKS as i64 * 165_000, false, 0);
@@ -246,24 +337,65 @@ fn assert_series_fixture(store: &mimir_storegateway::bucket::BucketStore) {
     label_sets.sort();
     label_sets.dedup();
     assert_eq!(label_sets.len(), BLOCKS * SERIES_PER_BLOCK);
+    label_sets.len()
+}
+
+fn assert_sharded_response(
+    store: &mimir_storegateway::bucket::BucketStore,
+    req: &mimir_proto::storepb::SeriesRequest,
+) -> usize {
+    let responses = store.series(req).expect("sharded series");
+    let decoded = common::decode_series(&responses);
+    let mut got: Vec<(Vec<(String, String)>, usize)> = decoded
+        .iter()
+        .map(|series| {
+            let mut labels = series.labels.clone();
+            labels.sort();
+            (labels, series.chunks.len())
+        })
+        .collect();
+    got.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut expected = Vec::new();
+    for block in 0..BLOCKS {
+        for series in wide_series(block, SERIES_PER_BLOCK) {
+            if series.labels.stable_hash() % SHARDS != 0 {
+                continue;
+            }
+            let mut labels: Vec<(String, String)> = series
+                .labels
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+            labels.sort();
+            let chunk_count = series.samples.len().div_ceil(SAMPLES_PER_CHUNK);
+            expected.push((labels, chunk_count));
+        }
+    }
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert!(!expected.is_empty());
+    assert_eq!(got, expected);
+    decoded.len()
 }
 
 fn bench_multi_block_stream() {
     let (_tmp, _staged, store) = build_store();
-    assert_series_fixture(&store);
+    let full_count = assert_series_fixture(&store);
     let full = series_request("http_requests_total", 0, BLOCKS as i64 * 165_000, false, 0);
     let mut sharded = full.clone();
     sharded.matchers.push(common::eq_matcher(
         mimir_storage::sharding::SHARD_LABEL,
         "1_of_16",
     ));
+    let shard_count = assert_sharded_response(&store, &sharded);
+    assert!(shard_count < full_count);
     let warm_shard = stream_checksum(&store, &sharded);
     assert!(warm_shard != 0);
 
     let rounds = 2usize;
     measure(
         "sg_series_streaming_multi_block",
-        BLOCKS * SERIES_PER_BLOCK * 2 * rounds,
+        (full_count + shard_count) * rounds,
         || {
             let mut checksum = 0u64;
             for _ in 0..rounds {
@@ -277,9 +409,15 @@ fn bench_multi_block_stream() {
 
 fn main() {
     bench_series_for_ref_keys();
-    let single = warm_hashcache_single();
-    bench_hashcache(&single, "sg_hashcache_filter_single_gen_50k");
-    let multi = warm_hashcache_three_generations();
-    bench_hashcache(&multi, "sg_hashcache_filter_multi_gen_50k");
+    let single_fixture = single_generation_fixture();
+    let single = warm_hashcache_single(&single_fixture[0]);
+    bench_hashcache(
+        &single,
+        &single_fixture,
+        "sg_hashcache_filter_single_gen_50k",
+    );
+    let multi_fixture = three_generation_fixture();
+    let multi = warm_hashcache_three_generations(&multi_fixture);
+    bench_hashcache(&multi, &multi_fixture, "sg_hashcache_filter_multi_gen_50k");
     bench_multi_block_stream();
 }
