@@ -35,7 +35,9 @@ use mimir_tsdb::matcher::LabelMatcher;
 const SERIES: usize = 5_000;
 const LABEL_COUNT: usize = 10;
 const SAMPLES: usize = 120;
-const EXPECTED_3SRC_SAMPLES: usize = 130;
+const EXPECTED_3SRC_SAMPLES: usize = 131;
+const SOURCE2_EXCLUSIVE_SAMPLE: usize = 60;
+const SOURCE2_EXCLUSIVE_STEP: i64 = 55;
 const STEP_MS: i64 = 15_000;
 const RANGE_MS: i64 = 5 * 60 * 1000;
 const QUERY_STEPS: i64 = 60;
@@ -96,19 +98,29 @@ fn timestamp(global_step: i64) -> i64 {
     BASE_MS + global_step * STEP_MS
 }
 
+fn source2_exclusive_point(series_idx: usize) -> (i64, f64) {
+    (
+        timestamp(SOURCE2_EXCLUSIVE_STEP) + STEP_MS / 2,
+        value_at(series_idx, SOURCE2_EXCLUSIVE_STEP) + 0.25,
+    )
+}
+
 /// Builds one TSDB XOR chunk with a single appender held for all samples.
-fn chunk(series_idx: usize, _source_idx: usize, offset: i64) -> ChunkSlice {
+fn chunk(series_idx: usize, source_idx: usize, offset: i64) -> ChunkSlice {
     let mut data = XorChunk::new();
     let from = BASE_MS + offset;
     let through = from + (SAMPLES as i64 - 1) * STEP_MS;
     {
         let mut appender = data.appender().expect("new XOR chunk appender");
         for sample in 0..SAMPLES {
-            let t = from + sample as i64 * STEP_MS;
-            let global_step = (t - BASE_MS) / STEP_MS;
-            appender
-                .append(0, t, value_at(series_idx, global_step))
-                .expect("append xor sample");
+            let (t, v) = if source_idx == 2 && sample == SOURCE2_EXCLUSIVE_SAMPLE {
+                source2_exclusive_point(series_idx)
+            } else {
+                let t = from + sample as i64 * STEP_MS;
+                let global_step = (t - BASE_MS) / STEP_MS;
+                (t, value_at(series_idx, global_step))
+            };
+            appender.append(0, t, v).expect("append xor sample");
         }
     }
     let data =
@@ -132,7 +144,7 @@ fn source(series_idx: usize, source_idx: usize) -> Arc<dyn Series> {
     }
     // Distinct offsets preserve heavy overlap while giving every source
     // exclusive timestamps: source 0 has steps 115..=119, source 1 has
-    // -10..=-6, and source 2 has 110..=114.
+    // -10..=-6, and source 2 has the mid-step sample at 55.5.
     let offset_steps = [0, -10, -5][source_idx];
     let chunks = vec![chunk(series_idx, source_idx, offset_steps * STEP_MS)];
     Arc::new(XorSource {
@@ -556,10 +568,40 @@ fn validate_raw_iterators() {
         "3-source unique timestamps"
     );
     assert!(samples.windows(2).all(|pair| pair[0].0 < pair[1].0));
-    // -10..=-6 are source 1 only, 110..=114 are source 2 only, and
-    // 115..=119 are source 0 only. The remaining probes cover overlap.
-    for step in [-10, -6, -5, -1, 0, 1, 109, 110, 114, 115, 119] {
+    // -10..=-6 are source 1 only, 115..=119 are source 0 only, and the
+    // mid-step 55.5 timestamp is source 2 only.
+    for step in [-10, -6, -5, -1, 0, 1, 55, 56, 109, 110, 114, 115, 119] {
         assert_value_at(&samples, 7, step);
+    }
+    let (s2_t, s2_v) = source2_exclusive_point(7);
+    let got_s2 = samples
+        .iter()
+        .find(|(sample_t, _)| *sample_t == s2_t)
+        .expect("missing source-2 exclusive sample")
+        .1;
+    assert_eq!(got_s2.to_bits(), s2_v.to_bits());
+
+    // Prove omitting any single source drops its exclusive sample.
+    let omit_cases = [
+        ([1usize, 2], timestamp(119)),
+        ([0usize, 2], timestamp(-10)),
+        ([0usize, 1], s2_t),
+    ];
+    for (kept, missing_t) in omit_cases {
+        let partial = ChainedSeries::new(
+            labels_for(7),
+            kept.into_iter().map(|idx| source(7, idx)).collect(),
+        );
+        let mut partial_iter = LazyStorageSeriesIterator::new_for_bench(partial.iterator());
+        let partial_samples = drain_samples(&mut partial_iter);
+        assert!(
+            partial_samples.len() < EXPECTED_3SRC_SAMPLES,
+            "omitting a source must shrink the merged stream"
+        );
+        assert!(
+            !partial_samples.iter().any(|(t, _)| *t == missing_t),
+            "omitted source's exclusive timestamp {missing_t} unexpectedly survived"
+        );
     }
 }
 

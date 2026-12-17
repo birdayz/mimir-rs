@@ -2,7 +2,7 @@
 //!
 //! Upstream references:
 //!   pkg/storage/tsdb/indexcache/remote.go
-//!   prometheus/tsdb/hashcache/series_hash_cache.go
+//!   vendor/github.com/prometheus/prometheus/tsdb/hashcache/series_hash_cache.go
 //!   pkg/storegateway/bucket.go
 //!
 //! Run on the VM with:
@@ -18,6 +18,7 @@ use std::time::Instant;
 use common::{series_request, stage_block, store_from_staged, SeriesSpec, StagedBlock, TENANT};
 use mimir_storage::tsdb_blocks::indexcache::remote::series_for_ref_cache_key;
 use mimir_storegateway::hashcache::{SeriesHashCache, APPROX_BYTES_PER_ENTRY, NUM_GENERATIONS};
+use mimir_tsdb::compact::{DecodedSample, SampleValue};
 use mimir_tsdb::labels::Labels;
 use ulid::Ulid;
 
@@ -340,6 +341,13 @@ fn assert_series_fixture(store: &mimir_storegateway::bucket::BucketStore) -> usi
     label_sets.len()
 }
 
+fn decoded_float_sample(sample: &DecodedSample) -> (i64, u64) {
+    match &sample.value {
+        SampleValue::Float(value) => (sample.t, value.to_bits()),
+        other => panic!("expected float sample, got {other:?}"),
+    }
+}
+
 fn assert_sharded_response(
     store: &mimir_storegateway::bucket::BucketStore,
     req: &mimir_proto::storepb::SeriesRequest,
@@ -379,17 +387,32 @@ fn assert_sharded_response(
         );
     }
     let decoded = common::decode_series(&responses);
-    let mut got: Vec<(Vec<(String, String)>, usize)> = decoded
+    type SeriesSamples = (Vec<(String, String)>, Vec<(i64, i64, Vec<(i64, u64)>)>);
+    let mut got: Vec<SeriesSamples> = decoded
         .iter()
         .map(|series| {
             let mut labels = series.labels.clone();
             labels.sort();
-            (labels, series.chunks.len())
+            let chunks = series
+                .chunks
+                .iter()
+                .map(|c| {
+                    (
+                        c.min_time,
+                        c.max_time,
+                        c.samples
+                            .iter()
+                            .map(decoded_float_sample)
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
+            (labels, chunks)
         })
         .collect();
     got.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut expected = Vec::new();
+    let mut expected: Vec<SeriesSamples> = Vec::new();
     for block in 0..BLOCKS {
         for series in wide_series(block, SERIES_PER_BLOCK) {
             if series.labels.stable_hash() % shard_count != shard_index {
@@ -401,8 +424,20 @@ fn assert_sharded_response(
                 .map(|(name, value)| (name.to_string(), value.to_string()))
                 .collect();
             labels.sort();
-            let chunk_count = series.samples.len().div_ceil(SAMPLES_PER_CHUNK);
-            expected.push((labels, chunk_count));
+            let chunks = series
+                .samples
+                .chunks(SAMPLES_PER_CHUNK)
+                .map(|chunk_samples| {
+                    let min_t = chunk_samples.first().expect("non-empty chunk").t;
+                    let max_t = chunk_samples.last().expect("non-empty chunk").t;
+                    let pts = chunk_samples
+                        .iter()
+                        .map(decoded_float_sample)
+                        .collect::<Vec<_>>();
+                    (min_t, max_t, pts)
+                })
+                .collect();
+            expected.push((labels, chunks));
         }
     }
     expected.sort_by(|a, b| a.0.cmp(&b.0));
