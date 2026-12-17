@@ -1738,9 +1738,62 @@ impl ChainedSampleIterator {
 }
 
 impl ChainedSampleIterator {
+    #[inline(never)]
+    fn next_float_batch_run(
+        &mut self,
+        curr: usize,
+        dst: &mut [(i64, f64)],
+        stop_after_t: i64,
+    ) -> (usize, ValueType) {
+        let bound = self
+            .heap
+            .first()
+            .map_or(stop_after_t, |top| top.t.min(stop_after_t));
+        let (k, vt) = self.iterators[curr].next_float_batch(dst, bound);
+        let ended_on_bound = vt == ValueType::Float && k > 0 && dst[k - 1].0 >= bound;
+        let run = if ended_on_bound { k - 1 } else { k };
+        let mut kept = 0;
+        let mut prev = self.last_t;
+        for i in 0..run {
+            let sample = dst[i];
+            if sample.0 != prev {
+                dst[kept] = sample;
+                kept += 1;
+                prev = sample.0;
+            }
+        }
+        if kept > 0 {
+            self.last_t = prev;
+            self.cur_vt = ValueType::Float;
+            self.consecutive = true;
+        }
+        let pending = if ended_on_bound {
+            Some(ValueType::Float)
+        } else if vt != ValueType::Float {
+            Some(vt)
+        } else if k == 0 {
+            Some(self.iterators[curr].next())
+        } else {
+            None
+        };
+        let Some(pending) = pending else {
+            return (kept, ValueType::Float);
+        };
+        let vt = self.advance(Some(pending));
+        if vt != ValueType::Float {
+            return (kept, vt);
+        }
+        let Some(curr) = self.curr else {
+            return (kept, ValueType::None);
+        };
+        dst[kept] = self.iterators[curr].at();
+        (kept + 1, ValueType::Float)
+    }
+
     /// One `chainSampleIterator.Next` step. `pending` is the result of an already performed
     /// `next()` on the active source (its position is the freshly produced sample), which lets
     /// `next_float_batch` hand the sample that ended a batched run to the heap logic.
+    #[inline]
     fn advance(&mut self, mut pending: Option<ValueType>) -> ValueType {
         if self.err.is_some() {
             return ValueType::None;
@@ -1825,64 +1878,55 @@ impl SeriesIterator for ChainedSampleIterator {
         dst: &mut [(i64, f64)],
         stop_after_t: i64,
     ) -> (usize, ValueType) {
+        if dst.is_empty() {
+            return (0, ValueType::Float);
+        }
         let mut n = 0;
         while n < dst.len() {
-            let curr = match self.curr {
-                Some(curr) if self.err.is_none() && self.started => curr,
-                _ => {
-                    let vt = self.advance(None);
-                    if vt != ValueType::Float {
-                        return (n, vt);
-                    }
-                    dst[n] = self.at();
-                    n += 1;
-                    if dst[n - 1].0 >= stop_after_t {
-                        return (n, ValueType::Float);
-                    }
-                    continue;
+            if self.curr.is_none() || self.err.is_some() || !self.started {
+                let vt = self.advance(None);
+                if vt != ValueType::Float {
+                    return (n, vt);
                 }
-            };
-            let bound = self
-                .heap
-                .first()
-                .map_or(stop_after_t, |top| top.t.min(stop_after_t));
-            let (k, vt) = self.iterators[curr].next_float_batch(&mut dst[n..], bound);
-            let ended_on_bound = vt == ValueType::Float && k > 0 && dst[n + k - 1].0 >= bound;
-            let run = if ended_on_bound { k - 1 } else { k };
-            let mut kept = 0;
-            let mut prev = self.last_t;
-            for i in 0..run {
-                let sample = dst[n + i];
-                if sample.0 != prev {
-                    dst[n + kept] = sample;
-                    kept += 1;
-                    prev = sample.0;
+                dst[n] = self.at();
+                n += 1;
+                if dst[n - 1].0 >= stop_after_t {
+                    return (n, ValueType::Float);
                 }
-            }
-            if kept > 0 {
-                self.last_t = prev;
-                self.cur_vt = ValueType::Float;
-                n += kept;
-            }
-            let pending = if ended_on_bound {
-                Some(ValueType::Float)
-            } else if vt != ValueType::Float {
-                Some(vt)
-            } else if k == 0 {
-                Some(self.iterators[curr].next())
-            } else {
-                None
-            };
-            let Some(pending) = pending else {
                 continue;
+            }
+            while n < dst.len()
+                && !self.heap.is_empty()
+                && (!self.consecutive || self.heap[0].t <= self.last_t)
+            {
+                let vt = self.advance(None);
+                if vt != ValueType::Float {
+                    return (n, vt);
+                }
+                let Some(curr) = self.curr else {
+                    return (n, ValueType::None);
+                };
+                dst[n] = self.iterators[curr].at();
+                n += 1;
+                if dst[n - 1].0 >= stop_after_t {
+                    return (n, ValueType::Float);
+                }
+            }
+            if n == dst.len() {
+                return (n, ValueType::Float);
+            }
+            if !self.heap.is_empty() && (!self.consecutive || self.heap[0].t <= self.last_t) {
+                continue;
+            }
+            let Some(curr) = self.curr else {
+                return (n, ValueType::None);
             };
-            let vt = self.advance(Some(pending));
+            let (k, vt) = self.next_float_batch_run(curr, &mut dst[n..], stop_after_t);
+            n += k;
             if vt != ValueType::Float {
                 return (n, vt);
             }
-            dst[n] = self.at();
-            n += 1;
-            if dst[n - 1].0 >= stop_after_t {
+            if n > 0 && dst[n - 1].0 >= stop_after_t {
                 return (n, ValueType::Float);
             }
         }
@@ -5728,6 +5772,73 @@ mod chained_sample_iterator_tests {
                 })
                 .collect();
             assert_eq!(got, want, "round {round}: sources diverge");
+        }
+    }
+
+    #[test]
+    fn chained_iterator_next_float_batch_matches_scalar_next_at_on_overlap_and_tails() {
+        let f = |points: &[(i64, f64)]| -> Vec<BufferedSample> {
+            points
+                .iter()
+                .map(|&(t, value)| BufferedSample::Float { t, st: 0, value })
+                .collect()
+        };
+        let sources = vec![
+            f(&[
+                (1, 1.0),
+                (2, 2.0),
+                (3, 3.0),
+                (4, 4.0),
+                (5, 5.0),
+                (10, 10.0),
+                (11, 11.0),
+            ]),
+            f(&[
+                (2, 20.0),
+                (3, 30.0),
+                (4, 40.0),
+                (6, 60.0),
+                (7, 70.0),
+                (12, 120.0),
+            ]),
+            f(&[(3, 300.0), (4, 400.0), (5, 500.0), (8, 800.0), (13, 1300.0)]),
+        ];
+
+        for stop_after_t in [i64::MIN, i64::MIN + 1, 4, 6, 10, 50, i64::MAX - 1, i64::MAX] {
+            let mut scalar = ChainedSampleIterator::new(boxed(&sources));
+            let mut expected = Vec::new();
+            loop {
+                let vt = scalar.next();
+                if vt == ValueType::None {
+                    break;
+                }
+                assert_eq!(vt, ValueType::Float);
+                let sample = scalar.at();
+                expected.push(sample);
+                if sample.0 >= stop_after_t {
+                    break;
+                }
+            }
+
+            for len in 1..=8 {
+                let mut batched = ChainedSampleIterator::new(boxed(&sources));
+                let mut got = Vec::new();
+                loop {
+                    let mut buf = vec![(0, 0.0); len];
+                    let (n, vt) = batched.next_float_batch(&mut buf, stop_after_t);
+                    got.extend_from_slice(&buf[..n]);
+                    if vt == ValueType::None {
+                        assert_eq!(got, expected, "stop {stop_after_t} len {len}");
+                        break;
+                    }
+                    assert_eq!(vt, ValueType::Float, "stop {stop_after_t} len {len}");
+                    assert!(n > 0, "batch must make progress");
+                    if buf[n - 1].0 >= stop_after_t {
+                        assert_eq!(got, expected, "stop {stop_after_t} len {len}");
+                        break;
+                    }
+                }
+            }
         }
     }
 
