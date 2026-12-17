@@ -77,8 +77,8 @@ impl CompactChunkRef {
         max_t: i64,
         stats: &mut QueryStats,
         out: &mut Vec<Self>,
-    ) -> (u32, u32) {
-        let start = out.len() as u32;
+    ) -> Result<(u32, u32), String> {
+        let start = checked_arena_offset(out.len())?;
         for (idx, meta) in metas.iter().enumerate() {
             if !meta.overlaps_closed_interval(min_t, max_t) {
                 continue;
@@ -93,7 +93,10 @@ impl CompactChunkRef {
                 max_time: meta.max_time,
             });
         }
-        (start, out.len() as u32 - start)
+        let len = checked_arena_offset(out.len())?
+            .checked_sub(start)
+            .ok_or_else(|| "chunk ref arena length underflow".to_string())?;
+        Ok((start, len))
     }
 
     fn ref_id(&self) -> u64 {
@@ -106,6 +109,23 @@ impl CompactChunkRef {
             .cmp(&other.min_time)
             .then(self.max_time.cmp(&other.max_time))
     }
+}
+
+/// A chunk-ref arena position. Ranges stay `u32` for a compact 8-byte representation;
+/// every conversion from a `usize` length is checked so truncation is impossible.
+pub(crate) fn checked_arena_offset(len: usize) -> Result<u32, String> {
+    u32::try_from(len).map_err(|_| "chunk ref arena exceeds u32::MAX entries".to_string())
+}
+
+/// Resolves a `(start, len)` arena range, rejecting wrapped or out-of-bounds arithmetic
+/// instead of slicing with truncated `u32` offsets.
+pub(crate) fn slice_arena<T>(arena: &[T], start: u32, len: u32) -> Result<&[T], String> {
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| "chunk ref arena range overflow".to_string())?;
+    arena
+        .get(start as usize..end as usize)
+        .ok_or_else(|| "chunk ref arena range out of bounds".to_string())
 }
 
 /// Fast byte-level Prometheus label set comparison matching Go `labels.Compare` / `Labels::cmp`.
@@ -367,8 +387,8 @@ impl BlockSeriesCursor<'_> {
         self.batch_pos < self.batch.len()
     }
 
-    fn refs(&self, range: (u32, u32)) -> &[CompactChunkRef] {
-        &self.refs[range.0 as usize..(range.0 + range.1) as usize]
+    fn refs(&self, range: (u32, u32)) -> Result<&[CompactChunkRef], String> {
+        slice_arena(&self.refs, range.0, range.1)
     }
 }
 
@@ -404,9 +424,9 @@ fn held_refs<'a>(
     stable: &'a [CompactChunkRef],
     block_idx: usize,
     held: HeldRefs,
-) -> &'a [CompactChunkRef] {
+) -> Result<&'a [CompactChunkRef], String> {
     if held.stable {
-        &stable[held.start as usize..(held.start + held.len) as usize]
+        slice_arena(stable, held.start, held.len)
     } else {
         cursors[block_idx].refs(held.range())
     }
@@ -418,17 +438,17 @@ fn snapshot_held(
     block_idx: usize,
     held: HeldRefs,
     stable: &mut Vec<CompactChunkRef>,
-) -> HeldRefs {
+) -> Result<HeldRefs, String> {
     if held.stable || held.len == 0 {
-        return held;
+        return Ok(held);
     }
-    let start = stable.len() as u32;
-    stable.extend_from_slice(cursors[block_idx].refs(held.range()));
-    HeldRefs {
+    let start = checked_arena_offset(stable.len())?;
+    stable.extend_from_slice(cursors[block_idx].refs(held.range())?);
+    Ok(HeldRefs {
         start,
         len: held.len,
         stable: true,
-    }
+    })
 }
 
 fn refill_cursors(
@@ -2008,7 +2028,7 @@ impl BucketStore {
                             entry.block_idx,
                             HeldRefs::cursor(entry.refs),
                             &mut held_tmp,
-                        );
+                        )?;
                         extra.push((entry.block_idx, held));
                     }
                     if advanced == popped.len() {
@@ -2027,10 +2047,10 @@ impl BucketStore {
                     }
                     advanced = popped.len();
                     if !needs_refill.is_empty() {
-                        first_refs = snapshot_held(&cursors, block_idx, first_refs, &mut held_tmp);
+                        first_refs = snapshot_held(&cursors, block_idx, first_refs, &mut held_tmp)?;
                         for held in extra.iter_mut() {
                             if needs_refill.contains(&held.0) {
-                                held.1 = snapshot_held(&cursors, held.0, held.1, &mut held_tmp);
+                                held.1 = snapshot_held(&cursors, held.0, held.1, &mut held_tmp)?;
                             }
                         }
                         refill_cursors(
@@ -2060,7 +2080,7 @@ impl BucketStore {
                     if !req.skip_chunks {
                         spool_refs.extend_from_slice(held_refs(
                             &cursors, &held_tmp, block_idx, first_refs,
-                        ));
+                        )?);
                     }
                 } else {
                     let merged_len =
@@ -2073,11 +2093,12 @@ impl BucketStore {
                         merged_tmp.clear();
                         merged_tmp.reserve(merged_len);
                         for &(idx, held) in extra.iter().rev() {
-                            merged_tmp.extend_from_slice(held_refs(&cursors, &held_tmp, idx, held));
+                            merged_tmp
+                                .extend_from_slice(held_refs(&cursors, &held_tmp, idx, held)?);
                         }
                         merged_tmp.extend_from_slice(held_refs(
                             &cursors, &held_tmp, block_idx, first_refs,
-                        ));
+                        )?);
                         merged_tmp.sort_by(|a, b| a.time_order(b));
                         spool_refs.extend_from_slice(&merged_tmp);
                     }
@@ -3047,6 +3068,29 @@ mod perf_w2_bucket_tests {
     }
 
     #[test]
+    fn chunk_ref_arena_offsets_are_checked_at_u32_boundary() {
+        assert_eq!(checked_arena_offset(0).unwrap(), 0);
+        assert_eq!(checked_arena_offset(u32::MAX as usize).unwrap(), u32::MAX);
+        assert!(checked_arena_offset(u32::MAX as usize + 1).is_err());
+        assert!(checked_arena_offset(usize::MAX).is_err());
+
+        let arena = [CompactChunkRef {
+            block_idx: 0,
+            segment_file: 0,
+            seg_file_offset: 0,
+            length: 0,
+            min_time: 0,
+            max_time: 0,
+        }];
+        assert_eq!(slice_arena(&arena, 0, 1).unwrap().len(), 1);
+        assert_eq!(slice_arena(&arena, 1, 0).unwrap().len(), 0);
+        assert!(slice_arena(&arena, 0, 2).is_err());
+        assert!(slice_arena(&arena, u32::MAX, 1).is_err());
+        assert!(slice_arena(&arena, u32::MAX, 2).is_err());
+        assert!(slice_arena(&arena, u32::MAX, u32::MAX).is_err());
+    }
+
+    #[test]
     fn compact_chunk_ref_matches_series_chunk_ref_clamping_and_stats() {
         use mimir_tsdb::chunks_block::ChunkMeta;
 
@@ -3080,7 +3124,8 @@ mod perf_w2_bucket_tests {
             40,
             &mut s_compact,
             &mut compact_arena,
-        );
+        )
+        .unwrap();
         let mut compact = compact_arena.clone();
         let mut legacy =
             crate::series_refs::metas_to_chunk_refs(&metas, Ulid::new(), 10, 40, &mut s_ref);
@@ -3624,17 +3669,20 @@ mod perf_w5c_load_series_bench {
         };
         let held = HeldRefs::cursor(entry.refs);
         let mut stable = Vec::new();
-        let held = snapshot_held(std::slice::from_ref(&cursor), 0, held, &mut stable);
+        let held = snapshot_held(std::slice::from_ref(&cursor), 0, held, &mut stable).unwrap();
         assert!(held.stable);
 
         // refill_cursors replaces the batch arena; stable refs must keep pointing at the
         // first batch while cursor-owned refs would now resolve to the new arena.
         cursor.apply(second);
         let mut cursors = [cursor];
-        assert_eq!(key(held_refs(&cursors, &stable, 0, held)), key(&refs_first));
+        assert_eq!(
+            key(held_refs(&cursors, &stable, 0, held).unwrap()),
+            key(&refs_first)
+        );
         let cursor_owned = HeldRefs::cursor((0, 1));
         assert_eq!(
-            key(held_refs(&cursors, &stable, 0, cursor_owned)),
+            key(held_refs(&cursors, &stable, 0, cursor_owned).unwrap()),
             key(&refs_second)
         );
         assert_eq!(key(&cursors[0].refs), key(&refs_second));
@@ -3692,6 +3740,38 @@ mod perf_w5c_load_series_bench {
                 posting_list_actual_size_factor: 1.0,
             });
         let index_reader = block.index_reader(strategy.clone());
+        let load = |reader: &crate::bucket_index_reader::BucketIndexReader,
+                    matchers: &[LabelMatcher],
+                    refs: &[u64],
+                    pending: &[LabelMatcher],
+                    from_cache: bool| {
+            let stats = Arc::new(crate::stats::SafeQueryStats::new());
+            let ctx = LoadCtx {
+                min_time: 0,
+                max_time: 100,
+                matchers,
+                shard: None,
+                batch_limit: 10,
+                request_stats: &stats,
+            };
+            load_series_batch(
+                &block,
+                reader,
+                None,
+                refs,
+                pending,
+                0,
+                0,
+                &ctx,
+                from_cache,
+                &|| false,
+            )
+            .unwrap()
+            .series
+            .iter()
+            .map(|(labels, _)| label_strings(labels))
+            .collect::<Vec<_>>()
+        };
 
         // Go's unescaped E2 key for env="~prod" is identical to the key for env=~"prod".
         // Simulate a Go-written cache entry: refs for env="~prod" stored under that key.
@@ -3718,6 +3798,8 @@ mod perf_w5c_load_series_bench {
             data,
         );
 
+        // The regex matcher uses the typed namespace, so it must miss the colliding Go E2
+        // entry, expand cold, and return exactly env="prod".
         let regex_matchers =
             vec![
                 LabelMatcher::new(mimir_tsdb::matcher::MatchType::RegexMatch, "env", "prod")
@@ -3726,77 +3808,61 @@ mod perf_w5c_load_series_bench {
         let (refs, pending, from_cache) = fresh_reader
             .expanded_postings_with_pending_cancelable_inner(&regex_matchers, &|| false)
             .unwrap();
-        assert!(from_cache);
+        assert!(!from_cache);
         assert!(pending.is_empty());
-        assert_eq!(refs, eq_refs);
-        let index_reader = fresh_reader;
-
-        let stats = Arc::new(crate::stats::SafeQueryStats::new());
-        let ctx = LoadCtx {
-            min_time: 0,
-            max_time: 100,
-            matchers: &regex_matchers,
-            shard: None,
-            batch_limit: 10,
-            request_stats: &stats,
-        };
-        let batch = load_series_batch(
-            &block,
-            &index_reader,
-            None,
-            &refs,
-            &pending,
-            0,
-            0,
-            &ctx,
-            from_cache,
-            &|| false,
-        )
-        .unwrap();
-        assert!(
-            batch.series.is_empty(),
-            "Go-cached env=\"~prod\" must not be returned for env=~\"prod\""
+        assert_eq!(
+            load(&fresh_reader, &regex_matchers, &refs, &pending, from_cache),
+            vec![label_strings(&prod_labels)]
         );
 
-        // A non-ambiguous equality matcher keeps the cache fast path: the second expansion
-        // is a cache hit and needs no matcher re-verification.
+        // The second regex query hits the typed cache and still returns exactly env="prod".
+        let (refs, pending, from_cache) = fresh_reader
+            .expanded_postings_with_pending_cancelable_inner(&regex_matchers, &|| false)
+            .unwrap();
+        assert!(from_cache);
+        assert!(pending.is_empty());
+        assert_eq!(
+            load(&fresh_reader, &regex_matchers, &refs, &pending, from_cache),
+            vec![label_strings(&prod_labels)]
+        );
+
+        // Pure equality matchers keep Go's shared E2 key and strategy name.
         let equality_matchers =
             vec![LabelMatcher::new(mimir_tsdb::matcher::MatchType::Equal, "env", "prod").unwrap()];
-        let first = index_reader
+        let first = fresh_reader
             .expanded_postings_with_pending_cancelable_inner(&equality_matchers, &|| false)
             .unwrap();
         assert!(!first.2);
-        let (refs, pending, from_cache) = index_reader
+        let shared_key = crate::postings_codec::canonical_label_matchers_key(&[
+            mimir_storage::tsdb_blocks::indexcache::LabelMatcher::new(
+                mimir_storage::tsdb_blocks::indexcache::MatchType::Equal,
+                "env",
+                "prod",
+            ),
+        ]);
+        let (data, hit) = block.index_cache.FetchExpandedPostings(
+            &(),
+            &block.user_id,
+            block.meta.ulid,
+            shared_key,
+            "worst-case1.0".to_string(),
+        );
+        assert!(
+            hit && data.is_some(),
+            "pure equality must use Go's E2 entry"
+        );
+        let (refs, pending, from_cache) = fresh_reader
             .expanded_postings_with_pending_cancelable_inner(&equality_matchers, &|| false)
             .unwrap();
         assert!(from_cache);
-        let ctx = LoadCtx {
-            min_time: 0,
-            max_time: 100,
-            matchers: &equality_matchers,
-            shard: None,
-            batch_limit: 10,
-            request_stats: &stats,
-        };
-        let batch = load_series_batch(
-            &block,
-            &index_reader,
-            None,
-            &refs,
-            &pending,
-            0,
-            0,
-            &ctx,
-            from_cache,
-            &|| false,
-        )
-        .unwrap();
         assert_eq!(
-            batch
-                .series
-                .iter()
-                .map(|(labels, _)| label_strings(labels))
-                .collect::<Vec<_>>(),
+            load(
+                &fresh_reader,
+                &equality_matchers,
+                &refs,
+                &pending,
+                from_cache
+            ),
             vec![label_strings(&prod_labels)]
         );
         assert_eq!(eq_labels.get("env"), "~prod");

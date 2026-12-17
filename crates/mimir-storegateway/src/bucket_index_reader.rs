@@ -567,14 +567,17 @@ impl BucketIndexReader {
                 metas = series_metas;
             }
             if let Some(prev) = slots.last_mut() {
-                let start = prev.refs.0 as usize;
-                let end = start + prev.refs.1 as usize;
-                crate::bucket::CompactChunkRef::clamp_last_length(
-                    &mut refs_arena[start..end],
-                    &metas,
-                );
+                let start = prev.refs.0;
+                let len = prev.refs.1;
+                let end = start
+                    .checked_add(len)
+                    .ok_or_else(|| "chunk ref arena range overflow".to_string())?;
+                let prev_refs = refs_arena
+                    .get_mut(start as usize..end as usize)
+                    .ok_or_else(|| "chunk ref arena range out of bounds".to_string())?;
+                crate::bucket::CompactChunkRef::clamp_last_length(prev_refs, &metas);
             }
-            let arena_start = refs_arena.len();
+            let arena_start = crate::bucket::checked_arena_offset(refs_arena.len())?;
             let refs = crate::bucket::CompactChunkRef::append_from_metas(
                 &metas,
                 block_idx,
@@ -582,15 +585,15 @@ impl BucketIndexReader {
                 max_time,
                 local_stats,
                 refs_arena,
-            );
+            )?;
             let keep = has_labels && refs.1 > 0;
             let refs = if keep {
                 refs
             } else {
-                refs_arena.truncate(arena_start);
+                refs_arena.truncate(arena_start as usize);
                 sym_pairs.truncate(sym_start);
                 labels = None;
-                (arena_start as u32, 0)
+                (arena_start, 0)
             };
             slots.push(Slot {
                 id,
@@ -676,14 +679,9 @@ impl BucketIndexReader {
             // pending, exactly like Go's series iterator. Only omitted matchers need checking
             // here. The full-matcher path is kept for callers that provide raw postings.
             //
-            // The shared index cache key is Go's unescaped E2 format: a cached equality
-            // matcher like env="~prod" has the same key as a regex matcher, so a cache hit
-            // must re-verify every non-equality matcher against the labels. Regex results
-            // stay cacheable; equality-only lookups keep the fast path.
-            let cache_key_is_lossless = matchers.iter().all(|m| {
-                m.match_type == MatchType::Equal
-                    && !matchers_key_is_ambiguous(std::slice::from_ref(m))
-            });
+            // Only pure unambiguous equality matchers share Go's E2 cache key. A cache hit for
+            // any other matcher set must re-verify every matcher against the labels.
+            let cache_key_is_lossless = matchers_use_go_e2_key(matchers);
             let matches = if postings_are_expanded && (!from_cache || cache_key_is_lossless) {
                 pending
                     .iter()
@@ -936,27 +934,21 @@ impl BucketIndexReader {
     }
 
     /// Like `expanded_postings_with_pending_cancelable`, but also reports whether the
-    /// postings came from the shared index cache. Callers must then re-verify non-equality
-    /// matchers because Go's unescaped E2 cache key can collide with another matcher set.
+    /// postings came from the shared index cache.
     pub(crate) fn expanded_postings_with_pending_cancelable_inner(
         &self,
         matchers: &[LabelMatcher],
         is_canceled: &CancelFn,
     ) -> Result<(Vec<u64>, Vec<LabelMatcher>, bool), String> {
         check_canceled(is_canceled)?;
-        let key = matcher_cache_key(matchers);
-        let cacheable = !matchers_key_is_ambiguous(matchers);
-        if cacheable {
-            if let Some((refs, pending)) = self.fetch_cached_expanded_postings(&key)? {
-                return Ok((refs, pending, true));
-            }
+        let (key, strategy) = self.expanded_postings_cache_key(matchers);
+        if let Some((refs, pending)) = self.fetch_cached_expanded_postings(&key, &strategy)? {
+            return Ok((refs, pending, true));
         }
 
         let groups = self.to_posting_groups(matchers)?;
         if groups.is_empty() {
-            if cacheable {
-                self.cache_expanded_postings(&key, &[], &[]);
-            }
+            self.cache_expanded_postings(&key, &strategy, &[], &[]);
             return Ok((Vec::new(), Vec::new(), false));
         }
         let (selected, omitted) = self.postings_strategy.select_postings(&mut groups.clone());
@@ -967,10 +959,26 @@ impl BucketIndexReader {
         let fetched = self.fetch_postings_for_groups(&selected, is_canceled)?;
         let refs = self.combine_postings(&selected, &fetched)?;
         let refs = self.scaled_refs(refs)?;
-        if cacheable {
-            self.cache_expanded_postings(&key, &refs, &pending);
-        }
+        self.cache_expanded_postings(&key, &strategy, &refs, &pending);
         Ok((refs, pending, false))
+    }
+
+    /// Cache key and strategy namespace for one matcher set.
+    ///
+    /// Pure, unambiguous equality matchers keep Go's unescaped E2 key and strategy name so a
+    /// mixed Go/Rust cluster shares cache entries. Every other matcher set uses an injective
+    /// typed key under a `:typed` strategy namespace: Go's key is ambiguous for names or
+    /// values containing operator bytes or NUL, and even a plain equality value may start with
+    /// `~`, making it collide with a regex matcher in Go's format.
+    fn expanded_postings_cache_key(&self, matchers: &[LabelMatcher]) -> (LabelMatchersKey, String) {
+        if matchers_use_go_e2_key(matchers) {
+            (matcher_cache_key(matchers), self.postings_strategy.name())
+        } else {
+            (
+                typed_matcher_cache_key(matchers),
+                format!("{}:typed", self.postings_strategy.name()),
+            )
+        }
     }
 
     /// Go: bucketIndexReader.expandedPostingsPromise.
@@ -1001,10 +1009,8 @@ impl BucketIndexReader {
         is_canceled: &CancelFn,
     ) -> Result<(Vec<u64>, Vec<LabelMatcher>, bool), String> {
         let _ = stats;
-        if matchers_key_is_ambiguous(matchers) {
-            return self.expanded_postings_with_pending_cancelable_inner(matchers, is_canceled);
-        }
-        let key = matcher_cache_key(matchers);
+        let (key, strategy) = self.expanded_postings_cache_key(matchers);
+        let key = format!("{key}\u{0}{strategy}");
         loop {
             check_canceled(is_canceled)?;
             let (entry, leader) = {
@@ -1416,7 +1422,13 @@ impl BucketIndexReader {
         Ok(result)
     }
 
-    fn cache_expanded_postings(&self, key: &str, refs: &[u64], pending: &[LabelMatcher]) {
+    fn cache_expanded_postings(
+        &self,
+        key: &str,
+        strategy: &str,
+        refs: &[u64],
+        pending: &[LabelMatcher],
+    ) {
         let started = Instant::now();
         let mut postings = ListPostings::new(refs.to_vec());
         let encoded = crate::postings_codec::diff_varint_snappy_with_matchers_encode(
@@ -1439,7 +1451,7 @@ impl BucketIndexReader {
                 &self.block.user_id,
                 self.block.meta.ulid,
                 key.to_string(),
-                self.postings_strategy.name(),
+                strategy.to_string(),
                 data,
             ),
             Err(err) => tracing::warn!(
@@ -1454,13 +1466,14 @@ impl BucketIndexReader {
     fn fetch_cached_expanded_postings(
         &self,
         key: &str,
+        strategy: &str,
     ) -> Result<Option<(Vec<u64>, Vec<LabelMatcher>)>, String> {
         let (data, ok) = self.block.index_cache.FetchExpandedPostings(
             &(),
             &self.block.user_id,
             self.block.meta.ulid,
             key.to_string(),
-            self.postings_strategy.name(),
+            strategy.to_string(),
         );
         let Some(data) = data.filter(|_| ok) else {
             return Ok(None);
@@ -1739,6 +1752,43 @@ pub(crate) fn matchers_key_is_ambiguous(matchers: &[LabelMatcher]) -> bool {
             || m.value.contains('\0')
             || m.value.starts_with(['=', '~'])
     })
+}
+
+/// Whether a matcher set can use Go's shared unescaped E2 key: only plain equality matchers
+/// whose canonical name + "=" + value + NUL encoding is unambiguous.
+fn matchers_use_go_e2_key(matchers: &[LabelMatcher]) -> bool {
+    matchers.iter().all(|m| m.match_type == MatchType::Equal)
+        && !matchers_key_is_ambiguous(matchers)
+}
+
+/// Injective key for matcher sets that must not share Go's E2 namespace. Each matcher is
+/// encoded as an operator byte followed by length-prefixed name and value, so any byte
+/// sequence (including operators and NUL) maps to exactly one key.
+fn typed_matcher_cache_key(matchers: &[LabelMatcher]) -> LabelMatchersKey {
+    let mut sorted: Vec<&LabelMatcher> = matchers.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.match_type.as_str().cmp(b.match_type.as_str()))
+            .then_with(|| a.value.cmp(&b.value))
+    });
+    let mut out = String::new();
+    for m in sorted {
+        let op = match m.match_type {
+            MatchType::Equal => b'=',
+            MatchType::NotEqual => b'!',
+            MatchType::RegexMatch => b'~',
+            MatchType::RegexNotMatch => b'n',
+        };
+        out.push(op as char);
+        out.push_str(&m.name.len().to_string());
+        out.push(':');
+        out.push_str(&m.name);
+        out.push_str(&m.value.len().to_string());
+        out.push(':');
+        out.push_str(&m.value);
+    }
+    out
 }
 
 fn matcher_cache_key(matchers: &[LabelMatcher]) -> LabelMatchersKey {
