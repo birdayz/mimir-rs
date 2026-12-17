@@ -4,6 +4,7 @@
 //! store-gateway chunks.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use mimir_storage::chunk::{
     Batch, EncodedChunk, Iterator as ChunkIterator, SamplePair, ValueType, BATCH_SIZE,
@@ -14,15 +15,15 @@ use mimir_storage::series::{Labels, SeriesIterator};
 pub struct ChunkSlice {
     pub from: i64,
     pub through: i64,
-    pub data: Box<dyn EncodedChunk>,
+    pub data: Arc<dyn EncodedChunk>,
 }
 
 impl ChunkSlice {
-    pub fn new(from: i64, through: i64, data: Box<dyn EncodedChunk>) -> Self {
+    pub fn new(from: i64, through: i64, data: impl Into<Arc<dyn EncodedChunk>>) -> Self {
         Self {
             from,
             through,
-            data,
+            data: data.into(),
         }
     }
 }
@@ -218,6 +219,45 @@ impl NonOverlappingIterator {
             dst[n] = sample;
             n += 1;
             if sample.0 >= stop_after_t {
+                return (n, ValueType::Float);
+            }
+        }
+        (n, ValueType::Float)
+    }
+
+    fn next_float_batch_with_st(
+        &mut self,
+        dst: &mut [(i64, f64)],
+        st_dst: &mut [i64],
+        stop_after_t: i64,
+    ) -> (usize, ValueType) {
+        let mut n = 0;
+        while n < dst.len() {
+            if self.err.is_none() && self.cur_type == ValueType::Float {
+                if let Some(iter) = self.cur_iter.as_mut() {
+                    let k = iter.fill_float_samples_with_st(
+                        &mut dst[n..],
+                        &mut st_dst[n..],
+                        stop_after_t,
+                    );
+                    if k > 0 {
+                        n += k;
+                        self.cache_fallback_if_needed();
+                        if dst[n - 1].0 >= stop_after_t {
+                            return (n, ValueType::Float);
+                        }
+                        continue;
+                    }
+                }
+            }
+            let vt = self.advance();
+            if vt != ValueType::Float {
+                return (n, vt);
+            }
+            dst[n] = self.at();
+            st_dst[n] = self.at_st();
+            n += 1;
+            if dst[n - 1].0 >= stop_after_t {
                 return (n, ValueType::Float);
             }
         }
@@ -482,6 +522,23 @@ impl SeriesIterator for BatchIterator {
         match &mut self.inner {
             BatchInner::NonOverlapping(it) => it.next_float_batch(dst, stop_after_t),
             BatchInner::Merged(it) => it.next_float_batch(dst, stop_after_t),
+        }
+    }
+    fn next_float_batch_with_st(
+        &mut self,
+        dst: &mut [(i64, f64)],
+        st_dst: &mut [i64],
+        stop_after_t: i64,
+    ) -> (usize, ValueType) {
+        match &mut self.inner {
+            BatchInner::NonOverlapping(it) => {
+                it.next_float_batch_with_st(dst, st_dst, stop_after_t)
+            }
+            BatchInner::Merged(it) => {
+                let (n, vt) = it.next_float_batch(dst, stop_after_t);
+                st_dst[..n].fill(0);
+                (n, vt)
+            }
         }
     }
     fn seek(&mut self, timestamp: i64) -> ValueType {
@@ -834,8 +891,17 @@ mod next_float_batch_tests {
 
         #[derive(Debug)]
         struct RecordingEncodedChunk {
-            inner: Box<dyn EncodedChunk>,
+            inner: Arc<dyn EncodedChunk>,
             counters: Arc<ReuseCounters>,
+        }
+
+        impl RecordingEncodedChunk {
+            fn inner_mut(&mut self) -> &mut dyn EncodedChunk {
+                if Arc::get_mut(&mut self.inner).is_none() {
+                    self.inner = Arc::from(self.inner.clone_box());
+                }
+                Arc::get_mut(&mut self.inner).expect("uniquely owned after clone")
+            }
         }
 
         impl EncodedChunk for RecordingEncodedChunk {
@@ -843,21 +909,21 @@ mod next_float_batch_tests {
                 &mut self,
                 sample: SamplePair,
             ) -> Result<Option<Box<dyn EncodedChunk>>, ChunkError> {
-                self.inner.add(sample)
+                self.inner_mut().add(sample)
             }
             fn add_histogram(
                 &mut self,
                 timestamp: i64,
                 histogram: &mimir_tsdb::chunkenc::Histogram,
             ) -> Result<Option<Box<dyn EncodedChunk>>, ChunkError> {
-                self.inner.add_histogram(timestamp, histogram)
+                self.inner_mut().add_histogram(timestamp, histogram)
             }
             fn add_float_histogram(
                 &mut self,
                 timestamp: i64,
                 histogram: &mimir_tsdb::chunkenc::FloatHistogram,
             ) -> Result<Option<Box<dyn EncodedChunk>>, ChunkError> {
-                self.inner.add_float_histogram(timestamp, histogram)
+                self.inner_mut().add_float_histogram(timestamp, histogram)
             }
             fn new_iterator(
                 &self,
@@ -894,7 +960,7 @@ mod next_float_batch_tests {
                 self.inner.marshal()
             }
             fn unmarshal_from_buf(&mut self, buf: &[u8]) -> Result<(), ChunkError> {
-                self.inner.unmarshal_from_buf(buf)
+                self.inner_mut().unmarshal_from_buf(buf)
             }
             fn encoding(&self) -> Encoding {
                 self.inner.encoding()
@@ -907,7 +973,7 @@ mod next_float_batch_tests {
             }
             fn clone_box(&self) -> Box<dyn EncodedChunk> {
                 Box::new(Self {
-                    inner: self.inner.clone_box(),
+                    inner: Arc::clone(&self.inner),
                     counters: Arc::clone(&self.counters),
                 })
             }
@@ -917,10 +983,10 @@ mod next_float_batch_tests {
             ChunkSlice::new(
                 slice.from,
                 slice.through,
-                Box::new(RecordingEncodedChunk {
+                Arc::new(RecordingEncodedChunk {
                     inner: slice.data,
                     counters: Arc::clone(counters),
-                }),
+                }) as Arc<dyn EncodedChunk>,
             )
         };
 

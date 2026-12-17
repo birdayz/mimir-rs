@@ -301,7 +301,7 @@ impl EncodedChunk for FailingChunk {
 
 #[test]
 fn p0_13_batch_merge_iterator_propagates_err_and_resets_histogram_hint_across_chunks() {
-    let bad_chunk = ChunkSlice::new(100, 200, Box::new(FailingChunk));
+    let bad_chunk = ChunkSlice::new(100, 200, Arc::new(FailingChunk) as Arc<dyn EncodedChunk>);
     let mut it = new_chunk_merge_iterator(Labels::from_pairs([("__name__", "m")]), &[bad_chunk]);
     assert_eq!(it.next(), ValueType::None);
     assert!(

@@ -78,6 +78,31 @@ pub trait SeriesIterator: Send {
         (n, ValueType::Float)
     }
 
+    /// Like `next_float_batch`, but also writes the start timestamp of every emitted sample
+    /// into `st_dst`. The default is exact but scalar; hot iterators override both together.
+    fn next_float_batch_with_st(
+        &mut self,
+        dst: &mut [(i64, f64)],
+        st_dst: &mut [i64],
+        stop_after_t: i64,
+    ) -> (usize, ValueType) {
+        let mut n = 0;
+        while n < dst.len() {
+            let vt = self.next();
+            if vt != ValueType::Float {
+                return (n, vt);
+            }
+            let sample = self.at();
+            dst[n] = sample;
+            st_dst[n] = self.at_st();
+            n += 1;
+            if sample.0 >= stop_after_t {
+                break;
+            }
+        }
+        (n, ValueType::Float)
+    }
+
     fn at_histogram(&self) -> (i64, PromHistogram);
     fn at_float_histogram(&self) -> (i64, PromFloatHistogram);
     fn at_tsdb_float_histogram(&self) -> (i64, mimir_tsdb::chunkenc::FloatHistogram) {

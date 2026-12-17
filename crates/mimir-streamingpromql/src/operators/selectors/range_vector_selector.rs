@@ -77,6 +77,9 @@ pub struct RangeVectorSelector {
     extended_points_state: Option<RevertibleExtendedPointsState>,
     has_histograms: bool,
     step_idx: usize,
+    /// Reused by `bulk_read_floats`; allocated once on first use so the hot path never zeroes
+    /// a 4 KiB batch buffer per series.
+    raw_floats: Option<Box<[(i64, f64); BULK_READ_BATCH]>>,
     scratch_floats: Vec<FPoint>,
     scratch_floats_charged: u64,
     scratch_counts: Vec<(i64, i64)>,
@@ -133,6 +136,7 @@ impl RangeVectorSelector {
                 .map(|mode| RevertibleExtendedPointsState::new(mode, Arc::clone(&tracker))),
             has_histograms: false,
             step_idx: 0,
+            raw_floats: None,
             scratch_floats: Vec::new(),
             scratch_floats_charged: 0,
             scratch_counts: Vec::new(),
@@ -651,14 +655,18 @@ impl RangeVectorSelector {
     ) -> Result<Option<bool>, Error> {
         self.scratch_floats.clear();
         let mut is_monotonic = true;
-        let mut raw = [(0i64, 0.0f64); BULK_READ_BATCH];
+        let raw = self
+            .raw_floats
+            .get_or_insert_with(|| Box::new([(0i64, 0.0f64); BULK_READ_BATCH]));
+        let mut prev_f = 0.0f64;
+        let mut has_prev = false;
         let mut fallback_histogram = false;
         {
             let Some(iterator) = self.iterator.as_mut() else {
                 return Ok(None);
             };
             loop {
-                let (n, status) = iterator.next_float_batch(&mut raw, max_range_end);
+                let (n, status) = iterator.next_float_batch(&mut raw[..], max_range_end);
                 let mut done = false;
                 reserve_tracked(
                     &mut self.scratch_floats,
@@ -672,19 +680,12 @@ impl RangeVectorSelector {
                     if f.to_bits() == mimir_tsdb::chunkenc::STALE_NAN_BITS || t <= min_range_start {
                         continue;
                     }
-                    match self.scratch_floats.last() {
-                        Some(prev) => {
-                            if f.is_nan() || f < prev.f {
-                                is_monotonic = false;
-                            }
-                        }
-                        None => {
-                            if f.is_nan() {
-                                is_monotonic = false;
-                            }
-                        }
+                    if f.is_nan() || (has_prev && f < prev_f) {
+                        is_monotonic = false;
                     }
                     self.scratch_floats.push(FPoint::new(t, f));
+                    prev_f = f;
+                    has_prev = true;
                     if t >= max_range_end {
                         done = true;
                     }

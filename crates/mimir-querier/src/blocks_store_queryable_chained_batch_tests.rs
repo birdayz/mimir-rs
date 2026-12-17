@@ -13,6 +13,7 @@ use super::{BufferedSample, BufferedSeriesIterator, ChainedSampleIterator};
 struct SpyStats {
     scalar_next_calls: usize,
     batch_calls: Vec<(usize, i64, usize)>,
+    st_batch_calls: usize,
 }
 
 struct SpyBufferedIterator {
@@ -76,6 +77,39 @@ impl SeriesIterator for SpyBufferedIterator {
         (n, ValueType::Float)
     }
 
+    fn next_float_batch_with_st(
+        &mut self,
+        dst: &mut [(i64, f64)],
+        st_dst: &mut [i64],
+        stop_after_t: i64,
+    ) -> (usize, ValueType) {
+        self.stats.lock().unwrap().st_batch_calls += 1;
+        let mut n = 0;
+        while n < dst.len() {
+            let vt = self.inner.next();
+            if vt != ValueType::Float {
+                self.stats
+                    .lock()
+                    .unwrap()
+                    .batch_calls
+                    .push((dst.len(), stop_after_t, n));
+                return (n, vt);
+            }
+            dst[n] = self.inner.at();
+            st_dst[n] = self.inner.at_st();
+            n += 1;
+            if dst[n - 1].0 >= stop_after_t {
+                break;
+            }
+        }
+        self.stats
+            .lock()
+            .unwrap()
+            .batch_calls
+            .push((dst.len(), stop_after_t, n));
+        (n, ValueType::Float)
+    }
+
     fn seek(&mut self, timestamp: i64) -> ValueType {
         self.inner.seek(timestamp)
     }
@@ -113,7 +147,7 @@ fn float_samples(points: &[(i64, f64)]) -> Vec<BufferedSample> {
 }
 
 #[test]
-fn chained_overlap_guard_skips_wasted_batch_calls_and_batches_uncontested_tails() {
+fn chained_prefetch_drains_every_source_with_multi_sample_batches_and_zero_scalar_next() {
     // Sources 0, 1, 2 overlap identically on t=1..=6, then source 0 continues alone on t=10..=25.
     let s0_pts: Vec<(i64, f64)> = (1..=6).chain(10..=25).map(|t| (t, t as f64)).collect();
     let s1_pts: Vec<(i64, f64)> = (1..=6).map(|t| (t, t as f64 + 100.0)).collect();
@@ -156,28 +190,35 @@ fn chained_overlap_guard_skips_wasted_batch_calls_and_batches_uncontested_tails(
     assert!(it.err().is_none());
     assert_eq!(got.len(), s0_pts.len());
 
-    // Sources 1 and 2 were always contested (overlap only): ZERO wasted child batch calls!
-    assert!(
-        st1.lock().unwrap().batch_calls.is_empty(),
-        "contested source 1 must not receive wasted batch calls: {:?}",
-        st1.lock().unwrap().batch_calls
-    );
-    assert!(
-        st2.lock().unwrap().batch_calls.is_empty(),
-        "contested source 2 must not receive wasted batch calls: {:?}",
-        st2.lock().unwrap().batch_calls
-    );
-
-    // Source 0 must have zero wasted bound<=6 batch calls AND multi-sample bulk calls on its tail!
-    let s0_batches = st0.lock().unwrap().batch_calls.clone();
-    assert!(
-        s0_batches.iter().all(|&(_, bound, _)| bound > 6),
-        "source 0 received wasted batch call during overlap: {s0_batches:?}"
-    );
-    assert!(
-        s0_batches.iter().any(|&(_, _, produced)| produced >= 4),
-        "uncontested tail must use multi-sample bulk batch reads: {s0_batches:?}"
-    );
+    // Every source is drained by multi-sample batch reads; no source needs scalar next() at all.
+    for (idx, stats) in [&st0, &st1, &st2].into_iter().enumerate() {
+        let stats = stats.lock().unwrap();
+        assert_eq!(
+            stats.scalar_next_calls, 0,
+            "source {idx} fell back to scalar next()"
+        );
+        assert!(
+            !stats.batch_calls.is_empty(),
+            "source {idx} was never read through next_float_batch"
+        );
+        assert!(
+            stats.batch_calls.len() <= 3,
+            "source {idx} used more than ceil(len/64)+2 batch calls: {:?}",
+            stats.batch_calls
+        );
+        assert!(
+            stats
+                .batch_calls
+                .iter()
+                .any(|&(_, _, produced)| produced >= 4),
+            "source {idx} must be drained via multi-sample bulk reads: {:?}",
+            stats.batch_calls
+        );
+        assert!(
+            stats.st_batch_calls > 0,
+            "source {idx} must be read through the ST-preserving batch API"
+        );
+    }
 
     // Single-source chain must also use multi-sample bulk reads directly.
     let st_single = Arc::new(Mutex::new(SpyStats::default()));
@@ -202,6 +243,15 @@ fn chained_overlap_guard_skips_wasted_batch_calls_and_batches_uncontested_tails(
             .iter()
             .any(|&(_, _, produced)| produced >= 8),
         "single-source chain must bulk-read via next_float_batch"
+    );
+    let st_single = st_single.lock().unwrap();
+    assert_eq!(
+        st_single.scalar_next_calls, 0,
+        "single-source chain must not use scalar next()"
+    );
+    assert!(
+        st_single.st_batch_calls > 0,
+        "single-source chain must use the ST-preserving batch API"
     );
 }
 

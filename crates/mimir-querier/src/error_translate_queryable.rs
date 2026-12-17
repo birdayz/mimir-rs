@@ -717,6 +717,16 @@ impl SeriesIterator for ErrorTranslateSeriesIterator {
         self.inner.next_float_batch(dst, stop_after_t)
     }
 
+    fn next_float_batch_with_st(
+        &mut self,
+        dst: &mut [(i64, f64)],
+        st_dst: &mut [i64],
+        stop_after_t: i64,
+    ) -> (usize, ValueType) {
+        self.inner
+            .next_float_batch_with_st(dst, st_dst, stop_after_t)
+    }
+
     fn at_histogram(&self) -> (i64, mimir_proto::compat::PromHistogram) {
         self.inner.at_histogram()
     }

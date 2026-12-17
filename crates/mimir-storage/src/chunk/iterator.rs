@@ -272,6 +272,20 @@ pub trait Iterator: std::fmt::Debug + Send {
         0
     }
 
+    /// Like `fill_float_samples`, but also writes each emitted sample's start timestamp into
+    /// `st_dst`. The default calls the batched `fill_float_samples` and reports zero ST, which
+    /// is exact for chunks that do not store start timestamps; ST-capable iterators override it.
+    fn fill_float_samples_with_st(
+        &mut self,
+        dst: &mut [(i64, f64)],
+        st_dst: &mut [i64],
+        stop_after_t: i64,
+    ) -> usize {
+        let n = self.fill_float_samples(dst, stop_after_t);
+        st_dst[..n].fill(0);
+        n
+    }
+
     #[doc(hidden)]
     fn reset_chunk(&mut self, _chunk: &std::sync::Arc<chunkenc::EncodedChunk>) -> bool {
         false
@@ -1053,6 +1067,37 @@ impl Iterator for StreamingXorIterator {
             let cap = dst.len();
             self.st.decode_run(data, |t, vb| {
                 dst[n] = (t, f64::from_bits(vb));
+                n += 1;
+                n == cap || t >= stop_after_t
+            });
+        }
+        n
+    }
+
+    fn fill_float_samples_with_st(
+        &mut self,
+        dst: &mut [(i64, f64)],
+        st_dst: &mut [i64],
+        stop_after_t: i64,
+    ) -> usize {
+        let data = xor_data(&self.chunk);
+        let mut n = 0;
+        while n < dst.len() && self.st.num_read < 2 {
+            if !self.st.advance_with_data(data) {
+                return n;
+            }
+            dst[n] = (self.st.t, self.st.val);
+            st_dst[n] = 0;
+            n += 1;
+            if self.st.t >= stop_after_t {
+                return n;
+            }
+        }
+        if n < dst.len() {
+            let cap = dst.len();
+            self.st.decode_run(data, |t, vb| {
+                dst[n] = (t, f64::from_bits(vb));
+                st_dst[n] = 0;
                 n += 1;
                 n == cap || t >= stop_after_t
             });
@@ -1929,6 +1974,28 @@ impl Iterator for StreamingXor2Iterator {
         let mut n = 0;
         while n < dst.len() && self.st.advance_one(data) {
             dst[n] = (self.st.t, self.st.val);
+            n += 1;
+            if self.st.t >= stop_after_t {
+                break;
+            }
+        }
+        n
+    }
+
+    fn fill_float_samples_with_st(
+        &mut self,
+        dst: &mut [(i64, f64)],
+        st_dst: &mut [i64],
+        stop_after_t: i64,
+    ) -> usize {
+        if dst.is_empty() || self.st.err.is_some() {
+            return 0;
+        }
+        let data = self.chunk.as_bytes();
+        let mut n = 0;
+        while n < dst.len() && self.st.advance_one(data) {
+            dst[n] = (self.st.t, self.st.val);
+            st_dst[n] = self.st.st;
             n += 1;
             if self.st.t >= stop_after_t {
                 break;

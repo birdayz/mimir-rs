@@ -1643,6 +1643,51 @@ struct ChainHeapEntry {
     t: i64,
     idx: usize,
     vt: ValueType,
+    v: f64,
+    st: i64,
+}
+
+const CHAIN_PREFETCH_LEN: usize = 64;
+
+/// Per-source float look-ahead used only by the multi-source `next_float_batch` path. The
+/// buffered samples are exactly what scalar `next()`/`at()` would produce, including start
+/// timestamps, so the heap/tie-break loop can run without touching the source iterators.
+struct FloatPrefetchSlot {
+    buf: [(i64, f64); CHAIN_PREFETCH_LEN],
+    st_buf: [i64; CHAIN_PREFETCH_LEN],
+    len: usize,
+    pos: usize,
+    tail_vt: ValueType,
+    tail_live: bool,
+    tail_t: i64,
+    /// Set only once the logical cursor has reached this source's terminal error. The underlying
+    /// iterator may already be at EOF because of read-ahead; reporting it earlier would change
+    /// observable error timing.
+    err: Option<String>,
+}
+
+impl FloatPrefetchSlot {
+    fn new() -> Self {
+        Self {
+            buf: [(0, 0.0); CHAIN_PREFETCH_LEN],
+            st_buf: [0; CHAIN_PREFETCH_LEN],
+            len: 0,
+            pos: 0,
+            tail_vt: ValueType::None,
+            tail_live: false,
+            tail_t: 0,
+            err: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.len = 0;
+        self.pos = 0;
+        self.tail_vt = ValueType::Float;
+        self.tail_live = false;
+        self.tail_t = 0;
+        self.err = None;
+    }
 }
 
 /// Lazy port of Go Prometheus `chainSampleIterator` (`prometheus/storage/merge.go`): a cursor
@@ -1653,9 +1698,14 @@ struct ChainHeapEntry {
 struct ChainedSampleIterator {
     iterators: Vec<Box<dyn SeriesIterator>>,
     heap: Vec<ChainHeapEntry>,
-    seek_scratch: Vec<Option<(i64, ValueType)>>,
+    seek_scratch: Vec<Option<(i64, ValueType, f64, i64)>>,
+    prefetch: Vec<FloatPrefetchSlot>,
     curr: Option<usize>,
     cur_vt: ValueType,
+    /// Current float sample (t, v, st). The underlying iterator is allowed to be ahead of the
+    /// logical cursor after batched reads, so cursor accessors must read this cache instead of
+    /// delegating to the source. Only valid when cur_vt == Float.
+    cur_sample: Option<(i64, f64, i64)>,
     last_t: i64,
     consecutive: bool,
     started: bool,
@@ -1672,8 +1722,10 @@ impl ChainedSampleIterator {
             }),
             iterators,
             seek_scratch: Vec::new(),
+            prefetch: Vec::new(),
             curr: None,
             cur_vt: ValueType::None,
+            cur_sample: None,
             last_t: i64::MIN,
             consecutive: false,
             started: false,
@@ -1727,6 +1779,7 @@ impl ChainedSampleIterator {
         self.err = Some(err);
         self.curr = None;
         self.cur_vt = ValueType::None;
+        self.cur_sample = None;
         ValueType::None
     }
 
@@ -1738,56 +1791,249 @@ impl ChainedSampleIterator {
 }
 
 impl ChainedSampleIterator {
-    #[inline(never)]
-    fn next_float_batch_run(
-        &mut self,
-        curr: usize,
-        dst: &mut [(i64, f64)],
-        stop_after_t: i64,
-    ) -> (usize, ValueType) {
-        let bound = self
-            .heap
-            .first()
-            .map_or(stop_after_t, |top| top.t.min(stop_after_t));
-        let (k, vt) = self.iterators[curr].next_float_batch(dst, bound);
-        let ended_on_bound = vt == ValueType::Float && k > 0 && dst[k - 1].0 >= bound;
-        let run = if ended_on_bound { k - 1 } else { k };
-        let mut kept = 0;
-        let mut prev = self.last_t;
-        for i in 0..run {
-            let sample = dst[i];
-            if sample.0 != prev {
-                dst[kept] = sample;
-                kept += 1;
-                prev = sample.0;
+    fn init_prefetch_from_live_position(&mut self) {
+        let n = self.iterators.len();
+        let started = self.started;
+        let curr = self.curr;
+        self.prefetch.clear();
+        self.prefetch.reserve(n);
+        for idx in 0..n {
+            let mut slot = FloatPrefetchSlot::new();
+            slot.reset();
+            if !started {
+                // Every source is still before its first sample; the first refill advances it.
+            } else if let Some(entry) = self.heap.iter().find(|entry| entry.idx == idx) {
+                // Heap entries are already positioned on a sample that has not been yielded.
+                // Capture it into the buffer so the first refill does not skip it.
+                if entry.vt == ValueType::Float {
+                    let sample = self.iterators[idx].at();
+                    debug_assert_eq!(sample.0, entry.t);
+                    slot.buf[0] = sample;
+                    slot.st_buf[0] = self.iterators[idx].at_st();
+                    slot.len = 1;
+                    slot.pos = 1;
+                    slot.tail_vt = ValueType::Float;
+                } else {
+                    // Heap entries are yielded directly by advance_buffered(), not through
+                    // prefetch_next(), so they must not be replayed.
+                    slot.tail_vt = entry.vt;
+                    slot.tail_live = false;
+                    slot.tail_t = entry.t;
+                }
+            } else if curr == Some(idx) {
+                // The active source is already positioned on the sample most recently returned
+                // by next()/seek(); the first refill must advance past it.
+            } else {
+                // Every other source is exhausted.
+                slot.tail_vt = ValueType::None;
+            }
+            self.prefetch.push(slot);
+        }
+    }
+
+    /// Advances source `idx` by one logical sample, refilling its 64-sample float look-ahead
+    /// only when the buffered run is exhausted. Returns the sample type, timestamp, value and
+    /// start timestamp; value/ST are only meaningful for float samples.
+    #[inline]
+    fn prefetch_next(&mut self, idx: usize, stop_after_t: i64) -> (ValueType, i64, f64, i64) {
+        let slot = &mut self.prefetch[idx];
+        if slot.pos < slot.len {
+            let sample = slot.buf[slot.pos];
+            let st = slot.st_buf[slot.pos];
+            slot.pos += 1;
+            return (ValueType::Float, sample.0, sample.1, st);
+        }
+        if slot.tail_live {
+            slot.tail_live = false;
+            slot.len = 0;
+            slot.pos = 0;
+            return (slot.tail_vt, slot.tail_t, 0.0, 0);
+        }
+        if slot.len > 0 && slot.pos == slot.len {
+            // Buffered floats drained; fetch the next run below.
+            slot.len = 0;
+            slot.pos = 0;
+        }
+        if slot.tail_vt == ValueType::None {
+            return (ValueType::None, 0, 0.0, 0);
+        }
+        if slot.tail_vt != ValueType::Float {
+            let vt = self.iterators[idx].next();
+            if vt == ValueType::Float {
+                slot.tail_vt = ValueType::Float;
+                slot.buf[0] = self.iterators[idx].at();
+                slot.st_buf[0] = self.iterators[idx].at_st();
+                slot.len = 1;
+                slot.pos = 1;
+                return (vt, slot.buf[0].0, slot.buf[0].1, slot.st_buf[0]);
+            }
+            slot.tail_vt = vt;
+            if vt == ValueType::None {
+                slot.err = self.iterators[idx].err();
+                return (vt, 0, 0.0, 0);
+            }
+            return (vt, self.iterators[idx].at_t(), 0.0, 0);
+        }
+        let (k, vt) = self.iterators[idx].next_float_batch_with_st(
+            &mut slot.buf,
+            &mut slot.st_buf,
+            stop_after_t,
+        );
+        if k > 0 {
+            slot.len = k;
+            slot.pos = 1;
+            slot.tail_vt = vt;
+            slot.tail_live = vt != ValueType::Float;
+            slot.tail_t = if slot.tail_live && vt != ValueType::None {
+                self.iterators[idx].at_t()
+            } else {
+                0
+            };
+            if vt == ValueType::None {
+                slot.err = self.iterators[idx].err();
+            }
+            return (
+                ValueType::Float,
+                slot.buf[0].0,
+                slot.buf[0].1,
+                slot.st_buf[0],
+            );
+        }
+        if vt == ValueType::Float {
+            slot.buf[0] = self.iterators[idx].at();
+            slot.st_buf[0] = self.iterators[idx].at_st();
+            slot.len = 1;
+            slot.pos = 1;
+            slot.tail_vt = ValueType::Float;
+            slot.tail_live = false;
+            return (vt, slot.buf[0].0, slot.buf[0].1, slot.st_buf[0]);
+        }
+        slot.len = 0;
+        slot.pos = 0;
+        slot.tail_vt = vt;
+        // The non-float sample was returned directly above, so the next call must advance the
+        // underlying iterator rather than replay it.
+        slot.tail_live = false;
+        if vt == ValueType::None {
+            slot.err = self.iterators[idx].err();
+            return (vt, 0, 0.0, 0);
+        }
+        let t = self.iterators[idx].at_t();
+        slot.tail_t = t;
+        (vt, t, 0.0, 0)
+    }
+
+    /// Exact equivalent of `advance` for the buffered multi-source path. The heap operations,
+    /// duplicate suppression and counter-reset bookkeeping intentionally mirror the scalar loop;
+    /// only the sample reads differ.
+    fn advance_buffered(&mut self, stop_after_t: i64) -> ValueType {
+        if self.err.is_some() {
+            return ValueType::None;
+        }
+        let mut iterator_changed = false;
+        if !self.started {
+            self.started = true;
+            iterator_changed = true;
+            self.curr = Some(0);
+            for idx in 1..self.iterators.len() {
+                let (vt, t, v, st) = self.prefetch_next(idx, stop_after_t);
+                if vt == ValueType::None {
+                    if let Some(err) = self.prefetch[idx].err.take() {
+                        return self.fail(err);
+                    }
+                } else {
+                    self.heap_push(ChainHeapEntry { t, idx, vt, v, st });
+                }
             }
         }
-        if kept > 0 {
-            self.last_t = prev;
-            self.cur_vt = ValueType::Float;
-            self.consecutive = true;
+        let Some(mut curr) = self.curr else {
+            return ValueType::None;
+        };
+        let mut curr_t;
+        let mut curr_vt;
+        let mut curr_v;
+        let mut curr_st;
+        loop {
+            let (vt, t, v, st) = self.prefetch_next(curr, stop_after_t);
+            curr_vt = vt;
+            if curr_vt == ValueType::None {
+                if let Some(err) = self.prefetch[curr].err.take() {
+                    return self.fail(err);
+                }
+                if self.heap.is_empty() {
+                    self.curr = None;
+                    self.cur_vt = ValueType::None;
+                    self.cur_sample = None;
+                    return ValueType::None;
+                }
+            } else {
+                curr_t = t;
+                curr_v = v;
+                curr_st = st;
+                if curr_t == self.last_t {
+                    continue;
+                }
+                if self.heap.is_empty() || curr_t < self.heap[0].t {
+                    break;
+                }
+                self.heap_push(ChainHeapEntry {
+                    t: curr_t,
+                    idx: curr,
+                    vt: curr_vt,
+                    v: curr_v,
+                    st: curr_st,
+                });
+            }
+            let top = self.heap_pop();
+            curr = top.idx;
+            iterator_changed = true;
+            curr_t = top.t;
+            curr_vt = top.vt;
+            curr_v = top.v;
+            curr_st = top.st;
+            if curr_vt != ValueType::Float {
+                // This heap entry is yielded directly by the caller below; it must not be
+                // replayed from the slot on the next prefetch.
+                self.prefetch[curr].tail_live = false;
+            }
+            if curr_t != self.last_t {
+                break;
+            }
         }
-        let pending = if ended_on_bound {
-            Some(ValueType::Float)
-        } else if vt != ValueType::Float {
-            Some(vt)
-        } else if k == 0 {
-            Some(self.iterators[curr].next())
-        } else {
-            None
-        };
-        let Some(pending) = pending else {
-            return (kept, ValueType::Float);
-        };
-        let vt = self.advance(Some(pending));
-        if vt != ValueType::Float {
-            return (kept, vt);
+        self.curr = Some(curr);
+        self.cur_vt = curr_vt;
+        self.consecutive = !iterator_changed;
+        self.last_t = curr_t;
+        self.cur_sample = (curr_vt == ValueType::Float).then_some((curr_t, curr_v, curr_st));
+        curr_vt
+    }
+
+    fn next_float_batch_impl(
+        &mut self,
+        dst: &mut [(i64, f64)],
+        mut st_dst: Option<&mut [i64]>,
+        stop_after_t: i64,
+    ) -> (usize, ValueType) {
+        let mut n = 0;
+        while n < dst.len() {
+            let vt = self.advance_buffered(stop_after_t);
+            if vt != ValueType::Float {
+                return (n, vt);
+            }
+            let (t, v, st) = self
+                .cur_sample
+                .expect("float current sample must be cached exactly");
+            debug_assert_eq!(t, self.last_t);
+            dst[n] = (t, v);
+            if let Some(st_dst) = st_dst.as_deref_mut() {
+                st_dst[n] = st;
+            }
+            n += 1;
+            if dst[n - 1].0 >= stop_after_t {
+                return (n, ValueType::Float);
+            }
         }
-        let Some(curr) = self.curr else {
-            return (kept, ValueType::None);
-        };
-        dst[kept] = self.iterators[curr].at();
-        (kept + 1, ValueType::Float)
+        (n, ValueType::Float)
     }
 
     /// One `chainSampleIterator.Next` step. `pending` is the result of an already performed
@@ -1811,7 +2057,14 @@ impl ChainedSampleIterator {
                     }
                 } else {
                     let t = self.iterators[idx].at_t();
-                    self.heap_push(ChainHeapEntry { t, idx, vt });
+                    let sample = self.iterators[idx].at();
+                    self.heap_push(ChainHeapEntry {
+                        t,
+                        idx,
+                        vt,
+                        v: sample.1,
+                        st: self.iterators[idx].at_st(),
+                    });
                 }
             }
         }
@@ -1832,6 +2085,7 @@ impl ChainedSampleIterator {
                 if self.heap.is_empty() {
                     self.curr = None;
                     self.cur_vt = ValueType::None;
+                    self.cur_sample = None;
                     return ValueType::None;
                 }
             } else {
@@ -1842,10 +2096,13 @@ impl ChainedSampleIterator {
                 if self.heap.is_empty() || curr_t < self.heap[0].t {
                     break;
                 }
+                let sample = self.iterators[curr].at();
                 self.heap_push(ChainHeapEntry {
                     t: curr_t,
                     idx: curr,
                     vt: curr_vt,
+                    v: sample.1,
+                    st: self.iterators[curr].at_st(),
                 });
             }
             let top = self.heap_pop();
@@ -1861,13 +2118,42 @@ impl ChainedSampleIterator {
         self.cur_vt = curr_vt;
         self.consecutive = !iterator_changed;
         self.last_t = curr_t;
+        self.cur_sample = (curr_vt == ValueType::Float).then(|| {
+            if let Some(top) = self.heap.iter().find(|e| e.idx == curr && e.t == curr_t) {
+                (curr_t, top.v, top.st)
+            } else {
+                (
+                    curr_t,
+                    self.iterators[curr].at().1,
+                    self.iterators[curr].at_st(),
+                )
+            }
+        });
         curr_vt
     }
 }
 
 impl SeriesIterator for ChainedSampleIterator {
     fn next(&mut self) -> ValueType {
+        if !self.prefetch.is_empty() {
+            return self.advance_buffered(i64::MAX);
+        }
         self.advance(None)
+    }
+
+    fn next_float_batch_with_st(
+        &mut self,
+        dst: &mut [(i64, f64)],
+        st_dst: &mut [i64],
+        stop_after_t: i64,
+    ) -> (usize, ValueType) {
+        if dst.is_empty() {
+            return (0, ValueType::Float);
+        }
+        if self.prefetch.is_empty() {
+            self.init_prefetch_from_live_position();
+        }
+        self.next_float_batch_impl(dst, Some(st_dst), stop_after_t)
     }
 
     /// Lets the active source decode its float run up to the next timestamp held by the heap in
@@ -1881,56 +2167,10 @@ impl SeriesIterator for ChainedSampleIterator {
         if dst.is_empty() {
             return (0, ValueType::Float);
         }
-        let mut n = 0;
-        while n < dst.len() {
-            if self.curr.is_none() || self.err.is_some() || !self.started {
-                let vt = self.advance(None);
-                if vt != ValueType::Float {
-                    return (n, vt);
-                }
-                dst[n] = self.at();
-                n += 1;
-                if dst[n - 1].0 >= stop_after_t {
-                    return (n, ValueType::Float);
-                }
-                continue;
-            }
-            while n < dst.len()
-                && !self.heap.is_empty()
-                && (!self.consecutive || self.heap[0].t <= self.last_t)
-            {
-                let vt = self.advance(None);
-                if vt != ValueType::Float {
-                    return (n, vt);
-                }
-                let Some(curr) = self.curr else {
-                    return (n, ValueType::None);
-                };
-                dst[n] = self.iterators[curr].at();
-                n += 1;
-                if dst[n - 1].0 >= stop_after_t {
-                    return (n, ValueType::Float);
-                }
-            }
-            if n == dst.len() {
-                return (n, ValueType::Float);
-            }
-            if !self.heap.is_empty() && (!self.consecutive || self.heap[0].t <= self.last_t) {
-                continue;
-            }
-            let Some(curr) = self.curr else {
-                return (n, ValueType::None);
-            };
-            let (k, vt) = self.next_float_batch_run(curr, &mut dst[n..], stop_after_t);
-            n += k;
-            if vt != ValueType::Float {
-                return (n, vt);
-            }
-            if n > 0 && dst[n - 1].0 >= stop_after_t {
-                return (n, ValueType::Float);
-            }
+        if self.prefetch.is_empty() {
+            self.init_prefetch_from_live_position();
         }
-        (n, ValueType::Float)
+        self.next_float_batch_impl(dst, None, stop_after_t)
     }
 
     fn seek(&mut self, timestamp: i64) -> ValueType {
@@ -1946,41 +2186,126 @@ impl SeriesIterator for ChainedSampleIterator {
         self.seek_scratch.clear();
         self.seek_scratch.resize(n, None);
         for entry in &self.heap {
-            self.seek_scratch[entry.idx] = Some((entry.t, entry.vt));
+            self.seek_scratch[entry.idx] = Some((entry.t, entry.vt, entry.v, entry.st));
         }
         if let Some(curr) = self.curr {
-            self.seek_scratch[curr] = Some((self.last_t, self.cur_vt));
+            let (v, st) = self.cur_sample.map_or((0.0, 0), |(_, v, st)| (v, st));
+            self.seek_scratch[curr] = Some((self.last_t, self.cur_vt, v, st));
         }
         self.heap.clear();
+        let buffered = !self.prefetch.is_empty();
         for idx in 0..n {
-            let (t, vt) = match self.seek_scratch[idx] {
-                Some((t, vt)) if t >= timestamp => (t, vt),
-                _ => {
-                    let vt = self.iterators[idx].seek(timestamp);
-                    if vt == ValueType::None {
-                        if let Some(err) = self.iterators[idx].err() {
-                            return self.fail(err);
+            // A heap/current entry that already satisfies the seek is the logical cursor for
+            // this source, exactly like the scalar implementation. Only scan the buffer when
+            // the source genuinely has to move forward.
+            if let Some((t, vt, v, st)) = self.seek_scratch[idx] {
+                if t >= timestamp {
+                    // The logical cursor is already at or past the target. Keep the unread
+                    // buffer tail if this exact sample is still in it; otherwise the source
+                    // iterator is positioned on it and must be advanced normally.
+                    if buffered {
+                        let slot = &mut self.prefetch[idx];
+                        let in_buffer = (0..slot.len).find(|&pos| {
+                            slot.buf[pos].0 == t
+                                && (vt != ValueType::Float
+                                    || slot.buf[pos].1.to_bits() == v.to_bits())
+                        });
+                        if let Some(pos) = in_buffer {
+                            slot.pos = pos + 1;
+                            slot.tail_live = false;
+                        } else {
+                            slot.len = 0;
+                            slot.pos = 0;
+                            slot.tail_live = false;
+                            slot.tail_vt = vt;
+                            slot.tail_t = t;
                         }
-                        continue;
                     }
-                    (self.iterators[idx].at_t(), vt)
+                    self.heap_push(ChainHeapEntry { t, idx, vt, v, st });
+                    continue;
                 }
-            };
-            self.heap_push(ChainHeapEntry { t, idx, vt });
+                // The cached cursor is behind the target. Advance within the already-read
+                // buffer first; only reset and seek the underlying iterator when the buffer
+                // has no sample at or after the target.
+                let mut found = None;
+                if buffered {
+                    let slot = &mut self.prefetch[idx];
+                    let mut pos = slot.pos;
+                    while pos < slot.len && slot.buf[pos].0 < timestamp {
+                        pos += 1;
+                    }
+                    slot.pos = pos;
+                    if pos < slot.len {
+                        let sample = slot.buf[pos];
+                        let st = slot.st_buf[pos];
+                        slot.pos = pos + 1;
+                        found = Some((sample.0, ValueType::Float, sample.1, st));
+                    } else if slot.tail_live
+                        && slot.tail_vt != ValueType::None
+                        && slot.tail_t >= timestamp
+                    {
+                        slot.tail_live = false;
+                        slot.len = 0;
+                        slot.pos = 0;
+                        found = Some((slot.tail_t, slot.tail_vt, 0.0, 0));
+                    }
+                }
+                if let Some((found_t, found_vt, found_v, found_st)) = found {
+                    self.heap_push(ChainHeapEntry {
+                        t: found_t,
+                        idx,
+                        vt: found_vt,
+                        v: found_v,
+                        st: found_st,
+                    });
+                    continue;
+                }
+            }
+            if buffered {
+                self.prefetch[idx].len = 0;
+                self.prefetch[idx].pos = 0;
+                self.prefetch[idx].tail_live = false;
+                self.prefetch[idx].tail_vt = ValueType::Float;
+                self.prefetch[idx].tail_t = 0;
+                self.prefetch[idx].err = None;
+            }
+            let vt = self.iterators[idx].seek(timestamp);
+            if vt == ValueType::None {
+                if let Some(err) = self.iterators[idx].err() {
+                    return self.fail(err);
+                }
+                continue;
+            }
+            let t = self.iterators[idx].at_t();
+            let sample = self.iterators[idx].at();
+            self.heap_push(ChainHeapEntry {
+                t,
+                idx,
+                vt,
+                v: sample.1,
+                st: self.iterators[idx].at_st(),
+            });
         }
         if self.heap.is_empty() {
             self.curr = None;
             self.cur_vt = ValueType::None;
+            self.cur_sample = None;
             return ValueType::None;
         }
         let top = self.heap_pop();
         self.curr = Some(top.idx);
         self.cur_vt = top.vt;
         self.last_t = top.t;
+        self.cur_sample = (top.vt == ValueType::Float).then_some((top.t, top.v, top.st));
         top.vt
     }
 
     fn at(&self) -> (i64, f64) {
+        if self.cur_vt == ValueType::Float {
+            if let Some((t, v, _)) = self.cur_sample {
+                return (t, v);
+            }
+        }
         self.curr.map_or((0, 0.0), |curr| self.iterators[curr].at())
     }
 
@@ -2008,14 +2333,29 @@ impl SeriesIterator for ChainedSampleIterator {
     }
 
     fn at_t(&self) -> i64 {
+        if self.cur_vt == ValueType::Float {
+            if let Some((t, _, _)) = self.cur_sample {
+                return t;
+            }
+        }
         self.curr.map_or(0, |curr| self.iterators[curr].at_t())
     }
 
     fn at_st(&self) -> i64 {
+        if self.cur_vt == ValueType::Float {
+            if let Some((_, _, st)) = self.cur_sample {
+                return st;
+            }
+        }
         self.curr.map_or(0, |curr| self.iterators[curr].at_st())
     }
 
     fn err(&self) -> Option<String> {
+        if !self.prefetch.is_empty() {
+            // Read-ahead can observe a source error before the logical cursor reaches it.
+            // Only surface it once advance_buffered() actually does.
+            return self.err.clone();
+        }
         self.err
             .clone()
             .or_else(|| self.iterators.iter().find_map(|iter| iter.err()))
@@ -6360,3 +6700,7 @@ mod streaming_series_accounting_tests {
 #[cfg(test)]
 #[path = "blocks_store_queryable_chained_batch_tests.rs"]
 mod blocks_store_queryable_chained_batch_tests;
+
+#[cfg(test)]
+#[path = "blocks_store_queryable_chained_prefetch_tests.rs"]
+mod blocks_store_queryable_chained_prefetch_tests;

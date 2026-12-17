@@ -596,6 +596,28 @@ impl mimir_streamingpromql::operators::selectors::StorageSeriesIterator
         (n, self.current_type)
     }
 
+    fn next_float_batch_with_st(
+        &mut self,
+        dst: &mut [(i64, f64)],
+        st_dst: &mut [i64],
+        stop_after_t: i64,
+    ) -> (
+        usize,
+        mimir_streamingpromql::operators::selectors::ValueType,
+    ) {
+        if dst.is_empty() {
+            return (
+                0,
+                mimir_streamingpromql::operators::selectors::ValueType::Float,
+            );
+        }
+        let (n, vt) = self
+            .inner
+            .next_float_batch_with_st(dst, st_dst, stop_after_t);
+        self.current_type = Self::map_value_type(vt);
+        (n, self.current_type)
+    }
+
     fn at_t(&self) -> i64 {
         if self.current_type == mimir_streamingpromql::operators::selectors::ValueType::None {
             i64::MIN
