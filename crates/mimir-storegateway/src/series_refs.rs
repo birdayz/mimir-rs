@@ -716,20 +716,36 @@ pub trait seriesHasher {
         shard: &ShardSelector,
         stats: &mut QueryStats,
     ) {
+        self.filter_postings_by_shard_in_place_with_known_owned(postings, shard, stats, None);
+    }
+
+    fn filter_postings_by_shard_in_place_with_known_owned(
+        &self,
+        postings: &mut Vec<SeriesId>,
+        shard: &ShardSelector,
+        stats: &mut QueryStats,
+        mut known_owned: Option<&mut Vec<bool>>,
+    ) {
         let mut write_idx = 0;
         let is_pow2 = shard.shard_count.is_power_of_two();
         let mask = shard.shard_count.wrapping_sub(1);
+        if let Some(known_owned) = known_owned.as_deref_mut() {
+            known_owned.clear();
+            known_owned.reserve(postings.len());
+        }
         for read_idx in 0..postings.len() {
             let series_id = postings[read_idx];
             let (hash, ok) = self.CachedHash(series_id, stats);
-            let keep = !ok
-                || if is_pow2 {
-                    (hash & mask) == shard.shard_index
-                } else {
-                    hash % shard.shard_count == shard.shard_index
-                };
-            if keep {
+            let owned = if is_pow2 {
+                (hash & mask) == shard.shard_index
+            } else {
+                hash % shard.shard_count == shard.shard_index
+            };
+            if !ok || owned {
                 postings[write_idx] = series_id;
+                if let Some(known_owned) = known_owned.as_deref_mut() {
+                    known_owned.push(ok);
+                }
                 write_idx += 1;
             }
         }
@@ -814,6 +830,48 @@ impl cachedSeriesHasher {
             cache.store_many(&computed);
         }
     }
+
+    /// Hash a batch whose cached shard hits were already proven by the postings pre-filter.
+    /// `known_owned[i]` means `ids[i]` is cached and shard-owned, so only misses are looked up
+    /// and hashed. Requests/hits preserve the accounting of one `Hash` call per id.
+    pub fn hash_many_with_known_owned<'a>(
+        &self,
+        ids: &[SeriesId],
+        known_owned: &[bool],
+        lsets: impl Fn(usize) -> &'a Labels,
+        stats: &mut QueryStats,
+        out: &mut Vec<u64>,
+    ) {
+        debug_assert_eq!(ids.len(), known_owned.len());
+        out.clear();
+        out.resize(ids.len(), 0);
+
+        let known_count = known_owned.iter().filter(|&&known| known).count();
+        stats.series_hash_cache_requests += known_count;
+        stats.series_hash_cache_hits += known_count;
+        if known_count == ids.len() {
+            return;
+        }
+
+        let mut miss_indices = Vec::with_capacity(ids.len() - known_count);
+        let mut miss_ids = Vec::with_capacity(ids.len() - known_count);
+        for (i, (&id, &known)) in ids.iter().zip(known_owned).enumerate() {
+            if !known {
+                miss_indices.push(i);
+                miss_ids.push(id);
+            }
+        }
+        let mut miss_hashes = Vec::with_capacity(miss_ids.len());
+        self.hash_many(
+            &miss_ids,
+            |i| lsets(miss_indices[i]),
+            stats,
+            &mut miss_hashes,
+        );
+        for (idx, hash) in miss_indices.into_iter().zip(miss_hashes) {
+            out[idx] = hash;
+        }
+    }
 }
 
 impl seriesHasher for cachedSeriesHasher {
@@ -845,18 +903,33 @@ impl seriesHasher for cachedSeriesHasher {
         shard: &ShardSelector,
         stats: &mut QueryStats,
     ) {
+        self.filter_postings_by_shard_in_place_with_known_owned(postings, shard, stats, None);
+    }
+
+    fn filter_postings_by_shard_in_place_with_known_owned(
+        &self,
+        postings: &mut Vec<SeriesId>,
+        shard: &ShardSelector,
+        stats: &mut QueryStats,
+        mut known_owned: Option<&mut Vec<bool>>,
+    ) {
         match &self.cache {
             Some(cache) => {
-                let (requests, hits) = cache.filter_postings_by_shard_in_place(
+                let (requests, hits) = cache.filter_postings_by_shard_in_place_with_known_owned(
                     postings,
                     shard.shard_index,
                     shard.shard_count,
+                    known_owned.as_deref_mut(),
                 );
                 stats.series_hash_cache_requests += requests;
                 stats.series_hash_cache_hits += hits;
             }
             None => {
                 stats.series_hash_cache_requests += postings.len();
+                if let Some(known_owned) = known_owned {
+                    known_owned.clear();
+                    known_owned.resize(postings.len(), false);
+                }
             }
         }
     }
@@ -899,6 +972,24 @@ pub fn filter_postings_by_cached_shard_hash_in_place(
     stats: &mut QueryStats,
 ) {
     hasher.filter_postings_by_shard_in_place(postings, shard, stats);
+}
+
+/// Same filtering as the uncached variant, additionally recording for every surviving posting
+/// whether its cached hash already proved shard ownership. The result is aligned with `postings`,
+/// so the loading path can avoid probing the hash cache a second time.
+pub fn filter_postings_by_cached_shard_hash_in_place_with_known_owned(
+    postings: &mut Vec<SeriesId>,
+    shard: &ShardSelector,
+    hasher: &dyn seriesHasher,
+    stats: &mut QueryStats,
+    known_owned: &mut Vec<bool>,
+) {
+    hasher.filter_postings_by_shard_in_place_with_known_owned(
+        postings,
+        shard,
+        stats,
+        Some(known_owned),
+    );
 }
 
 pub fn create_series_chunk_refs_set(
@@ -1127,5 +1218,86 @@ impl<I: iterator<seriesChunkRefsSet>> iterator<seriesChunkRefsSet>
 
     fn Err(&self) -> Option<String> {
         self.from.Err()
+    }
+}
+
+#[cfg(test)]
+mod known_owned_hash_tests {
+    use super::*;
+
+    fn labels(n: usize) -> Labels {
+        Labels::from_pairs([
+            ("__name__", "metric"),
+            ("instance", format!("host-{n}").as_str()),
+            ("job", "test"),
+        ])
+    }
+
+    fn warm(hasher: &cachedSeriesHasher, cached_ids: &[SeriesId]) {
+        let mut stats = QueryStats::default();
+        for &id in cached_ids {
+            hasher.Hash(id, &labels(id as usize), &mut stats);
+        }
+    }
+
+    fn cached_hash(hasher: &cachedSeriesHasher, id: SeriesId) -> Option<u64> {
+        hasher.cache.as_ref().unwrap().fetch(id)
+    }
+
+    #[test]
+    fn hash_many_with_known_owned_matches_unoptimized_stats_and_hashes() {
+        for cached_ids in [vec![], vec![0], vec![0, 1, 2, 4, 5], vec![0, 1, 2, 3, 4, 5]] {
+            let expected_hasher = cachedSeriesHasher::with_capacity(1024);
+            let actual_hasher = cachedSeriesHasher::with_capacity(1024);
+            warm(&expected_hasher, &cached_ids);
+            warm(&actual_hasher, &cached_ids);
+            let lsets: Vec<Labels> = (0..6).map(labels).collect();
+            let ids: Vec<SeriesId> = (0..6).collect();
+            let known: Vec<bool> = ids
+                .iter()
+                .map(|id| cached_ids.contains(id) && id % 2 == 0)
+                .collect();
+
+            let mut expected_stats = QueryStats::default();
+            let mut expected = Vec::new();
+            expected_hasher.hash_many(&ids, |i| &lsets[i], &mut expected_stats, &mut expected);
+
+            let mut actual_stats = QueryStats::default();
+            let mut actual = Vec::new();
+            actual_hasher.hash_many_with_known_owned(
+                &ids,
+                &known,
+                |i| &lsets[i],
+                &mut actual_stats,
+                &mut actual,
+            );
+
+            assert_eq!(actual_stats, expected_stats, "cached {cached_ids:?}");
+            for (i, &id) in ids.iter().enumerate() {
+                if !known[i] {
+                    assert_eq!(actual[i], expected[i], "id {id} cached {cached_ids:?}");
+                }
+                assert_eq!(
+                    cached_hash(&actual_hasher, id),
+                    cached_hash(&expected_hasher, id),
+                    "cache id {id} cached {cached_ids:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hash_many_with_known_owned_all_known_skips_cache_probes() {
+        let hasher = cachedSeriesHasher::with_capacity(1024);
+        let lsets: Vec<Labels> = (0..8).map(labels).collect();
+        let ids: Vec<SeriesId> = (0..8).collect();
+        warm(&hasher, &ids);
+
+        let mut stats = QueryStats::default();
+        let mut out = Vec::new();
+        hasher.hash_many_with_known_owned(&ids, &[true; 8], |i| &lsets[i], &mut stats, &mut out);
+        assert_eq!(stats.series_hash_cache_requests, ids.len());
+        assert_eq!(stats.series_hash_cache_hits, ids.len());
+        assert_eq!(out, vec![0; ids.len()]);
     }
 }

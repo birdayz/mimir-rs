@@ -20,6 +20,7 @@ use mimir_storage::BucketClient;
 use mimir_tsdb::labels::{Label, Labels};
 use mimir_tsdb::matcher::LabelMatcher;
 use prometheus::Registry;
+use smallvec::SmallVec;
 use ulid::Ulid;
 
 use crate::bucket_index_metadata::{BucketIndexBlockMetadataFetcher, BucketIndexMetadata};
@@ -40,7 +41,10 @@ pub const TARGET_QUERY_STREAM_BATCH_MESSAGE_SIZE: usize = 1024 * 1024;
 /// Go `fallbackStreamingBatchSize`.
 pub const FALLBACK_STREAMING_BATCH_SIZE: usize = 256;
 
-/// 32-byte, heap-free chunk reference spooled between the series and the chunks phase.
+/// Inline capacity for the usual one-to-four chunk refs of a series in a 2h block.
+pub(crate) type CompactChunkRefs = SmallVec<[CompactChunkRef; 4]>;
+
+/// 32-byte chunk reference spooled between the series and the chunks phase.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CompactChunkRef {
     pub(crate) block_idx: u32,
@@ -73,12 +77,12 @@ impl CompactChunkRef {
         min_t: i64,
         max_t: i64,
         stats: &mut QueryStats,
-    ) -> Vec<Self> {
+    ) -> CompactChunkRefs {
         let count = metas
             .iter()
             .filter(|m| m.overlaps_closed_interval(min_t, max_t))
             .count();
-        let mut refs = Vec::with_capacity(count);
+        let mut refs = CompactChunkRefs::with_capacity(count);
         for (idx, meta) in metas.iter().enumerate() {
             if !meta.overlaps_closed_interval(min_t, max_t) {
                 continue;
@@ -164,7 +168,7 @@ fn cmp_labels_fast(a: &Labels, b: &Labels) -> std::cmp::Ordering {
 struct HeapEntry {
     lset: Labels,
     block_idx: usize,
-    refs: Vec<CompactChunkRef>,
+    refs: CompactChunkRefs,
 }
 
 impl PartialEq for HeapEntry {
@@ -209,7 +213,7 @@ struct LoadCtx<'a> {
 
 struct LoadedBatch {
     next_offset: usize,
-    series: Vec<(Labels, Vec<CompactChunkRef>)>,
+    series: Vec<(Labels, CompactChunkRefs)>,
     filter_duration: Duration,
     load_duration: Duration,
 }
@@ -236,19 +240,22 @@ fn load_series_batch(
     let mut filter_duration = Duration::ZERO;
     let mut load_duration = Duration::ZERO;
     let mut batch_postings: Vec<u64> = Vec::new();
+    let mut known_owned: Vec<bool> = Vec::new();
     while offset < postings.len() {
         check_canceled(stop)?;
         let end = (offset + ctx.batch_limit).min(postings.len());
         batch_postings.clear();
         batch_postings.extend_from_slice(&postings[offset..end]);
+        known_owned.clear();
         offset = end;
         if let (Some(shard), Some(hasher)) = (ctx.shard, hasher) {
             let filter_start = std::time::Instant::now();
-            crate::series_refs::filter_postings_by_cached_shard_hash_in_place(
+            crate::series_refs::filter_postings_by_cached_shard_hash_in_place_with_known_owned(
                 &mut batch_postings,
                 shard,
                 hasher,
                 &mut local.stats,
+                &mut known_owned,
             );
             filter_duration += filter_start.elapsed();
             if batch_postings.is_empty() {
@@ -268,6 +275,11 @@ fn load_series_batch(
                 ctx.max_time,
                 ctx.shard,
                 hasher,
+                (ctx.shard.is_some()
+                    && hasher.is_some()
+                    && known_owned.len() == batch_postings.len())
+                .then_some(known_owned.as_slice()),
+                true,
                 ctx.matchers,
                 pending,
                 &mut local.stats,
@@ -308,7 +320,7 @@ struct BlockSeriesCursor<'a> {
     postings_len: usize,
     pending: Vec<LabelMatcher>,
     next_offset: usize,
-    batch: std::collections::VecDeque<(Labels, Vec<CompactChunkRef>)>,
+    batch: std::collections::VecDeque<(Labels, CompactChunkRefs)>,
 }
 
 impl BlockSeriesCursor<'_> {
@@ -1864,7 +1876,7 @@ impl BucketStore {
         let mut spool_ends: Vec<u32> = Vec::new();
         let mut window_labels: Vec<Labels> = Vec::new();
         let mut merged_tmp: Vec<CompactChunkRef> = Vec::new();
-        let mut extra: Vec<(usize, Vec<CompactChunkRef>)> = Vec::new();
+        let mut extra: Vec<(usize, CompactChunkRefs)> = Vec::new();
         let mut popped: Vec<usize> = Vec::new();
         let mut needs_refill: Vec<usize> = Vec::new();
         let mut total_series = 0usize;
@@ -2878,7 +2890,7 @@ mod perf_w2_bucket_tests {
             entries.push(HeapEntry {
                 lset,
                 block_idx: i % 8,
-                refs: Vec::new(),
+                refs: CompactChunkRefs::new(),
             });
         }
         // Verify HeapEntry tie-break on block_idx for identical label sets in both directions.
@@ -2886,12 +2898,12 @@ mod perf_w2_bucket_tests {
         let e_low = HeapEntry {
             lset: tie_lset.clone(),
             block_idx: 2,
-            refs: Vec::new(),
+            refs: CompactChunkRefs::new(),
         };
         let e_high = HeapEntry {
             lset: tie_lset,
             block_idx: 5,
-            refs: Vec::new(),
+            refs: CompactChunkRefs::new(),
         };
         assert_eq!(e_low.cmp(&e_high), std::cmp::Ordering::Less);
         assert_eq!(e_high.cmp(&e_low), std::cmp::Ordering::Greater);
@@ -3002,5 +3014,245 @@ mod perf_w2_bucket_tests {
         crate::series_refs::clamp_last_chunk_length(&mut legacy, &tighten);
         assert_eq!(compact.last().unwrap().length, 40);
         assert_eq!(legacy.last().unwrap().length, 40);
+    }
+}
+
+#[cfg(test)]
+mod perf_w5c_load_series_bench {
+    use super::*;
+
+    fn median_ms(mut samples: Vec<f64>) -> f64 {
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        samples[samples.len() / 2]
+    }
+
+    fn test_meta(id: Ulid) -> BlockMeta {
+        BlockMeta {
+            ulid: id,
+            min_time: 0,
+            max_time: 10_000,
+            stats: Default::default(),
+            compaction: Default::default(),
+            version: 1,
+            out_of_order: false,
+            thanos: mimir_storage::shipper::ThanosMeta {
+                version: 1,
+                labels: Default::default(),
+                source: mimir_storage::shipper::SourceType::Test,
+                segment_files: vec!["000001".to_string()],
+                ..Default::default()
+            },
+        }
+    }
+
+    fn build_index(series: usize) -> (Ulid, Vec<u8>, BlockMeta) {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Ulid::from_parts(42, 42);
+        let path = dir.path().join("index");
+        let mut writer = mimir_tsdb::index::IndexWriter::new(&path).unwrap();
+        let mut all_labels = Vec::with_capacity(series);
+        for i in 0..series {
+            all_labels.push(Labels::from_pairs([
+                ("__name__", "metric"),
+                ("cluster", "prod-eu-west-1"),
+                ("container", "app"),
+                (
+                    "instance",
+                    format!("10.0.{}.{}:9100", i / 250, i % 250).as_str(),
+                ),
+                ("job", "kubernetes-pods"),
+                ("namespace", "mimir-prod"),
+                ("node", format!("node-{}", i % 97).as_str()),
+                ("pod", format!("app-{i:05}-abcde").as_str()),
+                ("version", "v1.2.3"),
+                ("zone", ["a", "b", "c"][i % 3]),
+            ]));
+        }
+        all_labels.sort();
+        let mut symbols: Vec<String> = all_labels
+            .iter()
+            .flat_map(|l| l.iter().flat_map(|(n, v)| [n.to_string(), v.to_string()]))
+            .collect();
+        symbols.sort();
+        symbols.dedup();
+        for symbol in symbols {
+            writer.add_symbol(&symbol).unwrap();
+        }
+        for (i, labels) in all_labels.iter().enumerate() {
+            writer
+                .add_series(
+                    i as u64,
+                    labels,
+                    &[mimir_tsdb::chunks_block::ChunkMeta {
+                        ref_id: 8 + i as u64,
+                        min_time: 0,
+                        max_time: 100,
+                        chunk: None,
+                    }],
+                )
+                .unwrap();
+        }
+        writer.close().unwrap();
+        let index = std::fs::read(path).unwrap();
+        (id, index, test_meta(id))
+    }
+
+    fn make_block(id: Ulid, index: Vec<u8>, meta: BlockMeta) -> Arc<BucketBlock> {
+        let mut objects = HashMap::new();
+        objects.insert(format!("{id}/index"), index.clone());
+        objects.insert(format!("{id}/chunks/000001"), Vec::new());
+        Arc::new(BucketBlock::new(
+            "bench-user".to_string(),
+            meta,
+            Arc::new(crate::bucket::ObjectBucketReader::new(objects)),
+            "unused".to_string(),
+            crate::bucket::new_noop_index_cache(),
+            Arc::new(crate::bucket_index_reader::IndexBytesHeaderReader::new(index).unwrap()),
+            crate::partitioner::new_gap_based_partitioners(1, 1, 1, None),
+        ))
+    }
+
+    fn run_all(
+        block: &BucketBlock,
+        index: &crate::bucket_index_reader::BucketIndexReader,
+        hasher: Option<&crate::series_refs::cachedSeriesHasher>,
+        postings: &[u64],
+        pending: &[LabelMatcher],
+        ctx: &LoadCtx<'_>,
+        shard: Option<&mimir_storage::sharding::ShardSelector>,
+    ) -> usize {
+        let mut offset = 0usize;
+        let mut total = 0usize;
+        while offset < postings.len() {
+            let batch = load_series_batch(
+                block,
+                index,
+                hasher,
+                postings,
+                pending,
+                offset,
+                0,
+                ctx,
+                &|| false,
+            )
+            .unwrap();
+            total += batch.series.len();
+            if batch.next_offset == offset {
+                break;
+            }
+            offset = batch.next_offset;
+        }
+        std::hint::black_box((total, shard));
+        total
+    }
+
+    #[test]
+    fn perf_w5c_load_series_batch_40k() {
+        if std::env::var("PERF_W5C_BENCH").is_err() {
+            return;
+        }
+        let rounds = std::env::var("PERF_W5C_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(9);
+        let series_count = 40_000;
+        let (id, index, meta) = build_index(series_count);
+        let block = make_block(id, index, meta);
+        let strategy: Arc<dyn PostingsSelectionStrategy> =
+            Arc::new(crate::bucket_index_postings::WorstCaseFetchedDataStrategy {
+                posting_list_actual_size_factor: 1.0,
+            });
+        let index_reader = block.index_reader(strategy);
+        let matcher =
+            LabelMatcher::new(mimir_tsdb::matcher::MatchType::Equal, "__name__", "metric").unwrap();
+        let (postings, pending) = index_reader
+            .expanded_postings_with_pending(std::slice::from_ref(&matcher))
+            .unwrap();
+        assert_eq!(series_count, postings.len());
+
+        let stats = Arc::new(crate::stats::SafeQueryStats::new());
+        let matchers =
+            vec![
+                LabelMatcher::new(mimir_tsdb::matcher::MatchType::Equal, "__name__", "metric")
+                    .unwrap(),
+            ];
+        let unsharded_ctx = LoadCtx {
+            min_time: 0,
+            max_time: 10_000,
+            matchers: &matchers,
+            shard: None,
+            batch_limit: series_count,
+            request_stats: &stats,
+        };
+        let first = run_all(
+            &block,
+            &index_reader,
+            None,
+            &postings,
+            &pending,
+            &unsharded_ctx,
+            None,
+        );
+        assert_eq!(series_count, first);
+        let mut unsharded = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let start = std::time::Instant::now();
+            let got = run_all(
+                &block,
+                &index_reader,
+                None,
+                &postings,
+                &pending,
+                &unsharded_ctx,
+                None,
+            );
+            assert_eq!(series_count, got);
+            unsharded.push(start.elapsed().as_secs_f64() * 1e3);
+        }
+
+        let shard = mimir_storage::sharding::ShardSelector::new(0, 16);
+        let hasher = crate::series_refs::cachedSeriesHasher::with_capacity(series_count * 2);
+        let sharded_ctx = LoadCtx {
+            min_time: 0,
+            max_time: 10_000,
+            matchers: &matchers,
+            shard: Some(&shard),
+            batch_limit: series_count,
+            request_stats: &stats,
+        };
+        let cold_start = std::time::Instant::now();
+        let cold_count = run_all(
+            &block,
+            &index_reader,
+            Some(&hasher),
+            &postings,
+            &pending,
+            &sharded_ctx,
+            Some(&shard),
+        );
+        let cold_ms = cold_start.elapsed().as_secs_f64() * 1e3;
+        assert!(cold_count > 0 && cold_count < series_count);
+        let mut sharded = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let start = std::time::Instant::now();
+            let got = run_all(
+                &block,
+                &index_reader,
+                Some(&hasher),
+                &postings,
+                &pending,
+                &sharded_ctx,
+                Some(&shard),
+            );
+            assert_eq!(cold_count, got);
+            sharded.push(start.elapsed().as_secs_f64() * 1e3);
+        }
+        println!(
+            "[BENCH load_series_batch 40k] unsharded_median={:.3}ms shard1of16_cold={:.3}ms shard1of16_warm_median={:.3}ms shard_series={cold_count}",
+            median_ms(unsharded),
+            cold_ms,
+            median_ms(sharded),
+        );
     }
 }

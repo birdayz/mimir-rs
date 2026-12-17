@@ -8,7 +8,8 @@
 //! Provenance-includes-copyright: The Thanos Authors.
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -309,11 +310,25 @@ cache_key_from!(CacheKeyLabelValues, LabelValues);
 pub type EvictCallback<K, V> = Arc<dyn Fn(&K, &V) + Send + Sync + 'static>;
 pub type CacheLogger = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// Deterministic LRU implementation with the same ordering and eviction
+#[derive(Clone, Copy, Debug)]
+struct LruNode<K, V> {
+    key: K,
+    value: V,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Deterministic O(1) LRU implementation with the same ordering and eviction
 /// semantics as hashicorp/golang-lru/v2/simplelru.
+///
+/// Entries live in a slab indexed by stable slot IDs. A doubly linked list
+/// threaded through those slots tracks recency without shifting keys.
 pub struct LruCache<K, V> {
-    pub map: HashMap<K, V>,
-    pub order: VecDeque<K>,
+    index: HashMap<K, usize>,
+    nodes: Vec<Option<LruNode<K, V>>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
     pub max_items: usize,
     pub on_evict: Option<EvictCallback<K, V>>,
 }
@@ -321,7 +336,7 @@ pub struct LruCache<K, V> {
 impl<K: Clone + Eq + std::hash::Hash + fmt::Debug, V: fmt::Debug> fmt::Debug for LruCache<K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LruCache")
-            .field("len", &self.map.len())
+            .field("len", &self.index.len())
             .field("max_items", &self.max_items)
             .finish()
     }
@@ -331,8 +346,11 @@ impl<K: Clone + Eq + std::hash::Hash, V> LruCache<K, V> {
     pub fn new(max_items: usize, on_evict: Option<EvictCallback<K, V>>) -> Self {
         assert!(max_items > 0, "must provide a positive size");
         Self {
-            map: HashMap::new(),
-            order: VecDeque::new(),
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
             max_items,
             on_evict,
         }
@@ -345,58 +363,139 @@ impl<K: Clone + Eq + std::hash::Hash, V> LruCache<K, V> {
     pub fn set_max_items(&mut self, max_items: usize) {
         assert!(max_items > 0, "must provide a positive size");
         self.max_items = max_items;
-        while self.order.len() > self.max_items {
+        while self.index.len() > self.max_items {
             self.remove_oldest();
         }
     }
 
-    fn move_to_front(&mut self, key: &K) {
-        if let Some(pos) = self.order.iter().position(|candidate| candidate == key) {
-            self.order.remove(pos);
+    fn link_front(&mut self, index: usize) {
+        let old_head = self.head;
+        let node = self.nodes[index]
+            .as_mut()
+            .expect("LRU slot must be occupied");
+        node.prev = None;
+        node.next = old_head;
+
+        if let Some(old_head) = old_head {
+            self.nodes[old_head]
+                .as_mut()
+                .expect("LRU head must be occupied")
+                .prev = Some(index);
+        } else {
+            self.tail = Some(index);
         }
-        self.order.push_front(key.clone());
+        self.head = Some(index);
+    }
+
+    fn unlink(&mut self, index: usize) {
+        let node = self.nodes[index]
+            .as_ref()
+            .expect("LRU slot must be occupied");
+        let (prev, next) = (node.prev, node.next);
+
+        if let Some(prev) = prev {
+            self.nodes[prev]
+                .as_mut()
+                .expect("LRU prev must be occupied")
+                .next = next;
+        } else {
+            self.head = next;
+        }
+
+        if let Some(next) = next {
+            self.nodes[next]
+                .as_mut()
+                .expect("LRU next must be occupied")
+                .prev = prev;
+        } else {
+            self.tail = prev;
+        }
+    }
+
+    fn move_to_front(&mut self, index: usize) {
+        if self.head == Some(index) {
+            return;
+        }
+        self.unlink(index);
+        self.link_front(index);
+    }
+
+    fn detach(&mut self, index: usize) -> (K, V) {
+        self.unlink(index);
+        let node = self.nodes[index].take().expect("LRU slot must be occupied");
+        self.free.push(index);
+        (node.key, node.value)
     }
 
     pub fn get(&mut self, key: &K) -> Option<&V> {
-        if !self.map.contains_key(key) {
-            return None;
-        }
-        self.move_to_front(key);
-        self.map.get(key)
+        let index = *self.index.get(key)?;
+        self.move_to_front(index);
+        Some(
+            &self.nodes[index]
+                .as_ref()
+                .expect("LRU slot must be occupied")
+                .value,
+        )
     }
 
     pub fn peek(&self, key: &K) -> Option<&V> {
-        self.map.get(key)
+        let index = *self.index.get(key)?;
+        Some(
+            &self.nodes[index]
+                .as_ref()
+                .expect("LRU slot must be occupied")
+                .value,
+        )
     }
 
     pub fn contains(&self, key: &K) -> bool {
-        self.map.contains_key(key)
+        self.index.contains_key(key)
     }
 
     pub fn add(&mut self, key: K, value: V) -> bool {
-        if let Some(existing) = self.map.get_mut(&key) {
-            *existing = value;
-            self.move_to_front(&key);
-            return false;
-        }
+        match self.index.entry(key) {
+            Entry::Occupied(entry) => {
+                let index = *entry.get();
+                self.nodes[index]
+                    .as_mut()
+                    .expect("LRU slot must be occupied")
+                    .value = value;
+                self.move_to_front(index);
+                false
+            }
+            Entry::Vacant(entry) => {
+                let key = entry.key().clone();
+                let index = match self.free.pop() {
+                    Some(index) => index,
+                    None => {
+                        self.nodes.push(None);
+                        self.nodes.len() - 1
+                    }
+                };
+                self.nodes[index] = Some(LruNode {
+                    key,
+                    value,
+                    prev: None,
+                    next: None,
+                });
+                entry.insert(index);
+                self.link_front(index);
 
-        self.map.insert(key.clone(), value);
-        self.order.push_front(key);
-
-        if self.order.len() > self.max_items {
-            self.remove_oldest();
-            return true;
+                if self.index.len() > self.max_items {
+                    self.remove_oldest();
+                    return true;
+                }
+                false
+            }
         }
-        false
     }
 
     pub fn remove(&mut self, key: &K) -> bool {
-        let Some(value) = self.map.remove(key) else {
+        let Some(index) = self.index.remove(key) else {
             return false;
         };
-        if let Some(pos) = self.order.iter().position(|candidate| candidate == key) {
-            self.order.remove(pos);
-        }
+        let (stored_key, value) = self.detach(index);
+        debug_assert!(stored_key == *key, "LRU key must match its index entry");
         if let Some(callback) = &self.on_evict {
             callback(key, &value);
         }
@@ -404,8 +503,10 @@ impl<K: Clone + Eq + std::hash::Hash, V> LruCache<K, V> {
     }
 
     pub fn remove_oldest(&mut self) -> Option<(K, V)> {
-        let key = self.order.pop_back()?;
-        let value = self.map.remove(&key)?;
+        let index = self.tail?;
+        let (key, value) = self.detach(index);
+        let removed = self.index.remove(&key);
+        debug_assert_eq!(removed, Some(index), "LRU tail must match its index entry");
         if let Some(callback) = &self.on_evict {
             callback(&key, &value);
         }
@@ -413,28 +514,42 @@ impl<K: Clone + Eq + std::hash::Hash, V> LruCache<K, V> {
     }
 
     pub fn purge(&mut self) {
-        let keys: Vec<K> = self.order.drain(..).collect();
-        for key in keys {
-            if let Some(value) = self.map.remove(&key) {
-                if let Some(callback) = &self.on_evict {
-                    callback(&key, &value);
-                }
+        let mut cursor = self.head;
+        while let Some(index) = cursor {
+            let node = self.nodes[index].take().expect("LRU slot must be occupied");
+            cursor = node.next;
+            if let Some(callback) = &self.on_evict {
+                callback(&node.key, &node.value);
             }
         }
-        self.map.clear();
-        self.order.clear();
+
+        let slot_count = self.nodes.len();
+        self.free.clear();
+        self.free.extend(0..slot_count);
+        self.index.clear();
+        self.head = None;
+        self.tail = None;
     }
 
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.index.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.index.is_empty()
     }
 
     pub fn keys(&self) -> Vec<K> {
-        self.order.iter().rev().cloned().collect()
+        let mut keys = Vec::with_capacity(self.index.len());
+        let mut cursor = self.tail;
+        while let Some(index) = cursor {
+            let node = self.nodes[index]
+                .as_ref()
+                .expect("LRU slot must be occupied");
+            keys.push(node.key.clone());
+            cursor = node.prev;
+        }
+        keys
     }
 
     #[allow(non_snake_case)]
@@ -460,6 +575,398 @@ impl<K: Clone + Eq + std::hash::Hash, V> LruCache<K, V> {
     #[allow(non_snake_case)]
     pub fn Len(&self) -> usize {
         self.len()
+    }
+}
+
+#[cfg(test)]
+mod lru_tests {
+    use super::{EvictCallback, LruCache};
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    type Events = Arc<Mutex<Vec<(&'static str, i32)>>>;
+
+    #[derive(Clone, Debug)]
+    struct CountedKey(&'static str, Arc<std::sync::atomic::AtomicUsize>);
+
+    impl PartialEq for CountedKey {
+        fn eq(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+    }
+
+    impl Eq for CountedKey {}
+
+    impl std::hash::Hash for CountedKey {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.hash(state);
+        }
+    }
+
+    fn cache_with_events(max_items: usize) -> (LruCache<&'static str, i32>, Events) {
+        let events = Events::default();
+        let callback_events = Arc::clone(&events);
+        let callback: EvictCallback<&'static str, i32> = Arc::new(move |key, value| {
+            callback_events.lock().push((*key, *value));
+        });
+        (LruCache::with_callback(max_items, callback), events)
+    }
+
+    #[test]
+    fn new_creates_an_empty_cache_with_requested_capacity() {
+        let cache = LruCache::<&'static str, i32>::new(3, None);
+
+        assert_eq!(cache.max_items, 3);
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
+        assert!(cache.keys().is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "must provide a positive size")]
+    fn new_with_zero_capacity_panics() {
+        let _ = LruCache::<&'static str, i32>::new(0, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "must provide a positive size")]
+    fn set_max_items_to_zero_panics() {
+        let mut cache = LruCache::<&'static str, i32>::new(1, None);
+        cache.set_max_items(0);
+    }
+
+    #[test]
+    fn add_updates_an_existing_entry_and_refreshes_recency() {
+        let (mut cache, events) = cache_with_events(3);
+        assert!(!cache.add("a", 1));
+        assert!(!cache.add("b", 2));
+        assert!(!cache.add("c", 3));
+        assert_eq!(cache.keys(), vec!["a", "b", "c"]);
+
+        assert!(!cache.add("a", 10));
+
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get(&"a"), Some(&10));
+        assert_eq!(cache.keys(), vec!["b", "c", "a"]);
+        assert!(events.lock().is_empty());
+    }
+
+    #[test]
+    fn get_refreshes_recency_while_peek_and_contains_do_not() {
+        let mut cache = LruCache::<&'static str, i32>::new(3, None);
+        cache.add("a", 1);
+        cache.add("b", 2);
+        cache.add("c", 3);
+
+        assert!(cache.contains(&"a"));
+        assert_eq!(cache.keys(), vec!["a", "b", "c"]);
+        assert_eq!(cache.peek(&"a"), Some(&1));
+        assert_eq!(cache.keys(), vec!["a", "b", "c"]);
+        assert_eq!(cache.get(&"a"), Some(&1));
+        assert_eq!(cache.keys(), vec!["b", "c", "a"]);
+
+        assert_eq!(cache.peek(&"missing"), None);
+        assert_eq!(cache.get(&"missing"), None);
+        assert!(!cache.contains(&"missing"));
+        assert_eq!(cache.keys(), vec!["b", "c", "a"]);
+    }
+
+    #[test]
+    fn eviction_removes_the_least_recently_used_entry() {
+        let (mut cache, events) = cache_with_events(2);
+        assert!(!cache.add("a", 1));
+        assert!(!cache.add("b", 2));
+
+        assert!(cache.add("c", 3));
+        assert_eq!(cache.keys(), vec!["b", "c"]);
+        assert_eq!(*events.lock(), vec![("a", 1)]);
+
+        assert_eq!(cache.get(&"b"), Some(&2));
+        assert_eq!(cache.keys(), vec!["c", "b"]);
+        assert!(cache.add("d", 4));
+        assert_eq!(cache.keys(), vec!["b", "d"]);
+        assert_eq!(*events.lock(), vec![("a", 1), ("c", 3)]);
+    }
+
+    #[test]
+    fn remove_unlinks_head_middle_and_tail_and_calls_back_once() {
+        let (mut cache, events) = cache_with_events(4);
+        for (key, value) in [("a", 1), ("b", 2), ("c", 3), ("d", 4)] {
+            cache.add(key, value);
+        }
+
+        assert!(cache.remove(&"b"));
+        assert_eq!(cache.keys(), vec!["a", "c", "d"]);
+        assert!(cache.remove(&"d"));
+        assert_eq!(cache.keys(), vec!["a", "c"]);
+        assert!(cache.remove(&"a"));
+        assert_eq!(cache.keys(), vec!["c"]);
+        assert!(!cache.remove(&"missing"));
+        assert!(cache.remove(&"c"));
+
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
+        assert!(cache.keys().is_empty());
+        assert_eq!(*events.lock(), vec![("b", 2), ("d", 4), ("a", 1), ("c", 3)]);
+    }
+
+    #[test]
+    fn remove_oldest_returns_entries_and_calls_back_in_eviction_order() {
+        let (mut cache, events) = cache_with_events(3);
+        cache.add("a", 1);
+        cache.add("b", 2);
+        cache.add("c", 3);
+
+        assert_eq!(cache.remove_oldest(), Some(("a", 1)));
+        assert_eq!(cache.remove_oldest(), Some(("b", 2)));
+        assert_eq!(cache.keys(), vec!["c"]);
+        assert_eq!(cache.remove_oldest(), Some(("c", 3)));
+        assert_eq!(cache.remove_oldest(), None);
+        assert_eq!(*events.lock(), vec![("a", 1), ("b", 2), ("c", 3)]);
+    }
+
+    #[test]
+    fn purge_calls_back_newest_to_oldest_and_reuses_the_cache() {
+        let (mut cache, events) = cache_with_events(4);
+        cache.add("a", 1);
+        cache.add("b", 2);
+        cache.add("c", 3);
+        assert_eq!(cache.get(&"a"), Some(&1));
+        assert_eq!(cache.keys(), vec!["b", "c", "a"]);
+
+        cache.purge();
+
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
+        assert!(cache.keys().is_empty());
+        assert_eq!(*events.lock(), vec![("a", 1), ("c", 3), ("b", 2)]);
+
+        events.lock().clear();
+        cache.purge();
+        assert!(events.lock().is_empty());
+
+        assert!(!cache.add("x", 24));
+        assert!(!cache.add("y", 25));
+        assert_eq!(cache.keys(), vec!["x", "y"]);
+        assert_eq!(cache.get(&"x"), Some(&24));
+    }
+
+    #[test]
+    fn set_max_items_shrinks_by_evicting_oldest_and_can_grow() {
+        let (mut cache, events) = cache_with_events(5);
+        for (key, value) in [("a", 1), ("b", 2), ("c", 3), ("d", 4)] {
+            cache.add(key, value);
+        }
+        assert_eq!(cache.get(&"b"), Some(&2));
+        assert_eq!(cache.keys(), vec!["a", "c", "d", "b"]);
+
+        cache.set_max_items(2);
+
+        assert_eq!(cache.max_items, 2);
+        assert_eq!(cache.keys(), vec!["d", "b"]);
+        assert_eq!(*events.lock(), vec![("a", 1), ("c", 3)]);
+
+        events.lock().clear();
+        cache.set_max_items(4);
+        assert_eq!(cache.keys(), vec!["d", "b"]);
+        assert!(events.lock().is_empty());
+    }
+
+    #[test]
+    fn get_uses_a_single_hash_lookup_on_hit_and_miss() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hashes = Arc::new(AtomicUsize::new(0));
+        let key = CountedKey("hit", Arc::clone(&hashes));
+        let mut cache = LruCache::new(1, None);
+        assert!(!cache.add(key.clone(), 7));
+
+        hashes.store(0, Ordering::Relaxed);
+        assert_eq!(cache.get(&key), Some(&7));
+        assert_eq!(hashes.load(Ordering::Relaxed), 1);
+
+        let missing = CountedKey("missing", Arc::clone(&hashes));
+        hashes.store(0, Ordering::Relaxed);
+        assert_eq!(cache.get(&missing), None);
+        assert_eq!(hashes.load(Ordering::Relaxed), 1);
+    }
+
+    fn assert_links_valid<K: Clone + Eq + std::hash::Hash + std::fmt::Debug, V>(
+        cache: &LruCache<K, V>,
+    ) {
+        let mut oldest_to_newest = Vec::new();
+        let mut cursor = cache.tail;
+        while let Some(index) = cursor {
+            let node = cache.nodes[index].as_ref().unwrap();
+            oldest_to_newest.push(node.key.clone());
+            cursor = node.prev;
+        }
+        assert_eq!(oldest_to_newest.len(), cache.len());
+        assert_eq!(oldest_to_newest.len(), cache.index.len());
+        assert_eq!(oldest_to_newest, cache.keys());
+
+        let mut newest_to_oldest = Vec::new();
+        let mut cursor = cache.head;
+        let mut last = None;
+        while let Some(index) = cursor {
+            let node = cache.nodes[index].as_ref().unwrap();
+            assert_eq!(last, node.prev);
+            assert_eq!(Some(index), cache.index.get(&node.key).copied());
+            newest_to_oldest.push(node.key.clone());
+            last = Some(index);
+            cursor = node.next;
+        }
+        assert_eq!(last, cache.tail);
+        newest_to_oldest.reverse();
+        assert_eq!(oldest_to_newest, newest_to_oldest);
+
+        let mut free = cache.free.clone();
+        free.sort_unstable();
+        free.dedup();
+        assert_eq!(free.len(), cache.free.len(), "duplicate free slots");
+        for index in free {
+            assert!(
+                cache.nodes[index].is_none(),
+                "free slot {index} is occupied"
+            );
+        }
+        for (index, node) in cache.nodes.iter().enumerate() {
+            if node.is_some() {
+                assert!(
+                    !cache.free.contains(&index),
+                    "occupied slot {index} in free list"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn randomized_operations_match_a_naive_lru_model() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut evicted = Vec::new();
+        let mut expected_evicted = Vec::new();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let callback_events = Arc::clone(&events);
+        let mut cache = LruCache::with_callback(
+            4,
+            Arc::new(move |key: &u32, value: &u32| {
+                callback_events.lock().push((*key, *value));
+            }),
+        );
+        let mut model: std::collections::VecDeque<(u32, u32)> = Default::default();
+
+        for step in 0..50_000u32 {
+            let key = random() as u32 % 128;
+            match random() % 100 {
+                0..=39 => {
+                    let value = step;
+                    let had_key = model.iter().any(|(k, _)| *k == key);
+                    if let Some(pos) = model.iter().position(|(k, _)| *k == key) {
+                        model.remove(pos);
+                    }
+                    model.push_back((key, value));
+                    let mut should_evict = false;
+                    while model.len() > cache.max_items {
+                        let old = model.pop_front().unwrap();
+                        expected_evicted.push(old);
+                        should_evict = true;
+                    }
+                    assert_eq!(should_evict, cache.add(key, value));
+                    assert!(!had_key || !should_evict, "updating a key cannot evict");
+                }
+                40..=64 => {
+                    let expected = model
+                        .iter()
+                        .position(|(k, _)| *k == key)
+                        .map(|pos| model.remove(pos).unwrap().1);
+                    let actual = cache.get(&key).copied();
+                    assert_eq!(expected, actual, "step {step}");
+                    if let Some(value) = expected {
+                        model.push_back((key, value));
+                    }
+                }
+                65..=74 => {
+                    let expected = model
+                        .iter()
+                        .position(|(k, _)| *k == key)
+                        .map(|pos| model.remove(pos).unwrap());
+                    let existed = cache.remove(&key);
+                    assert_eq!(expected.is_some(), existed, "step {step}");
+                    if let Some(old) = expected {
+                        expected_evicted.push(old);
+                    }
+                }
+                75..=84 => {
+                    let expected = model.pop_front();
+                    let actual = cache.remove_oldest();
+                    assert_eq!(expected, actual, "step {step}");
+                    if let Some(old) = expected {
+                        expected_evicted.push(old);
+                    }
+                }
+                85..=92 => {
+                    let new_max = 1 + random() as usize % 8;
+                    cache.set_max_items(new_max);
+                    while model.len() > new_max {
+                        expected_evicted.push(model.pop_front().unwrap());
+                    }
+                }
+                93..=96 => {
+                    cache.purge();
+                    expected_evicted.extend(model.iter().rev().copied());
+                    model.clear();
+                }
+                _ => {
+                    assert_eq!(model.len(), cache.len());
+                    assert_eq!(model.is_empty(), cache.is_empty());
+                    assert_eq!(
+                        model.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+                        cache.keys()
+                    );
+                }
+            }
+            assert_links_valid(&cache);
+        }
+
+        evicted.append(&mut events.lock().clone());
+        evicted.sort_unstable();
+        expected_evicted.sort_unstable();
+        assert_eq!(expected_evicted, evicted);
+    }
+
+    #[test]
+    fn slab_slots_are_reused_after_eviction_and_purge() {
+        let mut cache = LruCache::<u32, u32>::new(2, None);
+
+        for value in 0..100 {
+            cache.add(value, value);
+        }
+        assert_eq!(cache.keys(), vec![98, 99]);
+        assert_eq!(cache.nodes.len(), 3);
+        assert_eq!(cache.free.len(), 1);
+
+        assert_eq!(cache.remove_oldest(), Some((98, 98)));
+        assert_eq!(cache.free.len(), 2);
+        cache.add(100, 100);
+        assert_eq!(cache.free.len(), 1);
+        assert_eq!(cache.nodes.len(), 3);
+
+        cache.purge();
+        assert_eq!(cache.nodes.len(), 3);
+        assert_eq!(cache.free.len(), 3);
+
+        cache.add(101, 101);
+        cache.add(102, 102);
+        assert_eq!(cache.keys(), vec![101, 102]);
+        assert_eq!(cache.nodes.len(), 3);
+        assert_eq!(cache.free.len(), 1);
     }
 }
 
@@ -807,14 +1314,15 @@ impl InMemoryIndexCache {
         }
 
         let value = value.to_vec();
-        lru.add(key.clone(), value);
+        let total_size = size + key.size();
+        lru.add(key, value);
         drop(lru);
 
         self.added.with_label_values(&[typ]).inc();
         self.current_size.with_label_values(&[typ]).add(size as f64);
         self.total_current_size
             .with_label_values(&[typ])
-            .add((size + key.size()) as f64);
+            .add(total_size as f64);
         self.current.with_label_values(&[typ]).inc();
         self.cur_size.fetch_add(size, Ordering::Relaxed);
     }
@@ -1376,5 +1884,59 @@ impl IndexCache for InMemoryIndexCache {
         key: LabelMatchersKey,
     ) -> (Option<Vec<u8>>, bool) {
         InMemoryIndexCache::FetchLabelValues(self, ctx, user_id, block_id, label_name, key)
+    }
+}
+
+#[cfg(test)]
+mod perf_w5c_bench {
+    use super::*;
+
+    fn median_us(mut samples: Vec<f64>) -> f64 {
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        samples[samples.len() / 2]
+    }
+
+    #[test]
+    fn perf_w5c_lru_20k_inserts_50k_gets() {
+        if std::env::var("PERF_W5C_BENCH").is_err() {
+            return;
+        }
+        let rounds = std::env::var("PERF_W5C_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(9);
+        let keys: Vec<CacheKey> = (0..20_000)
+            .map(|i| {
+                CacheKey::SeriesForRef(CacheKeySeriesForRef::new(
+                    "tenant",
+                    Ulid::from_parts(42, i as u128),
+                    i as u64,
+                ))
+            })
+            .collect();
+        let mut insert = Vec::with_capacity(rounds);
+        let mut gets = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let mut lru: LruCache<CacheKey, Vec<u8>> = LruCache::new(25_000, None);
+            let start = std::time::Instant::now();
+            for (i, key) in keys.iter().enumerate() {
+                std::hint::black_box(lru.add(key.clone(), vec![(i & 0xff) as u8]));
+            }
+            insert.push(start.elapsed().as_secs_f64() * 1e6);
+
+            let start = std::time::Instant::now();
+            let mut found = 0usize;
+            for i in 0..50_000usize {
+                found += usize::from(lru.get(&keys[(i * 37) % keys.len()]).is_some());
+            }
+            assert_eq!(50_000, found);
+            gets.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        println!(
+            "[BENCH InMemoryIndexCache LruCache] 20k_inserts_median={:.1}us 50k_gets_median={:.1}us",
+            median_us(insert),
+            median_us(gets),
+        );
     }
 }

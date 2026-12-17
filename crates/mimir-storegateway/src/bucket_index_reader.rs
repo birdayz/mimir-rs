@@ -507,32 +507,47 @@ impl BucketIndexReader {
         max_time: i64,
         shard: Option<&mimir_storage::sharding::ShardSelector>,
         hasher: Option<&crate::series_refs::cachedSeriesHasher>,
+        known_owned: Option<&[bool]>,
+        postings_are_expanded: bool,
         matchers: &[LabelMatcher],
         pending: &[LabelMatcher],
         local_stats: &mut QueryStats,
-    ) -> Result<Vec<(Labels, Vec<crate::bucket::CompactChunkRef>)>, String> {
+    ) -> Result<Vec<(Labels, crate::bucket::CompactChunkRefs)>, String> {
         struct Slot {
             id: SeriesRef,
-            refs: Vec<crate::bucket::CompactChunkRef>,
+            refs: crate::bucket::CompactChunkRefs,
             sym_start: usize,
             sym_end: usize,
             labels: Option<Labels>,
             keep: bool,
         }
 
-        let from_entries =
-            self.block.has_index_header && ids.iter().all(|id| entries.contains_key(id));
+        // Resolve each id once. A single missing entry switches the whole batch to the
+        // fallback path, matching the previous all-or-nothing preflight.
+        let mut fetched_entries: Vec<&Vec<u8>> = Vec::with_capacity(ids.len());
+        let mut from_entries = self.block.has_index_header;
+        if from_entries {
+            for id in ids {
+                match entries.get(id) {
+                    Some(entry) => fetched_entries.push(entry),
+                    None => {
+                        from_entries = false;
+                        break;
+                    }
+                }
+            }
+        }
         let mut slots: Vec<Slot> = Vec::with_capacity(ids.len());
         let mut sym_pairs: Vec<(u32, u32)> = Vec::new();
         let mut metas: Vec<ChunkMeta> = Vec::new();
         let mut size_sum = 0usize;
-        for &id in ids {
+        for (idx, &id) in ids.iter().enumerate() {
             let sym_start = sym_pairs.len();
             let mut labels = None;
             let has_labels;
             metas.clear();
             if from_entries {
-                let entry = &entries[&id];
+                let entry = fetched_entries[idx];
                 size_sum += entry.len();
                 let mut dec = Decbuf::new(entry);
                 Self::decode_symbol_pairs(&mut dec, &mut sym_pairs)
@@ -585,9 +600,11 @@ impl BucketIndexReader {
         };
         let strs = resolved.strs();
         let mut scratch: Vec<(&str, &str)> = Vec::new();
-        let mut kept: Vec<(SeriesRef, Vec<crate::bucket::CompactChunkRef>, Labels)> =
+        let known_owned = known_owned.filter(|known| known.len() == ids.len());
+        let mut kept: Vec<(SeriesRef, crate::bucket::CompactChunkRefs, Labels)> =
             Vec::with_capacity(slots.len());
-        for slot in slots {
+        let mut kept_known = known_owned.map(|_| Vec::with_capacity(slots.len()));
+        for (idx, slot) in slots.into_iter().enumerate() {
             if !slot.keep {
                 continue;
             }
@@ -600,35 +617,59 @@ impl BucketIndexReader {
                     &mut scratch,
                 )?,
             };
+            if let (Some(kept_known), Some(known)) = (&mut kept_known, known_owned) {
+                kept_known.push(known[idx]);
+            }
             kept.push((slot.id, slot.refs, labels));
         }
         let mut shard_hashes: Vec<u64> = Vec::new();
         let sharded = match (shard, hasher) {
             (Some(_), Some(hasher)) => {
                 let ids: Vec<SeriesRef> = kept.iter().map(|(id, _, _)| *id).collect();
-                hasher.hash_many(&ids, |i| &kept[i].2, local_stats, &mut shard_hashes);
+                match &kept_known {
+                    Some(known) => hasher.hash_many_with_known_owned(
+                        &ids,
+                        known,
+                        |i| &kept[i].2,
+                        local_stats,
+                        &mut shard_hashes,
+                    ),
+                    None => hasher.hash_many(&ids, |i| &kept[i].2, local_stats, &mut shard_hashes),
+                }
                 true
             }
             _ => false,
         };
         let mut out = Vec::with_capacity(kept.len());
         for (i, (_, refs, labels)) in kept.into_iter().enumerate() {
+            let already_known_owned = kept_known.as_ref().is_some_and(|known| known[i]);
             if let (true, Some(shard)) = (sharded, shard) {
-                let hash = shard_hashes[i];
-                let owned = if shard.shard_count.is_power_of_two() {
-                    (hash & (shard.shard_count - 1)) == shard.shard_index
-                } else {
-                    hash % shard.shard_count == shard.shard_index
-                };
-                if !owned {
-                    continue;
+                if !already_known_owned {
+                    let hash = shard_hashes[i];
+                    let owned = if shard.shard_count.is_power_of_two() {
+                        (hash & (shard.shard_count - 1)) == shard.shard_index
+                    } else {
+                        hash % shard.shard_count == shard.shard_index
+                    };
+                    if !owned {
+                        continue;
+                    }
                 }
             }
-            if !labels.matches(matchers)
-                || !pending
+            // ExpandedPostings already intersected/subtracted every matcher that is not
+            // pending, exactly like Go's series iterator. Only omitted matchers need checking
+            // here. The full-matcher path is kept for callers that provide raw postings.
+            let matches = if postings_are_expanded {
+                pending
                     .iter()
                     .all(|m| labels.matches(std::slice::from_ref(m)))
-            {
+            } else {
+                labels.matches(matchers)
+                    && pending
+                        .iter()
+                        .all(|m| labels.matches(std::slice::from_ref(m)))
+            };
+            if !matches {
                 continue;
             }
             out.push((labels, refs));

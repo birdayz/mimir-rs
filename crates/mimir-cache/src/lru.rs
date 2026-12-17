@@ -23,18 +23,28 @@ pub struct Item {
 
 pub type LruItem = Item;
 
-struct LruEntry {
-    key: String,
+struct LruNode {
+    key: Arc<str>,
     item: Item,
+    /// Toward the most recently used node.
+    prev: Option<usize>,
+    /// Toward the least recently used node.
+    next: Option<usize>,
 }
 
 /// HashiCorp `simplelru.LRU` semantics: fixed size, access-order LRU,
 /// `Add` returns whether an eviction occurred, `Get` refreshes
 /// recency.
+///
+/// Recency links are indices into a slab, so hits and updates only touch a
+/// handful of slots instead of shifting and reindexing the whole cache.
 pub struct SimpleLru {
     size: usize,
-    order: VecDeque<LruEntry>,
-    index: HashMap<String, usize>,
+    nodes: Vec<Option<LruNode>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    index: HashMap<Arc<str>, usize>,
 }
 
 impl SimpleLru {
@@ -46,65 +56,140 @@ impl SimpleLru {
         }
         Ok(Self {
             size,
-            order: VecDeque::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
             index: HashMap::new(),
         })
     }
 
     pub fn len(&self) -> usize {
-        self.order.len()
+        self.index.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.order.is_empty()
+        self.index.is_empty()
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let node = self.nodes[idx]
+            .as_mut()
+            .expect("linked LRU slot is occupied");
+        let (prev, next) = (node.prev.take(), node.next.take());
+        match prev {
+            Some(prev) => {
+                self.nodes[prev]
+                    .as_mut()
+                    .expect("linked LRU slot is occupied")
+                    .next = next;
+            }
+            None => self.head = next,
+        }
+        match next {
+            Some(next) => {
+                self.nodes[next]
+                    .as_mut()
+                    .expect("linked LRU slot is occupied")
+                    .prev = prev;
+            }
+            None => self.tail = prev,
+        }
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        {
+            let node = self.nodes[idx]
+                .as_mut()
+                .expect("allocated LRU slot is occupied");
+            node.prev = None;
+            node.next = old_head;
+        }
+        if let Some(old_head) = old_head {
+            self.nodes[old_head]
+                .as_mut()
+                .expect("linked LRU slot is occupied")
+                .prev = Some(idx);
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn remove_index(&mut self, idx: usize) -> LruNode {
+        self.unlink(idx);
+        let node = self.nodes[idx].take().expect("linked LRU slot is occupied");
+        self.free.push(idx);
+        node
     }
 
     pub fn add(&mut self, key: String, value: Item) -> bool {
-        if let Some(idx) = self.index.get(&key).copied() {
-            if let Some(mut entry) = self.order.remove(idx) {
-                entry.item = value;
-                self.order.push_front(entry);
-                self.reindex();
+        if let Some(&idx) = self.index.get(key.as_str()) {
+            if let Some(node) = self.nodes[idx].as_mut() {
+                node.item = value;
+                self.unlink(idx);
+                self.push_front(idx);
                 return false;
             }
         }
 
-        self.order.push_front(LruEntry { key, item: value });
-        let evicted = self.order.len() > self.size;
-        if evicted {
-            if let Some(oldest) = self.order.pop_back() {
-                self.index.remove(&oldest.key);
+        let key: Arc<str> = Arc::from(key);
+        let idx = match self.free.pop() {
+            Some(idx) => {
+                self.nodes[idx] = Some(LruNode {
+                    key: Arc::clone(&key),
+                    item: value,
+                    prev: None,
+                    next: None,
+                });
+                idx
             }
+            None => {
+                let idx = self.nodes.len();
+                self.nodes.push(Some(LruNode {
+                    key: Arc::clone(&key),
+                    item: value,
+                    prev: None,
+                    next: None,
+                }));
+                idx
+            }
+        };
+        self.index.insert(key, idx);
+        self.push_front(idx);
+
+        if self.index.len() > self.size {
+            if let Some(oldest) = self.tail {
+                let oldest_key = self.remove_index(oldest).key;
+                self.index.remove(oldest_key.as_ref());
+            }
+            return true;
         }
-        self.reindex();
-        evicted
+        false
     }
 
     pub fn get(&mut self, key: &str) -> std::option::Option<&Item> {
         let idx = *self.index.get(key)?;
-        let entry = self.order.remove(idx)?;
-        self.order.push_front(entry);
-        self.reindex();
-        self.order.front().map(|e| &e.item)
+        if self.head != Some(idx) {
+            self.unlink(idx);
+            self.push_front(idx);
+        }
+        self.nodes[idx].as_ref().map(|node| &node.item)
     }
 
     pub fn remove(&mut self, key: &str) {
         if let Some(idx) = self.index.remove(key) {
-            if self.order.remove(idx).is_some() {
-                self.reindex();
-            }
+            self.remove_index(idx);
         }
     }
 
     pub fn purge(&mut self) {
-        self.order.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
         self.index.clear();
-    }
-
-    fn reindex(&mut self) {
-        for (i, entry) in self.order.iter().enumerate() {
-            self.index.insert(entry.key.clone(), i);
-        }
     }
 }
 
@@ -827,5 +912,263 @@ impl Cache for FifoCache {
 
     fn name(&self) -> String {
         "fifo".to_string()
+    }
+}
+
+#[cfg(test)]
+mod simple_lru_tests {
+    use super::*;
+
+    fn item(data: &'static [u8]) -> Item {
+        Item {
+            data: data.to_vec(),
+            expires_at: Instant::now() + Duration::from_secs(60),
+        }
+    }
+
+    #[test]
+    fn rejects_zero_size() {
+        assert!(SimpleLru::new(0).is_err());
+        let lru = SimpleLru::new(1).unwrap();
+        assert!(lru.is_empty());
+        assert_eq!(0, lru.len());
+    }
+
+    #[test]
+    fn get_refreshes_recency_without_touching_other_entries() {
+        let mut lru = SimpleLru::new(3).unwrap();
+        assert!(!lru.add("a".into(), item(b"a")));
+        assert!(!lru.add("b".into(), item(b"b")));
+        assert!(!lru.add("c".into(), item(b"c")));
+        assert_eq!(b"a", lru.get("a").unwrap().data.as_slice());
+        assert!(lru.add("d".into(), item(b"d")));
+        assert_eq!(3, lru.len());
+        assert!(lru.get("b").is_none());
+        assert!(lru.get("c").is_some());
+        assert!(lru.get("d").is_some());
+        assert_eq!(b"a", lru.get("a").unwrap().data.as_slice());
+    }
+
+    #[test]
+    fn updating_existing_key_returns_false_and_refreshes_value() {
+        let mut lru = SimpleLru::new(2).unwrap();
+        assert!(!lru.add("a".into(), item(b"old")));
+        assert!(!lru.add("b".into(), item(b"b")));
+        assert!(!lru.add("a".into(), item(b"new")));
+        assert_eq!(2, lru.len());
+        assert_eq!(b"new", lru.get("a").unwrap().data.as_slice());
+        assert!(lru.add("c".into(), item(b"c")));
+        assert!(lru.get("a").is_some());
+        assert!(lru.get("b").is_none());
+    }
+
+    #[test]
+    fn remove_and_purge_preserve_lru_links() {
+        let mut lru = SimpleLru::new(3).unwrap();
+        for key in ["a", "b", "c"] {
+            lru.add(key.into(), item(b"x"));
+        }
+        lru.remove("b");
+        lru.remove("missing");
+        assert_eq!(2, lru.len());
+        lru.purge();
+        assert!(lru.is_empty());
+        assert!(!lru.add("d".into(), item(b"d")));
+        assert_eq!(1, lru.len());
+    }
+
+    #[test]
+    fn slab_slots_are_reused_after_evictions() {
+        let mut lru = SimpleLru::new(2).unwrap();
+        for i in 0..10_000 {
+            lru.add(format!("key-{i}"), item(b"x"));
+        }
+        assert_eq!(2, lru.len());
+        assert!(lru.nodes.len() <= 3);
+        assert_eq!(2, lru.index.len());
+    }
+
+    fn assert_links_valid(lru: &SimpleLru) {
+        let mut expected = Vec::new();
+        let mut cursor = lru.tail;
+        while let Some(idx) = cursor {
+            let node = lru.nodes[idx].as_ref().unwrap();
+            expected.push(node.key.clone());
+            cursor = node.prev;
+        }
+        assert_eq!(expected.len(), lru.len());
+        assert_eq!(expected.len(), lru.index.len());
+
+        let mut forward = Vec::new();
+        let mut cursor = lru.head;
+        let mut last = None;
+        while let Some(idx) = cursor {
+            let node = lru.nodes[idx].as_ref().unwrap();
+            assert_eq!(last, node.prev);
+            assert_eq!(Some(idx), lru.index.get(&node.key).copied());
+            forward.push(node.key.clone());
+            last = Some(idx);
+            cursor = node.next;
+        }
+        assert_eq!(last, lru.tail);
+        forward.reverse();
+        assert_eq!(expected, forward);
+
+        let mut free = lru.free.clone();
+        free.sort_unstable();
+        free.dedup();
+        assert_eq!(free.len(), lru.free.len(), "duplicate free slots");
+        for idx in free {
+            assert!(lru.nodes[idx].is_none(), "free slot {idx} is occupied");
+        }
+        for (idx, node) in lru.nodes.iter().enumerate() {
+            if node.is_some() {
+                assert!(!lru.free.contains(&idx), "occupied slot {idx} in free list");
+            }
+        }
+    }
+
+    #[test]
+    fn randomized_operations_match_a_naive_lru_model() {
+        let mut seed = 0x4d59_5df4_d0f3_3173u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for capacity in [1, 2, 3, 7, 16] {
+            let mut lru = SimpleLru::new(capacity).unwrap();
+            let mut model: std::collections::VecDeque<(String, Vec<u8>)> = Default::default();
+            for step in 0..20_000 {
+                let key = format!("key-{}", random() % 80);
+                match random() % 100 {
+                    0..=49 => {
+                        let data = vec![step as u8, (step >> 8) as u8];
+                        let mut expected_evicted = false;
+                        if let Some(pos) = model.iter().position(|(k, _)| *k == key) {
+                            model.remove(pos);
+                        } else if model.len() == capacity {
+                            model.pop_back();
+                            expected_evicted = true;
+                        }
+                        model.push_front((key.clone(), data.clone()));
+                        let evicted = lru.add(
+                            key,
+                            Item {
+                                data,
+                                expires_at: Instant::now() + Duration::from_secs(60),
+                            },
+                        );
+                        assert_eq!(expected_evicted, evicted, "capacity {capacity} step {step}");
+                    }
+                    50..=74 => {
+                        let expected = model
+                            .iter()
+                            .position(|(k, _)| *k == key)
+                            .map(|pos| model.remove(pos).unwrap().1);
+                        let actual = lru.get(&key).map(|item| item.data.clone());
+                        assert_eq!(expected, actual, "capacity {capacity} step {step}");
+                        if let Some(data) = expected {
+                            model.push_front((key, data));
+                        }
+                    }
+                    75..=89 => {
+                        if let Some(pos) = model.iter().position(|(k, _)| *k == key) {
+                            model.remove(pos);
+                        }
+                        lru.remove(&key);
+                    }
+                    90..=94 => {
+                        model.clear();
+                        lru.purge();
+                    }
+                    _ => {
+                        assert_eq!(model.len(), lru.len());
+                        assert_eq!(model.is_empty(), lru.is_empty());
+                    }
+                }
+                assert_links_valid(&lru);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ttl_expiry_is_enforced_by_lru_cache() {
+        let cache = Arc::new(crate::mock::MockCache::new());
+        let lru =
+            LruCache::wrap(cache, "ttl-test", None, 10, Duration::from_secs(60), None).unwrap();
+        lru.set_async("expired".into(), b"x".to_vec(), Duration::ZERO);
+        lru.set_async("live".into(), b"y".to_vec(), Duration::from_secs(60));
+        let found = lru
+            .get_multi(
+                &CacheContext::background(),
+                &["expired".into(), "live".into()],
+                &[],
+            )
+            .await;
+        assert_eq!(Some(&b"y".to_vec()), found.get("live"));
+        assert!(!found.contains_key("expired"));
+    }
+}
+
+#[cfg(test)]
+mod perf_w5c_bench {
+    use super::*;
+
+    fn median_us(mut samples: Vec<f64>) -> f64 {
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        samples[samples.len() / 2]
+    }
+
+    #[test]
+    fn perf_w5c_simple_lru_20k_and_get_multi() {
+        if std::env::var("PERF_W5C_BENCH").is_err() {
+            return;
+        }
+        let rounds = std::env::var("PERF_W5C_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(9);
+        let keys: Vec<String> = (0..20_000).map(|i| format!("series:{i:06}")).collect();
+        let get_keys: Vec<Vec<String>> = (0..20)
+            .map(|round| {
+                (0..200)
+                    .map(|j| format!("series:{:06}", (round * 997 + j * 37) % 20_000))
+                    .collect()
+            })
+            .collect();
+        let mut insert = Vec::with_capacity(rounds);
+        let mut gets = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let mut lru = SimpleLru::new(20_000).unwrap();
+            let start = std::time::Instant::now();
+            for (i, key) in keys.iter().enumerate() {
+                std::hint::black_box(lru.add(
+                    key.clone(),
+                    Item {
+                        data: vec![(i & 0xff) as u8],
+                        expires_at: Instant::now() + Duration::from_secs(60),
+                    },
+                ));
+            }
+            insert.push(start.elapsed().as_secs_f64() * 1e6);
+
+            let start = std::time::Instant::now();
+            let mut found = 0usize;
+            for batch in &get_keys {
+                for key in batch {
+                    found += usize::from(lru.get(key).is_some());
+                }
+            }
+            assert_eq!(4_000, found);
+            gets.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        println!(
+            "[BENCH SimpleLru] 20k_inserts_median={:.1}us 20x200_get_multi_median={:.1}us",
+            median_us(insert),
+            median_us(gets),
+        );
     }
 }
