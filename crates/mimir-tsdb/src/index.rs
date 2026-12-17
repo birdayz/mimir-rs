@@ -1514,7 +1514,13 @@ impl IndexReader {
         if num_chunks == 0 {
             return Ok(());
         }
-        chks.reserve(num_chunks.min(dec.len()));
+        // Each chunk needs at least three varints; reject impossible counts before the loop so a
+        // corrupt length cannot make us spin without consuming input. Reserve once up-front to
+        // keep the reused per-series buffer from growing repeatedly.
+        if num_chunks > dec.len() / 3 {
+            return Err(IndexError::Encoding(EncodingError::InvalidSize));
+        }
+        chks.reserve_exact(num_chunks.min(dec.len()));
         let t0 = fast_varint64(dec)?;
         let dt0 = i64::from_ne_bytes(fast_uvarint64(dec)?.to_ne_bytes());
         let maxt0 = t0.wrapping_add(dt0);

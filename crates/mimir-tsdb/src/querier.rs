@@ -85,6 +85,24 @@ pub struct LazyBlockChunkRef {
     pub has_tombstones: bool,
 }
 
+/// Compact `(start, len)` slice into the per-query flat block chunk arena.
+///
+/// Replaces one `Box<[LazyBlockChunkRef]>` heap allocation per resolved series with two `u32`s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LazyBlockChunkRange {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl LazyBlockChunkRange {
+    pub const EMPTY: Self = Self { start: 0, len: 0 };
+
+    #[inline(always)]
+    pub fn as_slice<'a>(&self, arena: &'a [LazyBlockChunkRef]) -> &'a [LazyBlockChunkRef] {
+        &arena[self.start as usize..(self.start as usize + self.len as usize)]
+    }
+}
+
 /// Phase 2 chunk backing source for a `LazySeriesEntry`.
 #[derive(Clone, Debug)]
 pub enum LazyChunkSource {
@@ -95,9 +113,10 @@ pub enum LazyChunkSource {
     },
     Multi(Box<[(u16, u64)]>),
     /// Resolved block chunk metas (with optional Head ref) captured during Pass 1.
+    /// `block_chks` indexes the flat per-query `LazyBlockChunkRef` arena.
     Resolved {
         head_ref: Option<u64>,
-        block_chks: Box<[LazyBlockChunkRef]>,
+        block_chks: LazyBlockChunkRange,
     },
     Precomputed(Vec<ChunkMeta>),
 }
@@ -119,6 +138,106 @@ impl LazySeriesEntry {
             Some(ref entry) => &entry.labels,
             None => &self.labels,
         }
+    }
+}
+
+/// Flat per-query arena backing all resolved block chunk refs.
+///
+/// Every LazyChunkSource::Resolved range points into this single Vec, so a query pays one
+/// growing allocation instead of one Box<[LazyBlockChunkRef]> per series.
+#[derive(Debug)]
+struct LazyBlockChunkArena {
+    refs: Vec<LazyBlockChunkRef>,
+}
+
+impl LazyBlockChunkArena {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            refs: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    fn append(&mut self, chks: &[LazyBlockChunkRef]) -> Result<LazyBlockChunkRange, QuerierError> {
+        let start = u32::try_from(self.refs.len()).map_err(|_| {
+            QuerierError::Index(IndexError::Corrupt(
+                "lazy block chunk arena exceeds u32::MAX entries".to_string(),
+            ))
+        })?;
+        let len = u32::try_from(chks.len()).map_err(|_| {
+            QuerierError::Index(IndexError::Corrupt(
+                "lazy block chunk run exceeds u32::MAX entries".to_string(),
+            ))
+        })?;
+        self.refs.extend_from_slice(chks);
+        Ok(LazyBlockChunkRange { start, len })
+    }
+}
+
+/// One linear scan of an interval run: whether it is strictly increasing/disjoint and its
+/// first/last intervals. Used to prove a concatenated Head+block interval list is disjoint in
+/// O(n) without copying or sorting.
+#[derive(Clone, Copy, Debug)]
+struct DisjointRun {
+    non_empty: bool,
+    first: (i64, i64),
+    last: (i64, i64),
+    /// True when the run, in arrival order, is already strictly increasing and disjoint.
+    sorted: bool,
+}
+
+fn scan_disjoint_run(ivs: impl IntoIterator<Item = (i64, i64)>) -> DisjointRun {
+    let mut iter = ivs.into_iter();
+    let Some((first_min, first_max)) = iter.next() else {
+        return DisjointRun {
+            non_empty: false,
+            first: (0, 0),
+            last: (0, 0),
+            sorted: true,
+        };
+    };
+    let mut prev_min = first_min;
+    let mut prev_max = first_max;
+    let mut last = (first_min, first_max);
+    let mut sorted = true;
+    for (mint, maxt) in iter {
+        // Matches the sorted-window invariant w[1].0 > w[0].1 used after sorting, which also
+        // rejects an equal boundary (mint == prev_max) as overlapping.
+        if mint < prev_min || mint <= prev_max {
+            sorted = false;
+        }
+        prev_min = mint;
+        prev_max = maxt;
+        last = (mint, maxt);
+    }
+    DisjointRun {
+        non_empty: true,
+        first: (first_min, first_max),
+        last,
+        sorted,
+    }
+}
+
+/// Returns true only when the concatenation of two interval runs is provably the same strictly
+/// disjoint set the old copy + sort + `windows(2).all(w[1].0 > w[0].1)` sweep would accept.
+///
+/// This is only a *fast true* test: it returns false whenever the fast path cannot prove
+/// disjointness, and callers fall back to the exact sort-based check.
+#[inline]
+fn concat_ivs_strictly_disjoint(
+    head: impl IntoIterator<Item = (i64, i64)>,
+    block: impl IntoIterator<Item = (i64, i64)>,
+) -> bool {
+    let h = scan_disjoint_run(head);
+    let b = scan_disjoint_run(block);
+    if !h.sorted || !b.sorted {
+        return false;
+    }
+    match (h.non_empty, b.non_empty) {
+        (false, false) | (true, false) | (false, true) => true,
+        // Strict separation: all Head intervals precede all block intervals (or vice versa).
+        // Interleaved-but-disjoint runs fall back to the exact sort sweep.
+        (true, true) => h.last.1 < b.first.0 || b.last.1 < h.first.0,
     }
 }
 
@@ -2000,8 +2119,12 @@ impl<'a> TsdbQuerier<'a> {
             Some((_, count)) if count > 1 => ((raw_est as u64 / count) as usize).max(16),
             _ => raw_est,
         };
-        let mut per_series: hashbrown::HashTable<(Labels, MultiMeta)> =
+        // Compact 16-byte hash slots: cached label hash + dense row index. The full
+        // (Labels, MultiMeta) payload lives in `rows`, so growing the table never re-hashes
+        // label bytes and the cache footprint stays ~25x smaller than storing payloads inline.
+        let mut per_series: hashbrown::HashTable<(u64, u32)> =
             hashbrown::HashTable::with_capacity(est);
+        let mut rows: Vec<(Labels, MultiMeta)> = Vec::with_capacity(est);
 
         let mut head_stats = None;
         if let (Some(h), Some(refs)) = (head, prepared.head_refs) {
@@ -2046,11 +2169,11 @@ impl<'a> TsdbQuerier<'a> {
                     let lbl_hash = xxhash_rust::xxh3::xxh3_64(lbl_bytes);
                     match per_series.entry(
                         lbl_hash,
-                        |(k, _)| k.as_bytes() == lbl_bytes,
-                        |(k, _)| xxhash_rust::xxh3::xxh3_64(k.as_bytes()),
+                        |&(h, idx)| h == lbl_hash && rows[idx as usize].0.as_bytes() == lbl_bytes,
+                        |&(h, _)| h,
                     ) {
                         hashbrown::hash_table::Entry::Occupied(mut occ) => {
-                            let entry = &mut occ.get_mut().1;
+                            let entry = &mut rows[occ.get_mut().1 as usize].1;
                             entry.head_ref = Some(r);
                             entry.head_entry = Some(head_entry);
                             if entry.head_ivs.is_empty() {
@@ -2061,7 +2184,12 @@ impl<'a> TsdbQuerier<'a> {
                             entry.head_snapshot = Some(head_snapshot);
                         }
                         hashbrown::hash_table::Entry::Vacant(vac) => {
-                            vac.insert((
+                            let idx = u32::try_from(rows.len()).map_err(|_| {
+                                QuerierError::Index(IndexError::Corrupt(
+                                    "too many distinct series in lazy select".to_string(),
+                                ))
+                            })?;
+                            rows.push((
                                 labels,
                                 MultiMeta {
                                     head_ref: Some(r),
@@ -2073,6 +2201,7 @@ impl<'a> TsdbQuerier<'a> {
                                     has_block_tombstone_overlap: false,
                                 },
                             ));
+                            vac.insert((lbl_hash, idx));
                         }
                     }
                 }
@@ -2165,11 +2294,11 @@ impl<'a> TsdbQuerier<'a> {
                     let lbl_hash = xxhash_rust::xxh3::xxh3_64(raw_bytes);
                     match per_series.entry(
                         lbl_hash,
-                        |(k, _)| k.as_bytes() == raw_bytes,
-                        |(k, _)| xxhash_rust::xxh3::xxh3_64(k.as_bytes()),
+                        |&(h, idx)| h == lbl_hash && rows[idx as usize].0.as_bytes() == raw_bytes,
+                        |&(h, _)| h,
                     ) {
                         hashbrown::hash_table::Entry::Occupied(mut occ) => {
-                            let entry = &mut occ.get_mut().1;
+                            let entry = &mut rows[occ.get_mut().1 as usize].1;
                             if entry.block_chks.is_empty() {
                                 entry.block_chks = local_chks;
                             } else {
@@ -2187,7 +2316,12 @@ impl<'a> TsdbQuerier<'a> {
                             if partial_tomb {
                                 block_tombs.push((blk_u32, tombs));
                             }
-                            vac.insert((
+                            let idx = u32::try_from(rows.len()).map_err(|_| {
+                                QuerierError::Index(IndexError::Corrupt(
+                                    "too many distinct series in lazy select".to_string(),
+                                ))
+                            })?;
+                            rows.push((
                                 labels,
                                 MultiMeta {
                                     head_ref: None,
@@ -2199,6 +2333,7 @@ impl<'a> TsdbQuerier<'a> {
                                     has_block_tombstone_overlap: partial_tomb,
                                 },
                             ));
+                            vac.insert((lbl_hash, idx));
                         }
                     }
                 }
@@ -2265,25 +2400,32 @@ impl<'a> TsdbQuerier<'a> {
             }
         };
 
-        let mut entries: Vec<LazySeriesEntry> = Vec::with_capacity(per_series.len());
-        for (labels, mut meta) in per_series {
+        let arena_cap = rows.iter().map(|(_, m)| m.block_chks.len()).sum::<usize>();
+        let mut block_chunk_arena = LazyBlockChunkArena::with_capacity(arena_cap);
+        let mut entries: Vec<LazySeriesEntry> = Vec::with_capacity(rows.len());
+        for (labels, mut meta) in rows {
             let can_count_without_load = if meta.has_block_tombstone_overlap {
                 false
             } else if unordered {
                 // `head_ivs` is already post-merge from `series_chunk_metas_no_bytes_with_snapshot`;
                 // `blocks` in unordered mode concatenate without overlap merging.
                 true
+            } else if concat_ivs_strictly_disjoint(
+                meta.head_ivs.iter().copied(),
+                meta.block_chks.iter().map(|c| (c.min_time, c.max_time)),
+            ) {
+                // Common case: Head and blocks each arrive sorted/disjoint, so two linear scans
+                // plus an O(1) cross-boundary check prove the concatenation without allocating or
+                // sorting.
+                true
             } else {
+                // Rare interleaving/overlap: exact old semantics.
                 let mut all_ivs: SmallVec<[(i64, i64); 8]> =
                     SmallVec::with_capacity(meta.head_ivs.len() + meta.block_chks.len());
                 all_ivs.extend_from_slice(&meta.head_ivs);
                 all_ivs.extend(meta.block_chks.iter().map(|c| (c.min_time, c.max_time)));
-                if all_ivs.len() <= 1 {
-                    true
-                } else {
-                    all_ivs.sort_unstable();
-                    all_ivs.windows(2).all(|w| w[1].0 > w[0].1)
-                }
+                all_ivs.sort_unstable();
+                all_ivs.windows(2).all(|w| w[1].0 > w[0].1)
             };
 
             let (chunk_count, head_entry, head_snapshot, source) = if can_count_without_load {
@@ -2297,7 +2439,7 @@ impl<'a> TsdbQuerier<'a> {
                 } else {
                     LazyChunkSource::Resolved {
                         head_ref: meta.head_ref,
-                        block_chks: meta.block_chks.into_vec().into_boxed_slice(),
+                        block_chks: block_chunk_arena.append(&meta.block_chks)?,
                     }
                 };
                 (
@@ -2375,7 +2517,7 @@ impl<'a> TsdbQuerier<'a> {
             Precomputed(Vec<ChunkMeta>),
             Ready {
                 head_chks: Vec<ChunkMeta>,
-                block_chks: Box<[LazyBlockChunkRef]>,
+                block_chks: LazyBlockChunkRange,
             },
             NeedsRead {
                 ref_id: u64,
@@ -2383,13 +2525,13 @@ impl<'a> TsdbQuerier<'a> {
                 snap: HeadChunkSnapshot,
                 mmapped: Vec<(u64, crate::head::MmappedChunk, Option<usize>)>,
                 head_chks: Vec<ChunkMeta>,
-                block_chks: Box<[LazyBlockChunkRef]>,
+                block_chks: LazyBlockChunkRange,
             },
             Retry {
                 ref_id: u64,
                 entry: Option<Arc<SeriesEntry>>,
                 snap: Option<HeadChunkSnapshot>,
-                block_chks: Box<[LazyBlockChunkRef]>,
+                block_chks: LazyBlockChunkRange,
             },
         }
 
@@ -2416,12 +2558,12 @@ impl<'a> TsdbQuerier<'a> {
                     LazyChunkSource::Head(r) => match (head, snap) {
                         (None, _) => MultiHeadState::Ready {
                             head_chks: Vec::new(),
-                            block_chks: Box::new([]),
+                            block_chks: LazyBlockChunkRange::EMPTY,
                         },
                         (Some(_), Some(HeadChunkSnapshot::Precomputed(chks))) => {
                             MultiHeadState::Ready {
                                 head_chks: chks,
-                                block_chks: Box::new([]),
+                                block_chks: LazyBlockChunkRange::EMPTY,
                             }
                         }
                         (Some(h), Some(HeadChunkSnapshot::InOrderByMinTime(min_times))) => {
@@ -2433,12 +2575,12 @@ impl<'a> TsdbQuerier<'a> {
                             )? {
                                 None => MultiHeadState::Ready {
                                     head_chks: Vec::new(),
-                                    block_chks: Box::new([]),
+                                    block_chks: LazyBlockChunkRange::EMPTY,
                                 },
                                 Some((mmapped, head_chks)) if mmapped.is_empty() => {
                                     MultiHeadState::Ready {
                                         head_chks,
-                                        block_chks: Box::new([]),
+                                        block_chks: LazyBlockChunkRange::EMPTY,
                                     }
                                 }
                                 Some((mmapped, head_chks)) => {
@@ -2449,7 +2591,7 @@ impl<'a> TsdbQuerier<'a> {
                                         snap: HeadChunkSnapshot::InOrderByMinTime(min_times),
                                         mmapped,
                                         head_chks,
-                                        block_chks: Box::new([]),
+                                        block_chks: LazyBlockChunkRange::EMPTY,
                                     }
                                 }
                             }
@@ -2458,7 +2600,7 @@ impl<'a> TsdbQuerier<'a> {
                             ref_id: r,
                             entry: head_entry,
                             snap: None,
-                            block_chks: Box::new([]),
+                            block_chks: LazyBlockChunkRange::EMPTY,
                         },
                     },
                     LazyChunkSource::Resolved {
@@ -2568,7 +2710,9 @@ impl<'a> TsdbQuerier<'a> {
                     }
                     if unordered {
                         // `head_chks` is already post-merge; check `block_chks` don't overlap each other.
-                        if block_chks.len() <= 1 {
+                        let run =
+                            scan_disjoint_run(block_chks.iter().map(|c| (c.min_time, c.max_time)));
+                        if run.sorted {
                             return true;
                         }
                         let mut ivs: SmallVec<[(i64, i64); 8]> =
@@ -2581,6 +2725,14 @@ impl<'a> TsdbQuerier<'a> {
                     }
                     let total_len = head_chks.len() + block_chks.len();
                     if total_len <= 1 {
+                        return true;
+                    }
+                    // Fast path: both sides already arrive sorted/disjoint, so each side validates
+                    // in one linear pass and the cross-boundary check is O(1).
+                    if concat_ivs_strictly_disjoint(
+                        head_chks.iter().map(|c| (c.min_time, c.max_time)),
+                        block_chks.iter().map(|c| (c.min_time, c.max_time)),
+                    ) {
                         return true;
                     }
                     let mut ivs: SmallVec<[(i64, i64); 8]> = SmallVec::with_capacity(total_len);
@@ -2602,18 +2754,15 @@ impl<'a> TsdbQuerier<'a> {
                         head_chks,
                         block_chks,
                     } => {
+                        let block_chks = block_chks.as_slice(&block_chunk_arena.refs);
                         if block_chks.is_empty() {
                             sink.on_owned_chunks(series_idx, head_chks)?
-                        } else if can_emit_direct(&head_chks, &block_chks) {
+                        } else if can_emit_direct(&head_chks, block_chks) {
                             sink.on_direct_block_chunks(
-                                series_idx,
-                                head_chks,
-                                &blocks,
-                                &block_chks,
-                                unordered,
+                                series_idx, head_chks, &blocks, block_chks, unordered,
                             )?
                         } else {
-                            let chks = combine_head_and_blocks(head_chks, &block_chks, &[])?;
+                            let chks = combine_head_and_blocks(head_chks, block_chks, &[])?;
                             sink.on_owned_chunks(series_idx, chks)?
                         }
                     }
@@ -2633,18 +2782,15 @@ impl<'a> TsdbQuerier<'a> {
                             )?,
                             None => Vec::new(),
                         };
+                        let block_chks = block_chks.as_slice(&block_chunk_arena.refs);
                         if block_chks.is_empty() {
                             sink.on_owned_chunks(series_idx, hc)?
-                        } else if can_emit_direct(&hc, &block_chks) {
+                        } else if can_emit_direct(&hc, block_chks) {
                             sink.on_direct_block_chunks(
-                                series_idx,
-                                hc,
-                                &blocks,
-                                &block_chks,
-                                unordered,
+                                series_idx, hc, &blocks, block_chks, unordered,
                             )?
                         } else {
-                            let chks = combine_head_and_blocks(hc, &block_chks, &[])?;
+                            let chks = combine_head_and_blocks(hc, block_chks, &[])?;
                             sink.on_owned_chunks(series_idx, chks)?
                         }
                     }
@@ -2668,18 +2814,15 @@ impl<'a> TsdbQuerier<'a> {
                             },
                             None => Vec::new(),
                         };
+                        let block_chks = block_chks.as_slice(&block_chunk_arena.refs);
                         if block_chks.is_empty() {
                             sink.on_owned_chunks(series_idx, hc)?
-                        } else if can_emit_direct(&hc, &block_chks) {
+                        } else if can_emit_direct(&hc, block_chks) {
                             sink.on_direct_block_chunks(
-                                series_idx,
-                                hc,
-                                &blocks,
-                                &block_chks,
-                                unordered,
+                                series_idx, hc, &blocks, block_chks, unordered,
                             )?
                         } else {
-                            let chks = combine_head_and_blocks(hc, &block_chks, &[])?;
+                            let chks = combine_head_and_blocks(hc, block_chks, &[])?;
                             sink.on_owned_chunks(series_idx, chks)?
                         }
                     }
@@ -4235,6 +4378,96 @@ mod sort_tests {
         for (idx, (a, e)) in big_actual.iter().zip(big_expected.iter()).enumerate() {
             assert_eq!(a.labels, e.labels, "mismatch at sorted index {idx}");
         }
+    }
+}
+
+#[cfg(test)]
+mod lazy_stream_interval_fastpath_tests {
+    use super::{concat_ivs_strictly_disjoint, scan_disjoint_run};
+
+    fn exact_concat_disjoint(head: &[(i64, i64)], block: &[(i64, i64)]) -> bool {
+        let mut all: Vec<(i64, i64)> = head.iter().chain(block.iter()).copied().collect();
+        all.sort_unstable();
+        all.len() <= 1 || all.windows(2).all(|w| w[1].0 > w[0].1)
+    }
+
+    #[test]
+    fn concat_fastpath_is_sound_and_accepts_common_shapes() {
+        // The fast path is only a fast *true* test: it may fall back to the exact sort for unusual
+        // orders, but it must never return true when the exact sweep finds an overlap.
+        type IntervalCase<'a> = (&'a [(i64, i64)], &'a [(i64, i64)]);
+        let cases: &[IntervalCase<'_>] = &[
+            (&[], &[]),
+            (&[], &[(1, 2)]),
+            (&[(1, 2)], &[]),
+            (&[(1, 2), (5, 6)], &[]),
+            (&[], &[(1, 2), (5, 6)]),
+            (&[(1, 2)], &[(3, 4)]),
+            (&[(1, 2)], &[(2, 4)]),
+            (&[(1, 2)], &[(1, 4)]),
+            (&[(1, 10)], &[(3, 4), (5, 6)]),
+            (&[(1, 2), (5, 6)], &[(3, 4), (7, 8)]),
+            (&[(1, 2), (3, 4)], &[(2, 3)]),
+            (&[(1, 2), (3, 4)], &[(4, 5)]),
+            (&[(10, 20)], &[(1, 2), (3, 4)]),
+            (&[(1, 100)], &[(50, 60)]),
+            (&[(1, 2), (1, 3)], &[]),
+            (&[(1, 2), (2, 3)], &[]),
+            (&[], &[(5, 6), (1, 2)]),
+            (&[(5, 6)], &[(1, 2), (3, 4)]),
+            (&[(1, 2), (5, 6)], &[(3, 4), (6, 7)]),
+            (&[(1, 2), (5, 6)], &[(3, 4), (7, 8), (9, 10)]),
+            (&[(1, 2), (5, 6)], &[(0, 1)]),
+            (&[(1, 2), (5, 6)], &[(0, 1), (3, 4)]),
+        ];
+        for &(h, b) in cases {
+            let fast = concat_ivs_strictly_disjoint(h.iter().copied(), b.iter().copied());
+            let exact = exact_concat_disjoint(h, b);
+            assert!(
+                !fast || exact,
+                "fast path accepted overlap head={h:?} block={b:?}"
+            );
+        }
+        // Strictly separated sorted runs must take the fast path (no sort fallback).
+        for (h, b) in [
+            (&[(1, 2)][..], &[(3, 4)][..]),
+            (&[(1, 2), (5, 6)][..], &[(7, 8)][..]),
+            (&[(10, 20)][..], &[(1, 2), (3, 4)][..]),
+            (&[(1, 2), (5, 6)][..], &[][..]),
+            (&[][..], &[(1, 2), (5, 6)][..]),
+        ] {
+            assert!(
+                concat_ivs_strictly_disjoint(h.iter().copied(), b.iter().copied()),
+                "expected fast path for head={h:?} block={b:?}"
+            );
+            assert!(exact_concat_disjoint(h, b));
+        }
+        // Equal boundaries and overlaps must never be accepted by the fast path.
+        for (h, b) in [
+            (&[(1, 2)][..], &[(2, 3)][..]),
+            (&[(1, 2)][..], &[(1, 2)][..]),
+            (&[(1, 10)][..], &[(3, 4)][..]),
+            (&[(1, 2), (5, 6)][..], &[(3, 4), (6, 7)][..]),
+        ] {
+            assert!(
+                !concat_ivs_strictly_disjoint(h.iter().copied(), b.iter().copied()),
+                "expected slow path for head={h:?} block={b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn disjoint_run_scan_is_single_pass() {
+        let r = scan_disjoint_run([(1, 2), (3, 4)]);
+        assert!(r.non_empty && r.sorted);
+        assert_eq!(r.first, (1, 2));
+        assert_eq!(r.last, (3, 4));
+
+        let r = scan_disjoint_run([(1, 2), (2, 4)]);
+        assert!(!r.sorted, "equal boundary must count as overlap");
+
+        let r = scan_disjoint_run(std::iter::empty());
+        assert!(!r.non_empty && r.sorted);
     }
 }
 
@@ -6381,5 +6614,623 @@ mod wave4_tests {
             );
         }
         db.close().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod lazy_stream_hotpath_tests {
+    use super::*;
+    use crate::compact::{
+        encode_samples_into_chunks_with_encodings, write_block_from_series, CompactionSeries,
+        SampleValue,
+    };
+    use crate::db::{Tsdb, TsdbOptions};
+    use crate::head::HeadOptions;
+    use crate::matcher::MatchType;
+    use crate::tombstones::{write_tombstones_file, Interval, MemTombstones};
+
+    type ChunkTuple = (Encoding, i64, i64, usize, Vec<u8>);
+    type CollectedChunks = (Vec<(Labels, u32)>, Vec<(usize, Vec<ChunkTuple>)>);
+
+    fn chunk_tuples(chks: &[ChunkMeta]) -> Vec<ChunkTuple> {
+        chks.iter()
+            .map(|c| {
+                let enc = c.chunk.as_ref().unwrap();
+                (
+                    enc.encoding(),
+                    c.min_time,
+                    c.max_time,
+                    enc.num_samples(),
+                    enc.as_bytes().to_vec(),
+                )
+            })
+            .collect()
+    }
+
+    fn eager_expected(
+        db: &Tsdb,
+        mint: i64,
+        maxt: i64,
+        matchers: &[LabelMatcher],
+        unordered: bool,
+        shard: Option<(u64, u64)>,
+    ) -> CollectedChunks {
+        let cq = if unordered {
+            db.unordered_chunk_querier(mint, maxt)
+        } else {
+            db.chunk_querier(mint, maxt)
+        };
+        let eager = cq
+            .inner
+            .select_chunks_with_mode(true, matchers, unordered)
+            .unwrap();
+        let mut series = Vec::new();
+        let mut chunks = Vec::new();
+        for cs in eager {
+            if let Some((idx, count)) = shard {
+                if cs.labels.stable_hash() % count != idx {
+                    continue;
+                }
+            }
+            let idx = series.len();
+            series.push((cs.labels, cs.chunks.len() as u32));
+            chunks.push((idx, chunk_tuples(&cs.chunks)));
+        }
+        (series, chunks)
+    }
+
+    fn collect_owned(
+        db: &Tsdb,
+        mint: i64,
+        maxt: i64,
+        matchers: &[LabelMatcher],
+        unordered: bool,
+        shard: Option<(u64, u64)>,
+    ) -> CollectedChunks {
+        let cq = if unordered {
+            db.unordered_chunk_querier(mint, maxt)
+        } else {
+            db.chunk_querier(mint, maxt)
+        };
+        let prep = cq.prepare_select(matchers).unwrap();
+        let mut series = Vec::new();
+        let mut chunks = Vec::new();
+        let mut saw_end = false;
+        cq.stream_prepared_chunks_lazy_with_shard_observed(
+            prep,
+            matchers,
+            true,
+            shard,
+            None,
+            |_| {},
+            |ev| {
+                match ev {
+                    LazyStreamEvent::Series(labels, count) => {
+                        assert!(!saw_end, "Series after SeriesEnd");
+                        series.push((labels.clone(), count));
+                    }
+                    LazyStreamEvent::SeriesEnd => {
+                        assert!(!saw_end, "duplicate SeriesEnd");
+                        saw_end = true;
+                    }
+                    LazyStreamEvent::SeriesChunks(idx, chks) => {
+                        assert!(saw_end, "SeriesChunks before SeriesEnd");
+                        assert_eq!(idx, chunks.len());
+                        chunks.push((idx, chunk_tuples(&chks)));
+                    }
+                }
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(saw_end, "missing SeriesEnd");
+        (series, chunks)
+    }
+
+    fn collect_raw(
+        db: &Tsdb,
+        mint: i64,
+        maxt: i64,
+        matchers: &[LabelMatcher],
+        unordered: bool,
+        shard: Option<(u64, u64)>,
+    ) -> CollectedChunks {
+        let cq = if unordered {
+            db.unordered_chunk_querier(mint, maxt)
+        } else {
+            db.chunk_querier(mint, maxt)
+        };
+        let prep = cq.prepare_select(matchers).unwrap();
+        let mut series = Vec::new();
+        let mut chunks = Vec::new();
+        let mut saw_end = false;
+        cq.stream_prepared_chunks_lazy_raw_with_shard_observed(
+            prep,
+            matchers,
+            true,
+            shard,
+            None,
+            |_| {},
+            |ev| {
+                match ev {
+                    LazyRawStreamEvent::Series(labels, count) => {
+                        assert!(!saw_end, "raw Series after SeriesEnd");
+                        series.push((labels.clone(), count));
+                    }
+                    LazyRawStreamEvent::SeriesEnd => {
+                        assert!(!saw_end, "duplicate raw SeriesEnd");
+                        saw_end = true;
+                    }
+                    LazyRawStreamEvent::SeriesChunks(idx, chks) => {
+                        assert!(saw_end, "raw SeriesChunks before SeriesEnd");
+                        assert_eq!(idx, chunks.len());
+                        let v = chks
+                            .iter()
+                            .map(|c| {
+                                (
+                                    c.encoding,
+                                    c.min_time,
+                                    c.max_time,
+                                    c.num_samples,
+                                    c.data.to_vec(),
+                                )
+                            })
+                            .collect();
+                        chunks.push((idx, v));
+                    }
+                }
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(saw_end, "missing raw SeriesEnd");
+        (series, chunks)
+    }
+
+    #[track_caller]
+    fn assert_lazy_matches_eager(
+        db: &Tsdb,
+        mint: i64,
+        maxt: i64,
+        matchers: &[LabelMatcher],
+        unordered: bool,
+        shard: Option<(u64, u64)>,
+    ) {
+        let (expected_series, expected_chunks) =
+            eager_expected(db, mint, maxt, matchers, unordered, shard);
+        let (owned_series, owned_chunks) =
+            collect_owned(db, mint, maxt, matchers, unordered, shard);
+        let (raw_series, raw_chunks) = collect_raw(db, mint, maxt, matchers, unordered, shard);
+        assert_eq!(
+            owned_series, expected_series,
+            "owned series mismatch unordered={unordered} shard={shard:?} range=[{mint},{maxt}]"
+        );
+        assert_eq!(
+            owned_chunks, expected_chunks,
+            "owned chunks mismatch unordered={unordered} shard={shard:?} range=[{mint},{maxt}]"
+        );
+        assert_eq!(
+            raw_series, expected_series,
+            "raw series mismatch unordered={unordered} shard={shard:?} range=[{mint},{maxt}]"
+        );
+        assert_eq!(
+            raw_chunks, expected_chunks,
+            "raw chunks mismatch unordered={unordered} shard={shard:?} range=[{mint},{maxt}]"
+        );
+        for w in owned_series.windows(2) {
+            assert!(w[0].0 < w[1].0, "series must stay sorted");
+        }
+    }
+
+    #[test]
+    fn lazy_hotpath_equal_head_block_boundary_merges_and_matches_eager() {
+        let dir = tempfile::tempdir().unwrap();
+        let blk_dir = dir.path().join("blocks");
+        std::fs::create_dir_all(&blk_dir).unwrap();
+        let labels = Labels::from_pairs(vec![("__name__", "boundary_m"), ("pod", "a")]);
+
+        // Block chunk [1000, 2000] and Head chunk [2000, 3000] share t=2000. The sorted-window
+        // invariant w[1].0 > w[0].1 is false for an equal boundary, so this MUST take the
+        // overlap-merge path rather than the count-without-load fast path.
+        let block_chks = encode_samples_into_chunks_with_encodings(
+            &[
+                DecodedSample {
+                    st: 0,
+                    t: 1_000,
+                    value: SampleValue::Float(1.0),
+                },
+                DecodedSample {
+                    st: 0,
+                    t: 1_500,
+                    value: SampleValue::Float(2.0),
+                },
+                DecodedSample {
+                    st: 0,
+                    t: 2_000,
+                    value: SampleValue::Float(3.0),
+                },
+            ],
+            120,
+            Encoding::Xor,
+            Encoding::Histogram,
+            Encoding::FloatHistogram,
+        )
+        .unwrap();
+        assert_eq!(block_chks.len(), 1);
+        let meta = write_block_from_series(
+            &blk_dir,
+            1_000,
+            2_001,
+            vec![CompactionSeries {
+                labels: labels.clone(),
+                chunks: block_chks,
+                tombstones: Vec::new(),
+            }],
+            Default::default(),
+            false,
+            crate::chunks_block::DEFAULT_CHUNK_SEGMENT_SIZE,
+        )
+        .unwrap()
+        .unwrap();
+        let blk = Arc::new(Block::open(blk_dir.join(meta.ulid.to_string())).unwrap());
+
+        let head_dir = dir.path().join("head");
+        let head = Head::open(&head_dir, HeadOptions::default(), i64::MIN).unwrap();
+        {
+            let mut app = head.appender();
+            for (i, t) in [2_000i64, 2_500, 3_000].into_iter().enumerate() {
+                app.append_float(
+                    None,
+                    &[("__name__", "boundary_m"), ("pod", "a")],
+                    t,
+                    10.0 + i as f64,
+                )
+                .unwrap();
+            }
+            app.commit().unwrap();
+        }
+
+        let matchers = [LabelMatcher::new(MatchType::Equal, "__name__", "boundary_m").unwrap()];
+        for unordered in [false, true] {
+            let cq = TsdbQuerier::new(Some(&head), vec![Arc::clone(&blk)], 0, 4_000);
+            let eager = cq
+                .select_chunks_with_mode(true, &matchers, unordered)
+                .unwrap();
+            assert_eq!(eager.len(), 1);
+            if unordered {
+                // Unordered mode concatenates Head + block without cross-source compaction.
+                assert_eq!(eager[0].chunks.len(), 2);
+            } else {
+                assert_eq!(
+                    eager[0].chunks.len(),
+                    1,
+                    "equal boundary must overlap-merge to one chunk"
+                );
+            }
+
+            let prep = cq.prepare_select_chunks(&matchers, unordered).unwrap();
+            let mut announced = Vec::new();
+            let mut emitted = Vec::new();
+            cq.stream_prepared_chunks_lazy(prep, &matchers, true, None, |ev| {
+                match ev {
+                    LazyStreamEvent::Series(l, cnt) => announced.push((l.clone(), cnt)),
+                    LazyStreamEvent::SeriesEnd => {}
+                    LazyStreamEvent::SeriesChunks(_, chks) => emitted.push(chunk_tuples(&chks)),
+                }
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(
+                announced,
+                vec![(labels.clone(), eager[0].chunks.len() as u32)]
+            );
+            assert_eq!(emitted, vec![chunk_tuples(&eager[0].chunks)]);
+        }
+        head.close().unwrap();
+    }
+
+    #[test]
+    fn lazy_hotpath_strictly_disjoint_head_block_counts_without_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let blk_dir = dir.path().join("blocks");
+        std::fs::create_dir_all(&blk_dir).unwrap();
+        let labels = Labels::from_pairs(vec![("__name__", "disjoint_m"), ("pod", "a")]);
+
+        let block_chks = encode_samples_into_chunks_with_encodings(
+            &[
+                DecodedSample {
+                    st: 0,
+                    t: 1_000,
+                    value: SampleValue::Float(1.0),
+                },
+                DecodedSample {
+                    st: 0,
+                    t: 1_500,
+                    value: SampleValue::Float(2.0),
+                },
+            ],
+            120,
+            Encoding::Xor,
+            Encoding::Histogram,
+            Encoding::FloatHistogram,
+        )
+        .unwrap();
+        let meta = write_block_from_series(
+            &blk_dir,
+            1_000,
+            1_501,
+            vec![CompactionSeries {
+                labels: labels.clone(),
+                chunks: block_chks,
+                tombstones: Vec::new(),
+            }],
+            Default::default(),
+            false,
+            crate::chunks_block::DEFAULT_CHUNK_SEGMENT_SIZE,
+        )
+        .unwrap()
+        .unwrap();
+        let blk = Arc::new(Block::open(blk_dir.join(meta.ulid.to_string())).unwrap());
+
+        let head = Head::open(dir.path().join("head"), HeadOptions::default(), i64::MIN).unwrap();
+        {
+            let mut app = head.appender();
+            for (i, t) in [2_000i64, 2_500, 3_000].into_iter().enumerate() {
+                app.append_float(
+                    None,
+                    &[("__name__", "disjoint_m"), ("pod", "a")],
+                    t,
+                    10.0 + i as f64,
+                )
+                .unwrap();
+            }
+            app.commit().unwrap();
+        }
+
+        let matchers = [LabelMatcher::new(MatchType::Equal, "__name__", "disjoint_m").unwrap()];
+        for unordered in [false, true] {
+            let cq = TsdbQuerier::new(Some(&head), vec![Arc::clone(&blk)], 0, 4_000);
+            let prep = cq.prepare_select_chunks(&matchers, unordered).unwrap();
+            let mut announced = Vec::new();
+            let mut emitted = Vec::new();
+            cq.stream_prepared_chunks_lazy(prep, &matchers, true, None, |ev| {
+                match ev {
+                    LazyStreamEvent::Series(l, cnt) => announced.push((l.clone(), cnt)),
+                    LazyStreamEvent::SeriesEnd => {}
+                    LazyStreamEvent::SeriesChunks(_, chks) => emitted.push(chunk_tuples(&chks)),
+                }
+                Ok(true)
+            })
+            .unwrap();
+            let eager = cq
+                .select_chunks_with_mode(true, &matchers, unordered)
+                .unwrap();
+            // Block [1000, 1500] and Head [2000, 3000] are strictly disjoint: no merge required.
+            assert_eq!(announced, vec![(labels.clone(), 2)]);
+            assert_eq!(emitted[0].len(), 2);
+            let ranges: Vec<(i64, i64)> = emitted[0].iter().map(|c| (c.1, c.2)).collect();
+            if unordered {
+                // Unordered mode appends the block after the Head without sorting.
+                assert_eq!(ranges, vec![(2_000, 3_000), (1_000, 1_500)]);
+            } else {
+                assert_eq!(ranges, vec![(1_000, 1_500), (2_000, 3_000)]);
+            }
+            assert_eq!(chunk_tuples(&eager[0].chunks), emitted[0]);
+        }
+        head.close().unwrap();
+    }
+
+    #[test]
+    fn lazy_hotpath_ooo_tombstones_empty_sources_and_sharding_match_eager() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = TsdbOptions::default();
+        opts.head.ooo_time_window_ms = 100_000;
+        let db = Tsdb::open(dir.path(), opts).unwrap();
+
+        // Block 0: pods 0..19 over [0, 4_000]. Block 1: pods 10..29 over [10_000, 14_000].
+        for (block_idx, base) in [(0i64, 0i64), (1, 10_000)] {
+            let mut app = db.appender();
+            for s in 0..20usize {
+                let pod_idx = if block_idx == 0 { s } else { s + 10 };
+                let pod = format!("pod-{pod_idx:03}");
+                for step in 0..5i64 {
+                    app.append_float(
+                        None,
+                        &[("__name__", "hotpath_m"), ("pod", pod.as_str())],
+                        base + step * 1_000,
+                        (block_idx * 100 + pod_idx as i64) as f64 + step as f64,
+                    )
+                    .unwrap();
+                }
+            }
+            app.commit().unwrap();
+            db.compact_head_range(base, base + 4_001).unwrap();
+        }
+        assert_eq!(db.blocks().len(), 2);
+
+        // Live Head: in-order samples overlapping block 1 plus OOO samples reaching back into
+        // block 0's range for the same series (exercises the Precomputed head snapshot path).
+        {
+            let mut app = db.appender();
+            for s in 10..30usize {
+                let pod = format!("pod-{s:03}");
+                for (i, t) in [14_000i64, 15_000, 16_000].into_iter().enumerate() {
+                    app.append_float(
+                        None,
+                        &[("__name__", "hotpath_m"), ("pod", pod.as_str())],
+                        t,
+                        500.0 + i as f64,
+                    )
+                    .unwrap();
+                }
+            }
+            app.commit().unwrap();
+        }
+        {
+            let mut app = db.appender();
+            for s in 0..10usize {
+                let pod = format!("pod-{s:03}");
+                app.append_float(
+                    None,
+                    &[("__name__", "hotpath_m"), ("pod", pod.as_str())],
+                    2_500,
+                    999.0 + s as f64,
+                )
+                .unwrap();
+            }
+            app.commit().unwrap();
+        }
+
+        // Partially delete block 0's early range for even pods.
+        let del_m = [LabelMatcher::new(MatchType::Equal, "__name__", "hotpath_m").unwrap()];
+        db.blocks()[0].delete(1_000, 2_000, &del_m).unwrap();
+
+        let matchers = [LabelMatcher::new(MatchType::Equal, "__name__", "hotpath_m").unwrap()];
+        let ranges = [
+            (0i64, 20_000i64),
+            (0, 9_000),
+            (10_000, 16_000),
+            (12_000, 18_000),
+            (2_000, 3_000),
+            (30_000, 40_000),
+        ];
+        for unordered in [false, true] {
+            for (mint, maxt) in ranges {
+                for shard in [None, Some((0, 3)), Some((1, 3)), Some((2, 3))] {
+                    assert_lazy_matches_eager(&db, mint, maxt, &matchers, unordered, shard);
+                }
+            }
+        }
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn lazy_hotpath_block_only_multi_source_without_head_matches_eager() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Tsdb::open(dir.path(), TsdbOptions::default()).unwrap();
+        for (block_idx, base) in [(0i64, 0i64), (1, 10_000)] {
+            let mut app = db.appender();
+            for s in 0..15usize {
+                let pod = format!("p-{block_idx}-{s:03}");
+                for step in 0..4i64 {
+                    app.append_float(
+                        None,
+                        &[("__name__", "block_only_m"), ("pod", pod.as_str())],
+                        base + step * 1_000,
+                        (block_idx * 10 + s as i64) as f64,
+                    )
+                    .unwrap();
+                }
+            }
+            app.commit().unwrap();
+            db.compact_head_range(base, base + 3_001).unwrap();
+        }
+        assert_eq!(db.blocks().len(), 2);
+        // Query a range that does not overlap the (now empty) Head at all: every selected series
+        // is block-only, so the multi-source path runs with head_ref == None per row.
+        let matchers = [LabelMatcher::new(MatchType::Equal, "__name__", "block_only_m").unwrap()];
+        for unordered in [false, true] {
+            for shard in [None, Some((0, 2)), Some((1, 2))] {
+                assert_lazy_matches_eager(&db, 0, 20_000, &matchers, unordered, shard);
+            }
+        }
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn lazy_hotpath_block_tombstone_subrange_and_ooo_head_match_eager() {
+        let dir = tempfile::tempdir().unwrap();
+        let blk_dir = dir.path().join("blocks");
+        std::fs::create_dir_all(&blk_dir).unwrap();
+        let labels = Labels::from_pairs(vec![("__name__", "tomb_m"), ("pod", "a")]);
+        let chks = encode_samples_into_chunks_with_encodings(
+            &[
+                DecodedSample {
+                    st: 0,
+                    t: 1_000,
+                    value: SampleValue::Float(1.0),
+                },
+                DecodedSample {
+                    st: 0,
+                    t: 2_000,
+                    value: SampleValue::Float(2.0),
+                },
+                DecodedSample {
+                    st: 0,
+                    t: 3_000,
+                    value: SampleValue::Float(3.0),
+                },
+            ],
+            120,
+            Encoding::Xor,
+            Encoding::Histogram,
+            Encoding::FloatHistogram,
+        )
+        .unwrap();
+        let meta = write_block_from_series(
+            &blk_dir,
+            1_000,
+            3_001,
+            vec![CompactionSeries {
+                labels: labels.clone(),
+                chunks: chks,
+                tombstones: Vec::new(),
+            }],
+            Default::default(),
+            false,
+            crate::chunks_block::DEFAULT_CHUNK_SEGMENT_SIZE,
+        )
+        .unwrap()
+        .unwrap();
+        let block_path = blk_dir.join(meta.ulid.to_string());
+        let blk_probe = Block::open(&block_path).unwrap();
+        let m = [LabelMatcher::new(MatchType::Equal, "__name__", "tomb_m").unwrap()];
+        let sid = blk_probe.postings_for_matchers(&m).unwrap()[0];
+        drop(blk_probe);
+        let tombs = MemTombstones::new();
+        tombs.add_interval(sid, Interval::new(900, 1_100));
+        write_tombstones_file(&block_path, &tombs).unwrap();
+        let blk = Arc::new(Block::open(&block_path).unwrap());
+
+        let head = Head::open(
+            dir.path().join("head"),
+            HeadOptions {
+                ooo_time_window_ms: 100_000,
+                ..HeadOptions::default()
+            },
+            i64::MIN,
+        )
+        .unwrap();
+        {
+            let mut app = head.appender();
+            for t in [5_000i64, 6_000] {
+                app.append_float(None, &[("__name__", "tomb_m"), ("pod", "a")], t, 7.0)
+                    .unwrap();
+            }
+            // OOO sample overlapping the tombstoned block chunk.
+            app.append_float(None, &[("__name__", "tomb_m"), ("pod", "a")], 2_500, 8.0)
+                .unwrap();
+            app.commit().unwrap();
+        }
+
+        for unordered in [false, true] {
+            let cq = TsdbQuerier::new(Some(&head), vec![Arc::clone(&blk)], 0, 7_000);
+            let eager = cq.select_chunks_with_mode(true, &m, unordered).unwrap();
+            let prep = cq.prepare_select_chunks(&m, unordered).unwrap();
+            let mut series = Vec::new();
+            let mut chunks = Vec::new();
+            cq.stream_prepared_chunks_lazy(prep, &m, true, None, |ev| {
+                match ev {
+                    LazyStreamEvent::Series(l, c) => series.push((l.clone(), c)),
+                    LazyStreamEvent::SeriesEnd => {}
+                    LazyStreamEvent::SeriesChunks(_, chks) => chunks.push(chunk_tuples(&chks)),
+                }
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(series, vec![(labels.clone(), eager[0].chunks.len() as u32)]);
+            assert_eq!(chunks, vec![chunk_tuples(&eager[0].chunks)]);
+        }
+        head.close().unwrap();
     }
 }
