@@ -268,7 +268,7 @@ fn client_for(addr: std::net::SocketAddr) -> Client {
 }
 
 #[tokio::test]
-async fn get_multi_value_pairs_returns_exact_values_and_sizes_buffered_allocations_by_value() {
+async fn get_multi_value_pairs_returns_exact_values_and_requests_read_size() {
     let values: Vec<(String, Vec<u8>)> = (0..64)
         .map(|i| {
             let value: Vec<u8> = (0..(i * 7 + 1)).map(|j| (i * 31 + j) as u8).collect();
@@ -304,19 +304,13 @@ async fn get_multi_value_pairs_returns_exact_values_and_sizes_buffered_allocatio
     let requests = alloc.requests.lock().clone();
     assert_eq!(requests.len(), values.len());
     for (req, (_, value)) in requests.iter().zip(&values) {
-        assert!(
-            *req == value.len() || *req == value.len() + 2,
-            "allocation {req} for a {}-byte value",
+        assert_eq!(
+            *req,
+            value.len() + 2,
+            "allocation request for a {}-byte value",
             value.len()
         );
     }
-    assert!(
-        requests
-            .iter()
-            .zip(&values)
-            .any(|(r, (_, v))| *r == v.len()),
-        "the buffered path must request exactly the value size: {requests:?}"
-    );
     assert_eq!(alloc.puts.load(Ordering::SeqCst), 0);
 
     let items = client.get_multi(&ctx, &keys, &[]).await.unwrap();

@@ -943,7 +943,7 @@ impl Client {
                         "memcache: corrupt get result: line is not followed by CRLF".to_string(),
                     ));
                 }
-                let mut buf = allocator.get(size);
+                let mut buf = allocator.get(read_size);
                 buf.clear();
                 buf.extend_from_slice(&buffered[..size]);
                 stream.consume(read_size);

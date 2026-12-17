@@ -51,8 +51,8 @@ fn run_parts<I: Sync, T: Send + Sync>(
 const EMPTY_SLOT: u32 = u32::MAX;
 /// Initial table for a thread without a spare: 4096 slots * 8 bytes = 32 KiB.
 const SYMBOL_TABLE_INITIAL_SLOTS: usize = 4096;
-/// Larger tables (8 MiB) are freed instead of kept as the thread's spare.
-const SYMBOL_TABLE_MAX_SPARE_SLOTS: usize = 1 << 20;
+/// Tables larger than 65,536 slots (512 KiB) are freed instead of kept as the thread's spare.
+const SYMBOL_TABLE_MAX_SPARE_SLOTS: usize = 65_536;
 
 thread_local! {
     /// All-empty slot array left by the last dropped `SymbolTable` on this thread, so steady

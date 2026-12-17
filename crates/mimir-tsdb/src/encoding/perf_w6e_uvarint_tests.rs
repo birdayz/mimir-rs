@@ -3,12 +3,16 @@
 //!
 //! Ported from github.com/prometheus/prometheus/tsdb/encoding/encoding.go (`Decbuf.Uvarint64`)
 //! and Go `encoding/binary/varint.go` (`Uvarint`, varint_test.go overflow cases).
+//!
+//! The reference helper follows `binary.Uvarint`'s positive/negative return convention.
+//! Rust intentionally keeps its existing `InvalidVarint` vs `InvalidSize` split; upstream
+//! `Decbuf.Uvarint64` uses `dennwc/varint` and maps overflow to `ErrInvalidSize` as well.
 
 use super::*;
 
-/// Go `binary.Uvarint` verbatim: `(value, n)` with `n == 0` for a short buffer and `n < 0`
+/// Reference `binary.Uvarint`: `(value, n)` with `n == 0` for a short buffer and `n < 0`
 /// on overflow.
-fn go_uvarint(buf: &[u8]) -> (u64, i64) {
+fn reference_uvarint(buf: &[u8]) -> (u64, i64) {
     let mut x = 0u64;
     let mut s = 0u32;
     for (i, &b) in buf.iter().enumerate() {
@@ -28,7 +32,7 @@ fn go_uvarint(buf: &[u8]) -> (u64, i64) {
 }
 
 fn check(buf: &[u8]) {
-    let (want, n) = go_uvarint(buf);
+    let (want, n) = reference_uvarint(buf);
     let mut d = Decbuf::new(buf);
     let got = d.uvarint64();
     let decoded = decode_uvarint(buf);

@@ -156,6 +156,33 @@ fn dropped_tables_leave_an_empty_spare_that_is_reused() {
 }
 
 #[test]
+fn spare_retention_is_capped_at_65536_slots() {
+    on_fresh_thread(|| {
+        // 40,000 distinct values plus one name needs 131,072 slots, above the cap, so the
+        // dropped buffer must be freed rather than retained in TLS.
+        let pairs: Vec<(u32, u32)> = (0..40_000u32).map(|i| (1, 100 + i)).collect();
+        let oversized = SymbolTable::build(&pairs).unwrap();
+        assert_eq!(oversized.slots.len(), 131_072);
+        drop(oversized);
+        assert!(
+            SPARE_SYMBOL_SLOTS.with(|spare| spare.borrow().is_empty()),
+            "oversized table must be freed, not retained"
+        );
+
+        let retained = SymbolTable::build(&[(3, 9), (9, 3), (11, 12)]).unwrap();
+        let retained_len = retained.slots.len();
+        drop(retained);
+        assert_eq!(
+            SPARE_SYMBOL_SLOTS.with(|spare| spare.borrow().len()),
+            retained_len
+        );
+
+        let reused = SymbolTable::build(&[(7, 8)]).unwrap();
+        assert_eq!(reused.slots.len(), retained_len, "the spare must be reused");
+    });
+}
+
+#[test]
 fn failed_builds_leave_a_clean_spare() {
     on_fresh_thread(|| {
         drop(assert_table(&high_cardinality_pairs()));
