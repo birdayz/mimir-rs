@@ -211,6 +211,15 @@ impl ServerSelector for ServerList {
         Ok(Arc::clone(&addrs[idx]))
     }
 
+    fn single_server(&self) -> Option<Arc<dyn NetAddr>> {
+        let addrs = self.addrs.lock();
+        if addrs.len() == 1 {
+            Some(Arc::clone(&addrs[0]))
+        } else {
+            None
+        }
+    }
+
     fn each(
         &self,
         f: &mut dyn FnMut(Arc<dyn NetAddr>) -> Result<(), MemcacheError>,
@@ -1139,6 +1148,9 @@ impl Client {
                 return Err(MemcacheError::MalformedKey);
             }
             if keys.is_empty() {
+                if let Some(err) = ctx.err() {
+                    return Err(MemcacheError::Other(format!("memcache GetMulti: {err}")));
+                }
                 return Ok(HashMap::new());
             }
             let mut results = HashMap::with_capacity(keys.len());
@@ -1235,6 +1247,9 @@ impl Client {
                 return Err(MemcacheError::MalformedKey);
             }
             if keys.is_empty() {
+                if let Some(err) = ctx.err() {
+                    return Err(MemcacheError::Other(format!("memcache GetMulti: {err}")));
+                }
                 return Ok(Vec::new());
             }
             let mut results = Vec::with_capacity(keys.len());
@@ -2816,3 +2831,126 @@ mod group_keys_by_server_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod server_list_tests {
+    use super::*;
+
+    #[test]
+    fn server_list_reconfiguration_updates_single_server_and_routing() {
+        let list = ServerList::new();
+        assert!(list.single_server().is_none());
+
+        list.set_servers(&["127.0.0.1:11211".to_string()]).unwrap();
+        assert_eq!(list.single_server().unwrap().as_string(), "127.0.0.1:11211");
+        assert_eq!(
+            list.pick_server("key").unwrap().as_string(),
+            "127.0.0.1:11211"
+        );
+
+        list.set_servers(&["127.0.0.1:11211".to_string(), "127.0.0.1:11212".to_string()])
+            .unwrap();
+        assert!(list.single_server().is_none());
+        let mut key_a = None;
+        let mut key_b = None;
+        for i in 0..1000 {
+            let key = format!("key-{i}");
+            let picked = list.pick_server(&key).unwrap().as_string();
+            match picked.as_str() {
+                "127.0.0.1:11211" => {
+                    key_a.get_or_insert(key);
+                }
+                "127.0.0.1:11212" => {
+                    key_b.get_or_insert(key);
+                }
+                other => panic!("unexpected server {other}"),
+            }
+            if key_a.is_some() && key_b.is_some() {
+                break;
+            }
+        }
+        let key_a = key_a.expect("no key routed to 127.0.0.1:11211");
+        let key_b = key_b.expect("no key routed to 127.0.0.1:11212");
+        assert_eq!(
+            list.pick_server(&key_a).unwrap().as_string(),
+            "127.0.0.1:11211"
+        );
+        assert_eq!(
+            list.pick_server(&key_b).unwrap().as_string(),
+            "127.0.0.1:11212"
+        );
+
+        list.set_servers(&["127.0.0.1:11212".to_string()]).unwrap();
+        assert_eq!(list.single_server().unwrap().as_string(), "127.0.0.1:11212");
+        assert_eq!(
+            list.pick_server("key").unwrap().as_string(),
+            "127.0.0.1:11212"
+        );
+
+        list.set_servers(&[]).unwrap();
+        assert!(list.single_server().is_none());
+        assert!(matches!(
+            list.pick_server("key"),
+            Err(MemcacheError::NoServers)
+        ));
+    }
+
+    #[derive(Debug)]
+    struct CancelOnSingleServer {
+        cancel: crate::cache::CancelHandle,
+        addr: Arc<dyn NetAddr>,
+    }
+
+    impl ServerSelector for CancelOnSingleServer {
+        fn pick_server(&self, _key: &str) -> Result<Arc<dyn NetAddr>, MemcacheError> {
+            Ok(Arc::clone(&self.addr))
+        }
+
+        fn single_server(&self) -> Option<Arc<dyn NetAddr>> {
+            self.cancel.cancel();
+            Some(Arc::clone(&self.addr))
+        }
+
+        fn each(
+            &self,
+            f: &mut dyn FnMut(Arc<dyn NetAddr>) -> Result<(), MemcacheError>,
+        ) -> Result<(), MemcacheError> {
+            f(Arc::clone(&self.addr))
+        }
+    }
+
+    fn cancel_on_single_server_client() -> (Client, CacheContext) {
+        let (ctx, cancel) = CacheContext::with_cancel();
+        let selector = Arc::new(CancelOnSingleServer {
+            cancel,
+            addr: Arc::new(StaticAddr {
+                network: "tcp".to_string(),
+                addr: "127.0.0.1:11211".to_string(),
+            }),
+        });
+        (Client::unstarted(selector, 1), ctx)
+    }
+
+    #[tokio::test]
+    async fn empty_single_server_gets_still_check_cancellation() {
+        let (client, ctx) = cancel_on_single_server_client();
+        let err = client.get_multi(&ctx, &[], &[]).await.unwrap_err();
+        assert_eq!(
+            err,
+            MemcacheError::Other("memcache GetMulti: context canceled".to_string())
+        );
+
+        let (client, ctx) = cancel_on_single_server_client();
+        let err = client
+            .get_multi_value_pairs(&ctx, &[], &[])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            MemcacheError::Other("memcache GetMulti: context canceled".to_string())
+        );
+    }
+}
+
+#[cfg(test)]
+mod perf_w5a_bench;

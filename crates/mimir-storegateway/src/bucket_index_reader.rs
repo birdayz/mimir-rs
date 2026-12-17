@@ -39,7 +39,7 @@ const MAX_VARINT_LEN64: u64 = 10;
 /// Runs `work` over `items` through the shared bounded worker pool, checking `is_canceled`
 /// before every item. `work` receives a probe that also trips once a sibling part failed.
 /// Results come back in item order; the first error wins.
-fn run_parts<I: Sync, T: Send>(
+fn run_parts<I: Sync, T: Send + Sync>(
     items: &[I],
     is_canceled: &CancelFn,
     work: &(dyn Fn(&I, &CancelFn) -> Result<T, String> + Sync),
