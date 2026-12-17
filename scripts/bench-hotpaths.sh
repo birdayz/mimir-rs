@@ -57,13 +57,31 @@ awk -v expected_names="${EXPECTED_BENCH_NAMES[*]}" '
         }
         expected_seen[name]++
         median = ns = throughput = ""
+        median_seen = ns_seen = throughput_seen = 0
+        malformed = 0
         for (i = 3; i <= NF; i++) {
-            split($i, kv, "=")
-            if (kv[1] == "median_ms") median = kv[2]
-            else if (kv[1] == "ns_per_item") ns = kv[2]
-            else if (kv[1] == "throughput") throughput = kv[2]
+            if (split($i, kv, "=") != 2) {
+                printf "malformed BENCH token for %s: %s\n", name, $i > "/dev/stderr"
+                malformed = 1
+                continue
+            }
+            if (kv[1] == "median_ms") {
+                median_seen++
+                median = kv[2]
+            } else if (kv[1] == "ns_per_item") {
+                ns_seen++
+                ns = kv[2]
+            } else if (kv[1] == "throughput") {
+                throughput_seen++
+                throughput = kv[2]
+            }
         }
-        if (!is_finite_number(median) || !is_finite_number(ns) || !is_finite_number(throughput)) {
+        if (median_seen != 1 || ns_seen != 1 || throughput_seen != 1) {
+            printf "expected exactly one median_ms, ns_per_item and throughput for %s: got %d, %d, %d\n", name, median_seen, ns_seen, throughput_seen > "/dev/stderr"
+            failed = 1
+            next
+        }
+        if (malformed || !is_finite_number(median) || !is_finite_number(ns) || !is_finite_number(throughput)) {
             printf "non-finite or malformed BENCH metrics for %s: median_ms=%s ns_per_item=%s throughput=%s\n", name, median, ns, throughput > "/dev/stderr"
             failed = 1
             next

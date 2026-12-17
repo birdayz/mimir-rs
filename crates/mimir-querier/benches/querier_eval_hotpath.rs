@@ -2,8 +2,9 @@
 //! chunk-batch, chained-series, and production lazy storage-adapter paths.
 //!
 //! Upstream Go references (the harness itself is Rust-specific):
-//! - pkg/streamingpromql/... for range-query evaluation and rate/increase.
-//! - pkg/querier/batch/... for chunk batching and merging.
+//! - pkg/streamingpromql/engine.go for range-query evaluation.
+//! - pkg/streamingpromql/operators/functions/rate_increase.go for rate/increase.
+//! - pkg/querier/batch/merge.go for chunk batching and merging.
 //! - pkg/querier/blocks_store_queryable.go for ChainedSeries/merge_group.
 //!
 //! Run on the VM with:
@@ -34,6 +35,7 @@ use mimir_tsdb::matcher::LabelMatcher;
 const SERIES: usize = 5_000;
 const LABEL_COUNT: usize = 10;
 const SAMPLES: usize = 120;
+const EXPECTED_3SRC_SAMPLES: usize = 130;
 const STEP_MS: i64 = 15_000;
 const RANGE_MS: i64 = 5 * 60 * 1000;
 const QUERY_STEPS: i64 = 60;
@@ -128,13 +130,11 @@ fn source(series_idx: usize, source_idx: usize) -> Arc<dyn Series> {
             new_chunk_merge_iterator_owned(self.labels.clone(), self.chunks.clone())
         }
     }
-    let chunks = if source_idx == 0 {
-        vec![chunk(series_idx, source_idx, 0)]
-    } else {
-        // Sources 1 and 2 start ten steps earlier, creating a 110-sample
-        // overlap and 130 distinct timestamps after chained merging.
-        vec![chunk(series_idx, source_idx, -(RANGE_MS / 2))]
-    };
+    // Distinct offsets preserve heavy overlap while giving every source
+    // exclusive timestamps: source 0 has steps 115..=119, source 1 has
+    // -10..=-6, and source 2 has 110..=114.
+    let offset_steps = [0, -10, -5][source_idx];
+    let chunks = vec![chunk(series_idx, source_idx, offset_steps * STEP_MS)];
     Arc::new(XorSource {
         labels: labels_for(series_idx),
         chunks,
@@ -284,6 +284,26 @@ fn expected_extrapolated(
     delta * factor
 }
 
+fn fixture_group_members(
+    groups: &BTreeMap<(String, String), usize>,
+) -> BTreeMap<(String, String), Vec<usize>> {
+    let mut members: BTreeMap<(String, String), Vec<usize>> =
+        groups.keys().map(|key| (key.clone(), Vec::new())).collect();
+    for series_idx in 0..SERIES {
+        let labels = labels_for(series_idx);
+        let key = (
+            labels.get("region").to_string(),
+            labels.get("job").to_string(),
+        );
+        members
+            .get_mut(&key)
+            .expect("fixture group must be declared")
+            .push(series_idx);
+    }
+    assert_eq!(members.values().map(Vec::len).sum::<usize>(), SERIES);
+    members
+}
+
 fn assert_rate_result(engine: &Engine, storage: Arc<dyn Storage>, min_global_step: i64) {
     let mut query = engine
         .new_range_query(
@@ -317,29 +337,34 @@ fn assert_rate_result(engine: &Engine, storage: Arc<dyn Storage>, min_global_ste
             expected_groups.contains_key(&key),
             "unexpected group {key:?}"
         );
+        let expected_metric =
+            Labels::from_pairs([("job", key.1.as_str()), ("region", key.0.as_str())]);
+        assert_eq!(
+            item.metric, expected_metric,
+            "rate group must contain only its grouping labels"
+        );
         *expected_groups.get_mut(&key).unwrap() += 1;
         actual_groups.insert(key, item);
     }
     assert!(expected_groups.values().all(|count| *count == 1));
 
+    let members = fixture_group_members(&expected_groups);
     for (region, job) in expected_groups.keys() {
-        let item = actual_groups[&(region.clone(), job.clone())];
+        let key = (region.clone(), job.clone());
+        let item = actual_groups[&key];
         for (step, point) in item.floats.iter().enumerate() {
             let range_end = point.t;
             let range_start = range_end - RANGE_MS;
             let mut expected = 0.0;
-            for series_idx in 0..SERIES {
-                let labels = labels_for(series_idx);
-                if labels.get("region") == region && labels.get("job") == job {
-                    expected += expected_extrapolated(
-                        series_idx,
-                        range_start,
-                        range_end,
-                        min_global_step,
-                        119,
-                        true,
-                    );
-                }
+            for &series_idx in &members[&key] {
+                expected += expected_extrapolated(
+                    series_idx,
+                    range_start,
+                    range_end,
+                    min_global_step,
+                    119,
+                    true,
+                );
             }
             let tolerance = 1e-12 * expected.abs().max(1.0);
             assert!(
@@ -372,6 +397,11 @@ fn assert_topk_result(engine: &Engine, storage: Arc<dyn Storage>) {
         assert_steps(item, "topk series");
         let pod = item.metric.get("pod").to_string();
         assert!(!pod.is_empty(), "topk lost pod label");
+        let expected_metric = Labels::from_pairs([("pod", pod.as_str())]);
+        assert_eq!(
+            item.metric, expected_metric,
+            "topk group must contain only the pod grouping label"
+        );
         assert!(by_pod.insert(pod, item).is_none(), "duplicate topk pod");
     }
     let expected_pods: BTreeSet<String> = (SERIES - 10..SERIES)
@@ -454,19 +484,24 @@ fn eval_engine(engine: &Engine, storage: Arc<dyn Storage>, expr: &str) -> u64 {
     checksum
 }
 
-fn raw_batch_sum(iter: &mut dyn StorageSeriesIterator) -> u64 {
+fn raw_batch_sum(iter: &mut dyn StorageSeriesIterator) -> (u64, usize) {
     let mut buf = [(0_i64, 0.0_f64); 12];
     let mut checksum = 0u64;
+    let mut sample_count = 0usize;
     loop {
         let (n, vt) = iter.next_float_batch(&mut buf, i64::MAX);
         for &(t, v) in &buf[..n] {
             checksum = checksum.wrapping_add((t as u64) ^ v.to_bits());
         }
-        if vt != StorageValueType::Float || n == 0 {
+        sample_count += n;
+        if vt == StorageValueType::None {
+            assert!(iter.err().is_none(), "iterator error: {:?}", iter.err());
             break;
         }
+        assert_eq!(vt, StorageValueType::Float, "unexpected value type");
+        assert!(n > 0, "iterator made no progress");
     }
-    checksum
+    (checksum, sample_count)
 }
 
 fn drain_samples(iter: &mut dyn StorageSeriesIterator) -> Vec<(i64, f64)> {
@@ -509,11 +544,21 @@ fn validate_raw_iterators() {
     let three = merged_source(7, 3);
     let mut iter = LazyStorageSeriesIterator::new_for_bench(three.iterator());
     let samples = drain_samples(&mut iter);
-    assert_eq!(samples.len(), 130, "3-source sample count");
+    assert_eq!(
+        samples.len(),
+        EXPECTED_3SRC_SAMPLES,
+        "3-source sample count"
+    );
     let unique: BTreeSet<i64> = samples.iter().map(|sample| sample.0).collect();
-    assert_eq!(unique.len(), 130, "3-source unique timestamps");
+    assert_eq!(
+        unique.len(),
+        EXPECTED_3SRC_SAMPLES,
+        "3-source unique timestamps"
+    );
     assert!(samples.windows(2).all(|pair| pair[0].0 < pair[1].0));
-    for step in [-10, -9, -1, 0, 1, 108, 109, 110, 118, 119] {
+    // -10..=-6 are source 1 only, 110..=114 are source 2 only, and
+    // 115..=119 are source 0 only. The remaining probes cover overlap.
+    for step in [-10, -6, -5, -1, 0, 1, 109, 110, 114, 115, 119] {
         assert_value_at(&samples, 7, step);
     }
 }
@@ -605,20 +650,32 @@ fn main() {
     let raw_one: Vec<Arc<dyn Series>> = (0..SERIES).map(|i| source(i, 0)).collect();
     measure("querier_iter_1src_xor_batch", SERIES, || {
         let mut checksum = 0u64;
+        let mut sample_count = 0usize;
         for series in &raw_one {
             let mut iter = LazyStorageSeriesIterator::new_for_bench(series.iterator());
-            checksum = checksum.wrapping_add(raw_batch_sum(&mut iter));
+            let (series_checksum, series_samples) = raw_batch_sum(&mut iter);
+            checksum = checksum.wrapping_add(series_checksum);
+            sample_count += series_samples;
         }
+        assert_eq!(sample_count, SERIES * SAMPLES, "timed 1-source samples");
         checksum
     });
 
     let raw_three: Vec<Arc<dyn Series>> = (0..SERIES / 2).map(|i| merged_source(i, 3)).collect();
     measure("querier_iter_3src_chained_xor", SERIES / 2, || {
         let mut checksum = 0u64;
+        let mut sample_count = 0usize;
         for series in &raw_three {
             let mut iter = LazyStorageSeriesIterator::new_for_bench(series.iterator());
-            checksum = checksum.wrapping_add(raw_batch_sum(&mut iter));
+            let (series_checksum, series_samples) = raw_batch_sum(&mut iter);
+            checksum = checksum.wrapping_add(series_checksum);
+            sample_count += series_samples;
         }
+        assert_eq!(
+            sample_count,
+            (SERIES / 2) * EXPECTED_3SRC_SAMPLES,
+            "timed 3-source samples"
+        );
         checksum
     });
 }

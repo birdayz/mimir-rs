@@ -344,7 +344,40 @@ fn assert_sharded_response(
     store: &mimir_storegateway::bucket::BucketStore,
     req: &mimir_proto::storepb::SeriesRequest,
 ) -> usize {
-    let responses = store.series(req).expect("sharded series");
+    use prost::Message as _;
+
+    let (shard_index, shard_count) = req
+        .matchers
+        .iter()
+        .find(|matcher| matcher.name == mimir_storage::sharding::SHARD_LABEL)
+        .map(|matcher| {
+            mimir_storage::sharding::parse_shard_id_label_value(&matcher.value)
+                .expect("valid shard matcher")
+        })
+        .expect("sharded request must carry a shard matcher");
+    assert_eq!(shard_count, SHARDS);
+
+    // Validate the exact raw path that is timed: collect every frame from
+    // RawSeriesSink, protobuf-decode it, then compare its series and chunks
+    // with the fixture's independently hash-filtered shard membership.
+    let mut raw_frames = Vec::new();
+    store
+        .series_with_raw_sink_cancelable(
+            req,
+            &mut |frame| {
+                raw_frames.push(frame);
+                Ok(())
+            },
+            &|| false,
+        )
+        .expect("sharded raw series");
+    let mut responses = Vec::with_capacity(raw_frames.len());
+    for (frame_idx, frame) in raw_frames.iter().enumerate() {
+        responses.push(
+            mimir_proto::storepb::SeriesResponse::decode(frame.as_ref())
+                .unwrap_or_else(|err| panic!("decode raw shard frame {frame_idx}: {err}")),
+        );
+    }
     let decoded = common::decode_series(&responses);
     let mut got: Vec<(Vec<(String, String)>, usize)> = decoded
         .iter()
@@ -359,7 +392,7 @@ fn assert_sharded_response(
     let mut expected = Vec::new();
     for block in 0..BLOCKS {
         for series in wide_series(block, SERIES_PER_BLOCK) {
-            if series.labels.stable_hash() % SHARDS != 0 {
+            if series.labels.stable_hash() % shard_count != shard_index {
                 continue;
             }
             let mut labels: Vec<(String, String)> = series

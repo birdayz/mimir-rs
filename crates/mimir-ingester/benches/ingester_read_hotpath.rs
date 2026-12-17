@@ -2,7 +2,7 @@
 //!
 //! Upstream Go references (the harness itself is Rust-specific and has no Go counterpart):
 //! - `pkg/ingester/client/streaming.go` for QueryStream label/chunk streaming.
-//! - `pkg/ingester/query.go` for the ingester query response flow.
+//! - `pkg/ingester/ingester_query.go` for the ingester query response flow.
 //!
 //! Run on the VM with:
 //!   CARGO_TARGET_DIR=/workspace/mimir-rs/target cargo bench --locked --release --bench ingester_read_hotpath
@@ -259,7 +259,13 @@ fn encode_and_compress(
     }
 }
 
-fn validate_xor_chunk(actual: &RawQueryChunk, expected: &PreparedChunk, context: &str) {
+fn validate_xor_chunk(
+    actual: &RawQueryChunk,
+    expected: &PreparedChunk,
+    series_idx: usize,
+    chunk_idx: usize,
+    context: &str,
+) {
     assert_eq!(actual.encoding, expected.encoding, "{context}: encoding");
     assert_eq!(
         actual.start_timestamp_ms, expected.min_time_ms,
@@ -275,12 +281,26 @@ fn validate_xor_chunk(actual: &RawQueryChunk, expected: &PreparedChunk, context:
         "{context}: encoded bytes"
     );
 
+    let (fixture_min_time_ms, _) = chunk_bounds(series_idx, chunk_idx);
     let chunk = XorChunk::from_bytes(actual.data.to_vec());
     let mut iter = chunk.iter();
+    let mut expected_value = 1_000.0 + series_idx as f64 * 17.0;
     let mut count = 0usize;
     let mut min_time = i64::MAX;
     let mut max_time = i64::MIN;
-    while let Some((timestamp, _)) = iter.next_sample().expect("decode XOR sample") {
+    while let Some((timestamp, value)) = iter.next_sample().expect("decode XOR sample") {
+        let sample = count as i64;
+        expected_value += 1.5 + (sample % 11) as f64;
+        assert_eq!(
+            timestamp,
+            fixture_min_time_ms + sample * SAMPLE_INTERVAL_MS,
+            "{context}: sample {count} timestamp"
+        );
+        assert_eq!(
+            value.to_bits(),
+            expected_value.to_bits(),
+            "{context}: sample {count} value"
+        );
         min_time = min_time.min(timestamp);
         max_time = max_time.max(timestamp);
         count += 1;
@@ -376,6 +396,8 @@ fn validate_encoded_stream(responses: &[Bytes], prepared: &[PreparedSeries]) {
                     validate_xor_chunk(
                         chunk,
                         &prepared[series_idx].chunks[chunk_idx],
+                        series_idx,
+                        chunk_idx,
                         &format!("{context}: series {series_idx} chunk {chunk_idx}"),
                     );
                 }
@@ -458,6 +480,8 @@ fn validate_snappy_fixture(compressed: &[u8], expected_wire: &[u8], prepared: &[
             validate_xor_chunk(
                 chunk,
                 &prepared[series_idx].chunks[chunk_idx],
+                series_idx,
+                chunk_idx,
                 &format!("fixture series {series_idx} chunk {chunk_idx}"),
             );
         }
