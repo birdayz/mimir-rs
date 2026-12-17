@@ -36,3 +36,7 @@ tempfile = { workspace = true }
 [[bench]]
 name = "tsdb_hot_paths"
 harness = false
+
+[[bench]]
+name = "lazy_stream_hotpath"
+harness = false
