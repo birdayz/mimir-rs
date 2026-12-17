@@ -227,30 +227,37 @@ pub struct MergeSeriesSet {
 
 impl MergeSeriesSet {
     pub fn new(mut sets: Vec<Box<dyn SeriesSet>>, limit: usize) -> Self {
-        let mut all: Vec<Arc<dyn Series>> = Vec::new();
         let mut err = None;
         let mut warnings = Vec::new();
+        let mut per_set: Vec<Vec<CachedSeries>> = Vec::with_capacity(sets.len());
+        let mut all_sorted = true;
         for set in &mut sets {
-            all.extend(collect_series(set.as_mut()));
+            let mut entries: Vec<CachedSeries> = Vec::new();
+            while set.next() {
+                let series: Arc<dyn Series> = match set.at_arc() {
+                    Some(series) => series,
+                    None => Arc::new(OwnedSeries::snapshot(set.at())),
+                };
+                let labels = series.labels().clone();
+                if entries
+                    .last()
+                    .is_some_and(|previous| labels < previous.labels)
+                {
+                    all_sorted = false;
+                }
+                entries.push(CachedSeries { labels, series });
+            }
             if err.is_none() {
                 err = set.err();
             }
             warnings.extend(set.warnings());
+            per_set.push(entries);
         }
-        all.sort_by(|a, b| a.labels().cmp(b.labels()));
-        let mut merged: Vec<Arc<dyn Series>> = Vec::new();
-        let mut group: Vec<Arc<dyn Series>> = Vec::new();
-        for series in all {
-            if let Some(first) = group.first() {
-                if first.labels() != series.labels() {
-                    merged.push(chain_group(std::mem::take(&mut group)));
-                }
-            }
-            group.push(series);
-        }
-        if !group.is_empty() {
-            merged.push(chain_group(group));
-        }
+        let mut merged = if all_sorted {
+            merge_sorted_series(per_set)
+        } else {
+            merge_unsorted_series(per_set)
+        };
         if limit > 0 {
             merged.truncate(limit);
         }
@@ -264,14 +271,186 @@ impl MergeSeriesSet {
     }
 }
 
-fn chain_group(group: Vec<Arc<dyn Series>>) -> Arc<dyn Series> {
-    let first = group
-        .first()
-        .map(|series| series.labels().clone())
-        .unwrap_or_default();
+/// A series whose labels were read exactly once while draining its source set.
+struct CachedSeries {
+    labels: Labels,
+    series: Arc<dyn Series>,
+}
+
+struct SeriesHeapEntry {
+    labels: Labels,
+    set_idx: usize,
+    series: Arc<dyn Series>,
+}
+
+#[inline]
+fn series_heap_entry_less(a: &SeriesHeapEntry, b: &SeriesHeapEntry) -> bool {
+    match a.labels.cmp(&b.labels) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Greater => false,
+        std::cmp::Ordering::Equal => a.set_idx < b.set_idx,
+    }
+}
+
+fn series_heap_push(heap: &mut Vec<SeriesHeapEntry>, entry: SeriesHeapEntry) {
+    heap.push(entry);
+    let mut j = heap.len() - 1;
+    while j > 0 {
+        let i = (j - 1) / 2;
+        if !series_heap_entry_less(&heap[j], &heap[i]) {
+            break;
+        }
+        heap.swap(i, j);
+        j = i;
+    }
+}
+
+fn series_heap_pop(heap: &mut Vec<SeriesHeapEntry>) -> SeriesHeapEntry {
+    let last = heap.len() - 1;
+    heap.swap(0, last);
+    let popped = heap.pop().expect("non-empty heap");
+    let n = heap.len();
+    let mut i = 0;
+    loop {
+        let j1 = 2 * i + 1;
+        if j1 >= n {
+            break;
+        }
+        let mut j = j1;
+        let j2 = j1 + 1;
+        if j2 < n && series_heap_entry_less(&heap[j2], &heap[j1]) {
+            j = j2;
+        }
+        if !series_heap_entry_less(&heap[j], &heap[i]) {
+            break;
+        }
+        heap.swap(i, j);
+        i = j;
+    }
+    popped
+}
+
+/// K-way merge over per-set vectors that are each sorted by labels. Ties are ordered by
+/// input set index, matching the stable label sort this replaces.
+fn merge_sorted_series(per_set: Vec<Vec<CachedSeries>>) -> Vec<Arc<dyn Series>> {
+    let mut out = Vec::new();
+    let mut sets: Vec<std::vec::IntoIter<CachedSeries>> =
+        per_set.into_iter().map(Vec::into_iter).collect();
+    if sets.len() == 1 {
+        let entries = sets.pop().expect("one set");
+        let mut group: Vec<Arc<dyn Series>> = Vec::new();
+        let mut group_labels: Option<Labels> = None;
+        for entry in entries {
+            if let Some(current) = &group_labels {
+                if entry.labels != *current {
+                    out.push(chain_group(
+                        group_labels.take().expect("group labels present"),
+                        std::mem::take(&mut group),
+                    ));
+                }
+            }
+            if group.is_empty() {
+                group_labels = Some(entry.labels);
+            }
+            group.push(entry.series);
+        }
+        if let Some(labels) = group_labels {
+            out.push(chain_group(labels, group));
+        }
+        return out;
+    }
+
+    let mut heap: Vec<SeriesHeapEntry> = Vec::with_capacity(sets.len());
+    for (set_idx, entries) in sets.iter_mut().enumerate() {
+        if let Some(entry) = entries.next() {
+            series_heap_push(
+                &mut heap,
+                SeriesHeapEntry {
+                    labels: entry.labels,
+                    set_idx,
+                    series: entry.series,
+                },
+            );
+        }
+    }
+    while !heap.is_empty() {
+        let first = series_heap_pop(&mut heap);
+        let set_idx = first.set_idx;
+        let group_labels = first.labels;
+        let mut group = vec![first.series];
+        if let Some(entry) = sets[set_idx].next() {
+            series_heap_push(
+                &mut heap,
+                SeriesHeapEntry {
+                    labels: entry.labels,
+                    set_idx,
+                    series: entry.series,
+                },
+            );
+        }
+        while !heap.is_empty() && heap[0].labels == group_labels {
+            let entry = series_heap_pop(&mut heap);
+            let next_set_idx = entry.set_idx;
+            group.push(entry.series);
+            if let Some(next) = sets[next_set_idx].next() {
+                series_heap_push(
+                    &mut heap,
+                    SeriesHeapEntry {
+                        labels: next.labels,
+                        set_idx: next_set_idx,
+                        series: next.series,
+                    },
+                );
+            }
+        }
+        out.push(chain_group(group_labels, group));
+    }
+    out
+}
+
+/// Fallback for an input set that is not sorted by labels. The flattened order plus the
+/// explicit key reproduces the old stable label sort exactly.
+fn merge_unsorted_series(per_set: Vec<Vec<CachedSeries>>) -> Vec<Arc<dyn Series>> {
+    let total: usize = per_set.iter().map(Vec::len).sum();
+    let mut all: Vec<(usize, usize, CachedSeries)> = Vec::with_capacity(total);
+    for (set_idx, entries) in per_set.into_iter().enumerate() {
+        for (seq, entry) in entries.into_iter().enumerate() {
+            all.push((set_idx, seq, entry));
+        }
+    }
+    all.sort_by(|a, b| {
+        a.2.labels
+            .cmp(&b.2.labels)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let mut out = Vec::new();
+    let mut group: Vec<Arc<dyn Series>> = Vec::new();
+    let mut group_labels: Option<Labels> = None;
+    for (_, _, entry) in all {
+        if let Some(current) = &group_labels {
+            if entry.labels != *current {
+                out.push(chain_group(
+                    group_labels.take().expect("group labels present"),
+                    std::mem::take(&mut group),
+                ));
+            }
+        }
+        if group.is_empty() {
+            group_labels = Some(entry.labels);
+        }
+        group.push(entry.series);
+    }
+    if let Some(labels) = group_labels {
+        out.push(chain_group(labels, group));
+    }
+    out
+}
+
+fn chain_group(labels: Labels, group: Vec<Arc<dyn Series>>) -> Arc<dyn Series> {
     let drop_name = group.first().is_some_and(|series| series.drop_name());
     Arc::new(ChainedSeries {
-        labels: first,
+        labels,
         sources: group,
         drop_name,
     })

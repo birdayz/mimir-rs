@@ -1235,3 +1235,259 @@ fn test_merge_series_set_chained_series_propagates_iterator_err() {
     assert_eq!(iter.next(), SampleValueKind::None);
     assert_eq!(iter.err(), Some("iterator read failed".to_string()));
 }
+
+fn merge_keys(sets: Vec<Box<dyn SeriesSet>>) -> Vec<String> {
+    let mut merged = MergeSeriesSet::new(sets, 0);
+    let mut keys = Vec::new();
+    while merged.next() {
+        let mut key = String::new();
+        for (name, value) in merged.at().labels().iter() {
+            key.push_str(name);
+            key.push('=');
+            key.push_str(value);
+            key.push(',');
+        }
+        keys.push(key);
+    }
+    assert_eq!(merged.err(), None);
+    keys
+}
+
+struct RecordingSeries {
+    labels: Labels,
+    tag: u64,
+    calls: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+}
+
+impl Series for RecordingSeries {
+    fn labels(&self) -> &Labels {
+        &self.labels
+    }
+
+    fn iterator(&self) -> Box<dyn ChunkIterator + '_> {
+        self.calls.lock().unwrap().push(self.tag);
+        Box::new(TestChunkIterator {
+            samples: Vec::new(),
+            idx: -1,
+        })
+    }
+}
+
+struct ArcSeriesSet {
+    series: Vec<std::sync::Arc<dyn Series>>,
+    idx: isize,
+    err: Option<String>,
+    warnings: Vec<String>,
+}
+
+impl ArcSeriesSet {
+    fn new(series: Vec<std::sync::Arc<dyn Series>>) -> Self {
+        Self {
+            series,
+            idx: -1,
+            err: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    fn with_error(mut self, err: &str, warnings: &[&str]) -> Self {
+        self.err = Some(err.to_string());
+        self.warnings = warnings
+            .iter()
+            .map(|warning| (*warning).to_string())
+            .collect();
+        self
+    }
+}
+
+impl SeriesSet for ArcSeriesSet {
+    fn next(&mut self) -> bool {
+        self.idx += 1;
+        self.idx < self.series.len() as isize
+    }
+
+    fn at(&self) -> &dyn Series {
+        self.series[self.idx.max(0) as usize].as_ref()
+    }
+
+    fn at_arc(&self) -> Option<std::sync::Arc<dyn Series>> {
+        self.series.get(self.idx.max(0) as usize).cloned()
+    }
+
+    fn err(&self) -> Option<String> {
+        self.err.clone()
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        self.warnings.clone()
+    }
+}
+
+fn recording_series(
+    labels: Labels,
+    tag: u64,
+    calls: &std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+) -> std::sync::Arc<dyn Series> {
+    std::sync::Arc::new(RecordingSeries {
+        labels,
+        tag,
+        calls: std::sync::Arc::clone(calls),
+    })
+}
+
+#[test]
+fn test_merge_series_set_k_way_sorted_overlap_and_disjoint() {
+    for set_count in [2usize, 8] {
+        let sets: Vec<Box<dyn SeriesSet>> = (0..set_count)
+            .map(|set_idx| {
+                let series = (0..60)
+                    .map(|i| TestSeries {
+                        labels: labels(&[
+                            ("__name__", "metric"),
+                            ("set", &set_idx.to_string()),
+                            ("shared", &(i % 30).to_string()),
+                        ]),
+                        samples: vec![Sample {
+                            t: 10,
+                            f: (set_idx * 100 + i) as f64,
+                            ..Sample::default()
+                        }],
+                    })
+                    .collect();
+                Box::new(TestSeriesSet::new(series, None, Vec::new())) as Box<dyn SeriesSet>
+            })
+            .collect();
+        let keys = merge_keys(sets);
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
+        assert_eq!(keys.len(), set_count * 30);
+    }
+}
+
+#[test]
+fn test_merge_series_set_duplicate_labels_within_one_set_keep_input_order() {
+    let dup = labels(&[("__name__", "dup")]);
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let set: Box<dyn SeriesSet> = Box::new(ArcSeriesSet::new(vec![
+        recording_series(dup.clone(), 1, &calls),
+        recording_series(dup.clone(), 2, &calls),
+        recording_series(dup.clone(), 3, &calls),
+    ]));
+    let mut merged = MergeSeriesSet::new(vec![set], 0);
+    assert!(merged.next());
+    assert_eq!(merged.at().labels(), &dup);
+    let mut iter = merged.at().iterator();
+    while iter.next() != SampleValueKind::None {}
+    drop(iter);
+    assert_eq!(*calls.lock().unwrap(), vec![1, 2, 3]);
+    assert!(!merged.next());
+}
+
+#[test]
+fn test_merge_series_set_out_of_order_falls_back_to_stable_sorted_order() {
+    let mk = |name: &str, f: f64| TestSeries {
+        labels: labels(&[("__name__", name)]),
+        samples: vec![Sample {
+            t: 10,
+            f,
+            ..Sample::default()
+        }],
+    };
+    let set: Box<dyn SeriesSet> = Box::new(TestSeriesSet::new(
+        vec![mk("b", 1.0), mk("a", 2.0), mk("c", 3.0)],
+        None,
+        Vec::new(),
+    ));
+    assert_eq!(
+        merge_keys(vec![set]),
+        vec!["__name__=a,", "__name__=b,", "__name__=c,"]
+    );
+}
+
+#[test]
+fn test_merge_series_set_tie_order_matches_stable_sort_for_sorted_and_unsorted_sets() {
+    let same = labels(&[("__name__", "same")]);
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sets: Vec<Box<dyn SeriesSet>> = (0..3u64)
+        .map(|tag| {
+            Box::new(ArcSeriesSet::new(vec![recording_series(
+                same.clone(),
+                tag + 1,
+                &calls,
+            )])) as Box<dyn SeriesSet>
+        })
+        .collect();
+    let mut merged = MergeSeriesSet::new(sets, 0);
+    assert!(merged.next());
+    assert_eq!(merged.at().labels(), &same);
+    let mut iter = merged.at().iterator();
+    while iter.next() != SampleValueKind::None {}
+    drop(iter);
+    assert_eq!(*calls.lock().unwrap(), vec![1, 2, 3]);
+    assert!(!merged.next());
+
+    // Flatten order across an unsorted set and a sorted set: set0 has z, same, same
+    // and set1 has same. The old stable label sort keeps same entries in flatten order.
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let unsorted: Box<dyn SeriesSet> = Box::new(ArcSeriesSet::new(vec![
+        recording_series(labels(&[("__name__", "z")]), 99, &calls),
+        recording_series(same.clone(), 20, &calls),
+        recording_series(same.clone(), 21, &calls),
+    ]));
+    let other: Box<dyn SeriesSet> = Box::new(ArcSeriesSet::new(vec![recording_series(
+        same.clone(),
+        10,
+        &calls,
+    )]));
+    let mut merged = MergeSeriesSet::new(vec![unsorted, other], 0);
+    assert!(merged.next());
+    assert_eq!(merged.at().labels(), &same);
+    let mut iter = merged.at().iterator();
+    while iter.next() != SampleValueKind::None {}
+    drop(iter);
+    assert_eq!(*calls.lock().unwrap(), vec![20, 21, 10]);
+    assert!(merged.next());
+    assert_eq!(merged.at().labels(), &labels(&[("__name__", "z")]));
+    assert!(!merged.next());
+}
+
+#[test]
+fn test_merge_series_set_limit_still_applies_after_merge() {
+    let mk = |name: &str| TestSeries {
+        labels: labels(&[("__name__", name)]),
+        samples: Vec::new(),
+    };
+    let set1: Box<dyn SeriesSet> =
+        Box::new(TestSeriesSet::new(vec![mk("a"), mk("c")], None, Vec::new()));
+    let set2: Box<dyn SeriesSet> =
+        Box::new(TestSeriesSet::new(vec![mk("b"), mk("d")], None, Vec::new()));
+    let mut merged = MergeSeriesSet::new(vec![set1, set2], 2);
+    let mut names = Vec::new();
+    while merged.next() {
+        names.push(merged.at().labels().get("__name__").to_string());
+    }
+    assert_eq!(names, vec!["a", "b"]);
+}
+
+#[test]
+fn test_merge_series_set_errors_and_warnings_propagate() {
+    let mk = |name: &str| TestSeries {
+        labels: labels(&[("__name__", name)]),
+        samples: Vec::new(),
+    };
+    let first: Box<dyn SeriesSet> =
+        Box::new(ArcSeriesSet::new(vec![std::sync::Arc::new(mk("a"))]).with_error("boom", &["w1"]));
+    let second: Box<dyn SeriesSet> = Box::new(
+        ArcSeriesSet::new(vec![std::sync::Arc::new(mk("b"))]).with_error("ignored", &["w2", "w1"]),
+    );
+    let mut merged = MergeSeriesSet::new(vec![first, second], 0);
+    assert_eq!(merged.err(), Some("boom".to_string()));
+    assert_eq!(
+        merged.warnings(),
+        vec!["w1".to_string(), "w2".to_string(), "w1".to_string()]
+    );
+    assert!(merged.next());
+    assert!(merged.next());
+    assert!(!merged.next());
+}

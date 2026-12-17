@@ -2426,6 +2426,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "simdutf8",
  "snap",
  "thiserror 2.0.21",
  "tokio",

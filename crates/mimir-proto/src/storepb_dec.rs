@@ -86,7 +86,7 @@ impl RawSeriesResponse {
                 TAG_WARNING => {
                     check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
                     let payload = cursor.read_len_delimited()?;
-                    let warning = std::str::from_utf8(payload)
+                    let warning = simdutf8::basic::from_utf8(payload)
                         .map_err(|_| {
                             RawDecodeError::new("invalid string value: data is not UTF-8 encoded")
                         })?
@@ -432,13 +432,13 @@ fn label_adapter_encoded_len(payload: &[u8], remaining_depth: usize) -> RawDecod
         match tag {
             1 => {
                 check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
-                name = std::str::from_utf8(cursor.read_len_delimited()?).map_err(|_| {
+                name = simdutf8::basic::from_utf8(cursor.read_len_delimited()?).map_err(|_| {
                     RawDecodeError::new("invalid string value: data is not UTF-8 encoded")
                 })?;
             }
             2 => {
                 check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
-                value = std::str::from_utf8(cursor.read_len_delimited()?).map_err(|_| {
+                value = simdutf8::basic::from_utf8(cursor.read_len_delimited()?).map_err(|_| {
                     RawDecodeError::new("invalid string value: data is not UTF-8 encoded")
                 })?;
             }
@@ -497,14 +497,14 @@ fn decode_label(payload: &[u8], remaining_depth: usize) -> RawDecodeResult<(&str
             1 => {
                 check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
                 let bytes = cursor.read_len_delimited()?;
-                name = std::str::from_utf8(bytes).map_err(|_| {
+                name = simdutf8::basic::from_utf8(bytes).map_err(|_| {
                     RawDecodeError::new("invalid string value: data is not UTF-8 encoded")
                 })?;
             }
             2 => {
                 check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
                 let bytes = cursor.read_len_delimited()?;
-                value = std::str::from_utf8(bytes).map_err(|_| {
+                value = simdutf8::basic::from_utf8(bytes).map_err(|_| {
                     RawDecodeError::new("invalid string value: data is not UTF-8 encoded")
                 })?;
             }
@@ -584,7 +584,7 @@ fn decode_block(payload: &[u8], remaining_depth: usize) -> RawDecodeResult<RawBl
             1 => {
                 check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
                 let bytes = cursor.read_len_delimited()?;
-                id = std::str::from_utf8(bytes)
+                id = simdutf8::basic::from_utf8(bytes)
                     .map_err(|_| {
                         RawDecodeError::new("invalid string value: data is not UTF-8 encoded")
                     })?
