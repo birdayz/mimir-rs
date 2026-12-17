@@ -38,6 +38,10 @@ tonic = { workspace = true }
 tracing = { workspace = true }
 ulid = { workspace = true }
 
+[[bench]]
+name = "sg_hotpaths"
+harness = false
+
 [dev-dependencies]
 crc32c = { workspace = true }
 object_store = { workspace = true }
