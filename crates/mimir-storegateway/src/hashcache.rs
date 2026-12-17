@@ -16,6 +16,22 @@ const MAX_TLS_SCRATCH_CAP: usize = 1024 * 1024;
 
 thread_local! {
     static FILTER_STATE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static TEST_LOOKUP_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_lookup_hook(hook: impl FnOnce() + 'static) {
+    TEST_LOOKUP_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_test_lookup_hook() {
+    TEST_LOOKUP_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
 }
 
 #[derive(Debug, Default)]
@@ -52,8 +68,14 @@ struct BlockCacheKey {
 #[derive(Debug)]
 struct BlockCacheGeneration {
     mutable: RwLock<Option<SeriesMap>>,
-    frozen: OnceLock<SeriesMap>,
+    frozen: OnceLock<Box<[(u64, u64)]>>,
     length: Arc<AtomicU64>,
+}
+
+#[derive(Clone, Copy)]
+enum SeriesLookup<'a> {
+    Map(&'a SeriesMap),
+    Sorted(&'a [(u64, u64)]),
 }
 
 impl BlockCacheGeneration {
@@ -68,29 +90,46 @@ impl BlockCacheGeneration {
     fn freeze(&self) {
         let mut guard = self.mutable.write();
         if let Some(map) = guard.take() {
-            let _ = self.frozen.set(map);
+            let mut entries: Vec<(u64, u64)> = map.into_iter().collect();
+            entries.sort_unstable_by_key(|&(series_id, _)| series_id);
+            let _ = self.frozen.set(entries.into_boxed_slice());
         }
     }
 
     #[inline]
-    fn with_map_or<R>(&self, default: R, f: impl FnOnce(&SeriesMap) -> R) -> R {
-        if let Some(map) = self.frozen.get() {
-            return f(map);
+    fn frozen_lookup(&self) -> Option<SeriesLookup<'_>> {
+        self.frozen
+            .get()
+            .map(|entries| SeriesLookup::Sorted(entries))
+    }
+
+    #[inline]
+    fn with_lookup_or<R>(&self, default: R, f: impl FnOnce(SeriesLookup<'_>) -> R) -> R {
+        if let Some(lookup) = self.frozen_lookup() {
+            return f(lookup);
         }
+        #[cfg(test)]
+        run_test_lookup_hook();
         let guard = self.mutable.read();
         if let Some(map) = guard.as_ref() {
-            return f(map);
+            return f(SeriesLookup::Map(map));
         }
         drop(guard);
-        match self.frozen.get() {
-            Some(map) => f(map),
+        match self.frozen_lookup() {
+            Some(lookup) => f(lookup),
             None => default,
         }
     }
 
     #[inline]
     fn fetch(&self, series_id: u64) -> Option<u64> {
-        self.with_map_or(None, |map| map.get(&series_id).copied())
+        self.with_lookup_or(None, |lookup| match lookup {
+            SeriesLookup::Map(map) => map.get(&series_id).copied(),
+            SeriesLookup::Sorted(entries) => entries
+                .binary_search_by_key(&series_id, |&(id, _)| id)
+                .ok()
+                .map(|index| entries[index].1),
+        })
     }
 
     fn insert(&self, series_id: u64, hash: u64, max_entries: u64) {
@@ -259,7 +298,7 @@ impl SeriesHashCache {
             };
             for block in removed {
                 block.freeze();
-                let entries = block.frozen.get().map_or(0, |map| map.len() as u64);
+                let entries = block.frozen.get().map_or(0, |entries| entries.len() as u64);
                 let mut length = generation.length.load(Ordering::Acquire);
                 while let Err(actual) = generation.length.compare_exchange_weak(
                     length,
@@ -385,6 +424,193 @@ fn filter_single_map(
     (total, hits)
 }
 
+/// Advances a sorted cursor into `entries` for `id`, falling back to binary search if `id < *prev`.
+/// Leaves `*pos` on a matched entry so duplicate consecutive IDs hit in one comparison.
+#[inline(always)]
+fn sorted_cursor_get(
+    entries: &[(u64, u64)],
+    pos: &mut usize,
+    prev: &mut u64,
+    id: u64,
+) -> Option<u64> {
+    let len = entries.len();
+    if id < *prev {
+        return entries
+            .binary_search_by_key(&id, |&(key, _)| key)
+            .ok()
+            .map(|idx| entries[idx].1);
+    }
+    *prev = id;
+    let mut p = *pos;
+    if p >= len {
+        return None;
+    }
+    let k0 = entries[p].0;
+    if k0 == id {
+        return Some(entries[p].1);
+    }
+    if k0 > id {
+        return None;
+    }
+    let linear_end = (p + 8).min(len);
+    p += 1;
+    while p < linear_end {
+        let k = entries[p].0;
+        if k >= id {
+            *pos = p;
+            return (k == id).then_some(entries[p].1);
+        }
+        p += 1;
+    }
+    if p >= len {
+        *pos = len;
+        return None;
+    }
+    let mut step = 8usize;
+    let mut lo = p;
+    while p < len && entries[p].0 < id {
+        lo = p + 1;
+        p = lo.saturating_add(step);
+        step = step.saturating_mul(2);
+    }
+    let hi = p.min(len);
+    let idx = lo + entries[lo..hi].partition_point(|&(key, _)| key < id);
+    *pos = idx;
+    if idx < len && entries[idx].0 == id {
+        Some(entries[idx].1)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn filter_single_sorted(
+    entries: &[(u64, u64)],
+    postings: &mut Vec<u64>,
+    shard_index: u64,
+    shard_count: u64,
+    mut known_owned: Option<&mut Vec<bool>>,
+) -> (usize, usize) {
+    let total = postings.len();
+    if entries.is_empty() {
+        if let Some(known_owned) = known_owned.as_deref_mut() {
+            known_owned.extend(std::iter::repeat_n(false, total));
+        }
+        return (total, 0);
+    }
+    let mut pos = entries.partition_point(|&(key, _)| key < postings[0]);
+    let mut prev = postings[0];
+    let mut hits = 0usize;
+    let mut write_idx = 0usize;
+    if shard_count.is_power_of_two() {
+        let mask = shard_count - 1;
+        for read_idx in 0..total {
+            let id = postings[read_idx];
+            let (keep, known) = match sorted_cursor_get(entries, &mut pos, &mut prev, id) {
+                Some(hash) => {
+                    hits += 1;
+                    ((hash & mask) == shard_index, true)
+                }
+                None => (true, false),
+            };
+            if keep {
+                postings[write_idx] = id;
+                if let Some(known_owned) = known_owned.as_deref_mut() {
+                    known_owned.push(known);
+                }
+                write_idx += 1;
+            }
+        }
+    } else {
+        for read_idx in 0..total {
+            let id = postings[read_idx];
+            let (keep, known) = match sorted_cursor_get(entries, &mut pos, &mut prev, id) {
+                Some(hash) => {
+                    hits += 1;
+                    (hash % shard_count == shard_index, true)
+                }
+                None => (true, false),
+            };
+            if keep {
+                postings[write_idx] = id;
+                if let Some(known_owned) = known_owned.as_deref_mut() {
+                    known_owned.push(known);
+                }
+                write_idx += 1;
+            }
+        }
+    }
+    postings.truncate(write_idx);
+    (total, hits)
+}
+
+#[inline]
+fn probe_sorted_into_state(
+    entries: &[(u64, u64)],
+    postings: &[u64],
+    state: &mut [u8],
+    shard_index: u64,
+    shard_count: u64,
+) -> (usize, usize) {
+    const KEEP: u8 = 1;
+    const DROP: u8 = 2;
+
+    if entries.is_empty() {
+        let remaining = state.iter().filter(|&&slot| slot == 0).count();
+        return (0, remaining);
+    }
+    let Some(first_unresolved) = state.iter().position(|&slot| slot == 0) else {
+        return (0, 0);
+    };
+    let mut pos = entries.partition_point(|&(key, _)| key < postings[first_unresolved]);
+    let mut prev = postings[first_unresolved];
+    let mut hits = 0usize;
+    let mut remaining = 0usize;
+    if shard_count.is_power_of_two() {
+        let mask = shard_count - 1;
+        for (slot, &id) in state[first_unresolved..]
+            .iter_mut()
+            .zip(&postings[first_unresolved..])
+        {
+            if *slot != 0 {
+                continue;
+            }
+            match sorted_cursor_get(entries, &mut pos, &mut prev, id) {
+                Some(hash) => {
+                    hits += 1;
+                    *slot = if (hash & mask) == shard_index {
+                        KEEP
+                    } else {
+                        DROP
+                    };
+                }
+                None => remaining += 1,
+            }
+        }
+    } else {
+        for (slot, &id) in state[first_unresolved..]
+            .iter_mut()
+            .zip(&postings[first_unresolved..])
+        {
+            if *slot != 0 {
+                continue;
+            }
+            match sorted_cursor_get(entries, &mut pos, &mut prev, id) {
+                Some(hash) => {
+                    hits += 1;
+                    *slot = if hash % shard_count == shard_index {
+                        KEEP
+                    } else {
+                        DROP
+                    };
+                }
+                None => remaining += 1,
+            }
+        }
+    }
+    (hits, remaining)
+}
+
 #[inline]
 fn probe_map_into_state(
     map: &SeriesMap,
@@ -474,10 +700,32 @@ impl BlockSeriesHashCache {
             .into_iter()
             .chain(self.older.iter().flatten())
         {
-            generation.with_map_or((), |map| {
-                for (slot, id) in out.iter_mut().zip(ids) {
-                    if slot.is_none() {
+            generation.with_lookup_or((), |lookup| match lookup {
+                SeriesLookup::Map(map) => {
+                    for (slot, id) in out.iter_mut().zip(ids) {
+                        if slot.is_some() {
+                            continue;
+                        }
                         if let Some(&hash) = map.get(id) {
+                            *slot = Some(hash);
+                            hits += 1;
+                        }
+                    }
+                }
+                SeriesLookup::Sorted(entries) => {
+                    if entries.is_empty() {
+                        return;
+                    }
+                    let Some(first) = out.iter().position(Option::is_none) else {
+                        return;
+                    };
+                    let mut pos = entries.partition_point(|&(key, _)| key < ids[first]);
+                    let mut prev = ids[first];
+                    for (slot, &id) in out[first..].iter_mut().zip(&ids[first..]) {
+                        if slot.is_some() {
+                            continue;
+                        }
+                        if let Some(hash) = sorted_cursor_get(entries, &mut pos, &mut prev, id) {
                             *slot = Some(hash);
                             hits += 1;
                         }
@@ -572,16 +820,30 @@ impl BlockSeriesHashCache {
         }
         if active_len == 1 {
             let generation = active[0].unwrap();
-            if let Some(map) = generation.frozen.get() {
-                return filter_single_map(map, postings, shard_index, shard_count, known_owned);
+            if let Some(entries) = generation.frozen.get() {
+                return filter_single_sorted(
+                    entries,
+                    postings,
+                    shard_index,
+                    shard_count,
+                    known_owned,
+                );
             }
+            #[cfg(test)]
+            run_test_lookup_hook();
             let guard = generation.mutable.read();
             if let Some(map) = guard.as_ref() {
                 return filter_single_map(map, postings, shard_index, shard_count, known_owned);
             }
             drop(guard);
-            if let Some(map) = generation.frozen.get() {
-                return filter_single_map(map, postings, shard_index, shard_count, known_owned);
+            if let Some(entries) = generation.frozen.get() {
+                return filter_single_sorted(
+                    entries,
+                    postings,
+                    shard_index,
+                    shard_count,
+                    known_owned,
+                );
             }
             if let Some(known_owned) = known_owned.as_deref_mut() {
                 known_owned.resize(total, false);
@@ -596,9 +858,23 @@ impl BlockSeriesHashCache {
 
             let mut hits = 0usize;
             for generation in active[..active_len].iter().flatten() {
-                let (gen_hits, remaining) = generation.with_map_or((0, total), |map| {
-                    probe_map_into_state(map, postings, &mut state, shard_index, shard_count)
-                });
+                let (gen_hits, remaining) =
+                    generation.with_lookup_or((0, total), |lookup| match lookup {
+                        SeriesLookup::Map(map) => probe_map_into_state(
+                            map,
+                            postings,
+                            &mut state,
+                            shard_index,
+                            shard_count,
+                        ),
+                        SeriesLookup::Sorted(entries) => probe_sorted_into_state(
+                            entries,
+                            postings,
+                            &mut state,
+                            shard_index,
+                            shard_count,
+                        ),
+                    });
                 hits += gen_hits;
                 if remaining == 0 {
                     break;
@@ -1085,3 +1361,7 @@ mod known_owned_filter_tests {
         assert!(known.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "hashcache_frozen_tests.rs"]
+mod hashcache_frozen_tests;

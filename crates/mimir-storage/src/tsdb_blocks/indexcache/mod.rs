@@ -38,6 +38,7 @@ pub use inmemory::{
     CacheKeyLabelNames, CacheKeyLabelValues, CacheKeyPostings, CacheKeySeriesForPostings,
     CacheKeySeriesForRef, EvictCallback, InMemoryIndexCache, LruCache,
 };
+pub use memcached::wrap_memcached_tracing_cache;
 pub use remote::{
     expandedPostingsCacheKey, expanded_postings_cache_key, labelNamesCacheKey, labelValuesCacheKey,
     label_names_cache_key, label_values_cache_key, new_remote_index_cache, postingsCacheKey,
@@ -47,7 +48,8 @@ pub use remote::{
     RemoteIndexCache, RemoteIndexCacheBackend,
 };
 pub use tracing::{
-    new_noop_tracing_logger, new_tracing_index_cache, NewTracingIndexCache, TracingIndexCache,
+    new_noop_tracing_logger, new_tracing_index_cache, new_tracing_index_cache_with_enabled,
+    NewTracingIndexCache, TracingIndexCache,
 };
 
 /// Go-style constructor wrapper around `InMemoryIndexCache::new_with_config`.
