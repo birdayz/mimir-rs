@@ -2007,62 +2007,6 @@ mod tests {
         addr
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn value_pairs_metrics_match_get_multi_values_with_duplicate_keys() {
-        let addr = spawn_fake_memcached().await;
-        let config = MemcachedClientConfig {
-            addresses: addr,
-            max_get_multi_batch_size: 3,
-            timeout: Duration::from_secs(5),
-            connect_timeout: Duration::from_secs(5),
-            ..Default::default()
-        };
-        let client = MemcachedClient::new_with_config(None, "pairs-metrics", config).unwrap();
-        let ctx = CacheContext::background();
-        let keys: Vec<String> = ["a", "a", "b", "miss1", "b", "c", "a"]
-            .iter()
-            .map(|key| key.to_string())
-            .collect();
-
-        let requests_before = client.metrics.requests.get();
-        let hits_before = client.metrics.hits.get();
-        let (pairs, err) = client.get_multi_value_pairs(&ctx, &keys, &[]).await;
-        assert!(err.is_none());
-        let mut pairs = pairs;
-        pairs.sort();
-        assert_eq!(
-            pairs,
-            vec![
-                ("a".to_string(), b"v-a".to_vec()),
-                ("a".to_string(), b"v-a".to_vec()),
-                ("a".to_string(), b"v-a".to_vec()),
-                ("b".to_string(), b"v-b".to_vec()),
-                ("b".to_string(), b"v-b".to_vec()),
-                ("c".to_string(), b"v-c".to_vec()),
-            ]
-        );
-        assert_eq!(
-            client.metrics.requests.get() - requests_before,
-            keys.len() as f64
-        );
-        assert_eq!(client.metrics.hits.get() - hits_before, 3.0);
-
-        let requests_before = client.metrics.requests.get();
-        let hits_before = client.metrics.hits.get();
-        let (hits, err) = client.get_multi_values_inner(&ctx, &keys, &[]).await;
-        assert!(err.is_none());
-        assert_eq!(hits.len(), 3);
-        assert_eq!(hits["a"], b"v-a");
-        assert_eq!(hits["b"], b"v-b");
-        assert_eq!(hits["c"], b"v-c");
-        assert_eq!(
-            client.metrics.requests.get() - requests_before,
-            keys.len() as f64
-        );
-        assert_eq!(client.metrics.hits.get() - hits_before, 3.0);
-        client.stop_client();
-    }
-
     #[tokio::test]
     async fn gate_slot_is_released_when_a_pending_read_is_dropped() {
         let gate = GetMultiGate::new(1, &MetricsRegistry::new(Registry::new())).unwrap();

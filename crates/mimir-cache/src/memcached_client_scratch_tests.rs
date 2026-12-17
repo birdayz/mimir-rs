@@ -17,6 +17,114 @@ fn large_distinct_batch(count: usize) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
+async fn spawn_fake_memcached() -> String {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let (rd, mut wr) = sock.into_split();
+                let mut rd = BufReader::new(rd);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if rd.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut out = String::new();
+                    for key in line.trim_end().split(' ').skip(1) {
+                        if !key.starts_with("miss") {
+                            let value = format!("v-{key}");
+                            out.push_str(&format!("VALUE {key} 0 {}\r\n{value}\r\n", value.len()));
+                        }
+                    }
+                    out.push_str("END\r\n");
+                    if wr.write_all(out.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn value_pairs_metrics_match_get_multi_values_with_duplicate_keys() {
+    let addr = spawn_fake_memcached().await;
+    let config = MemcachedClientConfig {
+        addresses: addr,
+        max_get_multi_batch_size: 3,
+        timeout: Duration::from_secs(5),
+        connect_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let client = MemcachedClient::new_with_config(None, "pairs-metrics", config).unwrap();
+    let ctx = CacheContext::background();
+    let keys: Vec<String> = ["a", "a", "b", "miss1", "b", "c", "a"]
+        .iter()
+        .map(|key| key.to_string())
+        .collect();
+
+    let requests_before = client.metrics.requests.get();
+    let hits_before = client.metrics.hits.get();
+    let (pairs, err) = client.get_multi_value_pairs(&ctx, &keys, &[]).await;
+    assert!(err.is_none());
+    let mut pairs = pairs;
+    pairs.sort();
+    assert_eq!(
+        pairs,
+        vec![
+            ("a".to_string(), b"v-a".to_vec()),
+            ("a".to_string(), b"v-a".to_vec()),
+            ("a".to_string(), b"v-a".to_vec()),
+            ("b".to_string(), b"v-b".to_vec()),
+            ("b".to_string(), b"v-b".to_vec()),
+            ("c".to_string(), b"v-c".to_vec()),
+        ]
+    );
+    assert_eq!(
+        client.metrics.requests.get() - requests_before,
+        keys.len() as f64
+    );
+    assert_eq!(client.metrics.hits.get() - hits_before, 3.0);
+
+    let requests_before = client.metrics.requests.get();
+    let hits_before = client.metrics.hits.get();
+    let (hits, err) = client.get_multi_values_inner(&ctx, &keys, &[]).await;
+    assert!(err.is_none());
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits["a"], b"v-a");
+    assert_eq!(hits["b"], b"v-b");
+    assert_eq!(hits["c"], b"v-c");
+    assert_eq!(
+        client.metrics.requests.get() - requests_before,
+        keys.len() as f64
+    );
+    assert_eq!(client.metrics.hits.get() - hits_before, 3.0);
+    client.stop_client();
+}
+
+#[test]
+fn key_hash_scratch_is_reused_for_modest_batches_and_released_when_oversized() {
+    let items = large_distinct_batch(32);
+    for _ in 0..2 {
+        assert_eq!(distinct_key_count(&items), 32);
+        KEY_HASH_SCRATCH.with(|cell| {
+            let seen = cell.borrow();
+            assert!(seen.is_empty());
+            assert!(seen.capacity() > 0, "scratch must be retained");
+            assert!(seen.capacity() <= MAX_KEY_HASH_SCRATCH_CAP);
+        });
+    }
+
+    let oversized = large_distinct_batch(5_000);
+    assert_eq!(distinct_key_count(&oversized), 5_000);
+    KEY_HASH_SCRATCH.with(|cell| assert_eq!(cell.borrow().capacity(), 0));
+}
+
 #[test]
 fn oversized_key_hash_scratch_is_released_after_each_batch() {
     let items = large_distinct_batch(5_000);

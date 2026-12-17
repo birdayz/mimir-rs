@@ -40,6 +40,20 @@ fn io_runtime() -> Result<&'static Runtime, IndexCacheError> {
     .map_err(|e| IndexCacheError::new(e.to_string()))
 }
 
+/// Wrap a cache with the production memcached debug-tracing gate.
+///
+/// The enabled predicate must probe an event (not tracing's Kind::HINT): the
+/// global mimir_common::logging::TracingLogBridge only registers event
+/// callsites and rejects hints, so a hint probe would silently disable every
+/// fetch log.
+pub fn wrap_memcached_tracing_cache(cache: Arc<dyn IndexCache>) -> Arc<dyn IndexCache> {
+    new_tracing_index_cache_with_enabled(
+        cache,
+        Arc::new(|line| tracing::debug!("{line}")),
+        Arc::new(memcached_debug_tracing_enabled),
+    )
+}
+
 pub(super) fn new_cache(
     config: MemcachedClientConfig,
     registry: Option<&Registry>,
@@ -88,11 +102,7 @@ pub(super) fn new_cache(
         Arc::new(RemoteIndexCache::new(remote, registry).map_err(|e| {
             IndexCacheError::new(format!("create memcached-based index cache: {e}"))
         })?);
-    Ok(new_tracing_index_cache_with_enabled(
-        cache,
-        Arc::new(|line| tracing::debug!("{line}")),
-        Arc::new(memcached_debug_tracing_enabled),
-    ))
+    Ok(wrap_memcached_tracing_cache(cache))
 }
 
 struct MemcachedBackend {
@@ -203,8 +213,12 @@ mod tests {
     use std::io::Write;
 
     use mimir_common::logging::{LogFormat, LogLevel, LogSink, TracingLogBridge};
+    use ulid::Ulid;
 
-    use super::memcached_debug_tracing_enabled;
+    use super::{memcached_debug_tracing_enabled, wrap_memcached_tracing_cache};
+    use crate::tsdb_blocks::indexcache::{
+        InMemoryIndexCache, InMemoryIndexCacheConfig, IndexCache,
+    };
 
     struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -217,6 +231,18 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    fn test_cache() -> std::sync::Arc<dyn IndexCache> {
+        InMemoryIndexCache::new_with_config(InMemoryIndexCacheConfig::default(), None).unwrap()
+    }
+
+    fn fetch_traced_series(cache: &std::sync::Arc<dyn IndexCache>) {
+        let block = Ulid::from_parts(1, 0);
+        cache.StoreSeriesForRef("u", block, 7, vec![2], std::time::Duration::from_secs(60));
+        let (hits, misses) = cache.FetchMultiSeriesForRefs(&(), "u", block, &[7]);
+        assert_eq!(Some(&vec![2]), hits.get(&7));
+        assert!(misses.is_empty());
     }
 
     #[test]
@@ -264,5 +290,38 @@ mod tests {
             },
         );
         assert!(buf.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tracing_wrapper_logs_fetches_at_debug_and_stays_silent_at_info() {
+        let debug_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let debug_sink = std::sync::Arc::new(LogSink::new(
+            LogFormat::Logfmt,
+            LogLevel::Debug,
+            Box::new(SharedBuf(std::sync::Arc::clone(&debug_buf))),
+        ));
+        tracing::subscriber::with_default(TracingLogBridge::new(debug_sink), || {
+            let cache = wrap_memcached_tracing_cache(test_cache());
+            fetch_traced_series(&cache);
+        });
+        let line = String::from_utf8(debug_buf.lock().unwrap().clone()).unwrap();
+        assert!(line.contains("level=debug"), "{line}");
+        assert!(
+            line.contains("IndexCache.FetchMultiSeriesForRefs"),
+            "{line}"
+        );
+        assert!(line.contains("cache hits=1"), "{line}");
+
+        let info_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let info_sink = std::sync::Arc::new(LogSink::new(
+            LogFormat::Logfmt,
+            LogLevel::Info,
+            Box::new(SharedBuf(std::sync::Arc::clone(&info_buf))),
+        ));
+        tracing::subscriber::with_default(TracingLogBridge::new(info_sink), || {
+            let cache = wrap_memcached_tracing_cache(test_cache());
+            fetch_traced_series(&cache);
+        });
+        assert!(info_buf.lock().unwrap().is_empty());
     }
 }

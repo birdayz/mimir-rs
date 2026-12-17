@@ -494,7 +494,12 @@ impl RemoteIndexCache {
             };
             &sorted_ids
         };
-        let mut hits = HashMap::with_capacity(pairs.len().min(ids.len()));
+        let distinct_requested = if requested.is_empty() {
+            0
+        } else {
+            1 + requested.windows(2).filter(|w| w[0] != w[1]).count()
+        };
+        let mut hits = HashMap::with_capacity(pairs.len().min(distinct_requested));
         for (key, value) in pairs {
             let Some(id) = key
                 .strip_prefix(&prefix)

@@ -38,6 +38,7 @@ pub use inmemory::{
     CacheKeyLabelNames, CacheKeyLabelValues, CacheKeyPostings, CacheKeySeriesForPostings,
     CacheKeySeriesForRef, EvictCallback, InMemoryIndexCache, LruCache,
 };
+pub use memcached::wrap_memcached_tracing_cache;
 pub use remote::{
     expandedPostingsCacheKey, expanded_postings_cache_key, labelNamesCacheKey, labelValuesCacheKey,
     label_names_cache_key, label_values_cache_key, new_remote_index_cache, postingsCacheKey,

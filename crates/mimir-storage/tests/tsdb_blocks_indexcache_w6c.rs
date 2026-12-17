@@ -18,8 +18,9 @@ use mimir_storage::tsdb_blocks::indexcache::remote::{
     new_remote_index_cache, RemoteCache, RemoteCacheError, RemoteIndexCache,
 };
 use mimir_storage::tsdb_blocks::indexcache::{
-    new_tracing_index_cache_with_enabled, shard_key, sumBytes, BytesResult, IndexCache, Label,
-    LabelMatchersKey, PostingsKey, ShardSelector, CACHE_TYPE_SERIES_FOR_REF,
+    new_tracing_index_cache_with_enabled, BytesResult, InMemoryIndexCache,
+    InMemoryIndexCacheConfig, IndexCache, Label, LabelMatchersKey, PostingsKey, ShardSelector,
+    TracingIndexCache, CACHE_TYPE_SERIES_FOR_REF,
 };
 
 const HOUR: Duration = Duration::from_secs(3600);
@@ -33,10 +34,12 @@ fn series_key_literal(user: &str, block: Ulid, suffix: &str) -> String {
 }
 
 /// Scripted backend: the pair path returns a fixed reply independent of the
-/// requested keys, while the borrowed map path is forbidden.
+/// requested keys, while the borrowed map path is forbidden. Submitted keys
+/// are recorded for wire-format assertions.
 struct ScriptedRemoteCache {
     pairs: Vec<(String, Vec<u8>)>,
     pair_calls: AtomicUsize,
+    keys: Mutex<Vec<String>>,
 }
 
 impl ScriptedRemoteCache {
@@ -44,7 +47,12 @@ impl ScriptedRemoteCache {
         Self {
             pairs,
             pair_calls: AtomicUsize::new(0),
+            keys: Mutex::new(Vec::new()),
         }
+    }
+
+    fn submitted_keys(&self) -> Vec<String> {
+        self.keys.lock().unwrap().clone()
     }
 }
 
@@ -54,8 +62,9 @@ impl RemoteCache for ScriptedRemoteCache {
         panic!("FetchMultiSeriesForRefs must use get_multi_owned_pairs")
     }
 
-    async fn get_multi_owned_pairs(&self, _keys: Vec<String>) -> Vec<(String, Vec<u8>)> {
+    async fn get_multi_owned_pairs(&self, keys: Vec<String>) -> Vec<(String, Vec<u8>)> {
         self.pair_calls.fetch_add(1, Ordering::SeqCst);
+        *self.keys.lock().unwrap() = keys;
         self.pairs.clone()
     }
 
@@ -94,30 +103,56 @@ fn series_cache(pairs: Vec<(String, Vec<u8>)>) -> (Arc<ScriptedRemoteCache>, Rem
     (backend, cache)
 }
 
+fn assert_rejected_reply(suffix: &str, tenant: &str, requested: u64) {
+    let user = "tenant1";
+    let block = block(7);
+    let (_, cache) = series_cache(vec![(series_key_literal(tenant, block, suffix), vec![9])]);
+
+    let (hits, misses) = cache.FetchMultiSeriesForRefs(&(), user, block, &[requested]);
+    assert!(hits.is_empty(), "reply must be rejected: {suffix}");
+    assert_eq!(vec![requested], misses, "reply must be rejected: {suffix}");
+    assert_eq!(cache.hits(CACHE_TYPE_SERIES_FOR_REF), 0.0, "{suffix}");
+    assert_eq!(cache.requests(CACHE_TYPE_SERIES_FOR_REF), 1.0, "{suffix}");
+}
+
 #[test]
-fn unexpected_and_duplicate_reply_records_keep_only_the_last_requested_value() {
+fn malformed_reply_suffix_is_rejected_without_a_valid_reply_masking_it() {
+    assert_rejected_reply("1extra", "tenant1", 1);
+}
+
+#[test]
+fn wrong_tenant_reply_is_rejected_without_a_valid_reply_masking_it() {
+    assert_rejected_reply("1", "other", 1);
+}
+
+#[test]
+fn leading_zero_reply_is_rejected_without_a_valid_reply_masking_it() {
+    assert_rejected_reply("02", "tenant1", 2);
+}
+
+#[test]
+fn overflowing_reply_is_rejected_without_a_valid_reply_masking_it() {
+    assert_rejected_reply("18446744073709551616", "tenant1", 0);
+}
+
+#[test]
+fn unrequested_canonical_reply_is_rejected() {
+    assert_rejected_reply("999", "tenant1", 1);
+}
+
+#[test]
+fn duplicate_reply_records_keep_the_last_value_for_one_requested_id() {
     let user = "tenant1";
     let block = block(7);
     let requested_1 = series_key_literal(user, block, "1");
-    let pairs = vec![
-        (series_key_literal(user, block, "1extra"), vec![9]),
-        (series_key_literal(user, block, "02"), vec![8]),
-        (
-            series_key_literal(user, block, "18446744073709551616"),
-            vec![7],
-        ),
-        (series_key_literal("other", block, "1"), vec![6]),
-        (series_key_literal(user, block, "999"), vec![5]),
-        (requested_1.clone(), vec![1]),
-        (requested_1, vec![2]),
-    ];
+    let pairs = vec![(requested_1.clone(), vec![1]), (requested_1, vec![2])];
     let (backend, cache) = series_cache(pairs);
 
-    let (hits, misses) = cache.FetchMultiSeriesForRefs(&(), user, block, &[1, 2]);
+    let (hits, misses) = cache.FetchMultiSeriesForRefs(&(), user, block, &[1]);
     assert_eq!(HashMap::from([(1, vec![2])]), hits);
-    assert_eq!(vec![2], misses);
+    assert!(misses.is_empty());
     assert_eq!(backend.pair_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(cache.requests(CACHE_TYPE_SERIES_FOR_REF), 2.0);
+    assert_eq!(cache.requests(CACHE_TYPE_SERIES_FOR_REF), 1.0);
     assert_eq!(cache.hits(CACHE_TYPE_SERIES_FOR_REF), 1.0);
 }
 
@@ -134,12 +169,43 @@ fn duplicate_and_descending_misses_keep_input_order_and_count_distinct_hits() {
     assert_eq!(cache.hits(CACHE_TYPE_SERIES_FOR_REF), 1.0);
 }
 
+fn assert_duplicate_heavy_hits(ids: &[u64]) {
+    let user = "tenant1";
+    let block = block(5);
+    let pairs: Vec<(String, Vec<u8>)> = (0..1_000)
+        .map(|i| (series_key_literal(user, block, "1"), vec![i as u8]))
+        .collect();
+    let (_, cache) = series_cache(pairs);
+
+    let (hits, misses) = cache.FetchMultiSeriesForRefs(&(), user, block, ids);
+    assert_eq!(HashMap::from([(1, vec![231])]), hits);
+    assert!(misses.is_empty());
+    assert_eq!(hits.len(), 1);
+    assert!(
+        hits.capacity() <= HashMap::<u64, Vec<u8>>::with_capacity(1).capacity(),
+        "capacity {} must stay request-sized",
+        hits.capacity()
+    );
+    assert_eq!(cache.hits(CACHE_TYPE_SERIES_FOR_REF), 1.0);
+}
+
+#[test]
+fn duplicate_heavy_request_keeps_the_hit_map_request_sized() {
+    assert_duplicate_heavy_hits(&[1; 1_000]);
+}
+
+#[test]
+fn single_request_with_many_duplicate_replies_keeps_the_hit_map_request_sized() {
+    assert_duplicate_heavy_hits(&[1]);
+}
+
 #[test]
 fn series_for_ref_wire_key_matches_independent_decimal_bytes_and_round_trips() {
     let user = "tenant1";
     let block = block(11);
     let cases: &[(u64, &str)] = &[
         (0, "0"),
+        (1, "1"),
         (10, "10"),
         (12345, "12345"),
         (u64::MAX, "18446744073709551615"),
@@ -150,11 +216,37 @@ fn series_for_ref_wire_key_matches_independent_decimal_bytes_and_round_trips() {
             mimir_storage::tsdb_blocks::indexcache::series_for_ref_cache_key(user, block, id);
         assert_eq!(wire.as_bytes(), expected.as_bytes(), "id {id}");
 
-        let (_, cache) = series_cache(vec![(expected.clone(), vec![7])]);
+        let (backend, cache) = series_cache(vec![(expected.clone(), vec![7])]);
         let (hits, misses) =
             cache.FetchMultiSeriesForRefs(&(), user, block, std::slice::from_ref(&id));
         assert_eq!(HashMap::from([(id, vec![7])]), hits, "id {id}");
         assert!(misses.is_empty(), "id {id}");
+        assert_eq!(backend.submitted_keys(), vec![expected], "id {id}");
+    }
+}
+
+#[test]
+fn fetch_multi_series_for_refs_submits_exact_wire_keys_for_boundary_ids() {
+    let user = "tenant1";
+    let block = block(11);
+    let ids = [0, 1, 10, 12345, u64::MAX];
+    let (backend, cache) = series_cache(Vec::new());
+
+    let (hits, misses) = cache.FetchMultiSeriesForRefs(&(), user, block, &ids);
+    assert!(hits.is_empty());
+    assert_eq!(misses, ids.to_vec());
+
+    let expected = [
+        format!("S:{user}:{block}:0"),
+        format!("S:{user}:{block}:1"),
+        format!("S:{user}:{block}:10"),
+        format!("S:{user}:{block}:12345"),
+        format!("S:{user}:{block}:18446744073709551615"),
+    ];
+    let submitted = backend.submitted_keys();
+    assert_eq!(submitted.len(), expected.len());
+    for (actual, expected) in submitted.iter().zip(&expected) {
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
     }
 }
 
@@ -343,18 +435,32 @@ fn drain(result: &mut Box<dyn BytesResult + Send>) -> Vec<Vec<u8>> {
     values
 }
 
+fn in_memory_cache() -> Arc<dyn IndexCache> {
+    InMemoryIndexCache::new_with_config(InMemoryIndexCacheConfig::default(), None).unwrap()
+}
+
 #[test]
-fn disabled_tracing_skips_all_bytes_result_metadata_reads() {
+fn tracing_index_cache_literal_exposes_only_cache_and_logger_fields() {
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let logger_logs = Arc::clone(&logs);
+    let cache = TracingIndexCache {
+        cache: in_memory_cache(),
+        logger: Arc::new(move |line| logger_logs.lock().unwrap().push(line.to_string())),
+    };
+
+    cache.StoreSeriesForRef("u", block(1), 7, vec![2], HOUR);
+    let (hits, misses) = cache.FetchMultiSeriesForRefs(&(), "u", block(1), &[7]);
+    assert_eq!(Some(&vec![2]), hits.get(&7));
+    assert!(misses.is_empty());
+    assert_eq!(logs.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn disabled_tracing_skips_all_bytes_result_metadata_reads_and_all_six_fetches() {
     let remaining_calls = Arc::new(AtomicUsize::new(0));
     let size_calls = Arc::new(AtomicUsize::new(0));
     let inner: Arc<dyn IndexCache> = Arc::new(SpyPostingsCache {
-        inner: Arc::new(
-            mimir_storage::tsdb_blocks::indexcache::InMemoryIndexCache::new_with_config(
-                Default::default(),
-                None,
-            )
-            .unwrap(),
-        ),
+        inner: in_memory_cache(),
         remaining_calls: Arc::clone(&remaining_calls),
         size_calls: Arc::clone(&size_calls),
     });
@@ -371,13 +477,63 @@ fn disabled_tracing_skips_all_bytes_result_metadata_reads() {
             false
         }),
     );
-    let keys = [Label::new("__name__", "a"), Label::new("__name__", "b")];
-    let disabled_values = drain(&mut disabled.FetchMultiPostings(&(), "u", block(1), &keys));
+    let user = "tenant";
+    let bid = block(1);
+    let lbl = Label::new("foo", "bar");
+    let mkey = "matchers".to_string();
+    let pkey = "postings".to_string();
+    let shard = Some(ShardSelector::new(0, 2));
+
+    disabled.StorePostings(user, bid, lbl.clone(), vec![1], HOUR);
+    let disabled_values =
+        drain(&mut disabled.FetchMultiPostings(&(), user, bid, std::slice::from_ref(&lbl)));
     assert_eq!(disabled_values, vec![vec![1], vec![2, 3]]);
-    assert_eq!(checks.load(Ordering::SeqCst), 1);
+
+    disabled.StoreSeriesForRef(user, bid, 7, vec![2], HOUR);
+    let (hits, misses) = disabled.FetchMultiSeriesForRefs(&(), user, bid, &[7]);
+    assert_eq!(Some(&vec![2]), hits.get(&7));
+    assert!(misses.is_empty());
+
+    disabled.StoreExpandedPostings(user, bid, mkey.clone(), "s".into(), vec![3]);
+    assert_eq!(
+        (Some(vec![3]), true),
+        disabled.FetchExpandedPostings(&(), user, bid, mkey.clone(), "s".into())
+    );
+
+    disabled.StoreSeriesForPostings(user, bid, shard, pkey.clone(), vec![4]);
+    assert_eq!(
+        (Some(vec![4]), true),
+        disabled.FetchSeriesForPostings(&(), user, bid, shard, pkey.clone())
+    );
+
+    disabled.StoreLabelNames(user, bid, mkey.clone(), vec![5]);
+    assert_eq!(
+        (Some(vec![5]), true),
+        disabled.FetchLabelNames(&(), user, bid, mkey.clone())
+    );
+
+    disabled.StoreLabelValues(user, bid, "foo".into(), mkey.clone(), vec![6]);
+    assert_eq!(
+        (Some(vec![6]), true),
+        disabled.FetchLabelValues(&(), user, bid, "foo".into(), mkey)
+    );
+
+    assert_eq!(checks.load(Ordering::SeqCst), 6);
     assert_eq!(remaining_calls.load(Ordering::SeqCst), 0);
     assert_eq!(size_calls.load(Ordering::SeqCst), 0);
     assert!(logs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn enabled_tracing_reads_bytes_result_metadata_once_per_fetch() {
+    let remaining_calls = Arc::new(AtomicUsize::new(0));
+    let size_calls = Arc::new(AtomicUsize::new(0));
+    let inner: Arc<dyn IndexCache> = Arc::new(SpyPostingsCache {
+        inner: in_memory_cache(),
+        remaining_calls: Arc::clone(&remaining_calls),
+        size_calls: Arc::clone(&size_calls),
+    });
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
 
     let enabled_logs = Arc::clone(&logs);
     let enabled = new_tracing_index_cache_with_enabled(
@@ -385,11 +541,47 @@ fn disabled_tracing_skips_all_bytes_result_metadata_reads() {
         Arc::new(move |line| enabled_logs.lock().unwrap().push(line.to_string())),
         Arc::new(|| true),
     );
-    let enabled_values = drain(&mut enabled.FetchMultiPostings(&(), "u", block(1), &keys));
-    assert_eq!(enabled_values, disabled_values);
+    let keys = [Label::new("__name__", "a"), Label::new("__name__", "b")];
+    let values = drain(&mut enabled.FetchMultiPostings(&(), "u", block(1), &keys));
+    assert_eq!(values, vec![vec![1], vec![2, 3]]);
     assert_eq!(remaining_calls.load(Ordering::SeqCst), 2);
     assert_eq!(size_calls.load(Ordering::SeqCst), 1);
     assert_eq!(logs.lock().unwrap().len(), 1);
+}
+
+fn normalize_elapsed(line: &str) -> String {
+    let marker = "time elapsed=";
+    let start = line.find(marker).expect("elapsed field") + marker.len();
+    let end = line[start..]
+        .find(' ')
+        .map(|offset| start + offset)
+        .unwrap_or(line.len());
+    format!("{}<elapsed>{}", &line[..start], &line[end..])
+}
+
+#[test]
+fn enabled_tracing_emits_complete_mixed_hit_miss_series_for_ref_log_line() {
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let enabled_logs = Arc::clone(&logs);
+    let enabled = new_tracing_index_cache_with_enabled(
+        in_memory_cache(),
+        Arc::new(move |line| enabled_logs.lock().unwrap().push(line.to_string())),
+        Arc::new(|| true),
+    );
+    let user = "tenant";
+    let bid = block(1);
+    enabled.StoreSeriesForRef(user, bid, 7, vec![2], HOUR);
+
+    let (hits, misses) = enabled.FetchMultiSeriesForRefs(&(), user, bid, &[7, 8]);
+    assert_eq!(Some(&vec![2]), hits.get(&7));
+    assert_eq!(vec![8], misses);
+
+    let lines = logs.lock().unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let expected = format!(
+        "msg=IndexCache.FetchMultiSeriesForRefs requested series=2 block={bid} cache hits=1 cache misses=1 time elapsed=<elapsed> returned bytes=1 user_id={user}"
+    );
+    assert_eq!(normalize_elapsed(&lines[0]), expected);
 }
 
 struct SharedBuf(Arc<Mutex<Vec<u8>>>);
@@ -417,13 +609,7 @@ fn tracing_bridge(level: LogLevel) -> (Arc<LogSink>, Arc<Mutex<Vec<u8>>>) {
 
 #[test]
 fn gated_tracing_emits_through_the_real_bridge_only_at_debug() {
-    let inner: Arc<dyn IndexCache> = Arc::new(
-        mimir_storage::tsdb_blocks::indexcache::InMemoryIndexCache::new_with_config(
-            Default::default(),
-            None,
-        )
-        .unwrap(),
-    );
+    let inner = in_memory_cache();
     let make_cache = || {
         new_tracing_index_cache_with_enabled(
             Arc::clone(&inner),
@@ -463,13 +649,4 @@ fn gated_tracing_emits_through_the_real_bridge_only_at_debug() {
         assert_eq!(Some(&vec![2]), hits.get(&7));
     });
     assert!(info_buf.lock().unwrap().is_empty());
-}
-
-#[allow(dead_code)]
-fn _unused_helpers(cache: &RemoteIndexCache, shard: Option<ShardSelector>) {
-    // Keep imports aligned with the upstream-style helper names used by the
-    // upstream tracing test suite.
-    let _ = shard_key(shard.as_ref());
-    let _ = sumBytes(&HashMap::<u64, Vec<u8>>::new());
-    let _ = cache.requests(CACHE_TYPE_SERIES_FOR_REF);
 }
