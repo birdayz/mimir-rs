@@ -9,6 +9,31 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
+thread_local! {
+    static IN_BOUNDED_PARALLEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct BoundedParallelGuard;
+
+impl BoundedParallelGuard {
+    fn enter() -> Option<Self> {
+        IN_BOUNDED_PARALLEL.with(|active| {
+            if active.get() {
+                None
+            } else {
+                active.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for BoundedParallelGuard {
+    fn drop(&mut self) {
+        IN_BOUNDED_PARALLEL.with(|active| active.set(false));
+    }
+}
+
 pub(crate) fn shared_runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
@@ -40,11 +65,13 @@ fn max_global_extra_workers() -> usize {
 }
 
 /// Per-call helper ceiling. One caller always participates, so the helper count is this minus
-/// one. Capping to the CPU count avoids oversubscribing small nodes on a single wide fan-out.
+/// one. Even a 1-vCPU container keeps one helper so blocking object-storage reads overlap.
+fn max_per_call_workers_for(cpus: usize) -> usize {
+    cpus.clamp(2, MAX_PER_CALL_WORKERS)
+}
+
 fn max_per_call_workers() -> usize {
-    MAX_PER_CALL_WORKERS
-        .min(mimir_common::cached_available_parallelism())
-        .max(1)
+    max_per_call_workers_for(mimir_common::cached_available_parallelism())
 }
 
 fn worker_pool() -> Option<&'static rayon::ThreadPool> {
@@ -107,7 +134,13 @@ where
     T: Send + Sync,
     F: Fn(&I, &crate::bucket::CancelFn) -> Result<T, String> + Sync,
 {
-    if items.len() <= 1 || rayon::current_thread_index().is_some() {
+    if rayon::current_thread_index().is_some() {
+        return run_bounded_parallel_with_helpers(items, is_canceled, work, 0);
+    }
+    let Some(_nesting_guard) = BoundedParallelGuard::enter() else {
+        return run_bounded_parallel_with_helpers(items, is_canceled, work, 0);
+    };
+    if items.len() <= 1 {
         return run_bounded_parallel_with_helpers(items, is_canceled, work, 0);
     }
     let permits = match worker_pool() {
@@ -210,6 +243,8 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    static RUNTIME_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     fn wait_until(deadline: Duration, condition: impl Fn() -> bool) -> bool {
         let start = Instant::now();
         while !condition() {
@@ -247,7 +282,23 @@ mod tests {
     }
 
     #[test]
+    fn per_call_workers_keep_one_helper_on_a_single_cpu() {
+        assert_eq!(max_per_call_workers_for(1), 2);
+        assert_eq!(max_per_call_workers_for(2), 2);
+        assert_eq!(max_per_call_workers_for(3), 3);
+        assert_eq!(
+            max_per_call_workers_for(MAX_PER_CALL_WORKERS),
+            MAX_PER_CALL_WORKERS
+        );
+        assert_eq!(
+            max_per_call_workers_for(MAX_PER_CALL_WORKERS + 1),
+            MAX_PER_CALL_WORKERS
+        );
+    }
+
+    #[test]
     fn results_keep_item_order_under_concurrency() {
+        let _serial = RUNTIME_TEST_LOCK.lock();
         let items: Vec<usize> = (0..64).collect();
         let out = run_bounded_parallel(&items, &|| false, |i, _| {
             // Reverse the completion order.
@@ -281,19 +332,68 @@ mod tests {
 
     #[test]
     fn nested_calls_run_inline_and_keep_order() {
-        let outer: Vec<usize> = (0..4).collect();
-        let out = run_bounded_parallel(&outer, &|| false, |i, _| {
+        let _serial = RUNTIME_TEST_LOCK.lock();
+        let caller = std::thread::current().id();
+        let out = run_bounded_parallel(&[0usize], &|| false, |i, _| {
+            assert_eq!(
+                std::thread::current().id(),
+                caller,
+                "the outer item must run on the calling thread"
+            );
             let inner: Vec<usize> = (0..8).collect();
-            let inner = run_bounded_parallel(&inner, &|| false, |j, _| Ok(i * 100 + j))?;
+            let inner = run_bounded_parallel(&inner, &|| false, |j, _| {
+                assert_eq!(
+                    std::thread::current().id(),
+                    caller,
+                    "nested work must stay on the calling thread"
+                );
+                Ok(i * 100 + j)
+            })?;
             assert_eq!(inner, (0..8).map(|j| i * 100 + j).collect::<Vec<_>>());
             Ok(*i)
         })
         .unwrap();
-        assert_eq!(out, outer);
+        assert_eq!(out, vec![0]);
+    }
+
+    #[test]
+    fn saturated_global_permits_do_not_block_the_caller() {
+        let _serial = RUNTIME_TEST_LOCK.lock();
+        let budget = max_global_extra_workers();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut held = Vec::new();
+        let mut held_total = 0;
+        while held_total < budget {
+            let permits = ExtraWorkerPermits::acquire(budget - held_total);
+            if permits.0 == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out acquiring the full global helper budget"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            } else {
+                held_total += permits.0;
+                held.push(permits);
+            }
+        }
+        assert_eq!(held_total, budget);
+
+        let caller = std::thread::current().id();
+        let ids = run_bounded_parallel(&[0usize, 1, 2, 3], &|| false, |_, _| {
+            Ok(std::thread::current().id())
+        })
+        .unwrap();
+        assert_eq!(
+            ids,
+            vec![caller; 4],
+            "saturated permits must leave the work inline on the caller"
+        );
+        drop(held);
     }
 
     #[test]
     fn waiting_callers_cannot_starve_the_leader_that_would_release_them() {
+        let _serial = RUNTIME_TEST_LOCK.lock();
         let waiters = max_per_call_workers();
         let released = AtomicBool::new(false);
         let running = AtomicUsize::new(0);
