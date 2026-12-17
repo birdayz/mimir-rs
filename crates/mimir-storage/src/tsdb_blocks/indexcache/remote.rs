@@ -63,6 +63,12 @@ impl From<RemoteCacheError> for String {
 #[async_trait]
 pub trait RemoteCache: Send + Sync {
     async fn get_multi(&self, keys: &[String]) -> HashMap<String, Vec<u8>>;
+
+    /// Owned-key variant that avoids cloning keys when the caller already owns them.
+    async fn get_multi_owned_pairs(&self, keys: Vec<String>) -> Vec<(String, Vec<u8>)> {
+        self.get_multi(&keys).await.into_iter().collect()
+    }
+
     async fn set_async(&self, key: String, value: Vec<u8>, ttl: Duration);
     async fn set(&self, key: String, value: Vec<u8>, ttl: Duration)
         -> Result<(), RemoteCacheError>;
@@ -465,28 +471,46 @@ impl RemoteIndexCache {
         ids: &[SeriesRef],
     ) -> (HashMap<SeriesRef, Vec<u8>>, Vec<SeriesRef>) {
         let block = block_id.block_id_string();
+        let prefix = series_for_ref_cache_key_prefix(user_id, &block);
         let keys: Vec<String> = ids
             .iter()
-            .map(|id| seriesForRefCacheKey(user_id, &block, *id))
+            .map(|id| series_for_ref_cache_key_with_prefix(&prefix, *id))
             .collect();
 
         self.requests_series_for_ref.inc_by(ids.len() as f64);
-        let mut results = self.remote_get_sync(&keys);
-        if results.is_empty() {
+        let pairs = futures::executor::block_on(self.remote.get_multi_owned_pairs(keys));
+        if pairs.is_empty() {
             return (HashMap::new(), ids.to_vec());
         }
 
-        let mut hits = HashMap::with_capacity(results.len());
-        let mut misses = Vec::with_capacity(ids.len().saturating_sub(results.len()));
-        for (id, key) in ids.iter().zip(keys.iter()) {
-            let std::collections::hash_map::Entry::Vacant(slot) = hits.entry(*id) else {
+        let sorted_ids;
+        let requested: &[SeriesRef] = if ids.windows(2).all(|pair| pair[0] <= pair[1]) {
+            ids
+        } else {
+            sorted_ids = {
+                let mut sorted = ids.to_vec();
+                sorted.sort_unstable();
+                sorted
+            };
+            &sorted_ids
+        };
+        let mut hits = HashMap::with_capacity(pairs.len());
+        for (key, value) in pairs {
+            let Some(id) = key
+                .strip_prefix(&prefix)
+                .and_then(parse_series_ref_cache_key_id)
+            else {
                 continue;
             };
-            match results.remove(key) {
-                Some(value) => {
-                    slot.insert(value);
-                }
-                None => misses.push(*id),
+            if requested.binary_search(&id).is_err() {
+                continue;
+            }
+            hits.insert(id, value);
+        }
+        let mut misses = Vec::with_capacity(ids.len().saturating_sub(hits.len()));
+        for id in ids {
+            if !hits.contains_key(id) {
+                misses.push(*id);
             }
         }
         self.hits_series_for_ref.inc_by(hits.len() as f64);
@@ -798,7 +822,64 @@ pub fn postings_cache_key_label_id(label: &Label) -> ([u8; 32], usize) {
 
 #[allow(non_snake_case)]
 pub fn seriesForRefCacheKey(user_id: &str, block_id: impl BlockIdArg, id: SeriesRef) -> String {
-    format!("S:{user_id}:{}:{id}", block_id.block_id_string())
+    let prefix = series_for_ref_cache_key_prefix(user_id, &block_id.block_id_string());
+    series_for_ref_cache_key_with_prefix(&prefix, id)
+}
+
+#[inline]
+fn series_for_ref_cache_key_prefix(user_id: &str, block_id: &str) -> String {
+    let mut prefix = String::with_capacity(2 + user_id.len() + 1 + block_id.len() + 1);
+    prefix.push_str("S:");
+    prefix.push_str(user_id);
+    prefix.push(':');
+    prefix.push_str(block_id);
+    prefix.push(':');
+    prefix
+}
+
+#[inline]
+fn format_series_ref(id: SeriesRef) -> ([u8; 20], usize) {
+    let mut buf = [0u8; 20];
+    if id == 0 {
+        buf[0] = b'0';
+        return (buf, 1);
+    }
+    let mut value = id;
+    let mut pos = buf.len();
+    while value > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    buf.copy_within(pos.., 0);
+    (buf, buf.len() - pos)
+}
+
+#[inline]
+fn series_for_ref_cache_key_with_prefix(prefix: &str, id: SeriesRef) -> String {
+    let (digits, len) = format_series_ref(id);
+    let mut key = String::with_capacity(prefix.len() + len);
+    key.push_str(prefix);
+    key.push_str(std::str::from_utf8(&digits[..len]).expect("decimal digits are ASCII"));
+    key
+}
+
+#[inline]
+fn parse_series_ref_cache_key_id(digits: &str) -> Option<SeriesRef> {
+    if digits.is_empty() {
+        return None;
+    }
+    if digits.len() > 1 && digits.starts_with('0') {
+        return None;
+    }
+    let mut id = 0u64;
+    for byte in digits.bytes() {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        id = id.checked_mul(10)?.checked_add(u64::from(byte - b'0'))?;
+    }
+    Some(id)
 }
 
 #[allow(non_snake_case)]

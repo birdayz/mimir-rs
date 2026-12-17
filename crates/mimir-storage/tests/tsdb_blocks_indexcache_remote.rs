@@ -414,6 +414,28 @@ fn test_remote_index_cache_fetch_multi_series_for_ref() {
 }
 // Upstream: pkg/storage/tsdb/indexcache/remote_test.go::TestRemoteIndexCache_FetchExpandedPostings
 #[test]
+fn test_fetch_multi_series_for_refs_duplicate_hits_and_misses() {
+    let user = "tenant1";
+    let block = block(1);
+    let client = MockRemoteCache::new();
+    client.insert(seriesForRefCacheKey(user, block, 1), vec![1]);
+    let cache = new_remote_index_cache(Arc::new(client.clone()), None).unwrap();
+
+    // Match the upstream get-then-remove loop: hits are recorded once per id while
+    // missing ids are reported on every occurrence.
+    let (hits, misses) = cache.FetchMultiSeriesForRefs(&(), user, block, &[1, 2, 1, 2, 1, 3]);
+    assert_eq!(HashMap::from([(1, vec![1])]), hits);
+    assert_eq!(vec![2, 2, 3], misses);
+
+    // Unexpected backend keys must not be reported as hits.
+    client.insert(format!("S:{user}:{}:1extra", block), vec![9]);
+    client.insert(format!("S:{user}:{}:999", block), vec![9]);
+    let (hits, misses) = cache.FetchMultiSeriesForRefs(&(), user, block, &[1, 2]);
+    assert_eq!(HashMap::from([(1, vec![1])]), hits);
+    assert_eq!(vec![2], misses);
+}
+
+#[test]
 fn test_remote_index_cache_fetch_expanded_postings() {
     let user1 = "tenant1";
     let user2 = "tenant2";
@@ -1156,6 +1178,106 @@ fn test_tracing_index_cache_forwards_all_methods() {
         assert!(lines.contains(message), "missing {message} in {lines}");
     }
     let _ = new_noop_tracing_logger();
+}
+
+#[test]
+fn test_tracing_index_cache_disabled_skips_logger_and_enabled_matches_log_format() {
+    use mimir_storage::tsdb_blocks::indexcache::{
+        new_tracing_index_cache_with_enabled, IndexCache,
+    };
+
+    let base =
+        InMemoryIndexCache::new_with_config(InMemoryIndexCacheConfig::default(), None).unwrap();
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let user = "tenant";
+    let bid = block(1);
+    let lbl = label("foo", "bar");
+    let mkey = matchers_key(&matchers1());
+    let pkey = CanonicalPostingsKey(&[1, 2, 3]);
+
+    let disabled_base: Arc<dyn IndexCache> = base.clone();
+    let disabled_logs = Arc::clone(&logs);
+    let disabled_checks = Arc::clone(&checks);
+    let disabled = new_tracing_index_cache_with_enabled(
+        disabled_base,
+        Arc::new(move |line: &str| disabled_logs.lock().unwrap().push(line.to_string())),
+        Arc::new(move || {
+            disabled_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            false
+        }),
+    );
+    disabled.StorePostings(user, bid, lbl.clone(), vec![1], HOUR);
+    let mut postings = disabled.FetchMultiPostings(&(), user, bid, std::slice::from_ref(&lbl));
+    assert_eq!((Some(vec![1]), true), postings.next());
+    disabled.StoreSeriesForRef(user, bid, 7, vec![2], HOUR);
+    let (hits, misses) = disabled.FetchMultiSeriesForRefs(&(), user, bid, &[7]);
+    assert_eq!(Some(&vec![2]), hits.get(&7));
+    assert!(misses.is_empty());
+    disabled.StoreExpandedPostings(user, bid, mkey.clone(), "s".into(), vec![3]);
+    assert_eq!(
+        (Some(vec![3]), true),
+        disabled.FetchExpandedPostings(&(), user, bid, mkey.clone(), "s".into())
+    );
+    disabled.StoreSeriesForPostings(
+        user,
+        bid,
+        Some(ShardSelector::new(0, 2)),
+        pkey.clone(),
+        vec![4],
+    );
+    assert_eq!(
+        (Some(vec![4]), true),
+        disabled.FetchSeriesForPostings(
+            &(),
+            user,
+            bid,
+            Some(ShardSelector::new(0, 2)),
+            pkey.clone()
+        )
+    );
+    disabled.StoreLabelNames(user, bid, mkey.clone(), vec![5]);
+    assert_eq!(
+        (Some(vec![5]), true),
+        disabled.FetchLabelNames(&(), user, bid, mkey.clone())
+    );
+    disabled.StoreLabelValues(user, bid, "foo".into(), mkey.clone(), vec![6]);
+    assert_eq!(
+        (Some(vec![6]), true),
+        disabled.FetchLabelValues(&(), user, bid, "foo".into(), mkey)
+    );
+    assert!(
+        logs.lock().unwrap().is_empty(),
+        "disabled logger must not be called"
+    );
+    assert_eq!(6, checks.load(std::sync::atomic::Ordering::SeqCst));
+
+    let enabled_logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let enabled_base: Arc<dyn IndexCache> = base;
+    let enabled_logger_logs = Arc::clone(&enabled_logs);
+    let enabled = new_tracing_index_cache_with_enabled(
+        enabled_base,
+        Arc::new(move |line: &str| enabled_logger_logs.lock().unwrap().push(line.to_string())),
+        Arc::new(|| true),
+    );
+    enabled.StoreSeriesForRef(user, bid, 7, vec![2], HOUR);
+    let (hits, misses) = enabled.FetchMultiSeriesForRefs(&(), user, bid, &[7, 8]);
+    assert_eq!(Some(&vec![2]), hits.get(&7));
+    assert_eq!(vec![8], misses);
+    let lines = enabled_logs.lock().unwrap();
+    assert_eq!(1, lines.len());
+    let line = &lines[0];
+    assert!(
+        line.starts_with("msg=IndexCache.FetchMultiSeriesForRefs "),
+        "{line}"
+    );
+    assert!(line.contains("requested series=2"), "{line}");
+    assert!(line.contains(&format!("block={bid}")), "{line}");
+    assert!(line.contains("cache hits=1"), "{line}");
+    assert!(line.contains("cache misses=1"), "{line}");
+    assert!(line.contains("time elapsed="), "{line}");
+    assert!(line.contains("returned bytes=1"), "{line}");
+    assert!(line.contains("user_id=tenant"), "{line}");
 }
 
 #[test]

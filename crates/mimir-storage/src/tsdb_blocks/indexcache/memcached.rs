@@ -12,7 +12,7 @@ use tokio::runtime::{Builder, Runtime};
 
 use super::cache::{IndexCache, IndexCacheError};
 use super::remote::{RemoteCache, RemoteCacheError, RemoteIndexCache};
-use super::tracing::new_tracing_index_cache;
+use super::tracing::new_tracing_index_cache_with_enabled;
 use crate::ingest::labeled_registry::register_labeled_child;
 
 // IndexCache has a synchronous API. Its DNS refresh, async writes and socket
@@ -78,9 +78,10 @@ pub(super) fn new_cache(
         Arc::new(RemoteIndexCache::new(remote, registry).map_err(|e| {
             IndexCacheError::new(format!("create memcached-based index cache: {e}"))
         })?);
-    Ok(new_tracing_index_cache(
+    Ok(new_tracing_index_cache_with_enabled(
         cache,
         Arc::new(|line| tracing::debug!("{line}")),
+        Arc::new(|| tracing::enabled!(tracing::Level::DEBUG)),
     ))
 }
 
@@ -124,6 +125,17 @@ impl RemoteCache for MemcachedBackend {
             client
                 .get_multi(&CacheContext::background(), &keys, &[])
                 .await
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    async fn get_multi_owned_pairs(&self, keys: Vec<String>) -> Vec<(String, Vec<u8>)> {
+        self.on_io(move |client| async move {
+            client
+                .get_multi_value_pairs(&CacheContext::background(), &keys, &[])
+                .await
+                .0
         })
         .await
         .unwrap_or_default()

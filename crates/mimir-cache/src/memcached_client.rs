@@ -2,7 +2,9 @@
 //!
 //! Ported from github.com/grafana/dskit/cache/memcached_client.go.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -86,6 +88,52 @@ impl std::hash::Hasher for IdentityHasher {
     }
 }
 
+thread_local! {
+    static KEY_HASH_SCRATCH: RefCell<HashSet<u64, BuildHasherDefault<IdentityHasher>>> =
+        RefCell::new(HashSet::with_capacity_and_hasher(0, Default::default()));
+}
+
+const MAX_KEY_HASH_SCRATCH_CAP: usize = 4096;
+
+#[inline]
+fn with_key_hash_scratch<R>(
+    f: impl FnOnce(&mut HashSet<u64, BuildHasherDefault<IdentityHasher>>) -> R,
+) -> R {
+    KEY_HASH_SCRATCH.with(|cell| {
+        let mut seen = cell.borrow_mut();
+        if seen.capacity() > MAX_KEY_HASH_SCRATCH_CAP {
+            *seen = HashSet::with_capacity_and_hasher(0, Default::default());
+        } else {
+            seen.clear();
+        }
+        f(&mut seen)
+    })
+}
+
+/// Number of distinct keys in a batch, matching the length of the map dskit returns.
+fn distinct_key_count(items: &[(String, Vec<u8>)]) -> usize {
+    if items.len() < 2 {
+        return items.len();
+    }
+    let mut all_distinct = true;
+    with_key_hash_scratch(|seen| {
+        for (key, _) in items {
+            if !seen.insert(xxhash_rust::xxh64::xxh64(key.as_bytes(), 0)) {
+                all_distinct = false;
+                break;
+            }
+        }
+    });
+    if all_distinct {
+        return items.len();
+    }
+    let mut distinct: HashSet<&str> = HashSet::with_capacity(items.len());
+    for (key, _) in items {
+        distinct.insert(key.as_str());
+    }
+    distinct.len()
+}
+
 /// Bytes of the values a batch retains: one value per distinct key, the last record winning,
 /// as in the map Go dskit returns. Duplicate records for a key are rare, so a pass over cheap
 /// key hashes decides whether the exact accounting is needed at all.
@@ -94,11 +142,15 @@ fn distinct_value_bytes(items: &[(String, Vec<u8>)]) -> usize {
     if items.len() < 2 {
         return raw;
     }
-    let mut seen: std::collections::HashSet<u64, std::hash::BuildHasherDefault<IdentityHasher>> =
-        std::collections::HashSet::with_capacity_and_hasher(items.len(), Default::default());
-    let may_repeat = items
-        .iter()
-        .any(|(key, _)| !seen.insert(xxhash_rust::xxh64::xxh64(key.as_bytes(), 0)));
+    let mut may_repeat = false;
+    with_key_hash_scratch(|seen| {
+        for (key, _) in items {
+            if !seen.insert(xxhash_rust::xxh64::xxh64(key.as_bytes(), 0)) {
+                may_repeat = true;
+                break;
+            }
+        }
+    });
     if !may_repeat {
         return raw;
     }
@@ -1244,6 +1296,29 @@ impl MemcachedClient {
         .await
     }
 
+    /// `get_multi` returning owned `(key, value)` pairs without building a result map.
+    ///
+    /// Request and hit accounting matches `get_multi_values_inner` exactly: requests count
+    /// every requested key, hits count distinct returned keys.
+    pub async fn get_multi_value_pairs(
+        &self,
+        ctx: &CacheContext,
+        keys: &[String],
+        opts: &[Option],
+    ) -> (Vec<(String, Vec<u8>)>, std::option::Option<CacheError>) {
+        if keys.is_empty() {
+            return (Vec::new(), None);
+        }
+        self.metrics.requests.inc_by(keys.len() as f64);
+        let options = to_memcache_options(opts);
+        let (pairs, err) = match self.get_multi_values_batched(ctx, keys, &options).await {
+            Ok(result) => result,
+            Err(err) => return (Vec::new(), Some(err)),
+        };
+        self.metrics.hits.inc_by(distinct_key_count(&pairs) as f64);
+        (pairs, err.map(CacheError::Memcache))
+    }
+
     /// Go `resolveAddrs`.
     pub fn resolve_addrs_blocking(&self) -> Result<(), CacheError> {
         let addrs = self.config.addresses();
@@ -1917,6 +1992,60 @@ mod tests {
             }
         });
         addr
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn value_pairs_metrics_match_get_multi_values_with_duplicate_keys() {
+        let addr = spawn_fake_memcached().await;
+        let config = MemcachedClientConfig {
+            addresses: addr,
+            max_get_multi_batch_size: 3,
+            ..Default::default()
+        };
+        let client = MemcachedClient::new_with_config(None, "pairs-metrics", config).unwrap();
+        let ctx = CacheContext::background();
+        let keys: Vec<String> = ["a", "a", "b", "miss1", "b", "c", "a"]
+            .iter()
+            .map(|key| key.to_string())
+            .collect();
+
+        let requests_before = client.metrics.requests.get();
+        let hits_before = client.metrics.hits.get();
+        let (pairs, err) = client.get_multi_value_pairs(&ctx, &keys, &[]).await;
+        assert!(err.is_none());
+        let mut pairs = pairs;
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            vec![
+                ("a".to_string(), b"v-a".to_vec()),
+                ("a".to_string(), b"v-a".to_vec()),
+                ("a".to_string(), b"v-a".to_vec()),
+                ("b".to_string(), b"v-b".to_vec()),
+                ("b".to_string(), b"v-b".to_vec()),
+                ("c".to_string(), b"v-c".to_vec()),
+            ]
+        );
+        assert_eq!(
+            client.metrics.requests.get() - requests_before,
+            keys.len() as f64
+        );
+        assert_eq!(client.metrics.hits.get() - hits_before, 3.0);
+
+        let requests_before = client.metrics.requests.get();
+        let hits_before = client.metrics.hits.get();
+        let (hits, err) = client.get_multi_values_inner(&ctx, &keys, &[]).await;
+        assert!(err.is_none());
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits["a"], b"v-a");
+        assert_eq!(hits["b"], b"v-b");
+        assert_eq!(hits["c"], b"v-c");
+        assert_eq!(
+            client.metrics.requests.get() - requests_before,
+            keys.len() as f64
+        );
+        assert_eq!(client.metrics.hits.get() - hits_before, 3.0);
+        client.stop_client();
     }
 
     #[tokio::test]

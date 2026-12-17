@@ -47,7 +47,8 @@ pub use remote::{
     RemoteIndexCache, RemoteIndexCacheBackend,
 };
 pub use tracing::{
-    new_noop_tracing_logger, new_tracing_index_cache, NewTracingIndexCache, TracingIndexCache,
+    new_noop_tracing_logger, new_tracing_index_cache, new_tracing_index_cache_with_enabled,
+    NewTracingIndexCache, TracingIndexCache,
 };
 
 /// Go-style constructor wrapper around `InMemoryIndexCache::new_with_config`.
