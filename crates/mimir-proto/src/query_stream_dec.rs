@@ -245,7 +245,9 @@ impl RawQueryStreamFrame {
         for pair in &self.parsed.label_ranges {
             let (name, value) =
                 decode_label_pair_bytes(&self.frame[pair.clone()], RECURSION_LIMIT - 2)?;
-            if std::str::from_utf8(name).is_err() || std::str::from_utf8(value).is_err() {
+            if simdutf8::basic::from_utf8(name).is_err()
+                || simdutf8::basic::from_utf8(value).is_err()
+            {
                 return Ok(true);
             }
         }
@@ -342,9 +344,9 @@ fn decode_label_pair_bytes(
 fn decode_label_pair(payload: &[u8], remaining_depth: usize) -> RawDecodeResult<(&str, &str)> {
     let (name, value) = decode_label_pair_bytes(payload, remaining_depth)?;
     Ok((
-        std::str::from_utf8(name)
+        simdutf8::basic::from_utf8(name)
             .map_err(|_| RawDecodeError::new("invalid UTF-8 in QueryStream label name"))?,
-        std::str::from_utf8(value)
+        simdutf8::basic::from_utf8(value)
             .map_err(|_| RawDecodeError::new("invalid UTF-8 in QueryStream label value"))?,
     ))
 }

@@ -19,6 +19,7 @@ prost-types = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
+simdutf8 = "0.1"
 snap = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
