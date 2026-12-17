@@ -8,7 +8,6 @@
 //! Provenance-includes-copyright: The Thanos Authors.
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -453,41 +452,40 @@ impl<K: Clone + Eq + std::hash::Hash, V> LruCache<K, V> {
     }
 
     pub fn add(&mut self, key: K, value: V) -> bool {
-        match self.index.entry(key) {
-            Entry::Occupied(entry) => {
-                let index = *entry.get();
-                self.nodes[index]
-                    .as_mut()
-                    .expect("LRU slot must be occupied")
-                    .value = value;
-                self.move_to_front(index);
-                false
-            }
-            Entry::Vacant(entry) => {
-                let key = entry.key().clone();
-                let index = match self.free.pop() {
-                    Some(index) => index,
-                    None => {
-                        self.nodes.push(None);
-                        self.nodes.len() - 1
-                    }
-                };
-                self.nodes[index] = Some(LruNode {
-                    key,
-                    value,
-                    prev: None,
-                    next: None,
-                });
-                entry.insert(index);
-                self.link_front(index);
-
-                if self.index.len() > self.max_items {
-                    self.remove_oldest();
-                    return true;
-                }
-                false
-            }
+        if let Some(&index) = self.index.get(&key) {
+            let node = self.nodes[index]
+                .as_mut()
+                .expect("LRU slot must be occupied");
+            // Eq may ignore metadata (e.g. CountedKey), so the representative key stored in
+            // the node is replaced with the newly passed key, matching the old VecDeque
+            // behavior. The index keeps its original key; lookups and removal rely on Eq.
+            node.key = key;
+            node.value = value;
+            self.move_to_front(index);
+            return false;
         }
+
+        let index = match self.free.pop() {
+            Some(index) => index,
+            None => {
+                self.nodes.push(None);
+                self.nodes.len() - 1
+            }
+        };
+        self.nodes[index] = Some(LruNode {
+            key: key.clone(),
+            value,
+            prev: None,
+            next: None,
+        });
+        self.index.insert(key, index);
+        self.link_front(index);
+
+        if self.index.len() > self.max_items {
+            self.remove_oldest();
+            return true;
+        }
+        false
     }
 
     pub fn remove(&mut self, key: &K) -> bool {
@@ -653,6 +651,35 @@ mod lru_tests {
     }
 
     #[test]
+    fn add_replaces_the_stored_representative_key_when_eq_ignores_metadata() {
+        let hashes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut cache = LruCache::new(2, None);
+        let original = CountedKey("same", Arc::clone(&hashes));
+        let replacement = CountedKey("same", Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        assert!(!cache.add(original.clone(), 1));
+        assert!(!cache.add(CountedKey("other", Arc::clone(&hashes)), 2));
+
+        assert!(!cache.add(replacement, 10));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&original), Some(&10));
+        let stored = cache.nodes[cache.head.unwrap()].as_ref().unwrap();
+        assert_eq!(stored.value, 10);
+        assert!(
+            !Arc::ptr_eq(&hashes, &stored.key.1),
+            "the newly passed key must be stored as representative"
+        );
+        assert_eq!(
+            cache.keys(),
+            vec![
+                CountedKey("other", Arc::clone(&hashes)),
+                CountedKey("same", Arc::clone(&hashes))
+            ]
+        );
+        assert_eq!(cache.remove_oldest().map(|(k, _)| k.0), Some("other"));
+        assert_eq!(cache.get(&original), Some(&10));
+    }
+
+    #[test]
     fn get_refreshes_recency_while_peek_and_contains_do_not() {
         let mut cache = LruCache::<&'static str, i32>::new(3, None);
         cache.add("a", 1);
@@ -797,7 +824,14 @@ mod lru_tests {
     ) {
         let mut oldest_to_newest = Vec::new();
         let mut cursor = cache.tail;
+        let mut steps = 0usize;
+        let mut visited = vec![false; cache.nodes.len()];
         while let Some(index) = cursor {
+            assert!(index < cache.nodes.len(), "prev walk left the slab");
+            assert!(!visited[index], "prev walk revisited node {index}");
+            assert!(steps < cache.nodes.len(), "prev walk exceeded nodes.len()");
+            visited[index] = true;
+            steps += 1;
             let node = cache.nodes[index].as_ref().unwrap();
             oldest_to_newest.push(node.key.clone());
             cursor = node.prev;

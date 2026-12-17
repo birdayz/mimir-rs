@@ -497,6 +497,10 @@ impl BucketIndexReader {
     /// (Go `clampLastChunkLength`), converts the metas overlapping `[min_time, max_time]` to chunk
     /// refs, and only then resolves the symbols of the series that have such refs. Series that
     /// fail the shard, matcher or pending matcher filters are dropped.
+    /// Decodes one batch into a flat per-batch chunk-ref arena plus (labels, (start, len))
+    /// ranges. from_cache tells whether expanded postings came from the shared cache, whose
+    /// key format may collide with other matchers; postings_are_expanded tells whether the
+    /// selected matchers were already applied.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode_series_batch_streaming(
         &self,
@@ -511,11 +515,13 @@ impl BucketIndexReader {
         postings_are_expanded: bool,
         matchers: &[LabelMatcher],
         pending: &[LabelMatcher],
+        from_cache: bool,
         local_stats: &mut QueryStats,
-    ) -> Result<Vec<(Labels, crate::bucket::CompactChunkRefs)>, String> {
+        refs_arena: &mut Vec<crate::bucket::CompactChunkRef>,
+    ) -> Result<Vec<(Labels, (u32, u32))>, String> {
         struct Slot {
             id: SeriesRef,
-            refs: crate::bucket::CompactChunkRefs,
+            refs: (u32, u32),
             sym_start: usize,
             sym_end: usize,
             labels: Option<Labels>,
@@ -561,20 +567,31 @@ impl BucketIndexReader {
                 metas = series_metas;
             }
             if let Some(prev) = slots.last_mut() {
-                crate::bucket::CompactChunkRef::clamp_last_length(&mut prev.refs, &metas);
+                let start = prev.refs.0 as usize;
+                let end = start + prev.refs.1 as usize;
+                crate::bucket::CompactChunkRef::clamp_last_length(
+                    &mut refs_arena[start..end],
+                    &metas,
+                );
             }
-            let refs = crate::bucket::CompactChunkRef::from_metas(
+            let arena_start = refs_arena.len();
+            let refs = crate::bucket::CompactChunkRef::append_from_metas(
                 &metas,
                 block_idx,
                 min_time,
                 max_time,
                 local_stats,
+                refs_arena,
             );
-            let keep = has_labels && !refs.is_empty();
-            if !keep {
+            let keep = has_labels && refs.1 > 0;
+            let refs = if keep {
+                refs
+            } else {
+                refs_arena.truncate(arena_start);
                 sym_pairs.truncate(sym_start);
                 labels = None;
-            }
+                (arena_start as u32, 0)
+            };
             slots.push(Slot {
                 id,
                 refs,
@@ -601,8 +618,7 @@ impl BucketIndexReader {
         let strs = resolved.strs();
         let mut scratch: Vec<(&str, &str)> = Vec::new();
         let known_owned = known_owned.filter(|known| known.len() == ids.len());
-        let mut kept: Vec<(SeriesRef, crate::bucket::CompactChunkRefs, Labels)> =
-            Vec::with_capacity(slots.len());
+        let mut kept: Vec<(SeriesRef, (u32, u32), Labels)> = Vec::with_capacity(slots.len());
         let mut kept_known = known_owned.map(|_| Vec::with_capacity(slots.len()));
         for (idx, slot) in slots.into_iter().enumerate() {
             if !slot.keep {
@@ -659,7 +675,16 @@ impl BucketIndexReader {
             // ExpandedPostings already intersected/subtracted every matcher that is not
             // pending, exactly like Go's series iterator. Only omitted matchers need checking
             // here. The full-matcher path is kept for callers that provide raw postings.
-            let matches = if postings_are_expanded {
+            //
+            // The shared index cache key is Go's unescaped E2 format: a cached equality
+            // matcher like env="~prod" has the same key as a regex matcher, so a cache hit
+            // must re-verify every non-equality matcher against the labels. Regex results
+            // stay cacheable; equality-only lookups keep the fast path.
+            let cache_key_is_lossless = matchers.iter().all(|m| {
+                m.match_type == MatchType::Equal
+                    && !matchers_key_is_ambiguous(std::slice::from_ref(m))
+            });
+            let matches = if postings_are_expanded && (!from_cache || cache_key_is_lossless) {
                 pending
                     .iter()
                     .all(|m| labels.matches(std::slice::from_ref(m)))
@@ -906,12 +931,24 @@ impl BucketIndexReader {
         matchers: &[LabelMatcher],
         is_canceled: &CancelFn,
     ) -> Result<(Vec<u64>, Vec<LabelMatcher>), String> {
+        self.expanded_postings_with_pending_cancelable_inner(matchers, is_canceled)
+            .map(|(refs, pending, _)| (refs, pending))
+    }
+
+    /// Like `expanded_postings_with_pending_cancelable`, but also reports whether the
+    /// postings came from the shared index cache. Callers must then re-verify non-equality
+    /// matchers because Go's unescaped E2 cache key can collide with another matcher set.
+    pub(crate) fn expanded_postings_with_pending_cancelable_inner(
+        &self,
+        matchers: &[LabelMatcher],
+        is_canceled: &CancelFn,
+    ) -> Result<(Vec<u64>, Vec<LabelMatcher>, bool), String> {
         check_canceled(is_canceled)?;
         let key = matcher_cache_key(matchers);
         let cacheable = !matchers_key_is_ambiguous(matchers);
         if cacheable {
             if let Some((refs, pending)) = self.fetch_cached_expanded_postings(&key)? {
-                return Ok((refs, pending));
+                return Ok((refs, pending, true));
             }
         }
 
@@ -920,7 +957,7 @@ impl BucketIndexReader {
             if cacheable {
                 self.cache_expanded_postings(&key, &[], &[]);
             }
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), false));
         }
         let (selected, omitted) = self.postings_strategy.select_postings(&mut groups.clone());
         let pending = omitted
@@ -933,7 +970,7 @@ impl BucketIndexReader {
         if cacheable {
             self.cache_expanded_postings(&key, &refs, &pending);
         }
-        Ok((refs, pending))
+        Ok((refs, pending, false))
     }
 
     /// Go: bucketIndexReader.expandedPostingsPromise.
@@ -953,9 +990,19 @@ impl BucketIndexReader {
         stats: &SafeQueryStats,
         is_canceled: &CancelFn,
     ) -> Result<(Vec<u64>, Vec<LabelMatcher>), String> {
+        self.expanded_postings_promise_cancelable_inner(matchers, stats, is_canceled)
+            .map(|(refs, pending, _)| (refs, pending))
+    }
+
+    pub(crate) fn expanded_postings_promise_cancelable_inner(
+        &self,
+        matchers: &[LabelMatcher],
+        stats: &SafeQueryStats,
+        is_canceled: &CancelFn,
+    ) -> Result<(Vec<u64>, Vec<LabelMatcher>, bool), String> {
         let _ = stats;
         if matchers_key_is_ambiguous(matchers) {
-            return self.expanded_postings_with_pending_cancelable(matchers, is_canceled);
+            return self.expanded_postings_with_pending_cancelable_inner(matchers, is_canceled);
         }
         let key = matcher_cache_key(matchers);
         loop {
@@ -977,7 +1024,8 @@ impl BucketIndexReader {
                     key: &key,
                     entry: &entry,
                 };
-                let result = self.expanded_postings_with_pending_cancelable(matchers, is_canceled);
+                let result =
+                    self.expanded_postings_with_pending_cancelable_inner(matchers, is_canceled);
                 {
                     let mut promises = self.block.expanded_postings_promises.lock();
                     if promises.get(&key).is_some_and(|e| Arc::ptr_eq(e, &entry)) {

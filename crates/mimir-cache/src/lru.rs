@@ -991,7 +991,14 @@ mod simple_lru_tests {
     fn assert_links_valid(lru: &SimpleLru) {
         let mut expected = Vec::new();
         let mut cursor = lru.tail;
+        let mut steps = 0usize;
+        let mut visited = vec![false; lru.nodes.len()];
         while let Some(idx) = cursor {
+            assert!(idx < lru.nodes.len(), "prev walk left the slab");
+            assert!(!visited[idx], "prev walk revisited node {idx}");
+            assert!(steps < lru.nodes.len(), "prev walk exceeded nodes.len()");
+            visited[idx] = true;
+            steps += 1;
             let node = lru.nodes[idx].as_ref().unwrap();
             expected.push(node.key.clone());
             cursor = node.prev;
