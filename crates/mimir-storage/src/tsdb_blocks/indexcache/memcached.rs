@@ -15,6 +15,16 @@ use super::remote::{RemoteCache, RemoteCacheError, RemoteIndexCache};
 use super::tracing::new_tracing_index_cache_with_enabled;
 use crate::ingest::labeled_registry::register_labeled_child;
 
+/// Production predicate for memcached index-cache debug logging.
+///
+/// This must probe an event (not tracing's Kind::HINT): the global
+/// mimir_common::logging::TracingLogBridge only registers event callsites and
+/// rejects hints, so a hint probe would silently disable every fetch log.
+#[inline]
+pub(super) fn memcached_debug_tracing_enabled() -> bool {
+    tracing::event_enabled!(tracing::Level::DEBUG)
+}
+
 // IndexCache has a synchronous API. Its DNS refresh, async writes and socket
 // reactor must keep running even when a fetch blocks the caller's only thread.
 fn io_runtime() -> Result<&'static Runtime, IndexCacheError> {
@@ -81,7 +91,7 @@ pub(super) fn new_cache(
     Ok(new_tracing_index_cache_with_enabled(
         cache,
         Arc::new(|line| tracing::debug!("{line}")),
-        Arc::new(|| tracing::enabled!(tracing::Level::DEBUG)),
+        Arc::new(memcached_debug_tracing_enabled),
     ))
 }
 
@@ -185,5 +195,74 @@ impl RemoteCache for MemcachedBackend {
 
     fn name(&self) -> String {
         self.client.name()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use mimir_common::logging::{LogFormat, LogLevel, LogSink, TracingLogBridge};
+
+    use super::memcached_debug_tracing_enabled;
+
+    struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn debug_tracing_predicate_follows_the_production_bridge_level() {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::new(LogSink::new(
+            LogFormat::Logfmt,
+            LogLevel::Debug,
+            Box::new(SharedBuf(std::sync::Arc::clone(&buf))),
+        ));
+        let debug_enabled = tracing::subscriber::with_default(
+            TracingLogBridge::new(std::sync::Arc::clone(&sink)),
+            memcached_debug_tracing_enabled,
+        );
+        assert!(debug_enabled);
+        tracing::subscriber::with_default(
+            TracingLogBridge::new(std::sync::Arc::clone(&sink)),
+            || {
+                if memcached_debug_tracing_enabled() {
+                    tracing::debug!("index cache debug probe");
+                }
+            },
+        );
+        let line = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(line.contains("level=debug"), "{line}");
+        assert!(line.contains("msg=\"index cache debug probe\""), "{line}");
+
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::new(LogSink::new(
+            LogFormat::Logfmt,
+            LogLevel::Info,
+            Box::new(SharedBuf(std::sync::Arc::clone(&buf))),
+        ));
+        let info_enabled = tracing::subscriber::with_default(
+            TracingLogBridge::new(std::sync::Arc::clone(&sink)),
+            memcached_debug_tracing_enabled,
+        );
+        assert!(!info_enabled);
+        tracing::subscriber::with_default(
+            TracingLogBridge::new(std::sync::Arc::clone(&sink)),
+            || {
+                if memcached_debug_tracing_enabled() {
+                    tracing::debug!("must be suppressed");
+                }
+            },
+        );
+        assert!(buf.lock().unwrap().is_empty());
     }
 }

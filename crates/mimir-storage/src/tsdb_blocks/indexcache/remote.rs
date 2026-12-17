@@ -494,7 +494,7 @@ impl RemoteIndexCache {
             };
             &sorted_ids
         };
-        let mut hits = HashMap::with_capacity(pairs.len());
+        let mut hits = HashMap::with_capacity(pairs.len().min(ids.len()));
         for (key, value) in pairs {
             let Some(id) = key
                 .strip_prefix(&prefix)

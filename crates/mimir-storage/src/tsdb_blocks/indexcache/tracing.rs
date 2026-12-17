@@ -20,33 +20,11 @@ pub type CacheTracingEnabled = Arc<dyn Fn() -> bool + Send + Sync>;
 pub struct TracingIndexCache {
     pub cache: Arc<dyn IndexCache>,
     pub logger: CacheLogger,
-    enabled: Option<CacheTracingEnabled>,
 }
 
 impl TracingIndexCache {
     pub fn new(cache: Arc<dyn IndexCache>, logger: CacheLogger) -> Self {
-        Self {
-            cache,
-            logger,
-            enabled: None,
-        }
-    }
-
-    pub fn new_with_enabled(
-        cache: Arc<dyn IndexCache>,
-        logger: CacheLogger,
-        enabled: CacheTracingEnabled,
-    ) -> Self {
-        Self {
-            cache,
-            logger,
-            enabled: Some(enabled),
-        }
-    }
-
-    #[inline]
-    fn tracing_enabled(&self) -> bool {
-        self.enabled.as_ref().is_none_or(|enabled| enabled())
+        Self { cache, logger }
     }
 
     fn log(&self, fields: &[(&str, String)]) {
@@ -88,9 +66,6 @@ impl IndexCache for TracingIndexCache {
         block_id: Ulid,
         keys: &[Label],
     ) -> Box<dyn BytesResult + Send> {
-        if !self.tracing_enabled() {
-            return self.cache.FetchMultiPostings(ctx, user_id, block_id, keys);
-        }
         let start = std::time::Instant::now();
         let hits = self.cache.FetchMultiPostings(ctx, user_id, block_id, keys);
         self.log(&[
@@ -125,11 +100,6 @@ impl IndexCache for TracingIndexCache {
         block_id: Ulid,
         ids: &[SeriesRef],
     ) -> (HashMap<SeriesRef, Vec<u8>>, Vec<SeriesRef>) {
-        if !self.tracing_enabled() {
-            return self
-                .cache
-                .FetchMultiSeriesForRefs(ctx, user_id, block_id, ids);
-        }
         let start = std::time::Instant::now();
         let (hits, misses) = self
             .cache
@@ -167,11 +137,6 @@ impl IndexCache for TracingIndexCache {
         key: LabelMatchersKey,
         strategy: String,
     ) -> (Option<Vec<u8>>, bool) {
-        if !self.tracing_enabled() {
-            return self
-                .cache
-                .FetchExpandedPostings(ctx, user_id, block_id, key, strategy);
-        }
         let start = std::time::Instant::now();
         let (data, found) =
             self.cache
@@ -212,11 +177,6 @@ impl IndexCache for TracingIndexCache {
         shard: Option<ShardSelector>,
         postings_key: PostingsKey,
     ) -> (Option<Vec<u8>>, bool) {
-        if !self.tracing_enabled() {
-            return self
-                .cache
-                .FetchSeriesForPostings(ctx, user_id, block_id, shard, postings_key);
-        }
         let start = std::time::Instant::now();
         let (data, found) =
             self.cache
@@ -254,9 +214,6 @@ impl IndexCache for TracingIndexCache {
         block_id: Ulid,
         key: LabelMatchersKey,
     ) -> (Option<Vec<u8>>, bool) {
-        if !self.tracing_enabled() {
-            return self.cache.FetchLabelNames(ctx, user_id, block_id, key);
-        }
         let start = std::time::Instant::now();
         let (data, found) = self
             .cache
@@ -296,11 +253,6 @@ impl IndexCache for TracingIndexCache {
         label_name: String,
         key: LabelMatchersKey,
     ) -> (Option<Vec<u8>>, bool) {
-        if !self.tracing_enabled() {
-            return self
-                .cache
-                .FetchLabelValues(ctx, user_id, block_id, label_name, key);
-        }
         let start = std::time::Instant::now();
         let (data, found) =
             self.cache
@@ -322,6 +274,207 @@ impl IndexCache for TracingIndexCache {
     }
 }
 
+/// Tracing wrapper that bypasses every log-field computation (including
+/// BytesResult::remaining, BytesResult::size, elapsed clocks and byte sums)
+/// while the enabled predicate returns false.
+pub struct GatedTracingIndexCache {
+    inner: TracingIndexCache,
+    enabled: CacheTracingEnabled,
+}
+
+impl GatedTracingIndexCache {
+    #[inline]
+    fn enabled(&self) -> bool {
+        (self.enabled)()
+    }
+}
+
+#[allow(non_snake_case)]
+impl IndexCache for GatedTracingIndexCache {
+    fn StorePostings(
+        &self,
+        user_id: &str,
+        block_id: Ulid,
+        label: Label,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) {
+        self.inner
+            .cache
+            .StorePostings(user_id, block_id, label, value, ttl)
+    }
+
+    fn FetchMultiPostings(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: Ulid,
+        keys: &[Label],
+    ) -> Box<dyn BytesResult + Send> {
+        if !self.enabled() {
+            return self
+                .inner
+                .cache
+                .FetchMultiPostings(ctx, user_id, block_id, keys);
+        }
+        self.inner.FetchMultiPostings(ctx, user_id, block_id, keys)
+    }
+
+    fn StoreSeriesForRef(
+        &self,
+        user_id: &str,
+        block_id: Ulid,
+        id: SeriesRef,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) {
+        self.inner
+            .cache
+            .StoreSeriesForRef(user_id, block_id, id, value, ttl)
+    }
+
+    fn FetchMultiSeriesForRefs(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: Ulid,
+        ids: &[SeriesRef],
+    ) -> (HashMap<SeriesRef, Vec<u8>>, Vec<SeriesRef>) {
+        if !self.enabled() {
+            return self
+                .inner
+                .cache
+                .FetchMultiSeriesForRefs(ctx, user_id, block_id, ids);
+        }
+        self.inner
+            .FetchMultiSeriesForRefs(ctx, user_id, block_id, ids)
+    }
+
+    fn StoreExpandedPostings(
+        &self,
+        user_id: &str,
+        block_id: Ulid,
+        key: LabelMatchersKey,
+        strategy: String,
+        value: Vec<u8>,
+    ) {
+        self.inner
+            .cache
+            .StoreExpandedPostings(user_id, block_id, key, strategy, value)
+    }
+
+    fn FetchExpandedPostings(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: Ulid,
+        key: LabelMatchersKey,
+        strategy: String,
+    ) -> (Option<Vec<u8>>, bool) {
+        if !self.enabled() {
+            return self
+                .inner
+                .cache
+                .FetchExpandedPostings(ctx, user_id, block_id, key, strategy);
+        }
+        self.inner
+            .FetchExpandedPostings(ctx, user_id, block_id, key, strategy)
+    }
+
+    fn StoreSeriesForPostings(
+        &self,
+        user_id: &str,
+        block_id: Ulid,
+        shard: Option<ShardSelector>,
+        postings_key: PostingsKey,
+        value: Vec<u8>,
+    ) {
+        self.inner
+            .cache
+            .StoreSeriesForPostings(user_id, block_id, shard, postings_key, value)
+    }
+
+    fn FetchSeriesForPostings(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: Ulid,
+        shard: Option<ShardSelector>,
+        postings_key: PostingsKey,
+    ) -> (Option<Vec<u8>>, bool) {
+        if !self.enabled() {
+            return self.inner.cache.FetchSeriesForPostings(
+                ctx,
+                user_id,
+                block_id,
+                shard,
+                postings_key,
+            );
+        }
+        self.inner
+            .FetchSeriesForPostings(ctx, user_id, block_id, shard, postings_key)
+    }
+
+    fn StoreLabelNames(
+        &self,
+        user_id: &str,
+        block_id: Ulid,
+        key: LabelMatchersKey,
+        value: Vec<u8>,
+    ) {
+        self.inner
+            .cache
+            .StoreLabelNames(user_id, block_id, key, value)
+    }
+
+    fn FetchLabelNames(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: Ulid,
+        key: LabelMatchersKey,
+    ) -> (Option<Vec<u8>>, bool) {
+        if !self.enabled() {
+            return self
+                .inner
+                .cache
+                .FetchLabelNames(ctx, user_id, block_id, key);
+        }
+        self.inner.FetchLabelNames(ctx, user_id, block_id, key)
+    }
+
+    fn StoreLabelValues(
+        &self,
+        user_id: &str,
+        block_id: Ulid,
+        label_name: String,
+        key: LabelMatchersKey,
+        value: Vec<u8>,
+    ) {
+        self.inner
+            .cache
+            .StoreLabelValues(user_id, block_id, label_name, key, value)
+    }
+
+    fn FetchLabelValues(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: Ulid,
+        label_name: String,
+        key: LabelMatchersKey,
+    ) -> (Option<Vec<u8>>, bool) {
+        if !self.enabled() {
+            return self
+                .inner
+                .cache
+                .FetchLabelValues(ctx, user_id, block_id, label_name, key);
+        }
+        self.inner
+            .FetchLabelValues(ctx, user_id, block_id, label_name, key)
+    }
+}
+
 pub fn NewTracingIndexCache(
     cache: Arc<dyn IndexCache>,
     logger: Arc<dyn Fn(&str) + Send + Sync>,
@@ -340,8 +493,11 @@ pub fn new_tracing_index_cache_with_enabled(
     cache: Arc<dyn IndexCache>,
     logger: Arc<dyn Fn(&str) + Send + Sync>,
     enabled: CacheTracingEnabled,
-) -> Arc<TracingIndexCache> {
-    Arc::new(TracingIndexCache::new_with_enabled(cache, logger, enabled))
+) -> Arc<dyn IndexCache> {
+    Arc::new(GatedTracingIndexCache {
+        inner: TracingIndexCache::new(cache, logger),
+        enabled,
+    })
 }
 
 pub fn new_noop_tracing_logger() -> Arc<dyn Fn(&str) + Send + Sync> {

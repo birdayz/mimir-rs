@@ -177,16 +177,18 @@ fn slice1_cache_keys_and_compression_match_go() {
     for postings in [vec![1], vec![1, 2, 3, 1000], vec![u64::MAX, 0, 42]] {
         cases.push(CacheKeyReq {
             kind: "canonical_postings".into(),
-            postings,
+            postings: postings.clone(),
             ..CacheKeyReq::default()
         });
-        cases.push(CacheKeyReq {
-            kind: "series_for_ref".into(),
-            user_id: "user".into(),
-            block_id: ulid.into(),
-            postings: vec![1],
-            ..CacheKeyReq::default()
-        });
+        for id in [0, 10, u64::MAX] {
+            cases.push(CacheKeyReq {
+                kind: "series_for_ref".into(),
+                user_id: "user".into(),
+                block_id: ulid.into(),
+                postings: vec![id],
+                ..CacheKeyReq::default()
+            });
+        }
     }
     for (key, strategy, shard, name, label_name) in [
         (

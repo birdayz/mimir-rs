@@ -101,24 +101,30 @@ fn with_key_hash_scratch<R>(
 ) -> R {
     KEY_HASH_SCRATCH.with(|cell| {
         let mut seen = cell.borrow_mut();
+        seen.clear();
+        let result = f(&mut seen);
         if seen.capacity() > MAX_KEY_HASH_SCRATCH_CAP {
             *seen = HashSet::with_capacity_and_hasher(0, Default::default());
         } else {
             seen.clear();
         }
-        f(&mut seen)
+        result
     })
 }
 
 /// Number of distinct keys in a batch, matching the length of the map dskit returns.
 fn distinct_key_count(items: &[(String, Vec<u8>)]) -> usize {
+    distinct_key_count_with_hash(items, |key| xxhash_rust::xxh64::xxh64(key.as_bytes(), 0))
+}
+
+fn distinct_key_count_with_hash(items: &[(String, Vec<u8>)], hash: impl Fn(&str) -> u64) -> usize {
     if items.len() < 2 {
         return items.len();
     }
     let mut all_distinct = true;
     with_key_hash_scratch(|seen| {
         for (key, _) in items {
-            if !seen.insert(xxhash_rust::xxh64::xxh64(key.as_bytes(), 0)) {
+            if !seen.insert(hash(key)) {
                 all_distinct = false;
                 break;
             }
@@ -138,6 +144,13 @@ fn distinct_key_count(items: &[(String, Vec<u8>)]) -> usize {
 /// as in the map Go dskit returns. Duplicate records for a key are rare, so a pass over cheap
 /// key hashes decides whether the exact accounting is needed at all.
 fn distinct_value_bytes(items: &[(String, Vec<u8>)]) -> usize {
+    distinct_value_bytes_with_hash(items, |key| xxhash_rust::xxh64::xxh64(key.as_bytes(), 0))
+}
+
+fn distinct_value_bytes_with_hash(
+    items: &[(String, Vec<u8>)],
+    hash: impl Fn(&str) -> u64,
+) -> usize {
     let raw: usize = items.iter().map(|(_, value)| value.len()).sum();
     if items.len() < 2 {
         return raw;
@@ -145,7 +158,7 @@ fn distinct_value_bytes(items: &[(String, Vec<u8>)]) -> usize {
     let mut may_repeat = false;
     with_key_hash_scratch(|seen| {
         for (key, _) in items {
-            if !seen.insert(xxhash_rust::xxh64::xxh64(key.as_bytes(), 0)) {
+            if !seen.insert(hash(key)) {
                 may_repeat = true;
                 break;
             }
@@ -2000,6 +2013,8 @@ mod tests {
         let config = MemcachedClientConfig {
             addresses: addr,
             max_get_multi_batch_size: 3,
+            timeout: Duration::from_secs(5),
+            connect_timeout: Duration::from_secs(5),
             ..Default::default()
         };
         let client = MemcachedClient::new_with_config(None, "pairs-metrics", config).unwrap();
@@ -2119,6 +2134,10 @@ mod tests {
         client.stop_client();
     }
 }
+
+#[cfg(test)]
+#[path = "memcached_client_scratch_tests.rs"]
+mod memcached_client_scratch_tests;
 
 #[cfg(test)]
 mod distinct_value_bytes_tests {
