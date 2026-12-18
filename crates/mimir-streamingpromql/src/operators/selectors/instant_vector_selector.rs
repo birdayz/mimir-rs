@@ -4,23 +4,21 @@ use std::sync::Arc;
 
 use mimir_promql::posrange::PositionRange;
 use mimir_proto::client::streaming::MemoryConsumptionTracker;
-use mimir_tsdb::chunkenc::{CounterResetHint, FloatHistogram};
+use mimir_tsdb::chunkenc::{CounterResetHint, FloatHistogram, STALE_NAN_BITS};
 
 use crate::types::{
     histogram::interpolate_histograms,
-    pool::{get_fpoint_slice, get_hpoint_slice, F_POINT_SIZE},
+    pool::{get_fpoint_slice, get_hpoint_slice},
     Annotations, Error, FPoint, InstantVectorOperator, InstantVectorSeriesData, Operator,
     OperatorEvaluationStats, PrepareParams, SeriesMetadata, SeriesOperator,
 };
 
 use super::iterator::{MemoizedSeriesIterator, SeriesIterator, ValueType};
 use super::selector::Selector;
-use super::{release_tracked, reserve_tracked};
 
-/// Bulk reads give up (and hand their points to the general path) once they hold more than this.
-const BULK_READ_FALLBACK_POINTS: usize = 4096;
-const BULK_READ_BATCH: usize = 256;
-const BULK_READ_MAX_POINTS: usize = BULK_READ_FALLBACK_POINTS + BULK_READ_BATCH;
+const FLOAT_BATCH: usize = 256;
+
+type PositionedFloatBatch = (SeriesIterator, Option<(i64, f64)>, i64);
 
 pub struct InstantVectorSelector {
     pub selector: Selector,
@@ -33,29 +31,8 @@ pub struct InstantVectorSelector {
     current_series_index: usize,
     annotations: Annotations,
     subset_matches: Vec<bool>,
-    /// Float samples read by the bulk fast path; reused across series.
-    scratch_floats: Vec<FPoint>,
-    scratch_floats_charged: u64,
-    /// Buffered prefix of a series whose bulk read gave up, replayed by the general path.
-    scratch_replay: Vec<FPoint>,
-    scratch_replay_charged: u64,
-    scratch_replay_status: ValueType,
-    pending_replay: bool,
-    bulk_errored: bool,
-    /// The live iterator a fallback stopped on, resumed after the replay prefix.
-    pending_iterator: Option<SeriesIterator>,
-    /// Test hook: when false, every series uses the general MemoizedSeriesIterator path.
-    #[doc(hidden)]
-    pub fast_path_enabled: bool,
-    /// Test hook: true once the bulk-float path produced a series' data.
-    #[doc(hidden)]
-    pub fast_path_used: bool,
-}
-
-impl Drop for InstantVectorSelector {
-    fn drop(&mut self) {
-        self.release_scratch();
-    }
+    #[cfg(test)]
+    force_scalar: bool,
 }
 
 impl InstantVectorSelector {
@@ -80,213 +57,214 @@ impl InstantVectorSelector {
             current_series_index: 0,
             annotations: Annotations::new(),
             subset_matches: Vec::new(),
-            scratch_floats: Vec::new(),
-            scratch_floats_charged: 0,
-            scratch_replay: Vec::new(),
-            scratch_replay_charged: 0,
-            scratch_replay_status: ValueType::None,
-            pending_replay: false,
-            bulk_errored: false,
-            pending_iterator: None,
-            fast_path_enabled: true,
-            fast_path_used: false,
+            #[cfg(test)]
+            force_scalar: false,
         }
     }
 
-    fn release_scratch(&mut self) {
-        let tracker = &self.selector.tracker;
-        release_tracked(
-            &mut self.scratch_floats,
-            &mut self.scratch_floats_charged,
-            tracker,
-        );
-        release_tracked(
-            &mut self.scratch_replay,
-            &mut self.scratch_replay_charged,
-            tracker,
-        );
+    #[cfg(test)]
+    pub(crate) fn set_force_scalar(&mut self, force: bool) {
+        self.force_scalar = force;
     }
 
-    fn bulk_float_fast_path_eligible(&self) -> bool {
+    fn float_batch_fast_path_eligible(&self) -> bool {
         let tr = self.selector.time_range;
-        if self.selector.smoothed
-            || self.selector.timestamp.is_some()
-            || tr.interval_milliseconds <= 0
-            || tr.step_count == 0
-            || tr.start_t + (tr.step_count as i64 - 1) * tr.interval_milliseconds != tr.end_t
-        {
+        #[cfg(test)]
+        if self.force_scalar {
             return false;
         }
-        // Scratch is an optimization, not a new memory requirement: only use it when it fits
-        // comfortably alongside the allocations the general path would make anyway.
-        let tracker = &self.selector.tracker;
-        let limit = tracker.max_estimated_memory_consumption_bytes();
-        limit == 0
-            || tracker
-                .current_estimated_memory_consumption_bytes()
-                .saturating_add(BULK_READ_MAX_POINTS as u64 * F_POINT_SIZE)
-                <= limit
+        !self.selector.smoothed
+            && self.selector.timestamp.is_none()
+            && tr.interval_milliseconds > 0
+            && tr.step_count > 0
     }
 
-    /// Reads every float sample that any step could observe into `scratch_floats` in bulk.
-    /// Returns false when the general path must handle the series instead.
-    fn bulk_read_floats(
+    fn emit_float_sample(
         &mut self,
-        series: Arc<dyn super::storage::StorageSeries>,
-    ) -> Result<bool, Error> {
-        let tr = self.selector.time_range;
-        let offset_ms = self.selector.offset_ms;
-        let min_needed_t = tr.start_t - offset_ms - self.selector.lookback_delta_ms;
-        let max_needed_t = tr.end_t - offset_ms;
+        data: &mut InstantVectorSeriesData,
+        step_t: i64,
+        sample_t: i64,
+        sample_f: f64,
+    ) -> Result<(), Error> {
+        // For floats, return_sample_timestamps_preserve_histograms behaves like
+        // return_sample_timestamps: there is no histogram to preserve.
+        let f =
+            if self.return_sample_timestamps || self.return_sample_timestamps_preserve_histograms {
+                sample_t as f64 / 1000.0
+            } else {
+                sample_f
+            };
+        if data.floats.is_empty() {
+            let remaining_step_count = self
+                .selector
+                .time_range
+                .step_count
+                .saturating_sub(self.selector.time_range.point_index(step_t).max(0) as usize);
+            data.floats = get_fpoint_slice(remaining_step_count, &self.selector.tracker)?;
+        }
+        data.floats.push(FPoint::new(step_t, f));
+        if let Some(stats) = &mut self.evaluation_stats {
+            stats.track_sample_for_instant_vector_selector(
+                step_t,
+                1,
+                &self.subset_matches,
+                self.planning_node_id,
+            )?;
+        }
+        Ok(())
+    }
 
-        self.scratch_floats.clear();
-        // A fixed stack batch keeps short series cheap: the scratch float buffer is charged
-        // only for points actually read, and is reused across series.
-        let mut raw = [(0i64, 0.0f64); BULK_READ_BATCH];
-        let mut iterator = SeriesIterator::new(series, self.selector.skip_histogram_buckets);
+    /// Streams float samples in 256-entry stack batches, emitting every step whose lookback
+    /// window can be resolved from the single previous sample. Returns the positioned iterator,
+    /// the previous sample and the first unresolved step when a histogram ends the float prefix.
+    fn next_series_float_batch(
+        &mut self,
+        mut iterator: SeriesIterator,
+        data: &mut InstantVectorSeriesData,
+        mut step_t: i64,
+    ) -> Result<Option<PositionedFloatBatch>, Error> {
+        let tr = self.selector.time_range;
+        let end_t = tr.end_t;
+        let interval = tr.interval_milliseconds;
+        let offset = self.selector.offset_ms;
+        let lookback = self.selector.lookback_delta_ms;
+        let max_ts = end_t.saturating_sub(offset);
+        let mut raw = [(0_i64, 0.0_f64); FLOAT_BATCH];
+        let mut prev: Option<(i64, f64)> = None;
         let mut last_t = i64::MIN;
-        let last_status = loop {
-            let (n, status) = iterator.next_float_batch(&mut raw, max_needed_t);
-            if reserve_tracked(
-                &mut self.scratch_floats,
-                &mut self.scratch_floats_charged,
-                n,
-                BULK_READ_MAX_POINTS,
-                F_POINT_SIZE,
-                &self.selector.tracker,
-            )
-            .is_err()
-            {
-                // The scratch buffer is only an optimization: if it does not fit the query's
-                // memory budget, let the general path produce the same result with its own
-                // (smaller) output allocation.
-                self.scratch_floats.clear();
-                release_tracked(
-                    &mut self.scratch_floats,
-                    &mut self.scratch_floats_charged,
-                    &self.selector.tracker,
-                );
-                return Ok(false);
+
+        loop {
+            if step_t > end_t {
+                return Ok(None);
             }
+            let (n, status) = iterator.next_float_batch(&mut raw, max_ts);
             for &(t, f) in &raw[..n] {
-                // Samples at or before the lookback boundary can never satisfy
-                // t > ts - lookback_delta for any ts >= start_t - offset_ms, so they are
-                // neither emitted nor observable by the general path when replayed.
-                if t <= min_needed_t {
+                last_t = t;
+                // Lazy iterators can repeat a timestamp; only the first sample at t is an
+                // exact-match candidate and the last duplicate is the lookback candidate.
+                if prev.is_some_and(|(prev_t, _)| prev_t == t) {
+                    prev = Some((t, f));
                     continue;
                 }
-                self.scratch_floats.push(FPoint::new(t, f));
-                last_t = t;
-            }
-            if last_t > max_needed_t {
-                return Ok(true);
-            }
-            match status {
-                ValueType::None => {
-                    if iterator.err().is_some() && last_t < max_needed_t {
-                        // Let the general path re-observe the error from a fresh iterator so
-                        // its step/stat timing matches exactly. An error once every step's
-                        // samples are already buffered is never observed by the general path.
-                        self.bulk_errored = true;
-                        return Ok(false);
+                // Steps strictly before this sample resolve against the previous sample.
+                while step_t <= end_t {
+                    let ts = step_t - offset;
+                    if ts >= t {
+                        break;
                     }
-                    return Ok(true);
+                    if let Some((prev_t, prev_f)) = prev {
+                        if prev_t > ts.saturating_sub(lookback)
+                            && prev_f.to_bits() != STALE_NAN_BITS
+                        {
+                            self.emit_float_sample(data, step_t, prev_t, prev_f)?;
+                        }
+                    }
+                    let Some(next) = step_t.checked_add(interval) else {
+                        return Ok(None);
+                    };
+                    step_t = next;
                 }
-                ValueType::Float => {
-                    if self.scratch_floats.len() > BULK_READ_FALLBACK_POINTS {
-                        break status;
+
+                // Exact matches use the first sample at this timestamp. Advancing through all
+                // steps at t also means a later duplicate only updates prev.
+                while step_t <= end_t {
+                    let ts = step_t - offset;
+                    if ts != t {
+                        break;
                     }
+                    if f.to_bits() != STALE_NAN_BITS {
+                        self.emit_float_sample(data, step_t, t, f)?;
+                    }
+                    let Some(next) = step_t.checked_add(interval) else {
+                        return Ok(None);
+                    };
+                    step_t = next;
+                }
+
+                prev = Some((t, f));
+            }
+
+            if step_t > end_t {
+                return Ok(None);
+            }
+
+            match status {
+                ValueType::Float if last_t < max_ts => {}
+                ValueType::Float => {
+                    // The batch stopped at max_ts, so no further sample can be observed.
+                    while step_t <= end_t {
+                        let ts = step_t - offset;
+                        if let Some((prev_t, prev_f)) = prev {
+                            if prev_t > ts.saturating_sub(lookback)
+                                && prev_f.to_bits() != STALE_NAN_BITS
+                            {
+                                self.emit_float_sample(data, step_t, prev_t, prev_f)?;
+                            }
+                        }
+                        let Some(next) = step_t.checked_add(interval) else {
+                            return Ok(None);
+                        };
+                        step_t = next;
+                    }
+                    return Ok(None);
+                }
+                ValueType::None => {
+                    if let Some(err) = iterator.err() {
+                        return Err(err);
+                    }
+                    // No more samples: resolve the remaining steps against the last sample.
+                    while step_t <= end_t {
+                        let ts = step_t - offset;
+                        if let Some((prev_t, prev_f)) = prev {
+                            if prev_t > ts.saturating_sub(lookback)
+                                && prev_f.to_bits() != STALE_NAN_BITS
+                            {
+                                self.emit_float_sample(data, step_t, prev_t, prev_f)?;
+                            }
+                        }
+                        let Some(next) = step_t.checked_add(interval) else {
+                            return Ok(None);
+                        };
+                        step_t = next;
+                    }
+                    return Ok(None);
                 }
                 ValueType::FloatHistogram => {
-                    // A histogram past the last step can never be observed.
-                    if iterator.at_t() > max_needed_t {
-                        return Ok(true);
+                    // Steps before the histogram still resolve against the last float. The
+                    // memoized path handles steps at or after the histogram, preserving an
+                    // exact histogram match and the previous float for later lookback steps.
+                    let histogram_t = iterator.at_t();
+                    while step_t <= end_t && step_t - offset < histogram_t {
+                        let ts = step_t - offset;
+                        if let Some((prev_t, prev_f)) = prev {
+                            if prev_t > ts.saturating_sub(lookback)
+                                && prev_f.to_bits() != STALE_NAN_BITS
+                            {
+                                self.emit_float_sample(data, step_t, prev_t, prev_f)?;
+                            }
+                        }
+                        let Some(next) = step_t.checked_add(interval) else {
+                            return Ok(None);
+                        };
+                        step_t = next;
                     }
-                    break status;
+                    return Ok(Some((iterator, prev, step_t)));
                 }
             }
-        };
-
-        std::mem::swap(&mut self.scratch_floats, &mut self.scratch_replay);
-        std::mem::swap(
-            &mut self.scratch_floats_charged,
-            &mut self.scratch_replay_charged,
-        );
-        self.scratch_replay_status = last_status;
-        self.pending_replay = true;
-        self.pending_iterator = Some(iterator);
-        self.scratch_floats.clear();
-        Ok(false)
-    }
-
-    fn next_series_bulk_floats(&mut self) -> Result<InstantVectorSeriesData, Error> {
-        let tr = self.selector.time_range;
-        let offset_ms = self.selector.offset_ms;
-        let lookback_delta = self.selector.lookback_delta_ms;
-        let pts = std::mem::take(&mut self.scratch_floats);
-        let mut data = InstantVectorSeriesData::default();
-        let mut hi = 0usize;
-        for step_idx in 0..tr.step_count {
-            let step_t = tr.start_t + step_idx as i64 * tr.interval_milliseconds;
-            let ts = step_t - offset_ms;
-            while hi < pts.len() && pts[hi].t < ts {
-                hi += 1;
-            }
-            let candidate = if hi < pts.len() && pts[hi].t == ts {
-                Some(pts[hi])
-            } else if hi > 0 {
-                Some(pts[hi - 1])
-            } else {
-                None
-            };
-            let Some(cand) = candidate else {
-                continue;
-            };
-            if cand.t <= ts - lookback_delta
-                || cand.f.to_bits() == mimir_tsdb::chunkenc::STALE_NAN_BITS
-            {
-                continue;
-            }
-            let value = if self.return_sample_timestamps
-                || self.return_sample_timestamps_preserve_histograms
-            {
-                cand.t as f64 / 1000.0
-            } else {
-                cand.f
-            };
-            if data.floats.is_empty() {
-                let remaining_step_count = tr
-                    .step_count
-                    .saturating_sub(tr.point_index(step_t).max(0) as usize);
-                data.floats = get_fpoint_slice(remaining_step_count, &self.selector.tracker)?;
-            }
-            data.floats.push(FPoint::new(step_t, value));
-            if let Some(stats) = &mut self.evaluation_stats {
-                stats.track_sample_for_instant_vector_selector(
-                    step_t,
-                    1,
-                    &self.subset_matches,
-                    self.planning_node_id,
-                )?;
-            }
         }
-        self.scratch_floats = pts;
-        self.scratch_floats.clear();
-        Ok(data)
     }
 
-    fn next_series_general(
+    fn next_series_memoized(
         &mut self,
         series_index: usize,
-        iterator: SeriesIterator,
-    ) -> Result<InstantVectorSeriesData, Error> {
+        mut memoized: MemoizedSeriesIterator,
+        data: &mut InstantVectorSeriesData,
+        mut step_t: i64,
+    ) -> Result<(), Error> {
         let lookback_delta = self.selector.lookback_delta_ms;
-        let mut memoized = MemoizedSeriesIterator::new(iterator, lookback_delta.saturating_sub(1));
-        let mut data = InstantVectorSeriesData::default();
         let mut last_histogram_t = i64::MIN;
         let mut last_histogram: Option<Arc<FloatHistogram>> = None;
 
-        let mut step_t = self.selector.time_range.start_t;
         while step_t <= self.selector.time_range.end_t {
             let ts = self.selector.timestamp.unwrap_or(step_t) - self.selector.offset_ms;
             let value_type = memoized.seek(ts);
@@ -331,7 +309,10 @@ impl InstantVectorSelector {
                     step_t += self.selector.time_range.interval_milliseconds;
                     continue;
                 };
-                if previous.t <= ts - lookback_delta {
+                // At lookback 0 only an exact match is valid. The lookback candidate is
+                // strictly before ts, so it must not be used when the next sample is a
+                // histogram (or any non-exact value).
+                if lookback_delta == 0 || previous.t <= ts - lookback_delta {
                     step_t += self.selector.time_range.interval_milliseconds;
                     continue;
                 }
@@ -359,10 +340,10 @@ impl InstantVectorSelector {
                     continue;
                 }
 
-                if f.to_bits() == mimir_tsdb::chunkenc::STALE_NAN_BITS
-                    || histogram.as_ref().is_some_and(|histogram| {
-                        histogram.sum.to_bits() == mimir_tsdb::chunkenc::STALE_NAN_BITS
-                    })
+                if f.to_bits() == STALE_NAN_BITS
+                    || histogram
+                        .as_ref()
+                        .is_some_and(|histogram| histogram.sum.to_bits() == STALE_NAN_BITS)
                 {
                     step_t += self.selector.time_range.interval_milliseconds;
                     continue;
@@ -370,9 +351,9 @@ impl InstantVectorSelector {
 
                 if let Some(left_histogram) = &histogram {
                     if self.selector.smoothed
-                        && right_histogram.as_ref().is_some_and(|rh| {
-                            rh.sum.to_bits() != mimir_tsdb::chunkenc::STALE_NAN_BITS
-                        })
+                        && right_histogram
+                            .as_ref()
+                            .is_some_and(|rh| rh.sum.to_bits() != STALE_NAN_BITS)
                         && right_t <= ts + lookback_delta
                     {
                         let metric_name = self
@@ -397,17 +378,17 @@ impl InstantVectorSelector {
                     }
                 } else if self.selector.smoothed
                     && value_type == ValueType::Float
-                    && right_f.to_bits() != mimir_tsdb::chunkenc::STALE_NAN_BITS
+                    && right_f.to_bits() != STALE_NAN_BITS
                     && right_t <= ts + lookback_delta
                 {
                     f += (right_f - f) * (ts - t) as f64 / (right_t - t) as f64;
                 }
             }
 
-            if f.to_bits() == mimir_tsdb::chunkenc::STALE_NAN_BITS
-                || histogram.as_ref().is_some_and(|histogram| {
-                    histogram.sum.to_bits() == mimir_tsdb::chunkenc::STALE_NAN_BITS
-                })
+            if f.to_bits() == STALE_NAN_BITS
+                || histogram
+                    .as_ref()
+                    .is_some_and(|histogram| histogram.sum.to_bits() == STALE_NAN_BITS)
             {
                 step_t += self.selector.time_range.interval_milliseconds;
                 continue;
@@ -466,100 +447,7 @@ impl InstantVectorSelector {
             step_t += self.selector.time_range.interval_milliseconds;
         }
 
-        Ok(data)
-    }
-}
-
-impl InstantVectorOperator for InstantVectorSelector {
-    fn next_series(&mut self) -> Result<InstantVectorSeriesData, Error> {
-        let series_index = self.current_series_index;
-        self.current_series_index += 1;
-        let (series, matches_subsets) = match self.selector.next_series() {
-            Ok(next) => next,
-            Err(err) => {
-                if err.is_eos() {
-                    if let Some(stats) = &mut self.evaluation_stats {
-                        stats.flush_query_stats();
-                    }
-                }
-                return Err(err);
-            }
-        };
-        self.subset_matches = matches_subsets;
-        let _ = series_index;
-        self.pending_replay = false;
-        self.scratch_replay_status = ValueType::None;
-        // The previous series' general path has finished with any replayed prefix, so its
-        // tracked charge can be released now (the allocation is kept for reuse).
-        release_tracked(
-            &mut self.scratch_replay,
-            &mut self.scratch_replay_charged,
-            &self.selector.tracker,
-        );
-
-        if self.fast_path_enabled && self.bulk_float_fast_path_eligible() {
-            let series = Arc::clone(&series);
-            if self.bulk_read_floats(series)? {
-                self.fast_path_used = true;
-                return self.next_series_bulk_floats();
-            }
-        }
-
-        let inner = match self.pending_iterator.take() {
-            Some(iterator) => iterator,
-            None => SeriesIterator::new(Arc::clone(&series), self.selector.skip_histogram_buckets),
-        };
-        let iterator = if self.pending_replay {
-            self.pending_replay = false;
-            let replay = std::mem::take(&mut self.scratch_replay);
-            let status = self.scratch_replay_status;
-            self.scratch_replay_status = ValueType::None;
-            SeriesIterator::from_replay(replay, inner, status)
-        } else {
-            inner
-        };
-        self.next_series_general(series_index, iterator)
-    }
-}
-
-impl InstantVectorSelector {
-    fn interpolate_histogram(
-        &mut self,
-        h1: &FloatHistogram,
-        t1: i64,
-        h2: &FloatHistogram,
-        t2: i64,
-        t: i64,
-        metric_name: &str,
-    ) -> Result<Option<Arc<FloatHistogram>>, Error> {
-        let is_counter = h1.counter_reset_hint != CounterResetHint::GaugeType
-            || h2.counter_reset_hint != CounterResetHint::GaugeType;
-        let mut emit = |operation| {
-            self.annotations.add(
-                crate::types::annotations::new_mismatched_custom_buckets_histograms_info(
-                    self.selector.expression_position,
-                    operation,
-                ),
-            );
-        };
-        match interpolate_histograms(h1, t1, h2, t2, t, is_counter, &mut emit) {
-            Ok(histogram) => Ok(Some(Arc::new(histogram))),
-            Err(error) => {
-                if error.kind == mimir_tsdb::chunkenc::HistogramErrorKind::IncompatibleSchema
-                    || error.kind == mimir_tsdb::chunkenc::HistogramErrorKind::InvalidSchema
-                {
-                    self.annotations.add(
-                        crate::types::annotations::new_mixed_exponential_custom_histograms_warning(
-                            metric_name,
-                            self.selector.expression_position,
-                        ),
-                    );
-                    Ok(None)
-                } else {
-                    Err(Error::from(error.to_string()))
-                }
-            }
-        }
+        Ok(())
     }
 }
 
@@ -626,3 +514,96 @@ impl SeriesOperator for InstantVectorSelector {
         Ok(metadata)
     }
 }
+
+impl InstantVectorSelector {
+    fn interpolate_histogram(
+        &mut self,
+        h1: &FloatHistogram,
+        t1: i64,
+        h2: &FloatHistogram,
+        t2: i64,
+        t: i64,
+        metric_name: &str,
+    ) -> Result<Option<Arc<FloatHistogram>>, Error> {
+        let is_counter = h1.counter_reset_hint != CounterResetHint::GaugeType
+            || h2.counter_reset_hint != CounterResetHint::GaugeType;
+        let mut emit = |operation| {
+            self.annotations.add(
+                crate::types::annotations::new_mismatched_custom_buckets_histograms_info(
+                    self.selector.expression_position,
+                    operation,
+                ),
+            );
+        };
+        match interpolate_histograms(h1, t1, h2, t2, t, is_counter, &mut emit) {
+            Ok(histogram) => Ok(Some(Arc::new(histogram))),
+            Err(error) => {
+                if error.kind == mimir_tsdb::chunkenc::HistogramErrorKind::IncompatibleSchema
+                    || error.kind == mimir_tsdb::chunkenc::HistogramErrorKind::InvalidSchema
+                {
+                    self.annotations.add(
+                        crate::types::annotations::new_mixed_exponential_custom_histograms_warning(
+                            metric_name,
+                            self.selector.expression_position,
+                        ),
+                    );
+                    Ok(None)
+                } else {
+                    Err(Error::from(error.to_string()))
+                }
+            }
+        }
+    }
+}
+
+impl InstantVectorOperator for InstantVectorSelector {
+    fn next_series(&mut self) -> Result<InstantVectorSeriesData, Error> {
+        let series_index = self.current_series_index;
+        self.current_series_index += 1;
+        let (series, matches_subsets) = match self.selector.next_series() {
+            Ok(next) => next,
+            Err(err) => {
+                if err.is_eos() {
+                    if let Some(stats) = &mut self.evaluation_stats {
+                        stats.flush_query_stats();
+                    }
+                }
+                return Err(err);
+            }
+        };
+        self.subset_matches = matches_subsets;
+
+        let lookback_delta = self.selector.lookback_delta_ms;
+        let mut data = InstantVectorSeriesData::default();
+        let start_t = self.selector.time_range.start_t;
+
+        let memoized = if self.float_batch_fast_path_eligible() {
+            let iterator =
+                SeriesIterator::new(Arc::clone(&series), self.selector.skip_histogram_buckets);
+            match self.next_series_float_batch(iterator, &mut data, start_t)? {
+                Some((iterator, prev, step_t)) => {
+                    let memoized = MemoizedSeriesIterator::from_positioned(
+                        iterator,
+                        lookback_delta.saturating_sub(1),
+                        ValueType::FloatHistogram,
+                        prev,
+                    );
+                    self.next_series_memoized(series_index, memoized, &mut data, step_t)?;
+                    return Ok(data);
+                }
+                None => return Ok(data),
+            }
+        } else {
+            let iterator =
+                SeriesIterator::new(Arc::clone(&series), self.selector.skip_histogram_buckets);
+            MemoizedSeriesIterator::new(iterator, lookback_delta.saturating_sub(1))
+        };
+
+        self.next_series_memoized(series_index, memoized, &mut data, start_t)?;
+        Ok(data)
+    }
+}
+
+#[cfg(test)]
+#[path = "instant_memory_tests.rs"]
+mod instant_memory_tests;

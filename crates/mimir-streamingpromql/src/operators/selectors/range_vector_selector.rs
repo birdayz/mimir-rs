@@ -18,17 +18,51 @@ use crate::operators::functions::rate_increase::{
 use crate::types::operator::FastFloatRangeFunc;
 use crate::types::pool::{get_fpoint_slice, F_POINT_SIZE};
 use crate::types::InstantVectorSeriesData;
+use mimir_proto::client::streaming::MemoryConsumptionSource;
 
 use super::extend_range_vector::{ExtendedPointsMode, RevertibleExtendedPointsState};
 use super::iterator::{SeriesIterator, ValueType};
 use super::selector::Selector;
-use super::{release_tracked, reserve_tracked};
 
 /// Bulk reads give up (and hand their points to the regular buffers) once they hold more than this.
 const BULK_READ_FALLBACK_POINTS: usize = 4096;
 const BULK_READ_BATCH: usize = 256;
 const BULK_READ_MAX_POINTS: usize = BULK_READ_FALLBACK_POINTS + BULK_READ_BATCH;
 const STEP_COUNT_SIZE: u64 = std::mem::size_of::<(i64, i64)>() as u64;
+
+/// Grows `vec` to hold `additional` more elements, charging the new capacity to `tracker` first.
+/// `charged` is the number of bytes of `vec` currently charged.
+fn reserve_tracked<T>(
+    vec: &mut Vec<T>,
+    charged: &mut u64,
+    additional: usize,
+    max_capacity: usize,
+    elem_size: u64,
+    tracker: &MemoryConsumptionTracker,
+) -> Result<(), Error> {
+    let needed = vec.len() + additional;
+    if needed <= vec.capacity() {
+        return Ok(());
+    }
+    let new_capacity = needed.max(vec.capacity().saturating_mul(2).min(max_capacity));
+    let new_bytes = new_capacity as u64 * elem_size;
+    tracker.increase_memory_consumption_by_source(
+        new_bytes.saturating_sub(*charged),
+        MemoryConsumptionSource::FPointSlices,
+    )?;
+    vec.reserve_exact(new_capacity - vec.len());
+    *charged = new_bytes.max(*charged);
+    Ok(())
+}
+
+fn release_tracked<T>(vec: &mut Vec<T>, charged: &mut u64, tracker: &MemoryConsumptionTracker) {
+    *vec = Vec::new();
+    if *charged > 0 {
+        tracker
+            .decrease_memory_consumption_by_source(*charged, MemoryConsumptionSource::FPointSlices);
+        *charged = 0;
+    }
+}
 
 pub struct RangeVectorSelector {
     pub selector: Selector,

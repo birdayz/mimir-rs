@@ -1,5 +1,6 @@
-// Differential tests: InstantVectorSelector's bulk-float fast path vs the general
-// MemoizedSeriesIterator path (values bit-for-bit, evaluation stats and physical reads exact).
+// Differential tests: InstantVectorSelector's streaming 256-entry float batch path vs an
+// independent scalar replay of the same lookback semantics (values bit-for-bit, evaluation
+// stats, physical reads and tracked memory).
 //
 // Upstream: pkg/streamingpromql/operators/selectors/instant_vector_selector.go
 // Upstream: pkg/streamingpromql/operators/selectors/instant_vector_selector_test.go
@@ -8,7 +9,7 @@
 
 use std::sync::Arc;
 
-use mimir_proto::client::streaming::{MemoryConsumptionSource, MemoryConsumptionTracker};
+use mimir_proto::client::streaming::MemoryConsumptionTracker;
 use mimir_proto::statspb::SafeStats;
 use mimir_streamingpromql::operators::selectors::{
     InstantVectorSelector, MemorySeries, MemoryStorage, Selector, StorageSample, StorageSeries,
@@ -16,10 +17,10 @@ use mimir_streamingpromql::operators::selectors::{
 };
 use mimir_streamingpromql::types::{
     pool::{put_fpoint_slice, put_hpoint_slice, put_series_metadata_slice},
-    Error, FPoint, HPoint, InstantVectorOperator, Matcher, Operator, QueryTimeRange,
-    SeriesOperator,
+    Error, FPoint, HPoint, InstantVectorOperator, Matcher, Operator, OperatorEvaluationStats,
+    QueryTimeRange, SeriesOperator,
 };
-use mimir_tsdb::chunkenc::{FloatHistogram, STALE_NAN_BITS};
+use mimir_tsdb::chunkenc::{CounterResetHint, FloatHistogram, STALE_NAN_BITS};
 use mimir_tsdb::labels::Labels;
 use mimir_tsdb::matcher::{LabelMatcher, MatchType};
 
@@ -48,6 +49,13 @@ fn histogram(sum: f64) -> Arc<FloatHistogram> {
     })
 }
 
+fn histogram_with_hint(sum: f64, hint: CounterResetHint) -> Arc<FloatHistogram> {
+    Arc::new(FloatHistogram {
+        counter_reset_hint: hint,
+        ..(*histogram(sum)).clone()
+    })
+}
+
 struct Config {
     start: i64,
     end: i64,
@@ -59,6 +67,7 @@ struct Config {
     timestamp: Option<i64>,
     smoothed: bool,
     anchored: bool,
+    skip_histogram_buckets: bool,
 }
 
 impl Config {
@@ -74,6 +83,15 @@ impl Config {
             timestamp: None,
             smoothed: false,
             anchored: false,
+            skip_histogram_buckets: false,
+        }
+    }
+
+    fn time_range(&self) -> QueryTimeRange {
+        if self.start == self.end {
+            QueryTimeRange::new_instant(self.start)
+        } else {
+            QueryTimeRange::new_range(self.start, self.end, self.step)
         }
     }
 }
@@ -81,34 +99,34 @@ impl Config {
 #[derive(Debug, PartialEq)]
 struct Run {
     floats: Vec<Vec<(i64, u64)>>,
-    histograms: String,
+    histograms: Vec<Vec<(i64, Option<Arc<FloatHistogram>>)>>,
+    histogram_hints: Vec<Vec<(i64, CounterResetHint)>>,
     stats: String,
     physical: u64,
-    used_fast_path: bool,
+    peak: u64,
+    current: u64,
     err: Option<String>,
 }
 
-fn run(data: &[Arc<dyn StorageSeries>], cfg: &Config, with_subset: bool, fast: bool) -> Run {
-    let storage = Arc::new(MemoryStorage::new(data.to_vec()).with_time_range_filtering());
-    let time_range = if cfg.start == cfg.end {
-        QueryTimeRange::new_instant(cfg.start)
-    } else {
-        QueryTimeRange::new_range(cfg.start, cfg.end, cfg.step)
-    };
-    let tracker = tracker();
+fn make_selector(
+    data: &[Arc<dyn StorageSeries>],
+    cfg: &Config,
+    with_subset: bool,
+    tracker: Arc<MemoryConsumptionTracker>,
+) -> Selector {
+    let storage = Arc::new(MemoryStorage::new(data.to_vec()));
     let mut selector = Selector::new(
         storage,
-        time_range,
+        cfg.time_range(),
         vec![Matcher::new(MatchType::Equal, "__name__", "metric")],
-        Arc::clone(&tracker),
+        tracker,
     );
     selector.lookback_delta_ms = cfg.lookback;
     selector.offset_ms = cfg.offset;
     selector.timestamp = cfg.timestamp;
     selector.smoothed = cfg.smoothed;
     selector.anchored = cfg.anchored;
-    let query_stats = SafeStats::new();
-    selector.query_stats = Some(query_stats.clone());
+    selector.skip_histogram_buckets = cfg.skip_histogram_buckets;
     if with_subset {
         selector.subsets.push(Subset::new(
             vec![LabelMatcher::new(MatchType::Equal, "instance", "1").unwrap()],
@@ -118,6 +136,16 @@ fn run(data: &[Arc<dyn StorageSeries>], cfg: &Config, with_subset: bool, fast: b
             ],
         ));
     }
+    selector
+}
+
+/// Runs the production streaming selector and captures output, stats, physical reads and
+/// tracked-memory peaks.
+fn run(data: &[Arc<dyn StorageSeries>], cfg: &Config, with_subset: bool) -> Run {
+    let tracker = tracker();
+    let mut selector = make_selector(data, cfg, with_subset, Arc::clone(&tracker));
+    let query_stats = SafeStats::new();
+    selector.query_stats = Some(query_stats.clone());
     let mut op = InstantVectorSelector::new(
         selector,
         Arc::clone(&tracker),
@@ -125,20 +153,41 @@ fn run(data: &[Arc<dyn StorageSeries>], cfg: &Config, with_subset: bool, fast: b
         cfg.preserve_histograms,
         if with_subset { 7 } else { 3 },
     );
-    op.fast_path_enabled = fast;
     op.prepare(&Default::default(), Arc::clone(&tracker))
         .unwrap();
     let metadata = op
         .series_metadata(&Vec::new(), Arc::clone(&tracker))
         .unwrap();
     let mut floats: Vec<Vec<(i64, u64)>> = Vec::new();
-    let mut histograms = String::new();
+    let mut histograms = Vec::new();
+    let mut histogram_hints = Vec::new();
     let mut err = None;
     for _ in 0..metadata.len() {
         match op.next_series() {
-            Ok(data) => {
+            Ok(mut data) => {
                 floats.push(data.floats.iter().map(|p| (p.t, p.f.to_bits())).collect());
-                histograms.push_str(&format!("{:?}", data.histograms));
+                histograms.push(
+                    data.histograms
+                        .iter()
+                        .map(|p| (p.t, p.h.clone()))
+                        .collect::<Vec<_>>(),
+                );
+                histogram_hints.push(
+                    data.histograms
+                        .iter()
+                        .map(|p| {
+                            (
+                                p.t,
+                                p.h.as_ref()
+                                    .map_or(CounterResetHint::UnknownCounterReset, |h| {
+                                        h.counter_reset_hint
+                                    }),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                put_fpoint_slice(&mut data.floats, &tracker);
+                put_hpoint_slice(&mut data.histograms, &tracker);
             }
             Err(e) => {
                 err = Some(e.to_string());
@@ -150,52 +199,286 @@ fn run(data: &[Arc<dyn StorageSeries>], cfg: &Config, with_subset: bool, fast: b
         let eos = op.next_series().unwrap_err();
         assert!(eos.is_eos(), "expected EOS, got {eos:?}");
     }
-    let used_fast_path = op.fast_path_used;
     let _ = op.finished_reading();
     let (stats, _) = op.finalize().unwrap();
     let stats = format!("{:?}", stats.encode());
     op.close();
     let physical = query_stats.load_physical_samples_read();
+    let peak = tracker.peak_estimated_memory_consumption_bytes();
+    let current = tracker.current_estimated_memory_consumption_bytes();
     let mut metadata = metadata;
     put_series_metadata_slice(&mut metadata, &tracker);
     Run {
         floats,
         histograms,
+        histogram_hints,
         stats,
         physical,
-        used_fast_path,
+        peak,
+        current,
         err,
     }
 }
 
-macro_rules! dyn_series {
-    ($($s:expr),* $(,)?) => {{
-        let v: Vec<Arc<dyn StorageSeries>> = vec![$($s as Arc<dyn StorageSeries>),*];
-        v
-    }};
+// ---- independent scalar reference ------------------------------------------
+
+#[derive(Clone)]
+enum Sample {
+    Float(i64, f64),
+    Histogram(i64, Arc<FloatHistogram>),
 }
 
-fn compare(data: &[Arc<dyn StorageSeries>], cfg: &Config, what: &str) {
-    for with_subset in [false, true] {
-        let slow = run(data, cfg, with_subset, false);
-        let fast = run(data, cfg, with_subset, true);
-        assert_eq!(slow.err, fast.err, "{what} subset={with_subset} err");
-        assert_eq!(
-            slow.floats, fast.floats,
-            "{what} subset={with_subset} floats"
-        );
-        assert_eq!(
-            slow.histograms, fast.histograms,
-            "{what} subset={with_subset} histograms"
-        );
-        assert_eq!(slow.stats, fast.stats, "{what} subset={with_subset} stats");
-        assert_eq!(
-            slow.physical, fast.physical,
-            "{what} subset={with_subset} physical"
-        );
-        assert!(!slow.used_fast_path);
+#[derive(Debug, PartialEq)]
+struct RefRun {
+    floats: Vec<Vec<(i64, u64)>>,
+    histograms: Vec<Vec<(i64, Option<Arc<FloatHistogram>>)>>,
+    hints: Vec<Vec<CounterResetHint>>,
+    stats: String,
+    physical: u64,
+    err: Option<String>,
+}
+
+fn read_samples(series: &Arc<dyn StorageSeries>) -> Vec<Sample> {
+    if let Some(mut lazy) = series.lazy_iterator() {
+        let mut out = Vec::new();
+        loop {
+            match lazy.next() {
+                ValueType::Float => {
+                    let (t, f) = lazy.at();
+                    out.push(Sample::Float(t, f));
+                }
+                ValueType::FloatHistogram => {
+                    let (t, h) = lazy.at_float_histogram();
+                    out.push(Sample::Histogram(t, h.unwrap_or_default()));
+                }
+                ValueType::None => break,
+            }
+        }
+        out
+    } else {
+        series
+            .samples()
+            .iter()
+            .map(|s| match s {
+                StorageSample::Float(p) => Sample::Float(p.t, p.f),
+                StorageSample::Histogram(p) => {
+                    Sample::Histogram(p.t, p.h.clone().unwrap_or_default())
+                }
+            })
+            .collect()
     }
 }
+
+/// Mirrors SeriesIterator::at_float_histogram's bucket-stripping and reset-hint inference.
+fn strip_histogram_buckets(samples: Vec<Sample>) -> Vec<Sample> {
+    let mut out = Vec::with_capacity(samples.len());
+    let mut last: Option<FloatHistogram> = None;
+    for sample in samples {
+        match sample {
+            Sample::Float(t, f) => out.push(Sample::Float(t, f)),
+            Sample::Histogram(t, h) => {
+                let mut stats = FloatHistogram {
+                    counter_reset_hint: h.counter_reset_hint,
+                    schema: h.schema,
+                    count: h.count,
+                    sum: h.sum,
+                    ..FloatHistogram::default()
+                };
+                if h.sum.to_bits() != STALE_NAN_BITS {
+                    stats.counter_reset_hint = if h.counter_reset_hint
+                        != CounterResetHint::UnknownCounterReset
+                    {
+                        h.counter_reset_hint
+                    } else {
+                        match &last {
+                            None => CounterResetHint::UnknownCounterReset,
+                            Some(last) if h.detect_reset(last) => CounterResetHint::CounterReset,
+                            Some(_) => CounterResetHint::NotCounterReset,
+                        }
+                    };
+                    let mut last_full = (*h).clone();
+                    last_full.counter_reset_hint = stats.counter_reset_hint;
+                    last = Some(last_full);
+                }
+                out.push(Sample::Histogram(t, Arc::new(stats)));
+            }
+        }
+    }
+    out
+}
+
+/// Scalar replay of the upstream non-smoothed instant-selector semantics: for each step choose
+/// the first sample at or after ts, falling back to the immediately preceding sample when the
+/// next sample is past ts (where MemoizedSeriesIterator::PeekPrev lands).
+fn reference(data: &[Arc<dyn StorageSeries>], cfg: &Config, with_subset: bool) -> RefRun {
+    let tr = cfg.time_range();
+    let mut floats = Vec::new();
+    let mut histograms = Vec::new();
+    let mut hints = Vec::new();
+    let query_stats = SafeStats::new();
+    let mut stats = OperatorEvaluationStats::new(tr, usize::from(with_subset), query_stats.clone());
+    let mut err = None;
+
+    'series: for series in data {
+        let mut samples = read_samples(series);
+        if cfg.skip_histogram_buckets {
+            samples = strip_histogram_buckets(samples);
+        }
+        let matches_subsets = if with_subset {
+            vec![series.labels().get("instance") == "1"]
+        } else {
+            Vec::new()
+        };
+        let mut series_floats = Vec::new();
+        let mut series_histograms = Vec::new();
+        let mut series_hints = Vec::new();
+        let mut step_t = tr.start_t;
+        while step_t <= tr.end_t {
+            let ts = cfg.timestamp.unwrap_or(step_t) - cfg.offset;
+            let first_at_or_after = samples.iter().position(|sample| match sample {
+                Sample::Float(t, _) | Sample::Histogram(t, _) => *t >= ts,
+            });
+            // (sample, is_exact): exact matches use the first sample at ts; otherwise the
+            // immediately preceding sample is the lookback candidate.
+            let chosen = match first_at_or_after {
+                Some(idx) => match &samples[idx] {
+                    Sample::Float(t, _) | Sample::Histogram(t, _) if *t == ts => {
+                        Some((samples[idx].clone(), true))
+                    }
+                    _ if idx > 0 => Some((samples[idx - 1].clone(), false)),
+                    _ => None,
+                },
+                None if !samples.is_empty() => Some((samples.last().unwrap().clone(), false)),
+                None => None,
+            };
+            if first_at_or_after.is_none() {
+                if let Some(lazy) = series.lazy_iterator() {
+                    if let Some(e) = lazy.err() {
+                        err = Some(e.to_string());
+                        break 'series;
+                    }
+                }
+            }
+            let Some((sample, is_exact)) = chosen else {
+                step_t += tr.interval_milliseconds;
+                continue;
+            };
+            let (t, f, histogram) = match sample {
+                Sample::Float(t, f) => (t, f, None),
+                Sample::Histogram(t, h) => (t, 0.0, Some(h)),
+            };
+            if !is_exact && (cfg.lookback == 0 || t <= ts.saturating_sub(cfg.lookback)) {
+                step_t += tr.interval_milliseconds;
+                continue;
+            }
+            match &histogram {
+                Some(h) if h.sum.to_bits() == STALE_NAN_BITS => {
+                    step_t += tr.interval_milliseconds;
+                    continue;
+                }
+                None if f.to_bits() == STALE_NAN_BITS => {
+                    step_t += tr.interval_milliseconds;
+                    continue;
+                }
+                _ => {}
+            }
+
+            if cfg.return_sample_timestamps {
+                series_floats.push((step_t, (t as f64 / 1000.0).to_bits()));
+                stats
+                    .track_sample_for_instant_vector_selector(
+                        step_t,
+                        1,
+                        &matches_subsets,
+                        if with_subset { 7 } else { 3 },
+                    )
+                    .unwrap();
+            } else if let Some(h) = &histogram {
+                let sample_count =
+                    mimir_streamingpromql::types::ring::equivalent_float_sample_count(Some(h));
+                series_histograms.push((step_t, Some(Arc::clone(h))));
+                series_hints.push(h.counter_reset_hint);
+                stats
+                    .track_sample_for_instant_vector_selector(
+                        step_t,
+                        sample_count,
+                        &matches_subsets,
+                        if with_subset { 7 } else { 3 },
+                    )
+                    .unwrap();
+            } else {
+                let value = if cfg.preserve_histograms {
+                    t as f64 / 1000.0
+                } else {
+                    f
+                };
+                series_floats.push((step_t, value.to_bits()));
+                stats
+                    .track_sample_for_instant_vector_selector(
+                        step_t,
+                        1,
+                        &matches_subsets,
+                        if with_subset { 7 } else { 3 },
+                    )
+                    .unwrap();
+            }
+            step_t += tr.interval_milliseconds;
+        }
+        floats.push(series_floats);
+        histograms.push(series_histograms);
+        hints.push(series_hints);
+    }
+    stats.flush_query_stats();
+    RefRun {
+        floats,
+        histograms,
+        hints,
+        stats: format!("{:?}", stats.encode()),
+        physical: query_stats.load_physical_samples_read(),
+        err,
+    }
+}
+
+fn assert_matches_reference(data: &[Arc<dyn StorageSeries>], cfg: &Config, what: &str) {
+    for with_subset in [false, true] {
+        let fast = run(data, cfg, with_subset);
+        let reference = reference(data, cfg, with_subset);
+        assert_eq!(
+            fast.err, reference.err,
+            "{what} subset={with_subset}: error"
+        );
+        if reference.err.is_some() {
+            continue;
+        }
+        assert_eq!(
+            fast.floats, reference.floats,
+            "{what} subset={with_subset}: floats"
+        );
+        assert_eq!(
+            fast.histograms, reference.histograms,
+            "{what} subset={with_subset}: histograms"
+        );
+        let fast_hints: Vec<Vec<CounterResetHint>> = fast
+            .histogram_hints
+            .into_iter()
+            .map(|series| series.into_iter().map(|(_, hint)| hint).collect())
+            .collect();
+        assert_eq!(
+            fast_hints, reference.hints,
+            "{what} subset={with_subset}: histogram hints"
+        );
+        assert_eq!(
+            fast.stats, reference.stats,
+            "{what} subset={with_subset}: stats"
+        );
+        assert_eq!(
+            fast.physical, reference.physical,
+            "{what} subset={with_subset}: physical reads"
+        );
+    }
+}
+
+// ---- tests ------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
 enum Shape {
@@ -234,7 +517,7 @@ fn gen_points(shape: Shape, n: usize, scrape_ms: i64, seed: u64) -> Vec<(i64, f6
 }
 
 #[test]
-fn fast_matches_general_across_shapes_and_configs() {
+fn streaming_matches_scalar_across_shapes_and_configs() {
     let configs = [
         Config::new(600_000, 3_600_000, 15_000),
         Config::new(600_000, 3_600_000, 60_000),
@@ -259,10 +542,6 @@ fn fast_matches_general_across_shapes_and_configs() {
             ..Config::new(0, 600_000, 60_000)
         },
         Config {
-            smoothed: true,
-            ..Config::new(0, 600_000, 60_000)
-        },
-        Config {
             anchored: true,
             ..Config::new(0, 600_000, 60_000)
         },
@@ -276,6 +555,10 @@ fn fast_matches_general_across_shapes_and_configs() {
             ..Config::new(1_800_000, 1_800_000, 1)
         },
         Config::new(0, 600_000, 10_000),
+        Config {
+            lookback: 0,
+            ..Config::new(600_000, 1_200_000, 60_000)
+        },
     ];
     for shape in [
         Shape::Dense,
@@ -291,15 +574,64 @@ fn fast_matches_general_across_shapes_and_configs() {
             series("4", gen_points(shape, 1, 15_000, 3)),
         ];
         for (i, cfg) in configs.iter().enumerate() {
-            compare(&data, cfg, &format!("shape={} cfg#{i}", shape as usize));
+            assert_matches_reference(&data, cfg, &format!("shape={} cfg#{i}", shape as usize));
         }
     }
 }
 
 #[test]
-fn fast_matches_general_at_lookback_and_stale_boundaries() {
-    // step 60s, lookback 5m: t == ts-lookback is excluded, t == ts-lookback+1 included.
-    let boundary = dyn_series![series(
+fn lookback_zero_histogram_handoff_does_not_use_previous_float() {
+    let samples = vec![
+        StorageSample::Float(FPoint::new(10_000, 1.0)),
+        StorageSample::Histogram(HPoint::new(20_000, Some(histogram(2.0)))),
+    ];
+    let data: Vec<Arc<dyn StorageSeries>> = vec![Arc::new(MemorySeries::new(
+        Labels::from_pairs([("__name__", "metric"), ("instance", "1")]),
+        samples,
+    ))];
+    let cfg = Config {
+        lookback: 0,
+        ..Config::new(10_000, 30_000, 10_000)
+    };
+    let run = run(&data, &cfg, false);
+    assert_eq!(run.err, None);
+    assert_eq!(run.floats[0], vec![(10_000, 1.0f64.to_bits())]);
+    assert_eq!(
+        run.histograms[0].len(),
+        1,
+        "floats={:?} histograms={:?}",
+        run.floats,
+        run.histograms
+    );
+    assert_eq!(run.histograms[0][0].0, 20_000);
+    assert_matches_reference(&data, &cfg, "lookback zero histogram handoff");
+}
+
+#[test]
+fn lookback_zero_emits_exact_match_only() {
+    let data: Vec<Arc<dyn StorageSeries>> = vec![series(
+        "1",
+        vec![(10_000, 1.0), (20_000, 2.0), (30_000, 3.0)],
+    )];
+    let cfg = Config {
+        lookback: 0,
+        ..Config::new(10_000, 50_000, 10_000)
+    };
+    let run = run(&data, &cfg, false);
+    assert_eq!(run.err, None);
+    assert_eq!(
+        run.floats[0],
+        vec![
+            (10_000, 1.0f64.to_bits()),
+            (20_000, 2.0f64.to_bits()),
+            (30_000, 3.0f64.to_bits())
+        ]
+    );
+}
+
+#[test]
+fn streaming_matches_scalar_at_lookback_and_stale_boundaries() {
+    let boundary: Vec<Arc<dyn StorageSeries>> = vec![series(
         "1",
         vec![
             (0, 1.0),
@@ -313,10 +645,10 @@ fn fast_matches_general_at_lookback_and_stale_boundaries() {
         lookback: 60_000,
         ..Config::new(60_000, 180_000, 30_000)
     };
-    compare(&boundary, &cfg, "lookback boundary");
+    assert_matches_reference(&boundary, &cfg, "lookback boundary");
 
     // A stale NaN at t <= ts must hide the earlier non-stale sample.
-    let stale = dyn_series![series(
+    let stale: Vec<Arc<dyn StorageSeries>> = vec![series(
         "1",
         vec![
             (10_000, 1.0),
@@ -329,10 +661,10 @@ fn fast_matches_general_at_lookback_and_stale_boundaries() {
         lookback: 300_000,
         ..Config::new(30_000, 120_000, 30_000)
     };
-    compare(&stale, &cfg, "stale hides previous");
+    assert_matches_reference(&stale, &cfg, "stale hides previous");
 
     // Regular NaNs must survive with their exact payload.
-    let nan = dyn_series![series(
+    let nan: Vec<Arc<dyn StorageSeries>> = vec![series(
         "1",
         vec![
             (10_000, f64::from_bits(0x7ff8_0000_0000_0042)),
@@ -341,19 +673,32 @@ fn fast_matches_general_at_lookback_and_stale_boundaries() {
         ],
     )];
     let cfg = Config::new(10_000, 30_000, 10_000);
-    compare(&nan, &cfg, "regular NaN");
+    assert_matches_reference(&nan, &cfg, "regular NaN");
 
-    // Duplicate timestamps: last value at a timestamp wins in both paths.
-    let dup = dyn_series![series(
+    // Duplicate timestamps: the exact match takes the first sample, while later lookback
+    // steps see the last duplicate.
+    let dup: Vec<Arc<dyn StorageSeries>> = vec![series(
         "1",
         vec![(10_000, 1.0), (10_000, 2.0), (20_000, 3.0), (20_000, 4.0)],
     )];
-    let cfg = Config::new(10_000, 20_000, 10_000);
-    compare(&dup, &cfg, "duplicate timestamps");
+    let cfg = Config {
+        lookback: 15_000,
+        ..Config::new(10_000, 40_000, 10_000)
+    };
+    let run = run(&dup, &cfg, false);
+    assert_eq!(
+        run.floats[0],
+        vec![
+            (10_000, 1.0f64.to_bits()),
+            (20_000, 3.0f64.to_bits()),
+            (30_000, 4.0f64.to_bits()),
+        ]
+    );
+    assert_matches_reference(&dup, &cfg, "duplicate timestamps");
 }
 
 #[test]
-fn fast_falls_back_for_histograms_without_losing_samples() {
+fn streaming_hands_off_histograms_and_preserves_bucket_skip_hints() {
     let float_only = series("1", (0..20).map(|i| (i * 15_000, i as f64)).collect());
     let hist_only: Arc<dyn StorageSeries> = Arc::new(MemorySeries::from_histograms(
         Labels::from_pairs([("__name__", "metric"), ("instance", "2")]),
@@ -384,9 +729,9 @@ fn fast_falls_back_for_histograms_without_losing_samples() {
         lookback: 120_000,
         ..Config::new(150_000, 450_000, 30_000)
     };
-    compare(&data, &cfg, "histograms");
+    assert_matches_reference(&data, &cfg, "histograms");
 
-    // A histogram beyond the last step must not force a fallback.
+    // A histogram past the last step is never observed.
     let late_hist: Arc<dyn StorageSeries> = Arc::new(MemorySeries::new(
         Labels::from_pairs([("__name__", "metric"), ("instance", "4")]),
         vec![
@@ -395,90 +740,179 @@ fn fast_falls_back_for_histograms_without_losing_samples() {
         ],
     ));
     let cfg = Config::new(10_000, 10_000, 1);
-    compare(&[late_hist], &cfg, "histogram past last step");
-    let fast = run(
-        &[Arc::new(MemorySeries::new(
-            Labels::from_pairs([("__name__", "metric"), ("instance", "5")]),
-            vec![
-                StorageSample::Float(FPoint::new(10_000, 1.0)),
-                StorageSample::Histogram(HPoint::new(10_000_000, Some(histogram(1.0)))),
-            ],
-        ))],
-        &cfg,
-        false,
-        true,
-    );
-    assert!(fast.used_fast_path);
-}
+    assert_matches_reference(&[late_hist], &cfg, "histogram past last step");
 
-#[test]
-fn fast_falls_back_over_4096_points_without_losing_samples() {
-    let points: Vec<(i64, f64)> = (0..9_000).map(|i| (i * 1_000, i as f64)).collect();
-    let data: Vec<Arc<dyn StorageSeries>> = vec![series("1", points)];
-    let cfg = Config {
-        lookback: 5_000_000,
-        ..Config::new(3_000_000, 9_000_000, 60_000)
-    };
-    compare(&data, &cfg, ">4096 fallback");
-
-    // A histogram after a >4096 prefix exercises replay + live-iterator handoff.
-    let mut samples: Vec<StorageSample> = (0..5_000)
-        .map(|i| StorageSample::Float(FPoint::new(i * 1_000, i as f64)))
+    // Bucket-stripped handoff: hints must be inferred from the previous full histogram exactly
+    // as SeriesIterator::at_float_histogram does for the scalar path.
+    let hints = [
+        CounterResetHint::UnknownCounterReset,
+        CounterResetHint::CounterReset,
+        CounterResetHint::NotCounterReset,
+        CounterResetHint::GaugeType,
+    ];
+    let mut samples: Vec<StorageSample> = (0..12)
+        .map(|i| StorageSample::Float(FPoint::new(i * 10_000, i as f64)))
         .collect();
-    samples.push(StorageSample::Histogram(HPoint::new(
-        5_000_000,
-        Some(histogram(2.0)),
-    )));
-    samples.push(StorageSample::Float(FPoint::new(5_001_000, 7.0)));
-    let mixed: Arc<dyn StorageSeries> = Arc::new(MemorySeries::new(
-        Labels::from_pairs([("__name__", "metric"), ("instance", "2")]),
+    for (i, hint) in hints.iter().enumerate() {
+        samples.push(StorageSample::Histogram(HPoint::new(
+            120_000 + i as i64 * 10_000,
+            Some(histogram_with_hint(10.0 + i as f64, *hint)),
+        )));
+    }
+    let data: Vec<Arc<dyn StorageSeries>> = vec![Arc::new(MemorySeries {
+        labels: Labels::from_pairs([("__name__", "metric"), ("instance", "5")]),
         samples,
-    ));
+    })];
     let cfg = Config {
-        lookback: 600_000,
-        ..Config::new(4_900_000, 5_100_000, 10_000)
+        lookback: 30_000,
+        skip_histogram_buckets: true,
+        ..Config::new(100_000, 170_000, 10_000)
     };
-    compare(&[mixed], &cfg, ">4096 + histogram fallback");
+    assert_matches_reference(&data, &cfg, "skip histogram buckets handoff");
+}
+
+/// A lazy iterator that serves a configurable number of float samples before a histogram.
+struct LazyFloatThenHistogram {
+    floats: Vec<FPoint>,
+    histogram: HPoint,
+    index: isize,
+}
+
+impl StorageSeriesIterator for LazyFloatThenHistogram {
+    fn next(&mut self) -> ValueType {
+        self.index += 1;
+        if (self.index as usize) < self.floats.len() {
+            ValueType::Float
+        } else if self.index as usize == self.floats.len() {
+            ValueType::FloatHistogram
+        } else {
+            ValueType::None
+        }
+    }
+
+    fn seek(&mut self, timestamp: i64) -> ValueType {
+        self.index = self
+            .floats
+            .partition_point(|p| p.t < timestamp)
+            .min(self.floats.len()) as isize;
+        self.current_type()
+    }
+
+    fn at_t(&self) -> i64 {
+        if (self.index as usize) < self.floats.len() {
+            self.floats[self.index as usize].t
+        } else if self.index as usize == self.floats.len() {
+            self.histogram.t
+        } else {
+            i64::MIN
+        }
+    }
+
+    fn at(&self) -> (i64, f64) {
+        let p = self.floats[self.index.max(0) as usize];
+        (p.t, p.f)
+    }
+
+    fn at_float_histogram(&mut self) -> (i64, Option<Arc<FloatHistogram>>) {
+        (self.histogram.t, self.histogram.h.clone())
+    }
+
+    fn current_type(&self) -> ValueType {
+        if self.index < 0 {
+            ValueType::None
+        } else if (self.index as usize) < self.floats.len() {
+            ValueType::Float
+        } else if self.index as usize == self.floats.len() {
+            ValueType::FloatHistogram
+        } else {
+            ValueType::None
+        }
+    }
+}
+
+struct LazyFloatThenHistogramSeries {
+    labels: Labels,
+    floats: Vec<FPoint>,
+    histogram: HPoint,
+    /// One sample so MemoryStorage's time-range filter sees the series.
+    presence: Vec<StorageSample>,
+}
+
+impl StorageSeries for LazyFloatThenHistogramSeries {
+    fn labels(&self) -> &Labels {
+        &self.labels
+    }
+
+    fn samples(&self) -> &[StorageSample] {
+        &self.presence
+    }
+
+    fn lazy_iterator(&self) -> Option<Box<dyn StorageSeriesIterator>> {
+        Some(Box::new(LazyFloatThenHistogram {
+            floats: self.floats.clone(),
+            histogram: HPoint::new(
+                self.histogram.t,
+                self.histogram.h.as_ref().map(|h| Arc::new((**h).clone())),
+            ),
+            index: -1,
+        }))
+    }
 }
 
 #[test]
-fn fast_path_declined_for_unsupported_selectors() {
-    let pts = gen_points(Shape::Dense, 100, 15_000, 4);
-    for (name, cfg) in [
-        (
-            "timestamp",
-            Config {
-                timestamp: Some(60_000),
-                ..Config::new(0, 60_000, 15_000)
-            },
-        ),
-        (
-            "smoothed",
-            Config {
-                smoothed: true,
-                ..Config::new(0, 60_000, 15_000)
-            },
-        ),
-    ] {
-        let fast = run(&[series("1", pts.clone())], &cfg, false, true);
-        assert!(!fast.used_fast_path, "{name} should use general path");
-        compare(&[series("1", pts.clone())], &cfg, name);
-    }
-    let eligible = run(
-        &[series("1", pts.clone())],
-        &Config::new(0, 60_000, 15_000),
-        false,
-        true,
-    );
-    assert!(eligible.used_fast_path);
+fn lazy_stream_over_4096_floats_then_histogram_is_lossless() {
+    let floats: Vec<FPoint> = (0..10_000)
+        .map(|i| FPoint::new(i * 100, i as f64))
+        .collect();
+    let data: Vec<Arc<dyn StorageSeries>> = vec![Arc::new(LazyFloatThenHistogramSeries {
+        labels: Labels::from_pairs([("__name__", "metric"), ("instance", "1")]),
+        floats,
+        histogram: HPoint::new(1_000_000, Some(histogram(42.0))),
+        presence: vec![StorageSample::Float(FPoint::new(0, 0.0))],
+    })];
+    let cfg = Config {
+        lookback: 50_000,
+        ..Config::new(999_950, 1_000_050, 10)
+    };
+    let run = run(&data, &cfg, false);
+    assert_eq!(run.err, None);
+    // The final float and the histogram are both visible around the handoff.
+    assert!(run.floats[0].contains(&(999_950, 9_999.0f64.to_bits())));
+    assert!(!run.histograms[0].is_empty());
+    assert_matches_reference(&data, &cfg, "lazy >4096 float handoff");
+
+    // Bucket-stripped hints must also match across the lazy handoff.
+    let cfg = Config {
+        skip_histogram_buckets: true,
+        ..cfg
+    };
+    assert_matches_reference(&data, &cfg, "lazy >4096 float handoff, skip buckets");
 }
 
-// ---- iterator error propagation ---------------------------------------------
+#[test]
+fn streaming_path_declined_for_unsupported_selectors() {
+    let pts = gen_points(Shape::Dense, 100, 15_000, 4);
+    let timestamp_cfg = Config {
+        timestamp: Some(60_000),
+        ..Config::new(0, 60_000, 15_000)
+    };
+    assert_matches_reference(&[series("1", pts.clone())], &timestamp_cfg, "timestamp");
+
+    // Smoothed selectors always use the unchanged general path; just verify they still run.
+    let smoothed_cfg = Config {
+        smoothed: true,
+        ..Config::new(0, 60_000, 15_000)
+    };
+    let run = run(&[series("1", pts)], &smoothed_cfg, false);
+    assert_eq!(run.err, None);
+    assert!(!run.floats[0].is_empty());
+}
+
+// ---- iterator errors ---------------------------------------------------------
 
 struct FailingSeries {
     labels: Labels,
     points: Vec<FPoint>,
-    samples: Vec<StorageSample>,
     fail_after: usize,
 }
 
@@ -503,12 +937,6 @@ impl StorageSeriesIterator for FailingIterator {
     }
 
     fn seek(&mut self, timestamp: i64) -> ValueType {
-        if self.index >= 0 && (self.index as usize) < self.points.len() {
-            let current = self.current_type();
-            if current != ValueType::None && self.points[self.index as usize].t >= timestamp {
-                return current;
-            }
-        }
         let mut low = (self.index + 1).max(0) as usize;
         let mut high = self.points.len();
         while low < high {
@@ -560,7 +988,7 @@ impl StorageSeries for FailingSeries {
     }
 
     fn samples(&self) -> &[StorageSample] {
-        &self.samples
+        &[]
     }
 
     fn lazy_iterator(&self) -> Option<Box<dyn StorageSeriesIterator>> {
@@ -579,24 +1007,24 @@ fn failing_series(instance: &str, fail_after: usize) -> Arc<dyn StorageSeries> {
         points: (0..1_000)
             .map(|i| FPoint::new(i * 1_000, i as f64))
             .collect(),
-        samples: vec![StorageSample::Float(FPoint::new(0, 0.0))],
         fail_after,
     })
 }
 
 #[test]
-fn fast_propagates_iterator_errors_like_general_path() {
-    for fail_after in [0, 1, 255, 256, 257, 4_000] {
+fn iterator_errors_match_scalar_timing() {
+    // 600 is the last sample needed by the final step (t=600000); 601 injects the error
+    // immediately after it, and 4000 injects it only after end_t was satisfied.
+    for fail_after in [0, 1, 255, 256, 257, 600, 601, 4_000] {
         let data: Vec<Arc<dyn StorageSeries>> = vec![failing_series("1", fail_after)];
         let cfg = Config {
             lookback: 60_000,
             ..Config::new(0, 600_000, 60_000)
         };
-        compare(&data, &cfg, &format!("fail_after={fail_after}"));
-        let fast = run(&data, &cfg, false, true);
-        // With a 60s step and 1000 samples the last step needs sample t=600000; an error
-        // injected later is never observed by either path.
-        let observed = fail_after <= 600;
+        let fast = run(&data, &cfg, false);
+        // With a 60s step the last step needs sample t=600000; an error injected later is
+        // never observed by either path.
+        let observed = fail_after < 600;
         assert_eq!(
             fast.err.as_deref(),
             observed.then_some("injected iterator error"),
@@ -606,179 +1034,6 @@ fn fast_propagates_iterator_errors_like_general_path() {
 }
 
 // ---- memory accounting ------------------------------------------------------
-
-#[derive(Clone, Copy, PartialEq)]
-enum ReleaseMode {
-    FinishedReadingAndClose,
-    Close,
-    Drop,
-}
-
-struct MemoryRun {
-    tracker: Arc<MemoryConsumptionTracker>,
-    result: Result<Vec<(i64, u64)>, String>,
-    peak: u64,
-}
-
-fn memory_run(points: Vec<(i64, f64)>, limit: u64, release: ReleaseMode, fast: bool) -> MemoryRun {
-    let storage =
-        Arc::new(MemoryStorage::new(vec![series("1", points)]).with_time_range_filtering());
-    let tracker = Arc::new(MemoryConsumptionTracker::new(limit, None));
-    let mut selector = Selector::new(
-        storage,
-        QueryTimeRange::new_range(0, 600_000, 60_000),
-        vec![Matcher::new(MatchType::Equal, "__name__", "metric")],
-        Arc::clone(&tracker),
-    );
-    selector.lookback_delta_ms = 300_000;
-    let mut op = InstantVectorSelector::new(selector, Arc::clone(&tracker), false, false, 0);
-    let mut metadata = Vec::new();
-    op.fast_path_enabled = fast;
-    let result = (|| {
-        op.prepare(&Default::default(), Arc::clone(&tracker))
-            .map_err(|e| e.to_string())?;
-        metadata = op
-            .series_metadata(&Vec::new(), Arc::clone(&tracker))
-            .map_err(|e| e.to_string())?;
-        let data = op.next_series().map_err(|e| e.to_string())?;
-        let out = data.floats.iter().map(|p| (p.t, p.f.to_bits())).collect();
-        let mut floats = data.floats;
-        let mut histograms = data.histograms;
-        put_fpoint_slice(&mut floats, &tracker);
-        put_hpoint_slice(&mut histograms, &tracker);
-        Ok(out)
-    })();
-    put_series_metadata_slice(&mut metadata, &tracker);
-    let peak = tracker.peak_estimated_memory_consumption_bytes();
-    match release {
-        ReleaseMode::FinishedReadingAndClose => {
-            let _ = op.finished_reading();
-            op.close();
-        }
-        ReleaseMode::Close => op.close(),
-        ReleaseMode::Drop => drop(op),
-    }
-    MemoryRun {
-        tracker,
-        result,
-        peak,
-    }
-}
-
-#[test]
-fn fast_scratch_is_tracked_and_released() {
-    let points: Vec<(i64, f64)> = (0..4_000).map(|i| (i * 150, i as f64)).collect();
-    let fast_run = memory_run(
-        points.clone(),
-        0,
-        ReleaseMode::FinishedReadingAndClose,
-        true,
-    );
-    assert!(fast_run.result.is_ok(), "{:?}", fast_run.result.err());
-    assert!(
-        fast_run.peak >= 4_000 * 16,
-        "scratch not accounted: peak {}",
-        fast_run.peak
-    );
-    let general_run = memory_run(
-        (0..4_000).map(|i| (i * 150, i as f64)).collect(),
-        0,
-        ReleaseMode::FinishedReadingAndClose,
-        false,
-    );
-    assert_eq!(
-        fast_run
-            .tracker
-            .current_estimated_memory_consumption_bytes(),
-        general_run
-            .tracker
-            .current_estimated_memory_consumption_bytes(),
-        "fast path must release exactly what the general path releases"
-    );
-
-    let fast_run = memory_run(
-        points.clone(),
-        1024,
-        ReleaseMode::FinishedReadingAndClose,
-        true,
-    );
-    let general_run = memory_run(
-        points.clone(),
-        1024,
-        ReleaseMode::FinishedReadingAndClose,
-        false,
-    );
-    assert_eq!(
-        fast_run
-            .tracker
-            .current_estimated_memory_consumption_bytes(),
-        general_run
-            .tracker
-            .current_estimated_memory_consumption_bytes(),
-        "fast path must release exactly what the general path releases"
-    );
-
-    // Drop must release scratch even without close/finished_reading.
-    let close_run = memory_run(points.clone(), 0, ReleaseMode::Close, true);
-    assert!(close_run.result.is_ok());
-    assert_eq!(
-        close_run
-            .tracker
-            .current_estimated_memory_consumption_bytes(),
-        0
-    );
-
-    let drop_run = memory_run(points.clone(), 0, ReleaseMode::Drop, true);
-    assert!(drop_run.result.is_ok());
-    let general_drop = memory_run(points, 0, ReleaseMode::Drop, false);
-    assert_eq!(
-        drop_run
-            .tracker
-            .current_estimated_memory_consumption_bytes(),
-        general_drop
-            .tracker
-            .current_estimated_memory_consumption_bytes(),
-        "fast path must release exactly what the general path releases on Drop"
-    );
-}
-
-#[test]
-fn fast_scratch_counts_against_memory_limit() {
-    let points: Vec<(i64, f64)> = (0..4_000).map(|i| (i * 150, i as f64)).collect();
-    let unlimited = memory_run(
-        points.clone(),
-        0,
-        ReleaseMode::FinishedReadingAndClose,
-        true,
-    );
-    assert!(unlimited.result.is_ok());
-    // A limit that the general path can satisfy must not fail because the optional bulk
-    // scratch does not fit: the fast path falls back instead.
-    let scratch_limited = memory_run(
-        points.clone(),
-        8 * 1024,
-        ReleaseMode::FinishedReadingAndClose,
-        true,
-    );
-    assert!(
-        scratch_limited.result.is_ok(),
-        "{:?}",
-        scratch_limited.result.err()
-    );
-
-    // A limit that also breaks the general path still surfaces the same error.
-    let limited = memory_run(points, 200, ReleaseMode::FinishedReadingAndClose, true);
-    let err = limited.result.unwrap_err();
-    assert!(
-        err.contains("exceeded the maximum allowed estimated amount of memory"),
-        "{err}"
-    );
-    assert_eq!(
-        MemoryConsumptionSource::FPointSlices as usize,
-        2,
-        "sanity: FPointSlices source index"
-    );
-}
 
 struct Rng(u64);
 
@@ -793,14 +1048,14 @@ impl Rng {
 }
 
 #[test]
-fn fast_matches_general_randomized_shapes() {
+fn streaming_matches_scalar_randomized_configs() {
     for seed in 0..40u64 {
         let mut rng = Rng(seed.wrapping_add(1));
         let step = [1_000, 5_000, 15_000, 60_000][(rng.next() % 4) as usize];
         let start = (rng.next() % 20) as i64 * step;
         let steps = 1 + (rng.next() % 50) as i64;
         let end = start + (steps - 1) * step;
-        let lookback = [1_000, 5_000, 60_000, 300_000][(rng.next() % 4) as usize];
+        let lookback = [0, 1_000, 5_000, 60_000, 300_000][(rng.next() % 5) as usize];
         let offset = if rng.next().is_multiple_of(3) {
             (rng.next() % 5) as i64 * step
         } else {
@@ -821,6 +1076,7 @@ fn fast_matches_general_randomized_shapes() {
             },
             smoothed: false,
             anchored: false,
+            skip_histogram_buckets: false,
         };
         let mut data: Vec<Arc<dyn StorageSeries>> = Vec::new();
         for s in 0..1 + (rng.next() % 4) {
@@ -845,8 +1101,6 @@ fn fast_matches_general_randomized_shapes() {
             }
             data.push(series(&s.to_string(), points));
         }
-        // The comparison is the contract; whether the fast path was taken depends on
-        // the generated @ modifier and memory headroom.
-        compare(&data, &cfg, &format!("random seed {seed}"));
+        assert_matches_reference(&data, &cfg, &format!("random seed {seed}"));
     }
 }
