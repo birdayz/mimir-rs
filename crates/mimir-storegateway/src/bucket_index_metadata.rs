@@ -119,7 +119,7 @@ pub struct BucketIndexBlockMetadataFetcherMetrics {
     sync_failures: prometheus::IntCounter,
     sync_duration: prometheus::Histogram,
     synced: GaugeVec,
-    block_discovery_latency: prometheus::Histogram,
+    block_discovery_latency: mimir_common::native_histogram::SingleHistogram,
 }
 
 impl BucketIndexBlockMetadataFetcherMetrics {
@@ -202,10 +202,12 @@ impl BucketIndexBlockMetadataFetcherMetrics {
                 .map(|m| m.block_discovery_latency.clone())
                 .unwrap_or_else(|| {
                     crate::must(
-                        prometheus::Histogram::with_opts(prometheus::HistogramOpts::new(
-                            "block_discovery_latency_fallback",
-                            "fallback",
-                        )),
+                        mimir_common::native_histogram::SingleHistogram::new(
+                            mimir_common::native_histogram::HistogramOpts::new(
+                                "block_discovery_latency_fallback",
+                                "fallback",
+                            ),
+                        ),
                         "block discovery latency fallback",
                     )
                 }),
@@ -261,6 +263,9 @@ impl BucketIndexBlockMetadataFetcher {
         let staged = new_staged_synced();
         let mut metas = HashMap::new();
         let mut partials = Vec::new();
+        // Go reads the previous index before FetchIndex replaces it, so newly
+        // discovered blocks can be identified by diffing old against new.
+        let old_idx = self.loader.index();
         let idx = match self.loader.fetch_index().await {
             Ok(idx) => idx,
             Err(BucketIndexError::IndexNotFound) => {
@@ -292,7 +297,6 @@ impl BucketIndexBlockMetadataFetcher {
             }
         };
 
-        let old_idx = self.loader.index();
         let known_blocks: std::collections::HashSet<Ulid> = old_idx
             .as_ref()
             .filter(|old| old.updated_at != idx.updated_at)

@@ -11,7 +11,8 @@ use parking_lot::RwLock;
 use mimir_common::services::ServiceContext;
 use mimir_storage::bucket::TenantConfigProvider;
 use mimir_storage::shipper::{
-    is_block_dir, BlockMeta, DeletionMark, DELETION_MARK_FILENAME, META_FILENAME,
+    is_block_dir, BlockMeta, DeletionMark, DELETION_MARK_FILENAME, DELETION_MARK_VERSION_1,
+    META_FILENAME,
 };
 use mimir_storage::tsdb_blocks::block::markers::{
     deletion_mark_filepath, no_compact_mark_filepath,
@@ -1138,9 +1139,19 @@ pub async fn read_block_deletion_mark(
 ) -> Result<Option<DeletionMark>, String> {
     let path = format!("{id}/{DELETION_MARK_FILENAME}");
     match user_bucket.download(&path).await {
-        Ok(data) => serde_json::from_slice(&data)
-            .map(Some)
-            .map_err(|e| format!("unmarshal deletion mark: {e}")),
+        Ok(data) => {
+            let mark: DeletionMark = serde_json::from_slice(&data)
+                .map_err(|e| format!("unmarshal deletion mark: {e}"))?;
+            // Go block.ReadMarker rejects unsupported versions; the cleaner must
+            // preserve such blocks instead of treating the mark as valid.
+            if mark.version != DELETION_MARK_VERSION_1 {
+                return Err(format!(
+                    "unexpected deletion-mark file version {}, expected {DELETION_MARK_VERSION_1}",
+                    mark.version
+                ));
+            }
+            Ok(Some(mark))
+        }
         Err(e) if e.is_not_found() => Ok(None),
         Err(e) => Err(e.to_string()),
     }

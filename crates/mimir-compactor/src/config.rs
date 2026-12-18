@@ -118,6 +118,7 @@ fn hostname() -> String {
 #[serde(default, deny_unknown_fields)]
 pub struct MetadataCacheConfig {
     pub backend: String,
+    pub memcached: mimir_config::MemcachedClientConfig,
     pub metafile_content_ttl: GoDuration,
 }
 
@@ -125,6 +126,7 @@ impl Default for MetadataCacheConfig {
     fn default() -> Self {
         Self {
             backend: String::new(),
+            memcached: mimir_config::MemcachedClientConfig::default(),
             metafile_content_ttl: GoDuration::from_secs(24 * 3600),
         }
     }
@@ -133,7 +135,8 @@ impl Default for MetadataCacheConfig {
 impl MetadataCacheConfig {
     pub fn validate(&self) -> Result<(), String> {
         match self.backend.as_str() {
-            "" | "memcached" => Ok(()),
+            "" => Ok(()),
+            "memcached" => self.memcached.validate().map_err(|e| e.to_string()),
             other => Err(format!("unsupported cache backend: {other}")),
         }
     }

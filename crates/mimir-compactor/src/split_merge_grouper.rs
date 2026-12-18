@@ -169,7 +169,8 @@ pub fn plan_compaction<P: CompactorConfigProvider + ?Sized>(
         main_groups.entry(key).or_default().push(block.clone());
     }
 
-    let split_groups = cfg_provider.compactor_split_groups(user_id).max(0) as u32;
+    // Go: uint32(cfgProvider.CompactorSplitGroups(userID)) — negative values wrap.
+    let split_groups = cfg_provider.compactor_split_groups(user_id) as u32;
     let mut jobs: Vec<SplitMergeJob> = Vec::new();
 
     for mut main_blocks in main_groups.into_values() {

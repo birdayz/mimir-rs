@@ -408,6 +408,9 @@ pub struct MultitenantCompactorMetrics {
     pub run_interval: Gauge,
     pub disk_out_of_space_errors: Gauge,
     pub blocks_marked_for_deletion: Counter,
+    pub block_upload_blocks: prometheus::CounterVec,
+    pub block_upload_bytes: prometheus::CounterVec,
+    pub block_upload_files: prometheus::CounterVec,
     pub block_upload_validations: Arc<std::sync::atomic::AtomicI64>,
     pub bucket_compactor: BucketCompactorMetrics,
     pub syncer: AggregatedSyncerMetrics,
@@ -417,6 +420,11 @@ pub struct MultitenantCompactorMetrics {
 impl MultitenantCompactorMetrics {
     pub fn register(reg: &Registry, cfg: &Config) -> Self {
         let block_upload_validations = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let block_upload =
+            crate::block_upload::BlockUploadMetrics::new(Some(reg)).unwrap_or_else(|err| {
+                tracing::error!(%err, "failed to create block upload metrics");
+                std::process::abort()
+            });
         let runs_failed = |reason: &str| {
             Counter::with_opts(
                 prometheus::Opts::new(
@@ -480,6 +488,9 @@ impl MultitenantCompactorMetrics {
                 tracing::error!(%err, "failed to create compactor metric");
                 std::process::abort()
             }),
+            block_upload_blocks: block_upload.blocks.clone(),
+            block_upload_bytes: block_upload.bytes.clone(),
+            block_upload_files: block_upload.files.clone(),
             block_upload_validations: Arc::clone(&block_upload_validations),
             bucket_compactor: BucketCompactorMetrics::new(
                 Counter::with_opts(
@@ -626,6 +637,11 @@ impl MultitenantCompactor {
         settings: crate::block_upload::BlockUploadSettings,
     ) -> crate::block_upload::BlockUploadState {
         crate::block_upload::BlockUploadState::new(self.bucket.clone(), cfg_provider, settings)
+            .with_metrics(crate::block_upload::BlockUploadMetrics {
+                blocks: self.metrics.block_upload_blocks.clone(),
+                bytes: self.metrics.block_upload_bytes.clone(),
+                files: self.metrics.block_upload_files.clone(),
+            })
             .with_active_validations(self.block_upload_validations())
     }
 
@@ -872,7 +888,12 @@ impl MultitenantCompactor {
         let provider = self.cfg_provider.clone();
         let bucket = self.bucket.clone();
         let weak = self.weak_self.clone();
+        let metadata_cache = crate::executor::create_scheduler_metadata_cache(
+            &self.cfg.scheduler_client.metadata_cache,
+            Some(self.registry.as_ref()),
+        )?;
         let context = CompactionExecutorContext {
+            metadata_cache,
             user_bucket: Arc::new({
                 let provider = provider.clone();
                 move |tenant| new_user_bucket_client(&bucket, tenant, &provider)
@@ -1177,6 +1198,13 @@ impl MultitenantCompactor {
     async fn stopping(&self) {
         if let Some(executor) = self.scheduler_executor.read().clone() {
             executor.canceled.cancel();
+            if let Some(cache) = executor
+                .compaction_context
+                .as_ref()
+                .and_then(|ctx| ctx.metadata_cache.as_ref())
+            {
+                cache.stop();
+            }
         }
         let cleaner_service = self.blocks_cleaner_service.write().take();
         if let Some(cleaner_service) = cleaner_service {

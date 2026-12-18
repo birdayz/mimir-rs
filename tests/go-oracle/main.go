@@ -26,6 +26,9 @@ import (
 	"github.com/prometheus/prometheus/tsdb/wlog"
 )
 
+// extraCommands is populated by wave-specific oracle files via init().
+var extraCommands = map[string]func([]byte) (any, error){}
+
 func main() {
 	if len(os.Args) < 2 {
 		fatalf("usage: go-oracle <subcommand> [json-arg]")
@@ -172,7 +175,11 @@ func main() {
 	case "w5-sparse-build":
 		out, err = cmdW5SparseBuild(input)
 	default:
-		fatalf("unknown subcommand %q", cmd)
+		if fn := extraCommands[cmd]; fn != nil {
+			out, err = fn(input)
+		} else {
+			fatalf("unknown subcommand %q", cmd)
+		}
 	}
 	if err != nil {
 		fatalf("%s: %v", cmd, err)
