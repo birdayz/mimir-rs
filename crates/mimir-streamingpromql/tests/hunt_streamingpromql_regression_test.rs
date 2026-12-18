@@ -152,6 +152,8 @@ fn p0_6_sort_by_label_strict_weak_ordering_never_panics() {
 
 fn call_binop(
     f: mimir_streamingpromql::operators::binops::BinaryOperationFunc,
+    l: f64,
+    r: f64,
     left: Option<&Arc<FloatHistogram>>,
     right: Option<&Arc<FloatHistogram>>,
 ) -> (Arc<FloatHistogram>, Vec<mimir_streamingpromql::types::Annotation>) {
@@ -159,7 +161,7 @@ fn call_binop(
     let mut emit = |generator: mimir_streamingpromql::types::AnnotationGenerator| {
         annotations.push(generator("", mimir_promql::PositionRange::default()));
     };
-    let (_, result, keep, valid, err) = f(0.0, 2.0, left, right, false, false, &mut emit);
+    let (_, result, keep, valid, err) = f(l, r, left, right, false, false, &mut emit);
     drop(emit);
     assert!(err.is_none() && keep && valid);
     (result.expect("histogram result"), annotations)
@@ -186,7 +188,7 @@ fn p0_7_histogram_binop_preserves_counter_reset_hint_compacts_and_warns() {
     let h_not_reset = Arc::new(exp_hist(3.0, 6.0, CounterResetHint::NotCounterReset));
 
     // ADD: must NOT force GaugeType, MUST compact leading/trailing zero buckets, and MUST emit collision warning.
-    let (out_add, add_warnings) = call_binop(add_fn, Some(&h_reset), Some(&h_not_reset));
+    let (out_add, add_warnings) = call_binop(add_fn, 0.0, 0.0, Some(&h_reset), Some(&h_not_reset));
     assert_ne!(out_add.counter_reset_hint, CounterResetHint::GaugeType);
     assert!(
         !add_warnings.is_empty(),
@@ -194,12 +196,12 @@ fn p0_7_histogram_binop_preserves_counter_reset_hint_compacts_and_warns() {
     );
 
     // SUB: MUST set GaugeType and compact.
-    let (out_sub, _) = call_binop(sub_fn, Some(&h_reset), Some(&h_not_reset));
+    let (out_sub, _) = call_binop(sub_fn, 0.0, 0.0, Some(&h_reset), Some(&h_not_reset));
     assert_eq!(out_sub.counter_reset_hint, CounterResetHint::GaugeType);
 
     // MUL: upstream MQE scales in place without compacting (only the histogram-histogram
     // ADD/SUB paths compact); the Go oracle fuzz (w5_fuzz_promql_frontend) pins this down.
-    let (out_mul, _) = call_binop(mul_fn, Some(&h_reset), None);
+    let (out_mul, _) = call_binop(mul_fn, 0.0, 2.0, Some(&h_reset), None);
     assert_eq!(out_mul.positive_buckets, vec![0.0, 4.0, 0.0]);
 }
 
