@@ -304,13 +304,7 @@ fn assert_raw_head_chunks(db: &Tsdb, refs: &[u64]) {
         let mut chunks = Vec::new();
         let mut tombs = Vec::new();
         db.head()
-            .load_series_in_order_chunks_into(
-                *ref_id,
-                0,
-                COMPACT_MAX_T,
-                &mut chunks,
-                &mut tombs,
-            )
+            .load_series_in_order_chunks_into(*ref_id, 0, COMPACT_MAX_T, &mut chunks, &mut tombs)
             .expect("load raw head chunks");
         let mut got: Vec<(i64, i64, u8)> = chunks
             .iter()
@@ -341,6 +335,35 @@ fn assert_fixture_shape(chunks: &BTreeMap<String, Vec<RawChunk>>) {
     let g = &chunks["g"];
     assert_eq!(g.len(), 1, "s=g must stay one chunk: {g:?}");
     assert_eq!(reset_header(&g[0]), 0xC0, "s=g gauge header");
+}
+
+#[test]
+fn w43b_open_head_chunk_max_time_is_restored_to_last_sample() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("tsdb");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let (db, _refs) = open_and_append(&dir);
+
+    let uid = db
+        .compact_head_range_inclusive(0, i64::MAX)
+        .expect("compact_head_range_inclusive")
+        .expect("block");
+    db.close().expect("close");
+
+    let block = Block::open(dir.join(uid.to_string())).expect("open block");
+    let index = block.index();
+    let mut saw = BTreeMap::new();
+    for ref_id in index.postings("s", &["a", "b", "g"]).expect("postings") {
+        let (labels, chunks) = index.series(ref_id).expect("series");
+        saw.insert(labels.get("s").to_string(), chunks);
+    }
+    // None of these series has an i64::MAX sample, so open-head metadata must not leak
+    // the MaxInt64 sentinel into the persisted index.
+    assert_eq!(saw["a"][0].max_time, 2);
+    assert_eq!(saw["b"][0].max_time, 5);
+    assert_eq!(saw["b"][1].max_time, COMPACT_MAX_T);
+    assert_eq!(saw["g"][0].max_time, COMPACT_MAX_T);
+    assert!(saw.values().flatten().all(|c| c.max_time != i64::MAX));
 }
 
 #[test]

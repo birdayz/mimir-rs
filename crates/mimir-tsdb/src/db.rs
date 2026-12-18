@@ -3662,6 +3662,89 @@ mod tests {
     }
 
     #[test]
+    fn compact_selected_series_slices_isolation_truncated_active_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Tsdb::open(dir.path(), TsdbOptions::default()).unwrap());
+        let labels = [("__name__", "iso_selected")];
+        let mut app = db.appender();
+        let sel_ref = app.append_float(None, &labels, 100, 1.0).unwrap();
+        let filler_ref = app
+            .append_float(None, &[("__name__", "iso_filler")], 100, 1.0)
+            .unwrap();
+        app.commit().unwrap();
+
+        // Keep the appender open after its selected sample is applied. The trailing filler
+        // append keeps the commit (and its append ID) in flight while selected compaction
+        // snapshots the isolation state.
+        let mut pending = db.appender();
+        pending
+            .append_float(Some(sel_ref), &labels, 200, 2.0)
+            .unwrap();
+        pending
+            .append_float(Some(filler_ref), &[("__name__", "iso_filler")], 200, 2.0)
+            .unwrap();
+        let pause = db.head().pause_series_commit_for_test(filler_ref);
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let done_rx = std::sync::Mutex::new(done_rx);
+        db.set_compact_head_view_before_evict_hook_for_test(Some(Arc::new(move || {
+            started_tx.send(()).unwrap();
+            done_rx.lock().unwrap().recv().unwrap();
+        })));
+
+        let db_commit = Arc::clone(&db);
+        let db_compact = Arc::clone(&db);
+        std::thread::scope(|s| {
+            let h_commit = s.spawn(move || pending.commit().unwrap());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while (db_commit.head().series_max_time_for_test(sel_ref) != Some(200)
+                || db_commit.head().has_pending_commit_for_test(sel_ref) != Some(false))
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(
+                db_commit.head().series_max_time_for_test(sel_ref),
+                Some(200)
+            );
+            assert_eq!(
+                db_commit.head().has_pending_commit_for_test(sel_ref),
+                Some(false)
+            );
+
+            let h_compact =
+                s.spawn(move || db_compact.compact_selected_series(&[sel_ref]).unwrap());
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            pause.resume();
+            h_commit.join().unwrap();
+            done_tx.send(()).unwrap();
+            h_compact.join().unwrap();
+        });
+
+        let blocks = db.blocks();
+        assert_eq!(blocks.len(), 1);
+        let blk = blocks
+            .iter()
+            .find(|b| b.meta().compaction.from_selected_series())
+            .expect("selected-series block");
+        let index = blk.index();
+        let ids = index.postings("__name__", &["iso_selected"]).unwrap();
+        assert_eq!(ids.len(), 1);
+        let (_labels, chunks) = index.series(ids[0]).unwrap();
+        assert_eq!(chunks.len(), 1);
+        // Only t=100 was visible at the isolation snapshot; t=200 belongs to the open
+        // appender and must not leak into the block or become an i64::MAX index bound.
+        assert_eq!((chunks[0].min_time, chunks[0].max_time), (100, 100));
+        let samples =
+            crate::compact::decode_chunk_samples(&blk.chunks().chunk(chunks[0].ref_id).unwrap())
+                .unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].t, 100);
+        db.close().unwrap();
+    }
+
+    #[test]
     fn f5_corrupt_block_compaction_persists_failed_true_and_skips_range_on_retry() {
         let dir = tempfile::tempdir().unwrap();
         let db =
