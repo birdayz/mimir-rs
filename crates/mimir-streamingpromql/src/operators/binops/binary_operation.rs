@@ -931,7 +931,8 @@ impl VectorVectorEvaluator {
         let mut emit = |generator: crate::types::AnnotationGenerator| {
             pending.push(generator("", expression_position));
         };
-        let (f, h, keep, valid, err) = (self.op_func)(l, r, lh, rh, take_left, take_right, &mut emit);
+        let (f, h, keep, valid, err) =
+            (self.op_func)(l, r, lh, rh, take_left, take_right, &mut emit);
         drop(emit);
         for annotation in pending {
             self.annotations.add(annotation);

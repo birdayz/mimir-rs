@@ -210,7 +210,8 @@ fn trim_operators_respect_mutability() {
         let mut emit = |_| {};
         let input = make();
         let original = (*input).clone();
-        let (_, result, keep, valid, err) = f(0.0, 2.0, Some(&input), None, false, false, &mut emit);
+        let (_, result, keep, valid, err) =
+            f(0.0, 2.0, Some(&input), None, false, false, &mut emit);
         assert!(err.is_none());
         assert!(keep);
         assert!(valid);

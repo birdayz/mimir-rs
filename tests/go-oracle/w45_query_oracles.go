@@ -8,13 +8,13 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/promql/parser/posrange"
 	"github.com/prometheus/prometheus/util/annotations"
-	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/streamingpromql"
@@ -347,11 +347,11 @@ func w45RangeFunction(req w45Request) (w45Case, error) {
 	histograms := types.NewHPointRingBuffer(memTracker)
 	defer histograms.Close()
 	step := &types.RangeVectorStepData{
-		Floats:      floats.ViewAll(nil),
-		Histograms:  histograms.ViewAll(nil),
-		StepT:       int64(max(req.Points-1, 0)) * tr.IntervalMilliseconds,
-		RangeStart:  0,
-		RangeEnd:    int64(max(req.Points-1, 0)) * tr.IntervalMilliseconds,
+		Floats:     floats.ViewAll(nil),
+		Histograms: histograms.ViewAll(nil),
+		StepT:      int64(max(req.Points-1, 0)) * tr.IntervalMilliseconds,
+		RangeStart: 0,
+		RangeEnd:   int64(max(req.Points-1, 0)) * tr.IntervalMilliseconds,
 	}
 	var def func(*types.RangeVectorStepData, []types.ScalarData, types.QueryTimeRange, types.EmitAnnotationFunc, *limiter.MemoryConsumptionTracker) (float64, bool, *histogram.FloatHistogram, error)
 	switch req.Function {

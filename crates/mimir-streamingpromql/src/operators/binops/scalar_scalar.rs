@@ -105,8 +105,15 @@ impl ScalarOperator for ScalarScalarBinaryOperation {
         };
         for (idx, left_point) in left.samples.iter_mut().enumerate() {
             let right_point = right.samples.get(idx).copied().unwrap_or_default();
-            let (f, h, keep, valid, err) =
-                op_func(left_point.f, right_point.f, None, None, true, true, &mut emit);
+            let (f, h, keep, valid, err) = op_func(
+                left_point.f,
+                right_point.f,
+                None,
+                None,
+                true,
+                true,
+                &mut emit,
+            );
             if let Some(err) = err {
                 return Err(err);
             }
