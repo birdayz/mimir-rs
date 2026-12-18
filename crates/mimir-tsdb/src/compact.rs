@@ -745,6 +745,60 @@ fn compact_chunk_in_place(cm: &mut ChunkMeta) {
     }
 }
 
+/// Restores the real max time of a raw chunk whose metadata carries the open-head
+/// `i64::MAX` sentinel (Go `ChunkOrIterableWithCopy` / `populateWithDelGenericSeriesIterator`).
+fn restore_chunk_max_time_from_last_sample(cm: &mut ChunkMeta) -> Result<(), ChunkError> {
+    if cm.max_time != i64::MAX {
+        return Ok(());
+    }
+    let Some(ref enc) = cm.chunk else {
+        return Ok(());
+    };
+    let mut last_t = None;
+    match enc {
+        EncodedChunk::Xor(c) => {
+            let mut it = c.iter();
+            while let Some((t, _)) = it.next_sample()? {
+                last_t = Some(t);
+            }
+        }
+        EncodedChunk::Xor2(c) => {
+            let mut it = c.iter();
+            while let Some((t, _)) = it.next_sample()? {
+                last_t = Some(t);
+            }
+        }
+        EncodedChunk::Histogram(c) => {
+            let mut it = c.iter();
+            while let Some(t) = it.next_sample()? {
+                last_t = Some(t);
+            }
+        }
+        EncodedChunk::HistogramSt(c) => {
+            let mut it = c.iter();
+            while let Some(t) = it.next_sample()? {
+                last_t = Some(t);
+            }
+        }
+        EncodedChunk::FloatHistogram(c) => {
+            let mut it = c.iter();
+            while let Some(t) = it.next_sample()? {
+                last_t = Some(t);
+            }
+        }
+        EncodedChunk::FloatHistogramSt(c) => {
+            let mut it = c.iter();
+            while let Some(t) = it.next_sample()? {
+                last_t = Some(t);
+            }
+        }
+    }
+    if let Some(t) = last_t {
+        cm.max_time = t;
+    }
+    Ok(())
+}
+
 fn reencode_single_chunk_filtered(
     mut cm: ChunkMeta,
     tombs: &[Interval],
@@ -756,6 +810,7 @@ fn reencode_single_chunk_filtered(
         !tombs.is_empty() && tombs.iter().any(|iv| iv.overlaps(cm.min_time, cm.max_time));
     if !outside_range && !overlaps_tombs {
         compact_chunk_in_place(&mut cm);
+        restore_chunk_max_time_from_last_sample(&mut cm)?;
         return Ok(Some(cm));
     }
     if tombs
@@ -2197,6 +2252,7 @@ pub fn trim_and_merge_chunks(
         if all_clean {
             for c in &mut chunks {
                 compact_chunk_in_place(c);
+                restore_chunk_max_time_from_last_sample(c)?;
             }
             return Ok(chunks);
         }
@@ -4368,6 +4424,53 @@ mod tests {
         FloatHistogram, FloatHistogramStChunk, Histogram, HistogramSpan, HistogramStChunk,
         Xor2Chunk,
     };
+
+    #[test]
+    fn open_head_chunk_max_time_is_restored_from_last_sample() {
+        let mut x = XorChunk::new();
+        {
+            let mut a = x.appender().unwrap();
+            a.append(0, 100, 1.0).unwrap();
+        }
+        let restored = trim_and_merge_chunks(
+            vec![ChunkMeta {
+                ref_id: 1,
+                min_time: 100,
+                max_time: i64::MAX,
+                chunk: Some(EncodedChunk::Xor(x)),
+            }],
+            &[],
+            0,
+            i64::MAX,
+            120,
+        )
+        .unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!((restored[0].min_time, restored[0].max_time), (100, 100));
+
+        // A real i64::MAX sample must keep that timestamp.
+        let mut x_max = XorChunk::new();
+        {
+            let mut a = x_max.appender().unwrap();
+            a.append(0, 100, 1.0).unwrap();
+            a.append(0, i64::MAX, 2.0).unwrap();
+        }
+        let with_max = trim_and_merge_chunks(
+            vec![ChunkMeta {
+                ref_id: 2,
+                min_time: 100,
+                max_time: i64::MAX,
+                chunk: Some(EncodedChunk::Xor(x_max)),
+            }],
+            &[],
+            0,
+            i64::MAX,
+            120,
+        )
+        .unwrap();
+        assert_eq!(with_max.len(), 1);
+        assert_eq!(with_max[0].max_time, i64::MAX);
+    }
 
     #[test]
     fn trim_and_merge_slow_path_preserves_st_encodings() {

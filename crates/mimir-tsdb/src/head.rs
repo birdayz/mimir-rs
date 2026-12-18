@@ -1187,6 +1187,7 @@ impl SeriesState {
         mint: i64,
         maxt_inclusive: i64,
         tx_iso: Option<&IsolationStateInfo>,
+        open_chunk_unbounded: bool,
     ) -> Result<ReplayMmappedParts, HeadError> {
         let use_iso = tx_iso.filter(|info| !tx_is_fast_path(tx_ring, info));
         let mut total_samples = 0usize;
@@ -1227,6 +1228,7 @@ impl SeriesState {
         let mut push_hc = |num_s: usize,
                            hc_min: i64,
                            hc_max: i64,
+                           is_active: bool,
                            mk_chunk: &dyn Fn() -> EncodedChunk|
          -> Result<(), HeadError> {
             let stop_after = match use_iso {
@@ -1242,20 +1244,30 @@ impl SeriesState {
                     if let Some((sliced, smint, smaxt)) = slice_chunk_prefix(&hc_chunk, stop_after)?
                     {
                         if smint <= maxt_inclusive && mint <= smaxt {
+                            let max_time = if open_chunk_unbounded && is_active {
+                                i64::MAX
+                            } else {
+                                smaxt
+                            };
                             head_chks.push(ChunkMeta {
                                 ref_id: in_order_pos,
                                 min_time: smint,
-                                max_time: smaxt,
+                                max_time,
                                 chunk: Some(sliced),
                             });
                             in_order_pos += 1;
                         }
                     }
                 } else {
+                    let max_time = if open_chunk_unbounded && is_active {
+                        i64::MAX
+                    } else {
+                        hc_max
+                    };
                     head_chks.push(ChunkMeta {
                         ref_id: in_order_pos,
                         min_time: hc_min,
-                        max_time: hc_max,
+                        max_time,
                         chunk: Some(hc_chunk),
                     });
                     in_order_pos += 1;
@@ -1265,9 +1277,13 @@ impl SeriesState {
         };
         if let Some(ref c) = self.cold {
             for hc in &c.extra_head_chunks {
-                push_hc(hc.chunk.num_samples(), hc.min_time, hc.max_time, &|| {
-                    hc.chunk.clone()
-                })?;
+                push_hc(
+                    hc.chunk.num_samples(),
+                    hc.min_time,
+                    hc.max_time,
+                    false,
+                    &|| hc.chunk.clone(),
+                )?;
             }
         }
         let enc = self.active_encoding();
@@ -1276,6 +1292,7 @@ impl SeriesState {
                 self.active_chunk_num_samples(),
                 self.active_min_time,
                 self.active_max_time(),
+                true,
                 &|| EncodedChunk::from_bstream(enc, self.active_bstream.clone()),
             )?;
         }
@@ -1317,10 +1334,13 @@ impl SeriesState {
             let hc_min = self.active_min_time;
             let hc_max = self.active_max_time();
             if hc_min <= maxt_inclusive && mint <= hc_max {
+                // Go appendSeriesChunks (head_read.go) exposes the open (newest)
+                // head chunk with MaxTime = math.MaxInt64 so head compaction trims
+                // and re-encodes it. The overlap filter above stays on the real bounds.
                 out_chunks.push(ChunkMeta {
                     ref_id: 0,
                     min_time: hc_min,
-                    max_time: hc_max,
+                    max_time: i64::MAX,
                     chunk: Some(EncodedChunk::from_bstream(enc, self.active_bstream.clone())),
                 });
             }
@@ -9883,6 +9903,7 @@ impl Head {
             maxt_inclusive,
             None,
             tx_iso,
+            true,
             out_chunks,
             out_tombs,
         )
@@ -9903,6 +9924,7 @@ impl Head {
             maxt_inclusive,
             iso,
             None,
+            false,
             out_chunks,
             out_tombs,
         )
@@ -9916,6 +9938,7 @@ impl Head {
         maxt_inclusive: i64,
         iso: Option<&HeadReadIsolation>,
         tx_iso: Option<&IsolationStateInfo>,
+        open_chunk_unbounded: bool,
         out_chunks: &mut Vec<ChunkMeta>,
         out_tombs: &mut Vec<Interval>,
     ) -> Result<(), HeadError> {
@@ -9942,6 +9965,7 @@ impl Head {
                         mint,
                         maxt_inclusive,
                         effective_tx_iso,
+                        open_chunk_unbounded,
                     )?
                 } else {
                     st.collect_in_order_chunks_for_tx_iso(
@@ -9949,10 +9973,17 @@ impl Head {
                         mint,
                         maxt_inclusive,
                         effective_tx_iso,
+                        open_chunk_unbounded,
                     )?
                 }
             } else {
-                st.collect_in_order_chunks_for_tx_iso(None, mint, maxt_inclusive, None)?
+                st.collect_in_order_chunks_for_tx_iso(
+                    None,
+                    mint,
+                    maxt_inclusive,
+                    None,
+                    open_chunk_unbounded,
+                )?
             }
         };
         for mut hc in head_chks {
@@ -12445,6 +12476,7 @@ impl Head {
                             ino_mint,
                             maxt,
                             effective_tx_iso,
+                            false,
                         )?
                     } else {
                         st.collect_in_order_chunks_for_tx_iso(
@@ -12452,10 +12484,11 @@ impl Head {
                             ino_mint,
                             maxt,
                             effective_tx_iso,
+                            false,
                         )?
                     }
                 } else {
-                    st.collect_in_order_chunks_for_tx_iso(None, ino_mint, maxt, None)?
+                    st.collect_in_order_chunks_for_tx_iso(None, ino_mint, maxt, None, false)?
                 };
                 let mut mmapped_ooo = Vec::new();
                 let mut ooo_head_chks = Vec::new();
@@ -12846,9 +12879,16 @@ impl Head {
                     i64::MIN,
                     i64::MAX,
                     Some(iso_info),
+                    false,
                 )?
             } else {
-                st.collect_in_order_chunks_for_tx_iso(None, i64::MIN, i64::MAX, Some(iso_info))?
+                st.collect_in_order_chunks_for_tx_iso(
+                    None,
+                    i64::MIN,
+                    i64::MAX,
+                    Some(iso_info),
+                    false,
+                )?
             };
             let mm_filt: Vec<(u64, MmappedChunk, Option<usize>)> = mm
                 .into_iter()
