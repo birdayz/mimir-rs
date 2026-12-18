@@ -656,10 +656,10 @@ fn p1_15_engine_config_and_activity_tracker() {
     assert_eq!(qt.active_count(), 0);
 }
 
-// --- P1-16: Dispatcher nodes_per_query_evaluation_request power-of-2 buckets ---
+// --- P1-16: Dispatcher nodes_per_query_evaluation_request native histogram ---
 
 #[test]
-fn p1_16_dispatcher_nodes_histogram_uses_power_of_two_buckets() {
+fn p1_16_dispatcher_nodes_histogram_uses_go_native_buckets() {
     let reg = Registry::new();
     let metrics = RequestMetrics::new(Some(&reg));
     metrics
@@ -672,16 +672,11 @@ fn p1_16_dispatcher_nodes_histogram_uses_power_of_two_buckets() {
         .iter()
         .find(|f| f.get_name() == "cortex_querier_nodes_per_query_evaluation_request")
         .expect("nodes histogram registered");
-    let bounds: Vec<f64> = fam.get_metric()[0]
-        .get_histogram()
-        .get_bucket()
-        .iter()
-        .map(|b| b.get_upper_bound())
-        .collect();
-    assert_eq!(
-        bounds,
-        vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0]
-    );
+    let histogram = fam.get_metric()[0].get_histogram();
+    // Go sets NativeHistogramBucketFactor to 1.1 and leaves classic buckets empty.
+    assert!(histogram.get_bucket().is_empty());
+    assert_eq!(histogram.get_sample_count(), 1);
+    assert_eq!(histogram.get_sample_sum(), 5.0);
 }
 
 // --- P1-17: multi_searcher metadata MetricType mapping + clamp warning ---

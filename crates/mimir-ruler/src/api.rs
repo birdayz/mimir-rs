@@ -210,10 +210,11 @@ impl API {
             }
         }
         let proto = mimir_proto::rulespb::to_proto(user, namespace, &parsed.group);
-        let errors = proto.validation_errors_with_metadata(
+        let errors = proto.validation_errors_with_metadata_and_positions(
             self.ruler.cfg.tenant_federation.enabled,
             self.limits.name_validation_scheme(user),
             &parsed.rule_metadata,
+            &parsed.rule_positions,
         );
         if !errors.is_empty() {
             return http_error(StatusCode::BAD_REQUEST, &errors.join(", "));
@@ -465,13 +466,21 @@ impl API {
         let (resp, token) = match self.ruler.get_rules_distributed(user, req).await {
             Ok(r) => r,
             Err(e) if e == ERR_TENANT_RULE_EVALUATION_DISABLED => {
-                return json_error(
+                return json_error_with_content_type(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "execution",
                     &format!("rule evaluation is disabled for tenant {user}"),
+                    "application/json",
                 )
             }
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", &e),
+            Err(e) => {
+                return json_error_with_content_type(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    &e,
+                    "application/json",
+                )
+            }
         };
         let mut data = String::from("{\"groups\":[");
         for (gi, g) in resp.groups.iter().enumerate() {
@@ -518,13 +527,21 @@ impl API {
         let (resp, _) = match self.ruler.get_rules_distributed(user, req).await {
             Ok(r) => r,
             Err(e) if e == ERR_TENANT_RULE_EVALUATION_DISABLED => {
-                return json_error(
+                return json_error_with_content_type(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "execution",
                     &format!("rule evaluation is disabled for tenant {user}"),
+                    "application/json",
                 )
             }
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", &e),
+            Err(e) => {
+                return json_error_with_content_type(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    &e,
+                    "application/json",
+                )
+            }
         };
         let mut alerts = Vec::new();
         for g in &resp.groups {
@@ -950,16 +967,32 @@ pub fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Bod
 }
 
 pub fn json_error(status: StatusCode, error_type: &str, message: &str) -> Response<Body> {
-    json_response(
-        status,
-        &APIResponse {
-            status: "error".into(),
-            data: Value::Null,
-            error_type: error_type.to_string(),
-            error: message.to_string(),
-            warnings: Vec::new(),
-        },
-    )
+    json_error_with_content_type(status, error_type, message, "text/plain; charset=utf-8")
+}
+
+fn json_error_with_content_type(
+    status: StatusCode,
+    error_type: &str,
+    message: &str,
+    content_type: &'static str,
+) -> Response<Body> {
+    // Go's respondError writes the JSON body without setting Content-Type or
+    // X-Content-Type-Options; net/http then sniffs text/plain unless the caller
+    // already set Content-Type before invoking the handler.
+    let bytes = serde_json::to_vec(&APIResponse {
+        status: "error".into(),
+        data: Value::Null,
+        error_type: error_type.to_string(),
+        error: message.to_string(),
+        warnings: Vec::new(),
+    })
+    .unwrap_or_else(|_| b"{}".to_vec());
+    let mut response = Response::new(Body::from(bytes));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert("Content-Type", HeaderValue::from_static(content_type));
+    response
 }
 
 pub fn yaml_response(body: &str, headers: HeaderMap) -> Response<Body> {

@@ -1,6 +1,7 @@
 //! Ported from github.com/grafana/mimir/pkg/streamingpromql/optimize/plan/splitandcache/metrics.go.
 
-use prometheus::{Counter, CounterVec, Histogram, HistogramOpts, Opts, Registry};
+use mimir_common::native_histogram::{HistogramOpts, HistogramVec};
+use prometheus::{Counter, CounterVec, Opts, Registry};
 
 pub const NOT_CACHABLE_REASON_UNALIGNED_TIME_RANGE: &str = "unaligned-time-range";
 pub const NOT_CACHABLE_REASON_TOO_NEW: &str = "too-new";
@@ -82,7 +83,7 @@ pub struct ResultsCacheMetrics {
     pub cache_hits: Counter,
     pub used_extents: Counter,
     pub evaluated_extents: Counter,
-    pub unconsumed_series_read: Histogram,
+    pub unconsumed_series_read: HistogramVec,
 }
 
 impl ResultsCacheMetrics {
@@ -115,12 +116,14 @@ impl ResultsCacheMetrics {
             )?,
             unconsumed_series_read: register(
                 registry,
-                Histogram::with_opts(
+                HistogramVec::new(
                     HistogramOpts::new(
                         "cortex_frontend_query_result_cache_unconsumed_series_read",
                         "Number of series per query that were read and cached despite not being consumed by the query, because the query stopped reading before all series were read. Only emitted if running caching inside MQE is enabled.",
                     )
-                    .const_label("request_type", request_type),
+                    .const_label("request_type", request_type)
+                    .native(1.1, 0, std::time::Duration::ZERO),
+                    &[],
                 )?,
             )?,
         })

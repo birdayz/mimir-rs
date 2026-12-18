@@ -71,12 +71,11 @@ pub struct ReadHints {
     pub range_ms: i64,
 }
 
+/// Go unmarshalRemoteReadRequest passes req.ContentLength to ParseProtoReader,
+/// so callers with an HTTP request use the Content-Length header (or -1 for
+/// unknown). This helper keeps the old body-only entry point for tests.
 pub fn unmarshal_remote_read_request(body: &[u8]) -> Result<ReadRequest, MiddlewareError> {
-    let decoded = snap::raw::Decoder::new()
-        .decompress_vec(body)
-        .map_err(|err| {
-            MiddlewareError::bad_data(format!("failed to decompress remote read request: {err}"))
-        })?;
+    let decoded = decode_remote_read_snappy(body, body.len() as i64)?;
     ReadRequest::decode(decoded.as_slice()).map_err(|err| {
         MiddlewareError::bad_data(format!("failed to unmarshal remote read request: {err}"))
     })
@@ -92,11 +91,73 @@ pub fn marshal_remote_read_request(request: &ReadRequest) -> Result<Vec<u8>, Mid
 pub fn parse_remote_read_request_values_without_consuming_body(
     req: &http::Request<Vec<u8>>,
 ) -> Result<Option<BTreeMap<String, Vec<String>>>, MiddlewareError> {
-    if req.body().is_empty() {
-        return Ok(None);
-    }
-    let request = unmarshal_remote_read_request(req.body())?;
+    // Go's unmarshalRemoteReadRequest sees the request body even when it is
+    // empty (httptest.NewRequest has a non-nil body), so ParseProtoReader's
+    // Snappy decoder reports ErrCorrupt for the empty x-protobuf payload.
+    let content_length = request_content_length(req);
+    let decoded = decode_remote_read_snappy(req.body(), content_length)?;
+    let request = ReadRequest::decode(decoded.as_slice()).map_err(|err| {
+        MiddlewareError::bad_data(format!("failed to unmarshal remote read request: {err}"))
+    })?;
     Ok(Some(parse_remote_read_request_values(&request)?))
+}
+
+/// Go's `req.ContentLength`: 0 when the caller did not set it. A negative
+/// value means unknown length and must not trip the compressed-size limit.
+fn request_content_length<B>(req: &http::Request<B>) -> i64 {
+    req.headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
+/// Go querier.MaxRemoteReadQuerySize.
+pub const MAX_REMOTE_READ_QUERY_SIZE: usize = 1024 * 1024;
+
+/// Go util.ParseProtoReader with RawSnappy:
+/// - reject a Content-Length above MaxRemoteReadQuerySize as compressed;
+/// - reject the decoded length as uncompressed;
+/// - always report golang/snappy's ErrCorrupt instead of the Rust snap
+///   crate's detailed error strings.
+pub fn decode_remote_read_snappy(
+    body: &[u8],
+    content_length: i64,
+) -> Result<Vec<u8>, MiddlewareError> {
+    const ERR_CORRUPT: &str = "snappy: corrupt input";
+    if content_length > MAX_REMOTE_READ_QUERY_SIZE as i64 {
+        return Err(MiddlewareError::bad_data(format!(
+            "the request has been rejected because its size of {content_length} bytes (compressed) exceeds the limit of {MAX_REMOTE_READ_QUERY_SIZE} bytes"
+        )));
+    }
+    let decoded_len = go_snappy_decoded_len(body).ok_or_else(|| {
+        MiddlewareError::bad_data(format!("getting snappy decoded length: {ERR_CORRUPT}"))
+    })?;
+    if decoded_len > MAX_REMOTE_READ_QUERY_SIZE {
+        return Err(MiddlewareError::bad_data(format!(
+            "the request has been rejected because its size of {decoded_len} bytes (uncompressed) exceeds the limit of {MAX_REMOTE_READ_QUERY_SIZE} bytes"
+        )));
+    }
+    snap::raw::Decoder::new()
+        .decompress_vec(body)
+        .map_err(|_| MiddlewareError::bad_data(format!("decompress snappy: {ERR_CORRUPT}")))
+}
+
+/// snappy.DecodedLen: the varint must consume at least one byte and fit in
+/// 32 bits. Empty input is corrupt input, matching golang/snappy.
+fn go_snappy_decoded_len(body: &[u8]) -> Option<usize> {
+    let mut value: u64 = 0;
+    for (i, &byte) in body.iter().enumerate().take(10) {
+        if byte < 0x80 {
+            if i == 9 && byte > 1 {
+                return None;
+            }
+            value |= u64::from(byte) << (7 * i);
+            return (value <= 0xffff_ffff).then_some(value as usize);
+        }
+        value |= u64::from(byte & 0x7f) << (7 * i);
+    }
+    None
 }
 
 pub fn parse_remote_read_request_values(
@@ -236,7 +297,12 @@ impl RemoteReadRoundTripper {
         if req.body().is_empty() {
             return self.next.round_trip(req);
         }
-        let mut remote_read_req = unmarshal_remote_read_request(req.body())?;
+        let mut remote_read_req = {
+            let decoded = decode_remote_read_snappy(req.body(), request_content_length(req))?;
+            ReadRequest::decode(decoded.as_slice()).map_err(|err| {
+                MiddlewareError::bad_data(format!("failed to unmarshal remote read request: {err}"))
+            })?
+        };
         let ctx = super::tripperware::context_from_request(req);
         let path = req.uri().path().to_string();
         for (index, query) in remote_read_req.queries.clone().iter().enumerate() {

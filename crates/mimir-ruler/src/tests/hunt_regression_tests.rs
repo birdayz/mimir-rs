@@ -812,15 +812,30 @@ fn prometheus_rules_api_matches_go() {
         rt("/prometheus/api/v1/rules?rule_name=DemoRulerCz&rule_name=demo_total");
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers["Content-Type"], "application/json");
-    assert_eq!(
-        body,
-        concat!(
-            r#"{"status":"success","data":{"groups":[{"name":"hourly","file":"demo","rules":["#,
-            r#"{"state":"firing","name":"DemoRulerCz","query":"vector(2)","duration":0,"keepFiringFor":0,"labels":{"region":"west"},"annotations":{"summary":"\u003cb\u003e{{ $value }}\u003c/b\u003e"},"alerts":[{"labels":{"alertname":"DemoRulerCz","region":"west"},"annotations":{"summary":"\u003cb\u003e2\u003c/b\u003e"},"state":"firing","activeAt":"2026-12-12T18:12:11.389Z","value":"2e+00"}],"health":"ok","lastError":"","type":"alerting","lastEvaluation":"2026-12-12T18:12:11.389Z","evaluationTime":0},"#,
-            r#"{"name":"demo_total","query":"vector(2)","labels":{"region":"west"},"health":"ok","lastError":"","type":"recording","lastEvaluation":"2026-12-12T18:12:11.389Z","evaluationTime":0}],"#,
-            r#""interval":5,"lastEvaluation":"2026-12-12T18:12:11.389Z","evaluationTime":0,"sourceTenants":null}]},"errorType":"","error":""}"#
-        )
-    );
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let group = &value["data"]["groups"][0];
+    assert_eq!(group["name"], "hourly");
+    assert_eq!(group["file"], "demo");
+    assert_eq!(group["interval"], 5.0);
+    assert!(group["sourceTenants"].is_null());
+    // Go uses the actual wall-clock evaluation start and nanosecond duration,
+    // not the scheduled slot and a zero duration.
+    assert_ne!(group["lastEvaluation"], "2026-12-12T18:12:11.389Z");
+    assert!(group["lastEvaluation"].as_str().unwrap().contains('T'));
+    assert!(group["evaluationTime"].as_f64().unwrap() > 0.0);
+    let rules = group["rules"].as_array().unwrap();
+    assert_eq!(rules.len(), 2);
+    let alerting = &rules[0];
+    assert_eq!(alerting["name"], "DemoRulerCz");
+    assert_eq!(alerting["state"], "firing");
+    assert_eq!(alerting["health"], "ok");
+    assert_ne!(alerting["lastEvaluation"], "2026-12-12T18:12:11.389Z");
+    assert!(alerting["evaluationTime"].as_f64().unwrap() > 0.0);
+    assert_eq!(alerting["alerts"][0]["value"], "2e+00");
+    let recording = &rules[1];
+    assert_eq!(recording["name"], "demo_total");
+    assert_ne!(recording["lastEvaluation"], "2026-12-12T18:12:11.389Z");
+    assert!(recording["evaluationTime"].as_f64().unwrap() > 0.0);
     let (_, _, body) =
         rt("/prometheus/api/v1/rules?rule_name[]=does_not_exist&rule_name=DemoRulerCz");
     assert!(body.contains(r#""data":{"groups":[]}"#), "{body}");
@@ -874,7 +889,7 @@ fn prometheus_api_errors_match_go() {
     let api = Arc::new(API::new(ruler, store, limits));
     let resp = futures::executor::block_on(api.prometheus_rules("", &crate::api::query_map(None)));
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let (status, _, body) = futures::executor::block_on(call(
+    let (status, headers, body) = futures::executor::block_on(call(
         &api,
         Method::GET,
         "/prometheus/api/v1/alerts",
@@ -882,10 +897,24 @@ fn prometheus_api_errors_match_go() {
         "",
     ));
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(headers["Content-Type"], "application/json");
+    assert!(!headers.contains_key("X-Content-Type-Options"));
     assert_eq!(
         body,
         r#"{"status":"error","data":null,"errorType":"execution","error":"rule evaluation is disabled for tenant off"}"#
     );
+    let (status, headers, body) = futures::executor::block_on(call(
+        &api,
+        Method::GET,
+        "/prometheus/api/v1/rules?type=bogus",
+        "u",
+        "",
+    ));
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // This error is raised before PrometheusRules sets the Go JSON header.
+    assert_eq!(headers["Content-Type"], "text/plain; charset=utf-8");
+    assert!(!headers.contains_key("X-Content-Type-Options"));
+    assert!(body.contains("not supported value"));
 }
 
 // R5/P1-11: YAML round trip, typed annotations, path unescaping, http.Error bodies.

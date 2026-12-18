@@ -94,8 +94,8 @@ pub trait Rule: Send + Sync {
     fn health(&self) -> RuleHealth;
     fn set_health(&mut self, health: RuleHealth, last_error: Option<String>);
     fn last_error(&self) -> Option<&str>;
-    fn evaluation_timestamp_ms(&self) -> i64;
-    fn evaluation_duration_ms(&self) -> i64;
+    fn evaluation_timestamp_ns(&self) -> i64;
+    fn evaluation_duration_ns(&self) -> i64;
     fn active_alerts(&self) -> Vec<Alert>;
     fn is_alerting(&self) -> bool;
     fn hold_duration(&self) -> Duration {

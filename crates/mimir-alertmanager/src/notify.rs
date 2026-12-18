@@ -837,7 +837,9 @@ impl TemplateData {
         let ta: Vec<_> = alerts
             .iter()
             .map(|a| {
-                let resolved = a.ends_at <= now;
+                // Go's Alert.ResolvedAt treats an explicit zero EndsAt as
+                // "not resolved", so a zero-time ends_at is still firing.
+                let resolved = !crate::util::is_go_zero_time(a.ends_at) && a.ends_at <= now;
                 if !resolved {
                     firing += 1;
                 }
@@ -872,8 +874,9 @@ impl TemplateData {
                 }
             })
             .collect();
+        let receiver = receiver.into();
         Self {
-            receiver: receiver.into(),
+            receiver: crate::util::go_quote_meta(&receiver),
             status: if firing == alerts.len() {
                 "firing".into()
             } else if firing == 0 {

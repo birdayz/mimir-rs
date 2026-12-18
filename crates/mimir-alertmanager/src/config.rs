@@ -3101,7 +3101,18 @@ impl Config {
         &self.global
     }
     pub fn load(input: &str) -> Result<Self, String> {
-        let mut c: Self = serde_yaml::from_str(input).map_err(|e| e.to_string())?;
+        let mut c: Self = match serde_yaml::from_str(input) {
+            Ok(c) => c,
+            Err(serde_err) => {
+                // Alertmanager parses with gopkg.in/yaml.v2, whose line numbers
+                // differ from yaml.v3/serde_yaml. Use its error style when the
+                // document is malformed; otherwise it is a type error.
+                return match mimir_config::yaml_v3::parse_first_document_yaml_v2(input.as_bytes()) {
+                    Err(error) => Err(error),
+                    Ok(_) => Err(serde_err.to_string()),
+                };
+            }
+        };
         c.original = input.into();
         c.normalize_and_validate()?;
         Ok(c)

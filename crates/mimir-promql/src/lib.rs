@@ -28,6 +28,7 @@ pub use ast::{
 pub use features::FeatureRegistry;
 pub use functions::{Function, FUNCTIONS};
 pub use lex::{keywords, Item, ItemType, Lexer};
+pub use mimir_tsdb::go_regexp_syntax;
 pub use parse::{
     new_parser, parse_expr, parse_metric, parse_metric_selector, FloatHistogram, Options, ParseErr,
     ParseErrors, ParseFailure, Parser, PromQLParser, SequenceValue, Span, ERR_UNEXPECTED,

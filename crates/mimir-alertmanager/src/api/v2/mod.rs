@@ -9,10 +9,11 @@ pub mod models;
 use axum::{
     body::Bytes,
     extract::{Path, RawQuery, State},
-    http::StatusCode,
+    http::{header, HeaderValue, StatusCode},
+    middleware::{from_fn, Next},
     response::{IntoResponse, Response},
     routing::get,
-    Json, Router,
+    Router,
 };
 use models::*;
 use serde::Deserialize;
@@ -41,7 +42,9 @@ impl IntoResponse for ApiError {
             Self::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
             Self::NotFound(_) => return StatusCode::NOT_FOUND.into_response(),
         };
-        let mut body = serde_json::to_string(&payload).unwrap_or_else(|_| "\"\"".into());
+        let mut body = serde_json::to_string(&payload)
+            .map(|json| go_json_escape_line_separators(&json))
+            .unwrap_or_else(|_| "\"\"".into());
         body.push('\n');
         (
             code,
@@ -50,6 +53,23 @@ impl IntoResponse for ApiError {
         )
             .into_response()
     }
+}
+
+/// go-openapi `JSONProducer`: `json.Encoder.Encode` with
+/// `SetEscapeHTML(false)`, which appends a trailing newline and escapes
+/// U+2028/U+2029.
+fn json_body(value: impl serde::Serialize) -> Response {
+    let mut body = serde_json::to_string(&value)
+        .map(|json| go_json_escape_line_separators(&json))
+        .unwrap_or_else(|_| "null".into())
+        .into_bytes();
+    body.push(b'\n');
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
 }
 
 /// Go `url.ParseQuery` as used by `r.URL.Query()`: pairs containing `;`
@@ -249,21 +269,22 @@ struct OpenApiError {
     message: String,
 }
 
-/// Go `encoding/json.Marshal` escapes HTML-sensitive characters (`<`, `>`, `&`)
-/// as well as U+2028/U+2029 inside JSON strings.
+/// Go's encoding/json escapes U+2028/U+2029 even when HTML escaping is off.
+/// The AM v2 JSON producer uses SetEscapeHTML(false), so only those two runes
+/// need rewriting after serde_json.
+fn go_json_escape_line_separators(json: &str) -> String {
+    json.replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// Go `encoding/json.Marshal` string escaping: HTML-sensitive characters and
+/// the line/paragraph separators are escaped even when HTML escaping is on.
 fn go_json_escape_html(json: String) -> String {
-    let mut out = String::with_capacity(json.len());
-    for ch in json.chars() {
-        match ch {
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '&' => out.push_str("\\u0026"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            _ => out.push(ch),
-        }
-    }
-    out
+    json.replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
 }
 
 /// Go `go-openapi/errors.ServeError`: writes `json.Marshal` bytes directly with
@@ -2083,6 +2104,164 @@ pub fn router<E: Engine + 'static>(engine: Arc<E>) -> Router {
         .route("/api/v2/receivers", get(get_receivers::<E>))
         .route("/api/v2/status", get(get_status::<E>))
         .with_state(engine)
+        .layer(from_fn(cors_and_cache_headers))
+}
+
+/// Go `api/v2.NewAPI`: `cors.Default().Handler(setResponseHeaders(handler))`.
+/// Simple requests get `Vary: Origin`, `Access-Control-Allow-Origin: *`
+/// and `Cache-Control: no-store`; preflight requests are answered directly
+/// (without `Cache-Control`, because they never reach setResponseHeaders).
+async fn cors_and_cache_headers(req: axum::extract::Request, next: Next) -> Response {
+    let method = req.method().as_str().to_string();
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let request_method = req
+        .headers()
+        .get(header::ACCESS_CONTROL_REQUEST_METHOD)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let is_preflight = req.method() == axum::http::Method::OPTIONS && !request_method.is_empty();
+
+    if is_preflight {
+        let request_header_values: Vec<HeaderValue> = req
+            .headers()
+            .get_all(header::ACCESS_CONTROL_REQUEST_HEADERS)
+            .iter()
+            .cloned()
+            .collect();
+        let request_headers_found = !request_header_values.is_empty();
+        let request_header_text: Vec<String> = request_header_values
+            .iter()
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+            .collect();
+        let mut response = Response::new(axum::body::Body::empty());
+        *response.status_mut() = StatusCode::NO_CONTENT;
+        let headers = response.headers_mut();
+        headers.insert(
+            header::VARY,
+            HeaderValue::from_static(
+                "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+            ),
+        );
+        if !origin.is_empty()
+            && method_allowed(&request_method)
+            && cors_default_allows_headers(&request_header_text)
+        {
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                HeaderValue::from_static("*"),
+            );
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_str(&request_method)
+                    .unwrap_or_else(|_| HeaderValue::from_static("")),
+            );
+            if request_headers_found
+                && request_header_values
+                    .first()
+                    .is_some_and(|value| !value.as_bytes().is_empty())
+            {
+                for value in request_header_values {
+                    headers.append(header::ACCESS_CONTROL_ALLOW_HEADERS, value);
+                }
+            }
+        }
+        return response;
+    }
+
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    if !headers.contains_key(header::VARY) {
+        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    } else if !headers
+        .get_all(header::VARY)
+        .iter()
+        .any(|value| value.as_bytes().eq_ignore_ascii_case(b"origin"))
+    {
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+    }
+    if !origin.is_empty() && method_allowed(&method) {
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+    }
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+fn method_allowed(method: &str) -> bool {
+    matches!(method, "GET" | "POST" | "HEAD")
+}
+
+/// rs/cors internal.SortedSet.Accepts for the default allowed-header set
+/// (accept, content-type, x-requested-with). It consumes each header value in
+/// bounded chunks, tolerates at most 16 empty list elements, trims at most one
+/// leading/trailing OWS byte, and requires names to be unique and in the
+/// sorted-set's lexicographical order.
+fn cors_default_allows_headers(values: &[String]) -> bool {
+    const ALLOWED: &[&str] = &["accept", "content-type", "x-requested-with"];
+    const MAX_OWS_BYTES: usize = 1;
+    const MAX_EMPTY_ELEMENTS: usize = 16;
+    const MAX_LEN: usize = MAX_OWS_BYTES + "x-requested-with".len() + MAX_OWS_BYTES + 1;
+
+    let mut pos_of_last_name_seen: Option<usize> = None;
+    let mut empty_elements = 0usize;
+    for value in values {
+        let mut rest = value.as_str();
+        loop {
+            // cutAtComma: inspect at most MAX_LEN bytes so long hostile names
+            // cannot force unbounded work per iteration.
+            let end = rest.len().min(MAX_LEN);
+            let (mut name, after, comma_found) =
+                match rest.as_bytes()[..end].iter().position(|byte| *byte == b',') {
+                    Some(index) => (&rest[..index], &rest[index + 1..], true),
+                    None => (rest, "", false),
+                };
+            // trimOWS: remove right then left OWS, rejecting more than one.
+            let right_trimmed = name.trim_end_matches([' ', '\t']);
+            if name.len() - right_trimmed.len() > MAX_OWS_BYTES {
+                return false;
+            }
+            name = right_trimmed;
+            let left_trimmed = name.trim_start_matches([' ', '\t']);
+            if name.len() - left_trimmed.len() > MAX_OWS_BYTES {
+                return false;
+            }
+            name = left_trimmed;
+
+            if name.is_empty() {
+                empty_elements += 1;
+                if empty_elements > MAX_EMPTY_ELEMENTS {
+                    return false;
+                }
+                if !comma_found {
+                    break;
+                }
+                rest = after;
+                continue;
+            }
+            let Some(position) = ALLOWED.iter().position(|allowed| *allowed == name) else {
+                return false;
+            };
+            if pos_of_last_name_seen.is_some_and(|last| position <= last) {
+                return false;
+            }
+            pos_of_last_name_seen = Some(position);
+            if !comma_found {
+                break;
+            }
+            rest = after;
+        }
+    }
+    true
 }
 async fn get_alerts<E: Engine + 'static>(
     State(e): State<Arc<E>>,
@@ -2093,7 +2272,7 @@ async fn get_alerts<E: Engine + 'static>(
         return resp;
     }
     match e.alerts(AlertQuery::from_query(q.as_deref())).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => json_body(v),
         Err(err) => err.into_response(),
     }
 }
@@ -2153,7 +2332,7 @@ async fn get_alert_groups<E: Engine + 'static>(
         .alert_groups(AlertQuery::from_groups_query(q.as_deref()))
         .await
     {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => json_body(v),
         Err(err) => err.into_response(),
     }
 }
@@ -2166,7 +2345,7 @@ async fn get_silences<E: Engine + 'static>(
         return resp;
     }
     match e.silences(SilenceQuery::from_query(q.as_deref())).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => json_body(v),
         Err(err) => err.into_response(),
     }
 }
@@ -2182,7 +2361,7 @@ async fn get_silence<E: Engine + 'static>(
         return resp;
     }
     match e.silence(id).await {
-        Ok(s) => Json(s).into_response(),
+        Ok(s) => json_body(s),
         Err(err) => err.into_response(),
     }
 }
@@ -2235,7 +2414,7 @@ async fn post_silences<E: Engine + 'static>(
         },
     };
     match e.set_silence(silence).await {
-        Ok(silence_id) => Json(SilenceID { silence_id }).into_response(),
+        Ok(silence_id) => json_body(SilenceID { silence_id }),
         Err(err) => err.into_response(),
     }
 }
@@ -2265,7 +2444,7 @@ async fn get_receivers<E: Engine + 'static>(
     }
     let pairs = query_pairs(q.as_deref());
     match e.receivers(values(&pairs, "receiver_matchers")).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => json_body(v),
         Err(err) => err.into_response(),
     }
 }
@@ -2277,7 +2456,7 @@ async fn get_status<E: Engine + 'static>(
         return resp;
     }
     match e.status().await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => json_body(v),
         Err(err) => err.into_response(),
     }
 }

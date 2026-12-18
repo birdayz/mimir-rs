@@ -174,6 +174,22 @@ func main() {
 		out, err = cmdHttpgrpcTraceCarrier(input)
 	case "w5-sparse-build":
 		out, err = cmdW5SparseBuild(input)
+	case "am-template-data":
+		out, err = cmdAMTemplateData(input)
+	case "codec-query-response":
+		out, err = cmdCodecQueryResponse(input)
+	case "anh-marshal":
+		out, err = cmdANHMarshal(input)
+	case "anh-non-finite":
+		out, err = cmdANHNonFinite(input)
+	case "ruler-restore":
+		out, err = cmdRulerRestore(input)
+	case "am-config-load-error":
+		out, err = cmdAMConfigLoadError(input)
+	case "prometheus-exponential-buckets":
+		out, err = cmdPrometheusExponentialBuckets(input)
+	case "am-cors-preflight":
+		out, err = cmdAMCORSHeaders(input)
 	default:
 		if fn := extraCommands[cmd]; fn != nil {
 			out, err = fn(input)
@@ -282,24 +298,24 @@ type SpanJSON struct {
 }
 
 type HistogramJSON struct {
-	ST              int64      `json:"st,omitempty"`
-	TimestampMs     int64      `json:"timestamp_ms"`
-	Schema          int32      `json:"schema"`
-	ZeroThreshold   float64    `json:"zero_threshold"`
-	ZeroCount       uint64     `json:"zero_count,omitempty"`
-	ZeroCountFloat  float64    `json:"zero_count_float,omitempty"`
-	Count           uint64     `json:"count,omitempty"`
-	CountFloat      float64    `json:"count_float,omitempty"`
-	Sum             float64    `json:"sum"`
-	ResetHint       uint32     `json:"reset_hint"`
-	IsFloat         bool       `json:"is_float,omitempty"`
-	PositiveSpans   []SpanJSON `json:"positive_spans,omitempty"`
-	PositiveDeltas  []int64    `json:"positive_deltas,omitempty"`
-	PositiveCounts  []float64  `json:"positive_counts,omitempty"`
-	NegativeSpans   []SpanJSON `json:"negative_spans,omitempty"`
-	NegativeDeltas  []int64    `json:"negative_deltas,omitempty"`
-	NegativeCounts  []float64  `json:"negative_counts,omitempty"`
-	CustomValues    []float64  `json:"custom_values,omitempty"`
+	ST             int64      `json:"st,omitempty"`
+	TimestampMs    int64      `json:"timestamp_ms"`
+	Schema         int32      `json:"schema"`
+	ZeroThreshold  float64    `json:"zero_threshold"`
+	ZeroCount      uint64     `json:"zero_count,omitempty"`
+	ZeroCountFloat float64    `json:"zero_count_float,omitempty"`
+	Count          uint64     `json:"count,omitempty"`
+	CountFloat     float64    `json:"count_float,omitempty"`
+	Sum            float64    `json:"sum"`
+	ResetHint      uint32     `json:"reset_hint"`
+	IsFloat        bool       `json:"is_float,omitempty"`
+	PositiveSpans  []SpanJSON `json:"positive_spans,omitempty"`
+	PositiveDeltas []int64    `json:"positive_deltas,omitempty"`
+	PositiveCounts []float64  `json:"positive_counts,omitempty"`
+	NegativeSpans  []SpanJSON `json:"negative_spans,omitempty"`
+	NegativeDeltas []int64    `json:"negative_deltas,omitempty"`
+	NegativeCounts []float64  `json:"negative_counts,omitempty"`
+	CustomValues   []float64  `json:"custom_values,omitempty"`
 }
 
 type MetadataJSON struct {
@@ -647,9 +663,9 @@ type ChunkSampleJSON struct {
 }
 
 type encodeChunkIn struct {
-	Encoding   any             `json:"encoding"`
+	Encoding   any               `json:"encoding"`
 	Samples    []ChunkSampleJSON `json:"samples,omitempty"`
-	Histograms []HistogramJSON `json:"histograms,omitempty"`
+	Histograms []HistogramJSON   `json:"histograms,omitempty"`
 }
 
 type chunkOut struct {

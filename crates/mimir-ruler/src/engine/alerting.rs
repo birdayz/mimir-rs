@@ -127,8 +127,8 @@ pub struct AlertingRule {
     restored: bool,
     health: RuleHealth,
     last_error: Option<String>,
-    evaluation_timestamp_ms: i64,
-    evaluation_duration_ms: i64,
+    evaluation_timestamp_ns: i64,
+    evaluation_duration_ns: i64,
 }
 
 impl AlertingRule {
@@ -155,8 +155,8 @@ impl AlertingRule {
             restored: false,
             health: RuleHealth::Unknown,
             last_error: None,
-            evaluation_timestamp_ms: 0,
-            evaluation_duration_ms: 0,
+            evaluation_timestamp_ns: 0,
+            evaluation_duration_ns: 0,
         }
     }
 
@@ -284,7 +284,7 @@ impl AlertingRule {
     fn fail(&mut self, start: std::time::Instant, error: String) -> EvaluationResult {
         self.health = RuleHealth::Bad;
         self.last_error = Some(error.clone());
-        self.evaluation_duration_ms = start.elapsed().as_millis() as i64;
+        self.evaluation_duration_ns = start.elapsed().as_nanos() as i64;
         EvaluationResult {
             error: Some(error),
             ..Default::default()
@@ -389,7 +389,7 @@ impl Rule for AlertingRule {
         Some(&self.annotations)
     }
     fn state(&self) -> RuleState {
-        if self.evaluation_timestamp_ms == 0 {
+        if self.evaluation_timestamp_ns == 0 {
             return RuleState::Unknown;
         }
         self.active
@@ -408,11 +408,11 @@ impl Rule for AlertingRule {
     fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
     }
-    fn evaluation_timestamp_ms(&self) -> i64 {
-        self.evaluation_timestamp_ms
+    fn evaluation_timestamp_ns(&self) -> i64 {
+        self.evaluation_timestamp_ns
     }
-    fn evaluation_duration_ms(&self) -> i64 {
-        self.evaluation_duration_ms
+    fn evaluation_duration_ns(&self) -> i64 {
+        self.evaluation_duration_ns
     }
     fn active_alerts(&self) -> Vec<Alert> {
         self.active
@@ -450,7 +450,11 @@ impl Rule for AlertingRule {
 
     async fn eval(&mut self, ctx: &EvalContext<'_>) -> EvaluationResult {
         let start = std::time::Instant::now();
-        self.evaluation_timestamp_ms = ctx.timestamp_ms;
+        self.evaluation_timestamp_ns = if ctx.evaluation_time_ns != 0 {
+            ctx.evaluation_time_ns
+        } else {
+            ctx.timestamp_ms.saturating_mul(1_000_000)
+        };
         let query_ts = ctx.timestamp_ms - ctx.query_offset_ms;
         let result = match ctx
             .queryable
@@ -603,7 +607,7 @@ impl Rule for AlertingRule {
         }
         self.health = RuleHealth::Good;
         self.last_error = None;
-        self.evaluation_duration_ms = start.elapsed().as_millis() as i64;
+        self.evaluation_duration_ns = start.elapsed().as_nanos() as i64;
         let alerts_to_send = self.send_alerts(ctx.timestamp_ms, ctx.resend_delay, ctx.interval);
         EvaluationResult {
             samples: output,

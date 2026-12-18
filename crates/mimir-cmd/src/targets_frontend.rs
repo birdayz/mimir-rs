@@ -1532,7 +1532,8 @@ fn build_tripperware(
             .query_result_response_format
             .clone(),
         &combined.query_middleware.extra_propagate_headers,
-    );
+    )
+    .with_registry(registry);
     let caches = frontend_cache_configs(mimir_cfg)?;
     caches.cardinality.validate().map_err(|err| match err {
         mimir_frontend::mimir_cache::CacheError::UnsupportedBackend(backend) => anyhow!(

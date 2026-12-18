@@ -19,8 +19,8 @@ pub struct RecordingRule {
     labels: Labels,
     health: RuleHealth,
     last_error: Option<String>,
-    evaluation_timestamp_ms: i64,
-    evaluation_duration_ms: i64,
+    evaluation_timestamp_ns: i64,
+    evaluation_duration_ns: i64,
 }
 
 impl RecordingRule {
@@ -35,15 +35,15 @@ impl RecordingRule {
             labels,
             health: RuleHealth::Unknown,
             last_error: None,
-            evaluation_timestamp_ms: 0,
-            evaluation_duration_ms: 0,
+            evaluation_timestamp_ns: 0,
+            evaluation_duration_ns: 0,
         }
     }
 
     fn fail(&mut self, start: std::time::Instant, error: String) -> EvaluationResult {
         self.health = RuleHealth::Bad;
         self.last_error = Some(error.clone());
-        self.evaluation_duration_ms = start.elapsed().as_millis() as i64;
+        self.evaluation_duration_ns = start.elapsed().as_nanos() as i64;
         EvaluationResult {
             error: Some(error),
             ..Default::default()
@@ -75,11 +75,11 @@ impl Rule for RecordingRule {
     fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
     }
-    fn evaluation_timestamp_ms(&self) -> i64 {
-        self.evaluation_timestamp_ms
+    fn evaluation_timestamp_ns(&self) -> i64 {
+        self.evaluation_timestamp_ns
     }
-    fn evaluation_duration_ms(&self) -> i64 {
-        self.evaluation_duration_ms
+    fn evaluation_duration_ns(&self) -> i64 {
+        self.evaluation_duration_ns
     }
     fn active_alerts(&self) -> Vec<super::Alert> {
         Vec::new()
@@ -93,7 +93,11 @@ impl Rule for RecordingRule {
 
     async fn eval(&mut self, ctx: &EvalContext<'_>) -> EvaluationResult {
         let start = std::time::Instant::now();
-        self.evaluation_timestamp_ms = ctx.timestamp_ms;
+        self.evaluation_timestamp_ns = if ctx.evaluation_time_ns != 0 {
+            ctx.evaluation_time_ns
+        } else {
+            ctx.timestamp_ms.saturating_mul(1_000_000)
+        };
         let result = match ctx
             .queryable
             .instant_query_with_context(
@@ -133,7 +137,7 @@ impl Rule for RecordingRule {
         }
         self.health = RuleHealth::Good;
         self.last_error = None;
-        self.evaluation_duration_ms = start.elapsed().as_millis() as i64;
+        self.evaluation_duration_ns = start.elapsed().as_nanos() as i64;
         EvaluationResult {
             samples,
             ..Default::default()

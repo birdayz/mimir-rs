@@ -67,10 +67,14 @@ pub struct ApiResponse {
 }
 
 impl ApiResponse {
+    /// Go `http.Error`: `text/plain; charset=utf-8` + `nosniff`.
     pub fn text(status: u16, body: impl Into<String>) -> Self {
         Self {
             status,
-            headers: BTreeMap::new(),
+            headers: BTreeMap::from([
+                ("Content-Type".into(), "text/plain; charset=utf-8".into()),
+                ("X-Content-Type-Options".into(), "nosniff".into()),
+            ]),
             body: format!("{}\n", body.into()).into_bytes(),
         }
     }
@@ -329,9 +333,15 @@ fn marshal_user_config(user: Option<&str>, cfg: &UserConfig) -> Result<String, S
     mimir_config::yaml_v3_emit::marshal_struct(&value)
 }
 
+/// Go `tenant.TenantID` + `http.Error`: handler-level rejection of a
+/// request that reached it without an authenticated tenant in context.
+pub fn missing_tenant_response() -> ApiResponse {
+    ApiResponse::text(401, format!("{ERR_NO_ORG_ID}: no org id"))
+}
+
 pub async fn get_user_config(store: &dyn AlertStore, user: Option<&str>) -> ApiResponse {
     let Some(user) = user else {
-        return ApiResponse::text(401, format!("{ERR_NO_ORG_ID}: no org id"));
+        return missing_tenant_response();
     };
     match store.get_alert_config(user).await {
         Ok(cfg) => match marshal_user_config(None, &UserConfig::from_desc(&cfg)) {
@@ -351,7 +361,7 @@ pub async fn set_user_config(
     alertmanager_config: &dyn AlertmanagerApiConfig,
 ) -> ApiResponse {
     let Some(user) = user else {
-        return ApiResponse::text(401, format!("{ERR_NO_ORG_ID}: no org id"));
+        return missing_tenant_response();
     };
     let max_config_size = limits.alertmanager_max_config_size(user);
     if max_config_size > 0 && payload.len() > max_config_size {
@@ -379,7 +389,7 @@ pub async fn set_user_config(
 
 pub async fn delete_user_config(store: &dyn AlertStore, user: Option<&str>) -> ApiResponse {
     let Some(user) = user else {
-        return ApiResponse::text(401, format!("{ERR_NO_ORG_ID}: no org id"));
+        return missing_tenant_response();
     };
     match store.delete_alert_config(user).await {
         Ok(()) => ApiResponse::empty(200),

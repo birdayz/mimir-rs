@@ -1581,14 +1581,23 @@ impl MetricsQueryHandler for SplitAndCacheRoundTripper {
                     if no_store {
                         continue;
                     }
+                    let trace_id = ctx
+                        .value::<mimir_common::tracing::TraceContext>(TRACE_CONTEXT_KEY)
+                        .and_then(|trace| trace.extract_trace_id())
+                        .unwrap_or_default();
                     extents.push(CacheExtent::from_prometheus_response_without_headers(
-                        downstream, response, now_ms, "",
+                        downstream, response, now_ms, &trace_id,
                     ));
                 }
-                if let Ok(merged) = results_cache::merge_cache_extents_for_request(
+                let trace_id = ctx
+                    .value::<mimir_common::tracing::TraceContext>(TRACE_CONTEXT_KEY)
+                    .and_then(|trace| trace.extract_trace_id())
+                    .unwrap_or_default();
+                if let Ok(merged) = results_cache::merge_cache_extents_for_request_with_trace(
                     &state.orig,
                     &PrometheusResponseExtractor,
                     extents,
+                    &trace_id,
                 ) {
                     if let Ok(filtered) = results_cache::filter_recent_cache_extents(
                         &state.orig,

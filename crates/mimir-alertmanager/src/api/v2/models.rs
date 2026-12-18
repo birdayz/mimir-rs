@@ -281,9 +281,10 @@ pub struct PostableAlert {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Receiver {
-    pub name: String,
+    // Go's model field order is labels then name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+    pub name: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReceiverReference {

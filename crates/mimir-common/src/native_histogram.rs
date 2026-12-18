@@ -115,6 +115,27 @@ pub fn exponential_buckets(start: f64, factor: f64, count: usize) -> Vec<f64> {
     out
 }
 
+/// Go `prometheus.ExponentialBucketsRange`.
+pub fn exponential_buckets_range(min: f64, max: f64, count: usize) -> Vec<f64> {
+    assert!(
+        count > 0,
+        "ExponentialBucketsRange count needs a positive count"
+    );
+    assert!(
+        min > 0.0,
+        "ExponentialBucketsRange min needs to be greater than 0"
+    );
+    if count == 1 {
+        return vec![min];
+    }
+    let growth = crate::math_util::pow(max / min, 1.0 / (count - 1) as f64);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        out.push(min * crate::math_util::pow(growth, i as f64));
+    }
+    out
+}
+
 /// Go `pickSchema`.
 pub fn pick_schema(bucket_factor: f64) -> i32 {
     assert!(bucket_factor > 1.0, "bucketFactor {bucket_factor} is <=1");

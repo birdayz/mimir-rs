@@ -1014,36 +1014,26 @@ async fn finding7_remote_rule_queryable_restores_alerts_for_state_and_errors_do_
             ..Default::default()
         });
 
-    // First attempt fails -> must NOT mark group or rule as restored.
+    // Go marks the rule restored even when the ALERTS_FOR_STATE query fails and
+    // never retries; ALERTS/ALERTS_FOR_STATE are emitted on the next evaluation.
     group.restore_for_state(&tq, now_ms).await;
     assert!(
-        !group.restored,
-        "group must not be marked restored on select_series error"
+        group.restored,
+        "group must be marked restored even when select_series failed"
     );
+    assert!(!group.should_restore, "failed restore must not be retried");
     assert!(
-        group.should_restore,
-        "should_restore must remain true for retry"
+        group.rules[0].as_alerting().unwrap().restored(),
+        "alerting rule must be marked restored on error"
     );
-    assert!(
-        !group.rules[0].as_alerting().unwrap().restored(),
-        "alerting rule must not be marked restored on error"
-    );
-
-    // Second attempt succeeds -> restores active_at_ms and marks restored.
-    *fail_next.lock() = false;
-    group.restore_for_state(&tq, now_ms).await;
-    assert!(group.restored);
-    assert!(!group.should_restore);
-    assert!(group.rules[0].as_alerting().unwrap().restored());
-    assert_eq!(group.rules[0].active_alerts()[0].active_at_ms, 1_805_000);
 
     let reqs = requests.lock();
-    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs.len(), 1);
     assert_eq!(
-        reqs[1].headers.get("X-Scope-OrgID").map(String::as_str),
+        reqs[0].headers.get("X-Scope-OrgID").map(String::as_str),
         Some("tenant-remote")
     );
-    assert!(reqs[1].url.ends_with("/api/v1/read"));
+    assert!(reqs[0].url.ends_with("/api/v1/read"));
 }
 
 // ============================================================================
@@ -2043,7 +2033,8 @@ async fn finding14_manager_get_rules_populates_rules_metadata_and_stats() {
     assert_eq!(g.namespace, "prod");
     assert_eq!(g.interval, Duration::from_secs(15));
     assert_eq!(g.stats.evaluations, 1);
-    assert_eq!(g.last_evaluation_ms, 10_000);
+    // Go records the wall-clock evaluation start, not the scheduled slot.
+    assert!(g.last_evaluation_ns > 10_000 * 1_000_000);
     assert_eq!(
         g.rules.len(),
         2,
@@ -2057,7 +2048,7 @@ async fn finding14_manager_get_rules_populates_rules_metadata_and_stats() {
     assert_eq!(r0.name(), "job:up:sum");
     assert_eq!(r0.query(), "vector(42)");
     assert_eq!(r0.health().as_str(), "ok");
-    assert_eq!(r0.evaluation_timestamp_ms(), 10_000);
+    assert!(r0.evaluation_timestamp_ns() >= 10_000 * 1_000_000);
     assert_eq!(r0.labels().get("tier"), "backend");
     assert_eq!(r0.labels().get("cluster"), "east");
 

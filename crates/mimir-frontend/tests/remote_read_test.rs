@@ -72,8 +72,10 @@ fn test_parse_remote_read_request_without_consuming_body() {
         .body(Vec::new())
         .unwrap_or_else(|_| http::Request::new(Vec::new()));
     assert_eq!(
-        parse_remote_read_request_values_without_consuming_body(&empty).ok(),
-        Some(None)
+        parse_remote_read_request_values_without_consuming_body(&empty)
+            .unwrap_err()
+            .to_string(),
+        "getting snappy decoded length: snappy: corrupt input"
     );
     let second_empty: http::Request<Vec<u8>> = http::Request::builder()
         .uri("/api/v1/read")
@@ -108,6 +110,45 @@ fn test_parse_remote_read_request_without_consuming_body() {
 
     let direct = parse_remote_read_request_values(&make_test_remote_read_request()).ok();
     assert_eq!(direct, Some(expected));
+}
+
+#[test]
+fn remote_read_snappy_errors_and_limits_match_go() {
+    use mimir_frontend::querymiddleware::remote_read::{
+        decode_remote_read_snappy, MAX_REMOTE_READ_QUERY_SIZE,
+    };
+
+    let err = decode_remote_read_snappy(b"\xff\xff", 2).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "getting snappy decoded length: snappy: corrupt input"
+    );
+    let err = decode_remote_read_snappy(&[], 0).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "getting snappy decoded length: snappy: corrupt input"
+    );
+
+    // 1048577 (MAX_REMOTE_READ_QUERY_SIZE + 1) as a Snappy decoded-length varint.
+    let mut oversized = vec![0x81, 0x80, 0x40];
+    oversized.extend_from_slice(&[0; 16]);
+    let err = decode_remote_read_snappy(&oversized, oversized.len() as i64).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "the request has been rejected because its size of {} bytes (uncompressed) exceeds the limit of {MAX_REMOTE_READ_QUERY_SIZE} bytes",
+            MAX_REMOTE_READ_QUERY_SIZE + 1
+        )
+    );
+
+    let err = decode_remote_read_snappy(&[], MAX_REMOTE_READ_QUERY_SIZE as i64 + 1).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "the request has been rejected because its size of {} bytes (compressed) exceeds the limit of {MAX_REMOTE_READ_QUERY_SIZE} bytes",
+            MAX_REMOTE_READ_QUERY_SIZE + 1
+        )
+    );
 }
 
 fn response() -> Response {

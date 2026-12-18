@@ -324,11 +324,11 @@ fn test_codec_encode_metrics_query_request_roundtrip() {
     for (url, expected_error) in [
         (
             "/api/v1/query_range?end=456&query=up&start=123&step=2m",
-            "invalid Sharding-Control header: invalid digit found in string",
+            "invalid Sharding-Control header: strconv.ParseInt: parsing \"foo\": invalid syntax",
         ),
         (
             "/api/v1/query?query=up&time=123",
-            "invalid Sharding-Control header: invalid digit found in string",
+            "invalid Sharding-Control header: strconv.ParseInt: parsing \"foo\": invalid syntax",
         ),
     ] {
         let mut req = request("GET", url, "");

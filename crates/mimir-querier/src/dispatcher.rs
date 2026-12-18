@@ -5,12 +5,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error as StdError;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use mimir_common::errors::{extract_status_from_error_chain, ContextError};
 use mimir_common::logging::Logger;
 use mimir_common::native_histogram::{
-    HistogramOpts as NativeHistogramOpts, HistogramVec as NativeHistogramVec,
+    HistogramOpts as NativeHistogramOpts, HistogramVec as NativeHistogramVec, SingleHistogram,
 };
 use mimir_common::propagation::{Carrier, Context, Extractor};
 use mimir_frontend::querymiddleware::{APIError, APIErrorType};
@@ -69,7 +69,7 @@ pub struct RequestMetrics {
     pub sent_message_size: Option<HistogramVec>,
     pub inflight_requests: Option<GaugeVec>,
     pub plans_received: Option<CounterVec>,
-    pub nodes_per_query_evaluation_request: Option<PromHistogram>,
+    pub nodes_per_query_evaluation_request: Option<SingleHistogram>,
 }
 
 impl RequestMetrics {
@@ -117,14 +117,12 @@ impl RequestMetrics {
             &["version"],
         )
         .ok();
-        let nodes_per_query_evaluation_request = PromHistogram::with_opts(
-            HistogramOpts::new(
+        let nodes_per_query_evaluation_request = SingleHistogram::new(
+            NativeHistogramOpts::new(
                 "cortex_querier_nodes_per_query_evaluation_request",
                 "Number of nodes requested to be evaluated per query evaluation request.",
             )
-            .buckets(vec![
-                1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0,
-            ]),
+            .native(1.1, 0, Duration::ZERO),
         )
         .ok();
         if let Some(registry) = registry {

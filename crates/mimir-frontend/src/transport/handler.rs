@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
-use http::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
+use http::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{Request, Response, StatusCode};
 use mimir_common::logging::{drop_unsafe_chars, go_format_float_v, LogLevel, Logger};
 use mimir_common::tenant::join_tenant_ids;
@@ -1219,12 +1219,18 @@ fn hex_value(byte: u8) -> Option<u8> {
 fn parse_remote_read_request_values(
     request: &Request<Vec<u8>>,
 ) -> Result<BTreeMap<String, Vec<String>>, String> {
-    if request.body().is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let decoded = snap::raw::Decoder::new()
-        .decompress_vec(request.body())
-        .map_err(|err| err.to_string())?;
+    let content_length = request
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0);
+    let decoded = crate::querymiddleware::remote_read::decode_remote_read_snappy(
+        request.body(),
+        content_length,
+    )
+    .map_err(|err| err.to_string())?;
+
     let request: RemoteReadRequest = prost::Message::decode(decoded.as_slice())
         .map_err(|err| format!("failed to unmarshal remote read request: {err}"))?;
     let mut params = BTreeMap::new();

@@ -35,10 +35,35 @@ fn err(message: impl Into<String>) -> RuleGroupValidationError {
     }
 }
 
+/// yaml.v3 node positions used by rulefmt's validation errors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NodePos {
+    pub line: usize,
+    pub column: usize,
+}
+
+impl NodePos {
+    fn is_set(self) -> bool {
+        self.line != 0
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RuleNodePositions {
+    pub record: NodePos,
+    pub alert: NodePos,
+    pub expr: NodePos,
+    pub metadata: NodePos,
+    pub metadata_type: NodePos,
+    pub metadata_help: NodePos,
+    pub metadata_unit: NodePos,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParsedRuleGroup {
     pub group: FormattedRuleGroup,
     pub rule_metadata: Vec<Option<RuleMetadata>>,
+    pub rule_positions: Vec<RuleNodePositions>,
     pub evaluation_delay: Option<i64>,
     pub query_offset: Option<i64>,
 }
@@ -161,6 +186,7 @@ fn parse_rule(
 }
 
 pub fn parse_rule_group(yaml: &str) -> Result<ParsedRuleGroup, RuleGroupValidationError> {
+    let rule_positions = rule_group_node_positions(yaml);
     let value: Value = if yaml.trim().is_empty() {
         Value::Mapping(Mapping::new())
     } else {
@@ -203,9 +229,105 @@ pub fn parse_rule_group(yaml: &str) -> Result<ParsedRuleGroup, RuleGroupValidati
     Ok(ParsedRuleGroup {
         group,
         rule_metadata,
+        rule_positions,
         evaluation_delay,
         query_offset,
     })
+}
+
+/// Reads rulefmt.RuleNode positions (line/column) from the YAML document.
+fn rule_group_node_positions(yaml: &str) -> Vec<RuleNodePositions> {
+    use mimir_config::yaml_v3::{parse_first_document, Document, Kind};
+
+    fn resolve(doc: &Document, mut index: usize) -> usize {
+        let mut hops = 0;
+        while let Some(target) = doc.nodes.get(index).and_then(|node| node.alias) {
+            index = target;
+            hops += 1;
+            if hops > 64 {
+                break;
+            }
+        }
+        index
+    }
+    fn pos(doc: &Document, index: usize) -> NodePos {
+        doc.nodes
+            .get(resolve(doc, index))
+            .map(|node| NodePos {
+                line: node.line,
+                column: node.column,
+            })
+            .unwrap_or_default()
+    }
+    fn mapping_get(doc: &Document, index: usize, key: &str) -> Option<usize> {
+        let node = doc.nodes.get(resolve(doc, index))?;
+        if node.kind != Kind::Mapping {
+            return None;
+        }
+        let mut found = None;
+        for pair in node.content.chunks(2) {
+            if pair.len() != 2 {
+                continue;
+            }
+            if doc.nodes.get(resolve(doc, pair[0]))?.value == key {
+                found = Some(pair[1]);
+            }
+        }
+        found
+    }
+    fn sequence_items(doc: &Document, index: usize) -> Vec<usize> {
+        let node = doc.nodes.get(resolve(doc, index));
+        match node {
+            Some(node) if node.kind == Kind::Sequence => node.content.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    let Ok(Some(doc)) = parse_first_document(yaml.as_bytes()) else {
+        return Vec::new();
+    };
+    let root = doc.nodes.get(doc.root).map(|node| {
+        if node.kind == Kind::Document {
+            node.content.first().copied().unwrap_or(doc.root)
+        } else {
+            doc.root
+        }
+    });
+    let Some(root) = root else {
+        return Vec::new();
+    };
+    let Some(rules) = mapping_get(&doc, root, "rules") else {
+        return Vec::new();
+    };
+    sequence_items(&doc, rules)
+        .into_iter()
+        .map(|rule| {
+            let node = |field| {
+                mapping_get(&doc, rule, field)
+                    .map(|n| pos(&doc, n))
+                    .unwrap_or_default()
+            };
+            let metadata = mapping_get(&doc, rule, "metadata");
+            RuleNodePositions {
+                record: node("record"),
+                alert: node("alert"),
+                expr: node("expr"),
+                metadata: metadata.map(|n| pos(&doc, n)).unwrap_or_default(),
+                metadata_type: metadata
+                    .and_then(|m| mapping_get(&doc, m, "type"))
+                    .map(|n| pos(&doc, n))
+                    .unwrap_or_default(),
+                metadata_help: metadata
+                    .and_then(|m| mapping_get(&doc, m, "help"))
+                    .map(|n| pos(&doc, n))
+                    .unwrap_or_default(),
+                metadata_unit: metadata
+                    .and_then(|m| mapping_get(&doc, m, "unit"))
+                    .map(|n| pos(&doc, n))
+                    .unwrap_or_default(),
+            }
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -823,6 +945,37 @@ pub trait RuleGroupDescExt {
         scheme: ValidationScheme,
         metadata: &[Option<RuleMetadata>],
     ) -> Vec<String>;
+
+    fn validation_errors_with_metadata_and_positions(
+        &self,
+        federation_enabled: bool,
+        scheme: ValidationScheme,
+        metadata: &[Option<RuleMetadata>],
+        positions: &[RuleNodePositions],
+    ) -> Vec<String>;
+}
+
+fn validation_error(
+    group_name: &str,
+    rule_idx: usize,
+    rule_name: &str,
+    message: String,
+    node: Option<NodePos>,
+    alt: Option<NodePos>,
+) -> String {
+    // rulefmt always passes pointers to RuleNode.Record/Alert/Expr, even when
+    // the field is absent. A missing field is the zero yaml.Node and prints
+    // "0:0:". Errors without a node at all (label/template validation) print
+    // no position.
+    let prefix = match (node, alt) {
+        (Some(node), Some(alt)) => format!(
+            "{}:{}: {}:{}: ",
+            node.line, node.column, alt.line, alt.column
+        ),
+        (Some(node), None) => format!("{}:{}: ", node.line, node.column),
+        (None, _) => String::new(),
+    };
+    format!("{prefix}group {group_name}, rule {rule_idx}, {rule_name}: {message}")
 }
 
 const VALID_METRIC_TYPES: &[&str] = &[
@@ -846,6 +999,21 @@ impl RuleGroupDescExt for RuleGroupDesc {
         federation_enabled: bool,
         scheme: ValidationScheme,
         metadata: &[Option<RuleMetadata>],
+    ) -> Vec<String> {
+        self.validation_errors_with_metadata_and_positions(
+            federation_enabled,
+            scheme,
+            metadata,
+            &[],
+        )
+    }
+
+    fn validation_errors_with_metadata_and_positions(
+        &self,
+        federation_enabled: bool,
+        scheme: ValidationScheme,
+        metadata: &[Option<RuleMetadata>],
+        positions: &[RuleNodePositions],
     ) -> Vec<String> {
         let mut errors = Vec::new();
         if self.name.is_empty() {
@@ -875,90 +1043,162 @@ impl RuleGroupDescExt for RuleGroupDesc {
             ));
         }
         let group_name = mimir_promql::ast::go_quote(&self.name);
+        let empty_positions = RuleNodePositions::default();
         for (idx, rule) in self.rules.iter().enumerate() {
             let name = if rule.alert.is_empty() {
                 &rule.record
             } else {
                 &rule.alert
             };
-            let mut rule_errors: Vec<String> = Vec::new();
+            let pos = positions.get(idx).unwrap_or(&empty_positions);
+            let mut rule_errors: Vec<(String, Option<NodePos>, Option<NodePos>)> = Vec::new();
             let rule_metadata = metadata.get(idx).and_then(Option::as_ref);
             if !rule.record.is_empty() && !rule.alert.is_empty() {
-                rule_errors.push("only one of 'record' and 'alert' must be set".into());
+                rule_errors.push((
+                    "only one of 'record' and 'alert' must be set".into(),
+                    Some(pos.record),
+                    Some(pos.alert),
+                ));
             }
             if rule.record.is_empty() && rule.alert.is_empty() {
-                rule_errors.push("one of 'record' or 'alert' must be set".into());
+                rule_errors.push((
+                    "one of 'record' or 'alert' must be set".into(),
+                    Some(pos.record),
+                    Some(pos.alert),
+                ));
             }
             if rule.expr.is_empty() {
-                rule_errors.push("field 'expr' must be set in rule".into());
+                rule_errors.push((
+                    "field 'expr' must be set in rule".into(),
+                    Some(pos.expr),
+                    None,
+                ));
             } else if let (_, Err(e)) = parse_expr(&rule.expr) {
-                rule_errors.push(format!("could not parse expression: {e}"));
+                rule_errors.push((
+                    format!("could not parse expression: {e}"),
+                    Some(pos.expr),
+                    None,
+                ));
             }
             if !rule.record.is_empty() {
                 if !rule.annotations.is_empty() {
-                    rule_errors.push("invalid field 'annotations' in recording rule".into());
+                    rule_errors.push((
+                        "invalid field 'annotations' in recording rule".into(),
+                        Some(pos.record),
+                        None,
+                    ));
                 }
                 if rule.r#for.0 != 0 {
-                    rule_errors.push("invalid field 'for' in recording rule".into());
+                    rule_errors.push((
+                        "invalid field 'for' in recording rule".into(),
+                        Some(pos.record),
+                        None,
+                    ));
                 }
                 if rule.keep_firing_for.0 != 0 {
-                    rule_errors.push("invalid field 'keep_firing_for' in recording rule".into());
+                    rule_errors.push((
+                        "invalid field 'keep_firing_for' in recording rule".into(),
+                        Some(pos.record),
+                        None,
+                    ));
                 }
                 if !scheme.is_valid_metric_name(&rule.record) {
-                    rule_errors.push(format!("invalid recording rule name: {}", rule.record));
+                    rule_errors.push((
+                        format!("invalid recording rule name: {}", rule.record),
+                        Some(pos.record),
+                        None,
+                    ));
                 }
                 if rule.record.contains('{') || rule.record.contains('}') {
-                    rule_errors.push(format!(
-                        "braces present in the recording rule name; should it be in expr?: {}",
-                        rule.record
+                    rule_errors.push((
+                        format!(
+                            "braces present in the recording rule name; should it be in expr?: {}",
+                            rule.record
+                        ),
+                        Some(pos.record),
+                        None,
                     ));
                 }
                 if let Some(meta) = rule_metadata {
                     if !meta.metric_type.is_empty()
                         && !VALID_METRIC_TYPES.contains(&meta.metric_type.as_str())
                     {
-                        rule_errors.push(format!(
-                            "invalid metric type {} in recording rule",
-                            mimir_promql::ast::go_quote(&meta.metric_type)
+                        let node = if pos.metadata_type.is_set() {
+                            pos.metadata_type
+                        } else {
+                            pos.record
+                        };
+                        rule_errors.push((
+                            format!(
+                                "invalid metric type {} in recording rule",
+                                mimir_promql::ast::go_quote(&meta.metric_type)
+                            ),
+                            Some(node),
+                            None,
                         ));
                     }
                 }
             }
             if !rule.alert.is_empty() && rule_metadata.is_some() {
-                rule_errors.push("invalid field 'metadata' in alerting rule".into());
+                let node = if pos.metadata.is_set() {
+                    pos.metadata
+                } else {
+                    pos.alert
+                };
+                rule_errors.push((
+                    "invalid field 'metadata' in alerting rule".into(),
+                    Some(node),
+                    None,
+                ));
             }
+            // rulefmt constructs these WrappedErrors without a node, so Go
+            // prints no line/column prefix at all.
             for label in &rule.labels {
                 if !scheme.is_valid_label_name(&label.name) || label.name == METRIC_NAME {
-                    rule_errors.push(format!("invalid label name: {}", label.name));
+                    rule_errors.push((format!("invalid label name: {}", label.name), None, None));
                 }
             }
             for annotation in &rule.annotations {
                 if !scheme.is_valid_label_name(&annotation.name) {
-                    rule_errors.push(format!("invalid annotation name: {}", annotation.name));
+                    rule_errors.push((
+                        format!("invalid annotation name: {}", annotation.name),
+                        None,
+                        None,
+                    ));
                 }
             }
             if !rule.alert.is_empty() {
                 for label in &rule.labels {
                     if let Err(e) = parse_alert_template_test(&label.value, &rule.alert) {
-                        rule_errors.push(format!(
-                            "label {}: {e}",
-                            mimir_promql::ast::go_quote(&label.name)
+                        rule_errors.push((
+                            format!("label {}: {e}", mimir_promql::ast::go_quote(&label.name)),
+                            None,
+                            None,
                         ));
                     }
                 }
                 for annotation in &rule.annotations {
                     if let Err(e) = parse_alert_template_test(&annotation.value, &rule.alert) {
-                        rule_errors.push(format!(
-                            "annotation {}: {e}",
-                            mimir_promql::ast::go_quote(&annotation.name)
+                        rule_errors.push((
+                            format!(
+                                "annotation {}: {e}",
+                                mimir_promql::ast::go_quote(&annotation.name)
+                            ),
+                            None,
+                            None,
                         ));
                     }
                 }
             }
             let rule_name = mimir_promql::ast::go_quote(name);
-            for message in rule_errors {
-                errors.push(format!(
-                    "group {group_name}, rule {idx}, {rule_name}: {message}"
+            for (message, node, alt) in rule_errors {
+                errors.push(validation_error(
+                    &group_name,
+                    idx,
+                    &rule_name,
+                    message,
+                    node,
+                    alt,
                 ));
             }
         }
@@ -983,6 +1223,13 @@ pub fn go_timestamp_from_ms(ms: i64) -> mimir_proto::well_known::GoTimestamp {
         return mimir_proto::well_known::GoTimestamp::GO_ZERO;
     }
     mimir_proto::well_known::GoTimestamp::from(i128::from(ms) * 1_000_000)
+}
+
+pub fn go_timestamp_from_ns(ns: i64) -> mimir_proto::well_known::GoTimestamp {
+    if ns == 0 {
+        return mimir_proto::well_known::GoTimestamp::GO_ZERO;
+    }
+    mimir_proto::well_known::GoTimestamp::from(i128::from(ns))
 }
 
 /// Unix nanoseconds of a decoded timestamp, with Go's zero `time.Time` as 0.

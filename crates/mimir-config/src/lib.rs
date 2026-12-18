@@ -12,6 +12,8 @@
 
 pub mod duration;
 pub mod env;
+
+pub use mimir_promql::go_regexp_syntax;
 pub mod error;
 pub mod extra_section;
 pub mod flagext;

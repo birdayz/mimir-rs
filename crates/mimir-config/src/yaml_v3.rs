@@ -129,6 +129,7 @@ struct Parser {
     anchors: HashMap<String, usize>,
     nodes: Vec<Node>,
     depth: usize,
+    yaml_v2_errors: bool,
     _input: Vec<u8>,
 }
 
@@ -157,7 +158,7 @@ unsafe fn c_str(p: *const u8) -> String {
 }
 
 impl Parser {
-    fn new(input: &[u8]) -> Result<Self, String> {
+    fn new(input: &[u8], yaml_v2_errors: bool) -> Result<Self, String> {
         let input = input.to_vec();
         let raw = Box::into_raw(Box::new(
             std::mem::MaybeUninit::<unsafe_sys::yaml_parser_t>::uninit(),
@@ -178,6 +179,7 @@ impl Parser {
             anchors: HashMap::new(),
             nodes: Vec::new(),
             depth: 0,
+            yaml_v2_errors,
             _input: input,
         })
     }
@@ -196,7 +198,15 @@ impl Parser {
         };
         let scanner = error == unsafe_sys::YAML_SCANNER_ERROR;
         let mut line = 0;
-        if context_line != 0 {
+        if self.yaml_v2_errors {
+            // gopkg.in/yaml.v2/decode.go parser.fail prefers problem_mark and
+            // does not advance context_mark for scanner errors.
+            if problem_line != 0 {
+                line = problem_line + usize::from(scanner);
+            } else if context_line != 0 {
+                line = context_line;
+            }
+        } else if context_line != 0 {
             line = context_line + usize::from(scanner);
         } else if problem_line != 0 {
             line = problem_line + usize::from(scanner);
@@ -526,7 +536,20 @@ fn validate_go_yaml_v3_double_quoted_escapes(raw: &[u8], start_line: usize) -> R
 /// Parses the first document of `input` like `yaml.NewDecoder(r).Decode` does. Returns
 /// `Ok(None)` for a stream without documents (Go: `io.EOF`), and the Go error text otherwise.
 pub fn parse_first_document(input: &[u8]) -> Result<Option<Document>, String> {
-    let mut p = Parser::new(input)?;
+    parse_first_document_with_error_style(input, false)
+}
+
+/// Parses like `parse_first_document`, but renders syntax errors using
+/// gopkg.in/yaml.v2's parser.fail line-number rules (Alertmanager's parser).
+pub fn parse_first_document_yaml_v2(input: &[u8]) -> Result<Option<Document>, String> {
+    parse_first_document_with_error_style(input, true)
+}
+
+fn parse_first_document_with_error_style(
+    input: &[u8],
+    yaml_v2_errors: bool,
+) -> Result<Option<Document>, String> {
+    let mut p = Parser::new(input, yaml_v2_errors)?;
     p.expect(unsafe_sys::YAML_STREAM_START_EVENT)?;
     let Some(root) = p.parse()? else {
         return Ok(None);
