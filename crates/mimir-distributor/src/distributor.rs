@@ -3,7 +3,7 @@
 //! Ported from github.com/grafana/mimir/pkg/distributor/distributor.go.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -405,10 +405,87 @@ pub trait IngesterPushClient: Send + Sync {
     }
 }
 
+/// Reference-counted view of ingester addresses with live clients.
+///
+/// Go has one shared ingester client pool per process. Distributor-only and
+/// querier-only targets each register their addresses, while -target=all uses
+/// the same address through both the push and query pools. Gauge updates happen
+/// only on the 0 -> 1 and 1 -> 0 transitions.
+#[derive(Clone, Default)]
+pub struct IngesterClientTracker {
+    gauge: Option<Gauge>,
+    refs: Arc<parking_lot::Mutex<HashMap<String, usize>>>,
+}
+
+impl IngesterClientTracker {
+    pub fn new(gauge: Option<Gauge>) -> Self {
+        Self {
+            gauge,
+            refs: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn register(&self, addr: &str) {
+        let mut refs = self.refs.lock();
+        let count = refs.entry(addr.to_string()).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            if let Some(gauge) = &self.gauge {
+                gauge.inc();
+            }
+        }
+    }
+
+    pub fn unregister(&self, addr: &str) {
+        let mut refs = self.refs.lock();
+        let Some(count) = refs.get_mut(addr) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            refs.remove(addr);
+            if let Some(gauge) = &self.gauge {
+                gauge.dec();
+            }
+        }
+    }
+
+    pub fn clear(&self) {
+        let mut refs = self.refs.lock();
+        let addresses: Vec<String> = refs.keys().cloned().collect();
+        for addr in addresses {
+            refs.remove(&addr);
+            if let Some(gauge) = &self.gauge {
+                gauge.dec();
+            }
+        }
+    }
+
+    pub fn ref_count(&self, addr: &str) -> usize {
+        self.refs.lock().get(addr).copied().unwrap_or(0)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct IngesterClientMetrics {
     pub request_duration: Option<HistogramVec>,
     pub transferred_bytes: Option<CounterVec>,
+    /// Go's global cortex_distributor_ingester_clients, updated by the dskit pool
+    /// when a client is created or closed.
+    pub ingester_clients: Option<Gauge>,
+    /// Shared push/query address tracker. Both pools receive a clone of this.
+    pub ingester_client_tracker: IngesterClientTracker,
+}
+
+impl IngesterClientMetrics {
+    pub fn tracker(&self) -> IngesterClientTracker {
+        let mut tracker = self.ingester_client_tracker.clone();
+        // Keep compatibility with callers that only set the legacy gauge field.
+        if tracker.gauge.is_none() {
+            tracker.gauge = self.ingester_clients.clone();
+        }
+        tracker
+    }
 }
 
 pub trait IngesterPushPool: Send + Sync {
@@ -952,13 +1029,111 @@ where
     }
 }
 
+/// Per-RPC request state shared between the gRPC inflight limiter and the HTTP push handler,
+/// mirroring Go's context-stored requestState.
+#[derive(Clone, Default)]
+pub struct SharedRequestState {
+    state: Arc<parking_lot::Mutex<RequestState>>,
+}
+
+impl SharedRequestState {
+    pub fn new(state: RequestState) -> Self {
+        Self {
+            state: Arc::new(parking_lot::Mutex::new(state)),
+        }
+    }
+
+    pub fn lock(&self) -> parking_lot::MutexGuard<'_, RequestState> {
+        self.state.lock()
+    }
+
+    /// Claim cleanup before the push handler's first fallible/awaiting step.
+    pub fn claim_cleanup(&self) {
+        self.lock().claim_inflight_cleanup();
+    }
+
+    pub fn handler_performs_cleanup(&self) -> bool {
+        self.lock().inflight_cleanup.handler_claimed()
+    }
+
+    pub fn cleanup_released(&self) -> bool {
+        self.lock().inflight_cleanup.released()
+    }
+
+    /// Test helper: whether the handler claimed cleanup ownership.
+    pub fn handler_claimed_for_test(&self) -> bool {
+        self.lock().inflight_cleanup.handler_claimed()
+    }
+}
+
+/// Exactly-once inflight cleanup ownership. Stored behind an Arc in
+/// RequestState so every clone shares the same claim, just like Go's single
+/// context-stored requestState pointer.
+#[derive(Debug, Default)]
+pub struct InflightCleanup {
+    handler_claimed: AtomicBool,
+    released: AtomicBool,
+    started: AtomicBool,
+    httpgrpc_request_size: AtomicI64,
+    write_request_size: AtomicI64,
+}
+
+impl InflightCleanup {
+    fn claim_handler(&self) {
+        self.handler_claimed.store(true, Ordering::Release);
+    }
+
+    fn handler_claimed(&self) -> bool {
+        self.handler_claimed.load(Ordering::Acquire)
+    }
+
+    fn mark_started(&self) {
+        self.started.store(true, Ordering::Release);
+    }
+
+    fn started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
+    }
+
+    fn set_httpgrpc_request_size(&self, size: i64) {
+        self.httpgrpc_request_size.store(size, Ordering::Release);
+    }
+
+    fn set_write_request_size(&self, size: i64) {
+        self.write_request_size.store(size, Ordering::Release);
+    }
+
+    fn httpgrpc_request_size(&self) -> i64 {
+        self.httpgrpc_request_size.load(Ordering::Acquire)
+    }
+
+    fn write_request_size(&self) -> i64 {
+        self.write_request_size.load(Ordering::Acquire)
+    }
+
+    /// True for exactly one caller, and only once admission succeeded.
+    pub(crate) fn try_release(&self) -> bool {
+        if !self.started() {
+            return false;
+        }
+        !self.released.swap(true, Ordering::AcqRel)
+    }
+
+    fn released(&self) -> bool {
+        self.released.load(Ordering::Acquire)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RequestState {
     pub httpgrpc_request_size: i64,
     pub write_request_size: i64,
     pub reactive_limiter_permit_acquired: bool,
-    pub push_handler_performs_cleanup: bool,
-    pub inflight_counters_released: bool,
+    /// Shared exactly-once cleanup claim; cloning RequestState keeps ownership shared.
+    pub inflight_cleanup: Arc<InflightCleanup>,
+    /// Go's requestStateKey context marker: set once start_push_request has
+    /// successfully admitted this logical request, making repeated starts no-ops.
+    pub inflight_started: bool,
     /// RW2 counts, populated only once the request has passed the
     /// distributor's admission checks (limits middleware).
     pub write_response_stats: Option<WriteResponseStats>,
@@ -973,25 +1148,73 @@ pub struct RequestState {
     pub raw_timeseries: Vec<Option<bytes::Bytes>>,
 }
 
+impl RequestState {
+    /// Go limitsMiddleware: `rs.pushHandlerPerformsCleanup = true`.
+    pub fn claim_inflight_cleanup(&mut self) {
+        self.inflight_cleanup.claim_handler();
+    }
+}
+
+/// RAII release for a shared request's inflight counters. The cleanup record is
+/// shared, so whichever of the gRPC limiter, HTTP handler, or a dropped future
+/// releases first wins; all others become no-ops.
+pub struct InflightCleanupGuard {
+    distributor: Arc<Distributor>,
+    cleanup: Arc<InflightCleanup>,
+    armed: bool,
+}
+
+impl InflightCleanupGuard {
+    pub(crate) fn new(distributor: &Arc<Distributor>, state: &RequestState) -> Self {
+        Self {
+            distributor: Arc::clone(distributor),
+            cleanup: Arc::clone(&state.inflight_cleanup),
+            armed: true,
+        }
+    }
+
+    pub(crate) fn release(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        if self.cleanup.try_release() {
+            self.distributor
+                .decrease_inflight_push_request_counters_from_cleanup(&self.cleanup);
+        }
+    }
+}
+
+impl Drop for InflightCleanupGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 struct InflightRequestGuard<'a> {
     distributor: &'a Distributor,
-    sizes: Option<(i64, i64)>,
+    cleanup: Arc<InflightCleanup>,
+    armed: bool,
 }
 
 impl<'a> InflightRequestGuard<'a> {
     fn new(distributor: &'a Distributor, state: &RequestState) -> Self {
         Self {
             distributor,
-            sizes: Some((state.httpgrpc_request_size, state.write_request_size)),
+            cleanup: Arc::clone(&state.inflight_cleanup),
+            armed: true,
         }
     }
 
     fn release(&mut self) {
-        let Some((httpgrpc_size, write_size)) = self.sizes.take() else {
+        if !self.armed {
             return;
-        };
-        self.distributor
-            .decrease_inflight_push_request_counters_by_size(httpgrpc_size, write_size);
+        }
+        self.armed = false;
+        if self.cleanup.try_release() {
+            self.distributor
+                .decrease_inflight_push_request_counters_from_cleanup(&self.cleanup);
+        }
     }
 }
 
@@ -1049,6 +1272,8 @@ pub struct DistributorMetrics {
     pub hash_collision_count: Option<Counter>,
     pub ingester_client_request_duration: Option<HistogramVec>,
     pub ingester_client_transferred_bytes: Option<CounterVec>,
+    pub ingester_clients: Option<Gauge>,
+    pub ingester_client_tracker: IngesterClientTracker,
     per_tenant: parking_lot::RwLock<HashMap<String, Arc<PerTenantMetrics>>>,
 }
 
@@ -1246,6 +1471,36 @@ fn histogram_vec(
     Some(histogram)
 }
 
+fn histogram_vec_with_buckets(
+    reg: Option<&Registry>,
+    name: &str,
+    help: &str,
+    labels: &[&str],
+    buckets: Vec<f64>,
+) -> Option<HistogramVec> {
+    let histogram = HistogramVec::new(
+        prometheus::HistogramOpts::new(name, help).buckets(buckets),
+        labels,
+    )
+    .ok()?;
+    if let Some(reg) = reg {
+        reg.register(Box::new(histogram.clone())).ok()?;
+    }
+    Some(histogram)
+}
+
+/// Go histogram with only native buckets: its text exposition has just the
+/// implicit +Inf bucket. The Rust prometheus crate turns an empty bucket list
+/// into DefBuckets, so pass a lone +Inf sentinel and let it strip that.
+fn histogram_vec_without_classic_buckets(
+    reg: Option<&Registry>,
+    name: &str,
+    help: &str,
+    labels: &[&str],
+) -> Option<HistogramVec> {
+    histogram_vec_with_buckets(reg, name, help, labels, vec![f64::INFINITY])
+}
+
 fn discarded_counter(
     reg: Option<&Registry>,
     name: &str,
@@ -1410,25 +1665,26 @@ impl DistributorMetrics {
                 "The total number of deduplicated samples.",
                 &["user", "cluster"],
             ),
-            labels_histogram: histogram_vec(
+            labels_histogram: histogram_vec_with_buckets(
                 reg,
                 "cortex_labels_per_sample",
                 "Number of labels per sample.",
                 &[],
+                vec![5.0, 10.0, 15.0, 20.0, 25.0],
             ),
-            sample_delay: histogram_vec(
+            sample_delay: histogram_vec_without_classic_buckets(
                 reg,
                 "cortex_distributor_sample_delay_seconds",
                 "Number of seconds by which a sample came in late wrt wallclock.",
                 &["user"],
             ),
-            incoming_samples_per_request: histogram_vec(
+            incoming_samples_per_request: histogram_vec_without_classic_buckets(
                 reg,
                 "cortex_distributor_samples_per_request",
                 "Number of samples per request before deduplication and validation.",
                 &["user"],
             ),
-            incoming_exemplars_per_request: histogram_vec(
+            incoming_exemplars_per_request: histogram_vec_without_classic_buckets(
                 reg,
                 "cortex_distributor_exemplars_per_request",
                 "Number of exemplars per request before deduplication and validation.",
@@ -1547,6 +1803,8 @@ impl DistributorMetrics {
                 "Total bytes transferred to/from the ingester.",
                 &["ingester_zone"],
             ),
+            ingester_clients: None,
+            ingester_client_tracker: IngesterClientTracker::default(),
             per_tenant: parking_lot::RwLock::new(HashMap::new()),
         }
     }
@@ -1746,6 +2004,7 @@ pub struct DistributorBuilder {
     pub query_ring: Option<Arc<dyn crate::query::QueryRing>>,
     pub query_client_pool: Option<Arc<dyn crate::query::IngesterClientPool>>,
     pub query_partition_rings: Option<Arc<dyn crate::query::QueryPartitionRingSet>>,
+    pub ingester_clients: Option<Gauge>,
     pub now: Option<Arc<dyn Fn() -> SystemTime + Send + Sync>>,
     pub async_sleep: Option<AsyncSleepFn>,
     pub state: ServiceState,
@@ -1775,6 +2034,7 @@ impl DistributorBuilder {
             query_ring: None,
             query_client_pool: None,
             query_partition_rings: None,
+            ingester_clients: None,
             now: None,
             async_sleep: None,
             state: ServiceState::Running,
@@ -1821,7 +2081,11 @@ impl DistributorBuilder {
             &self.cfg.reactive_limiter,
             reg,
         )?;
-        let metrics = Arc::new(DistributorMetrics::new(reg));
+        let mut metrics_inner = DistributorMetrics::new(reg);
+        metrics_inner.ingester_clients = self.ingester_clients.clone();
+        metrics_inner.ingester_client_tracker =
+            IngesterClientTracker::new(metrics_inner.ingester_clients.clone());
+        let metrics = Arc::new(metrics_inner);
         if let Some(counter) = &metrics.rejected_requests {
             for reason in [
                 REASON_DISTRIBUTOR_MAX_INGESTION_RATE,
@@ -1855,12 +2119,17 @@ impl DistributorBuilder {
         let client_metrics = IngesterClientMetrics {
             request_duration: metrics.ingester_client_request_duration.clone(),
             transferred_bytes: metrics.ingester_client_transferred_bytes.clone(),
+            ingester_clients: metrics.ingester_clients.clone(),
+            ingester_client_tracker: metrics.ingester_client_tracker.clone(),
         };
         let ingester_pool_instrumented = self.pool.attach_client_metrics(client_metrics.clone());
         let raw_query_pool = self
             .query_client_pool
             .unwrap_or_else(|| Arc::new(EmptyQueryClientPool));
-        let query_pool_instrumented = raw_query_pool.attach_client_metrics(client_metrics);
+        // Go has one shared pool per process; both Rust pools share the
+        // refcounted address tracker so -target=all counts an address once.
+        let query_client_metrics = client_metrics;
+        let query_pool_instrumented = raw_query_pool.attach_client_metrics(query_client_metrics);
         let query_pool: Arc<dyn crate::query::IngesterClientPool> = if !query_pool_instrumented {
             if let Some(hist) = &metrics.ingester_client_request_duration {
                 Arc::new(crate::query::InstrumentedQueryClientPool::new(
@@ -2104,6 +2373,14 @@ impl Distributor {
                 state: self.service_state(),
             }));
         }
+        // Go: startPushRequest returns the existing request state immediately when the
+        // request is already in the context. This must be checked before any other logic.
+        if state.inflight_started {
+            return Ok(InflightRequestState {
+                httpgrpc_request_size: state.httpgrpc_request_size,
+                write_request_size: state.write_request_size,
+            });
+        }
         if let Some(rl) = &self.reactive_limiter {
             if !rl.can_acquire_permit() {
                 self.inc_rejected(REASON_DISTRIBUTOR_MAX_INFLIGHT_PUSH_REQUESTS);
@@ -2132,6 +2409,9 @@ impl Distributor {
         }
         if httpgrpc_request_size > 0 && state.httpgrpc_request_size == 0 {
             state.httpgrpc_request_size = httpgrpc_request_size;
+            state
+                .inflight_cleanup
+                .set_httpgrpc_request_size(httpgrpc_request_size);
             let total = self
                 .inflight_push_requests_bytes
                 .fetch_add(httpgrpc_request_size, Ordering::AcqRel)
@@ -2139,10 +2419,16 @@ impl Distributor {
             if let Err(err) = self
                 .check_inflight_bytes(total + DECOMPRESSION_EST_MULTIPLIER * httpgrpc_request_size)
             {
-                self.inflight_push_requests.fetch_sub(1, Ordering::AcqRel);
+                // Go's defer in startPushRequest calls decreaseInflightPushRequestCounters(rs),
+                // which removes both the request count and every recorded byte size.
+                self.decrease_inflight_push_request_counters(state);
+                state.httpgrpc_request_size = 0;
+                state.inflight_cleanup.set_httpgrpc_request_size(0);
                 return Err(err);
             }
         }
+        state.inflight_started = true;
+        state.inflight_cleanup.mark_started();
         self.sync_inflight_gauges();
         Ok(InflightRequestState {
             httpgrpc_request_size: state.httpgrpc_request_size,
@@ -2159,12 +2445,20 @@ impl Distributor {
             return Ok(());
         }
         state.write_request_size = write_request_size;
+        state
+            .inflight_cleanup
+            .set_write_request_size(write_request_size);
         let total = self
             .inflight_push_requests_bytes
             .fetch_add(write_request_size, Ordering::AcqRel)
             + write_request_size;
         self.sync_inflight_gauges();
-        self.check_inflight_bytes(total)
+        // Go's limitsMiddleware registers its cleanup right after
+        // startPushRequest, then calls checkWriteRequestSize. On failure the
+        // cleanup performs the one-and-only subtraction, so leave both the
+        // request state and shared sizes untouched here.
+        self.check_inflight_bytes(total)?;
+        Ok(())
     }
 
     fn check_inflight_bytes(&self, inflight_bytes: i64) -> Result<(), BoxDynError> {
@@ -2217,11 +2511,30 @@ impl Distributor {
         self.sync_inflight_gauges();
     }
 
+    pub(crate) fn decrease_inflight_push_request_counters_from_cleanup(
+        &self,
+        cleanup: &InflightCleanup,
+    ) {
+        self.decrease_inflight_push_request_counters_by_size(
+            cleanup.httpgrpc_request_size(),
+            cleanup.write_request_size(),
+        );
+    }
+
     pub fn finish_push_request(&self, state: &RequestState) {
-        if state.push_handler_performs_cleanup || state.inflight_counters_released {
+        if !state.inflight_started || state.inflight_cleanup.handler_claimed() {
             return;
         }
-        self.decrease_inflight_push_request_counters(state);
+        if !state.inflight_cleanup.try_release() {
+            return;
+        }
+        self.decrease_inflight_push_request_counters_from_cleanup(&state.inflight_cleanup);
+    }
+
+    /// Synchronous RAII owner for callers that block before the async push path
+    /// is polled (OTLP/Influx blocking handlers). Claim the shared state first.
+    pub fn inflight_cleanup_guard(self: &Arc<Self>, state: &RequestState) -> InflightCleanupGuard {
+        InflightCleanupGuard::new(self, state)
     }
 
     pub fn cleanup_inactive_user(&self, user: &str) {
@@ -2315,10 +2628,25 @@ impl Distributor {
         mut state: RequestState,
     ) -> (Result<WriteResponse, ErrorWithStatus>, RequestState) {
         let result = self.push_with_state(user_id, req, &mut state).await;
-        if result.is_ok() {
-            self.finish_push_request(&state);
-        }
+        self.finish_push_request(&state);
         (result, state)
+    }
+
+    /// Go's PushWithMiddlewares with a requestState already installed by the gRPC method
+    /// limiter in the context. The limiter owns the final `FinishPushRequest` call.
+    pub async fn push_with_state_shared(
+        &self,
+        user_id: &str,
+        req: WriteRequest,
+        shared: SharedRequestState,
+    ) -> Result<WriteResponse, ErrorWithStatus> {
+        shared.claim_cleanup();
+        let mut state = shared.lock().clone();
+        let mut cleanup_guard = InflightRequestGuard::new(self, &state);
+        let result = self.push_with_state(user_id, req, &mut state).await;
+        cleanup_guard.release();
+        *shared.lock() = state;
+        result
     }
 
     pub async fn push_with_state(
@@ -2351,7 +2679,7 @@ impl Distributor {
         if let Err(err) = self.start_push_request(state, 0) {
             return Err(self.handle_push_error(err.as_ref()));
         }
-        state.push_handler_performs_cleanup = false;
+        state.claim_inflight_cleanup();
         let size_check = self.check_write_request_size(state, size);
         let mut inflight_guard = InflightRequestGuard::new(self, state);
         if let Err(err) = size_check {
@@ -2380,7 +2708,6 @@ impl Distributor {
         }
         let result = self.push_after_permit(user_id, req, state).await;
         inflight_guard.release();
-        state.inflight_counters_released = true;
         if let Some(permit) = permit {
             match &result {
                 Err(e) if e.ctx_err == Some(mimir_common::errors::ContextError::Canceled) => {
@@ -2551,6 +2878,7 @@ impl Distributor {
         group: &str,
         uncompressed_body_size: usize,
     ) -> Result<WriteResponse, ErrorWithStatus> {
+        self.inc_received_requests(user_id);
         if raw_timeseries.len() != req.timeseries.len() {
             raw_timeseries.clear();
         }
@@ -2870,6 +3198,12 @@ impl Distributor {
         }
     }
 
+    /// Go: receivedRequests is incremented in prePushValidationMiddleware
+    /// (distributor.go:1552) before validation and rate limiting.
+    fn inc_received_requests(&self, user_id: &str) {
+        DistributorMetrics::inc(&self.metrics.received_requests, &[user_id], 1.0);
+    }
+
     fn update_received_metrics(
         &self,
         user_id: &str,
@@ -2893,7 +3227,6 @@ impl Distributor {
                 buckets += histogram_bucket_count(histogram);
             }
         }
-        DistributorMetrics::inc(&self.metrics.received_requests, &[user_id], 1.0);
         DistributorMetrics::inc(
             &self.metrics.received_samples,
             &[user_id],
@@ -3311,6 +3644,7 @@ impl Distributor {
             .labels_histogram
             .as_ref()
             .map(|h| h.with_label_values(&[]));
+        let count_dropped_histograms = !native_histograms_enabled;
         for (idx, ts) in req.timeseries.iter_mut().enumerate() {
             if let Some(histogram) = &labels_histogram {
                 histogram.observe(ts.labels.len() as f64);
@@ -3347,6 +3681,9 @@ impl Distributor {
                     &cfg,
                     sample_delay.as_ref(),
                 );
+                if count_dropped_histograms {
+                    outcome.dropped_native_histograms += ts.histograms.len();
+                }
                 if series_res.rejected_samples > 0
                     && ts.samples.is_empty()
                     && ts.histograms.is_empty()
@@ -3373,9 +3710,6 @@ impl Distributor {
                     first_err = series_res.first_err.take();
                     outcome.validated_samples += ts.samples.len() + ts.histograms.len();
                     outcome.validated_exemplars += ts.exemplars.len();
-                    if !native_histograms_enabled {
-                        outcome.dropped_native_histograms += ts.histograms.len();
-                    }
                 }
             }
             if !series_res.discarded_samples_by_reason.is_empty() {
@@ -3394,15 +3728,12 @@ impl Distributor {
                 outcome.first_error = first_err;
             }
         }
-        if !native_histograms_enabled {
-            for (idx, ts) in req.timeseries.iter_mut().enumerate() {
-                if !ts.histograms.is_empty() {
-                    ts.histograms.clear();
-                    if track_raw {
-                        raw_timeseries[idx] = None;
-                    }
-                }
-            }
+        if outcome.dropped_native_histograms > 0 {
+            DistributorMetrics::inc(
+                &self.metrics.dropped_native_histograms,
+                &[user_id],
+                outcome.dropped_native_histograms as f64,
+            );
         }
         if !remove_series.is_empty() {
             req.timeseries = remove_indices(std::mem::take(&mut req.timeseries), &remove_series);
@@ -3834,12 +4165,8 @@ fn token_for_labels_with_user_hash(user_hash: u32, labels: &[LabelPair]) -> u32 
     for label in labels {
         let name: &[u8] = &label.name;
         let value: &[u8] = &label.value;
-        if (name.is_ascii() || std::str::from_utf8(name).is_ok())
-            && (value.is_ascii() || std::str::from_utf8(value).is_ok())
-        {
-            h = fnv1_add_bytes(h, name);
-            h = fnv1_add_bytes(h, value);
-        }
+        h = fnv1_add_bytes(h, name);
+        h = fnv1_add_bytes(h, value);
     }
     h
 }

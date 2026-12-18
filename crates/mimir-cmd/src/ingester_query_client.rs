@@ -1511,7 +1511,7 @@ where
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct IngesterPoolHealthConfig {
+pub struct IngesterPoolHealthConfig {
     pub check_interval: Duration,
     pub health_check_enabled: bool,
     pub health_check_timeout: Duration,
@@ -1601,12 +1601,14 @@ impl GrpcIngesterQueryPool {
         self.clients.lock().len()
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_cleanup_iteration(
         clients: &Arc<parking_lot::Mutex<HashMap<String, PooledQueryClient>>>,
         cluster_label: &str,
         discovery: &(dyn Fn() -> Result<Vec<String>, String> + Send + Sync),
         cfg: &IngesterPoolHealthConfig,
         logger: &dyn Logger,
+        client_metrics: Option<&IngesterClientMetrics>,
     ) {
         if let Ok(active_addrs) = discovery() {
             let mut removed_stale = Vec::new();
@@ -1622,6 +1624,9 @@ impl GrpcIngesterQueryPool {
                 });
             }
             for addr in removed_stale {
+                if let Some(metrics) = client_metrics {
+                    metrics.tracker().unregister(&addr);
+                }
                 logger.log(
                     LogLevel::Info,
                     &[("msg", "removing stale client"), ("addr", addr.as_str())],
@@ -1672,6 +1677,9 @@ impl GrpcIngesterQueryPool {
                             .get_or_insert_with(Instant::now);
                         if first_failed.elapsed() >= cfg.health_check_grace_period {
                             guard.remove(&addr);
+                            if let Some(metrics) = client_metrics {
+                                metrics.tracker().unregister(&addr);
+                            }
                             Some(err)
                         } else {
                             None
@@ -1698,8 +1706,16 @@ impl GrpcIngesterQueryPool {
         cfg: &IngesterPoolHealthConfig,
         logger: &dyn Logger,
     ) {
-        Self::run_cleanup_iteration(&self.clients, &self.cluster_label, discovery, cfg, logger)
-            .await;
+        let metrics = self.metrics.lock().clone();
+        Self::run_cleanup_iteration(
+            &self.clients,
+            &self.cluster_label,
+            discovery,
+            cfg,
+            logger,
+            metrics.as_ref(),
+        )
+        .await;
     }
 }
 
@@ -1743,7 +1759,7 @@ impl IngesterClientPool for GrpcIngesterQueryPool {
                 .next_generation
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             guard.insert(
-                addr,
+                addr.clone(),
                 PooledQueryClient {
                     generation,
                     client: Arc::clone(&client),
@@ -1751,12 +1767,21 @@ impl IngesterClientPool for GrpcIngesterQueryPool {
                     first_failed_health_check: None,
                 },
             );
+            drop(guard);
+            if let Some(metrics) = self.metrics.lock().as_ref() {
+                metrics.tracker().register(&addr);
+            }
             Ok(client)
         })
     }
 
     fn attach_client_metrics(&self, metrics: IngesterClientMetrics) -> bool {
-        *self.metrics.lock() = Some(metrics);
+        let previous = self.metrics.lock().replace(metrics);
+        if let Some(previous) = previous {
+            for addr in self.clients.lock().keys() {
+                previous.tracker().unregister(addr);
+            }
+        }
         self.clients.lock().clear();
         true
     }
@@ -3143,6 +3168,8 @@ mod tests {
         let metrics = IngesterClientMetrics {
             request_duration: Some(hist.clone()),
             transferred_bytes: Some(bytes_counter.clone()),
+            ingester_clients: None,
+            ingester_client_tracker: Default::default(),
         };
 
         let mut cfg = mimir_config::IngesterClientConfig::default();

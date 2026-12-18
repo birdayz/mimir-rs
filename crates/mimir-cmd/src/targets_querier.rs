@@ -99,6 +99,7 @@ const LABELS_PER_SAMPLE_BUCKETS: &[f64] = &[5.0, 10.0, 15.0, 20.0, 25.0];
 pub(crate) struct IngesterClientMetrics {
     pub request_duration: prometheus::HistogramVec,
     pub transferred_bytes: prometheus::CounterVec,
+    pub ingester_client_tracker: mimir_distributor::distributor::IngesterClientTracker,
 }
 
 #[derive(Clone)]
@@ -1213,7 +1214,8 @@ impl mimir_distributor::query::IngesterClientPool for WireInstrumentedIngesterQu
                     #[cfg(test)]
                     self.tracing_override.clone(),
                 ));
-            self.clients.lock().insert(key, Arc::clone(&client));
+            self.clients.lock().insert(key.clone(), Arc::clone(&client));
+            self.metrics.ingester_client_tracker.register(&key.0);
             Ok(client)
         })
     }
@@ -2392,6 +2394,10 @@ pub(crate) fn register_querier_operational_metrics(
         ingester_client: Arc::new(IngesterClientMetrics {
             request_duration,
             transferred_bytes,
+            ingester_client_tracker: distributor
+                .as_ref()
+                .map(|d| d.metrics.ingester_client_tracker.clone())
+                .unwrap_or_default(),
         }),
         distributor_query_duration,
     }))

@@ -3628,9 +3628,13 @@ where
             Err(err) => {
                 let too_large = matches!(err, DecodeError::TooLarge { .. });
                 let message = match err {
-                    DecodeError::TooLarge { limit } => DistributorMaxOtlpRequestSizeError {
-                        compressed: 0,
-                        actual: 0,
+                    DecodeError::TooLarge {
+                        compressed,
+                        actual,
+                        limit,
+                    } => DistributorMaxOtlpRequestSizeError {
+                        compressed,
+                        actual,
                         limit,
                     }
                     .to_string(),
@@ -4111,7 +4115,12 @@ enum Compression {
 
 #[derive(Debug)]
 enum DecodeError {
-    TooLarge { limit: usize },
+    /// Go util.MsgSizeTooLargeErr, preserving whichever sizes were known.
+    TooLarge {
+        compressed: usize,
+        actual: usize,
+        limit: usize,
+    },
     Message(String),
 }
 
@@ -4120,7 +4129,11 @@ fn decompress(data: &[u8], compression: Compression, max: usize) -> Result<Vec<u
     match compression {
         Compression::None => {
             if data.len() > max {
-                return Err(DecodeError::TooLarge { limit: max });
+                return Err(DecodeError::TooLarge {
+                    compressed: 0,
+                    actual: data.len(),
+                    limit: max,
+                });
             }
             out.extend_from_slice(data);
         }
@@ -4140,7 +4153,12 @@ fn decompress(data: &[u8], compression: Compression, max: usize) -> Result<Vec<u
                     break;
                 }
                 if out.len() > max {
-                    return Err(DecodeError::TooLarge { limit: max });
+                    // Go's decompressRequest reads max+1 bytes and reports an unknown size.
+                    return Err(DecodeError::TooLarge {
+                        compressed: 0,
+                        actual: 0,
+                        limit: max,
+                    });
                 }
             }
         }
@@ -4159,7 +4177,11 @@ fn read_bounded<R: Read>(
         .read_to_end(out)
         .map_err(|e| DecodeError::Message(format!("{codec} decompress: {e}")))?;
     if out.len() > max {
-        return Err(DecodeError::TooLarge { limit: max });
+        return Err(DecodeError::TooLarge {
+            compressed: 0,
+            actual: 0,
+            limit: max,
+        });
     }
     Ok(())
 }

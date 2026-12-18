@@ -768,7 +768,23 @@ async fn test_distributor_push_count_dropped_native_histograms() {
         .await
         .is_ok());
     let stored = prepared[0].ingesters[0].series();
-    assert!(stored.values().all(|ts| ts.histograms.is_empty()));
+    assert!(stored.values().any(|ts| !ts.histograms.is_empty()));
+    let value = prepared[0]
+        .registry
+        .gather()
+        .into_iter()
+        .find(|family| family.get_name() == "cortex_distributor_dropped_native_histograms_total")
+        .into_iter()
+        .flat_map(|family| family.get_metric().to_vec())
+        .find(|metric| {
+            metric
+                .get_label()
+                .iter()
+                .any(|label| label.get_name() == "user" && label.get_value() == "user")
+        })
+        .map(|metric| metric.get_counter().get_value())
+        .unwrap_or(0.0);
+    assert_eq!(value, 1.0);
 }
 
 // Upstream: pkg/distributor/distributor_test.go::TestDistributor_ValidateSeries
@@ -1535,17 +1551,15 @@ fn test_get_replicas_and_infos_per_replica_earliest_sample_timestamp() {
     };
     let (_, infos) = get_replicas_and_infos(&req, "__replica__", "cluster", 5000, true);
     let a = infos
-        .get(&mimir_distributor::ha_dedupe::HaReplica {
-            cluster: "cA".to_string(),
-            replica: "r1".to_string(),
-        })
+        .get(&mimir_distributor::ha_dedupe::HaReplica::from_strs(
+            "cA", "r1",
+        ))
         .expect("a");
     assert_eq!(a.earliest_sample_timestamp, 500);
     let b = infos
-        .get(&mimir_distributor::ha_dedupe::HaReplica {
-            cluster: "cB".to_string(),
-            replica: "r1".to_string(),
-        })
+        .get(&mimir_distributor::ha_dedupe::HaReplica::from_strs(
+            "cB", "r1",
+        ))
         .expect("b");
     assert_eq!(b.earliest_sample_timestamp, 1500);
 }

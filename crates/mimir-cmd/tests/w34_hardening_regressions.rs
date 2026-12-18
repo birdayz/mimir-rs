@@ -228,6 +228,8 @@ async fn w34_http_and_grpc_servers_exit_cleanly_on_fatal_accept_error_and_drain_
         multitenancy_enabled: false,
         no_auth_tenant: "anonymous".to_string(),
         tap_ingester: None,
+        method_limiter: None,
+        inflight_check: None,
         max_recv_msg_size: usize::MAX,
         max_send_msg_size: usize::MAX,
     };

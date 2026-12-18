@@ -42,23 +42,44 @@ enum PushBody {
 impl HttpPushHandler {
     pub async fn push(&self, req: Request<Body>) -> Response {
         let (parts, body) = req.into_parts();
-        self.push_source(&parts.headers, PushBody::Stream(body))
+        let shared = parts
+            .extensions
+            .get::<crate::distributor::SharedRequestState>()
+            .cloned();
+        self.push_source(&parts.headers, PushBody::Stream(body), shared)
             .await
     }
 
     /// Like [`Self::push`], for a body the caller already read (at most `max_request_size + 1` bytes).
     pub async fn push_body(&self, headers: &HeaderMap, body: bytes::Bytes) -> Response {
-        self.push_source(headers, PushBody::Bytes(body)).await
+        self.push_source(headers, PushBody::Bytes(body), None).await
     }
 
-    async fn push_source(&self, headers: &HeaderMap, body: PushBody) -> Response {
+    /// Like [`Self::push_body`], preserving request state installed by the gRPC
+    /// inflight method limiter before the HTTP bridge dispatched the request.
+    pub async fn push_body_with_state(
+        &self,
+        headers: &HeaderMap,
+        body: bytes::Bytes,
+        shared: Option<crate::distributor::SharedRequestState>,
+    ) -> Response {
+        self.push_source(headers, PushBody::Bytes(body), shared)
+            .await
+    }
+
+    async fn push_source(
+        &self,
+        headers: &HeaderMap,
+        body: PushBody,
+        shared: Option<crate::distributor::SharedRequestState>,
+    ) -> Response {
         // Go writes a 400 for a malformed Content-Type but does not return: it
         // pushes the body as RW1 and appends any later error to the same body.
         let (is_rw2, content_type_error) = match is_remote_write_2(headers) {
             Ok(is_rw2) => (is_rw2, None),
             Err(err) => (false, Some(err)),
         };
-        let response = self.push_parsed(headers, body, is_rw2).await;
+        let response = self.push_parsed(headers, body, is_rw2, shared).await;
         let Some(message) = content_type_error else {
             return response;
         };
@@ -70,7 +91,13 @@ impl HttpPushHandler {
         first.map(Body::from)
     }
 
-    async fn push_parsed(&self, headers: &HeaderMap, body: PushBody, is_rw2: bool) -> Response {
+    async fn push_parsed(
+        &self,
+        headers: &HeaderMap,
+        body: PushBody,
+        is_rw2: bool,
+        shared: Option<crate::distributor::SharedRequestState>,
+    ) -> Response {
         // Go always reports the written counts for RW2, so every pre-admission
         // rejection (size, Snappy, protobuf, in-flight) carries explicit zeros.
         let rejected = |mut response: Response| {
@@ -108,8 +135,18 @@ impl HttpPushHandler {
         let user_id =
             mimir_common::tenant::extract_org_id_from_http_headers(headers).unwrap_or_default();
         let compressed_size = content_length.map(|n| n as i64).unwrap_or(-1);
+        let shared_state = shared.unwrap_or_else(|| {
+            crate::distributor::SharedRequestState::new(RequestState::default())
+        });
         let (result, state) = if self.distributor.can_use_borrowed_kafka_fast_path() {
-            match self.borrowed_fast_step(headers, &body, compressed_size, is_rw2, &user_id) {
+            match self.borrowed_fast_step(
+                headers,
+                &body,
+                compressed_size,
+                is_rw2,
+                &user_id,
+                &shared_state,
+            ) {
                 FastStep::Rejected(response) => return rejected(*response),
                 FastStep::Early(result, state) => (result, state),
                 FastStep::Prepared(prepared, mut state) => {
@@ -119,10 +156,12 @@ impl HttpPushHandler {
                         .await;
                     (result, state)
                 }
-                FastStep::Fallback(write_request, initial_state) => {
-                    self.distributor
-                        .push_request_with_initial_state(&user_id, write_request, initial_state)
-                        .await
+                FastStep::Fallback(write_request, _initial_state) => {
+                    let result = self
+                        .distributor
+                        .push_with_state_shared(&user_id, write_request, shared_state.clone())
+                        .await;
+                    (result, shared_state.lock().clone())
                 }
             }
         } else {
@@ -149,15 +188,17 @@ impl HttpPushHandler {
                 self.effective_skip_label_count(headers, write_request.skip_label_count_validation);
             write_request.skip_label_validation = skip_label_name;
             write_request.skip_label_count_validation = skip_label_count;
-            let initial_state = RequestState {
-                unmarshal_from_rw2: is_rw2,
-                uncompressed_body_size: uncompressed_size,
-                raw_timeseries,
-                ..Default::default()
-            };
-            self.distributor
-                .push_request_with_initial_state(&user_id, write_request, initial_state)
-                .await
+            {
+                let mut guard = shared_state.lock();
+                guard.unmarshal_from_rw2 = is_rw2;
+                guard.uncompressed_body_size = uncompressed_size;
+                guard.raw_timeseries = raw_timeseries;
+            }
+            let result = self
+                .distributor
+                .push_with_state_shared(&user_id, write_request, shared_state.clone())
+                .await;
+            (result, shared_state.lock().clone())
         };
         self.build_response(headers, is_rw2, result, state)
     }
@@ -183,6 +224,7 @@ impl HttpPushHandler {
         compressed_size: i64,
         is_rw2: bool,
         user_id: &str,
+        shared: &crate::distributor::SharedRequestState,
     ) -> FastStep {
         SNAPPY_DECODE_BUF.with(|buf_cell| {
             DECODE_SCRATCH.with(|scratch_cell| {
@@ -220,11 +262,9 @@ impl HttpPushHandler {
                                         headers,
                                         borrowed.skip_label_count_validation,
                                     );
-                                let mut state = RequestState {
-                                    unmarshal_from_rw2: is_rw2,
-                                    uncompressed_body_size: uncompressed_size,
-                                    ..Default::default()
-                                };
+                                let mut state = shared.lock().clone();
+                                state.unmarshal_from_rw2 = is_rw2;
+                                state.uncompressed_body_size = uncompressed_size;
                                 match self.distributor.prepare_borrowed_kafka_push(
                                     user_id, &borrowed, is_rw2, &mut state,
                                 ) {
@@ -257,6 +297,14 @@ impl HttpPushHandler {
                 scratch.clear_or_shrink(MAX_RETAINED_SCRATCH_BYTES);
                 if buf.capacity() > MAX_RETAINED_SCRATCH_BYTES {
                     *buf = Vec::new();
+                }
+                match &step {
+                    FastStep::Early(_, state)
+                    | FastStep::Prepared(_, state)
+                    | FastStep::Fallback(_, state) => {
+                        *shared.lock() = state.clone();
+                    }
+                    FastStep::Rejected(_) => {}
                 }
                 step
             })

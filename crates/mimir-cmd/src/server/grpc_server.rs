@@ -46,6 +46,7 @@ use rand::Rng;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinSet;
+use tonic::metadata::MetadataMap;
 use tower::ServiceExt;
 
 use super::body::{BodyObserver, GrpcFrameCounter, TrackedBody};
@@ -70,6 +71,16 @@ pub struct GrpcServerConfig {
     pub multitenancy_enabled: bool,
     pub no_auth_tenant: String,
     pub tap_ingester: Option<Arc<mimir_ingester::Ingester>>,
+    /// In-flight method limiter installed on every gRPC server (Go `Server.GrpcMethodLimiter`).
+    pub method_limiter: Option<Arc<crate::grpc_call_check::MimirGrpcMethodLimiter>>,
+    /// Lazy `TapHandle` lifecycle guard (`dskit/server/limits.go`).
+    pub inflight_check: Option<
+        Arc<
+            crate::grpc_call_check::GrpcInflightLimitCheck<
+                crate::grpc_call_check::MimirGrpcMethodLimiter,
+            >,
+        >,
+    >,
     /// `-server.grpc-max-recv-msg-size-bytes` / `-server.grpc-max-send-msg-size-bytes`.
     pub max_recv_msg_size: usize,
     pub max_send_msg_size: usize,
@@ -958,6 +969,55 @@ impl BodyObserver for GrpcRespObserver {
     }
 }
 
+/// Drops the `HandleRPC(End)` guard when a response body is dropped before EOF, matching
+/// grpc-go's canceled stream lifecycle.
+struct InflightBody<B> {
+    inner: B,
+    guard: Option<
+        crate::grpc_call_check::InflightGuard<crate::grpc_call_check::MimirGrpcMethodLimiter>,
+    >,
+}
+
+impl<B> Drop for InflightBody<B> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+    }
+}
+
+impl<B> http_body::Body for InflightBody<B>
+where
+    B: http_body::Body<Data = Bytes> + Unpin,
+{
+    type Data = Bytes;
+    type Error = B::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.as_mut().get_mut();
+        match std::pin::Pin::new(&mut this.inner).poll_frame(cx) {
+            std::task::Poll::Ready(None) => {
+                drop(this.guard.take());
+                std::task::Poll::Ready(None)
+            }
+            std::task::Poll::Ready(Some(Err(err))) => {
+                drop(this.guard.take());
+                std::task::Poll::Ready(Some(Err(err)))
+            }
+            other => other,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 /// A trailers-only gRPC error response with an explicit HTTP status (grpc-go `writeEarlyAbort`).
 fn early_abort(status: tonic::Status, http_status: http::StatusCode) -> GrpcResponse {
     let mut resp = status.into_http();
@@ -1041,9 +1101,47 @@ where
     // Interceptor order (dskit server.New): TapHandle admission (`RPCCallStarting`) runs in
     // grpc-go transport header processing BEFORE `grpcStatsHandler` (`RpcGuard`), Mimir's
     // GRPCMiddleware (multitenant auth), and `ClusterUnaryServerInterceptor` (`check_cluster`).
-    // Acquire the tap permit once here (when `tap_ingester` is wired) and forward it via
-    // request extensions so `IngesterZeroCopyServer` does not double-acquire.
-    let pre_tap = if let Some(ref ing) = cfg.tap_ingester {
+    // Acquire the tap permit once here and forward it via request extensions so the ingester
+    // service does not double-acquire.
+    let mut inflight_state: Option<
+        Arc<crate::grpc_call_check::LimitCheckerState<crate::grpc_call_check::MimirCallCtx>>,
+    > = None;
+    let mut shared_distributor_state: Option<mimir_distributor::distributor::SharedRequestState> =
+        None;
+    let mut inflight_guard = None;
+    let pre_tap = if let Some(check) = cfg.inflight_check.as_ref() {
+        let md = MetadataMap::from_headers(req.headers().clone());
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let is_done_fn = Arc::new({
+            let d = Arc::clone(&done);
+            move || d.load(std::sync::atomic::Ordering::Acquire)
+        });
+        match check.tap_handle(&method, &md, is_done_fn) {
+            Ok(Some(state)) => {
+                inflight_guard = Some(crate::grpc_call_check::InflightGuard::new(
+                    Arc::clone(check),
+                    Arc::clone(&state),
+                    Arc::clone(&done),
+                ));
+                inflight_state = Some(Arc::clone(&state));
+                match &state.call_ctx {
+                    crate::grpc_call_check::MimirCallCtx::Distributor(shared) => {
+                        shared_distributor_state = Some(shared.clone());
+                        None
+                    }
+                    crate::grpc_call_check::MimirCallCtx::IngesterPush(slot) => {
+                        Some(mimir_ingester::grpc::PreAcquiredTap::Push(Arc::clone(slot)))
+                    }
+                    crate::grpc_call_check::MimirCallCtx::IngesterRead(slot) => {
+                        Some(mimir_ingester::grpc::PreAcquiredTap::Read(Arc::clone(slot)))
+                    }
+                    crate::grpc_call_check::MimirCallCtx::None => None,
+                }
+            }
+            Ok(None) => None,
+            Err(status) => return Ok(unavailable_tap_response(status.message())),
+        }
+    } else if let Some(ref ing) = cfg.tap_ingester {
         if known_method.is_some_and(KnownGrpcMethod::is_ingester) {
             if known_method == Some(KnownGrpcMethod::IngesterPush) {
                 let req_size = parse_tap_message_size_header(req.headers());
@@ -1189,6 +1287,9 @@ where
         if let Some(tap) = pre_tap.as_ref() {
             req.extensions_mut().insert(tap.clone());
         }
+        if let Some(shared) = shared_distributor_state {
+            req.extensions_mut().insert(shared);
+        }
     }
 
     let req = if let Some(recv) = recv_size {
@@ -1205,7 +1306,7 @@ where
         req.map(tonic::body::boxed)
     };
 
-    let resp: GrpcResponse = match rejection {
+    let mut resp: GrpcResponse = match rejection {
         Some(rejected) => {
             if let Some(tap) = pre_tap {
                 match tap {
@@ -1218,6 +1319,9 @@ where
                         }
                     }
                 }
+            }
+            if let Some(guard) = inflight_guard.take() {
+                guard.finish();
             }
             rejected
         }
@@ -1253,6 +1357,21 @@ where
         }
     };
 
+    if let Some(state) = inflight_state.as_ref() {
+        if let Some(check) = cfg.inflight_check.as_ref() {
+            check.handle_rpc_in_header(state);
+        }
+    }
+    // The guard lives as long as the response body, so unary and streaming RPCs both release
+    // exactly once when the response finishes or the peer cancels it.
+    if let Some(guard) = inflight_guard.take() {
+        resp = resp.map(|body| {
+            tonic::body::boxed(InflightBody {
+                inner: body,
+                guard: Some(guard),
+            })
+        });
+    }
     // Trailers-only responses carry grpc-status in the headers.
     guard.status_code = resp
         .headers()
@@ -1552,6 +1671,8 @@ mod tests {
             multitenancy_enabled,
             no_auth_tenant: "anonymous".to_string(),
             tap_ingester: None,
+            method_limiter: None,
+            inflight_check: None,
             max_recv_msg_size: usize::MAX,
             max_send_msg_size: usize::MAX,
         };
@@ -1904,6 +2025,8 @@ mod tests {
             multitenancy_enabled: false,
             no_auth_tenant: "anonymous".to_string(),
             tap_ingester: None,
+            method_limiter: None,
+            inflight_check: None,
             max_recv_msg_size: usize::MAX,
             max_send_msg_size: usize::MAX,
         };
@@ -2124,6 +2247,8 @@ mod tests {
             multitenancy_enabled: false,
             no_auth_tenant: "anonymous".to_string(),
             tap_ingester: None,
+            method_limiter: None,
+            inflight_check: None,
             max_recv_msg_size: usize::MAX,
             max_send_msg_size: usize::MAX,
         };

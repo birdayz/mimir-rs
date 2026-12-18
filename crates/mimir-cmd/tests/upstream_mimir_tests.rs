@@ -298,7 +298,7 @@ impl PushReceiver for MockIngesterReceiver {
 }
 
 impl IngesterReceiver for MockIngesterReceiver {
-    fn start_read_request(&self) -> Result<(), String> {
+    fn start_read_request(&self, _md: &tonic::metadata::MetadataMap) -> Result<(), String> {
         self.start_read_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(ref e) = *self.return_error.lock() {
             return Err(e.clone());

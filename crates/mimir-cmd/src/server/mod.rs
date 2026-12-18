@@ -293,6 +293,8 @@ impl Server {
             multitenancy_enabled: false,
             no_auth_tenant: "anonymous".to_string(),
             tap_ingester: None,
+            method_limiter: None,
+            inflight_check: None,
             max_recv_msg_size: usize::try_from(cfg.grpc_server_max_recv_msg_size.max(0))
                 .unwrap_or(usize::MAX),
             max_send_msg_size: usize::try_from(cfg.grpc_server_max_send_msg_size.max(0))
@@ -350,6 +352,18 @@ impl Server {
     /// cluster validation).
     pub fn set_grpc_tap_ingester(&mut self, ingester: Arc<mimir_ingester::Ingester>) {
         self.grpc_cfg.tap_ingester = Some(ingester);
+    }
+
+    /// Installs the production gRPC inflight method limiter (`t.Cfg.Server.GrpcMethodLimiter`
+    /// in `pkg/mimir/modules.go`).
+    pub fn set_grpc_method_limiter(
+        &mut self,
+        limiter: Arc<crate::grpc_call_check::MimirGrpcMethodLimiter>,
+    ) {
+        self.grpc_cfg.inflight_check = Some(Arc::new(
+            crate::grpc_call_check::GrpcInflightLimitCheck::new(Arc::clone(&limiter)),
+        ));
+        self.grpc_cfg.method_limiter = Some(limiter);
     }
 
     /// Installs the shutdown flag used on the HTTP listener to emit `Connection: close` once
