@@ -228,6 +228,12 @@ pub trait DskitGrpcMethodLimiter: Send + Sync + 'static {
     ) -> Result<Option<FinishFn>, Status>;
 
     fn rpc_call_finished(&self, ctx: &Self::CallCtx);
+
+    /// Whether this call needs the early-abort timer. Untracked methods must
+    /// not allocate a timer per RPC.
+    fn tracks_call(_ctx: &Self::CallCtx) -> bool {
+        true
+    }
 }
 
 /// Ported from `dskit/server/limits.go` (`isMethodNameValid`).
@@ -317,10 +323,20 @@ impl<L: DskitGrpcMethodLimiter> Drop for InflightGuard<L> {
     }
 }
 
+struct ActiveTimerGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for ActiveTimerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// Ported from `github.com/grafana/dskit/server/limits.go` (`grpcInflightLimitCheck`).
 pub struct GrpcInflightLimitCheck<L: DskitGrpcMethodLimiter> {
     limiter: Arc<L>,
     pub time_after_func_mock: Option<TimeAfterFuncMock>,
+    timeout: std::time::Duration,
+    active_timers: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl<L: DskitGrpcMethodLimiter> GrpcInflightLimitCheck<L> {
@@ -328,12 +344,29 @@ impl<L: DskitGrpcMethodLimiter> GrpcInflightLimitCheck<L> {
         Self {
             limiter,
             time_after_func_mock: None,
+            timeout: UNPROCESSED_REQUEST_CHECK_TIMEOUT,
+            active_timers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
     pub fn with_time_after_mock(mut self, mock: TimeAfterFuncMock) -> Self {
         self.time_after_func_mock = Some(mock);
         self
+    }
+
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Timers that have been scheduled but have neither fired nor been aborted.
+    pub fn active_timer_count(&self) -> usize {
+        self.active_timers
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn has_timer_for_test(state: &LimitCheckerState<L::CallCtx>) -> bool {
+        state.non_processed_timer.lock().is_some()
     }
 
     #[allow(clippy::result_large_err)]
@@ -347,6 +380,7 @@ impl<L: DskitGrpcMethodLimiter> GrpcInflightLimitCheck<L> {
             return Ok(None);
         }
         let call_ctx = self.limiter.rpc_call_starting(full_method_name, md)?;
+        let tracked = L::tracks_call(&call_ctx);
         let state = Arc::new(LimitCheckerState {
             call_ctx,
             full_method: full_method_name.to_string(),
@@ -369,18 +403,39 @@ impl<L: DskitGrpcMethodLimiter> GrpcInflightLimitCheck<L> {
             }
         });
 
+        if !tracked {
+            return Ok(Some(state));
+        }
+
         let timer = if let Some(ref mock) = self.time_after_func_mock {
-            mock(UNPROCESSED_REQUEST_CHECK_TIMEOUT, check_cb)
+            mock(self.timeout, check_cb)
         } else {
-            let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let aborted_c = Arc::clone(&aborted);
-            std::thread::spawn(move || {
-                std::thread::sleep(UNPROCESSED_REQUEST_CHECK_TIMEOUT);
-                if !aborted_c.load(std::sync::atomic::Ordering::Acquire) {
+            // Go uses time.AfterFunc; Rust must not burn an OS thread per RPC.
+            // A Tokio timer is aborted as soon as HandleRPC(InHeader) arrives.
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return Ok(Some(state));
+            };
+            let active = Arc::clone(&self.active_timers);
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fired_in_task = Arc::clone(&fired);
+            let timeout = self.timeout;
+            let task = runtime.spawn(async move {
+                // Increment only once the task actually starts: aborting a
+                // not-yet-polled timer must not leave the counter incremented.
+                active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let _active = ActiveTimerGuard(active);
+                tokio::time::sleep(timeout).await;
+                if !fired_in_task.swap(true, std::sync::atomic::Ordering::AcqRel) {
                     check_cb();
                 }
             });
-            TestableTimer::new(move || !aborted.swap(true, std::sync::atomic::Ordering::AcqRel))
+            TestableTimer::new(move || {
+                if fired.load(std::sync::atomic::Ordering::Acquire) {
+                    return false;
+                }
+                task.abort();
+                true
+            })
         };
         *state.non_processed_timer.lock() = Some(timer);
         Ok(Some(state))
@@ -435,161 +490,15 @@ impl DskitGrpcMethodLimiter for GrpcInflightMethodLimiter {
     fn rpc_call_finished(&self, ctx: &Self::CallCtx) {
         GrpcInflightMethodLimiter::rpc_call_finished(self, *ctx)
     }
+
+    fn tracks_call(ctx: &Self::CallCtx) -> bool {
+        ctx.kind.is_some()
+    }
 }
 
 // ============================================================================
 // Production adapters: Distributor and Ingester receiver implementations.
 // ============================================================================
-
-/// Go's context-stored requestState shared by the gRPC method limiter and the distributor
-/// push handler (the HTTP handler creates it if the RPC did not already do so).
-#[derive(Clone)]
-pub struct DistributorReceiver {
-    pub distributor: Arc<Distributor>,
-    pub state: SharedRequestState,
-    pub finish: Arc<Mutex<Option<FinishFn>>>,
-}
-
-impl DistributorReceiver {
-    pub fn new(distributor: Arc<Distributor>, state: SharedRequestState) -> Self {
-        Self {
-            distributor,
-            state,
-            finish: Arc::new(Mutex::new(None)),
-        }
-    }
-}
-
-impl PushReceiver for DistributorReceiver {
-    fn start_push_request(&self, request_size: i64) -> Result<(), String> {
-        let mut state = self.state.lock();
-        self.distributor
-            .start_push_request(&mut state, request_size)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-
-    fn prepare_push_request(&self) -> Result<Option<FinishFn>, String> {
-        // Go Distributor.PreparePushRequest is a no-op.
-        Ok(None)
-    }
-
-    fn finish_push_request(&self) {
-        let state = self.state.lock();
-        self.distributor.finish_push_request(&state);
-    }
-}
-
-/// Ingester receiver for the gRPC method limiter, covering both push and read RPCs.
-#[derive(Clone)]
-pub struct IngesterMethodReceiver {
-    pub ingester: Arc<mimir_ingester::Ingester>,
-    push_tap: Arc<Mutex<Option<mimir_ingester::push::PushTapPermit>>>,
-    read_tap: Arc<Mutex<Option<mimir_ingester::query::ReadTapPermit>>>,
-}
-
-impl IngesterMethodReceiver {
-    pub fn new(ingester: Arc<mimir_ingester::Ingester>) -> Self {
-        Self {
-            ingester,
-            push_tap: Arc::new(Mutex::new(None)),
-            read_tap: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    fn take_push_tap(&self) -> Option<mimir_ingester::push::PushTapPermit> {
-        self.push_tap.lock().take()
-    }
-
-    fn take_read_tap(&self) -> Option<mimir_ingester::query::ReadTapPermit> {
-        self.read_tap.lock().take()
-    }
-
-    /// Called by the server after an accepted RPC finishes.
-    pub fn finish_rpc(&self, canceled: bool) {
-        if let Some(permit) = self.take_push_tap() {
-            permit.finish(None);
-        }
-        if let Some(permit) = self.take_read_tap() {
-            if permit.is_prepared() {
-                permit.finish(canceled);
-            } else {
-                permit.abort();
-            }
-        }
-    }
-
-    /// Called by the server when the RPC is rejected before it reaches a handler.
-    pub fn abort_rpc(&self) {
-        if let Some(permit) = self.take_push_tap() {
-            drop(permit);
-        }
-        if let Some(permit) = self.take_read_tap() {
-            permit.abort();
-        }
-    }
-
-    pub fn push_tap_slot(&self) -> Arc<Mutex<Option<mimir_ingester::push::PushTapPermit>>> {
-        Arc::clone(&self.push_tap)
-    }
-
-    pub fn read_tap_slot(&self) -> Arc<Mutex<Option<mimir_ingester::query::ReadTapPermit>>> {
-        Arc::clone(&self.read_tap)
-    }
-}
-
-impl PushReceiver for IngesterMethodReceiver {
-    fn start_push_request(&self, request_size: i64) -> Result<(), String> {
-        match self.ingester.try_start_push_tap(request_size) {
-            Ok(permit) => {
-                *self.push_tap.lock() = Some(permit);
-                Ok(())
-            }
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
-    fn prepare_push_request(&self) -> Result<Option<FinishFn>, String> {
-        // Go Ingester.PreparePushRequest blocks on the reactive limiter and returns a finish func.
-        // The blocking acquire is performed in the ingester's existing gRPC handler path, so there
-        // is nothing extra to do at method-limiter processing time.
-        Ok(None)
-    }
-
-    fn finish_push_request(&self) {
-        self.finish_rpc(false);
-    }
-}
-
-impl IngesterReceiver for IngesterMethodReceiver {
-    fn start_read_request(&self, md: &MetadataMap) -> Result<(), String> {
-        let headers = md
-            .iter()
-            .filter_map(|kv| match kv {
-                tonic::metadata::KeyAndValueRef::Ascii(k, v) => {
-                    v.to_str().ok().map(|v| (k.as_str(), v))
-                }
-                _ => None,
-            })
-            .filter_map(|(k, v)| {
-                let name = http::HeaderName::from_bytes(k.as_bytes()).ok()?;
-                let value = http::HeaderValue::from_str(v).ok()?;
-                Some((name, value))
-            })
-            .collect::<http::HeaderMap>();
-        match self.ingester.try_start_read_tap(&headers) {
-            Ok(permit) => {
-                *self.read_tap.lock() = Some(permit);
-                Ok(())
-            }
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
-    fn prepare_read_request(&self) -> Result<Option<FinishFn>, String> {
-        Ok(None)
-    }
-}
 
 /// Per-RPC context of the production gRPC method limiter. Unlike `CallContext`, it carries
 /// the request state that `start_push_request` admitted, matching Go's context value.
@@ -725,5 +634,141 @@ impl DskitGrpcMethodLimiter for MimirGrpcMethodLimiter {
             }
             MimirCallCtx::None => {}
         }
+    }
+
+    fn tracks_call(ctx: &Self::CallCtx) -> bool {
+        !matches!(ctx, MimirCallCtx::None)
+    }
+}
+
+#[cfg(test)]
+mod pr131_timer_tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tonic::metadata::MetadataMap;
+
+    use super::{DskitGrpcMethodLimiter, FinishFn, GrpcInflightLimitCheck};
+
+    struct NoopLimiter;
+
+    impl DskitGrpcMethodLimiter for NoopLimiter {
+        type CallCtx = ();
+
+        fn rpc_call_starting(&self, _: &str, _: &MetadataMap) -> Result<(), tonic::Status> {
+            Ok(())
+        }
+
+        fn rpc_call_processing(&self, _: &(), _: &str) -> Result<Option<FinishFn>, tonic::Status> {
+            Ok(None)
+        }
+
+        fn rpc_call_finished(&self, _: &()) {}
+
+        fn tracks_call(_: &()) -> bool {
+            false
+        }
+    }
+
+    struct TrackedLimiter(Arc<AtomicUsize>);
+
+    impl DskitGrpcMethodLimiter for TrackedLimiter {
+        type CallCtx = ();
+
+        fn rpc_call_starting(&self, _: &str, _: &MetadataMap) -> Result<(), tonic::Status> {
+            Ok(())
+        }
+
+        fn rpc_call_processing(&self, _: &(), _: &str) -> Result<Option<FinishFn>, tonic::Status> {
+            Ok(None)
+        }
+
+        fn rpc_call_finished(&self, _: &()) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn process_thread_count() -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_dir("/proc/self/task")
+                .map(|entries| entries.count())
+                .unwrap_or(0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+
+    #[test]
+    fn untracked_rpcs_complete_without_timer_or_threads() {
+        let threads_before = process_thread_count();
+        let check = GrpcInflightLimitCheck::new(Arc::new(NoopLimiter));
+        for _ in 0..200 {
+            let state = check
+                .tap_handle(
+                    "/test.Service/Unary",
+                    &MetadataMap::new(),
+                    Arc::new(|| false),
+                )
+                .unwrap()
+                .unwrap();
+            assert!(!GrpcInflightLimitCheck::<NoopLimiter>::has_timer_for_test(
+                &state
+            ));
+            check.handle_rpc_in_header(&state);
+            check.handle_rpc_end(&state);
+        }
+        assert_eq!(check.active_timer_count(), 0);
+        assert_eq!(process_thread_count(), threads_before, "OS threads leaked");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tracked_rpcs_cancel_timers_without_leaking() {
+        let check =
+            GrpcInflightLimitCheck::new(Arc::new(TrackedLimiter(Arc::new(AtomicUsize::new(0)))))
+                .with_timeout(Duration::from_secs(60));
+        for _ in 0..200 {
+            let state = check
+                .tap_handle(
+                    "/test.Service/Tracked",
+                    &MetadataMap::new(),
+                    Arc::new(|| false),
+                )
+                .unwrap()
+                .unwrap();
+            assert!(GrpcInflightLimitCheck::<TrackedLimiter>::has_timer_for_test(&state));
+            check.handle_rpc_in_header(&state);
+            check.handle_rpc_end(&state);
+        }
+        for _ in 0..1000 {
+            if check.active_timer_count() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(check.active_timer_count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tracked_timeout_still_fires_when_exceeded() {
+        let finished = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(true));
+        let check = GrpcInflightLimitCheck::new(Arc::new(TrackedLimiter(Arc::clone(&finished))))
+            .with_timeout(Duration::from_millis(10));
+        let state = check
+            .tap_handle(
+                "/test.Service/Slow",
+                &MetadataMap::new(),
+                Arc::new(move || done.load(Ordering::SeqCst)),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(GrpcInflightLimitCheck::<TrackedLimiter>::has_timer_for_test(&state));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(finished.load(Ordering::SeqCst), 1, "timeout did not fire");
+        assert_eq!(check.active_timer_count(), 0);
     }
 }

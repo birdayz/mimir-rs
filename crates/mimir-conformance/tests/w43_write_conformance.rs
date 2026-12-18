@@ -247,12 +247,14 @@ async fn w43_limiter_early_error_does_not_double_release() {
     };
     assert_eq!(distributor.inflight_push_requests.load(Ordering::SeqCst), 1);
 
+    check.handle_rpc_in_header(&state);
+    check.handle_rpc_in_header(&state);
     let req = md::distributor_test_support::make_write_request(now_ms(), 1, 0, false, false, "foo");
     assert!(distributor
         .push_with_state_shared("user", req, shared.clone())
         .await
         .is_err());
-    assert!(shared.lock().inflight_counters_released);
+    assert!(shared.cleanup_released());
     assert_eq!(distributor.inflight_push_requests.load(Ordering::SeqCst), 0);
     assert_eq!(
         distributor
@@ -290,6 +292,10 @@ impl DskitGrpcMethodLimiter for CountingLimiter {
         Ok(CountingCallCtx {
             finished: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    fn tracks_call(_ctx: &Self::CallCtx) -> bool {
+        false
     }
 
     fn rpc_call_processing(
@@ -368,6 +374,8 @@ async fn w43_grpc_metadata_selects_distributor_state_and_http_bridge_preserves_i
     };
     assert!(shared.lock().inflight_started);
     assert_eq!(shared.lock().httpgrpc_request_size, 123);
+    check.handle_rpc_in_header(&state);
+    check.handle_rpc_in_header(&state);
 
     let seen = Arc::new(parking_lot::Mutex::new(false));
     let seen_by_route = Arc::clone(&seen);

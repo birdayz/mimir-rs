@@ -2476,6 +2476,14 @@ fn blocking_push(
        + Sync
        + 'static {
     move |req: &mut mimir_distributor::otel::OtlpPushRequest| {
+        // OTLP/Influx handlers run synchronously on the blocking pool. Claim
+        // cleanup before block_on so the gRPC method limiter cannot release the
+        // counters while the blocking push is still in flight.
+        let cleanup_guard = shared.as_ref().map(|shared| {
+            shared.claim_cleanup();
+            let state = shared.lock();
+            d.inflight_cleanup_guard(&state)
+        });
         let write_request = req.write_request();
         let fut = async {
             if let Some(shared) = &shared {
@@ -2495,6 +2503,7 @@ fn blocking_push(
             Some(tc) => rt.block_on(mimir_common::tracing::with_trace_context(tc, fut)),
             None => rt.block_on(fut),
         };
+        drop(cleanup_guard);
         res.map(|_| ())
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
     }
@@ -5609,5 +5618,127 @@ distributor:
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn blocking_push_callback_owns_cleanup_while_rpc_finishes() {
+        use std::sync::atomic::Ordering;
+        use std::sync::Barrier;
+
+        use mimir_distributor::distributor_test_support::{prepare, PrepConfig};
+
+        struct BlockingClient {
+            started: Arc<Barrier>,
+            release: Arc<Barrier>,
+        }
+        impl mimir_distributor::distributor::IngesterPushClient for BlockingClient {
+            fn push<'a>(
+                &'a self,
+                _ctx: &'a mimir_ring::ring::replication_set_tracker::RingContext,
+                _user_id: &'a str,
+                _req: &'a WriteRequest,
+                _metadata: &'a tonic::metadata::MetadataMap,
+            ) -> futures::future::BoxFuture<
+                'a,
+                Result<WriteResponse, mimir_ring::ring::replication_set_tracker::BoxDynError>,
+            > {
+                self.started.wait();
+                self.release.wait();
+                Box::pin(async { Ok(WriteResponse::default()) })
+            }
+        }
+        struct BlockingPool {
+            client: Arc<BlockingClient>,
+        }
+        impl mimir_distributor::distributor::IngesterPushPool for BlockingPool {
+            fn get_client_for_instance<'a>(
+                &'a self,
+                _instance: &'a mimir_proto::ringpb::InstanceDesc,
+            ) -> futures::future::BoxFuture<
+                'a,
+                Result<
+                    Arc<dyn mimir_distributor::distributor::IngesterPushClient>,
+                    mimir_ring::ring::replication_set_tracker::BoxDynError,
+                >,
+            > {
+                let client = Arc::clone(&self.client)
+                    as Arc<dyn mimir_distributor::distributor::IngesterPushClient>;
+                Box::pin(async move { Ok(client) })
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let prepared = prepare(PrepConfig::default()).remove(0);
+        let mut distributor = prepared.distributor;
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        distributor.ingester_pool = Arc::new(BlockingPool {
+            client: Arc::new(BlockingClient {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+            }),
+        });
+        let distributor = Arc::new(distributor);
+        let shared = mimir_distributor::distributor::SharedRequestState::new(
+            mimir_distributor::distributor::RequestState::default(),
+        );
+        let mut state = shared.lock().clone();
+        distributor.start_push_request(&mut state, 64).unwrap();
+        *shared.lock() = state;
+
+        let push = blocking_push(
+            Arc::clone(&distributor),
+            "user".to_string(),
+            rt.handle().clone(),
+            Some(shared.clone()),
+        );
+        let worker = std::thread::spawn(move || {
+            let mut req = mimir_distributor::otel::OtlpPushRequest {
+                timeseries: vec![mimir_proto::timeseries::PreallocTimeseries {
+                    timeseries: Some(Box::new(mimir_proto::timeseries::PoolTimeSeries {
+                        labels: vec![
+                            mimir_proto::compat::LabelAdapter::new("__name__", "blocked"),
+                            mimir_proto::compat::LabelAdapter::new("job", "test"),
+                        ],
+                        samples: vec![mimir_proto::cortexpb::Sample {
+                            value: 1.0,
+                            timestamp_ms: 1,
+                        }],
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let _ = push(&mut req);
+        });
+
+        started.wait();
+        let state = shared.lock().clone();
+        assert!(shared.handler_claimed_for_test());
+        distributor.finish_push_request(&state);
+        // The RPC-finished callback must see the handler's claim and leave the
+        // in-flight request alone while the blocking push is still running.
+        assert_eq!(distributor.inflight_push_requests.load(Ordering::SeqCst), 1);
+        assert!(
+            distributor
+                .inflight_push_requests_bytes
+                .load(Ordering::SeqCst)
+                > 0
+        );
+
+        release.wait();
+        worker.join().unwrap();
+        assert_eq!(distributor.inflight_push_requests.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            distributor
+                .inflight_push_requests_bytes
+                .load(Ordering::SeqCst),
+            0
+        );
     }
 }

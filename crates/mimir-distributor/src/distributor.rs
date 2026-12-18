@@ -3,7 +3,7 @@
 //! Ported from github.com/grafana/mimir/pkg/distributor/distributor.go.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -959,7 +959,7 @@ where
 /// mirroring Go's context-stored requestState.
 #[derive(Clone, Default)]
 pub struct SharedRequestState {
-    pub state: Arc<parking_lot::Mutex<RequestState>>,
+    state: Arc<parking_lot::Mutex<RequestState>>,
 }
 
 impl SharedRequestState {
@@ -972,6 +972,82 @@ impl SharedRequestState {
     pub fn lock(&self) -> parking_lot::MutexGuard<'_, RequestState> {
         self.state.lock()
     }
+
+    /// Claim cleanup before the push handler's first fallible/awaiting step.
+    pub fn claim_cleanup(&self) {
+        self.lock().claim_inflight_cleanup();
+    }
+
+    pub fn handler_performs_cleanup(&self) -> bool {
+        self.lock().inflight_cleanup.handler_claimed()
+    }
+
+    pub fn cleanup_released(&self) -> bool {
+        self.lock().inflight_cleanup.released()
+    }
+
+    /// Test helper: whether the handler claimed cleanup ownership.
+    pub fn handler_claimed_for_test(&self) -> bool {
+        self.lock().inflight_cleanup.handler_claimed()
+    }
+}
+
+/// Exactly-once inflight cleanup ownership. Stored behind an Arc in
+/// RequestState so every clone shares the same claim, just like Go's single
+/// context-stored requestState pointer.
+#[derive(Debug, Default)]
+pub struct InflightCleanup {
+    handler_claimed: AtomicBool,
+    released: AtomicBool,
+    started: AtomicBool,
+    httpgrpc_request_size: AtomicI64,
+    write_request_size: AtomicI64,
+}
+
+impl InflightCleanup {
+    fn claim_handler(&self) {
+        self.handler_claimed.store(true, Ordering::Release);
+    }
+
+    fn handler_claimed(&self) -> bool {
+        self.handler_claimed.load(Ordering::Acquire)
+    }
+
+    fn mark_started(&self) {
+        self.started.store(true, Ordering::Release);
+    }
+
+    fn started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
+    }
+
+    fn set_httpgrpc_request_size(&self, size: i64) {
+        self.httpgrpc_request_size.store(size, Ordering::Release);
+    }
+
+    fn set_write_request_size(&self, size: i64) {
+        self.write_request_size.store(size, Ordering::Release);
+    }
+
+    fn httpgrpc_request_size(&self) -> i64 {
+        self.httpgrpc_request_size.load(Ordering::Acquire)
+    }
+
+    fn write_request_size(&self) -> i64 {
+        self.write_request_size.load(Ordering::Acquire)
+    }
+
+    /// True for exactly one caller, and only once admission succeeded.
+    pub(crate) fn try_release(&self) -> bool {
+        if !self.started() {
+            return false;
+        }
+        !self.released.swap(true, Ordering::AcqRel)
+    }
+
+    fn released(&self) -> bool {
+        self.released.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -979,8 +1055,8 @@ pub struct RequestState {
     pub httpgrpc_request_size: i64,
     pub write_request_size: i64,
     pub reactive_limiter_permit_acquired: bool,
-    pub push_handler_performs_cleanup: bool,
-    pub inflight_counters_released: bool,
+    /// Shared exactly-once cleanup claim; cloning RequestState keeps ownership shared.
+    pub inflight_cleanup: Arc<InflightCleanup>,
     /// Go's requestStateKey context marker: set once start_push_request has
     /// successfully admitted this logical request, making repeated starts no-ops.
     pub inflight_started: bool,
@@ -998,25 +1074,73 @@ pub struct RequestState {
     pub raw_timeseries: Vec<Option<bytes::Bytes>>,
 }
 
+impl RequestState {
+    /// Go limitsMiddleware: `rs.pushHandlerPerformsCleanup = true`.
+    pub fn claim_inflight_cleanup(&mut self) {
+        self.inflight_cleanup.claim_handler();
+    }
+}
+
+/// RAII release for a shared request's inflight counters. The cleanup record is
+/// shared, so whichever of the gRPC limiter, HTTP handler, or a dropped future
+/// releases first wins; all others become no-ops.
+pub struct InflightCleanupGuard {
+    distributor: Arc<Distributor>,
+    cleanup: Arc<InflightCleanup>,
+    armed: bool,
+}
+
+impl InflightCleanupGuard {
+    pub(crate) fn new(distributor: &Arc<Distributor>, state: &RequestState) -> Self {
+        Self {
+            distributor: Arc::clone(distributor),
+            cleanup: Arc::clone(&state.inflight_cleanup),
+            armed: true,
+        }
+    }
+
+    pub(crate) fn release(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        if self.cleanup.try_release() {
+            self.distributor
+                .decrease_inflight_push_request_counters_from_cleanup(&self.cleanup);
+        }
+    }
+}
+
+impl Drop for InflightCleanupGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 struct InflightRequestGuard<'a> {
     distributor: &'a Distributor,
-    sizes: Option<(i64, i64)>,
+    cleanup: Arc<InflightCleanup>,
+    armed: bool,
 }
 
 impl<'a> InflightRequestGuard<'a> {
     fn new(distributor: &'a Distributor, state: &RequestState) -> Self {
         Self {
             distributor,
-            sizes: Some((state.httpgrpc_request_size, state.write_request_size)),
+            cleanup: Arc::clone(&state.inflight_cleanup),
+            armed: true,
         }
     }
 
     fn release(&mut self) {
-        let Some((httpgrpc_size, write_size)) = self.sizes.take() else {
+        if !self.armed {
             return;
-        };
-        self.distributor
-            .decrease_inflight_push_request_counters_by_size(httpgrpc_size, write_size);
+        }
+        self.armed = false;
+        if self.cleanup.try_release() {
+            self.distributor
+                .decrease_inflight_push_request_counters_from_cleanup(&self.cleanup);
+        }
     }
 }
 
@@ -1923,7 +2047,14 @@ impl DistributorBuilder {
         let raw_query_pool = self
             .query_client_pool
             .unwrap_or_else(|| Arc::new(EmptyQueryClientPool));
-        let query_pool_instrumented = raw_query_pool.attach_client_metrics(client_metrics);
+        // Go's cortex_distributor_ingester_clients is owned by the distributor push
+        // pool (ring_client.NewPool) only. The querier-side pool must not touch it,
+        // or -target=all double-counts every ingester connection.
+        let query_client_metrics = IngesterClientMetrics {
+            ingester_clients: None,
+            ..client_metrics
+        };
+        let query_pool_instrumented = raw_query_pool.attach_client_metrics(query_client_metrics);
         let query_pool: Arc<dyn crate::query::IngesterClientPool> = if !query_pool_instrumented {
             if let Some(hist) = &metrics.ingester_client_request_duration {
                 Arc::new(crate::query::InstrumentedQueryClientPool::new(
@@ -2203,6 +2334,9 @@ impl Distributor {
         }
         if httpgrpc_request_size > 0 && state.httpgrpc_request_size == 0 {
             state.httpgrpc_request_size = httpgrpc_request_size;
+            state
+                .inflight_cleanup
+                .set_httpgrpc_request_size(httpgrpc_request_size);
             let total = self
                 .inflight_push_requests_bytes
                 .fetch_add(httpgrpc_request_size, Ordering::AcqRel)
@@ -2214,10 +2348,12 @@ impl Distributor {
                 // which removes both the request count and every recorded byte size.
                 self.decrease_inflight_push_request_counters(state);
                 state.httpgrpc_request_size = 0;
+                state.inflight_cleanup.set_httpgrpc_request_size(0);
                 return Err(err);
             }
         }
         state.inflight_started = true;
+        state.inflight_cleanup.mark_started();
         self.sync_inflight_gauges();
         Ok(InflightRequestState {
             httpgrpc_request_size: state.httpgrpc_request_size,
@@ -2234,18 +2370,19 @@ impl Distributor {
             return Ok(());
         }
         state.write_request_size = write_request_size;
+        state
+            .inflight_cleanup
+            .set_write_request_size(write_request_size);
         let total = self
             .inflight_push_requests_bytes
             .fetch_add(write_request_size, Ordering::AcqRel)
             + write_request_size;
         self.sync_inflight_gauges();
         if let Err(err) = self.check_inflight_bytes(total) {
-            // Go's startPushRequest defer removes every recorded byte size when
-            // admission fails, so the rejected request must not stay counted.
-            self.inflight_push_requests_bytes
-                .fetch_sub(write_request_size, Ordering::AcqRel);
-            state.write_request_size = 0;
-            self.sync_inflight_gauges();
+            // Go's limitsMiddleware registers its cleanup right after
+            // startPushRequest, then calls checkWriteRequestSize. On failure the
+            // cleanup performs the one-and-only subtraction, so leave both the
+            // request state and shared sizes untouched here.
             return Err(err);
         }
         Ok(())
@@ -2301,14 +2438,30 @@ impl Distributor {
         self.sync_inflight_gauges();
     }
 
+    pub(crate) fn decrease_inflight_push_request_counters_from_cleanup(
+        &self,
+        cleanup: &InflightCleanup,
+    ) {
+        self.decrease_inflight_push_request_counters_by_size(
+            cleanup.httpgrpc_request_size(),
+            cleanup.write_request_size(),
+        );
+    }
+
     pub fn finish_push_request(&self, state: &RequestState) {
-        if !state.inflight_started
-            || state.push_handler_performs_cleanup
-            || state.inflight_counters_released
-        {
+        if !state.inflight_started || state.inflight_cleanup.handler_claimed() {
             return;
         }
-        self.decrease_inflight_push_request_counters(state);
+        if !state.inflight_cleanup.try_release() {
+            return;
+        }
+        self.decrease_inflight_push_request_counters_from_cleanup(&state.inflight_cleanup);
+    }
+
+    /// Synchronous RAII owner for callers that block before the async push path
+    /// is polled (OTLP/Influx blocking handlers). Claim the shared state first.
+    pub fn inflight_cleanup_guard(self: &Arc<Self>, state: &RequestState) -> InflightCleanupGuard {
+        InflightCleanupGuard::new(self, state)
     }
 
     pub fn cleanup_inactive_user(&self, user: &str) {
@@ -2402,9 +2555,7 @@ impl Distributor {
         mut state: RequestState,
     ) -> (Result<WriteResponse, ErrorWithStatus>, RequestState) {
         let result = self.push_with_state(user_id, req, &mut state).await;
-        if result.is_ok() {
-            self.finish_push_request(&state);
-        }
+        self.finish_push_request(&state);
         (result, state)
     }
 
@@ -2416,8 +2567,11 @@ impl Distributor {
         req: WriteRequest,
         shared: SharedRequestState,
     ) -> Result<WriteResponse, ErrorWithStatus> {
+        shared.claim_cleanup();
         let mut state = shared.lock().clone();
+        let mut cleanup_guard = InflightRequestGuard::new(self, &state);
         let result = self.push_with_state(user_id, req, &mut state).await;
+        cleanup_guard.release();
         *shared.lock() = state;
         result
     }
@@ -2452,11 +2606,10 @@ impl Distributor {
         if let Err(err) = self.start_push_request(state, 0) {
             return Err(self.handle_push_error(err.as_ref()));
         }
-        state.push_handler_performs_cleanup = false;
+        state.claim_inflight_cleanup();
         let size_check = self.check_write_request_size(state, size);
         let mut inflight_guard = InflightRequestGuard::new(self, state);
         if let Err(err) = size_check {
-            state.inflight_counters_released = true;
             return Err(self.handle_push_error(err.as_ref()));
         }
         let mut permit = None;
@@ -2469,7 +2622,6 @@ impl Distributor {
                     }
                     Err(err) => {
                         self.inc_rejected(REASON_DISTRIBUTOR_MAX_INFLIGHT_PUSH_REQUESTS);
-                        state.inflight_counters_released = true;
                         return Err(self.handle_push_error(
                             &crate::errors::ReactiveLimiterExceededError::new(
                                 crate::reactivelimiter::ReactiveLimiterExceededError::from_limit_error(
@@ -2483,7 +2635,6 @@ impl Distributor {
         }
         let result = self.push_after_permit(user_id, req, state).await;
         inflight_guard.release();
-        state.inflight_counters_released = true;
         if let Some(permit) = permit {
             match &result {
                 Err(e) if e.ctx_err == Some(mimir_common::errors::ContextError::Canceled) => {

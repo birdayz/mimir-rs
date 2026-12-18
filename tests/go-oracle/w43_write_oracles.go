@@ -18,7 +18,7 @@ func init() {
 }
 
 type hashSeriesBytesIn struct {
-	UserID string            `json:"user_id"`
+	UserID string           `json:"user_id"`
 	Labels []labelBytesJSON `json:"labels"`
 }
 

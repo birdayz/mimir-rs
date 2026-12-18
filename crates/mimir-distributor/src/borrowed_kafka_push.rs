@@ -23,7 +23,8 @@ use mimir_storage::ingest::{BorrowedPartitionSlice, PreparedPartitionBatch};
 use smallvec::SmallVec;
 
 use crate::distributor::{
-    fnv1_add_bytes, Distributor, DistributorMetrics, PartitionRing, PartitionWriter, RequestState,
+    fnv1_add_bytes, Distributor, DistributorMetrics, InflightCleanupGuard, PartitionRing,
+    PartitionWriter, RequestState,
 };
 use crate::errors::{
     wrap_deadline_exceeded_push_error, IngestionBurstSizeLimitedError, IngestionRateLimitedError,
@@ -52,28 +53,7 @@ pub struct PreparedPush {
     guard: OwnedInflightGuard,
 }
 
-struct OwnedInflightGuard {
-    distributor: Arc<Distributor>,
-    sizes: Option<(i64, i64)>,
-}
-
-impl OwnedInflightGuard {
-    fn new(distributor: &Arc<Distributor>, state: &RequestState) -> Self {
-        Self {
-            distributor: Arc::clone(distributor),
-            sizes: Some((state.httpgrpc_request_size, state.write_request_size)),
-        }
-    }
-}
-
-impl Drop for OwnedInflightGuard {
-    fn drop(&mut self) {
-        if let Some((httpgrpc_size, write_size)) = self.sizes.take() {
-            self.distributor
-                .decrease_inflight_push_request_counters_by_size(httpgrpc_size, write_size);
-        }
-    }
-}
+type OwnedInflightGuard = InflightCleanupGuard;
 
 #[inline(always)]
 fn varint_len(value: u64) -> usize {
@@ -470,10 +450,10 @@ impl Distributor {
         if let Err(err) = self.start_push_request(state, 0) {
             return BorrowedFastPath::EarlyReturn(Err(self.handle_push_error(err.as_ref())));
         }
-        state.push_handler_performs_cleanup = false;
+        state.claim_inflight_cleanup();
+        let guard = OwnedInflightGuard::new(self, state);
         if let Err(err) = self.check_write_request_size(state, stats.rw1_size as i64) {
-            self.decrease_inflight_push_request_counters(state);
-            state.inflight_counters_released = true;
+            drop(guard);
             return BorrowedFastPath::EarlyReturn(Err(self.handle_push_error(err.as_ref())));
         }
         if !self
@@ -486,21 +466,18 @@ impl Distributor {
                 1.0,
             );
             let err = RequestRateLimitedError::new(tl.request_rate, tl.request_burst_size);
-            self.decrease_inflight_push_request_counters(state);
-            state.inflight_counters_released = true;
+            drop(guard);
             return BorrowedFastPath::EarlyReturn(Err(self.handle_push_error(&err)));
         }
 
-        let guard = OwnedInflightGuard::new(self, state);
         let total_samples = stats.samples + stats.histograms;
         state.write_response_stats = Some(WriteResponseStats {
             samples: stats.samples as i64,
             histograms: stats.histograms as i64,
             exemplars: 0,
         });
-        let release = |guard: OwnedInflightGuard, state: &mut RequestState| {
+        let release = |guard: OwnedInflightGuard, _state: &mut RequestState| {
             drop(guard);
-            state.inflight_counters_released = true;
         };
 
         let m = &*self.metrics;
@@ -690,7 +667,7 @@ impl Distributor {
     pub async fn finish_borrowed_kafka_push(
         &self,
         prepared: PreparedPush,
-        state: &mut RequestState,
+        _state: &mut RequestState,
     ) -> Result<WriteResponse, ErrorWithStatus> {
         let PreparedPush {
             batch,
@@ -703,10 +680,6 @@ impl Distributor {
             .map(|()| WriteResponse::default())
             .map_err(|err| self.map_partitions_write_error(err));
         drop(guard);
-        state.inflight_counters_released = true;
-        if result.is_ok() {
-            self.finish_push_request(state);
-        }
         result
     }
 }
@@ -1425,5 +1398,75 @@ mod tests {
             0.0
         );
         assert_eq!(count(), 1);
+    }
+
+    #[test]
+    fn borrowed_fast_path_early_failure_releases_inflight() {
+        let h = harness(true, no_tweak);
+        let raw = wire(&base_request(false, 0), false);
+        let mut scratch = WriteRequestScratch::new();
+        let borrowed =
+            decode_write_request(&raw, DecodeOptions::classic(), &mut scratch).expect("decode");
+        let mut state = RequestState {
+            unmarshal_from_rw2: false,
+            ..Default::default()
+        };
+        h.distributor
+            .start_push_request(&mut state, 64)
+            .expect("admit");
+        state.claim_inflight_cleanup();
+        struct RejectWriter;
+        impl PartitionWriter for RejectWriter {
+            fn write_partitions<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Vec<PartitionWriteRequestOwned>,
+                _: Option<Duration>,
+            ) -> futures::future::BoxFuture<'a, Result<(), BoxDynError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn supports_borrowed_write(&self) -> bool {
+                true
+            }
+
+            fn prepare_borrowed_partitions_with_raw(
+                &self,
+                _: &str,
+                _: &str,
+                _: &mimir_proto::zerocopy::BorrowedWriteRequest<'_, '_>,
+                _: &[mimir_storage::ingest::BorrowedPartitionSlice<'_>],
+                _: usize,
+                _: bool,
+                _: bool,
+            ) -> Result<mimir_storage::ingest::PreparedPartitionBatch, BoxDynError> {
+                Err(Arc::new(MessageError("early failure".into())))
+            }
+        }
+        h.distributor.partition_writer = Some(Arc::new(RejectWriter));
+        let step = h
+            .distributor
+            .prepare_borrowed_kafka_push("tenant-a", &borrowed, false, &mut state);
+        match step {
+            BorrowedFastPath::EarlyReturn(_) => {}
+            BorrowedFastPath::Prepared(_) => panic!("writer must reject preparation"),
+            BorrowedFastPath::Fallback => panic!("fast path fell back"),
+        }
+        for _ in 0..2 {
+            h.distributor.finish_push_request(&state);
+            assert_eq!(
+                h.distributor
+                    .inflight_push_requests
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+            assert_eq!(
+                h.distributor
+                    .inflight_push_requests_bytes
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+        }
     }
 }

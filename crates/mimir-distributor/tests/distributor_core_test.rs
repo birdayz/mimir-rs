@@ -1551,17 +1551,15 @@ fn test_get_replicas_and_infos_per_replica_earliest_sample_timestamp() {
     };
     let (_, infos) = get_replicas_and_infos(&req, "__replica__", "cluster", 5000, true);
     let a = infos
-        .get(&mimir_distributor::ha_dedupe::HaReplica {
-            cluster: "cA".to_string(),
-            replica: "r1".to_string(),
-        })
+        .get(&mimir_distributor::ha_dedupe::HaReplica::from_strs(
+            "cA", "r1",
+        ))
         .expect("a");
     assert_eq!(a.earliest_sample_timestamp, 500);
     let b = infos
-        .get(&mimir_distributor::ha_dedupe::HaReplica {
-            cluster: "cB".to_string(),
-            replica: "r1".to_string(),
-        })
+        .get(&mimir_distributor::ha_dedupe::HaReplica::from_strs(
+            "cB", "r1",
+        ))
         .expect("b");
     assert_eq!(b.earliest_sample_timestamp, 1500);
 }

@@ -81,10 +81,6 @@ pub struct GrpcServerConfig {
             >,
         >,
     >,
-    /// Pre-acquired ingester tap receiver, set when the ingester is registered on this server.
-    pub tap_receiver: Option<Arc<crate::grpc_call_check::IngesterMethodReceiver>>,
-    /// Pre-acquired distributor tap receiver, set when the distributor is registered on this server.
-    pub tap_distributor: Option<Arc<crate::grpc_call_check::DistributorReceiver>>,
     /// `-server.grpc-max-recv-msg-size-bytes` / `-server.grpc-max-send-msg-size-bytes`.
     pub max_recv_msg_size: usize,
     pub max_send_msg_size: usize,
@@ -1677,8 +1673,6 @@ mod tests {
             tap_ingester: None,
             method_limiter: None,
             inflight_check: None,
-            tap_receiver: None,
-            tap_distributor: None,
             max_recv_msg_size: usize::MAX,
             max_send_msg_size: usize::MAX,
         };
@@ -2033,8 +2027,6 @@ mod tests {
             tap_ingester: None,
             method_limiter: None,
             inflight_check: None,
-            tap_receiver: None,
-            tap_distributor: None,
             max_recv_msg_size: usize::MAX,
             max_send_msg_size: usize::MAX,
         };
@@ -2257,8 +2249,6 @@ mod tests {
             tap_ingester: None,
             method_limiter: None,
             inflight_check: None,
-            tap_receiver: None,
-            tap_distributor: None,
             max_recv_msg_size: usize::MAX,
             max_send_msg_size: usize::MAX,
         };

@@ -295,8 +295,6 @@ impl Server {
             tap_ingester: None,
             method_limiter: None,
             inflight_check: None,
-            tap_receiver: None,
-            tap_distributor: None,
             max_recv_msg_size: usize::try_from(cfg.grpc_server_max_recv_msg_size.max(0))
                 .unwrap_or(usize::MAX),
             max_send_msg_size: usize::try_from(cfg.grpc_server_max_send_msg_size.max(0))
@@ -366,22 +364,6 @@ impl Server {
             crate::grpc_call_check::GrpcInflightLimitCheck::new(Arc::clone(&limiter)),
         ));
         self.grpc_cfg.method_limiter = Some(limiter);
-    }
-
-    /// Pre-acquired ingester tap receiver used by `RPCCallStarting` before handler dispatch.
-    pub fn set_grpc_tap_receiver(
-        &mut self,
-        receiver: Arc<crate::grpc_call_check::IngesterMethodReceiver>,
-    ) {
-        self.grpc_cfg.tap_receiver = Some(receiver);
-    }
-
-    /// Pre-acquired distributor tap receiver used by `RPCCallStarting` before handler dispatch.
-    pub fn set_grpc_tap_distributor(
-        &mut self,
-        receiver: Arc<crate::grpc_call_check::DistributorReceiver>,
-    ) {
-        self.grpc_cfg.tap_distributor = Some(receiver);
     }
 
     /// Installs the shutdown flag used on the HTTP listener to emit `Connection: close` once

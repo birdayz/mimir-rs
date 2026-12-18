@@ -25,8 +25,25 @@ pub const REPLICA_ACCEPTED: u8 = REPLICA_IS_PRIMARY | REPLICA_NOT_HA;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct HaReplica {
-    pub cluster: String,
-    pub replica: String,
+    pub cluster: Vec<u8>,
+    pub replica: Vec<u8>,
+}
+
+impl HaReplica {
+    pub fn from_strs(cluster: &str, replica: &str) -> Self {
+        Self {
+            cluster: cluster.as_bytes().to_vec(),
+            replica: replica.as_bytes().to_vec(),
+        }
+    }
+
+    fn cluster_string(&self) -> String {
+        String::from_utf8_lossy(&self.cluster).into_owned()
+    }
+
+    fn replica_string(&self) -> String {
+        String::from_utf8_lossy(&self.replica).into_owned()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -54,20 +71,21 @@ pub fn replica_state_equals(state: u8, other: u8) -> bool {
     }
 }
 
-/// HA labels in (cluster, replica) order.
+/// HA labels in (cluster, replica) order as raw bytes, matching Go string semantics.
+/// Lossy UTF-8 conversion would collapse distinct invalid-UTF-8 replicas.
 pub fn find_ha_labels_in_series(
     replica_label: &str,
     cluster_label: &str,
     series: &TimeSeries,
-) -> (String, String) {
-    let mut cluster = String::new();
-    let mut replica = String::new();
+) -> (Vec<u8>, Vec<u8>) {
+    let mut cluster = Vec::new();
+    let mut replica = Vec::new();
     for label in &series.labels {
         if label.name.as_ref() == replica_label.as_bytes() {
-            replica = String::from_utf8_lossy(&label.value).into_owned();
+            replica = label.value.to_vec();
         }
         if label.name.as_ref() == cluster_label.as_bytes() {
-            cluster = String::from_utf8_lossy(&label.value).into_owned();
+            cluster = label.value.to_vec();
         }
     }
     (cluster, replica)
@@ -351,6 +369,8 @@ impl HaDedupe {
             return next(req);
         };
         let (cluster, replica) = find_ha_labels_in_series(&replica_label, &cluster_label, first);
+        let cluster = String::from_utf8_lossy(&cluster);
+        let replica = String::from_utf8_lossy(&replica);
         let num_samples: usize = req
             .timeseries
             .iter()
@@ -478,8 +498,8 @@ impl HaDedupe {
             let state = match check_sample(
                 self.tracker.as_ref(),
                 user,
-                &replica.cluster,
-                &replica.replica,
+                &replica.cluster_string(),
+                &replica.replica_string(),
                 info.earliest_sample_timestamp,
                 now_ms,
             )
@@ -532,9 +552,10 @@ impl HaDedupe {
         let now = SystemTime::now();
         for (replica, info) in &replica_infos {
             if replica_state_equals(info.state, REPLICA_DEDUPED) && info.sample_count > 0 {
+                let cluster = replica.cluster_string();
                 DistributorMetrics::inc(
                     &self.metrics.deduped_samples,
-                    &[user, &replica.cluster],
+                    &[user, &cluster],
                     info.sample_count as f64,
                 );
             }
