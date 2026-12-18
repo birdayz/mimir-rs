@@ -595,6 +595,13 @@ pub trait Logger: Send + Sync {
         self.log(level, &pairs);
     }
 
+    /// Whether `level` would be emitted. Hot paths use this to avoid
+    /// building log arguments for disabled levels. Default implementations
+    /// may not know their level, so they return true and let `log` decide.
+    fn is_enabled(&self, _level: LogLevel) -> bool {
+        true
+    }
+
     /// Probes the minimum enabled log level across any `LevelFilterLogger` wrappers,
     /// matching `pkg/util/log/slogadapter.go` (`privateLevelDetector`).
     fn probe_level(&self) -> Option<LogLevel> {
@@ -667,6 +674,10 @@ impl StructuredLogger {
 }
 
 impl Logger for StructuredLogger {
+    fn is_enabled(&self, level: LogLevel) -> bool {
+        level >= self.min_level
+    }
+
     fn probe_level(&self) -> Option<LogLevel> {
         Some(self.min_level)
     }
@@ -851,6 +862,10 @@ impl LogSink {
 }
 
 impl Logger for LogSink {
+    fn is_enabled(&self, level: LogLevel) -> bool {
+        self.enabled(level)
+    }
+
     fn probe_level(&self) -> Option<LogLevel> {
         Some(self.min_level)
     }

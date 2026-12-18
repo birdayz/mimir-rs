@@ -12,7 +12,9 @@ use mimir_storage::indexheader::index::{PostingListOffset, Range};
 use mimir_storage::indexheader::{
     IndexHeaderError, LabelFilter, Reader as IndexHeaderReader, SymbolsReader,
 };
-use mimir_storage::tsdb_blocks::indexcache::{Label as CacheLabel, LabelMatchersKey, SeriesRef};
+use mimir_storage::tsdb_blocks::indexcache::{
+    Label as CacheLabel, LabelMatchersKey, SeriesForRefArena, SeriesRef,
+};
 use mimir_tsdb::chunks_block::ChunkMeta;
 use mimir_tsdb::encoding::Decbuf;
 use mimir_tsdb::index::IndexReader;
@@ -420,6 +422,36 @@ impl BucketIndexReader {
         self.series_from_entry(id, &entry)
     }
 
+    /// Public benchmark entry point for the hot flat-arena decode path.
+    /// It runs exactly the same code as the streaming chunk-refs loader.
+    pub fn decode_series_batch_for_bench(
+        &self,
+        ids: &[SeriesRef],
+        entries: &SeriesForRefArena,
+        min_time: i64,
+        max_time: i64,
+    ) -> Result<usize, String> {
+        let mut stats = QueryStats::default();
+        let mut refs_arena = Vec::new();
+        let decoded = self.decode_series_batch_streaming(
+            ids,
+            entries,
+            0,
+            min_time,
+            max_time,
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &[],
+            false,
+            &mut stats,
+            &mut refs_arena,
+        )?;
+        Ok(decoded.len())
+    }
+
     /// Go: bucketIndexReader.preloadSeries + loadSeries. Series entries are looked up in the
     /// index cache first (`FetchMultiSeriesForRefs`); every entry read from the bucket is stored
     /// back (`StoreSeriesForRef`) with `indexcache.BlockTTL`.
@@ -431,18 +463,28 @@ impl BucketIndexReader {
     }
 
     /// `preload_series_entries` that stops with `ERR_CONTEXT_CANCELED` once `is_canceled` is true.
-    ///
-    /// The cache misses are sorted and coalesced by the series partitioner, so a batch costs a
-    /// handful of range reads instead of one per series.
     pub fn preload_series_entries_with_cancel(
         &self,
         ids: &[SeriesRef],
         is_canceled: &CancelFn,
     ) -> Result<HashMap<SeriesRef, Vec<u8>>, String> {
+        Ok(self
+            .preload_series_entries_arena_with_cancel(ids, is_canceled)?
+            .into_map())
+    }
+
+    /// Flat-arena variant of `preload_series_entries_with_cancel` used by the
+    /// SeriesForRef hot path. Cache hits and bucket reads share one value arena;
+    /// the miss list is returned separately so callers can load missing entries.
+    pub fn preload_series_entries_arena_with_cancel(
+        &self,
+        ids: &[SeriesRef],
+        is_canceled: &CancelFn,
+    ) -> Result<SeriesForRefArena, String> {
         if ids.is_empty() || !self.block.has_index_header {
-            return Ok(HashMap::new());
+            return Ok(SeriesForRefArena::new());
         }
-        let (mut loaded, mut missing) = self.block.index_cache.FetchMultiSeriesForRefs(
+        let (mut loaded, mut missing) = self.block.index_cache.FetchMultiSeriesForRefsArena(
             &(),
             &self.block.user_id,
             self.block.meta.ulid,
@@ -466,7 +508,8 @@ impl BucketIndexReader {
             });
         let fetched = run_parts(&parts, is_canceled, &|part, stop| {
             let part_ids = &missing[part.elem_rng[0]..part.elem_rng[1]];
-            let mut out: Vec<(SeriesRef, Vec<u8>)> = Vec::with_capacity(part_ids.len());
+            let mut out = SeriesForRefArena::new();
+            out.reserve(part_ids.len(), 0);
             self.load_series_inner(
                 part_ids,
                 false,
@@ -476,22 +519,26 @@ impl BucketIndexReader {
                 stop,
                 &self.stats,
                 &mut |id, entry| {
-                    let entry = entry.to_vec();
+                    // One allocation for the async cache write and one copy
+                    // into the batch arena. The old code allocated twice for
+                    // the same entry and copied it into a HashMap a third time.
                     self.block.index_cache.StoreSeriesForRef(
                         &self.block.user_id,
                         self.block.meta.ulid,
                         id,
-                        entry.clone(),
+                        entry.to_vec(),
                         ttl,
                     );
-                    out.push((id, entry));
+                    out.push(id, entry);
                 },
             )?;
             Ok(out)
         })?;
-        for (id, entry) in fetched.into_iter().flatten() {
-            loaded.insert(id, entry);
+        for mut part in fetched {
+            part.finish_last_wins();
+            loaded.extend_arena(&part);
         }
+        loaded.finish_last_wins();
         Ok(loaded)
     }
 
@@ -547,11 +594,26 @@ impl BucketIndexReader {
         ids: &[SeriesRef],
         entries: &HashMap<SeriesRef, Vec<u8>>,
     ) -> Result<Vec<(Labels, Vec<ChunkMeta>)>, String> {
-        let per_series = |id: SeriesRef| match entries.get(&id) {
+        let mut arena = SeriesForRefArena::new();
+        arena.reserve(entries.len(), entries.values().map(Vec::len).sum());
+        for (id, value) in entries {
+            arena.push(*id, value);
+        }
+        arena.finish_last_wins();
+        self.series_batch_from_entries_arena(ids, &arena)
+    }
+
+    /// Flat-arena variant used by the SeriesForRef hot path.
+    pub fn series_batch_from_entries_arena(
+        &self,
+        ids: &[SeriesRef],
+        entries: &SeriesForRefArena,
+    ) -> Result<Vec<(Labels, Vec<ChunkMeta>)>, String> {
+        let per_series = |id: SeriesRef| match entries.get(id) {
             Some(entry) => self.series_from_entry(id, entry),
             None => self.series(id),
         };
-        if !self.block.has_index_header || ids.iter().any(|id| !entries.contains_key(id)) {
+        if !self.block.has_index_header || ids.iter().any(|id| entries.get(*id).is_none()) {
             return ids.iter().map(|id| per_series(*id)).collect();
         }
         let mut sym_pairs: Vec<(u32, u32)> = Vec::new();
@@ -559,7 +621,7 @@ impl BucketIndexReader {
         let mut all_metas: Vec<Vec<ChunkMeta>> = Vec::with_capacity(ids.len());
         let mut size_sum = 0usize;
         for id in ids {
-            let entry = &entries[id];
+            let entry = entries.get(*id).expect("preflighted series entry");
             size_sum += entry.len();
             let start = sym_pairs.len();
             let mut dec = Decbuf::new(entry);
@@ -607,7 +669,7 @@ impl BucketIndexReader {
     pub(crate) fn decode_series_batch_streaming(
         &self,
         ids: &[SeriesRef],
-        entries: &HashMap<SeriesRef, Vec<u8>>,
+        entries: &SeriesForRefArena,
         block_idx: u32,
         min_time: i64,
         max_time: i64,
@@ -631,12 +693,21 @@ impl BucketIndexReader {
         }
 
         // Resolve each id once. A single missing entry switches the whole batch to the
-        // fallback path, matching the previous all-or-nothing preflight.
-        let mut fetched_entries: Vec<&Vec<u8>> = Vec::with_capacity(ids.len());
+        // fallback path, matching the previous all-or-nothing preflight. Postings are
+        // normally sorted, so the common case is one forward merge walk over the flat
+        // arena instead of a SipHash lookup per id.
+        let sorted_ids = ids.windows(2).all(|pair| pair[0] <= pair[1]);
+        let mut cursor = 0usize;
+        let mut fetched_entries: Vec<&[u8]> = Vec::with_capacity(ids.len());
         let mut from_entries = self.block.has_index_header;
         if from_entries {
             for id in ids {
-                match entries.get(id) {
+                let found = if sorted_ids {
+                    entries.get_sorted(*id, &mut cursor)
+                } else {
+                    entries.get(*id)
+                };
+                match found {
                     Some(entry) => fetched_entries.push(entry),
                     None => {
                         from_entries = false;

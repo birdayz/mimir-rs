@@ -168,6 +168,295 @@ fn colliding_hashes_use_exact_key_accounting_and_last_value_wins() {
     assert_eq!(oracle.values().sum::<usize>(), 7);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_and_pair_metrics_match_for_duplicate_and_foreign_keys() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let (rd, mut wr) = sock.into_split();
+                let mut rd = BufReader::new(rd);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if rd.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut out = Vec::new();
+                    for key in line.trim_end().split(' ').skip(1) {
+                        if !key.starts_with("miss") {
+                            let value = format!("v-{key}");
+                            out.extend_from_slice(
+                                format!("VALUE {key} 0 {}\r\n", value.len()).as_bytes(),
+                            );
+                            out.extend_from_slice(value.as_bytes());
+                            out.extend_from_slice(b"\r\n");
+                        }
+                    }
+                    // A response key the caller never requested must not
+                    // affect distinct-key accounting or fail the batch.
+                    out.extend_from_slice(b"VALUE foreign 0 1\r\nx\r\n");
+                    out.extend_from_slice(b"END\r\n");
+                    if wr.write_all(&out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let client = MemcachedClient::new_with_config(
+        None,
+        "raw-metrics",
+        MemcachedClientConfig {
+            addresses: addr,
+            max_get_multi_batch_size: 3,
+            timeout: Duration::from_secs(5),
+            connect_timeout: Duration::from_secs(5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ctx = CacheContext::background();
+    let keys: Vec<String> = ["a", "a", "miss", "b", "b"]
+        .iter()
+        .map(|k| k.to_string())
+        .collect();
+
+    let requests_before = client.metrics.requests.get();
+    let hits_before = client.metrics.hits.get();
+    let operations_before = client
+        .metrics
+        .operations
+        .get_metric_with_label_values(&[OP_GET_MULTI])
+        .unwrap()
+        .get();
+    let data_size = client
+        .metrics
+        .data_size
+        .get_metric_with_label_values(&[OP_GET_MULTI])
+        .unwrap();
+    let data_count_before = data_size.get_sample_count();
+    let data_sum_before = data_size.get_sample_sum();
+    let (pairs, err) = client.get_multi_value_pairs(&ctx, &keys, &[]).await;
+    assert!(err.is_none());
+    assert_eq!(pairs.len(), 6);
+    assert!(
+        pairs
+            .iter()
+            .any(|(key, value)| key == "foreign" && value == b"x"),
+        "fake response must include the unsolicited foreign key"
+    );
+    let pair_metrics = (
+        client.metrics.requests.get() - requests_before,
+        client.metrics.hits.get() - hits_before,
+        client
+            .metrics
+            .operations
+            .get_metric_with_label_values(&[OP_GET_MULTI])
+            .unwrap()
+            .get()
+            - operations_before,
+        data_size.get_sample_count() - data_count_before,
+        data_size.get_sample_sum() - data_sum_before,
+    );
+    client.stop_client();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let (rd, mut wr) = sock.into_split();
+                let mut rd = BufReader::new(rd);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if rd.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut out = Vec::new();
+                    for key in line.trim_end().split(' ').skip(1) {
+                        if !key.starts_with("miss") {
+                            let value = format!("v-{key}");
+                            out.extend_from_slice(
+                                format!("VALUE {key} 0 {}\r\n", value.len()).as_bytes(),
+                            );
+                            out.extend_from_slice(value.as_bytes());
+                            out.extend_from_slice(b"\r\n");
+                        }
+                    }
+                    // A response key the caller never requested must not
+                    // affect distinct-key accounting or fail the batch.
+                    out.extend_from_slice(b"VALUE foreign 0 1\r\nx\r\n");
+                    out.extend_from_slice(b"END\r\n");
+                    if wr.write_all(&out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let client = MemcachedClient::new_with_config(
+        None,
+        "raw-metrics-2",
+        MemcachedClientConfig {
+            addresses: addr,
+            max_get_multi_batch_size: 3,
+            timeout: Duration::from_secs(5),
+            connect_timeout: Duration::from_secs(5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut key_bytes = Vec::new();
+    let mut spans = Vec::new();
+    for key in &keys {
+        spans.push((key_bytes.len() as u32, key.len() as u32));
+        key_bytes.extend_from_slice(key.as_bytes());
+    }
+    let requests_before = client.metrics.requests.get();
+    let hits_before = client.metrics.hits.get();
+    let operations_before = client
+        .metrics
+        .operations
+        .get_metric_with_label_values(&[OP_GET_MULTI])
+        .unwrap()
+        .get();
+    let data_size = client
+        .metrics
+        .data_size
+        .get_metric_with_label_values(&[OP_GET_MULTI])
+        .unwrap();
+    let data_count_before = data_size.get_sample_count();
+    let data_sum_before = data_size.get_sample_sum();
+    let (raw, err) = client
+        .get_multi_raw_values(&ctx, &key_bytes, &spans, &[])
+        .await;
+    assert!(err.is_none(), "raw error: {err:?}");
+    assert_eq!(raw.entries.len(), 3);
+    assert!(
+        raw.entries
+            .iter()
+            .any(|entry| raw.key(entry) == b"foreign" && raw.value(entry) == b"x"),
+        "raw response must keep the foreign key for the caller to filter"
+    );
+    let raw_metrics = (
+        client.metrics.requests.get() - requests_before,
+        client.metrics.hits.get() - hits_before,
+        client
+            .metrics
+            .operations
+            .get_metric_with_label_values(&[OP_GET_MULTI])
+            .unwrap()
+            .get()
+            - operations_before,
+        data_size.get_sample_count() - data_count_before,
+        data_size.get_sample_sum() - data_sum_before,
+    );
+    assert_eq!(raw_metrics, pair_metrics);
+    client.stop_client();
+}
+
+#[derive(Debug)]
+struct TwoServerAddr(&'static str);
+
+impl NetAddr for TwoServerAddr {
+    fn network(&self) -> &str {
+        "tcp"
+    }
+
+    fn as_string(&self) -> String {
+        self.0.to_string()
+    }
+}
+
+struct TwoServerSelector {
+    a: Arc<dyn NetAddr>,
+    b: Arc<dyn NetAddr>,
+}
+
+impl ServerSelector for TwoServerSelector {
+    fn pick_server(&self, key: &str) -> Result<Arc<dyn NetAddr>, MemcacheError> {
+        if key.as_bytes().last().is_some_and(|b| b % 2 == 0) {
+            Ok(Arc::clone(&self.a))
+        } else {
+            Ok(Arc::clone(&self.b))
+        }
+    }
+
+    fn each(
+        &self,
+        f: &mut dyn FnMut(Arc<dyn NetAddr>) -> Result<(), MemcacheError>,
+    ) -> Result<(), MemcacheError> {
+        f(Arc::clone(&self.a))?;
+        f(Arc::clone(&self.b))
+    }
+}
+
+impl UpdatableServerSelector for TwoServerSelector {
+    fn set_servers(&self, _servers: &[String]) -> Result<(), MemcacheError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn raw_span_sorting_matches_string_key_sorting_across_servers() {
+    let selector = Arc::new(TwoServerSelector {
+        a: Arc::new(TwoServerAddr("a")),
+        b: Arc::new(TwoServerAddr("b")),
+    });
+    let client = MemcachedClient::new_client(
+        None,
+        Arc::new(PartialBatchBackend {
+            calls: AtomicUsize::new(0),
+            sets: AtomicUsize::new(0),
+            block_next_set: AtomicUsize::new(0),
+            release_sets: tokio::sync::Notify::new(),
+        }),
+        selector,
+        MemcachedClientConfig::default(),
+        Some(MetricsRegistry::new(Registry::new())),
+        "span-sort-test",
+        None,
+    )
+    .unwrap();
+    let keys: Vec<String> = ["a", "b", "c", "d", "e", "f"]
+        .iter()
+        .map(|key| key.to_string())
+        .collect();
+    let mut key_bytes = Vec::new();
+    let mut spans = Vec::new();
+    for key in &keys {
+        spans.push((key_bytes.len() as u32, key.len() as u32));
+        key_bytes.extend_from_slice(key.as_bytes());
+    }
+    let sorted_spans = client.sort_key_spans_by_server(&key_bytes, &spans);
+    let sorted_keys = client.sort_keys_by_server(&keys);
+    // Server a gets the even final bytes; server b gets the odd ones. Each
+    // server group keeps first-seen key order.
+    let expected = vec![
+        "a".to_string(),
+        "c".to_string(),
+        "e".to_string(),
+        "b".to_string(),
+        "d".to_string(),
+        "f".to_string(),
+    ];
+    assert_eq!(sorted_keys, expected);
+    let mut reconstructed = Vec::new();
+    for (off, len) in sorted_spans {
+        reconstructed
+            .push(std::str::from_utf8(&key_bytes[off as usize..(off + len) as usize]).unwrap());
+    }
+    assert_eq!(reconstructed, vec!["a", "c", "e", "b", "d", "f"]);
+}
+
 #[derive(Debug)]
 struct TestAddr;
 
@@ -210,6 +499,9 @@ impl UpdatableServerSelector for OneServerSelector {
 /// duplicate records so distinct-hit accounting is exercised on a partial result.
 struct PartialBatchBackend {
     calls: AtomicUsize,
+    sets: AtomicUsize,
+    block_next_set: AtomicUsize,
+    release_sets: tokio::sync::Notify,
 }
 
 #[async_trait]
@@ -243,7 +535,11 @@ impl MemcachedClientBackend for PartialBatchBackend {
     }
 
     async fn set(&self, _item: &Item) -> Result<(), MemcacheError> {
-        panic!("unused")
+        let call = self.sets.fetch_add(1, Ordering::SeqCst);
+        if call < self.block_next_set.load(Ordering::SeqCst) {
+            self.release_sets.notified().await;
+        }
+        Ok(())
     }
 
     async fn add(&self, _item: &Item) -> Result<(), MemcacheError> {
@@ -280,6 +576,9 @@ impl MemcachedClientBackend for PartialBatchBackend {
 fn partial_batch_client() -> (MemcachedClient, Arc<PartialBatchBackend>) {
     let backend = Arc::new(PartialBatchBackend {
         calls: AtomicUsize::new(0),
+        sets: AtomicUsize::new(0),
+        block_next_set: AtomicUsize::new(0),
+        release_sets: tokio::sync::Notify::new(),
     });
     let client = MemcachedClient::new_client(
         None,
@@ -287,6 +586,9 @@ fn partial_batch_client() -> (MemcachedClient, Arc<PartialBatchBackend>) {
         Arc::new(OneServerSelector),
         MemcachedClientConfig {
             max_get_multi_batch_size: 2,
+            max_async_buffer_size: 1,
+            max_async_concurrency: 1,
+            max_item_size: 4,
             timeout: Duration::from_secs(5),
             connect_timeout: Duration::from_secs(5),
             ..Default::default()
@@ -297,6 +599,54 @@ fn partial_batch_client() -> (MemcachedClient, Arc<PartialBatchBackend>) {
     )
     .unwrap();
     (client, backend)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_async_reserves_before_allocating_and_counts_each_drop_once() {
+    let (client, backend) = partial_batch_client();
+    let skipped = client
+        .metrics
+        .skipped
+        .get_metric_with_label_values(&[OP_SET, REASON_ASYNC_BUFFER_FULL])
+        .unwrap();
+    let before = skipped.get();
+
+    // Block the only worker inside the first set. The second set occupies the
+    // single queue slot; the third must be dropped before it builds a future.
+    backend.block_next_set.store(1, Ordering::SeqCst);
+    client.set_async_value("blocking".to_string(), vec![1], Duration::ZERO);
+    while backend.sets.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    client.set_async_value("queued".to_string(), vec![2], Duration::ZERO);
+    // Wait until the queue slot is occupied, so the drop is deterministic.
+    while client.queue.reserve().is_ok() {
+        tokio::task::yield_now().await;
+    }
+    client.set_async_value("dropped".to_string(), vec![3], Duration::ZERO);
+    assert_eq!(skipped.get() - before, 1.0, "exactly one dropped item");
+    assert_eq!(
+        backend.sets.load(Ordering::SeqCst),
+        1,
+        "dropped future never ran"
+    );
+
+    backend.release_sets.notify_waiters();
+    while backend.sets.load(Ordering::SeqCst) < 2 {
+        tokio::task::yield_now().await;
+    }
+    client.wait().await.unwrap();
+    assert_eq!(backend.sets.load(Ordering::SeqCst), 2);
+    assert_eq!(skipped.get() - before, 1.0, "no double increment");
+
+    client.set_async_value("too-big".to_string(), vec![0; 8], Duration::ZERO);
+    let max_item = client
+        .metrics
+        .skipped
+        .get_metric_with_label_values(&[OP_SET, REASON_MAX_ITEM_SIZE])
+        .unwrap();
+    assert_eq!(max_item.get(), 1.0);
+    client.stop_client();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

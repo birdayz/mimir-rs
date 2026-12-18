@@ -35,6 +35,25 @@ pub struct AsyncQueue {
     workers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
+/// Reservation of one queue slot. Holding it guarantees the subsequent
+/// `send` succeeds unless the queue is closed. This lets hot-path callers
+/// avoid allocating an operation future until a slot is known to exist.
+pub struct AsyncQueuePermit<'a> {
+    permit: mpsc::Permit<'a, Op>,
+}
+
+impl AsyncQueuePermit<'_> {
+    pub fn send<F>(self, op: F) -> Result<(), AsyncQueueFull>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.permit.send(Op::Async(Box::pin(op)));
+        Ok(())
+    }
+
+    pub fn release(self) {}
+}
+
 impl AsyncQueue {
     /// Go `newAsyncQueue`.
     pub fn new(length: usize, max_concurrency: usize) -> Arc<Self> {
@@ -76,6 +95,17 @@ impl AsyncQueue {
         })
     }
 
+    /// Reserves a queue slot before the caller allocates its operation.
+    pub fn reserve(&self) -> Result<AsyncQueuePermit<'_>, AsyncQueueFull> {
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(AsyncQueueFull);
+        }
+        self.sender
+            .try_reserve()
+            .map(|permit| AsyncQueuePermit { permit })
+            .map_err(|_| AsyncQueueFull)
+    }
+
     /// Go `submit`: adds an operation to the queue or returns
     /// `errAsyncQueueFull` when the buffer is full.
     pub fn submit(&self, op: impl FnOnce() + Send + 'static) -> Result<(), AsyncQueueFull> {
@@ -87,10 +117,8 @@ impl AsyncQueue {
             .map_err(|_| AsyncQueueFull)
     }
 
-    /// Adds an async operation to the queue. The memcached client uses this
-    /// so that queued writes are fully executed (and awaited) by a worker
-    /// before the next operation on that worker, matching the Go goroutine
-    /// model.
+    /// Adds an async operation to the queue. Kept for API compatibility; the
+    /// memcached hot path uses `reserve` to avoid building dropped futures.
     pub fn submit_async<F>(&self, op: F) -> Result<(), AsyncQueueFull>
     where
         F: Future<Output = ()> + Send + 'static,

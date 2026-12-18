@@ -10,8 +10,8 @@ use std::time::Duration;
 use ulid::Ulid;
 
 use super::cache::{
-    shard_key, sumBytes, BytesResult, IndexCache, Label, LabelMatchersKey, PostingsKey, SeriesRef,
-    ShardSelector,
+    shard_key, sumBytes, BytesResult, IndexCache, Label, LabelMatchersKey, PostingsKey,
+    SeriesForRefArena, SeriesRef, ShardSelector,
 };
 
 pub type CacheLogger = Arc<dyn Fn(&str) + Send + Sync>;
@@ -112,6 +112,30 @@ impl IndexCache for TracingIndexCache {
             ("cache misses", misses.len().to_string()),
             ("time elapsed", Self::elapsed_since(start)),
             ("returned bytes", sumBytes(&hits).to_string()),
+            ("user_id", user_id.to_string()),
+        ]);
+        (hits, misses)
+    }
+
+    fn FetchMultiSeriesForRefsArena(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: Ulid,
+        ids: &[SeriesRef],
+    ) -> (SeriesForRefArena, Vec<SeriesRef>) {
+        let start = std::time::Instant::now();
+        let (hits, misses) = self
+            .cache
+            .FetchMultiSeriesForRefsArena(ctx, user_id, block_id, ids);
+        self.log(&[
+            ("msg", "IndexCache.FetchMultiSeriesForRefs".to_string()),
+            ("requested series", ids.len().to_string()),
+            ("block", block_id.to_string()),
+            ("cache hits", hits.len().to_string()),
+            ("cache misses", misses.len().to_string()),
+            ("time elapsed", Self::elapsed_since(start)),
+            ("returned bytes", hits.value_bytes().to_string()),
             ("user_id", user_id.to_string()),
         ]);
         (hits, misses)
@@ -348,6 +372,23 @@ impl IndexCache for GatedTracingIndexCache {
         }
         self.inner
             .FetchMultiSeriesForRefs(ctx, user_id, block_id, ids)
+    }
+
+    fn FetchMultiSeriesForRefsArena(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: Ulid,
+        ids: &[SeriesRef],
+    ) -> (SeriesForRefArena, Vec<SeriesRef>) {
+        if !self.enabled() {
+            return self
+                .inner
+                .cache
+                .FetchMultiSeriesForRefsArena(ctx, user_id, block_id, ids);
+        }
+        self.inner
+            .FetchMultiSeriesForRefsArena(ctx, user_id, block_id, ids)
     }
 
     fn StoreExpandedPostings(

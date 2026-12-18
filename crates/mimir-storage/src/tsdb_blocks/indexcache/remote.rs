@@ -21,7 +21,7 @@ use ulid::Ulid;
 use super::blake2b;
 use super::cache::{
     shard_key, BlockIdArg, BytesResult, IndexCache, IndexCacheError, Label, LabelMatchersKey,
-    MapIterator, PostingsKey, SeriesRef, ShardSelector, ALL_CACHE_TYPES,
+    MapIterator, PostingsKey, SeriesForRefArena, SeriesRef, ShardSelector, ALL_CACHE_TYPES,
     CACHE_TYPE_EXPANDED_POSTINGS, CACHE_TYPE_LABEL_NAMES, CACHE_TYPE_LABEL_VALUES,
     CACHE_TYPE_POSTINGS, CACHE_TYPE_SERIES_FOR_POSTINGS, CACHE_TYPE_SERIES_FOR_REF, DEFAULT_TTL,
 };
@@ -67,6 +67,35 @@ pub trait RemoteCache: Send + Sync {
     /// Owned-key variant that avoids cloning keys when the caller already owns them.
     async fn get_multi_owned_pairs(&self, keys: Vec<String>) -> Vec<(String, Vec<u8>)> {
         self.get_multi(&keys).await.into_iter().collect()
+    }
+
+    /// Flat, allocation-free-key variant used by the SeriesForRef hot path.
+    /// `key_bytes` holds all keys concatenated; `key_spans[i]` addresses key
+    /// `i` as `(offset, len)`. The default keeps every other backend working
+    /// through the existing owned-key method.
+    async fn get_multi_raw(
+        &self,
+        key_bytes: &[u8],
+        key_spans: &[(u32, u32)],
+    ) -> mimir_cache::memcache::RawMultiValues {
+        let mut keys = Vec::with_capacity(key_spans.len());
+        for &(off, len) in key_spans {
+            let start = off as usize;
+            let end = start + len as usize;
+            let Some(bytes) = key_bytes.get(start..end) else {
+                return mimir_cache::memcache::RawMultiValues::default();
+            };
+            let Ok(key) = std::str::from_utf8(bytes) else {
+                return mimir_cache::memcache::RawMultiValues::default();
+            };
+            keys.push(key.to_string());
+        }
+        let pairs = self.get_multi_owned_pairs(keys).await;
+        let mut raw = mimir_cache::memcache::RawMultiValues::default();
+        for (key, value) in pairs {
+            raw.push(key.as_bytes(), &value);
+        }
+        raw
     }
 
     async fn set_async(&self, key: String, value: Vec<u8>, ttl: Duration);
@@ -470,56 +499,97 @@ impl RemoteIndexCache {
         block_id: impl BlockIdArg,
         ids: &[SeriesRef],
     ) -> (HashMap<SeriesRef, Vec<u8>>, Vec<SeriesRef>) {
+        let (arena, misses) = self.FetchMultiSeriesForRefsArena(_ctx, user_id, block_id, ids);
+        (arena.into_map(), misses)
+    }
+
+    /// Allocation-free-key `SeriesForRef` fetch. Builds one key arena and
+    /// one value arena for the whole batch, parses response IDs directly from
+    /// borrowed key bytes, and returns sorted entries with last-value-wins
+    /// duplicate semantics. No per-key `String`, value `Vec`, UTF-8 pass,
+    /// `xxh64` pass, or SipHash map is created.
+    #[allow(non_snake_case)]
+    pub fn FetchMultiSeriesForRefsArena(
+        &self,
+        _ctx: &(),
+        user_id: &str,
+        block_id: impl BlockIdArg,
+        ids: &[SeriesRef],
+    ) -> (SeriesForRefArena, Vec<SeriesRef>) {
         let block = block_id.block_id_string();
         let prefix = series_for_ref_cache_key_prefix(user_id, &block);
-        let keys: Vec<String> = ids
-            .iter()
-            .map(|id| series_for_ref_cache_key_with_prefix(&prefix, *id))
-            .collect();
-
-        self.requests_series_for_ref.inc_by(ids.len() as f64);
-        let pairs = futures::executor::block_on(self.remote.get_multi_owned_pairs(keys));
-        if pairs.is_empty() {
-            return (HashMap::new(), ids.to_vec());
+        let mut key_bytes = Vec::with_capacity(prefix.len() * ids.len() + ids.len() * 10);
+        let mut key_spans = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let start = u32::try_from(key_bytes.len()).unwrap_or(u32::MAX);
+            key_bytes.extend_from_slice(prefix.as_bytes());
+            let (digits, len) = format_series_ref(id);
+            key_bytes.extend_from_slice(&digits[..len]);
+            let key_len = u32::try_from(prefix.len() + len).unwrap_or(u32::MAX);
+            key_spans.push((start, key_len));
         }
 
-        let sorted_ids;
-        let requested: &[SeriesRef] = if ids.windows(2).all(|pair| pair[0] <= pair[1]) {
+        self.requests_series_for_ref.inc_by(ids.len() as f64);
+        let mut raw =
+            futures::executor::block_on(self.remote.get_multi_raw(&key_bytes, &key_spans));
+        let mut arena = SeriesForRefArena::new();
+        if raw.is_empty() {
+            return (arena, ids.to_vec());
+        }
+        arena.reserve(raw.len(), raw.values.len());
+        for entry in &raw.entries {
+            let key = raw.key(entry);
+            let Some(suffix) = key.strip_prefix(prefix.as_bytes()) else {
+                continue;
+            };
+            let Some(id) = parse_series_ref_cache_key_id(suffix) else {
+                continue;
+            };
+            arena.push(id, raw.value(entry));
+        }
+        raw.entries.clear();
+        raw.keys.clear();
+        raw.values.clear();
+        arena.finish_last_wins();
+
+        let sorted_ids = ids.windows(2).all(|pair| pair[0] <= pair[1]);
+        let requested_sorted;
+        let requested: &[SeriesRef] = if sorted_ids {
             ids
         } else {
-            sorted_ids = {
+            requested_sorted = {
                 let mut sorted = ids.to_vec();
                 sorted.sort_unstable();
                 sorted
             };
-            &sorted_ids
+            &requested_sorted
         };
-        let distinct_requested = if requested.is_empty() {
-            0
+        let mut keep = Vec::with_capacity(arena.entries.len());
+        for &(id, off, len) in &arena.entries {
+            if requested.binary_search(&id).is_ok() {
+                keep.push((id, off, len));
+            }
+        }
+        arena.entries = keep;
+
+        let mut misses = Vec::with_capacity(ids.len().saturating_sub(arena.entries.len()));
+        let merge_walkable = ids.windows(2).all(|pair| pair[0] < pair[1]);
+        if merge_walkable {
+            let mut cursor = 0usize;
+            for &id in ids {
+                if arena.get_sorted(id, &mut cursor).is_none() {
+                    misses.push(id);
+                }
+            }
         } else {
-            1 + requested.windows(2).filter(|w| w[0] != w[1]).count()
-        };
-        let mut hits = HashMap::with_capacity(pairs.len().min(distinct_requested));
-        for (key, value) in pairs {
-            let Some(id) = key
-                .strip_prefix(&prefix)
-                .and_then(parse_series_ref_cache_key_id)
-            else {
-                continue;
-            };
-            if requested.binary_search(&id).is_err() {
-                continue;
-            }
-            hits.insert(id, value);
-        }
-        let mut misses = Vec::with_capacity(ids.len().saturating_sub(hits.len()));
-        for id in ids {
-            if !hits.contains_key(id) {
-                misses.push(*id);
+            for &id in ids {
+                if arena.get(id).is_none() {
+                    misses.push(id);
+                }
             }
         }
-        self.hits_series_for_ref.inc_by(hits.len() as f64);
-        (hits, misses)
+        self.hits_series_for_ref.inc_by(arena.entries.len() as f64);
+        (arena, misses)
     }
 
     #[allow(non_snake_case)]
@@ -869,20 +939,24 @@ fn series_for_ref_cache_key_with_prefix(prefix: &str, id: SeriesRef) -> String {
     key
 }
 
+/// Go `strconv.ParseUint` semantics on borrowed key-suffix bytes: non-empty
+/// ASCII decimal digits, no sign/underscores, and no leading zero unless the
+/// value is exactly `"0"`.
 #[inline]
-fn parse_series_ref_cache_key_id(digits: &str) -> Option<SeriesRef> {
+fn parse_series_ref_cache_key_id(digits: &[u8]) -> Option<SeriesRef> {
     if digits.is_empty() {
         return None;
     }
-    if digits.len() > 1 && digits.starts_with('0') {
+    if digits.len() > 1 && digits[0] == b'0' {
         return None;
     }
     let mut id = 0u64;
-    for byte in digits.bytes() {
-        if !byte.is_ascii_digit() {
+    for &byte in digits {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
             return None;
         }
-        id = id.checked_mul(10)?.checked_add(u64::from(byte - b'0'))?;
+        id = id.checked_mul(10)?.checked_add(u64::from(digit))?;
     }
     Some(id)
 }
@@ -1021,6 +1095,15 @@ impl IndexCache for RemoteIndexCache {
         ids: &[SeriesRef],
     ) -> (HashMap<SeriesRef, Vec<u8>>, Vec<SeriesRef>) {
         self.FetchMultiSeriesForRefs(ctx, user_id, block_id.to_string(), ids)
+    }
+    fn FetchMultiSeriesForRefsArena(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: Ulid,
+        ids: &[SeriesRef],
+    ) -> (SeriesForRefArena, Vec<SeriesRef>) {
+        self.FetchMultiSeriesForRefsArena(ctx, user_id, block_id.to_string(), ids)
     }
     fn StoreExpandedPostings(
         &self,
