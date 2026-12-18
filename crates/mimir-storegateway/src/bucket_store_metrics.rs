@@ -5,6 +5,7 @@ use prometheus::proto::MetricFamily;
 use prometheus::{Counter, CounterVec, Histogram, HistogramOpts, Opts, Registry};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use mimir_ring::kv::Registerer;
 
@@ -35,7 +36,7 @@ pub struct BucketStoreMetrics {
     pub block_load_failures: Counter,
     pub block_drops: Counter,
     pub block_drop_failures: Counter,
-    pub block_discovery_latency: Histogram,
+    pub block_discovery_latency: mimir_common::native_histogram::SingleHistogram,
     pub series_data_touched: SummaryVec,
     pub series_data_fetched: SummaryVec,
     pub series_data_size_touched: SummaryVec,
@@ -46,7 +47,7 @@ pub struct BucketStoreMetrics {
     pub chunk_size_estimate_type: CounterVec,
     pub queries_dropped: CounterVec,
     pub series_refetches: Counter,
-    pub bucket_index_version_diff_seconds: Histogram,
+    pub bucket_index_version_diff_seconds: mimir_common::native_histogram::SingleHistogram,
     pub streaming_series_request_duration_by_stage: prometheus::HistogramVec,
     pub streaming_series_batch_preloading_load_duration: Histogram,
     pub streaming_series_batch_preloading_wait_duration: Histogram,
@@ -92,6 +93,23 @@ fn histogram(
             "histogram",
         )
     });
+    register(&h, registry);
+    h
+}
+
+fn native_histogram(
+    name: &str,
+    help: &str,
+    registry: Option<&Registerer>,
+) -> mimir_common::native_histogram::SingleHistogram {
+    let h = mimir_common::native_histogram::SingleHistogram::new(
+        mimir_common::native_histogram::HistogramOpts::new(name, help).native(
+            1.1,
+            100,
+            Duration::from_secs(3600),
+        ),
+    )
+    .unwrap_or_else(|_| panic!("invalid metric {name}"));
     register(&h, registry);
     h
 }
@@ -152,8 +170,8 @@ impl BucketStoreMetrics {
             block_load_failures: counter("cortex_bucket_store_block_load_failures_total", "Total number of failed remote block loading attempts.", registry),
             block_drops: counter("cortex_bucket_store_block_drops_total", "Total number of local blocks that were dropped.", registry),
             block_drop_failures: counter("cortex_bucket_store_block_drop_failures_total", "Total number of local blocks that failed to be dropped.", registry),
-            block_discovery_latency: histogram("cortex_bucket_store_block_discovery_latency_seconds", "Time elapsed from when a block was created, based on its ULID timestamp, to when it was discovered.", duration.clone(), registry),
-            bucket_index_version_diff_seconds: histogram("cortex_bucket_store_bucket_index_version_diff_seconds", "Difference in seconds between the store-gateway's and the querier's bucket index version (updated_at). Negative values mean the store-gateway has an older version.", duration.clone(), registry),
+            block_discovery_latency: native_histogram("cortex_bucket_store_block_discovery_latency_seconds", "Time elapsed from when a block was created, based on its ULID timestamp, to when it was discovered.", registry),
+            bucket_index_version_diff_seconds: native_histogram("cortex_bucket_store_bucket_index_version_diff_seconds", "Difference in seconds between the store-gateway's and the querier's bucket index version (updated_at). Negative values mean the store-gateway has an older version.", registry),
             series_data_touched: summary_vec("cortex_bucket_store_series_data_touched", "How many items of a data type in a block were touched for a single Series/LabelValues/LabelNames request.", touch_labels, registry),
             series_data_fetched: summary_vec("cortex_bucket_store_series_data_fetched", "How many items of a data type in a block were fetched for a single Series/LabelValues/LabelNames request. This includes chunks from the cache and the object storage.", touch_labels, registry),
             series_data_size_touched: summary_vec("cortex_bucket_store_series_data_size_touched_bytes", "Size of all items of a data type in a block were touched for a single Series/LabelValues/LabelNames request.", touch_labels, registry),

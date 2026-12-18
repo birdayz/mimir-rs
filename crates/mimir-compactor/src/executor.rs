@@ -1,6 +1,7 @@
 //! Ported from github.com/grafana/mimir/pkg/compactor/executor.go
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,8 +18,12 @@ use mimir_storage::shipper::BlockMeta;
 use mimir_storage::tsdb_blocks::block::fetcher::{
     FetcherMetrics, MetaFetcher, MetaFetcherError, MetadataFilter,
 };
-use mimir_storage::BucketClient;
-use mimir_storage::BucketError;
+use mimir_storage::tsdb_blocks::bucketcache::{
+    CacheHandle as BucketCacheHandle, CacheResult as BucketCacheResult, RemoteCache,
+};
+use mimir_storage::{BucketClient, BucketError};
+use prometheus::core::{Collector, Desc};
+use prometheus::proto::MetricFamily;
 use prometheus::Registry;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -88,6 +93,230 @@ impl From<String> for ExecutorError {
 }
 
 pub type ExecutorResult<T> = std::result::Result<T, ExecutorError>;
+
+/// Go cache.Cache used by the scheduler metadata cache, adapted to the
+/// bucket cache's synchronous read API.
+struct SchedulerMetadataCache {
+    inner: Arc<dyn mimir_storage::mimir_cache::Cache>,
+    runtime: Arc<tokio::runtime::Runtime>,
+}
+
+impl SchedulerMetadataCache {
+    fn new(inner: Arc<dyn mimir_storage::mimir_cache::Cache>) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("compactor-metadata-cache")
+            .enable_all()
+            .build()
+            .unwrap_or_else(|err| {
+                tracing::error!(%err, "failed to create metadata cache runtime");
+                std::process::abort()
+            });
+        Self {
+            inner,
+            runtime: Arc::new(runtime),
+        }
+    }
+}
+
+fn block_on_metadata_cache<T: Send + 'static>(
+    runtime: &tokio::runtime::Handle,
+    future: impl Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    runtime.spawn(async move {
+        let _ = tx.send(future.await);
+    });
+    rx.recv().ok()
+}
+
+#[async_trait]
+impl RemoteCache for SchedulerMetadataCache {
+    fn get_multi(&self, keys: &[String]) -> HashMap<String, Vec<u8>> {
+        let inner = Arc::clone(&self.inner);
+        let keys = keys.to_vec();
+        block_on_metadata_cache(self.runtime.handle(), async move {
+            inner
+                .get_multi(
+                    &mimir_storage::mimir_cache::CacheContext::background(),
+                    &keys,
+                    &[],
+                )
+                .await
+        })
+        .unwrap_or_default()
+    }
+
+    fn get_multi_with_error(&self, keys: &[String]) -> BucketCacheResult<HashMap<String, Vec<u8>>> {
+        let inner = Arc::clone(&self.inner);
+        let keys = keys.to_vec();
+        let Some((found, err)) = block_on_metadata_cache(self.runtime.handle(), async move {
+            inner
+                .get_multi_with_error(
+                    &mimir_storage::mimir_cache::CacheContext::background(),
+                    &keys,
+                    &[],
+                )
+                .await
+        }) else {
+            return Err(mimir_storage::tsdb_blocks::bucketcache::CacheError::Other(
+                "metadata cache operation task dropped".to_string(),
+            ));
+        };
+        match err {
+            Some(err) => Err(mimir_storage::tsdb_blocks::bucketcache::CacheError::Other(
+                err.to_string(),
+            )),
+            None => Ok(found),
+        }
+    }
+
+    fn set_async(&self, key: String, value: Vec<u8>, ttl: Duration) {
+        self.inner.set_async(key, value, ttl);
+    }
+
+    fn set_multi_async(&self, data: HashMap<String, Vec<u8>>, ttl: Duration) {
+        self.inner.set_multi_async(data, ttl);
+    }
+
+    async fn set(&self, key: String, value: Vec<u8>, ttl: Duration) -> BucketCacheResult<()> {
+        self.inner
+            .set(
+                &mimir_storage::mimir_cache::CacheContext::background(),
+                &key,
+                value,
+                ttl,
+            )
+            .await
+            .map_err(|err| {
+                mimir_storage::tsdb_blocks::bucketcache::CacheError::Other(err.to_string())
+            })
+    }
+
+    async fn add(&self, key: String, value: Vec<u8>, ttl: Duration) -> BucketCacheResult<()> {
+        self.inner
+            .add(
+                &mimir_storage::mimir_cache::CacheContext::background(),
+                &key,
+                value,
+                ttl,
+            )
+            .await
+            .map_err(|err| {
+                mimir_storage::tsdb_blocks::bucketcache::CacheError::Other(err.to_string())
+            })
+    }
+
+    async fn delete(&self, key: String) -> BucketCacheResult<()> {
+        self.inner
+            .delete(
+                &mimir_storage::mimir_cache::CacheContext::background(),
+                &key,
+            )
+            .await
+            .map_err(|err| {
+                mimir_storage::tsdb_blocks::bucketcache::CacheError::Other(err.to_string())
+            })
+    }
+
+    fn stop(&self) {
+        self.inner.stop();
+    }
+
+    fn name(&self) -> &str {
+        "metadata-cache"
+    }
+}
+
+/// Exposes a private registry through the caller's registry, matching the
+/// wrapped registerer used by Go's scheduler executor.
+struct SubRegistryCollector {
+    registry: Registry,
+    descs: Vec<Desc>,
+}
+
+impl SubRegistryCollector {
+    fn new(registry: Registry) -> Result<Self, String> {
+        let mut descs = Vec::new();
+        for family in registry.gather() {
+            let mut variable_labels = Vec::new();
+            let mut const_labels = HashMap::new();
+            if let Some(metric) = family.get_metric().first() {
+                for label in metric.get_label() {
+                    if label.get_name() == "component" {
+                        const_labels
+                            .insert(label.get_name().to_string(), label.get_value().to_string());
+                    } else {
+                        variable_labels.push(label.get_name().to_string());
+                    }
+                }
+            }
+            descs.push(
+                Desc::new(
+                    family.get_name().to_string(),
+                    family.get_help().to_string(),
+                    variable_labels,
+                    const_labels,
+                )
+                .map_err(|err| err.to_string())?,
+            );
+        }
+        Ok(Self { registry, descs })
+    }
+}
+
+impl Collector for SubRegistryCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        self.descs.iter().collect()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        self.registry.gather()
+    }
+}
+
+/// Creates the scheduler metadata cache like Go's
+/// cache.CreateClient("metadata-cache", ...), if a backend is configured.
+pub fn create_scheduler_metadata_cache(
+    cfg: &crate::config::MetadataCacheConfig,
+    registry: Option<&Registry>,
+) -> Result<Option<BucketCacheHandle>, String> {
+    if cfg.backend.is_empty() {
+        return Ok(None);
+    }
+    let backend = mimir_storage::mimir_cache::BackendConfig {
+        backend: cfg.backend.clone(),
+        memcached: mimir_storage::mimir_cache::MemcachedClientConfig::from_mimir_config(
+            &cfg.memcached,
+        ),
+    };
+    // Go wraps the cache registerer with the "thanos_" prefix and the
+    // component="compactor" label. Registry::new_custom applies both to every
+    // collector registered by the memcached client.
+    let cache_registry = Registry::new_custom(
+        Some("thanos".to_string()),
+        Some(HashMap::from([(
+            "component".to_string(),
+            "compactor".to_string(),
+        )])),
+    )
+    .map_err(|err| format!("failed to create metadata cache registry: {err}"))?;
+    let cache = mimir_storage::mimir_cache::cache::create_client(
+        "metadata-cache",
+        &backend,
+        mimir_storage::mimir_cache::CreateClientOptions {
+            logger: None,
+            registry: Some(cache_registry.clone()),
+        },
+    )
+    .map_err(|err| format!("failed to create metadata cache: {err}"))?;
+    if let Some(registry) = registry {
+        registry
+            .register(Box::new(SubRegistryCollector::new(cache_registry)?))
+            .map_err(|err| format!("failed to register metadata cache metrics: {err}"))?;
+    }
+    Ok(cache.map(|cache| Arc::new(SchedulerMetadataCache::new(cache)) as BucketCacheHandle))
+}
 
 #[derive(Clone)]
 pub struct BatchMetaFetcher {
@@ -917,6 +1146,8 @@ pub struct CompactionExecutorContext {
     pub meta_sync_concurrency: usize,
     pub metafile_content_ttl: Duration,
     pub cache_bucket_id: String,
+    /// Go scheduler metadata cache, shared by all jobs of this executor.
+    pub metadata_cache: Option<mimir_storage::tsdb_blocks::bucketcache::CacheHandle>,
 }
 
 impl CompactionExecutorContext {
@@ -973,9 +1204,15 @@ pub async fn execute_compaction_job(
     }
     let mut block_ids = Vec::with_capacity(job.block_ids.len());
     for raw in &job.block_ids {
-        let bytes: [u8; 16] = raw.as_slice().try_into().map_err(|_| {
-            ExecutorError::InvalidBlockId(format!("failed to parse block ID: {raw:?}"))
-        })?;
+        let bytes: [u8; 16] = match raw.as_slice().try_into() {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                // Go returns ABANDON with "failed to parse block ID: ..." for a
+                // malformed non-empty block ID; the scheduler must not retry it.
+                warn!(tenant = %spec.tenant, "invalid block ID, abandoning job: {raw:?}");
+                return Ok((UpdateType::UPDATE_TYPE_ABANDON, Vec::new()));
+            }
+        };
         block_ids.push(Ulid::from_bytes(bytes));
     }
 
@@ -988,7 +1225,7 @@ pub async fn execute_compaction_job(
     ));
     let fetcher = BatchCachingMetaFetcher::new(
         user_bucket,
-        None,
+        context.metadata_cache.clone(),
         spec.tenant.clone(),
         context.meta_sync_concurrency,
         context.metafile_content_ttl,
@@ -1083,7 +1320,7 @@ pub async fn execute_planning_job(
     let metrics = FetcherMetrics::new(None)?;
     let fetcher = BatchCachingMetaFetcher::new(
         user_bucket.clone(),
-        None,
+        context.metadata_cache.clone(),
         tenant,
         context.meta_sync_concurrency,
         context.metafile_content_ttl,

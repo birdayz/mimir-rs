@@ -20,6 +20,11 @@ pub mod tsdb_storage;
 
 pub use ulid;
 
+/// Re-export of the workspace cache client crate for components (compactor
+/// scheduler metadata cache) that must consume it without adding a separate
+/// direct dependency.
+pub use mimir_cache;
+
 pub use bucket::{
     read_tenant_deletion_mark, tenant_deletion_mark_exists, write_tenant_deletion_mark,
     BucketClient, BucketError, ObjectAttributes, TenantDeletionMark, DIR_DELIM,

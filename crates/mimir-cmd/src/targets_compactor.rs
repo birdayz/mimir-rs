@@ -480,7 +480,7 @@ pub(crate) fn compactor_config(cfg: &MimirConfig) -> Result<Config> {
         "compactor.ring.wait-active-instance-timeout",
         Duration::from_secs(10 * 60),
     );
-    c.scheduler_client = scheduler_client_config(cfg);
+    c.scheduler_client = scheduler_client_config(cfg)?;
     c.validate().map_err(|e| anyhow!("compactor init: {e}"))?;
     Ok(c)
 }
@@ -522,7 +522,7 @@ fn resolve_ring_instance_addr(
     Ok(())
 }
 
-fn scheduler_client_config(cfg: &MimirConfig) -> SchedulerClientConfig {
+fn scheduler_client_config(cfg: &MimirConfig) -> Result<SchedulerClientConfig> {
     let mut c = SchedulerClientConfig::default();
     c.enabled = extra_bool(
         cfg,
@@ -632,7 +632,17 @@ fn scheduler_client_config(cfg: &MimirConfig) -> SchedulerClientConfig {
         "compactor.scheduler-client.metadata-cache.backend",
         "",
     );
-    c
+    // Go: cache.BackendConfig is embedded in MetadataCacheConfig, so the
+    // memcached sub-config is part of the scheduler metadata cache too.
+    c.metadata_cache.memcached = crate::targets::effective_value(
+        cfg,
+        "compactor",
+        &["scheduler_client", "metadata_cache", "memcached"],
+    )
+    .map(serde_yaml::from_value)?
+    .map_err(|e| anyhow!("compactor scheduler metadata cache memcached config: {e}"))?;
+
+    Ok(c)
 }
 
 fn build_sharding_kv(
@@ -1245,7 +1255,7 @@ mod tests {
             "-compactor.scheduler-client.grpc-client-config.connect-timeout=7s",
             "-compactor.scheduler-client.grpc-client-config.cluster-validation.label=cluster-a",
         ]);
-        let c = scheduler_client_config(&cfg);
+        let c = scheduler_client_config(&cfg).unwrap();
         assert_eq!(c.lanes, vec!["compact", "plan+compact"]);
         let g = &c.grpc_client_config;
         assert_eq!(g.max_recv_msg_size, 1000);
@@ -1259,7 +1269,7 @@ mod tests {
         assert_eq!(g.tls_min_version, "VersionTLS12");
         assert_eq!(g.connect_timeout, GoDuration::from_secs(7));
         assert_eq!(g.cluster_validation.label, "cluster-a");
-        let d = scheduler_client_config(&MimirConfig::default());
+        let d = scheduler_client_config(&MimirConfig::default()).unwrap();
         assert_eq!(d.lanes, vec!["compact+plan", "plan"]);
     }
 

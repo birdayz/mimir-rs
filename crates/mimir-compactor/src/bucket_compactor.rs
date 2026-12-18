@@ -379,22 +379,30 @@ fn counter(name: &str, help: &str) -> Counter {
     })
 }
 
-fn histogram(name: &str, help: &str) -> Histogram {
-    Histogram::with_opts(HistogramOpts::new(name, help)).unwrap_or_else(|_| {
+fn linear_buckets(start: f64, width: f64, count: usize) -> Vec<f64> {
+    (0..count).map(|i| start + width * i as f64).collect()
+}
+
+fn histogram_with_buckets(name: &str, help: &str, buckets: Vec<f64>) -> Histogram {
+    Histogram::with_opts(HistogramOpts::new(name, help).buckets(buckets)).unwrap_or_else(|_| {
         Histogram::with_opts(HistogramOpts::new("invalid_metric", "invalid"))
             .unwrap_or_else(|_| unreachable!("static metric is valid"))
     })
 }
 
-fn histogram_vec(name: &str, help: &str, labels: &[&str]) -> prometheus::HistogramVec {
-    prometheus::HistogramVec::new(prometheus::HistogramOpts::new(name, help), labels)
-        .unwrap_or_else(|_| {
-            prometheus::HistogramVec::new(
-                prometheus::HistogramOpts::new("invalid_metric", "invalid"),
-                labels,
-            )
-            .unwrap_or_else(|_| unreachable!("static metric is valid"))
-        })
+fn native_histogram_vec_with_buckets(
+    name: &str,
+    help: &str,
+    labels: &[&str],
+    buckets: Vec<f64>,
+) -> mimir_common::native_histogram::HistogramVec {
+    mimir_common::native_histogram::HistogramVec::new(
+        mimir_common::native_histogram::HistogramOpts::new(name, help)
+            .buckets(buckets)
+            .native(1.1, 100, Duration::from_secs(3600)),
+        labels,
+    )
+    .unwrap_or_else(|_| unreachable!("static metric is valid"))
 }
 
 fn register(reg: Option<&Registry>, collector: Box<dyn prometheus::core::Collector>) {
@@ -1309,10 +1317,17 @@ impl BucketCompactor {
             for meta in &to_compact {
                 if meta.stats.num_samples == 0 {
                     check_job_canceled(cancel)?;
+                    // Go deleteBlock: RemoveAll(bdir) then mark "source of compacted block".
+                    let source_dir = sub_dir.join(meta.ulid.to_string());
+                    if let Err(err) = std::fs::remove_dir_all(&source_dir) {
+                        if err.kind() != std::io::ErrorKind::NotFound {
+                            tracing::warn!(block = %meta.ulid, %err, "failed to remove empty source block dir");
+                        }
+                    }
                     let _ = mark_block_for_deletion(
                         &self.bucket,
                         meta.ulid,
-                        "empty block",
+                        "source of compacted block",
                         &self.metrics.blocks_marked_for_deletion,
                     )
                     .await;
@@ -1327,7 +1342,8 @@ impl BucketCompactor {
             sub_dir,
         ) {
             self.metrics.compaction_blocks_verification_failed.inc();
-            return Err(err);
+            // Go: log the verification failure and continue the compaction.
+            tracing::warn!(%err, "compacted blocks verification failed");
         }
 
         let mut uploads =
@@ -1851,10 +1867,15 @@ impl BucketCompactor {
                 metas.truncate(metas.len() / 2);
             }
             let mut all_marked = true;
+            let reason_key = serde_json::to_value(&reason)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("{reason:?}"));
             for meta in &metas {
                 check_job_canceled(cancel)?;
-                let details =
-                    format!("{reason:?}: marking input block as no compact to unblock compaction");
+                let details = format!(
+                    "{reason_key}: marking input block as no compact to unblock compaction"
+                );
                 if mark_block_for_no_compact(
                     &self.bucket,
                     meta.ulid,
@@ -2132,18 +2153,18 @@ pub struct BucketCompactorMetrics {
     pub group_compaction_runs_completed: Counter,
     pub group_compaction_runs_failed: Counter,
     pub group_compactions: Counter,
-    pub block_compaction_delay: prometheus::HistogramVec,
+    pub block_compaction_delay: mimir_common::native_histogram::HistogramVec,
     pub compaction_blocks_verification_failed: Counter,
     pub compaction_blocks_build_sparse_headers_failed: Counter,
     pub blocks_marked_for_deletion: Counter,
     pub blocks_marked_for_no_compact: prometheus::CounterVec,
     pub blocks_marked_for_no_compact_by_level: prometheus::CounterVec,
     pub blocks_max_time_delta: Histogram,
-    pub compaction_job_duration: prometheus::HistogramVec,
-    pub compaction_job_blocks: prometheus::HistogramVec,
+    pub compaction_job_duration: mimir_common::native_histogram::HistogramVec,
+    pub compaction_job_blocks: mimir_common::native_histogram::HistogramVec,
     pub block_uploads_started: Counter,
     pub block_uploads_failed: prometheus::CounterVec,
-    pub block_uploads_duration: prometheus::HistogramVec,
+    pub block_uploads_duration: mimir_common::native_histogram::HistogramVec,
 }
 
 impl BucketCompactorMetrics {
@@ -2155,7 +2176,7 @@ impl BucketCompactorMetrics {
             ),
             group_compaction_runs_completed: counter(
                 "cortex_compactor_group_compaction_runs_completed_total",
-                "Total number of group completed compaction runs.",
+                "Total number of group completed compaction runs. This also includes compactor group runs that resulted with no compaction.",
             ),
             group_compaction_runs_failed: counter(
                 "cortex_compactor_group_compactions_failures_total",
@@ -2165,18 +2186,15 @@ impl BucketCompactorMetrics {
                 "cortex_compactor_group_compactions_total",
                 "Total number of group compaction attempts that resulted in new block(s).",
             ),
-            block_compaction_delay: prometheus::HistogramVec::new(
-                HistogramOpts::new(
-                    "cortex_compactor_block_compaction_delay_seconds",
-                    "Delay between a block being uploaded and successfully compacting it.",
-                )
-                .buckets(vec![
+            block_compaction_delay: native_histogram_vec_with_buckets(
+                "cortex_compactor_block_compaction_delay_seconds",
+                "Delay between a block being uploaded and successfully compacting it.",
+                &["level"],
+                vec![
                     60.0, 300.0, 600.0, 1800.0, 3600.0, 7200.0, 10800.0, 14400.0, 18000.0, 36000.0,
                     72000.0,
-                ]),
-                &["level"],
-            )
-            .unwrap_or_else(|_| unreachable!("static metric is valid")),
+                ],
+            ),
             compaction_blocks_verification_failed: counter(
                 "cortex_compactor_blocks_verification_failures_total",
                 "Total number of failures when verifying min/max time ranges of compacted blocks.",
@@ -2197,24 +2215,27 @@ impl BucketCompactorMetrics {
             blocks_marked_for_no_compact_by_level: prometheus::CounterVec::new(
                 prometheus::Opts::new(
                     "cortex_compactor_blocks_marked_for_no_compaction_by_level_total",
-                    "Total number of blocks marked for no-compaction by level.",
+                    "Total number of blocks that were marked for no-compaction, by reason and compaction level of the marked block.",
                 ),
                 &["reason", "level"],
             )
             .unwrap_or_else(|_| unreachable!("static metric is valid")),
-            blocks_max_time_delta: histogram(
+            blocks_max_time_delta: histogram_with_buckets(
                 "cortex_compactor_block_max_time_delta_seconds",
-                "Difference between now and max time of a block being compacted.",
+                "Difference between now and the max time of a block being compacted in seconds.",
+                linear_buckets(86400.0, 43200.0, 8),
             ),
-            compaction_job_duration: histogram_vec(
+            compaction_job_duration: native_histogram_vec_with_buckets(
                 "cortex_compactor_compaction_job_duration_seconds",
                 "Duration of successful compaction job.",
                 &["type"],
+                vec![60.0, 300.0, 600.0, 900.0, 1200.0, 1800.0, 2700.0, 3600.0, 5400.0],
             ),
-            compaction_job_blocks: histogram_vec(
+            compaction_job_blocks: native_histogram_vec_with_buckets(
                 "cortex_compactor_compaction_job_blocks",
                 "Number of compacted blocks in successful compaction jobs.",
                 &["type"],
+                vec![4.0, 8.0, 16.0, 24.0, 32.0, 40.0, 48.0, 56.0, 64.0, 96.0],
             ),
             block_uploads_started: counter(
                 "cortex_compactor_block_uploads_started_total",
@@ -2228,10 +2249,12 @@ impl BucketCompactorMetrics {
                 &["type"],
             )
             .unwrap_or_else(|_| unreachable!("static metric is valid")),
-            block_uploads_duration: histogram_vec(
+            block_uploads_duration: native_histogram_vec_with_buckets(
                 "cortex_compactor_block_upload_duration_seconds",
                 "Duration of successful block uploads.",
                 &["type"],
+                prometheus::exponential_buckets(0.004, 2.0, 14)
+                    .unwrap_or_else(|_| unreachable!("static buckets are valid")),
             ),
         };
         for reason in [

@@ -1637,6 +1637,7 @@ impl BucketStore {
     ) -> Result<mimir_proto::storepb::LabelNamesResponse, String> {
         let start = std::time::Instant::now();
         let mut stats = QueryStats::default();
+        let shared_stats = Arc::new(crate::stats::SafeQueryStats::new());
         let matchers = crate::bucket_stores::matchers_to_tsdb(&req.matchers)
             .map_err(|err| format!("translate request labels matchers: {err}"))?;
         let block_matchers = match req.request_hints.as_ref() {
@@ -1668,13 +1669,14 @@ impl BucketStore {
                     block.meta.is_out_of_order(),
                 ))
                 .or_insert(0) += 1;
-            let mut block_names = block_label_names_with_matchers(
+            let mut block_names = block_label_names_with_matchers_and_stats(
                 block.as_ref(),
                 &self.postings_strategy,
                 &matchers,
                 self.max_series_per_batch,
                 &series_limiter,
                 &|| false,
+                Arc::clone(&shared_stats),
             )
             .map_err(|err| format!("block {}: {err}", block.meta.ulid))?;
             names.append(&mut block_names);
@@ -1685,6 +1687,7 @@ impl BucketStore {
             names.truncate(req.limit.max(0) as usize);
         }
         stats.streaming_series_ambient_time = start.elapsed();
+        stats.merge(&shared_stats.export());
         self.metrics.observe_postings(&stats);
         self.metrics.observe_series(&stats);
         self.metrics.record_postings(&stats);
@@ -2368,6 +2371,7 @@ impl BucketStore {
     ) -> Result<mimir_proto::storepb::LabelValuesResponse, String> {
         let start = std::time::Instant::now();
         let mut stats = QueryStats::default();
+        let shared_stats = Arc::new(crate::stats::SafeQueryStats::new());
         let matchers = crate::bucket_stores::matchers_to_tsdb(&req.matchers)
             .map_err(|err| format!("translate request labels matchers: {err}"))?;
         let block_matchers = match req.request_hints.as_ref() {
@@ -2396,12 +2400,14 @@ impl BucketStore {
                     block.meta.is_out_of_order(),
                 ))
                 .or_insert(0) += 1;
-            let mut block_values = block_label_values(
+            let mut block_values = block_label_values_with_stats(
                 block.as_ref(),
                 &self.postings_strategy,
                 self.max_series_per_batch,
                 &req.label,
                 &matchers,
+                &|| false,
+                Arc::clone(&shared_stats),
             )
             .map_err(|err| format!("block {}: {err}", block.meta.ulid))?;
             values.append(&mut block_values);
@@ -2412,6 +2418,7 @@ impl BucketStore {
             values.truncate(req.limit.max(0) as usize);
         }
         stats.streaming_series_ambient_time = start.elapsed();
+        stats.merge(&shared_stats.export());
         self.metrics.observe_postings(&stats);
         self.metrics.observe_series(&stats);
         self.metrics.record_postings(&stats);
@@ -2445,11 +2452,31 @@ pub(crate) fn block_label_names_with_matchers(
     series_limiter: &Arc<dyn SeriesLimiter>,
     is_canceled: &CancelFn,
 ) -> Result<Vec<String>, String> {
+    block_label_names_with_matchers_and_stats(
+        block,
+        strategy,
+        matchers,
+        series_per_batch,
+        series_limiter,
+        is_canceled,
+        Arc::new(crate::stats::SafeQueryStats::new()),
+    )
+}
+
+pub(crate) fn block_label_names_with_matchers_and_stats(
+    block: &BucketBlock,
+    strategy: &Arc<dyn PostingsSelectionStrategy>,
+    matchers: &[LabelMatcher],
+    series_per_batch: usize,
+    series_limiter: &Arc<dyn SeriesLimiter>,
+    is_canceled: &CancelFn,
+    stats: Arc<crate::stats::SafeQueryStats>,
+) -> Result<Vec<String>, String> {
     check_canceled(is_canceled)?;
     if let Some(names) = fetch_cached_label_names(block, matchers) {
         return Ok(names);
     }
-    let index = block.index_reader(strategy.clone());
+    let index = block.index_reader_with_stats(strategy.clone(), stats);
     if matchers.is_empty() {
         let names = index.label_names()?;
         store_cached_label_names(block, matchers, &names);
@@ -2601,12 +2628,32 @@ pub fn block_label_values_cancelable(
     matchers: &[LabelMatcher],
     is_canceled: &CancelFn,
 ) -> Result<Vec<String>, String> {
+    block_label_values_with_stats(
+        block,
+        strategy,
+        max_series_per_batch,
+        label_name,
+        matchers,
+        is_canceled,
+        Arc::new(crate::stats::SafeQueryStats::new()),
+    )
+}
+
+pub fn block_label_values_with_stats(
+    block: &BucketBlock,
+    strategy: &Arc<dyn PostingsSelectionStrategy>,
+    max_series_per_batch: usize,
+    label_name: &str,
+    matchers: &[LabelMatcher],
+    is_canceled: &CancelFn,
+    stats: Arc<crate::stats::SafeQueryStats>,
+) -> Result<Vec<String>, String> {
     check_canceled(is_canceled)?;
     if let Some(values) = fetch_cached_label_values(block, label_name, matchers) {
         return Ok(values);
     }
     if matchers.is_empty() {
-        let index = block.index_reader(strategy.clone());
+        let index = block.index_reader_with_stats(strategy.clone(), stats);
         let values = index.label_values(label_name)?;
         store_cached_label_values(block, label_name, matchers, &values);
         return Ok(values);
@@ -2615,7 +2662,7 @@ pub fn block_label_values_cancelable(
     let mut all_values: Vec<PostingListOffset> = Vec::new();
     let mut strategy = strategy.clone();
     if block.has_index_header {
-        let probe = block.index_reader(strategy.clone());
+        let probe = block.index_reader_with_stats(strategy.clone(), Arc::clone(&stats));
         let (match_str, is_exact) = exact_match_or_prefix_for_label_name(label_name, matchers);
         all_values = if is_exact {
             match probe.exact_postings_offset(label_name, &match_str)? {
@@ -2638,7 +2685,7 @@ pub fn block_label_values_cancelable(
         });
     }
 
-    let index = block.index_reader(strategy.clone());
+    let index = block.index_reader_with_stats(strategy.clone(), stats);
     let (postings, pending) =
         index.expanded_postings_promise_cancelable(matchers, &index.stats, is_canceled)?;
     let prefer_series = !block.has_index_header
@@ -2679,8 +2726,13 @@ pub fn block_label_values_cancelable(
                 )
             })
             .collect();
-        let fetched = index.fetch_postings_index_v2(&keys_offsets, &index.stats)?;
+        let fetched = index
+            .fetch_postings_index_v2(&keys_offsets, &index.stats)
+            .map_err(|err| format!("get postings: {err}"))?;
         let wanted: std::collections::HashSet<u64> = postings.iter().copied().collect();
+        // Go wraps an eventual postings-intersection failure with the value
+        // being checked. Rust materializes and validates the posting lists in
+        // fetch_postings_index_v2(), so the intersection itself is infallible.
         all_values
             .iter()
             .zip(fetched)

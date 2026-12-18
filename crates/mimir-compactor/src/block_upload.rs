@@ -123,22 +123,22 @@ impl BlockUploadMetrics {
     pub fn new(registry: Option<&Registry>) -> Result<Self, prometheus::Error> {
         let blocks = CounterVec::new(
             Opts::new(
-                "cortex_compactor_block_upload_blocks_total",
-                "Total number of blocks uploaded.",
+                "cortex_block_upload_api_blocks_total",
+                "Total number of blocks successfully uploaded and validated using the block upload API.",
             ),
             &["user"],
         )?;
         let bytes = CounterVec::new(
             Opts::new(
-                "cortex_compactor_block_upload_bytes_total",
-                "Total number of bytes uploaded.",
+                "cortex_block_upload_api_bytes_total",
+                "Total number of bytes from successfully uploaded and validated blocks using block upload API.",
             ),
             &["user"],
         )?;
         let files = CounterVec::new(
             Opts::new(
-                "cortex_compactor_block_upload_files_total",
-                "Total number of files uploaded.",
+                "cortex_block_upload_api_files_total",
+                "Total number of files from successfully uploaded and validated blocks using block upload API.",
             ),
             &["user"],
         )?;
@@ -196,6 +196,11 @@ impl BlockUploadState {
 
     pub fn with_tenant_config_provider(mut self, provider: Arc<dyn TenantConfigProvider>) -> Self {
         self.tenant_config_provider = Some(provider);
+        self
+    }
+
+    pub fn with_metrics(mut self, metrics: BlockUploadMetrics) -> Self {
+        self.metrics = metrics;
         self
     }
 
@@ -512,8 +517,29 @@ impl BlockUploadState {
         &self,
         user_bucket: &BucketClient,
         block_id: Ulid,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        interval: Duration,
+    ) {
+        self.periodic_validation_updater_with_failure(
+            user_bucket,
+            block_id,
+            cancel,
+            interval,
+            None,
+        )
+        .await;
+    }
+
+    /// Same as periodic_validation_updater, but reports a failed heartbeat
+    /// through failed so the caller can cancel in-flight validation like Go's
+    /// cancelFn does in validateAndCompleteBlockUpload.
+    pub async fn periodic_validation_updater_with_failure(
+        &self,
+        user_bucket: &BucketClient,
+        block_id: Ulid,
         mut cancel: tokio::sync::watch::Receiver<bool>,
         interval: Duration,
+        failed: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     ) {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -527,6 +553,11 @@ impl BlockUploadState {
                 _ = ticker.tick() => {
                     if let Err(err) = self.upload_validation(user_bucket, block_id, "").await {
                         warn!(block = %block_id, "error during periodic update of validation file: {err}");
+                        if let Some(failed) = failed {
+                            let _ = failed.send(format!(
+                                "periodic update of validation file failed: {err}"
+                            ));
+                        }
                         return;
                     }
                 }
@@ -1130,21 +1161,28 @@ pub async fn finish_block_upload_handler(
         tokio::spawn(async move {
             let _validation_guard = validation_guard;
             let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            let (failed_tx, mut failed_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
             let heartbeat_bucket = user_bucket.clone();
             let heartbeat_state = Arc::clone(&state_clone);
             let heartbeat = tokio::spawn(async move {
                 heartbeat_state
-                    .periodic_validation_updater(
+                    .periodic_validation_updater_with_failure(
                         &heartbeat_bucket,
                         block_id,
                         cancel_rx,
                         VALIDATION_HEARTBEAT_INTERVAL,
+                        Some(failed_tx),
                     )
                     .await;
             });
-            let validation_result = state_clone
-                .validate_block(&user_bucket, &tenant_id, block_id, &meta)
-                .await;
+            // A failed heartbeat cancels validation instead of letting it
+            // finish and publish a block whose heartbeat already failed.
+            let validation_result = tokio::select! {
+                result = state_clone.validate_block(&user_bucket, &tenant_id, block_id, &meta) => result,
+                failure = failed_rx.recv() => Err(failure.unwrap_or_else(|| {
+                    "periodic update of validation file failed".to_string()
+                })),
+            };
             let _ = cancel_tx.send(true);
             let _ = heartbeat.await;
             state_clone
