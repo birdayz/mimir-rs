@@ -21,8 +21,9 @@ fn mutable_unique_ids(mutable: &MutableSorted) -> usize {
     let mut ids: Vec<u64> = mutable
         .base
         .iter()
+        .chain(mutable.l1.iter())
+        .chain(mutable.l0.iter())
         .map(|&(id, _)| id)
-        .chain(mutable.delta.iter().map(|&(id, _)| id))
         .collect();
     ids.sort_unstable();
     ids.dedup();
@@ -71,7 +72,7 @@ fn snapshot_reader(cache: &SeriesHashCache, user_id: &str, block_id: &str) -> Bl
 }
 
 #[test]
-fn duplicate_updates_do_not_charge_budget_in_delta_or_base() {
+fn duplicate_updates_do_not_charge_budget_in_any_tier() {
     let cache = cache_with_capacity(8);
     let block = cache.get_block_cache("tenant", "blk");
 
@@ -101,7 +102,7 @@ fn duplicate_updates_do_not_charge_budget_in_delta_or_base() {
 }
 
 #[test]
-fn sorted_runs_compact_and_freeze_with_newer_delta_winning() {
+fn sorted_runs_compact_and_freeze_with_newer_l0_winning() {
     let cache = cache_with_capacity(100_000);
     let block = cache.get_block_cache("tenant", "blk");
 
@@ -111,8 +112,9 @@ fn sorted_runs_compact_and_freeze_with_newer_delta_winning() {
     {
         let mutable = generation.mutable.read();
         let mutable = mutable.as_ref().unwrap();
-        assert_eq!(mutable.base.len(), 10_000);
-        assert!(mutable.delta.is_empty());
+        assert!(mutable.base.is_empty());
+        assert_eq!(mutable.l1.len(), 10_000);
+        assert!(mutable.l0.is_empty());
     }
 
     block.store_many(&(10_000..10_100).map(|id| (id, id + 1)).collect::<Vec<_>>());
@@ -128,9 +130,10 @@ fn sorted_runs_compact_and_freeze_with_newer_delta_winning() {
     {
         let mutable = generation.mutable.read();
         let mutable = mutable.as_ref().unwrap();
-        assert_eq!(mutable.base.len(), 10_000);
-        assert_eq!(mutable.delta.len(), 150);
-        assert!(mutable.delta.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(mutable.base.is_empty());
+        assert_eq!(mutable.l1.len(), 10_000);
+        assert_eq!(mutable.l0.len(), 150);
+        assert!(mutable.l0.windows(2).all(|pair| pair[0].0 < pair[1].0));
     }
 
     block.store_many(&(20_000..25_000).map(|id| (id, id + 1)).collect::<Vec<_>>());
@@ -138,9 +141,10 @@ fn sorted_runs_compact_and_freeze_with_newer_delta_winning() {
     {
         let mutable = generation.mutable.read();
         let mutable = mutable.as_ref().unwrap();
-        assert!(mutable.delta.is_empty());
-        assert_eq!(mutable.base.len(), 15_100);
-        assert!(mutable.base.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(mutable.l0.is_empty());
+        assert_eq!(mutable.l1.len(), 15_100);
+        assert!(mutable.base.is_empty());
+        assert!(mutable.l1.windows(2).all(|pair| pair[0].0 < pair[1].0));
     }
 
     generation.freeze();

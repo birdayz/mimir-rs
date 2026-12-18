@@ -13,7 +13,8 @@ pub const APPROX_BYTES_PER_ENTRY: u64 = 36;
 
 const HASH_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
 const MAX_TLS_SCRATCH_CAP: usize = 1024 * 1024;
-const DELTA_COMPACTION_MIN: usize = 4096;
+pub const L0_MAX: usize = 512;
+pub const L1_MAX: usize = 16_384;
 
 thread_local! {
     static FILTER_STATE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -66,20 +67,21 @@ struct BlockCacheKey {
     block_id: String,
 }
 
-type SortedBase = Arc<[(u64, u64)]>;
-type SortedDelta = Arc<Vec<(u64, u64)>>;
+type SortedRun = Arc<Vec<(u64, u64)>>;
 
 #[derive(Clone, Debug)]
 struct MutableSorted {
-    base: SortedBase,
-    delta: SortedDelta,
+    l0: SortedRun,
+    l1: SortedRun,
+    base: SortedRun,
 }
 
 impl MutableSorted {
     fn new() -> Self {
         Self {
-            base: empty_base(),
-            delta: empty_delta(),
+            l0: empty_run(),
+            l1: empty_run(),
+            base: empty_run(),
         }
     }
 
@@ -87,7 +89,12 @@ impl MutableSorted {
     fn get(&self, series_id: u64) -> Option<u64> {
         let mut pos = 0usize;
         let mut prev = 0u64;
-        if let Some(hash) = sorted_cursor_get(&self.delta, &mut pos, &mut prev, series_id) {
+        if let Some(hash) = sorted_cursor_get(&self.l0, &mut pos, &mut prev, series_id) {
+            return Some(hash);
+        }
+        let mut pos = 0usize;
+        let mut prev = 0u64;
+        if let Some(hash) = sorted_cursor_get(&self.l1, &mut pos, &mut prev, series_id) {
             return Some(hash);
         }
         let mut pos = 0usize;
@@ -106,23 +113,45 @@ enum SeriesLookup<'a> {
 struct BlockCacheGeneration {
     mutable: RwLock<Option<MutableSorted>>,
     write_lock: Mutex<()>,
-    frozen: OnceLock<SortedBase>,
+    frozen: OnceLock<SortedRun>,
     length: Arc<AtomicU64>,
 }
 
 #[inline]
-fn empty_base() -> SortedBase {
-    Arc::from(Vec::new().into_boxed_slice())
+fn empty_run() -> SortedRun {
+    Arc::new(Vec::new())
 }
 
 #[inline]
-fn empty_delta() -> SortedDelta {
-    Arc::new(Vec::new())
+fn mutable_contains(mutable: &MutableSorted, series_id: u64) -> bool {
+    run_contains(&mutable.l0, series_id)
+        || run_contains(&mutable.l1, series_id)
+        || run_contains(&mutable.base, series_id)
 }
 
 /// Merges two sorted, internally unique runs. Entries in the newer run win on equal IDs.
 fn merge_runs(older: &[(u64, u64)], newer: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut out = Vec::with_capacity(older.len() + newer.len());
+    if older.is_empty() {
+        out.extend_from_slice(newer);
+        return out;
+    }
+    if newer.is_empty() {
+        out.extend_from_slice(older);
+        return out;
+    }
+    // TSDB series refs are append-mostly, so the common compaction is a disjoint append.
+    // Copy the large runs in bulk instead of comparing every entry.
+    if older.last().unwrap().0 < newer.first().unwrap().0 {
+        out.extend_from_slice(older);
+        out.extend_from_slice(newer);
+        return out;
+    }
+    if newer.last().unwrap().0 < older.first().unwrap().0 {
+        out.extend_from_slice(newer);
+        out.extend_from_slice(older);
+        return out;
+    }
     let mut older_idx = 0usize;
     let mut newer_idx = 0usize;
     while older_idx < older.len() && newer_idx < newer.len() {
@@ -150,10 +179,40 @@ fn merge_runs(older: &[(u64, u64)], newer: &[(u64, u64)]) -> Vec<(u64, u64)> {
 }
 
 #[inline]
+fn run_overlaps_range(entries: &[(u64, u64)], first: u64, last: u64) -> bool {
+    match (entries.first(), entries.last()) {
+        (Some(&(run_first, _)), Some(&(run_last, _))) => first <= run_last && run_first <= last,
+        _ => false,
+    }
+}
+
+#[inline]
 fn run_contains(entries: &[(u64, u64)], series_id: u64) -> bool {
+    if entries.first().is_some_and(|&(first, _)| series_id < first)
+        || entries.last().is_some_and(|&(last, _)| series_id > last)
+    {
+        return false;
+    }
     entries
         .binary_search_by_key(&series_id, |&(id, _)| id)
         .is_ok()
+}
+
+/// Cursor membership probe for batched writes. Out-of-range IDs are exact misses without a
+/// binary search into a potentially large base run.
+#[inline(always)]
+fn sorted_cursor_contains(
+    entries: &[(u64, u64)],
+    pos: &mut usize,
+    prev: &mut u64,
+    id: u64,
+) -> bool {
+    if entries.first().is_some_and(|&(first, _)| id < first)
+        || entries.last().is_some_and(|&(last, _)| id > last)
+    {
+        return false;
+    }
+    sorted_cursor_get(entries, pos, prev, id).is_some()
 }
 
 impl BlockCacheGeneration {
@@ -174,10 +233,15 @@ impl BlockCacheGeneration {
         let Some(snapshot) = self.mutable.read().clone() else {
             return;
         };
-        let entries: SortedBase = if snapshot.delta.is_empty() {
+        let entries: SortedRun = if snapshot.l0.is_empty() && snapshot.l1.is_empty() {
             Arc::clone(&snapshot.base)
+        } else if snapshot.l0.is_empty() && snapshot.base.is_empty() {
+            Arc::clone(&snapshot.l1)
+        } else if snapshot.l1.is_empty() && snapshot.base.is_empty() {
+            Arc::clone(&snapshot.l0)
         } else {
-            Arc::from(merge_runs(&snapshot.base, &snapshot.delta))
+            let older = merge_runs(&snapshot.base, &snapshot.l1);
+            Arc::new(merge_runs(&older, &snapshot.l0))
         };
         let mut guard = self.mutable.write();
         let _ = self.frozen.set(entries);
@@ -234,90 +298,112 @@ impl BlockCacheGeneration {
         let Some(current) = self.mutable.read().clone() else {
             return;
         };
-        if let Ok(index) = current
-            .delta
-            .binary_search_by_key(&series_id, |&(id, _)| id)
-        {
-            let mut delta = current.delta;
-            Arc::make_mut(&mut delta)[index].1 = hash;
-            self.publish(current.base, delta);
+        if let Ok(index) = current.l0.binary_search_by_key(&series_id, |&(id, _)| id) {
+            let mut l0 = current.l0;
+            Arc::make_mut(&mut l0)[index].1 = hash;
+            self.publish(MutableSorted {
+                l0,
+                l1: current.l1,
+                base: current.base,
+            });
             return;
         }
-        let is_new = !run_contains(&current.base, series_id);
-        if is_new && !self.try_admit(max_entries) {
+        let is_new = !mutable_contains(&current, series_id);
+        if is_new && self.reserve_new(1, max_entries) == 0 {
             return;
         }
-        let mut delta = current.delta;
-        let delta_vec = Arc::make_mut(&mut delta);
-        let index = delta_vec.partition_point(|&(id, _)| id < series_id);
-        delta_vec.insert(index, (series_id, hash));
-        self.compact_and_publish(current.base, delta);
+        let mut l0 = current.l0;
+        let l0_vec = Arc::make_mut(&mut l0);
+        let index = l0_vec.partition_point(|&(id, _)| id < series_id);
+        l0_vec.insert(index, (series_id, hash));
+        let mutable = Self::compact_runs(l0, current.l1, current.base);
+        self.publish(mutable);
     }
 
-    fn try_admit(&self, max_entries: u64) -> bool {
+    /// Reserves one contiguous prefix of new IDs with a single CAS, so small batches do not
+    /// pay one read-modify-write cycle per entry.
+    fn reserve_new(&self, count: usize, max_entries: u64) -> usize {
+        if count == 0 {
+            return 0;
+        }
         let mut length = self.length.load(Ordering::Acquire);
         loop {
             if length >= max_entries {
-                return false;
+                return 0;
             }
+            let granted = count.min((max_entries - length) as usize);
             match self.length.compare_exchange_weak(
                 length,
-                length + 1,
+                length + granted as u64,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return true,
+                Ok(_) => return granted,
                 Err(actual) => length = actual,
             }
         }
     }
 
-    fn compact_and_publish(&self, base: SortedBase, delta: SortedDelta) {
-        let compact_threshold = DELTA_COMPACTION_MIN.max(base.len() / 8);
-        let (base, delta) = if delta.len() > compact_threshold {
-            (Arc::from(merge_runs(&base, &delta)), empty_delta())
+    /// Merges the tiny hot run into l1 and the middle run into base once their fixed ceilings
+    /// are exceeded. All O(N) work happens before the O(1) Arc swap in publish.
+    fn compact_runs(l0: SortedRun, l1: SortedRun, base: SortedRun) -> MutableSorted {
+        let (l0, l1) = if l0.len() > L0_MAX {
+            (empty_run(), Arc::new(merge_runs(&l1, &l0)))
         } else {
-            (base, delta)
+            (l0, l1)
         };
-        if let Some(mutable) = self.mutable.write().as_mut() {
-            *mutable = MutableSorted { base, delta };
+        if l1.len() > L1_MAX {
+            MutableSorted {
+                l0,
+                l1: empty_run(),
+                base: Arc::new(merge_runs(&base, &l1)),
+            }
         } else {
-            self.length.fetch_sub(1, Ordering::AcqRel);
+            MutableSorted { l0, l1, base }
         }
     }
 
-    fn publish(&self, base: SortedBase, delta: SortedDelta) {
-        if let Some(mutable) = self.mutable.write().as_mut() {
-            *mutable = MutableSorted { base, delta };
+    fn publish(&self, mutable: MutableSorted) {
+        if let Some(slot) = self.mutable.write().as_mut() {
+            *slot = mutable;
         }
     }
 
     /// Inserts every entry with last-write-wins semantics. New IDs are charged against the
-    /// generation budget; updating an ID already in either run is free.
+    /// generation budget; updating an ID already in any run is free.
     fn insert_many(&self, entries: &[(u64, u64)], max_entries: u64) {
         if entries.is_empty() || self.frozen.get().is_some() {
             return;
         }
 
-        // Keep the first occurrence for budget admission order and the last value for the
-        // final write, matching the previous hash-map implementation.
-        let mut dedup = BatchDedupMap::with_capacity_and_hasher(
-            entries.len(),
-            BuildHasherDefault::<FxU64Hasher>::default(),
-        );
-        for (index, &(series_id, hash)) in entries.iter().enumerate() {
-            match dedup.get_mut(&series_id) {
-                Some(slot) => slot.0 = hash,
-                None => {
-                    dedup.insert(series_id, (hash, index));
+        // Strictly ascending unique input needs neither a dedup map nor an admission-order
+        // sort; it is already in both orders. Everything else keeps the first occurrence for
+        // budget admission order and the last value for the final write.
+        let sorted_unique = entries.windows(2).all(|pair| pair[0].0 < pair[1].0);
+        let mut batch: Vec<(u64, u64)> = Vec::new();
+        if !sorted_unique {
+            let mut dedup = BatchDedupMap::with_capacity_and_hasher(
+                entries.len(),
+                BuildHasherDefault::<FxU64Hasher>::default(),
+            );
+            for (index, &(series_id, hash)) in entries.iter().enumerate() {
+                match dedup.get_mut(&series_id) {
+                    Some(slot) => slot.0 = hash,
+                    None => {
+                        dedup.insert(series_id, (hash, index));
+                    }
                 }
             }
+            let mut ordered: Vec<(u64, u64, usize)> = dedup
+                .into_iter()
+                .map(|(series_id, (hash, index))| (series_id, hash, index))
+                .collect();
+            ordered.sort_unstable_by_key(|&(_, _, index)| index);
+            batch = ordered
+                .into_iter()
+                .map(|(series_id, hash, _)| (series_id, hash))
+                .collect();
         }
-        let mut batch: Vec<(u64, u64, usize)> = dedup
-            .into_iter()
-            .map(|(series_id, (hash, index))| (series_id, hash, index))
-            .collect();
-        batch.sort_unstable_by_key(|&(_, _, index)| index);
 
         let _writer = self.write_lock.lock();
         if self.frozen.get().is_some() {
@@ -327,64 +413,131 @@ impl BlockCacheGeneration {
             return;
         };
 
-        let mut incoming = Vec::with_capacity(batch.len());
-        let mut new_candidates = Vec::new();
-        for &(series_id, hash, _) in &batch {
-            if run_contains(&current.delta, series_id) || run_contains(&current.base, series_id) {
-                incoming.push((series_id, hash));
-            } else {
-                new_candidates.push((series_id, hash));
+        let input = if sorted_unique { entries } else { &batch };
+        if sorted_unique {
+            // The common warm-cache write is a run of brand-new IDs above every existing run.
+            // Prove the whole batch new with two range comparisons per tier, then merge it
+            // straight into l0 without any per-entry probes or scratch vectors.
+            let first = input[0].0;
+            let last = input[input.len() - 1].0;
+            if !run_overlaps_range(&current.l0, first, last)
+                && !run_overlaps_range(&current.l1, first, last)
+                && !run_overlaps_range(&current.base, first, last)
+            {
+                let admitted = self.reserve_new(input.len(), max_entries);
+                if admitted == 0 {
+                    return;
+                }
+                let incoming = &input[..admitted];
+                let mutable = if incoming.len() > L1_MAX {
+                    let mut newer = Vec::new();
+                    for run in [current.l1.as_slice(), current.l0.as_slice(), incoming] {
+                        if run.is_empty() {
+                            continue;
+                        }
+                        newer = if newer.is_empty() {
+                            run.to_vec()
+                        } else {
+                            merge_runs(&newer, run)
+                        };
+                    }
+                    let base = if current.base.is_empty() {
+                        newer
+                    } else {
+                        merge_runs(&current.base, &newer)
+                    };
+                    MutableSorted {
+                        l0: empty_run(),
+                        l1: empty_run(),
+                        base: Arc::new(base),
+                    }
+                } else {
+                    let l0 = Arc::new(merge_runs(&current.l0, incoming));
+                    Self::compact_runs(l0, Arc::clone(&current.l1), Arc::clone(&current.base))
+                };
+                self.publish(mutable);
+                return;
             }
         }
 
-        let mut admitted = 0u64;
-        for &(series_id, hash) in &new_candidates {
-            let mut length = self.length.load(Ordering::Acquire);
-            let admitted_id = loop {
-                if length >= max_entries {
-                    break false;
+        let mut existing = Vec::with_capacity(input.len());
+        let mut new_candidates = Vec::new();
+        if sorted_unique {
+            // One cursor per tier classifies the sorted batch without a binary search per
+            // entry.
+            let mut l0_pos = 0usize;
+            let mut l0_prev = 0u64;
+            let mut l1_pos = 0usize;
+            let mut l1_prev = 0u64;
+            let mut base_pos = 0usize;
+            let mut base_prev = 0u64;
+            for &(series_id, hash) in input {
+                if sorted_cursor_contains(&current.l0, &mut l0_pos, &mut l0_prev, series_id)
+                    || sorted_cursor_contains(&current.l1, &mut l1_pos, &mut l1_prev, series_id)
+                    || sorted_cursor_contains(
+                        &current.base,
+                        &mut base_pos,
+                        &mut base_prev,
+                        series_id,
+                    )
+                {
+                    existing.push((series_id, hash));
+                } else {
+                    new_candidates.push((series_id, hash));
                 }
-                match self.length.compare_exchange_weak(
-                    length,
-                    length + 1,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => break true,
-                    Err(actual) => length = actual,
+            }
+        } else {
+            for &(series_id, hash) in input {
+                if mutable_contains(&current, series_id) {
+                    existing.push((series_id, hash));
+                } else {
+                    new_candidates.push((series_id, hash));
                 }
-            };
-            if admitted_id {
-                incoming.push((series_id, hash));
-                admitted += 1;
             }
         }
-        if incoming.is_empty() {
+        let admitted = self.reserve_new(new_candidates.len(), max_entries);
+        new_candidates.truncate(admitted);
+        if existing.is_empty() && new_candidates.is_empty() {
             return;
         }
-        incoming.sort_unstable_by_key(|&(series_id, _)| series_id);
-
-        let merged_delta = merge_runs(&current.delta, &incoming);
-        let compact_threshold = DELTA_COMPACTION_MIN.max(current.base.len() / 8);
-        let (base, delta) = if merged_delta.len() > compact_threshold {
-            (
-                Arc::from(merge_runs(&current.base, &merged_delta)),
-                empty_delta(),
-            )
+        let incoming = if sorted_unique {
+            merge_runs(&existing, &new_candidates)
         } else {
-            (Arc::clone(&current.base), Arc::new(merged_delta))
+            existing.extend(new_candidates);
+            existing.sort_unstable_by_key(|&(series_id, _)| series_id);
+            existing
         };
 
-        let mut guard = self.mutable.write();
-        if let Some(mutable) = guard.as_mut() {
-            *mutable = MutableSorted { base, delta };
-        } else {
-            // The writer mutex excludes freeze, so this is unreachable. Roll back the budget
-            // reservation rather than leaking it if the invariant is ever broken.
-            if admitted > 0 {
-                self.length.fetch_sub(admitted, Ordering::AcqRel);
+        if incoming.len() > L1_MAX {
+            // A batch that cannot fit in the middle tier merges straight into base. Fold the
+            // two small upper tiers into the incoming batch first so base is copied only once.
+            let mut newer = Vec::new();
+            for run in [current.l1.as_slice(), current.l0.as_slice(), &incoming] {
+                if run.is_empty() {
+                    continue;
+                }
+                newer = if newer.is_empty() {
+                    run.to_vec()
+                } else {
+                    merge_runs(&newer, run)
+                };
             }
+            let base = if current.base.is_empty() {
+                newer
+            } else {
+                merge_runs(&current.base, &newer)
+            };
+            self.publish(MutableSorted {
+                l0: empty_run(),
+                l1: empty_run(),
+                base: Arc::new(base),
+            });
+            return;
         }
+
+        let l0 = Arc::new(merge_runs(&current.l0, &incoming));
+        let mutable = Self::compact_runs(l0, Arc::clone(&current.l1), Arc::clone(&current.base));
+        self.publish(mutable);
     }
 }
 
@@ -811,7 +964,13 @@ fn filter_single_mutable(
     if postings.is_empty() {
         return (0, 0);
     }
-    if mutable.delta.is_empty() {
+    if mutable.l1.is_empty() && mutable.base.is_empty() {
+        return filter_single_sorted(&mutable.l0, postings, shard_index, shard_count, known_owned);
+    }
+    if mutable.l0.is_empty() && mutable.base.is_empty() {
+        return filter_single_sorted(&mutable.l1, postings, shard_index, shard_count, known_owned);
+    }
+    if mutable.l0.is_empty() && mutable.l1.is_empty() {
         return filter_single_sorted(
             &mutable.base,
             postings,
@@ -820,19 +979,15 @@ fn filter_single_mutable(
             known_owned,
         );
     }
-    if mutable.base.is_empty() {
-        return filter_single_sorted(
-            &mutable.delta,
-            postings,
-            shard_index,
-            shard_count,
-            known_owned,
-        );
-    }
     let total = postings.len();
-    let mut delta_pos = mutable.delta.partition_point(|&(key, _)| key < postings[0]);
-    let mut delta_prev = postings[0];
-    let mut base_pos = mutable.base.partition_point(|&(key, _)| key < postings[0]);
+    let l0: &[(u64, u64)] = &mutable.l0;
+    let l1: &[(u64, u64)] = &mutable.l1;
+    let base: &[(u64, u64)] = &mutable.base;
+    let mut l0_pos = l0.partition_point(|&(key, _)| key < postings[0]);
+    let mut l0_prev = postings[0];
+    let mut l1_pos = l1.partition_point(|&(key, _)| key < postings[0]);
+    let mut l1_prev = postings[0];
+    let mut base_pos = base.partition_point(|&(key, _)| key < postings[0]);
     let mut base_prev = postings[0];
     let mut hits = 0usize;
     let mut write_idx = 0usize;
@@ -840,8 +995,9 @@ fn filter_single_mutable(
         let mask = shard_count - 1;
         for read_idx in 0..total {
             let id = postings[read_idx];
-            let hash = sorted_cursor_get(&mutable.delta, &mut delta_pos, &mut delta_prev, id)
-                .or_else(|| sorted_cursor_get(&mutable.base, &mut base_pos, &mut base_prev, id));
+            let hash = sorted_cursor_get(l0, &mut l0_pos, &mut l0_prev, id)
+                .or_else(|| sorted_cursor_get(l1, &mut l1_pos, &mut l1_prev, id))
+                .or_else(|| sorted_cursor_get(base, &mut base_pos, &mut base_prev, id));
             let (keep, known) = match hash {
                 Some(hash) => {
                     hits += 1;
@@ -860,8 +1016,9 @@ fn filter_single_mutable(
     } else {
         for read_idx in 0..total {
             let id = postings[read_idx];
-            let hash = sorted_cursor_get(&mutable.delta, &mut delta_pos, &mut delta_prev, id)
-                .or_else(|| sorted_cursor_get(&mutable.base, &mut base_pos, &mut base_prev, id));
+            let hash = sorted_cursor_get(l0, &mut l0_pos, &mut l0_prev, id)
+                .or_else(|| sorted_cursor_get(l1, &mut l1_pos, &mut l1_prev, id))
+                .or_else(|| sorted_cursor_get(base, &mut base_pos, &mut base_prev, id));
             let (keep, known) = match hash {
                 Some(hash) => {
                     hits += 1;
@@ -890,19 +1047,19 @@ fn probe_mutable_into_state(
     shard_index: u64,
     shard_count: u64,
 ) -> (usize, usize) {
-    if mutable.delta.is_empty() {
-        return probe_sorted_into_state(&mutable.base, postings, state, shard_index, shard_count);
-    }
-    if mutable.base.is_empty() {
-        return probe_sorted_into_state(&mutable.delta, postings, state, shard_index, shard_count);
-    }
-    let (mut hits, remaining) =
-        probe_sorted_into_state(&mutable.delta, postings, state, shard_index, shard_count);
-    if remaining > 0 {
-        let (base_hits, base_remaining) =
-            probe_sorted_into_state(&mutable.base, postings, state, shard_index, shard_count);
-        hits += base_hits;
-        return (hits, base_remaining);
+    let mut hits = 0usize;
+    let mut remaining = state.iter().filter(|&&slot| slot == 0).count();
+    for run in [&mutable.l0, &mutable.l1, &mutable.base] {
+        if remaining == 0 {
+            break;
+        }
+        if run.is_empty() {
+            continue;
+        }
+        let (run_hits, run_remaining) =
+            probe_sorted_into_state(run, postings, state, shard_index, shard_count);
+        hits += run_hits;
+        remaining = run_remaining;
     }
     (hits, remaining)
 }
@@ -948,7 +1105,10 @@ impl BlockSeriesHashCache {
         {
             generation.with_lookup_or((), |lookup| match lookup {
                 SeriesLookup::Mutable(mutable) => {
-                    hits += scan_sorted_into_out(&mutable.delta, ids, out);
+                    hits += scan_sorted_into_out(&mutable.l0, ids, out);
+                    if hits < ids.len() {
+                        hits += scan_sorted_into_out(&mutable.l1, ids, out);
+                    }
                     if hits < ids.len() {
                         hits += scan_sorted_into_out(&mutable.base, ids, out);
                     }
@@ -1163,3 +1323,11 @@ mod hashcache_frozen_tests;
 #[cfg(test)]
 #[path = "hashcache_sorted_tests.rs"]
 mod hashcache_sorted_tests;
+
+#[cfg(test)]
+#[path = "hashcache_tiers_tests.rs"]
+mod hashcache_tiers_tests;
+
+#[cfg(test)]
+#[path = "hashcache_tiers_boundary_tests.rs"]
+mod hashcache_tiers_boundary_tests;
