@@ -197,7 +197,7 @@ fn test_active_query_tracker_waiting_for_tracker_includes_query_timeout() {
     let _ = result;
 }
 
-// Upstream: pkg/streamingpromql/engine_test.go::TestQuery_ExecDeregistersTrackerOnFailure
+// Rust-only regression: a failed query must return all pooled memory to its tracker.
 #[test]
 fn query_exec_failure_releases_remaining_stats() {
     let storage = storage_from("load 1m\n  some_metric 0+1x5\n");

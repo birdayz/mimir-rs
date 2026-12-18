@@ -29,12 +29,15 @@ use mimir_proto::querierpb::{
 use mimir_proto::statspb;
 use mimir_storage::lazyquery::{Context as QueryableContext, Querier, Queryable, SelectHints};
 use mimir_streamingpromql::materialize::{
-    materialize_node, MaterializeContext, MaterializedOperator,
+    materialize_node, MaterializeContext, MaterializedOperator, MaterializedOperatorKind,
 };
 use mimir_streamingpromql::planning::{decode_nodes, decode_parameters, Node};
 use mimir_streamingpromql::types::{
-    pool::{put_fpoint_slice, put_hpoint_slice, put_series_metadata_slice},
-    Error, InstantVectorOperator, InstantVectorSeriesData as MqInstantVectorSeriesData, Operator,
+    pool::{
+        get_fpoint_slice, get_hpoint_slice, put_fpoint_slice, put_hpoint_slice,
+        put_series_metadata_slice,
+    },
+    Error, InstantVectorOperator, InstantVectorSeriesData as MqInstantVectorSeriesData,
     PrepareParams, QueryTimeRange, RangeVectorOperator, RangeVectorStepData, ScalarData,
     ScalarOperator, SeriesMetadata as MqSeriesMetadata, StringOperator,
 };
@@ -507,6 +510,43 @@ fn release_instant_vector_series_data(
     }
     put_fpoint_slice(&mut data.floats, tracker);
     put_hpoint_slice(&mut data.histograms, tracker);
+}
+
+/// Mirrors Go's `combineSlices`: borrow a single non-empty ring segment directly and only
+/// allocate (and charge) a combined slice when both segments contain points.
+enum CombinedPoints<'a, T> {
+    Borrowed(&'a [T]),
+    Tracked(Vec<T>),
+}
+
+fn combine_points<'a, T: Clone>(
+    head: &'a [T],
+    tail: &'a [T],
+    allocate: impl FnOnce(usize) -> Result<Vec<T>, Error>,
+) -> Result<CombinedPoints<'a, T>, Error> {
+    if head.is_empty() {
+        return Ok(CombinedPoints::Borrowed(tail));
+    }
+    if tail.is_empty() {
+        return Ok(CombinedPoints::Borrowed(head));
+    }
+    let mut combined = allocate(head.len() + tail.len())?;
+    combined.extend_from_slice(head);
+    combined.extend_from_slice(tail);
+    Ok(CombinedPoints::Tracked(combined))
+}
+
+fn combined_points<'a, T>(points: &'a CombinedPoints<'a, T>) -> &'a [T] {
+    match points {
+        CombinedPoints::Borrowed(points) => points,
+        CombinedPoints::Tracked(points) => points,
+    }
+}
+
+fn release_combined_points<T>(points: &mut CombinedPoints<'_, T>, put: impl FnOnce(&mut Vec<T>)) {
+    if let CombinedPoints::Tracked(points) = points {
+        put(points);
+    }
 }
 
 fn local_timeout_error() -> Error {
@@ -1680,21 +1720,27 @@ impl EvaluationObserver for EvaluationObserverAdapter<'_> {
         step: &RangeVectorStepData,
     ) -> Result<(), Error> {
         let node_index = self.node_to_index(node)?;
-        let mut floats = step
+        let (float_head, float_tail) = step
             .floats
             .as_ref()
-            .map(|view| view.copy_points(&self.memory_tracker))
-            .transpose()?
+            .map(|view| view.points())
             .unwrap_or_default();
-        let mut histograms = match step
+        let mut floats = combine_points(float_head, float_tail, |len| {
+            get_fpoint_slice(len, &self.memory_tracker).map_err(Error::from)
+        })?;
+        let (histogram_head, histogram_tail) = step
             .histograms
             .as_ref()
-            .map(|view| view.copy_points(&self.memory_tracker))
-            .transpose()
-        {
-            Ok(histograms) => histograms.unwrap_or_default(),
+            .map(|view| view.points())
+            .unwrap_or_default();
+        let mut histograms = match combine_points(histogram_head, histogram_tail, |len| {
+            get_hpoint_slice(len, &self.memory_tracker).map_err(Error::from)
+        }) {
+            Ok(histograms) => histograms,
             Err(err) => {
-                put_fpoint_slice(&mut floats, &self.memory_tracker);
+                release_combined_points(&mut floats, |points| {
+                    put_fpoint_slice(points, &self.memory_tracker);
+                });
                 return Err(err);
             }
         };
@@ -1708,14 +1754,24 @@ impl EvaluationObserver for EvaluationObserverAdapter<'_> {
                         step_t: step.step_t,
                         range_start: step.range_start,
                         range_end: step.range_end,
-                        floats: floats.iter().map(encode_float_sample).collect(),
-                        histograms: histograms.iter().map(encode_histogram_point).collect(),
+                        floats: combined_points(&floats)
+                            .iter()
+                            .map(encode_float_sample)
+                            .collect(),
+                        histograms: combined_points(&histograms)
+                            .iter()
+                            .map(encode_histogram_point)
+                            .collect(),
                     },
                 )),
             })
             .map_err(|err| Error::Message(err.to_string()));
-        put_fpoint_slice(&mut floats, &self.memory_tracker);
-        put_hpoint_slice(&mut histograms, &self.memory_tracker);
+        release_combined_points(&mut floats, |points| {
+            put_fpoint_slice(points, &self.memory_tracker);
+        });
+        release_combined_points(&mut histograms, |points| {
+            put_hpoint_slice(points, &self.memory_tracker);
+        });
         result
     }
 
@@ -1903,11 +1959,6 @@ enum NodeWork {
         done: bool,
         finished: bool,
     },
-    Info {
-        operator: mimir_streamingpromql::operators::functions::info::DataLabelSelector,
-        done: bool,
-        finished: bool,
-    },
 }
 
 impl Drop for NodeWork {
@@ -1920,9 +1971,7 @@ impl NodeWork {
     fn is_done(&self) -> bool {
         match self {
             Self::Instant { done, .. } | Self::Range { done, .. } => *done,
-            Self::Scalar { done, .. } | Self::String { done, .. } | Self::Info { done, .. } => {
-                *done
-            }
+            Self::Scalar { done, .. } | Self::String { done, .. } => *done,
         }
     }
 
@@ -1964,15 +2013,6 @@ impl NodeWork {
                 }
                 Ok(())
             }
-            Self::Info {
-                operator, finished, ..
-            } => {
-                if !*finished {
-                    operator.finished_reading()?;
-                    *finished = true;
-                }
-                Ok(())
-            }
         }
     }
 
@@ -1990,7 +2030,6 @@ impl NodeWork {
             Self::Range { operator, .. } => operator.finalize(),
             Self::Scalar { operator, .. } => operator.finalize(),
             Self::String { operator, .. } => operator.finalize(),
-            Self::Info { operator, .. } => operator.finalize(),
         }
     }
 
@@ -2000,7 +2039,6 @@ impl NodeWork {
             Self::Range { operator, .. } => operator.close(),
             Self::Scalar { operator, .. } => operator.close(),
             Self::String { operator, .. } => operator.close(),
-            Self::Info { operator, .. } => operator.close(),
         }
     }
 
@@ -2136,12 +2174,6 @@ impl NodeWork {
                 *done = true;
                 Ok(false)
             }
-            Self::Info { done, .. } => {
-                *done = true;
-                Err(Error::Message(
-                    "data label selector cannot be evaluated as a top-level result".into(),
-                ))
-            }
         }
     }
 }
@@ -2184,6 +2216,16 @@ fn evaluate_requests(
         Ok::<(), Error>(())
     })()?;
 
+    if requests
+        .0
+        .iter()
+        .any(|request| request.operator.kind() == MaterializedOperatorKind::Info)
+    {
+        return Err(Error::Message(
+            "data label selector cannot be evaluated as a top-level result".into(),
+        ));
+    }
+
     let mut work = Vec::with_capacity(requests.0.len());
     for request in requests.0.drain(..) {
         let NodeEvaluationRequest {
@@ -2221,11 +2263,9 @@ fn evaluate_requests(
                 done: false,
                 finished: false,
             },
-            MaterializedOperator::Info(operator) => NodeWork::Info {
-                operator,
-                done: false,
-                finished: false,
-            },
+            MaterializedOperator::Info(_) => {
+                unreachable!("Info operators are rejected before work is created")
+            }
         };
         work.push(item);
     }
@@ -2261,13 +2301,13 @@ fn evaluate_requests(
             }
         }
     }
-    drop(work);
     let result = (|| {
         check_query_cancelled(cancel)?;
         observer.evaluation_completed(&mut summary)?;
         Ok(())
     })();
     close_evaluation_summary(&mut summary);
+    drop(work);
     if result.is_ok() {
         evaluator.summary = Some(summary);
     }

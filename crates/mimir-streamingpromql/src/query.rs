@@ -168,7 +168,6 @@ impl Query {
                 };
                 if let Err(error) = finish_result {
                     self.set_execution_error(&error);
-                    release_value(&mut self.result.value, &self.memory_tracker);
                     self.result.value = Value::Matrix(Vec::new());
                     observer.release();
                 } else {
