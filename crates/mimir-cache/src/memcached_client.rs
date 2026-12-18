@@ -818,26 +818,7 @@ impl MemcachedClient {
                 )
                 .await;
         };
-        if permit.send(op).is_err() {
-            self.metrics.inc_skipped(OP_SET, REASON_ASYNC_BUFFER_FULL);
-            if debug_enabled(&self.logger) {
-                log_debug(
-                    &self.logger,
-                    &[
-                        (
-                            "msg",
-                            "failed to store item to cache because the async buffer is full",
-                        ),
-                        ("key", ""),
-                        ("err", "the async queue is full"),
-                        (
-                            "buffer_size",
-                            &self.config.max_async_buffer_size.to_string(),
-                        ),
-                    ],
-                );
-            }
-        }
+        let _ = permit.send(op);
     }
 
     fn item_size_is_acceptable(&self, key: &str, value: &[u8], op: &str) -> bool {

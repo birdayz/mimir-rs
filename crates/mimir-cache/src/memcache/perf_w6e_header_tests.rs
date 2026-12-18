@@ -323,6 +323,115 @@ async fn get_multi_value_pairs_returns_exact_values_and_requests_read_size() {
     client.close();
 }
 
+#[tokio::test]
+async fn raw_server_error_is_consumed_so_the_same_pooled_connection_can_be_reused() {
+    use tokio::io::AsyncBufReadExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let server_accepts = Arc::clone(&accepts);
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            server_accepts.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut reader = tokio::io::BufReader::new(socket);
+                let mut line = Vec::new();
+                let mut call = 0usize;
+                loop {
+                    line.clear();
+                    if reader.read_until(b'\n', &mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    call += 1;
+                    let response: &[u8] = match call {
+                        1 => b"SERVER_ERROR busy\r\n",
+                        2 => b"VALUE k 0 5\r\nvalue\r\nEND\r\n",
+                        _ => return,
+                    };
+                    if reader.get_mut().write_all(response).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let client = client_for(addr);
+    let keys = vec![b"k".to_vec()];
+    let mut key_bytes = Vec::new();
+    let mut spans = Vec::new();
+    for key in &keys {
+        spans.push((key_bytes.len() as u32, key.len() as u32));
+        key_bytes.extend_from_slice(key);
+    }
+
+    let err = client
+        .get_multi_raw(&CacheContext::background(), &key_bytes, &spans, &[])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, MemcacheError::ServerError(msg) if msg == ": busy"),
+        "{err:?}"
+    );
+
+    let raw = client
+        .get_multi_raw(&CacheContext::background(), &key_bytes, &spans, &[])
+        .await
+        .unwrap();
+    assert_eq!(raw.entries.len(), 1);
+    assert_eq!(raw.key(&raw.entries[0]), b"k");
+    assert_eq!(raw.value(&raw.entries[0]), b"value");
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    client.close();
+    server.abort();
+}
+
+#[tokio::test]
+async fn raw_get_multi_reads_values_that_straddle_tcp_reads_across_64_kib() {
+    let value: Vec<u8> = (0..200_000usize)
+        .map(|i| (i.wrapping_mul(31) >> 3) as u8)
+        .collect();
+    let mut resp = Vec::new();
+    resp.extend_from_slice(format!("VALUE k 0 {}\r\n", value.len()).as_bytes());
+    resp.extend_from_slice(&value);
+    resp.extend_from_slice(b"\r\nEND\r\n");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 8];
+        let mut read = 0usize;
+        while read < request.len() {
+            let n = tokio::io::AsyncReadExt::read(&mut socket, &mut request[read..])
+                .await
+                .unwrap();
+            if n == 0 {
+                return;
+            }
+            read += n;
+        }
+        for chunk in resp.chunks(7_919) {
+            let _ = socket.write_all(chunk).await;
+            let _ = socket.flush().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+
+    let client = client_for(addr);
+    let key_bytes = b"k".to_vec();
+    let spans = [(0u32, 1u32)];
+    let raw = client
+        .get_multi_raw(&CacheContext::background(), &key_bytes, &spans, &[])
+        .await
+        .unwrap();
+    assert_eq!(raw.entries.len(), 1);
+    assert_eq!(raw.value(&raw.entries[0]), value);
+    client.close();
+    server.await.unwrap();
+}
+
 #[test]
 fn raw_header_keeps_non_utf8_keys_instead_of_failing_the_batch() {
     let (key, flags, size, cas) = scan_get_response_fields_raw(b"VALUE \xff\xfe 0 5\r\n").unwrap();

@@ -90,11 +90,23 @@ impl SeriesForRefArena {
         self.data.reserve(bytes);
     }
 
+    /// Returns the `(offset, len)` pair for an append to `data`, or `None`
+    /// when the arena would outgrow its `u32` offsets. An unrepresentable
+    /// entry is a cache miss, not a value that may alias or panic later.
+    fn append_range(data: &[u8], len: usize) -> Option<(u32, u32)> {
+        let off = u32::try_from(data.len()).ok()?;
+        let len = u32::try_from(len).ok()?;
+        let end = data.len().checked_add(len as usize)?;
+        u32::try_from(end).ok()?;
+        Some((off, len))
+    }
+
     /// Appends one entry without normalizing. Call `finish_last_wins` after
     /// appending a batch.
     pub fn push(&mut self, id: SeriesRef, value: &[u8]) {
-        let off = u32::try_from(self.data.len()).unwrap_or(u32::MAX);
-        let len = u32::try_from(value.len()).unwrap_or(u32::MAX);
+        let Some((off, len)) = Self::append_range(&self.data, value.len()) else {
+            return;
+        };
         self.data.extend_from_slice(value);
         self.entries.push((id, off, len));
     }
@@ -173,24 +185,37 @@ impl SeriesForRefArena {
         let mut data = Vec::with_capacity(data_len);
         let mut entries = Vec::with_capacity(values.len());
         for (id, value) in values {
-            let off = u32::try_from(data.len()).unwrap_or(u32::MAX);
-            let len = u32::try_from(value.len()).unwrap_or(u32::MAX);
+            let Some((off, len)) = Self::append_range(&data, value.len()) else {
+                continue;
+            };
             data.extend_from_slice(&value);
             entries.push((id, off, len));
         }
         Self { data, entries }
     }
 
-    /// Appends another flat arena, rebasing its value offsets.
+    /// Appends another flat arena, rebasing its value offsets. A combined
+    /// arena larger than `u32::MAX` bytes is skipped so no offset saturates.
     pub fn extend_arena(&mut self, other: &SeriesForRefArena) {
-        let base = u32::try_from(self.data.len()).unwrap_or(u32::MAX);
+        let Some(base) = u32::try_from(self.data.len()).ok() else {
+            return;
+        };
+        if self
+            .data
+            .len()
+            .checked_add(other.data.len())
+            .is_none_or(|end| end > u32::MAX as usize)
+        {
+            return;
+        }
         self.data.extend_from_slice(&other.data);
-        self.entries.extend(
-            other
-                .entries
-                .iter()
-                .map(|&(id, off, len)| (id, off.saturating_add(base), len)),
-        );
+        let data_len = self.data.len();
+        self.entries
+            .extend(other.entries.iter().filter_map(|&(id, off, len)| {
+                let off = off.checked_add(base)?;
+                let end = off.checked_add(len)? as usize;
+                (end <= data_len).then_some((id, off, len))
+            }));
     }
 
     pub fn into_map(self) -> HashMap<SeriesRef, Vec<u8>> {

@@ -178,10 +178,29 @@ impl RawMultiValues {
     }
 
     pub fn push(&mut self, key: &[u8], value: &[u8]) {
-        let key_off = u32::try_from(self.keys.len()).unwrap_or(u32::MAX);
-        let key_len = u32::try_from(key.len()).unwrap_or(u32::MAX);
-        let value_off = u32::try_from(self.values.len()).unwrap_or(u32::MAX);
-        let value_len = u32::try_from(value.len()).unwrap_or(u32::MAX);
+        let (Ok(key_off), Ok(value_off)) = (
+            u32::try_from(self.keys.len()),
+            u32::try_from(self.values.len()),
+        ) else {
+            return;
+        };
+        let (Ok(key_len), Ok(value_len)) = (u32::try_from(key.len()), u32::try_from(value.len()))
+        else {
+            return;
+        };
+        if self
+            .keys
+            .len()
+            .checked_add(key.len())
+            .is_none_or(|end| end > u32::MAX as usize)
+            || self
+                .values
+                .len()
+                .checked_add(value.len())
+                .is_none_or(|end| end > u32::MAX as usize)
+        {
+            return;
+        }
         self.keys.extend_from_slice(key);
         self.values.extend_from_slice(value);
         self.entries.push(RawMultiValue {
@@ -192,17 +211,46 @@ impl RawMultiValues {
         });
     }
 
-    /// Appends `other`, rebasing its entry offsets into this arena.
+    /// Appends `other`, rebasing its entry offsets into this arena. Entries that
+    /// cannot be represented in the `u32` arena offsets are left out.
     pub fn extend(&mut self, other: RawMultiValues) {
-        let key_base = u32::try_from(self.keys.len()).unwrap_or(u32::MAX);
-        let value_base = u32::try_from(self.values.len()).unwrap_or(u32::MAX);
+        let (Ok(key_base), Ok(value_base)) = (
+            u32::try_from(self.keys.len()),
+            u32::try_from(self.values.len()),
+        ) else {
+            return;
+        };
+        if self
+            .keys
+            .len()
+            .checked_add(other.keys.len())
+            .is_none_or(|end| end > u32::MAX as usize)
+            || self
+                .values
+                .len()
+                .checked_add(other.values.len())
+                .is_none_or(|end| end > u32::MAX as usize)
+        {
+            return;
+        }
         self.keys.extend_from_slice(&other.keys);
         self.values.extend_from_slice(&other.values);
+        let keys_len = self.keys.len();
+        let values_len = self.values.len();
         self.entries
-            .extend(other.entries.into_iter().map(|entry| RawMultiValue {
-                key_off: entry.key_off.saturating_add(key_base),
-                value_off: entry.value_off.saturating_add(value_base),
-                ..entry
+            .extend(other.entries.into_iter().filter_map(|entry| {
+                let key_off = entry.key_off.checked_add(key_base)?;
+                let value_off = entry.value_off.checked_add(value_base)?;
+                let key_end = key_off.checked_add(entry.key_len)? as usize;
+                let value_end = value_off.checked_add(entry.value_len)? as usize;
+                if key_end > keys_len || value_end > values_len {
+                    return None;
+                }
+                Some(RawMultiValue {
+                    key_off,
+                    value_off,
+                    ..entry
+                })
             }));
     }
 
@@ -1199,14 +1247,15 @@ impl Client {
                     stream.consume(line_len);
                     return Ok(());
                 }
-                let (key, _, size, _) = match scan_get_response_header_raw(&buffered[..line_len]) {
+                let line_slice = &buffered[..line_len];
+                let (key, _, size, _) = match scan_get_response_header_raw(line_slice) {
                     Ok(fields) => fields,
                     Err(err) => {
-                        let line_slice = &buffered[..line_len];
-                        if let Some(server_err) = server_error_from_line(line_slice) {
+                        let server_err = server_error_from_line(line_slice);
+                        stream.consume(line_len);
+                        if let Some(server_err) = server_err {
                             return Err(server_err);
                         }
-                        scan_get_response_header_raw(line_slice)?;
                         return Err(err);
                     }
                 };
@@ -1219,6 +1268,7 @@ impl Client {
                 if buffered.len() >= line_len + read_size {
                     let value_end = line_len + size;
                     if &buffered[value_end..value_end + 2] != b"\r\n" {
+                        stream.consume(line_len + read_size);
                         return Err(MemcacheError::Other(
                             "memcache: corrupt get result: line is not followed by CRLF"
                                 .to_string(),

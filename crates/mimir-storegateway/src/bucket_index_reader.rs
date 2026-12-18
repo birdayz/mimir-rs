@@ -422,9 +422,6 @@ impl BucketIndexReader {
         self.series_from_entry(id, &entry)
     }
 
-    /// Go: bucketIndexReader.preloadSeries + loadSeries. Series entries are looked up in the
-    /// index cache first (`FetchMultiSeriesForRefs`); every entry read from the bucket is stored
-    /// back (`StoreSeriesForRef`) with `indexcache.BlockTTL`.
     /// Public benchmark entry point for the hot flat-arena decode path.
     /// It runs exactly the same code as the streaming chunk-refs loader.
     pub fn decode_series_batch_for_bench(
@@ -455,6 +452,9 @@ impl BucketIndexReader {
         Ok(decoded.len())
     }
 
+    /// Go: bucketIndexReader.preloadSeries + loadSeries. Series entries are looked up in the
+    /// index cache first (`FetchMultiSeriesForRefs`); every entry read from the bucket is stored
+    /// back (`StoreSeriesForRef`) with `indexcache.BlockTTL`.
     pub fn preload_series_entries(
         &self,
         ids: &[SeriesRef],

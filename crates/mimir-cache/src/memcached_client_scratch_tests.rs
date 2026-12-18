@@ -188,9 +188,7 @@ async fn raw_and_pair_metrics_match_for_duplicate_and_foreign_keys() {
                     }
                     let mut out = Vec::new();
                     for key in line.trim_end().split(' ').skip(1) {
-                        if key == "foreign" {
-                            out.extend_from_slice(b"VALUE foreign 0 1\r\nx\r\n");
-                        } else if !key.starts_with("miss") {
+                        if !key.starts_with("miss") {
                             let value = format!("v-{key}");
                             out.extend_from_slice(
                                 format!("VALUE {key} 0 {}\r\n", value.len()).as_bytes(),
@@ -199,6 +197,9 @@ async fn raw_and_pair_metrics_match_for_duplicate_and_foreign_keys() {
                             out.extend_from_slice(b"\r\n");
                         }
                     }
+                    // A response key the caller never requested must not
+                    // affect distinct-key accounting or fail the batch.
+                    out.extend_from_slice(b"VALUE foreign 0 1\r\nx\r\n");
                     out.extend_from_slice(b"END\r\n");
                     if wr.write_all(&out).await.is_err() {
                         return;
@@ -243,7 +244,13 @@ async fn raw_and_pair_metrics_match_for_duplicate_and_foreign_keys() {
     let data_sum_before = data_size.get_sample_sum();
     let (pairs, err) = client.get_multi_value_pairs(&ctx, &keys, &[]).await;
     assert!(err.is_none());
-    assert_eq!(pairs.len(), 4);
+    assert_eq!(pairs.len(), 6);
+    assert!(
+        pairs
+            .iter()
+            .any(|(key, value)| key == "foreign" && value == b"x"),
+        "fake response must include the unsolicited foreign key"
+    );
     let pair_metrics = (
         client.metrics.requests.get() - requests_before,
         client.metrics.hits.get() - hits_before,
@@ -284,6 +291,9 @@ async fn raw_and_pair_metrics_match_for_duplicate_and_foreign_keys() {
                             out.extend_from_slice(b"\r\n");
                         }
                     }
+                    // A response key the caller never requested must not
+                    // affect distinct-key accounting or fail the batch.
+                    out.extend_from_slice(b"VALUE foreign 0 1\r\nx\r\n");
                     out.extend_from_slice(b"END\r\n");
                     if wr.write_all(&out).await.is_err() {
                         return;
@@ -329,7 +339,13 @@ async fn raw_and_pair_metrics_match_for_duplicate_and_foreign_keys() {
         .get_multi_raw_values(&ctx, &key_bytes, &spans, &[])
         .await;
     assert!(err.is_none(), "raw error: {err:?}");
-    assert_eq!(raw.entries.len(), 2);
+    assert_eq!(raw.entries.len(), 3);
+    assert!(
+        raw.entries
+            .iter()
+            .any(|entry| raw.key(entry) == b"foreign" && raw.value(entry) == b"x"),
+        "raw response must keep the foreign key for the caller to filter"
+    );
     let raw_metrics = (
         client.metrics.requests.get() - requests_before,
         client.metrics.hits.get() - hits_before,
@@ -389,8 +405,8 @@ impl UpdatableServerSelector for TwoServerSelector {
     }
 }
 
-#[test]
-fn raw_span_sorting_matches_string_key_sorting_across_servers() {
+#[tokio::test]
+async fn raw_span_sorting_matches_string_key_sorting_across_servers() {
     let selector = Arc::new(TwoServerSelector {
         a: Arc::new(TwoServerAddr("a")),
         b: Arc::new(TwoServerAddr("b")),
@@ -422,23 +438,23 @@ fn raw_span_sorting_matches_string_key_sorting_across_servers() {
     }
     let sorted_spans = client.sort_key_spans_by_server(&key_bytes, &spans);
     let sorted_keys = client.sort_keys_by_server(&keys);
-    assert_eq!(
-        sorted_keys,
-        vec![
-            "b".to_string(),
-            "d".to_string(),
-            "f".to_string(),
-            "a".to_string(),
-            "c".to_string(),
-            "e".to_string()
-        ]
-    );
+    // Server a gets the even final bytes; server b gets the odd ones. Each
+    // server group keeps first-seen key order.
+    let expected = vec![
+        "a".to_string(),
+        "c".to_string(),
+        "e".to_string(),
+        "b".to_string(),
+        "d".to_string(),
+        "f".to_string(),
+    ];
+    assert_eq!(sorted_keys, expected);
     let mut reconstructed = Vec::new();
     for (off, len) in sorted_spans {
         reconstructed
             .push(std::str::from_utf8(&key_bytes[off as usize..(off + len) as usize]).unwrap());
     }
-    assert_eq!(reconstructed, vec!["b", "d", "f", "a", "c", "e"]);
+    assert_eq!(reconstructed, vec!["a", "c", "e", "b", "d", "f"]);
 }
 
 #[derive(Debug)]
