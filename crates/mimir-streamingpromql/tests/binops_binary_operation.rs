@@ -11,7 +11,6 @@ use mimir_promql::lex::ItemType;
 use mimir_streamingpromql::operators::binops::{
     arithmetic_and_comparison_operation_func, build_matchers as upstream_build_matchers, Hints,
 };
-use mimir_streamingpromql::types::functions::EmitAnnotationFunc;
 use mimir_streamingpromql::types::pool::{get_hpoint_slice, put_hpoint_slice};
 use mimir_tsdb::chunkenc::{FloatHistogram, HistogramSpan};
 use mimir_tsdb::labels::METRIC_NAME;
@@ -208,10 +207,10 @@ fn trim_operators_respect_mutability() {
             h
         };
         let tracker = tracker();
-        let emit: EmitAnnotationFunc = Box::new(|_| {});
+        let mut emit = |_| {};
         let input = make();
         let original = (*input).clone();
-        let (_, result, keep, valid, err) = f(0.0, 2.0, Some(&input), None, false, false, &emit);
+        let (_, result, keep, valid, err) = f(0.0, 2.0, Some(&input), None, false, false, &mut emit);
         assert!(err.is_none());
         assert!(keep);
         assert!(valid);
@@ -226,7 +225,7 @@ fn trim_operators_respect_mutability() {
 
         let input = make();
         let original = (*input).clone();
-        let (_, result, _, _, _) = f(0.0, 2.0, Some(&input), None, true, false, &emit);
+        let (_, result, _, _, _) = f(0.0, 2.0, Some(&input), None, true, false, &mut emit);
         let result = result.expect("histogram result");
         assert_eq!(expected, *result);
         assert_eq!(original, *input);

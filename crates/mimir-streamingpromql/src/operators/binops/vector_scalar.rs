@@ -13,7 +13,7 @@ use crate::types::annotations::{Annotations, Error};
 use crate::types::data::{
     FPoint, HPoint, InstantVectorSeriesData, NextSample, QueryTimeRange, ScalarData,
 };
-use crate::types::functions::EmitAnnotationFunc;
+use crate::types::functions::EmitAnnotationCallback;
 use crate::types::operator::{
     InstantVectorOperator, Operator, PrepareParams, ScalarOperator, SeriesOperator,
 };
@@ -23,7 +23,7 @@ type VectorScalarFunc = fn(
     f64,
     f64,
     Option<&Arc<mimir_tsdb::chunkenc::FloatHistogram>>,
-    &EmitAnnotationFunc,
+    &mut EmitAnnotationCallback<'_>,
 ) -> (
     f64,
     Option<Arc<mimir_tsdb::chunkenc::FloatHistogram>>,
@@ -101,7 +101,10 @@ impl VectorScalarBinaryOperation {
 
 /// Go functions.NativeHistogramErrorToAnnotation: convert histogram-schema errors into a
 /// warning and report that the sample should be dropped. Returns true when converted.
-pub fn native_histogram_error_to_annotation(err: &Error, emit: &EmitAnnotationFunc) -> bool {
+pub fn native_histogram_error_to_annotation(
+    err: &Error,
+    emit: &mut EmitAnnotationCallback<'_>,
+) -> bool {
     if matches!(err, Error::Message(message) if message == mimir_tsdb::chunkenc::HistogramErrorKind::IncompatibleSchema.sentinel_message())
     {
         emit(Box::new(|_, pos| {
@@ -116,7 +119,7 @@ fn vector_op_right(
     scalar: f64,
     vector_f: f64,
     vector_h: Option<&Arc<mimir_tsdb::chunkenc::FloatHistogram>>,
-    emit: &EmitAnnotationFunc,
+    emit: &mut EmitAnnotationCallback<'_>,
 ) -> (
     f64,
     Option<Arc<mimir_tsdb::chunkenc::FloatHistogram>>,
@@ -124,7 +127,7 @@ fn vector_op_right(
     bool,
     Option<Error>,
 ) {
-    let _ = (scalar, vector_f, vector_h, emit);
+    let _ = (scalar, vector_f, vector_h);
     (0.0, None, false, false, None)
 }
 
@@ -132,7 +135,7 @@ fn vector_op_scalar_left(
     scalar: f64,
     vector_f: f64,
     vector_h: Option<&Arc<mimir_tsdb::chunkenc::FloatHistogram>>,
-    emit: &EmitAnnotationFunc,
+    emit: &mut EmitAnnotationCallback<'_>,
 ) -> (
     f64,
     Option<Arc<mimir_tsdb::chunkenc::FloatHistogram>>,
@@ -140,7 +143,7 @@ fn vector_op_scalar_left(
     bool,
     Option<Error>,
 ) {
-    let _ = (scalar, vector_f, vector_h, emit);
+    let _ = (scalar, vector_f, vector_h);
     (0.0, None, false, false, None)
 }
 
@@ -148,7 +151,7 @@ fn vector_op_scalar_filter_left(
     scalar: f64,
     vector_f: f64,
     vector_h: Option<&Arc<mimir_tsdb::chunkenc::FloatHistogram>>,
-    emit: &EmitAnnotationFunc,
+    emit: &mut EmitAnnotationCallback<'_>,
 ) -> (
     f64,
     Option<Arc<mimir_tsdb::chunkenc::FloatHistogram>>,
@@ -156,7 +159,7 @@ fn vector_op_scalar_filter_left(
     bool,
     Option<Error>,
 ) {
-    let _ = (scalar, vector_f, vector_h, emit);
+    let _ = (scalar, vector_f, vector_h);
     (0.0, None, false, false, None)
 }
 
@@ -254,21 +257,7 @@ impl InstantVectorOperator for VectorScalarBinaryOperation {
         let mut f_index = 0usize;
         let mut h_index = 0usize;
 
-        let pending = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let emitted = std::sync::Arc::clone(&pending);
         let position = self.expression_position;
-        let emit: EmitAnnotationFunc = Box::new(move |generator| {
-            if let Ok(mut pending) = emitted.lock() {
-                pending.push(generator("", position));
-            }
-        });
-        let drain_annotations = |annotations: &mut Annotations| {
-            if let Ok(mut pending) = pending.lock() {
-                for annotation in pending.drain(..) {
-                    annotations.add(annotation);
-                }
-            }
-        };
 
         while f_index < left.len() || h_index < right.len() {
             let next = match (left.get(f_index), right.get(h_index)) {
@@ -297,18 +286,21 @@ impl InstantVectorOperator for VectorScalarBinaryOperation {
                 continue;
             };
             let vh_arc = vh.map(|h| Arc::new(h.clone()));
+            let mut emit = |generator: crate::types::AnnotationGenerator| {
+                self.annotations.add(generator("", position));
+            };
             let (f, h, keep, valid, err) = if self.scalar_is_left {
-                op_func(scalar, vf, None, vh_arc.as_ref(), true, true, &emit)
+                op_func(scalar, vf, None, vh_arc.as_ref(), true, true, &mut emit)
             } else {
-                op_func(vf, scalar, vh_arc.as_ref(), None, true, true, &emit)
+                op_func(vf, scalar, vh_arc.as_ref(), None, true, true, &mut emit)
             };
             if let Some(err) = err {
-                if native_histogram_error_to_annotation(&err, &emit) {
+                if native_histogram_error_to_annotation(&err, &mut emit) {
                     continue;
                 }
-                drain_annotations(&mut self.annotations);
                 return Err(err);
             }
+            drop(emit);
             let (mut f, mut h) = (f, h);
             if self.scalar_is_left && self.op.is_comparison_operator() && !self.return_bool {
                 f = vf;
@@ -365,8 +357,6 @@ impl InstantVectorOperator for VectorScalarBinaryOperation {
                 }
             }
         }
-
-        drain_annotations(&mut self.annotations);
 
         let out_floats = if f_reuse_input {
             left.truncate(f_write);

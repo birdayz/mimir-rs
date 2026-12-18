@@ -860,9 +860,6 @@ impl Engine {
                     crate::types::Error::NotSupported(reason) => {
                         EngineError::NotSupported(strip_not_supported_prefix(reason))
                     }
-                    crate::types::Error::Limit(message) => {
-                        EngineError::Other(format!("failed to prepare query: {message}"))
-                    }
                     other => EngineError::Other(other.to_string()),
                 });
             }

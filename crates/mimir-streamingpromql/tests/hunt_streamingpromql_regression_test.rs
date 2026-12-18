@@ -170,14 +170,14 @@ fn p0_7_histogram_binop_preserves_counter_reset_hint_compacts_and_warns() {
     });
     let h_not_reset = Arc::new(exp_hist(3.0, 6.0, CounterResetHint::NotCounterReset));
 
-    let emitted = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let emitted_clone = Arc::clone(&emitted);
-    let emit: mimir_streamingpromql::types::functions::EmitAnnotationFunc = Box::new(move |g| {
-        emitted_clone
-            .lock()
-            .unwrap()
-            .push(g("", mimir_promql::PositionRange::default()));
-    });
+    let mut emitted = Vec::new();
+    let mut emit = |g: Box<
+        dyn Fn(&str, mimir_promql::PositionRange) -> mimir_streamingpromql::types::Annotation
+            + Send
+            + Sync,
+    >| {
+        emitted.push(g("", mimir_promql::PositionRange::default()));
+    };
 
     // ADD: must NOT force GaugeType, MUST compact leading/trailing zero buckets, and MUST emit collision warning.
     let (_, out_add, keep, valid, err) = add_fn(
@@ -187,13 +187,13 @@ fn p0_7_histogram_binop_preserves_counter_reset_hint_compacts_and_warns() {
         Some(&h_not_reset),
         false,
         false,
-        &emit,
+        &mut emit,
     );
     assert!(err.is_none() && keep && valid);
     let out_add = out_add.unwrap();
     assert_ne!(out_add.counter_reset_hint, CounterResetHint::GaugeType);
     assert!(
-        !emitted.lock().unwrap().is_empty(),
+        !emitted.is_empty(),
         "expected counter reset collision warning on CounterReset + NotCounterReset"
     );
 
@@ -205,7 +205,7 @@ fn p0_7_histogram_binop_preserves_counter_reset_hint_compacts_and_warns() {
         Some(&h_not_reset),
         false,
         false,
-        &emit,
+        &mut emit,
     );
     assert!(err.is_none() && keep && valid);
     assert_eq!(
@@ -216,7 +216,7 @@ fn p0_7_histogram_binop_preserves_counter_reset_hint_compacts_and_warns() {
     // MUL: upstream MQE scales in place without compacting (only the histogram-histogram
     // ADD/SUB paths compact); the Go oracle fuzz (w5_fuzz_promql_frontend) pins this down.
     let (_, out_mul, keep, valid, err) =
-        mul_fn(0.0, 2.0, Some(&h_reset), None, false, false, &emit);
+        mul_fn(0.0, 2.0, Some(&h_reset), None, false, false, &mut emit);
     assert!(err.is_none() && keep && valid);
     let out_mul = out_mul.unwrap();
     assert_eq!(out_mul.positive_buckets, vec![0.0, 4.0, 0.0]);

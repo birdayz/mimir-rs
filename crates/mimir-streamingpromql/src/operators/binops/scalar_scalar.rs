@@ -10,7 +10,6 @@ use super::binary_operation::{
 };
 use crate::types::annotations::{Annotations, Error};
 use crate::types::data::ScalarData;
-use crate::types::functions::EmitAnnotationFunc;
 use crate::types::operator::{Operator, PrepareParams, ScalarOperator};
 
 pub struct ScalarScalarBinaryOperation {
@@ -100,17 +99,14 @@ impl ScalarOperator for ScalarScalarBinaryOperation {
             arithmetic_and_comparison_operation_func(self.op)
         }
         .ok_or_else(|| not_supported(self.op))?;
-        let pending = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let emitted = Arc::clone(&pending);
-        let emit: EmitAnnotationFunc = Box::new(move |generator| {
-            if let Ok(mut pending) = emitted.lock() {
-                pending.push(generator("", PositionRange::default()));
-            }
-        });
+        let mut emit = |generator: crate::types::AnnotationGenerator| {
+            self.annotations
+                .add(generator("", PositionRange::default()));
+        };
         for (idx, left_point) in left.samples.iter_mut().enumerate() {
             let right_point = right.samples.get(idx).copied().unwrap_or_default();
             let (f, h, keep, valid, err) =
-                op_func(left_point.f, right_point.f, None, None, true, true, &emit);
+                op_func(left_point.f, right_point.f, None, None, true, true, &mut emit);
             if let Some(err) = err {
                 return Err(err);
             }
@@ -132,11 +128,7 @@ impl ScalarOperator for ScalarScalarBinaryOperation {
             }
             left_point.f = f;
         }
-        if let Ok(mut pending) = pending.lock() {
-            for annotation in pending.drain(..) {
-                self.annotations.add(annotation);
-            }
-        }
+        drop(emit);
         let mut right_samples = right.samples;
         crate::types::pool::put_fpoint_slice(&mut right_samples, &self.tracker);
         Ok(left)

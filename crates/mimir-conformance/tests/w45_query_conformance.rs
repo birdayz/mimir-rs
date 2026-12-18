@@ -79,6 +79,10 @@ struct W45Response {
     #[serde(default)]
     current_by_source: Vec<u64>,
     #[serde(default)]
+    peak_before: u64,
+    #[serde(default)]
+    peak: u64,
+    #[serde(default)]
     experimental: Option<bool>,
     #[serde(default)]
     function_exists: bool,
@@ -336,21 +340,28 @@ fn w45_vector_scalar_returns_slices_and_emits_annotations() {
 
     // NativeHistogramErrorToAnnotation converts the histogram-schema error into a warning.
     let mut annotations = mimir_streamingpromql::types::Annotations::new();
-    let pending = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let emitted = std::sync::Arc::clone(&pending);
-    let emit: mimir_streamingpromql::types::functions::EmitAnnotationFunc =
-        Box::new(move |generator| emitted.lock().unwrap().push(generator));
+    let mut pending = Vec::new();
+    let mut emit = |generator: Box<
+        dyn Fn(
+                &str,
+                mimir_promql::posrange::PositionRange,
+            ) -> mimir_streamingpromql::types::Annotation
+            + Send
+            + Sync,
+    >| {
+        pending.push(generator("", Default::default()));
+    };
     let err = mimir_streamingpromql::types::Error::Message(
         mimir_tsdb::chunkenc::HistogramErrorKind::IncompatibleSchema
             .sentinel_message()
             .to_string(),
     );
     assert!(mimir_streamingpromql::operators::binops::vector_scalar::native_histogram_error_to_annotation(
-        &err, &emit
+        &err, &mut emit
     ));
-    let mut pending_guard = pending.lock().unwrap();
-    for generator in pending_guard.drain(..) {
-        annotations.add(generator("", Default::default()));
+    drop(emit);
+    for annotation in pending.drain(..) {
+        annotations.add(annotation);
     }
     let (warnings, _) = annotations.as_strings("m * 2", 10, 10);
     assert!(
@@ -511,6 +522,114 @@ fn w45_aggregation_memory_sources_match_go() {
 }
 
 #[test]
+fn w45_vector_scalar_oracle_matches_go() {
+    for (histogram, scalar, scalar_left, bool_mode) in [
+        (false, 2.0, false, false),
+        (false, 2.0, true, false),
+        (false, 2.0, true, true),
+        (true, 2.0, false, false),
+        (true, 2.0, true, false),
+    ] {
+        let mut r = req("vector-scalar");
+        r.points = 100;
+        r.histogram = histogram;
+        r.scalar = scalar;
+        r.scalar_left = scalar_left;
+        r.bool = bool_mode;
+        let go = oracle(&r);
+        assert!(go.error.is_empty(), "Go error: {}", go.error);
+
+        let tracker =
+            Arc::new(mimir_proto::client::streaming::MemoryConsumptionTracker::unlimited());
+        let tr = mimir_streamingpromql::QueryTimeRange::new_range(0, 99 * 60_000, 60_000);
+        let data = if histogram {
+            let mut hist = histogram_data(100);
+            let mut pooled =
+                mimir_streamingpromql::types::pool::get_hpoint_slice(100, &tracker).unwrap();
+            pooled.append(&mut hist.histograms);
+            hist.histograms = pooled;
+            hist
+        } else {
+            let mut floats = float_data(100);
+            let mut pooled =
+                mimir_streamingpromql::types::pool::get_fpoint_slice(100, &tracker).unwrap();
+            pooled.append(&mut floats.floats);
+            floats.floats = pooled;
+            floats
+        };
+        assert_eq!(
+            tracker.peak_estimated_memory_consumption_bytes(),
+            go.peak_before,
+            "histogram={histogram} scalar_left={scalar_left} bool={bool_mode}"
+        );
+
+        let vector = Box::new(TestOperator::new(
+            vec![series_labels(0)],
+            vec![data],
+            Arc::clone(&tracker),
+        ));
+        let scalar = Box::new(ScalarConstant::new(
+            2.0,
+            tr,
+            Arc::clone(&tracker),
+            Default::default(),
+        ));
+        let mut op = VectorScalarBinaryOperation::new(
+            scalar,
+            vector,
+            scalar_left,
+            if bool_mode {
+                mimir_promql::lex::ItemType::Eqlc
+            } else {
+                mimir_promql::lex::ItemType::Add
+            },
+            bool_mode,
+            tr,
+            Arc::clone(&tracker),
+            Default::default(),
+            false,
+        )
+        .unwrap();
+        op.series_metadata(&[], Arc::clone(&tracker)).unwrap();
+        let result = op.next_series().unwrap();
+        let floats: Vec<(i64, f64)> = result.floats.iter().map(|p| (p.t, p.f)).collect();
+        let go_floats: Vec<(i64, f64)> = go.floats.iter().map(|p| (p.t, p.f)).collect();
+        assert_eq!(floats, go_floats, "histogram={histogram}");
+        assert_eq!(result.histograms.len(), go.histograms, "histogram={histogram}");
+        let sources = [
+            mimir_proto::client::streaming::MemoryConsumptionSource::FPointSlices,
+            mimir_proto::client::streaming::MemoryConsumptionSource::HPointSlices,
+        ];
+        let got: Vec<u64> = sources.iter().map(|s| source_bytes(&tracker, *s)).collect();
+        assert_eq!(
+            got, go.current_by_source,
+            "histogram={histogram} scalar_left={scalar_left} bool={bool_mode}"
+        );
+        assert_eq!(
+            tracker.peak_estimated_memory_consumption_bytes(),
+            go.peak,
+            "histogram={histogram} scalar_left={scalar_left} bool={bool_mode} peak"
+        );
+        let mut result = result;
+        mimir_streamingpromql::types::pool::put_fpoint_slice(&mut result.floats, &tracker);
+        mimir_streamingpromql::types::pool::put_hpoint_slice(&mut result.histograms, &tracker);
+    }
+}
+
+#[test]
+fn w45_memory_limit_error_text_matches_go() {
+    let go = oracle(&req("memory-limit"));
+    let tracker = mimir_proto::client::streaming::MemoryConsumptionTracker::new(1, None);
+    let err = tracker
+        .increase_memory_consumption_by_source(
+            2,
+            mimir_proto::client::streaming::MemoryConsumptionSource::FPointSlices,
+        )
+        .unwrap_err();
+    assert_eq!(err.to_string(), go.error);
+}
+
+#[test]
 fn w45_mqe_memory_limit_error_text_matches_go() {
     let queries = [
         "sum(m)",
@@ -561,6 +680,14 @@ fn w45_range_function_scratch_matches_go() {
             vec![0],
             "{function} Go must release scratch"
         );
+        // The scratch slice is acquired and released inside the call, so only the peak reveals
+        // that it was ever allocated. This assertion fails on the pre-fix code.
+        assert!(
+            go.peak > go.peak_before,
+            "{function} Go must allocate scratch (peak={} peak_before={})",
+            go.peak,
+            go.peak_before
+        );
 
         let tracker =
             Arc::new(mimir_proto::client::streaming::MemoryConsumptionTracker::unlimited());
@@ -602,6 +729,11 @@ fn w45_range_function_scratch_matches_go() {
                 mimir_proto::client::streaming::MemoryConsumptionSource::Float64Slices
             ),
             0
+        );
+        assert_eq!(
+            tracker.peak_estimated_memory_consumption_bytes(),
+            go.peak,
+            "{function} peak memory must match Go"
         );
     }
 }

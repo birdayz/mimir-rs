@@ -14,8 +14,6 @@ import (
 	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/promql/parser/posrange"
 	"github.com/prometheus/prometheus/util/annotations"
-	"github.com/prometheus/prometheus/prompb"
-	"github.com/prometheus/prometheus/storage/remote"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/grafana/mimir/pkg/querier/stats"
@@ -65,6 +63,8 @@ type w45Case struct {
 	Histograms     int         `json:"histograms,omitempty"`
 	Current        []w45Source `json:"current,omitempty"`
 	CurrentBySrc   []uint64    `json:"current_by_source,omitempty"`
+	PeakBefore     uint64      `json:"peak_before,omitempty"`
+	Peak           uint64      `json:"peak,omitempty"`
 	Experimental   *bool       `json:"experimental,omitempty"`
 	FunctionExists bool        `json:"function_exists,omitempty"`
 	Formatted      string      `json:"formatted,omitempty"`
@@ -104,8 +104,6 @@ func cmdW45QueryOracles(input []byte) (any, error) {
 		return w45DoubleExponentialError(req.Scalar), nil
 	case "memory-limit":
 		return w45MemoryLimit(), nil
-	case "remote-read-invalid-matcher-type":
-		return w45RemoteReadMatcherType(), nil
 	case "query-memory-limit":
 		return w45QueryMemoryLimit(req), nil
 	default:
@@ -201,6 +199,25 @@ func w45InstantVectorData(n int, hist bool) types.InstantVectorSeriesData {
 	return types.InstantVectorSeriesData{Histograms: points}
 }
 
+func w45InstantVectorDataTracked(n int, hist bool, tracker *limiter.MemoryConsumptionTracker) (types.InstantVectorSeriesData, error) {
+	if !hist {
+		points, err := types.FPointSlicePool.Get(n, tracker)
+		if err != nil {
+			return types.InstantVectorSeriesData{}, err
+		}
+		points = append(points, w45PointSlices(n)...)
+		return types.InstantVectorSeriesData{Floats: points}, nil
+	}
+	points, err := types.HPointSlicePool.Get(n, tracker)
+	if err != nil {
+		return types.InstantVectorSeriesData{}, err
+	}
+	for i := 0; i < n; i++ {
+		points = append(points, promql.HPoint{T: int64(i) * 60_000, H: w45Histogram(i)})
+	}
+	return types.InstantVectorSeriesData{Histograms: points}, nil
+}
+
 func w45MemorySnapshot(t *limiter.MemoryConsumptionTracker, sources []limiter.MemoryConsumptionSource) []w45Source {
 	out := make([]w45Source, 0, len(sources))
 	for _, s := range sources {
@@ -230,9 +247,14 @@ func w45VectorScalar(req w45Request) (w45Case, error) {
 		op = parser.ItemType(parser.EQLC)
 	}
 	scalarOp := scalars.NewScalarConstant(req.Scalar, tr, memTracker, posrange.PositionRange{})
+	inputData, err := w45InstantVectorDataTracked(req.Points, req.Histogram, memTracker)
+	if err != nil {
+		return out, err
+	}
+	out.PeakBefore = memTracker.PeakEstimatedMemoryConsumptionBytes()
 	vec := &operators.TestOperator{
 		Series:                   []labels.Labels{w45Labels(0)},
-		Data:                     []types.InstantVectorSeriesData{w45InstantVectorData(req.Points, req.Histogram)},
+		Data:                     []types.InstantVectorSeriesData{inputData},
 		MemoryConsumptionTracker: memTracker,
 	}
 	params := &planning.OperatorParameters{
@@ -263,6 +285,7 @@ func w45VectorScalar(req w45Request) (w45Case, error) {
 		memTracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.FPointSlices),
 		memTracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.HPointSlices),
 	}
+	out.Peak = memTracker.PeakEstimatedMemoryConsumptionBytes()
 	return out, nil
 }
 
@@ -364,6 +387,7 @@ func w45RangeFunction(req w45Request) (w45Case, error) {
 			warnings.Add(err)
 		}
 	}
+	out.PeakBefore = memTracker.PeakEstimatedMemoryConsumptionBytes()
 	f, hasFloat, _, err := def(step, args, tr, emit, memTracker)
 	if err != nil {
 		out.Error = err.Error()
@@ -373,6 +397,7 @@ func w45RangeFunction(req w45Request) (w45Case, error) {
 	out.Warnings, _ = warnings.AsStrings(req.Expr, 0, 0)
 	out.Current = w45MemorySnapshot(memTracker, []limiter.MemoryConsumptionSource{limiter.Float64Slices})
 	out.CurrentBySrc = []uint64{memTracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.Float64Slices)}
+	out.Peak = memTracker.PeakEstimatedMemoryConsumptionBytes()
 	return out, nil
 }
 
@@ -381,15 +406,6 @@ func w45MemoryLimit() w45Case {
 	counter := prometheus.NewCounter(prometheus.CounterOpts{Name: "w45_rejected_total"})
 	memTracker := limiter.NewMemoryConsumptionTracker(context.Background(), 1, counter, "")
 	if err := memTracker.IncreaseMemoryConsumption(2, limiter.FPointSlices); err != nil {
-		out.Error = err.Error()
-	}
-	return out
-}
-
-func w45RemoteReadMatcherType() w45Case {
-	out := w45Case{Op: "remote-read-invalid-matcher-type"}
-	_, err := remote.FromLabelMatchers([]*prompb.LabelMatcher{{Type: 7, Name: "foo", Value: "bar"}})
-	if err != nil {
 		out.Error = err.Error()
 	}
 	return out

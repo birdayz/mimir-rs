@@ -313,7 +313,7 @@ impl AvgAggregationGroup {
         step_count: usize,
         tracker: &mimir_proto::client::streaming::MemoryConsumptionTracker,
     ) -> Result<(), Error> {
-        if self.floats.is_empty() {
+        if self.floats.capacity() == 0 {
             self.floats = crate::types::pool::get_f64_slice(step_count, tracker)?;
             self.float_compensating_means = crate::types::pool::get_f64_slice(step_count, tracker)?;
             let mut present = crate::types::pool::get_bool_slice(step_count, tracker)?;
@@ -328,7 +328,7 @@ impl AvgAggregationGroup {
         step_count: usize,
         tracker: &mimir_proto::client::streaming::MemoryConsumptionTracker,
     ) -> Result<(), Error> {
-        if self.histograms.is_empty() {
+        if self.histograms.capacity() == 0 {
             self.histograms = crate::types::pool::get_histogram_pointer_slice(step_count, tracker)?;
             self.histogram_compensating_values =
                 crate::types::pool::get_histogram_pointer_slice(step_count, tracker)?;
@@ -368,11 +368,11 @@ impl AvgAggregationGroup {
                     self.float_compensating_means[idx] = new_c;
                     continue;
                 }
-                if self.float_means.is_empty() {
+                if self.float_means.capacity() == 0 {
                     self.float_means =
                         crate::types::pool::get_f64_slice(time_range.step_count, tracker)?;
                 }
-                if self.incremental_means.is_empty() {
+                if self.incremental_means.capacity() == 0 {
                     let mut inc =
                         crate::types::pool::get_bool_slice(time_range.step_count, tracker)?;
                     inc.truncate(time_range.step_count);
@@ -536,7 +536,7 @@ impl AggregationGroup for AvgAggregationGroup {
         if data.floats.is_empty() && data.histograms.is_empty() {
             return Ok(());
         }
-        if self.group_series_counts.is_empty() {
+        if self.group_series_counts.capacity() == 0 {
             self.group_series_counts =
                 crate::types::pool::get_f64_slice(time_range.step_count, tracker)?;
         }
@@ -648,7 +648,7 @@ impl AggregationGroup for CountGroupAggregationGroup {
         _: usize,
         _: bool,
     ) -> Result<(), Error> {
-        if (!data.floats.is_empty() || !data.histograms.is_empty()) && self.values.is_empty() {
+        if (!data.floats.is_empty() || !data.histograms.is_empty()) && self.values.capacity() == 0 {
             self.values = crate::types::pool::get_f64_slice(time_range.step_count, tracker)?;
         }
         for p in &data.floats {
@@ -735,7 +735,7 @@ impl AggregationGroup for MinMaxAggregationGroup {
         if !data.histograms.is_empty() {
             emit_histogram_ignored(if self.is_max { "max" } else { "min" }, emit_annotation);
         }
-        if !data.floats.is_empty() && self.float_values.is_empty() {
+        if !data.floats.is_empty() && self.float_values.capacity() == 0 {
             self.float_values = crate::types::pool::get_f64_slice(time_range.step_count, tracker)?;
             let mut present = crate::types::pool::get_bool_slice(time_range.step_count, tracker)?;
             present.truncate(time_range.step_count);
@@ -826,7 +826,7 @@ impl AggregationGroup for StddevStdvarAggregationGroup {
                 emit_annotation,
             );
         }
-        if !data.floats.is_empty() && self.floats.is_empty() {
+        if !data.floats.is_empty() && self.floats.capacity() == 0 {
             self.floats = crate::types::pool::get_f64_slice(time_range.step_count, tracker)?;
             self.float_means = crate::types::pool::get_f64_slice(time_range.step_count, tracker)?;
             self.group_series_counts =
@@ -910,7 +910,7 @@ impl AggregationGroup for QuantileAggregationGroup {
         if data.floats.is_empty() {
             return Ok(());
         }
-        if self.groups.is_empty() {
+        if self.groups.capacity() == 0 {
             self.groups =
                 crate::types::pool::get_quantile_group_slices(time_range.step_count, tracker)?;
         }
@@ -973,7 +973,7 @@ impl SumAggregationGroup {
         step_count: usize,
         tracker: &mimir_proto::client::streaming::MemoryConsumptionTracker,
     ) -> Result<(), Error> {
-        if self.float_sums.is_empty() {
+        if self.float_sums.capacity() == 0 {
             self.float_sums = crate::types::pool::get_f64_slice(step_count, tracker)?;
             self.float_compensating_values =
                 crate::types::pool::get_f64_slice(step_count, tracker)?;
@@ -989,7 +989,7 @@ impl SumAggregationGroup {
         step_count: usize,
         tracker: &mimir_proto::client::streaming::MemoryConsumptionTracker,
     ) -> Result<(), Error> {
-        if self.histogram_sums.is_empty() {
+        if self.histogram_sums.capacity() == 0 {
             self.histogram_sums =
                 crate::types::pool::get_histogram_pointer_slice(step_count, tracker)?;
             self.histogram_compensating_values =
