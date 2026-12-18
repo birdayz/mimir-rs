@@ -176,8 +176,9 @@ fn write_optional_string_vec(out: &mut Vec<u8>, key: &[u8], values: &[String]) {
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-/// Writes a quoted JSON string with encoding/json's escaping, including
-/// U+2028/U+2029 (which serde_json leaves as literal UTF-8).
+/// Writes a quoted JSON string with jsoniter's EscapeHTML:false escaping:
+/// control bytes use \\u00XX (including backspace and form feed), and
+/// U+2028/U+2029 stay as literal UTF-8, matching stream.WriteString.
 fn write_json_string(out: &mut Vec<u8>, value: &str) {
     out.push(b'"');
     let bytes = value.as_bytes();
@@ -187,8 +188,6 @@ fn write_json_string(out: &mut Vec<u8>, value: &str) {
         let escape: &[u8] = match bytes[i] {
             b'"' => b"\\\"",
             b'\\' => b"\\\\",
-            0x08 => b"\\b",
-            0x0c => b"\\f",
             b'\n' => b"\\n",
             b'\r' => b"\\r",
             b'\t' => b"\\t",
@@ -212,19 +211,7 @@ fn write_json_string(out: &mut Vec<u8>, value: &str) {
             }
             _ => {
                 let ch = value[i..].chars().next().unwrap_or('\u{fffd}');
-                let len = ch.len_utf8();
-                if ch == '\u{2028}' || ch == '\u{2029}' {
-                    out.extend_from_slice(&bytes[start..i]);
-                    out.extend_from_slice(if ch == '\u{2028}' {
-                        b"\\u2028"
-                    } else {
-                        b"\\u2029"
-                    });
-                    i += len;
-                    start = i;
-                    continue;
-                }
-                i += len;
+                i += ch.len_utf8();
                 continue;
             }
         };
@@ -2748,45 +2735,27 @@ mod tests {
     }
 
     #[test]
-    fn json_string_escaping_matches_go_encoding_json() {
-        let mut samples = vec![
-            String::new(),
-            "plain".to_string(),
-            "quo\"te back\\slash".to_string(),
-            "ctl \u{0}\u{1}\u{8}\u{9}\u{a}\u{c}\u{d}\u{1f}\u{7f} end".to_string(),
-            "héllo wörld ✓ \u{1F600}".to_string(),
-            "<tag> & <b>".to_string(),
+    fn json_string_escaping_matches_jsoniter() {
+        let cases: Vec<(&str, &[u8])> = vec![
+            ("", b"\"\""),
+            ("plain", b"\"plain\""),
+            ("quo\"te back\\slash", b"\"quo\\\"te back\\\\slash\""),
+            (
+                "ctl \u{0}\u{1}\u{8}\u{9}\u{a}\u{c}\u{d}\u{1f}\u{7f} end",
+                "\"ctl \\u0000\\u0001\\u0008\\t\\n\\u000c\\r\\u001f\u{7f} end\"".as_bytes(),
+            ),
+            (
+                "héllo wörld ✓ \u{1F600}",
+                "\"héllo wörld ✓ \u{1F600}\"".as_bytes(),
+            ),
+            ("<tag> & <b>", b"\"<tag> & <b>\""),
+            ("a\u{2028}b\u{2029}c", "\"a\u{2028}b\u{2029}c\"".as_bytes()),
         ];
-        let mut seed = 9;
-        for _ in 0..2000 {
-            let len = (next(&mut seed) % 24) as usize;
-            let text: String = (0..len)
-                .map(|_| {
-                    let code = match next(&mut seed) % 5 {
-                        0 => next(&mut seed) % 0x20,
-                        1 => 0x22,
-                        2 => 0x5c,
-                        3 => 0x20 + next(&mut seed) % 0x5f,
-                        _ => 0xa0 + next(&mut seed) % 0x2000,
-                    };
-                    char::from_u32(code as u32).unwrap_or('x')
-                })
-                .collect();
-            samples.push(text);
-        }
-        for text in samples {
+        for (text, expected) in cases {
             let mut out = Vec::new();
-            write_json_string(&mut out, &text);
-            let expected = serde_json::to_string(&text)
-                .unwrap()
-                .replace('\u{2028}', "\\u2028")
-                .replace('\u{2029}', "\\u2029")
-                .into_bytes();
+            write_json_string(&mut out, text);
             assert_eq!(out, expected, "{text:?}");
         }
-        let mut out = Vec::new();
-        write_json_string(&mut out, "a\u{2028}b\u{2029}c");
-        assert_eq!(out, br#""a\u2028b\u2029c""#);
     }
 
     fn query_fixtures() -> Vec<PrometheusResponse> {

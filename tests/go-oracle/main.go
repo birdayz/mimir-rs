@@ -180,8 +180,8 @@ func main() {
 		out, err = cmdCodecQueryResponse(input)
 	case "anh-marshal":
 		out, err = cmdANHMarshal(input)
-	case "anh-middleware":
-		out, err = cmdANHMiddleware(input)
+	case "anh-non-finite":
+		out, err = cmdANHNonFinite(input)
 	case "ruler-restore":
 		out, err = cmdRulerRestore(input)
 	case "am-config-load-error":

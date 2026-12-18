@@ -69,6 +69,70 @@ struct CodecResponseOut {
 }
 
 #[derive(Debug, Deserialize)]
+struct CorsPreflightOut {
+    status: u16,
+    headers: BTreeMap<String, String>,
+}
+
+fn go_cors_preflight(
+    method: &str,
+    origin: &str,
+    request_method: &str,
+    request_headers: &[&str],
+) -> CorsPreflightOut {
+    invoke_oracle(
+        "am-cors-preflight",
+        &json!({
+            "method": method,
+            "origin": origin,
+            "request_method": request_method,
+            "request_headers": request_headers,
+        }),
+    )
+    .expect("am-cors-preflight")
+}
+
+fn cors_headers(response: &http::Response<axum::body::Body>) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    for name in [
+        "vary",
+        "access-control-allow-origin",
+        "access-control-allow-methods",
+        "access-control-allow-headers",
+        "access-control-expose-headers",
+        "access-control-allow-credentials",
+        "access-control-max-age",
+        "cache-control",
+    ] {
+        if let Some(value) = response.headers().get(name) {
+            headers.insert(name.to_string(), value.to_str().unwrap().to_string());
+        }
+    }
+    headers
+}
+
+fn go_cors_headers(out: &CorsPreflightOut) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    for (name, value) in &out.headers {
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "vary"
+                | "access-control-allow-origin"
+                | "access-control-allow-methods"
+                | "access-control-allow-headers"
+                | "access-control-expose-headers"
+                | "access-control-allow-credentials"
+                | "access-control-max-age"
+                | "cache-control"
+        ) {
+            headers.insert(lower, value.clone());
+        }
+    }
+    headers
+}
+
+#[derive(Debug, Deserialize)]
 struct RestoreOut {
     query_calls: usize,
     restored: bool,
@@ -408,6 +472,103 @@ fn query_range_fractional_step_and_timestamp_bytes_match_go() {
 }
 
 #[test]
+fn codec_json_string_escaping_matches_go_jsoniter() {
+    ensure_go_oracle_built().expect("build go oracle");
+    let special_name = "line\u{2028}para\u{2029}back\u{0008}form\u{000c}";
+    let special_value = "\u{2028}\u{2029}\u{0008}\u{000c}\"\\ <tag> & héllo";
+    let special_status = "success-\u{2028}-\u{2029}-\u{0008}-\u{000c}";
+    let go: CodecResponseOut = invoke_oracle(
+        "codec-query-response",
+        &json!({
+            "status": special_status,
+            "result_type": "matrix",
+            "labels": [
+                {"name": "__name__", "value": "up"},
+                {"name": special_name, "value": special_value}
+            ],
+            "timestamp_ms": 1_700_000_015_500_i64,
+            "value": 1.5,
+        }),
+    )
+    .expect("codec-query-response");
+    let response = PrometheusResponse {
+        status: special_status.to_string(),
+        data: Some(PrometheusData {
+            result_type: "matrix".to_string(),
+            result: vec![SampleStream {
+                labels: vec![label("__name__", "up"), label(special_name, special_value)],
+                samples: vec![FloatSample {
+                    value: 1.5,
+                    timestamp_ms: 1_700_000_015_500,
+                }],
+                histograms: Vec::new(),
+            }],
+        }),
+        ..Default::default()
+    };
+    let actual = mimir_frontend::querymiddleware::codec_json::encode_query_response(&response)
+        .expect("encode response");
+    assert_eq!(String::from_utf8(actual).unwrap(), go.json);
+    assert!(
+        !go.json.contains("\\u2028"),
+        "U+2028 must stay literal: {}",
+        go.json
+    );
+    assert!(
+        !go.json.contains("\\u2029"),
+        "U+2029 must stay literal: {}",
+        go.json
+    );
+    assert!(
+        go.json.contains("\\u0008"),
+        "backspace must be \\u0008: {}",
+        go.json
+    );
+    assert!(
+        go.json.contains("\\u000c"),
+        "form feed must be \\u000c: {}",
+        go.json
+    );
+}
+
+#[test]
+fn active_native_histogram_non_finite_first_metric_matches_go() {
+    ensure_go_oracle_built().expect("build go oracle");
+    // The non-finite metric is deliberately FIRST. jsoniter keeps encoding
+    // after the failure, so later metrics wrap the error with their field and
+    // container names.
+    for (name, series, buckets) in [
+        ("metric_a", 0, 0), // 0/0 = NaN
+        ("metric_a", 0, 3), // 3/0 = +Inf
+    ] {
+        let items = json!([
+            {"metric": name, "series_count": series, "bucket_count": buckets},
+            {"metric": "metric_b", "series_count": 1, "bucket_count": 2},
+            {"metric": "metric_c", "series_count": 4, "bucket_count": 2},
+        ]);
+        let go: AnhOut = invoke_oracle(
+            "anh-non-finite",
+            &json!({"items": items.clone(), "encoding": "json"}),
+        )
+        .expect("anh-non-finite");
+        let mut go_body = B64.decode(go.body_b64).unwrap();
+        if go.content_encoding == "snappy" {
+            go_body = snap::raw::Decoder::new().decompress_vec(&go_body).unwrap();
+        }
+        let partial = serde_json::to_vec(&json!({"data": items})).unwrap();
+        let (status, content_encoding, rust_body) = anh_rust_response(partial, None);
+        assert_eq!(go.status, 500, "Go must fail marshaling {name}");
+        assert_eq!(status, go.status, "status for {name}");
+        assert_eq!(content_encoding, go.content_encoding);
+        assert_eq!(
+            String::from_utf8(rust_body).unwrap(),
+            String::from_utf8(go_body).unwrap(),
+            "error body for {name}"
+        );
+    }
+}
+
+#[test]
 fn sharding_control_error_uses_go_strconv_text() {
     let req = http::Request::builder()
         .uri("/prometheus/api/v1/query_range?query=up&start=1700000000&end=1700000030&step=15")
@@ -691,7 +852,9 @@ async fn alertmanager_v2_cors_cache_headers_and_receiver_bytes() {
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), 200);
+    let go = go_cors_preflight("GET", "https://grafana.example", "", &[]);
+    assert_eq!(response.status(), go.status);
+    assert_eq!(cors_headers(&response), go_cors_headers(&go));
     assert_eq!(response.headers()["vary"], "Origin");
     assert_eq!(response.headers()["access-control-allow-origin"], "*");
     assert_eq!(response.headers()["cache-control"], "no-store");
@@ -710,6 +873,14 @@ async fn alertmanager_v2_cors_cache_headers_and_receiver_bytes() {
         )
         .await
         .unwrap();
+    let go = go_cors_preflight(
+        "OPTIONS",
+        "https://grafana.example",
+        "GET",
+        &["x-scope-orgid"],
+    );
+    assert_eq!(response.status(), go.status);
+    assert_eq!(cors_headers(&response), go_cors_headers(&go));
     assert_eq!(response.status(), 204);
     assert_eq!(
         response.headers()["vary"],
@@ -742,6 +913,14 @@ async fn alertmanager_v2_cors_cache_headers_and_receiver_bytes() {
         )
         .await
         .unwrap();
+    let go = go_cors_preflight(
+        "OPTIONS",
+        "https://grafana.example",
+        "GET",
+        &["accept, content-type, x-requested-with"],
+    );
+    assert_eq!(response.status(), go.status);
+    assert_eq!(cors_headers(&response), go_cors_headers(&go));
     assert_eq!(response.status(), 204);
     assert_eq!(response.headers()["access-control-allow-origin"], "*");
     assert_eq!(response.headers()["access-control-allow-methods"], "GET");

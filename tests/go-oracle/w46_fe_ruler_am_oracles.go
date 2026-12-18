@@ -23,9 +23,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -102,6 +99,7 @@ func cmdPrometheusExponentialBuckets(input []byte) (*exponentialBucketsOut, erro
 }
 
 type corsPreflightIn struct {
+	Method         string            `json:"method"`
 	Origin         string            `json:"origin"`
 	RequestMethod  string            `json:"request_method"`
 	RequestHeaders []string          `json:"request_headers"`
@@ -124,9 +122,17 @@ func cmdAMCORSHeaders(input []byte) (*corsPreflightOut, error) {
 		w.Header().Set("Cache-Control", "no-store")
 	})
 	h := cors.Default().Handler(next)
-	req := httptest.NewRequest(http.MethodOptions, "/api/v2/status", nil)
-	req.Header.Set("Origin", in.Origin)
-	req.Header.Set("Access-Control-Request-Method", in.RequestMethod)
+	method := in.Method
+	if method == "" {
+		method = http.MethodOptions
+	}
+	req := httptest.NewRequest(method, "/api/v2/status", nil)
+	if in.Origin != "" {
+		req.Header.Set("Origin", in.Origin)
+	}
+	if in.RequestMethod != "" {
+		req.Header.Set("Access-Control-Request-Method", in.RequestMethod)
+	}
 	for _, value := range in.RequestHeaders {
 		req.Header.Add("Access-Control-Request-Headers", value)
 	}
@@ -433,181 +439,50 @@ func anhResponse(status int, body []byte, encoding string) *anhMarshalOut {
 	return out
 }
 
-
-type anhMiddlewareIn struct {
-	Partials []string `json:"partials"`
+type anhNonFiniteIn struct {
+	Items    []anhNonFiniteItem `json:"items"`
+	Encoding string             `json:"encoding"`
 }
 
-// anh-middleware runs the real, unexported
-// shardActiveNativeHistogramMetricsMiddleware. Because mergeResponses and the
-// middleware constructor are unexported, this generates a temporary helper
-// test inside the upstream querymiddleware package, runs it, and returns the
-// actual response from the production code path.
-func cmdANHMiddleware(input []byte) (*anhMarshalOut, error) {
-	var in anhMiddlewareIn
+type anhNonFiniteItem struct {
+	Metric      string `json:"metric"`
+	SeriesCount uint64 `json:"series_count"`
+	BucketCount uint64 `json:"bucket_count"`
+}
+
+// anh-non-finite marshals the exact production response struct with
+// jsoniter.ConfigDefault, the same encoder used by the active-native-histogram
+// middleware. Non-finite averages make Marshal fail; the middleware turns that
+// failure into a 500 response with the marshaler error in the body.
+func cmdANHNonFinite(input []byte) (*anhMarshalOut, error) {
+	var in anhNonFiniteIn
 	if err := json.Unmarshal(input, &in); err != nil {
 		return nil, err
 	}
-	// The oracle runs from an arbitrary working directory. Its executable
-	// lives under <mimir>/.ref/mimir/cmd/..., so resolve the module root from
-	// the executable path. The helper must be a file in the querymiddleware
-	// package itself to reach the unexported middleware constructor.
-	exe, err := os.Executable()
-	if err != nil {
-		return nil, err
+	encoding := in.Encoding
+	if encoding == "" {
+		encoding = "json"
 	}
-	moduleRoot := filepath.Dir(filepath.Dir(filepath.Dir(exe)))
-	pkgDir := filepath.Join(moduleRoot, "pkg", "frontend", "querymiddleware")
-	if _, err := os.Stat(pkgDir); err != nil {
-		return nil, err
+	merged := cardinality.ActiveNativeHistogramMetricsResponse{
+		Data: make([]cardinality.ActiveMetricWithBucketCount, 0, len(in.Items)),
 	}
-
-	helper := `package querymiddleware
-
-import (
-	"bytes"
-	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
-	"os"
-	"testing"
-
-	"github.com/go-kit/log"
-	"github.com/grafana/dskit/user"
-
-	"github.com/grafana/mimir/pkg/cardinality"
-	"github.com/grafana/mimir/pkg/storage/sharding"
-)
-
-type w46PartialRoundTripper struct{ partials [][]byte }
-
-func (p w46PartialRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
-	if err := r.ParseForm(); err != nil {
-		return nil, err
-	}
-	req, err := cardinality.DecodeActiveSeriesRequestFromValues(r.Form)
-	if err != nil {
-		return nil, err
-	}
-	shard, _, err := sharding.ShardFromMatchers(req.Matchers)
-	if err != nil {
-		return nil, err
-	}
-	idx := 0
-	if shard != nil {
-		idx = int(shard.ShardIndex)
-	}
-	if idx >= len(p.partials) {
-		idx = 0
-	}
-	return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(p.partials[idx])), Header: http.Header{}}, nil
-}
-
-type w46Limits struct{ Limits }
-
-func (w46Limits) QueryShardingTotalShards(string) int     { return 2 }
-func (w46Limits) QueryShardingMaxShardedQueries(string) int { return 128 }
-func (w46Limits) CardinalityShardingMaxShardedQueries(string) int {
-	return 0
-}
-
-func w46RunANHMiddleware(partials [][]byte) (int, http.Header, []byte, error) {
-	upstream := w46PartialRoundTripper{partials: partials}
-	mw := newShardActiveNativeHistogramMetricsMiddleware(upstream, 0, w46Limits{}, log.NewNopLogger())
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/cardinality/active_native_histogram_metrics?selector=%7B__name__%3D~%22.%2B%22%7D", nil)
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	ctx := user.InjectOrgID(req.Context(), "test")
-	req = req.WithContext(ctx)
-	resp, err := mw.RoundTrip(req)
-	if err != nil {
-		return 0, nil, nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	return resp.StatusCode, resp.Header, body, err
-}
-
-func TestW46ANHMiddlewareOracle(t *testing.T) {
-	var rawPartials []string
-	if err := json.NewDecoder(os.Stdin).Decode(&rawPartials); err != nil {
-		t.Fatal(err)
-	}
-	partials := make([][]byte, len(rawPartials))
-	for i, partial := range rawPartials {
-		partials[i] = []byte(partial)
-	}
-	status, header, body, err := w46RunANHMiddleware(partials)
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := map[string]any{
-		"status": status,
-		"header": header,
-		"body":   body,
-	}
-	json.NewEncoder(os.Stdout).Encode(out)
-}
-`
-	helperFile, err := os.CreateTemp(pkgDir, "w46anh*_test.go")
-	if err != nil {
-		return nil, err
-	}
-	helperPath := helperFile.Name()
-	defer os.Remove(helperPath)
-	if _, err := helperFile.WriteString(helper); err != nil {
-		_ = helperFile.Close()
-		return nil, err
-	}
-	if err := helperFile.Close(); err != nil {
-		return nil, err
-	}
-
-	payload, err := json.Marshal(in.Partials)
-	if err != nil {
-		return nil, err
-	}
-	cmd := exec.Command("go", "test", "-mod=vendor", "-v", "-run", "^TestW46ANHMiddlewareOracle$", "-count=1", ".")
-	cmd.Dir = pkgDir
-	cmd.Stdin = bytes.NewReader(payload)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("go test %s: %w: %s%s", cmd.Args, err, stdout.String(), stderr.String())
-	}
-	line, err := readJSONLine(stdout.Bytes())
-	if err != nil {
-		return nil, err
-	}
-	var out struct {
-		Status int `json:"status"`
-		Header http.Header `json:"header"`
-		Body []byte `json:"body"`
-	}
-	if err := json.Unmarshal(line, &out); err != nil {
-		return nil, fmt.Errorf("decode helper output %q: %w", stdout.String(), err)
-	}
-	result := &anhMarshalOut{
-		Status:      out.Status,
-		ContentType: out.Header.Get("Content-Type"),
-		BodyB64:     base64.StdEncoding.EncodeToString(out.Body),
-	}
-	if encoding := out.Header.Get("Content-Encoding"); encoding != "" {
-		result.ContentEncoding = encoding
-	}
-	return result, nil
-}
-
-func readJSONLine(data []byte) ([]byte, error) {
-	for _, line := range bytes.Split(data, []byte("\n")) {
-		if len(line) > 0 && line[0] == '{' {
-			return line, nil
+	for _, item := range in.Items {
+		entry := cardinality.ActiveMetricWithBucketCount{
+			Metric:      item.Metric,
+			SeriesCount: item.SeriesCount,
+			BucketCount: item.BucketCount,
 		}
+		entry.UpdateAverage()
+		merged.Data = append(merged.Data, entry)
 	}
-	return nil, fmt.Errorf("no JSON line in %q", data)
+	body, err := jsoniter.ConfigDefault.Marshal(merged)
+	status := http.StatusOK
+	if err != nil {
+		status = http.StatusInternalServerError
+		body = []byte(fmt.Sprintf(`{"status":"error","error":"%s"}`, err.Error()))
+	}
+	return anhResponse(status, body, encoding), nil
 }
-
 
 type failOnceRestoreQueryable struct {
 	calls int
