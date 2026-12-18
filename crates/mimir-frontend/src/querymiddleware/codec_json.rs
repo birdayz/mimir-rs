@@ -246,34 +246,28 @@ fn write_i64(out: &mut Vec<u8>, value: i64) {
 
 /// Writes a Prometheus timestamp (seconds with up to millisecond precision) as a JSON number.
 pub(crate) fn write_timestamp_ms(out: &mut Vec<u8>, timestamp_ms: i64) {
-    if timestamp_ms >= 0 && timestamp_ms % 1000 == 0 {
-        write_u64(out, (timestamp_ms as u64) / 1000);
-        return;
-    }
+    let negative = timestamp_ms < 0;
     let absolute = timestamp_ms.unsigned_abs();
+    let seconds = absolute / 1000;
     let fraction = (absolute % 1000) as u32;
     // Beyond 15 significant digits the decimal text no longer round-trips through f64.
     if fraction != 0 && absolute >= 1_000_000_000_000_000 {
-        let value = timestamp_json(timestamp_ms);
-        let _ = serde_json::to_writer(&mut *out, &value);
+        if negative {
+            out.push(b'-');
+        }
+        write_u64(out, seconds);
+        out.push(b'.');
+        out.extend_from_slice(format!("{fraction:03}").as_bytes());
         return;
     }
-    if timestamp_ms < 0 {
+    if negative {
         out.push(b'-');
     }
-    write_u64(out, absolute / 1000);
+    write_u64(out, seconds);
     if fraction != 0 {
         out.push(b'.');
-        let digits = [
-            b'0' + (fraction / 100) as u8,
-            b'0' + (fraction / 10 % 10) as u8,
-            b'0' + (fraction % 10) as u8,
-        ];
-        let mut len = 3;
-        while digits[len - 1] == b'0' {
-            len -= 1;
-        }
-        out.extend_from_slice(&digits[..len]);
+        // jsonutil.MarshalTimestamp always writes exactly three fractional digits.
+        out.extend_from_slice(format!("{fraction:03}").as_bytes());
     }
 }
 
@@ -527,33 +521,6 @@ fn write_histogram(out: &mut Vec<u8>, histogram: Option<&FloatHistogram>) -> Res
     }
     out.push(b'}');
     Ok(())
-}
-
-/// Slow-path timestamp used only where the decimal text would not survive an f64 round-trip.
-fn timestamp_json(timestamp_ms: i64) -> Value {
-    let negative = timestamp_ms < 0;
-    let absolute = timestamp_ms.unsigned_abs();
-    let seconds = absolute / 1000;
-    let fraction = absolute % 1000;
-    let mut formatted = String::new();
-    if negative {
-        formatted.push('-');
-    }
-    formatted.push_str(&seconds.to_string());
-    if fraction != 0 {
-        formatted.push('.');
-        if fraction < 100 {
-            formatted.push('0');
-        }
-        if fraction < 10 {
-            formatted.push('0');
-        }
-        formatted.push_str(&fraction.to_string());
-    }
-    match serde_json::from_str(&formatted) {
-        Ok(value) => value,
-        Err(_) => Value::from(timestamp_ms as f64 / 1000.0),
-    }
 }
 
 fn format_float(value: f64) -> String {
@@ -2360,13 +2327,8 @@ mod legacy {
         formatted.push_str(&seconds.to_string());
         if fraction != 0 {
             formatted.push('.');
-            if fraction < 100 {
-                formatted.push('0');
-            }
-            if fraction < 10 {
-                formatted.push('0');
-            }
-            formatted.push_str(&fraction.to_string());
+            // jsonutil.MarshalTimestamp always writes exactly three digits.
+            formatted.push_str(&format!("{fraction:03}"));
         }
         match serde_json::from_str(&formatted) {
             Ok(value) => value,
@@ -2699,14 +2661,14 @@ mod tests {
         let expected = [
             (0, "0"),
             (1000, "1"),
-            (100, "0.1"),
-            (50, "0.05"),
+            (100, "0.100"),
+            (50, "0.050"),
             (5, "0.005"),
-            (120, "0.12"),
-            (1500, "1.5"),
-            (-100, "-0.1"),
+            (120, "0.120"),
+            (1500, "1.500"),
+            (-100, "-0.100"),
             (-5, "-0.005"),
-            (-1500, "-1.5"),
+            (-1500, "-1.500"),
             (-2000, "-2"),
             (1_700_000_000_123, "1700000000.123"),
         ];
@@ -2720,7 +2682,22 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_formatting_matches_legacy() {
+    fn timestamp_formatting_matches_exact_decimal() {
+        fn expected(value: i64) -> Vec<u8> {
+            let mut out = Vec::new();
+            let absolute = value.unsigned_abs();
+            if value < 0 {
+                out.push(b'-');
+            }
+            out.extend_from_slice((absolute / 1000).to_string().as_bytes());
+            let fraction = absolute % 1000;
+            if fraction != 0 {
+                out.push(b'.');
+                out.extend_from_slice(format!("{fraction:03}").as_bytes());
+            }
+            out
+        }
+
         let mut seed = 7;
         let mut values = vec![
             i64::MIN,
@@ -2738,8 +2715,7 @@ mod tests {
             values.push(-((next(&mut seed) as i64) % magnitude));
         }
         for value in values {
-            let expected = serde_json::to_vec(&legacy::timestamp_json(value)).unwrap();
-            assert_eq!(timestamp(value), expected, "{value}");
+            assert_eq!(timestamp(value), expected(value), "{value}");
         }
     }
 
@@ -2871,9 +2847,15 @@ mod tests {
     #[test]
     fn encode_query_response_matches_legacy() {
         for resp in query_fixtures() {
+            let actual = encode_query_response(&resp).unwrap();
+            let expected = legacy::encode_query_response(&resp).unwrap();
+            // The legacy DOM encoder cannot preserve Go jsonutil.MarshalTimestamp's
+            // fixed three fractional digits (a JSON number 1.500 is reserialized
+            // as 1.5). Exact timestamp bytes are asserted separately; here we
+            // compare the semantic JSON produced by both encoders.
             assert_eq!(
-                encode_query_response(&resp),
-                legacy::encode_query_response(&resp),
+                serde_json::from_slice::<Value>(&actual).unwrap(),
+                serde_json::from_slice::<Value>(&expected).unwrap(),
                 "{resp:?}"
             );
         }

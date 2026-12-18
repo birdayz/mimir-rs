@@ -633,7 +633,21 @@ where
 pub fn merge_cache_extents_for_request<E>(
     request: &impl CacheRequest,
     merger: &E,
+    extents: Vec<CacheExtent>,
+) -> Result<Vec<CacheExtent>, String>
+where
+    E: ExtentMerger,
+{
+    merge_cache_extents_for_request_with_trace(request, merger, extents, "")
+}
+
+/// mergeCacheExtentsForRequest with the trace ID Go's otelTraceID(ctx) would
+/// attach to a merged accumulator.
+pub fn merge_cache_extents_for_request_with_trace<E>(
+    request: &impl CacheRequest,
+    merger: &E,
     mut extents: Vec<CacheExtent>,
+    trace_id: &str,
 ) -> Result<Vec<CacheExtent>, String>
 where
     E: ExtentMerger,
@@ -666,7 +680,7 @@ where
         }
 
         accumulator.end = extent.end;
-        accumulator.trace_id.clear();
+        accumulator.trace_id = trace_id.to_string();
         let current = extent.to_response()?;
         accumulator_response = merger.merge_response(&[accumulator_response, current])?;
         accumulator.query_timestamp_ms =

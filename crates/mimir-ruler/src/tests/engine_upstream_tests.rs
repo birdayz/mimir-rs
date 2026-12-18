@@ -36,6 +36,7 @@ fn ctx<'a>(queryable: &'a dyn RuleQueryable, timestamp_ms: i64, limit: usize) ->
     EvalContext {
         queryable,
         timestamp_ms,
+        evaluation_time_ns: 0,
         query_offset_ms: 0,
         resend_delay: Duration::from_secs(300),
         interval: Duration::from_secs(60),

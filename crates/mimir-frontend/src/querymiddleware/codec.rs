@@ -5,9 +5,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use mimir_common::native_histogram::exponential_buckets_range;
 use mimir_proto::queryrangepb::{PrometheusHeader, PrometheusResponse, SampleStream};
+use prometheus::{HistogramOpts, HistogramVec, Registry};
 
 use super::codec_json;
 use super::codec_protobuf;
@@ -172,12 +174,59 @@ impl CodecResponse {
     }
 }
 
+/// Go querymiddleware codecMetrics.
+#[derive(Clone, Debug)]
+pub struct CodecMetrics {
+    pub duration: HistogramVec,
+    pub size: HistogramVec,
+}
+
+impl CodecMetrics {
+    pub fn new(registry: &Registry) -> Self {
+        let duration = HistogramVec::new(
+            HistogramOpts::new(
+                "cortex_frontend_query_response_codec_duration_seconds",
+                "Total time spent encoding or decoding query result payloads, in seconds.",
+            )
+            .buckets(exponential_buckets_range(0.001, 2.0, 10)),
+            &["operation", "format"],
+        )
+        .unwrap_or_else(|_| std::process::abort());
+        let size = HistogramVec::new(
+            HistogramOpts::new(
+                "cortex_frontend_query_response_codec_payload_bytes",
+                "Total size of query result payloads, in bytes.",
+            )
+            .buckets(exponential_buckets_range(
+                1024.0,
+                512.0 * 1024.0 * 1024.0,
+                10,
+            )),
+            &["operation", "format"],
+        )
+        .unwrap_or_else(|_| std::process::abort());
+        let _ = registry.register(Box::new(duration.clone()));
+        let _ = registry.register(Box::new(size.clone()));
+        Self { duration, size }
+    }
+
+    fn observe(&self, operation: &str, format: &str, len: usize, start: Instant) {
+        self.duration
+            .with_label_values(&[operation, format])
+            .observe(start.elapsed().as_secs_f64());
+        self.size
+            .with_label_values(&[operation, format])
+            .observe(len as f64);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Codec {
     pub lookback_delta: Duration,
     pub preferred_format: String,
     pub propagate_headers_metrics: Vec<String>,
     pub propagate_headers_labels: Vec<String>,
+    pub metrics: Option<Arc<CodecMetrics>>,
 }
 
 impl Default for Codec {
@@ -193,6 +242,7 @@ impl Default for Codec {
                 .iter()
                 .map(|header| (*header).to_string())
                 .collect(),
+            metrics: None,
         }
     }
 }
@@ -215,6 +265,22 @@ impl Codec {
             .propagate_headers_labels
             .extend(extra_propagate_headers.iter().cloned());
         codec
+    }
+
+    pub fn with_registry(mut self, registry: &Registry) -> Self {
+        self.metrics = Some(Arc::new(CodecMetrics::new(registry)));
+        self
+    }
+
+    pub fn with_metrics(mut self, metrics: Arc<CodecMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    fn observe(&self, operation: &str, format: &str, len: usize, start: Instant) {
+        if let Some(metrics) = &self.metrics {
+            metrics.observe(operation, format, len, start);
+        }
     }
 
     pub fn decode_metrics_query_request(
@@ -266,7 +332,16 @@ impl Codec {
         response: &CodecResponse,
         accept: &str,
     ) -> Result<(String, Vec<u8>), MiddlewareError> {
+        let start = Instant::now();
         let result = encode_metrics_query_response_inner(response, accept);
+        if let (Some(metrics), Ok((content_type, body))) = (&self.metrics, &result) {
+            let format = if content_type == codec_json::JSON_MIME_TYPE {
+                FORMAT_JSON
+            } else {
+                FORMAT_PROTOBUF
+            };
+            metrics.observe("encode", format, body.len(), start);
+        }
         if result.is_err() {
             response.close();
         } else {
@@ -281,7 +356,13 @@ impl Codec {
         accept: &str,
         is_series: bool,
     ) -> Result<(String, Vec<u8>), MiddlewareError> {
+        let start = Instant::now();
         let result = encode_labels_series_query_response_inner(response, accept, is_series);
+        if let (Some(metrics), Ok((content_type, body))) = (&self.metrics, &result) {
+            if content_type == codec_json::JSON_MIME_TYPE {
+                metrics.observe("encode", FORMAT_JSON, body.len(), start);
+            }
+        }
         if result.is_err() {
             response.close();
         } else {
@@ -1001,80 +1082,23 @@ pub fn decode_metrics_query_response(
     headers: &http::HeaderMap,
     body: &[u8],
 ) -> Result<Response, MiddlewareError> {
-    let content_type = headers
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
-    if content_type.is_empty() {
-        let message = String::from_utf8_lossy(body).to_string();
-        return Err(match status {
-            503 => MiddlewareError::from_api(super::roundtrip::APIError::new(
-                APIErrorType::Unavailable,
-                message,
-            )),
-            429 => MiddlewareError::from_api(super::roundtrip::APIError::new(
-                APIErrorType::TooManyRequests,
-                message,
-            )),
-            413 => MiddlewareError::from_api(super::roundtrip::APIError::new(
-                APIErrorType::TooLargeEntry,
-                message,
-            )),
-            500..=599 => MiddlewareError::from_api(super::roundtrip::APIError::new(
-                APIErrorType::Internal,
-                message,
-            )),
-            _ => MiddlewareError::from_api(super::roundtrip::APIError::new(
-                APIErrorType::Internal,
-                format!("unknown response content type '{content_type}'"),
-            )),
-        });
-    }
-    let mut response =
-        if content_type == codec_json::JSON_MIME_TYPE {
-            Response::Prometheus(codec_json::decode_query_response(body).map_err(|err| {
-                MiddlewareError::internal(format!("error decoding response: {err}"))
-            })?)
-        } else if content_type == codec_protobuf::PROTOBUF_CONTENT_TYPE {
-            Response::Prometheus(codec_protobuf::decode_query_response(body).map_err(|err| {
-                MiddlewareError::internal(format!("error decoding response: {err}"))
-            })?)
-        } else {
-            return Err(MiddlewareError::internal(format!(
-                "unknown response content type '{content_type}'"
-            )));
-        };
-    if let Response::Prometheus(prometheus) = &response {
-        if prometheus.status == "error" {
-            return Err(MiddlewareError::from_api(super::roundtrip::APIError::new(
-                api_error_type_from_str(&prometheus.error_type),
-                prometheus.error.clone(),
-            )));
-        }
-    }
-    match &mut response {
-        Response::Prometheus(response) => response.headers.extend(http_headers(headers)),
-        Response::Labels(response) => response.headers.extend(http_headers(headers)),
-        Response::Series(response) => response.headers.extend(http_headers(headers)),
-    }
-    Ok(response)
+    Codec::default().decode_metrics_query_response(status, headers, body)
 }
 
-pub fn decode_labels_series_query_response(
-    status: u16,
-    headers: &http::HeaderMap,
-    body: &[u8],
-    is_series: bool,
-) -> Result<Response, MiddlewareError> {
-    let content_type = headers
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
-    if content_type != codec_json::JSON_MIME_TYPE {
-        let message = String::from_utf8_lossy(body).to_string();
+impl Codec {
+    pub fn decode_metrics_query_response(
+        &self,
+        status: u16,
+        headers: &http::HeaderMap,
+        body: &[u8],
+    ) -> Result<Response, MiddlewareError> {
+        let content_type = headers
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
         if content_type.is_empty() {
+            let message = String::from_utf8_lossy(body).to_string();
             return Err(match status {
                 503 => MiddlewareError::from_api(super::roundtrip::APIError::new(
                     APIErrorType::Unavailable,
@@ -1092,34 +1116,121 @@ pub fn decode_labels_series_query_response(
                     APIErrorType::Internal,
                     message,
                 )),
-                _ => MiddlewareError::internal("unknown response content type ''"),
+                _ => MiddlewareError::from_api(super::roundtrip::APIError::new(
+                    APIErrorType::Internal,
+                    format!("unknown response content type '{content_type}'"),
+                )),
             });
         }
-        return Err(MiddlewareError::internal(format!(
-            "unknown response content type '{content_type}'"
-        )));
-    }
-    let decode_err = |err| MiddlewareError::internal(format!("error decoding response: {err}"));
-    let check_status = |status: &str, typ: &str, message: &str| {
-        if status == "error" {
-            Err(MiddlewareError::from_api(super::roundtrip::APIError::new(
-                api_error_type_from_str(typ),
-                message,
-            )))
+        let start = Instant::now();
+        let mut response = if content_type == codec_json::JSON_MIME_TYPE {
+            let decoded = codec_json::decode_query_response(body).map_err(|err| {
+                MiddlewareError::internal(format!("error decoding response: {err}"))
+            })?;
+            self.observe("decode", FORMAT_JSON, body.len(), start);
+            Response::Prometheus(decoded)
+        } else if content_type == codec_protobuf::PROTOBUF_CONTENT_TYPE {
+            let decoded = codec_protobuf::decode_query_response(body).map_err(|err| {
+                MiddlewareError::internal(format!("error decoding response: {err}"))
+            })?;
+            self.observe("decode", FORMAT_PROTOBUF, body.len(), start);
+            Response::Prometheus(decoded)
         } else {
-            Ok(())
+            return Err(MiddlewareError::internal(format!(
+                "unknown response content type '{content_type}'"
+            )));
+        };
+        if let Response::Prometheus(prometheus) = &response {
+            if prometheus.status == "error" {
+                return Err(MiddlewareError::from_api(super::roundtrip::APIError::new(
+                    api_error_type_from_str(&prometheus.error_type),
+                    prometheus.error.clone(),
+                )));
+            }
         }
-    };
-    if is_series {
-        let mut response = codec_json::decode_series_response(body).map_err(decode_err)?;
-        check_status(&response.status, &response.error_type, &response.error)?;
-        response.headers = http_headers(headers);
-        Ok(Response::Series(response))
-    } else {
-        let mut response = codec_json::decode_labels_response(body).map_err(decode_err)?;
-        check_status(&response.status, &response.error_type, &response.error)?;
-        response.headers = http_headers(headers);
-        Ok(Response::Labels(response))
+        match &mut response {
+            Response::Prometheus(response) => response.headers.extend(http_headers(headers)),
+            Response::Labels(response) => response.headers.extend(http_headers(headers)),
+            Response::Series(response) => response.headers.extend(http_headers(headers)),
+        }
+        Ok(response)
+    }
+}
+
+pub fn decode_labels_series_query_response(
+    status: u16,
+    headers: &http::HeaderMap,
+    body: &[u8],
+    is_series: bool,
+) -> Result<Response, MiddlewareError> {
+    Codec::default().decode_labels_series_query_response(status, headers, body, is_series)
+}
+
+impl Codec {
+    pub fn decode_labels_series_query_response(
+        &self,
+        status: u16,
+        headers: &http::HeaderMap,
+        body: &[u8],
+        is_series: bool,
+    ) -> Result<Response, MiddlewareError> {
+        let content_type = headers
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        if content_type != codec_json::JSON_MIME_TYPE {
+            let message = String::from_utf8_lossy(body).to_string();
+            if content_type.is_empty() {
+                return Err(match status {
+                    503 => MiddlewareError::from_api(super::roundtrip::APIError::new(
+                        APIErrorType::Unavailable,
+                        message,
+                    )),
+                    429 => MiddlewareError::from_api(super::roundtrip::APIError::new(
+                        APIErrorType::TooManyRequests,
+                        message,
+                    )),
+                    413 => MiddlewareError::from_api(super::roundtrip::APIError::new(
+                        APIErrorType::TooLargeEntry,
+                        message,
+                    )),
+                    500..=599 => MiddlewareError::from_api(super::roundtrip::APIError::new(
+                        APIErrorType::Internal,
+                        message,
+                    )),
+                    _ => MiddlewareError::internal("unknown response content type ''"),
+                });
+            }
+            return Err(MiddlewareError::internal(format!(
+                "unknown response content type '{content_type}'"
+            )));
+        }
+        let decode_err = |err| MiddlewareError::internal(format!("error decoding response: {err}"));
+        let check_status = |status: &str, typ: &str, message: &str| {
+            if status == "error" {
+                Err(MiddlewareError::from_api(super::roundtrip::APIError::new(
+                    api_error_type_from_str(typ),
+                    message,
+                )))
+            } else {
+                Ok(())
+            }
+        };
+        let start = Instant::now();
+        if is_series {
+            let mut response = codec_json::decode_series_response(body).map_err(decode_err)?;
+            self.observe("decode", FORMAT_JSON, body.len(), start);
+            check_status(&response.status, &response.error_type, &response.error)?;
+            response.headers = http_headers(headers);
+            Ok(Response::Series(response))
+        } else {
+            let mut response = codec_json::decode_labels_response(body).map_err(decode_err)?;
+            self.observe("decode", FORMAT_JSON, body.len(), start);
+            check_status(&response.status, &response.error_type, &response.error)?;
+            response.headers = http_headers(headers);
+            Ok(Response::Labels(response))
+        }
     }
 }
 
@@ -1579,6 +1690,30 @@ fn decode_lookback_delta(
     }
 }
 
+/// Go strconv.ParseInt(s, 10, 32) error text.
+pub(crate) fn parse_int_32_error(raw: &str) -> Option<String> {
+    fn valid(raw: &str) -> Option<i64> {
+        let bytes = raw.as_bytes();
+        let (negative, digits) = match bytes.first() {
+            Some(b'+') => (false, &raw[1..]),
+            Some(b'-') => (true, &raw[1..]),
+            _ => (false, raw),
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let magnitude = digits.parse::<i64>().ok()?;
+        Some(if negative { -magnitude } else { magnitude })
+    }
+    match valid(raw) {
+        None => Some(format!("strconv.ParseInt: parsing {raw:?}: invalid syntax")),
+        Some(value) if i32::try_from(value).is_err() => Some(format!(
+            "strconv.ParseInt: parsing {raw:?}: value out of range"
+        )),
+        Some(_) => None,
+    }
+}
+
 fn decode_request_options(
     headers: &http::HeaderMap,
     propagate_headers: &[String],
@@ -1589,6 +1724,11 @@ fn decode_request_options(
     };
     for value in headers.get_all(TOTAL_SHARDS_CONTROL_HEADER).iter() {
         let raw = value.to_str().unwrap_or_default();
+        if let Some(error) = parse_int_32_error(raw) {
+            return Err(MiddlewareError::bad_data(format!(
+                "invalid {TOTAL_SHARDS_CONTROL_HEADER} header: {error}"
+            )));
+        }
         let shards = raw.parse::<i32>().map_err(|err| {
             MiddlewareError::bad_data(format!(
                 "invalid {TOTAL_SHARDS_CONTROL_HEADER} header: {err}"

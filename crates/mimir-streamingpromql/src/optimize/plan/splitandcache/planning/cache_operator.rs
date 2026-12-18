@@ -1101,6 +1101,7 @@ impl CacheOperator {
         }
         self.metrics
             .unconsumed_series_read
+            .with_label_values(&[])
             .observe(unconsumed_series_count as f64);
         Ok(())
     }

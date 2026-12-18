@@ -210,10 +210,11 @@ impl API {
             }
         }
         let proto = mimir_proto::rulespb::to_proto(user, namespace, &parsed.group);
-        let errors = proto.validation_errors_with_metadata(
+        let errors = proto.validation_errors_with_metadata_and_positions(
             self.ruler.cfg.tenant_federation.enabled,
             self.limits.name_validation_scheme(user),
             &parsed.rule_metadata,
+            &parsed.rule_positions,
         );
         if !errors.is_empty() {
             return http_error(StatusCode::BAD_REQUEST, &errors.join(", "));
@@ -950,16 +951,27 @@ pub fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Bod
 }
 
 pub fn json_error(status: StatusCode, error_type: &str, message: &str) -> Response<Body> {
-    json_response(
-        status,
-        &APIResponse {
-            status: "error".into(),
-            data: Value::Null,
-            error_type: error_type.to_string(),
-            error: message.to_string(),
-            warnings: Vec::new(),
-        },
-    )
+    // Go's respondError writes the JSON body without a Content-Type header;
+    // net/http then sniffs it as text/plain (it does not recognise JSON).
+    let bytes = serde_json::to_vec(&APIResponse {
+        status: "error".into(),
+        data: Value::Null,
+        error_type: error_type.to_string(),
+        error: message.to_string(),
+        warnings: Vec::new(),
+    })
+    .unwrap_or_else(|_| b"{}".to_vec());
+    let mut response = Response::new(Body::from(bytes));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        "Content-Type",
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        "X-Content-Type-Options",
+        HeaderValue::from_static("nosniff"),
+    );
+    response
 }
 
 pub fn yaml_response(body: &str, headers: HeaderMap) -> Response<Body> {

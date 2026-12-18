@@ -10,6 +10,23 @@ use std::collections::BTreeMap;
 pub type LabelSet = BTreeMap<String, String>;
 pub type Annotations = BTreeMap<String, String>;
 
+/// Go `regexp.QuoteMeta`: escapes only the 14 Go regexp metacharacters
+/// `\.+*?()|[]{}^$`. Unlike Rust's `regex::escape`, it leaves `-`, `#`,
+/// `&` and `~` untouched.
+pub fn go_quote_meta(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        if matches!(
+            c,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub fn labels_to_pairs(labels: &LabelSet) -> Vec<(String, String)> {
     labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
 }

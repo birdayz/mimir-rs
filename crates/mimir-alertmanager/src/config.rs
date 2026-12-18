@@ -3101,7 +3101,16 @@ impl Config {
         &self.global
     }
     pub fn load(input: &str) -> Result<Self, String> {
-        let mut c: Self = serde_yaml::from_str(input).map_err(|e| e.to_string())?;
+        let mut c: Self = match serde_yaml::from_str(input) {
+            Ok(c) => c,
+            Err(serde_err) => {
+                // Go's yaml.v3 reports syntax errors as `yaml: line N: ...`;
+                // serde_yaml's text is different. Prefer the yaml.v3 parser
+                // error when the document is actually malformed.
+                mimir_config::yaml_v3::parse_first_document(input.as_bytes())?;
+                return Err(serde_err.to_string());
+            }
+        };
         c.original = input.into();
         c.normalize_and_validate()?;
         Ok(c)

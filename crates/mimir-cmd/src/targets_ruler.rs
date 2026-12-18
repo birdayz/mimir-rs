@@ -2,6 +2,9 @@
 
 #![allow(clippy::field_reassign_with_default, clippy::too_many_arguments)]
 
+pub use mimir_querier;
+pub use mimir_ruler;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;

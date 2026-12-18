@@ -174,6 +174,14 @@ func main() {
 		out, err = cmdHttpgrpcTraceCarrier(input)
 	case "w5-sparse-build":
 		out, err = cmdW5SparseBuild(input)
+	case "am-template-data":
+		out, err = cmdAMTemplateData(input)
+	case "codec-query-response":
+		out, err = cmdCodecQueryResponse(input)
+	case "anh-marshal":
+		out, err = cmdANHMarshal(input)
+	case "ruler-restore":
+		out, err = cmdRulerRestore(input)
 	default:
 		if fn := extraCommands[cmd]; fn != nil {
 			out, err = fn(input)

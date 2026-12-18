@@ -373,6 +373,8 @@ impl SplitAndCacheMiddleware {
                 {
                     continue;
                 }
+                // Go: usedBytes += cachedExtent.Response.Size() (the whole
+                // google.protobuf.Any message, not just Value).
                 used_bytes += extent
                     .response
                     .as_ref()

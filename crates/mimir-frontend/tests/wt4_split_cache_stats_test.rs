@@ -128,6 +128,7 @@ fn extent_of_size(value_len: usize, query_timestamp_ms: i64) -> CacheExtent {
 }
 
 fn used_bytes_of(extent: &CacheExtent) -> i64 {
+    // Go's Extent.Response.Size() is the full Any message (type_url + value).
     extent.response.as_ref().unwrap().encoded_len() as i64
 }
 

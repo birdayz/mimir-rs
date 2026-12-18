@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 use parking_lot::RwLock;
 use prometheus::core::{Collector, Desc};
 
+use mimir_common::native_histogram::{
+    HistogramOpts as NativeHistogramOpts, HistogramVec as NativeHistogramVec,
+};
 use mimir_promql::extract_selectors;
 use mimir_tsdb::matcher::MatchType;
 use prometheus::{Counter, CounterVec, Histogram, HistogramOpts, HistogramVec, Opts, Registry};
@@ -24,7 +27,7 @@ pub struct QueryMiddlewareMetrics {
     pub regexp_matchers: Counter,
     pub regexp_matchers_optimized: Counter,
     pub queries_consistency: CounterVec,
-    pub query_expression_bytes: HistogramVec,
+    pub query_expression_bytes: NativeHistogramVec,
     pub middleware_duration: HistogramVec,
     pub retries: Histogram,
     pub non_step_aligned: Counter,
@@ -62,11 +65,12 @@ impl QueryMiddlewareMetrics {
             &["user", "consistency"],
         )
         .unwrap_or_else(|_| std::process::abort());
-        let query_expression_bytes = HistogramVec::new(
-            HistogramOpts::new(
+        let query_expression_bytes = NativeHistogramVec::new(
+            NativeHistogramOpts::new(
                 "cortex_query_frontend_queries_expression_bytes",
                 "Histogram of the length of query expressions requested.",
-            ),
+            )
+            .native(1.4, 100, Duration::from_secs(3600)),
             &["user"],
         )
         .unwrap_or_else(|_| std::process::abort());

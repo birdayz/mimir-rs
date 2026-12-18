@@ -666,12 +666,14 @@ fn validate_matcher(m: &Matcher, utf8_strict: bool) -> std::result::Result<(), S
         // including the empty string.
         MatcherType::Equal | MatcherType::NotEqual => Ok(()),
         MatcherType::Regexp | MatcherType::NotRegexp => {
-            Regex::new(&m.pattern).map(|_| ()).map_err(|e| {
-                format!(
-                    "invalid regular expression {}: {e}",
-                    crate::util::go_quote(&m.pattern)
-                )
-            })
+            mimir_config::go_regexp_syntax::check(&m.pattern)
+                .map(|_| ())
+                .map_err(|e| {
+                    format!(
+                        "invalid regular expression {}: {e}",
+                        crate::util::go_quote(&m.pattern)
+                    )
+                })
         }
     }
 }

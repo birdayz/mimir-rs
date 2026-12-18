@@ -5952,7 +5952,7 @@ impl Template {
         alerts: &[Alert],
     ) -> Data {
         let mut data = Data {
-            receiver: regex::escape(receiver),
+            receiver: crate::util::go_quote_meta(receiver),
             status: if alerts.iter().any(|a| a.status == "firing") {
                 "firing".into()
             } else {

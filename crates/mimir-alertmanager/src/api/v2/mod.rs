@@ -9,10 +9,11 @@ pub mod models;
 use axum::{
     body::Bytes,
     extract::{Path, RawQuery, State},
-    http::StatusCode,
+    http::{header, HeaderValue, StatusCode},
+    middleware::{from_fn, Next},
     response::{IntoResponse, Response},
     routing::get,
-    Json, Router,
+    Router,
 };
 use models::*;
 use serde::Deserialize;
@@ -50,6 +51,19 @@ impl IntoResponse for ApiError {
         )
             .into_response()
     }
+}
+
+/// go-openapi `JSONProducer`: `json.Encoder.Encode` with
+/// `SetEscapeHTML(false)`, which appends a trailing newline.
+fn json_body(value: impl serde::Serialize) -> Response {
+    let mut body = serde_json::to_vec(&value).unwrap_or_else(|_| b"null".to_vec());
+    body.push(b'\n');
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
 }
 
 /// Go `url.ParseQuery` as used by `r.URL.Query()`: pairs containing `;`
@@ -2083,6 +2097,91 @@ pub fn router<E: Engine + 'static>(engine: Arc<E>) -> Router {
         .route("/api/v2/receivers", get(get_receivers::<E>))
         .route("/api/v2/status", get(get_status::<E>))
         .with_state(engine)
+        .layer(from_fn(cors_and_cache_headers))
+}
+
+/// Go `api/v2.NewAPI`: `cors.Default().Handler(setResponseHeaders(handler))`.
+/// Simple requests get `Vary: Origin`, `Access-Control-Allow-Origin: *`
+/// and `Cache-Control: no-store`; preflight requests are answered directly
+/// (without `Cache-Control`, because they never reach setResponseHeaders).
+async fn cors_and_cache_headers(req: axum::extract::Request, next: Next) -> Response {
+    let method = req.method().as_str().to_string();
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let request_method = req
+        .headers()
+        .get(header::ACCESS_CONTROL_REQUEST_METHOD)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let is_preflight = req.method() == axum::http::Method::OPTIONS && !request_method.is_empty();
+
+    if is_preflight {
+        let request_headers = req
+            .headers()
+            .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let mut response = Response::new(axum::body::Body::empty());
+        *response.status_mut() = StatusCode::NO_CONTENT;
+        let headers = response.headers_mut();
+        headers.insert(
+            header::VARY,
+            HeaderValue::from_static(
+                "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+            ),
+        );
+        if !origin.is_empty() && method_allowed(&request_method) {
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                HeaderValue::from_static("*"),
+            );
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_str(&request_method)
+                    .unwrap_or_else(|_| HeaderValue::from_static("")),
+            );
+            if !request_headers.is_empty() {
+                headers.insert(
+                    header::ACCESS_CONTROL_ALLOW_HEADERS,
+                    HeaderValue::from_str(&request_headers)
+                        .unwrap_or_else(|_| HeaderValue::from_static("")),
+                );
+            }
+        }
+        return response;
+    }
+
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    if !headers.contains_key(header::VARY) {
+        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    } else if !headers
+        .get_all(header::VARY)
+        .iter()
+        .any(|value| value.as_bytes().eq_ignore_ascii_case(b"origin"))
+    {
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+    }
+    if !origin.is_empty() && method_allowed(&method) {
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+    }
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+fn method_allowed(method: &str) -> bool {
+    matches!(method, "GET" | "POST" | "HEAD")
 }
 async fn get_alerts<E: Engine + 'static>(
     State(e): State<Arc<E>>,
@@ -2093,7 +2192,7 @@ async fn get_alerts<E: Engine + 'static>(
         return resp;
     }
     match e.alerts(AlertQuery::from_query(q.as_deref())).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => json_body(v),
         Err(err) => err.into_response(),
     }
 }
@@ -2153,7 +2252,7 @@ async fn get_alert_groups<E: Engine + 'static>(
         .alert_groups(AlertQuery::from_groups_query(q.as_deref()))
         .await
     {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => json_body(v),
         Err(err) => err.into_response(),
     }
 }
@@ -2166,7 +2265,7 @@ async fn get_silences<E: Engine + 'static>(
         return resp;
     }
     match e.silences(SilenceQuery::from_query(q.as_deref())).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => json_body(v),
         Err(err) => err.into_response(),
     }
 }
@@ -2182,7 +2281,7 @@ async fn get_silence<E: Engine + 'static>(
         return resp;
     }
     match e.silence(id).await {
-        Ok(s) => Json(s).into_response(),
+        Ok(s) => json_body(s),
         Err(err) => err.into_response(),
     }
 }
@@ -2235,7 +2334,7 @@ async fn post_silences<E: Engine + 'static>(
         },
     };
     match e.set_silence(silence).await {
-        Ok(silence_id) => Json(SilenceID { silence_id }).into_response(),
+        Ok(silence_id) => json_body(SilenceID { silence_id }),
         Err(err) => err.into_response(),
     }
 }
@@ -2265,7 +2364,7 @@ async fn get_receivers<E: Engine + 'static>(
     }
     let pairs = query_pairs(q.as_deref());
     match e.receivers(values(&pairs, "receiver_matchers")).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => json_body(v),
         Err(err) => err.into_response(),
     }
 }
@@ -2277,7 +2376,7 @@ async fn get_status<E: Engine + 'static>(
         return resp;
     }
     match e.status().await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => json_body(v),
         Err(err) => err.into_response(),
     }
 }

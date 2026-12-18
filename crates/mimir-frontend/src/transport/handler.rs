@@ -1222,9 +1222,7 @@ fn parse_remote_read_request_values(
     if request.body().is_empty() {
         return Ok(BTreeMap::new());
     }
-    let decoded = snap::raw::Decoder::new()
-        .decompress_vec(request.body())
-        .map_err(|err| err.to_string())?;
+    let decoded = remote_read_snappy_decode(request.body())?;
     let request: RemoteReadRequest = prost::Message::decode(decoded.as_slice())
         .map_err(|err| format!("failed to unmarshal remote read request: {err}"))?;
     let mut params = BTreeMap::new();
@@ -1274,6 +1272,39 @@ fn parse_remote_read_request_values(
         }
     }
     Ok(params)
+}
+
+/// Go `querier.MaxRemoteReadQuerySize`.
+const MAX_REMOTE_READ_QUERY_SIZE: usize = 1024 * 1024;
+
+/// Go `util.decompressSnappyFromBuffer`: first check the decoded length and
+/// report `getting snappy decoded length: ...`, then decode with
+/// `decompress snappy: ...` on failure.
+fn remote_read_snappy_decode(body: &[u8]) -> Result<Vec<u8>, String> {
+    let size = match snap::raw::decompress_len(body) {
+        Ok(size) => size,
+        Err(err) => {
+            return Err(format!(
+                "getting snappy decoded length: {}",
+                go_snappy_error(&err)
+            ))
+        }
+    };
+    if size > MAX_REMOTE_READ_QUERY_SIZE {
+        return Err(format!(
+            "the request has been rejected because its size of {size} bytes (uncompressed) exceeds the limit of {MAX_REMOTE_READ_QUERY_SIZE} bytes"
+        ));
+    }
+    snap::raw::Decoder::new()
+        .decompress_vec(body)
+        .map_err(|err| format!("decompress snappy: {}", go_snappy_error(&err)))
+}
+
+fn go_snappy_error(err: &snap::Error) -> String {
+    match err {
+        snap::Error::Empty => "snappy: corrupt input".to_string(),
+        _ => err.to_string(),
+    }
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

@@ -1131,11 +1131,11 @@ impl Ruler {
                     } else {
                         Vec::new()
                     },
-                    evaluation_timestamp: crate::model::go_timestamp_from_ms(
-                        rule.evaluation_timestamp_ms,
+                    evaluation_timestamp: crate::model::go_timestamp_from_ns(
+                        rule.evaluation_timestamp_ns,
                     ),
                     evaluation_duration: mimir_proto::well_known::GoDuration(
-                        rule.evaluation_duration_ms * 1_000_000,
+                        rule.evaluation_duration_ns,
                     ),
                 });
             }
@@ -1148,11 +1148,11 @@ impl Ruler {
             out.push(mimir_proto::rulerpb::GroupStateDesc {
                 group: Some(desc),
                 active_rules,
-                evaluation_timestamp: crate::model::go_timestamp_from_ms(
-                    group.evaluation_timestamp_ms,
+                evaluation_timestamp: crate::model::go_timestamp_from_ns(
+                    group.evaluation_timestamp_ns,
                 ),
                 evaluation_duration: mimir_proto::well_known::GoDuration(
-                    group.evaluation_duration_ms * 1_000_000,
+                    group.evaluation_duration_ns,
                 ),
             });
         }

@@ -20,6 +20,9 @@ use crate::query::{RulePusher, RuleQueryable, RuleSample, RuleWrite};
 pub struct EvalContext<'a> {
     pub queryable: &'a dyn RuleQueryable,
     pub timestamp_ms: i64,
+    /// Go's `time.Now()` at the start of this rule's evaluation, in Unix
+    /// nanoseconds; 0 falls back to `timestamp_ms * 1e6`.
+    pub evaluation_time_ns: i64,
     pub query_offset_ms: i64,
     pub resend_delay: Duration,
     pub interval: Duration,
@@ -57,8 +60,8 @@ pub struct RuleGroup {
     pub source_tenants: Vec<String>,
     pub labels: Labels,
     pub rules: Vec<Box<dyn Rule>>,
-    pub last_evaluation_ms: i64,
-    pub last_evaluation_duration_ms: i64,
+    pub last_evaluation_ns: i64,
+    pub last_evaluation_duration_ns: i64,
     pub stats: RuleStats,
     pub restored: bool,
     pub alerts_to_send: Vec<Alert>,
@@ -99,8 +102,8 @@ impl RuleGroup {
             source_tenants: desc.source_tenants.clone(),
             labels: super::labels_from_adapters(&desc.labels),
             rules,
-            last_evaluation_ms: 0,
-            last_evaluation_duration_ms: 0,
+            last_evaluation_ns: 0,
+            last_evaluation_duration_ns: 0,
             stats: RuleStats::default(),
             restored,
             alerts_to_send: Vec::new(),
@@ -135,8 +138,8 @@ impl RuleGroup {
             source_tenants: self.source_tenants.clone(),
             labels: self.labels.clone(),
             rules: self.rules.iter().map(|r| r.box_clone()).collect(),
-            last_evaluation_ms: self.last_evaluation_ms,
-            last_evaluation_duration_ms: self.last_evaluation_duration_ms,
+            last_evaluation_ns: self.last_evaluation_ns,
+            last_evaluation_duration_ns: self.last_evaluation_duration_ns,
             stats: self.stats.clone(),
             restored: self.restored,
             alerts_to_send: self.alerts_to_send.clone(),
@@ -229,8 +232,8 @@ impl RuleGroup {
     /// Group.CopyState: carries alert state, last evaluation and staleness
     /// tracking from the group being replaced.
     pub fn copy_state(&mut self, from: &RuleGroup) {
-        self.last_evaluation_duration_ms = from.last_evaluation_duration_ms;
-        self.last_evaluation_ms = from.last_evaluation_ms;
+        self.last_evaluation_duration_ns = from.last_evaluation_duration_ns;
+        self.last_evaluation_ns = from.last_evaluation_ns;
         let mut rule_map: HashMap<String, Vec<usize>> = HashMap::new();
         for (fi, rule) in from.rules.iter().enumerate() {
             rule_map
@@ -299,6 +302,10 @@ impl RuleGroup {
         let metrics = self.metrics.clone();
         let metrics = metrics.as_deref();
         let start = std::time::Instant::now();
+        let start_wall_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0);
         let mut rule_duration_sum = Duration::ZERO;
         let interval = self.effective_interval(default_interval);
         let query_offset_ms = self.effective_query_offset().as_millis() as i64;
@@ -310,6 +317,7 @@ impl RuleGroup {
         let mut ctx = EvalContext {
             queryable,
             timestamp_ms,
+            evaluation_time_ns: 0,
             query_offset_ms,
             resend_delay,
             interval,
@@ -339,6 +347,10 @@ impl RuleGroup {
                     no_dependency_rules,
                 });
             let rule_start = std::time::Instant::now();
+            ctx.evaluation_time_ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as i64)
+                .unwrap_or(0);
             if let Some(metrics) = metrics {
                 metrics.eval_total.inc();
             }
@@ -403,8 +415,8 @@ impl RuleGroup {
                 health: rule.health().as_str().into(),
                 last_error: rule.last_error().unwrap_or("").to_string(),
                 alerts: rule.active_alerts().into_iter().map(Into::into).collect(),
-                evaluation_timestamp_ms: rule.evaluation_timestamp_ms(),
-                evaluation_duration_ms: rule.evaluation_duration_ms(),
+                evaluation_timestamp_ns: rule.evaluation_timestamp_ns(),
+                evaluation_duration_ns: rule.evaluation_duration_ns(),
             });
         }
         if let Some(metrics) = metrics {
@@ -416,14 +428,18 @@ impl RuleGroup {
         self.cleanup_stale_series(pusher, timestamp_ms - query_offset_ms)
             .await;
         let elapsed = start.elapsed();
-        self.last_evaluation_ms = timestamp_ms;
-        self.last_evaluation_duration_ms = elapsed.as_millis() as i64;
+        // Go's DefaultEvalIterationFunc records the wall-clock start of the
+        // group evaluation as lastEvaluation, not the scheduled slot.
+        self.last_evaluation_ns = start_wall_ns;
+        self.last_evaluation_duration_ns = elapsed.as_nanos() as i64;
         self.stats.evaluations += 1;
         self.stats.failures += failures;
         self.stats.samples = samples_count;
         self.stats.last_evaluation_duration_ms = elapsed.as_millis() as i64;
-        self.stats.last_rule_evaluation_duration_sum_ms =
-            states.iter().map(|s| s.evaluation_duration_ms).sum::<i64>();
+        self.stats.last_rule_evaluation_duration_sum_ms = states
+            .iter()
+            .map(|s| s.evaluation_duration_ns / 1_000_000)
+            .sum::<i64>();
         self.evaluations_since_start += 1;
         if self.should_restore && self.evaluations_since_start >= 2 {
             let now_ms = std::time::SystemTime::now()
@@ -462,7 +478,6 @@ impl RuleGroup {
         let start = std::time::Instant::now();
         let tolerance_ms = self.outage_tolerance.as_millis() as i64;
         let grace = self.for_grace_period;
-        let mut all_restored = true;
         for rule in &mut self.rules {
             let Some(alerting) = rule.as_alerting_mut() else {
                 continue;
@@ -487,14 +502,17 @@ impl RuleGroup {
                 Ok(series) => alerting.restore_for_state(&series, ts_ms, grace),
                 Err(err) => {
                     tracing::error!(%err, alertname = alerting.name(), stage = "Select", "Failed to restore 'for' state");
-                    all_restored = false;
+                    // Even if we failed to query the ALERTS_FOR_STATE series, we currently
+                    // have no way to retry the restore process. So the best we can do is
+                    // mark the rule as restored and let it eventually fire.
+                    alerting.set_restored(true);
                 }
             }
         }
-        if all_restored {
-            self.should_restore = false;
-            self.restored = true;
-        }
+        // Go's RestoreForState defer unconditionally clears shouldRestore after the
+        // first attempt, even when a query failed.
+        self.should_restore = false;
+        self.restored = true;
         self.stats.last_restore_duration_ms = start.elapsed().as_millis() as i64;
         if let Some(metrics) = &self.metrics {
             metrics.set_restore_duration(start.elapsed().as_secs_f64());
@@ -511,15 +529,15 @@ impl RuleGroup {
                 health: rule.health().as_str().into(),
                 last_error: rule.last_error().unwrap_or("").to_string(),
                 alerts: rule.active_alerts().into_iter().map(Into::into).collect(),
-                evaluation_timestamp_ms: rule.evaluation_timestamp_ms(),
-                evaluation_duration_ms: rule.evaluation_duration_ms(),
+                evaluation_timestamp_ns: rule.evaluation_timestamp_ns(),
+                evaluation_duration_ns: rule.evaluation_duration_ns(),
             })
             .collect();
         GroupStateDesc {
             group: None,
             rules,
-            evaluation_timestamp_ms: self.last_evaluation_ms,
-            evaluation_duration_ms: self.last_evaluation_duration_ms,
+            evaluation_timestamp_ns: self.last_evaluation_ns,
+            evaluation_duration_ns: self.last_evaluation_duration_ns,
             stats: self.stats.clone(),
         }
     }
@@ -576,15 +594,15 @@ pub struct RuleStateDesc {
     pub health: String,
     pub last_error: String,
     pub alerts: Vec<mimir_proto::rulerpb::AlertStateDesc>,
-    pub evaluation_timestamp_ms: i64,
-    pub evaluation_duration_ms: i64,
+    pub evaluation_timestamp_ns: i64,
+    pub evaluation_duration_ns: i64,
 }
 
 pub struct GroupStateDesc {
     pub group: Option<RuleGroupDesc>,
     pub rules: Vec<RuleStateDesc>,
-    pub evaluation_timestamp_ms: i64,
-    pub evaluation_duration_ms: i64,
+    pub evaluation_timestamp_ns: i64,
+    pub evaluation_duration_ns: i64,
     pub stats: RuleStats,
 }
 

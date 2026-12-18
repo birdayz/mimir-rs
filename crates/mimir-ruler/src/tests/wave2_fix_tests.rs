@@ -284,6 +284,7 @@ async fn recording_and_alerting_rules_display_and_evaluate_canonical_promql() {
     let external_labels = std::collections::BTreeMap::new();
     let ctx = EvalContext {
         timestamp_ms: 1_700_000_000_000,
+        evaluation_time_ns: 0,
         query_offset_ms: 0,
         resend_delay: Duration::from_secs(60),
         interval: Duration::from_secs(60),
