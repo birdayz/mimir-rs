@@ -172,20 +172,19 @@ fn p0_7_histogram_binop_preserves_counter_reset_hint_compacts_and_warns() {
 
     // ADD: must NOT force GaugeType, MUST compact leading/trailing zero buckets, and MUST emit collision warning.
     let mut emitted = Vec::new();
-    let (_, out_add, keep, valid, err) = {
-        let mut emit = |generator: mimir_streamingpromql::types::AnnotationGenerator| {
-            emitted.push(generator("", mimir_promql::PositionRange::default()));
-        };
-        add_fn(
-            0.0,
-            0.0,
-            Some(&h_reset),
-            Some(&h_not_reset),
-            false,
-            false,
-            &mut emit,
-        )
+    let mut emit = |generator: mimir_streamingpromql::types::AnnotationGenerator| {
+        emitted.push(generator("", mimir_promql::PositionRange::default()));
     };
+    let (_, out_add, keep, valid, err) = add_fn(
+        0.0,
+        0.0,
+        Some(&h_reset),
+        Some(&h_not_reset),
+        false,
+        false,
+        &mut emit,
+    );
+    drop(emit);
     assert!(err.is_none() && keep && valid);
     let out_add = out_add.unwrap();
     assert_ne!(out_add.counter_reset_hint, CounterResetHint::GaugeType);
