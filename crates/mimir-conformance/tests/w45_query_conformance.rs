@@ -96,6 +96,7 @@ struct W45Response {
 struct W45Point {
     #[allow(dead_code)]
     t: i64,
+    #[serde(default)]
     #[allow(dead_code)]
     f: f64,
 }
@@ -667,73 +668,111 @@ fn w45_mqe_memory_limit_error_text_matches_go() {
 }
 
 #[test]
+fn w45_remote_read_invalid_matcher_type_matches_go() {
+    // The Rust half of this comparison lives in
+    // crates/mimir-querier/tests/w45_remote_read_error_texts.rs.
+    let go = oracle(&req("remote-read-invalid-matcher-type"));
+    assert_eq!(go.error, "invalid matcher type");
+}
+
+#[test]
 fn w45_range_function_scratch_matches_go() {
     for function in ["quantile_over_time", "mad_over_time"] {
-        let mut r = req("range-function");
-        r.function = function.to_string();
-        r.points = 100;
-        let go = oracle(&r);
-        assert!(!go.floats.is_empty(), "{function} Go result");
-        assert_eq!(
-            go.current_by_source,
-            vec![0],
-            "{function} Go must release scratch"
-        );
-        // The scratch slice is acquired and released inside the call, so only the peak reveals
-        // that it was ever allocated. This assertion fails on the pre-fix code.
-        assert!(
-            go.peak > go.peak_before,
-            "{function} Go must allocate scratch (peak={} peak_before={})",
-            go.peak,
-            go.peak_before
-        );
+        for points in [1usize, 2, 10, 100] {
+            let mut r = req("range-function");
+            r.function = function.to_string();
+            r.points = points;
+            let go = oracle(&r);
+            assert!(!go.floats.is_empty(), "{function} Go result");
+            assert_eq!(
+                go.current_by_source,
+                vec![0],
+                "{function} Go must release scratch (points={points})"
+            );
+            assert!(
+                go.peak >= go.peak_before,
+                "{function} Go peak must include scratch (points={points})"
+            );
+            if points <= 2 {
+                // With a tiny ring buffer the scratch slice is what pushes the peak above the
+                // pre-call high-water mark, so this proves the allocation actually happened.
+                assert!(
+                    go.peak > go.peak_before,
+                    "{function} Go must allocate scratch (points={points})"
+                );
+            }
 
-        let tracker =
-            Arc::new(mimir_proto::client::streaming::MemoryConsumptionTracker::unlimited());
-        let tr = mimir_streamingpromql::QueryTimeRange::new_range(0, 99 * 60_000, 60_000);
-        let points: Vec<FPoint> = (0..100)
-            .map(|i| FPoint {
-                t: i as i64 * 60_000,
-                f: i as f64,
-            })
-            .collect();
-        let step = mimir_streamingpromql::types::RangeVectorStepView {
-            floats: Some(mimir_streamingpromql::types::FSlices(&points, &[], false)),
-            histograms: None,
-            mixed_in_extended_range: false,
-            step_t: 99 * 60_000,
-            range_start: 0,
-            range_end: 99 * 60_000,
-            anchored: false,
-            smoothed: false,
-        };
-        let args = vec![mimir_streamingpromql::types::ScalarData {
-            samples: vec![FPoint {
-                t: 99 * 60_000,
-                f: 0.5,
-            }],
-        }];
-        let emit: Box<mimir_streamingpromql::operators::functions::common::EmitAnnotation> =
-            Box::new(|_| {});
-        let def = if function == "quantile_over_time" {
-            mimir_streamingpromql::operators::functions::range_vectors::quantile_over_time_definition()
-        } else {
-            mimir_streamingpromql::operators::functions::range_vectors::mad_over_time_definition()
-        };
-        let result = (def.step_func.as_ref().unwrap())(&step, &args, tr, &emit, &tracker).unwrap();
-        assert!(result.has_float);
-        assert_eq!(
-            source_bytes(
-                &tracker,
-                mimir_proto::client::streaming::MemoryConsumptionSource::Float64Slices
-            ),
-            0
-        );
-        assert_eq!(
-            tracker.peak_estimated_memory_consumption_bytes(),
-            go.peak,
-            "{function} peak memory must match Go"
-        );
+            // Drive the Rust step function through a pooled FPointRingBuffer exactly like the
+            // Go oracle, so both sides have the same peak before the call and the scratch slice
+            // is the only additional allocation.
+            let tracker =
+                Arc::new(mimir_proto::client::streaming::MemoryConsumptionTracker::unlimited());
+            let tr = mimir_streamingpromql::QueryTimeRange::new_range(
+                0,
+                (points.max(1) as i64 - 1) * 60_000,
+                60_000,
+            );
+            let mut ring =
+                mimir_streamingpromql::types::FPointRingBuffer::new(Arc::clone(&tracker));
+            for i in 0..points {
+                ring.append(
+                    FPoint {
+                        t: i as i64 * 60_000,
+                        f: i as f64,
+                    },
+                    &tracker,
+                )
+                .unwrap();
+            }
+            let step_t = (points.max(1) as i64 - 1) * 60_000;
+            let mut hist_ring =
+                mimir_streamingpromql::types::HPointRingBuffer::new(Arc::clone(&tracker));
+            let step = mimir_streamingpromql::types::RangeVectorStepData {
+                floats: Some(ring.view_all(None)),
+                histograms: Some(hist_ring.view_all(None)),
+                mixed_in_extended_range: false,
+                step_t,
+                range_start: 0,
+                range_end: step_t,
+                anchored: false,
+                smoothed: false,
+            };
+            let args = vec![mimir_streamingpromql::types::ScalarData {
+                samples: vec![FPoint { t: step_t, f: 0.5 }],
+            }];
+            let emit: Box<mimir_streamingpromql::operators::functions::common::EmitAnnotation> =
+                Box::new(|_| {});
+            let def = if function == "quantile_over_time" {
+                mimir_streamingpromql::operators::functions::range_vectors::quantile_over_time_definition()
+            } else {
+                mimir_streamingpromql::operators::functions::range_vectors::mad_over_time_definition(
+                )
+            };
+            assert_eq!(
+                tracker.peak_estimated_memory_consumption_bytes(),
+                go.peak_before,
+                "{function} pre-call peak must match Go (points={points})"
+            );
+            let result =
+                (def.step_func.as_ref().unwrap())(&step.as_view(), &args, tr, &emit, &tracker)
+                    .unwrap();
+            assert!(result.has_float);
+            assert_eq!(
+                source_bytes(
+                    &tracker,
+                    mimir_proto::client::streaming::MemoryConsumptionSource::Float64Slices
+                ),
+                0,
+                "{function} scratch must be released (points={points})"
+            );
+            assert_eq!(
+                tracker.peak_estimated_memory_consumption_bytes(),
+                go.peak,
+                "{function} peak memory must match Go (points={points})"
+            );
+            ring.close(&tracker);
+            hist_ring.close(&tracker);
+        }
     }
 }
 

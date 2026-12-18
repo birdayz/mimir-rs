@@ -6,14 +6,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/prompb"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/promql/parser/posrange"
+	"github.com/prometheus/prometheus/storage/remote"
 	"github.com/prometheus/prometheus/util/annotations"
 
 	"github.com/grafana/mimir/pkg/querier/stats"
@@ -104,6 +107,8 @@ func cmdW45QueryOracles(input []byte) (any, error) {
 		return w45DoubleExponentialError(req.Scalar), nil
 	case "memory-limit":
 		return w45MemoryLimit(), nil
+	case "remote-read-invalid-matcher-type":
+		return w45RemoteReadMatcherType(), nil
 	case "query-memory-limit":
 		return w45QueryMemoryLimit(req), nil
 	default:
@@ -411,6 +416,33 @@ func w45MemoryLimit() w45Case {
 	return out
 }
 
+func w45RemoteReadMatcherType() w45Case {
+	out := w45Case{Op: "remote-read-invalid-matcher-type"}
+	_, err := remote.FromLabelMatchers([]*prompb.LabelMatcher{{Type: 7, Name: "foo", Value: "bar"}})
+	if err != nil {
+		out.Error = err.Error()
+	}
+	return out
+}
+
+// w45Quiet runs f with stdout redirected to /dev/null. Upstream's evaluator prints a
+// "PREPFAIL ..." debug line to stdout when a prepare step fails, which would corrupt the
+// oracle's JSON output.
+func w45Quiet(f func()) {
+	orig := os.Stdout
+	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		f()
+		return
+	}
+	os.Stdout = devNull
+	defer func() {
+		os.Stdout = orig
+		_ = devNull.Close()
+	}()
+	f()
+}
+
 func w45QueryMemoryLimit(req w45Request) []w45Case {
 	queryable := w4BuildQueryable([]w4PromSeries{{
 		Labels: []LabelJSON{{Name: "__name__", Value: "m"}, {Name: "job", Value: "j0"}},
@@ -440,13 +472,19 @@ func w45QueryMemoryLimit(req w45Request) []w45Case {
 			out = append(out, c)
 			continue
 		}
-		query, err := engine.NewInstantQuery(context.Background(), queryable, nil, expr, time.UnixMilli(180_000))
+		var query promql.Query
+		w45Quiet(func() {
+			query, err = engine.NewInstantQuery(context.Background(), queryable, nil, expr, time.UnixMilli(180_000))
+		})
 		if err != nil {
 			c.Error = err.Error()
 			out = append(out, c)
 			continue
 		}
-		res := query.Exec(context.Background())
+		var res *promql.Result
+		w45Quiet(func() {
+			res = query.Exec(context.Background())
+		})
 		if res.Err != nil {
 			c.Error = res.Err.Error()
 		}

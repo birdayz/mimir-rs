@@ -7,7 +7,7 @@ use std::sync::Arc;
 use mimir_promql::lex::ItemType;
 use mimir_promql::posrange::PositionRange;
 
-use crate::types::annotations::{Annotation, Annotations, Error};
+use crate::types::annotations::{Annotations, Error};
 use crate::types::data::{InstantVectorSeriesData, QueryTimeRange, ScalarData, SeriesMetadata};
 use crate::types::functions::EmitAnnotationFunc;
 use crate::types::operator::{InstantVectorOperator, Operator, PrepareParams, SeriesOperator};
@@ -324,8 +324,6 @@ pub struct Aggregation {
     pub inner: Box<dyn InstantVectorOperator>,
     pub aggregator: Aggregator,
     expression_position: PositionRange,
-    /// Parameter warnings Go emits from SeriesMetadata, i.e. only when the operator is actually read.
-    pending_param_warnings: Vec<Annotation>,
 }
 
 impl Aggregation {
@@ -350,16 +348,11 @@ impl Aggregation {
             inner,
             aggregator,
             expression_position,
-            pending_param_warnings: Vec::new(),
         })
     }
 
     pub fn set_param_data(&mut self, data: ScalarData) {
         self.aggregator.set_param_data(data);
-    }
-
-    pub fn add_pending_param_warning(&mut self, annotation: Annotation) {
-        self.pending_param_warnings.push(annotation);
     }
 }
 
@@ -404,9 +397,6 @@ impl SeriesOperator for Aggregation {
         matchers: &[crate::types::operator::Matcher],
         _: Arc<mimir_proto::client::streaming::MemoryConsumptionTracker>,
     ) -> Result<Vec<SeriesMetadata>, Error> {
-        for annotation in std::mem::take(&mut self.pending_param_warnings) {
-            self.aggregator.annotations.add(annotation);
-        }
         let mut matchers = matchers.to_vec();
         if !matchers.is_empty() && !self.aggregator.grouping.is_empty() {
             if self.aggregator.without {

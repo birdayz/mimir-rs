@@ -21,7 +21,7 @@ pub const I64_SIZE: u64 = 8;
 pub const BOOL_SIZE: u64 = 1;
 pub const HISTOGRAM_POINTER_SIZE: u64 = 8;
 pub const COUNTER_RESET_HINT_SIZE: u64 = 1;
-pub const SERIES_METADATA_SIZE: u64 = 32;
+pub const SERIES_METADATA_SIZE: u64 = 24;
 
 pub static ENABLE_MANGLING_RETURNED_SLICES: AtomicBool = AtomicBool::new(false);
 
