@@ -398,7 +398,7 @@ fn zero_sample_source_is_removed_and_marked_with_go_details() {
 fn malformed_scheduler_block_id_is_abandoned() {
     let context = CompactionExecutorContext {
         user_bucket: Arc::new(|_| BucketClient::new_in_memory("unused")),
-        compactor_for_tenant: Arc::new(|_, _, _| {
+        compactor_for_tenant: Arc::new(|_, _, _, _| {
             Err(mimir_compactor::bucket_compactor::CompactorError::other(
                 "unused",
             ))
@@ -424,6 +424,7 @@ fn malformed_scheduler_block_id_is_abandoned() {
         .block_on(execute_compaction_job(
             &context,
             &mimir_common::services::ServiceContext::background(),
+            std::path::Path::new(""),
             &JobKey {
                 id: "job".to_string(),
                 epoch: 1,
@@ -518,7 +519,7 @@ fn metadata_cache_is_created_registered_and_stopped() {
     );
     let context = CompactionExecutorContext {
         user_bucket: Arc::new(|_| BucketClient::new_in_memory("empty")),
-        compactor_for_tenant: Arc::new(|_, _, _| {
+        compactor_for_tenant: Arc::new(|_, _, _, _| {
             Err(mimir_compactor::bucket_compactor::CompactorError::other(
                 "reached compactor",
             ))
@@ -543,6 +544,7 @@ fn metadata_cache_is_created_registered_and_stopped() {
         .block_on(execute_compaction_job(
             &context,
             &mimir_common::services::ServiceContext::background(),
+            std::path::Path::new(""),
             &JobKey {
                 id: "job".to_string(),
                 epoch: 1,

@@ -40,6 +40,70 @@ pub const VALIDATION_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 pub const MAXIMUM_META_SIZE_BYTES: usize = 1024 * 1024;
 pub const VALIDATION_DIR_PREFIX: &str = "upload";
 
+/// Removes a temporary block-validation directory when dropped, matching Go's
+/// `defer c.removeTemporaryBlockDirectory(blockDir)`. Heartbeat failure cancels the
+/// validation future in a `select!`, so the download/rename cleanup must not depend on
+/// the future reaching its own error arms (block_upload.go:527-567).
+pub(crate) struct ValidationDirGuard(std::path::PathBuf);
+
+impl ValidationDirGuard {
+    /// Disarms the guard and returns the directory for callers that take over cleanup.
+    fn into_path(self) -> std::path::PathBuf {
+        let this = std::mem::ManuallyDrop::new(self);
+        this.0.clone()
+    }
+}
+
+impl Drop for ValidationDirGuard {
+    fn drop(&mut self) {
+        match std::fs::remove_dir_all(&self.0) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    path = %self.0.display(),
+                    "failed to remove temporary block directory"
+                );
+            }
+        }
+    }
+}
+
+/// Go: cleanupLeftoverValidationDirectories (block_upload.go:508-524). Removes
+/// temporary block-validation directories left behind by a previous run that
+/// crashed mid-validation.
+pub fn cleanup_leftover_validation_directories(data_dir: &str) {
+    let entries = match std::fs::read_dir(data_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            tracing::warn!(
+                %err,
+                dir = %data_dir,
+                "failed to read data directory while cleaning up temporary block validation directories"
+            );
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir())
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(VALIDATION_DIR_PREFIX)
+        {
+            if let Err(err) = std::fs::remove_dir_all(entry.path()) {
+                tracing::warn!(
+                    %err,
+                    path = %entry.path().display(),
+                    "failed to remove temporary block directory"
+                );
+            }
+        }
+    }
+}
+
 pub trait BlockUploadConfigProvider: Send + Sync {
     fn compactor_block_upload_enabled(&self, tenant_id: &str) -> bool;
     fn compactor_block_upload_validation_enabled(&self, tenant_id: &str) -> bool;
@@ -654,23 +718,25 @@ impl BlockUploadState {
             log_size_error(&err);
             return Err(err.to_string());
         }
-        let block_dir = self
-            .prepare_block_for_validation(user_bucket, block_id)
-            .await?;
-        let index_path = block_dir.join("index");
+        // Go validateBlock defers removeTemporaryBlockDirectory(blockDir) after a
+        // successful prepare; guard it so a heartbeat cancellation also cleans up.
+        let block_dir = ValidationDirGuard(
+            self.prepare_block_for_validation(user_bucket, block_id)
+                .await?,
+        );
+        let index_path = block_dir.0.join("index");
         if let Ok(data) = std::fs::read(&index_path) {
             if data.len() >= 4 {
                 let magic = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
                 if magic != mimir_storage::tsdb_blocks::block::index::MAGIC_INDEX {
-                    let _ = std::fs::remove_dir_all(&block_dir);
                     return Err(format!(
                         "error validating block: open index file: invalid magic number {magic:#x}"
                     ));
                 }
             }
         }
-        let result = check_block_on_disk(
-            &block_dir,
+        check_block_on_disk(
+            &block_dir.0,
             Some(meta),
             CheckBlockOnDiskOptions {
                 check_chunks: self
@@ -679,9 +745,7 @@ impl BlockUploadState {
                 max_block_size_bytes: max_size,
             },
         )
-        .map_err(|e| e.to_string());
-        let _ = std::fs::remove_dir_all(&block_dir);
-        result
+        .map_err(|e| e.to_string())
     }
 
     pub async fn prepare_block_for_validation(
@@ -689,41 +753,32 @@ impl BlockUploadState {
         user_bucket: &BucketClient,
         block_id: Ulid,
     ) -> Result<std::path::PathBuf, String> {
-        let dir = crate::blocks_cleaner::tempdir_in(&self.settings.data_dir, VALIDATION_DIR_PREFIX)
-            .map_err(|e| format!("failed to create temporary block directory: {e}"))?;
-        let path = dir;
+        let path =
+            crate::blocks_cleaner::tempdir_in(&self.settings.data_dir, VALIDATION_DIR_PREFIX)
+                .map_err(|e| format!("failed to create temporary block directory: {e}"))?;
+        // Armed until the directory is fully prepared. If the validation future is
+        // dropped mid-download (heartbeat failure), this removes the upload-* dir.
+        let dir = ValidationDirGuard(path);
         user_bucket
             .download_dir(
                 &block_id.to_string(),
                 &block_id.to_string(),
-                &path,
+                &dir.0,
                 Default::default(),
             )
             .await
             .map_err(|e| format!("failed to download block: {e}"))?;
-        std::fs::rename(path.join(UPLOADING_META_FILENAME), path.join(META_FILENAME)).map_err(
-            |e| {
-                let _ = std::fs::remove_dir_all(&path);
-                format!("failed renaming while preparing block for validation: {e}")
-            },
-        )?;
-        Ok(path)
+        std::fs::rename(
+            dir.0.join(UPLOADING_META_FILENAME),
+            dir.0.join(META_FILENAME),
+        )
+        .map_err(|e| format!("failed renaming while preparing block for validation: {e}"))?;
+        // Ownership moves to the caller, which guards the prepared directory.
+        Ok(dir.into_path())
     }
 
     pub fn cleanup_leftover_validation_directories(&self) {
-        let Ok(entries) = std::fs::read_dir(&self.settings.data_dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|t| t.is_dir())
-                && entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(VALIDATION_DIR_PREFIX)
-            {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
-        }
+        cleanup_leftover_validation_directories(&self.settings.data_dir);
     }
 
     pub fn active_validations(&self) -> i64 {

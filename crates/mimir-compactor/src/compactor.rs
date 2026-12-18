@@ -828,6 +828,9 @@ impl MultitenantCompactor {
             warn!(
                 "compactor will not run the blocks cleaner and will not join the ring, because -compactor.scheduler-client.enable-ring-based-cleanup is disabled."
             );
+            // Go compactor.go:632-633: always clean up leftover upload-* validation dirs,
+            // even when ring-based cleanup is disabled.
+            crate::block_upload::cleanup_leftover_validation_directories(&self.cfg.data_dir);
             return Ok(());
         }
         self.start_ring(ctx.clone()).await?;
@@ -877,6 +880,9 @@ impl MultitenantCompactor {
                 .map_err(|e| e.to_string())?;
             *self.blocks_cleaner_service.write() = Some(cleaner_service);
         }
+
+        // Go compactor.go:632-633: remove validation directories left behind by block upload.
+        crate::block_upload::cleanup_leftover_validation_directories(&self.cfg.data_dir);
         Ok(())
     }
 
@@ -898,12 +904,12 @@ impl MultitenantCompactor {
                 let provider = provider.clone();
                 move |tenant| new_user_bucket_client(&bucket, tenant, &provider)
             }),
-            compactor_for_tenant: Arc::new(move |tenant, bucket, _registry| {
+            compactor_for_tenant: Arc::new(move |tenant, bucket, _registry, compact_dir| {
                 let compactor = weak.upgrade().ok_or_else(|| {
                     CompactorError::other("compactor is no longer running".to_string())
                 })?;
                 compactor
-                    .new_bucket_compactor_for_user(tenant, bucket)
+                    .new_bucket_compactor_for_user(tenant, bucket, compact_dir)
                     .map(Arc::new)
             }),
             split_shards: Arc::new({
@@ -1492,7 +1498,8 @@ impl MultitenantCompactor {
             self.metrics.blocks_marked_for_deletion.clone(),
             Some(registry.as_ref()),
         );
-        let bc = self.new_bucket_compactor_for_user(user_id, user_bucket)?;
+        let bc =
+            self.new_bucket_compactor_for_user(user_id, user_bucket, self.base_compact_dir())?;
         // Go: defer c.syncerMetrics.gatherThanosSyncerMetrics(reg, userLogger) in compactUser.
         let result = bc
             .compact_with_cancel(
@@ -1511,8 +1518,9 @@ impl MultitenantCompactor {
         &self,
         user_id: &str,
         bucket: BucketClient,
+        compact_dir: &Path,
     ) -> Result<BucketCompactor, CompactorError> {
-        let mut bc = self.new_bucket_compactor(user_id, bucket)?;
+        let mut bc = self.new_bucket_compactor(user_id, bucket, compact_dir)?;
         if let Some(planner_factory) = &self.planner_factory {
             let (planner, compactor) = planner_factory();
             bc.planner = planner;
@@ -1530,6 +1538,7 @@ impl MultitenantCompactor {
         &self,
         user_id: &str,
         bucket: BucketClient,
+        compact_dir: &Path,
     ) -> Result<BucketCompactor, CompactorError> {
         let planner = Arc::clone(&self.blocks_planner);
         let compactor = self.blocks_compactor_provider.for_user(
@@ -1537,7 +1546,7 @@ impl MultitenantCompactor {
             self.cfg_provider.float_chunk_encoding(user_id).as_deref(),
         );
         let mut bc = BucketCompactor::new(
-            self.base_compact_dir(),
+            compact_dir,
             bucket,
             compactor,
             planner,
