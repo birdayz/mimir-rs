@@ -501,6 +501,12 @@ impl ReaderPool {
         self.lazy_readers.lock().contains_key(&reader.id())
     }
 
+    /// Snapshot of all lazy readers currently tracked by the pool (test helper).
+    #[doc(hidden)]
+    pub fn tracked_readers(&self) -> Vec<Arc<LazyBinaryReader>> {
+        self.lazy_readers.lock().values().cloned().collect()
+    }
+
     /// Go: onLazyReaderClosed.
     pub fn on_lazy_reader_closed(&self, reader: &LazyBinaryReader) {
         self.lazy_readers.lock().remove(&reader.id());
