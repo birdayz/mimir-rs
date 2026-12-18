@@ -20,6 +20,28 @@ use crate::materialize::{
 pub use crate::operators::selectors::MemoryStorage;
 use crate::operators::selectors::Storage;
 
+/// Deregisters a tracker created by `Engine` if query construction exits before the tracker
+/// is handed to `Query` (which owns deregistration from then on).
+struct DeregisterTrackerOnDrop {
+    factory: Arc<InflightMemoryConsumptionTracker>,
+    tracker: Arc<MemoryConsumptionTracker>,
+    armed: bool,
+}
+
+impl DeregisterTrackerOnDrop {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DeregisterTrackerOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.factory.deregister(&self.tracker);
+        }
+    }
+}
+
 pub trait IntoStorage {
     fn into_storage(self) -> Arc<dyn Storage>;
 }
@@ -835,6 +857,11 @@ impl Engine {
             expression,
             None,
         );
+        let mut deregister_on_drop = DeregisterTrackerOnDrop {
+            factory: Arc::clone(&self.memory_tracker_factory),
+            tracker: Arc::clone(&memory_tracker),
+            armed: true,
+        };
         let post_processing_context = query_context.clone();
         let materialize_result = mimir_proto::client::streaming::with_memory_tracker_sync(
             Arc::clone(&memory_tracker),
@@ -848,10 +875,6 @@ impl Engine {
                 )
             },
         );
-        if let Err(error) = &materialize_result {
-            self.memory_tracker_factory.deregister(&memory_tracker);
-            let _ = error;
-        }
         let request = match materialize_result {
             Ok(request) => request,
             Err(error) => {
@@ -885,6 +908,7 @@ impl Engine {
             Arc::clone(&self.memory_tracker_factory),
             Arc::clone(&self.active_query_tracker),
         );
+        deregister_on_drop.disarm();
         query.estimated_peak_memory_consumption =
             self.metrics.estimated_peak_memory_consumption.clone();
         query.post_processors = self.options.query_post_processors.0.clone();

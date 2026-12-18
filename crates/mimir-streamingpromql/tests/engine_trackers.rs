@@ -196,3 +196,27 @@ fn test_active_query_tracker_waiting_for_tracker_includes_query_timeout() {
     assert!(entries.iter().any(|entry| entry.stage == "evaluation"));
     let _ = result;
 }
+
+// Upstream: pkg/streamingpromql/engine_test.go::TestQuery_ExecDeregistersTrackerOnFailure
+#[test]
+fn query_exec_failure_releases_remaining_stats() {
+    let storage = storage_from("load 1m\n  some_metric 0+1x5\n");
+    let tracker = Arc::new(InflightMemoryConsumptionTracker::new(None, None));
+    let engine = Engine::new(
+        EngineOptions::default(),
+        QueryLimits {
+            max_estimated_memory_consumption_per_query: 1,
+            ..QueryLimits::default()
+        },
+    )
+    .unwrap()
+    .with_memory_tracker_factory(Arc::clone(&tracker));
+    let mut query = engine.new_instant_query(storage, "some_metric", 0).unwrap();
+    let memory_tracker = Arc::clone(query.memory_tracker());
+    let result = query.exec();
+    assert!(result.error.is_some());
+    assert_eq!(
+        memory_tracker.current_estimated_memory_consumption_bytes(),
+        0
+    );
+}

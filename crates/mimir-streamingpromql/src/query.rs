@@ -149,57 +149,43 @@ impl Query {
                 .ok()
         });
         let evaluation_tracker = Arc::clone(&self.memory_tracker);
-        mimir_proto::client::streaming::with_memory_tracker_sync(evaluation_tracker, || {
-            match evaluator.evaluate(&mut observer) {
-                Ok(()) => {
-                    let finish_result = if self.enable_delayed_name_removal
-                        && self.time_range.is_instant
-                        && self.top_level_value_type == ValueType::Matrix
-                    {
-                        merge_matrix_series_with_same_labelset(
-                            &mut observer.matrix,
-                            &self.memory_tracker,
-                        )
-                    } else {
-                        Ok(())
-                    };
-                    if let Err(error) = finish_result {
-                        self.result.error = Some(error.to_string());
-                        self.result.error_kind = match &error {
-                            crate::types::Error::Timeout(_) => QueryErrorKind::Timeout,
-                            crate::types::Error::Canceled(_) => QueryErrorKind::Canceled,
-                            _ => QueryErrorKind::Other,
-                        };
-                        if let crate::types::Error::NotSupported(reason) = &error {
-                            self.result.not_supported_reason =
-                                Some(crate::engine::strip_not_supported_prefix(reason.clone()));
-                        }
-                        observer.release();
-                    } else {
-                        self.result.value = observer.value();
-                    }
-                    let (warnings, infos) =
-                        observer
-                            .annotations
-                            .as_strings(&self.original_expression, 0, 0);
-                    self.result.warnings = warnings;
-                    self.result.infos = infos;
-                }
-                Err(error) => {
-                    self.result.error = Some(error.to_string());
-                    self.result.error_kind = match &error {
-                        crate::types::Error::Timeout(_) => QueryErrorKind::Timeout,
-                        crate::types::Error::Canceled(_) => QueryErrorKind::Canceled,
-                        _ => QueryErrorKind::Other,
-                    };
-                    if let crate::types::Error::NotSupported(reason) = &error {
-                        self.result.not_supported_reason =
-                            Some(crate::engine::strip_not_supported_prefix(reason.clone()));
-                    }
+        let evaluation_result =
+            mimir_proto::client::streaming::with_memory_tracker_sync(evaluation_tracker, || {
+                evaluator.evaluate(&mut observer)
+            });
+        match evaluation_result {
+            Ok(()) => {
+                let finish_result = if self.enable_delayed_name_removal
+                    && self.time_range.is_instant
+                    && self.top_level_value_type == ValueType::Matrix
+                {
+                    merge_matrix_series_with_same_labelset(
+                        &mut observer.matrix,
+                        &self.memory_tracker,
+                    )
+                } else {
+                    Ok(())
+                };
+                if let Err(error) = finish_result {
+                    self.set_execution_error(&error);
+                    release_value(&mut self.result.value, &self.memory_tracker);
+                    self.result.value = Value::Matrix(Vec::new());
                     observer.release();
+                } else {
+                    self.result.value = observer.value();
                 }
+                let (warnings, infos) =
+                    observer
+                        .annotations
+                        .as_strings(&self.original_expression, 0, 0);
+                self.result.warnings = warnings;
+                self.result.infos = infos;
             }
-        });
+            Err(error) => {
+                self.set_execution_error(&error);
+                observer.release();
+            }
+        }
         release_series_metadata(&mut observer.series_metadata, &self.memory_tracker);
         if let (Some(tracker), Some(id)) = (&self.active_query_tracker, evaluation_tracker_id) {
             tracker.delete(id);
@@ -211,7 +197,7 @@ impl Query {
         if let Some(histogram) = &self.estimated_peak_memory_consumption {
             histogram.observe(self.result.stats.peak_estimated_memory_bytes as f64);
         }
-        evaluator.close();
+        evaluator.release_resources();
         self.evaluator = Some(evaluator);
         if self.result.error.is_none() {
             for post_processor in &self.post_processors {
@@ -226,6 +212,19 @@ impl Query {
         }
         if self.result.error.is_some() {
             self.deregister_memory_tracker();
+        }
+    }
+
+    fn set_execution_error(&mut self, error: &crate::types::Error) {
+        self.result.error = Some(error.to_string());
+        self.result.error_kind = match error {
+            crate::types::Error::Timeout(_) => QueryErrorKind::Timeout,
+            crate::types::Error::Canceled(_) => QueryErrorKind::Canceled,
+            _ => QueryErrorKind::Other,
+        };
+        if let crate::types::Error::NotSupported(reason) = error {
+            self.result.not_supported_reason =
+                Some(crate::engine::strip_not_supported_prefix(reason.clone()));
         }
     }
 
@@ -358,6 +357,8 @@ impl QueryObserver {
                 .decrease_memory_consumption_for_labels(&labels_to_prom(&sample.metric));
         }
         for series in &mut self.matrix {
+            self.memory_tracker
+                .decrease_memory_consumption_for_labels(&labels_to_prom(&series.metric));
             release_series(series, &self.memory_tracker);
         }
         self.vector.clear();
@@ -369,11 +370,12 @@ impl EvaluationObserver for QueryObserver {
     fn series_metadata_evaluated(
         &mut self,
         _node: &dyn Node,
-        series: Vec<SeriesMetadata>,
+        mut series: Vec<SeriesMetadata>,
     ) -> Result<(), Error> {
         if self.max_fetched_series_per_query > 0 {
             self.total_series = self.total_series.saturating_add(series.len() as u64);
             if self.total_series > self.max_fetched_series_per_query {
+                put_series_metadata_slice(&mut series, &self.memory_tracker);
                 return Err(Error::Limit(format!(
                     "the query exceeded the maximum number of series fetched by a single query (limit: {})",
                     self.max_fetched_series_per_query
@@ -397,14 +399,20 @@ impl EvaluationObserver for QueryObserver {
             put_hpoint_slice(&mut data.histograms, &self.memory_tracker);
             return Ok(());
         }
-        let series = self
-            .series_metadata
-            .get_mut(series_index)
-            .ok_or_else(|| Error::Message(format!("series index {series_index} out of range")))?;
+        let Some(series) = self.series_metadata.get_mut(series_index) else {
+            put_fpoint_slice(&mut data.floats, &self.memory_tracker);
+            put_hpoint_slice(&mut data.histograms, &self.memory_tracker);
+            return Err(Error::Message(format!(
+                "series index {series_index} out of range"
+            )));
+        };
         let metadata = std::mem::take(series);
-
         if self.result_is_vector {
             if data.floats.len() + data.histograms.len() != 1 {
+                self.memory_tracker
+                    .decrease_memory_consumption_for_labels(&labels_to_prom(&metadata.labels));
+                put_fpoint_slice(&mut data.floats, &self.memory_tracker);
+                put_hpoint_slice(&mut data.histograms, &self.memory_tracker);
                 return Err(Error::Message(format!(
                     "expected exactly one sample for series {}, but got {} floats, {} histograms",
                     metadata.labels,
@@ -456,23 +464,36 @@ impl EvaluationObserver for QueryObserver {
         if !has_floats && !has_histograms {
             return Ok(());
         }
-        let metadata = self
-            .series_metadata
-            .get_mut(series_index)
-            .ok_or_else(|| Error::Message(format!("series index {series_index} out of range")))?;
+        let mut floats = step
+            .floats
+            .as_ref()
+            .map(|points| points.copy_points(&self.memory_tracker))
+            .transpose()?
+            .unwrap_or_default();
+        let mut histograms = match step
+            .histograms
+            .as_ref()
+            .map(|points| points.copy_points(&self.memory_tracker))
+            .transpose()
+        {
+            Ok(histograms) => histograms.unwrap_or_default(),
+            Err(error) => {
+                put_fpoint_slice(&mut floats, &self.memory_tracker);
+                return Err(error);
+            }
+        };
+        let Some(metadata) = self.series_metadata.get_mut(series_index) else {
+            put_fpoint_slice(&mut floats, &self.memory_tracker);
+            put_hpoint_slice(&mut histograms, &self.memory_tracker);
+            return Err(Error::Message(format!(
+                "series index {series_index} out of range"
+            )));
+        };
         let metadata = std::mem::take(metadata);
-        let mut floats = Vec::new();
-        if let Some(points) = &step.floats {
-            floats = points.copy_points(&self.memory_tracker)?;
-        }
-        let mut histograms = Vec::new();
-        if let Some(points) = &step.histograms {
-            histograms = points.copy_points(&self.memory_tracker)?;
-        }
         self.matrix.push(Series {
             metric: metadata.labels,
-            floats,
-            histograms,
+            floats: std::mem::take(&mut floats),
+            histograms: std::mem::take(&mut histograms),
         });
         Ok(())
     }

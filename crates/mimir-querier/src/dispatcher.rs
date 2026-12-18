@@ -33,13 +33,14 @@ use mimir_streamingpromql::materialize::{
 };
 use mimir_streamingpromql::planning::{decode_nodes, decode_parameters, Node};
 use mimir_streamingpromql::types::{
-    Error, InstantVectorOperator, InstantVectorSeriesData as MqInstantVectorSeriesData,
+    pool::{put_fpoint_slice, put_hpoint_slice, put_series_metadata_slice},
+    Error, InstantVectorOperator, InstantVectorSeriesData as MqInstantVectorSeriesData, Operator,
     PrepareParams, QueryTimeRange, RangeVectorOperator, RangeVectorStepData, ScalarData,
     ScalarOperator, SeriesMetadata as MqSeriesMetadata, StringOperator,
 };
 use mimir_streamingpromql::{
-    Engine, EvaluationObserver, EvaluationSummary, Evaluator, NodeCompletionInfo,
-    NodeEvaluationRequest,
+    Engine, EvaluationObserver, EvaluationSummary, Evaluator, MemoryConsumptionTracker,
+    NodeCompletionInfo, NodeEvaluationRequest,
 };
 use mimir_tsdb::chunkenc::{FloatHistogram, ValueType};
 use mimir_tsdb::labels::Labels;
@@ -429,6 +430,83 @@ impl Drop for QueryCancelGuard {
             watcher.abort();
         }
     }
+}
+
+/// Deregisters the query's in-flight memory tracker on every exit path, including
+/// cancellation and unwinding. Mirrors Go's `defer e.Close()` in dispatcher.go.
+struct DeregisterMemoryTrackerOnDrop {
+    factory: Arc<mimir_streamingpromql::InflightMemoryConsumptionTracker>,
+    tracker: Arc<MemoryConsumptionTracker>,
+}
+
+impl Drop for DeregisterMemoryTrackerOnDrop {
+    fn drop(&mut self) {
+        self.factory.deregister(&self.tracker);
+    }
+}
+
+/// Owns materialized node requests until they are handed to the evaluator. Materialized
+/// operators must be closed on every early return, not just dropped.
+struct CloseNodeRequestsOnDrop(Vec<NodeEvaluationRequest>);
+
+impl CloseNodeRequestsOnDrop {
+    fn push(&mut self, request: NodeEvaluationRequest) {
+        self.0.push(request);
+    }
+}
+
+impl Drop for CloseNodeRequestsOnDrop {
+    fn drop(&mut self) {
+        for request in &mut self.0 {
+            request.operator.as_operator().close();
+        }
+    }
+}
+
+fn close_evaluation_summary(summary: &mut EvaluationSummary) {
+    for info in summary.completed_nodes.values_mut() {
+        info.stats.close();
+    }
+}
+
+struct TrackedSeriesMetadata {
+    series: Vec<MqSeriesMetadata>,
+    tracker: Arc<MemoryConsumptionTracker>,
+}
+
+impl TrackedSeriesMetadata {
+    fn new(series: Vec<MqSeriesMetadata>, tracker: Arc<MemoryConsumptionTracker>) -> Self {
+        Self { series, tracker }
+    }
+
+    fn as_slice(&self) -> &[MqSeriesMetadata] {
+        &self.series
+    }
+
+    fn len(&self) -> usize {
+        self.series.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.series.is_empty()
+    }
+}
+
+impl Drop for TrackedSeriesMetadata {
+    fn drop(&mut self) {
+        put_series_metadata_slice(&mut self.series, &self.tracker);
+    }
+}
+
+fn release_instant_vector_series_data(
+    data: &mut MqInstantVectorSeriesData,
+    tracker: &MemoryConsumptionTracker,
+) {
+    for point in &mut data.histograms {
+        point.h = None;
+    }
+    put_fpoint_slice(&mut data.floats, tracker);
+    put_hpoint_slice(&mut data.histograms, tracker);
 }
 
 fn local_timeout_error() -> Error {
@@ -1208,7 +1286,7 @@ impl Dispatcher {
             // configured default like upstream's Engine.NewEvaluator.
             params.lookback_delta = self.default_lookback_delta;
         }
-        let mut requests = Vec::with_capacity(nodes.len());
+        let mut requests = CloseNodeRequestsOnDrop(Vec::with_capacity(nodes.len()));
         let mut node_indices_by_ptr = HashMap::new();
         let mut seen_node_indices = HashSet::new();
         for node in &req.nodes {
@@ -1225,13 +1303,16 @@ impl Dispatcher {
             );
             return;
         }
-        let memory_tracker = engine
-            .memory_tracker_factory()
-            .new_memory_consumption_tracker(
-                engine.limits().max_estimated_memory_consumption_per_query,
-                params.original_expression.clone(),
-                None,
-            );
+        let memory_tracker_factory = engine.memory_tracker_factory();
+        let memory_tracker = memory_tracker_factory.new_memory_consumption_tracker(
+            engine.limits().max_estimated_memory_consumption_per_query,
+            params.original_expression.clone(),
+            None,
+        );
+        let _deregister_memory_tracker = DeregisterMemoryTrackerOnDrop {
+            factory: Arc::clone(&memory_tracker_factory),
+            tracker: Arc::clone(&memory_tracker),
+        };
         // Go limiter.AddMemoryTrackerToContext: queryables called from the selectors look the
         // tracker up in the context.
         let query_context =
@@ -1290,7 +1371,10 @@ impl Dispatcher {
                     Arc::clone(&memory_tracker),
                 ));
             }
-            let mut evaluator = match Evaluator::new(requests, params.original_expression.clone()) {
+            let mut evaluator = match Evaluator::new(
+                std::mem::take(&mut requests.0),
+                params.original_expression.clone(),
+            ) {
                 Ok(evaluator) => evaluator,
                 Err(err) => {
                     resp.write_error(
@@ -1310,6 +1394,7 @@ impl Dispatcher {
                 time_now: Arc::clone(&self.time_now),
                 instant_vector_batches: HashMap::with_capacity(instant_vector_node_count),
                 original_expression: params.original_expression,
+                memory_tracker: Arc::clone(&memory_tracker),
                 stats: ctx.stats(),
                 tenant_context: tenant_context.clone(),
                 node_indices_by_request: req.nodes.iter().map(|node| node.node_index).collect(),
@@ -1419,6 +1504,7 @@ struct EvaluationObserverAdapter<'a> {
     time_now: Arc<dyn Fn() -> SystemTime + Send + Sync>,
     instant_vector_batches: HashMap<usize, InstantVectorBatch>,
     original_expression: String,
+    memory_tracker: Arc<MemoryConsumptionTracker>,
     stats: Option<Arc<SafeStats>>,
     tenant_context: Option<Arc<crate::query_context::TenantQueryContext>>,
     node_indices_by_request: Vec<i64>,
@@ -1427,6 +1513,15 @@ struct EvaluationObserverAdapter<'a> {
 struct InstantVectorBatch {
     unsent_series: Vec<MqInstantVectorSeriesData>,
     node_index: i64,
+    memory_tracker: Arc<MemoryConsumptionTracker>,
+}
+
+impl Drop for InstantVectorBatch {
+    fn drop(&mut self) {
+        for data in &mut self.unsent_series {
+            release_instant_vector_series_data(data, &self.memory_tracker);
+        }
+    }
 }
 
 impl EvaluationObserverAdapter<'_> {
@@ -1446,22 +1541,28 @@ impl EvaluationObserverAdapter<'_> {
     fn send_instant_vector_batch(&mut self, batch: &mut InstantVectorBatch) -> Result<(), Error> {
         let series: Vec<InstantVectorSeriesData> = batch
             .unsent_series
-            .drain(..)
-            .map(|data| encode_instant_vector_series_data(&data))
+            .iter()
+            .map(encode_instant_vector_series_data)
             .collect();
-        if series.is_empty() {
-            return Ok(());
+        let result = if series.is_empty() {
+            Ok(())
+        } else {
+            self.writer
+                .write(EvaluateQueryResponse {
+                    message: Some(ResponseMessage::InstantVectorSeriesData(
+                        EvaluateQueryResponseInstantVectorSeriesData {
+                            node_index: batch.node_index,
+                            series,
+                        },
+                    )),
+                })
+                .map_err(|err| Error::Message(err.to_string()))
+        };
+        for data in &mut batch.unsent_series {
+            release_instant_vector_series_data(data, &self.memory_tracker);
         }
-        self.writer
-            .write(EvaluateQueryResponse {
-                message: Some(ResponseMessage::InstantVectorSeriesData(
-                    EvaluateQueryResponseInstantVectorSeriesData {
-                        node_index: batch.node_index,
-                        series,
-                    },
-                )),
-            })
-            .map_err(|err| Error::Message(err.to_string()))
+        batch.unsent_series.clear();
+        result
     }
 
     fn populate_stats(&self, node_info: &BTreeMap<usize, NodeCompletionInfo>) -> statspb::Stats {
@@ -1492,6 +1593,7 @@ impl EvaluationObserver for EvaluationObserverAdapter<'_> {
         node: &dyn Node,
         series: Vec<MqSeriesMetadata>,
     ) -> Result<(), Error> {
+        let series = TrackedSeriesMetadata::new(series, Arc::clone(&self.memory_tracker));
         let node_index = self.node_to_index(node)?;
         let batch_size = if self.series_metadata_batch_size == 0 {
             series.len()
@@ -1503,7 +1605,7 @@ impl EvaluationObserver for EvaluationObserverAdapter<'_> {
         let mut start = 0;
         while start < series.len() || (series.is_empty() && !sent_one) {
             let end = (start + batch_size).min(series.len());
-            let batch = &series[start..end];
+            let batch = &series.as_slice()[start..end];
             self.writer
                 .write(EvaluateQueryResponse {
                     message: Some(ResponseMessage::SeriesMetadata(
@@ -1529,15 +1631,30 @@ impl EvaluationObserver for EvaluationObserverAdapter<'_> {
         data: MqInstantVectorSeriesData,
     ) -> Result<(), Error> {
         if self.batch_size == 0 {
+            let mut data = data;
+            release_instant_vector_series_data(&mut data, &self.memory_tracker);
             return Err(Error::Message(ERR_ZERO_BATCH_SIZE.into()));
         }
         let key = node_key(node);
+        let node_index = match self.node_indices.get(&key).copied() {
+            Some(index) => index,
+            None => {
+                let mut data = data;
+                release_instant_vector_series_data(&mut data, &self.memory_tracker);
+                return Err(Error::Message(format!(
+                    "observer received data for unexpected node of type {}: {}",
+                    node.type_name(),
+                    node.describe()
+                )));
+            }
+        };
         let batch = self
             .instant_vector_batches
             .entry(key)
             .or_insert_with(|| InstantVectorBatch {
                 unsent_series: Vec::new(),
-                node_index: self.node_indices.get(&key).copied().unwrap_or(-1),
+                node_index,
+                memory_tracker: Arc::clone(&self.memory_tracker),
             });
         batch.unsent_series.push(data);
         let is_last_series = series_index == series_count.saturating_sub(1);
@@ -1548,6 +1665,7 @@ impl EvaluationObserver for EvaluationObserverAdapter<'_> {
                     .unwrap_or(InstantVectorBatch {
                         unsent_series: Vec::new(),
                         node_index: -1,
+                        memory_tracker: Arc::clone(&self.memory_tracker),
                     });
             self.send_instant_vector_batch(&mut batch)?;
         }
@@ -1562,19 +1680,26 @@ impl EvaluationObserver for EvaluationObserverAdapter<'_> {
         step: &RangeVectorStepData,
     ) -> Result<(), Error> {
         let node_index = self.node_to_index(node)?;
-        let floats = step
+        let mut floats = step
             .floats
             .as_ref()
-            .map(|view| view.copy_points_untracked())
+            .map(|view| view.copy_points(&self.memory_tracker))
             .transpose()?
             .unwrap_or_default();
-        let histograms = step
+        let mut histograms = match step
             .histograms
             .as_ref()
-            .map(|view| view.copy_points_untracked())
-            .transpose()?
-            .unwrap_or_default();
-        self.writer
+            .map(|view| view.copy_points(&self.memory_tracker))
+            .transpose()
+        {
+            Ok(histograms) => histograms.unwrap_or_default(),
+            Err(err) => {
+                put_fpoint_slice(&mut floats, &self.memory_tracker);
+                return Err(err);
+            }
+        };
+        let result = self
+            .writer
             .write(EvaluateQueryResponse {
                 message: Some(ResponseMessage::RangeVectorStepData(
                     EvaluateQueryResponseRangeVectorStepData {
@@ -1588,21 +1713,28 @@ impl EvaluationObserver for EvaluationObserverAdapter<'_> {
                     },
                 )),
             })
-            .map_err(|err| Error::Message(err.to_string()))
+            .map_err(|err| Error::Message(err.to_string()));
+        put_fpoint_slice(&mut floats, &self.memory_tracker);
+        put_hpoint_slice(&mut histograms, &self.memory_tracker);
+        result
     }
 
-    fn scalar_evaluated(&mut self, node: &dyn Node, data: ScalarData) -> Result<(), Error> {
-        let node_index = self.node_to_index(node)?;
-        self.writer
-            .write(EvaluateQueryResponse {
-                message: Some(ResponseMessage::ScalarValue(
-                    EvaluateQueryResponseScalarValue {
-                        node_index,
-                        values: data.samples.iter().map(encode_float_sample).collect(),
-                    },
-                )),
-            })
-            .map_err(|err| Error::Message(err.to_string()))
+    fn scalar_evaluated(&mut self, node: &dyn Node, mut data: ScalarData) -> Result<(), Error> {
+        let result = (|| {
+            let node_index = self.node_to_index(node)?;
+            self.writer
+                .write(EvaluateQueryResponse {
+                    message: Some(ResponseMessage::ScalarValue(
+                        EvaluateQueryResponseScalarValue {
+                            node_index,
+                            values: data.samples.iter().map(encode_float_sample).collect(),
+                        },
+                    )),
+                })
+                .map_err(|err| Error::Message(err.to_string()))
+        })();
+        put_fpoint_slice(&mut data.samples, &self.memory_tracker);
+        result
     }
 
     fn string_evaluated(&mut self, node: &dyn Node, value: &str) -> Result<(), Error> {
@@ -1771,13 +1903,26 @@ enum NodeWork {
         done: bool,
         finished: bool,
     },
+    Info {
+        operator: mimir_streamingpromql::operators::functions::info::DataLabelSelector,
+        done: bool,
+        finished: bool,
+    },
+}
+
+impl Drop for NodeWork {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 impl NodeWork {
     fn is_done(&self) -> bool {
         match self {
             Self::Instant { done, .. } | Self::Range { done, .. } => *done,
-            Self::Scalar { done, .. } | Self::String { done, .. } => *done,
+            Self::Scalar { done, .. } | Self::String { done, .. } | Self::Info { done, .. } => {
+                *done
+            }
         }
     }
 
@@ -1819,11 +1964,20 @@ impl NodeWork {
                 }
                 Ok(())
             }
+            Self::Info {
+                operator, finished, ..
+            } => {
+                if !*finished {
+                    operator.finished_reading()?;
+                    *finished = true;
+                }
+                Ok(())
+            }
         }
     }
 
     fn finalize(
-        self,
+        &mut self,
     ) -> Result<
         (
             mimir_streamingpromql::types::OperatorEvaluationStats,
@@ -1832,10 +1986,21 @@ impl NodeWork {
         Error,
     > {
         match self {
-            Self::Instant { mut operator, .. } => operator.finalize(),
-            Self::Range { mut operator, .. } => operator.finalize(),
-            Self::Scalar { mut operator, .. } => operator.finalize(),
-            Self::String { mut operator, .. } => operator.finalize(),
+            Self::Instant { operator, .. } => operator.finalize(),
+            Self::Range { operator, .. } => operator.finalize(),
+            Self::Scalar { operator, .. } => operator.finalize(),
+            Self::String { operator, .. } => operator.finalize(),
+            Self::Info { operator, .. } => operator.finalize(),
+        }
+    }
+
+    fn close(&mut self) {
+        match self {
+            Self::Instant { operator, .. } => operator.close(),
+            Self::Range { operator, .. } => operator.close(),
+            Self::Scalar { operator, .. } => operator.close(),
+            Self::String { operator, .. } => operator.close(),
+            Self::Info { operator, .. } => operator.close(),
         }
     }
 
@@ -1843,6 +2008,7 @@ impl NodeWork {
         &mut self,
         observer: &mut dyn EvaluationObserver,
         cancel: &QueryCancelToken,
+        tracker: &Arc<MemoryConsumptionTracker>,
     ) -> Result<bool, Error> {
         match self {
             Self::Instant {
@@ -1857,10 +2023,7 @@ impl NodeWork {
                     return Ok(false);
                 }
                 let Some(count) = *series_count else {
-                    let metadata = operator.series_metadata(
-                        &[],
-                        Arc::new(mimir_streamingpromql::MemoryConsumptionTracker::unlimited()),
-                    )?;
+                    let metadata = operator.series_metadata(&[], Arc::clone(tracker))?;
                     let count = metadata.len();
                     *series_count = Some(count);
                     observer.series_metadata_evaluated(node.as_ref(), metadata)?;
@@ -1907,10 +2070,7 @@ impl NodeWork {
                     return Ok(false);
                 }
                 let Some(count) = *series_count else {
-                    let metadata = operator.series_metadata(
-                        &[],
-                        Arc::new(mimir_streamingpromql::MemoryConsumptionTracker::unlimited()),
-                    )?;
+                    let metadata = operator.series_metadata(&[], Arc::clone(tracker))?;
                     let count = metadata.len();
                     *series_count = Some(count);
                     observer.series_metadata_evaluated(node.as_ref(), metadata)?;
@@ -1976,6 +2136,12 @@ impl NodeWork {
                 *done = true;
                 Ok(false)
             }
+            Self::Info { done, .. } => {
+                *done = true;
+                Err(Error::Message(
+                    "data label selector cannot be evaluated as a top-level result".into(),
+                ))
+            }
         }
     }
 }
@@ -1997,24 +2163,36 @@ fn evaluate_requests(
         cancellation_error(&scope_cancel)
     }));
     check_query_cancelled(cancel)?;
-    let mut requests = std::mem::take(&mut evaluator.node_requests);
-    let mut work = Vec::with_capacity(requests.len());
-    for request in &mut requests {
-        check_query_cancelled(cancel)?;
-        request
-            .operator
-            .as_operator()
-            .prepare(&PrepareParams::default(), Arc::clone(&request.tracker))?;
-    }
-    for request in &mut requests {
-        check_query_cancelled(cancel)?;
-        request.operator.as_operator().after_prepare()?;
-    }
-    for request in requests {
-        let node = request.node;
-        let tracker = request.tracker;
-        let _ = tracker;
-        let item = match request.operator {
+    let mut requests = CloseNodeRequestsOnDrop(std::mem::take(&mut evaluator.node_requests));
+    let Some(first_request) = requests.0.first() else {
+        return Err(Error::Message("no node requests provided".into()));
+    };
+    let tracker = Arc::clone(&first_request.tracker);
+
+    (|| {
+        for request in &mut requests.0 {
+            check_query_cancelled(cancel)?;
+            request
+                .operator
+                .as_operator()
+                .prepare(&PrepareParams::default(), Arc::clone(&request.tracker))?;
+        }
+        for request in &mut requests.0 {
+            check_query_cancelled(cancel)?;
+            request.operator.as_operator().after_prepare()?;
+        }
+        Ok::<(), Error>(())
+    })()?;
+
+    let mut work = Vec::with_capacity(requests.0.len());
+    for request in requests.0.drain(..) {
+        let NodeEvaluationRequest {
+            node,
+            time_range: _,
+            operator,
+            tracker: _,
+        } = request;
+        let item = match operator {
             MaterializedOperator::Instant(operator) => NodeWork::Instant {
                 node,
                 operator,
@@ -2043,21 +2221,22 @@ fn evaluate_requests(
                 done: false,
                 finished: false,
             },
-            MaterializedOperator::Info(_) => {
-                return Err(Error::Message(
-                    "data label selector cannot be evaluated as a top-level result".into(),
-                ));
-            }
+            MaterializedOperator::Info(operator) => NodeWork::Info {
+                operator,
+                done: false,
+                finished: false,
+            },
         };
         work.push(item);
     }
+    drop(requests);
 
     let mut remaining: Vec<usize> = (0..work.len()).collect();
     while !remaining.is_empty() {
         let mut next_remaining = Vec::with_capacity(remaining.len());
         for index in remaining {
             check_query_cancelled(cancel)?;
-            let more = work[index].perform_work(observer, cancel)?;
+            let more = work[index].perform_work(observer, cancel, &tracker)?;
             if more || !work[index].is_done() {
                 next_remaining.push(index);
             } else {
@@ -2068,16 +2247,31 @@ fn evaluate_requests(
     }
 
     check_query_cancelled(cancel)?;
-    let mut completed_nodes = BTreeMap::new();
-    for (index, item) in work.into_iter().enumerate() {
-        let (stats, annotations) = item.finalize()?;
-        completed_nodes.insert(index, NodeCompletionInfo { annotations, stats });
+    let mut summary = EvaluationSummary::default();
+    for (index, item) in work.iter_mut().enumerate() {
+        match item.finalize() {
+            Ok((stats, annotations)) => {
+                summary
+                    .completed_nodes
+                    .insert(index, NodeCompletionInfo { annotations, stats });
+            }
+            Err(err) => {
+                close_evaluation_summary(&mut summary);
+                return Err(err);
+            }
+        }
     }
-    let mut summary = EvaluationSummary { completed_nodes };
-    check_query_cancelled(cancel)?;
-    observer.evaluation_completed(&mut summary)?;
-    evaluator.summary = Some(summary);
-    Ok(())
+    drop(work);
+    let result = (|| {
+        check_query_cancelled(cancel)?;
+        observer.evaluation_completed(&mut summary)?;
+        Ok(())
+    })();
+    close_evaluation_summary(&mut summary);
+    if result.is_ok() {
+        evaluator.summary = Some(summary);
+    }
+    result
 }
 
 #[cfg(test)]
