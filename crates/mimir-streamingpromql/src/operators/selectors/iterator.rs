@@ -30,6 +30,7 @@ enum SeriesIteratorSource {
         index: isize,
     },
     Lazy(Box<dyn StorageSeriesIterator>),
+    Replay(Box<ReplaySeriesIterator>),
 }
 
 pub struct SeriesIterator {
@@ -55,10 +56,25 @@ impl SeriesIterator {
         }
     }
 
+    /// Continues from a float prefix read by a bulk fast path before handing over to
+    /// `inner`. `status` is the value type that ended the bulk read.
+    pub fn from_replay(replay: Vec<FPoint>, inner: SeriesIterator, status: ValueType) -> Self {
+        Self {
+            source: SeriesIteratorSource::Replay(Box::new(ReplaySeriesIterator::new(
+                replay, inner, status,
+            ))),
+            skip_histogram_buckets: false,
+            current_stats: None,
+            last_stats: None,
+            last_is_current: false,
+        }
+    }
+
     pub fn err(&self) -> Option<Error> {
         match &self.source {
             SeriesIteratorSource::Slice { .. } => None,
             SeriesIteratorSource::Lazy(iter) => iter.err(),
+            SeriesIteratorSource::Replay(iter) => iter.err(),
         }
     }
 
@@ -82,6 +98,7 @@ impl SeriesIterator {
                 }
             }
             SeriesIteratorSource::Lazy(iter) => iter.next(),
+            SeriesIteratorSource::Replay(iter) => iter.advance(),
         }
     }
 
@@ -113,6 +130,7 @@ impl SeriesIterator {
                 (n, ValueType::Float)
             }
             SeriesIteratorSource::Lazy(iter) => iter.next_float_batch(dst, stop_after_t),
+            SeriesIteratorSource::Replay(iter) => iter.next_float_batch(dst, stop_after_t),
         }
     }
 
@@ -150,6 +168,7 @@ impl SeriesIterator {
                 }
             }
             SeriesIteratorSource::Lazy(iter) => iter.seek(timestamp),
+            SeriesIteratorSource::Replay(iter) => iter.seek(timestamp),
         }
     }
 
@@ -159,6 +178,7 @@ impl SeriesIterator {
                 Self::slice_sample(series, *index).map_or(i64::MIN, StorageSample::timestamp)
             }
             SeriesIteratorSource::Lazy(iter) => iter.at_t(),
+            SeriesIteratorSource::Replay(iter) => iter.at_t(),
         }
     }
 
@@ -166,6 +186,7 @@ impl SeriesIterator {
         match &self.source {
             SeriesIteratorSource::Slice { .. } => self.at_t(),
             SeriesIteratorSource::Lazy(iter) => iter.at_st(),
+            SeriesIteratorSource::Replay(iter) => iter.at_st(),
         }
     }
 
@@ -179,10 +200,14 @@ impl SeriesIterator {
                 }
             }
             SeriesIteratorSource::Lazy(iter) => iter.at(),
+            SeriesIteratorSource::Replay(iter) => iter.at(),
         }
     }
 
     pub fn at_float_histogram(&mut self) -> (i64, Option<Arc<FloatHistogram>>) {
+        if let SeriesIteratorSource::Replay(iter) = &mut self.source {
+            return iter.at_float_histogram();
+        }
         let (t, source) = match &mut self.source {
             SeriesIteratorSource::Slice { series, index } => {
                 let Some(StorageSample::Histogram(point)) = Self::slice_sample(series, *index)
@@ -192,6 +217,7 @@ impl SeriesIterator {
                 (point.t, point.h.clone())
             }
             SeriesIteratorSource::Lazy(iter) => iter.at_float_histogram(),
+            SeriesIteratorSource::Replay(_) => unreachable!("handled above"),
         };
         if !self.skip_histogram_buckets {
             return (t, source);
@@ -263,7 +289,172 @@ impl SeriesIterator {
                 }
             }
             SeriesIteratorSource::Lazy(iter) => iter.current_type(),
+            SeriesIteratorSource::Replay(iter) => iter.current_type(),
         }
+    }
+}
+
+/// Replays already-buffered float samples before handing off to a live iterator.
+///
+/// Used when the instant-vector fast path has consumed samples in bulk and then meets a
+/// histogram (or too many points): the buffered prefix must not be lost or duplicated.
+pub struct ReplaySeriesIterator {
+    replay: Vec<FPoint>,
+    replay_index: isize,
+    replay_active: bool,
+    inner: SeriesIterator,
+    /// True when `inner` sits on a sample already copied into `replay`, so replay
+    /// exhaustion must advance it; false when it sits on an unconsumed sample (a
+    /// histogram that ended the batch) or past the end of the series.
+    inner_needs_advance: bool,
+    started: bool,
+}
+
+impl ReplaySeriesIterator {
+    pub fn new(replay: Vec<FPoint>, inner: SeriesIterator, status: ValueType) -> Self {
+        let replay_active = !replay.is_empty();
+        Self {
+            replay,
+            replay_index: -1,
+            replay_active,
+            inner,
+            inner_needs_advance: status == ValueType::Float,
+            started: false,
+        }
+    }
+
+    fn enter_inner(&mut self) -> ValueType {
+        self.replay_active = false;
+        if self.inner_needs_advance {
+            self.inner_needs_advance = false;
+            self.inner.next()
+        } else {
+            self.inner.current_type()
+        }
+    }
+
+    fn current(&self) -> ValueType {
+        if !self.replay_active {
+            return self.inner.current_type();
+        }
+        if self.replay_index < 0 {
+            return ValueType::None;
+        }
+        if (self.replay_index as usize) < self.replay.len() {
+            ValueType::Float
+        } else {
+            ValueType::None
+        }
+    }
+
+    pub fn err(&self) -> Option<Error> {
+        self.inner.err()
+    }
+
+    pub fn seek(&mut self, timestamp: i64) -> ValueType {
+        if self.replay_active {
+            let idx = self.replay_index.max(0) as usize;
+            let mut low = idx;
+            let mut high = self.replay.len();
+            while low < high {
+                let mid = low + (high - low) / 2;
+                if self.replay[mid].t < timestamp {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            self.replay_index = low as isize;
+            if (self.replay_index as usize) < self.replay.len() {
+                return ValueType::Float;
+            }
+            let vt = self.enter_inner();
+            if vt != ValueType::None && self.inner.at_t() >= timestamp {
+                return vt;
+            }
+            if vt == ValueType::None {
+                return ValueType::None;
+            }
+        }
+        self.inner.seek(timestamp)
+    }
+
+    pub fn at_t(&self) -> i64 {
+        if self.replay_active {
+            return self
+                .replay
+                .get(self.replay_index.max(0) as usize)
+                .map_or(i64::MIN, |p| p.t);
+        }
+        self.inner.at_t()
+    }
+
+    pub fn at_st(&self) -> i64 {
+        if self.replay_active {
+            return self.at_t();
+        }
+        self.inner.at_st()
+    }
+
+    pub fn at(&self) -> (i64, f64) {
+        if self.replay_active {
+            return self
+                .replay
+                .get(self.replay_index.max(0) as usize)
+                .map_or((i64::MIN, 0.0), |p| (p.t, p.f));
+        }
+        self.inner.at()
+    }
+
+    pub fn at_float_histogram(&mut self) -> (i64, Option<Arc<FloatHistogram>>) {
+        if self.replay_active {
+            return (self.at_t(), None);
+        }
+        self.inner.at_float_histogram()
+    }
+
+    pub fn current_type(&self) -> ValueType {
+        self.current()
+    }
+
+    pub fn advance(&mut self) -> ValueType {
+        if !self.started {
+            self.started = true;
+            if !self.replay_active {
+                return self.enter_inner();
+            }
+        }
+        if self.replay_active {
+            self.replay_index += 1;
+            let vt = self.current();
+            if vt != ValueType::None {
+                return vt;
+            }
+            return self.enter_inner();
+        }
+        self.inner.next()
+    }
+
+    pub fn next_float_batch(
+        &mut self,
+        dst: &mut [(i64, f64)],
+        stop_after_t: i64,
+    ) -> (usize, ValueType) {
+        let mut n = 0;
+        while n < dst.len() {
+            match self.advance() {
+                ValueType::Float => {
+                    let (t, f) = self.at();
+                    dst[n] = (t, f);
+                    n += 1;
+                    if t >= stop_after_t {
+                        return (n, ValueType::Float);
+                    }
+                }
+                other => return (n, other),
+            }
+        }
+        (n, ValueType::Float)
     }
 }
 

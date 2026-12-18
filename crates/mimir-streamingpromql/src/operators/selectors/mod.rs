@@ -23,3 +23,43 @@ pub use storage::{
     SelectHints, Storage, StorageQuerier, StorageSample, StorageSeries, StorageSeriesIterator,
     StorageSeriesSet,
 };
+
+/// Grows `vec` to hold `additional` more elements, charging the new capacity to `tracker` first.
+/// `charged` is the number of bytes of `vec` currently charged.
+pub(crate) fn reserve_tracked<T>(
+    vec: &mut Vec<T>,
+    charged: &mut u64,
+    additional: usize,
+    max_capacity: usize,
+    elem_size: u64,
+    tracker: &mimir_proto::client::streaming::MemoryConsumptionTracker,
+) -> Result<(), crate::types::Error> {
+    let needed = vec.len() + additional;
+    if needed <= vec.capacity() {
+        return Ok(());
+    }
+    let new_capacity = needed.max(vec.capacity().saturating_mul(2).min(max_capacity));
+    let new_bytes = new_capacity as u64 * elem_size;
+    tracker.increase_memory_consumption_by_source(
+        new_bytes.saturating_sub(*charged),
+        mimir_proto::client::streaming::MemoryConsumptionSource::FPointSlices,
+    )?;
+    vec.reserve_exact(new_capacity - vec.len());
+    *charged = new_bytes.max(*charged);
+    Ok(())
+}
+
+pub(crate) fn release_tracked<T>(
+    vec: &mut Vec<T>,
+    charged: &mut u64,
+    tracker: &mimir_proto::client::streaming::MemoryConsumptionTracker,
+) {
+    *vec = Vec::new();
+    if *charged > 0 {
+        tracker.decrease_memory_consumption_by_source(
+            *charged,
+            mimir_proto::client::streaming::MemoryConsumptionSource::FPointSlices,
+        );
+        *charged = 0;
+    }
+}
