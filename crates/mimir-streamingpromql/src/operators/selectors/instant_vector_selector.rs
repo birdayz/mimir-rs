@@ -76,6 +76,8 @@ impl InstantVectorSelector {
         !self.selector.smoothed
             && self.selector.timestamp.is_none()
             && tr.interval_milliseconds > 0
+            // The sequential fast path must not cross gaps that Go's per-step Seek skips.
+            && tr.interval_milliseconds <= self.selector.lookback_delta_ms
             && tr.step_count > 0
     }
 
@@ -128,10 +130,13 @@ impl InstantVectorSelector {
         let interval = tr.interval_milliseconds;
         let offset = self.selector.offset_ms;
         let lookback = self.selector.lookback_delta_ms;
-        let max_ts = end_t.saturating_sub(offset);
+        let last_step_t = (tr.step_count as i64 - 1)
+            .checked_mul(interval)
+            .and_then(|delta| tr.start_t.checked_add(delta))
+            .unwrap_or(tr.end_t);
+        let max_ts = last_step_t.saturating_sub(offset);
         let mut raw = [(0_i64, 0.0_f64); FLOAT_BATCH];
         let mut prev: Option<(i64, f64)> = None;
-        let mut last_t = i64::MIN;
 
         loop {
             if step_t > end_t {
@@ -139,7 +144,6 @@ impl InstantVectorSelector {
             }
             let (n, status) = iterator.next_float_batch(&mut raw, max_ts);
             for &(t, f) in &raw[..n] {
-                last_t = t;
                 // Lazy iterators can repeat a timestamp; only the first sample at t is an
                 // exact-match candidate and the last duplicate is the lookback candidate.
                 if prev.is_some_and(|(prev_t, _)| prev_t == t) {
@@ -189,25 +193,7 @@ impl InstantVectorSelector {
             }
 
             match status {
-                ValueType::Float if last_t < max_ts => {}
-                ValueType::Float => {
-                    // The batch stopped at max_ts, so no further sample can be observed.
-                    while step_t <= end_t {
-                        let ts = step_t - offset;
-                        if let Some((prev_t, prev_f)) = prev {
-                            if prev_t > ts.saturating_sub(lookback)
-                                && prev_f.to_bits() != STALE_NAN_BITS
-                            {
-                                self.emit_float_sample(data, step_t, prev_t, prev_f)?;
-                            }
-                        }
-                        let Some(next) = step_t.checked_add(interval) else {
-                            return Ok(None);
-                        };
-                        step_t = next;
-                    }
-                    return Ok(None);
-                }
+                ValueType::Float => {}
                 ValueType::None => {
                     if let Some(err) = iterator.err() {
                         return Err(err);
@@ -309,10 +295,7 @@ impl InstantVectorSelector {
                     step_t += self.selector.time_range.interval_milliseconds;
                     continue;
                 };
-                // At lookback 0 only an exact match is valid. The lookback candidate is
-                // strictly before ts, so it must not be used when the next sample is a
-                // histogram (or any non-exact value).
-                if lookback_delta == 0 || previous.t <= ts - lookback_delta {
+                if previous.t <= ts - lookback_delta {
                     step_t += self.selector.time_range.interval_milliseconds;
                     continue;
                 }
@@ -584,7 +567,7 @@ impl InstantVectorOperator for InstantVectorSelector {
                 Some((iterator, prev, step_t)) => {
                     let memoized = MemoizedSeriesIterator::from_positioned(
                         iterator,
-                        lookback_delta.saturating_sub(1),
+                        lookback_delta - 1,
                         ValueType::FloatHistogram,
                         prev,
                     );
@@ -596,7 +579,7 @@ impl InstantVectorOperator for InstantVectorSelector {
         } else {
             let iterator =
                 SeriesIterator::new(Arc::clone(&series), self.selector.skip_histogram_buckets);
-            MemoizedSeriesIterator::new(iterator, lookback_delta.saturating_sub(1))
+            MemoizedSeriesIterator::new(iterator, lookback_delta - 1)
         };
 
         self.next_series_memoized(series_index, memoized, &mut data, start_t)?;

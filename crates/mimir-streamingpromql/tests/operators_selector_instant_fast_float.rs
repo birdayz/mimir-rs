@@ -335,6 +335,12 @@ fn reference(data: &[Arc<dyn StorageSeries>], cfg: &Config, with_subset: bool) -
         let mut step_t = tr.start_t;
         while step_t <= tr.end_t {
             let ts = cfg.timestamp.unwrap_or(step_t) - cfg.offset;
+            // Go constructs the memoized iterator with delta = lookback - 1. At lookback 0
+            // it seeks to ts + 1, so neither an exact sample nor a previous sample is eligible.
+            if cfg.lookback == 0 {
+                step_t += tr.interval_milliseconds;
+                continue;
+            }
             let first_at_or_after = samples.iter().position(|sample| match sample {
                 Sample::Float(t, _) | Sample::Histogram(t, _) => *t >= ts,
             });
@@ -367,7 +373,7 @@ fn reference(data: &[Arc<dyn StorageSeries>], cfg: &Config, with_subset: bool) -
                 Sample::Float(t, f) => (t, f, None),
                 Sample::Histogram(t, h) => (t, 0.0, Some(h)),
             };
-            if !is_exact && (cfg.lookback == 0 || t <= ts.saturating_sub(cfg.lookback)) {
+            if !is_exact && t <= ts.saturating_sub(cfg.lookback) {
                 step_t += tr.interval_milliseconds;
                 continue;
             }
@@ -580,36 +586,8 @@ fn streaming_matches_scalar_across_shapes_and_configs() {
 }
 
 #[test]
-fn lookback_zero_histogram_handoff_does_not_use_previous_float() {
-    let samples = vec![
-        StorageSample::Float(FPoint::new(10_000, 1.0)),
-        StorageSample::Histogram(HPoint::new(20_000, Some(histogram(2.0)))),
-    ];
-    let data: Vec<Arc<dyn StorageSeries>> = vec![Arc::new(MemorySeries::new(
-        Labels::from_pairs([("__name__", "metric"), ("instance", "1")]),
-        samples,
-    ))];
-    let cfg = Config {
-        lookback: 0,
-        ..Config::new(10_000, 30_000, 10_000)
-    };
-    let run = run(&data, &cfg, false);
-    assert_eq!(run.err, None);
-    assert_eq!(run.floats[0], vec![(10_000, 1.0f64.to_bits())]);
-    assert_eq!(
-        run.histograms[0].len(),
-        1,
-        "floats={:?} histograms={:?}",
-        run.floats,
-        run.histograms
-    );
-    assert_eq!(run.histograms[0][0].0, 20_000);
-    assert_matches_reference(&data, &cfg, "lookback zero histogram handoff");
-}
-
-#[test]
-fn lookback_zero_emits_exact_match_only() {
-    let data: Vec<Arc<dyn StorageSeries>> = vec![series(
+fn lookback_zero_emits_nothing_like_go() {
+    let float_data: Vec<Arc<dyn StorageSeries>> = vec![series(
         "1",
         vec![(10_000, 1.0), (20_000, 2.0), (30_000, 3.0)],
     )];
@@ -617,16 +595,40 @@ fn lookback_zero_emits_exact_match_only() {
         lookback: 0,
         ..Config::new(10_000, 50_000, 10_000)
     };
-    let run = run(&data, &cfg, false);
-    assert_eq!(run.err, None);
-    assert_eq!(
-        run.floats[0],
-        vec![
-            (10_000, 1.0f64.to_bits()),
-            (20_000, 2.0f64.to_bits()),
-            (30_000, 3.0f64.to_bits())
-        ]
+    let float_run = run(&float_data, &cfg, false);
+    assert_eq!(float_run.err, None);
+    assert!(
+        float_run.floats[0].is_empty(),
+        "floats={:?}",
+        float_run.floats
     );
+    assert!(float_run.histograms[0].is_empty());
+    assert_matches_reference(&float_data, &cfg, "lookback zero floats");
+
+    let histogram_data: Vec<Arc<dyn StorageSeries>> = vec![Arc::new(MemorySeries::new(
+        Labels::from_pairs([("__name__", "metric"), ("instance", "1")]),
+        vec![
+            StorageSample::Float(FPoint::new(10_000, 1.0)),
+            StorageSample::Histogram(HPoint::new(20_000, Some(histogram(2.0)))),
+        ],
+    ))];
+    let cfg = Config {
+        lookback: 0,
+        ..Config::new(10_000, 30_000, 10_000)
+    };
+    let histogram_run = run(&histogram_data, &cfg, false);
+    assert_eq!(histogram_run.err, None);
+    assert!(
+        histogram_run.floats[0].is_empty(),
+        "floats={:?}",
+        histogram_run.floats
+    );
+    assert!(
+        histogram_run.histograms[0].is_empty(),
+        "histograms={:?}",
+        histogram_run.histograms
+    );
+    assert_matches_reference(&histogram_data, &cfg, "lookback zero histogram handoff");
 }
 
 #[test]
@@ -906,6 +908,144 @@ fn streaming_path_declined_for_unsupported_selectors() {
     let run = run(&[series("1", pts)], &smoothed_cfg, false);
     assert_eq!(run.err, None);
     assert!(!run.floats[0].is_empty());
+}
+
+// ---- sparse-step chunk skipping --------------------------------------------
+
+/// An iterator that fails if sequential reads decode any sample in the skipped gap.
+/// Sparse-step Go seeks jump over this region; the sequential batch path must not.
+struct GapGuardIterator {
+    points: Vec<FPoint>,
+    index: isize,
+    gap_start: i64,
+    gap_end: i64,
+}
+
+impl StorageSeriesIterator for GapGuardIterator {
+    fn next(&mut self) -> ValueType {
+        self.index += 1;
+        let Some(point) = self.points.get(self.index as usize) else {
+            return ValueType::None;
+        };
+        assert!(
+            !(self.gap_start..=self.gap_end).contains(&point.t),
+            "decoded sparse-step gap sample at {}",
+            point.t
+        );
+        ValueType::Float
+    }
+
+    fn seek(&mut self, timestamp: i64) -> ValueType {
+        self.index = self
+            .points
+            .partition_point(|point| point.t < timestamp)
+            .min(self.points.len()) as isize;
+        self.current_type()
+    }
+
+    fn at_t(&self) -> i64 {
+        self.points
+            .get(self.index.max(0) as usize)
+            .map_or(i64::MIN, |point| point.t)
+    }
+
+    fn at(&self) -> (i64, f64) {
+        self.points
+            .get(self.index.max(0) as usize)
+            .map_or((i64::MIN, 0.0), |point| (point.t, point.f))
+    }
+
+    fn at_float_histogram(&mut self) -> (i64, Option<Arc<FloatHistogram>>) {
+        (self.at_t(), None)
+    }
+
+    fn current_type(&self) -> ValueType {
+        if self.index >= 0 && (self.index as usize) < self.points.len() {
+            ValueType::Float
+        } else {
+            ValueType::None
+        }
+    }
+}
+
+struct GapGuardSeries {
+    labels: Labels,
+    points: Vec<FPoint>,
+    presence: Vec<StorageSample>,
+    gap_start: i64,
+    gap_end: i64,
+}
+
+impl StorageSeries for GapGuardSeries {
+    fn labels(&self) -> &Labels {
+        &self.labels
+    }
+
+    fn samples(&self) -> &[StorageSample] {
+        &self.presence
+    }
+
+    fn lazy_iterator(&self) -> Option<Box<dyn StorageSeriesIterator>> {
+        Some(Box::new(GapGuardIterator {
+            points: self.points.clone(),
+            index: -1,
+            gap_start: self.gap_start,
+            gap_end: self.gap_end,
+        }))
+    }
+}
+
+#[test]
+fn sparse_steps_use_general_seek_and_skip_gap_samples() {
+    const HOUR: i64 = 3_600_000;
+    const LOOKBACK: i64 = 300_000;
+
+    // Step 0's lookback window is (-LOOKBACK, 0]. Step 1's window is
+    // (HOUR-LOOKBACK, HOUR]. The first seek starts at -LOOKBACK+1 and subsequent
+    // seeks jump over (0, HOUR-LOOKBACK], where no returned sample can be used.
+    let points = vec![
+        FPoint::new(-LOOKBACK + 1, 1.0),
+        FPoint::new(-60_000, 2.0),
+        FPoint::new(1, 3.0),
+        FPoint::new(60_000, 4.0),
+        FPoint::new(HOUR - LOOKBACK, 5.0),
+        FPoint::new(HOUR - LOOKBACK + 1, 6.0),
+        FPoint::new(HOUR, 7.0),
+        FPoint::new(HOUR + 1, 8.0),
+    ];
+    let labels = Labels::from_pairs([("__name__", "metric"), ("instance", "1")]);
+    let guarded: Vec<Arc<dyn StorageSeries>> = vec![Arc::new(GapGuardSeries {
+        labels: labels.clone(),
+        points: points.clone(),
+        presence: vec![StorageSample::Float(points[0])],
+        // 1ms is the first sample after step 0 and must be read as the right-hand
+        // boundary. Everything after it through the end of the gap must be skipped.
+        gap_start: 2,
+        gap_end: HOUR - LOOKBACK,
+    })];
+    let clean: Vec<Arc<dyn StorageSeries>> = vec![Arc::new(MemorySeries::new(
+        labels,
+        points.into_iter().map(StorageSample::Float).collect(),
+    ))];
+    let cfg = Config {
+        lookback: LOOKBACK,
+        ..Config::new(0, HOUR, HOUR)
+    };
+
+    // This run uses the production general path because interval > lookback. If the
+    // batch path is selected instead, GapGuardIterator panics on its next() call.
+    let got = run(&guarded, &cfg, false);
+    assert_eq!(got.err, None);
+    assert_eq!(
+        got.floats[0],
+        vec![(0, 2.0f64.to_bits()), (HOUR, 7.0f64.to_bits())]
+    );
+
+    let reference = reference(&clean, &cfg, false);
+    assert_eq!(reference.err, None);
+    assert_eq!(got.floats, reference.floats);
+    assert_eq!(got.histograms, reference.histograms);
+    assert_eq!(got.stats, reference.stats);
 }
 
 // ---- iterator errors ---------------------------------------------------------

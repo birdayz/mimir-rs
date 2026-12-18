@@ -344,13 +344,7 @@ impl MemoizedSeriesIterator {
     }
 
     pub fn seek(&mut self, timestamp: i64) -> ValueType {
-        // Lookback 0 means exact matches only. The usual `lookback - 1` delta would
-        // become -1 and seek past the exact sample, so keep the seek at `timestamp`.
-        let t0 = if self.delta < 0 {
-            timestamp
-        } else {
-            timestamp - self.delta
-        };
+        let t0 = timestamp - self.delta;
         if self.value_type != ValueType::None && t0 > self.last_time {
             self.prev_time = i64::MIN;
             self.prev_histogram = None;

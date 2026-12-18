@@ -77,7 +77,7 @@ fn memory_run(
     let peak = tracker.peak_estimated_memory_consumption_bytes();
     let current = match release {
         ReleaseMode::FinishedReadingAndClose => {
-            let _ = op.finished_reading();
+            op.finished_reading().unwrap();
             op.close();
             tracker.current_estimated_memory_consumption_bytes()
         }
@@ -346,7 +346,7 @@ fn memory_run_series(
     let peak = tracker.peak_estimated_memory_consumption_bytes();
     let current = match release {
         ReleaseMode::FinishedReadingAndClose => {
-            let _ = op.finished_reading();
+            op.finished_reading().unwrap();
             op.close();
             tracker.current_estimated_memory_consumption_bytes()
         }
