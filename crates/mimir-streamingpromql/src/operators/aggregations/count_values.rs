@@ -163,8 +163,19 @@ impl SeriesOperator for CountValues {
     ) -> Result<Vec<SeriesMetadata>, Error> {
         self.load_label_name()?;
         let mut inner = self.inner.series_metadata(matchers, self.tracker.clone())?;
+        let result = self.series_metadata_for_inner(&inner);
+        put_series_metadata_slice(&mut inner, &self.tracker);
+        result
+    }
+}
+
+impl CountValues {
+    fn series_metadata_for_inner(
+        &mut self,
+        inner: &[SeriesMetadata],
+    ) -> Result<Vec<SeriesMetadata>, Error> {
         let mut accumulator: BTreeMap<Vec<u8>, CountValuesSeries> = BTreeMap::new();
-        for metadata in &inner {
+        for metadata in inner {
             crate::evaluator::cancellation::check()?;
             let data = self.inner.next_series()?;
             for (idx, point) in data.floats.iter().enumerate() {
@@ -206,7 +217,6 @@ impl SeriesOperator for CountValues {
             });
             put_int_slice(&mut series.count, &self.tracker);
         }
-        put_series_metadata_slice(&mut inner, &self.tracker);
         Ok(metadata_out)
     }
 }

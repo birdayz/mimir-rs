@@ -422,8 +422,19 @@ impl SeriesOperator for InfoFunction {
         let mut info_metadata = if skip {
             Vec::new()
         } else {
-            self.info
-                .series_metadata(&info_matchers, Arc::clone(&self.memory_consumption_tracker))?
+            match self
+                .info
+                .series_metadata(&info_matchers, Arc::clone(&self.memory_consumption_tracker))
+            {
+                Ok(info_metadata) => info_metadata,
+                Err(err) => {
+                    put_series_metadata_slice(
+                        &mut inner_metadata,
+                        &self.memory_consumption_tracker,
+                    );
+                    return Err(err);
+                }
+            }
         };
         let result = self
             .process_samples_from_info_series(&info_metadata, &inner_metadata, &ignore_series)

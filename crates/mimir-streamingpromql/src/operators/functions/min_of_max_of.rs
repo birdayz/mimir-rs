@@ -107,7 +107,13 @@ impl Operator for ScalarMinMax {
 impl ScalarOperator for ScalarMinMax {
     fn get_values(&mut self) -> Result<ScalarData, Error> {
         let mut val1 = self.a.get_values()?;
-        let mut val2 = self.b.get_values()?;
+        let mut val2 = match self.b.get_values() {
+            Ok(val2) => val2,
+            Err(err) => {
+                put_fpoint_slice(&mut val1.samples, &self.memory_consumption_tracker);
+                return Err(err);
+            }
+        };
         if val1.samples.len() != self.time_range.step_count {
             let got = val1.samples.len();
             put_fpoint_slice(&mut val1.samples, &self.memory_consumption_tracker);
