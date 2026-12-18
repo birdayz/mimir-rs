@@ -343,14 +343,7 @@ fn w45_vector_scalar_returns_slices_and_emits_annotations() {
     // NativeHistogramErrorToAnnotation converts the histogram-schema error into a warning.
     let mut annotations = mimir_streamingpromql::types::Annotations::new();
     let mut pending = Vec::new();
-    let mut emit = |generator: Box<
-        dyn Fn(
-                &str,
-                mimir_promql::posrange::PositionRange,
-            ) -> mimir_streamingpromql::types::Annotation
-            + Send
-            + Sync,
-    >| {
+    let mut emit = |generator: mimir_streamingpromql::types::AnnotationGenerator| {
         pending.push(generator("", Default::default()));
     };
     let err = mimir_streamingpromql::types::Error::Message(
