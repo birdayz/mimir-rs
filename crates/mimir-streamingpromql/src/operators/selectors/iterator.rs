@@ -291,6 +291,27 @@ impl MemoizedSeriesIterator {
         }
     }
 
+    /// Wraps an iterator already positioned on `value_type`. `prev` is the last float sample
+    /// before the current sample, if any, and is offered as the lookback candidate until a seek
+    /// advances past the current sample.
+    pub(crate) fn from_positioned(
+        iterator: SeriesIterator,
+        delta: i64,
+        value_type: ValueType,
+        prev: Option<(i64, f64)>,
+    ) -> Self {
+        let (prev_time, prev_value) = prev.unwrap_or((i64::MIN, 0.0));
+        Self {
+            last_time: iterator.at_t(),
+            iterator,
+            delta,
+            value_type,
+            prev_time,
+            prev_value,
+            prev_histogram: None,
+        }
+    }
+
     pub fn value_type(&self) -> ValueType {
         self.value_type
     }
