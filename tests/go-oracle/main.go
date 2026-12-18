@@ -175,19 +175,11 @@ func main() {
 	case "w5-sparse-build":
 		out, err = cmdW5SparseBuild(input)
 	default:
-<<<<<<< HEAD
 		if fn := extraCommands[cmd]; fn != nil {
 			out, err = fn(input)
 		} else {
 			fatalf("unknown subcommand %q", cmd)
 		}
-=======
-		if extra, ok := extraCommands[cmd]; ok {
-			out, err = extra(input)
-			break
-		}
-		fatalf("unknown subcommand %q", cmd)
->>>>>>> aca8f549 (fix(query): W45 query engines conformance)
 	}
 	if err != nil {
 		fatalf("%s: %v", cmd, err)
