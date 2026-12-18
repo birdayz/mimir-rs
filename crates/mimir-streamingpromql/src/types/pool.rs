@@ -21,7 +21,7 @@ pub const I64_SIZE: u64 = 8;
 pub const BOOL_SIZE: u64 = 1;
 pub const HISTOGRAM_POINTER_SIZE: u64 = 8;
 pub const COUNTER_RESET_HINT_SIZE: u64 = 1;
-pub const SERIES_METADATA_SIZE: u64 = 32;
+pub const SERIES_METADATA_SIZE: u64 = 24;
 
 pub static ENABLE_MANGLING_RETURNED_SLICES: AtomicBool = AtomicBool::new(false);
 
@@ -115,6 +115,66 @@ pub fn put_hpoint_slice(slice: &mut Vec<HPoint>, tracker: &MemoryConsumptionTrac
     }
 }
 
+pub fn get_counter_reset_hint_slice(
+    len: usize,
+    tracker: &MemoryConsumptionTracker,
+) -> Result<Vec<mimir_tsdb::chunkenc::CounterResetHint>, LimitError> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let capacity = next_power_of_two(len);
+    tracker.increase_memory_consumption_by_source(
+        capacity as u64 * COUNTER_RESET_HINT_SIZE,
+        MemoryConsumptionSource::CounterResetHintSlices,
+    )?;
+    let mut out = Vec::with_capacity(capacity);
+    out.resize(
+        len,
+        mimir_tsdb::chunkenc::CounterResetHint::UnknownCounterReset,
+    );
+    Ok(out)
+}
+
+pub fn put_counter_reset_hint_slice(
+    slice: &mut Vec<mimir_tsdb::chunkenc::CounterResetHint>,
+    tracker: &MemoryConsumptionTracker,
+) {
+    let owned = std::mem::take(slice);
+    let capacity = owned.capacity();
+    if capacity > 0 {
+        tracker.decrease_memory_consumption_by_source(
+            capacity as u64 * COUNTER_RESET_HINT_SIZE,
+            MemoryConsumptionSource::CounterResetHintSlices,
+        );
+    }
+}
+
+pub fn get_group_pointer_slice(
+    len: usize,
+    tracker: &MemoryConsumptionTracker,
+) -> Result<Vec<usize>, LimitError> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let capacity = next_power_of_two(len);
+    tracker.increase_memory_consumption_by_source(
+        capacity as u64 * (std::mem::size_of::<*const ()>() as u64),
+        MemoryConsumptionSource::GroupPointerSlices,
+    )?;
+    Ok(Vec::with_capacity(capacity))
+}
+
+pub fn put_group_pointer_slice(slice: &mut Vec<usize>, tracker: &MemoryConsumptionTracker) {
+    let owned = std::mem::take(slice);
+    let capacity = owned.capacity();
+    if capacity > 0 {
+        tracker.decrease_memory_consumption_by_source(
+            capacity as u64 * (std::mem::size_of::<*const ()>() as u64),
+            MemoryConsumptionSource::GroupPointerSlices,
+        );
+    }
+}
+
 pub fn get_bool_slice(
     len: usize,
     tracker: &MemoryConsumptionTracker,
@@ -179,7 +239,10 @@ pub fn get_f64_slice_empty(
     min_cap: usize,
     tracker: &MemoryConsumptionTracker,
 ) -> Result<Vec<f64>, LimitError> {
-    let capacity = next_power_of_two(min_cap.max(1));
+    if min_cap == 0 {
+        return Ok(Vec::new());
+    }
+    let capacity = next_power_of_two(min_cap);
     tracker.increase_memory_consumption_by_source(
         capacity as u64 * F64_SIZE,
         MemoryConsumptionSource::Float64Slices,

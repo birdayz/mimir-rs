@@ -7,7 +7,7 @@ use std::sync::Arc;
 use mimir_promql::lex::ItemType;
 use mimir_promql::posrange::PositionRange;
 
-use crate::types::annotations::{Annotation, Annotations, Error};
+use crate::types::annotations::{Annotations, Error};
 use crate::types::data::{InstantVectorSeriesData, QueryTimeRange, ScalarData, SeriesMetadata};
 use crate::types::functions::EmitAnnotationFunc;
 use crate::types::operator::{InstantVectorOperator, Operator, PrepareParams, SeriesOperator};
@@ -130,9 +130,12 @@ impl Aggregator {
         let no_grouping = grouping_names.is_empty();
         let mut key_scratch: Vec<u8> = Vec::new();
         let group_labels = self.group_labels_func();
-        self.remaining_inner_series_to_group.clear();
-        self.remaining_inner_series_to_group
-            .reserve(inner_series.len());
+        crate::types::pool::put_group_pointer_slice(
+            &mut self.remaining_inner_series_to_group,
+            &self.memory_tracker,
+        );
+        self.remaining_inner_series_to_group =
+            crate::types::pool::get_group_pointer_slice(inner_series.len(), &self.memory_tracker)?;
 
         // One pass like upstream ComputeGroups: a group's labels come from its first series and
         // it drops the metric name if any of its series does.
@@ -161,6 +164,10 @@ impl Aggregator {
                         last_series_index: 0,
                         aggregation: self.aggregation_group_factory.create(),
                     });
+                    self.memory_tracker.increase_memory_consumption_by_source(
+                        self.aggregation_group_factory.struct_size(),
+                        mimir_proto::client::streaming::MemoryConsumptionSource::AggregationGroup,
+                    )?;
                     group_metadata.push(SeriesMetadata {
                         labels: group_labels(&series.labels),
                         drop_name: series.drop_name,
@@ -182,8 +189,12 @@ impl Aggregator {
         order.sort_by_key(|idx| self.groups[*idx].last_series_index);
         let mut sorted_metadata =
             crate::types::pool::get_series_metadata_slice(order.len(), &self.memory_tracker)?;
-        self.remaining_groups.clear();
-        self.remaining_groups.reserve(order.len());
+        crate::types::pool::put_group_pointer_slice(
+            &mut self.remaining_groups,
+            &self.memory_tracker,
+        );
+        self.remaining_groups =
+            crate::types::pool::get_group_pointer_slice(order.len(), &self.memory_tracker)?;
         for idx in order {
             let metadata = std::mem::take(&mut group_metadata[idx - first_group]);
             crate::types::data::append_series_metadata(
@@ -241,6 +252,10 @@ impl Aggregator {
                 &mut self.have_emitted_mixed_floats_and_histograms_warning,
             );
         }
+        self.memory_tracker.decrease_memory_consumption_by_source(
+            self.aggregation_group_factory.struct_size(),
+            mimir_proto::client::streaming::MemoryConsumptionSource::AggregationGroup,
+        );
         self.groups[group_idx]
             .aggregation
             .close(&self.memory_tracker);
@@ -276,15 +291,25 @@ impl Aggregator {
     }
 
     pub fn finished_reading(&mut self) {
-        if !self.param_data.samples.is_empty() {
-            let mut samples = std::mem::take(&mut self.param_data.samples);
-            crate::types::pool::put_fpoint_slice(&mut samples, &self.memory_tracker);
-        }
+        let mut samples = std::mem::take(&mut self.param_data.samples);
+        crate::types::pool::put_fpoint_slice(&mut samples, &self.memory_tracker);
         for group_idx in self.remaining_groups.iter().skip(self.next_group_idx) {
+            self.memory_tracker.decrease_memory_consumption_by_source(
+                self.aggregation_group_factory.struct_size(),
+                mimir_proto::client::streaming::MemoryConsumptionSource::AggregationGroup,
+            );
             self.groups[*group_idx]
                 .aggregation
                 .close(&self.memory_tracker);
         }
+        crate::types::pool::put_group_pointer_slice(
+            &mut self.remaining_groups,
+            &self.memory_tracker,
+        );
+        crate::types::pool::put_group_pointer_slice(
+            &mut self.remaining_inner_series_to_group,
+            &self.memory_tracker,
+        );
         self.next_group_idx = 0;
         self.next_inner_series_idx = 0;
     }
@@ -299,8 +324,6 @@ pub struct Aggregation {
     pub inner: Box<dyn InstantVectorOperator>,
     pub aggregator: Aggregator,
     expression_position: PositionRange,
-    /// Parameter warnings Go emits from SeriesMetadata, i.e. only when the operator is actually read.
-    pending_param_warnings: Vec<Annotation>,
 }
 
 impl Aggregation {
@@ -325,16 +348,11 @@ impl Aggregation {
             inner,
             aggregator,
             expression_position,
-            pending_param_warnings: Vec::new(),
         })
     }
 
     pub fn set_param_data(&mut self, data: ScalarData) {
         self.aggregator.set_param_data(data);
-    }
-
-    pub fn add_pending_param_warning(&mut self, annotation: Annotation) {
-        self.pending_param_warnings.push(annotation);
     }
 }
 
@@ -379,9 +397,6 @@ impl SeriesOperator for Aggregation {
         matchers: &[crate::types::operator::Matcher],
         _: Arc<mimir_proto::client::streaming::MemoryConsumptionTracker>,
     ) -> Result<Vec<SeriesMetadata>, Error> {
-        for annotation in std::mem::take(&mut self.pending_param_warnings) {
-            self.aggregator.annotations.add(annotation);
-        }
         let mut matchers = matchers.to_vec();
         if !matchers.is_empty() && !self.aggregator.grouping.is_empty() {
             if self.aggregator.without {

@@ -368,7 +368,7 @@ pub fn vector_selector_argument_index(func_name: &str) -> Option<i32> {
         "abs" | "sgn" | "sqrt" | "exp" | "deriv" | "ln" | "log2" | "log10" | "ceil" | "floor"
         | "clamp" | "clamp_min" | "clamp_max" => 0,
         "round" => 0,
-        "double_exponential_smoothing" | "predict_linear" => 0,
+        "double_exponential_smoothing" | "holt_winters" | "predict_linear" => 0,
         "acos" | "acosh" | "asin" | "asinh" | "atan" | "atanh" | "cos" | "cosh" | "sin"
         | "sinh" | "tan" | "tanh" | "deg" | "rad" => 0,
         "rate" | "delta" | "increase" | "idelta" | "irate" => 0,

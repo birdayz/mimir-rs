@@ -196,7 +196,14 @@ impl Evaluator {
         let params = PrepareParams::default();
         for request in &mut self.node_requests {
             let tracker = Arc::clone(&request.tracker);
-            request.operator.as_operator().prepare(&params, tracker)?;
+            request
+                .operator
+                .as_operator()
+                .prepare(&params, tracker)
+                .map_err(|err| match err {
+                    Error::Limit(_) => Error::Message(format!("failed to prepare query: {err}")),
+                    other => other,
+                })?;
         }
         self.check_cancelled()?;
         for request in &mut self.node_requests {

@@ -4755,3 +4755,164 @@ async fn direct_querier_http_1ns_timeout_matches_go_per_engine() {
         );
     }
 }
+// --- W45 conformance regression tests ---
+#[tokio::test(flavor = "multi_thread")]
+async fn w45_metadata_error_content_type_matches_go() {
+    let h = harness();
+    let resp = worker(
+        &h,
+        "GET",
+        "/prometheus/api/v1/metadata?limit=abc",
+        Some("t"),
+    )
+    .await;
+    assert_eq!(resp.status, 400);
+    assert_eq!(resp.content_type(), "text/plain; charset=utf-8");
+    assert_eq!(
+        resp.text(),
+        "{\"status\":\"error\",\"error\":\"limit must be a number\"}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn w45_query_time_error_matches_go() {
+    let h = harness();
+    let resp = worker(
+        &h,
+        "GET",
+        "/prometheus/api/v1/query?query=up&time=not-a-time",
+        Some("t"),
+    )
+    .await;
+    assert_eq!(resp.status, 400);
+    assert_eq!(
+        resp.text(),
+        "{\"status\":\"error\",\"errorType\":\"bad_data\",\"error\":\"invalid parameter \\\"time\\\": invalid time value for 'time': cannot parse \\\"not-a-time\\\" to a valid timestamp\"}"
+    );
+
+    let resp = worker(
+        &h,
+        "GET",
+        "/prometheus/api/v1/labels?start=not-a-time",
+        Some("t"),
+    )
+    .await;
+    assert_eq!(resp.status, 400);
+    assert!(
+        resp.text().contains(
+            "invalid parameter \\\"start\\\": invalid time value for 'start': cannot parse \\\"not-a-time\\\" to a valid timestamp"
+        ),
+        "{}",
+        resp.text()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn w45_query_range_fractional_step_timestamps_have_three_digits() {
+    let h = harness();
+    let resp = worker(
+        &h,
+        "GET",
+        "/prometheus/api/v1/query_range?query=audit_counter&start=0&end=2&step=0.5",
+        Some("t"),
+    )
+    .await;
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    let body = resp.text();
+    assert!(body.contains("[1.500,"), "{body}");
+    assert!(!body.contains("[1.5,"), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn w45_double_exponential_and_holt_winters_are_not_experimental_gated() {
+    let h = harness();
+    for function in ["double_exponential_smoothing", "holt_winters"] {
+        let resp = worker(
+            &h,
+            "GET",
+            &format!(
+                "/prometheus/api/v1/query?query={function}(audit_counter[5m],0.5,0.5)&time=21"
+            ),
+            Some("t"),
+        )
+        .await;
+        assert_eq!(resp.status, 200, "{function}: {}", resp.text());
+        assert!(
+            !resp.text().contains("experimental"),
+            "{function}: {}",
+            resp.text()
+        );
+    }
+    let resp = worker(
+        &h,
+        "GET",
+        "/prometheus/api/v1/format_query?query=holt_winters(up[5m],0.2,0.4)",
+        Some("t"),
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(
+        resp.text(),
+        "{\"status\":\"success\",\"data\":\"double_exponential_smoothing(up[5m], 0.2, 0.4)\"}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn w45_mqe_memory_limit_is_execution_with_prepare_prefix() {
+    let base = harness_with(
+        MimirConfig::default(),
+        LimitsConfig::default(),
+        "mimir",
+        None,
+        false,
+    );
+    let mut streaming_opts = mimir_streamingpromql::EngineOptions::default();
+    streaming_opts.lookback_delta_ms = 300_000;
+    let streaming = mimir_streamingpromql::Engine::new(
+        streaming_opts,
+        mimir_streamingpromql::QueryLimits {
+            max_estimated_memory_consumption_per_query: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut module = (*base.module).clone();
+    module.streaming_engine = Arc::new(streaming);
+    let h = Harness {
+        module: Arc::new(module),
+        seen: base.seen,
+        registry: base.registry,
+    };
+    for (query, prefix) in [
+        ("sum(audit_counter)", true),
+        ("rate(audit_counter[5m])", true),
+        ("topk(1, audit_counter)", true),
+        ("histogram_quantile(0.5, audit_counter)", true),
+        ("quantile(0.5, audit_counter)", true),
+    ] {
+        let resp = worker(
+            &h,
+            "GET",
+            &format!(
+                "/prometheus/api/v1/query?query={}&time=21",
+                query.replace(' ', "%20")
+            ),
+            Some("t"),
+        )
+        .await;
+        let body = resp.text();
+        assert_eq!(resp.status, 422, "{query}: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["errorType"], "execution", "{query}: {body}");
+        let error = v["error"].as_str().unwrap();
+        assert_eq!(
+            error.starts_with("failed to prepare query: "),
+            prefix,
+            "{query}: {error}"
+        );
+        assert!(
+            error.contains("err-mimir-max-estimated-memory-consumption-per-query"),
+            "{query}: {error}"
+        );
+    }
+}

@@ -751,6 +751,7 @@ impl ParserState {
         self.lex = lex;
         self.tokens = tokens;
         self.parse_errors = errors;
+        self.lex_error_recorded = !self.parse_errors.is_empty();
         self.pos = 0;
         self.cur = self.tokens.first().cloned().unwrap_or(Token {
             item: Item::new(ItemType::Eof, 0, ""),
@@ -833,10 +834,14 @@ impl ParserState {
             Ok(())
         } else {
             Err(ParseFailure {
-                errors: ParseErrors(self.parse_errors.clone()),
+                errors: ParseErrors(self.sorted_parse_errors()),
                 unexpected: false,
             })
         }
+    }
+
+    fn sorted_parse_errors(&self) -> Vec<ParseErr> {
+        self.parse_errors.clone()
     }
 
     fn parse_expr(&mut self) -> (Option<Expr>, Result<(), ParseFailure>) {
@@ -848,6 +853,23 @@ impl ParserState {
         }
         let mut expr = self.parse_expr_bp(0);
         if self.lex_error_recorded {
+            // Go lexes on demand, so the parser gets to report its error at the token before
+            // the EOF/lex error. Reproduce that for the range-selector case.
+            let lex_error_is_unclosed_bracket = self
+                .parse_errors
+                .first()
+                .is_some_and(|err| err.err == "unclosed left bracket");
+            if lex_error_is_unclosed_bracket && !self.parse_errors.is_empty() {
+                let mut errors = self.parse_errors.clone();
+                errors.sort_by_key(|err| (err.position_range.start, err.position_range.end));
+                return (
+                    expr,
+                    Err(ParseFailure {
+                        errors: ParseErrors(errors),
+                        unexpected: false,
+                    }),
+                );
+            }
             return (None, self.failure_result());
         }
         if !self.at(ItemType::Eof) && self.parse_errors.is_empty() {
@@ -860,7 +882,7 @@ impl ParserState {
                 return (
                     None,
                     Err(ParseFailure {
-                        errors: ParseErrors(self.parse_errors.clone()),
+                        errors: ParseErrors(self.sorted_parse_errors()),
                         unexpected: false,
                     }),
                 );
@@ -881,7 +903,7 @@ impl ParserState {
             (
                 expr,
                 Err(ParseFailure {
-                    errors: ParseErrors(self.parse_errors.clone()),
+                    errors: ParseErrors(self.sorted_parse_errors()),
                     unexpected: false,
                 }),
             )

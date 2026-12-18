@@ -15,8 +15,14 @@ use crate::parse::{new_parser, Options, PromQLParser};
 /// `Options::functions`.
 pub fn extend_promql() -> HashMap<&'static str, Function> {
     let mut funcs = FUNCTIONS.clone();
+    if let Some(f) = funcs.get_mut("double_exponential_smoothing") {
+        f.experimental = false;
+    }
     if let Some(f) = funcs.get("double_exponential_smoothing").cloned() {
+        // Go assigns parser.Functions["holt_winters"] = parser.Functions["double_exponential_smoothing"]
+        // (the same *Function), so calls through the alias keep the original name.
         let mut alias = f;
+        alias.name = "double_exponential_smoothing".to_string();
         alias.experimental = false;
         funcs.insert("holt_winters", alias);
     }

@@ -262,6 +262,10 @@ static FUNCTION_BY_NAME: LazyLock<Mutex<HashMap<String, Function>>> = LazyLock::
     for (function, metadata) in REGISTERED_FUNCTIONS.iter() {
         map.insert(metadata.name.clone(), *function);
     }
+    // promqlext.ExtendPromQL aliases holt_winters to double_exponential_smoothing.
+    if let Some(function) = map.get("double_exponential_smoothing").copied() {
+        map.insert("holt_winters".to_string(), function);
+    }
     Mutex::new(map)
 });
 static REGISTRY_OVERLAY: LazyLock<Mutex<HashMap<Function, FunctionMetadata>>> =

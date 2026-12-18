@@ -129,7 +129,17 @@ pub static FUNCTIONS: LazyLock<HashMap<&'static str, Function>> = LazyLock::new(
             &[ValueType::Matrix, ValueType::Scalar, ValueType::Scalar],
             0,
             ValueType::Vector,
-            true,
+            false,
+        ),
+        (
+            "holt_winters",
+            Function {
+                name: "double_exponential_smoothing".to_string(),
+                arg_types: vec![ValueType::Matrix, ValueType::Scalar, ValueType::Scalar],
+                variadic: 0,
+                return_type: ValueType::Vector,
+                experimental: false,
+            },
         ),
         f("end", &[], 0, ValueType::Scalar, true),
         f("exp", &[ValueType::Vector], 0, ValueType::Vector, false),

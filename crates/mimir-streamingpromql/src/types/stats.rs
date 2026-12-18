@@ -1071,8 +1071,13 @@ impl OperatorEvaluationStats {
 }
 
 fn estimate_stats_bytes(step_count: usize, subset_count: usize) -> u64 {
-    let vectors_per_subset = 3u64;
-    vectors_per_subset * step_count as u64 * 8 * (subset_count as u64 + 1)
+    if step_count == 0 {
+        return 0;
+    }
+    // Go's Int64SlicePool rounds each of the three per-subset vectors to a power-of-two
+    // capacity and charges every allocation separately.
+    let vector_bytes = step_count.next_power_of_two() as u64 * 8;
+    3 * vector_bytes * (subset_count as u64 + 1)
 }
 
 #[derive(Clone, Debug, Default)]

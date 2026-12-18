@@ -570,7 +570,7 @@ fn check_histogram_spans(
     Ok(())
 }
 
-fn format_go_f(v: f64) -> String {
+pub fn format_go_f(v: f64) -> String {
     if v.is_infinite() {
         if v.is_sign_positive() {
             "+Inf".to_string()

@@ -16,7 +16,7 @@ pub use data::{
     HSlices, InstantVectorSeriesData, InstantVectorSeriesDataIterator, NextSample, QueryTimeRange,
     RangeVectorStepData, RangeVectorStepView, ScalarData, SeriesMetadata,
 };
-pub use functions::{AnnotationGenerator, EmitAnnotationFunc};
+pub use functions::{AnnotationGenerator, EmitAnnotationCallback, EmitAnnotationFunc};
 pub use operator::{
     Error, InstantVectorOperator, Matcher, Matchers, Operator, PrepareParams, RangeVectorOperator,
     ScalarOperator, SeriesOperator, StringOperator, EOS,

@@ -17,7 +17,7 @@ use crate::operators::aggregations::count_values::CountValues;
 use crate::operators::aggregations::limitklimitratio::operator::Operator as LimitOperator;
 use crate::operators::aggregations::topkbottomk::instant_query::InstantQuery as TopKInstantQuery;
 use crate::operators::aggregations::topkbottomk::range_query::RangeQuery as TopKRangeQuery;
-use crate::operators::aggregations::Aggregation;
+use crate::operators::aggregations::{Aggregation, QuantileAggregation};
 use crate::operators::binops::and_unless::AndUnlessBinaryOperation;
 use crate::operators::binops::binary_operation::Hints;
 use crate::operators::binops::grouped::GroupedVectorVectorBinaryOperation;
@@ -728,30 +728,16 @@ fn materialize_aggregate(
     let item = aggregation_item(op)
         .ok_or_else(|| Error::NotSupported(format!("unknown aggregation operation {op}")))?;
     if op == A::AGGREGATION_QUANTILE as i32 {
-        let mut param =
-            materialize_scalar(child(node, 1, "AggregateExpression")?, time_range, ctx)?;
-        let data = param.get_values()?;
-        let mut aggregation = Aggregation::new(
+        let param = materialize_scalar(child(node, 1, "AggregateExpression")?, time_range, ctx)?;
+        return Ok(Box::new(QuantileAggregation::new(
             inner,
+            param,
             time_range,
             node.details.grouping.clone(),
             node.details.without,
-            item,
             Arc::clone(&ctx.memory_tracker),
             pos,
-        )?;
-        for p in &data.samples {
-            if p.f.is_nan() || !(0.0..=1.0).contains(&p.f) {
-                aggregation.add_pending_param_warning(
-                    crate::types::annotations::new_invalid_quantile_warning(
-                        p.f,
-                        param.expression_position(),
-                    ),
-                );
-            }
-        }
-        aggregation.set_param_data(data);
-        return Ok(Box::new(aggregation));
+        )?));
     }
     Ok(Box::new(Aggregation::new(
         inner,

@@ -4,6 +4,7 @@ pub mod common;
 pub mod count_values;
 pub mod limitklimitratio;
 pub mod operator;
+pub mod quantile;
 pub mod topkbottomk;
 
 pub use common::{
@@ -12,3 +13,4 @@ pub use common::{
     QuantileAggregationGroup, StddevStdvarAggregationGroup, SumAggregationGroup,
 };
 pub use operator::{Aggregation, Aggregator};
+pub use quantile::QuantileAggregation;

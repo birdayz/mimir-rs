@@ -139,7 +139,7 @@ pub fn query_from_remote_read_query(query: &Query) -> Result<QueryPlan, String> 
             1 => MatchType::NotEqual,
             2 => MatchType::RegexMatch,
             3 => MatchType::RegexNotMatch,
-            other => return Err(format!("invalid label matcher type {other}")),
+            _ => return Err("invalid matcher type".to_string()),
         };
         matchers.push(
             LabelMatcher::new(match_type, matcher.name.clone(), matcher.value.clone())
@@ -185,8 +185,16 @@ pub fn negotiate_response_type(accepted: &[i32]) -> Result<ReadResponseType, Str
             _ => {}
         }
     }
+    let mut requested = String::from("[");
+    for (idx, value) in accepted.iter().enumerate() {
+        if idx > 0 {
+            requested.push(' ');
+        }
+        requested.push_str(&value.to_string());
+    }
+    requested.push(']');
     Err(format!(
-        "server does not support any of the requested response types: {accepted:?}; supported: [SAMPLES, STREAMED_XOR_CHUNKS]"
+        "server does not support any of the requested response types: {requested}; supported: map[SAMPLES:{{}} STREAMED_XOR_CHUNKS:{{}}]"
     ))
 }
 

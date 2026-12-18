@@ -16,7 +16,7 @@ use super::operator_buffer::put_instant_vector_series_data;
 use crate::types::annotations::{self, Annotation, Annotations, HistogramOperation};
 use crate::types::data::SeriesMetadata;
 use crate::types::data::{FPoint, HPoint, InstantVectorSeriesData, QueryTimeRange};
-use crate::types::functions::EmitAnnotationFunc;
+use crate::types::functions::EmitAnnotationCallback;
 use crate::types::operator::{Error, Matcher, Matchers};
 use crate::types::pool::{get_fpoint_slice, get_hpoint_slice, put_fpoint_slice, put_hpoint_slice};
 
@@ -31,7 +31,7 @@ pub type BinaryOperationFunc = fn(
     right_h: Option<&Arc<FloatHistogram>>,
     can_mutate_left: bool,
     can_mutate_right: bool,
-    emit: &EmitAnnotationFunc,
+    emit: &mut EmitAnnotationCallback<'_>,
 ) -> (f64, Option<Arc<FloatHistogram>>, bool, bool, Option<Error>);
 
 #[allow(clippy::type_complexity)]
@@ -265,7 +265,7 @@ pub fn new_incompatible_bucket_layout_annotation(op: ItemType, pos: PositionRang
     )
 }
 
-fn emit_nhcb(op: ItemType, emit: &EmitAnnotationFunc) {
+fn emit_nhcb(op: ItemType, emit: &mut EmitAnnotationCallback<'_>) {
     let operation = if op == ItemType::Add {
         HistogramOperation::Addition
     } else {
@@ -276,7 +276,7 @@ fn emit_nhcb(op: ItemType, emit: &EmitAnnotationFunc) {
     }));
 }
 
-fn emit_counter_reset_collision(op: ItemType, emit: &EmitAnnotationFunc) {
+fn emit_counter_reset_collision(op: ItemType, emit: &mut EmitAnnotationCallback<'_>) {
     let operation = if op == ItemType::Add {
         HistogramOperation::Addition
     } else {
@@ -292,7 +292,7 @@ fn finish_histogram(
     collision: bool,
     nhcb: bool,
     op: ItemType,
-    emit: &EmitAnnotationFunc,
+    emit: &mut EmitAnnotationCallback<'_>,
 ) -> Option<Arc<FloatHistogram>> {
     if collision {
         emit_counter_reset_collision(op, emit);
@@ -322,7 +322,7 @@ fn add(
     right_h: Option<&Arc<FloatHistogram>>,
     can_mutate_left: bool,
     can_mutate_right: bool,
-    emit: &EmitAnnotationFunc,
+    emit: &mut EmitAnnotationCallback<'_>,
 ) -> (f64, Option<Arc<FloatHistogram>>, bool, bool, Option<Error>) {
     match (left_h, right_h) {
         (None, None) => (l + r, None, true, true, None),
@@ -356,7 +356,7 @@ fn sub(
     right_h: Option<&Arc<FloatHistogram>>,
     can_mutate_left: bool,
     can_mutate_right: bool,
-    emit: &EmitAnnotationFunc,
+    emit: &mut EmitAnnotationCallback<'_>,
 ) -> (f64, Option<Arc<FloatHistogram>>, bool, bool, Option<Error>) {
     match (left_h, right_h) {
         (None, None) => (l - r, None, true, true, None),
@@ -396,7 +396,7 @@ fn mul(
     right_h: Option<&Arc<FloatHistogram>>,
     can_mutate_left: bool,
     can_mutate_right: bool,
-    _: &EmitAnnotationFunc,
+    _: &mut EmitAnnotationCallback<'_>,
 ) -> (f64, Option<Arc<FloatHistogram>>, bool, bool, Option<Error>) {
     match (left_h, right_h) {
         (None, None) => (l * r, None, true, true, None),
@@ -423,7 +423,7 @@ fn div(
     right_h: Option<&Arc<FloatHistogram>>,
     can_mutate_left: bool,
     _: bool,
-    _: &EmitAnnotationFunc,
+    _: &mut EmitAnnotationCallback<'_>,
 ) -> (f64, Option<Arc<FloatHistogram>>, bool, bool, Option<Error>) {
     match (left_h, right_h) {
         (None, None) => (l / r, None, true, true, None),
@@ -444,7 +444,7 @@ fn pow(
     right_h: Option<&Arc<FloatHistogram>>,
     _: bool,
     _: bool,
-    _: &EmitAnnotationFunc,
+    _: &mut EmitAnnotationCallback<'_>,
 ) -> (f64, Option<Arc<FloatHistogram>>, bool, bool, Option<Error>) {
     if left_h.is_none() && right_h.is_none() {
         (mimir_common::math_util::pow(l, r), None, true, true, None)
@@ -460,7 +460,7 @@ fn modulo(
     right_h: Option<&Arc<FloatHistogram>>,
     _: bool,
     _: bool,
-    _: &EmitAnnotationFunc,
+    _: &mut EmitAnnotationCallback<'_>,
 ) -> (f64, Option<Arc<FloatHistogram>>, bool, bool, Option<Error>) {
     if left_h.is_none() && right_h.is_none() {
         (l % r, None, true, true, None)
@@ -476,7 +476,7 @@ fn atan2(
     right_h: Option<&Arc<FloatHistogram>>,
     _: bool,
     _: bool,
-    _: &EmitAnnotationFunc,
+    _: &mut EmitAnnotationCallback<'_>,
 ) -> (f64, Option<Arc<FloatHistogram>>, bool, bool, Option<Error>) {
     if left_h.is_none() && right_h.is_none() {
         (mimir_common::math_util::atan2(l, r), None, true, true, None)
@@ -492,7 +492,7 @@ fn eqlc(
     right_h: Option<&Arc<FloatHistogram>>,
     can_mutate_left: bool,
     can_mutate_right: bool,
-    _: &EmitAnnotationFunc,
+    _: &mut EmitAnnotationCallback<'_>,
 ) -> (f64, Option<Arc<FloatHistogram>>, bool, bool, Option<Error>) {
     match (left_h, right_h) {
         (None, None) => {
@@ -527,7 +527,7 @@ fn neq(
     right_h: Option<&Arc<FloatHistogram>>,
     can_mutate_left: bool,
     _: bool,
-    _: &EmitAnnotationFunc,
+    _: &mut EmitAnnotationCallback<'_>,
 ) -> (f64, Option<Arc<FloatHistogram>>, bool, bool, Option<Error>) {
     match (left_h, right_h) {
         (None, None) => {
@@ -588,7 +588,7 @@ fn trim(
     right_h: Option<&Arc<FloatHistogram>>,
     can_mutate_left: bool,
     _: bool,
-    _: &EmitAnnotationFunc,
+    _: &mut EmitAnnotationCallback<'_>,
     upper: bool,
 ) -> (f64, Option<Arc<FloatHistogram>>, bool, bool, Option<Error>) {
     if right_h.is_some() {
@@ -621,7 +621,7 @@ macro_rules! trim_fn {
             right_h: Option<&Arc<FloatHistogram>>,
             can_mutate_left: bool,
             can_mutate_right: bool,
-            emit: &EmitAnnotationFunc,
+            emit: &mut EmitAnnotationCallback<'_>,
         ) -> (f64, Option<Arc<FloatHistogram>>, bool, bool, Option<Error>) {
             trim(
                 l,
@@ -675,7 +675,7 @@ macro_rules! bool_fn {
             right_h: Option<&Arc<FloatHistogram>>,
             _: bool,
             _: bool,
-            _: &EmitAnnotationFunc,
+            _: &mut EmitAnnotationCallback<'_>,
         ) -> (f64, Option<Arc<FloatHistogram>>, bool, bool, Option<Error>) {
             compare_bool(l, r, left_h, right_h, $op)
         }
@@ -697,7 +697,7 @@ macro_rules! filter_fn {
             right_h: Option<&Arc<FloatHistogram>>,
             _: bool,
             _: bool,
-            _: &EmitAnnotationFunc,
+            _: &mut EmitAnnotationCallback<'_>,
         ) -> (f64, Option<Arc<FloatHistogram>>, bool, bool, Option<Error>) {
             compare_filter(l, r, left_h, right_h, $op)
         }
@@ -926,19 +926,16 @@ impl VectorVectorEvaluator {
         take_left: bool,
         take_right: bool,
     ) -> Result<(f64, Option<Arc<FloatHistogram>>, bool, bool), Error> {
-        let pending = Arc::new(std::sync::Mutex::new(Vec::new()));
         let expression_position = self.expression_position;
-        let emitted = Arc::clone(&pending);
-        let emit: EmitAnnotationFunc = Box::new(move |generator| {
-            if let Ok(mut pending) = emitted.lock() {
-                pending.push(generator("", expression_position));
-            }
-        });
-        let (f, h, keep, valid, err) = (self.op_func)(l, r, lh, rh, take_left, take_right, &emit);
-        if let Ok(pending) = pending.lock() {
-            for annotation in pending.iter() {
-                self.annotations.add(annotation.clone());
-            }
+        let mut pending = Vec::new();
+        let mut emit = |generator: crate::types::AnnotationGenerator| {
+            pending.push(generator("", expression_position));
+        };
+        let (f, h, keep, valid, err) =
+            (self.op_func)(l, r, lh, rh, take_left, take_right, &mut emit);
+        drop(emit);
+        for annotation in pending {
+            self.annotations.add(annotation);
         }
         if let Some(err) = err {
             if let Error::Message(message) = &err {
