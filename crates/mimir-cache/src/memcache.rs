@@ -822,13 +822,13 @@ impl Client {
         })
     }
 
-    async fn get_from_addr<S: AsRef<str>>(
+    async fn get_from_addr<S: AsRef<str>, F: FnMut(Item) + Send>(
         &self,
         ctx: &CacheContext,
         addr: &Arc<dyn NetAddr>,
         keys: &[S],
         opts: &MemcacheOptions,
-        cb: &mut (dyn FnMut(Item) + Send),
+        cb: F,
     ) -> Result<(), MemcacheError> {
         let mut guard = self.get_conn(addr).await?;
         let result = async {
@@ -860,13 +860,13 @@ impl Client {
         result
     }
 
-    async fn parse_get_response(
+    async fn parse_get_response<F: FnMut(Item) + Send>(
         &self,
         ctx: &CacheContext,
         stream: &mut BufReader<Stream>,
         line: &mut Vec<u8>,
         opts: &MemcacheOptions,
-        cb: &mut (dyn FnMut(Item) + Send),
+        mut cb: F,
     ) -> Result<(), MemcacheError> {
         let allocator = opts.allocator();
         loop {
@@ -1183,9 +1183,7 @@ impl Client {
             futures.push(async move {
                 let mut local = Vec::with_capacity(server_keys.len());
                 let result = self
-                    .get_from_addr(&ctx, &addr, &server_keys, &options, &mut |item| {
-                        local.push(item)
-                    })
+                    .get_from_addr(&ctx, &addr, &server_keys, &options, |item| local.push(item))
                     .await;
                 if result.is_ok() {
                     let mut results = results.lock();
@@ -1280,7 +1278,7 @@ impl Client {
             futures.push(async move {
                 let mut local = Vec::with_capacity(server_keys.len());
                 let result = self
-                    .get_from_addr(&ctx, &addr, &server_keys, &options, &mut |item| {
+                    .get_from_addr(&ctx, &addr, &server_keys, &options, |item| {
                         local.push((item.key, item.value))
                     })
                     .await;
@@ -1794,34 +1792,63 @@ async fn discard_value_and_crlf(
 }
 
 /// Go `scanGetResponseLine`: parses key, flags (u32), size (u32), and optional CAS ID (u64).
+#[inline]
 fn scan_get_response_header(line: &[u8]) -> Result<(&str, u32, usize, u64), MemcacheError> {
-    let errf = || {
-        MemcacheError::Other(format!(
-            "memcache: unexpected line in get response: {:?}",
-            String::from_utf8_lossy(line)
-        ))
+    match scan_get_response_fields(line) {
+        Some(fields) => Ok(fields),
+        None => Err(unexpected_get_response_line(line)),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn unexpected_get_response_line(line: &[u8]) -> MemcacheError {
+    MemcacheError::Other(format!(
+        "memcache: unexpected line in get response: {:?}",
+        String::from_utf8_lossy(line)
+    ))
+}
+
+#[inline]
+fn scan_get_response_fields(line: &[u8]) -> Option<(&str, u32, usize, u64)> {
+    if line.len() < 8 || !line.starts_with(b"VALUE ") || !line.ends_with(b"\r\n") {
+        return None;
+    }
+    let body = &line[6..line.len() - 2];
+    let key_end = body.iter().position(|&b| b == b' ')?;
+    let rest = &body[key_end + 1..];
+    let flags_end = rest.iter().position(|&b| b == b' ')?;
+    let flags = parse_ascii_u64(&rest[..flags_end], u64::from(u32::MAX))? as u32;
+    let rest = &rest[flags_end + 1..];
+    let (size, cas) = match rest.iter().position(|&b| b == b' ') {
+        Some(i) => (&rest[..i], Some(&rest[i + 1..])),
+        None => (rest, None),
     };
-    if !line.starts_with(b"VALUE ") || !line.ends_with(b"\r\n") {
-        return Err(errf());
+    let size = usize::try_from(parse_ascii_u64(size, u64::from(u32::MAX))?).ok()?;
+    let cas_id = match cas {
+        Some(cas) => parse_ascii_u64(cas, u64::MAX)?,
+        None => 0,
+    };
+    let key = std::str::from_utf8(&body[..key_end]).ok()?;
+    Some((key, flags, size, cas_id))
+}
+
+/// Go `strconv.ParseUint(s, 10, bits)`: non-empty ASCII decimal digits only, no sign and no
+/// underscores, value <= `max`.
+#[inline(always)]
+fn parse_ascii_u64(digits: &[u8], max: u64) -> Option<u64> {
+    if digits.is_empty() {
+        return None;
     }
-    let s = std::str::from_utf8(&line[6..line.len() - 2]).map_err(|_| errf())?;
-    let (key, rest, found) = cut(s, ' ');
-    if !found {
-        return Err(errf());
+    let mut v: u64 = 0;
+    for &b in digits {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add(u64::from(d))?;
     }
-    let (flags, rest, found) = cut(rest, ' ');
-    if !found {
-        return Err(errf());
-    }
-    let flags = flags.parse::<u32>().map_err(|_| errf())?;
-    let (size, rest, found) = cut(rest, ' ');
-    let size_u32 = size.parse::<u32>().map_err(|_| errf())?;
-    let size = usize::try_from(size_u32).map_err(|_| errf())?;
-    if !found {
-        return Ok((key, flags, size, 0));
-    }
-    let cas_id = rest.parse::<u64>().map_err(|_| errf())?;
-    Ok((key, flags, size, cas_id))
+    (v <= max).then_some(v)
 }
 
 /// Go `scanGetResponseLine`.
@@ -1831,13 +1858,6 @@ fn scan_get_response_line(line: &[u8], item: &mut Item) -> Result<usize, Memcach
     item.flags = flags;
     item.cas_id = cas_id;
     Ok(size)
-}
-
-fn cut(s: &str, sep: char) -> (&str, &str, bool) {
-    match s.find(sep) {
-        Some(i) => (&s[..i], &s[i + sep.len_utf8()..], true),
-        None => (s, "", false),
-    }
 }
 
 /// Convenience conversion used by `MemcachedClient`.
@@ -2090,7 +2110,7 @@ mod perf_w2_memcache_tests {
                     &net_addr,
                     &["k1", "k2", "k3", "k4"],
                     &MemcacheOptions::default(),
-                    &mut |item| {
+                    &mut |item: Item| {
                         seen.push((item.key, item.value));
                         cancel.cancel();
                     },
@@ -2954,3 +2974,6 @@ mod server_list_tests {
 
 #[cfg(test)]
 mod perf_w5a_bench;
+
+#[cfg(test)]
+mod perf_w6e_header_tests;

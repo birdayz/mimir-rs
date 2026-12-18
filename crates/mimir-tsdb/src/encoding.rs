@@ -220,25 +220,27 @@ impl<'a> Decbuf<'a> {
         self.be64().map(f64::from_bits)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn uvarint64(&mut self) -> Result<u64, EncodingError> {
-        let mut x = 0u64;
-        let mut s = 0u32;
-        for (i, &b) in self.buf.iter().enumerate() {
-            if i == 10 {
-                return Err(EncodingError::InvalidVarint);
+        let buf: &'a [u8] = self.buf;
+        match *buf {
+            [b0, ref rest @ ..] if b0 < 0x80 => {
+                self.buf = rest;
+                Ok(u64::from(b0))
             }
-            if b < 0x80 {
-                if i == 9 && b > 1 {
-                    return Err(EncodingError::InvalidVarint);
-                }
-                self.buf = &self.buf[i + 1..];
-                return Ok(x | (u64::from(b) << s));
+            [b0, b1, ref rest @ ..] if b1 < 0x80 => {
+                self.buf = rest;
+                Ok(u64::from(b0 & 0x7f) | (u64::from(b1) << 7))
             }
-            x |= u64::from(b & 0x7f) << s;
-            s += 7;
+            _ => self.uvarint64_slow(),
         }
-        Err(EncodingError::InvalidSize)
+    }
+
+    #[inline(never)]
+    fn uvarint64_slow(&mut self) -> Result<u64, EncodingError> {
+        let (x, n) = uvarint_slow(self.buf)?;
+        self.buf = &self.buf[n..];
+        Ok(x)
     }
 
     #[inline]
@@ -294,24 +296,42 @@ pub fn put_uvarint(out: &mut [u8], mut v: u64) -> usize {
 }
 
 /// Decodes unsigned LEB128 from `buf`, returning `(value, bytes_read)` or `None` on truncation/overflow.
-#[inline]
+#[inline(always)]
 pub fn decode_uvarint(buf: &[u8]) -> Option<(u64, usize)> {
+    match *buf {
+        [b0, ..] if b0 < 0x80 => Some((u64::from(b0), 1)),
+        [b0, b1, ..] if b1 < 0x80 => Some((u64::from(b0 & 0x7f) | (u64::from(b1) << 7), 2)),
+        _ => decode_uvarint_slow(buf),
+    }
+}
+
+#[inline(never)]
+fn decode_uvarint_slow(buf: &[u8]) -> Option<(u64, usize)> {
+    uvarint_slow(buf).ok()
+}
+
+/// Keeps the existing `Decbuf::uvarint64` / `decode_uvarint` semantics for the 1-/2-byte
+/// fast path's fallback: `InvalidVarint` on overflow (an 11th byte, or a 10th byte > 1),
+/// `InvalidSize` when the buffer ends inside the varint. Upstream Prometheus
+/// `Decbuf.Uvarint64` uses `dennwc/varint`, which maps overflow to `ErrInvalidSize` too.
+#[inline(always)]
+fn uvarint_slow(buf: &[u8]) -> Result<(u64, usize), EncodingError> {
     let mut x = 0u64;
     let mut s = 0u32;
     for (i, &b) in buf.iter().enumerate() {
         if i == 10 {
-            return None;
+            return Err(EncodingError::InvalidVarint);
         }
         if b < 0x80 {
             if i == 9 && b > 1 {
-                return None;
+                return Err(EncodingError::InvalidVarint);
             }
-            return Some((x | (u64::from(b) << s), i + 1));
+            return Ok((x | (u64::from(b) << s), i + 1));
         }
         x |= u64::from(b & 0x7f) << s;
         s += 7;
     }
-    None
+    Err(EncodingError::InvalidSize)
 }
 
 /// File utilities: directory size, advisory flock, and Linux Direct IO buffered writer.
@@ -932,3 +952,6 @@ pub mod fileutil {
         }
     }
 }
+
+#[cfg(test)]
+mod perf_w6e_uvarint_tests;
