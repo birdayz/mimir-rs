@@ -225,13 +225,21 @@ impl Evaluator {
                     completed_nodes.insert(idx, NodeCompletionInfo { annotations, stats });
                 }
                 Err(error) => {
+                    for info in completed_nodes.values_mut() {
+                        info.stats.close();
+                    }
                     self.close_operators();
                     return Err(error);
                 }
             }
         }
         summary.completed_nodes = completed_nodes;
-        observer.evaluation_completed(&mut summary)?;
+        if let Err(error) = observer.evaluation_completed(&mut summary) {
+            for info in summary.completed_nodes.values_mut() {
+                info.stats.close();
+            }
+            return Err(error);
+        }
         self.summary = Some(summary);
         Ok(())
     }
@@ -342,6 +350,11 @@ impl Evaluator {
     pub fn release_resources(&mut self) {
         self.close_operators();
         self.node_requests.clear();
+        if let Some(mut summary) = self.summary.take() {
+            for info in summary.completed_nodes.values_mut() {
+                info.stats.close();
+            }
+        }
     }
 
     pub fn close(&mut self) {
