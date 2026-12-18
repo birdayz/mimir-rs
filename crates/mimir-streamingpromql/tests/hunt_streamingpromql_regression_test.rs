@@ -150,6 +150,21 @@ fn p0_6_sort_by_label_strict_weak_ordering_never_panics() {
     }
 }
 
+fn call_binop(
+    f: mimir_streamingpromql::operators::binops::BinaryOperationFunc,
+    left: Option<&Arc<FloatHistogram>>,
+    right: Option<&Arc<FloatHistogram>>,
+) -> (Arc<FloatHistogram>, Vec<mimir_streamingpromql::types::Annotation>) {
+    let mut annotations = Vec::new();
+    let mut emit = |generator: mimir_streamingpromql::types::AnnotationGenerator| {
+        annotations.push(generator("", mimir_promql::PositionRange::default()));
+    };
+    let (_, result, keep, valid, err) = f(0.0, 2.0, left, right, false, false, &mut emit);
+    drop(emit);
+    assert!(err.is_none() && keep && valid);
+    (result.expect("histogram result"), annotations)
+}
+
 #[test]
 fn p0_7_histogram_binop_preserves_counter_reset_hint_compacts_and_warns() {
     let add_fn = arithmetic_and_comparison_operation_func(mimir_promql::ItemType::Add).unwrap();
@@ -171,54 +186,20 @@ fn p0_7_histogram_binop_preserves_counter_reset_hint_compacts_and_warns() {
     let h_not_reset = Arc::new(exp_hist(3.0, 6.0, CounterResetHint::NotCounterReset));
 
     // ADD: must NOT force GaugeType, MUST compact leading/trailing zero buckets, and MUST emit collision warning.
-    let mut emitted = Vec::new();
-    let mut emit = |generator: mimir_streamingpromql::types::AnnotationGenerator| {
-        emitted.push(generator("", mimir_promql::PositionRange::default()));
-    };
-    let (_, out_add, keep, valid, err) = add_fn(
-        0.0,
-        0.0,
-        Some(&h_reset),
-        Some(&h_not_reset),
-        false,
-        false,
-        &mut emit,
-    );
-    drop(emit);
-    assert!(err.is_none() && keep && valid);
-    let out_add = out_add.unwrap();
+    let (out_add, add_warnings) = call_binop(add_fn, Some(&h_reset), Some(&h_not_reset));
     assert_ne!(out_add.counter_reset_hint, CounterResetHint::GaugeType);
     assert!(
-        !emitted.is_empty(),
+        !add_warnings.is_empty(),
         "expected counter reset collision warning on CounterReset + NotCounterReset"
     );
 
     // SUB: MUST set GaugeType and compact.
-    let (_, out_sub, keep, valid, err) = {
-        let mut emit = |_: mimir_streamingpromql::types::AnnotationGenerator| {};
-        sub_fn(
-            0.0,
-            0.0,
-            Some(&h_reset),
-            Some(&h_not_reset),
-            false,
-            false,
-            &mut emit,
-        )
-    };
-    assert!(err.is_none() && keep && valid);
-    assert_eq!(
-        out_sub.unwrap().counter_reset_hint,
-        CounterResetHint::GaugeType
-    );
+    let (out_sub, _) = call_binop(sub_fn, Some(&h_reset), Some(&h_not_reset));
+    assert_eq!(out_sub.counter_reset_hint, CounterResetHint::GaugeType);
 
     // MUL: upstream MQE scales in place without compacting (only the histogram-histogram
     // ADD/SUB paths compact); the Go oracle fuzz (w5_fuzz_promql_frontend) pins this down.
-    let mut emit = |_: mimir_streamingpromql::types::AnnotationGenerator| {};
-    let (_, out_mul, keep, valid, err) =
-        mul_fn(0.0, 2.0, Some(&h_reset), None, false, false, &mut emit);
-    assert!(err.is_none() && keep && valid);
-    let out_mul = out_mul.unwrap();
+    let (out_mul, _) = call_binop(mul_fn, Some(&h_reset), None);
     assert_eq!(out_mul.positive_buckets, vec![0.0, 4.0, 0.0]);
 }
 
