@@ -77,6 +77,10 @@ pub struct RangeVectorSelector {
     extended_points_state: Option<RevertibleExtendedPointsState>,
     has_histograms: bool,
     step_idx: usize,
+    /// Reused by `bulk_read_floats`; allocated once on first use so the hot path never zeroes
+    /// a 4 KiB batch buffer per series. Charged to the query memory tracker while retained.
+    raw_floats: Option<Vec<(i64, f64)>>,
+    raw_floats_charged: u64,
     scratch_floats: Vec<FPoint>,
     scratch_floats_charged: u64,
     scratch_counts: Vec<(i64, i64)>,
@@ -133,6 +137,8 @@ impl RangeVectorSelector {
                 .map(|mode| RevertibleExtendedPointsState::new(mode, Arc::clone(&tracker))),
             has_histograms: false,
             step_idx: 0,
+            raw_floats: None,
+            raw_floats_charged: 0,
             scratch_floats: Vec::new(),
             scratch_floats_charged: 0,
             scratch_counts: Vec::new(),
@@ -142,7 +148,9 @@ impl RangeVectorSelector {
         }
     }
 
-    fn release_scratch(&mut self) {
+    /// Releases the replay slices and state, but deliberately keeps the raw float buffer
+    /// allocated so it stays warm across series in the same query.
+    fn release_replay_scratch(&mut self) {
         let tracker = &self.selector.tracker;
         release_tracked(
             &mut self.scratch_floats,
@@ -156,6 +164,19 @@ impl RangeVectorSelector {
         );
         self.replaying = false;
         self.replay_pos = 0;
+    }
+
+    fn release_scratch(&mut self) {
+        self.release_replay_scratch();
+        let tracker = &self.selector.tracker;
+        self.raw_floats = None;
+        if self.raw_floats_charged > 0 {
+            tracker.decrease_memory_consumption_by_source(
+                self.raw_floats_charged,
+                MemoryConsumptionSource::FPointSlices,
+            );
+            self.raw_floats_charged = 0;
+        }
     }
 
     /// Feeds the points a given-up bulk read left behind into `floats` as the steps need them:
@@ -177,7 +198,7 @@ impl RangeVectorSelector {
             }
         }
         if self.replay_pos >= self.scratch_floats.len() {
-            self.release_scratch();
+            self.release_replay_scratch();
         }
         Ok(())
     }
@@ -651,14 +672,29 @@ impl RangeVectorSelector {
     ) -> Result<Option<bool>, Error> {
         self.scratch_floats.clear();
         let mut is_monotonic = true;
-        let mut raw = [(0i64, 0.0f64); BULK_READ_BATCH];
+        if self.raw_floats.is_none() {
+            let mut raw = Vec::with_capacity(BULK_READ_BATCH);
+            let bytes = (raw.capacity() * std::mem::size_of::<(i64, f64)>()) as u64;
+            self.selector
+                .tracker
+                .increase_memory_consumption_by_source(
+                    bytes,
+                    MemoryConsumptionSource::FPointSlices,
+                )?;
+            raw.resize(BULK_READ_BATCH, (0i64, 0.0f64));
+            self.raw_floats_charged = bytes;
+            self.raw_floats = Some(raw);
+        }
+        let raw = self.raw_floats.as_mut().expect("raw float batch buffer");
+        let mut prev_f = 0.0f64;
+        let mut has_prev = false;
         let mut fallback_histogram = false;
         {
             let Some(iterator) = self.iterator.as_mut() else {
                 return Ok(None);
             };
             loop {
-                let (n, status) = iterator.next_float_batch(&mut raw, max_range_end);
+                let (n, status) = iterator.next_float_batch(&mut raw[..], max_range_end);
                 let mut done = false;
                 reserve_tracked(
                     &mut self.scratch_floats,
@@ -672,19 +708,12 @@ impl RangeVectorSelector {
                     if f.to_bits() == mimir_tsdb::chunkenc::STALE_NAN_BITS || t <= min_range_start {
                         continue;
                     }
-                    match self.scratch_floats.last() {
-                        Some(prev) => {
-                            if f.is_nan() || f < prev.f {
-                                is_monotonic = false;
-                            }
-                        }
-                        None => {
-                            if f.is_nan() {
-                                is_monotonic = false;
-                            }
-                        }
+                    if f.is_nan() || (has_prev && f < prev_f) {
+                        is_monotonic = false;
                     }
                     self.scratch_floats.push(FPoint::new(t, f));
+                    prev_f = f;
+                    has_prev = true;
                     if t >= max_range_end {
                         done = true;
                     }
@@ -854,3 +883,7 @@ impl RangeVectorSelector {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "range_vector_selector_raw_scratch_tests.rs"]
+mod range_vector_selector_raw_scratch_tests;

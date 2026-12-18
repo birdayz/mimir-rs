@@ -407,3 +407,129 @@ fn test_error_translate_queryable_string_boundary_non_limit_mimir_errors() {
         assert_eq!(c.error_type, kind, "{msg}");
     }
 }
+
+struct MixedStIterator {
+    samples: Vec<(i64, i64, f64)>,
+    pos: isize,
+}
+
+impl mimir_storage::series::SeriesIterator for MixedStIterator {
+    fn supports_float_prefetch(&self) -> bool {
+        true
+    }
+
+    fn next(&mut self) -> ValueType {
+        self.pos += 1;
+        if self.pos as usize >= self.samples.len() {
+            ValueType::None
+        } else {
+            ValueType::Float
+        }
+    }
+
+    fn seek(&mut self, timestamp: i64) -> ValueType {
+        if self.pos >= 0 && self.pos < self.samples.len() as isize {
+            if self.samples[self.pos as usize].0 >= timestamp {
+                return ValueType::Float;
+            }
+        }
+        self.pos = self.samples.partition_point(|sample| sample.0 < timestamp) as isize;
+        if self.pos as usize >= self.samples.len() {
+            ValueType::None
+        } else {
+            ValueType::Float
+        }
+    }
+
+    fn at(&self) -> (i64, f64) {
+        let (t, _, v) = self.samples[self.pos as usize];
+        (t, v)
+    }
+
+    fn at_histogram(&self) -> (i64, mimir_proto::compat::PromHistogram) {
+        (0, Default::default())
+    }
+
+    fn at_float_histogram(&self) -> (i64, mimir_proto::compat::PromFloatHistogram) {
+        (0, Default::default())
+    }
+
+    fn at_t(&self) -> i64 {
+        if self.pos < 0 || self.pos as usize >= self.samples.len() {
+            0
+        } else {
+            self.samples[self.pos as usize].0
+        }
+    }
+
+    fn at_st(&self) -> i64 {
+        if self.pos < 0 || self.pos as usize >= self.samples.len() {
+            0
+        } else {
+            self.samples[self.pos as usize].1
+        }
+    }
+
+    fn err(&self) -> Option<String> {
+        Some("wrapped timeout".into())
+    }
+}
+
+#[test]
+fn test_error_translate_batch_st_preserves_raw_values_and_short_buffers() {
+    use mimir_querier::error_translate_queryable::{
+        translate_to_promql_api_error, ErrorTranslateSeriesSet,
+    };
+    use mimir_storage::series::{Series, SeriesIterator as _};
+
+    struct MixedSeries(Vec<(i64, i64, f64)>);
+    impl Series for MixedSeries {
+        fn labels(&self) -> Labels {
+            Labels::empty()
+        }
+        fn iterator(&self) -> Box<dyn mimir_storage::series::SeriesIterator> {
+            Box::new(MixedStIterator {
+                samples: self.0.clone(),
+                pos: -1,
+            })
+        }
+    }
+
+    fn translated(samples: Vec<(i64, i64, f64)>) -> Box<dyn mimir_storage::series::SeriesIterator> {
+        let mut set = ErrorTranslateSeriesSet {
+            inner: Box::new(
+                mimir_storage::series::ConcreteSeriesSet::from_sorted_series(vec![Arc::new(
+                    MixedSeries(samples),
+                )]),
+            ),
+            translate: Arc::new(translate_to_promql_api_error),
+        };
+        assert!(set.next());
+        let series = set.at().expect("translated series");
+        series.iterator()
+    }
+
+    let mut iter = translated(vec![(100, 0, 1.0), (200, 170, 2.0), (300, 0, 3.0)]);
+    let mut dst = [(0, 0.0); 3];
+    let mut st = [0; 3];
+    let (n, vt) = iter.next_float_batch_with_st(&mut dst, &mut st, i64::MAX);
+    assert_eq!((n, vt), (3, ValueType::Float));
+    assert_eq!(st, [0, 170, 0]);
+    assert_eq!(iter.at_st(), 0);
+    assert!(iter.err().is_some());
+
+    let mut iter = translated(vec![(100, 0, 1.0), (200, 170, 2.0)]);
+    let mut short = [9; 1];
+    let (n, vt) = iter.next_float_batch_with_st(&mut dst, &mut short, i64::MAX);
+    assert_eq!((n, vt), (1, ValueType::Float));
+    assert_eq!((dst[0], short[0]), ((100, 1.0), 0));
+    assert_eq!(iter.at_st(), 0);
+
+    let mut empty = [];
+    assert_eq!(
+        iter.next_float_batch_with_st(&mut dst, &mut empty, i64::MAX),
+        (0, ValueType::Float)
+    );
+    assert_eq!(iter.at_st(), 0);
+    assert!(iter.err().is_some());
+}

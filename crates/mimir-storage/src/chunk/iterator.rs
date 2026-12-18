@@ -272,6 +272,18 @@ pub trait Iterator: std::fmt::Debug + Send {
         0
     }
 
+    /// Optional ST-aware batch read. The generic default declines it (returns 0) because
+    /// most implementations do not forward `at_st` through a batch; callers then fall back to
+    /// the exact scalar path. Implementations that can produce correct STs override it.
+    fn fill_float_samples_with_st(
+        &mut self,
+        _dst: &mut [(i64, f64)],
+        _st_dst: &mut [i64],
+        _stop_after_t: i64,
+    ) -> usize {
+        0
+    }
+
     #[doc(hidden)]
     fn reset_chunk(&mut self, _chunk: &std::sync::Arc<chunkenc::EncodedChunk>) -> bool {
         false
@@ -1053,6 +1065,40 @@ impl Iterator for StreamingXorIterator {
             let cap = dst.len();
             self.st.decode_run(data, |t, vb| {
                 dst[n] = (t, f64::from_bits(vb));
+                n += 1;
+                n == cap || t >= stop_after_t
+            });
+        }
+        n
+    }
+
+    fn fill_float_samples_with_st(
+        &mut self,
+        dst: &mut [(i64, f64)],
+        st_dst: &mut [i64],
+        stop_after_t: i64,
+    ) -> usize {
+        let cap = dst.len().min(st_dst.len());
+        if cap == 0 {
+            return 0;
+        }
+        let data = xor_data(&self.chunk);
+        let mut n = 0;
+        while n < cap && self.st.num_read < 2 {
+            if !self.st.advance_with_data(data) {
+                return n;
+            }
+            dst[n] = (self.st.t, self.st.val);
+            st_dst[n] = 0;
+            n += 1;
+            if self.st.t >= stop_after_t {
+                return n;
+            }
+        }
+        if n < cap {
+            self.st.decode_run(data, |t, vb| {
+                dst[n] = (t, f64::from_bits(vb));
+                st_dst[n] = 0;
                 n += 1;
                 n == cap || t >= stop_after_t
             });
@@ -1929,6 +1975,29 @@ impl Iterator for StreamingXor2Iterator {
         let mut n = 0;
         while n < dst.len() && self.st.advance_one(data) {
             dst[n] = (self.st.t, self.st.val);
+            n += 1;
+            if self.st.t >= stop_after_t {
+                break;
+            }
+        }
+        n
+    }
+
+    fn fill_float_samples_with_st(
+        &mut self,
+        dst: &mut [(i64, f64)],
+        st_dst: &mut [i64],
+        stop_after_t: i64,
+    ) -> usize {
+        let cap = dst.len().min(st_dst.len());
+        if cap == 0 || self.st.err.is_some() {
+            return 0;
+        }
+        let data = self.chunk.as_bytes();
+        let mut n = 0;
+        while n < cap && self.st.advance_one(data) {
+            dst[n] = (self.st.t, self.st.val);
+            st_dst[n] = self.st.st;
             n += 1;
             if self.st.t >= stop_after_t {
                 break;
@@ -4690,6 +4759,15 @@ mod streaming_xor_tests {
             }
             fn fill_float_samples(&mut self, dst: &mut [(i64, f64)], stop_after_t: i64) -> usize {
                 self.inner.fill_float_samples(dst, stop_after_t)
+            }
+            fn fill_float_samples_with_st(
+                &mut self,
+                dst: &mut [(i64, f64)],
+                st_dst: &mut [i64],
+                stop_after_t: i64,
+            ) -> usize {
+                self.inner
+                    .fill_float_samples_with_st(dst, st_dst, stop_after_t)
             }
             fn reset_chunk(&mut self, chunk: &Arc<chunkenc::EncodedChunk>) -> bool {
                 let ok = self.inner.reset_chunk(chunk);

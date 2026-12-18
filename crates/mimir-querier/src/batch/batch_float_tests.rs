@@ -6,7 +6,7 @@
 
 use super::*;
 use mimir_storage::chunk::prometheus_chunk::new_from_encoding_id_and_bytes;
-use mimir_storage::chunk::{new_for_encoding, Encoding};
+use mimir_storage::chunk::{new_for_encoding, ChunkError, Encoding};
 use mimir_tsdb::chunkenc::{stale_nan, CounterResetHint, FloatHistogram};
 
 fn xor_chunk(samples: &[(i64, f64)]) -> ChunkSlice {
@@ -341,8 +341,20 @@ fn merged_float_batch_matches_next_at_through_deferred_error_barrier() {
                 let mut got_dst = vec![(0i64, 0f64); cap];
                 let mut terminal = false;
                 for _ in 0..=sample_budget {
-                    let (_, want_vt) =
-                        compare_batch_step(&mut want, &mut got, &mut want_dst, &mut got_dst, stop);
+                    let (want_n, want_vt) = want.next_float_batch(&mut want_dst, stop);
+                    let (got_n, got_vt) = got.next_float_batch(&mut got_dst, stop);
+                    assert_eq!(got_vt, want_vt, "cap={cap} stop={stop}");
+                    assert_eq!(got_n, want_n, "cap={cap} stop={stop}");
+                    assert_eq!(
+                        got_dst[..got_n],
+                        want_dst[..want_n],
+                        "cap={cap} stop={stop}"
+                    );
+                    assert_same_position(&want, &got, want_vt);
+                    assert!(
+                        got_n > 0 || want_vt != ValueType::Float,
+                        "non-terminal batch made no progress"
+                    );
                     if want_vt != ValueType::Float {
                         terminal = true;
                         break;
@@ -460,4 +472,374 @@ fn merge_adapter_drops_inactive_histogram_payloads_on_type_switch() {
         }
         assert_eq!(it.next(), ValueType::None);
     }
+}
+
+fn xor2_chunk(samples: &[(i64, i64, f64)]) -> ChunkSlice {
+    let mut chunk = mimir_tsdb::chunkenc::Xor2Chunk::new();
+    {
+        let mut app = chunk.appender().expect("xor2 appender");
+        for &(st, t, v) in samples {
+            app.append(st, t, v).expect("append xor2 sample");
+        }
+    }
+    let mut wrapped = mimir_storage::chunk::PrometheusXor2Chunk::new();
+    wrapped
+        .unmarshal_from_buf(chunk.as_bytes())
+        .expect("xor2 wrapper");
+    ChunkSlice::new(
+        samples[0].1,
+        samples[samples.len() - 1].1,
+        Arc::new(wrapped) as Arc<dyn EncodedChunk>,
+    )
+}
+
+#[test]
+fn overlapping_xor2_chunks_zero_st_for_merged_and_rust_nonzero_for_non_overlapping() {
+    // One BatchIterator, two time-overlapping Xor2 chunks with distinct nonzero STs.
+    // Go's merged iteratorAdapter.AtST is unimplemented and returns zero (batch.go:175-179).
+    let chunks = vec![
+        xor2_chunk(&[(11, 100, 1.0), (12, 200, 2.0), (13, 400, 4.0)]),
+        xor2_chunk(&[(21, 100, 10.0), (22, 300, 3.0), (23, 500, 5.0)]),
+    ];
+    let mut merged = BatchIterator::from_chunks(Labels::default(), chunks.clone());
+    let mut dst = [(0, 0.0); 8];
+    let mut st = [99; 8];
+    let (n, vt) = merged.next_float_batch_with_st(&mut dst, &mut st, i64::MAX);
+    assert_eq!(vt, ValueType::None);
+    assert_eq!(n, 5);
+    assert_eq!(
+        dst[..n]
+            .iter()
+            .map(|&(t, v)| (t, v.to_bits()))
+            .collect::<Vec<_>>(),
+        vec![
+            (100, 10.0f64.to_bits()),
+            (200, 2.0f64.to_bits()),
+            (300, 3.0f64.to_bits()),
+            (400, 4.0f64.to_bits()),
+            (500, 5.0f64.to_bits()),
+        ]
+    );
+    assert_eq!(&st[..n], &[0, 0, 0, 0, 0]);
+
+    let mut scalar = BatchIterator::from_chunks(Labels::default(), chunks.clone());
+    let mut scalar_sts = Vec::new();
+    for _ in 0..5 {
+        let vt = scalar.next();
+        if vt == ValueType::None {
+            break;
+        }
+        assert_eq!(vt, ValueType::Float);
+        scalar_sts.push((scalar.at_t(), scalar.at_st()));
+    }
+    assert_eq!(
+        scalar_sts,
+        vec![(100, 0), (200, 0), (300, 0), (400, 0), (500, 0)]
+    );
+
+    // Non-overlapping chunks keep each winning sample's encoded ST.
+    let chunks = vec![
+        xor2_chunk(&[(101, 100, 1.0), (102, 200, 2.0)]),
+        xor2_chunk(&[(201, 300, 3.0), (202, 400, 4.0)]),
+    ];
+    let mut it = BatchIterator::from_chunks(Labels::default(), chunks);
+    let mut st = [0; 4];
+    let mut got = Vec::new();
+    let mut sts = Vec::new();
+    let mut eof = false;
+    for _ in 0..4 {
+        let (n, vt) = it.next_float_batch_with_st(&mut dst, &mut st, i64::MAX);
+        got.extend_from_slice(&dst[..n]);
+        sts.extend_from_slice(&st[..n]);
+        if vt == ValueType::None {
+            eof = true;
+            break;
+        }
+        assert!(n > 0 || vt != ValueType::Float);
+    }
+    assert!(eof);
+    assert_eq!(got, vec![(100, 1.0), (200, 2.0), (300, 3.0), (400, 4.0)]);
+    assert_eq!(sts, vec![101, 102, 201, 202]);
+    let mut scalar = BatchIterator::from_chunks(
+        Labels::default(),
+        vec![
+            xor2_chunk(&[(101, 100, 1.0), (102, 200, 2.0)]),
+            xor2_chunk(&[(201, 300, 3.0), (202, 400, 4.0)]),
+        ],
+    );
+    let mut scalar_sts = Vec::new();
+    for _ in 0..5 {
+        let vt = scalar.next();
+        if vt == ValueType::None {
+            break;
+        }
+        scalar_sts.push((scalar.at_t(), scalar.at_st()));
+    }
+    assert_eq!(
+        scalar_sts,
+        vec![(100, 101), (200, 102), (300, 201), (400, 202)]
+    );
+}
+
+#[test]
+fn wrapped_xor2_iterator_opts_into_st_batch_and_short_buffers_do_not_advance() {
+    use mimir_storage::chunk::prometheus_chunk::PrometheusXor2Chunk;
+
+    let mut raw = mimir_tsdb::chunkenc::Xor2Chunk::new();
+    {
+        let mut app = raw.appender().expect("xor2 appender");
+        for &(st, t, v) in &[(700, 1_000, 1.5), (800, 2_000, 2.5)] {
+            app.append(st, t, v).expect("append");
+        }
+    }
+    let mut chunk = PrometheusXor2Chunk::new();
+    chunk.unmarshal_from_buf(raw.as_bytes()).expect("unmarshal");
+
+    // An in-tree-style tracking wrapper forwards at_st and the old bulk method but not the
+    // ST-aware method. It must decline the optional ST bulk read rather than emit zero STs.
+    #[derive(Debug)]
+    struct ForwardingIterator {
+        inner: Box<dyn mimir_storage::chunk::Iterator>,
+    }
+    impl mimir_storage::chunk::Iterator for ForwardingIterator {
+        fn scan(&mut self) -> ValueType {
+            self.inner.scan()
+        }
+        fn find_at_or_after(&mut self, time: i64) -> ValueType {
+            self.inner.find_at_or_after(time)
+        }
+        fn value(&self) -> SamplePair {
+            self.inner.value()
+        }
+        fn at_histogram(&mut self) -> (i64, mimir_tsdb::chunkenc::Histogram) {
+            self.inner.at_histogram()
+        }
+        fn at_float_histogram(&mut self) -> (i64, mimir_tsdb::chunkenc::FloatHistogram) {
+            self.inner.at_float_histogram()
+        }
+        fn at_histogram_ref(&self) -> Option<(i64, &mimir_tsdb::chunkenc::Histogram)> {
+            self.inner.at_histogram_ref()
+        }
+        fn at_float_histogram_ref(&self) -> Option<(i64, &mimir_tsdb::chunkenc::FloatHistogram)> {
+            self.inner.at_float_histogram_ref()
+        }
+        fn timestamp(&self) -> i64 {
+            self.inner.timestamp()
+        }
+        fn at_st(&self) -> i64 {
+            self.inner.at_st()
+        }
+        fn batch(&mut self, size: usize, value_type: ValueType) -> Batch {
+            self.inner.batch(size, value_type)
+        }
+        fn err(&self) -> Option<ChunkError> {
+            self.inner.err()
+        }
+        fn fill_float_samples(&mut self, dst: &mut [(i64, f64)], stop_after_t: i64) -> usize {
+            self.inner.fill_float_samples(dst, stop_after_t)
+        }
+    }
+
+    #[derive(Debug)]
+    struct ForwardingChunk {
+        inner: Box<dyn EncodedChunk>,
+    }
+    impl EncodedChunk for ForwardingChunk {
+        fn add(&mut self, sample: SamplePair) -> Result<Option<Box<dyn EncodedChunk>>, ChunkError> {
+            self.inner.add(sample)
+        }
+        fn add_histogram(
+            &mut self,
+            timestamp: i64,
+            histogram: &mimir_tsdb::chunkenc::Histogram,
+        ) -> Result<Option<Box<dyn EncodedChunk>>, ChunkError> {
+            self.inner.add_histogram(timestamp, histogram)
+        }
+        fn add_float_histogram(
+            &mut self,
+            timestamp: i64,
+            histogram: &mimir_tsdb::chunkenc::FloatHistogram,
+        ) -> Result<Option<Box<dyn EncodedChunk>>, ChunkError> {
+            self.inner.add_float_histogram(timestamp, histogram)
+        }
+        fn new_iterator(
+            &self,
+            reuse: Option<Box<dyn mimir_storage::chunk::Iterator>>,
+        ) -> Box<dyn mimir_storage::chunk::Iterator> {
+            Box::new(ForwardingIterator {
+                inner: self.inner.new_iterator(reuse),
+            })
+        }
+        fn marshal(&self) -> Result<Vec<u8>, ChunkError> {
+            self.inner.marshal()
+        }
+        fn unmarshal_from_buf(&mut self, buf: &[u8]) -> Result<(), ChunkError> {
+            self.inner.unmarshal_from_buf(buf)
+        }
+        fn encoding(&self) -> Encoding {
+            self.inner.encoding()
+        }
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+        fn as_bytes(&self) -> &[u8] {
+            self.inner.as_bytes()
+        }
+        fn clone_box(&self) -> Box<dyn EncodedChunk> {
+            Box::new(Self {
+                inner: self.inner.clone_box(),
+            })
+        }
+    }
+
+    let wrapped = ForwardingChunk {
+        inner: Box::new(chunk.clone()),
+    };
+    let mut iter = BatchIterator::from_chunks(
+        Labels::default(),
+        vec![ChunkSlice::new(
+            1_000,
+            2_000,
+            Arc::new(wrapped) as Arc<dyn EncodedChunk>,
+        )],
+    );
+    let mut dst = [(0, 0.0); 2];
+    let mut st = [0; 2];
+    let (n, vt) = iter.next_float_batch_with_st(&mut dst, &mut st, i64::MAX);
+    assert_eq!((n, vt), (2, ValueType::Float));
+    assert_eq!(
+        dst[..n].iter().map(|&(t, _)| t).collect::<Vec<_>>(),
+        vec![1_000, 2_000]
+    );
+    assert_eq!(&st[..n], &[700, 800]);
+
+    // Public constructor + non-overlapping path: a short ST buffer means zero progress.
+    let mut iter = BatchIterator::from_chunks(
+        Labels::default(),
+        vec![xor2_chunk(&[(700, 1_000, 1.5), (800, 2_000, 2.5)])],
+    );
+    let mut short = [999; 1];
+    let (n, vt) = iter.next_float_batch_with_st(&mut dst, &mut short, i64::MAX);
+    assert_eq!((n, vt), (1, ValueType::Float));
+    assert_eq!(dst[0], (1_000, 1.5));
+    assert_eq!(short, [700]);
+    assert_eq!(iter.at_t(), 1_000);
+    let mut empty: [i64; 0] = [];
+    assert_eq!(
+        iter.next_float_batch_with_st(&mut dst, &mut empty, i64::MAX),
+        (0, ValueType::Float)
+    );
+    assert_eq!(iter.at_t(), 1_000);
+
+    // The raw chunk iterator's short-buffer path itself must also be a no-op.
+    let mut raw_iter = chunk.new_iterator(None);
+    let mut dst = [(0, 0.0); 2];
+    let mut st = [];
+    assert_eq!(
+        raw_iter.fill_float_samples_with_st(&mut dst, &mut st, i64::MAX),
+        0
+    );
+    assert_eq!(raw_iter.timestamp(), 0);
+    assert_eq!(raw_iter.scan(), ValueType::Float);
+    assert_eq!(raw_iter.timestamp(), 1_000);
+}
+
+/// XOR chunk whose first sample decode fails immediately: one sample is announced in the
+/// header, but the payload has no bytes for the first timestamp/value.
+fn corrupt_first_decode_xor_chunk(from: i64, through: i64) -> ChunkSlice {
+    let data = new_from_encoding_id_and_bytes(Encoding::PrometheusXorChunk as u8, &[0, 1]).unwrap();
+    ChunkSlice::new(from, through, data)
+}
+
+#[test]
+fn batch_read_ahead_one_sample_then_corrupt_chunk_can_seek_to_healthy_chunk() {
+    let chunk_a = xor_chunk(&[(1_000, 1.0)]);
+    let chunk_b = corrupt_first_decode_xor_chunk(2_000, 3_000);
+    let chunk_c = xor_chunk(&[(10_000, 10.0)]);
+
+    // The corrupt chunk must fail on its very first decode, before any valid sample.
+    let mut probe = chunk_b.data.new_iterator(None);
+    assert_eq!(probe.scan(), ValueType::None);
+    assert!(probe.err().is_some());
+
+    let mut it = BatchIterator::from_chunks(Labels::default(), vec![chunk_a, chunk_b, chunk_c]);
+    let mut dst = [(0_i64, 0.0_f64); 4];
+    let (n, vt) = it.next_float_batch(&mut dst, i64::MAX);
+    assert_eq!((n, vt), (1, ValueType::Float));
+    assert_eq!(dst[0], (1_000, 1.0));
+    assert!(it.err().is_none());
+
+    assert_eq!(it.seek(10_000), ValueType::Float);
+    assert_eq!(it.at_t(), 10_000);
+    assert!(it.err().is_none());
+}
+
+#[test]
+fn batch_read_ahead_stops_at_chunk_boundary_and_seek_skips_corrupt_chunk() {
+    let chunk_a = xor_chunk(&[(1_000, 1.0)]);
+    let chunk_b = corrupt_first_decode_xor_chunk(2_000, 3_000);
+    let chunk_c = xor_chunk(&[(10_000, 10.0)]);
+
+    let mut probe = chunk_b.data.new_iterator(None);
+    assert_eq!(probe.scan(), ValueType::None);
+    assert!(probe.err().is_some());
+
+    use mimir_storage::series::Series;
+
+    struct ChunkSeries(Vec<ChunkSlice>);
+
+    impl Series for ChunkSeries {
+        fn labels(&self) -> Labels {
+            Labels::default()
+        }
+
+        fn iterator(&self) -> Box<dyn SeriesIterator> {
+            Box::new(BatchIterator::from_chunks(
+                Labels::default(),
+                self.0.clone(),
+            ))
+        }
+    }
+
+    // Source1 has 63 samples below chunk A plus the healthy t=1_500 / t=12_000 samples.
+    // Together with source0's single chunk-A sample they fill the 64-slot destination
+    // exactly, so the merge never has to advance source0 past chunk A. That is the only
+    // chained shape that can skip corrupt chunk B: once chunk A is exhausted, any further
+    // sequential read has to open B, on correct code too.
+    let source1_samples = (1..=63)
+        .map(|t| mimir_storage::series::SamplePair::new(t, t as f64))
+        .chain([
+            mimir_storage::series::SamplePair::new(1_500, 1.5),
+            mimir_storage::series::SamplePair::new(12_000, 12.0),
+        ])
+        .collect();
+    let source0 = ChunkSeries(vec![chunk_a, chunk_b, chunk_c]);
+    let source1 =
+        mimir_storage::series::ConcreteSeries::new(Labels::default(), source1_samples, Vec::new());
+    let chained = crate::blocks_store_queryable::ChainedSeries::new(
+        Labels::default(),
+        vec![Arc::new(source0), Arc::new(source1)],
+    );
+    let mut it = chained.iterator();
+
+    // 64 slots force the multi-source chain's 64-sample prefetch of source0. Pre-fix, that
+    // refill decodes chunk A's one sample, sees it exhausted, and advance() opens corrupt
+    // chunk B in the same call; the chain latches the error and fails. The fix uses
+    // advance_current_chunk() after the produced sample and leaves the error on the child.
+    let mut dst = [(0_i64, 0.0_f64); 64];
+    let (n, vt) = it.next_float_batch(&mut dst, i64::MAX);
+    assert_eq!((n, vt), (64, ValueType::Float));
+    assert_eq!(
+        dst[..63].iter().map(|&(t, _)| t).collect::<Vec<_>>(),
+        (1..=63).collect::<Vec<_>>()
+    );
+    assert_eq!(dst[63], (1_000, 1.0));
+    assert!(it.err().is_none());
+
+    // The forward seek must skip corrupt chunk B by its through bound. Pre-fix, source0's
+    // BatchIterator carries the latched B error and seek_to returns None for it, so the chain
+    // fails instead of reaching chunk C.
+    assert_eq!(it.seek(10_000), ValueType::Float);
+    assert_eq!(it.at_t(), 10_000);
+    assert!(it.err().is_none());
 }
