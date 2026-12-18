@@ -1031,7 +1031,7 @@ struct PooledPushClient {
     first_failed_health_check: Option<std::time::Instant>,
 }
 
-pub(crate) struct GrpcIngesterPushPool {
+pub struct GrpcIngesterPushPool {
     pub user_id: String,
     client_config: mimir_common::grpc::GrpcClientSettings,
     cluster_label: String,
@@ -1062,7 +1062,7 @@ impl GrpcIngesterPushPool {
         self.clients.lock().len()
     }
 
-    pub(crate) async fn run_cleanup_iteration(
+    pub async fn run_cleanup_iteration(
         &self,
         discovery: &(dyn Fn() -> Result<Vec<String>, String> + Send + Sync),
         cfg: &crate::ingester_query_client::IngesterPoolHealthConfig,
@@ -1081,7 +1081,15 @@ impl GrpcIngesterPushPool {
                     }
                 });
             }
-            for addr in removed_stale {
+            for addr in &removed_stale {
+                if let Some(gauge) = self
+                    .metrics
+                    .lock()
+                    .as_ref()
+                    .and_then(|m| m.ingester_clients.clone())
+                {
+                    gauge.dec();
+                }
                 logger.log(
                     mimir_common::logging::LogLevel::Info,
                     &[("msg", "removing stale client"), ("addr", addr.as_str())],
@@ -1139,6 +1147,14 @@ impl GrpcIngesterPushPool {
                             .get_or_insert_with(std::time::Instant::now);
                         if first_failed.elapsed() >= cfg.health_check_grace_period {
                             guard.remove(&addr);
+                            if let Some(gauge) = self
+                                .metrics
+                                .lock()
+                                .as_ref()
+                                .and_then(|m| m.ingester_clients.clone())
+                            {
+                                gauge.dec();
+                            }
                             Some(err)
                         } else {
                             None
@@ -1246,6 +1262,15 @@ impl IngesterPushPool for GrpcIngesterPushPool {
                     first_failed_health_check: None,
                 },
             );
+            drop(guard);
+            if let Some(gauge) = self
+                .metrics
+                .lock()
+                .as_ref()
+                .and_then(|m| m.ingester_clients.clone())
+            {
+                gauge.inc();
+            }
             let _ = user_id;
             Ok(client)
         })
@@ -1384,6 +1409,7 @@ pub(crate) fn init(
         ingester_pool,
     );
     builder.reg = Some(registry.clone());
+    builder.ingester_clients = crate::metrics::ingester_clients_gauge();
     builder.partition_writer = ingest_storage_writer.writer.clone();
     builder.ingest_partition_rings = Some(partition_rings);
     builder.query_partition_rings = build_query_partition_rings(cfg, &ring_access)?;
@@ -2349,7 +2375,13 @@ async fn handle_push(
         _ if truncated => return max_write_message_size_response(0, 0, max),
         _ => {}
     }
-    handler.push_body(&parts.headers, body).await
+    let shared = parts
+        .extensions
+        .get::<mimir_distributor::distributor::SharedRequestState>()
+        .cloned();
+    handler
+        .push_body_with_state(&parts.headers, body, shared)
+        .await
 }
 
 /// `snappy.DecodedLen`: the uvarint length header of a raw snappy block.
@@ -2436,6 +2468,7 @@ fn blocking_push(
     d: Arc<Distributor>,
     tenant: String,
     rt: tokio::runtime::Handle,
+    shared: Option<mimir_distributor::distributor::SharedRequestState>,
 ) -> impl Fn(
     &mut mimir_distributor::otel::OtlpPushRequest,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
@@ -2443,7 +2476,21 @@ fn blocking_push(
        + Sync
        + 'static {
     move |req: &mut mimir_distributor::otel::OtlpPushRequest| {
-        let fut = d.push_request(&tenant, req.write_request());
+        let write_request = req.write_request();
+        let fut = async {
+            if let Some(shared) = &shared {
+                d.push_with_state_shared(&tenant, write_request, shared.clone())
+                    .await
+            } else {
+                let state = mimir_distributor::distributor::RequestState {
+                    uncompressed_body_size: req.uncompressed_body_size,
+                    ..Default::default()
+                };
+                d.push_request_with_initial_state(&tenant, write_request, state)
+                    .await
+                    .0
+            }
+        };
         let res = match mimir_common::tracing::current_propagation_context() {
             Some(tc) => rt.block_on(mimir_common::tracing::with_trace_context(tc, fut)),
             None => rt.block_on(fut),
@@ -2474,7 +2521,16 @@ async fn handle_otlp(d: Arc<Distributor>, http: &DistributorHttpConfig, req: Req
         keep_identifying_resource_attributes: false,
         push_metrics: Some(d.push_metrics.clone()),
     };
-    let push = blocking_push(Arc::clone(&d), tenant, tokio::runtime::Handle::current());
+    let shared = parts
+        .extensions
+        .get::<mimir_distributor::distributor::SharedRequestState>()
+        .cloned();
+    let push = blocking_push(
+        Arc::clone(&d),
+        tenant,
+        tokio::runtime::Handle::current(),
+        shared,
+    );
     let handler = mimir_distributor::otel::otlp_handler(cfg, push);
     run_blocking_handler(handler, parts, body).await
 }
@@ -2496,7 +2552,16 @@ async fn handle_influx(d: Arc<Distributor>, req: Request) -> Response {
         tenant_id: tenant.clone(),
         push_metrics: Some(d.push_metrics.clone()),
     };
-    let push = blocking_push(Arc::clone(&d), tenant, tokio::runtime::Handle::current());
+    let shared = parts
+        .extensions
+        .get::<mimir_distributor::distributor::SharedRequestState>()
+        .cloned();
+    let push = blocking_push(
+        Arc::clone(&d),
+        tenant,
+        tokio::runtime::Handle::current(),
+        shared,
+    );
     let handler = mimir_distributor::otel::influx_handler(cfg, push);
     run_blocking_handler(handler, parts, body).await
 }
@@ -5154,6 +5219,7 @@ distributor:
             mimir_distributor::distributor::IngesterClientMetrics {
                 request_duration: Some(duration.clone()),
                 transferred_bytes: Some(transferred.clone()),
+                ingester_clients: None,
             }
         ));
 

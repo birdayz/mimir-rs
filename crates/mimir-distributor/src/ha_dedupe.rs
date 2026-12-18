@@ -63,17 +63,11 @@ pub fn find_ha_labels_in_series(
     let mut cluster = String::new();
     let mut replica = String::new();
     for label in &series.labels {
-        let Ok(name) = label.name_str() else {
-            continue;
-        };
-        let Ok(value) = label.value_str() else {
-            continue;
-        };
-        if name == replica_label {
-            replica = value.to_string();
+        if label.name.as_ref() == replica_label.as_bytes() {
+            replica = String::from_utf8_lossy(&label.value).into_owned();
         }
-        if name == cluster_label {
-            cluster = value.to_string();
+        if label.name.as_ref() == cluster_label.as_bytes() {
+            cluster = String::from_utf8_lossy(&label.value).into_owned();
         }
     }
     (cluster, replica)

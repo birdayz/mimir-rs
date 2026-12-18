@@ -1086,6 +1086,17 @@ pub async fn run_mimir(outcome: CliOutcome) -> Result<()> {
                 }
             }
 
+            // pkg/mimir/modules.go initServer: install Mimir's gRPC inflight method limiter on
+            // every server, with whichever of the ingester/distributor modules are present.
+            let method_limiter = crate::grpc_call_check::MimirGrpcMethodLimiter::new(
+                ingester_opt.clone(),
+                wave_targets
+                    .distributor
+                    .as_ref()
+                    .map(|m| Arc::clone(&m.distributor)),
+            );
+            server.set_grpc_method_limiter(Arc::new(method_limiter));
+
             log_module_starting(&*logger, "server");
             let servers = server.start(http_router, grpc_routes)?;
             rust_metrics_handle.register_runtime("rpc", servers.runtime_handle());

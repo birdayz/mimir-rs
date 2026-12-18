@@ -8,6 +8,14 @@ use std::collections::HashMap;
 
 use prometheus::{Counter, Gauge, GaugeVec, Opts, Registry};
 
+static INGESTER_CLIENTS_GAUGE: std::sync::OnceLock<Gauge> = std::sync::OnceLock::new();
+
+/// Handle to the process-global `cortex_distributor_ingester_clients` gauge.
+/// Available after [`register_global_metrics_with_deprecated`] has run.
+pub fn ingester_clients_gauge() -> Option<Gauge> {
+    INGESTER_CLIENTS_GAUGE.get().cloned()
+}
+
 pub fn version_str() -> &'static str {
     option_env!("MIMIR_VERSION").unwrap_or("unknown")
 }
@@ -125,6 +133,7 @@ fn register_go_package_init_metrics(
         "cortex_distributor_ingester_clients",
         "The current number of ingester clients.",
     )?;
+    let _ = INGESTER_CLIENTS_GAUGE.set(ingester_clients.clone());
     registry.register(Box::new(ingester_clients))?;
 
     // .ref/mimir/vendor/github.com/grafana/dskit/flagext/deprecated.go:15

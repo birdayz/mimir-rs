@@ -414,6 +414,10 @@ impl Http for HttpGrpcBridge {
         request: Request<httpgrpcpb::HttpRequest>,
     ) -> Result<Response<httpgrpcpb::HttpResponse>, Status> {
         let error_log = request.extensions().get::<GrpcErrorLog>().cloned();
+        let distributor_state = request
+            .extensions()
+            .get::<mimir_distributor::distributor::SharedRequestState>()
+            .cloned();
         let parent_span_attrs = request
             .extensions()
             .get::<crate::server::grpc_server::GrpcSpanAttributes>()
@@ -478,6 +482,9 @@ impl Http for HttpGrpcBridge {
             .map_err(|e| Status::internal(format!("failed to construct HTTP request: {e}")))?;
         *http_req.headers_mut() = req_headers;
         http_req.extensions_mut().insert(HandledByHttpgrpcServer);
+        if let Some(state) = distributor_state {
+            http_req.extensions_mut().insert(state);
+        }
         if let Some(query) = long_query {
             http_req.extensions_mut().insert(query);
         }

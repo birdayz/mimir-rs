@@ -19,7 +19,7 @@ use mimir_proto::cortexpb::{
 };
 use mimir_proto::timeseries::{PreallocTimeseries, PreallocWriteRequest};
 use mimir_tsdb::labels::Labels;
-use prometheus::{CounterVec, Registry};
+use prometheus::{CounterVec, Opts, Registry};
 
 use crate::compartments::{
     get_compartment_tokens_for_write_request, group_series_hashes_by_read_compartment, UserSeries,
@@ -664,6 +664,7 @@ pub struct ValidationMiddleware {
     pub discarded_samples: Option<CounterVec>,
     pub incoming_samples_per_request: Option<prometheus::HistogramVec>,
     pub incoming_exemplars_per_request: Option<prometheus::HistogramVec>,
+    pub dropped_native_histograms: Option<CounterVec>,
 }
 
 impl ValidationMiddleware {
@@ -693,6 +694,7 @@ impl ValidationMiddleware {
             discarded_samples: None,
             incoming_samples_per_request: None,
             incoming_exemplars_per_request: None,
+            dropped_native_histograms: None,
         }
     }
 
@@ -704,6 +706,15 @@ impl ValidationMiddleware {
             registry,
             REASON_PER_USER_ACTIVE_SERIES_LIMIT,
         )?);
+        let dropped_native_histograms = CounterVec::new(
+            Opts::new(
+                "cortex_distributor_dropped_native_histograms_total",
+                "The total number of native histograms that were silently dropped because native histograms ingestion is disabled.",
+            ),
+            &["user"],
+        )?;
+        registry.register(Box::new(dropped_native_histograms.clone()))?;
+        self.dropped_native_histograms = Some(dropped_native_histograms);
         Ok(self)
     }
 
@@ -756,7 +767,6 @@ impl ValidationMiddleware {
         let mut remove_indexes = Vec::new();
         let mut summaries = LabelValueTooLongSummaries::default();
         let mut dropped_native_histograms = 0usize;
-        let count_dropped_histograms = !self.native_histograms_ingestion_enabled;
 
         for ts_idx in 0..body.timeseries.len() {
             let ts = &mut body.timeseries[ts_idx];
@@ -790,7 +800,7 @@ impl ValidationMiddleware {
                 metrics.update(&result.discarded_samples_by_reason, &self.user_id, &group);
             }
             rejected_samples_count += result.rejected_samples;
-            if count_dropped_histograms {
+            if !self.native_histograms_ingestion_enabled {
                 dropped_native_histograms += ts.histograms.len();
             }
             if !valid {
@@ -800,8 +810,6 @@ impl ValidationMiddleware {
             validated_samples += ts.samples.len() + ts.histograms.len();
             validated_exemplars += ts.exemplars.len();
         }
-        let _ = dropped_native_histograms;
-
         if let Some(hist) = &self.incoming_samples_per_request {
             hist.with_label_values(&[&self.user_id])
                 .observe(total_samples as f64);
@@ -809,6 +817,13 @@ impl ValidationMiddleware {
         if let Some(hist) = &self.incoming_exemplars_per_request {
             hist.with_label_values(&[&self.user_id])
                 .observe(total_exemplars as f64);
+        }
+        if dropped_native_histograms > 0 {
+            if let Some(counter) = &self.dropped_native_histograms {
+                counter
+                    .with_label_values(&[&self.user_id])
+                    .inc_by(dropped_native_histograms as f64);
+            }
         }
 
         remove_indexes.sort_unstable();

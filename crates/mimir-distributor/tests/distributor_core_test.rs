@@ -768,7 +768,23 @@ async fn test_distributor_push_count_dropped_native_histograms() {
         .await
         .is_ok());
     let stored = prepared[0].ingesters[0].series();
-    assert!(stored.values().all(|ts| ts.histograms.is_empty()));
+    assert!(stored.values().any(|ts| !ts.histograms.is_empty()));
+    let value = prepared[0]
+        .registry
+        .gather()
+        .into_iter()
+        .find(|family| family.get_name() == "cortex_distributor_dropped_native_histograms_total")
+        .into_iter()
+        .flat_map(|family| family.get_metric().to_vec())
+        .find(|metric| {
+            metric
+                .get_label()
+                .iter()
+                .any(|label| label.get_name() == "user" && label.get_value() == "user")
+        })
+        .map(|metric| metric.get_counter().get_value())
+        .unwrap_or(0.0);
+    assert_eq!(value, 1.0);
 }
 
 // Upstream: pkg/distributor/distributor_test.go::TestDistributor_ValidateSeries

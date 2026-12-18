@@ -473,6 +473,7 @@ impl Distributor {
         state.push_handler_performs_cleanup = false;
         if let Err(err) = self.check_write_request_size(state, stats.rw1_size as i64) {
             self.decrease_inflight_push_request_counters(state);
+            state.inflight_counters_released = true;
             return BorrowedFastPath::EarlyReturn(Err(self.handle_push_error(err.as_ref())));
         }
         if !self
@@ -486,6 +487,7 @@ impl Distributor {
             );
             let err = RequestRateLimitedError::new(tl.request_rate, tl.request_burst_size);
             self.decrease_inflight_push_request_counters(state);
+            state.inflight_counters_released = true;
             return BorrowedFastPath::EarlyReturn(Err(self.handle_push_error(&err)));
         }
 
@@ -503,6 +505,11 @@ impl Distributor {
 
         let m = &*self.metrics;
         let pt = m.per_tenant_metrics(user_id);
+        // Go increments receivedRequests in prePushValidationMiddleware, before validation
+        // and rate limiting.
+        if let Some(c) = pt.received_requests(m) {
+            c.inc();
+        }
         if let Some(c) = pt.incoming_requests(m, is_rw2) {
             c.inc();
         }
@@ -591,9 +598,6 @@ impl Distributor {
         }
         self.ingestion_rate.add(total as i64);
 
-        if let Some(c) = pt.received_requests(m) {
-            c.inc();
-        }
         if let Some(c) = pt.received_samples(m) {
             c.inc_by(total_samples as f64);
         }

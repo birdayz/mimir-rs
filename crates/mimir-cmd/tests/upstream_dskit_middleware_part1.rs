@@ -952,6 +952,10 @@ async fn test_grpc_logging() {
         multitenancy_enabled: false,
         no_auth_tenant: "anonymous".to_string(),
         tap_ingester: None,
+        method_limiter: None,
+        inflight_check: None,
+        tap_receiver: None,
+        tap_distributor: None,
         max_recv_msg_size: usize::MAX,
         max_send_msg_size: usize::MAX,
     };
@@ -1252,6 +1256,10 @@ async fn start_stats_grpc_server(
         multitenancy_enabled: false,
         no_auth_tenant: "anonymous".to_string(),
         tap_ingester: None,
+        method_limiter: None,
+        inflight_check: None,
+        tap_receiver: None,
+        tap_distributor: None,
         max_recv_msg_size: usize::MAX,
         max_send_msg_size: usize::MAX,
     };

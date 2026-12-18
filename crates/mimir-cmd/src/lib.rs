@@ -20,6 +20,7 @@ pub mod server_service;
 pub use mimir_ingester::expfmt;
 pub mod grpc;
 pub mod http;
+pub use mimir_distributor;
 pub mod memberlist_status;
 pub mod metrics;
 pub mod modules;

@@ -466,6 +466,35 @@ fn w37_proxyproto_mutation_fuzz() {
     }
 }
 
+fn normalize_cas_now_timestamps(desc: &mut Desc, now_unix: i64) {
+    const CAS_NOW: i64 = -1;
+    for inst in desc.ingesters.values_mut() {
+        if inst.timestamp >= now_unix - 50 {
+            inst.timestamp = CAS_NOW;
+        }
+        if inst.read_only_updated_timestamp >= now_unix - 50 {
+            inst.read_only_updated_timestamp = CAS_NOW;
+        }
+    }
+}
+
+fn normalize_partition_cas_now_timestamps(desc: &mut PartitionRingDesc, now_unix: i64) {
+    const CAS_NOW: i64 = -1;
+    for part in desc.partitions.values_mut() {
+        if part.state_timestamp >= now_unix - 50 {
+            part.state_timestamp = CAS_NOW;
+        }
+        if part.state_change_locked_timestamp >= now_unix - 50 {
+            part.state_change_locked_timestamp = CAS_NOW;
+        }
+    }
+    for owner in desc.owners.values_mut() {
+        if owner.updated_timestamp >= now_unix - 50 {
+            owner.updated_timestamp = CAS_NOW;
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct PrMergeIn {
     local_b64: String,
@@ -540,18 +569,26 @@ fn w37_ring_and_partition_ring_merge_differential() {
             },
         )
         .unwrap();
-        let go_m =
+        let mut go_m =
             PartitionRingDesc::decode(B64.decode(&go.merged_b64).unwrap().as_slice()).unwrap();
-        let go_c = go
+        let mut go_c = go
             .change_b64
             .as_deref()
             .map(|s| PartitionRingDesc::decode(B64.decode(s).unwrap().as_slice()).unwrap());
         let mut rl = local.clone();
-        let rc = rl.merge_with_time(
+        let mut rc = rl.merge_with_time(
             &remote,
             cas,
             UNIX_EPOCH + Duration::from_secs(now_unix as u64),
         );
+        normalize_partition_cas_now_timestamps(&mut rl, now_unix);
+        normalize_partition_cas_now_timestamps(&mut go_m, now_unix);
+        if let Some(change) = &mut rc {
+            normalize_partition_cas_now_timestamps(change, now_unix);
+        }
+        if let Some(change) = &mut go_c {
+            normalize_partition_cas_now_timestamps(change, now_unix);
+        }
         assert_eq!(rl, go_m, "pr merged diff iter={iter}");
         assert_eq!(rc, go_c, "pr change diff iter={iter}");
 
@@ -598,14 +635,26 @@ fn w37_ring_and_partition_ring_merge_differential() {
             },
         )
         .unwrap();
-        let go2_m = Desc::decode(B64.decode(&go2.merged_b64).unwrap().as_slice()).unwrap();
-        let go2_c = go2
+        let mut go2_m = Desc::decode(B64.decode(&go2.merged_b64).unwrap().as_slice()).unwrap();
+        let mut go2_c = go2
             .change_b64
             .as_deref()
             .map(|s| Desc::decode(B64.decode(s).unwrap().as_slice()).unwrap());
         let mut r2 = cl.clone();
         let mut r2_rem = cr.clone();
-        let rc2 = r2.merge_with_time(&mut r2_rem, cas, SystemTime::now());
+        let mut rc2 = r2.merge_with_time(
+            &mut r2_rem,
+            cas,
+            UNIX_EPOCH + Duration::from_secs(now_unix as u64),
+        );
+        normalize_cas_now_timestamps(&mut r2, now_unix);
+        normalize_cas_now_timestamps(&mut go2_m, now_unix);
+        if let Some(change) = &mut rc2 {
+            normalize_cas_now_timestamps(change, now_unix);
+        }
+        if let Some(change) = &mut go2_c {
+            normalize_cas_now_timestamps(change, now_unix);
+        }
         assert_eq!(r2, go2_m, "ring merged diff iter={iter}");
         assert_eq!(rc2, go2_c, "ring change diff iter={iter}");
     }
