@@ -377,8 +377,7 @@ fn frozen_sorted_filter_handles_duplicate_postings_and_tsdb_offset_strides() {
         entries.push((offset, i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i >> 7)));
         offset += 64 + (i % 5) * 48;
     }
-    let mutable_map: SeriesMap = entries.iter().copied().collect();
-    let sorted_entries = entries.clone().into_boxed_slice();
+    let oracle: HashMap<u64, u64> = entries.iter().copied().collect();
 
     // Include duplicates, misses between strides, and realistic TSDB offset batches.
     let mut base_postings = Vec::new();
@@ -394,25 +393,38 @@ fn frozen_sorted_filter_handles_duplicate_postings_and_tsdb_offset_strides() {
     }
     for shard_count in [2u64, 16, 3] {
         for shard_index in 0..shard_count {
-            let mut want_p = base_postings.clone();
+            let mut want_p = Vec::new();
             let mut want_owned = Vec::new();
-            let want_res = filter_single_map(
-                &mutable_map,
-                &mut want_p,
-                shard_index,
-                shard_count,
-                Some(&mut want_owned),
-            );
+            let mut want_hits = 0usize;
+            for &id in &base_postings {
+                match oracle.get(&id) {
+                    Some(&hash) => {
+                        want_hits += 1;
+                        if hash % shard_count == shard_index {
+                            want_p.push(id);
+                            want_owned.push(true);
+                        }
+                    }
+                    None => {
+                        want_p.push(id);
+                        want_owned.push(false);
+                    }
+                }
+            }
             let mut got_p = base_postings.clone();
             let mut got_owned = Vec::new();
             let got_res = filter_single_sorted(
-                &sorted_entries,
+                &entries,
                 &mut got_p,
                 shard_index,
                 shard_count,
                 Some(&mut got_owned),
             );
-            assert_eq!(got_res, want_res, "shard={shard_index}/{shard_count}");
+            assert_eq!(
+                got_res,
+                (base_postings.len(), want_hits),
+                "shard={shard_index}/{shard_count}"
+            );
             assert_eq!(got_p, want_p, "shard={shard_index}/{shard_count}");
             assert_eq!(got_owned, want_owned, "shard={shard_index}/{shard_count}");
         }
