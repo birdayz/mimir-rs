@@ -13,9 +13,10 @@ use mimir_compactor::bucket_compactor::{
     BucketCompactorMetrics, CompactorError, SplitAndMergePlannerAdapter, TsdbCompactor,
 };
 use mimir_compactor::executor::{
-    build_compaction_job_from_metas, empty_compaction_dir, parse_lane_requests,
-    status_is_abandoned, status_is_reassign, status_is_success, CompactionJobExecutor,
-    CompactionJobResult, ExecutorError, SchedulerClient, SchedulerExecutor,
+    build_compaction_job_from_metas, empty_compaction_dir, execute_compaction_job,
+    parse_lane_requests, status_is_abandoned, status_is_reassign, status_is_success,
+    CompactionExecutorContext, CompactionJobExecutor, CompactionJobResult, ExecutorError,
+    SchedulerClient, SchedulerExecutor,
 };
 use mimir_proto::compactorschedulerpb::{
     JobKey, JobSpec, JobType, LeaseJobRequest, LeaseJobResponse, PlannedCompactionJob,
@@ -874,6 +875,51 @@ fn planning_lease() -> Result<LeaseJobResponse, ExecutorError> {
     })
 }
 
+struct DirRecordingExecutor {
+    dirs: Arc<std::sync::Mutex<Vec<(String, std::path::PathBuf)>>>,
+}
+
+#[async_trait::async_trait]
+impl CompactionJobExecutor for DirRecordingExecutor {
+    async fn execute_compaction_job(
+        &self,
+        _cancel: &ServiceContext,
+        compact_dir: &std::path::Path,
+        _key: &JobKey,
+        _spec: &JobSpec,
+    ) -> Result<CompactionJobResult, ExecutorError> {
+        self.dirs.lock().unwrap().push((
+            compact_dir
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            compact_dir.to_path_buf(),
+        ));
+        Ok(CompactionJobResult {
+            status: UpdateType::UPDATE_TYPE_COMPLETE,
+            compacted_blocks: vec![id(9)],
+        })
+    }
+
+    async fn execute_planning_job(
+        &self,
+        _cancel: &ServiceContext,
+        compact_dir: &std::path::Path,
+        _tenant: &str,
+    ) -> Result<Vec<PlannedCompactionJob>, ExecutorError> {
+        self.dirs.lock().unwrap().push((
+            compact_dir
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            compact_dir.to_path_buf(),
+        ));
+        Ok(Vec::new())
+    }
+}
+
 fn no_work() -> Result<LeaseJobResponse, ExecutorError> {
     Ok(LeaseJobResponse {
         key: None,
@@ -909,6 +955,130 @@ async fn wait_until(what: &str, timeout: Duration, mut cond: impl FnMut() -> boo
         );
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
+}
+
+// Go executor.go:331-348 gives every lane worker its own compact-%d directory.
+#[tokio::test]
+async fn test_scheduler_workers_use_isolated_compact_dirs() {
+    let mut cfg = worker_config();
+    cfg.lanes = vec!["compact".into(), "plan".into()];
+    let executor = Arc::new(SchedulerExecutor::new(&cfg).unwrap());
+    let scheduler = ScriptedScheduler::new(Heartbeat::Ok, |_| {
+        if rand::random::<bool>() {
+            compaction_lease()
+        } else {
+            planning_lease()
+        }
+    });
+    let dirs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let jobs = Arc::new(DirRecordingExecutor {
+        dirs: Arc::clone(&dirs),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ServiceContext::background();
+    let runner = tokio::spawn(executor.run_workers(
+        ctx.clone(),
+        scheduler.clone(),
+        jobs.clone(),
+        dir.path().to_path_buf(),
+        "worker".into(),
+    ));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let seen: std::collections::BTreeSet<String> = dirs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect();
+            if seen.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("both lane workers must lease jobs");
+    ctx.cancel();
+    runner.await.unwrap().unwrap();
+
+    let mut names: Vec<String> = dirs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(
+        names,
+        vec!["compact-0".to_string(), "compact-1".to_string()]
+    );
+    for (_, path) in dirs.lock().unwrap().iter() {
+        assert_eq!(path.parent(), Some(dir.path()));
+    }
+}
+
+// The compactor factory must receive the leased worker's compact-%d dir, not the
+// shared base compact dir (compactor.rs:901-907).
+#[tokio::test]
+async fn test_execute_compaction_job_passes_worker_compact_dir_to_compactor() {
+    let bucket = BucketClient::new_in_memory("test");
+    let uploaded = create_uploaded_block(
+        tempfile::tempdir().unwrap().path(),
+        &bucket,
+        "user-1",
+        0,
+        10,
+    )
+    .await;
+    let block_id = uploaded.ulid;
+    let seen_dir = Arc::new(std::sync::Mutex::new(None));
+    let context = CompactionExecutorContext {
+        user_bucket: Arc::new({
+            let bucket = bucket.clone();
+            move |tenant| bucket.for_user(tenant)
+        }),
+        compactor_for_tenant: Arc::new({
+            let seen_dir = Arc::clone(&seen_dir);
+            move |_, _, _, compact_dir| {
+                *seen_dir.lock().unwrap() = Some(compact_dir.to_path_buf());
+                Err(CompactorError::other("stop after observing compact dir"))
+            }
+        }),
+        split_shards: Arc::new(|_| 0),
+        max_lookback: Arc::new(|_| Duration::ZERO),
+        meta_sync_concurrency: 1,
+        metafile_content_ttl: Duration::ZERO,
+        cache_bucket_id: String::new(),
+        metadata_cache: None,
+    };
+    let key = JobKey {
+        id: "job-1".into(),
+        epoch: 1,
+    };
+    let spec = JobSpec {
+        tenant: "user-1".into(),
+        job: Some(mimir_proto::compactorschedulerpb::CompactionJob {
+            block_ids: vec![block_id.to_bytes().to_vec()],
+            split: false,
+            total_blocks_bytes: 0,
+        }),
+        job_type: JobType::JOB_TYPE_COMPACTION as i32,
+    };
+    let worker_dir = std::path::Path::new("/data/compact/compact-1");
+    let err = execute_compaction_job(
+        &context,
+        &ServiceContext::background(),
+        worker_dir,
+        &key,
+        &spec,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, ExecutorError::Compaction(_)), "{err:?}");
+    assert_eq!(seen_dir.lock().unwrap().as_deref(), Some(worker_dir));
 }
 
 // Upstream: pkg/compactor/executor_test.go::TestSchedulerExecutor_BackoffBehavior

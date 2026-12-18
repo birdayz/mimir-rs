@@ -1156,7 +1156,7 @@ impl Drop for JobUpdater {
 }
 
 pub type CompactorForTenant = Arc<
-    dyn Fn(&str, BucketClient, &Registry) -> Result<Arc<BucketCompactor>, CompactorError>
+    dyn Fn(&str, BucketClient, &Registry, &Path) -> Result<Arc<BucketCompactor>, CompactorError>
         + Send
         + Sync,
 >;
@@ -1193,11 +1193,12 @@ impl CompactionJobExecutor for CompactionExecutorContext {
     async fn execute_compaction_job(
         &self,
         cancel: &ServiceContext,
-        _compact_dir: &Path,
+        compact_dir: &Path,
         key: &JobKey,
         spec: &JobSpec,
     ) -> ExecutorResult<CompactionJobResult> {
-        let (status, compacted_blocks) = execute_compaction_job(self, cancel, key, spec).await?;
+        let (status, compacted_blocks) =
+            execute_compaction_job(self, cancel, compact_dir, key, spec).await?;
         Ok(CompactionJobResult {
             status,
             compacted_blocks,
@@ -1207,10 +1208,10 @@ impl CompactionJobExecutor for CompactionExecutorContext {
     async fn execute_planning_job(
         &self,
         cancel: &ServiceContext,
-        _compact_dir: &Path,
+        compact_dir: &Path,
         tenant: &str,
     ) -> ExecutorResult<Vec<PlannedCompactionJob>> {
-        execute_planning_job(self, cancel, tenant).await
+        execute_planning_job(self, cancel, compact_dir, tenant).await
     }
 }
 
@@ -1220,6 +1221,7 @@ impl CompactionJobExecutor for CompactionExecutorContext {
 pub async fn execute_compaction_job(
     context: &CompactionExecutorContext,
     cancel: &ServiceContext,
+    compact_dir: &Path,
     key: &JobKey,
     spec: &JobSpec,
 ) -> ExecutorResult<(UpdateType, Vec<Ulid>)> {
@@ -1284,10 +1286,13 @@ pub async fn execute_compaction_job(
     let job =
         build_compaction_job_from_metas(&spec.tenant, &key.id, &job_metas, spec, split_num_shards)?;
 
+    // Go passes the worker's per-lane compact dir into newBucketCompactor so job work dirs
+    // land under <compact-dir>/compact-<worker>/<job-key> (executor.go:336-348).
     let compactor = (context.compactor_for_tenant)(
         &spec.tenant,
         user_bucket_for_compaction(context, &spec.tenant),
         &prometheus::Registry::new(),
+        compact_dir,
     )
     .map_err(ExecutorError::Compaction)?;
 
@@ -1333,6 +1338,7 @@ fn check_canceled(cancel: &ServiceContext) -> ExecutorResult<()> {
 pub async fn execute_planning_job(
     context: &CompactionExecutorContext,
     cancel: &ServiceContext,
+    compact_dir: &Path,
     tenant: &str,
 ) -> ExecutorResult<Vec<PlannedCompactionJob>> {
     check_canceled(cancel)?;
@@ -1371,9 +1377,13 @@ pub async fn execute_planning_job(
     )
     .await?;
 
-    let compactor =
-        (context.compactor_for_tenant)(tenant, user_bucket, &prometheus::Registry::new())
-            .map_err(ExecutorError::Compaction)?;
+    let compactor = (context.compactor_for_tenant)(
+        tenant,
+        user_bucket,
+        &prometheus::Registry::new(),
+        compact_dir,
+    )
+    .map_err(ExecutorError::Compaction)?;
 
     let map: BTreeMap<Ulid, BlockMeta> = metas.into_values().map(|m| (m.ulid, m)).collect();
     let Some(grouper) = compactor.grouper.clone() else {

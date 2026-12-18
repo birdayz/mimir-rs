@@ -1209,6 +1209,9 @@ impl BucketCompactor {
             std::fs::remove_dir_all(&sub_dir)?;
         }
         std::fs::create_dir_all(&sub_dir)?;
+        // Armed for the whole await: scheduler lease revocation drops this future
+        // (executor.rs:847-860), so remove sub_dir on cancellation too.
+        let _sub_dir_guard = RemoveDirOnDrop(sub_dir.clone());
         let result = self.run_compaction_job_inner(job, &sub_dir, cancel).await;
         let elapsed = job_start.elapsed().as_secs_f64();
         if result.is_ok() {
@@ -1221,7 +1224,6 @@ impl BucketCompactor {
                 .with_label_values(&[job_type])
                 .observe(job.metas().len() as f64);
         }
-        let _ = std::fs::remove_dir_all(&sub_dir);
         result
     }
 
@@ -1898,6 +1900,23 @@ impl BucketCompactor {
             }
         }
         Err(CompactorError::other(err.to_string()))
+    }
+}
+
+/// Removes a work directory when dropped, like Go's `defer os.RemoveAll(subDir)` in
+/// runCompactionJob. Dropping the compaction future on scheduler lease revocation must not
+/// leave the job's downloaded blocks behind (executor.go:266-285).
+struct RemoveDirOnDrop(PathBuf);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        match std::fs::remove_dir_all(&self.0) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(%err, path = %self.0.display(), "failed to remove work directory");
+            }
+        }
     }
 }
 
@@ -2669,5 +2688,70 @@ mod cancel_tests {
         .expect("compaction must stop promptly on cancel");
         assert!(matches!(res, Err(CompactorError::ContextCanceled)));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    struct BlockingPlanner {
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl Planner for BlockingPlanner {
+        async fn plan(&self, _metas_by_min_time: &[BlockMeta]) -> Result<Vec<BlockMeta>> {
+            self.entered.notify_one();
+            std::future::pending::<()>().await;
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_compaction_future_removes_job_work_dir() {
+        // Go runCompactionJob defers os.RemoveAll(subDir), so dropping the job future
+        // on scheduler lease revocation must not leave <compact-dir>/<job-key> behind.
+        let dir = tempfile::tempdir().unwrap();
+        let work_dir = dir.path().join("compact-0");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let bc = BucketCompactor::new(
+            &work_dir,
+            BucketClient::new_in_memory("test"),
+            Arc::new(TsdbCompactor::new(vec![10_000], Encoding::Xor, None)),
+            Arc::new(BlockingPlanner {
+                entered: Arc::clone(&entered),
+            }),
+            1,
+            true,
+            0,
+            1,
+            0,
+            BucketCompactorMetrics::new(Counter::new("m", "m").unwrap(), None),
+            32,
+            1,
+        )
+        .unwrap();
+        let mut job = Job::new("t", "job-key", BTreeMap::new(), 0, false, 0, "");
+        job.append_meta(BlockMeta {
+            ulid: Ulid::from_parts(1, 0),
+            min_time: 0,
+            max_time: 10,
+            stats: Default::default(),
+            compaction: Default::default(),
+            version: 1,
+            out_of_order: false,
+            thanos: Default::default(),
+        })
+        .unwrap();
+
+        let job_dir = work_dir.join("job-key");
+        let mut fut = Box::pin(bc.run_compaction_job(&job));
+        tokio::select! {
+            _ = &mut fut => panic!("job must block in the planner"),
+            _ = entered.notified() => {}
+        }
+        assert!(job_dir.is_dir(), "job work dir must exist mid-compaction");
+        drop(fut);
+        assert!(
+            !job_dir.exists(),
+            "dropping the compaction future must remove the job work dir"
+        );
     }
 }
