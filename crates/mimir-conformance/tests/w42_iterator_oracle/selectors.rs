@@ -163,6 +163,68 @@ fn instant_cases() -> Vec<InstantCase> {
             smoothed: true,
             ..Default::default()
         },
+        InstantCase {
+            name: "stale_left".into(),
+            series: vec![SeriesJson {
+                labels: metric_labels(),
+                samples: vec![
+                    sample(0, f64::from_bits(0x7ff0000000000002)),
+                    sample(2_000, 2.0),
+                ],
+                histograms: Vec::new(),
+            }],
+            start_t: 1_000,
+            end_t: 1_000,
+            interval: 1,
+            instant: true,
+            lookback: 5_000,
+            ..Default::default()
+        },
+        InstantCase {
+            name: "stale_exact".into(),
+            series: vec![SeriesJson {
+                labels: metric_labels(),
+                samples: vec![
+                    sample(0, f64::from_bits(0x7ff0000000000002)),
+                    sample(2_000, 2.0),
+                ],
+                histograms: Vec::new(),
+            }],
+            start_t: 0,
+            end_t: 0,
+            interval: 1,
+            instant: true,
+            lookback: 5_000,
+            ..Default::default()
+        },
+        InstantCase {
+            name: "histogram_sum_stale".into(),
+            series: vec![SeriesJson {
+                labels: metric_labels(),
+                samples: Vec::new(),
+                histograms: vec![
+                    HistJson {
+                        t: 0,
+                        schema: 0,
+                        count_bits: bits(1.0),
+                        sum_bits: bits(f64::from_bits(0x7ff0000000000002)),
+                        positive_spans: vec![SpanJson {
+                            offset: 0,
+                            length: 1,
+                        }],
+                        positive_buckets_bits: vec![bits(1.0)],
+                        ..Default::default()
+                    },
+                    hist(1_000, 0, 2.0, 3.0),
+                ],
+            }],
+            start_t: 500,
+            end_t: 500,
+            interval: 1,
+            instant: true,
+            lookback: 5_000,
+            ..Default::default()
+        },
     ]
 }
 
@@ -287,6 +349,99 @@ fn range_cases() -> Vec<RangeCase> {
         bisect: true,
         ..Default::default()
     });
+
+    // Counter reset, NaN, and stale markers exercise the range function's float path.
+    let counter_reset = vec![SeriesJson {
+        labels: metric_labels(),
+        samples: vec![
+            sample(0, 10.0),
+            sample(1_000, 20.0),
+            sample(2_000, 5.0),
+            sample(3_000, 15.0),
+        ],
+        histograms: Vec::new(),
+    }];
+    for func in ["rate", "increase", "delta"] {
+        cases.push(RangeCase {
+            name: format!("counter_reset_{func}"),
+            series: counter_reset.clone(),
+            start_t: 3_000,
+            end_t: 3_000,
+            interval: 1,
+            instant: true,
+            range: 3_000,
+            lookback: 5_000,
+            func: func.into(),
+            ..Default::default()
+        });
+    }
+    cases.push(RangeCase {
+        name: "nan_sum_over_time".into(),
+        series: vec![SeriesJson {
+            labels: metric_labels(),
+            samples: vec![sample(0, 1.0), sample(1_000, f64::NAN), sample(2_000, 3.0)],
+            histograms: Vec::new(),
+        }],
+        start_t: 2_000,
+        end_t: 2_000,
+        interval: 1,
+        instant: true,
+        range: 2_000,
+        lookback: 5_000,
+        func: "sum_over_time".into(),
+        ..Default::default()
+    });
+    cases.push(RangeCase {
+        name: "stale_sum_over_time".into(),
+        series: vec![SeriesJson {
+            labels: metric_labels(),
+            samples: vec![
+                sample(0, 1.0),
+                sample(1_000, f64::from_bits(0x7ff0000000000002)),
+                sample(2_000, 3.0),
+            ],
+            histograms: Vec::new(),
+        }],
+        start_t: 2_000,
+        end_t: 2_000,
+        interval: 1,
+        instant: true,
+        range: 2_000,
+        lookback: 5_000,
+        func: "sum_over_time".into(),
+        ..Default::default()
+    });
+    cases.push(RangeCase {
+        name: "histogram_sum_stale".into(),
+        series: vec![SeriesJson {
+            labels: metric_labels(),
+            samples: Vec::new(),
+            histograms: vec![
+                hist(0, 0, 1.0, 1.0),
+                HistJson {
+                    t: 1_000,
+                    schema: 0,
+                    count_bits: bits(1.0),
+                    sum_bits: bits(f64::from_bits(0x7ff0000000000002)),
+                    positive_spans: vec![SpanJson {
+                        offset: 0,
+                        length: 1,
+                    }],
+                    positive_buckets_bits: vec![bits(1.0)],
+                    ..Default::default()
+                },
+                hist(2_000, 0, 2.0, 3.0),
+            ],
+        }],
+        start_t: 2_000,
+        end_t: 2_000,
+        interval: 1,
+        instant: true,
+        range: 2_000,
+        lookback: 5_000,
+        func: "sum_over_time".into(),
+        ..Default::default()
+    });
     cases
 }
 
@@ -323,10 +478,17 @@ fn w42_range_vector_function_matches_go_oracle_including_memory_limits() {
         if case.bisect && !want.limits.is_empty() {
             for limit in &want.limits {
                 let run = range_rust(case, limit.limit, false);
+                assert_eq!(
+                    run.rejected, limit.rejected,
+                    "rejection counter for limit {}",
+                    limit.limit
+                );
+                assert_eq!(run.err.is_empty(), limit.ok, "ok for limit {}", limit.limit);
                 got.limits.push(LimitRun {
                     limit: limit.limit,
                     ok: run.err.is_empty(),
                     err: run.err,
+                    rejected: run.rejected,
                     peak: run.peak,
                     current: run.current,
                     by_source: run.by_source,

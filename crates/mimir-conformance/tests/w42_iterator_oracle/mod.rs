@@ -259,6 +259,8 @@ pub(crate) struct LimitRun {
     pub(crate) ok: bool,
     #[serde(default)]
     pub(crate) err: String,
+    #[serde(default)]
+    pub(crate) rejected: f64,
     pub(crate) peak: u64,
     pub(crate) current: u64,
     pub(crate) by_source: Vec<u64>,
@@ -269,6 +271,8 @@ pub(crate) struct RangeResult {
     pub(crate) series: Vec<SeriesDataJson>,
     #[serde(default)]
     pub(crate) err: String,
+    #[serde(default)]
+    pub(crate) rejected: f64,
     pub(crate) peak: u64,
     pub(crate) current: u64,
     pub(crate) by_source: Vec<u64>,
@@ -526,22 +530,49 @@ pub(crate) fn run_ops(iterator: &mut dyn SeriesIterator, ops: &[OpJson]) -> Vec<
                     }
                 }
                 "batch" | "batch_st" => {
-                    // The oracle replays public Next() calls, so the Rust side must use the
-                    // same public operation and preserve the final Next() result.
+                    let with_st = op.op == "batch_st";
                     let mut remaining = op.count;
                     let mut last_vt = ValueType::None;
                     while remaining > 0 {
-                        let vt = iterator.next();
+                        let mut dst = vec![(0_i64, 0.0); remaining];
+                        let mut st = vec![0_i64; remaining];
+                        let (n, vt) = if with_st {
+                            iterator.next_float_batch_with_st(&mut dst, &mut st, i64::MAX)
+                        } else {
+                            iterator.next_float_batch(&mut dst, i64::MAX)
+                        };
+                        for i in 0..n {
+                            result.samples.push(ValueJson {
+                                vt: ValueType::Float as i32,
+                                t: dst[i].0,
+                                st: if with_st { st[i] } else { 0 },
+                                v_bits: bits(dst[i].1),
+                                hist: None,
+                            });
+                        }
+                        remaining -= n;
                         last_vt = vt;
-                        if vt == ValueType::None {
+                        if vt != ValueType::Float {
+                            if vt != ValueType::None {
+                                // The batch API leaves the iterator positioned on a non-float
+                                // sample. Observe it, then replay the rest with Next().
+                                result.samples.push(observe(iterator, vt));
+                                remaining -= 1;
+                                while remaining > 0 {
+                                    let vt = iterator.next();
+                                    last_vt = vt;
+                                    if vt == ValueType::None {
+                                        break;
+                                    }
+                                    result.samples.push(observe(iterator, vt));
+                                    remaining -= 1;
+                                }
+                            }
                             break;
                         }
-                        let mut sample = observe(iterator, vt);
-                        if op.op == "batch" {
-                            sample.st = 0;
+                        if n == 0 {
+                            break;
                         }
-                        result.samples.push(sample);
-                        remaining -= 1;
                     }
                     result.vt = last_vt as i32;
                 }
@@ -761,7 +792,13 @@ fn range_definition(
 }
 
 pub(crate) fn range_rust(case: &RangeCase, limit: u64, keep_data: bool) -> RangeResult {
-    let tracker = Arc::new(MemoryConsumptionTracker::new(limit, None));
+    let rejections =
+        prometheus::Counter::new("w42_oracle_rejections_total", "w42 oracle rejected queries")
+            .expect("static counter");
+    let tracker = Arc::new(MemoryConsumptionTracker::new(
+        limit,
+        Some(rejections.clone()),
+    ));
     let storage = storage_for(&case.series);
     let range = time_range(case.start_t, case.end_t, case.interval, case.instant);
     let mut selector = Selector::new(
@@ -791,6 +828,7 @@ pub(crate) fn range_rust(case: &RangeCase, limit: u64, keep_data: bool) -> Range
     let mut result = RangeResult {
         series: Vec::new(),
         err: String::new(),
+        rejected: 0.0,
         peak: 0,
         current: 0,
         by_source: vec![0; SOURCE_COUNT],
@@ -827,6 +865,7 @@ pub(crate) fn range_rust(case: &RangeCase, limit: u64, keep_data: bool) -> Range
         }
     }
     op.close();
+    result.rejected = rejections.get();
     result
 }
 

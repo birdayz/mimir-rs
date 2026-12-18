@@ -768,7 +768,7 @@ fn corrupt_first_decode_xor_chunk(from: i64, through: i64) -> ChunkSlice {
 }
 
 #[test]
-fn batch_read_ahead_one_sample_then_corrupt_chunk_can_seek_to_healthy_chunk() {
+fn batch_read_ahead_one_sample_then_corrupt_chunk_seek_surfaces_error() {
     let chunk_a = xor_chunk(&[(1_000, 1.0)]);
     let chunk_b = corrupt_first_decode_xor_chunk(2_000, 3_000);
     let chunk_c = xor_chunk(&[(10_000, 10.0)]);
@@ -785,13 +785,14 @@ fn batch_read_ahead_one_sample_then_corrupt_chunk_can_seek_to_healthy_chunk() {
     assert_eq!(dst[0], (1_000, 1.0));
     assert!(it.err().is_none());
 
-    assert_eq!(it.seek(10_000), ValueType::Float);
-    assert_eq!(it.at_t(), 10_000);
-    assert!(it.err().is_none());
+    // Go's merge read-ahead reaches chunk B while serving chunk A. Seeking past A therefore
+    // re-seeks the failed partition and returns ValNone with the chunk error.
+    assert_eq!(it.seek(10_000), ValueType::None);
+    assert!(it.err().is_some());
 }
 
 #[test]
-fn batch_read_ahead_stops_at_chunk_boundary_and_seek_skips_corrupt_chunk() {
+fn batch_read_ahead_stops_at_chunk_boundary_and_seek_surfaces_corrupt_chunk() {
     let chunk_a = xor_chunk(&[(1_000, 1.0)]);
     let chunk_b = corrupt_first_decode_xor_chunk(2_000, 3_000);
     let chunk_c = xor_chunk(&[(10_000, 10.0)]);
@@ -817,11 +818,6 @@ fn batch_read_ahead_stops_at_chunk_boundary_and_seek_skips_corrupt_chunk() {
         }
     }
 
-    // Source1 has 63 samples below chunk A plus the healthy t=1_500 / t=12_000 samples.
-    // Together with source0's single chunk-A sample they fill the 64-slot destination
-    // exactly, so the merge never has to advance source0 past chunk A. That is the only
-    // chained shape that can skip corrupt chunk B: once chunk A is exhausted, any further
-    // sequential read has to open B, on correct code too.
     let source1_samples = (1..=63)
         .map(|t| mimir_storage::series::SamplePair::new(t, t as f64))
         .chain([
@@ -838,10 +834,6 @@ fn batch_read_ahead_stops_at_chunk_boundary_and_seek_skips_corrupt_chunk() {
     );
     let mut it = chained.iterator();
 
-    // 64 slots force the multi-source chain's 64-sample prefetch of source0. Pre-fix, that
-    // refill decodes chunk A's one sample, sees it exhausted, and advance() opens corrupt
-    // chunk B in the same call; the chain latches the error and fails. The fix uses
-    // advance_current_chunk() after the produced sample and leaves the error on the child.
     let mut dst = [(0_i64, 0.0_f64); 64];
     let (n, vt) = it.next_float_batch(&mut dst, i64::MAX);
     assert_eq!((n, vt), (64, ValueType::Float));
@@ -852,10 +844,8 @@ fn batch_read_ahead_stops_at_chunk_boundary_and_seek_skips_corrupt_chunk() {
     assert_eq!(dst[63], (1_000, 1.0));
     assert!(it.err().is_none());
 
-    // The forward seek must skip corrupt chunk B by its through bound. Pre-fix, source0's
-    // BatchIterator carries the latched B error and seek_to returns None for it, so the chain
-    // fails instead of reaching chunk C.
-    assert_eq!(it.seek(10_000), ValueType::Float);
-    assert_eq!(it.at_t(), 10_000);
-    assert!(it.err().is_none());
+    // Go's iteratorAdapter.Seek re-seeks the failed source, so the chain stops with the
+    // chunk error instead of reaching chunk C.
+    assert_eq!(it.seek(10_000), ValueType::None);
+    assert!(it.err().is_some());
 }

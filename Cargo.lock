@@ -2177,6 +2177,7 @@ dependencies = [
  "mimir-metaconvert",
  "mimir-promql",
  "mimir-proto",
+ "mimir-querier",
  "mimir-query-tee",
  "mimir-ring",
  "mimir-storage",

@@ -1,4 +1,4 @@
-// Differential tests: RangeVectorSelector::eval_fast_float_series vs the general
+// Differential tests: the RangeVectorSelector fast-float ring-buffer path vs the general
 // for_each_step_sample path (results bit-for-bit, evaluation stats and physical reads exact).
 
 use std::sync::Arc;

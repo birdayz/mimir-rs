@@ -90,6 +90,37 @@ fn w42_querier_batch_merge_matches_go_oracle() {
         histograms: Vec::new(),
         raw_b64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0, 1]),
     };
+    // Three declared samples, but the last byte is cut so decoding fails exactly on
+    // the third sample. Go's batch read-ahead hits that failure while prefetching the next
+    // batch, before the caller has consumed the second sample.
+    let fails_on_third = ChunkJson {
+        encoding: "xor".into(),
+        from: 50_000,
+        through: 52_000,
+        samples: Vec::new(),
+        histograms: Vec::new(),
+        raw_b64: {
+            let full = chunk(
+                "xor",
+                50_000,
+                52_000,
+                vec![
+                    sample(50_000, 0.5),
+                    sample(51_000, 1.5),
+                    sample(52_000, 2.5),
+                ],
+            );
+            let mut bytes = build_chunk(&full).data.marshal().expect("marshal");
+            bytes.truncate(bytes.len() - 1);
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes)
+        },
+    };
+    let after_failure = chunk(
+        "xor",
+        53_000,
+        54_000,
+        vec![sample(53_000, 5.5), sample(54_000, 6.5)],
+    );
     let truncated = ChunkJson {
         encoding: "xor".into(),
         from: 40_000,
@@ -170,6 +201,36 @@ fn w42_querier_batch_merge_matches_go_oracle() {
             labels: metric_labels(),
             chunks: vec![clean.clone(), xor2.clone(), overlapping.clone()],
             ops: vec![op("next"), batch_st(4), op("next"), seek(2_000), batch(4)],
+        },
+        BatchCase {
+            labels: metric_labels(),
+            chunks: vec![fails_on_third.clone(), after_failure.clone()],
+            ops: vec![op("next"), seek(53_000)],
+        },
+        BatchCase {
+            labels: metric_labels(),
+            chunks: vec![fails_on_third.clone(), after_failure.clone()],
+            ops: vec![op("next"), op("next"), seek(53_000)],
+        },
+        BatchCase {
+            labels: metric_labels(),
+            chunks: vec![fails_on_third.clone(), after_failure.clone()],
+            ops: vec![op("next"), op("next"), op("next"), seek(53_000)],
+        },
+        BatchCase {
+            labels: metric_labels(),
+            chunks: vec![fails_on_third.clone(), after_failure.clone()],
+            ops: vec![op("next"), op("next"), op("next"), op("next"), seek(53_000)],
+        },
+        BatchCase {
+            labels: metric_labels(),
+            chunks: vec![fails_on_third.clone()],
+            ops: vec![op("next"), op("next"), seek(i64::MAX)],
+        },
+        BatchCase {
+            labels: metric_labels(),
+            chunks: vec![fails_on_third, overlapping.clone()],
+            ops: vec![op("next"), op("next"), seek(i64::MAX)],
         },
     ];
     let expected = oracle_batch_results(&cases);

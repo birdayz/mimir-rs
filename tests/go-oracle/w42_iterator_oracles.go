@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
@@ -673,6 +674,7 @@ type w42LimitRun struct {
 	Limit    uint64   `json:"limit"`
 	OK       bool     `json:"ok"`
 	Err      string   `json:"err,omitempty"`
+	Rejected float64  `json:"rejected"`
 	Peak     uint64   `json:"peak"`
 	Current  uint64   `json:"current"`
 	BySource []uint64 `json:"by_source"`
@@ -681,6 +683,7 @@ type w42LimitRun struct {
 type w42RangeResult struct {
 	Series   []w42SeriesData `json:"series"`
 	Err      string          `json:"err,omitempty"`
+	Rejected float64         `json:"rejected"`
 	Peak     uint64          `json:"peak"`
 	Current  uint64          `json:"current"`
 	BySource []uint64        `json:"by_source"`
@@ -712,9 +715,10 @@ func w42RangeDefinition(name string) (functions.FunctionOverRangeVectorDefinitio
 	}
 }
 
-func w42RangeRun(ctx context.Context, c w42RangeCase, limit uint64, keepData bool) w42RangeResult {
+func w42RangeRun(ctx context.Context, c w42RangeCase, limit uint64, keepData bool) (res w42RangeResult) {
 	rejections := prometheus.NewCounter(prometheus.CounterOpts{Name: "w42_oracle_rejections_total"})
 	tracker := limiter.NewMemoryConsumptionTracker(ctx, limit, rejections, "w42-oracle")
+	defer func() { res.Rejected = testutil.ToFloat64(rejections) }()
 	sel := &selectors.Selector{
 		Queryable:                w42Queryable(c.Series),
 		TimeRange:                w42TimeRange(c.StartT, c.EndT, c.Interval, c.Instant),
@@ -734,7 +738,7 @@ func w42RangeRun(ctx context.Context, c w42RangeCase, limit uint64, keepData boo
 		return w42RangeResult{Err: err.Error()}
 	}
 	op := functions.NewFunctionOverRangeVector(inner, nil, tracker, def, inner.ExpressionPosition(), sel.TimeRange, false)
-	res := w42RangeResult{Series: []w42SeriesData{}, Warnings: []string{}, Infos: []string{}}
+	res = w42RangeResult{Series: []w42SeriesData{}, Warnings: []string{}, Infos: []string{}}
 	defer op.Close()
 	if err := op.Prepare(ctx, &types.PrepareParams{}); err != nil {
 		res.Err = err.Error()
@@ -802,7 +806,7 @@ func cmdW42RangeVectorFunction(input []byte) (*struct {
 			for _, limit := range limits {
 				run := w42RangeRun(ctx, c, limit, false)
 				res.Limits = append(res.Limits, w42LimitRun{
-					Limit: limit, OK: run.Err == "", Err: run.Err,
+					Limit: limit, OK: run.Err == "", Err: run.Err, Rejected: run.Rejected,
 					Peak: run.Peak, Current: run.Current, BySource: run.BySource,
 				})
 			}
