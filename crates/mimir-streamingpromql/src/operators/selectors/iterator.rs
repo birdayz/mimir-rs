@@ -91,6 +91,9 @@ impl SeriesIterator {
         dst: &mut [(i64, f64)],
         stop_after_t: i64,
     ) -> (usize, ValueType) {
+        if dst.is_empty() {
+            return (0, ValueType::Float);
+        }
         self.last_is_current = false;
         match &mut self.source {
             SeriesIteratorSource::Slice { series, index } => {
@@ -123,7 +126,13 @@ impl SeriesIterator {
         st_dst: &mut [i64],
         stop_after_t: i64,
     ) -> (usize, ValueType) {
+        let cap = dst.len().min(st_dst.len());
+        if cap == 0 {
+            return (0, ValueType::Float);
+        }
         self.last_is_current = false;
+        let dst = &mut dst[..cap];
+        let st_dst = &mut st_dst[..cap];
         match &mut self.source {
             SeriesIteratorSource::Slice { series, index } => {
                 let samples = series.samples();

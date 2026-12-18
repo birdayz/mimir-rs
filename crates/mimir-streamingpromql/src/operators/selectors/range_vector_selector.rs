@@ -78,8 +78,9 @@ pub struct RangeVectorSelector {
     has_histograms: bool,
     step_idx: usize,
     /// Reused by `bulk_read_floats`; allocated once on first use so the hot path never zeroes
-    /// a 4 KiB batch buffer per series.
+    /// a 4 KiB batch buffer per series. Charged to the query memory tracker while retained.
     raw_floats: Option<Box<[(i64, f64); BULK_READ_BATCH]>>,
+    raw_floats_charged: u64,
     scratch_floats: Vec<FPoint>,
     scratch_floats_charged: u64,
     scratch_counts: Vec<(i64, i64)>,
@@ -137,6 +138,7 @@ impl RangeVectorSelector {
             has_histograms: false,
             step_idx: 0,
             raw_floats: None,
+            raw_floats_charged: 0,
             scratch_floats: Vec::new(),
             scratch_floats_charged: 0,
             scratch_counts: Vec::new(),
@@ -158,6 +160,14 @@ impl RangeVectorSelector {
             &mut self.scratch_counts_charged,
             tracker,
         );
+        self.raw_floats = None;
+        if self.raw_floats_charged > 0 {
+            tracker.decrease_memory_consumption_by_source(
+                self.raw_floats_charged,
+                MemoryConsumptionSource::FPointSlices,
+            );
+            self.raw_floats_charged = 0;
+        }
         self.replaying = false;
         self.replay_pos = 0;
     }
@@ -655,9 +665,18 @@ impl RangeVectorSelector {
     ) -> Result<Option<bool>, Error> {
         self.scratch_floats.clear();
         let mut is_monotonic = true;
-        let raw = self
-            .raw_floats
-            .get_or_insert_with(|| Box::new([(0i64, 0.0f64); BULK_READ_BATCH]));
+        if self.raw_floats.is_none() {
+            let bytes = (BULK_READ_BATCH * std::mem::size_of::<(i64, f64)>()) as u64;
+            self.selector
+                .tracker
+                .increase_memory_consumption_by_source(
+                    bytes,
+                    MemoryConsumptionSource::FPointSlices,
+                )?;
+            self.raw_floats_charged = bytes;
+            self.raw_floats = Some(Box::new([(0i64, 0.0f64); BULK_READ_BATCH]));
+        }
+        let raw = self.raw_floats.as_mut().expect("raw float batch buffer");
         let mut prev_f = 0.0f64;
         let mut has_prev = false;
         let mut fallback_histogram = false;

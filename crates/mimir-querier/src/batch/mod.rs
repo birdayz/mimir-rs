@@ -200,11 +200,17 @@ impl NonOverlappingIterator {
         while n < dst.len() {
             if self.err.is_none() && self.cur_type == ValueType::Float {
                 if let Some(iter) = self.cur_iter.as_mut() {
+                    let requested = dst.len() - n;
                     let k = iter.fill_float_samples(&mut dst[n..], stop_after_t);
                     if k > 0 {
                         n += k;
                         self.cache_fallback_if_needed();
                         if dst[n - 1].0 >= stop_after_t {
+                            return (n, ValueType::Float);
+                        }
+                        // Never open the next chunk in the same call: a forward seek must be
+                        // able to skip this chunk by its `through` time.
+                        if k < requested || dst[n - 1].0 >= self.cur_chunk_through {
                             return (n, ValueType::Float);
                         }
                         continue;
@@ -231,10 +237,17 @@ impl NonOverlappingIterator {
         st_dst: &mut [i64],
         stop_after_t: i64,
     ) -> (usize, ValueType) {
+        let cap = dst.len().min(st_dst.len());
+        if cap == 0 {
+            return (0, ValueType::Float);
+        }
+        let dst = &mut dst[..cap];
+        let st_dst = &mut st_dst[..cap];
         let mut n = 0;
         while n < dst.len() {
             if self.err.is_none() && self.cur_type == ValueType::Float {
                 if let Some(iter) = self.cur_iter.as_mut() {
+                    let requested = dst.len() - n;
                     let k = iter.fill_float_samples_with_st(
                         &mut dst[n..],
                         &mut st_dst[n..],
@@ -244,6 +257,12 @@ impl NonOverlappingIterator {
                         n += k;
                         self.cache_fallback_if_needed();
                         if dst[n - 1].0 >= stop_after_t {
+                            return (n, ValueType::Float);
+                        }
+                        // Do not open the next chunk in this call, and do not latch a decode
+                        // error that a forward seek must be able to skip. The error stays on
+                        // the child; the next scalar read surfaces it.
+                        if k < requested || dst[n - 1].0 >= self.cur_chunk_through {
                             return (n, ValueType::Float);
                         }
                         continue;
@@ -508,6 +527,10 @@ impl BatchIterator {
 }
 
 impl SeriesIterator for BatchIterator {
+    fn supports_float_prefetch(&self) -> bool {
+        true
+    }
+
     fn next(&mut self) -> ValueType {
         match &mut self.inner {
             BatchInner::NonOverlapping(it) => it.advance(),
@@ -530,11 +553,20 @@ impl SeriesIterator for BatchIterator {
         st_dst: &mut [i64],
         stop_after_t: i64,
     ) -> (usize, ValueType) {
+        let cap = dst.len().min(st_dst.len());
+        if cap == 0 {
+            return (0, ValueType::Float);
+        }
+        let dst = &mut dst[..cap];
+        let st_dst = &mut st_dst[..cap];
         match &mut self.inner {
             BatchInner::NonOverlapping(it) => {
                 it.next_float_batch_with_st(dst, st_dst, stop_after_t)
             }
             BatchInner::Merged(it) => {
+                // Go `iteratorAdapter.AtST` is explicitly unimplemented and returns 0 for
+                // merged chunks (pkg/querier/batch/batch.go:175-179). Keep parity with Go
+                // here; the winning merge already chose the sample.
                 let (n, vt) = it.next_float_batch(dst, stop_after_t);
                 st_dst[..n].fill(0);
                 (n, vt)
@@ -869,6 +901,15 @@ mod next_float_batch_tests {
             fn fill_float_samples(&mut self, dst: &mut [(i64, f64)], stop_after_t: i64) -> usize {
                 self.inner.fill_float_samples(dst, stop_after_t)
             }
+            fn fill_float_samples_with_st(
+                &mut self,
+                dst: &mut [(i64, f64)],
+                st_dst: &mut [i64],
+                stop_after_t: i64,
+            ) -> usize {
+                self.inner
+                    .fill_float_samples_with_st(dst, st_dst, stop_after_t)
+            }
             fn reset_chunk(&mut self, chunk: &Arc<mimir_tsdb::chunkenc::EncodedChunk>) -> bool {
                 let ok = self.inner.reset_chunk(chunk);
                 if ok {
@@ -885,6 +926,7 @@ mod next_float_batch_tests {
             total_calls: AtomicUsize,
             some_reuse_calls: AtomicUsize,
             same_box_reused: AtomicUsize,
+            clone_calls: AtomicUsize,
             reset_accepted: Arc<AtomicUsize>,
             reset_rejected: Arc<AtomicUsize>,
         }
@@ -972,6 +1014,7 @@ mod next_float_batch_tests {
                 self.inner.as_bytes()
             }
             fn clone_box(&self) -> Box<dyn EncodedChunk> {
+                self.counters.clone_calls.fetch_add(1, Ordering::Relaxed);
                 Box::new(Self {
                     inner: Arc::clone(&self.inner),
                     counters: Arc::clone(&self.counters),

@@ -4714,15 +4714,20 @@ impl StorageSeriesIterator for LazyStorageSeriesIterator {
         usize,
         mimir_streamingpromql::operators::selectors::iterator::ValueType,
     ) {
-        if dst.is_empty() {
-            return (
-                0,
-                mimir_streamingpromql::operators::selectors::iterator::ValueType::Float,
-            );
+        let cap = dst.len().min(st_dst.len());
+        if cap == 0 {
+            return (0, mimir_streamingpromql::operators::selectors::iterator::ValueType::Float);
         }
+        let dst = &mut dst[..cap];
+        let st_dst = &mut st_dst[..cap];
         let (n, vt) = self
             .inner
             .next_float_batch_with_st(dst, st_dst, stop_after_t);
+        for i in 0..n {
+            if st_dst[i] == 0 {
+                st_dst[i] = dst[i].0;
+            }
+        }
         self.current_type = Self::map_value_type(vt);
         (n, self.current_type)
     }

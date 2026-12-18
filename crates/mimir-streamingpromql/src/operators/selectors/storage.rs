@@ -48,6 +48,12 @@ pub trait StorageSeriesIterator: Send {
         st_dst: &mut [i64],
         stop_after_t: i64,
     ) -> (usize, super::iterator::ValueType) {
+        let cap = dst.len().min(st_dst.len());
+        if cap == 0 {
+            return (0, super::iterator::ValueType::Float);
+        }
+        let dst = &mut dst[..cap];
+        let st_dst = &mut st_dst[..cap];
         let mut n = 0;
         while n < dst.len() {
             match self.next() {

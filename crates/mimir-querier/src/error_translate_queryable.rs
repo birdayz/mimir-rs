@@ -697,6 +697,10 @@ pub struct ErrorTranslateSeriesIterator {
 }
 
 impl SeriesIterator for ErrorTranslateSeriesIterator {
+    fn supports_float_prefetch(&self) -> bool {
+        self.inner.supports_float_prefetch()
+    }
+
     fn next(&mut self) -> ValueType {
         self.inner.next()
     }
@@ -723,8 +727,12 @@ impl SeriesIterator for ErrorTranslateSeriesIterator {
         st_dst: &mut [i64],
         stop_after_t: i64,
     ) -> (usize, ValueType) {
+        let cap = dst.len().min(st_dst.len());
+        if cap == 0 {
+            return (0, ValueType::Float);
+        }
         self.inner
-            .next_float_batch_with_st(dst, st_dst, stop_after_t)
+            .next_float_batch_with_st(&mut dst[..cap], &mut st_dst[..cap], stop_after_t)
     }
 
     fn at_histogram(&self) -> (i64, mimir_proto::compat::PromHistogram) {

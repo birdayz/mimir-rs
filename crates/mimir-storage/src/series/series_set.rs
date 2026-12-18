@@ -54,6 +54,13 @@ pub trait SeriesIterator: Send {
     fn seek(&mut self, timestamp: i64) -> ValueType;
     fn at(&self) -> (i64, f64);
 
+    /// Whether this iterator may be speculatively read ahead by a chain merge. Composite
+    /// iterators (e.g. another chain) must return false because their seek result depends on
+    /// tie-breaking that sequential reads cannot reproduce.
+    fn supports_float_prefetch(&self) -> bool {
+        false
+    }
+
     /// Pulls consecutive float samples into `dst`, stopping right after a sample with
     /// `t >= stop_after_t`. Returns the count and the type that ended the run; a non-float
     /// type leaves the iterator positioned on that sample.
@@ -79,13 +86,21 @@ pub trait SeriesIterator: Send {
     }
 
     /// Like `next_float_batch`, but also writes the start timestamp of every emitted sample
-    /// into `st_dst`. The default is exact but scalar; hot iterators override both together.
+    /// into `st_dst`. The effective capacity is `min(dst.len(), st_dst.len())`; when it is zero
+    /// the cursor is left untouched. The default is exact but scalar; hot iterators override
+    /// both together.
     fn next_float_batch_with_st(
         &mut self,
         dst: &mut [(i64, f64)],
         st_dst: &mut [i64],
         stop_after_t: i64,
     ) -> (usize, ValueType) {
+        let cap = dst.len().min(st_dst.len());
+        if cap == 0 {
+            return (0, ValueType::Float);
+        }
+        let dst = &mut dst[..cap];
+        let st_dst = &mut st_dst[..cap];
         let mut n = 0;
         while n < dst.len() {
             let vt = self.next();
@@ -336,6 +351,10 @@ impl ConcreteSeriesIterator {
 }
 
 impl SeriesIterator for ConcreteSeriesIterator {
+    fn supports_float_prefetch(&self) -> bool {
+        true
+    }
+
     fn next(&mut self) -> ValueType {
         let samples_left = self.cur_float + 1 < self.series.samples.len() as isize;
         let histos_left = self.cur_histo + 1 < self.series.histograms.len() as isize;
@@ -478,6 +497,10 @@ impl ErrSeriesIterator {
 }
 
 impl SeriesIterator for ErrSeriesIterator {
+    fn supports_float_prefetch(&self) -> bool {
+        true
+    }
+
     fn next(&mut self) -> ValueType {
         ValueType::None
     }
