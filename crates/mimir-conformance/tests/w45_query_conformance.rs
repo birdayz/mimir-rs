@@ -595,7 +595,11 @@ fn w45_vector_scalar_oracle_matches_go() {
         let floats: Vec<(i64, f64)> = result.floats.iter().map(|p| (p.t, p.f)).collect();
         let go_floats: Vec<(i64, f64)> = go.floats.iter().map(|p| (p.t, p.f)).collect();
         assert_eq!(floats, go_floats, "histogram={histogram}");
-        assert_eq!(result.histograms.len(), go.histograms, "histogram={histogram}");
+        assert_eq!(
+            result.histograms.len(),
+            go.histograms,
+            "histogram={histogram}"
+        );
         let sources = [
             mimir_proto::client::streaming::MemoryConsumptionSource::FPointSlices,
             mimir_proto::client::streaming::MemoryConsumptionSource::HPointSlices,

@@ -119,7 +119,7 @@ fn vector_op_right(
     scalar: f64,
     vector_f: f64,
     vector_h: Option<&Arc<mimir_tsdb::chunkenc::FloatHistogram>>,
-    emit: &mut EmitAnnotationCallback<'_>,
+    _: &mut EmitAnnotationCallback<'_>,
 ) -> (
     f64,
     Option<Arc<mimir_tsdb::chunkenc::FloatHistogram>>,
@@ -135,7 +135,7 @@ fn vector_op_scalar_left(
     scalar: f64,
     vector_f: f64,
     vector_h: Option<&Arc<mimir_tsdb::chunkenc::FloatHistogram>>,
-    emit: &mut EmitAnnotationCallback<'_>,
+    _: &mut EmitAnnotationCallback<'_>,
 ) -> (
     f64,
     Option<Arc<mimir_tsdb::chunkenc::FloatHistogram>>,
@@ -151,7 +151,7 @@ fn vector_op_scalar_filter_left(
     scalar: f64,
     vector_f: f64,
     vector_h: Option<&Arc<mimir_tsdb::chunkenc::FloatHistogram>>,
-    emit: &mut EmitAnnotationCallback<'_>,
+    _: &mut EmitAnnotationCallback<'_>,
 ) -> (
     f64,
     Option<Arc<mimir_tsdb::chunkenc::FloatHistogram>>,
