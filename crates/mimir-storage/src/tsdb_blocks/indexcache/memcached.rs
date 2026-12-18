@@ -161,6 +161,23 @@ impl RemoteCache for MemcachedBackend {
         .unwrap_or_default()
     }
 
+    async fn get_multi_raw(
+        &self,
+        key_bytes: &[u8],
+        key_spans: &[(u32, u32)],
+    ) -> mimir_cache::memcache::RawMultiValues {
+        let key_bytes = key_bytes.to_vec();
+        let key_spans = key_spans.to_vec();
+        self.on_io(move |client| async move {
+            client
+                .get_multi_raw_values(&CacheContext::background(), &key_bytes, &key_spans, &[])
+                .await
+                .0
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     async fn set_async(&self, key: String, value: Vec<u8>, ttl: Duration) {
         self.client.set_async(key, value, ttl);
     }

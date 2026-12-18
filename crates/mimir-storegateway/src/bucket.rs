@@ -284,7 +284,7 @@ fn load_series_batch(
         }
         let load_start = std::time::Instant::now();
         let entries = index
-            .preload_series_entries_with_cancel(&batch_postings, stop)
+            .preload_series_entries_arena_with_cancel(&batch_postings, stop)
             .map_err(|err| format!("fetch series for block {}: {err}", block.meta.ulid))?;
         let mut series = index
             .decode_series_batch_streaming(
@@ -2771,8 +2771,8 @@ fn for_each_series_batch_without_chunks(
                 .map_err(|err| format!("encode postings for series cache key: {err}"))?;
         let mut series = fetch_cached_series_for_postings(block, &key, &encoded);
         if series.is_none() {
-            let entries = index.preload_series_entries_with_cancel(batch, is_canceled)?;
-            let decoded = index.series_batch_from_entries(batch, &entries)?;
+            let entries = index.preload_series_entries_arena_with_cancel(batch, is_canceled)?;
+            let decoded = index.series_batch_from_entries_arena(batch, &entries)?;
             let loaded: Vec<Labels> = decoded
                 .into_iter()
                 .filter(|(_, chunks)| !chunks.is_empty())

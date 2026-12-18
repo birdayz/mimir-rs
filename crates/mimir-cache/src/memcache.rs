@@ -136,6 +136,122 @@ pub struct Item {
     pub cas_id: u64,
 }
 
+/// One record of a raw `gets` response. `key_*` and `value_*` index the
+/// owning `RawMultiValues` arenas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawMultiValue {
+    pub key_off: u32,
+    pub key_len: u32,
+    pub value_off: u32,
+    pub value_len: u32,
+}
+
+/// Flat per-batch raw `gets` response: one key arena, one value arena and one
+/// entry table, so no key `String`, value `Vec` or UTF-8 conversion is needed
+/// per item.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawMultiValues {
+    pub keys: Vec<u8>,
+    pub values: Vec<u8>,
+    pub entries: Vec<RawMultiValue>,
+}
+
+impl RawMultiValues {
+    #[inline]
+    pub fn key(&self, entry: &RawMultiValue) -> &[u8] {
+        &self.keys[entry.key_off as usize..entry.key_off as usize + entry.key_len as usize]
+    }
+
+    #[inline]
+    pub fn value(&self, entry: &RawMultiValue) -> &[u8] {
+        &self.values[entry.value_off as usize..entry.value_off as usize + entry.value_len as usize]
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn push(&mut self, key: &[u8], value: &[u8]) {
+        let key_off = u32::try_from(self.keys.len()).unwrap_or(u32::MAX);
+        let key_len = u32::try_from(key.len()).unwrap_or(u32::MAX);
+        let value_off = u32::try_from(self.values.len()).unwrap_or(u32::MAX);
+        let value_len = u32::try_from(value.len()).unwrap_or(u32::MAX);
+        self.keys.extend_from_slice(key);
+        self.values.extend_from_slice(value);
+        self.entries.push(RawMultiValue {
+            key_off,
+            key_len,
+            value_off,
+            value_len,
+        });
+    }
+
+    /// Appends `other`, rebasing its entry offsets into this arena.
+    pub fn extend(&mut self, other: RawMultiValues) {
+        let key_base = u32::try_from(self.keys.len()).unwrap_or(u32::MAX);
+        let value_base = u32::try_from(self.values.len()).unwrap_or(u32::MAX);
+        self.keys.extend_from_slice(&other.keys);
+        self.values.extend_from_slice(&other.values);
+        self.entries
+            .extend(other.entries.into_iter().map(|entry| RawMultiValue {
+                key_off: entry.key_off.saturating_add(key_base),
+                value_off: entry.value_off.saturating_add(value_base),
+                ..entry
+            }));
+    }
+
+    /// Collapses duplicate response keys, keeping the last record as Go's
+    /// `hits[key] = item` does. Stable ordering is not observable to callers;
+    /// only the retained value matters.
+    pub fn dedup_last_wins(&mut self) {
+        if self.entries.len() < 2 {
+            return;
+        }
+        let keys = &self.keys;
+        self.entries.sort_by(|a, b| {
+            let a_key = &keys[a.key_off as usize..a.key_off as usize + a.key_len as usize];
+            let b_key = &keys[b.key_off as usize..b.key_off as usize + b.key_len as usize];
+            a_key.cmp(b_key)
+        });
+        let mut write = 0usize;
+        let mut start = 0usize;
+        while start < self.entries.len() {
+            let mut end = start + 1;
+            while end < self.entries.len() {
+                let left = &self.entries[end];
+                let left =
+                    &keys[left.key_off as usize..left.key_off as usize + left.key_len as usize];
+                let right = &self.entries[start];
+                let right =
+                    &keys[right.key_off as usize..right.key_off as usize + right.key_len as usize];
+                if left != right {
+                    break;
+                }
+                end += 1;
+            }
+            self.entries[write] = self.entries[end - 1];
+            write += 1;
+            start = end;
+        }
+        self.entries.truncate(write);
+    }
+
+    /// Sum of retained values (one per distinct key), matching dskit's
+    /// `operation_data_size_bytes{getmulti}`.
+    pub fn value_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|entry| entry.value_len as usize)
+            .sum()
+    }
+}
+
 /// Equivalent of Go `net.Addr` used by the selector.
 pub trait NetAddr: Send + Sync + fmt::Debug {
     fn network(&self) -> &str;
@@ -318,6 +434,7 @@ pub struct MemcacheOptions {
 }
 
 type ServerKeyGroups<'a> = Vec<(Arc<dyn NetAddr>, Vec<&'a str>)>;
+pub(crate) type ServerKeySpanGroups = Vec<(Arc<dyn NetAddr>, Vec<(u32, u32)>)>;
 
 const SUBRANGE_POOL_SHARDS: usize = 8;
 const SUBRANGE_POOL_MAX_PER_SHARD: usize = 64;
@@ -551,6 +668,15 @@ fn server_error_from_line(line: &[u8]) -> Option<MemcacheError> {
 
 fn trim_crlf(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r\n").unwrap_or(line)
+}
+
+/// Byte form of `legal_key`, used by the allocation-free key write path.
+#[inline]
+fn legal_key_bytes(key: &[u8]) -> bool {
+    if key.is_empty() || key.len() > 250 {
+        return false;
+    }
+    key.iter().all(|&b| b > b' ' && b != 0x7f)
 }
 
 fn unexpected_response(op: &str, line: &[u8]) -> MemcacheError {
@@ -1031,6 +1157,200 @@ impl Client {
         }
     }
 
+    /// Borrowed-byte `gets` response parser. On the buffered fast path the
+    /// callback receives key and value slices straight out of the BufReader;
+    /// on the straddle path the value is assembled in one reusable scratch
+    /// buffer and the key is borrowed from the line buffer. No `String`,
+    /// `Vec`, or UTF-8 validation is done per item.
+    async fn parse_get_response_raw<F: FnMut(&[u8], &[u8]) + Send>(
+        &self,
+        ctx: &CacheContext,
+        stream: &mut BufReader<Stream>,
+        line: &mut Vec<u8>,
+        mut cb: F,
+    ) -> Result<(), MemcacheError> {
+        let mut value_scratch: Vec<u8> = Vec::new();
+        let mut key_scratch: Vec<u8> = Vec::new();
+        // One allocation per batch, not per item: values and keys are copied
+        // into the caller's arenas only inside the callback.
+        loop {
+            if let Some(ctx_err) = ctx.err() {
+                let discard =
+                    match timeout(5 * self.net_timeout(), self.try_discard_lines(stream, line))
+                        .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(MemcacheError::Io(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "i/o timeout",
+                        ))),
+                    };
+                return match discard {
+                    Ok(()) => Ok(()),
+                    Err(e) => Err(MemcacheError::Other(format!(
+                        "memcache GetMulti: {ctx_err} {e}"
+                    ))),
+                };
+            }
+
+            if let Some(line_len) = check_buffered_line(stream.buffer())? {
+                let buffered = stream.buffer();
+                if &buffered[..line_len] == b"END\r\n" {
+                    stream.consume(line_len);
+                    return Ok(());
+                }
+                let (key, _, size, _) = match scan_get_response_header_raw(&buffered[..line_len]) {
+                    Ok(fields) => fields,
+                    Err(err) => {
+                        let line_slice = &buffered[..line_len];
+                        if let Some(server_err) = server_error_from_line(line_slice) {
+                            return Err(server_err);
+                        }
+                        scan_get_response_header_raw(line_slice)?;
+                        return Err(err);
+                    }
+                };
+                let key_range = 6..6 + key.len();
+                let read_size = size.checked_add(2).ok_or_else(|| {
+                    MemcacheError::Other(
+                        "memcache: corrupt get result: value size overflow".to_string(),
+                    )
+                })?;
+                if buffered.len() >= line_len + read_size {
+                    let value_end = line_len + size;
+                    if &buffered[value_end..value_end + 2] != b"\r\n" {
+                        return Err(MemcacheError::Other(
+                            "memcache: corrupt get result: line is not followed by CRLF"
+                                .to_string(),
+                        ));
+                    }
+                    cb(&buffered[key_range], &buffered[line_len..value_end]);
+                    stream.consume(line_len + read_size);
+                    continue;
+                }
+
+                key_scratch.clear();
+                key_scratch.extend_from_slice(&buffered[key_range]);
+                stream.consume(line_len);
+                self.read_raw_value(stream, size, &mut value_scratch)
+                    .await?;
+                cb(&key_scratch, &value_scratch);
+                continue;
+            }
+
+            let read = self
+                .run_with_timeout(read_bounded_line_into(stream, line))
+                .await?;
+            if read == 0 {
+                return Err(MemcacheError::Other(
+                    "memcache: corrupt get result: failed to read line: EOF".to_string(),
+                ));
+            }
+            if line.as_slice() == b"END\r\n" {
+                return Ok(());
+            }
+            let (key, _, size, _) = match scan_get_response_header_raw(line) {
+                Ok(fields) => fields,
+                Err(err) => {
+                    if let Some(server_err) = server_error_from_line(line) {
+                        return Err(server_err);
+                    }
+                    return Err(err);
+                }
+            };
+            let key_len = key.len();
+            self.read_raw_value(stream, size, &mut value_scratch)
+                .await?;
+            cb(&line[6..6 + key_len], &value_scratch[..size]);
+        }
+    }
+
+    /// Reads exactly `size` value bytes plus the trailing CRLF into the
+    /// reusable scratch buffer, returning the bytes without the CRLF.
+    async fn read_raw_value(
+        &self,
+        stream: &mut BufReader<Stream>,
+        size: usize,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), MemcacheError> {
+        let read_size = size.checked_add(2).ok_or_else(|| {
+            MemcacheError::Other("memcache: corrupt get result: value size overflow".to_string())
+        })?;
+        scratch.clear();
+        if read_size <= VALUE_READ_CHUNK_BYTES {
+            let buffered_len = stream.buffer().len().min(read_size);
+            if scratch.try_reserve(read_size).is_err() {
+                return Err(MemcacheError::Other(
+                    "memcache: corrupt get result: allocation failed".to_string(),
+                ));
+            }
+            scratch.extend_from_slice(&stream.buffer()[..buffered_len]);
+            stream.consume(buffered_len);
+            scratch.resize(read_size, 0);
+            let read_res = self
+                .run_with_timeout(async {
+                    stream
+                        .read_exact(&mut scratch[buffered_len..read_size])
+                        .await
+                        .map(|_| ())
+                        .map_err(MemcacheError::Io)
+                })
+                .await;
+            if let Err(err) = read_res {
+                if err.is_timeout() {
+                    return Err(err);
+                }
+                return Err(MemcacheError::Other(format!(
+                    "memcache: corrupt get result: failed to read line: {err}"
+                )));
+            }
+        } else {
+            let initial_cap = stream.buffer().len().min(VALUE_READ_CHUNK_BYTES);
+            if scratch.try_reserve(initial_cap).is_err() {
+                return Err(MemcacheError::Other(
+                    "memcache: corrupt get result: allocation failed".to_string(),
+                ));
+            }
+            let read_res = self
+                .run_with_timeout(async {
+                    while scratch.len() < read_size {
+                        let avail = stream.fill_buf().await.map_err(MemcacheError::Io)?;
+                        if avail.is_empty() {
+                            return Err(MemcacheError::Io(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "unexpected EOF",
+                            )));
+                        }
+                        let want = (read_size - scratch.len()).min(avail.len());
+                        if scratch.try_reserve(want).is_err() {
+                            return Err(MemcacheError::Other(
+                                "memcache: corrupt get result: allocation failed".to_string(),
+                            ));
+                        }
+                        scratch.extend_from_slice(&avail[..want]);
+                        stream.consume(want);
+                    }
+                    Ok(())
+                })
+                .await;
+            if let Err(err) = read_res {
+                if err.is_timeout() {
+                    return Err(err);
+                }
+                return Err(MemcacheError::Other(format!(
+                    "memcache: corrupt get result: failed to read line: {err}"
+                )));
+            }
+        }
+        if !scratch.ends_with(b"\r\n") {
+            return Err(MemcacheError::Other(
+                "memcache: corrupt get result: line is not followed by CRLF".to_string(),
+            ));
+        }
+        scratch.truncate(size);
+        Ok(())
+    }
+
     async fn try_discard_lines(
         &self,
         stream: &mut BufReader<Stream>,
@@ -1074,7 +1394,7 @@ impl Client {
                 if line.as_slice() == b"END\r\n" {
                     return Ok(());
                 }
-                match scan_get_response_header(line) {
+                match scan_get_response_header_raw(line) {
                     Ok((_, _, size, _)) => size,
                     Err(err) => {
                         let inner = server_error_from_line(line).unwrap_or(err);
@@ -1291,6 +1611,163 @@ impl Client {
         for (result, local) in futures::future::join_all(futures).await {
             match result {
                 Ok(()) => out.extend(local),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if let Some(err) = ctx.err() {
+            return Err(MemcacheError::Other(format!("memcache GetMulti: {err}")));
+        }
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+        Ok(out)
+    }
+
+    /// Raw `gets` for one address. Keys are addressed as spans of
+    /// `key_bytes`, avoiding a `String` per key. Hits are returned in flat
+    /// arenas; duplicate response keys are preserved in arrival order.
+    async fn get_raw_from_addr(
+        &self,
+        ctx: &CacheContext,
+        addr: &Arc<dyn NetAddr>,
+        key_bytes: &[u8],
+        key_spans: &[(u32, u32)],
+        _opts: &MemcacheOptions,
+    ) -> Result<RawMultiValues, MemcacheError> {
+        let mut guard = self.get_conn(addr).await?;
+        let result = async {
+            let conn = guard.conn.as_mut().ok_or_else(|| {
+                MemcacheError::Other("memcache: connection already released".to_string())
+            })?;
+            let cap = 7 + key_bytes.len() + key_spans.len();
+            conn.write_buf.clear();
+            conn.write_buf.reserve(cap);
+            conn.write_buf.extend_from_slice(b"gets");
+            for &(off, len) in key_spans {
+                let start = off as usize;
+                let end = start + len as usize;
+                let key = key_bytes
+                    .get(start..end)
+                    .ok_or(MemcacheError::MalformedKey)?;
+                if !legal_key_bytes(key) {
+                    return Err(MemcacheError::MalformedKey);
+                }
+                conn.write_buf.push(b' ');
+                conn.write_buf.extend_from_slice(key);
+            }
+            conn.write_buf.extend_from_slice(b"\r\n");
+            let stream = &mut conn.stream;
+            let cmd = conn.write_buf.as_slice();
+            self.run_with_timeout(async {
+                stream.write_all(cmd).await?;
+                stream.flush().await?;
+                Ok(())
+            })
+            .await?;
+            let mut raw = RawMultiValues::default();
+            self.parse_get_response_raw(ctx, &mut conn.stream, &mut conn.line_buf, |key, value| {
+                raw.push(key, value)
+            })
+            .await?;
+            Ok(raw)
+        }
+        .await;
+        guard.release = result.as_ref().err().is_none_or(MemcacheError::resumable);
+        result
+    }
+
+    /// Allocation-free-key `gets` fan-out. This mirrors `get_multi_value_pairs`
+    /// batching, gating and server selection, but keys are reconstructed only
+    /// as borrowed byte spans.
+    pub async fn get_multi_raw(
+        &self,
+        ctx: &CacheContext,
+        key_bytes: &[u8],
+        key_spans: &[(u32, u32)],
+        opts: &[MemcacheOption],
+    ) -> Result<RawMultiValues, MemcacheError> {
+        if let Some(err) = ctx.err() {
+            return Err(MemcacheError::Other(format!("memcache GetMulti: {err}")));
+        }
+        let options = new_options(opts);
+        if key_spans.is_empty() {
+            if let Some(err) = ctx.err() {
+                return Err(MemcacheError::Other(format!("memcache GetMulti: {err}")));
+            }
+            return Ok(RawMultiValues::default());
+        }
+        for &(off, len) in key_spans {
+            let start = off as usize;
+            let key = key_bytes
+                .get(start..start + len as usize)
+                .ok_or(MemcacheError::MalformedKey)?;
+            if !legal_key_bytes(key) {
+                return Err(MemcacheError::MalformedKey);
+            }
+        }
+        if let Some(addr) = self.selector.single_server() {
+            let result = self
+                .get_raw_from_addr(ctx, &addr, key_bytes, key_spans, &options)
+                .await;
+            if let Some(err) = ctx.err() {
+                return Err(MemcacheError::Other(format!("memcache GetMulti: {err}")));
+            }
+            return result;
+        }
+
+        let mut groups: ServerKeySpanGroups = Vec::new();
+        for &(off, len) in key_spans {
+            let start = off as usize;
+            let key = key_bytes
+                .get(start..start + len as usize)
+                .ok_or(MemcacheError::MalformedKey)?;
+            let key = std::str::from_utf8(key).map_err(|_| MemcacheError::MalformedKey)?;
+            let addr = self.selector.pick_server(key)?;
+            let at = match groups
+                .iter()
+                .position(|(known, _)| Arc::ptr_eq(known, &addr))
+            {
+                Some(at) => at,
+                None => {
+                    let name = addr.as_string();
+                    match groups
+                        .iter()
+                        .position(|(known, _)| known.as_string() == name)
+                    {
+                        Some(at) => at,
+                        None => {
+                            groups.push((addr, Vec::new()));
+                            groups.len() - 1
+                        }
+                    }
+                }
+            };
+            groups[at].1.push((off, len));
+        }
+        if groups.len() == 1 {
+            let (addr, spans) = groups.pop().unwrap();
+            return self
+                .get_raw_from_addr(ctx, &addr, key_bytes, &spans, &options)
+                .await;
+        }
+
+        let mut futures = Vec::with_capacity(groups.len());
+        for (addr, spans) in groups {
+            let options = MemcacheOptions {
+                alloc: options.alloc.clone(),
+                explicit_allocator: options.explicit_allocator,
+            };
+            let ctx = ctx.clone();
+            futures.push(async move {
+                self.get_raw_from_addr(&ctx, &addr, key_bytes, &spans, &options)
+                    .await
+            });
+        }
+        let mut last_err = None;
+        let mut out = RawMultiValues::default();
+        for result in futures::future::join_all(futures).await {
+            match result {
+                Ok(raw) => out.extend(raw),
                 Err(err) => last_err = Some(err),
             }
         }
@@ -1811,6 +2288,16 @@ fn unexpected_get_response_line(line: &[u8]) -> MemcacheError {
 
 #[inline]
 fn scan_get_response_fields(line: &[u8]) -> Option<(&str, u32, usize, u64)> {
+    let (key, flags, size, cas_id) = scan_get_response_fields_raw(line)?;
+    let key = std::str::from_utf8(key).ok()?;
+    Some((key, flags, size, cas_id))
+}
+
+/// Raw `gets` header scan. The key stays borrowed bytes: Go keeps it as an
+/// arbitrary-byte Go string and simply fails to match a non-UTF-8 key, while
+/// the whole batch must not fail.
+#[inline]
+fn scan_get_response_fields_raw(line: &[u8]) -> Option<(&[u8], u32, usize, u64)> {
     if line.len() < 8 || !line.starts_with(b"VALUE ") || !line.ends_with(b"\r\n") {
         return None;
     }
@@ -1829,8 +2316,15 @@ fn scan_get_response_fields(line: &[u8]) -> Option<(&str, u32, usize, u64)> {
         Some(cas) => parse_ascii_u64(cas, u64::MAX)?,
         None => 0,
     };
-    let key = std::str::from_utf8(&body[..key_end]).ok()?;
-    Some((key, flags, size, cas_id))
+    Some((&body[..key_end], flags, size, cas_id))
+}
+
+#[inline]
+fn scan_get_response_header_raw(line: &[u8]) -> Result<(&[u8], u32, usize, u64), MemcacheError> {
+    match scan_get_response_fields_raw(line) {
+        Some(fields) => Ok(fields),
+        None => Err(unexpected_get_response_line(line)),
+    }
 }
 
 /// Go `strconv.ParseUint(s, 10, bits)`: non-empty ASCII decimal digits only, no sign and no

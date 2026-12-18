@@ -60,6 +60,171 @@ pub static allCacheTypes: [&str; 6] = ALL_CACHE_TYPES;
 
 pub type SeriesRef = u64;
 
+/// Flat, per-fetch-batch index-cache result for series entries.
+///
+/// Values live in one contiguous byte arena and `entries` is sorted by
+/// `SeriesRef`, so a batch needs no per-series `Vec`, no key `String`, and no
+/// hash lookup. Duplicate response keys are collapsed last-value-wins before
+/// the arena is built.
+#[derive(Clone, Debug, Default)]
+pub struct SeriesForRefArena {
+    pub data: Vec<u8>,
+    pub entries: Vec<(SeriesRef, u32, u32)>,
+}
+
+impl SeriesForRefArena {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn reserve(&mut self, entries: usize, bytes: usize) {
+        self.entries.reserve(entries);
+        self.data.reserve(bytes);
+    }
+
+    /// Appends one entry without normalizing. Call `finish_last_wins` after
+    /// appending a batch.
+    pub fn push(&mut self, id: SeriesRef, value: &[u8]) {
+        let off = u32::try_from(self.data.len()).unwrap_or(u32::MAX);
+        let len = u32::try_from(value.len()).unwrap_or(u32::MAX);
+        self.data.extend_from_slice(value);
+        self.entries.push((id, off, len));
+    }
+
+    /// Appends an owned entry. The value is copied into the arena and the
+    /// temporary allocation is released.
+    pub fn push_owned(&mut self, id: SeriesRef, value: Vec<u8>) {
+        self.push(id, &value);
+    }
+
+    /// Sorts by `SeriesRef` and collapses duplicate response IDs, keeping the
+    /// last appended value (dskit `hits[key] = item` semantics).
+    pub fn finish_last_wins(&mut self) {
+        if self.entries.len() < 2 {
+            return;
+        }
+        // Stable by id, preserving append order for equal ids so the last
+        // record wins, matching dskit's `hits[key] = item`.
+        self.entries.sort_by_key(|&(id, _, _)| id);
+        let mut write = 0usize;
+        let mut start = 0usize;
+        while start < self.entries.len() {
+            let mut end = start + 1;
+            while end < self.entries.len() && self.entries[end].0 == self.entries[start].0 {
+                end += 1;
+            }
+            self.entries[write] = self.entries[end - 1];
+            write += 1;
+            start = end;
+        }
+        self.entries.truncate(write);
+    }
+
+    /// Sum of the retained values, matching `sumBytes` on the hits map.
+    pub fn value_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|&(_, _, len)| usize::try_from(len).unwrap_or(usize::MAX))
+            .sum()
+    }
+
+    #[inline]
+    fn slice(&self, off: u32, len: u32) -> &[u8] {
+        let off = off as usize;
+        &self.data[off..off + len as usize]
+    }
+
+    /// Binary-search lookup for an unsorted query batch.
+    #[inline]
+    pub fn get(&self, id: SeriesRef) -> Option<&[u8]> {
+        let at = self
+            .entries
+            .partition_point(|&(entry_id, _, _)| entry_id < id);
+        let &(entry_id, off, len) = self.entries.get(at)?;
+        (entry_id == id).then(|| self.slice(off, len))
+    }
+
+    /// Merge-walk lookup for a sorted query batch. `cursor` only moves forward.
+    #[inline]
+    pub fn get_sorted(&self, id: SeriesRef, cursor: &mut usize) -> Option<&[u8]> {
+        while *cursor < self.entries.len() && self.entries[*cursor].0 < id {
+            *cursor += 1;
+        }
+        let &(entry_id, off, len) = self.entries.get(*cursor)?;
+        (entry_id == id).then(|| self.slice(off, len))
+    }
+
+    pub fn contains_id(&self, id: SeriesRef) -> bool {
+        self.get(id).is_some()
+    }
+
+    pub fn from_map(map: HashMap<SeriesRef, Vec<u8>>) -> Self {
+        let mut values: Vec<(SeriesRef, Vec<u8>)> = map.into_iter().collect();
+        values.sort_unstable_by_key(|(id, _)| *id);
+        let data_len = values.iter().map(|(_, value)| value.len()).sum();
+        let mut data = Vec::with_capacity(data_len);
+        let mut entries = Vec::with_capacity(values.len());
+        for (id, value) in values {
+            let off = u32::try_from(data.len()).unwrap_or(u32::MAX);
+            let len = u32::try_from(value.len()).unwrap_or(u32::MAX);
+            data.extend_from_slice(&value);
+            entries.push((id, off, len));
+        }
+        Self { data, entries }
+    }
+
+    /// Appends another flat arena, rebasing its value offsets.
+    pub fn extend_arena(&mut self, other: &SeriesForRefArena) {
+        let base = u32::try_from(self.data.len()).unwrap_or(u32::MAX);
+        self.data.extend_from_slice(&other.data);
+        self.entries.extend(
+            other
+                .entries
+                .iter()
+                .map(|&(id, off, len)| (id, off.saturating_add(base), len)),
+        );
+    }
+
+    pub fn into_map(self) -> HashMap<SeriesRef, Vec<u8>> {
+        let mut map = HashMap::with_capacity(self.entries.len());
+        for (id, off, len) in self.entries {
+            let start = off as usize;
+            let end = start + len as usize;
+            map.insert(id, self.data[start..end].to_vec());
+        }
+        map
+    }
+}
+
+impl std::ops::Index<SeriesRef> for SeriesForRefArena {
+    type Output = [u8];
+
+    fn index(&self, id: SeriesRef) -> &Self::Output {
+        self.get(id).expect("series ref missing from arena")
+    }
+}
+
+impl PartialEq for SeriesForRefArena {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries.len() == other.entries.len()
+            && self.entries.iter().zip(&other.entries).all(
+                |(&(id, off, len), &(other_id, other_off, other_len))| {
+                    id == other_id && self.slice(off, len) == other.slice(other_off, other_len)
+                },
+            )
+    }
+}
+
+impl Eq for SeriesForRefArena {}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Label {
     pub name: String,
@@ -517,6 +682,19 @@ pub trait IndexCache: Send + Sync {
         block_id: Ulid,
         ids: &[SeriesRef],
     ) -> (HashMap<SeriesRef, Vec<u8>>, Vec<SeriesRef>);
+    /// Allocation-free variant for fixed-shape series keys. The default
+    /// implementation preserves compatibility for in-memory/mock/custom
+    /// caches; `RemoteIndexCache` overrides it with the flat wire path.
+    fn FetchMultiSeriesForRefsArena(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: Ulid,
+        ids: &[SeriesRef],
+    ) -> (SeriesForRefArena, Vec<SeriesRef>) {
+        let (hits, misses) = self.FetchMultiSeriesForRefs(ctx, user_id, block_id, ids);
+        (SeriesForRefArena::from_map(hits), misses)
+    }
     fn StoreExpandedPostings(
         &self,
         user_id: &str,
@@ -620,6 +798,15 @@ impl<T: IndexCache + ?Sized> IndexCache for Box<T> {
         ids: &[SeriesRef],
     ) -> (HashMap<SeriesRef, Vec<u8>>, Vec<SeriesRef>) {
         (**self).FetchMultiSeriesForRefs(ctx, user_id, block_id, ids)
+    }
+    fn FetchMultiSeriesForRefsArena(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: Ulid,
+        ids: &[SeriesRef],
+    ) -> (SeriesForRefArena, Vec<SeriesRef>) {
+        (**self).FetchMultiSeriesForRefsArena(ctx, user_id, block_id, ids)
     }
     fn StoreExpandedPostings(
         &self,
@@ -740,6 +927,15 @@ impl<T: IndexCache + ?Sized> IndexCache for Arc<T> {
         ids: &[SeriesRef],
     ) -> (HashMap<SeriesRef, Vec<u8>>, Vec<SeriesRef>) {
         (**self).FetchMultiSeriesForRefs(ctx, user_id, block_id, ids)
+    }
+    fn FetchMultiSeriesForRefsArena(
+        &self,
+        ctx: &(),
+        user_id: &str,
+        block_id: Ulid,
+        ids: &[SeriesRef],
+    ) -> (SeriesForRefArena, Vec<SeriesRef>) {
+        (**self).FetchMultiSeriesForRefsArena(ctx, user_id, block_id, ids)
     }
     fn StoreExpandedPostings(
         &self,

@@ -398,6 +398,15 @@ pub(crate) fn log_debug(logger: &std::option::Option<Arc<dyn Logger>>, kvs: &[(&
     }
 }
 
+/// True only when `log_debug` would emit. Callers use this to avoid building
+/// expensive log arguments on dropped hot-path operations.
+#[inline]
+pub(crate) fn debug_enabled(logger: &std::option::Option<Arc<dyn Logger>>) -> bool {
+    logger
+        .as_ref()
+        .is_some_and(|logger| logger.is_enabled(LogLevel::Debug))
+}
+
 pub(crate) fn log_error(logger: &std::option::Option<Arc<dyn Logger>>, kvs: &[(&str, &str)]) {
     if let Some(logger) = logger {
         logger.log(LogLevel::Error, kvs);

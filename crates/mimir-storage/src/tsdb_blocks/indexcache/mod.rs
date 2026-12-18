@@ -22,8 +22,8 @@ pub use cache::{
     canonical_label_matchers_key, canonical_postings_key, shard_key, sumBytes,
     unsafe_cast_postings_to_bytes, BlockMeta, BlockTTL, BytesResult, CanonicalLabelMatchersKey,
     CanonicalPostingsKey, IndexCache, IndexCacheError, Label, LabelMatcher, LabelMatchersKey,
-    MapIterator, MatchType, Matcher, PostingsKey, SeriesRef, ShardSelector, ALL_CACHE_TYPES,
-    CACHE_TYPE_EXPANDED_POSTINGS, CACHE_TYPE_LABEL_NAMES, CACHE_TYPE_LABEL_VALUES,
+    MapIterator, MatchType, Matcher, PostingsKey, SeriesForRefArena, SeriesRef, ShardSelector,
+    ALL_CACHE_TYPES, CACHE_TYPE_EXPANDED_POSTINGS, CACHE_TYPE_LABEL_NAMES, CACHE_TYPE_LABEL_VALUES,
     CACHE_TYPE_POSTINGS, CACHE_TYPE_SERIES_FOR_POSTINGS, CACHE_TYPE_SERIES_FOR_REF, DEFAULT_TTL,
     ERR_NO_MEMCACHED_ADDRESSES, ERR_UNSUPPORTED_INDEX_CACHE_BACKEND,
 };

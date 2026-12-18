@@ -17,7 +17,8 @@ use prometheus::Registry;
 
 use crate::async_queue::{AsyncQueue, AsyncQueueFull};
 use crate::cache::{
-    apply_options, log_debug, log_error, log_warn, Cache, CacheContext, CacheError, Option, Options,
+    apply_options, debug_enabled, log_debug, log_error, log_warn, Cache, CacheContext, CacheError,
+    Option, Options,
 };
 use crate::memcache::{
     self, ConnectTimeoutError, Item, MemcacheClient, MemcacheError, MemcacheOption, NetAddr,
@@ -206,6 +207,35 @@ pub trait MemcachedClientBackend: Send + Sync {
             .await
             .map(|map| map.into_iter().collect())
     }
+    /// Allocation-free-key "gets" fan-out. Keys are read from "key_bytes"
+    /// through "key_spans" and hits are returned in flat key/value arenas.
+    /// Backends without a raw wire path use this default.
+    async fn get_multi_raw(
+        &self,
+        ctx: &CacheContext,
+        key_bytes: &[u8],
+        key_spans: &[(u32, u32)],
+        opts: &[MemcacheOption],
+    ) -> Result<crate::memcache::RawMultiValues, MemcacheError> {
+        let mut keys = Vec::with_capacity(key_spans.len());
+        for &(off, len) in key_spans {
+            let start = off as usize;
+            let end = start + len as usize;
+            let key = std::str::from_utf8(
+                key_bytes
+                    .get(start..end)
+                    .ok_or(MemcacheError::MalformedKey)?,
+            )
+            .map_err(|_| MemcacheError::MalformedKey)?;
+            keys.push(key.to_string());
+        }
+        let pairs = self.get_multi_value_pairs(ctx, &keys, opts).await?;
+        let mut raw = crate::memcache::RawMultiValues::default();
+        for (key, value) in pairs {
+            raw.push(key.as_bytes(), &value);
+        }
+        Ok(raw)
+    }
     async fn set(&self, item: &Item) -> Result<(), MemcacheError>;
     async fn add(&self, item: &Item) -> Result<(), MemcacheError>;
     async fn delete(&self, key: &str) -> Result<(), MemcacheError>;
@@ -242,6 +272,15 @@ impl MemcachedClientBackend for MemcacheClient {
         opts: &[MemcacheOption],
     ) -> Result<Vec<(String, Vec<u8>)>, MemcacheError> {
         MemcacheClient::get_multi_value_pairs(self, ctx, keys, opts).await
+    }
+    async fn get_multi_raw(
+        &self,
+        ctx: &CacheContext,
+        key_bytes: &[u8],
+        key_spans: &[(u32, u32)],
+        opts: &[MemcacheOption],
+    ) -> Result<crate::memcache::RawMultiValues, MemcacheError> {
+        MemcacheClient::get_multi_raw(self, ctx, key_bytes, key_spans, opts).await
     }
 
     async fn set(&self, item: &Item) -> Result<(), MemcacheError> {
@@ -732,13 +771,42 @@ impl MemcachedClient {
             .map_err(|_| CacheError::Other("async queue stopped".to_string()))
     }
 
-    /// Go `SetAsync`.
+    /// Go `SetAsync`. The queue slot is reserved before the future is
+    /// allocated or the key/value are moved into it: 92% of production sets
+    /// are dropped here, and that must not cost a boxed future or a cloned key.
     pub fn set_async_value(&self, key: String, value: Vec<u8>, ttl: Duration) {
+        // Go checks item size before queueing. Do it first so an oversized
+        // item records max-item-size, not async-buffer-full, even when the
+        // queue is full. This is cheap and happens before the future/key move.
         if !self.item_size_is_acceptable(&key, &value, OP_SET) {
             return;
         }
+        let permit = match self.queue.reserve() {
+            Ok(permit) => permit,
+            Err(_) => {
+                self.metrics.inc_skipped(OP_SET, REASON_ASYNC_BUFFER_FULL);
+                if debug_enabled(&self.logger) {
+                    log_debug(
+                        &self.logger,
+                        &[
+                            (
+                                "msg",
+                                "failed to store item to cache because the async buffer is full",
+                            ),
+                            ("key", ""),
+                            ("err", "the async queue is full"),
+                            (
+                                "buffer_size",
+                                &self.config.max_async_buffer_size.to_string(),
+                            ),
+                        ],
+                    );
+                }
+                return;
+            }
+        };
         let core = Arc::clone(&self.core);
-        let submitted = self.queue.submit_async(async move {
+        let op = async move {
             let _ = core
                 .store_operation_owned(
                     &CacheContext::background(),
@@ -749,24 +817,26 @@ impl MemcachedClient {
                     StoreOperationKind::Set,
                 )
                 .await;
-        });
-        if submitted.is_err() {
+        };
+        if permit.send(op).is_err() {
             self.metrics.inc_skipped(OP_SET, REASON_ASYNC_BUFFER_FULL);
-            log_debug(
-                &self.logger,
-                &[
-                    (
-                        "msg",
-                        "failed to store item to cache because the async buffer is full",
-                    ),
-                    ("key", ""),
-                    ("err", "the async queue is full"),
-                    (
-                        "buffer_size",
-                        &self.config.max_async_buffer_size.to_string(),
-                    ),
-                ],
-            );
+            if debug_enabled(&self.logger) {
+                log_debug(
+                    &self.logger,
+                    &[
+                        (
+                            "msg",
+                            "failed to store item to cache because the async buffer is full",
+                        ),
+                        ("key", ""),
+                        ("err", "the async queue is full"),
+                        (
+                            "buffer_size",
+                            &self.config.max_async_buffer_size.to_string(),
+                        ),
+                    ],
+                );
+            }
         }
     }
 
@@ -1243,6 +1313,202 @@ impl MemcachedClient {
             out.extend(indices.into_iter().map(|idx| keys[idx].clone()));
         }
         out
+    }
+
+    /// Per-batch raw fetch with the same gate, metrics and error semantics as
+    /// `get_multi_value_pairs_single`, but without key/value `String`/`Vec`
+    /// allocation.
+    async fn get_multi_raw_single(
+        &self,
+        ctx: &CacheContext,
+        key_bytes: &[u8],
+        key_spans: &[(u32, u32)],
+        opts: &[MemcacheOption],
+    ) -> Result<crate::memcache::RawMultiValues, MemcacheError> {
+        let start = Instant::now();
+        self.metrics.inc_operation(OP_GET_MULTI);
+        let mut raw = self
+            .client
+            .get_multi_raw(ctx, key_bytes, key_spans, opts)
+            .await;
+        match &mut raw {
+            Err(err) => self.track_error(
+                OP_GET_MULTI,
+                &CacheError::Memcache(err.clone()),
+                &["msg", "failed to get multiple items from memcached"],
+            ),
+            Ok(items) => {
+                items.dedup_last_wins();
+                self.metrics
+                    .observe_data_size(OP_GET_MULTI, items.value_bytes() as f64);
+                self.metrics
+                    .observe_duration(OP_GET_MULTI, start.elapsed().as_secs_f64());
+            }
+        }
+        raw
+    }
+
+    fn sort_key_spans_by_server(
+        &self,
+        key_bytes: &[u8],
+        key_spans: &[(u32, u32)],
+    ) -> Vec<(u32, u32)> {
+        let mut groups: crate::memcache::ServerKeySpanGroups = Vec::new();
+        for &(off, len) in key_spans {
+            let start = off as usize;
+            let Some(key) = key_bytes.get(start..start + len as usize) else {
+                return key_spans.to_vec();
+            };
+            let Ok(key) = std::str::from_utf8(key) else {
+                return key_spans.to_vec();
+            };
+            let addr = match self.selector.pick_server(key) {
+                Ok(addr) => addr,
+                Err(_) => return key_spans.to_vec(),
+            };
+            let at = match groups
+                .iter()
+                .position(|(known, _)| Arc::ptr_eq(known, &addr))
+            {
+                Some(at) => at,
+                None => {
+                    let name = addr.as_string();
+                    match groups
+                        .iter()
+                        .position(|(known, _)| known.as_string() == name)
+                    {
+                        Some(at) => at,
+                        None => {
+                            groups.push((addr, Vec::new()));
+                            groups.len() - 1
+                        }
+                    }
+                }
+            };
+            groups[at].1.push((off, len));
+        }
+        self.metrics
+            .observe_servers_touched(OP_GET_MULTI, groups.len() as f64);
+        let mut out = Vec::with_capacity(key_spans.len());
+        for (_, spans) in groups {
+            out.extend(spans);
+        }
+        out
+    }
+
+    async fn get_multi_raw_batched(
+        &self,
+        ctx: &CacheContext,
+        key_bytes: &[u8],
+        key_spans: &[(u32, u32)],
+        opts: &[MemcacheOption],
+    ) -> Result<
+        (
+            crate::memcache::RawMultiValues,
+            std::option::Option<MemcacheError>,
+        ),
+        CacheError,
+    > {
+        if self.config.max_get_multi_batch_size == 0
+            || key_spans.len() <= self.config.max_get_multi_batch_size
+        {
+            let _gate_guard = match &self.get_multi_gate {
+                Some(gate) => Some(gate.start(ctx).await.map_err(|err| {
+                    err.wrap(format!("failed to wait for turn. Instance: {}", self.name))
+                })?),
+                None => None,
+            };
+            let result = self
+                .get_multi_raw_single(ctx, key_bytes, key_spans, opts)
+                .await;
+            return match result {
+                Ok(items) => Ok((items, None)),
+                Err(err) => Ok((crate::memcache::RawMultiValues::default(), Some(err))),
+            };
+        }
+
+        let batch_size = self.config.max_get_multi_batch_size;
+        let num_results = key_spans.len().div_ceil(batch_size);
+        let sorted_storage;
+        let sorted_spans: &[(u32, u32)] = if self.selector.single_server().is_some() {
+            self.metrics.observe_servers_touched(OP_GET_MULTI, 1.0);
+            key_spans
+        } else {
+            sorted_storage = self.sort_key_spans_by_server(key_bytes, key_spans);
+            &sorted_storage
+        };
+        let mut futures = Vec::with_capacity(num_results);
+        for start in (0..key_spans.len()).step_by(batch_size) {
+            let end = (start + batch_size).min(key_spans.len());
+            let batch_spans = &sorted_spans[start..end];
+            let ctx = ctx.clone();
+            let opts = opts.to_vec();
+            let gate = self.get_multi_gate.clone();
+            futures.push(async move {
+                let _gate_guard = match gate.as_deref() {
+                    Some(gate) => match gate.start(&ctx).await {
+                        Ok(guard) => Some(guard),
+                        Err(err) => {
+                            return (
+                                crate::memcache::RawMultiValues::default(),
+                                Some(MemcacheError::Other(err.to_string())),
+                            );
+                        }
+                    },
+                    None => None,
+                };
+                let result = self
+                    .get_multi_raw_single(&ctx, key_bytes, batch_spans, &opts)
+                    .await;
+                match result {
+                    Ok(items) => (items, None),
+                    Err(err) => (crate::memcache::RawMultiValues::default(), Some(err)),
+                }
+            });
+        }
+
+        let mut out = crate::memcache::RawMultiValues::default();
+        let mut last_err = None;
+        for (batch, err) in futures::future::join_all(futures).await {
+            match err {
+                None => out.extend(batch),
+                Some(err) => last_err = Some(err),
+            }
+        }
+        Ok((out, last_err))
+    }
+
+    /// Allocation-free-key variant of `get_multi_value_pairs`. Request and hit
+    /// accounting match it exactly: requests count every requested key, hits
+    /// count distinct returned keys.
+    pub async fn get_multi_raw_values(
+        &self,
+        ctx: &CacheContext,
+        key_bytes: &[u8],
+        key_spans: &[(u32, u32)],
+        opts: &[Option],
+    ) -> (
+        crate::memcache::RawMultiValues,
+        std::option::Option<CacheError>,
+    ) {
+        if key_spans.is_empty() {
+            return (crate::memcache::RawMultiValues::default(), None);
+        }
+        self.metrics.requests.inc_by(key_spans.len() as f64);
+        let options = to_memcache_options(opts);
+        let (mut raw, err) = match self
+            .get_multi_raw_batched(ctx, key_bytes, key_spans, &options)
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => return (crate::memcache::RawMultiValues::default(), Some(err)),
+        };
+        raw.dedup_last_wins();
+        // Key arena may contain duplicate response records and foreign keys;
+        // the caller filters requested IDs and records the index-cache hit
+        // count. Memcached-level hits are distinct returned keys.
+        self.metrics.hits.inc_by(raw.len() as f64);
+        (raw, err.map(CacheError::Memcache))
     }
 
     async fn get_multi_inner<T>(
