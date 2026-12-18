@@ -176,34 +176,62 @@ fn write_optional_string_vec(out: &mut Vec<u8>, key: &[u8], values: &[String]) {
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-/// Writes a quoted JSON string, escaping exactly like serde_json.
+/// Writes a quoted JSON string with encoding/json's escaping, including
+/// U+2028/U+2029 (which serde_json leaves as literal UTF-8).
 fn write_json_string(out: &mut Vec<u8>, value: &str) {
     out.push(b'"');
     let bytes = value.as_bytes();
     let mut start = 0;
-    for (i, &byte) in bytes.iter().enumerate() {
-        if byte >= 0x20 && byte != b'"' && byte != b'\\' {
-            continue;
-        }
+    let mut i = 0;
+    while i < bytes.len() {
+        let escape: &[u8] = match bytes[i] {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            0x08 => b"\\b",
+            0x0c => b"\\f",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            0x00..=0x1f => {
+                out.extend_from_slice(&bytes[start..i]);
+                out.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(bytes[i] >> 4) as usize],
+                    HEX[(bytes[i] & 0xf) as usize],
+                ]);
+                i += 1;
+                start = i;
+                continue;
+            }
+            0x20..=0x7f => {
+                i += 1;
+                continue;
+            }
+            _ => {
+                let ch = value[i..].chars().next().unwrap_or('\u{fffd}');
+                let len = ch.len_utf8();
+                if ch == '\u{2028}' || ch == '\u{2029}' {
+                    out.extend_from_slice(&bytes[start..i]);
+                    out.extend_from_slice(if ch == '\u{2028}' {
+                        b"\\u2028"
+                    } else {
+                        b"\\u2029"
+                    });
+                    i += len;
+                    start = i;
+                    continue;
+                }
+                i += len;
+                continue;
+            }
+        };
         out.extend_from_slice(&bytes[start..i]);
-        match byte {
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            0x08 => out.extend_from_slice(b"\\b"),
-            0x0c => out.extend_from_slice(b"\\f"),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            b'\t' => out.extend_from_slice(b"\\t"),
-            _ => out.extend_from_slice(&[
-                b'\\',
-                b'u',
-                b'0',
-                b'0',
-                HEX[(byte >> 4) as usize],
-                HEX[(byte & 0xf) as usize],
-            ]),
-        }
-        start = i + 1;
+        out.extend_from_slice(escape);
+        i += 1;
+        start = i;
     }
     out.extend_from_slice(&bytes[start..]);
     out.push(b'"');
@@ -2720,7 +2748,7 @@ mod tests {
     }
 
     #[test]
-    fn json_string_escaping_matches_serde_json() {
+    fn json_string_escaping_matches_go_encoding_json() {
         let mut samples = vec![
             String::new(),
             "plain".to_string(),
@@ -2749,8 +2777,16 @@ mod tests {
         for text in samples {
             let mut out = Vec::new();
             write_json_string(&mut out, &text);
-            assert_eq!(out, serde_json::to_vec(&text).unwrap(), "{text:?}");
+            let expected = serde_json::to_string(&text)
+                .unwrap()
+                .replace('\u{2028}', "\\u2028")
+                .replace('\u{2029}', "\\u2029")
+                .into_bytes();
+            assert_eq!(out, expected, "{text:?}");
         }
+        let mut out = Vec::new();
+        write_json_string(&mut out, "a\u{2028}b\u{2029}c");
+        assert_eq!(out, br#""a\u2028b\u2029c""#);
     }
 
     fn query_fixtures() -> Vec<PrometheusResponse> {

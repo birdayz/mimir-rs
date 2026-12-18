@@ -204,28 +204,37 @@ impl ShardActiveNativeHistogramMetricsMiddleware {
 }
 
 /// Returns the exact error jsoniter produces when it fails to marshal a
-/// non-finite average. The later fields still run after the failure and wrap
-/// the error in reverse struct order.
+/// non-finite average. Encoding continues after the failure, so every later
+/// field and container wraps the error again; a later non-finite average
+/// overwrites the error and starts a new wrapping chain.
 fn non_finite_average_error(response: &ActiveNativeHistogramMetricsResponse) -> Option<String> {
     let data = response.data.as_ref()?;
+    let mut error: Option<String> = None;
     for item in data {
-        let value = if item.avg_bucket_count.is_nan() {
-            "NaN"
+        // Every field encoder wraps an existing non-nil stream.Error with its
+        // own name, even after a failed write (jsoniter reflect_struct_encoder
+        // and reflect_slice). WriteFloat64 overwrites the error, so a later
+        // non-finite average starts a fresh chain.
+        for field in ["Metric", "SeriesCount", "BucketCount"] {
+            error = error.map(|err| format!("{field}: {err}"));
+        }
+        if item.avg_bucket_count.is_nan() {
+            error = Some("AvgBucketCount: unsupported value: NaN".to_string());
         } else if item.avg_bucket_count == f64::INFINITY {
-            "+Inf"
+            error = Some("AvgBucketCount: unsupported value: +Inf".to_string());
         } else if item.avg_bucket_count == f64::NEG_INFINITY {
-            "-Inf"
+            error = Some("AvgBucketCount: unsupported value: -Inf".to_string());
         } else {
-            continue;
-        };
-        return Some(format!(
-            "cardinality.ActiveNativeHistogramMetricsResponse.Data: \
-             []cardinality.ActiveMetricWithBucketCount: \
-             cardinality.ActiveMetricWithBucketCount.MaxBucketCount: \
-             MinBucketCount: AvgBucketCount: unsupported value: {value}"
-        ));
+            error = error.map(|err| format!("AvgBucketCount: {err}"));
+        }
+        for field in ["MinBucketCount", "MaxBucketCount"] {
+            error = error.map(|err| format!("{field}: {err}"));
+        }
+        error = error.map(|err| format!("cardinality.ActiveMetricWithBucketCount.{err}"));
     }
-    None
+    error = error.map(|err| format!("[]cardinality.ActiveMetricWithBucketCount: {err}"));
+    error = error.map(|err| format!("Data: {err}"));
+    error.map(|err| format!("cardinality.ActiveNativeHistogramMetricsResponse.{err}"))
 }
 
 /// jsoniter ConfigDefault.Marshal for the merged response. Field order and

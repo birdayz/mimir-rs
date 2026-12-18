@@ -316,6 +316,63 @@ rules:
 // dskit middleware.AuthenticateUser answers a missing org id with `401 no org id` before any
 // ruler handler runs.
 #[test]
+fn api_validation_errors_include_rulefmt_positions() {
+    let (status, body) = default_post_rules(
+        "name: g
+rules:
+- expr: up
+",
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        "0:0: 0:0: group \"g\", rule 0, \"\": one of 'record' or 'alert' must be set\n"
+    );
+
+    let (status, body) = default_post_rules(
+        "name: g
+rules:
+- alert: A
+",
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        "0:0: group \"g\", rule 0, \"A\": field 'expr' must be set in rule\n"
+    );
+
+    let (status, body) = default_post_rules(
+        "name: g
+rules:
+- record: r
+  expr: 'sum('
+",
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.starts_with("4:9: group \"g\", rule 0, \"r\": could not parse expression: "),
+        "{body}"
+    );
+
+    // Label/template validation errors carry no yaml.Node in rulefmt, so they
+    // must not gain a position prefix.
+    let (status, body) = default_post_rules(
+        "name: g
+rules:
+- alert: A
+  expr: up
+  labels:
+    bad-label: x
+",
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        "group \"g\", rule 0, \"A\": invalid label name: bad-label\n"
+    );
+}
+
+#[test]
 fn missing_org_id_is_rejected_with_401_text() {
     use crate::api::missing_org_id_response;
     let response = missing_org_id_response(&HeaderMap::new()).expect("missing header is rejected");

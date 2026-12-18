@@ -128,10 +128,10 @@ pub fn exponential_buckets_range(min: f64, max: f64, count: usize) -> Vec<f64> {
     if count == 1 {
         return vec![min];
     }
-    let growth = (max / min).powf(1.0 / (count - 1) as f64);
+    let growth = crate::math_util::pow(max / min, 1.0 / (count - 1) as f64);
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        out.push(min * growth.powf(i as f64));
+        out.push(min * crate::math_util::pow(growth, i as f64));
     }
     out
 }

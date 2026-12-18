@@ -423,6 +423,33 @@ fn sharding_control_error_uses_go_strconv_text() {
     );
 }
 
+#[derive(Debug, Deserialize)]
+struct ExponentialBucketsOut {
+    bucket_bits: Vec<u64>,
+}
+
+#[test]
+fn exponential_buckets_match_go_math_pow_bits() {
+    ensure_go_oracle_built().expect("build go oracle");
+    for (min, max, count) in [(1.0, 2000.0, 10), (1024.0, 512.0 * 1024.0 * 1024.0, 10)] {
+        let go: ExponentialBucketsOut = invoke_oracle(
+            "prometheus-exponential-buckets",
+            &json!({"min": min, "max": max, "count": count}),
+        )
+        .expect("prometheus-exponential-buckets");
+        let rust = mimir_common::native_histogram::exponential_buckets_range(min, max, count);
+        assert_eq!(rust.len(), go.bucket_bits.len());
+        for (i, (actual, expected_bits)) in rust.iter().zip(&go.bucket_bits).enumerate() {
+            assert_eq!(
+                actual.to_bits(),
+                *expected_bits,
+                "bucket {i} for {min}..{max} count {count}: {actual} != {}",
+                f64::from_bits(*expected_bits)
+            );
+        }
+    }
+}
+
 #[test]
 fn codec_metrics_are_registered_with_go_buckets() {
     let registry = Registry::new();
@@ -684,13 +711,44 @@ async fn alertmanager_v2_cors_cache_headers_and_receiver_bytes() {
         .await
         .unwrap();
     assert_eq!(response.status(), 204);
+    assert_eq!(
+        response.headers()["vary"],
+        "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+    );
+    for header in [
+        "access-control-allow-origin",
+        "access-control-allow-methods",
+        "access-control-allow-headers",
+    ] {
+        assert!(!response.headers().contains_key(header), "{header}");
+    }
+    assert!(!response.headers().contains_key("cache-control"));
+
+    // cors.Default() allows the simple request headers by default.
+    let response = app
+        .clone()
+        .oneshot(
+            http::Request::builder()
+                .method("OPTIONS")
+                .uri("/api/v2/status")
+                .header("Origin", "https://grafana.example")
+                .header("Access-Control-Request-Method", "GET")
+                .header(
+                    "Access-Control-Request-Headers",
+                    "accept, content-type, x-requested-with",
+                )
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 204);
     assert_eq!(response.headers()["access-control-allow-origin"], "*");
     assert_eq!(response.headers()["access-control-allow-methods"], "GET");
     assert_eq!(
         response.headers()["access-control-allow-headers"],
-        "x-scope-orgid"
+        "accept, content-type, x-requested-with"
     );
-    assert!(!response.headers().contains_key("cache-control"));
 
     let response = app
         .oneshot(
@@ -724,6 +782,44 @@ fn alertmanager_config_missing_tenant_uses_go_plain_text() {
             .map(String::as_str),
         Some("nosniff")
     );
+}
+
+#[derive(Debug, Deserialize)]
+struct AmConfigErrorOut {
+    error: String,
+}
+
+#[test]
+fn alertmanager_config_parse_errors_match_go_yaml_v2() {
+    ensure_go_oracle_built().expect("build go oracle");
+    let inputs = [
+        "route:
+  receiver: default
+  routes:
+  - receiver: x
+    matchers:
+    - a=\"b\"
+  bad
+receivers:
+- name: default
+",
+        "route:
+  receiver: default
+receivers:
+- name: default
+  webhook_configs:
+  - url: http://example.com
+    bogus: [
+",
+    ];
+    for input in inputs {
+        let go: AmConfigErrorOut = invoke_oracle("am-config-load-error", &json!({"config": input}))
+            .expect("am-config-load-error");
+        let rust = mimir_alertmanager::config::Config::load(input)
+            .err()
+            .unwrap_or_default();
+        assert_eq!(rust, go.error, "config input:\n{input}");
+    }
 }
 
 #[test]

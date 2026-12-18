@@ -1691,27 +1691,45 @@ fn decode_lookback_delta(
 }
 
 /// Go strconv.ParseInt(s, 10, 32) error text.
+///
+/// ParseUint on the unsigned magnitude first decides between invalid syntax
+/// and a range error, then ParseInt applies the requested bit size. The
+/// magnitude is parsed as u64 so values above i64::MAX still produce the
+/// "value out of range" text Go reports.
 pub(crate) fn parse_int_32_error(raw: &str) -> Option<String> {
-    fn valid(raw: &str) -> Option<i64> {
-        let bytes = raw.as_bytes();
-        let (negative, digits) = match bytes.first() {
-            Some(b'+') => (false, &raw[1..]),
-            Some(b'-') => (true, &raw[1..]),
-            _ => (false, raw),
-        };
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let magnitude = digits.parse::<i64>().ok()?;
-        Some(if negative { -magnitude } else { magnitude })
+    fn syntax_error(raw: &str) -> Option<String> {
+        Some(format!(
+            "strconv.ParseInt: parsing {}: invalid syntax",
+            mimir_promql::ast::go_quote(raw)
+        ))
     }
-    match valid(raw) {
-        None => Some(format!("strconv.ParseInt: parsing {raw:?}: invalid syntax")),
-        Some(value) if i32::try_from(value).is_err() => Some(format!(
-            "strconv.ParseInt: parsing {raw:?}: value out of range"
-        )),
-        Some(_) => None,
+    fn range_error(raw: &str) -> Option<String> {
+        Some(format!(
+            "strconv.ParseInt: parsing {}: value out of range",
+            mimir_promql::ast::go_quote(raw)
+        ))
     }
+    let bytes = raw.as_bytes();
+    let (negative, digits) = match bytes.first() {
+        Some(b'+') => (false, &raw[1..]),
+        Some(b'-') => (true, &raw[1..]),
+        _ => (false, raw),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return syntax_error(raw);
+    }
+    let Ok(magnitude) = digits.parse::<u64>() else {
+        return range_error(raw);
+    };
+    let in_i32_range = if negative {
+        magnitude <= i32::MAX as u64 + 1
+    } else {
+        magnitude <= i32::MAX as u64
+    };
+    if !in_i32_range {
+        return range_error(raw);
+    }
+    None
 }
 
 fn decode_request_options(

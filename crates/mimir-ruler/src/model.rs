@@ -960,18 +960,20 @@ fn validation_error(
     rule_idx: usize,
     rule_name: &str,
     message: String,
-    node: NodePos,
+    node: Option<NodePos>,
     alt: Option<NodePos>,
 ) -> String {
-    let prefix = if let Some(alt) = alt.filter(|alt| alt.is_set()) {
-        format!(
+    // rulefmt always passes pointers to RuleNode.Record/Alert/Expr, even when
+    // the field is absent. A missing field is the zero yaml.Node and prints
+    // "0:0:". Errors without a node at all (label/template validation) print
+    // no position.
+    let prefix = match (node, alt) {
+        (Some(node), Some(alt)) => format!(
             "{}:{}: {}:{}: ",
             node.line, node.column, alt.line, alt.column
-        )
-    } else if node.is_set() {
-        format!("{}:{}: ", node.line, node.column)
-    } else {
-        String::new()
+        ),
+        (Some(node), None) => format!("{}:{}: ", node.line, node.column),
+        (None, _) => String::new(),
     };
     format!("{prefix}group {group_name}, rule {rule_idx}, {rule_name}: {message}")
 }
@@ -1049,53 +1051,61 @@ impl RuleGroupDescExt for RuleGroupDesc {
                 &rule.alert
             };
             let pos = positions.get(idx).unwrap_or(&empty_positions);
-            let mut rule_errors: Vec<(String, NodePos, Option<NodePos>)> = Vec::new();
+            let mut rule_errors: Vec<(String, Option<NodePos>, Option<NodePos>)> = Vec::new();
             let rule_metadata = metadata.get(idx).and_then(Option::as_ref);
             if !rule.record.is_empty() && !rule.alert.is_empty() {
                 rule_errors.push((
                     "only one of 'record' and 'alert' must be set".into(),
-                    pos.record,
+                    Some(pos.record),
                     Some(pos.alert),
                 ));
             }
             if rule.record.is_empty() && rule.alert.is_empty() {
                 rule_errors.push((
                     "one of 'record' or 'alert' must be set".into(),
-                    pos.record,
+                    Some(pos.record),
                     Some(pos.alert),
                 ));
             }
             if rule.expr.is_empty() {
-                rule_errors.push(("field 'expr' must be set in rule".into(), pos.expr, None));
+                rule_errors.push((
+                    "field 'expr' must be set in rule".into(),
+                    Some(pos.expr),
+                    None,
+                ));
             } else if let (_, Err(e)) = parse_expr(&rule.expr) {
-                rule_errors.push((format!("could not parse expression: {e}"), pos.expr, None));
+                rule_errors.push((
+                    format!("could not parse expression: {e}"),
+                    Some(pos.expr),
+                    None,
+                ));
             }
             if !rule.record.is_empty() {
                 if !rule.annotations.is_empty() {
                     rule_errors.push((
                         "invalid field 'annotations' in recording rule".into(),
-                        pos.record,
+                        Some(pos.record),
                         None,
                     ));
                 }
                 if rule.r#for.0 != 0 {
                     rule_errors.push((
                         "invalid field 'for' in recording rule".into(),
-                        pos.record,
+                        Some(pos.record),
                         None,
                     ));
                 }
                 if rule.keep_firing_for.0 != 0 {
                     rule_errors.push((
                         "invalid field 'keep_firing_for' in recording rule".into(),
-                        pos.record,
+                        Some(pos.record),
                         None,
                     ));
                 }
                 if !scheme.is_valid_metric_name(&rule.record) {
                     rule_errors.push((
                         format!("invalid recording rule name: {}", rule.record),
-                        pos.record,
+                        Some(pos.record),
                         None,
                     ));
                 }
@@ -1105,7 +1115,7 @@ impl RuleGroupDescExt for RuleGroupDesc {
                             "braces present in the recording rule name; should it be in expr?: {}",
                             rule.record
                         ),
-                        pos.record,
+                        Some(pos.record),
                         None,
                     ));
                 }
@@ -1123,7 +1133,7 @@ impl RuleGroupDescExt for RuleGroupDesc {
                                 "invalid metric type {} in recording rule",
                                 mimir_promql::ast::go_quote(&meta.metric_type)
                             ),
-                            node,
+                            Some(node),
                             None,
                         ));
                     }
@@ -1137,24 +1147,22 @@ impl RuleGroupDescExt for RuleGroupDesc {
                 };
                 rule_errors.push((
                     "invalid field 'metadata' in alerting rule".into(),
-                    node,
+                    Some(node),
                     None,
                 ));
             }
+            // rulefmt constructs these WrappedErrors without a node, so Go
+            // prints no line/column prefix at all.
             for label in &rule.labels {
                 if !scheme.is_valid_label_name(&label.name) || label.name == METRIC_NAME {
-                    rule_errors.push((
-                        format!("invalid label name: {}", label.name),
-                        NodePos::default(),
-                        None,
-                    ));
+                    rule_errors.push((format!("invalid label name: {}", label.name), None, None));
                 }
             }
             for annotation in &rule.annotations {
                 if !scheme.is_valid_label_name(&annotation.name) {
                     rule_errors.push((
                         format!("invalid annotation name: {}", annotation.name),
-                        NodePos::default(),
+                        None,
                         None,
                     ));
                 }
@@ -1164,7 +1172,7 @@ impl RuleGroupDescExt for RuleGroupDesc {
                     if let Err(e) = parse_alert_template_test(&label.value, &rule.alert) {
                         rule_errors.push((
                             format!("label {}: {e}", mimir_promql::ast::go_quote(&label.name)),
-                            NodePos::default(),
+                            None,
                             None,
                         ));
                     }
@@ -1176,7 +1184,7 @@ impl RuleGroupDescExt for RuleGroupDesc {
                                 "annotation {}: {e}",
                                 mimir_promql::ast::go_quote(&annotation.name)
                             ),
-                            NodePos::default(),
+                            None,
                             None,
                         ));
                     }

@@ -889,7 +889,7 @@ fn prometheus_api_errors_match_go() {
     let api = Arc::new(API::new(ruler, store, limits));
     let resp = futures::executor::block_on(api.prometheus_rules("", &crate::api::query_map(None)));
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let (status, _, body) = futures::executor::block_on(call(
+    let (status, headers, body) = futures::executor::block_on(call(
         &api,
         Method::GET,
         "/prometheus/api/v1/alerts",
@@ -897,10 +897,24 @@ fn prometheus_api_errors_match_go() {
         "",
     ));
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(headers["Content-Type"], "application/json");
+    assert!(!headers.contains_key("X-Content-Type-Options"));
     assert_eq!(
         body,
         r#"{"status":"error","data":null,"errorType":"execution","error":"rule evaluation is disabled for tenant off"}"#
     );
+    let (status, headers, body) = futures::executor::block_on(call(
+        &api,
+        Method::GET,
+        "/prometheus/api/v1/rules?type=bogus",
+        "u",
+        "",
+    ));
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // This error is raised before PrometheusRules sets the Go JSON header.
+    assert_eq!(headers["Content-Type"], "text/plain; charset=utf-8");
+    assert!(!headers.contains_key("X-Content-Type-Options"));
+    assert!(body.contains("not supported value"));
 }
 
 // R5/P1-11: YAML round trip, typed annotations, path unescaping, http.Error bodies.
