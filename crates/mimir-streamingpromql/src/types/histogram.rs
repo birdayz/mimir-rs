@@ -21,8 +21,10 @@ pub fn interpolate_histograms(
     }
     if h1.uses_custom_buckets() != h2.uses_custom_buckets() {
         return Err(HistogramValidationError::new(
-            mimir_tsdb::chunkenc::HistogramErrorKind::InvalidSchema,
-            "histograms incompatible schema".to_string(),
+            mimir_tsdb::chunkenc::HistogramErrorKind::IncompatibleSchema,
+            mimir_tsdb::chunkenc::HistogramErrorKind::IncompatibleSchema
+                .sentinel_message()
+                .to_string(),
         ));
     }
     let fraction = (t - t1) as f64 / (t2 - t1) as f64;

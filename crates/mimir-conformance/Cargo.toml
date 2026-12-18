@@ -53,6 +53,7 @@ http = "1"
 url = "2"
 mimir-query-tee = { path = "../mimir-query-tee" }
 mimir-streamingpromql = { path = "../mimir-streamingpromql" }
+mimir-querier = { path = "../mimir-querier" }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 prost = { workspace = true }

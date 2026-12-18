@@ -7,11 +7,13 @@ use mimir_proto::client::streaming::MemoryConsumptionTracker;
 
 use crate::types::annotations::{Annotation, Annotations, Error};
 use crate::types::data::{InstantVectorSeriesData, QueryTimeRange, ScalarData, SeriesMetadata};
+use crate::types::operator::FastFloatRangeFunc;
 use crate::types::operator::{
     InstantVectorOperator, Operator, PrepareParams, RangeVectorOperator, ScalarOperator, EOS,
 };
 use crate::types::pool::{put_fpoint_slice, put_hpoint_slice};
 use crate::types::stats::finalize_and_combine;
+use crate::types::RangeVectorStepView;
 
 use super::common::{FunctionOverRangeVectorDefinition, RangeVectorSeriesValidationFunction};
 
@@ -177,49 +179,45 @@ impl InstantVectorOperator for FunctionOverRangeVector {
         let scalar_args_data = &self.scalar_args_data;
         let time_range = self.time_range;
         let tracker = &self.memory_consumption_tracker;
-        let mut fast_done = false;
-        if let Some(fast_func) = self.func.fast_float_func {
-            if let Some(fast) = self
-                .inner
-                .eval_fast_float_series(fast_func, &self.memory_consumption_tracker)?
-            {
-                data = fast;
-                fast_done = true;
+        let fast_float_func = self.func.fast_float_func;
+        let result = self.inner.for_each_step_sample(&mut |step| {
+            let fast_result = fast_float_func
+                .filter(|_| !step.anchored && !step.smoothed)
+                .filter(|_| step.histograms.as_ref().is_none_or(|h| !h.any()))
+                .and_then(|func| eval_fast_float_step(func, step));
+            let result = match fast_result {
+                Some(result) => result,
+                None => {
+                    let Some(step_func) = step_func else {
+                        return Err(Error::NotSupported(
+                            "missing range vector step function".into(),
+                        ));
+                    };
+                    step_func(step, scalar_args_data, time_range, &emit, tracker)?
+                }
+            };
+            if result.has_float {
+                if data.floats.is_empty() {
+                    let remaining = time_range
+                        .step_count
+                        .saturating_sub(time_range.point_index(step.step_t).max(0) as usize);
+                    data.floats = crate::types::pool::get_fpoint_slice(remaining, tracker)?;
+                }
+                data.floats
+                    .push(crate::types::data::FPoint::new(step.step_t, result.f));
             }
-        }
-        let result = if fast_done {
+            if let Some(h) = result.h {
+                if data.histograms.is_empty() {
+                    let remaining = time_range
+                        .step_count
+                        .saturating_sub(time_range.point_index(step.step_t).max(0) as usize);
+                    data.histograms = crate::types::pool::get_hpoint_slice(remaining, tracker)?;
+                }
+                data.histograms
+                    .push(crate::types::data::HPoint::new(step.step_t, Some(h)));
+            }
             Ok(())
-        } else {
-            self.inner.for_each_step_sample(&mut |step| {
-                let Some(step_func) = step_func else {
-                    return Err(Error::NotSupported(
-                        "missing range vector step function".into(),
-                    ));
-                };
-                let result = step_func(step, scalar_args_data, time_range, &emit, tracker)?;
-                if result.has_float {
-                    if data.floats.is_empty() {
-                        let remaining = time_range
-                            .step_count
-                            .saturating_sub(time_range.point_index(step.step_t).max(0) as usize);
-                        data.floats = crate::types::pool::get_fpoint_slice(remaining, tracker)?;
-                    }
-                    data.floats
-                        .push(crate::types::data::FPoint::new(step.step_t, result.f));
-                }
-                if let Some(h) = result.h {
-                    if data.histograms.is_empty() {
-                        let remaining = time_range
-                            .step_count
-                            .saturating_sub(time_range.point_index(step.step_t).max(0) as usize);
-                        data.histograms = crate::types::pool::get_hpoint_slice(remaining, tracker)?;
-                    }
-                    data.histograms
-                        .push(crate::types::data::HPoint::new(step.step_t, Some(h)));
-                }
-                Ok(())
-            })
-        };
+        });
         if result.is_ok() {
             if let Some(validate) = &mut self.series_validation_func {
                 validate(&data, metric_name, &emit);
@@ -255,3 +253,99 @@ fn _unused_hpoints(
 
 #[allow(dead_code)]
 const _EOS: Error = EOS;
+
+/// Direct float-only kernels for the functions that declare a FastFloatRangeFunc.
+/// Histograms and smoothed/anchored ranges deliberately fall back to the regular step function.
+fn eval_fast_float_step(
+    func: FastFloatRangeFunc,
+    step: &RangeVectorStepView<'_>,
+) -> Option<super::common::RangeVectorStepResult> {
+    let (head, tail) = step
+        .floats
+        .as_ref()
+        .map(|f| f.points())
+        .unwrap_or((&[], &[]));
+    if head.is_empty() && tail.is_empty() {
+        return None;
+    }
+    let count = head.len() + tail.len();
+    let first = *head.first().or_else(|| tail.first())?;
+    let last = tail.last().or_else(|| head.last()).copied()?;
+    let range_seconds = (step.range_end - step.range_start) as f64 / 1000.0;
+    match func {
+        FastFloatRangeFunc::Rate | FastFloatRangeFunc::Increase => {
+            if count < 2 {
+                return None;
+            }
+            let (first, last, delta) = super::rate_increase::calculate_float_delta(head, tail);
+            Some(super::common::RangeVectorStepResult::float(
+                super::rate_increase::calculate_float_rate(
+                    true,
+                    func == FastFloatRangeFunc::Rate,
+                    step.range_start,
+                    step.range_end,
+                    range_seconds,
+                    &first,
+                    &last,
+                    delta,
+                    count,
+                    false,
+                ),
+            ))
+        }
+        FastFloatRangeFunc::Delta => {
+            if count < 2 {
+                return None;
+            }
+            let delta = last.f - first.f;
+            Some(super::common::RangeVectorStepResult::float(
+                super::rate_increase::calculate_float_rate(
+                    false,
+                    false,
+                    step.range_start,
+                    step.range_end,
+                    range_seconds,
+                    &first,
+                    &last,
+                    delta,
+                    count,
+                    false,
+                ),
+            ))
+        }
+        FastFloatRangeFunc::CountOverTime => {
+            Some(super::common::RangeVectorStepResult::float(count as f64))
+        }
+        FastFloatRangeFunc::SumOverTime => {
+            let mut sum = 0.0;
+            let mut c = 0.0;
+            for p in head.iter().chain(tail) {
+                let (s, nc) = crate::floats::kahan_sum_inc(p.f, sum, c);
+                sum = s;
+                c = nc;
+            }
+            Some(super::common::RangeVectorStepResult::float(sum + c))
+        }
+        FastFloatRangeFunc::AvgOverTime => Some(super::common::RangeVectorStepResult::float(
+            super::range_vectors::avg_floats(head.iter().chain(tail).map(|p| p.f)),
+        )),
+        FastFloatRangeFunc::MinOverTime => {
+            let mut min = first.f;
+            for p in head.iter().chain(tail).skip(1) {
+                if p.f < min || min.is_nan() {
+                    min = p.f;
+                }
+            }
+            Some(super::common::RangeVectorStepResult::float(min))
+        }
+        FastFloatRangeFunc::MaxOverTime => {
+            let mut max = first.f;
+            for p in head.iter().chain(tail).skip(1) {
+                if p.f > max || max.is_nan() {
+                    max = p.f;
+                }
+            }
+            Some(super::common::RangeVectorStepResult::float(max))
+        }
+    }
+}

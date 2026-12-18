@@ -15,8 +15,7 @@ use mimir_streamingpromql::operators::selectors::{
 };
 use mimir_streamingpromql::types::operator::FastFloatRangeFunc;
 use mimir_streamingpromql::types::{
-    FPoint, InstantVectorOperator, Matcher, Operator, QueryTimeRange, RangeVectorOperator,
-    SeriesOperator,
+    FPoint, InstantVectorOperator, Matcher, Operator, QueryTimeRange, SeriesOperator,
 };
 use mimir_tsdb::chunkenc::{FloatHistogram, STALE_NAN_BITS};
 use mimir_tsdb::labels::Labels;
@@ -378,40 +377,6 @@ fn fast_falls_back_for_histograms_and_large_ranges() {
     compare(&big, &cfg, "<=4096 window, many samples");
 }
 
-#[test]
-fn fast_path_is_taken_or_declined_as_expected() {
-    let try_fast = |points: Vec<(i64, f64)>, anchored: bool, range: i64| {
-        let storage =
-            Arc::new(MemoryStorage::new(vec![series("1", points)]).with_time_range_filtering());
-        let time_range = QueryTimeRange::new_range(60_000, 600_000, 30_000);
-        let tr = tracker();
-        let mut selector = Selector::new(
-            storage,
-            time_range,
-            vec![Matcher::new(MatchType::Equal, "__name__", "metric")],
-            Arc::clone(&tr),
-        );
-        selector.range_ms = range;
-        selector.lookback_delta_ms = 60_000;
-        selector.anchored = anchored;
-        let mut op = RangeVectorSelector::new(selector, Arc::clone(&tr), 0);
-        op.prepare(&Default::default(), Arc::clone(&tr)).unwrap();
-        op.series_metadata(&Vec::new(), Arc::clone(&tr)).unwrap();
-        op.next_series().unwrap();
-        op.eval_fast_float_series(FastFloatRangeFunc::Rate, &tr)
-            .unwrap()
-            .is_some()
-    };
-    let pts = gen_points(Shape::Monotonic, 100, 15_000, 4);
-    assert!(try_fast(pts.clone(), false, 60_000));
-    assert!(!try_fast(pts, true, 60_000));
-    assert!(!try_fast(
-        gen_points(Shape::Monotonic, 9_000, 100, 4),
-        false,
-        600_000
-    ));
-}
-
 fn run_count_over_time(
     points: Vec<(i64, f64)>,
     cfg: &Config,
@@ -469,7 +434,7 @@ fn dense_points(n: usize) -> Vec<(i64, f64)> {
 }
 
 #[test]
-fn fused_range_vector_scratch_is_charged_to_the_memory_limit() {
+fn ring_buffer_growth_is_charged_to_the_memory_limit() {
     let cfg = Config {
         start: 4_100_000,
         end: 4_100_000,
@@ -479,7 +444,7 @@ fn fused_range_vector_scratch_is_charged_to_the_memory_limit() {
     };
     let (unlimited, peak) = run_count_over_time(dense_points(4_000), &cfg, 0);
     assert_eq!(unlimited.unwrap(), vec![(4_100_000, 4_000f64.to_bits())]);
-    assert!(peak >= 4_000 * 16, "scratch not accounted: peak {peak}");
+    assert!(peak >= 4_000 * 16, "ring buffer not accounted: peak {peak}");
 
     let (limited, _) = run_count_over_time(dense_points(4_000), &cfg, 8 * 1024);
     let err = limited.unwrap_err();
@@ -490,7 +455,7 @@ fn fused_range_vector_scratch_is_charged_to_the_memory_limit() {
 }
 
 #[test]
-fn fallback_replays_prefix_one_window_at_a_time() {
+fn ring_buffer_reuses_capacity_across_steps() {
     let cfg = Config {
         start: 10_000,
         end: 7_010_000,

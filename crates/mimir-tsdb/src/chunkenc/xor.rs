@@ -289,7 +289,7 @@ impl<'a> XorIterator<'a> {
         }
         let num_total = u16::from_be_bytes([b[0], b[1]]);
         Self {
-            br: BitReader::new(&b[CHUNK_HEADER_SIZE..]),
+            br: BitReader::new(&b[CHUNK_HEADER_SIZE..]).with_short_tail_reads(),
             num_total,
             num_read: 0,
             leading: 0,
@@ -401,7 +401,8 @@ impl<'a> XorIterator<'a> {
                             } else {
                                 (1u64 << mbits) - 1
                             };
-                        let vbits = self.val.to_bits() ^ (masked << self.trailing);
+                        let vbits = self.val.to_bits()
+                            ^ masked.checked_shl(u32::from(self.trailing)).unwrap_or(0);
                         self.val = f64::from_bits(vbits);
                         self.num_read += 1;
                         return Ok(Some((self.t, self.val)));
@@ -482,16 +483,10 @@ pub(crate) fn xor_read(
         return Ok(());
     }
 
+    // Go computes these with uint8 arithmetic, so out-of-range values wrap
+    // instead of producing an error. Match that behavior exactly.
     let (_new_leading, new_trailing, mbits) = if !br.read_bit()? {
-        let Some(mb) = 64u8
-            .checked_sub(*leading)
-            .and_then(|r| r.checked_sub(*trailing))
-        else {
-            return Err(ChunkError::InvalidChunk);
-        };
-        if mb == 0 {
-            return Err(ChunkError::InvalidChunk);
-        }
+        let mb = 64u8.wrapping_sub(*leading).wrapping_sub(*trailing);
         (*leading, *trailing, mb)
     } else {
         let nl = br.read_bits(5)? as u8;
@@ -499,16 +494,14 @@ pub(crate) fn xor_read(
         if mb == 0 {
             mb = 64;
         }
-        let Some(nt) = 64u8.checked_sub(nl).and_then(|r| r.checked_sub(mb)) else {
-            return Err(ChunkError::InvalidChunk);
-        };
+        let nt = 64u8.wrapping_sub(nl).wrapping_sub(mb);
         *leading = nl;
         *trailing = nt;
         (nl, nt, mb)
     };
 
     let bits = br.read_bits(mbits)?;
-    let vbits = value.to_bits() ^ (bits << new_trailing);
+    let vbits = value.to_bits() ^ bits.checked_shl(u32::from(new_trailing)).unwrap_or(0);
     *value = f64::from_bits(vbits);
     Ok(())
 }
@@ -616,9 +609,10 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_xor_nl_plus_mb_gt_64_returns_error_not_panic() {
+    fn xor_out_of_range_leading_plus_mbits_matches_go_wrapping_arithmetic() {
         // 2 samples: sample 0 = (t=100, v=1.0), sample 1 = dod=0 ('0'), value ctrl='11',
-        // nl=31 (0b11111), mb=63 (0b111111) => nl + mb = 94 > 64.
+        // nl=31 (0b11111), mb=63 (0b111111). Go wraps 64 - 31 - 63 to 30 and
+        // decodes the sample instead of returning an error.
         let mut bs = BitStream::new();
         bs.write_byte(0);
         bs.write_byte(2); // num_samples = 2
@@ -634,9 +628,10 @@ mod tests {
         let chunk = XorChunk::from_bytes(bs.into_bytes());
         let mut it = chunk.iter();
         assert!(it.next_sample().is_ok()); // sample 0
-        assert!(matches!(it.next_sample(), Err(ChunkError::InvalidChunk)));
+        assert!(it.next_sample().is_ok()); // sample 1, Go-compatible wrap
+        assert_eq!(it.next_sample().unwrap(), None);
 
-        // Ctrl '10' with truncated 64-bit payload when leading=0, trailing=0 returns UnexpectedEof.
+        // Ctrl '10' with truncated 64-bit payload when leading=0, trailing=0 returns EOF.
         let mut bs2 = BitStream::new();
         bs2.write_byte(0);
         bs2.write_byte(2);
@@ -650,7 +645,7 @@ mod tests {
         assert!(it2.next_sample().is_ok());
         assert!(matches!(it2.next_sample(), Err(ChunkError::UnexpectedEof)));
 
-        // Ctrl '10' with full 64-bit payload (matching Go reopened constant-prefix chunk) succeeds.
+        // Ctrl '10' with full 64-bit payload succeeds.
         let mut bs3 = BitStream::new();
         bs3.write_byte(0);
         bs3.write_byte(2);

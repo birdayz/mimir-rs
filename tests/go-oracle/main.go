@@ -190,6 +190,14 @@ func main() {
 		out, err = cmdPrometheusExponentialBuckets(input)
 	case "am-cors-preflight":
 		out, err = cmdAMCORSHeaders(input)
+	case "querier-batch-merge":
+		out, err = cmdW42BatchMerge(input)
+	case "chain-sample-iterator":
+		out, err = cmdW42ChainSampleIterator(input)
+	case "instant-vector-selector":
+		out, err = cmdW42InstantVectorSelector(input)
+	case "range-vector-function":
+		out, err = cmdW42RangeVectorFunction(input)
 	default:
 		if fn := extraCommands[cmd]; fn != nil {
 			out, err = fn(input)

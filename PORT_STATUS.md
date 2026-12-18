@@ -109,6 +109,17 @@ Upstream reference: `grafana/mimir` `main` @ `06de3ebd` (pinned in [`UPSTREAM_MI
 - Tenant federation merge queryables query tenants sequentially (`-tenant-federation.max-concurrent` has no effect) and `cortex_querier_federation_upstream_query_wait_duration_seconds` is not ported; ruler tenant federation (bypass disabled) is not wired.
 - Querier / streaming PromQL: `RangeVectorSelector`'s fast-float scratch buffers (`scratch_floats` + `raw_floats`) are tracked in `MemoryConsumptionTracker`; Go's scalar `fillBuffer` has no scratch buffer.
 
+## W42 — Go-Oracle Iterator Conformance & Querier/Streaming PromQL Parity
+
+- W42 Gap A: InstantVectorSelector smoothed interpolation now matches Go exactly (stale-right NaN emitted as quiet NaN; only ErrHistogramsIncompatibleSchema warns; post-loop memoized/iterator error checks).
+- W42 Gap B: BatchIterator.AtST is unconditionally 0 on every path, matching iteratorAdapter.AtST and fixing remote_read XOR2/HistST wire divergence.
+- W42 Gap E: BatchIterator errors wrap with the exact Go "error reading chunks for series {labels}: {e}" prefix, verified for UTF-8, quotes, and newlines.
+- W42 Bonus: mid-stream decode errors now match Go's silent truncation on Next(), eager constructor Next(1), and error surfacing on Seek; NonOverlappingIterator keeps latent_err until seek.
+- W42 Gap C: ChainedSampleIterator err() now performs a live errors.Join-style newline join over visible child errors; FloatPrefetchSlot tracks monotonic err_reached to preserve read-ahead hiding; no latched self.err remains.
+- W42 Gap D: deleted RangeVectorSelector's tracked scratch/replay path and its custom Drop; streaming now goes through the Go ring-buffer path only, while FunctionOverRangeVector evaluates fast float kernels directly on ring-buffer (head, tail) slices. MemoryConsumptionTracker peak/current/rejections now match the Go oracle by bisection.
+- Added 4 Tier-1 Go-oracle subcommands (querier-batch-merge, chain-sample-iterator, instant-vector-selector, range-vector-function) and the W42 conformance suite under crates/mimir-conformance/tests/w42_iterator_oracle/.
+- Aligned MemoryConsumptionTracker accounting with Go: SeriesMetadata is 24 bytes on amd64, Labels.ByteSize includes Go string headers, bool/int/metadata pool capacity follows Go bucket/cap rules, and stats vectors charge power-of-two capacities.
+
 ## Verified Wave 4 Conformance & Head-to-Head Benchmark Results
 
 ### Differential Conformance (`crates/mimir-conformance/tests/w4_twin_process_conformance.rs`)

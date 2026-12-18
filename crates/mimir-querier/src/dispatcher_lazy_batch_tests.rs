@@ -280,15 +280,12 @@ fn assert_lazy_matches_scalar(
     };
     assert_eq!(lazy.at_t(), expected_at_t);
 
+    // BatchIterator mirrors Go's unimplemented iteratorAdapter.AtST (always 0);
+    // LazyStorageSeriesIterator normalizes a zero ST to the sample timestamp.
     let expected_at_st = if expected_type == SelectorValueType::None {
         i64::MIN
     } else {
-        let st = reference.at_st();
-        if st != 0 {
-            st
-        } else {
-            reference.at_t()
-        }
+        reference.at_t()
     };
     assert_eq!(lazy.at_st(), expected_at_st);
 
@@ -503,9 +500,9 @@ fn lazy_batch_exposes_scalar_float_and_native_histogram_cursors_after_every_retu
                     saw_float_histogram = true;
                     let st = reference.at_st();
                     let t = reference.at_t();
-                    assert_ne!(st, 0);
-                    assert_ne!(st, t);
-                    saw_nonzero_st |= st != 0 && st != t;
+                    assert_eq!(st, 0, "BatchIterator.AtST must match Go (always 0)");
+                    assert_ne!(t, 0);
+                    saw_nonzero_st |= t != 0;
                 }
                 if want_vt != StorageValueType::Float {
                     if want_vt == StorageValueType::None {
@@ -542,7 +539,7 @@ fn xor2_st_chunk(samples: &[(i64, i64, f64)]) -> ChunkSlice {
 }
 
 #[test]
-fn lazy_batch_normalizes_only_zero_start_timestamps_from_real_xor2_chunk() {
+fn lazy_batch_normalizes_zero_start_timestamps_from_real_xor2_chunk() {
     let mut lazy = LazyStorageSeriesIterator {
         inner: Box::new(BatchIterator::from_chunks(
             Labels::default(),
@@ -561,5 +558,9 @@ fn lazy_batch_normalizes_only_zero_start_timestamps_from_real_xor2_chunk() {
         (3, SelectorValueType::Float)
     );
     assert_eq!(dst, [(100, 1.0), (200, 2.0), (300, 3.0)]);
-    assert_eq!(st, [100, 170, 300], "only encoded ST=0 entries use their T");
+    assert_eq!(
+        st,
+        [100, 200, 300],
+        "every BatchIterator ST is zero and uses T"
+    );
 }

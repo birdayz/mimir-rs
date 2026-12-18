@@ -561,7 +561,7 @@ fn finite_stop_then_resume_matches_scalar_at_every_boundary() {
 }
 
 #[test]
-fn buffered_float_start_timestamps_are_preserved_for_xor2_sources() {
+fn buffered_float_start_timestamps_are_zero_for_xor2_sources() {
     use mimir_storage::chunk::prometheus_chunk::new_from_encoding_id_and_bytes;
     use mimir_storage::chunk::Encoding;
 
@@ -599,10 +599,7 @@ fn buffered_float_start_timestamps_are_preserved_for_xor2_sources() {
         scalar_sts.push((scalar.at_t(), scalar.at_st()));
     }
     assert!(scalar_terminated, "scalar Xor2 drain never reached EOF");
-    assert_eq!(
-        scalar_sts,
-        vec![(1000, 400), (2000, 500), (3000, 300), (4000, 600)]
-    );
+    assert_eq!(scalar_sts, vec![(1000, 0), (2000, 0), (3000, 0), (4000, 0)]);
 
     let a = build(&[(100, 1000, 1.0), (200, 2000, 2.0), (300, 3000, 3.0)]);
     let b = build(&[(400, 1000, 4.0), (500, 2000, 5.0), (600, 4000, 6.0)]);

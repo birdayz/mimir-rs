@@ -563,8 +563,14 @@ fn refill_inline(data: &[u8], byte_pos: &mut usize, bit_buf: &mut u64, valid_bit
         let mut w = [0u8; 8];
         w.copy_from_slice(&data[*byte_pos..*byte_pos + 8]);
         let w = u64::from_be_bytes(w);
-        *bit_buf |= w >> *valid_bits;
-        let consumed = (64 - *valid_bits) / 8;
+        let room = 64 - *valid_bits;
+        let consumed = room / 8;
+        let residual = room % 8;
+        // Only append the whole bytes that fit after the valid bits. The
+        // remaining bits must stay in data for the next refill; inserting them
+        // now would leave them below the valid window where a later shift moves
+        // them into the bitstream as duplicated/garbage bits.
+        *bit_buf |= (w >> *valid_bits) & (!0u64 << residual);
         *byte_pos += usize::from(consumed);
         *valid_bits += consumed * 8;
     } else {
@@ -576,7 +582,7 @@ fn refill_inline(data: &[u8], byte_pos: &mut usize, bit_buf: &mut u64, valid_bit
     }
 }
 
-/// Reads `n` (1..=32) bits, refilling as needed.
+/// Reads n (1..=32) bits, refilling as needed.
 #[inline(always)]
 fn take_bits(
     data: &[u8],
@@ -597,190 +603,280 @@ fn take_bits(
     Some(v)
 }
 
+#[inline(always)]
+fn bitmask(nbits: u8) -> u64 {
+    if nbits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << nbits) - 1
+    }
+}
+
+/// Go bit test used by the XOR fast paths: (buffer >> (valid - from_top)) & 1.
+/// Go shifts are by uint8 and produce zero for counts >= 64.
+#[inline(always)]
+fn bit_from_top(bit_buf: u64, valid: u8, from_top: u8) -> bool {
+    let shift = valid.wrapping_sub(from_top);
+    shift < 64 && (bit_buf >> shift) & 1 != 0
+}
+
+/// Exact port of Prometheus' bstreamReader.loadNextBuffer. nbits is the
+/// minimum number of bits the caller still needs; it decides how many bytes
+/// the short-tail path loads.
+#[inline(always)]
+fn load_next_buffer_inline(
+    data: &[u8],
+    byte_pos: &mut usize,
+    bit_buf: &mut u64,
+    valid_bits: &mut u8,
+    nbits: u8,
+) -> bool {
+    if *byte_pos >= data.len() {
+        return false;
+    }
+    if *byte_pos + 8 < data.len() {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&data[*byte_pos..*byte_pos + 8]);
+        *bit_buf = u64::from_be_bytes(w);
+        *byte_pos += 8;
+        *valid_bits = 64;
+        return true;
+    }
+
+    let mut nbytes = usize::from(nbits / 8) + 1;
+    if *byte_pos + nbytes > data.len() {
+        nbytes = data.len() - *byte_pos;
+    }
+    let mut buffer = 0u64;
+    let mut skip = 0usize;
+    if *byte_pos + nbytes == data.len() {
+        // Go snapshots the final byte at iterator construction because it can
+        // be concurrently written. Chunks here are immutable, so it matches.
+        if let Some(&last) = data.last() {
+            buffer |= u64::from(last);
+        }
+        skip = 1;
+    }
+    for i in 0..nbytes.saturating_sub(skip) {
+        buffer |= u64::from(data[*byte_pos + i]) << (8 * (nbytes - i - 1));
+    }
+    *bit_buf = buffer;
+    *byte_pos += nbytes;
+    *valid_bits = (nbytes * 8) as u8;
+    true
+}
+
+/// Exact port of Prometheus' bstreamReader.readBit.
+#[inline(always)]
+fn read_bit_inline(
+    data: &[u8],
+    byte_pos: &mut usize,
+    bit_buf: &mut u64,
+    valid_bits: &mut u8,
+) -> Result<bool, TsdbChunkError> {
+    if *valid_bits == 0 && !load_next_buffer_inline(data, byte_pos, bit_buf, valid_bits, 1) {
+        return Err(TsdbChunkError::UnexpectedEof);
+    }
+    *valid_bits = valid_bits.wrapping_sub(1);
+    Ok(*valid_bits < 64 && (*bit_buf >> *valid_bits) & 1 != 0)
+}
+
+/// Exact port of Prometheus' bstreamReader.readBits. Short tail loads are
+/// allowed: missing low bits read as zero and valid wraps, matching the Go
+/// uint8 arithmetic in the cross-buffer path.
+#[inline(always)]
+fn read_bits_inline(
+    data: &[u8],
+    byte_pos: &mut usize,
+    bit_buf: &mut u64,
+    valid_bits: &mut u8,
+    nbits: u8,
+) -> Result<u64, TsdbChunkError> {
+    if nbits == 0 {
+        return Ok(0);
+    }
+    debug_assert!(nbits <= 64);
+    if *valid_bits == 0 && !load_next_buffer_inline(data, byte_pos, bit_buf, valid_bits, nbits) {
+        return Err(TsdbChunkError::UnexpectedEof);
+    }
+    if nbits <= *valid_bits {
+        *valid_bits -= nbits;
+        let v = if *valid_bits >= 64 {
+            0
+        } else {
+            (*bit_buf >> *valid_bits) & bitmask(nbits)
+        };
+        return Ok(v);
+    }
+
+    let remaining = nbits - *valid_bits;
+    let high = if remaining >= 64 {
+        0
+    } else {
+        (*bit_buf & bitmask(*valid_bits)) << remaining
+    };
+    let mut v = high;
+    *valid_bits = 0;
+    if !load_next_buffer_inline(data, byte_pos, bit_buf, valid_bits, remaining) {
+        return Err(TsdbChunkError::UnexpectedEof);
+    }
+    let shift = valid_bits.wrapping_sub(remaining);
+    if shift < 64 {
+        v |= (*bit_buf >> shift) & bitmask(remaining);
+    }
+    *valid_bits = shift;
+    Ok(v)
+}
+
 impl XorState {
-    /// Register-local decode loop for samples with `num_read >= 2`. Calls
-    /// `emit(t, value_bits)` per sample; stops when it returns `true`
-    /// (returning `true`), at the end of the chunk, or on error.
+    /// Go xorIterator.readValue for the scalar and register-local decode paths.
+    #[inline(always)]
+    fn read_value_state(&mut self, data: &[u8]) -> Result<(), TsdbChunkError> {
+        if self.valid_bits >= 1 {
+            let value_unchanged = !bit_from_top(self.bit_buf, self.valid_bits, 1);
+            if value_unchanged {
+                self.valid_bits -= 1;
+                return Ok(());
+            }
+            if self.leading != 0xff {
+                // Go uint8 arithmetic: 64 - leading - trailing.
+                let mbits = 64u8.wrapping_sub(self.leading).wrapping_sub(self.trailing);
+                let needed = 2u8.wrapping_add(mbits);
+                if self.valid_bits >= needed {
+                    let reuse = !bit_from_top(self.bit_buf, self.valid_bits, 2);
+                    if reuse {
+                        self.valid_bits -= 2;
+                        let shift = self.valid_bits.wrapping_sub(mbits);
+                        let bits = if shift >= 64 {
+                            0
+                        } else {
+                            (self.bit_buf >> shift) & bitmask(mbits)
+                        };
+                        self.valid_bits = self.valid_bits.wrapping_sub(mbits);
+                        if self.trailing < 64 {
+                            self.val = f64::from_bits(self.val.to_bits() ^ (bits << self.trailing));
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        if !self.read_bit(data)? {
+            return Ok(());
+        }
+        let (new_trailing, mbits) = if !self.read_bit(data)? {
+            let mb = 64u8.wrapping_sub(self.leading).wrapping_sub(self.trailing);
+            (self.trailing, mb)
+        } else {
+            let nl = self.read_bits(5, data)? as u8;
+            let mut mb = self.read_bits(6, data)? as u8;
+            if mb == 0 {
+                mb = 64;
+            }
+            let nt = 64u8.wrapping_sub(nl).wrapping_sub(mb);
+            self.leading = nl;
+            self.trailing = nt;
+            (nt, mb)
+        };
+        let bits = self.read_bits(mbits, data)?;
+        if new_trailing < 64 {
+            self.val = f64::from_bits(self.val.to_bits() ^ (bits << new_trailing));
+        }
+        Ok(())
+    }
+
+    /// One sample, exactly matching Go xorIterator.Next.
+    fn decode_next_sample(&mut self, data: &[u8]) -> Result<bool, TsdbChunkError> {
+        if self.num_read == self.num_total {
+            return Ok(false);
+        }
+        if self.num_read == 0 {
+            self.t = self.read_varint(data)?;
+            self.val = f64::from_bits(self.read_bits(64, data)?);
+            self.num_read += 1;
+            return Ok(true);
+        }
+        if self.num_read == 1 {
+            self.t_delta = self.read_uvarint(data)?;
+            self.t = self.t.wrapping_add(self.t_delta as i64);
+            self.read_value_state(data)?;
+            self.num_read += 1;
+            return Ok(true);
+        }
+
+        // Fast path: for the most common case of regular scrape intervals,
+        // dod is 0 which is encoded as a single 0 bit.
+        if self.valid_bits >= 1 {
+            let dod_zero = !bit_from_top(self.bit_buf, self.valid_bits, 1);
+            if dod_zero {
+                self.valid_bits -= 1;
+                self.t = self.t.wrapping_add(self.t_delta as i64);
+                self.read_value_state(data)?;
+                self.num_read += 1;
+                return Ok(true);
+            }
+        }
+
+        let mut d: u8 = 0;
+        for _ in 0..4 {
+            d <<= 1;
+            if !self.read_bit(data)? {
+                break;
+            }
+            d |= 1;
+        }
+        let mut sz: u8 = 0;
+        let mut dod: i64 = 0;
+        match d {
+            0b0 => {}
+            0b10 => sz = 14,
+            0b110 => sz = 17,
+            0b1110 => sz = 20,
+            _ => dod = self.read_bits(64, data)? as i64,
+        }
+        if sz != 0 {
+            let mut bits = self.read_bits(sz, data)?;
+            if bits > (1u64 << (sz - 1)) {
+                bits = bits.wrapping_sub(1u64 << sz);
+            }
+            dod = bits as i64;
+        }
+        self.t_delta = (self.t_delta as i64).wrapping_add(dod) as u64;
+        self.t = self.t.wrapping_add(self.t_delta as i64);
+        self.read_value_state(data)?;
+        self.num_read += 1;
+        Ok(true)
+    }
+
+    /// Register-local batch loop. It calls the same exact sample decoder as
+    /// scan so both paths observe identical state transitions.
     #[inline(always)]
     fn decode_run(&mut self, data: &[u8], mut emit: impl FnMut(i64, u64) -> bool) -> bool {
         debug_assert!(self.num_read >= 2);
-        if self.err.is_some() {
-            return false;
-        }
-        let mut byte_pos = self.byte_pos;
-        let mut bit_buf = self.bit_buf;
-        let mut valid_bits = self.valid_bits;
-        let mut num_read = self.num_read;
-        let num_total = self.num_total;
-        let mut t = self.t;
-        let mut val_bits = self.val.to_bits();
-        let mut t_delta = self.t_delta;
-        let mut leading = self.leading;
-        let mut trailing = self.trailing;
-        let mut err: Option<TsdbChunkError> = None;
         let mut stopped = false;
         let mut advanced = false;
-
-        'outer: while num_read < num_total {
-            if valid_bits < 56 {
-                refill_inline(data, &mut byte_pos, &mut bit_buf, &mut valid_bits);
+        while self.num_read < self.num_total {
+            if self.err.is_some() {
+                break;
             }
-            if valid_bits == 0 {
-                err = Some(TsdbChunkError::UnexpectedEof);
-                break 'outer;
-            }
-            if (bit_buf as i64) >= 0 {
-                bit_buf <<= 1;
-                valid_bits -= 1;
-                t = t.wrapping_add(t_delta as i64);
-            } else {
-                let top = bit_buf >> 60;
-                let (ctl, sz): (u8, u8) = if top & 0b0100 == 0 {
-                    (2, 14)
-                } else if top & 0b0010 == 0 {
-                    (3, 17)
-                } else if top & 0b0001 == 0 {
-                    (4, 20)
-                } else {
-                    (4, 64)
-                };
-                let dod: i64 = if sz == 64 {
-                    bit_buf <<= 4;
-                    valid_bits -= 4;
-                    let Some(hi) =
-                        take_bits(data, &mut byte_pos, &mut bit_buf, &mut valid_bits, 32)
-                    else {
-                        err = Some(TsdbChunkError::UnexpectedEof);
-                        break 'outer;
-                    };
-                    let Some(lo) =
-                        take_bits(data, &mut byte_pos, &mut bit_buf, &mut valid_bits, 32)
-                    else {
-                        err = Some(TsdbChunkError::UnexpectedEof);
-                        break 'outer;
-                    };
-                    ((hi << 32) | lo) as i64
-                } else {
-                    let need = ctl + sz;
-                    if valid_bits < need {
-                        err = Some(TsdbChunkError::UnexpectedEof);
-                        break 'outer;
+            match self.decode_next_sample(data) {
+                Ok(true) => {
+                    advanced = true;
+                    if emit(self.t, self.val.to_bits()) {
+                        stopped = true;
+                        break;
                     }
-                    let mut bits = (bit_buf << ctl) >> (64 - u32::from(sz));
-                    bit_buf <<= need;
-                    valid_bits -= need;
-                    if bits > (1u64 << (sz - 1)) {
-                        bits = bits.wrapping_sub(1u64 << sz);
-                    }
-                    bits as i64
-                };
-                t_delta = (t_delta as i64).wrapping_add(dod) as u64;
-                t = t.wrapping_add(t_delta as i64);
-            }
-
-            if valid_bits < 16 {
-                refill_inline(data, &mut byte_pos, &mut bit_buf, &mut valid_bits);
-            }
-            if valid_bits == 0 {
-                err = Some(TsdbChunkError::UnexpectedEof);
-                break 'outer;
-            }
-            if (bit_buf as i64) >= 0 {
-                bit_buf <<= 1;
-                valid_bits -= 1;
-            } else {
-                if valid_bits < 2 {
-                    err = Some(TsdbChunkError::UnexpectedEof);
-                    break 'outer;
                 }
-                let mbits: u8;
-                if (bit_buf & (1u64 << 62)) == 0 {
-                    bit_buf <<= 2;
-                    valid_bits -= 2;
-                    let used = u16::from(leading) + u16::from(trailing);
-                    if used >= 64 {
-                        err = Some(TsdbChunkError::InvalidChunk);
-                        break 'outer;
-                    }
-                    mbits = (64 - used) as u8;
-                } else {
-                    if valid_bits < 13 {
-                        err = Some(TsdbChunkError::UnexpectedEof);
-                        break 'outer;
-                    }
-                    let nl = ((bit_buf << 2) >> 59) as u8;
-                    let mut mb = ((bit_buf << 7) >> 58) as u8;
-                    bit_buf <<= 13;
-                    valid_bits -= 13;
-                    if mb == 0 {
-                        mb = 64;
-                    }
-                    let used = u16::from(nl) + u16::from(mb);
-                    if used > 64 {
-                        err = Some(TsdbChunkError::InvalidChunk);
-                        break 'outer;
-                    }
-                    let nt = (64 - used) as u8;
-                    leading = nl;
-                    trailing = nt;
-                    mbits = mb;
+                Ok(false) => break,
+                Err(e) => {
+                    self.err = Some(ChunkError::from(e));
+                    break;
                 }
-                let v: u64;
-                if mbits <= 56 {
-                    if valid_bits < mbits {
-                        refill_inline(data, &mut byte_pos, &mut bit_buf, &mut valid_bits);
-                        if valid_bits < mbits {
-                            err = Some(TsdbChunkError::UnexpectedEof);
-                            break 'outer;
-                        }
-                    }
-                    v = bit_buf >> (64 - u32::from(mbits));
-                    bit_buf <<= mbits;
-                    valid_bits -= mbits;
-                } else {
-                    let Some(hi) = take_bits(
-                        data,
-                        &mut byte_pos,
-                        &mut bit_buf,
-                        &mut valid_bits,
-                        mbits - 32,
-                    ) else {
-                        err = Some(TsdbChunkError::UnexpectedEof);
-                        break 'outer;
-                    };
-                    let Some(lo) =
-                        take_bits(data, &mut byte_pos, &mut bit_buf, &mut valid_bits, 32)
-                    else {
-                        err = Some(TsdbChunkError::UnexpectedEof);
-                        break 'outer;
-                    };
-                    v = (hi << 32) | lo;
-                }
-                val_bits ^= v << trailing;
-            }
-
-            num_read += 1;
-            advanced = true;
-            if emit(t, val_bits) {
-                stopped = true;
-                break 'outer;
             }
         }
-
-        self.byte_pos = byte_pos;
-        self.bit_buf = bit_buf;
-        self.valid_bits = valid_bits;
-        self.num_read = num_read;
-        self.t = t;
-        self.val = f64::from_bits(val_bits);
-        self.t_delta = t_delta;
-        self.leading = leading;
-        self.trailing = trailing;
         if advanced {
             self.has_current = true;
-        }
-        if let Some(e) = err {
-            self.err = Some(ChunkError::from(e));
         }
         stopped
     }
@@ -823,50 +919,25 @@ impl XorState {
         self.has_current = false;
     }
 
-    #[inline(always)]
-    fn refill(&mut self, data: &[u8]) {
-        refill_inline(
+    #[inline]
+    fn read_bits(&mut self, nbits: u8, data: &[u8]) -> Result<u64, TsdbChunkError> {
+        read_bits_inline(
             data,
             &mut self.byte_pos,
             &mut self.bit_buf,
             &mut self.valid_bits,
-        );
-    }
-
-    #[inline]
-    fn read_bits(&mut self, nbits: u8, data: &[u8]) -> Result<u64, TsdbChunkError> {
-        if nbits == 0 {
-            return Ok(0);
-        }
-        if nbits > 32 {
-            let hi = self.read_bits(nbits - 32, data)?;
-            let lo = self.read_bits(32, data)?;
-            return Ok((hi << 32) | lo);
-        }
-        if self.valid_bits < nbits {
-            self.refill(data);
-            if self.valid_bits < nbits {
-                return Err(TsdbChunkError::UnexpectedEof);
-            }
-        }
-        let v = self.bit_buf >> (64 - u32::from(nbits));
-        self.bit_buf <<= nbits;
-        self.valid_bits -= nbits;
-        Ok(v)
+            nbits,
+        )
     }
 
     #[inline]
     fn read_bit(&mut self, data: &[u8]) -> Result<bool, TsdbChunkError> {
-        if self.valid_bits == 0 {
-            self.refill(data);
-            if self.valid_bits == 0 {
-                return Err(TsdbChunkError::UnexpectedEof);
-            }
-        }
-        let b = (self.bit_buf >> 63) != 0;
-        self.bit_buf <<= 1;
-        self.valid_bits -= 1;
-        Ok(b)
+        read_bit_inline(
+            data,
+            &mut self.byte_pos,
+            &mut self.bit_buf,
+            &mut self.valid_bits,
+        )
     }
 
     fn read_uvarint(&mut self, data: &[u8]) -> Result<u64, TsdbChunkError> {
@@ -892,101 +963,13 @@ impl XorState {
         Ok(if (ux & 1) != 0 { !x } else { x })
     }
 
-    fn read_value(&mut self, data: &[u8]) -> Result<(), TsdbChunkError> {
-        if !self.read_bit(data)? {
-            return Ok(());
-        }
-        let (new_trailing, mbits) = if !self.read_bit(data)? {
-            let Some(mb) = 64u8
-                .checked_sub(self.leading)
-                .and_then(|r| r.checked_sub(self.trailing))
-            else {
-                return Err(TsdbChunkError::InvalidChunk);
-            };
-            if mb == 0 {
-                return Err(TsdbChunkError::InvalidChunk);
-            }
-            (self.trailing, mb)
-        } else {
-            let nl = self.read_bits(5, data)? as u8;
-            let mut mb = self.read_bits(6, data)? as u8;
-            if mb == 0 {
-                mb = 64;
-            }
-            let Some(nt) = 64u8.checked_sub(nl).and_then(|r| r.checked_sub(mb)) else {
-                return Err(TsdbChunkError::InvalidChunk);
-            };
-            self.leading = nl;
-            self.trailing = nt;
-            (nt, mb)
-        };
-        let bits = self.read_bits(mbits, data)?;
-        self.val = f64::from_bits(self.val.to_bits() ^ (bits << new_trailing));
-        Ok(())
-    }
-
-    fn decode_next(&mut self, data: &[u8]) -> Result<bool, TsdbChunkError> {
-        if self.num_read == self.num_total {
-            return Ok(false);
-        }
-        if self.num_read == 0 {
-            let t = self.read_varint(data)?;
-            let v_bits = self.read_bits(64, data)?;
-            self.t = t;
-            self.val = f64::from_bits(v_bits);
-            self.num_read += 1;
-            return Ok(true);
-        }
-        if self.num_read == 1 {
-            let t_delta = self.read_uvarint(data)?;
-            self.t_delta = t_delta;
-            self.t = self.t.wrapping_add(t_delta as i64);
-            self.read_value(data)?;
-            self.num_read += 1;
-            return Ok(true);
-        }
-
-        let mut d: u8 = 0;
-        for _ in 0..4 {
-            d <<= 1;
-            if !self.read_bit(data)? {
-                break;
-            }
-            d |= 1;
-        }
-        let mut sz: u8 = 0;
-        let mut dod: i64 = 0;
-        match d {
-            0b0 => {}
-            0b10 => sz = 14,
-            0b110 => sz = 17,
-            0b1110 => sz = 20,
-            _ => dod = self.read_bits(64, data)? as i64,
-        }
-        if sz != 0 {
-            let mut bits = self.read_bits(sz, data)?;
-            if bits > (1u64 << (sz - 1)) {
-                bits = bits.wrapping_sub(1u64 << sz);
-            }
-            dod = bits as i64;
-        }
-        self.t_delta = (self.t_delta as i64).wrapping_add(dod) as u64;
-        self.t = self.t.wrapping_add(self.t_delta as i64);
-        self.read_value(data)?;
-        self.num_read += 1;
-        Ok(true)
-    }
-
     /// Advances to the next sample; `false` at the end or on error.
     #[inline]
     fn advance_with_data(&mut self, data: &[u8]) -> bool {
-        if self.err.is_some() {
+        if self.err.is_some() || self.num_read == self.num_total {
             return false;
         }
-        if self.num_read >= 2 {
-            return self.decode_run(data, |_, _| true);
-        }
-        match self.decode_next(data) {
+        match self.decode_next_sample(data) {
             Ok(true) => {
                 self.has_current = true;
                 true
@@ -1033,18 +1016,20 @@ impl Iterator for StreamingXorIterator {
             }
         }
         let data = xor_data(&self.chunk);
-        while self.st.num_read < 2 {
-            if !self.st.advance_with_data(data) {
-                return ValueType::None;
+        loop {
+            match self.st.decode_next_sample(data) {
+                Ok(true) => {
+                    self.st.has_current = true;
+                    if self.st.t >= time {
+                        return ValueType::Float;
+                    }
+                }
+                Ok(false) => return ValueType::None,
+                Err(e) => {
+                    self.st.err = Some(ChunkError::from(e));
+                    return ValueType::None;
+                }
             }
-            if self.st.t >= time {
-                return ValueType::Float;
-            }
-        }
-        if self.st.decode_run(data, |t, _| t >= time) {
-            ValueType::Float
-        } else {
-            ValueType::None
         }
     }
 
@@ -3424,7 +3409,22 @@ mod streaming_xor_tests {
                 }
                 assert_eq!(got, want, "cut={cut}");
                 assert_eq!(s.err(), want_err, "cut={cut}");
-                assert_eq!(s.find_at_or_after(0), ValueType::None);
+
+                // Mimir's chunk iterator wrapper rewinds to a fresh iterator
+                // when the current timestamp is past the seek target.
+                let mut reference = x.iter();
+                while matches!(reference.next_sample(), Ok(Some(_))) {}
+                let want_seek = if reference.at().0 > 0 {
+                    let mut fresh = x.iter();
+                    matches!(fresh.seek(0), Ok(Some(_)))
+                } else {
+                    matches!(reference.seek(0), Ok(Some(_)))
+                };
+                assert_eq!(
+                    s.find_at_or_after(0) != ValueType::None,
+                    want_seek,
+                    "cut={cut}"
+                );
             }
         }
     }
@@ -3500,11 +3500,13 @@ mod streaming_xor_tests {
                 .map(|i| (i * 1000, i as f64 * 1.1))
                 .collect::<Vec<_>>(),
         );
-        let cut = truncated(&full, full.as_bytes().len() - 3);
+        // Cut inside the second sample's timestamp delta. Go decodes the
+        // first sample and reports an EOF on the truncated tail.
+        let cut = truncated(&full, 11);
         let mut it = StreamingXorIterator::new(cut);
         let mut dst = [(0i64, 0f64); 64];
         let n = it.fill_float_samples(&mut dst, i64::MAX);
-        assert!(n < 50);
+        assert_eq!(n, 1);
         assert!(it.err().is_some());
     }
 

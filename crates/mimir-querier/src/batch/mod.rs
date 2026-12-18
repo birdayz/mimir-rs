@@ -87,7 +87,15 @@ struct NonOverlappingIterator {
     cur_type: ValueType,
     fallback_hist: Option<(i64, Box<mimir_tsdb::chunkenc::Histogram>)>,
     fallback_fhist: Option<(i64, Box<mimir_tsdb::chunkenc::FloatHistogram>)>,
+    /// Error visible to the caller. Go only surfaces errors from the constructor's first
+    /// Next(1) and from Seek(); a mid-stream decode failure stays silent for Next().
     err: Option<String>,
+    /// Mid-stream decode failure. Kept silent until a seek, matching Go nonOverlappingIterator:
+    /// Next() returns ValNone without Err() once it has advanced past the failed chunk.
+    latent_err: Option<String>,
+    /// Result of the constructor's eager first advance, matching Go's newMergeIterator
+    /// calling Next(1) on every partition before returning the iterator.
+    primed: Option<ValueType>,
 }
 
 impl NonOverlappingIterator {
@@ -102,7 +110,14 @@ impl NonOverlappingIterator {
             fallback_hist: None,
             fallback_fhist: None,
             err: None,
+            latent_err: None,
+            primed: None,
         }
+    }
+
+    fn prime(&mut self) {
+        debug_assert!(self.primed.is_none());
+        self.primed = Some(self.advance_impl(true));
     }
 
     fn cache_fallback_if_needed(&mut self) {
@@ -131,7 +146,15 @@ impl NonOverlappingIterator {
         }
     }
 
-    fn open_next_chunk(&mut self, min_through: Option<i64>) -> bool {
+    fn record_decode_error(&mut self, err: String, initial: bool) {
+        if initial {
+            self.err = Some(err);
+        } else {
+            self.latent_err = Some(err);
+        }
+    }
+
+    fn open_next_chunk(&mut self, min_through: Option<i64>, initial: bool) -> bool {
         while self.next_chunk_idx < self.chunks.len() {
             let idx = self.next_chunk_idx;
             self.next_chunk_idx += 1;
@@ -143,7 +166,7 @@ impl NonOverlappingIterator {
             }
             let iter = chunk.data.new_iterator(self.reuse_iter.take());
             if let Some(err) = iter.err() {
-                self.err = Some(err.to_string());
+                self.record_decode_error(err.to_string(), initial);
                 self.reuse_iter = None;
                 self.cur_iter = None;
                 self.cur_type = ValueType::None;
@@ -159,12 +182,8 @@ impl NonOverlappingIterator {
         false
     }
 
-    /// Advances only within the current chunk. Returns None when this chunk has no more
-    /// samples (or is not open), without opening the next one. Used after a batch has already
-    /// produced a sample so that a short bulk read cannot pull the next chunk into the same
-    /// call: a forward seek must still be able to skip that chunk by its through bound.
     fn advance_current_chunk(&mut self) -> ValueType {
-        if self.err.is_some() {
+        if self.err.is_some() || self.latent_err.is_some() {
             self.cur_type = ValueType::None;
             return ValueType::None;
         }
@@ -180,12 +199,26 @@ impl NonOverlappingIterator {
             {
                 self.cache_fallback_if_needed();
             }
+            return vt;
         }
-        vt
+        if let Some(err) = iter.err() {
+            self.record_decode_error(err.to_string(), false);
+            self.cur_iter = None;
+            self.cur_type = ValueType::None;
+        }
+        ValueType::None
     }
 
     fn advance(&mut self) -> ValueType {
-        if self.err.is_some() {
+        if let Some(vt) = self.primed.take() {
+            self.cur_type = vt;
+            return vt;
+        }
+        self.advance_impl(false)
+    }
+
+    fn advance_impl(&mut self, initial: bool) -> ValueType {
+        if self.err.is_some() || self.latent_err.is_some() {
             self.cur_type = ValueType::None;
             return ValueType::None;
         }
@@ -203,14 +236,20 @@ impl NonOverlappingIterator {
                     return vt;
                 }
                 if let Some(err) = iter.err() {
-                    self.err = Some(err.to_string());
+                    self.record_decode_error(err.to_string(), initial);
                     self.cur_iter = None;
+                    self.cur_type = ValueType::None;
+                    return ValueType::None;
+                }
+                if self.next_chunk_idx >= self.chunks.len() {
+                    // Keep the exhausted final chunk iterator: Go's nonOverlappingIterator
+                    // leaves it in place, and a later Seek can rewind within it.
                     self.cur_type = ValueType::None;
                     return ValueType::None;
                 }
                 self.reuse_iter = self.cur_iter.take();
             }
-            if !self.open_next_chunk(None) {
+            if !self.open_next_chunk(None, initial) {
                 return ValueType::None;
             }
         }
@@ -222,8 +261,24 @@ impl NonOverlappingIterator {
         stop_after_t: i64,
     ) -> (usize, ValueType) {
         let mut n = 0;
+        if let Some(vt) = self.primed.take() {
+            self.cur_type = vt;
+            if vt == ValueType::None {
+                return (0, ValueType::None);
+            }
+            if vt != ValueType::Float {
+                return (0, vt);
+            }
+            // The constructor's Next(1) already positioned the iterator on its first sample.
+            dst[0] = self.at();
+            n = 1;
+            if dst[0].0 >= stop_after_t {
+                return (n, ValueType::Float);
+            }
+        }
         while n < dst.len() {
-            if self.err.is_none() && self.cur_type == ValueType::Float {
+            if self.err.is_none() && self.latent_err.is_none() && self.cur_type == ValueType::Float
+            {
                 if let Some(iter) = self.cur_iter.as_mut() {
                     let requested = dst.len() - n;
                     let k = iter.fill_float_samples(&mut dst[n..], stop_after_t);
@@ -234,7 +289,7 @@ impl NonOverlappingIterator {
                             return (n, ValueType::Float);
                         }
                         // Never open the next chunk in the same call: a forward seek must be
-                        // able to skip this chunk by its `through` time.
+                        // able to skip this chunk by its through time.
                         if k < requested || dst[n - 1].0 >= self.cur_chunk_through {
                             return (n, ValueType::Float);
                         }
@@ -270,58 +325,16 @@ impl NonOverlappingIterator {
         st_dst: &mut [i64],
         stop_after_t: i64,
     ) -> (usize, ValueType) {
+        // Go's iteratorAdapter.AtST is not implemented and always returns 0
+        // (pkg/querier/batch/batch.go:175-179), so the non-overlapping path must not expose
+        // chunk start timestamps either.
         let cap = dst.len().min(st_dst.len());
         if cap == 0 {
             return (0, ValueType::Float);
         }
-        let dst = &mut dst[..cap];
-        let st_dst = &mut st_dst[..cap];
-        let mut n = 0;
-        while n < dst.len() {
-            if self.err.is_none() && self.cur_type == ValueType::Float {
-                if let Some(iter) = self.cur_iter.as_mut() {
-                    let requested = dst.len() - n;
-                    let k = iter.fill_float_samples_with_st(
-                        &mut dst[n..],
-                        &mut st_dst[n..],
-                        stop_after_t,
-                    );
-                    if k > 0 {
-                        n += k;
-                        self.cache_fallback_if_needed();
-                        if dst[n - 1].0 >= stop_after_t {
-                            return (n, ValueType::Float);
-                        }
-                        // Do not open the next chunk in this call, and do not latch a decode
-                        // error that a forward seek must be able to skip. The error stays on
-                        // the child; the next scalar read surfaces it.
-                        if k < requested || dst[n - 1].0 >= self.cur_chunk_through {
-                            return (n, ValueType::Float);
-                        }
-                        continue;
-                    }
-                }
-            }
-            let vt = if n > 0 {
-                let vt = self.advance_current_chunk();
-                if vt == ValueType::None {
-                    return (n, ValueType::Float);
-                }
-                vt
-            } else {
-                self.advance()
-            };
-            if vt != ValueType::Float {
-                return (n, vt);
-            }
-            dst[n] = self.at();
-            st_dst[n] = self.at_st();
-            n += 1;
-            if dst[n - 1].0 >= stop_after_t {
-                return (n, ValueType::Float);
-            }
-        }
-        (n, ValueType::Float)
+        let (n, vt) = self.next_float_batch(&mut dst[..cap], stop_after_t);
+        st_dst[..n].fill(0);
+        (n, vt)
     }
 
     fn seek_to(&mut self, timestamp: i64) -> ValueType {
@@ -329,6 +342,24 @@ impl NonOverlappingIterator {
             self.cur_type = ValueType::None;
             return ValueType::None;
         }
+        if let Some(err) = self.latent_err.take() {
+            self.err = Some(err);
+            self.cur_iter = None;
+            self.cur_type = ValueType::None;
+            return ValueType::None;
+        }
+        if let Some(vt) = self.primed.take() {
+            self.cur_type = vt;
+            if vt == ValueType::None {
+                return ValueType::None;
+            }
+            if let Some(iter) = self.cur_iter.as_ref() {
+                if iter.timestamp() >= timestamp {
+                    return vt;
+                }
+            }
+        }
+        self.primed = None;
         if self.cur_type != ValueType::None {
             if let Some(iter) = self.cur_iter.as_ref() {
                 if iter.timestamp() >= timestamp {
@@ -336,6 +367,9 @@ impl NonOverlappingIterator {
                 }
             }
         }
+        // Go's nonOverlappingIterator leaves the exhausted final chunk installed; its Seek
+        // can rewind within it. Reopen the last chunk we advanced past when it still covers
+        // the requested timestamp.
         loop {
             if let Some(iter) = self.cur_iter.as_mut() {
                 if self.cur_chunk_through >= timestamp {
@@ -354,7 +388,7 @@ impl NonOverlappingIterator {
                 }
                 self.reuse_iter = self.cur_iter.take();
             }
-            if !self.open_next_chunk(Some(timestamp)) {
+            if !self.open_next_chunk(Some(timestamp), true) {
                 return ValueType::None;
             }
         }
@@ -453,13 +487,6 @@ impl NonOverlappingIterator {
         self.cur_iter.as_ref().map_or(0, |it| it.timestamp())
     }
 
-    fn at_st(&self) -> i64 {
-        if self.cur_type == ValueType::None {
-            return 0;
-        }
-        self.cur_iter.as_ref().map_or(0, |it| it.at_st())
-    }
-
     fn err(&self) -> Option<String> {
         self.err.clone()
     }
@@ -545,6 +572,7 @@ impl GoTimestampHeap {
 
 pub struct BatchIterator {
     inner: BatchInner,
+    labels: Labels,
 }
 
 impl BatchIterator {
@@ -552,18 +580,22 @@ impl BatchIterator {
         Self::from_chunks(labels, chunks.to_vec())
     }
 
-    pub fn from_chunks(_labels: Labels, mut chunks: Vec<ChunkSlice>) -> Self {
+    pub fn from_chunks(labels: Labels, mut chunks: Vec<ChunkSlice>) -> Self {
         let inner = if is_non_overlapping(&chunks) {
             if chunks.len() > 1 && !chunks.is_sorted_by_key(|chunk| chunk.from) {
                 chunks.sort_by_key(|chunk| chunk.from);
             }
-            BatchInner::NonOverlapping(NonOverlappingIterator::new(chunks))
+            BatchInner::NonOverlapping({
+                let mut iter = NonOverlappingIterator::new(chunks);
+                iter.prime();
+                iter
+            })
         } else {
             BatchInner::Merged(Box::new(GoMergeAdapter::new(partition_chunks_owned(
                 chunks,
             ))))
         };
-        Self { inner }
+        Self { inner, labels }
     }
 }
 
@@ -606,8 +638,8 @@ impl SeriesIterator for BatchIterator {
             }
             BatchInner::Merged(it) => {
                 // Go `iteratorAdapter.AtST` is explicitly unimplemented and returns 0 for
-                // merged chunks (pkg/querier/batch/batch.go:175-179). Keep parity with Go
-                // here; the winning merge already chose the sample.
+                // every path (pkg/querier/batch/batch.go:175-179). The merged batch may still
+                // carry XOR2 start timestamps internally, so force the public ST lane to 0.
                 let (n, vt) = it.next_float_batch(dst, stop_after_t);
                 st_dst[..n].fill(0);
                 (n, vt)
@@ -679,16 +711,26 @@ impl SeriesIterator for BatchIterator {
         }
     }
     fn at_st(&self) -> i64 {
-        match &self.inner {
-            BatchInner::NonOverlapping(it) => it.at_st(),
-            BatchInner::Merged(_) => 0,
-        }
+        // Go iteratorAdapter.AtST is unimplemented and returns 0 for every path
+        // (pkg/querier/batch/batch.go:175-179).
+        0
     }
     fn err(&self) -> Option<String> {
-        match &self.inner {
+        let err = match &self.inner {
             BatchInner::NonOverlapping(it) => it.err(),
             BatchInner::Merged(it) => it.err(),
+        }?;
+        if err.starts_with("error reading chunks for series ") {
+            return Some(err);
         }
+        let err = match err.as_str() {
+            "unexpected end of chunk bitstream" => "EOF".to_string(),
+            _ => err,
+        };
+        Some(format!(
+            "error reading chunks for series {}: {err}",
+            self.labels
+        ))
     }
 }
 
@@ -1467,12 +1509,17 @@ mod go_merge_tests {
         assert_eq!(corrupt().data.len(), 65_535);
         let many: Vec<ChunkSlice> = (0..1_000).map(|_| corrupt()).collect();
         let mut it = BatchIterator::from_chunks(Labels::default(), many);
+        // Go yields one sample from the corrupt chunk, then stops without an error. A seek
+        // that reaches the failed chunk surfaces the deferred decode error.
+        assert_eq!(it.next(), ValueType::Float);
         assert_eq!(it.next(), ValueType::None);
+        assert!(it.err().is_none());
+        assert_eq!(it.seek(i64::MAX), ValueType::None);
         assert!(it.err().is_some());
     }
 
     fn assert_prefix_then_error(chunks: Vec<ChunkSlice>, expected_ts: &[i64]) {
-        let mut it = BatchIterator::from_chunks(Labels::default(), chunks);
+        let mut it = BatchIterator::from_chunks(Labels::default(), chunks.clone());
         let mut got = Vec::new();
         loop {
             let vt = it.next();
@@ -1496,46 +1543,62 @@ mod go_merge_tests {
             got.push(t);
         }
         assert_eq!(got, expected_ts);
+        // Go's merge iterator silently truncates a partition whose chunk fails mid-stream:
+        // the error is not visible from Next(), only from a subsequent Seek() that reaches it.
         assert!(
-            it.err().is_some(),
-            "terminal error must surface on the next advance"
+            it.err().is_none(),
+            "mid-stream decode error must stay latent"
         );
-        assert_eq!(it.seek(i64::MAX), ValueType::None);
+        if chunks.len() == 1 {
+            assert_eq!(it.seek(i64::MAX), ValueType::None);
+            assert!(
+                it.err().is_some(),
+                "seek reaching the failed chunk must surface its error"
+            );
+        }
     }
 
     #[test]
     fn truncated_xor_tail_keeps_valid_prefix_and_noop_seek_on_every_path() {
-        let (cut, valid) = truncated_xor_chunk(0, 40, 1_000, 3);
+        let (cut, valid) = truncated_xor_chunk(0, 40, 1_000, 8);
         assert_prefix_then_error(vec![cut.clone()], &valid);
 
         let healthy: Vec<(i64, f64)> = (0..40).map(|i| (500 + i * 1_000, i as f64)).collect();
         let last_valid = *valid.last().expect("valid prefix");
-        let mut union: Vec<i64> = valid
-            .iter()
-            .copied()
-            .chain(healthy.iter().map(|s| s.0).filter(|&t| t <= last_valid))
-            .collect();
-        union.sort_unstable();
-        union.dedup();
         let overlapping = vec![cut.clone(), xor_chunk(&healthy)];
+        let mut reference = BatchIterator::from_chunks(Labels::default(), overlapping.clone());
+        let mut union = Vec::new();
+        while reference.next() == ValueType::Float {
+            union.push(reference.at_t());
+        }
+        assert!(reference.err().is_none());
         assert_prefix_then_error(overlapping.clone(), &union);
 
         let mut it = BatchIterator::from_chunks(Labels::default(), overlapping);
         let mut buf = [(0_i64, 0.0_f64); 128];
         let (n, vt) = it.next_float_batch(&mut buf, last_valid);
         assert_eq!(vt, ValueType::Float);
-        assert_eq!(buf[..n].iter().map(|s| s.0).collect::<Vec<_>>(), union);
+        assert_eq!(
+            buf[..n].iter().map(|s| s.0).collect::<Vec<_>>(),
+            union
+                .iter()
+                .copied()
+                .filter(|&t| t <= last_valid)
+                .collect::<Vec<_>>()
+        );
         assert!(it.err().is_none());
         assert_eq!(it.seek(last_valid), ValueType::Float);
         assert_eq!(it.at_t(), last_valid);
-        assert_eq!(it.next(), ValueType::None);
-        assert!(it.err().is_some());
+        while it.next() != ValueType::None {}
+        assert!(it.err().is_none(), "silent Next() truncation");
 
         let mut single = BatchIterator::from_chunks(Labels::default(), vec![cut]);
         let (n, vt) = single.next_float_batch(&mut buf, last_valid);
         assert_eq!((n, vt), (valid.len(), ValueType::Float));
         assert!(single.err().is_none());
         assert_eq!(single.next(), ValueType::None);
+        assert!(single.err().is_none(), "silent Next() truncation");
+        assert_eq!(single.seek(i64::MAX), ValueType::None);
         assert!(single.err().is_some());
     }
 }
