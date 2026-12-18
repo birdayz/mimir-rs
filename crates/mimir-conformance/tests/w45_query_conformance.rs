@@ -77,6 +77,8 @@ struct W45Response {
     #[serde(default)]
     floats: Vec<W45Point>,
     #[serde(default)]
+    histograms: usize,
+    #[serde(default)]
     current_by_source: Vec<u64>,
     #[serde(default)]
     peak_before: u64,

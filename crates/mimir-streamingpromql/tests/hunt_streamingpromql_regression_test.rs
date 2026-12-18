@@ -156,7 +156,10 @@ fn call_binop(
     r: f64,
     left: Option<&Arc<FloatHistogram>>,
     right: Option<&Arc<FloatHistogram>>,
-) -> (Arc<FloatHistogram>, Vec<mimir_streamingpromql::types::Annotation>) {
+) -> (
+    Arc<FloatHistogram>,
+    Vec<mimir_streamingpromql::types::Annotation>,
+) {
     let mut annotations = Vec::new();
     let mut emit = |generator: mimir_streamingpromql::types::AnnotationGenerator| {
         annotations.push(generator("", mimir_promql::PositionRange::default()));
