@@ -105,6 +105,8 @@ struct NonOverlappingIterator {
     cur_iter: Option<Box<dyn ChunkIterator>>,
     reuse_iter: Option<Box<dyn ChunkIterator>>,
     cur_chunk_through: i64,
+    /// Last timestamp decoded from `cur_iter`, mirroring Go `p.it.AtT()` even after EOF.
+    cur_chunk_last_t: i64,
     /// iteratorAdapter's current batch. Samples are consumed from the front.
     curr: VecDeque<PendingSample>,
     /// nonOverlappingIterator's current batch, decoded one merge call ahead of `curr`.
@@ -129,6 +131,7 @@ impl NonOverlappingIterator {
             cur_iter: None,
             reuse_iter: None,
             cur_chunk_through: i64::MIN,
+            cur_chunk_last_t: 0,
             curr: VecDeque::new(),
             read_ahead: VecDeque::new(),
             emitted: None,
@@ -172,6 +175,7 @@ impl NonOverlappingIterator {
                 return false;
             }
             self.cur_chunk_through = chunk.through;
+            self.cur_chunk_last_t = 0;
             self.cur_iter = Some(iter);
             return true;
         }
@@ -199,7 +203,6 @@ impl NonOverlappingIterator {
                 ValueType::None => {
                     if let Some(err) = iter.err() {
                         self.record_decode_error(err.to_string(), initial);
-                        self.cur_iter = None;
                         break;
                     }
                     if produced > 0 || self.next_chunk_idx >= self.chunks.len() {
@@ -209,6 +212,7 @@ impl NonOverlappingIterator {
                 }
                 ValueType::Float => {
                     let sp = iter.value();
+                    self.cur_chunk_last_t = sp.timestamp;
                     dst.push_back(PendingSample {
                         vt,
                         t: sp.timestamp,
@@ -219,6 +223,7 @@ impl NonOverlappingIterator {
                 }
                 ValueType::Histogram => {
                     let (t, h) = iter.at_histogram();
+                    self.cur_chunk_last_t = t;
                     dst.push_back(PendingSample {
                         vt,
                         t,
@@ -229,6 +234,7 @@ impl NonOverlappingIterator {
                 }
                 ValueType::FloatHistogram => {
                     let (t, h) = iter.at_float_histogram();
+                    self.cur_chunk_last_t = t;
                     dst.push_back(PendingSample {
                         vt,
                         t,
@@ -372,6 +378,7 @@ impl NonOverlappingIterator {
                 }
                 ValueType::Float => {
                     let sp = iter.value();
+                    self.cur_chunk_last_t = sp.timestamp;
                     return Some(PendingSample {
                         vt,
                         t: sp.timestamp,
@@ -381,6 +388,7 @@ impl NonOverlappingIterator {
                 }
                 ValueType::Histogram => {
                     let (t, h) = iter.at_histogram();
+                    self.cur_chunk_last_t = t;
                     return Some(PendingSample {
                         vt,
                         t,
@@ -390,6 +398,7 @@ impl NonOverlappingIterator {
                 }
                 ValueType::FloatHistogram => {
                     let (t, h) = iter.at_float_histogram();
+                    self.cur_chunk_last_t = t;
                     return Some(PendingSample {
                         vt,
                         t,
@@ -421,15 +430,47 @@ impl NonOverlappingIterator {
             self.emitted = Some(sample);
             return vt;
         }
+        // chunkIterator.Seek first reuses its read-ahead batch when the target leaves at
+        // least size=1 sample after it. The raw cursor is already past the batch, so the
+        // merge's next read-ahead starts immediately after it, just like Go.
+        if let Some(idx) = self
+            .read_ahead
+            .iter()
+            .position(|sample| sample.t >= timestamp)
+        {
+            if idx + 1 < self.read_ahead.len() {
+                let mut batch = self.read_ahead.split_off(idx);
+                self.read_ahead.clear();
+                let sample = batch.pop_front().expect("read-ahead seek target");
+                let vt = sample.vt;
+                self.curr = batch;
+                self.emitted = Some(sample);
+                self.batch_exhausted = false;
+                self.batch_size = 1;
+                self.decode_read_ahead(1, false);
+                return vt;
+            }
+        }
 
         // The current batch cannot satisfy the seek: Go's mergeIterator.Seek re-seeks every
         // partition, and nonOverlappingIterator.Err() reports the failed chunk.
         self.curr.clear();
         self.read_ahead.clear();
         if let Some(err) = self.latent_err.take() {
-            self.err = Some(err);
-            self.emitted = None;
-            return ValueType::None;
+            // FindAtOrAfter starts a fresh chunk iterator only when AtT is past the seek
+            // target; otherwise the latched decode error wins.
+            let rewind = self.cur_chunk_through >= timestamp
+                && self.cur_iter.is_some()
+                && self.cur_chunk_last_t > timestamp;
+            if !rewind {
+                self.err = Some(err);
+                self.emitted = None;
+                return ValueType::None;
+            }
+            let chunk_idx = self.next_chunk_idx - 1;
+            let old_iter = self.cur_iter.take();
+            self.cur_chunk_last_t = 0;
+            self.cur_iter = Some(self.chunks[chunk_idx].data.new_iterator(old_iter));
         }
         let Some(sample) = self.seek_decode(timestamp) else {
             self.emitted = None;

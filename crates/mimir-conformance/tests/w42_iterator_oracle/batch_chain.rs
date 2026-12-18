@@ -121,6 +121,65 @@ fn w42_querier_batch_merge_matches_go_oracle() {
         54_000,
         vec![sample(53_000, 5.5), sample(54_000, 6.5)],
     );
+    let read_ahead_failure_a = chunk(
+        "xor",
+        1_000,
+        8_000,
+        (1..=8).map(|i| sample(i * 1_000, i as f64)).collect(),
+    );
+    let read_ahead_failure_b = ChunkJson {
+        encoding: "xor".into(),
+        from: 9_000,
+        through: 9_500,
+        samples: Vec::new(),
+        histograms: Vec::new(),
+        raw_b64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0, 1]),
+    };
+    let read_ahead_failure_c = chunk("xor", 10_000, 10_000, vec![sample(10_000, 10.5)]);
+    let fails_on_seventh = {
+        let full = chunk(
+            "xor",
+            1_000,
+            7_000,
+            (1..=7)
+                .map(|i| sample(i * 1_000, i as f64 + (i as f64) * 0.137_913_579))
+                .collect(),
+        );
+        let full_bytes = build_chunk(&full).data.marshal().expect("marshal");
+        let mut chosen = None;
+        for len in (2..full_bytes.len()).rev() {
+            let candidate = ChunkJson {
+                encoding: "xor".into(),
+                from: 1_000,
+                through: 7_000,
+                samples: Vec::new(),
+                histograms: Vec::new(),
+                raw_b64: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    &full_bytes[..len],
+                ),
+            };
+            let mut probe = build_chunk(&candidate).data.new_iterator(None);
+            let mut decoded = 0;
+            while probe.scan() == ValueType::Float {
+                decoded += 1;
+            }
+            if decoded == 6 && probe.err().is_some() {
+                chosen = Some(candidate);
+                break;
+            }
+        }
+        chosen.expect("truncate 7-sample xor chunk to fail on 7th sample")
+    };
+    {
+        let mut probe = build_chunk(&fails_on_seventh).data.new_iterator(None);
+        let mut decoded = 0;
+        while probe.scan() == ValueType::Float {
+            decoded += 1;
+        }
+        assert_eq!(decoded, 6);
+        assert!(probe.err().is_some());
+    }
     let truncated = ChunkJson {
         encoding: "xor".into(),
         from: 40_000,
@@ -231,6 +290,36 @@ fn w42_querier_batch_merge_matches_go_oracle() {
             labels: metric_labels(),
             chunks: vec![fails_on_third, overlapping.clone()],
             ops: vec![op("next"), op("next"), seek(i64::MAX)],
+        },
+        // Repro 1: the read-ahead shortcut keeps B's error latent until the next seek.
+        BatchCase {
+            labels: metric_labels(),
+            chunks: vec![
+                read_ahead_failure_a,
+                read_ahead_failure_b,
+                read_ahead_failure_c,
+            ],
+            ops: vec![
+                op("next"),
+                op("next"),
+                op("next"),
+                seek(6_000),
+                seek(10_000),
+            ],
+        },
+        // Repro 2: seek into the read-ahead batch before promoting the latent error.
+        BatchCase {
+            labels: metric_labels(),
+            chunks: vec![fails_on_seventh.clone()],
+            ops: vec![op("next"), op("next"), op("next"), seek(5_000)],
+        },
+        // Repro 3: the seek lands on the last read-ahead sample, so Go's size=1 batch
+        // shortcut misses. FindAtOrAfter then resets the failed chunk iterator because its
+        // AtT (6_000) is past the target, clearing the latched decode error.
+        BatchCase {
+            labels: metric_labels(),
+            chunks: vec![fails_on_seventh],
+            ops: vec![op("next"), op("next"), op("next"), seek(5_500)],
         },
     ];
     let expected = oracle_batch_results(&cases);

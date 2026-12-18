@@ -917,6 +917,7 @@ impl XorState {
         self.val = 0.0;
         self.t_delta = 0;
         self.has_current = false;
+        self.err = None;
     }
 
     #[inline]
@@ -1004,16 +1005,14 @@ impl Iterator for StreamingXorIterator {
     }
 
     fn find_at_or_after(&mut self, time: i64) -> ValueType {
+        if self.st.t > time {
+            self.rewind();
+        }
         if self.st.err.is_some() {
             return ValueType::None;
         }
-        if self.st.has_current {
-            if self.st.t == time {
-                return ValueType::Float;
-            }
-            if self.st.t > time {
-                self.rewind();
-            }
+        if self.st.has_current && self.st.t == time {
+            return ValueType::Float;
         }
         let data = xor_data(&self.chunk);
         loop {
@@ -3411,12 +3410,25 @@ mod streaming_xor_tests {
                 assert_eq!(s.err(), want_err, "cut={cut}");
 
                 // Mimir's chunk iterator wrapper rewinds to a fresh iterator
-                // when the current timestamp is past the seek target.
+                // when the current timestamp is past the seek target; otherwise
+                // Go's xorIterator.Seek returns ValNone if an error was latched.
                 let mut reference = x.iter();
-                while matches!(reference.next_sample(), Ok(Some(_))) {}
+                let mut ref_errored = false;
+                loop {
+                    match reference.next_sample() {
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
+                        Err(_) => {
+                            ref_errored = true;
+                            break;
+                        }
+                    }
+                }
                 let want_seek = if reference.at().0 > 0 {
                     let mut fresh = x.iter();
                     matches!(fresh.seek(0), Ok(Some(_)))
+                } else if ref_errored {
+                    false
                 } else {
                     matches!(reference.seek(0), Ok(Some(_)))
                 };
