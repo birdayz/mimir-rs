@@ -475,6 +475,161 @@ fn bench_multi_block_stream() {
     );
 }
 
+const ENTRIES_PER_BLOCK: usize = 2_000_000;
+const WRITE_BATCH: usize = 4096;
+
+fn entries() -> Vec<(u64, u64)> {
+    let mut entries = Vec::with_capacity(ENTRIES_PER_BLOCK);
+    let mut id = 0u64;
+    let mut state = 0x4D59_5DF4_D0F3_3173u64;
+    for index in 0..ENTRIES_PER_BLOCK as u64 {
+        entries.push((id, id.wrapping_mul(SERIES_HASH_MULTIPLIER) ^ index));
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        id = id.wrapping_add(10 + ((state >> 32) % 31));
+    }
+    entries
+}
+
+fn warm_cache(block_count: usize, entries: &[(u64, u64)]) -> SeriesHashCache {
+    let cache = SeriesHashCache::new(
+        APPROX_BYTES_PER_ENTRY
+            * NUM_GENERATIONS as u64
+            * block_count as u64
+            * ENTRIES_PER_BLOCK as u64,
+    );
+    for block in 0..block_count {
+        let block_cache = cache.get_block_cache("bench-tenant", &format!("block-{block}"));
+        for chunk in entries.chunks(WRITE_BATCH) {
+            block_cache.store_many(chunk);
+        }
+    }
+    assert_eq!(
+        cache.entry_count(),
+        (block_count * ENTRIES_PER_BLOCK) as u64
+    );
+    cache
+}
+
+fn validate(block: &mimir_storegateway::hashcache::BlockSeriesHashCache, entries: &[(u64, u64)]) {
+    let oracle: HashMap<u64, u64> = entries.iter().copied().collect();
+    let mut postings: Vec<u64> = entries.iter().step_by(7).map(|&(id, _)| id).collect();
+    postings.extend([0, 7, u64::MAX, 11]);
+    let mut expected_postings = Vec::new();
+    let mut expected_known = Vec::new();
+    let mut expected_hits = 0usize;
+    for &id in &postings {
+        match oracle.get(&id) {
+            Some(&hash) => {
+                expected_hits += 1;
+                if hash % SHARDS == 0 {
+                    expected_postings.push(id);
+                    expected_known.push(true);
+                }
+            }
+            None => {
+                expected_postings.push(id);
+                expected_known.push(false);
+            }
+        }
+    }
+    let mut known = Vec::new();
+    let total_postings = postings.len();
+    let (requests, hits) = block.filter_postings_by_shard_in_place_with_known_owned(
+        &mut postings,
+        0,
+        SHARDS,
+        Some(&mut known),
+    );
+    assert_eq!(requests, total_postings);
+    assert_eq!(hits, expected_hits);
+    assert_eq!(postings, expected_postings);
+    assert_eq!(known, expected_known);
+}
+
+fn bench_single_block(entries: &[(u64, u64)]) {
+    let cache = warm_cache(1, entries);
+    let block = cache.get_block_cache("bench-tenant", "block-0");
+    validate(&block, entries);
+    let ids: Vec<u64> = entries.iter().map(|&(id, _)| id).collect();
+    let mut postings = Vec::with_capacity(ids.len());
+    let mut known = Vec::with_capacity(ids.len());
+    measure(
+        "sg_hashcache_filter_mutable_2m",
+        ENTRIES_PER_BLOCK * SHARDS as usize,
+        || {
+            let mut checksum = 0usize;
+            for shard in 0..SHARDS {
+                postings.clear();
+                postings.extend_from_slice(&ids);
+                let (requests, hits) = block.filter_postings_by_shard_in_place_with_known_owned(
+                    &mut postings,
+                    shard,
+                    SHARDS,
+                    Some(&mut known),
+                );
+                assert_eq!(requests, ENTRIES_PER_BLOCK);
+                assert_eq!(hits, ENTRIES_PER_BLOCK);
+                checksum = checksum
+                    .wrapping_add(postings.len())
+                    .wrapping_add(known.iter().filter(|&&owned| owned).count());
+                black_box(&postings);
+            }
+            checksum as u64
+        },
+    );
+}
+
+fn bench_multi_block(entries: &[(u64, u64)]) {
+    let cache = warm_cache(BLOCKS, entries);
+    let blocks: Vec<_> = (0..BLOCKS)
+        .map(|block| cache.get_block_cache("bench-tenant", &format!("block-{block}")))
+        .collect();
+    for block in &blocks {
+        validate(block, entries);
+    }
+    let ids: Vec<u64> = entries.iter().map(|&(id, _)| id).collect();
+    let mut postings = Vec::with_capacity(ids.len());
+    let mut known = Vec::with_capacity(ids.len());
+    measure(
+        "sg_hashcache_filter_mutable_2m_multiblock",
+        ENTRIES_PER_BLOCK * SHARDS as usize * BLOCKS,
+        || {
+            let mut checksum = 0usize;
+            for shard in 0..SHARDS {
+                for block in &blocks {
+                    postings.clear();
+                    postings.extend_from_slice(&ids);
+                    let (requests, hits) = block
+                        .filter_postings_by_shard_in_place_with_known_owned(
+                            &mut postings,
+                            shard,
+                            SHARDS,
+                            Some(&mut known),
+                        );
+                    assert_eq!(requests, ENTRIES_PER_BLOCK);
+                    assert_eq!(hits, ENTRIES_PER_BLOCK);
+                    checksum = checksum
+                        .wrapping_add(postings.len())
+                        .wrapping_add(known.iter().filter(|&&owned| owned).count());
+                    black_box(&postings);
+                }
+            }
+            checksum as u64
+        },
+    );
+}
+
+fn bench_hashcache_large_if_requested() {
+    if std::env::var_os("SG_HASHCACHE_LARGE_BENCH").is_none() {
+        return;
+    }
+    let entries = entries();
+    bench_single_block(&entries);
+    bench_multi_block(&entries);
+}
+
 fn main() {
     bench_series_for_ref_keys();
     let single_fixture = single_generation_fixture();
@@ -488,4 +643,5 @@ fn main() {
     let multi = warm_hashcache_three_generations(&multi_fixture);
     bench_hashcache(&multi, &multi_fixture, "sg_hashcache_filter_multi_gen_50k");
     bench_multi_block_stream();
+    bench_hashcache_large_if_requested();
 }

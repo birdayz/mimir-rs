@@ -377,7 +377,6 @@ fn frozen_sorted_filter_handles_duplicate_postings_and_tsdb_offset_strides() {
         entries.push((offset, i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i >> 7)));
         offset += 64 + (i % 5) * 48;
     }
-    let mutable_map: SeriesMap = entries.iter().copied().collect();
     let sorted_entries = entries.clone().into_boxed_slice();
 
     // Include duplicates, misses between strides, and realistic TSDB offset batches.
@@ -396,8 +395,8 @@ fn frozen_sorted_filter_handles_duplicate_postings_and_tsdb_offset_strides() {
         for shard_index in 0..shard_count {
             let mut want_p = base_postings.clone();
             let mut want_owned = Vec::new();
-            let want_res = filter_single_map(
-                &mutable_map,
+            let want_res = filter_single_sorted(
+                &sorted_entries,
                 &mut want_p,
                 shard_index,
                 shard_count,
