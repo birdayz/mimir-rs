@@ -176,17 +176,24 @@ fn boxed(sources: &[Vec<BufferedSample>]) -> Vec<Box<dyn SeriesIterator>> {
         .collect()
 }
 
+fn sample_budget(sources: &[Vec<BufferedSample>]) -> usize {
+    sources.iter().map(Vec::len).sum::<usize>() + 1
+}
+
 /// Literal scalar replay: always uses `next()`, never `next_float_batch`.
 fn scalar_trace(sources: &[Vec<BufferedSample>]) -> Vec<Observed> {
     let mut it = ChainedSampleIterator::new(boxed(sources));
     let mut out = Vec::new();
-    loop {
+    let mut terminated = false;
+    for _ in 0..sample_budget(sources) {
         let vt = it.next();
         if vt == mimir_storage::series::ValueType::None {
+            terminated = true;
             break;
         }
         out.push(observe(&it, vt));
     }
+    assert!(terminated, "scalar drain did not reach EOF");
     out
 }
 
@@ -195,7 +202,9 @@ fn buffered_trace(sources: &[Vec<BufferedSample>], cap: usize) -> Vec<Observed> 
     let mut out = Vec::new();
     let mut dst = vec![(0i64, 0.0f64); cap];
     let mut st_dst = vec![0i64; cap];
-    loop {
+    let mut terminated = false;
+    for _ in 0..sample_budget(sources) {
+        let before = out.len();
         let (n, vt) = it.next_float_batch_with_st(&mut dst, &mut st_dst, i64::MAX);
         for i in 0..n {
             out.push(Observed::Float {
@@ -204,15 +213,32 @@ fn buffered_trace(sources: &[Vec<BufferedSample>], cap: usize) -> Vec<Observed> 
                 bits: dst[i].1.to_bits(),
             });
         }
+        assert!(
+            out.len() > before || vt != mimir_storage::series::ValueType::Float,
+            "non-terminal batch made no progress"
+        );
         if vt == mimir_storage::series::ValueType::None {
+            terminated = true;
             break;
         }
         if vt != mimir_storage::series::ValueType::Float {
             out.push(observe(&it, vt));
         }
     }
+    assert!(terminated, "buffered drain did not reach EOF");
     assert!(it.err().is_none());
     out
+}
+
+fn observed_floats(samples: &[(i64, i64, f64)]) -> Vec<Observed> {
+    samples
+        .iter()
+        .map(|&(t, st, value)| Observed::Float {
+            t,
+            st,
+            bits: value.to_bits(),
+        })
+        .collect()
 }
 
 #[test]
@@ -233,11 +259,29 @@ fn equal_timestamp_ties_match_scalar_for_two_and_three_sources() {
             float_samples(&[(1, 31, 7.0), (2, 32, 8.0), (3, 33, 9.0)]),
         ],
     ];
+    // Winner tuples pinned from Go Prometheus chainSampleIterator tie-breaking, independent of
+    // the scalar oracle above.
+    let pinned_winners: [&[(i64, i64, f64)]; 3] = [
+        &[
+            (1, 0, 11.0),
+            (2, 0, 21.0),
+            (3, 0, 31.0),
+            (4, 0, 40.0),
+            (5, 0, 51.0),
+        ],
+        &[(1, 0, 101.0), (2, 0, 200.0), (3, 0, 300.0), (4, 0, 401.0)],
+        &[(1, 21, 4.0), (2, 12, 2.0), (3, 33, 9.0)],
+    ];
     for (case_idx, sources) in cases.iter().enumerate() {
         let want = scalar_trace(sources);
         for cap in [1usize, 2, 3, 8, 64, 128] {
             let got = buffered_trace(sources, cap);
             assert_eq!(got, want, "case {case_idx} cap {cap}");
+            assert_eq!(
+                got,
+                observed_floats(pinned_winners[case_idx]),
+                "case {case_idx} cap {cap} Go winner"
+            );
         }
     }
 }
@@ -376,19 +420,26 @@ fn deferred_source_errors_surface_only_when_logical_cursor_reaches_them() {
     let mut it = ChainedSampleIterator::new(vec![failing(), healthy()]);
     let mut got = Vec::new();
     let mut dst = [(0i64, 0.0f64); 2];
-    let terminal = loop {
+    let mut terminal = None;
+    for _ in 0..8 {
+        let before = got.len();
         let (n, vt) = it.next_float_batch(&mut dst, i64::MAX);
         got.extend_from_slice(&dst[..n]);
+        assert!(
+            got.len() > before || vt != mimir_storage::series::ValueType::Float,
+            "non-terminal batch made no progress"
+        );
         if vt == mimir_storage::series::ValueType::None {
-            break vt;
+            terminal = Some(vt);
+            break;
         }
         assert!(
             it.err().is_none(),
             "error leaked before logical EOF: {:?}",
             it.err()
         );
-    };
-    assert_eq!(terminal, mimir_storage::series::ValueType::None);
+    }
+    assert_eq!(terminal, Some(mimir_storage::series::ValueType::None));
     assert_eq!(got, vec![(1, 1.0), (2, 2.0), (3, 3.0)]);
     assert_eq!(it.err().as_deref(), Some("boom"));
 }
@@ -485,16 +536,24 @@ fn finite_stop_then_resume_matches_scalar_at_every_boundary() {
 
             let mut btail = Vec::new();
             let mut stail = Vec::new();
-            loop {
+            let mut terminated = false;
+            for _ in 0..16 {
+                let before = btail.len();
                 let (bn, bvt) = buffered.next_float_batch(&mut bdst, i64::MAX);
                 let (sn, svt) = scalar.next_float_batch(&mut sdst, i64::MAX);
                 assert_eq!((bn, bvt), (sn, svt), "cap {cap} stop {stop} tail shape");
                 btail.extend_from_slice(&bdst[..bn]);
                 stail.extend_from_slice(&sdst[..sn]);
+                assert!(
+                    btail.len() > before || svt != mimir_storage::series::ValueType::Float,
+                    "non-terminal tail batch made no progress"
+                );
                 if svt == mimir_storage::series::ValueType::None {
+                    terminated = true;
                     break;
                 }
             }
+            assert!(terminated, "cap {cap} stop {stop} tail never reached EOF");
             assert_eq!(btail, stail, "cap {cap} stop {stop} tail");
             assert_eq!(buffered.err(), scalar.err());
         }
@@ -531,9 +590,15 @@ fn buffered_float_start_timestamps_are_preserved_for_xor2_sources() {
     let b = build(&[(400, 1000, 4.0), (500, 2000, 5.0), (600, 4000, 6.0)]);
     let mut scalar = ScalarView(ChainedSampleIterator::new(vec![a, b]));
     let mut scalar_sts = Vec::new();
-    while scalar.next() == mimir_storage::series::ValueType::Float {
+    let mut scalar_terminated = false;
+    for _ in 0..8 {
+        if scalar.next() != mimir_storage::series::ValueType::Float {
+            scalar_terminated = true;
+            break;
+        }
         scalar_sts.push((scalar.at_t(), scalar.at_st()));
     }
+    assert!(scalar_terminated, "scalar Xor2 drain never reached EOF");
     assert_eq!(
         scalar_sts,
         vec![(1000, 400), (2000, 500), (3000, 300), (4000, 600)]
@@ -545,18 +610,26 @@ fn buffered_float_start_timestamps_are_preserved_for_xor2_sources() {
     let mut dst = [(0i64, 0.0f64); 3];
     let mut st_dst = [0i64; 3];
     let mut got = Vec::new();
-    loop {
+    let mut terminated = false;
+    for _ in 0..8 {
+        let before = got.len();
         let (n, vt) = buffered.next_float_batch_with_st(&mut dst, &mut st_dst, i64::MAX);
         for i in 0..n {
             got.push((dst[i].0, st_dst[i]));
         }
+        assert!(
+            got.len() > before || vt != mimir_storage::series::ValueType::Float,
+            "non-terminal Xor2 batch made no progress"
+        );
         if vt == mimir_storage::series::ValueType::Float && n > 0 {
             assert_eq!(buffered.at_st(), st_dst[n - 1]);
         }
         if vt == mimir_storage::series::ValueType::None {
+            terminated = true;
             break;
         }
     }
+    assert!(terminated, "buffered Xor2 drain never reached EOF");
     assert_eq!(got, scalar_sts);
     assert!(buffered.err().is_none());
 }
@@ -573,6 +646,10 @@ struct CountingIterator {
 }
 
 impl SeriesIterator for CountingIterator {
+    fn supports_float_prefetch(&self) -> bool {
+        true
+    }
+
     fn next(&mut self) -> mimir_storage::series::ValueType {
         self.stats.lock().unwrap().scalar_next += 1;
         self.inner.next()
@@ -652,13 +729,21 @@ fn pure_float_multi_source_chain_uses_one_batch_per_64_samples_and_no_scalar_nex
     let mut it = ChainedSampleIterator::new(iterators);
     let mut dst = [(0i64, 0.0f64); 1000];
     let mut total = 0;
-    loop {
+    let mut terminated = false;
+    for _ in 0..64 {
+        let before = total;
         let (n, vt) = it.next_float_batch(&mut dst, i64::MAX);
         total += n;
+        assert!(
+            total > before || vt != mimir_storage::series::ValueType::Float,
+            "non-terminal batch made no progress"
+        );
         if vt == mimir_storage::series::ValueType::None {
+            terminated = true;
             break;
         }
     }
+    assert!(terminated, "600-sample drain never reached EOF");
     assert_eq!(total, 600);
     for (idx, stats) in stats.iter().enumerate() {
         let stats = stats.lock().unwrap();

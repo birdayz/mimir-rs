@@ -2152,6 +2152,32 @@ impl ChainedSampleIterator {
         (n, ValueType::Float)
     }
 
+    /// Exact scalar merge used when a child is a composite iterator whose seek result cannot be
+    /// reproduced by sequential reads. This is the original, unbuffered behavior.
+    fn next_float_batch_unbuffered(
+        &mut self,
+        dst: &mut [(i64, f64)],
+        mut st_dst: Option<&mut [i64]>,
+        stop_after_t: i64,
+    ) -> (usize, ValueType) {
+        let mut n = 0;
+        while n < dst.len() {
+            let vt = self.advance(None);
+            if vt != ValueType::Float {
+                return (n, vt);
+            }
+            dst[n] = self.at();
+            if let Some(st_dst) = st_dst.as_deref_mut() {
+                st_dst[n] = self.at_st();
+            }
+            n += 1;
+            if dst[n - 1].0 >= stop_after_t {
+                return (n, ValueType::Float);
+            }
+        }
+        (n, ValueType::Float)
+    }
+
     /// One `chainSampleIterator.Next` step. `pending` is the result of an already performed
     /// `next()` on the active source (its position is the freshly produced sample), which lets
     /// `next_float_batch` hand the sample that ended a batched run to the heap logic.
@@ -2187,8 +2213,8 @@ impl ChainedSampleIterator {
         };
         let mut curr_t;
         let mut curr_vt;
-        let mut curr_v = 0.0;
-        let mut curr_st = 0;
+        let mut curr_v;
+        let mut curr_st;
         loop {
             curr_vt = match pending.take() {
                 Some(vt) => vt,
@@ -2306,32 +2332,6 @@ impl SeriesIterator for ChainedSampleIterator {
             self.init_prefetch_from_live_position();
         }
         self.next_float_batch_impl(dst, None, stop_after_t)
-    }
-
-    /// Exact scalar merge used when a child is a composite iterator whose seek result cannot be
-    /// reproduced by sequential reads. This is the original, unbuffered behavior.
-    fn next_float_batch_unbuffered(
-        &mut self,
-        dst: &mut [(i64, f64)],
-        mut st_dst: Option<&mut [i64]>,
-        stop_after_t: i64,
-    ) -> (usize, ValueType) {
-        let mut n = 0;
-        while n < dst.len() {
-            let vt = self.advance(None);
-            if vt != ValueType::Float {
-                return (n, vt);
-            }
-            dst[n] = self.at();
-            if let Some(st_dst) = st_dst.as_deref_mut() {
-                st_dst[n] = self.at_st();
-            }
-            n += 1;
-            if dst[n - 1].0 >= stop_after_t {
-                return (n, ValueType::Float);
-            }
-        }
-        (n, ValueType::Float)
     }
 
     fn seek(&mut self, timestamp: i64) -> ValueType {
@@ -6868,3 +6868,7 @@ mod blocks_store_queryable_chained_batch_tests;
 #[cfg(test)]
 #[path = "blocks_store_queryable_chained_prefetch_tests.rs"]
 mod blocks_store_queryable_chained_prefetch_tests;
+
+#[cfg(test)]
+#[path = "blocks_store_queryable_chained_regressions_tests.rs"]
+mod blocks_store_queryable_chained_regressions_tests;

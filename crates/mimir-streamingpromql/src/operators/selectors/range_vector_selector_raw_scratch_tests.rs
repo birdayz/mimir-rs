@@ -65,10 +65,11 @@ fn raw_float_bulk_scratch_is_charged_once_and_released_only_at_terminal_cleanup(
         .unwrap();
     assert!(!first.floats.is_empty());
     put_fpoint_slice(&mut first.floats, &tracker);
-    assert_eq!(op.raw_floats_allocations, 1);
-    let raw_bytes = (256 * std::mem::size_of::<(i64, f64)>()) as u64;
-    assert_eq!(op.raw_floats_charged, raw_bytes);
-    assert!(op.raw_floats.is_some());
+    let raw = op.raw_floats.as_ref().unwrap();
+    let raw_ptr = raw.as_ptr();
+    let raw_capacity = raw.capacity();
+    assert!(raw_capacity >= 256);
+    let raw_bytes = (raw_capacity * std::mem::size_of::<(i64, f64)>()) as u64;
     assert_eq!(op.raw_floats_charged, raw_bytes);
     assert!(
         tracker.current_estimated_memory_consumption_bytes_by_source(
@@ -83,9 +84,12 @@ fn raw_float_bulk_scratch_is_charged_once_and_released_only_at_terminal_cleanup(
         .unwrap();
     assert!(!second.floats.is_empty());
     put_fpoint_slice(&mut second.floats, &tracker);
+    let raw = op.raw_floats.as_ref().unwrap();
+    assert_eq!(raw.as_ptr(), raw_ptr, "raw bulk buffer was reallocated");
     assert_eq!(
-        op.raw_floats_allocations, 1,
-        "raw bulk buffer was reallocated for the second series"
+        raw.capacity(),
+        raw_capacity,
+        "raw bulk buffer capacity changed for the second series"
     );
     assert_eq!(op.raw_floats_charged, raw_bytes);
 
@@ -125,7 +129,7 @@ fn raw_float_bulk_scratch_charge_failure_is_fallible_and_leaves_no_buffer() {
     );
     assert!(op.raw_floats.is_none());
     assert_eq!(op.raw_floats_charged, 0);
-    assert_eq!(op.raw_floats_allocations, 0);
+    assert_eq!(op.raw_floats_charged, 0);
     op.close();
 }
 
@@ -149,7 +153,8 @@ fn raw_float_bulk_scratch_drop_releases_charge() {
         .unwrap()
         .unwrap();
     put_fpoint_slice(&mut result.floats, &tracker);
-    assert_eq!(op.raw_floats_allocations, 1);
+    assert!(op.raw_floats.is_some());
+    assert!(op.raw_floats.as_ref().unwrap().capacity() >= 256);
     assert!(op.raw_floats_charged > 0);
     drop(op);
     let after_drop = tracker.current_estimated_memory_consumption_bytes_by_source(

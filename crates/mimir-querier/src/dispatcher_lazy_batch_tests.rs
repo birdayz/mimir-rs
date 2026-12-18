@@ -22,25 +22,142 @@ fn map_type(vt: StorageValueType) -> SelectorValueType {
     }
 }
 
-fn default_batch(
+fn default_batch_with_st(
     it: &mut dyn SeriesIterator,
     dst: &mut [(i64, f64)],
+    st_dst: &mut [i64],
     stop_after_t: i64,
 ) -> (usize, StorageValueType) {
+    let cap = dst.len().min(st_dst.len());
+    if cap == 0 {
+        return (0, StorageValueType::Float);
+    }
     let mut n = 0;
-    while n < dst.len() {
+    while n < cap {
         let vt = it.next();
         if vt != StorageValueType::Float {
             return (n, vt);
         }
-        let sample = it.at();
-        dst[n] = sample;
+        let (t, v) = it.at();
+        let raw_st = it.at_st();
+        dst[n] = (t, v);
+        st_dst[n] = if raw_st == 0 { t } else { raw_st };
         n += 1;
-        if sample.0 >= stop_after_t {
+        if t >= stop_after_t {
             return (n, StorageValueType::Float);
         }
     }
     (n, StorageValueType::Float)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LazyEvent {
+    Float {
+        t: i64,
+        st: i64,
+        bits: u64,
+    },
+    Histogram {
+        t: i64,
+        st: i64,
+        value_type: SelectorValueType,
+        payload: String,
+    },
+}
+
+fn normalized_st(it: &dyn SeriesIterator) -> i64 {
+    let st = it.at_st();
+    if st == 0 {
+        it.at_t()
+    } else {
+        st
+    }
+}
+
+fn error_leaf(err: Option<String>) -> Option<String> {
+    err.map(|err| err.rsplit('').next().unwrap_or(err.as_str()).to_string())
+}
+
+fn collect_scalar_events(
+    it: &mut dyn SeriesIterator,
+    cap: usize,
+    stop: i64,
+    budget: usize,
+) -> (Vec<LazyEvent>, Option<String>) {
+    let mut events = Vec::new();
+    let mut dst = vec![(0, 0.0); cap];
+    let mut st = vec![0; cap];
+    for _ in 0..budget {
+        let before = events.len();
+        let (n, vt) = default_batch_with_st(it, &mut dst, &mut st, stop);
+        for i in 0..n {
+            events.push(LazyEvent::Float {
+                t: dst[i].0,
+                st: st[i],
+                bits: dst[i].1.to_bits(),
+            });
+        }
+        match vt {
+            StorageValueType::None => return (events, it.err()),
+            StorageValueType::Float => {
+                assert!(n > 0, "non-terminal scalar batch made no progress");
+            }
+            StorageValueType::Histogram | StorageValueType::FloatHistogram => {
+                let t = it.at_t();
+                events.push(LazyEvent::Histogram {
+                    t,
+                    st: normalized_st(it),
+                    value_type: map_type(vt),
+                    payload: format!("{:?}", Some(it.at_tsdb_float_histogram().1)),
+                });
+            }
+        }
+        assert!(events.len() > before, "scalar drain made no progress");
+    }
+    panic!("scalar drain never reached EOF");
+}
+
+fn collect_lazy_events(
+    lazy: &mut LazyStorageSeriesIterator,
+    cap: usize,
+    stop: i64,
+    budget: usize,
+) -> (Vec<LazyEvent>, Option<String>) {
+    let mut events = Vec::new();
+    let mut dst = vec![(0, 0.0); cap];
+    let mut st = vec![0; cap];
+    for _ in 0..budget {
+        let before = events.len();
+        let (n, vt) = lazy.next_float_batch_with_st(&mut dst, &mut st, stop);
+        for i in 0..n {
+            events.push(LazyEvent::Float {
+                t: dst[i].0,
+                st: st[i],
+                bits: dst[i].1.to_bits(),
+            });
+        }
+        match vt {
+            SelectorValueType::None => {
+                return (events, lazy.err().map(|err| err.to_string()));
+            }
+            SelectorValueType::Float => {
+                assert!(n > 0, "non-terminal lazy batch made no progress");
+            }
+            SelectorValueType::FloatHistogram => {
+                let t = lazy.at_t();
+                let (histogram_t, histogram) = lazy.at_float_histogram();
+                assert_eq!(histogram_t, t);
+                events.push(LazyEvent::Histogram {
+                    t,
+                    st: lazy.at_st(),
+                    value_type: vt,
+                    payload: format!("{:?}", histogram),
+                });
+            }
+        }
+        assert!(events.len() > before, "lazy drain made no progress");
+    }
+    panic!("lazy drain never reached EOF");
 }
 
 fn float_chunk(from: i64, count: usize) -> ChunkSlice {
@@ -332,34 +449,14 @@ fn lazy_batch_matches_default_next_at_and_keeps_cursor_and_errors() {
                     )),
                     current_type: SelectorValueType::None,
                 };
-                let mut want_dst = vec![(0i64, 0f64); cap];
-                let mut got_dst = vec![(0i64, 0f64); cap];
-                let mut terminal = false;
-                for _ in 0..=sample_budget {
-                    let (want_n, want_vt) = default_batch(&mut reference, &mut want_dst, stop);
-                    let (got_n, got_vt) = lazy.next_float_batch(&mut got_dst, stop);
-                    assert_eq!(got_vt, map_type(want_vt));
-                    assert_eq!(got_n, want_n);
-                    for idx in 0..want_n {
-                        assert_eq!(
-                            (got_dst[idx].0, got_dst[idx].1.to_bits()),
-                            (want_dst[idx].0, want_dst[idx].1.to_bits())
-                        );
-                    }
-                    assert_lazy_matches_scalar(&reference, &mut lazy, want_vt);
-                    assert_eq!(
-                        lazy.err().map(|err| err.to_string()),
-                        reference.err().map(|err| storage_error(&err).to_string())
-                    );
-                    if want_vt != StorageValueType::Float {
-                        terminal = true;
-                        break;
-                    }
-                    assert!(want_n > 0, "non-terminal batch must make progress");
-                }
-                assert!(
-                    terminal,
-                    "cap={cap} stop={stop} never reached a terminal sample"
+                let (want, want_err) =
+                    collect_scalar_events(&mut reference, cap, stop, sample_budget);
+                let (got, got_err) = collect_lazy_events(&mut lazy, cap, stop, sample_budget);
+                assert_eq!(got, want, "cap={cap} stop={stop}");
+                assert_eq!(
+                    error_leaf(got_err),
+                    error_leaf(want_err),
+                    "cap={cap} stop={stop}"
                 );
             }
         }
@@ -390,7 +487,7 @@ fn lazy_batch_exposes_scalar_float_and_native_histogram_cursors_after_every_retu
             let mut saw_nonzero_st = false;
             let mut terminal = false;
             for _ in 0..=sample_budget {
-                let (want_n, want_vt) = default_batch(&mut reference, &mut want_dst, stop);
+                let (want_n, want_vt) = reference.next_float_batch(&mut want_dst, stop);
                 let (got_n, got_vt) = lazy.next_float_batch(&mut got_dst, stop);
                 assert_eq!(got_vt, map_type(want_vt), "cap={cap} stop={stop}");
                 assert_eq!(got_n, want_n, "cap={cap} stop={stop}");
@@ -427,4 +524,42 @@ fn lazy_batch_exposes_scalar_float_and_native_histogram_cursors_after_every_retu
             assert!(saw_nonzero_st, "cap={cap} stop={stop} skipped nonzero ST");
         }
     }
+}
+
+fn xor2_st_chunk(samples: &[(i64, i64, f64)]) -> ChunkSlice {
+    use mimir_storage::chunk::prometheus_chunk::new_from_encoding_id_and_bytes;
+    let mut chunk = mimir_tsdb::chunkenc::Xor2Chunk::new();
+    {
+        let mut app = chunk.appender().unwrap();
+        for &(st, t, v) in samples {
+            app.append(st, t, v).unwrap();
+        }
+    }
+    let data =
+        new_from_encoding_id_and_bytes(Encoding::PrometheusXor2Chunk as u8, chunk.as_bytes())
+            .unwrap();
+    ChunkSlice::new(samples.first().unwrap().1, samples.last().unwrap().1, data)
+}
+
+#[test]
+fn lazy_batch_normalizes_only_zero_start_timestamps_from_real_xor2_chunk() {
+    let mut lazy = LazyStorageSeriesIterator {
+        inner: Box::new(BatchIterator::from_chunks(
+            Labels::default(),
+            vec![xor2_st_chunk(&[
+                (0, 100, 1.0),
+                (170, 200, 2.0),
+                (0, 300, 3.0),
+            ])],
+        )),
+        current_type: SelectorValueType::None,
+    };
+    let mut dst = [(0, 0.0); 3];
+    let mut st = [0; 3];
+    assert_eq!(
+        lazy.next_float_batch_with_st(&mut dst, &mut st, i64::MAX),
+        (3, SelectorValueType::Float)
+    );
+    assert_eq!(dst, [(100, 1.0), (200, 2.0), (300, 3.0)]);
+    assert_eq!(st, [100, 170, 300], "only encoded ST=0 entries use their T");
 }

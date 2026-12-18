@@ -415,3 +415,7 @@ impl MemoizedSeriesIterator {
         self.value_type
     }
 }
+
+#[cfg(test)]
+#[path = "iterator_regression_tests.rs"]
+mod iterator_regression_tests;

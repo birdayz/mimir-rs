@@ -134,3 +134,41 @@ fn lazy_storage_series_iterator_empty_batch_keeps_histogram_cursor() {
     assert_eq!((n, vt), (0, SelectorValueType::Float));
     assert_eq!(snapshot(&mut lazy), before);
 }
+
+fn xor2_st_chunk(samples: &[(i64, i64, f64)]) -> ChunkSlice {
+    use mimir_storage::chunk::prometheus_chunk::new_from_encoding_id_and_bytes;
+    let mut chunk = mimir_tsdb::chunkenc::Xor2Chunk::new();
+    {
+        let mut app = chunk.appender().unwrap();
+        for &(st, t, v) in samples {
+            app.append(st, t, v).unwrap();
+        }
+    }
+    let data =
+        new_from_encoding_id_and_bytes(Encoding::PrometheusXor2Chunk as u8, chunk.as_bytes())
+            .unwrap();
+    ChunkSlice::new(samples.first().unwrap().1, samples.last().unwrap().1, data)
+}
+
+#[test]
+fn lazy_storage_series_iterator_normalizes_only_zero_start_timestamps_from_xor2() {
+    let mut lazy = LazyStorageSeriesIterator {
+        inner: Box::new(BatchIterator::from_chunks(
+            Labels::default(),
+            vec![xor2_st_chunk(&[
+                (0, 100, 1.0),
+                (170, 200, 2.0),
+                (0, 300, 3.0),
+            ])],
+        )),
+        current_type: SelectorValueType::None,
+    };
+    let mut dst = [(0, 0.0); 3];
+    let mut st = [0; 3];
+    assert_eq!(
+        lazy.next_float_batch_with_st(&mut dst, &mut st, i64::MAX),
+        (3, SelectorValueType::Float)
+    );
+    assert_eq!(dst, [(100, 1.0), (200, 2.0), (300, 3.0)]);
+    assert_eq!(st, [100, 170, 300], "only encoded ST=0 entries use their T");
+}

@@ -36,6 +36,10 @@ impl SpyBufferedIterator {
 }
 
 impl SeriesIterator for SpyBufferedIterator {
+    fn supports_float_prefetch(&self) -> bool {
+        self.inner.supports_float_prefetch()
+    }
+
     fn next(&mut self) -> ValueType {
         self.stats.lock().unwrap().scalar_next_calls += 1;
         self.inner.next()

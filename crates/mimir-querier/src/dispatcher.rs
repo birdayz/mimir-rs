@@ -607,7 +607,10 @@ impl mimir_streamingpromql::operators::selectors::StorageSeriesIterator
     ) {
         let cap = dst.len().min(st_dst.len());
         if cap == 0 {
-            return (0, mimir_streamingpromql::operators::selectors::ValueType::Float);
+            return (
+                0,
+                mimir_streamingpromql::operators::selectors::ValueType::Float,
+            );
         }
         let dst = &mut dst[..cap];
         let st_dst = &mut st_dst[..cap];

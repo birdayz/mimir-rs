@@ -341,8 +341,20 @@ fn merged_float_batch_matches_next_at_through_deferred_error_barrier() {
                 let mut got_dst = vec![(0i64, 0f64); cap];
                 let mut terminal = false;
                 for _ in 0..=sample_budget {
-                    let (_, want_vt) =
-                        compare_batch_step(&mut want, &mut got, &mut want_dst, &mut got_dst, stop);
+                    let (want_n, want_vt) = want.next_float_batch(&mut want_dst, stop);
+                    let (got_n, got_vt) = got.next_float_batch(&mut got_dst, stop);
+                    assert_eq!(got_vt, want_vt, "cap={cap} stop={stop}");
+                    assert_eq!(got_n, want_n, "cap={cap} stop={stop}");
+                    assert_eq!(
+                        got_dst[..got_n],
+                        want_dst[..want_n],
+                        "cap={cap} stop={stop}"
+                    );
+                    assert_same_position(&want, &got, want_vt);
+                    assert!(
+                        got_n > 0 || want_vt != ValueType::Float,
+                        "non-terminal batch made no progress"
+                    );
                     if want_vt != ValueType::Float {
                         terminal = true;
                         break;
@@ -722,7 +734,7 @@ fn wrapped_xor2_iterator_opts_into_st_batch_and_short_buffers_do_not_advance() {
     // The raw chunk iterator's short-buffer path itself must also be a no-op.
     let mut raw_iter = chunk.new_iterator(None);
     let mut dst = [(0, 0.0); 2];
-    let mut st = [0; 1];
+    let mut st = [];
     assert_eq!(
         raw_iter.fill_float_samples_with_st(&mut dst, &mut st, i64::MAX),
         0
@@ -730,6 +742,35 @@ fn wrapped_xor2_iterator_opts_into_st_batch_and_short_buffers_do_not_advance() {
     assert_eq!(raw_iter.timestamp(), 0);
     assert_eq!(raw_iter.scan(), ValueType::Float);
     assert_eq!(raw_iter.timestamp(), 1_000);
+}
+
+#[test]
+fn batch_read_ahead_one_sample_then_corrupt_chunk_can_seek_to_healthy_chunk() {
+    let healthy = xor_chunk(&[(10_000, 10.0)]);
+    let corrupt = {
+        let full = xor_chunk(&[(1_000, 1.0), (2_000, 2.0), (3_000, 3.0), (4_000, 4.0)]);
+        let bytes = full.data.marshal().unwrap();
+        let data = new_from_encoding_id_and_bytes(
+            Encoding::PrometheusXorChunk as u8,
+            &bytes[..bytes.len() - 2],
+        )
+        .unwrap();
+        let mut chunk = ChunkSlice::new(1_000, 4_000, data);
+        chunk.through = 3_000;
+        chunk
+    };
+    let mut it = BatchIterator::from_chunks(
+        Labels::default(),
+        vec![xor_chunk(&[(0, 0.0)]), corrupt, healthy],
+    );
+    let mut dst = [(0, 0.0)];
+    let (n, vt) = it.next_float_batch(&mut dst, i64::MAX);
+    assert_eq!((n, vt), (1, ValueType::Float));
+    assert_eq!(dst[0], (0, 0.0));
+    assert!(it.err().is_none());
+    assert_eq!(it.seek(10_000), ValueType::Float);
+    assert_eq!(it.at(), (10_000, 10.0));
+    assert!(it.err().is_none());
 }
 
 #[test]

@@ -159,6 +159,31 @@ impl NonOverlappingIterator {
         false
     }
 
+    /// Advances only within the current chunk. Returns None when this chunk has no more
+    /// samples (or is not open), without opening the next one. Used after a batch has already
+    /// produced a sample so that a short bulk read cannot pull the next chunk into the same
+    /// call: a forward seek must still be able to skip that chunk by its through bound.
+    fn advance_current_chunk(&mut self) -> ValueType {
+        if self.err.is_some() {
+            self.cur_type = ValueType::None;
+            return ValueType::None;
+        }
+        let Some(iter) = self.cur_iter.as_mut() else {
+            return ValueType::None;
+        };
+        let vt = iter.scan();
+        if vt != ValueType::None {
+            self.cur_type = vt;
+            if vt != ValueType::Float
+                || self.fallback_hist.is_some()
+                || self.fallback_fhist.is_some()
+            {
+                self.cache_fallback_if_needed();
+            }
+        }
+        vt
+    }
+
     fn advance(&mut self) -> ValueType {
         if self.err.is_some() {
             self.cur_type = ValueType::None;
@@ -217,7 +242,15 @@ impl NonOverlappingIterator {
                     }
                 }
             }
-            let vt = self.advance();
+            let vt = if n > 0 {
+                let vt = self.advance_current_chunk();
+                if vt == ValueType::None {
+                    return (n, ValueType::Float);
+                }
+                vt
+            } else {
+                self.advance()
+            };
             if vt != ValueType::Float {
                 return (n, vt);
             }
@@ -269,7 +302,15 @@ impl NonOverlappingIterator {
                     }
                 }
             }
-            let vt = self.advance();
+            let vt = if n > 0 {
+                let vt = self.advance_current_chunk();
+                if vt == ValueType::None {
+                    return (n, ValueType::Float);
+                }
+                vt
+            } else {
+                self.advance()
+            };
             if vt != ValueType::Float {
                 return (n, vt);
             }
@@ -798,6 +839,16 @@ mod next_float_batch_tests {
         }
     }
 
+    fn merge_float_call_boundaries(calls: Vec<(usize, ValueType, Trace)>) -> (Trace, ValueType) {
+        let mut trace = Trace::new();
+        let mut terminal = ValueType::None;
+        for (_, vt, mut call_trace) in calls {
+            trace.append(&mut call_trace);
+            terminal = vt;
+        }
+        (trace, terminal)
+    }
+
     fn batched(chunks: &[ChunkSlice], stop: i64, cap: usize) -> Vec<(usize, ValueType, Trace)> {
         let mut it = BatchIterator::new(Labels::default(), chunks);
         let mut out = Vec::new();
@@ -841,8 +892,8 @@ mod next_float_batch_tests {
         for chunks in &layouts {
             for cap in [1usize, 3, 12, 64, 256] {
                 for stop in [i64::MIN, 0, 40_000, i64::MAX] {
-                    let want = reference(chunks, stop, cap);
-                    let got = batched(chunks, stop, cap);
+                    let want = merge_float_call_boundaries(reference(chunks, stop, cap));
+                    let got = merge_float_call_boundaries(batched(chunks, stop, cap));
                     assert_eq!(want, got, "cap={cap} stop={stop}");
                 }
             }
@@ -1042,6 +1093,11 @@ mod next_float_batch_tests {
                 wrap(float_chunk(20_000, 5), &counters),
             ];
             let mut it = BatchIterator::new(Labels::default(), &chunks);
+            assert_eq!(
+                counters.clone_calls.load(Ordering::Relaxed),
+                0,
+                "ChunkSlice::clone and borrowed BatchIterator::new must only clone Arcs"
+            );
             let mut got = Vec::new();
             while it.next() == ValueType::Float {
                 got.push(it.at());
@@ -1053,6 +1109,7 @@ mod next_float_batch_tests {
             assert_eq!(counters.reset_accepted.load(Ordering::Relaxed), 2);
             assert_eq!(counters.same_box_reused.load(Ordering::Relaxed), 2);
             assert_eq!(counters.reset_rejected.load(Ordering::Relaxed), 0);
+            assert_eq!(counters.clone_calls.load(Ordering::Relaxed), 0);
         }
 
         // 2. NonOverlappingIterator seek across 3 compatible float chunks.

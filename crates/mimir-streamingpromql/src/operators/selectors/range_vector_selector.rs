@@ -79,7 +79,7 @@ pub struct RangeVectorSelector {
     step_idx: usize,
     /// Reused by `bulk_read_floats`; allocated once on first use so the hot path never zeroes
     /// a 4 KiB batch buffer per series. Charged to the query memory tracker while retained.
-    raw_floats: Option<Box<[(i64, f64); BULK_READ_BATCH]>>,
+    raw_floats: Option<Vec<(i64, f64)>>,
     raw_floats_charged: u64,
     scratch_floats: Vec<FPoint>,
     scratch_floats_charged: u64,
@@ -148,7 +148,9 @@ impl RangeVectorSelector {
         }
     }
 
-    fn release_scratch(&mut self) {
+    /// Releases the replay slices and state, but deliberately keeps the raw float buffer
+    /// allocated so it stays warm across series in the same query.
+    fn release_replay_scratch(&mut self) {
         let tracker = &self.selector.tracker;
         release_tracked(
             &mut self.scratch_floats,
@@ -160,6 +162,13 @@ impl RangeVectorSelector {
             &mut self.scratch_counts_charged,
             tracker,
         );
+        self.replaying = false;
+        self.replay_pos = 0;
+    }
+
+    fn release_scratch(&mut self) {
+        self.release_replay_scratch();
+        let tracker = &self.selector.tracker;
         self.raw_floats = None;
         if self.raw_floats_charged > 0 {
             tracker.decrease_memory_consumption_by_source(
@@ -168,8 +177,6 @@ impl RangeVectorSelector {
             );
             self.raw_floats_charged = 0;
         }
-        self.replaying = false;
-        self.replay_pos = 0;
     }
 
     /// Feeds the points a given-up bulk read left behind into `floats` as the steps need them:
@@ -191,7 +198,7 @@ impl RangeVectorSelector {
             }
         }
         if self.replay_pos >= self.scratch_floats.len() {
-            self.release_scratch();
+            self.release_replay_scratch();
         }
         Ok(())
     }
@@ -666,15 +673,17 @@ impl RangeVectorSelector {
         self.scratch_floats.clear();
         let mut is_monotonic = true;
         if self.raw_floats.is_none() {
-            let bytes = (BULK_READ_BATCH * std::mem::size_of::<(i64, f64)>()) as u64;
+            let mut raw = Vec::with_capacity(BULK_READ_BATCH);
+            let bytes = (raw.capacity() * std::mem::size_of::<(i64, f64)>()) as u64;
             self.selector
                 .tracker
                 .increase_memory_consumption_by_source(
                     bytes,
                     MemoryConsumptionSource::FPointSlices,
                 )?;
+            raw.resize(BULK_READ_BATCH, (0i64, 0.0f64));
             self.raw_floats_charged = bytes;
-            self.raw_floats = Some(Box::new([(0i64, 0.0f64); BULK_READ_BATCH]));
+            self.raw_floats = Some(raw);
         }
         let raw = self.raw_floats.as_mut().expect("raw float batch buffer");
         let mut prev_f = 0.0f64;
@@ -874,3 +883,7 @@ impl RangeVectorSelector {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "range_vector_selector_raw_scratch_tests.rs"]
+mod range_vector_selector_raw_scratch_tests;

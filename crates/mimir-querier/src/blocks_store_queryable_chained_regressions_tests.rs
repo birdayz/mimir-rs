@@ -241,7 +241,11 @@ fn histogram_source(samples: Vec<BufferedSample>) -> Box<dyn SeriesIterator> {
     })
 }
 
-fn int_histogram_proto(t: i64, count: u64, hint: cortexpb::histogram::ResetHint) -> cortexpb::Histogram {
+fn int_histogram_proto(
+    t: i64,
+    count: u64,
+    hint: cortexpb::histogram::ResetHint,
+) -> cortexpb::Histogram {
     cortexpb::Histogram {
         count: Some(cortexpb::histogram::Count::CountInt(count)),
         sum: count as f64 + 0.5,
@@ -274,7 +278,9 @@ fn concrete_histogram_head_survives_scalar_merge_reinsert_and_seek() {
     let make = || {
         vec![
             histogram_source(float_samples(&[(2, 2, 2.0), (4, 4, 4.0)])),
-            Box::new(mimir_storage::series::ConcreteSeriesIterator::new(source1.clone())),
+            Box::new(mimir_storage::series::ConcreteSeriesIterator::new(
+                source1.clone(),
+            )),
         ]
     };
 
@@ -288,10 +294,9 @@ fn concrete_histogram_head_survives_scalar_merge_reinsert_and_seek() {
         observed.push(observe(&chain, vt));
     }
     assert!(matches!(observed[0], Observed::Histogram { t: 1, .. }));
-    assert!(observed.iter().any(|sample| matches!(
-        sample,
-        Observed::Histogram { t: 5, .. }
-    )));
+    assert!(observed
+        .iter()
+        .any(|sample| matches!(sample, Observed::Histogram { t: 5, .. })));
 
     // Seek onto the histogram head and through the source-1 histogram tail.
     let mut chain = ChainedSampleIterator::new(make());
@@ -319,8 +324,8 @@ fn concrete_histogram_head_survives_scalar_merge_reinsert_and_seek() {
 
 #[test]
 fn seek_retains_float_head_and_pending_histogram_for_both_histogram_encodings() {
-    use CounterResetHint::*;
     use cortexpb::histogram::ResetHint;
+    use CounterResetHint::*;
 
     let cases = [
         (
@@ -332,9 +337,9 @@ fn seek_retains_float_head_and_pending_histogram_for_both_histogram_encodings() 
             "float",
             float_hist(11, 111, 8.0, NotCounterReset),
             cortexpb::Histogram {
-        count: Some(cortexpb::histogram::Count::CountFloat(10.0)),
-        ..int_histogram_proto(20, 10, ResetHint::No)
-    },
+                count: Some(cortexpb::histogram::Count::CountFloat(10.0)),
+                ..int_histogram_proto(20, 10, ResetHint::No)
+            },
         ),
     ];
 
@@ -532,9 +537,15 @@ fn nested_chain_tie_break_matches_scalar_through_next_float_batch_and_seek() {
     assert_eq!(bvt, svt);
     assert_eq!(bvt, ValueType::Float);
     assert_eq!(observe(&buffered, bvt), observe(&scalar, svt));
-    assert_eq!(observe(&buffered, bvt).float_tuple(), (2, 2, 20.0f64.to_bits()));
+    assert_eq!(
+        observe(&buffered, bvt).float_tuple(),
+        (2, 2, 20.0f64.to_bits())
+    );
     assert_eq!(buffered.next(), scalar.next());
-    assert_eq!(observe(&buffered, ValueType::Float), observe(&scalar, ValueType::Float));
+    assert_eq!(
+        observe(&buffered, ValueType::Float),
+        observe(&scalar, ValueType::Float)
+    );
 }
 
 #[test]
@@ -632,9 +643,7 @@ fn refill_200_samples_checks_full_tuples_and_seek_across_64_sample_boundary() {
     for _ in 0..=expected.len() + 2 {
         let before = got.len();
         let (n, vt) = chain.next_float_batch_with_st(&mut dst, &mut st, i64::MAX);
-        got.extend(
-            (0..n).map(|i| (dst[i].0, st[i], dst[i].1.to_bits())),
-        );
+        got.extend((0..n).map(|i| (dst[i].0, st[i], dst[i].1.to_bits())));
         assert!(got.len() > before || vt != ValueType::Float);
         if vt == ValueType::None {
             eof = true;
@@ -664,6 +673,65 @@ fn refill_200_samples_checks_full_tuples_and_seek_across_64_sample_boundary() {
     assert!(n > 0);
     assert_eq!((dst[0].0, st[0]), (701, 1_070));
     assert_eq!(dst[0].1.to_bits(), (70.0f64 * 1.25 + 1.0).to_bits());
+}
+
+#[test]
+fn single_source_batch_keeps_xor2_st_and_handles_empty_destination() {
+    use mimir_storage::chunk::prometheus_chunk::new_from_encoding_id_and_bytes;
+    use mimir_storage::chunk::Encoding;
+
+    let build = |samples: &[(i64, i64, f64)]| {
+        let mut chunk = mimir_tsdb::chunkenc::Xor2Chunk::new();
+        {
+            let mut app = chunk.appender().unwrap();
+            for &(st, t, v) in samples {
+                app.append(st, t, v).unwrap();
+            }
+        }
+        let data =
+            new_from_encoding_id_and_bytes(Encoding::PrometheusXor2Chunk as u8, chunk.as_bytes())
+                .unwrap();
+        super::super::batch::new_chunk_merge_iterator_owned(
+            Labels::empty(),
+            vec![super::super::batch::ChunkSlice::new(
+                samples.first().unwrap().1,
+                samples.last().unwrap().1,
+                data,
+            )],
+        )
+    };
+    let mut chain = ChainedSampleIterator::new(vec![build(&[
+        (100, 1_000, 1.0),
+        (200, 2_000, 2.0),
+        (300, 3_000, 3.0),
+    ])]);
+    let mut dst = [(0, 0.0); 3];
+    let mut st = [0; 3];
+    assert_eq!(
+        chain.next_float_batch_with_st(&mut dst, &mut st, i64::MAX),
+        (3, ValueType::Float)
+    );
+    assert_eq!(dst, [(1_000, 1.0), (2_000, 2.0), (3_000, 3.0)]);
+    assert_eq!(st, [100, 200, 300]);
+    assert_eq!(
+        chain.next_float_batch_with_st(&mut dst, &mut st, i64::MAX),
+        (0, ValueType::None)
+    );
+
+    let mut chain = ChainedSampleIterator::new(vec![build(&[(100, 1_000, 1.0)])]);
+    let mut empty = [];
+    let mut empty_st = [];
+    let before = (chain.at_t(), chain.at_st());
+    assert_eq!(
+        chain.next_float_batch_with_st(&mut empty, &mut empty_st, i64::MAX),
+        (0, ValueType::Float)
+    );
+    assert_eq!((chain.at_t(), chain.at_st()), before);
+    assert_eq!(
+        chain.next_float_batch(&mut empty, i64::MAX),
+        (0, ValueType::Float)
+    );
+    assert_eq!((chain.at_t(), chain.at_st()), before);
 }
 
 #[test]

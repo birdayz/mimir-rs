@@ -4716,7 +4716,10 @@ impl StorageSeriesIterator for LazyStorageSeriesIterator {
     ) {
         let cap = dst.len().min(st_dst.len());
         if cap == 0 {
-            return (0, mimir_streamingpromql::operators::selectors::iterator::ValueType::Float);
+            return (
+                0,
+                mimir_streamingpromql::operators::selectors::iterator::ValueType::Float,
+            );
         }
         let dst = &mut dst[..cap];
         let st_dst = &mut st_dst[..cap];
