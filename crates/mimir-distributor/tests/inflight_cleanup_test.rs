@@ -46,10 +46,11 @@ fn request(name: &str) -> WriteRequest {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_push_cancellation_releases_inflight_exactly_once() {
     let _timer_guard = TIMER_TEST_LOCK.lock().await;
-    let mut limits = LimitsConfig::default();
-    limits.ingestion_artificial_delay = ModelDuration::from_secs(60);
     let prepared = prepare(PrepConfig {
-        limits,
+        limits: LimitsConfig {
+            ingestion_artificial_delay: ModelDuration::from_secs(60),
+            ..Default::default()
+        },
         ..Default::default()
     })
     .remove(0);
@@ -222,7 +223,7 @@ fn failed_admission_does_not_block_retry_cleanup() {
 #[test]
 fn shared_cleanup_claim_is_idempotent() {
     let prepared = prepare(PrepConfig::default()).remove(0);
-    let distributor = &prepared.distributor;
+    let distributor = Arc::new(prepared.distributor);
     let shared = SharedRequestState::new(RequestState::default());
     let mut state = shared.lock().clone();
     distributor.start_push_request(&mut state, 64).unwrap();
@@ -238,11 +239,11 @@ fn shared_cleanup_claim_is_idempotent() {
         distributor.inflight_cleanup_guard(&state)
     };
     drop(first);
-    inflight_zero(distributor);
+    inflight_zero(&distributor);
     drop(second);
-    inflight_zero(distributor);
+    inflight_zero(&distributor);
 
     let state = shared.lock().clone();
     distributor.finish_push_request(&state);
-    inflight_zero(distributor);
+    inflight_zero(&distributor);
 }

@@ -405,6 +405,67 @@ pub trait IngesterPushClient: Send + Sync {
     }
 }
 
+/// Reference-counted view of ingester addresses with live clients.
+///
+/// Go has one shared ingester client pool per process. Distributor-only and
+/// querier-only targets each register their addresses, while -target=all uses
+/// the same address through both the push and query pools. Gauge updates happen
+/// only on the 0 -> 1 and 1 -> 0 transitions.
+#[derive(Clone, Default)]
+pub struct IngesterClientTracker {
+    gauge: Option<Gauge>,
+    refs: Arc<parking_lot::Mutex<HashMap<String, usize>>>,
+}
+
+impl IngesterClientTracker {
+    pub fn new(gauge: Option<Gauge>) -> Self {
+        Self {
+            gauge,
+            refs: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn register(&self, addr: &str) {
+        let mut refs = self.refs.lock();
+        let count = refs.entry(addr.to_string()).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            if let Some(gauge) = &self.gauge {
+                gauge.inc();
+            }
+        }
+    }
+
+    pub fn unregister(&self, addr: &str) {
+        let mut refs = self.refs.lock();
+        let Some(count) = refs.get_mut(addr) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            refs.remove(addr);
+            if let Some(gauge) = &self.gauge {
+                gauge.dec();
+            }
+        }
+    }
+
+    pub fn clear(&self) {
+        let mut refs = self.refs.lock();
+        let addresses: Vec<String> = refs.keys().cloned().collect();
+        for addr in addresses {
+            refs.remove(&addr);
+            if let Some(gauge) = &self.gauge {
+                gauge.dec();
+            }
+        }
+    }
+
+    pub fn ref_count(&self, addr: &str) -> usize {
+        self.refs.lock().get(addr).copied().unwrap_or(0)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct IngesterClientMetrics {
     pub request_duration: Option<HistogramVec>,
@@ -412,6 +473,19 @@ pub struct IngesterClientMetrics {
     /// Go's global cortex_distributor_ingester_clients, updated by the dskit pool
     /// when a client is created or closed.
     pub ingester_clients: Option<Gauge>,
+    /// Shared push/query address tracker. Both pools receive a clone of this.
+    pub ingester_client_tracker: IngesterClientTracker,
+}
+
+impl IngesterClientMetrics {
+    pub fn tracker(&self) -> IngesterClientTracker {
+        let mut tracker = self.ingester_client_tracker.clone();
+        // Keep compatibility with callers that only set the legacy gauge field.
+        if tracker.gauge.is_none() {
+            tracker.gauge = self.ingester_clients.clone();
+        }
+        tracker
+    }
 }
 
 pub trait IngesterPushPool: Send + Sync {
@@ -1199,6 +1273,7 @@ pub struct DistributorMetrics {
     pub ingester_client_request_duration: Option<HistogramVec>,
     pub ingester_client_transferred_bytes: Option<CounterVec>,
     pub ingester_clients: Option<Gauge>,
+    pub ingester_client_tracker: IngesterClientTracker,
     per_tenant: parking_lot::RwLock<HashMap<String, Arc<PerTenantMetrics>>>,
 }
 
@@ -1729,6 +1804,7 @@ impl DistributorMetrics {
                 &["ingester_zone"],
             ),
             ingester_clients: None,
+            ingester_client_tracker: IngesterClientTracker::default(),
             per_tenant: parking_lot::RwLock::new(HashMap::new()),
         }
     }
@@ -2007,6 +2083,8 @@ impl DistributorBuilder {
         )?;
         let mut metrics_inner = DistributorMetrics::new(reg);
         metrics_inner.ingester_clients = self.ingester_clients.clone();
+        metrics_inner.ingester_client_tracker =
+            IngesterClientTracker::new(metrics_inner.ingester_clients.clone());
         let metrics = Arc::new(metrics_inner);
         if let Some(counter) = &metrics.rejected_requests {
             for reason in [
@@ -2042,18 +2120,15 @@ impl DistributorBuilder {
             request_duration: metrics.ingester_client_request_duration.clone(),
             transferred_bytes: metrics.ingester_client_transferred_bytes.clone(),
             ingester_clients: metrics.ingester_clients.clone(),
+            ingester_client_tracker: metrics.ingester_client_tracker.clone(),
         };
         let ingester_pool_instrumented = self.pool.attach_client_metrics(client_metrics.clone());
         let raw_query_pool = self
             .query_client_pool
             .unwrap_or_else(|| Arc::new(EmptyQueryClientPool));
-        // Go's cortex_distributor_ingester_clients is owned by the distributor push
-        // pool (ring_client.NewPool) only. The querier-side pool must not touch it,
-        // or -target=all double-counts every ingester connection.
-        let query_client_metrics = IngesterClientMetrics {
-            ingester_clients: None,
-            ..client_metrics
-        };
+        // Go has one shared pool per process; both Rust pools share the
+        // refcounted address tracker so -target=all counts an address once.
+        let query_client_metrics = client_metrics;
         let query_pool_instrumented = raw_query_pool.attach_client_metrics(query_client_metrics);
         let query_pool: Arc<dyn crate::query::IngesterClientPool> = if !query_pool_instrumented {
             if let Some(hist) = &metrics.ingester_client_request_duration {
@@ -2378,13 +2453,11 @@ impl Distributor {
             .fetch_add(write_request_size, Ordering::AcqRel)
             + write_request_size;
         self.sync_inflight_gauges();
-        if let Err(err) = self.check_inflight_bytes(total) {
-            // Go's limitsMiddleware registers its cleanup right after
-            // startPushRequest, then calls checkWriteRequestSize. On failure the
-            // cleanup performs the one-and-only subtraction, so leave both the
-            // request state and shared sizes untouched here.
-            return Err(err);
-        }
+        // Go's limitsMiddleware registers its cleanup right after
+        // startPushRequest, then calls checkWriteRequestSize. On failure the
+        // cleanup performs the one-and-only subtraction, so leave both the
+        // request state and shared sizes untouched here.
+        self.check_inflight_bytes(total)?;
         Ok(())
     }
 

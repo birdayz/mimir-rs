@@ -1608,7 +1608,7 @@ impl GrpcIngesterQueryPool {
         discovery: &(dyn Fn() -> Result<Vec<String>, String> + Send + Sync),
         cfg: &IngesterPoolHealthConfig,
         logger: &dyn Logger,
-        clients_gauge: Option<&prometheus::Gauge>,
+        client_metrics: Option<&IngesterClientMetrics>,
     ) {
         if let Ok(active_addrs) = discovery() {
             let mut removed_stale = Vec::new();
@@ -1624,8 +1624,8 @@ impl GrpcIngesterQueryPool {
                 });
             }
             for addr in removed_stale {
-                if let Some(gauge) = clients_gauge {
-                    gauge.dec();
+                if let Some(metrics) = client_metrics {
+                    metrics.tracker().unregister(&addr);
                 }
                 logger.log(
                     LogLevel::Info,
@@ -1677,8 +1677,8 @@ impl GrpcIngesterQueryPool {
                             .get_or_insert_with(Instant::now);
                         if first_failed.elapsed() >= cfg.health_check_grace_period {
                             guard.remove(&addr);
-                            if let Some(gauge) = clients_gauge {
-                                gauge.dec();
+                            if let Some(metrics) = client_metrics {
+                                metrics.tracker().unregister(&addr);
                             }
                             Some(err)
                         } else {
@@ -1706,18 +1706,14 @@ impl GrpcIngesterQueryPool {
         cfg: &IngesterPoolHealthConfig,
         logger: &dyn Logger,
     ) {
-        let gauge = self
-            .metrics
-            .lock()
-            .as_ref()
-            .and_then(|m| m.ingester_clients.clone());
+        let metrics = self.metrics.lock().clone();
         Self::run_cleanup_iteration(
             &self.clients,
             &self.cluster_label,
             discovery,
             cfg,
             logger,
-            gauge.as_ref(),
+            metrics.as_ref(),
         )
         .await;
     }
@@ -1763,7 +1759,7 @@ impl IngesterClientPool for GrpcIngesterQueryPool {
                 .next_generation
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             guard.insert(
-                addr,
+                addr.clone(),
                 PooledQueryClient {
                     generation,
                     client: Arc::clone(&client),
@@ -1772,20 +1768,20 @@ impl IngesterClientPool for GrpcIngesterQueryPool {
                 },
             );
             drop(guard);
-            if let Some(gauge) = self
-                .metrics
-                .lock()
-                .as_ref()
-                .and_then(|m| m.ingester_clients.clone())
-            {
-                gauge.inc();
+            if let Some(metrics) = self.metrics.lock().as_ref() {
+                metrics.tracker().register(&addr);
             }
             Ok(client)
         })
     }
 
     fn attach_client_metrics(&self, metrics: IngesterClientMetrics) -> bool {
-        *self.metrics.lock() = Some(metrics);
+        let previous = self.metrics.lock().replace(metrics);
+        if let Some(previous) = previous {
+            for addr in self.clients.lock().keys() {
+                previous.tracker().unregister(addr);
+            }
+        }
         self.clients.lock().clear();
         true
     }
@@ -3173,6 +3169,7 @@ mod tests {
             request_duration: Some(hist.clone()),
             transferred_bytes: Some(bytes_counter.clone()),
             ingester_clients: None,
+            ingester_client_tracker: Default::default(),
         };
 
         let mut cfg = mimir_config::IngesterClientConfig::default();

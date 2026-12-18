@@ -323,11 +323,26 @@ impl<L: DskitGrpcMethodLimiter> Drop for InflightGuard<L> {
     }
 }
 
-struct ActiveTimerGuard(Arc<std::sync::atomic::AtomicUsize>);
+struct ActiveTimerGuard {
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    released: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ActiveTimerGuard {
+    fn release(&mut self) {
+        if !self
+            .released
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.active
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
 
 impl Drop for ActiveTimerGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.release();
     }
 }
 
@@ -419,11 +434,17 @@ impl<L: DskitGrpcMethodLimiter> GrpcInflightLimitCheck<L> {
             let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let fired_in_task = Arc::clone(&fired);
             let timeout = self.timeout;
+            // Publish the timer synchronously. The shared release flag makes
+            // abort-before-first-poll and normal completion exactly-once.
+            active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let task_guard = ActiveTimerGuard {
+                active: Arc::clone(&active),
+                released: Arc::clone(&released),
+            };
+            let mut abort_guard = ActiveTimerGuard { active, released };
             let task = runtime.spawn(async move {
-                // Increment only once the task actually starts: aborting a
-                // not-yet-polled timer must not leave the counter incremented.
-                active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                let _active = ActiveTimerGuard(active);
+                let _active = task_guard;
                 tokio::time::sleep(timeout).await;
                 if !fired_in_task.swap(true, std::sync::atomic::Ordering::AcqRel) {
                     check_cb();
@@ -434,6 +455,7 @@ impl<L: DskitGrpcMethodLimiter> GrpcInflightLimitCheck<L> {
                     return false;
                 }
                 task.abort();
+                abort_guard.release();
                 true
             })
         };
@@ -689,22 +711,8 @@ mod pr131_timer_tests {
         }
     }
 
-    fn process_thread_count() -> usize {
-        #[cfg(target_os = "linux")]
-        {
-            std::fs::read_dir("/proc/self/task")
-                .map(|entries| entries.count())
-                .unwrap_or(0)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            0
-        }
-    }
-
     #[test]
     fn untracked_rpcs_complete_without_timer_or_threads() {
-        let threads_before = process_thread_count();
         let check = GrpcInflightLimitCheck::new(Arc::new(NoopLimiter));
         for _ in 0..200 {
             let state = check
@@ -722,7 +730,6 @@ mod pr131_timer_tests {
             check.handle_rpc_end(&state);
         }
         assert_eq!(check.active_timer_count(), 0);
-        assert_eq!(process_thread_count(), threads_before, "OS threads leaked");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

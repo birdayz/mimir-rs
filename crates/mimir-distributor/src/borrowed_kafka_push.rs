@@ -1400,8 +1400,8 @@ mod tests {
         assert_eq!(count(), 1);
     }
 
-    #[test]
-    fn borrowed_fast_path_early_failure_releases_inflight() {
+    #[tokio::test]
+    async fn borrowed_fast_path_early_failure_releases_inflight() {
         let h = harness(true, no_tweak);
         let raw = wire(&base_request(false, 0), false);
         let mut scratch = WriteRequestScratch::new();
@@ -1444,7 +1444,13 @@ mod tests {
                 Err(Arc::new(MessageError("early failure".into())))
             }
         }
-        h.distributor.partition_writer = Some(Arc::new(RejectWriter));
+        let mut distributor = (*h.distributor).clone();
+        distributor.partition_writer = Some(Arc::new(RejectWriter));
+        let h = Harness {
+            distributor: Arc::new(distributor),
+            registry: h.registry,
+            records: h.records,
+        };
         let step = h
             .distributor
             .prepare_borrowed_kafka_push("tenant-a", &borrowed, false, &mut state);

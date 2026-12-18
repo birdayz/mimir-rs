@@ -40,10 +40,6 @@ impl HaReplica {
     fn cluster_string(&self) -> String {
         String::from_utf8_lossy(&self.cluster).into_owned()
     }
-
-    fn replica_string(&self) -> String {
-        String::from_utf8_lossy(&self.replica).into_owned()
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -369,8 +365,6 @@ impl HaDedupe {
             return next(req);
         };
         let (cluster, replica) = find_ha_labels_in_series(&replica_label, &cluster_label, first);
-        let cluster = String::from_utf8_lossy(&cluster);
-        let replica = String::from_utf8_lossy(&replica);
         let num_samples: usize = req
             .timeseries
             .iter()
@@ -414,6 +408,7 @@ impl HaDedupe {
             }
             Err(err) => {
                 if let HaTrackerError::ReplicasDidNotMatch(_) = err {
+                    let cluster = String::from_utf8_lossy(&cluster);
                     DistributorMetrics::inc(
                         &self.metrics.deduped_samples,
                         &[user, &cluster],
@@ -498,8 +493,8 @@ impl HaDedupe {
             let state = match check_sample(
                 self.tracker.as_ref(),
                 user,
-                &replica.cluster_string(),
-                &replica.replica_string(),
+                &replica.cluster,
+                &replica.replica,
                 info.earliest_sample_timestamp,
                 now_ms,
             )

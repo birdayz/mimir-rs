@@ -1253,13 +1253,37 @@ pub fn find_ha_labels(
     (cluster, replica)
 }
 
+const HA_RAW_LABEL_KEY_PREFIX: &str = "\u{0}mimir-ha-label:";
+
+/// Lossless string key for HA label bytes.
+///
+/// Go strings are arbitrary bytes, but the HA tracker's public API is
+/// string-based. Valid UTF-8 is kept readable (and all existing behavior stays
+/// unchanged); non-UTF-8 bytes, and valid strings starting with our private
+/// prefix, are hex-escaped. The prefix escape makes the mapping injective, so
+/// b"\xff" and b"\xfe" can never collapse into U+FFFD.
+fn ha_label_key(raw: &[u8]) -> String {
+    if !raw.starts_with(HA_RAW_LABEL_KEY_PREFIX.as_bytes()) {
+        if let Ok(value) = std::str::from_utf8(raw) {
+            return value.to_string();
+        }
+    }
+    let mut out = String::with_capacity(HA_RAW_LABEL_KEY_PREFIX.len() + raw.len() * 2);
+    out.push_str(HA_RAW_LABEL_KEY_PREFIX);
+    for byte in raw {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 /// `checkSample`: accepts non-HA samples, rejects non-elected replicas and
 /// returns whether the replica label should be removed before storage.
 pub async fn check_sample(
     tracker: &dyn HaTracker,
     user: &str,
-    cluster: &str,
-    replica: &str,
+    cluster: &[u8],
+    replica: &[u8],
     sample_time_ms: i64,
     now_ms: i64,
 ) -> Result<bool, HaTrackerError> {
@@ -1269,8 +1293,10 @@ pub async fn check_sample(
     if replica.len() as i64 > tracker.max_label_value_length(user) {
         return Ok(false);
     }
+    let cluster = ha_label_key(cluster);
+    let replica = ha_label_key(replica);
     tracker
-        .check_replica(user, cluster, replica, now_ms, sample_time_ms)
+        .check_replica(user, &cluster, &replica, now_ms, sample_time_ms)
         .await?;
     Ok(true)
 }

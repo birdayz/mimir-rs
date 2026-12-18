@@ -1082,13 +1082,8 @@ impl GrpcIngesterPushPool {
                 });
             }
             for addr in &removed_stale {
-                if let Some(gauge) = self
-                    .metrics
-                    .lock()
-                    .as_ref()
-                    .and_then(|m| m.ingester_clients.clone())
-                {
-                    gauge.dec();
+                if let Some(metrics) = self.metrics.lock().as_ref() {
+                    metrics.tracker().unregister(addr);
                 }
                 logger.log(
                     mimir_common::logging::LogLevel::Info,
@@ -1147,13 +1142,8 @@ impl GrpcIngesterPushPool {
                             .get_or_insert_with(std::time::Instant::now);
                         if first_failed.elapsed() >= cfg.health_check_grace_period {
                             guard.remove(&addr);
-                            if let Some(gauge) = self
-                                .metrics
-                                .lock()
-                                .as_ref()
-                                .and_then(|m| m.ingester_clients.clone())
-                            {
-                                gauge.dec();
+                            if let Some(metrics) = self.metrics.lock().as_ref() {
+                                metrics.tracker().unregister(&addr);
                             }
                             Some(err)
                         } else {
@@ -1254,7 +1244,7 @@ impl IngesterPushPool for GrpcIngesterPushPool {
                 .next_generation
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             guard.insert(
-                addr,
+                addr.clone(),
                 PooledPushClient {
                     generation,
                     client: Arc::clone(&client),
@@ -1263,13 +1253,8 @@ impl IngesterPushPool for GrpcIngesterPushPool {
                 },
             );
             drop(guard);
-            if let Some(gauge) = self
-                .metrics
-                .lock()
-                .as_ref()
-                .and_then(|m| m.ingester_clients.clone())
-            {
-                gauge.inc();
+            if let Some(metrics) = self.metrics.lock().as_ref() {
+                metrics.tracker().register(&addr);
             }
             let _ = user_id;
             Ok(client)
@@ -1280,7 +1265,12 @@ impl IngesterPushPool for GrpcIngesterPushPool {
         &self,
         metrics: mimir_distributor::distributor::IngesterClientMetrics,
     ) -> bool {
-        *self.metrics.lock() = Some(metrics);
+        let previous = self.metrics.lock().replace(metrics);
+        if let Some(previous) = previous {
+            for addr in self.clients.lock().keys() {
+                previous.tracker().unregister(addr);
+            }
+        }
         self.clients.lock().clear();
         true
     }
@@ -2469,21 +2459,21 @@ fn blocking_push(
     tenant: String,
     rt: tokio::runtime::Handle,
     shared: Option<mimir_distributor::distributor::SharedRequestState>,
+    cleanup_guard: Option<mimir_distributor::distributor::InflightCleanupGuard>,
 ) -> impl Fn(
     &mut mimir_distributor::otel::OtlpPushRequest,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
        + Send
        + Sync
        + 'static {
+    // The guard was created in the async handler before its first body-read
+    // await and is moved into the blocking callback here.
+    let cleanup_guard = parking_lot::Mutex::new(cleanup_guard);
     move |req: &mut mimir_distributor::otel::OtlpPushRequest| {
-        // OTLP/Influx handlers run synchronously on the blocking pool. Claim
-        // cleanup before block_on so the gRPC method limiter cannot release the
-        // counters while the blocking push is still in flight.
-        let cleanup_guard = shared.as_ref().map(|shared| {
-            shared.claim_cleanup();
-            let state = shared.lock();
-            d.inflight_cleanup_guard(&state)
-        });
+        // OTLP/Influx handlers run synchronously on the blocking pool. The
+        // async handler already claimed cleanup before it started reading the
+        // body; this guard keeps ownership until the blocking push completes.
+        let cleanup_guard = cleanup_guard.lock().take();
         let write_request = req.write_request();
         let fut = async {
             if let Some(shared) = &shared {
@@ -2509,9 +2499,26 @@ fn blocking_push(
     }
 }
 
+fn claim_inflight_cleanup(
+    d: &Arc<Distributor>,
+    shared: Option<&mimir_distributor::distributor::SharedRequestState>,
+) -> Option<mimir_distributor::distributor::InflightCleanupGuard> {
+    let shared = shared?;
+    shared.claim_cleanup();
+    let state = shared.lock();
+    Some(d.inflight_cleanup_guard(&state))
+}
+
 async fn handle_otlp(d: Arc<Distributor>, http: &DistributorHttpConfig, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let max = d.cfg.max_otlp_request_size;
+    let shared = parts
+        .extensions
+        .get::<mimir_distributor::distributor::SharedRequestState>()
+        .cloned();
+    // Claim before the body read's first await: if the gRPC limiter finishes
+    // while this handler is blocked, ownership must already be here.
+    let cleanup_guard = claim_inflight_cleanup(&d, shared.as_ref());
     let (body, _) = match read_body_limited(body, max).await {
         Ok(v) => v,
         Err(e) => return go_http_error(StatusCode::BAD_REQUEST, &format!("read body: {e}")),
@@ -2530,15 +2537,12 @@ async fn handle_otlp(d: Arc<Distributor>, http: &DistributorHttpConfig, req: Req
         keep_identifying_resource_attributes: false,
         push_metrics: Some(d.push_metrics.clone()),
     };
-    let shared = parts
-        .extensions
-        .get::<mimir_distributor::distributor::SharedRequestState>()
-        .cloned();
     let push = blocking_push(
         Arc::clone(&d),
         tenant,
         tokio::runtime::Handle::current(),
         shared,
+        cleanup_guard,
     );
     let handler = mimir_distributor::otel::otlp_handler(cfg, push);
     run_blocking_handler(handler, parts, body).await
@@ -2547,6 +2551,11 @@ async fn handle_otlp(d: Arc<Distributor>, http: &DistributorHttpConfig, req: Req
 async fn handle_influx(d: Arc<Distributor>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let max = d.cfg.max_influx_request_size;
+    let shared = parts
+        .extensions
+        .get::<mimir_distributor::distributor::SharedRequestState>()
+        .cloned();
+    let cleanup_guard = claim_inflight_cleanup(&d, shared.as_ref());
     let (body, _) = match read_body_limited(body, max).await {
         Ok(v) => v,
         Err(e) => return go_http_error(StatusCode::BAD_REQUEST, &format!("read body: {e}")),
@@ -2561,15 +2570,12 @@ async fn handle_influx(d: Arc<Distributor>, req: Request) -> Response {
         tenant_id: tenant.clone(),
         push_metrics: Some(d.push_metrics.clone()),
     };
-    let shared = parts
-        .extensions
-        .get::<mimir_distributor::distributor::SharedRequestState>()
-        .cloned();
     let push = blocking_push(
         Arc::clone(&d),
         tenant,
         tokio::runtime::Handle::current(),
         shared,
+        cleanup_guard,
     );
     let handler = mimir_distributor::otel::influx_handler(cfg, push);
     run_blocking_handler(handler, parts, body).await
@@ -5229,6 +5235,7 @@ distributor:
                 request_duration: Some(duration.clone()),
                 transferred_bytes: Some(transferred.clone()),
                 ingester_clients: None,
+                ingester_client_tracker: Default::default(),
             }
         ));
 
@@ -5690,11 +5697,13 @@ distributor:
         distributor.start_push_request(&mut state, 64).unwrap();
         *shared.lock() = state;
 
+        let cleanup_guard = claim_inflight_cleanup(&distributor, Some(&shared));
         let push = blocking_push(
             Arc::clone(&distributor),
             "user".to_string(),
             rt.handle().clone(),
             Some(shared.clone()),
+            cleanup_guard,
         );
         let worker = std::thread::spawn(move || {
             let mut req = mimir_distributor::otel::OtlpPushRequest {
@@ -5733,6 +5742,151 @@ distributor:
 
         release.wait();
         worker.join().unwrap();
+        assert_eq!(distributor.inflight_push_requests.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            distributor
+                .inflight_push_requests_bytes
+                .load(Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn otlp_influx_handler_owns_inflight_cleanup_across_async_handoff() {
+        use std::sync::atomic::Ordering;
+
+        use mimir_distributor::distributor::{
+            IngesterPushClient, RequestState, SharedRequestState,
+        };
+        use mimir_distributor::distributor_test_support::{prepare, PrepConfig};
+
+        struct BlockingClient {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl IngesterPushClient for BlockingClient {
+            fn push<'a>(
+                &'a self,
+                _ctx: &'a mimir_ring::ring::replication_set_tracker::RingContext,
+                _user_id: &'a str,
+                _req: &'a WriteRequest,
+                _metadata: &'a tonic::metadata::MetadataMap,
+            ) -> futures::future::BoxFuture<
+                'a,
+                Result<WriteResponse, mimir_ring::ring::replication_set_tracker::BoxDynError>,
+            > {
+                let started = Arc::clone(&self.started);
+                let release = Arc::clone(&self.release);
+                Box::pin(async move {
+                    started.notify_one();
+                    release.notified().await;
+                    Ok(WriteResponse::default())
+                })
+            }
+        }
+        struct BlockingPool {
+            client: Arc<BlockingClient>,
+        }
+        impl mimir_distributor::distributor::IngesterPushPool for BlockingPool {
+            fn get_client_for_instance<'a>(
+                &'a self,
+                _instance: &'a mimir_proto::ringpb::InstanceDesc,
+            ) -> futures::future::BoxFuture<
+                'a,
+                Result<
+                    Arc<dyn IngesterPushClient>,
+                    mimir_ring::ring::replication_set_tracker::BoxDynError,
+                >,
+            > {
+                let client = Arc::clone(&self.client) as Arc<dyn IngesterPushClient>;
+                Box::pin(async move { Ok(client) })
+            }
+        }
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut prepared = prepare(PrepConfig::default()).remove(0);
+        prepared.distributor.ingester_pool = Arc::new(BlockingPool {
+            client: Arc::new(BlockingClient {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+            }),
+        });
+        let distributor = Arc::new(prepared.distributor);
+        let shared = SharedRequestState::new(RequestState::default());
+        let mut state = shared.lock().clone();
+        distributor.start_push_request(&mut state, 64).unwrap();
+        *shared.lock() = state;
+
+        let (release_body_tx, release_body_rx) = tokio::sync::oneshot::channel::<()>();
+        let body = Body::from_stream(futures::stream::once(async move {
+            let _ = release_body_rx.await;
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"cpu value=1 1\n"))
+        }));
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/write/influx/write")
+            .header("x-scope-orgid", "user")
+            .body(body)
+            .unwrap();
+        req.extensions_mut().insert(shared.clone());
+        let handler_d = Arc::clone(&distributor);
+        let handler = tokio::spawn(async move { handle_influx(handler_d, req).await });
+
+        for _ in 0..1000 {
+            if shared.handler_claimed_for_test() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(shared.handler_claimed_for_test());
+
+        // Simulate the gRPC method limiter finishing while the handler is
+        // still waiting on the body. The handler owns cleanup, so counters
+        // must remain until the blocking ingester push completes.
+        let state = shared.lock().clone();
+        distributor.finish_push_request(&state);
+        assert_eq!(distributor.inflight_push_requests.load(Ordering::SeqCst), 1);
+        assert!(
+            distributor
+                .inflight_push_requests_bytes
+                .load(Ordering::SeqCst)
+                > 0
+        );
+        assert!(!shared.cleanup_released());
+
+        release_body_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("blocking ingester push must start");
+        assert_eq!(distributor.inflight_push_requests.load(Ordering::SeqCst), 1);
+        assert!(
+            distributor
+                .inflight_push_requests_bytes
+                .load(Ordering::SeqCst)
+                > 0
+        );
+        assert!(!shared.cleanup_released());
+
+        release.notify_one();
+        let resp = tokio::time::timeout(Duration::from_secs(5), handler)
+            .await
+            .expect("handler must finish")
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(distributor.inflight_push_requests.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            distributor
+                .inflight_push_requests_bytes
+                .load(Ordering::SeqCst),
+            0
+        );
+        assert!(shared.cleanup_released());
+
+        // Repeated gRPC-side finish is idempotent after the handler's guard
+        // has released the counters.
+        let state = shared.lock().clone();
+        distributor.finish_push_request(&state);
         assert_eq!(distributor.inflight_push_requests.load(Ordering::SeqCst), 0);
         assert_eq!(
             distributor
