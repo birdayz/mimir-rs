@@ -65,6 +65,7 @@ pub struct Aggregator {
     current_series_index: usize,
     metric_names: crate::operators::metric_names::MetricNames,
     have_emitted_mixed_floats_and_histograms_warning: bool,
+    live_aggregation_groups: usize,
 }
 
 impl Aggregator {
@@ -95,6 +96,7 @@ impl Aggregator {
             current_series_index: 0,
             metric_names: Default::default(),
             have_emitted_mixed_floats_and_histograms_warning: false,
+            live_aggregation_groups: 0,
         })
     }
 
@@ -130,9 +132,14 @@ impl Aggregator {
         let no_grouping = grouping_names.is_empty();
         let mut key_scratch: Vec<u8> = Vec::new();
         let group_labels = self.group_labels_func();
-        self.remaining_inner_series_to_group.clear();
-        self.remaining_inner_series_to_group
-            .reserve(inner_series.len());
+        if !self.remaining_inner_series_to_group.is_empty() {
+            crate::types::pool::put_group_pointer_slice(
+                &mut self.remaining_inner_series_to_group,
+                &self.memory_tracker,
+            );
+        }
+        self.remaining_inner_series_to_group =
+            crate::types::pool::get_group_pointer_slice(inner_series.len(), &self.memory_tracker)?;
 
         // One pass like upstream ComputeGroups: a group's labels come from its first series and
         // it drops the metric name if any of its series does.
@@ -161,6 +168,11 @@ impl Aggregator {
                         last_series_index: 0,
                         aggregation: self.aggregation_group_factory.create(),
                     });
+                    self.memory_tracker.increase_memory_consumption_by_source(
+                        self.aggregation_group_factory.struct_size(),
+                        mimir_proto::client::streaming::MemoryConsumptionSource::AggregationGroup,
+                    )?;
+                    self.live_aggregation_groups += 1;
                     group_metadata.push(SeriesMetadata {
                         labels: group_labels(&series.labels),
                         drop_name: series.drop_name,
@@ -182,8 +194,14 @@ impl Aggregator {
         order.sort_by_key(|idx| self.groups[*idx].last_series_index);
         let mut sorted_metadata =
             crate::types::pool::get_series_metadata_slice(order.len(), &self.memory_tracker)?;
-        self.remaining_groups.clear();
-        self.remaining_groups.reserve(order.len());
+        if !self.remaining_groups.is_empty() {
+            crate::types::pool::put_group_pointer_slice(
+                &mut self.remaining_groups,
+                &self.memory_tracker,
+            );
+        }
+        self.remaining_groups =
+            crate::types::pool::get_group_pointer_slice(order.len(), &self.memory_tracker)?;
         for idx in order {
             let metadata = std::mem::take(&mut group_metadata[idx - first_group]);
             crate::types::data::append_series_metadata(
@@ -244,6 +262,13 @@ impl Aggregator {
         self.groups[group_idx]
             .aggregation
             .close(&self.memory_tracker);
+        if self.live_aggregation_groups > 0 {
+            self.memory_tracker.decrease_memory_consumption_by_source(
+                self.aggregation_group_factory.struct_size(),
+                mimir_proto::client::streaming::MemoryConsumptionSource::AggregationGroup,
+            );
+            self.live_aggregation_groups -= 1;
+        }
         let _ = &mut data;
         Ok(data)
     }
@@ -284,7 +309,22 @@ impl Aggregator {
             self.groups[*group_idx]
                 .aggregation
                 .close(&self.memory_tracker);
+            if self.live_aggregation_groups > 0 {
+                self.memory_tracker.decrease_memory_consumption_by_source(
+                    self.aggregation_group_factory.struct_size(),
+                    mimir_proto::client::streaming::MemoryConsumptionSource::AggregationGroup,
+                );
+                self.live_aggregation_groups -= 1;
+            }
         }
+        crate::types::pool::put_group_pointer_slice(
+            &mut self.remaining_groups,
+            &self.memory_tracker,
+        );
+        crate::types::pool::put_group_pointer_slice(
+            &mut self.remaining_inner_series_to_group,
+            &self.memory_tracker,
+        );
         self.next_group_idx = 0;
         self.next_inner_series_idx = 0;
     }

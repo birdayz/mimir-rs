@@ -58,9 +58,12 @@ fn test_extend_promql() {
     assert_eq!(holt_winters.arg_types, source.arg_types);
     assert_eq!(holt_winters.return_type, source.return_type);
     assert!(!holt_winters.experimental);
-    assert!(source.experimental);
+    assert!(!source.experimental);
     assert!(functions.contains_key("rate"));
-    assert!(!FUNCTIONS.contains_key("holt_winters"));
+    // Upstream's ExtendPromQL mutates the shared parser.Functions map, so the alias is present
+    // in the base registry too.
+    assert!(FUNCTIONS.contains_key("holt_winters"));
+    assert!(!FUNCTIONS["double_exponential_smoothing"].experimental);
 }
 
 #[test]

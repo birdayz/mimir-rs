@@ -97,11 +97,19 @@ impl VectorScalarBinaryOperation {
             arithmetic_and_comparison_operation_func(self.op)
         }
     }
+}
 
-    fn emit(&self) -> EmitAnnotationFunc {
-        let _ = &self.annotations;
-        Box::new(|_| {})
+/// Go functions.NativeHistogramErrorToAnnotation: convert histogram-schema errors into a
+/// warning and report that the sample should be dropped. Returns true when converted.
+pub fn native_histogram_error_to_annotation(err: &Error, emit: &EmitAnnotationFunc) -> bool {
+    if matches!(err, Error::Message(message) if message == mimir_tsdb::chunkenc::HistogramErrorKind::IncompatibleSchema.sentinel_message())
+    {
+        emit(Box::new(|_, pos| {
+            crate::types::annotations::new_mixed_exponential_custom_histograms_warning("", pos)
+        }));
+        return true;
     }
+    false
 }
 
 fn vector_op_right(
@@ -233,12 +241,35 @@ impl InstantVectorOperator for VectorScalarBinaryOperation {
         let op_func = self.op_func().ok_or_else(|| not_supported(self.op))?;
         let point_count = series.floats.len() + series.histograms.len();
         let mixed = !series.floats.is_empty() && !series.histograms.is_empty();
-        let mut floats = Vec::new();
-        let mut histograms = Vec::new();
         let mut left = series.floats;
         let mut right = series.histograms;
+        let mut floats: Vec<FPoint> = Vec::new();
+        let mut histograms: Vec<HPoint> = Vec::new();
+        let mut f_output_ready = false;
+        let mut h_output_ready = false;
+        let mut f_reuse_input = false;
+        let mut h_reuse_input = false;
+        let mut f_write = 0usize;
+        let mut h_write = 0usize;
         let mut f_index = 0usize;
         let mut h_index = 0usize;
+
+        let pending = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let emitted = std::sync::Arc::clone(&pending);
+        let position = self.expression_position;
+        let emit: EmitAnnotationFunc = Box::new(move |generator| {
+            if let Ok(mut pending) = emitted.lock() {
+                pending.push(generator("", position));
+            }
+        });
+        let drain_annotations = |annotations: &mut Annotations| {
+            if let Ok(mut pending) = pending.lock() {
+                for annotation in pending.drain(..) {
+                    annotations.add(annotation);
+                }
+            }
+        };
+
         while f_index < left.len() || h_index < right.len() {
             let next = match (left.get(f_index), right.get(h_index)) {
                 (Some(f), Some(h)) if f.t < h.t => NextSample::Float(f.t, f.f),
@@ -251,14 +282,14 @@ impl InstantVectorOperator for VectorScalarBinaryOperation {
                 }
                 (None, None) => break,
             };
-            let (t, vf, vh, h_index_seen) = match next {
+            let (t, vf, vh) = match next {
                 NextSample::Float(t, f) => {
                     f_index += 1;
-                    (t, f, None, usize::MAX)
+                    (t, f, None)
                 }
-                NextSample::Histogram(t, h, idx) => {
+                NextSample::Histogram(t, h, _) => {
                     h_index += 1;
-                    (t, 0.0, Some(h), idx)
+                    (t, 0.0, Some(h))
                 }
             };
             let scalar_idx = self.time_range.point_index(t) as usize;
@@ -267,11 +298,15 @@ impl InstantVectorOperator for VectorScalarBinaryOperation {
             };
             let vh_arc = vh.map(|h| Arc::new(h.clone()));
             let (f, h, keep, valid, err) = if self.scalar_is_left {
-                op_func(scalar, vf, None, vh_arc.as_ref(), true, true, &self.emit())
+                op_func(scalar, vf, None, vh_arc.as_ref(), true, true, &emit)
             } else {
-                op_func(vf, scalar, vh_arc.as_ref(), None, true, true, &self.emit())
+                op_func(vf, scalar, vh_arc.as_ref(), None, true, true, &emit)
             };
             if let Some(err) = err {
+                if native_histogram_error_to_annotation(&err, &emit) {
+                    continue;
+                }
+                drain_annotations(&mut self.annotations);
                 return Err(err);
             }
             let (mut f, mut h) = (f, h);
@@ -291,33 +326,66 @@ impl InstantVectorOperator for VectorScalarBinaryOperation {
                 continue;
             }
             if let Some(h) = h {
-                if histograms.is_empty() {
-                    histograms = get_hpoint_slice(point_count, &self.tracker)?;
-                }
-                if h_index_seen != usize::MAX {
-                    if let Some(original) = right.get_mut(h_index_seen) {
-                        if original
-                            .h
-                            .as_ref()
-                            .is_some_and(|orig| Arc::ptr_eq(orig, &h))
-                        {
-                            original.h = None;
-                        }
+                if !h_output_ready {
+                    if !mixed && right.capacity() >= point_count {
+                        h_reuse_input = true;
+                    } else {
+                        histograms = get_hpoint_slice(point_count, &self.tracker)?;
                     }
+                    h_output_ready = true;
                 }
-                histograms.push(HPoint { t, h: Some(h) });
+                if h_reuse_input {
+                    if h_write < right.len() {
+                        right[h_write] = HPoint { t, h: Some(h) };
+                    } else {
+                        right.push(HPoint { t, h: Some(h) });
+                    }
+                    h_write += 1;
+                } else {
+                    histograms.push(HPoint { t, h: Some(h) });
+                }
             } else {
-                if floats.is_empty() {
-                    floats = get_fpoint_slice(point_count, &self.tracker)?;
+                if !f_output_ready {
+                    if !mixed && left.capacity() >= point_count {
+                        f_reuse_input = true;
+                    } else {
+                        floats = get_fpoint_slice(point_count, &self.tracker)?;
+                    }
+                    f_output_ready = true;
                 }
-                floats.push(FPoint { t, f });
+                if f_reuse_input {
+                    if f_write < left.len() {
+                        left[f_write] = FPoint { t, f };
+                    } else {
+                        left.push(FPoint { t, f });
+                    }
+                    f_write += 1;
+                } else {
+                    floats.push(FPoint { t, f });
+                }
             }
         }
-        if mixed {
+
+        drain_annotations(&mut self.annotations);
+
+        let out_floats = if f_reuse_input {
+            left.truncate(f_write);
+            std::mem::take(&mut left)
+        } else {
             put_fpoint_slice(&mut left, &self.tracker);
+            std::mem::take(&mut floats)
+        };
+        let out_histograms = if h_reuse_input {
+            right.truncate(h_write);
+            std::mem::take(&mut right)
+        } else {
             put_hpoint_slice(&mut right, &self.tracker);
-        }
-        Ok(InstantVectorSeriesData { floats, histograms })
+            std::mem::take(&mut histograms)
+        };
+        Ok(InstantVectorSeriesData {
+            floats: out_floats,
+            histograms: out_histograms,
+        })
     }
 }
 

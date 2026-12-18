@@ -891,6 +891,10 @@ fn evaluate_streaming_with_fallback(
                     return Err(cancelled_error_for_engine(&cancel, "mimir"));
                 }
             }
+            if err.starts_with("failed to prepare query: ") {
+                clear_error_classification();
+                return Err(ApiError::new(ErrorType::Execution, err));
+            }
             return Err(construction_error(err, false, false));
         }
     };
@@ -954,6 +958,10 @@ fn evaluate_streaming_with_fallback(
                 ));
             }
             mimir_streamingpromql::QueryErrorKind::Other => {}
+        }
+        if err.starts_with("failed to prepare query: ") {
+            clear_error_classification();
+            return Err(ApiError::new(ErrorType::Execution, err));
         }
         return Err(translated_api_error(err));
     }

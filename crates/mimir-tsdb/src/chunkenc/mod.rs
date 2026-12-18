@@ -27,9 +27,10 @@ pub use float_histogram_st::{
 };
 pub use histogram::{HistogramAppender, HistogramAppenderState, HistogramChunk, HistogramIterator};
 pub use histogram_model::{
-    CounterResetHeader, CounterResetHint, FloatHistogram, Histogram, HistogramErrorKind,
-    HistogramSpan, HistogramValidationError, CUSTOM_BUCKETS_SCHEMA, EXPONENTIAL_SCHEMA_MAX,
-    EXPONENTIAL_SCHEMA_MAX_RESERVED, EXPONENTIAL_SCHEMA_MIN, EXPONENTIAL_SCHEMA_MIN_RESERVED,
+    format_go_f, CounterResetHeader, CounterResetHint, FloatHistogram, Histogram,
+    HistogramErrorKind, HistogramSpan, HistogramValidationError, CUSTOM_BUCKETS_SCHEMA,
+    EXPONENTIAL_SCHEMA_MAX, EXPONENTIAL_SCHEMA_MAX_RESERVED, EXPONENTIAL_SCHEMA_MIN,
+    EXPONENTIAL_SCHEMA_MIN_RESERVED,
 };
 pub use histogram_st::{HistogramStAppender, HistogramStChunk, HistogramStIterator};
 pub use ooo::{OooChunk, OooSample, OooSampleValue};

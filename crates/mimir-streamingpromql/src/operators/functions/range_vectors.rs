@@ -1111,7 +1111,7 @@ pub fn stdvar_over_time_definition() -> FunctionOverRangeVectorDefinition {
 
 pub fn quantile_over_time_definition() -> FunctionOverRangeVectorDefinition {
     let mut def = simple_range(
-        Arc::new(|step, args, time_range, emit, _| {
+        Arc::new(|step, args, time_range, emit, tracker| {
             if float_count(step) == 0 {
                 return Ok(RangeVectorStepResult::none());
             }
@@ -1127,12 +1127,17 @@ pub fn quantile_over_time_definition() -> FunctionOverRangeVectorDefinition {
             if q.is_nan() || !(0.0..=1.0).contains(&q) {
                 emit_annotation(emit, move |pos| new_invalid_quantile_warning(q, pos));
             }
-            let mut values = Vec::new();
+            let (head, tail) = step
+                .floats
+                .as_ref()
+                .map(|v| v.points())
+                .unwrap_or((&[], &[]));
+            let mut values =
+                crate::types::pool::get_f64_slice_empty(head.len() + tail.len(), tracker)?;
             for_each_float(step, |p| values.push(p.f));
-            Ok(RangeVectorStepResult::float(crate::floats::quantile(
-                q,
-                &mut values,
-            )))
+            let result = crate::floats::quantile(q, &mut values);
+            crate::types::pool::put_f64_slice(&mut values, tracker);
+            Ok(RangeVectorStepResult::float(result))
         }),
         true,
     );
@@ -1154,7 +1159,8 @@ pub fn double_exponential_smoothing_definition() -> FunctionOverRangeVectorDefin
                 .unwrap_or(f64::NAN);
             if sf <= 0.0 || sf >= 1.0 {
                 return Err(format!(
-                    "invalid smoothing factor. Expected: 0 < sf < 1, got: {sf:.6}"
+                    "invalid smoothing factor. Expected: 0 < sf < 1, got: {}",
+                    mimir_tsdb::chunkenc::format_go_f(sf)
                 )
                 .into());
             }
@@ -1164,9 +1170,11 @@ pub fn double_exponential_smoothing_definition() -> FunctionOverRangeVectorDefin
                 .map(|p| p.f)
                 .unwrap_or(f64::NAN);
             if tf <= 0.0 || tf >= 1.0 {
-                return Err(
-                    format!("invalid trend factor. Expected: 0 < tf < 1, got: {tf:.6}").into(),
-                );
+                return Err(format!(
+                    "invalid trend factor. Expected: 0 < tf < 1, got: {}",
+                    mimir_tsdb::chunkenc::format_go_f(tf)
+                )
+                .into());
             }
             if float_count(step) > 0 && hist_count(step) > 0 {
                 emit_metric_annotation(emit, new_histogram_ignored_in_mixed_range_info);
@@ -1220,26 +1228,33 @@ pub fn calculate_double_exponential_smoothing(
 
 pub fn mad_over_time_definition() -> FunctionOverRangeVectorDefinition {
     simple_range(
-        Arc::new(|step, _, _, emit, _| {
-            let mut values = Vec::new();
+        Arc::new(|step, _, _, emit, tracker| {
+            let (head, tail) = step
+                .floats
+                .as_ref()
+                .map(|v| v.points())
+                .unwrap_or((&[], &[]));
+            let mut values =
+                crate::types::pool::get_f64_slice_empty(head.len() + tail.len(), tracker)?;
             for_each_float(step, |p| values.push(p.f));
             if values.is_empty() {
+                crate::types::pool::put_f64_slice(&mut values, tracker);
                 return Ok(RangeVectorStepResult::none());
             }
             if hist_count(step) > 0 {
                 emit_metric_annotation(emit, new_histogram_ignored_in_mixed_range_info);
             }
             if values.iter().any(|v| v.is_nan()) {
+                crate::types::pool::put_f64_slice(&mut values, tracker);
                 return Ok(RangeVectorStepResult::float(f64::NAN));
             }
             let median = crate::floats::quantile(0.5, &mut values);
             for v in &mut values {
                 *v = (*v - median).abs();
             }
-            Ok(RangeVectorStepResult::float(crate::floats::quantile(
-                0.5,
-                &mut values,
-            )))
+            let result = crate::floats::quantile(0.5, &mut values);
+            crate::types::pool::put_f64_slice(&mut values, tracker);
+            Ok(RangeVectorStepResult::float(result))
         }),
         true,
     )

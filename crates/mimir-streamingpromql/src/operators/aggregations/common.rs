@@ -83,47 +83,76 @@ pub type GroupFactory = Box<dyn Fn() -> Box<dyn AggregationGroup> + Send + Sync>
 
 pub struct AggregationGroupFactory {
     producer: GroupFactory,
+    struct_size: u64,
 }
 
 impl AggregationGroupFactory {
-    pub fn new(producer: GroupFactory) -> Self {
-        Self { producer }
+    pub fn new(producer: GroupFactory, struct_size: u64) -> Self {
+        Self {
+            producer,
+            struct_size,
+        }
     }
 
     pub fn create(&self) -> Box<dyn AggregationGroup> {
         (self.producer)()
     }
+
+    /// Go's AggregationGroupFactory.StructSize: the reflected size of the concrete Go struct on
+    /// 64-bit platforms. These values are fixed by the Go struct layouts, not by Rust's.
+    pub fn struct_size(&self) -> u64 {
+        self.struct_size
+    }
 }
+
+const GO_SLICE_SIZE: u64 = 24;
+const GO_POINTER_SIZE: u64 = 8;
+const GO_FUNC_SIZE: u64 = 8;
+const AVG_STRUCT_SIZE: u64 = 8 * GO_SLICE_SIZE + 8 + 2 * GO_POINTER_SIZE;
+const SUM_STRUCT_SIZE: u64 = 5 * GO_SLICE_SIZE + 8 + GO_POINTER_SIZE;
+const COUNT_STRUCT_SIZE: u64 = GO_SLICE_SIZE + GO_FUNC_SIZE;
+const MIN_MAX_STRUCT_SIZE: u64 = 2 * GO_SLICE_SIZE + GO_FUNC_SIZE + GO_POINTER_SIZE;
+const STDDEV_STRUCT_SIZE: u64 = 3 * GO_SLICE_SIZE + 8;
+const QUANTILE_STRUCT_SIZE: u64 = GO_SLICE_SIZE;
 
 pub fn factory_for(op: ItemType) -> Option<AggregationGroupFactory> {
     match op {
-        ItemType::Avg => Some(AggregationGroupFactory::new(Box::new(|| {
-            Box::new(AvgAggregationGroup::default())
-        }))),
-        ItemType::Count => Some(AggregationGroupFactory::new(Box::new(|| {
-            Box::new(CountGroupAggregationGroup::new(true))
-        }))),
-        ItemType::Group => Some(AggregationGroupFactory::new(Box::new(|| {
-            Box::new(CountGroupAggregationGroup::new(false))
-        }))),
-        ItemType::Max => Some(AggregationGroupFactory::new(Box::new(|| {
-            Box::new(MinMaxAggregationGroup::new(true))
-        }))),
-        ItemType::Min => Some(AggregationGroupFactory::new(Box::new(|| {
-            Box::new(MinMaxAggregationGroup::new(false))
-        }))),
-        ItemType::Quantile => Some(AggregationGroupFactory::new(Box::new(|| {
-            Box::new(QuantileAggregationGroup::default())
-        }))),
-        ItemType::Stddev => Some(AggregationGroupFactory::new(Box::new(|| {
-            Box::new(StddevStdvarAggregationGroup::new(true))
-        }))),
-        ItemType::Stdvar => Some(AggregationGroupFactory::new(Box::new(|| {
-            Box::new(StddevStdvarAggregationGroup::new(false))
-        }))),
-        ItemType::Sum => Some(AggregationGroupFactory::new(Box::new(|| {
-            Box::new(SumAggregationGroup::default())
-        }))),
+        ItemType::Avg => Some(AggregationGroupFactory::new(
+            Box::new(|| Box::new(AvgAggregationGroup::default())),
+            AVG_STRUCT_SIZE,
+        )),
+        ItemType::Count => Some(AggregationGroupFactory::new(
+            Box::new(|| Box::new(CountGroupAggregationGroup::new(true))),
+            COUNT_STRUCT_SIZE,
+        )),
+        ItemType::Group => Some(AggregationGroupFactory::new(
+            Box::new(|| Box::new(CountGroupAggregationGroup::new(false))),
+            COUNT_STRUCT_SIZE,
+        )),
+        ItemType::Max => Some(AggregationGroupFactory::new(
+            Box::new(|| Box::new(MinMaxAggregationGroup::new(true))),
+            MIN_MAX_STRUCT_SIZE,
+        )),
+        ItemType::Min => Some(AggregationGroupFactory::new(
+            Box::new(|| Box::new(MinMaxAggregationGroup::new(false))),
+            MIN_MAX_STRUCT_SIZE,
+        )),
+        ItemType::Quantile => Some(AggregationGroupFactory::new(
+            Box::new(|| Box::new(QuantileAggregationGroup::default())),
+            QUANTILE_STRUCT_SIZE,
+        )),
+        ItemType::Stddev => Some(AggregationGroupFactory::new(
+            Box::new(|| Box::new(StddevStdvarAggregationGroup::new(true))),
+            STDDEV_STRUCT_SIZE,
+        )),
+        ItemType::Stdvar => Some(AggregationGroupFactory::new(
+            Box::new(|| Box::new(StddevStdvarAggregationGroup::new(false))),
+            STDDEV_STRUCT_SIZE,
+        )),
+        ItemType::Sum => Some(AggregationGroupFactory::new(
+            Box::new(|| Box::new(SumAggregationGroup::default())),
+            SUM_STRUCT_SIZE,
+        )),
         _ => None,
     }
 }
@@ -137,6 +166,19 @@ impl HistogramCounterResetTracker {
         Self {
             hints: vec![CounterResetHint::UnknownCounterReset; size],
         }
+    }
+
+    pub fn new_tracked(
+        size: usize,
+        tracker: &mimir_proto::client::streaming::MemoryConsumptionTracker,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            hints: crate::types::pool::get_counter_reset_hint_slice(size, tracker)?,
+        })
+    }
+
+    pub fn close(&mut self, tracker: &mimir_proto::client::streaming::MemoryConsumptionTracker) {
+        crate::types::pool::put_counter_reset_hint_slice(&mut self.hints, tracker);
     }
 
     pub fn init(&mut self, output_idx: i64, hint: CounterResetHint) {
@@ -290,8 +332,9 @@ impl AvgAggregationGroup {
             self.histograms = crate::types::pool::get_histogram_pointer_slice(step_count, tracker)?;
             self.histogram_compensating_values =
                 crate::types::pool::get_histogram_pointer_slice(step_count, tracker)?;
-            self.histogram_counter_reset_tracker =
-                Some(HistogramCounterResetTracker::new(step_count));
+            self.histogram_counter_reset_tracker = Some(HistogramCounterResetTracker::new_tracked(
+                step_count, tracker,
+            )?);
         }
         Ok(())
     }
@@ -572,6 +615,9 @@ impl AggregationGroup for AvgAggregationGroup {
             tracker,
         );
         crate::types::pool::put_f64_slice(&mut self.group_series_counts, tracker);
+        if let Some(tracker_state) = self.histogram_counter_reset_tracker.as_mut() {
+            tracker_state.close(tracker);
+        }
         self.histogram_counter_reset_tracker = None;
         self.temporary_histogram = None;
     }
@@ -948,8 +994,9 @@ impl SumAggregationGroup {
                 crate::types::pool::get_histogram_pointer_slice(step_count, tracker)?;
             self.histogram_compensating_values =
                 crate::types::pool::get_histogram_pointer_slice(step_count, tracker)?;
-            self.histogram_counter_reset_tracker =
-                Some(HistogramCounterResetTracker::new(step_count));
+            self.histogram_counter_reset_tracker = Some(HistogramCounterResetTracker::new_tracked(
+                step_count, tracker,
+            )?);
         }
         Ok(())
     }
@@ -1159,6 +1206,9 @@ impl AggregationGroup for SumAggregationGroup {
             &mut self.histogram_compensating_values,
             tracker,
         );
+        if let Some(tracker_state) = self.histogram_counter_reset_tracker.as_mut() {
+            tracker_state.close(tracker);
+        }
         self.histogram_counter_reset_tracker = None;
     }
 }
