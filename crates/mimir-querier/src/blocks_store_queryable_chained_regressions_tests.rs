@@ -734,6 +734,139 @@ fn single_source_batch_keeps_xor2_st_and_handles_empty_destination() {
     assert_eq!((chain.at_t(), chain.at_st()), before);
 }
 
+fn collect_float_batch(
+    it: &mut dyn SeriesIterator,
+    dst: &mut [(i64, f64)],
+    st: &mut [i64],
+) -> (Vec<Observed>, ValueType) {
+    let (n, vt) = it.next_float_batch_with_st(dst, st, i64::MAX);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        out.push(Observed::Float {
+            t: dst[i].0,
+            st: st[i],
+            bits: dst[i].1.to_bits(),
+        });
+    }
+    (out, vt)
+}
+
+#[test]
+fn nan_stale_nan_and_negative_timestamps_match_scalar_merge_bit_for_bit() {
+    let stale = f64::from_bits(0x7ff0_0000_0000_0002);
+    assert_eq!(stale.to_bits(), 0x7ff0_0000_0000_0002);
+    let cases: Vec<Vec<Vec<BufferedSample>>> = vec![
+        vec![
+            float_samples(&[
+                (-5_000, 50, f64::NAN),
+                (-1_000, 51, stale),
+                (0, 52, 1.5),
+                (1_000, 53, 2.5),
+            ]),
+            float_samples(&[
+                (-5_000, 60, -0.0),
+                (-1_000, 61, f64::NAN),
+                (0, 62, stale),
+                (1_000, 63, -2.5),
+            ]),
+        ],
+        vec![
+            float_samples(&[
+                (-5_000, 70, stale),
+                (-1_000, 71, -1.25),
+                (1_000, 72, f64::NAN),
+            ]),
+            float_samples(&[(-5_000, 80, 3.5), (0, 81, f64::NAN), (1_000, 82, stale)]),
+            float_samples(&[(-1_000, 90, f64::NAN), (0, 91, -4.5), (1_000, 92, stale)]),
+        ],
+    ];
+
+    for (case_idx, sources) in cases.iter().enumerate() {
+        let mut scalar = ScalarView(ChainedSampleIterator::new(boxed(sources)));
+        let mut buffered = ChainedSampleIterator::new(boxed(sources));
+        let mut scalar_got = Vec::new();
+        let mut buffered_got = Vec::new();
+        let mut dst = [(0_i64, 0.0_f64); 3];
+        let mut st = [0_i64; 3];
+        let mut scalar_eof = false;
+        let mut buffered_eof = false;
+        for _ in 0..16 {
+            let (mut got, vt) = collect_float_batch(&mut scalar, &mut dst, &mut st);
+            scalar_got.append(&mut got);
+            if vt == ValueType::None {
+                scalar_eof = true;
+                break;
+            }
+        }
+        for _ in 0..16 {
+            let (mut got, vt) = collect_float_batch(&mut buffered, &mut dst, &mut st);
+            buffered_got.append(&mut got);
+            if vt == ValueType::None {
+                buffered_eof = true;
+                break;
+            }
+        }
+        assert!(scalar_eof, "case {case_idx} scalar drain did not reach EOF");
+        assert!(
+            buffered_eof,
+            "case {case_idx} buffered drain did not reach EOF"
+        );
+        assert!(scalar.err().is_none());
+        assert!(buffered.err().is_none());
+        assert_eq!(buffered_got, scalar_got, "case {case_idx} sequential drain");
+        assert!(
+            buffered_got
+                .iter()
+                .any(|sample| matches!(sample, Observed::Float { bits, .. } if *bits == f64::NAN.to_bits())),
+            "case {case_idx} missing f64::NAN payload"
+        );
+        assert!(
+            buffered_got
+                .iter()
+                .any(|sample| matches!(sample, Observed::Float { bits, .. } if *bits == 0x7ff0_0000_0000_0002)),
+            "case {case_idx} missing stale NaN payload"
+        );
+        assert!(buffered_got
+            .iter()
+            .any(|sample| matches!(sample, Observed::Float { t, .. } if *t < 0)));
+
+        for &target in &[-6_000, -5_000, -4_999, -1_000, -999, 0, 1, 1_000, 1_001] {
+            let mut scalar = ScalarView(ChainedSampleIterator::new(boxed(sources)));
+            let mut buffered = ChainedSampleIterator::new(boxed(sources));
+            let svt = scalar.seek(target);
+            let bvt = buffered.seek(target);
+            assert_eq!(bvt, svt, "case {case_idx} seek({target}) type");
+            assert_eq!(
+                observe(&buffered, bvt),
+                observe(&scalar, svt),
+                "case {case_idx} fresh seek({target})"
+            );
+        }
+
+        // Seek after buffered reads, while the 64-sample prefetch is live. Advance both
+        // iterators to the same logical position first: the scalar step produces one sample,
+        // so the buffered batch must be capped to one as well.
+        let mut scalar = ScalarView(ChainedSampleIterator::new(boxed(sources)));
+        let mut buffered = ChainedSampleIterator::new(boxed(sources));
+        let mut buffered_dst = [(0_i64, 0.0_f64); 1];
+        assert_eq!(scalar.next(), ValueType::Float);
+        let (n, _) = buffered.next_float_batch(&mut buffered_dst, i64::MAX);
+        assert_eq!(n, 1);
+        assert_eq!(buffered.at_t(), scalar.at_t());
+        for &target in &[-1_000, 0, 1_000] {
+            let svt = scalar.seek(target);
+            let bvt = buffered.seek(target);
+            assert_eq!(bvt, svt, "case {case_idx} live seek({target}) type");
+            assert_eq!(
+                observe(&buffered, bvt),
+                observe(&scalar, svt),
+                "case {case_idx} live seek({target})"
+            );
+            assert_eq!(scalar.next(), buffered.next());
+        }
+    }
+}
+
 #[test]
 fn short_st_buffers_are_bounded_and_leave_cursor_unchanged() {
     let sources = vec![float_samples(&[(1, 11, 1.0), (2, 22, 2.0)])];

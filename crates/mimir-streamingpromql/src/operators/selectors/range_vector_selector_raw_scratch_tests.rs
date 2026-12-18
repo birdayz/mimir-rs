@@ -129,7 +129,6 @@ fn raw_float_bulk_scratch_charge_failure_is_fallible_and_leaves_no_buffer() {
     );
     assert!(op.raw_floats.is_none());
     assert_eq!(op.raw_floats_charged, 0);
-    assert_eq!(op.raw_floats_charged, 0);
     op.close();
 }
 

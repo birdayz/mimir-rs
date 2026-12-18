@@ -494,7 +494,7 @@ fn xor2_chunk(samples: &[(i64, i64, f64)]) -> ChunkSlice {
 }
 
 #[test]
-fn overlapping_xor2_chunks_expose_go_zero_st_for_merged_and_nonzero_for_non_overlapping() {
+fn overlapping_xor2_chunks_zero_st_for_merged_and_rust_nonzero_for_non_overlapping() {
     // One BatchIterator, two time-overlapping Xor2 chunks with distinct nonzero STs.
     // Go's merged iteratorAdapter.AtST is unimplemented and returns zero (batch.go:175-179).
     let chunks = vec![
@@ -744,86 +744,102 @@ fn wrapped_xor2_iterator_opts_into_st_batch_and_short_buffers_do_not_advance() {
     assert_eq!(raw_iter.timestamp(), 1_000);
 }
 
+/// XOR chunk whose first sample decode fails immediately: one sample is announced in the
+/// header, but the payload has no bytes for the first timestamp/value.
+fn corrupt_first_decode_xor_chunk(from: i64, through: i64) -> ChunkSlice {
+    let data = new_from_encoding_id_and_bytes(Encoding::PrometheusXorChunk as u8, &[0, 1]).unwrap();
+    ChunkSlice::new(from, through, data)
+}
+
 #[test]
 fn batch_read_ahead_one_sample_then_corrupt_chunk_can_seek_to_healthy_chunk() {
-    let healthy = xor_chunk(&[(10_000, 10.0)]);
-    let corrupt = {
-        let full = xor_chunk(&[(1_000, 1.0), (2_000, 2.0), (3_000, 3.0), (4_000, 4.0)]);
-        let bytes = full.data.marshal().unwrap();
-        let data = new_from_encoding_id_and_bytes(
-            Encoding::PrometheusXorChunk as u8,
-            &bytes[..bytes.len() - 2],
-        )
-        .unwrap();
-        let mut chunk = ChunkSlice::new(1_000, 4_000, data);
-        chunk.through = 3_000;
-        chunk
-    };
-    let mut it = BatchIterator::from_chunks(
-        Labels::default(),
-        vec![xor_chunk(&[(0, 0.0)]), corrupt, healthy],
-    );
-    let mut dst = [(0, 0.0)];
+    let chunk_a = xor_chunk(&[(1_000, 1.0)]);
+    let chunk_b = corrupt_first_decode_xor_chunk(2_000, 3_000);
+    let chunk_c = xor_chunk(&[(10_000, 10.0)]);
+
+    // The corrupt chunk must fail on its very first decode, before any valid sample.
+    let mut probe = chunk_b.data.new_iterator(None);
+    assert_eq!(probe.scan(), ValueType::None);
+    assert!(probe.err().is_some());
+
+    let mut it = BatchIterator::from_chunks(Labels::default(), vec![chunk_a, chunk_b, chunk_c]);
+    let mut dst = [(0_i64, 0.0_f64); 4];
     let (n, vt) = it.next_float_batch(&mut dst, i64::MAX);
     assert_eq!((n, vt), (1, ValueType::Float));
-    assert_eq!(dst[0], (0, 0.0));
+    assert_eq!(dst[0], (1_000, 1.0));
     assert!(it.err().is_none());
+
     assert_eq!(it.seek(10_000), ValueType::Float);
-    assert_eq!(it.at(), (10_000, 10.0));
+    assert_eq!(it.at_t(), 10_000);
     assert!(it.err().is_none());
 }
 
 #[test]
 fn batch_read_ahead_stops_at_chunk_boundary_and_seek_skips_corrupt_chunk() {
-    // The corrupt chunk has a valid prefix through t=3_000; its tail is truncated. A one-float
-    // batch must not decode that tail, so seek(10_000) can skip the chunk by its through time
-    // exactly like scalar iteration in Go (pkg/querier/batch/chunk.go:35-40).
-    let (mut corrupt, valid) = truncated_xor_chunk(0, 40, 1_000, 3);
-    corrupt.through = 3_000;
-    assert!(valid.contains(&3_000));
-    let healthy = xor_chunk(&[(10_000, 10.0), (11_000, 11.0)]);
+    let chunk_a = xor_chunk(&[(1_000, 1.0)]);
+    let chunk_b = corrupt_first_decode_xor_chunk(2_000, 3_000);
+    let chunk_c = xor_chunk(&[(10_000, 10.0)]);
 
-    let mut scalar =
-        BatchIterator::from_chunks(Labels::default(), vec![corrupt.clone(), healthy.clone()]);
-    let mut scalar_dst = [(0, 0.0); 1];
-    let (n, vt) = next_float_reference(&mut scalar, &mut scalar_dst, i64::MAX);
-    assert_eq!((n, vt), (1, ValueType::Float));
-    assert_eq!(scalar_dst[0], (0, 0.5));
-    assert!(scalar.err().is_none());
-    assert_eq!(scalar.seek(10_000), ValueType::Float);
-    assert_eq!(scalar.at(), (10_000, 10.0));
+    let mut probe = chunk_b.data.new_iterator(None);
+    assert_eq!(probe.scan(), ValueType::None);
+    assert!(probe.err().is_some());
 
-    let mut batched =
-        BatchIterator::from_chunks(Labels::default(), vec![corrupt.clone(), healthy.clone()]);
-    let mut dst = [(0, 0.0); 1];
-    let mut st = [0; 1];
-    let (n, vt) = batched.next_float_batch_with_st(&mut dst, &mut st, i64::MAX);
-    assert_eq!((n, vt), (1, ValueType::Float));
-    assert_eq!(dst[0], (0, 0.5));
-    assert!(batched.err().is_none());
-    assert_eq!(batched.seek(10_000), ValueType::Float);
-    assert_eq!(batched.at(), (10_000, 10.0));
-    assert!(batched.err().is_none());
+    use mimir_storage::series::Series;
 
-    let mut batched =
-        BatchIterator::from_chunks(Labels::default(), vec![corrupt.clone(), healthy.clone()]);
-    let (n, vt) = batched.next_float_batch(&mut dst, i64::MAX);
-    assert_eq!((n, vt), (1, ValueType::Float));
-    assert_eq!(batched.seek(10_000), ValueType::Float);
-    assert_eq!(batched.at(), (10_000, 10.0));
+    struct ChunkSeries(Vec<ChunkSlice>);
 
-    // A normal resume (without a forward seek) must still surface the corruption.
-    let mut batched = BatchIterator::from_chunks(Labels::default(), vec![corrupt.clone(), healthy]);
-    let mut saw_error = false;
-    for _ in 0..=80 {
-        let (n, vt) = batched.next_float_batch(&mut dst, i64::MAX);
-        if vt == ValueType::None {
-            assert_eq!(n, 0);
-            saw_error = true;
-            break;
+    impl Series for ChunkSeries {
+        fn labels(&self) -> Labels {
+            Labels::default()
         }
-        assert!(n > 0);
+
+        fn iterator(&self) -> Box<dyn SeriesIterator> {
+            Box::new(BatchIterator::from_chunks(
+                Labels::default(),
+                self.0.clone(),
+            ))
+        }
     }
-    assert!(saw_error, "corrupt suffix must eventually surface");
-    assert!(batched.err().is_some());
+
+    // Source1 has 63 samples below chunk A plus the healthy t=1_500 / t=12_000 samples.
+    // Together with source0's single chunk-A sample they fill the 64-slot destination
+    // exactly, so the merge never has to advance source0 past chunk A. That is the only
+    // chained shape that can skip corrupt chunk B: once chunk A is exhausted, any further
+    // sequential read has to open B, on correct code too.
+    let source1_samples = (1..=63)
+        .map(|t| mimir_storage::series::SamplePair::new(t, t as f64))
+        .chain([
+            mimir_storage::series::SamplePair::new(1_500, 1.5),
+            mimir_storage::series::SamplePair::new(12_000, 12.0),
+        ])
+        .collect();
+    let source0 = ChunkSeries(vec![chunk_a, chunk_b, chunk_c]);
+    let source1 =
+        mimir_storage::series::ConcreteSeries::new(Labels::default(), source1_samples, Vec::new());
+    let chained = crate::blocks_store_queryable::ChainedSeries::new(
+        Labels::default(),
+        vec![Arc::new(source0), Arc::new(source1)],
+    );
+    let mut it = chained.iterator();
+
+    // 64 slots force the multi-source chain's 64-sample prefetch of source0. Pre-fix, that
+    // refill decodes chunk A's one sample, sees it exhausted, and advance() opens corrupt
+    // chunk B in the same call; the chain latches the error and fails. The fix uses
+    // advance_current_chunk() after the produced sample and leaves the error on the child.
+    let mut dst = [(0_i64, 0.0_f64); 64];
+    let (n, vt) = it.next_float_batch(&mut dst, i64::MAX);
+    assert_eq!((n, vt), (64, ValueType::Float));
+    assert_eq!(
+        dst[..63].iter().map(|&(t, _)| t).collect::<Vec<_>>(),
+        (1..=63).collect::<Vec<_>>()
+    );
+    assert_eq!(dst[63], (1_000, 1.0));
+    assert!(it.err().is_none());
+
+    // The forward seek must skip corrupt chunk B by its through bound. Pre-fix, source0's
+    // BatchIterator carries the latched B error and seek_to returns None for it, so the chain
+    // fails instead of reaching chunk C.
+    assert_eq!(it.seek(10_000), ValueType::Float);
+    assert_eq!(it.at_t(), 10_000);
+    assert!(it.err().is_none());
 }
