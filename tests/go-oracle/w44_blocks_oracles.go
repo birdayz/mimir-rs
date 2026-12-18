@@ -35,9 +35,9 @@ type w44ConfigProvider struct {
 	oooShards   int
 }
 
-func (p w44ConfigProvider) S3SSEType(string) string                  { return "" }
-func (p w44ConfigProvider) S3SSEKMSKeyID(string) string              { return "" }
-func (p w44ConfigProvider) S3SSEKMSEncryptionContext(string) string  { return "" }
+func (p w44ConfigProvider) S3SSEType(string) string                 { return "" }
+func (p w44ConfigProvider) S3SSEKMSKeyID(string) string             { return "" }
+func (p w44ConfigProvider) S3SSEKMSEncryptionContext(string) string { return "" }
 func (p w44ConfigProvider) CompactorBlocksRetentionPeriod(string) time.Duration {
 	return 0
 }
@@ -126,7 +126,7 @@ type markForDeletionRequest struct {
 }
 
 type markForDeletionResponse struct {
-	JSON    string `json:"json`
+	JSON    string `json:"json"`
 	Version int    `json:"version"`
 	Details string `json:"details"`
 	Counter int    `json:"counter"`
@@ -242,8 +242,8 @@ type cleanPartialRequest struct {
 }
 
 type cleanPartialResponse struct {
-	BlockExists  bool    `json:"block_exists"`
-	MarkExists   bool    `json:"mark_exists"`
+	BlockExists   bool    `json:"block_exists"`
+	MarkExists    bool    `json:"mark_exists"`
 	BlocksCleaned float64 `json:"blocks_cleaned"`
 	BlocksFailed  float64 `json:"blocks_failed"`
 }
@@ -322,8 +322,8 @@ func cmdCleanPartial(input []byte) (any, error) {
 		return nil, err
 	}
 	return cleanPartialResponse{
-		BlockExists:  blockExists,
-		MarkExists:   markExists,
+		BlockExists:   blockExists,
+		MarkExists:    markExists,
 		BlocksCleaned: counterValue(reg, "cortex_compactor_blocks_cleaned_total"),
 		BlocksFailed:  counterValue(reg, "cortex_compactor_block_cleanup_failures_total"),
 	}, nil
@@ -335,4 +335,3 @@ func init() {
 	extraCommands["split-merge-plan"] = cmdSplitMergePlan
 	extraCommands["clean-partial"] = cmdCleanPartial
 }
-

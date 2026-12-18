@@ -565,6 +565,47 @@ impl BlockUploadState {
         }
     }
 
+    /// Runs block validation while the heartbeat goroutine refreshes
+    /// validation.json, then finalizes the upload. A failed heartbeat cancels
+    /// the in-flight validation instead of publishing a block whose heartbeat
+    /// already failed (Go validateAndCompleteBlockUpload with cancelFn).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn validate_with_heartbeat(
+        &self,
+        user_bucket: &BucketClient,
+        tenant_id: &str,
+        block_id: Ulid,
+        meta: &BlockMeta,
+        heartbeat_interval: Duration,
+        validation: impl std::future::Future<Output = Result<(), String>> + Send,
+    ) {
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (failed_tx, mut failed_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let heartbeat_bucket = user_bucket.clone();
+        let heartbeat_state = self.clone();
+        let heartbeat = tokio::spawn(async move {
+            heartbeat_state
+                .periodic_validation_updater_with_failure(
+                    &heartbeat_bucket,
+                    block_id,
+                    cancel_rx,
+                    heartbeat_interval,
+                    Some(failed_tx),
+                )
+                .await;
+        });
+        let validation_result = tokio::select! {
+            result = validation => result,
+            failure = failed_rx.recv() => Err(failure.unwrap_or_else(|| {
+                "periodic update of validation file failed".to_string()
+            })),
+        };
+        let _ = cancel_tx.send(true);
+        let _ = heartbeat.await;
+        self.validate_and_complete(user_bucket, tenant_id, block_id, meta, || validation_result)
+            .await;
+    }
+
     pub async fn validate_and_complete(
         &self,
         user_bucket: &BucketClient,
@@ -1160,35 +1201,16 @@ pub async fn finish_block_upload_handler(
         let state_clone = Arc::clone(&state);
         tokio::spawn(async move {
             let _validation_guard = validation_guard;
-            let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-            let (failed_tx, mut failed_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-            let heartbeat_bucket = user_bucket.clone();
-            let heartbeat_state = Arc::clone(&state_clone);
-            let heartbeat = tokio::spawn(async move {
-                heartbeat_state
-                    .periodic_validation_updater_with_failure(
-                        &heartbeat_bucket,
-                        block_id,
-                        cancel_rx,
-                        VALIDATION_HEARTBEAT_INTERVAL,
-                        Some(failed_tx),
-                    )
-                    .await;
-            });
-            // A failed heartbeat cancels validation instead of letting it
-            // finish and publish a block whose heartbeat already failed.
-            let validation_result = tokio::select! {
-                result = state_clone.validate_block(&user_bucket, &tenant_id, block_id, &meta) => result,
-                failure = failed_rx.recv() => Err(failure.unwrap_or_else(|| {
-                    "periodic update of validation file failed".to_string()
-                })),
-            };
-            let _ = cancel_tx.send(true);
-            let _ = heartbeat.await;
+            let validation = state_clone.validate_block(&user_bucket, &tenant_id, block_id, &meta);
             state_clone
-                .validate_and_complete(&user_bucket, &tenant_id, block_id, &meta, || {
-                    validation_result
-                })
+                .validate_with_heartbeat(
+                    &user_bucket,
+                    &tenant_id,
+                    block_id,
+                    &meta,
+                    VALIDATION_HEARTBEAT_INTERVAL,
+                    validation,
+                )
                 .await;
         });
     } else if let Err(_err) = state

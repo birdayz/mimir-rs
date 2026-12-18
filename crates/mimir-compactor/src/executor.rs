@@ -98,27 +98,49 @@ pub type ExecutorResult<T> = std::result::Result<T, ExecutorError>;
 /// bucket cache's synchronous read API.
 struct SchedulerMetadataCache {
     inner: Arc<dyn mimir_storage::mimir_cache::Cache>,
-    runtime: Arc<tokio::runtime::Runtime>,
+    runtime: tokio::runtime::Handle,
 }
 
 impl SchedulerMetadataCache {
     fn new(inner: Arc<dyn mimir_storage::mimir_cache::Cache>) -> Self {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("compactor-metadata-cache")
-            .enable_all()
-            .build()
-            .unwrap_or_else(|err| {
-                tracing::error!(%err, "failed to create metadata cache runtime");
-                std::process::abort()
-            });
         Self {
             inner,
-            runtime: Arc::new(runtime),
+            runtime: metadata_cache_runtime(),
         }
     }
 }
 
+/// Runtime the metadata cache client was created on; cache I/O is always driven there.
+/// Mirrors the store-gateway's cache_runtime(): the current multi-thread runtime when
+/// called from one, otherwise a process-wide runtime that is never dropped from inside
+/// an async context (which would panic in Tokio).
+fn metadata_cache_runtime() -> tokio::runtime::Handle {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            handle
+        }
+        _ => RUNTIME
+            .get_or_init(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .thread_name("compactor-metadata-cache")
+                    .enable_all()
+                    .build()
+                    .unwrap_or_else(|err| {
+                        tracing::error!(%err, "failed to create metadata cache runtime");
+                        std::process::abort()
+                    })
+            })
+            .handle()
+            .clone(),
+    }
+}
+
+/// Runs a cache operation from synchronous bucket-cache code. The operation runs as a
+/// task on the cache runtime and the caller waits on a channel, so it works from worker
+/// threads, from blocking threads nested in a Handle::block_on and from current-thread
+/// runtimes (whose only thread must not be the one driving the memcached I/O).
 fn block_on_metadata_cache<T: Send + 'static>(
     runtime: &tokio::runtime::Handle,
     future: impl Future<Output = T> + Send + 'static,
@@ -127,7 +149,13 @@ fn block_on_metadata_cache<T: Send + 'static>(
     runtime.spawn(async move {
         let _ = tx.send(future.await);
     });
-    rx.recv().ok()
+    let on_multi_thread_worker = tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    if on_multi_thread_worker {
+        tokio::task::block_in_place(|| rx.recv()).ok()
+    } else {
+        rx.recv().ok()
+    }
 }
 
 #[async_trait]
@@ -135,7 +163,7 @@ impl RemoteCache for SchedulerMetadataCache {
     fn get_multi(&self, keys: &[String]) -> HashMap<String, Vec<u8>> {
         let inner = Arc::clone(&self.inner);
         let keys = keys.to_vec();
-        block_on_metadata_cache(self.runtime.handle(), async move {
+        block_on_metadata_cache(&self.runtime, async move {
             inner
                 .get_multi(
                     &mimir_storage::mimir_cache::CacheContext::background(),
@@ -150,7 +178,7 @@ impl RemoteCache for SchedulerMetadataCache {
     fn get_multi_with_error(&self, keys: &[String]) -> BucketCacheResult<HashMap<String, Vec<u8>>> {
         let inner = Arc::clone(&self.inner);
         let keys = keys.to_vec();
-        let Some((found, err)) = block_on_metadata_cache(self.runtime.handle(), async move {
+        let Some((found, err)) = block_on_metadata_cache(&self.runtime, async move {
             inner
                 .get_multi_with_error(
                     &mimir_storage::mimir_cache::CacheContext::background(),

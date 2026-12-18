@@ -6,6 +6,8 @@
 //! pkg/storegateway/bucket.go, pkg/storegateway/bucket_index_metadata.go and
 //! pkg/storegateway/bucket_store_metrics.go.
 
+mod w44_blocks_support;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,116 +27,87 @@ use mimir_compactor::executor::{
 use mimir_compactor::split_merge_grouper::{SplitAndMergeGrouper, StaticConfigProvider};
 use mimir_conformance::oracle::invoke_oracle;
 use mimir_proto::compactorschedulerpb::{CompactionJob, JobKey, JobSpec, UpdateType};
-use mimir_storage::shipper::{BlockMeta, DeletionMark, ThanosMeta, DELETION_MARK_FILENAME};
+use mimir_storage::shipper::{DeletionMark, DELETION_MARK_FILENAME};
 use mimir_storage::tsdb_blocks::bucketindex::{write_index, Block, Blocks, Index};
 use mimir_storage::BucketClient;
-use mimir_storegateway::bucket::{
-    new_noop_index_cache, BucketBlock, BucketStore, ObjectBucketReader,
-};
 use mimir_storegateway::bucket_index_metadata::{
     BucketIndexBlockMetadataFetcher, BucketIndexBlockMetadataFetcherMetrics, BucketIndexLoader,
 };
-use mimir_storegateway::bucket_index_reader::IndexBytesHeaderReader;
 use mimir_storegateway::bucket_store_metrics::BucketStoreMetrics;
-use mimir_storegateway::partitioner::new_gap_based_partitioners;
 use prometheus::Registry;
-use ulid::Ulid;
-
-fn id(n: u64) -> Ulid {
-    Ulid::from_parts(n, u128::from(n))
-}
-
-fn meta(id: Ulid, min_time: i64, max_time: i64) -> BlockMeta {
-    BlockMeta {
-        ulid: id,
-        min_time,
-        max_time,
-        stats: Default::default(),
-        compaction: Default::default(),
-        version: 1,
-        out_of_order: false,
-        thanos: ThanosMeta::default(),
-    }
-}
-
-fn gauge(reg: &Registry, name: &str) -> Option<f64> {
-    reg.gather()
-        .into_iter()
-        .find(|mf| mf.get_name() == name)
-        .and_then(|mf| mf.get_metric().first().map(|m| m.get_gauge().get_value()))
-}
-
-fn counter(reg: &Registry, name: &str) -> f64 {
-    reg.gather()
-        .into_iter()
-        .find(|mf| mf.get_name() == name)
-        .map(|mf| {
-            mf.get_metric()
-                .iter()
-                .map(|m| m.get_counter().get_value())
-                .sum()
-        })
-        .unwrap_or(0.0)
-}
-
-fn histogram_count(reg: &Registry, name: &str) -> u64 {
-    reg.gather()
-        .into_iter()
-        .find(|mf| mf.get_name() == name)
-        .map(|mf| {
-            mf.get_metric()
-                .iter()
-                .map(|m| m.get_histogram().get_sample_count())
-                .sum()
-        })
-        .unwrap_or(0)
-}
-
-fn summary_count_and_sum(reg: &Registry, name: &str, data_type: &str) -> (u64, f64) {
-    let mut count = 0;
-    let mut sum = 0.0;
-    for mf in reg.gather() {
-        if mf.get_name() != name {
-            continue;
-        }
-        for metric in mf.get_metric() {
-            let matches = metric
-                .get_label()
-                .iter()
-                .any(|label| label.get_name() == "data_type" && label.get_value() == data_type);
-            if matches {
-                count += metric.get_summary().get_sample_count();
-                sum += metric.get_summary().get_sample_sum();
-            }
-        }
-    }
-    (count, sum)
-}
+use w44_blocks_support::{
+    bucket_store_with_staged_block, counter, family_labels, histogram_count, id, meta,
+    spawn_fake_memcached, stage_w44_block, summary_count_and_sum, w44_matcher, BadRangeCompactor,
+    EmptyCompactor,
+};
 
 #[derive(serde::Deserialize)]
 struct GoMarker {
     accepted: bool,
     #[serde(default)]
     version: Option<i32>,
+    #[serde(default)]
+    details: String,
     error: Option<String>,
 }
 
 #[test]
 fn read_marker_matches_go_for_all_versions() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
     for (version, accepted) in [(0, false), (1, true), (2, false), (-1, false)] {
-        let request = serde_json::json!({ "block_id": id(1).to_string(), "version": version });
+        let block_id = id(1);
+        let request = serde_json::json!({ "block_id": block_id.to_string(), "version": version });
         let go: GoMarker = invoke_oracle("read-marker", &request).unwrap();
         assert_eq!(go.accepted, accepted, "version {version}");
         if accepted {
             assert_eq!(go.version, Some(version));
         }
         assert_eq!(go.error.is_some(), !accepted);
+
+        // Feed the exact same marker bytes to the Rust reader.
+        let bucket = BucketClient::new_in_memory("test");
+        let user_bucket = bucket.for_user("user-1");
+        let mark = DeletionMark {
+            id: block_id,
+            version,
+            details: "details".to_string(),
+            deletion_time: 1234,
+        };
+        runtime
+            .block_on(user_bucket.upload(
+                &format!("{block_id}/{DELETION_MARK_FILENAME}"),
+                serde_json::to_vec(&mark).unwrap(),
+            ))
+            .unwrap();
+        let rust = runtime.block_on(read_block_deletion_mark(&user_bucket, block_id));
+        assert_eq!(rust.is_ok(), accepted, "version {version}: {rust:?}");
+        match (accepted, rust) {
+            (true, Ok(Some(rust))) => {
+                assert_eq!(Some(rust.version), go.version, "version {version}");
+                assert_eq!(rust.details, go.details, "version {version}");
+            }
+            (false, Err(_)) => {}
+            (accepted, rust) => panic!("version {version}: accepted={accepted} rust={rust:?}"),
+        }
     }
+
+    // The oracle's raw branch covers corrupt JSON; Rust must reject it too.
+    let block_id = id(1);
+    let request = serde_json::json!({ "block_id": block_id.to_string(), "raw": "{not-json" });
+    let go: GoMarker = invoke_oracle("read-marker", &request).unwrap();
+    assert!(!go.accepted);
+    assert!(go.error.is_some());
+    let bucket = BucketClient::new_in_memory("test");
+    let user_bucket = bucket.for_user("user-1");
+    runtime
+        .block_on(user_bucket.upload(&format!("{block_id}/{DELETION_MARK_FILENAME}"), "{not-json"))
+        .unwrap();
+    let rust = runtime.block_on(read_block_deletion_mark(&user_bucket, block_id));
+    assert!(rust.is_err(), "corrupt marker must be rejected: {rust:?}");
 }
 
 #[derive(serde::Deserialize)]
 struct GoDeletionMark {
-    #[serde(rename = "JSON")]
     json: String,
     details: String,
     counter: i64,
@@ -421,30 +394,6 @@ fn zero_sample_source_is_removed_and_marked_with_go_details() {
     assert_eq!(mark.details, "source of compacted block");
 }
 
-struct EmptyCompactor;
-
-#[async_trait::async_trait]
-impl mimir_compactor::bucket_compactor::BlocksCompactor for EmptyCompactor {
-    async fn compact(
-        &self,
-        _dest: &std::path::Path,
-        _dirs: &[std::path::PathBuf],
-        _open: &[Arc<mimir_tsdb::block::Block>],
-    ) -> Result<Vec<Ulid>, mimir_compactor::bucket_compactor::CompactorError> {
-        Ok(Vec::new())
-    }
-
-    async fn compact_with_splitting(
-        &self,
-        _dest: &std::path::Path,
-        _dirs: &[std::path::PathBuf],
-        _open: &[Arc<mimir_tsdb::block::Block>],
-        _shard_count: u64,
-    ) -> Result<Vec<Ulid>, mimir_compactor::bucket_compactor::CompactorError> {
-        Ok(Vec::new())
-    }
-}
-
 #[test]
 fn malformed_scheduler_block_id_is_abandoned() {
     let context = CompactionExecutorContext {
@@ -486,63 +435,34 @@ fn malformed_scheduler_block_id_is_abandoned() {
     assert!(blocks.is_empty());
 }
 
-async fn spawn_fake_memcached() -> String {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    tokio::spawn(async move {
-        loop {
-            let (sock, _) = listener.accept().await.unwrap();
-            tokio::spawn(async move {
-                let (rd, mut wr) = sock.into_split();
-                let mut rd = BufReader::new(rd);
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    if rd.read_line(&mut line).await.unwrap_or(0) == 0 {
-                        return;
-                    }
-                    let mut out = String::new();
-                    for key in line.trim_end().split(' ').skip(1) {
-                        if !key.starts_with("miss") {
-                            let value = format!("v-{key}");
-                            out.push_str(&format!("VALUE {key} 0 {}\r\n{value}\r\n", value.len()));
-                        }
-                    }
-                    out.push_str("END\r\n");
-                    if wr.write_all(out.as_bytes()).await.is_err() {
-                        return;
-                    }
-                }
-            });
-        }
-    });
-    addr
-}
-
 #[test]
 fn metadata_cache_is_created_registered_and_stopped() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
-    let addr = runtime.block_on(spawn_fake_memcached());
-    let registry = Registry::new();
-    let cache = runtime.block_on(async {
-        create_scheduler_metadata_cache(
-            &mimir_compactor::config::MetadataCacheConfig {
-                backend: "memcached".to_string(),
-                memcached: mimir_config::MemcachedClientConfig {
-                    addresses: addr,
-                    ..Default::default()
-                },
-                metafile_content_ttl: Default::default(),
-            },
-            Some(&registry),
-        )
+    let (addr, values) = runtime.block_on(spawn_fake_memcached());
+    values
+        .lock()
         .unwrap()
-        .expect("cache is created when a backend is configured")
-    });
+        .insert("present".to_string(), b"cached-value".to_vec());
+    let registry = Registry::new();
+    let cache = runtime
+        .block_on(async {
+            create_scheduler_metadata_cache(
+                &mimir_compactor::config::MetadataCacheConfig {
+                    backend: "memcached".to_string(),
+                    memcached: mimir_config::MemcachedClientConfig {
+                        addresses: addr,
+                        ..Default::default()
+                    },
+                    metafile_content_ttl: Default::default(),
+                },
+                Some(&registry),
+            )
+        })
+        .unwrap()
+        .expect("cache is created when a backend is configured");
     let names: Vec<String> = registry
         .gather()
         .iter()
@@ -552,9 +472,91 @@ fn metadata_cache_is_created_registered_and_stopped() {
         .iter()
         .any(|name| name == "thanos_cache_requests_total"));
     assert!(names.iter().any(|name| name == "thanos_cache_client_info"));
-    runtime.block_on(async {
-        cache.stop();
-    });
+    for metric in ["thanos_cache_requests_total", "thanos_cache_client_info"] {
+        let labels = family_labels(&registry, metric);
+        assert_eq!(
+            labels.get("component").map(String::as_str),
+            Some("compactor"),
+            "{metric} labels: {labels:?}"
+        );
+        assert_eq!(
+            labels.get("name").map(String::as_str),
+            Some("metadata-cache"),
+            "{metric} labels: {labels:?}"
+        );
+    }
+
+    // Read through the adapter: one hit, one miss.
+    let hits = cache.get_multi(&["present".to_string(), "missing".to_string()]);
+    assert_eq!(
+        hits.get("present").map(Vec::as_slice),
+        Some(b"cached-value".as_slice())
+    );
+    assert!(!hits.contains_key("missing"), "miss must not be returned");
+    let found = cache
+        .get_multi_with_error(&["present".to_string()])
+        .expect("cache read must succeed");
+    assert_eq!(
+        found.get("present").map(Vec::as_slice),
+        Some(b"cached-value".as_slice())
+    );
+
+    // Prove the executor wiring: a cache hit must supply the metadata, so the
+    // job reaches compactor_for_tenant instead of abandoning on a missing meta.
+    let block_id = id(50);
+    let mut meta = meta(block_id, 0, 100);
+    meta.stats.num_samples = 1;
+    values.lock().unwrap().insert(
+        mimir_storage::tsdb_blocks::bucketcache::content_key(
+            "",
+            &format!(
+                "user-1/{block_id}/{}",
+                mimir_storage::shipper::META_FILENAME
+            ),
+        ),
+        serde_json::to_vec(&meta).unwrap(),
+    );
+    let context = CompactionExecutorContext {
+        user_bucket: Arc::new(|_| BucketClient::new_in_memory("empty")),
+        compactor_for_tenant: Arc::new(|_, _, _| {
+            Err(mimir_compactor::bucket_compactor::CompactorError::other(
+                "reached compactor",
+            ))
+        }),
+        split_shards: Arc::new(|_| 0),
+        max_lookback: Arc::new(|_| Duration::ZERO),
+        meta_sync_concurrency: 1,
+        metafile_content_ttl: Duration::from_secs(60),
+        cache_bucket_id: String::new(),
+        metadata_cache: Some(cache.clone()),
+    };
+    let spec = JobSpec {
+        tenant: "user-1".to_string(),
+        job: Some(CompactionJob {
+            block_ids: vec![block_id.to_bytes().to_vec()],
+            split: false,
+            total_blocks_bytes: 0,
+        }),
+        job_type: 0,
+    };
+    let err = runtime
+        .block_on(execute_compaction_job(
+            &context,
+            &mimir_common::services::ServiceContext::background(),
+            &JobKey {
+                id: "job".to_string(),
+                epoch: 1,
+            },
+            &spec,
+        ))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("reached compactor"),
+        "metadata must be served from the cache, got: {err}"
+    );
+
+    // Dropping the handle inside an async context must not panic.
+    runtime.block_on(async move { drop(cache) });
 }
 
 #[test]
@@ -650,42 +652,34 @@ fn block_upload_metric_names_and_histogram_buckets_match_go() {
 #[test]
 fn label_names_and_values_record_index_stats() {
     let stage = tempfile::tempdir().unwrap();
-    let (shipper_meta, block_dir, index) = stage_w44_block(stage.path());
-    let mut objects = HashMap::new();
-    objects.insert(format!("{}/index", shipper_meta.ulid), index.clone());
-    for entry in std::fs::read_dir(block_dir.join("chunks")).unwrap() {
-        let entry = entry.unwrap();
-        objects.insert(
-            format!(
-                "{}/chunks/{}",
-                shipper_meta.ulid,
-                entry.file_name().to_string_lossy()
-            ),
-            std::fs::read(entry.path()).unwrap(),
+    let registry = Registry::new();
+    let staged = stage_w44_block(stage.path());
+    let (store, _) = bucket_store_with_staged_block(&staged, &registry);
+
+    fn assert_delta(before: (u64, f64), after: (u64, f64), rpc: &str, metric: &str, kind: &str) {
+        let (count, sum) = (after.0 - before.0, after.1 - before.1);
+        assert!(
+            count > 0 && sum > 0.0,
+            "{rpc} {metric} {kind}: delta count={count} sum={sum} (before={before:?} after={after:?})"
         );
     }
-    let reader = Arc::new(ObjectBucketReader::new(objects));
-    let registry = Registry::new();
-    let metrics = Arc::new(BucketStoreMetrics::new(Some(&registry)));
-    let store = BucketStore::new(
-        "user-1",
-        reader.clone(),
-        "unused",
-        metrics,
-        Default::default(),
-    );
-    let mut shipper = shipper_meta;
-    shipper.thanos.source = mimir_storage::shipper::SourceType::Test;
-    let bucket_block = BucketBlock::new(
-        "user-1".to_string(),
-        shipper,
-        reader,
-        "unused".to_string(),
-        new_noop_index_cache(),
-        Arc::new(IndexBytesHeaderReader::new(index).unwrap()),
-        new_gap_based_partitioners(1, 1, 1, None),
-    );
-    store.block_set.add(Arc::new(bucket_block)).unwrap();
+    let stats_to_check = [
+        ("cortex_bucket_store_series_data_touched", "postings", ""),
+        (
+            "cortex_bucket_store_series_data_touched",
+            "series",
+            "processed",
+        ),
+        ("cortex_bucket_store_series_data_fetched", "postings", ""),
+        ("cortex_bucket_store_series_data_fetched", "series", ""),
+    ];
+    let snapshot = |metric: &str, data_type: &str, stage: &str| {
+        summary_count_and_sum(&registry, metric, data_type, stage)
+    };
+    let before: Vec<_> = stats_to_check
+        .iter()
+        .map(|(metric, data_type, stage)| snapshot(metric, data_type, stage))
+        .collect();
     let names = store
         .label_names(&mimir_proto::storepb::LabelNamesRequest {
             matchers: vec![w44_matcher("__name__", "metric")],
@@ -693,76 +687,29 @@ fn label_names_and_values_record_index_stats() {
         })
         .unwrap();
     assert!(!names.names.is_empty());
+    for ((metric, data_type, stage), before) in stats_to_check.iter().zip(&before) {
+        let after = snapshot(metric, data_type, stage);
+        assert_delta(*before, after, "LabelNames", metric, data_type);
+    }
+
+    let before: Vec<_> = stats_to_check
+        .iter()
+        .map(|(metric, data_type, stage)| snapshot(metric, data_type, stage))
+        .collect();
+    // Matching on another label forces the series path, so this RPC records
+    // series touched/fetched rather than only postings.
     let values = store
         .label_values(&mimir_proto::storepb::LabelValuesRequest {
             label: "__name__".to_string(),
-            matchers: vec![w44_matcher("__name__", "metric")],
+            matchers: vec![w44_matcher("job", "api")],
             ..Default::default()
         })
         .unwrap();
     assert_eq!(values.values, vec!["metric".to_string()]);
-
-    for metric in [
-        "cortex_bucket_store_series_data_touched",
-        "cortex_bucket_store_series_data_fetched",
-    ] {
-        for data_type in ["postings", "series"] {
-            let (count, sum) = summary_count_and_sum(&registry, metric, data_type);
-            assert!(
-                count > 0 && sum > 0.0,
-                "{metric} {data_type}: count={count} sum={sum}"
-            );
-        }
+    for ((metric, data_type, stage), before) in stats_to_check.iter().zip(&before) {
+        let after = snapshot(metric, data_type, stage);
+        assert_delta(*before, after, "LabelValues", metric, data_type);
     }
-}
-
-fn w44_matcher(name: &str, value: &str) -> mimir_proto::storepb::LabelMatcher {
-    mimir_proto::storepb::LabelMatcher {
-        r#type: mimir_proto::storepb::label_matcher::Type::LabelMatcher_EQ as i32,
-        name: name.to_string(),
-        value: value.to_string(),
-    }
-}
-
-fn stage_w44_block(stage: &std::path::Path) -> (BlockMeta, std::path::PathBuf, Vec<u8>) {
-    use mimir_tsdb::block::BlockMetaCompaction;
-    use mimir_tsdb::chunkenc::{EncodedChunk, XorChunk};
-    use mimir_tsdb::chunks_block::ChunkMeta;
-    use mimir_tsdb::compact::{write_block_from_series, CompactionSeries};
-    use mimir_tsdb::labels::Labels;
-    let mut chunk = XorChunk::new();
-    {
-        let mut app = chunk.appender().unwrap();
-        app.append(0, 10, 1.0).unwrap();
-        app.append(0, 20, 2.0).unwrap();
-    }
-    let meta = write_block_from_series(
-        stage,
-        0,
-        100,
-        vec![CompactionSeries {
-            labels: Labels::from_pairs([("__name__", "metric"), ("job", "api")]),
-            chunks: vec![ChunkMeta {
-                ref_id: 0,
-                min_time: 10,
-                max_time: 20,
-                chunk: Some(EncodedChunk::Xor(chunk)),
-            }],
-            tombstones: Vec::new(),
-        }],
-        BlockMetaCompaction {
-            level: 1,
-            ..Default::default()
-        },
-        false,
-        0,
-    )
-    .unwrap()
-    .unwrap();
-    let dir = stage.join(meta.ulid.to_string());
-    let index = std::fs::read(dir.join("index")).unwrap();
-    let meta = mimir_compactor::split_merge_grouper::tsdb_block_meta_to_shipper(&meta);
-    (meta, dir, index)
 }
 
 #[test]
@@ -993,93 +940,94 @@ fn time_range_verification_failure_warns_and_continues() {
         .unwrap());
 }
 
-struct BadRangeCompactor;
-
-#[async_trait::async_trait]
-impl mimir_compactor::bucket_compactor::BlocksCompactor for BadRangeCompactor {
-    async fn compact(
-        &self,
-        dest: &std::path::Path,
-        _dirs: &[std::path::PathBuf],
-        _open: &[Arc<mimir_tsdb::block::Block>],
-    ) -> Result<Vec<Ulid>, mimir_compactor::bucket_compactor::CompactorError> {
-        let out = id(701);
-        let out_dir = dest.join(out.to_string());
-        std::fs::create_dir_all(&out_dir).unwrap();
-        let src = &_dirs[0];
-        for entry in std::fs::read_dir(src).unwrap() {
-            let entry = entry.unwrap();
-            let target = out_dir.join(entry.file_name());
-            if entry.file_type().unwrap().is_dir() {
-                std::fs::create_dir_all(&target).unwrap();
-                for child in std::fs::read_dir(entry.path()).unwrap() {
-                    let child = child.unwrap();
-                    std::fs::copy(child.path(), target.join(child.file_name())).unwrap();
-                }
-            } else {
-                std::fs::copy(entry.path(), target).unwrap();
-            }
-        }
-        let mut meta = meta(out, 0, 200);
-        meta.stats.num_samples = 1;
-        meta.thanos.source = mimir_storage::shipper::SourceType::Compactor;
-        meta.write_to_dir(&out_dir).unwrap();
-        Ok(vec![out])
-    }
-
-    async fn compact_with_splitting(
-        &self,
-        _dest: &std::path::Path,
-        _dirs: &[std::path::PathBuf],
-        _open: &[Arc<mimir_tsdb::block::Block>],
-        _shard_count: u64,
-    ) -> Result<Vec<Ulid>, mimir_compactor::bucket_compactor::CompactorError> {
-        Ok(Vec::new())
-    }
-}
-
 #[test]
 fn heartbeat_failure_cancels_validation() {
     use mimir_compactor::block_upload::BlockUploadState;
+
+    /// Removes the stale .swap file when the validation future is dropped
+    /// after the heartbeat failure, allowing the error write to land.
+    struct StaleSwapGuard(std::path::PathBuf);
+    impl Drop for StaleSwapGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     let dir = tempfile::tempdir().unwrap();
+    let block_id = id(800);
     let bucket = BucketClient::new_filesystem(dir.path()).unwrap();
     let state = Arc::new(BlockUploadState::new(
-        bucket.for_user("test"),
+        bucket.clone(),
         Arc::new(StaticBlockUploadConfigProvider::default()),
-        mimir_compactor::block_upload::BlockUploadSettings::default(),
+        mimir_compactor::block_upload::BlockUploadSettings {
+            data_dir: dir
+                .path()
+                .join("validation-tmp")
+                .to_string_lossy()
+                .into_owned(),
+            ..Default::default()
+        },
+    ));
+    let user_bucket = bucket.for_user("test");
+    let block_dir = dir.path().join("test").join(block_id.to_string());
+    std::fs::create_dir_all(&block_dir).unwrap();
+    let validation_path = block_dir.join(mimir_compactor::block_upload::VALIDATION_FILENAME);
+    let swap_path = block_dir.join(format!(
+        "{}.swap",
+        mimir_compactor::block_upload::VALIDATION_FILENAME
     ));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
-    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-    let (failed_tx, mut failed_rx) = tokio::sync::mpsc::unbounded_channel();
-    let state2 = Arc::clone(&state);
-    let user_bucket = state.bucket.clone();
-    let validation_path = dir
-        .path()
-        .join("test")
-        .join(id(800).to_string())
-        .join("validation.json");
-    std::fs::create_dir_all(&validation_path).unwrap();
-    let heartbeat = runtime.spawn(async move {
-        state2
-            .periodic_validation_updater_with_failure(
-                &user_bucket,
-                id(800),
-                cancel_rx,
-                Duration::from_millis(1),
-                Some(failed_tx),
+    let meta = meta(block_id, 0, 100);
+    let started = std::time::Instant::now();
+    let validation = async move {
+        // Block filesystem uploads for this object by holding its swap file.
+        // Dropping this guard (when the heartbeat failure cancels us) lets
+        // the error write through.
+        std::fs::write(&swap_path, b"in-flight").unwrap();
+        let _guard = StaleSwapGuard(swap_path.clone());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        Ok(())
+    };
+    runtime
+        .block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                state.validate_with_heartbeat(
+                    &user_bucket,
+                    "test",
+                    block_id,
+                    &meta,
+                    Duration::from_millis(20),
+                    validation,
+                ),
             )
-            .await;
-    });
-    runtime.block_on(async {
-        let _ = tokio::time::timeout(Duration::from_secs(5), failed_rx.recv())
             .await
-            .expect("heartbeat must fail");
-        let _ = cancel_tx.send(true);
-        heartbeat.await.unwrap();
-    });
+        })
+        .expect("heartbeat failure must cancel validation");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "validation must be cancelled by the failed heartbeat, took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        !block_dir
+            .join(mimir_storage::shipper::META_FILENAME)
+            .exists(),
+        "a heartbeat-cancelled upload must not publish meta.json"
+    );
+    let validation: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&validation_path).unwrap()).unwrap();
+    let error = validation
+        .get("Error")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    assert!(
+        error.contains("periodic update of validation file failed"),
+        "validation.json must record the heartbeat failure, got: {validation}"
+    );
 }
 
 #[test]
@@ -1155,18 +1103,20 @@ fn storegateway_histogram_native_options_match_go() {
         );
     }
     assert_eq!(
-        gauge(
-            &registry,
-            "cortex_bucket_store_block_discovery_latency_seconds"
-        ),
-        Some(0.0)
-    );
-    assert_eq!(
         histogram_count(
             &registry,
             "cortex_bucket_store_block_discovery_latency_seconds"
         ),
-        1
+        1,
+        "the histogram must carry the observation"
+    );
+    assert_eq!(
+        histogram_count(
+            &registry,
+            "cortex_bucket_store_bucket_index_version_diff_seconds"
+        ),
+        1,
+        "the histogram must carry the observation"
     );
 }
 

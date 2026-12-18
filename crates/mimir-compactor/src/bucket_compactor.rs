@@ -1318,10 +1318,12 @@ impl BucketCompactor {
                 if meta.stats.num_samples == 0 {
                     check_job_canceled(cancel)?;
                     // Go deleteBlock: RemoveAll(bdir) then mark "source of compacted block".
+                    // If the removal fails, Go returns before writing the deletion mark.
                     let source_dir = sub_dir.join(meta.ulid.to_string());
                     if let Err(err) = std::fs::remove_dir_all(&source_dir) {
                         if err.kind() != std::io::ErrorKind::NotFound {
                             tracing::warn!(block = %meta.ulid, %err, "failed to remove empty source block dir");
+                            continue;
                         }
                     }
                     let _ = mark_block_for_deletion(
