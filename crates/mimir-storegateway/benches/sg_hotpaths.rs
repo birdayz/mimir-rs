@@ -670,6 +670,136 @@ fn bench_chunks_phase_subranges() {
     });
 }
 
+fn bench_series_overlap_merge() {
+    use std::hash::{Hash, Hasher};
+
+    use prost::Message as _;
+
+    use mimir_proto::storepb::series_response::Result as SeriesResult;
+    use mimir_storegateway::bucket::{BucketBlock, BucketStore, ObjectBucketReader};
+    use mimir_storegateway::bucket_index_reader::IndexBytesHeaderReader;
+
+    const BLOCKS_IN_FIXTURE: usize = 13;
+    const SERIES_PER_BLOCK_IN_FIXTURE: usize = 400;
+    const UNIQUE_SERIES: usize = 912;
+
+    fn series_for_id(id: usize) -> Vec<SeriesSpec> {
+        vec![SeriesSpec {
+            labels: Labels::from_pairs([
+                ("__name__", "http_requests_total"),
+                ("job", "kubernetes-pods"),
+                (
+                    "instance",
+                    format!("10.0.{}.{}:9100", id / 250, id % 250).as_str(),
+                ),
+                ("pod", format!("app-{id:05}-abcde").as_str()),
+                ("node", format!("node-{}", id % 97).as_str()),
+            ]),
+            samples: common::float_samples(0..180_000, 15_000, id as f64),
+        }]
+    }
+
+    let dirs: Vec<_> = (0..BLOCKS_IN_FIXTURE)
+        .map(|_| tempfile::tempdir().unwrap())
+        .collect();
+    let mut staged = Vec::new();
+    let mut objects = HashMap::new();
+    for (block_idx, dir) in dirs.iter().enumerate() {
+        let specs: Vec<SeriesSpec> = (0..SERIES_PER_BLOCK_IN_FIXTURE)
+            .flat_map(|j| series_for_id((block_idx * 70 + j) % UNIQUE_SERIES))
+            .collect();
+        let block = stage_block(dir.path(), 0, 180_000, specs, 12, 0);
+        let index = std::fs::read(block.dir.join("index")).unwrap();
+        let mut segments = Vec::new();
+        for entry in std::fs::read_dir(block.dir.join("chunks")).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            objects.insert(
+                format!("{}/chunks/{name}", block.id),
+                std::fs::read(entry.path()).unwrap(),
+            );
+            segments.push(name);
+        }
+        segments.sort();
+        objects.insert(format!("{}/index", block.id), index.clone());
+        let mut meta = mimir_storage::shipper::BlockMeta::read_from_dir(&block.dir).unwrap();
+        meta.thanos.segment_files = segments;
+        meta.thanos.source = mimir_storage::shipper::SourceType::Test;
+        staged.push((meta, index));
+    }
+    let bucket = Arc::new(ObjectBucketReader::new(objects));
+    let store = BucketStore::new(
+        TENANT,
+        bucket.clone(),
+        "unused",
+        Arc::new(mimir_storegateway::bucket_store_metrics::BucketStoreMetrics::new(None)),
+        Default::default(),
+    );
+    for (meta, index) in staged {
+        let block = BucketBlock::new(
+            TENANT.to_string(),
+            meta,
+            bucket.clone(),
+            "unused".to_string(),
+            mimir_storegateway::bucket::new_noop_index_cache(),
+            Arc::new(IndexBytesHeaderReader::new(index).unwrap()),
+            mimir_storegateway::partitioner::new_gap_based_partitioners(1, 1, 1, None),
+        );
+        store.block_set.add(Arc::new(block)).unwrap();
+    }
+    drop(dirs);
+
+    let req = series_request("http_requests_total", 0, 180_000, false, 0);
+    let order_checksum = |store: &mimir_storegateway::bucket::BucketStore| -> (u64, usize) {
+        let mut hasher = std::hash::DefaultHasher::new();
+        let mut series_count = 0usize;
+        store
+            .series_with_raw_sink_cancelable(
+                &req,
+                &mut |frame| {
+                    if let Some(result) =
+                        mimir_proto::storepb::SeriesResponse::decode(frame.as_ref())
+                            .expect("decode series frame")
+                            .result
+                    {
+                        match result {
+                            SeriesResult::StreamingSeries(batch) => {
+                                for series in &batch.series {
+                                    for label in &series.labels {
+                                        label.name.as_bytes().hash(&mut hasher);
+                                        label.value.as_bytes().hash(&mut hasher);
+                                    }
+                                    series_count += 1;
+                                }
+                            }
+                            SeriesResult::StreamingChunks(batch) => {
+                                for series in &batch.series {
+                                    for chunk in &series.chunks {
+                                        chunk.min_time.hash(&mut hasher);
+                                        chunk.max_time.hash(&mut hasher);
+                                        chunk.raw.r#type.hash(&mut hasher);
+                                        chunk.raw.data.hash(&mut hasher);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(())
+                },
+                &|| false,
+            )
+            .expect("series stream");
+        (hasher.finish(), series_count)
+    };
+    let (checksum, series_count) = order_checksum(&store);
+    assert!(series_count > 0);
+    measure("sg_series_overlap_merge", series_count, || {
+        order_checksum(&store).0
+    });
+    println!("BENCH sg_series_overlap_merge order_checksum={checksum} series={series_count}");
+}
+
 const ENTRIES_PER_BLOCK: usize = 2_000_000;
 const WRITE_BATCH: usize = 4096;
 const SMALL_WRITE_BATCHES: usize = 2_000;
@@ -902,5 +1032,6 @@ fn main() {
     );
     bench_multi_block_stream();
     bench_chunks_phase_subranges();
+    bench_series_overlap_merge();
     bench_hashcache_large_if_requested();
 }
