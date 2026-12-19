@@ -222,7 +222,10 @@ pub fn new_max_limit_error(limit: i64, max_limit: i64, flag: &str) -> MaxLimitEr
     }
 }
 
-pub fn new_max_query_length_error(actual_ms: i64, limit_ms: i64) -> mimir_config::limits::LimitError {
+pub fn new_max_query_length_error(
+    actual_ms: i64,
+    limit_ms: i64,
+) -> mimir_config::limits::LimitError {
     mimir_config::limits::LimitError(format!("the query time range exceeds the limit (query length: {}, limit: {}) (err-mimir-max-query-length). To adjust the related per-tenant limit, configure -querier.max-partial-query-length, or contact your service administrator.", format_duration_ms(actual_ms), format_duration_ms(limit_ms)))
 }
 

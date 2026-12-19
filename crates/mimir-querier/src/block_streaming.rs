@@ -168,9 +168,7 @@ impl ContextState {
         }
     }
 
-    fn effective_cause_error(
-        &self,
-    ) -> Option<Arc<dyn std::error::Error + Send + Sync>> {
+    fn effective_cause_error(&self) -> Option<Arc<dyn std::error::Error + Send + Sync>> {
         if let Some(cause) = &self.cause_err {
             return Some(Arc::clone(cause));
         }
@@ -356,9 +354,7 @@ impl BlockStreamingQuerierSeries {
         for idx in self.series_idx_start..=self.series_idx_end {
             match self.stream_reader.get_chunks(idx as u64) {
                 Ok(chunks) => all_chunks.extend(chunks),
-                Err(err) => {
-                    return new_err_iterator(mimir_storage::series::StorageError::new(err))
-                }
+                Err(err) => return new_err_iterator(mimir_storage::series::StorageError::new(err)),
             }
         }
         if all_chunks.is_empty() {
@@ -917,7 +913,12 @@ impl StreamWorker {
                     Ok(None)
                 }
             }
-            Err(err) if go_is_context(err.source_error().as_deref().unwrap_or(&err), ContextError::Canceled) => {
+            Err(err)
+                if go_is_context(
+                    err.source_error().as_deref().unwrap_or(&err),
+                    ContextError::Canceled,
+                ) =>
+            {
                 Err(self.cancelled_error())
             }
             Err(err) => Err(err),
@@ -1386,7 +1387,10 @@ impl StreamContext {
     /// Typed form of `deadline_with_cause` (Go `context.Cause` for the deadline).
     pub fn deadline_cause_error(
         &self,
-    ) -> Option<(std::time::Instant, Option<Arc<dyn std::error::Error + Send + Sync>>)> {
+    ) -> Option<(
+        std::time::Instant,
+        Option<Arc<dyn std::error::Error + Send + Sync>>,
+    )> {
         let state = self.inner.lock_state();
         state
             .deadline
@@ -1434,9 +1438,9 @@ impl StreamContext {
             let (cause_err, reason, origin) = {
                 let state = self.inner.lock_state();
                 (
-                    state.effective_cause_error().unwrap_or_else(|| {
-                        Arc::new(mimir_common::errors::ContextError::Canceled)
-                    }),
+                    state
+                        .effective_cause_error()
+                        .unwrap_or_else(|| Arc::new(mimir_common::errors::ContextError::Canceled)),
                     state.end_reason().unwrap_or(EndReason::Canceled),
                     state.cancel_origin,
                 )

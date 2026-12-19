@@ -1501,7 +1501,11 @@ fn streaming_querier_select_is_lazy_and_streams_samples() {
         pulled_series: Arc<AtomicUsize>,
     }
     impl Queryable for LazyQueryable {
-        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
+        fn querier(
+            &self,
+            _mint: i64,
+            _maxt: i64,
+        ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(LazyQuerier {
                 series: self.series.clone(),
                 pulled_series: Arc::clone(&self.pulled_series),
@@ -1742,7 +1746,11 @@ struct FixedTenantQuerier {
 }
 
 impl Queryable for FixedTenantQueryable {
-    fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
+    fn querier(
+        &self,
+        _mint: i64,
+        _maxt: i64,
+    ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
         Ok(Box::new(FixedTenantQuerier {
             tenant: self.tenant,
             value: self.value,
@@ -1836,7 +1844,11 @@ struct SlowProbeQuerier {
 }
 
 impl Queryable for SlowProbeQueryable {
-    fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
+    fn querier(
+        &self,
+        _mint: i64,
+        _maxt: i64,
+    ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
         Ok(Box::new(SlowProbeQuerier {
             running: Arc::clone(&self.running),
             peak: Arc::clone(&self.peak),
@@ -2010,7 +2022,11 @@ async fn local_ruler_federated_source_tenants_and_alerts_for_state_restore() {
         data: std::collections::HashMap<String, Vec<(Labels, Vec<SamplePair>)>>,
     }
     impl Queryable for TenantMapQueryable {
-        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
+        fn querier(
+            &self,
+            _mint: i64,
+            _maxt: i64,
+        ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(TenantMapQuerier {
                 data: self.data.clone(),
             }))
@@ -2383,10 +2399,7 @@ fn status_query_error_keeps_http_in_grpc_code_and_never_retries_422() {
     // not context.Canceled, so shouldRetry treats it as a retryable error.
     let canceled = status_query_error(None, &tonic::Status::new(tonic::Code::Cancelled, "stop"));
     assert!(!canceled.is_canceled());
-    assert_eq!(
-        canceled.message(),
-        "rpc error: code = Canceled desc = stop"
-    );
+    assert_eq!(canceled.message(), "rpc error: code = Canceled desc = stop");
     assert!(mimir_querier::blocks_store_queryable::should_retry(
         &canceled
     ));
@@ -2399,8 +2412,10 @@ fn status_query_error_keeps_http_in_grpc_code_and_never_retries_422() {
 
     let ctx = mimir_querier::block_streaming::StreamContext::background();
     ctx.cancel_with("query cancelled");
-    let wrapped =
-        status_query_error(Some(&ctx), &tonic::Status::new(tonic::Code::Cancelled, "stop"));
+    let wrapped = status_query_error(
+        Some(&ctx),
+        &tonic::Status::new(tonic::Code::Cancelled, "stop"),
+    );
     assert!(wrapped.is_canceled());
     assert_eq!(wrapped.message(), "stop");
     assert!(!mimir_querier::blocks_store_queryable::should_retry(
@@ -2422,7 +2437,11 @@ struct ConsistencyProbeQuerier {
 }
 
 impl Queryable for ConsistencyProbe {
-    fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
+    fn querier(
+        &self,
+        _mint: i64,
+        _maxt: i64,
+    ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
         Ok(Box::new(ConsistencyProbeQuerier {
             seen: Arc::clone(&self.seen),
         }))

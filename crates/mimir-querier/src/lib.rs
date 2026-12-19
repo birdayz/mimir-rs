@@ -13,6 +13,7 @@ pub mod stats;
 pub mod streaminglabelvalues;
 pub mod tenantfederation;
 
+pub mod apierror_type;
 pub mod block;
 pub mod block_streaming;
 pub mod blocks_consistency_checker;
@@ -24,7 +25,6 @@ pub mod blocks_store_search;
 pub mod chunk_store_queryable;
 pub mod dispatcher;
 pub mod distributor_queryable;
-pub mod apierror_type;
 pub mod error_translate_queryable;
 pub mod grpc_client;
 pub mod memory_tracking_queryable;

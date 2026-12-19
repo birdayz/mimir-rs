@@ -361,7 +361,6 @@ struct QueryCancelGuard {
     watcher: Option<tokio::task::JoinHandle<()>>,
 }
 
-
 impl QueryCancelGuard {
     /// A zero `timeout` disables the local deadline.
     fn new(worker_ctx: &WorkerContext, timeout: std::time::Duration) -> Self {
@@ -380,9 +379,11 @@ impl QueryCancelGuard {
         };
         let mut watcher = None;
         if worker_ctx.is_canceled() {
-            token.cancel_parent(worker_ctx.cause_error().unwrap_or_else(|| {
-                Arc::new(ContextError::Canceled)
-            }));
+            token.cancel_parent(
+                worker_ctx
+                    .cause_error()
+                    .unwrap_or_else(|| Arc::new(ContextError::Canceled)),
+            );
             if let Some(effective_dl) = effective_deadline {
                 token.ctx.set_deadline(effective_dl);
             }
@@ -2235,7 +2236,10 @@ mod timeout_classification_tests {
         local.cancel_local_timeout();
         let err = cancellation_error(&local).expect("local timeout error");
         assert_eq!(classify(&err), QueryErrorType::Timeout);
-        assert_eq!(err.to_string(), "context deadline exceeded: query timed out");
+        assert_eq!(
+            err.to_string(),
+            "context deadline exceeded: query timed out"
+        );
 
         // 2. Inherited parent deadline engine-direct -> TIMEOUT.
         let inherited = QueryCancelToken::background();
@@ -2246,9 +2250,8 @@ mod timeout_classification_tests {
         );
 
         // 3. Storage-side PromQL ErrQueryTimeout -> TIMEOUT.
-        let storage_timeout = StorageError::new(promql::ErrQueryTimeout(
-            "expression evaluation".to_string(),
-        ));
+        let storage_timeout =
+            StorageError::new(promql::ErrQueryTimeout("expression evaluation".to_string()));
         assert_eq!(
             classify(&Error::Storage(Arc::new(storage_timeout))),
             QueryErrorType::Timeout
@@ -2264,22 +2267,25 @@ mod timeout_classification_tests {
             },
         );
         let busy = translate_to_promql_api_error_typed(StorageError::new(busy_status));
-        assert_eq!(classify(&Error::Storage(Arc::new(busy))), QueryErrorType::Timeout);
+        assert_eq!(
+            classify(&Error::Storage(Arc::new(busy))),
+            QueryErrorType::Timeout
+        );
 
         // 5. Text "ingester is too busy" without a typed cause is INTERNAL (inverts the old
         //    substring assertion).
-        let busy_text = translate_to_promql_api_error_typed(StorageError::msg("ingester is too busy"));
+        let busy_text =
+            translate_to_promql_api_error_typed(StorageError::msg("ingester is too busy"));
         assert_eq!(
             classify(&Error::Storage(Arc::new(busy_text))),
             QueryErrorType::Internal
         );
 
         // 6. Storage-wrapped local deadline -> INTERNAL because ErrStorage is opaque.
-        let storage_deadline = translate_to_promql_api_error_typed(StorageError::new(
-            DeadlineCauseError {
+        let storage_deadline =
+            translate_to_promql_api_error_typed(StorageError::new(DeadlineCauseError {
                 suffix: "query timed out",
-            },
-        ));
+            }));
         assert_eq!(
             classify(&Error::Storage(Arc::new(storage_deadline))),
             QueryErrorType::Internal

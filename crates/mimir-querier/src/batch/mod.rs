@@ -1009,7 +1009,10 @@ impl SeriesIterator for BatchIterator {
             BatchInner::Merged(it) => it.err(),
             BatchInner::MergedFloat(it) => it.err(),
         }?;
-        if err.to_string().starts_with("error reading chunks for series ") {
+        if err
+            .to_string()
+            .starts_with("error reading chunks for series ")
+        {
             return Some(err);
         }
         Some(StorageError::new(ChunkReadError {

@@ -2619,10 +2619,9 @@ fn ring_context_cancelled_by(
     cancellation: mimir_querier::block_streaming::StreamContext,
 ) -> mimir_ring::ring::replication_set_tracker::RingContext {
     let (ring_ctx, ring_cancel) = match cancellation.deadline_cause_error() {
-        Some((deadline, Some(cause))) => base.with_deadline_cause(
-            tokio::time::Instant::from_std(deadline),
-            cause,
-        ),
+        Some((deadline, Some(cause))) => {
+            base.with_deadline_cause(tokio::time::Instant::from_std(deadline), cause)
+        }
         Some((deadline, None)) => base.with_deadline(tokio::time::Instant::from_std(deadline)),
         None => base.with_cancel_cause(),
     };
@@ -3657,7 +3656,10 @@ fn duration_ms(d: mimir_config::ModelDuration) -> i64 {
 
 impl MultiQuerier {
     /// Port of `multiQuerier.getQueriers`; `Ok(None)` is `errEmptyTimeRange`.
-    fn get_queriers(&self, ctx: &LazyContext) -> Result<Option<ResolvedQueriers>, mimir_storage::series::StorageError> {
+    fn get_queriers(
+        &self,
+        ctx: &LazyContext,
+    ) -> Result<Option<ResolvedQueriers>, mimir_storage::series::StorageError> {
         let now_ms = now_ms();
         let tenant = query_tenant_id(ctx).map_err(mimir_storage::series::StorageError::msg)?;
         let limits = self.overrides.for_tenant(&tenant);
@@ -3819,10 +3821,7 @@ impl MultiQuerier {
             + Sync
             + 'static,
     ) -> Result<(Vec<String>, Annotations), String> {
-        let Some(resolved) = self
-            .get_queriers(ctx)
-            .map_err(|err| err.to_string())?
-        else {
+        let Some(resolved) = self.get_queriers(ctx).map_err(|err| err.to_string())? else {
             return Ok((Vec::new(), Annotations::new()));
         };
         let mut hints = hints.cloned().unwrap_or_default();
@@ -6353,9 +6352,7 @@ fn canceled_query_error(ctx: &mimir_querier::block_streaming::StreamContext) -> 
         mimir_common::errors::ContextError::Canceled => tonic::Code::Cancelled,
         mimir_common::errors::ContextError::DeadlineExceeded => tonic::Code::DeadlineExceeded,
     };
-    let cause = ctx
-        .cause_error()
-        .unwrap_or_else(|| Arc::new(ctx_err));
+    let cause = ctx.cause_error().unwrap_or_else(|| Arc::new(ctx_err));
     QueryError::from_error(Arc::new(
         mimir_common::errors::ErrorWithStatus::new(message, code, None)
             .with_underlying_arc(cause)
@@ -7512,7 +7509,12 @@ mod fan_out_tests {
         struct TestEmptyQueryable;
         struct TestEmptyQuerier;
         impl Queryable for TestEmptyQueryable {
-            fn querier(&self, _: i64, _: i64) -> std::result::Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
+            fn querier(
+                &self,
+                _: i64,
+                _: i64,
+            ) -> std::result::Result<Box<dyn Querier>, mimir_storage::series::StorageError>
+            {
                 Ok(Box::new(TestEmptyQuerier))
             }
         }
@@ -8273,8 +8275,10 @@ tenant",
                 &self,
                 _: i64,
                 _: i64,
-            ) -> std::result::Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError>
-            {
+            ) -> std::result::Result<
+                Box<dyn mimir_storage::lazyquery::Querier>,
+                mimir_storage::series::StorageError,
+            > {
                 Ok(Box::new(TestNoopQuerier))
             }
         }
@@ -8692,8 +8696,10 @@ tenant",
                 &self,
                 _: i64,
                 _: i64,
-            ) -> std::result::Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError>
-            {
+            ) -> std::result::Result<
+                Box<dyn mimir_storage::lazyquery::Querier>,
+                mimir_storage::series::StorageError,
+            > {
                 Ok(Box::new(CaptureDelayQuerier(Arc::clone(&self.0))))
             }
         }

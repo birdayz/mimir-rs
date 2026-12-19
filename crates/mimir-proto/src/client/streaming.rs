@@ -176,10 +176,9 @@ impl fmt::Display for StreamError {
                 };
                 write!(f, "rpc error: code = {name} desc = {}", status.message())
             }
-            StreamError::Aborted { source } => write!(
-                f,
-                "aborted stream because query was cancelled: {source}"
-            ),
+            StreamError::Aborted { source } => {
+                write!(f, "aborted stream because query was cancelled: {source}")
+            }
             StreamError::Wrapped { prefix, source } => write!(f, "{prefix}: {source}"),
         }
     }

@@ -54,11 +54,7 @@ impl CancelState {
 
     /// context.WithCancelCause + propagateCancel: canceling a context cancels its children
     /// with the same cause, so their waiters wake up too.
-    fn cancel(
-        &self,
-        cause: Arc<dyn std::error::Error + Send + Sync>,
-        reason: WorkerEndReason,
-    ) {
+    fn cancel(&self, cause: Arc<dyn std::error::Error + Send + Sync>, reason: WorkerEndReason) {
         {
             let mut state = self.cause.lock();
             if self.canceled.load(Ordering::Acquire) {
@@ -244,12 +240,9 @@ impl WorkerContext {
             .iter()
             .find(|p| p.canceled.load(Ordering::Acquire))
         {
-            let (cause, reason) = parent.snapshot().unwrap_or_else(|| {
-                (
-                    Arc::new(ContextError::Canceled),
-                    WorkerEndReason::Canceled,
-                )
-            });
+            let (cause, reason) = parent
+                .snapshot()
+                .unwrap_or_else(|| (Arc::new(ContextError::Canceled), WorkerEndReason::Canceled));
             self.state.cancel(cause, reason);
             return;
         }
@@ -263,10 +256,8 @@ impl WorkerContext {
 
     /// Go `cancel(cause)` for a caller-provided cause error.
     pub fn cancel(&self, cause: impl Into<String>) {
-        self.state.cancel(
-            Arc::new(PlainError::new(cause)),
-            WorkerEndReason::Canceled,
-        );
+        self.state
+            .cancel(Arc::new(PlainError::new(cause)), WorkerEndReason::Canceled);
     }
 
     /// Go `cancel(cancellation.NewErrorf(msg))`.
@@ -546,7 +537,10 @@ mod tests {
         match done_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(err) => {
                 t.join().unwrap();
-                assert_eq!(err.map(|e| e.to_string()).as_deref(), Some("context deadline exceeded"));
+                assert_eq!(
+                    err.map(|e| e.to_string()).as_deref(),
+                    Some("context deadline exceeded")
+                );
             }
             Err(_) => {
                 blocking_ctx.cancel("test watchdog");

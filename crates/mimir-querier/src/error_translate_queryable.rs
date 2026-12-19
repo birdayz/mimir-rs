@@ -9,9 +9,7 @@ use mimir_config::limits::LimitError;
 use mimir_proto::cortexpb::{self, ErrorCause};
 use mimir_proto::grpcutilpb;
 use mimir_storage::lazyquery::{Annotations, Context, LabelHints, Querier, Queryable, SelectHints};
-use mimir_storage::series::{
-    Labels, Series, SeriesIterator, SeriesSet, StorageError, ValueType,
-};
+use mimir_storage::series::{Labels, Series, SeriesIterator, SeriesSet, StorageError, ValueType};
 use mimir_tsdb::matcher::LabelMatcher;
 
 /// Errors understood by the Prometheus query API.

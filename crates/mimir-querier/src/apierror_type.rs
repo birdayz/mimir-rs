@@ -29,10 +29,7 @@ fn type_for_code(err: &(dyn StdError + 'static), code: i32, fb: APIErrorType) ->
 }
 
 /// Go `apierror.TypeForError`. First match wins; walks Go's `errors.Is/As` graph.
-pub fn type_for_error(
-    err: &(dyn StdError + 'static),
-    fb: APIErrorType,
-) -> APIErrorType {
+pub fn type_for_error(err: &(dyn StdError + 'static), fb: APIErrorType) -> APIErrorType {
     if let Some(api_err) = go_find::<APIError>(err) {
         return api_err.error_type;
     }
@@ -68,10 +65,7 @@ pub fn type_for_error(
 }
 
 /// Go `errorTypeForError` (dispatcher.go:201-212). Unknown API types become internal.
-pub fn error_type_for_error(
-    err: &(dyn StdError + 'static),
-    fb: APIErrorType,
-) -> QueryErrorType {
+pub fn error_type_for_error(err: &(dyn StdError + 'static), fb: APIErrorType) -> QueryErrorType {
     QueryErrorType::from_api_error_type(type_for_error(err, fb).as_str())
         .unwrap_or(QueryErrorType::Internal)
 }

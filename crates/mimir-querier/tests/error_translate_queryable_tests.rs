@@ -289,7 +289,10 @@ fn test_error_translate_querier_translates_series_set_error() {
         translate: Arc::new(translate_to_promql_api_error),
     });
     assert!(!set.next());
-    assert_eq!(set.err().map(|e| e.to_string()).as_deref(), Some("limit exceeded"));
+    assert_eq!(
+        set.err().map(|e| e.to_string()).as_deref(),
+        Some("limit exceeded")
+    );
 }
 
 #[test]
@@ -329,7 +332,10 @@ fn test_error_translate_iterator_translates_error() {
     use mimir_storage::series::SeriesIterator as _;
     let mut iter = ErrorIterator;
     assert_eq!(iter.next(), ValueType::None);
-    assert_eq!(iter.err().map(|e| e.to_string()).as_deref(), Some("query timed out"));
+    assert_eq!(
+        iter.err().map(|e| e.to_string()).as_deref(),
+        Some("query timed out")
+    );
     let _ = ConcreteSeries::new(Labels::from_strings(&[]), Vec::new(), Vec::new());
 }
 
@@ -440,7 +446,11 @@ fn test_typed_storage_boundary_api_status_codes() {
         )
     };
     for (err, expected_kind, expected_message) in [
-        (StorageError::new(Plain("some random error".into())), "internal", "some random error"),
+        (
+            StorageError::new(Plain("some random error".into())),
+            "internal",
+            "some random error",
+        ),
         (
             StorageError::new(LimitError("limit exceeded".into())),
             "execution",

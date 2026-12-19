@@ -18,7 +18,7 @@ use crate::blocks_store_search::{
 };
 use mimir_common::compartments::{CompartmentMatcher, Router};
 use mimir_common::errors::{
-    go_error_to_status, go_is_context, ErrorWithStatus, WrappedError, ContextError,
+    go_error_to_status, go_is_context, ContextError, ErrorWithStatus, WrappedError,
     STORE_CONSISTENCY_CHECK_FAILED,
 };
 use mimir_common::slice_ops::merge_slices;
@@ -303,16 +303,17 @@ impl QueryError {
         let status = err
             .downcast_ref::<Status>()
             .cloned()
-            .or_else(|| err.downcast_ref::<ErrorWithStatus>().map(|e| e.to_tonic_status()))
+            .or_else(|| {
+                err.downcast_ref::<ErrorWithStatus>()
+                    .map(|e| e.to_tonic_status())
+            })
             .map(Box::new);
         let kind = if go_is_context(err.as_ref(), ContextError::Canceled) {
             QueryErrorKind::Canceled
         } else if go_is_context(err.as_ref(), ContextError::DeadlineExceeded) {
             QueryErrorKind::DeadlineExceeded
-        } else if mimir_common::errors::go_find::<mimir_config::limits::LimitError>(
-            err.as_ref(),
-        )
-        .is_some()
+        } else if mimir_common::errors::go_find::<mimir_config::limits::LimitError>(err.as_ref())
+            .is_some()
             || mimir_common::errors::go_find::<mimir_proto::client::streaming::LimitError>(
                 err.as_ref(),
             )
@@ -357,10 +358,7 @@ impl QueryError {
             16 => "Unauthenticated".to_string(),
             other => format!("Code({other})"),
         };
-        let message = format!(
-            "rpc error: code = {code_name} desc = {}",
-            status.message()
-        );
+        let message = format!("rpc error: code = {code_name} desc = {}", status.message());
         Self {
             message,
             kind: QueryErrorKind::Other,
@@ -654,9 +652,7 @@ fn cancelled_query_error(ctx: &crate::block_streaming::StreamContext) -> QueryEr
         ContextError::Canceled => Code::Cancelled,
         ContextError::DeadlineExceeded => Code::DeadlineExceeded,
     };
-    let cause = ctx
-        .cause_error()
-        .unwrap_or_else(|| Arc::new(ctx_err));
+    let cause = ctx.cause_error().unwrap_or_else(|| Arc::new(ctx_err));
     QueryError::from_error(Arc::new(
         ErrorWithStatus::new(message, code, None)
             .with_underlying_arc(cause)
@@ -1128,10 +1124,8 @@ impl mimir_storage::lazyquery::Queryable for BlocksStoreQueryable {
         &self,
         mint: i64,
         maxt: i64,
-    ) -> Result<
-        Box<dyn mimir_storage::lazyquery::Querier>,
-        mimir_storage::series::StorageError,
-    > {
+    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError>
+    {
         let querier = self
             .querier(mint, maxt)
             .map_err(mimir_storage::series::StorageError::new)?;
@@ -1234,9 +1228,7 @@ impl BlocksStoreQuerier {
         }
 
         let ids = remaining_blocks.get_ulids();
-        let err = QueryError::from_error(Arc::new(
-            new_store_consistency_check_failed_error(&ids),
-        ));
+        let err = QueryError::from_error(Arc::new(new_store_consistency_check_failed_error(&ids)));
         consistency.complete();
         Err(err)
     }
@@ -1299,9 +1291,9 @@ impl BlocksStoreQuerier {
 
     fn wrap_compartment_error(&self, compartment: usize, err: QueryError) -> QueryError {
         if self.router.is_some() {
-            let source = err
-                .source_error()
-                .unwrap_or_else(|| Arc::new(mimir_common::errors::PlainError::new(err.to_string())));
+            let source = err.source_error().unwrap_or_else(|| {
+                Arc::new(mimir_common::errors::PlainError::new(err.to_string()))
+            });
             QueryError::from_error(Arc::new(WrappedError::from_arc(
                 format!("read compartment {compartment}"),
                 source,
@@ -1516,10 +1508,14 @@ impl BufferedSeries {
                 let chunk_bytes: usize = self.chunks.iter().map(|chunk| chunk.raw.data.len()).sum();
                 if let Some(limiter) = &self.query_limiter {
                     if let Err(err) = limiter.add_chunks(self.chunks.len()) {
-                        return mimir_storage::series::new_err_iterator(mimir_storage::series::StorageError::new(err));
+                        return mimir_storage::series::new_err_iterator(
+                            mimir_storage::series::StorageError::new(err),
+                        );
                     }
                     if let Err(err) = limiter.add_chunk_bytes(chunk_bytes) {
-                        return mimir_storage::series::new_err_iterator(mimir_storage::series::StorageError::new(err));
+                        return mimir_storage::series::new_err_iterator(
+                            mimir_storage::series::StorageError::new(err),
+                        );
                     }
                 }
                 if let Some(stats) = &self.stats {
@@ -3359,11 +3355,19 @@ impl BlocksStoreQuerier {
     ) -> Box<dyn SeriesSet> {
         let tenant_id = match ctx.tenant_id() {
             Ok(tenant_id) => tenant_id.to_string(),
-            Err(err) => return Box::new(ErrorSeriesSet::new(mimir_storage::series::StorageError::new(err))),
+            Err(err) => {
+                return Box::new(ErrorSeriesSet::new(
+                    mimir_storage::series::StorageError::new(err),
+                ))
+            }
         };
         let shard = match shard_from_matchers(matchers) {
             Ok(shard) => shard.map(|(shard, _)| shard),
-            Err(err) => return Box::new(ErrorSeriesSet::new(mimir_storage::series::StorageError::new(err))),
+            Err(err) => {
+                return Box::new(ErrorSeriesSet::new(
+                    mimir_storage::series::StorageError::new(err),
+                ))
+            }
         };
         let converted = convert_matchers_to_label_matcher(matchers);
         let min_t = hints.map_or(self.min_t, |hints| hints.start);
@@ -3408,22 +3412,30 @@ impl BlocksStoreQuerier {
             for reader in &result.stream_readers {
                 reader.abort();
             }
-            return Box::new(ErrorSeriesSet::new(mimir_storage::series::StorageError::new(err)));
+            return Box::new(ErrorSeriesSet::new(
+                mimir_storage::series::StorageError::new(err),
+            ));
         }
         if let Err(err) = self.start_buffering_readers(&result.stream_readers) {
-            return Box::new(ErrorSeriesSet::new(mimir_storage::series::StorageError::new(err)));
+            return Box::new(ErrorSeriesSet::new(
+                mimir_storage::series::StorageError::new(err),
+            ));
         }
         for reader in &result.stream_readers {
             let est = reader.estimate_chunk_count();
             if let Err(err) = ctx.query_limiter.add_estimated_chunks(est) {
                 self.close_shared();
-                return Box::new(ErrorSeriesSet::new(mimir_storage::series::StorageError::new(err)));
+                return Box::new(ErrorSeriesSet::new(
+                    mimir_storage::series::StorageError::new(err),
+                ));
             }
         }
         for estimate in &result.chunk_estimates {
             if let Err(err) = ctx.query_limiter.add_estimated_chunks(*estimate) {
                 self.close_shared();
-                return Box::new(ErrorSeriesSet::new(mimir_storage::series::StorageError::new(err)));
+                return Box::new(ErrorSeriesSet::new(
+                    mimir_storage::series::StorageError::new(err),
+                ));
             }
         }
         if result.chunks_received > 0 {

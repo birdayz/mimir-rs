@@ -1085,7 +1085,10 @@ fn p1_23_lbac_and_federation_and_error_propagation() {
     assert!(PromqlSeriesSet::next(&mut wrapped));
     let mut it = PromqlSeriesSet::at(&wrapped).iterator();
     while it.next() != SampleValueKind::None {}
-    assert_eq!(it.err().map(|e| e.to_string()).as_deref(), Some("decode failed"));
+    assert_eq!(
+        it.err().map(|e| e.to_string()).as_deref(),
+        Some("decode failed")
+    );
 
     let err = merge_distinct_string_slice_with_tenants(
         &["tenant-alpha".to_string(), "tenant-beta".to_string()],

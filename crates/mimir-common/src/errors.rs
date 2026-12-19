@@ -590,10 +590,7 @@ impl WrappedError {
         }
     }
 
-    pub fn from_arc(
-        prefix: impl Into<String>,
-        source: Arc<dyn StdError + Send + Sync>,
-    ) -> Self {
+    pub fn from_arc(prefix: impl Into<String>, source: Arc<dyn StdError + Send + Sync>) -> Self {
         Self {
             prefix: prefix.into(),
             source,

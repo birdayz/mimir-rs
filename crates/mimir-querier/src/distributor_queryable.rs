@@ -274,7 +274,9 @@ fn label_matcher_to_prom(matcher: &LabelMatcher) -> Result<PromLabelMatcher, Sto
     })
 }
 
-fn convert_matchers_to_prom(matchers: &[LabelMatcher]) -> Result<Vec<PromLabelMatcher>, StorageError> {
+fn convert_matchers_to_prom(
+    matchers: &[LabelMatcher],
+) -> Result<Vec<PromLabelMatcher>, StorageError> {
     matchers.iter().map(label_matcher_to_prom).collect()
 }
 
@@ -605,7 +607,10 @@ impl<D: Distributor + Send + Sync + 'static> MetricMetadataFetcher for Distribut
 
 /// Converts an ingester wire chunk into a storage chunk, matching
 /// `client.FromChunks`.
-pub fn chunks_from_wire(labels: &Labels, chunks: &[Chunk]) -> Result<Vec<ChunkSlice>, StorageError> {
+pub fn chunks_from_wire(
+    labels: &Labels,
+    chunks: &[Chunk],
+) -> Result<Vec<ChunkSlice>, StorageError> {
     let mut out = Vec::with_capacity(chunks.len());
     for chunk in chunks {
         let data = new_from_encoding_id_and_bytes(chunk.encoding as u8, &chunk.data)
