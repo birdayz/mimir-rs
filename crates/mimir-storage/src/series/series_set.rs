@@ -16,6 +16,7 @@ use mimir_tsdb::labels::ScratchBuilder;
 pub use mimir_tsdb::labels::{Label, Labels};
 
 use super::annotations::Annotations;
+use super::StorageError;
 
 /// Prometheus `model.SamplePair`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -162,14 +163,14 @@ pub trait SeriesIterator: Send {
     fn at_st(&self) -> i64 {
         0
     }
-    fn err(&self) -> Option<String>;
+    fn err(&self) -> Option<StorageError>;
 }
 
 /// Prometheus `storage.SeriesSet`.
 pub trait SeriesSet: Send {
     fn next(&mut self) -> bool;
     fn at(&mut self) -> Option<Arc<dyn Series>>;
-    fn err(&self) -> Option<String>;
+    fn err(&self) -> Option<StorageError>;
     fn warnings(&self) -> Annotations;
 }
 
@@ -198,7 +199,7 @@ impl SeriesSet for ConcreteSeriesSet {
         self.current.clone()
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<StorageError> {
         None
     }
 
@@ -476,7 +477,7 @@ impl SeriesIterator for ConcreteSeriesIterator {
         }
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<StorageError> {
         None
     }
 }
@@ -487,11 +488,11 @@ pub fn new_concrete_series_iterator(series: ConcreteSeries) -> Box<dyn SeriesIte
 
 /// Iterator that immediately returns an error.
 pub struct ErrSeriesIterator {
-    err: String,
+    err: StorageError,
 }
 
 impl ErrSeriesIterator {
-    pub fn new(err: impl Into<String>) -> Self {
+    pub fn new(err: impl Into<StorageError>) -> Self {
         Self { err: err.into() }
     }
 }
@@ -525,12 +526,12 @@ impl SeriesIterator for ErrSeriesIterator {
         0
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<StorageError> {
         Some(self.err.clone())
     }
 }
 
-pub fn new_err_iterator(err: impl Into<String>) -> Box<dyn SeriesIterator> {
+pub fn new_err_iterator(err: impl Into<StorageError>) -> Box<dyn SeriesIterator> {
     Box::new(ErrSeriesIterator::new(err))
 }
 
@@ -605,7 +606,7 @@ impl SeriesSet for SeriesSetWithWarnings {
         self.wrapped.at()
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<StorageError> {
         self.wrapped.err()
     }
 

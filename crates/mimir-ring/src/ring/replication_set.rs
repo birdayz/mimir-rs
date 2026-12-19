@@ -430,7 +430,7 @@ where
                                     "cancelling all outstanding requests because a terminal error occurred",
                                     vec![("err", err.to_string())],
                                 );
-                                let cause: BoxDynError = Arc::new(CancellationError::new("a terminal error occurred"));
+                                let cause: BoxDynError = Arc::new(CancellationError::msg("a terminal error occurred"));
                                 context_tracker.cancel_all_contexts(Some(cause));
                                 for (_, val) in results_map.drain() {
                                     cleanup_arc(val);
@@ -441,7 +441,7 @@ where
                         }
 
                         result_tracker.done(Some(idx), Some(err.as_ref()));
-                        let cause: BoxDynError = Arc::new(CancellationError::new(format!(
+                        let cause: BoxDynError = Arc::new(CancellationError::msg(format!(
                             "this instance returned an error: {err}"
                         )));
                         context_tracker.cancel_context_for(idx, Some(cause));
@@ -452,7 +452,7 @@ where
                                 "cancelling all outstanding requests because quorum cannot be reached",
                                 vec![],
                             );
-                            let cause: BoxDynError = Arc::new(CancellationError::new("quorum cannot be reached"));
+                            let cause: BoxDynError = Arc::new(CancellationError::msg("quorum cannot be reached"));
                             context_tracker.cancel_all_contexts(Some(cause));
                             for (_, val) in results_map.drain() {
                                 cleanup_arc(val);
@@ -474,14 +474,14 @@ where
             if result_tracker.should_include_result_from(idx) {
                 results.push(val);
             } else {
-                let cause: BoxDynError = Arc::new(CancellationError::new(
+                let cause: BoxDynError = Arc::new(CancellationError::msg(
                     "quorum reached, result not required from this instance",
                 ));
                 context_tracker.cancel_context_for(idx, Some(cause));
                 cleanup_arc(val);
             }
         } else {
-            let cause: BoxDynError = Arc::new(CancellationError::new(
+            let cause: BoxDynError = Arc::new(CancellationError::msg(
                 "quorum reached, result not required from this instance",
             ));
             context_tracker.cancel_context_for(idx, Some(cause));

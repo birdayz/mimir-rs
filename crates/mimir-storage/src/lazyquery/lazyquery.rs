@@ -12,7 +12,10 @@ pub use mimir_tsdb::labels::Labels;
 pub use mimir_tsdb::matcher::LabelMatcher;
 
 pub use super::super::series::annotations::Annotations;
-pub use super::super::series::series_set::{ConcreteSeries, SamplePair, Series, SeriesSet};
+pub use super::super::series::series_set::{
+    ConcreteSeries, SamplePair, Series, SeriesIterator, SeriesSet,
+};
+pub use super::super::series::StorageError;
 
 /// Context handle passed to the queryable/querier APIs.
 #[derive(Clone, Debug, Default)]
@@ -248,12 +251,12 @@ pub trait Querier: Send + Sync {
         matchers: &[LabelMatcher],
     ) -> Result<(Vec<String>, Annotations), String>;
 
-    fn close(&self) -> Result<(), String>;
+    fn close(&self) -> Result<(), StorageError>;
 }
 
 /// Prometheus `storage.Queryable`.
 pub trait Queryable: Send + Sync {
-    fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn Querier>, String>;
+    fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn Querier>, StorageError>;
 }
 
 /// Search extension implemented by Mimir queriers.
@@ -296,13 +299,13 @@ impl LazyQueryable {
         Self { q }
     }
 
-    pub fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn Querier>, String> {
+    pub fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn Querier>, StorageError> {
         <Self as Queryable>::querier(self, mint, maxt)
     }
 }
 
 impl Queryable for LazyQueryable {
-    fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn Querier>, String> {
+    fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn Querier>, StorageError> {
         let querier = self.q.querier(mint, maxt)?;
         Ok(Box::new(LazyQuerier::from_plain_trait_object(querier)))
     }
@@ -440,7 +443,7 @@ impl LazyQuerier {
             .fetch_metric_metadata(ctx, names, matcher_sets)
     }
 
-    pub fn close(&self) -> Result<(), String> {
+    pub fn close(&self) -> Result<(), StorageError> {
         self.next.close()
     }
 }
@@ -487,7 +490,7 @@ impl Querier for LazyQuerier {
         self.label_names(ctx, hints, matchers)
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), StorageError> {
         self.close()
     }
 }
@@ -562,7 +565,7 @@ impl LazySeriesSet {
             .and_then(|set| set.at())
     }
 
-    pub fn err(&self) -> Option<String> {
+    pub fn err(&self) -> Option<StorageError> {
         self.resolve();
         self.next
             .lock()
@@ -591,7 +594,7 @@ impl SeriesSet for LazySeriesSet {
         LazySeriesSet::at(self)
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<StorageError> {
         LazySeriesSet::err(self)
     }
 
