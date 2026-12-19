@@ -99,6 +99,14 @@ impl BucketIndexLoader {
         self.index.lock().clone()
     }
 
+    /// Go `bucketIndexMetadataReader.Metadata`: read from the latest fetched index.
+    pub fn bucket_index_updated_at(&self) -> i64 {
+        self.index.lock().as_ref().map_or(
+            0,
+            mimir_storage::tsdb_blocks::bucketindex::Index::get_updated_at,
+        )
+    }
+
     pub async fn fetch_index(&self) -> Result<Index, BucketIndexError> {
         let idx = read_index_with_bucket(Arc::clone(&self.bucket), &self.user_id).await?;
         *self.index.lock() = Some(idx.clone());

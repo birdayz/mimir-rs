@@ -487,7 +487,13 @@ fn transient_bucket_index_error_keeps_loaded_blocks() {
     let block = stage_block(stage.path(), 0, 1000, series, 120, 0);
     let bucket = bucket_with_tenants(&[("user-1", &[&block])]);
     let (store, failure) = toggle_store(&bucket, None);
-    let (fetcher, _) = fetcher_for(store);
+    let loader = Arc::new(BucketIndexLoader::new("user-1", store));
+    let fetcher = BucketIndexBlockMetadataFetcher::new(
+        "user-1",
+        Arc::clone(&loader),
+        Arc::new(BucketIndexBlockMetadataFetcherMetrics::new(None)),
+        vec![],
+    );
 
     let user_bucket = bucket.for_user("user-1");
     let sync_dir = tempfile::tempdir().unwrap();
@@ -508,7 +514,7 @@ fn transient_bucket_index_error_keeps_loaded_blocks() {
         Default::default(),
     );
     bucket_store.index_header_cfg = cfg;
-    bucket_store.attach_sync_machinery(user_bucket, Arc::new(fetcher), pool);
+    bucket_store.attach_sync_machinery(user_bucket, Arc::new(fetcher), pool, loader);
 
     bucket_store.sync_blocks().unwrap();
     assert_eq!(1, bucket_store.block_set.len());
