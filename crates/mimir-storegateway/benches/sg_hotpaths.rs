@@ -13,6 +13,7 @@ mod common;
 
 use std::collections::HashMap;
 use std::hint::black_box;
+use std::sync::Arc;
 use std::time::Instant;
 
 use common::{series_request, stage_block, store_from_staged, SeriesSpec, StagedBlock, TENANT};
@@ -495,6 +496,180 @@ fn bench_multi_block_stream() {
     );
 }
 
+fn bench_chunks_phase_subranges() {
+    use std::io;
+
+    use prost::Message as _;
+
+    use mimir_proto::storepb::series_response::Result as SeriesResult;
+    use mimir_storegateway::bucket::{
+        BucketBlock, BucketRangeData, BucketReader, BucketStore, ObjectBucketReader,
+    };
+    use mimir_storegateway::bucket_index_reader::IndexBytesHeaderReader;
+
+    const BLOCKS_IN_FIXTURE: usize = 13;
+    const SERIES_PER_BLOCK_IN_FIXTURE: usize = 400;
+    const UNIQUE_SERIES: usize = 912;
+    const SUBRANGE_BYTES: u64 = 16_000;
+
+    struct SubrangeBucket {
+        inner: ObjectBucketReader,
+    }
+
+    impl BucketReader for SubrangeBucket {
+        fn read_range(&self, name: &str, offset: u64, length: u64) -> io::Result<Vec<u8>> {
+            self.inner.read_range(name, offset, length)
+        }
+
+        fn read_range_data(
+            &self,
+            name: &str,
+            offset: u64,
+            length: u64,
+        ) -> io::Result<BucketRangeData> {
+            if !name.contains("/chunks/") {
+                return self
+                    .inner
+                    .read_range(name, offset, length)
+                    .map(|v| BucketRangeData::Contiguous(v.into()));
+            }
+            let ss = SUBRANGE_BYTES;
+            let object = self
+                .inner
+                .objects
+                .get(name)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "object not found"))?;
+            let len = object.len() as u64;
+            let end = offset.saturating_add(length).min(len);
+            let start = offset.min(end);
+            let base = (start / ss) * ss;
+            let mut slices = Vec::new();
+            let mut off = base;
+            while off < end {
+                let e = (off + ss).min(len);
+                slices.push(object[off as usize..e as usize].to_vec());
+                off += ss;
+            }
+            Ok(BucketRangeData::Subranges {
+                start_offset: start,
+                length: end - start,
+                base_offset: base,
+                subrange_size: ss,
+                slices,
+            })
+        }
+
+        fn object_size(&self, name: &str) -> io::Result<Option<u64>> {
+            self.inner.object_size(name)
+        }
+
+        fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    fn series_for_id(id: usize) -> Vec<SeriesSpec> {
+        vec![SeriesSpec {
+            labels: Labels::from_pairs([
+                ("__name__", "http_requests_total"),
+                ("job", "kubernetes-pods"),
+                (
+                    "instance",
+                    format!("10.0.{}.{}:9100", id / 250, id % 250).as_str(),
+                ),
+                ("pod", format!("app-{id:05}-abcde").as_str()),
+                ("node", format!("node-{}", id % 97).as_str()),
+            ]),
+            samples: common::float_samples(0..180_000, 15_000, id as f64),
+        }]
+    }
+
+    let dirs: Vec<_> = (0..BLOCKS_IN_FIXTURE)
+        .map(|_| tempfile::tempdir().unwrap())
+        .collect();
+    let mut staged = Vec::new();
+    let mut objects = HashMap::new();
+    for (block_idx, dir) in dirs.iter().enumerate() {
+        let specs: Vec<SeriesSpec> = (0..SERIES_PER_BLOCK_IN_FIXTURE)
+            .flat_map(|j| series_for_id((block_idx * 70 + j) % UNIQUE_SERIES))
+            .collect();
+        let block = stage_block(dir.path(), 0, 180_000, specs, 12, 0);
+        let index = std::fs::read(block.dir.join("index")).unwrap();
+        let mut segments = Vec::new();
+        for entry in std::fs::read_dir(block.dir.join("chunks")).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            objects.insert(
+                format!("{}/chunks/{name}", block.id),
+                std::fs::read(entry.path()).unwrap(),
+            );
+            segments.push(name);
+        }
+        segments.sort();
+        objects.insert(format!("{}/index", block.id), index.clone());
+        let mut meta = mimir_storage::shipper::BlockMeta::read_from_dir(&block.dir).unwrap();
+        meta.thanos.segment_files = segments;
+        meta.thanos.source = mimir_storage::shipper::SourceType::Test;
+        staged.push((meta, index));
+    }
+    let bucket = Arc::new(SubrangeBucket {
+        inner: ObjectBucketReader::new(objects),
+    });
+    let store = BucketStore::new(
+        TENANT,
+        bucket.clone(),
+        "unused",
+        Arc::new(mimir_storegateway::bucket_store_metrics::BucketStoreMetrics::new(None)),
+        Default::default(),
+    );
+    for (meta, index) in staged {
+        let block = BucketBlock::new(
+            TENANT.to_string(),
+            meta,
+            bucket.clone(),
+            "unused".to_string(),
+            mimir_storegateway::bucket::new_noop_index_cache(),
+            Arc::new(IndexBytesHeaderReader::new(index).unwrap()),
+            mimir_storegateway::partitioner::new_gap_based_partitioners(
+                SUBRANGE_BYTES,
+                SUBRANGE_BYTES,
+                SUBRANGE_BYTES,
+                None,
+            ),
+        );
+        store.block_set.add(Arc::new(block)).unwrap();
+    }
+    drop(dirs);
+
+    let req = series_request("http_requests_total", 0, 180_000, false, 0);
+    let mut chunk_count = 0usize;
+    store
+        .series_with_raw_sink_cancelable(
+            &req,
+            &mut |frame| {
+                if let Some(SeriesResult::StreamingChunks(batch)) =
+                    mimir_proto::storepb::SeriesResponse::decode(frame.as_ref())
+                        .expect("decode chunks frame")
+                        .result
+                {
+                    chunk_count += batch
+                        .series
+                        .iter()
+                        .map(|series| series.chunks.len())
+                        .sum::<usize>();
+                }
+                Ok(())
+            },
+            &|| false,
+        )
+        .expect("chunks stream");
+    assert!(chunk_count > 0);
+
+    measure("sg_chunks_phase_subranges", chunk_count, || {
+        stream_checksum(&store, &req)
+    });
+}
+
 const ENTRIES_PER_BLOCK: usize = 2_000_000;
 const WRITE_BATCH: usize = 4096;
 const SMALL_WRITE_BATCHES: usize = 2_000;
@@ -726,5 +901,6 @@ fn main() {
         "sg_hashcache_filter_multi_gen_50k",
     );
     bench_multi_block_stream();
+    bench_chunks_phase_subranges();
     bench_hashcache_large_if_requested();
 }

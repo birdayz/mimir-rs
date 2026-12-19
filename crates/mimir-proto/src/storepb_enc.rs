@@ -58,27 +58,92 @@ const fn label_payload_len(name_len: usize, value_len: usize) -> usize {
     n + v
 }
 
-#[inline(always)]
-fn chunk_payload_len(chunk: &AggrChunk) -> (usize, usize) {
-    let mut raw = 0usize;
-    if chunk.raw.r#type != 0 {
-        raw += 1 + varint_len(chunk.raw.r#type as i64 as u64);
+/// A borrowed aggregate chunk ready for direct wire encoding.
+#[derive(Clone, Copy, Debug)]
+pub struct ChunkPart<'a> {
+    pub min_time: i64,
+    pub max_time: i64,
+    pub r#type: i32,
+    pub data: &'a [u8],
+}
+
+impl<'a> From<&'a AggrChunk> for ChunkPart<'a> {
+    fn from(chunk: &'a AggrChunk) -> Self {
+        Self {
+            min_time: chunk.min_time,
+            max_time: chunk.max_time,
+            r#type: chunk.raw.r#type,
+            data: &chunk.raw.data[..],
+        }
     }
-    if !chunk.raw.data.is_empty() {
-        raw += len_delimited_len(chunk.raw.data.len());
+}
+
+impl ChunkPart<'_> {
+    /// == `prost::Message::encoded_len(&AggrChunk)` of the equivalent chunk.
+    pub fn encoded_len(&self) -> usize {
+        part_payload_len(self).0
+    }
+}
+
+#[inline(always)]
+fn part_payload_len(part: &ChunkPart<'_>) -> (usize, usize) {
+    let mut raw = 0usize;
+    if part.r#type != 0 {
+        raw += 1 + varint_len(part.r#type as i64 as u64);
+    }
+    if !part.data.is_empty() {
+        raw += len_delimited_len(part.data.len());
     }
     let mut len = len_delimited_len(raw);
-    if chunk.min_time != 0 {
-        len += 1 + varint_len(chunk.min_time as u64);
+    if part.min_time != 0 {
+        len += 1 + varint_len(part.min_time as u64);
     }
-    if chunk.max_time != 0 {
-        len += 1 + varint_len(chunk.max_time as u64);
+    if part.max_time != 0 {
+        len += 1 + varint_len(part.max_time as u64);
     }
     (len, raw)
 }
 
+fn write_chunk_part(dst: &mut BytesMut, part: &ChunkPart<'_>) {
+    let (len, raw_len) = part_payload_len(part);
+    dst.put_u8(0x12); // StreamingChunks.chunks
+    write_varint(dst, len as u64);
+    if part.min_time != 0 {
+        dst.put_u8(0x08); // AggrChunk.min_time
+        write_varint(dst, part.min_time as u64);
+    }
+    if part.max_time != 0 {
+        dst.put_u8(0x10); // AggrChunk.max_time
+        write_varint(dst, part.max_time as u64);
+    }
+    dst.put_u8(0x1a); // AggrChunk.raw
+    write_varint(dst, raw_len as u64);
+    if part.r#type != 0 {
+        dst.put_u8(0x08); // Chunk.type
+        write_varint(dst, part.r#type as i64 as u64);
+    }
+    if !part.data.is_empty() {
+        dst.put_u8(0x12); // Chunk.data
+        write_varint(dst, part.data.len() as u64);
+        dst.extend_from_slice(part.data);
+    }
+}
+
 /// Wire size of one `StreamingChunks` message (excluding its own tag and length prefix), i.e. the
 /// quantity Go's `seriesChunks.Size()` budgets a batch with.
+pub fn streaming_chunks_parts_payload_len(series_index: u64, parts: &[ChunkPart<'_>]) -> usize {
+    let mut len = if series_index != 0 {
+        1 + varint_len(series_index)
+    } else {
+        0
+    };
+    for part in parts {
+        len += len_delimited_len(part_payload_len(part).0);
+    }
+    len
+}
+
+/// `streaming_chunks_parts_payload_len` over the equivalent `AggrChunk` slices.
 pub fn streaming_chunks_payload_len(series_index: u64, chunks: &[AggrChunk]) -> usize {
     let mut len = if series_index != 0 {
         1 + varint_len(series_index)
@@ -86,7 +151,7 @@ pub fn streaming_chunks_payload_len(series_index: u64, chunks: &[AggrChunk]) -> 
         0
     };
     for chunk in chunks {
-        len += len_delimited_len(chunk_payload_len(chunk).0);
+        len += len_delimited_len(part_payload_len(&ChunkPart::from(chunk)).0);
     }
     len
 }
@@ -203,28 +268,24 @@ impl SeriesBatchEncoder {
             write_varint(&mut self.buf, series_index);
         }
         for chunk in chunks {
-            let (len, raw_len) = chunk_payload_len(chunk);
-            self.buf.put_u8(0x12); // StreamingChunks.chunks
-            write_varint(&mut self.buf, len as u64);
-            if chunk.min_time != 0 {
-                self.buf.put_u8(0x08); // AggrChunk.min_time
-                write_varint(&mut self.buf, chunk.min_time as u64);
-            }
-            if chunk.max_time != 0 {
-                self.buf.put_u8(0x10); // AggrChunk.max_time
-                write_varint(&mut self.buf, chunk.max_time as u64);
-            }
-            self.buf.put_u8(0x1a); // AggrChunk.raw
-            write_varint(&mut self.buf, raw_len as u64);
-            if chunk.raw.r#type != 0 {
-                self.buf.put_u8(0x08); // Chunk.type
-                write_varint(&mut self.buf, chunk.raw.r#type as i64 as u64);
-            }
-            if !chunk.raw.data.is_empty() {
-                self.buf.put_u8(0x12); // Chunk.data
-                write_varint(&mut self.buf, chunk.raw.data.len() as u64);
-                self.buf.extend_from_slice(&chunk.raw.data);
-            }
+            write_chunk_part(&mut self.buf, &ChunkPart::from(chunk));
+        }
+        payload
+    }
+
+    /// Appends one `StreamingChunks` entry built from borrowed chunk parts and returns its
+    /// payload size (see [`streaming_chunks_parts_payload_len`]).
+    pub fn push_chunk_parts(&mut self, series_index: u64, parts: &[ChunkPart<'_>]) -> usize {
+        let payload = streaming_chunks_parts_payload_len(series_index, parts);
+        self.buf.reserve(len_delimited_len(payload));
+        self.buf.put_u8(0x0a); // StreamingChunksBatch.series
+        write_varint(&mut self.buf, payload as u64);
+        if series_index != 0 {
+            self.buf.put_u8(0x08); // StreamingChunks.series_index
+            write_varint(&mut self.buf, series_index);
+        }
+        for part in parts {
+            write_chunk_part(&mut self.buf, part);
         }
         payload
     }
@@ -351,6 +412,47 @@ mod tests {
             })
             .encode_to_vec();
             assert_eq!(&raw[..], &expected[..], "upto {upto}");
+        }
+    }
+
+    #[test]
+    fn chunk_parts_are_byte_identical_to_prost() {
+        let mut cases: Vec<(u64, Vec<AggrChunk>)> = Vec::new();
+        for min_time in [0, 1, -1, i64::MIN, i64::MAX, 1_700_000_000_000] {
+            for max_time in [0, 1, -1, i64::MIN, i64::MAX, 1_700_000_000_000] {
+                cases.push((0, vec![chunk(min_time, max_time, 0, b"")]));
+            }
+        }
+        for series_index in [0, 1, 127, 128, u64::MAX] {
+            for typ in 0..=6 {
+                for data_len in [0usize, 1, 127, 128, 16_384] {
+                    let data: Vec<u8> = (0..data_len).map(|i| (i as u8).wrapping_mul(31)).collect();
+                    cases.push((
+                        series_index,
+                        vec![chunk(1_700_000_000_000, 1_700_000_120_000, typ, &data)],
+                    ));
+                }
+            }
+        }
+        for (idx, chunks) in &cases {
+            let mut enc = SeriesBatchEncoder::new();
+            enc.begin_chunks_batch();
+            let parts: Vec<ChunkPart<'_>> = chunks.iter().map(ChunkPart::from).collect();
+            let payload = enc.push_chunk_parts(*idx, &parts);
+            let entry = StreamingChunks {
+                series_index: *idx,
+                chunks: chunks.clone(),
+            };
+            assert_eq!(payload, entry.encoded_len());
+            for (part, chunk) in parts.iter().zip(chunks) {
+                assert_eq!(part.encoded_len(), prost::Message::encoded_len(chunk));
+            }
+            let raw = enc.finish_chunks_batch();
+            let expected = new_streaming_chunks_response(StreamingChunksBatch {
+                series: vec![entry],
+            })
+            .encode_to_vec();
+            assert_eq!(&raw[..], &expected[..], "case {idx}");
         }
     }
 

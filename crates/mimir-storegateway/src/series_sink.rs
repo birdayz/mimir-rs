@@ -11,7 +11,7 @@ use mimir_proto::storepb::{
     new_streaming_chunks_response, new_streaming_series_response, AggrChunk, SeriesResponse,
     StreamingChunks, StreamingChunksBatch, StreamingSeries, StreamingSeriesBatch,
 };
-use mimir_proto::storepb_enc::SeriesBatchEncoder;
+use mimir_proto::storepb_enc::{ChunkPart, SeriesBatchEncoder};
 use mimir_tsdb::labels::Labels;
 use prost::Message as _;
 
@@ -38,7 +38,7 @@ pub(crate) trait SeriesSink {
         is_end: bool,
         is_canceled: &CancelFn,
     ) -> Result<(), String>;
-    fn push_chunks(&mut self, series_index: u64, chunks: Vec<AggrChunk>);
+    fn push_chunk_parts(&mut self, series_index: u64, parts: &[ChunkPart<'_>]);
     fn buffered_chunk_series(&self) -> usize;
     /// Sends the buffered chunks as one streaming-chunks batch; no-op when nothing is buffered.
     fn flush_chunks(&mut self) -> Result<(), String>;
@@ -108,10 +108,20 @@ impl SeriesSink for StructSeriesSink<'_> {
         timed_send(&mut self.durations, &mut *self.send, resp)
     }
 
-    fn push_chunks(&mut self, series_index: u64, chunks: Vec<AggrChunk>) {
+    fn push_chunk_parts(&mut self, series_index: u64, parts: &[ChunkPart<'_>]) {
         self.chunks.push(StreamingChunks {
             series_index,
-            chunks,
+            chunks: parts
+                .iter()
+                .map(|p| AggrChunk {
+                    min_time: p.min_time,
+                    max_time: p.max_time,
+                    raw: mimir_proto::storepb::Chunk {
+                        r#type: p.r#type,
+                        data: Bytes::copy_from_slice(p.data),
+                    },
+                })
+                .collect(),
         });
     }
 
@@ -184,12 +194,12 @@ impl SeriesSink for RawSeriesSink<'_> {
         timed_send(&mut self.durations, &mut *self.send, frame)
     }
 
-    fn push_chunks(&mut self, series_index: u64, chunks: Vec<AggrChunk>) {
+    fn push_chunk_parts(&mut self, series_index: u64, parts: &[ChunkPart<'_>]) {
         let encode_start = Instant::now();
         if self.open_chunk_series == 0 {
             self.enc.begin_chunks_batch();
         }
-        self.enc.push_chunks(series_index, &chunks);
+        self.enc.push_chunk_parts(series_index, parts);
         self.open_chunk_series += 1;
         self.durations.encode += encode_start.elapsed();
     }
