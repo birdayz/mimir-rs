@@ -589,6 +589,11 @@ impl GoMergeAdapter {
         &self.curr
     }
 
+    #[cfg(test)]
+    pub(super) fn ramp_state(&self) -> (usize, usize, isize) {
+        (self.batch_size, self.curr.length, self.curr.index)
+    }
+
     pub(super) fn timestamp(&self) -> i64 {
         self.position().map_or(0, |idx| self.curr.timestamps[idx])
     }

@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use mimir_storage::chunk::{
-    Batch, EncodedChunk, Iterator as ChunkIterator, SamplePair, ValueType, BATCH_SIZE,
+    Batch, EncodedChunk, Encoding, Iterator as ChunkIterator, SamplePair, ValueType, BATCH_SIZE,
 };
 use mimir_storage::series::{Labels, SeriesIterator};
 
@@ -30,8 +30,10 @@ impl ChunkSlice {
 }
 
 mod go_merge;
+mod go_merge_float;
 
 use go_merge::GoMergeAdapter;
+use go_merge_float::FloatGoMergeAdapter;
 
 /// Go `partitionChunks`: chunks sorted by `From` with Go's exact (unstable) `slices.SortFunc`
 /// pdqsort, then packed into the first group whose last chunk ends before they start. Equal starts
@@ -736,6 +738,7 @@ impl NonOverlappingIterator {
 enum BatchInner {
     NonOverlapping(Box<NonOverlappingIterator>),
     Merged(Box<GoMergeAdapter>),
+    MergedFloat(Box<FloatGoMergeAdapter>),
 }
 
 /// Min-heap over group indices keyed by each group's next timestamp. A literal port of Go
@@ -832,9 +835,15 @@ impl BatchIterator {
                 iter
             }))
         } else {
-            BatchInner::Merged(Box::new(GoMergeAdapter::new(partition_chunks_owned(
-                chunks,
-            ))))
+            let all_xor = chunks
+                .iter()
+                .all(|c| c.data.encoding() == Encoding::PrometheusXorChunk);
+            let groups = partition_chunks_owned(chunks);
+            if all_xor {
+                BatchInner::MergedFloat(Box::new(FloatGoMergeAdapter::new(groups)))
+            } else {
+                BatchInner::Merged(Box::new(GoMergeAdapter::new(groups)))
+            }
         };
         Self { inner, labels }
     }
@@ -849,6 +858,7 @@ impl SeriesIterator for BatchIterator {
         match &mut self.inner {
             BatchInner::NonOverlapping(it) => it.advance(),
             BatchInner::Merged(it) => it.next(),
+            BatchInner::MergedFloat(it) => it.next(),
         }
     }
     fn next_float_batch(
@@ -859,6 +869,7 @@ impl SeriesIterator for BatchIterator {
         match &mut self.inner {
             BatchInner::NonOverlapping(it) => it.next_float_batch(dst, stop_after_t),
             BatchInner::Merged(it) => it.next_float_batch(dst, stop_after_t),
+            BatchInner::MergedFloat(it) => it.next_float_batch(dst, stop_after_t),
         }
     }
     fn next_float_batch_with_st(
@@ -885,18 +896,25 @@ impl SeriesIterator for BatchIterator {
                 st_dst[..n].fill(0);
                 (n, vt)
             }
+            BatchInner::MergedFloat(it) => {
+                let (n, vt) = it.next_float_batch(dst, stop_after_t);
+                st_dst[..n].fill(0);
+                (n, vt)
+            }
         }
     }
     fn seek(&mut self, timestamp: i64) -> ValueType {
         match &mut self.inner {
             BatchInner::NonOverlapping(it) => it.seek_to(timestamp),
             BatchInner::Merged(it) => it.seek(timestamp),
+            BatchInner::MergedFloat(it) => it.seek(timestamp),
         }
     }
     fn at(&self) -> (i64, f64) {
         match &self.inner {
             BatchInner::NonOverlapping(it) => it.at(),
             BatchInner::Merged(it) => it.float(),
+            BatchInner::MergedFloat(it) => it.float(),
         }
     }
     fn at_histogram(&self) -> (i64, mimir_proto::compat::PromHistogram) {
@@ -909,6 +927,7 @@ impl SeriesIterator for BatchIterator {
                 ),
                 None => (0, Default::default()),
             },
+            BatchInner::MergedFloat(_) => (0, Default::default()),
         }
     }
     fn at_float_histogram(&self) -> (i64, mimir_proto::compat::PromFloatHistogram) {
@@ -929,6 +948,7 @@ impl SeriesIterator for BatchIterator {
                     (0, Default::default())
                 }
             }
+            BatchInner::MergedFloat(_) => (0, Default::default()),
         }
     }
     fn at_tsdb_float_histogram(&self) -> (i64, mimir_tsdb::chunkenc::FloatHistogram) {
@@ -943,12 +963,14 @@ impl SeriesIterator for BatchIterator {
                     (0, Default::default())
                 }
             }
+            BatchInner::MergedFloat(_) => (0, Default::default()),
         }
     }
     fn at_t(&self) -> i64 {
         match &self.inner {
             BatchInner::NonOverlapping(it) => it.at_t(),
             BatchInner::Merged(it) => it.timestamp(),
+            BatchInner::MergedFloat(it) => it.timestamp(),
         }
     }
     fn at_st(&self) -> i64 {
@@ -960,6 +982,7 @@ impl SeriesIterator for BatchIterator {
         let err = match &self.inner {
             BatchInner::NonOverlapping(it) => it.err(),
             BatchInner::Merged(it) => it.err(),
+            BatchInner::MergedFloat(it) => it.err(),
         }?;
         if err.starts_with("error reading chunks for series ") {
             return Some(err);
@@ -1576,6 +1599,10 @@ mod next_float_batch_tests {
 #[cfg(test)]
 #[path = "batch_float_tests.rs"]
 mod batch_float_tests;
+
+#[cfg(test)]
+#[path = "go_merge_float_tests.rs"]
+mod go_merge_float_tests;
 
 #[cfg(test)]
 mod go_merge_tests {
