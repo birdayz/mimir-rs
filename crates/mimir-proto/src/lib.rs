@@ -39,7 +39,8 @@ pub mod querierpb;
 pub mod query_stream_dec;
 pub mod query_stream_enc;
 pub mod queryrangepb;
-mod raw_wire;
+#[doc(hidden)]
+pub mod raw_wire;
 pub mod ref_leaks;
 pub mod ringpb;
 pub mod rulerpb;

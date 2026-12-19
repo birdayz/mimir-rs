@@ -108,13 +108,184 @@ pub async fn drive_bounded_grpc_decompress_for_test(
     Ok(collected.to_bytes().to_vec())
 }
 
+/// Upper bound on speculative decompressed-buffer pre-allocation. The framing lengths are
+/// untrusted; larger legitimate frames still grow the buffer, but a tiny malicious payload
+/// cannot make us reserve the whole receive limit up front.
+const MAX_SPECULATIVE_DECOMPRESSED_CAPACITY: usize = 16 * 1024 * 1024;
+
+/// Returns a safe decompressed-size hint from a framing header, or 0 when the framing is
+/// malformed or the claimed size exceeds the configured receive limit.
+fn framed_decompressed_hint(compressed: &[u8], max_recv: usize) -> usize {
+    let mut pos = 0usize;
+    let mut total = 0usize;
+    let mut first = true;
+    while pos < compressed.len() {
+        let Some(hdr) = compressed.get(pos..pos + 4) else {
+            return 0;
+        };
+        pos += 4;
+        let chunk_type = hdr[0];
+        let chunk_len = (hdr[1] as usize) | ((hdr[2] as usize) << 8) | ((hdr[3] as usize) << 16);
+        let Some(chunk_end) = pos.checked_add(chunk_len) else {
+            return 0;
+        };
+        let Some(chunk) = compressed.get(pos..chunk_end) else {
+            return 0;
+        };
+        pos = chunk_end;
+        if first {
+            if chunk_type != 0xff {
+                return 0;
+            }
+            first = false;
+            continue;
+        }
+        let decoded = match chunk_type {
+            0x00 => {
+                let Some(block) = chunk.get(4..) else {
+                    return 0;
+                };
+                match mimir_proto::s2::block::decode_block_uvarint(block) {
+                    Ok((len, _)) => len,
+                    Err(_) => return 0,
+                }
+            }
+            0x01 => {
+                if chunk.len() < 4 {
+                    return 0;
+                }
+                chunk.len() - 4
+            }
+            _ => 0,
+        };
+        total = total.saturating_add(decoded);
+        if total > max_recv {
+            return 0;
+        }
+    }
+    total
+}
+
+fn decompressed_size_hint(
+    algo: BoundedDecompressAlgo,
+    compressed: &[u8],
+    max_recv: usize,
+) -> usize {
+    let hint = match algo {
+        BoundedDecompressAlgo::Snappy | BoundedDecompressAlgo::S2 => {
+            framed_decompressed_hint(compressed, max_recv)
+        }
+        BoundedDecompressAlgo::Gzip => {
+            // RFC 1952 stores the uncompressed size of the final member in the trailer.
+            if compressed.len() >= 18 {
+                let n = compressed.len();
+                u32::from_le_bytes([
+                    compressed[n - 4],
+                    compressed[n - 3],
+                    compressed[n - 2],
+                    compressed[n - 1],
+                ]) as usize
+            } else {
+                0
+            }
+        }
+        BoundedDecompressAlgo::Zstd => zstd::zstd_safe::get_frame_content_size(compressed)
+            .ok()
+            .flatten()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0),
+        BoundedDecompressAlgo::Identity => 0,
+    };
+    if hint <= max_recv {
+        hint.min(MAX_SPECULATIVE_DECOMPRESSED_CAPACITY)
+    } else {
+        0
+    }
+}
+
+fn allocate_decompressed_frame(
+    algo: BoundedDecompressAlgo,
+    compressed: &[u8],
+    max_recv: usize,
+) -> Vec<u8> {
+    // Preserve the previous bounded floor so incompressible payloads do not repeatedly grow
+    // from a tiny buffer, then use the validated framing hint for the common exact-size case.
+    let baseline = compressed.len().min(max_recv).min(64 * 1024);
+    let hint = decompressed_size_hint(algo, compressed, max_recv);
+    Vec::with_capacity(5usize.saturating_add(baseline.max(hint)))
+}
+
+/// Decompresses one compressed gRPC payload into a single allocation containing the
+/// uncompressed gRPC frame (5-byte header followed by the payload).
+#[allow(clippy::result_large_err)]
+fn decompress_grpc_frame(
+    algo: BoundedDecompressAlgo,
+    max_recv: usize,
+    compressed: &[u8],
+) -> Result<Bytes, Status> {
+    use std::io::Read as _;
+
+    let mut framed = allocate_decompressed_frame(algo, compressed, max_recv);
+    framed.extend_from_slice(&[0, 0, 0, 0, 0]);
+    let limit = (max_recv as u64).saturating_add(1);
+    let map_custom_err = |codec: &str, e: std::io::Error| -> Status {
+        if e.get_ref()
+            .is_some_and(|r| r.is::<mimir_proto::snappy::DecompressLimitExceeded>())
+        {
+            Status::resource_exhausted(format!(
+                "grpc: received message after decompression larger than max {max_recv}"
+            ))
+        } else {
+            Status::internal(format!("{codec} decompression failed: {e}"))
+        }
+    };
+    match algo {
+        BoundedDecompressAlgo::Gzip => {
+            let mut dec = flate2::read::MultiGzDecoder::new(compressed).take(limit);
+            dec.read_to_end(&mut framed)
+                .map_err(|e| Status::internal(format!("gzip decompression failed: {e}")))?;
+        }
+        BoundedDecompressAlgo::Zstd => {
+            let window_log = zstd_window_log_max(max_recv);
+            let mut dec = zstd::stream::read::Decoder::new(compressed)
+                .map_err(|e| Status::internal(format!("zstd decompression failed: {e}")))?;
+            dec.window_log_max(window_log)
+                .map_err(|e| Status::internal(format!("zstd decompression failed: {e}")))?;
+            dec.take(limit)
+                .read_to_end(&mut framed)
+                .map_err(|e| Status::internal(format!("zstd decompression failed: {e}")))?;
+        }
+        BoundedDecompressAlgo::Snappy => {
+            mimir_proto::snappy::decompress_framed_bounded_into(compressed, &mut framed, max_recv)
+                .map_err(|e| map_custom_err("snappy", e))?;
+        }
+        BoundedDecompressAlgo::S2 => {
+            mimir_proto::s2::decompress_framed_into(compressed, &mut framed, max_recv)
+                .map_err(|e| map_custom_err("s2", e))?;
+        }
+        BoundedDecompressAlgo::Identity => unreachable!(),
+    }
+    let payload_len = framed.len() - 5;
+    if payload_len > max_recv {
+        return Err(Status::resource_exhausted(format!(
+            "grpc: received message after decompression larger than max {max_recv}"
+        )));
+    }
+    let len_u32 = u32::try_from(payload_len).map_err(|_| {
+        Status::resource_exhausted(format!(
+            "grpc: received message after decompression larger than max {max_recv}"
+        ))
+    })?;
+    framed[1..5].copy_from_slice(&len_u32.to_be_bytes());
+    Ok(Bytes::from(framed))
+}
+
 #[doc(hidden)]
 pub struct BoundedGrpcDecompressBody {
     inner: tonic::body::BoxBody,
     algo: BoundedDecompressAlgo,
     max_recv: usize,
     in_buf: BytesMut,
-    out_buf: BytesMut,
     buffered_frame1: Option<Bytes>,
     frames_seen: usize,
     pending_trailers: Option<http::HeaderMap>,
@@ -130,7 +301,6 @@ impl BoundedGrpcDecompressBody {
             algo,
             max_recv,
             in_buf: BytesMut::new(),
-            out_buf: BytesMut::new(),
             buffered_frame1: None,
             frames_seen: 0,
             pending_trailers: None,
@@ -151,6 +321,11 @@ impl BoundedGrpcDecompressBody {
         }
     }
 
+    #[cfg(test)]
+    fn in_buf_capacity(&self) -> usize {
+        self.in_buf.capacity()
+    }
+
     /// Client-streaming RPCs forward every message as soon as it is complete; the unary
     /// cardinality checks do not apply.
     #[allow(clippy::result_large_err)]
@@ -169,7 +344,24 @@ impl BoundedGrpcDecompressBody {
             }
             match hyper::body::Body::poll_frame(Pin::new(&mut self.inner), cx) {
                 Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
-                    Ok(data) => self.in_buf.extend_from_slice(&data),
+                    Ok(data) => {
+                        if self.in_buf.is_empty() {
+                            match self.try_decode_whole_frame(&data) {
+                                Ok(Some(frame)) => {
+                                    return Poll::Ready(Some(Ok(hyper::body::Frame::data(frame))));
+                                }
+                                Ok(None) => {}
+                                Err(st) => {
+                                    self.done = true;
+                                    return Poll::Ready(Some(Err(st)));
+                                }
+                            }
+                        }
+                        if let Err(st) = self.append_incoming_data(&data) {
+                            self.done = true;
+                            return Poll::Ready(Some(Err(st)));
+                        }
+                    }
                     Err(frame) => {
                         if !self.in_buf.is_empty() {
                             self.done = true;
@@ -201,8 +393,21 @@ impl BoundedGrpcDecompressBody {
         }
     }
 
+    fn reserve_validated_frame(&mut self) {
+        let msg_len = u32::from_be_bytes([
+            self.in_buf[1],
+            self.in_buf[2],
+            self.in_buf[3],
+            self.in_buf[4],
+        ]) as usize;
+        if let Some(frame_end) = 5usize.checked_add(msg_len) {
+            self.in_buf
+                .reserve(frame_end.saturating_sub(self.in_buf.len()));
+        }
+    }
+
     #[allow(clippy::result_large_err)]
-    fn check_incoming_header(&self) -> Result<(), Status> {
+    fn check_incoming_header(&mut self) -> Result<(), Status> {
         if self.in_buf.len() >= 5 {
             let msg_len = u32::from_be_bytes([
                 self.in_buf[1],
@@ -216,15 +421,67 @@ impl BoundedGrpcDecompressBody {
                     self.max_recv
                 )));
             }
+            // The header passed the configured limit; size the reassembly buffer from it.
+            self.reserve_validated_frame();
         }
         Ok(())
     }
 
-    /// Decompresses at most one complete gRPC frame from `self.in_buf`, returning its
-    /// uncompressed 5-byte-framed `Bytes` if a complete frame was available.
+    /// Copies incoming bytes into the reassembly buffer after the frame header has been
+    /// validated. Complete frames are handled without entering this buffer at all.
+    #[allow(clippy::result_large_err)]
+    fn append_incoming_data(&mut self, data: &[u8]) -> Result<(), Status> {
+        let mut offset = 0usize;
+        if self.in_buf.len() < 5 && !data.is_empty() {
+            let need = 5 - self.in_buf.len();
+            let take = need.min(data.len());
+            self.in_buf.extend_from_slice(&data[..take]);
+            offset = take;
+            if self.in_buf.len() == 5 {
+                self.check_incoming_header()?;
+            }
+        }
+        if offset < data.len() {
+            self.in_buf.reserve(data.len() - offset);
+            self.in_buf.extend_from_slice(&data[offset..]);
+        }
+        Ok(())
+    }
+
+    /// Handles a data chunk that is exactly one complete gRPC frame. Uncompressed frames are
+    /// forwarded zero-copy; compressed frames are decoded directly from the chunk.
+    #[allow(clippy::result_large_err)]
+    fn try_decode_whole_frame(&self, data: &Bytes) -> Result<Option<Bytes>, Status> {
+        if data.len() < 5 {
+            return Ok(None);
+        }
+        let flag = data[0];
+        let msg_len = u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize;
+        let Some(frame_end) = 5usize.checked_add(msg_len) else {
+            return Err(Status::internal("gRPC frame length overflow"));
+        };
+        if frame_end != data.len() {
+            return Ok(None);
+        }
+        if msg_len > self.max_recv {
+            return Err(Status::resource_exhausted(format!(
+                "grpc: received message larger than max ({msg_len} vs. {})",
+                self.max_recv
+            )));
+        }
+        match flag {
+            0 => Ok(Some(data.clone())),
+            1 if !matches!(self.algo, BoundedDecompressAlgo::Identity) => {
+                decompress_grpc_frame(self.algo, self.max_recv, &data[5..]).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Decompresses at most one complete gRPC frame from the reassembly buffer, returning
+    /// its uncompressed 5-byte-framed bytes if a complete frame was available.
     #[allow(clippy::result_large_err)]
     fn drain_one_frame(&mut self) -> Result<Option<Bytes>, Status> {
-        use std::io::Read as _;
         if self.in_buf.len() < 5 {
             return Ok(None);
         }
@@ -247,113 +504,28 @@ impl BoundedGrpcDecompressBody {
         if self.in_buf.len() < frame_end {
             return Ok(None);
         }
-        match self.algo {
-            BoundedDecompressAlgo::Identity => match flag {
-                0 => {
-                    return Ok(Some(self.in_buf.split_to(frame_end).freeze()));
-                }
-                1 => {
-                    return Err(Status::internal(
-                        self.identity_compressed_error.clone().unwrap_or_else(|| {
-                            "grpc: compressed flag set with identity or empty encoding".to_string()
-                        }),
-                    ));
-                }
-                other => {
-                    return Err(Status::internal(format!(
-                        "protocol error: received message with invalid compression flag: {other} (valid flags are 0 and 1), while sending request"
-                    )));
-                }
-            },
-            BoundedDecompressAlgo::Gzip
-            | BoundedDecompressAlgo::Zstd
-            | BoundedDecompressAlgo::Snappy
-            | BoundedDecompressAlgo::S2 => match flag {
-                0 => {
-                    self.out_buf.extend_from_slice(&self.in_buf[..frame_end]);
-                }
-                1 => {
-                    let compressed = &self.in_buf[5..frame_end];
-                    let limit = (self.max_recv as u64).saturating_add(1);
-                    let mut decompressed =
-                        Vec::with_capacity(compressed.len().min(self.max_recv).min(64 * 1024));
-                    let map_custom_err = |codec: &str, e: std::io::Error| -> Status {
-                        if e.get_ref()
-                            .is_some_and(|r| r.is::<mimir_proto::snappy::DecompressLimitExceeded>())
-                        {
-                            Status::resource_exhausted(format!(
-                                "grpc: received message after decompression larger than max {}",
-                                self.max_recv
-                            ))
-                        } else {
-                            Status::internal(format!("{codec} decompression failed: {e}"))
-                        }
-                    };
-                    match self.algo {
-                        BoundedDecompressAlgo::Gzip => {
-                            let mut dec = flate2::read::MultiGzDecoder::new(compressed).take(limit);
-                            dec.read_to_end(&mut decompressed).map_err(|e| {
-                                Status::internal(format!("gzip decompression failed: {e}"))
-                            })?;
-                        }
-                        BoundedDecompressAlgo::Zstd => {
-                            let window_log = zstd_window_log_max(self.max_recv);
-                            let mut dec =
-                                zstd::stream::read::Decoder::new(compressed).map_err(|e| {
-                                    Status::internal(format!("zstd decompression failed: {e}"))
-                                })?;
-                            dec.window_log_max(window_log).map_err(|e| {
-                                Status::internal(format!("zstd decompression failed: {e}"))
-                            })?;
-                            dec.take(limit)
-                                .read_to_end(&mut decompressed)
-                                .map_err(|e| {
-                                    Status::internal(format!("zstd decompression failed: {e}"))
-                                })?;
-                        }
-                        BoundedDecompressAlgo::Snappy => {
-                            mimir_proto::snappy::decompress_framed_bounded_into(
-                                compressed,
-                                &mut decompressed,
-                                self.max_recv,
-                            )
-                            .map_err(|e| map_custom_err("snappy", e))?;
-                        }
-                        BoundedDecompressAlgo::S2 => {
-                            mimir_proto::s2::decompress_framed_into(
-                                compressed,
-                                &mut decompressed,
-                                self.max_recv,
-                            )
-                            .map_err(|e| map_custom_err("s2", e))?;
-                        }
-                        BoundedDecompressAlgo::Identity => unreachable!(),
-                    }
-                    if decompressed.len() > self.max_recv {
-                        return Err(Status::resource_exhausted(format!(
-                            "grpc: received message after decompression larger than max {}",
-                            self.max_recv
-                        )));
-                    }
-                    let dec_len_u32 = u32::try_from(decompressed.len()).map_err(|_| {
-                        Status::resource_exhausted(format!(
-                            "grpc: received message after decompression larger than max {}",
-                            self.max_recv
-                        ))
-                    })?;
-                    self.out_buf.put_u8(0);
-                    self.out_buf.extend_from_slice(&dec_len_u32.to_be_bytes());
-                    self.out_buf.extend_from_slice(&decompressed);
-                }
-                other => {
-                    return Err(Status::internal(format!(
-                        "protocol error: received message with invalid compression flag: {other} (valid flags are 0 and 1), while sending request"
-                    )));
+        match flag {
+            0 => Ok(Some(self.in_buf.split_to(frame_end).freeze())),
+            1 => match self.algo {
+                BoundedDecompressAlgo::Identity => Err(Status::internal(
+                    self.identity_compressed_error.clone().unwrap_or_else(|| {
+                        "grpc: compressed flag set with identity or empty encoding".to_string()
+                    }),
+                )),
+                _ => {
+                    let frame = decompress_grpc_frame(
+                        self.algo,
+                        self.max_recv,
+                        &self.in_buf[5..frame_end],
+                    )?;
+                    self.in_buf.advance(frame_end);
+                    Ok(Some(frame))
                 }
             },
+            other => Err(Status::internal(format!(
+                "protocol error: received message with invalid compression flag: {other} (valid flags are 0 and 1), while sending request"
+            ))),
         }
-        self.in_buf.advance(frame_end);
-        Ok(Some(self.out_buf.split().freeze()))
     }
 
     #[allow(clippy::result_large_err)]
@@ -414,46 +586,25 @@ impl hyper::body::Body for BoundedGrpcDecompressBody {
                                         "cardinality violation: received multiple request messages for non-client-streaming RPC",
                                     ))));
                                 }
-                                if self.frames_seen == 0
-                                    && matches!(self.algo, BoundedDecompressAlgo::Identity)
-                                    && self.in_buf.is_empty()
-                                    && data.len() >= 5
-                                    && data[0] == 0
-                                {
-                                    let msg_len =
-                                        u32::from_be_bytes([data[1], data[2], data[3], data[4]])
-                                            as usize;
-                                    if msg_len > self.max_recv {
-                                        self.done = true;
-                                        return Poll::Ready(Some(Err(Status::resource_exhausted(
-                                            format!(
-                                                "grpc: received message larger than max ({msg_len} vs. {})",
-                                                self.max_recv
-                                            ),
-                                        ))));
-                                    }
-                                    if 5usize.checked_add(msg_len) == Some(data.len()) {
-                                        self.buffered_frame1 = Some(data);
-                                        self.frames_seen = 1;
-                                        continue;
+                                if self.in_buf.is_empty() {
+                                    match self.try_decode_whole_frame(&data) {
+                                        Ok(Some(frame)) => {
+                                            self.buffered_frame1 = Some(frame);
+                                            self.frames_seen = 1;
+                                            continue;
+                                        }
+                                        Ok(None) => {}
+                                        Err(st) => {
+                                            self.buffered_frame1 = None;
+                                            self.done = true;
+                                            return Poll::Ready(Some(Err(st)));
+                                        }
                                     }
                                 }
-                                if self.in_buf.len() < 5 && self.in_buf.len() + data.len() >= 5 {
-                                    let need = 5 - self.in_buf.len();
-                                    self.in_buf.extend_from_slice(&data[..need]);
-                                    if let Err(st) = self.check_incoming_header() {
-                                        self.buffered_frame1 = None;
-                                        self.done = true;
-                                        return Poll::Ready(Some(Err(st)));
-                                    }
-                                    self.in_buf.extend_from_slice(&data[need..]);
-                                } else {
-                                    self.in_buf.extend_from_slice(&data);
-                                    if let Err(st) = self.check_incoming_header() {
-                                        self.buffered_frame1 = None;
-                                        self.done = true;
-                                        return Poll::Ready(Some(Err(st)));
-                                    }
+                                if let Err(st) = self.append_incoming_data(&data) {
+                                    self.buffered_frame1 = None;
+                                    self.done = true;
+                                    return Poll::Ready(Some(Err(st)));
                                 }
                                 if let Err(st) = self.process_buffered_frames() {
                                     self.buffered_frame1 = None;
@@ -1346,6 +1497,300 @@ mod compress_grpc_body_tests {
         b.put_u32(payload.len() as u32);
         b.put_slice(payload);
         b.freeze()
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn decompress_chunks(
+        chunks: Vec<Bytes>,
+        algo: BoundedDecompressAlgo,
+        max_recv: usize,
+    ) -> Result<Vec<u8>, Status> {
+        let inner = tonic::body::BoxBody::new(SliceBody(chunks.into()));
+        let body = BoundedGrpcDecompressBody::new_client_streaming(inner, algo, max_recv);
+        Ok(body.collect().await?.to_bytes().to_vec())
+    }
+
+    fn compressed_frame(enc: &str, payload: &[u8]) -> Bytes {
+        let mut body = BytesMut::new();
+        crate::grpc_compression::compress_grpc_payload_into(enc, payload, &mut body).unwrap();
+        let mut out = BytesMut::with_capacity(5 + body.len());
+        out.put_u8(1);
+        out.put_u32(body.len() as u32);
+        out.extend_from_slice(&body);
+        out.freeze()
+    }
+
+    fn frame_parts(frame: &[u8]) -> (u8, usize, &[u8]) {
+        assert!(frame.len() >= 5);
+        let len = u32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]) as usize;
+        assert_eq!(frame.len(), 5 + len);
+        (frame[0], len, &frame[5..])
+    }
+
+    #[tokio::test]
+    async fn bounded_decompress_uncompressed_single_frame_is_zero_copy() {
+        let payload = vec![0x5a; 256 * 1024];
+        let frame = make_raw_frame(&payload);
+        let ptr = frame.as_ptr();
+        let inner = tonic::body::BoxBody::new(SliceBody(vec![frame.clone()].into()));
+        let mut body = BoundedGrpcDecompressBody::new(
+            inner,
+            BoundedDecompressAlgo::Identity,
+            payload.len() + 1,
+        );
+        let out = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(out.as_ptr(), ptr, "uncompressed frame must not be copied");
+        assert_eq!(
+            body.in_buf_capacity(),
+            0,
+            "complete frame must bypass in_buf entirely"
+        );
+        assert_eq!(out, frame);
+        assert!(body.frame().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn bounded_decompress_uncompressed_coalesced_and_split_frames_stay_exact() {
+        let p1 = b"first-uncompressed-payload".to_vec();
+        let p2 = b"second-uncompressed-payload".to_vec();
+        let f1 = make_raw_frame(&p1);
+        let f2 = make_raw_frame(&p2);
+        let mut coalesced = BytesMut::new();
+        coalesced.extend_from_slice(&f1);
+        coalesced.extend_from_slice(&f2);
+
+        // Coalesced frames in one data chunk.
+        let out = decompress_chunks(
+            vec![coalesced.freeze()],
+            BoundedDecompressAlgo::Identity,
+            1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(frame_parts(&out[..f1.len()]).2, &p1[..]);
+        assert_eq!(frame_parts(&out[f1.len()..]).2, &p2[..]);
+
+        // Header and payload split across chunks, plus two frames split at awkward offsets.
+        let split1 = 3usize;
+        let split2 = f1.len() + 7;
+        let bytes = {
+            let mut b = BytesMut::new();
+            b.extend_from_slice(&f1);
+            b.extend_from_slice(&f2);
+            b.freeze()
+        };
+        let mut body = BoundedGrpcDecompressBody::new_client_streaming(
+            tonic::body::BoxBody::new(SliceBody(
+                vec![
+                    bytes.slice(..split1),
+                    bytes.slice(split1..split2),
+                    bytes.slice(split2..),
+                ]
+                .into(),
+            )),
+            BoundedDecompressAlgo::Identity,
+            1024,
+        );
+        let out1 = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        let out2 = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(frame_parts(&out1).2, &p1[..]);
+        assert_eq!(frame_parts(&out2).2, &p2[..]);
+        assert!(body.frame().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn bounded_decompress_compressed_frames_and_split_input_are_exact() {
+        let p1 = vec![b'a'; 200_000];
+        let p2 = vec![b'b'; 131_072];
+        for (algo_name, algo) in [
+            ("snappy", BoundedDecompressAlgo::Snappy),
+            ("gzip", BoundedDecompressAlgo::Gzip),
+            ("s2", BoundedDecompressAlgo::S2),
+            ("zstd", BoundedDecompressAlgo::Zstd),
+        ] {
+            let mut c1 = BytesMut::new();
+            crate::grpc_compression::compress_grpc_payload_into(algo_name, &p1, &mut c1).unwrap();
+            let mut c2 = BytesMut::new();
+            crate::grpc_compression::compress_grpc_payload_into(algo_name, &p2, &mut c2).unwrap();
+            let mut f1 = BytesMut::new();
+            f1.put_u8(1);
+            f1.put_u32(c1.len() as u32);
+            f1.extend_from_slice(&c1);
+            let mut f2 = BytesMut::new();
+            f2.put_u8(1);
+            f2.put_u32(c2.len() as u32);
+            f2.extend_from_slice(&c2);
+            let f1 = f1.freeze();
+            let f2 = f2.freeze();
+
+            let out = decompress_chunks(vec![f1.clone(), f2.clone()], algo, p1.len().max(p2.len()))
+                .await
+                .unwrap_or_else(|e| panic!("{algo_name}: {e}"));
+            let mut parsed = Vec::new();
+            let mut rest = &out[..];
+            while !rest.is_empty() {
+                assert!(rest.len() >= 5);
+                let len = u32::from_be_bytes([rest[1], rest[2], rest[3], rest[4]]) as usize;
+                assert_eq!(rest[0], 0);
+                parsed.push(rest[5..5 + len].to_vec());
+                rest = &rest[5 + len..];
+            }
+            assert_eq!(parsed, vec![p1.clone(), p2.clone()], "{algo_name}");
+
+            // Split each frame across multiple input chunks.
+            let split = f1.len() / 2;
+            let out = decompress_chunks(
+                vec![
+                    f1.slice(..split),
+                    f1.slice(split..),
+                    f2.slice(..3),
+                    f2.slice(3..),
+                ],
+                algo,
+                p1.len().max(p2.len()),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{algo_name} split: {e}"));
+            let mut rest = &out[..];
+            let mut decoded = Vec::new();
+            while !rest.is_empty() {
+                let len = u32::from_be_bytes([rest[1], rest[2], rest[3], rest[4]]) as usize;
+                decoded.push(rest[5..5 + len].to_vec());
+                rest = &rest[5 + len..];
+            }
+            assert_eq!(decoded, vec![p1.clone(), p2.clone()], "{algo_name} split");
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_decompress_rejects_oversized_frames_before_allocating_body() {
+        let declared = 256u32 * 1024 * 1024;
+        let mut wire = vec![0u8, 0, 0, 0, 0];
+        wire[1..5].copy_from_slice(&declared.to_be_bytes());
+        wire.push(b'x');
+        let inner = tonic::body::BoxBody::new(SliceBody(vec![Bytes::from(wire)].into()));
+        let mut body = BoundedGrpcDecompressBody::new(inner, BoundedDecompressAlgo::Identity, 4096);
+        let err = body.frame().await.unwrap().unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert!(
+            body.in_buf_capacity() <= 8,
+            "oversized declared length must be rejected before reserving the frame body, cap={}",
+            body.in_buf_capacity()
+        );
+
+        // Compressed frame with a small wire body that expands beyond max_recv.
+        let payload = vec![0u8; 128 * 1024];
+        let mut compressed = BytesMut::new();
+        crate::grpc_compression::compress_grpc_payload_into("gzip", &payload, &mut compressed)
+            .unwrap();
+        let mut wire = BytesMut::new();
+        wire.put_u8(1);
+        wire.put_u32(compressed.len() as u32);
+        wire.extend_from_slice(&compressed);
+        let inner = tonic::body::BoxBody::new(SliceBody(vec![wire.freeze()].into()));
+        let mut body = BoundedGrpcDecompressBody::new(inner, BoundedDecompressAlgo::Gzip, 1024);
+        let err = body.frame().await.unwrap().unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert!(err.message().contains("after decompression"));
+        assert!(
+            body.in_buf_capacity() <= 64 * 1024 + 5,
+            "compressed body must not be staged with a huge speculative allocation: {}",
+            body.in_buf_capacity()
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_decompress_rejects_corrupt_payloads_and_trailing_bytes() {
+        let payload = b"payload-for-corruption-checks".to_vec();
+        for (algo_name, algo) in [
+            ("snappy", BoundedDecompressAlgo::Snappy),
+            ("gzip", BoundedDecompressAlgo::Gzip),
+            ("s2", BoundedDecompressAlgo::S2),
+            ("zstd", BoundedDecompressAlgo::Zstd),
+        ] {
+            let mut compressed = BytesMut::new();
+            crate::grpc_compression::compress_grpc_payload_into(
+                algo_name,
+                &payload,
+                &mut compressed,
+            )
+            .unwrap();
+            assert!(compressed.len() > 8);
+            // Truncation in the middle of the compressed stream must fail for every codec.
+            let mut corrupt = compressed.to_vec();
+            corrupt.truncate(corrupt.len() / 2);
+            let mut wire = BytesMut::new();
+            wire.put_u8(1);
+            wire.put_u32(compressed.len() as u32);
+            wire.extend_from_slice(&corrupt);
+            let err = decompress_chunks(vec![wire.freeze()], algo, 4096)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::Internal, "{algo_name}: {err}");
+
+            // A flipped byte inside the compressed payload must also fail for every codec.
+            let mut corrupt = compressed.to_vec();
+            let mid = corrupt.len() / 2;
+            corrupt[mid] ^= 0xff;
+            let mut wire = BytesMut::new();
+            wire.put_u8(1);
+            wire.put_u32(corrupt.len() as u32);
+            wire.extend_from_slice(&corrupt);
+            let result = decompress_chunks(vec![wire.freeze()], algo, 4096).await;
+            if let Ok(decoded) = result {
+                let len =
+                    u32::from_be_bytes([decoded[1], decoded[2], decoded[3], decoded[4]]) as usize;
+                assert!(
+                    decoded.len() != 5 + len || decoded[5..] != payload[..],
+                    "{algo_name} flip must not silently decode to the original payload"
+                );
+            } else {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    tonic::Code::Internal,
+                    "{algo_name}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_decompress_compressed_trailing_bytes_are_not_silent() {
+        for (algo_name, algo) in [
+            ("snappy", BoundedDecompressAlgo::Snappy),
+            ("gzip", BoundedDecompressAlgo::Gzip),
+            ("s2", BoundedDecompressAlgo::S2),
+            ("zstd", BoundedDecompressAlgo::Zstd),
+        ] {
+            let payload = b"valid-compressed-payload";
+            let f = compressed_frame(algo_name, payload);
+            let mut with_junk = BytesMut::new();
+            with_junk.extend_from_slice(&f);
+            with_junk.extend_from_slice(&[0x00, 0x01]);
+            let inner = tonic::body::BoxBody::new(SliceBody(vec![with_junk.freeze()].into()));
+            let mut body = BoundedGrpcDecompressBody::new_client_streaming(inner, algo, 1024);
+            let out = body.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(frame_parts(&out).2, payload, "{algo_name}");
+            let err = body.frame().await.unwrap().unwrap_err();
+            assert_eq!(err.code(), tonic::Code::Internal, "{algo_name}");
+            assert!(err.message().contains("Unexpected EOF"), "{algo_name}");
+        }
+
+        let f = make_raw_frame(b"valid");
+        let mut with_junk = BytesMut::new();
+        with_junk.extend_from_slice(&f);
+        with_junk.extend_from_slice(&[0x00, 0x01]);
+        let inner = tonic::body::BoxBody::new(SliceBody(vec![with_junk.freeze()].into()));
+        let mut body = BoundedGrpcDecompressBody::new_client_streaming(
+            inner,
+            BoundedDecompressAlgo::Identity,
+            1024,
+        );
+        let out = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(frame_parts(&out).2, b"valid");
+        let err = body.frame().await.unwrap().unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+        assert!(err.message().contains("Unexpected EOF"));
     }
 
     #[tokio::test]
