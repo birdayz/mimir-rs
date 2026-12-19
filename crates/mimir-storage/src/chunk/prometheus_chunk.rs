@@ -2,10 +2,13 @@
 //!
 //! Ported from github.com/grafana/mimir/pkg/storage/chunk/prometheus_chunk.go.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use mimir_tsdb::chunkenc::{self, Encoding as TsdbEncoding, FloatHistogram, Histogram};
 
+use super::chunk_data::{decode_tsdb_chunk, ChunkData};
 use super::encoding::Encoding;
 use super::iterator::{
     new_streaming_iterator, ChunkError, EncodedChunk, ErrorIterator, Iterator, SamplePair,
@@ -14,23 +17,38 @@ use super::iterator::{
 type TsdbChunk = chunkenc::EncodedChunk;
 type AddedChunk = Result<Option<Box<dyn EncodedChunk>>, ChunkError>;
 
-fn decode_tsdb_chunk(encoding: TsdbEncoding, buf: &[u8]) -> Result<TsdbChunk, ChunkError> {
+/// Builds an Arc-backed chunk from a raw Mimir encoding byte and received
+/// bytes, aliasing the bytes without a copy (one allocation, zero copies).
+pub fn new_arc_from_encoding_id_and_bytes(
+    id: u8,
+    buf: Bytes,
+) -> Result<Arc<dyn EncodedChunk>, ChunkError> {
+    let Some(encoding) = Encoding::from_u8(id) else {
+        return Err(ChunkError::UnsupportedMessage(format!(
+            "unknown chunk encoding: {id}"
+        )));
+    };
+    macro_rules! build {
+        ($ty:ident, $variant:ident) => {
+            Arc::new($ty {
+                chunk: Some(ChunkData::Shared {
+                    encoding: TsdbEncoding::$variant,
+                    bytes: buf,
+                }),
+            }) as Arc<dyn EncodedChunk>
+        };
+    }
     Ok(match encoding {
-        TsdbEncoding::Xor => TsdbChunk::Xor(chunkenc::XorChunk::from_bytes(buf.to_vec())),
-        TsdbEncoding::Xor2 => TsdbChunk::Xor2(chunkenc::Xor2Chunk::from_bytes(buf.to_vec())),
-        TsdbEncoding::Histogram => {
-            TsdbChunk::Histogram(chunkenc::HistogramChunk::from_bytes(buf.to_vec()))
+        Encoding::PrometheusXorChunk => build!(PrometheusXorChunk, Xor),
+        Encoding::PrometheusHistogramChunk => build!(PrometheusHistogramChunk, Histogram),
+        Encoding::PrometheusFloatHistogramChunk => {
+            build!(PrometheusFloatHistogramChunk, FloatHistogram)
         }
-        TsdbEncoding::HistogramSt => {
-            TsdbChunk::HistogramSt(chunkenc::HistogramStChunk::from_bytes(buf.to_vec()))
+        Encoding::PrometheusXor2Chunk => build!(PrometheusXor2Chunk, Xor2),
+        Encoding::PrometheusHistogramSTChunk => build!(PrometheusHistogramSTChunk, HistogramSt),
+        Encoding::PrometheusFloatHistogramSTChunk => {
+            build!(PrometheusFloatHistogramSTChunk, FloatHistogramSt)
         }
-        TsdbEncoding::FloatHistogram => {
-            TsdbChunk::FloatHistogram(chunkenc::FloatHistogramChunk::from_bytes(buf.to_vec()))
-        }
-        TsdbEncoding::FloatHistogramSt => {
-            TsdbChunk::FloatHistogramSt(chunkenc::FloatHistogramStChunk::from_bytes(buf.to_vec()))
-        }
-        TsdbEncoding::None => return Err(ChunkError::Unsupported("unknown chunk encoding")),
     })
 }
 
@@ -48,7 +66,10 @@ pub fn new_from_encoding_id_and_bytes(
     macro_rules! build {
         ($ty:ident, $variant:ident) => {
             Box::new($ty {
-                chunk: Some(Arc::new(decode_tsdb_chunk(TsdbEncoding::$variant, buf)?)),
+                chunk: Some(ChunkData::Owned(Arc::new(decode_tsdb_chunk(
+                    TsdbEncoding::$variant,
+                    buf,
+                )?))),
             }) as Box<dyn EncodedChunk>
         };
     }
@@ -70,7 +91,7 @@ macro_rules! impl_wrapper {
     ($name:ident, $encoding:expr, $tsdb_variant:ident, $new:expr) => {
         #[derive(Clone, Debug)]
         pub struct $name {
-            chunk: Option<Arc<TsdbChunk>>,
+            chunk: Option<ChunkData>,
         }
 
         impl Default for $name {
@@ -96,19 +117,23 @@ macro_rules! impl_wrapper {
                 self.chunk.is_some()
             }
 
-            pub fn raw(&self) -> &TsdbChunk {
+            pub fn raw(&self) -> Cow<'_, TsdbChunk> {
                 match &self.chunk {
-                    Some(c) => c,
+                    Some(ChunkData::Owned(c)) => Cow::Borrowed(&**c),
+                    Some(shared @ ChunkData::Shared { .. }) => Cow::Owned(shared.to_tsdb()),
                     None => {
                         static EMPTY: std::sync::OnceLock<TsdbChunk> = std::sync::OnceLock::new();
-                        EMPTY.get_or_init(|| $new)
+                        Cow::Borrowed(EMPTY.get_or_init(|| $new))
                     }
                 }
             }
 
             pub fn into_raw(self) -> TsdbChunk {
                 match self.chunk {
-                    Some(c) => Arc::try_unwrap(c).unwrap_or_else(|arc| (*arc).clone()),
+                    Some(ChunkData::Owned(c)) => {
+                        Arc::try_unwrap(c).unwrap_or_else(|arc| (*arc).clone())
+                    }
+                    Some(shared @ ChunkData::Shared { .. }) => shared.to_tsdb(),
                     None => $new,
                 }
             }
@@ -135,7 +160,7 @@ macro_rules! impl_wrapper {
                 let Some(chunk) = &self.chunk else {
                     return Box::new(ErrorIterator::new("Prometheus chunk is not set"));
                 };
-                new_streaming_iterator(Arc::clone(chunk), reuse)
+                new_streaming_iterator(chunk.clone(), reuse)
             }
 
             fn marshal(&self) -> Result<Vec<u8>, ChunkError> {
@@ -146,10 +171,15 @@ macro_rules! impl_wrapper {
             }
 
             fn unmarshal_from_buf(&mut self, buf: &[u8]) -> Result<(), ChunkError> {
-                self.chunk = Some(Arc::new(decode_tsdb_chunk(
+                self.chunk = Some(ChunkData::Owned(Arc::new(decode_tsdb_chunk(
                     TsdbEncoding::$tsdb_variant,
                     buf,
-                )?));
+                )?)));
+                Ok(())
+            }
+
+            fn unmarshal_from_bytes(&mut self, buf: Bytes) -> Result<(), ChunkError> {
+                self.chunk = Some(ChunkData::shared(TsdbEncoding::$tsdb_variant, buf)?);
                 Ok(())
             }
 
@@ -158,7 +188,7 @@ macro_rules! impl_wrapper {
             }
 
             fn len(&self) -> usize {
-                self.chunk.as_ref().map_or(0, |c| c.num_samples())
+                self.chunk.as_ref().map_or(0, ChunkData::num_samples)
             }
 
             fn as_bytes(&self) -> &[u8] {
@@ -213,8 +243,10 @@ macro_rules! impl_float_add {
     ($name:ident, $fn:ident, $variant:ident, $new:expr) => {
         impl $name {
             fn $fn(&mut self, t: i64, v: f64) -> AddedChunk {
-                let chunk = self.chunk.get_or_insert_with(|| Arc::new($new));
-                let TsdbChunk::$variant(c) = Arc::make_mut(chunk) else {
+                let chunk = self
+                    .chunk
+                    .get_or_insert_with(|| ChunkData::Owned(Arc::new($new)));
+                let TsdbChunk::$variant(c) = chunk.make_mut() else {
                     return Err(ChunkError::Unsupported("unexpected chunk type"));
                 };
                 let mut app = c.appender().map_err(ChunkError::from)?;
@@ -285,10 +317,12 @@ impl PrometheusHistogramChunk {
     }
 
     fn add_histogram_impl(&mut self, timestamp: i64, histogram: &Histogram) -> AddedChunk {
-        let chunk = self
-            .chunk
-            .get_or_insert_with(|| Arc::new(TsdbChunk::Histogram(chunkenc::HistogramChunk::new())));
-        let TsdbChunk::Histogram(c) = Arc::make_mut(chunk) else {
+        let chunk = self.chunk.get_or_insert_with(|| {
+            ChunkData::Owned(Arc::new(TsdbChunk::Histogram(
+                chunkenc::HistogramChunk::new(),
+            )))
+        });
+        let TsdbChunk::Histogram(c) = chunk.make_mut() else {
             return Err(ChunkError::Unsupported("unexpected chunk type"));
         };
         let mut app = c.appender().map_err(ChunkError::from)?;
@@ -299,7 +333,7 @@ impl PrometheusHistogramChunk {
             chunkenc::histogram::AppendHistogramOutcome::Appended { .. } => None,
             chunkenc::histogram::AppendHistogramOutcome::NewChunk(overflow) => {
                 Some(Box::new(Self {
-                    chunk: Some(Arc::new(TsdbChunk::Histogram(overflow))),
+                    chunk: Some(ChunkData::Owned(Arc::new(TsdbChunk::Histogram(overflow)))),
                 }))
             }
         })
@@ -325,11 +359,11 @@ impl PrometheusFloatHistogramChunk {
         histogram: &FloatHistogram,
     ) -> AddedChunk {
         let chunk = self.chunk.get_or_insert_with(|| {
-            Arc::new(TsdbChunk::FloatHistogram(
+            ChunkData::Owned(Arc::new(TsdbChunk::FloatHistogram(
                 chunkenc::FloatHistogramChunk::new(),
-            ))
+            )))
         });
-        let TsdbChunk::FloatHistogram(c) = Arc::make_mut(chunk) else {
+        let TsdbChunk::FloatHistogram(c) = chunk.make_mut() else {
             return Err(ChunkError::Unsupported("unexpected chunk type"));
         };
         let mut app = c.appender().map_err(ChunkError::from)?;
@@ -362,9 +396,11 @@ impl PrometheusHistogramSTChunk {
 
     fn add_histogram_impl(&mut self, timestamp: i64, histogram: &Histogram) -> AddedChunk {
         let chunk = self.chunk.get_or_insert_with(|| {
-            Arc::new(TsdbChunk::HistogramSt(chunkenc::HistogramStChunk::new()))
+            ChunkData::Owned(Arc::new(TsdbChunk::HistogramSt(
+                chunkenc::HistogramStChunk::new(),
+            )))
         });
-        let TsdbChunk::HistogramSt(c) = Arc::make_mut(chunk) else {
+        let TsdbChunk::HistogramSt(c) = chunk.make_mut() else {
             return Err(ChunkError::Unsupported("unexpected chunk type"));
         };
         let mut app = c.appender().map_err(ChunkError::from)?;
@@ -375,7 +411,7 @@ impl PrometheusHistogramSTChunk {
             chunkenc::histogram_st::AppendHistogramStOutcome::Appended { .. } => None,
             chunkenc::histogram_st::AppendHistogramStOutcome::NewChunk(overflow) => {
                 Some(Box::new(Self {
-                    chunk: Some(Arc::new(TsdbChunk::HistogramSt(overflow))),
+                    chunk: Some(ChunkData::Owned(Arc::new(TsdbChunk::HistogramSt(overflow)))),
                 }) as Box<dyn EncodedChunk>)
             }
         })
@@ -401,11 +437,11 @@ impl PrometheusFloatHistogramSTChunk {
         histogram: &FloatHistogram,
     ) -> AddedChunk {
         let chunk = self.chunk.get_or_insert_with(|| {
-            Arc::new(TsdbChunk::FloatHistogramSt(
+            ChunkData::Owned(Arc::new(TsdbChunk::FloatHistogramSt(
                 chunkenc::FloatHistogramStChunk::new(),
-            ))
+            )))
         });
-        let TsdbChunk::FloatHistogramSt(c) = Arc::make_mut(chunk) else {
+        let TsdbChunk::FloatHistogramSt(c) = chunk.make_mut() else {
             return Err(ChunkError::Unsupported("unexpected chunk type"));
         };
         let mut app = c.appender().map_err(ChunkError::from)?;

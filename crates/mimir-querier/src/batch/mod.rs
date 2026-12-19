@@ -1385,7 +1385,7 @@ mod next_float_batch_tests {
                 self.inner
                     .fill_float_samples_with_st(dst, st_dst, stop_after_t)
             }
-            fn reset_chunk(&mut self, chunk: &Arc<mimir_tsdb::chunkenc::EncodedChunk>) -> bool {
+            fn reset_chunk(&mut self, chunk: &mimir_storage::chunk::ChunkData) -> bool {
                 let ok = self.inner.reset_chunk(chunk);
                 if ok {
                     self.accepted.fetch_add(1, Ordering::Relaxed);

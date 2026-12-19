@@ -7,6 +7,11 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Enables the W8-ChunkCtor owned-path rows in the wave8d bench. Not enabled by
+# default so the same bench file compiles against the pre-W8 baseline.
+w8_chunkctor_bench = []
+
 [dependencies]
 mimir-common = { path = "../mimir-common" }
 mimir-proto = { path = "../mimir-proto" }
@@ -60,4 +65,8 @@ harness = false
 
 [[bench]]
 name = "wave8a_hist_batch"
+harness = false
+
+[[bench]]
+name = "wave8d_chunkctor"
 harness = false

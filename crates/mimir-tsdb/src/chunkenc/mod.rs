@@ -109,6 +109,30 @@ pub enum Encoding {
     FloatHistogramSt = 6,
 }
 
+/// Reads the sample count stored in an encoded chunk header without
+/// constructing the chunk. Mirrors the six `num_samples()` implementations.
+#[inline]
+pub fn header_num_samples(encoding: Encoding, b: &[u8]) -> usize {
+    let header = match encoding {
+        Encoding::Xor | Encoding::Xor2 => 2,
+        Encoding::Histogram
+        | Encoding::HistogramSt
+        | Encoding::FloatHistogram
+        | Encoding::FloatHistogramSt => 3,
+        Encoding::None => return 0,
+    };
+    if b.len() < header {
+        return 0;
+    }
+    let count = u16::from_be_bytes([b[0], b[1]]);
+    match encoding {
+        Encoding::HistogramSt | Encoding::FloatHistogramSt => {
+            (count & st::HISTOGRAM_ST_SAMPLE_COUNT_MASK) as usize
+        }
+        _ => count as usize,
+    }
+}
+
 impl Encoding {
     #[inline]
     pub fn from_u8(v: u8) -> Result<Self, ChunkError> {
@@ -481,6 +505,57 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_header_num_samples<T>(
+        encoding: Encoding,
+        make: impl Fn(Vec<u8>) -> T,
+        num_samples: impl Fn(&T) -> usize,
+    ) {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ encoding as u64;
+        for len in 0..=6usize {
+            for header in 0..=u16::MAX {
+                let mut bytes = vec![0u8; len];
+                for byte in &mut bytes {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    *byte = seed as u8;
+                }
+                if len >= 2 {
+                    bytes[0..2].copy_from_slice(&header.to_be_bytes());
+                }
+                let chunk = make(bytes.clone());
+                assert_eq!(
+                    header_num_samples(encoding, &bytes),
+                    num_samples(&chunk),
+                    "encoding={encoding:?} len={len} header={header}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn header_num_samples_matches_types_exhaustive() {
+        check_header_num_samples(Encoding::Xor, XorChunk::from_bytes, |c| c.num_samples());
+        check_header_num_samples(Encoding::Xor2, Xor2Chunk::from_bytes, |c| c.num_samples());
+        check_header_num_samples(Encoding::Histogram, HistogramChunk::from_bytes, |c| {
+            c.num_samples()
+        });
+        check_header_num_samples(Encoding::HistogramSt, HistogramStChunk::from_bytes, |c| {
+            c.num_samples()
+        });
+        check_header_num_samples(
+            Encoding::FloatHistogram,
+            FloatHistogramChunk::from_bytes,
+            |c| c.num_samples(),
+        );
+        check_header_num_samples(
+            Encoding::FloatHistogramSt,
+            FloatHistogramStChunk::from_bytes,
+            |c| c.num_samples(),
+        );
+        assert_eq!(header_num_samples(Encoding::None, &[1, 2, 3]), 0);
+    }
 
     #[test]
     fn pool_put_caps_capacity_at_64() {

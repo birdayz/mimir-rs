@@ -228,3 +228,9 @@ chunk), while both the pre-W8A and W8A Rust decoders report
 is kept unchanged; the W8A oracle compares all normal truncation points while
 Rust truncation tests check `batch_into` against `scan()` at every byte and
 golden tests check batch merging against the frozen pre-W8A merge layer.
+
+### W8-CHUNKCTOR
+- Query-side chunk wrappers alias received `Bytes` (Go `chunkenc.FromData` semantics) through `ChunkData::{Owned,Shared}` (1 allocation, no chunk-byte copy) on store-gateway and ingester receive paths; TSDB chunk types stay Vec-backed.
+- `blockStreamingQuerierSeries` chunk sort matches Go `slices.SortFunc` via `sort_aggr_chunks_by_min_time` (Go-pdqsort, strict-increasing fast path); parity fix for >12 chunks with equal MinTime. `header_num_samples`, COW adds, owned/borrowed adapters.
+- Scope: `crates/mimir-storage/src/chunk/{chunk_data,prometheus_chunk,iterator}.rs`, `crates/mimir-tsdb/src/chunkenc/mod.rs`, `crates/mimir-querier/src/{block,block_streaming,distributor_queryable}.rs`, `tests/go-oracle/w8d_chunkctor_oracles.go`, `crates/mimir-conformance/tests/w8d_chunkctor_oracle.rs`.
+- Verified by exhaustive truncation/parity tests, pointer-identity/refcount tests, `w8d_chunkctor_oracle` (10k sort cases + 2k mixed-encoding block-streaming cases) and the W8 prebuilt-binary A/B. Done.

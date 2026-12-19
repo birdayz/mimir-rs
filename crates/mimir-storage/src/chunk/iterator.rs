@@ -5,6 +5,8 @@
 
 use mimir_tsdb::chunkenc::{self, ChunkError as TsdbChunkError, FloatHistogram, Histogram};
 
+use super::chunk_data::ChunkData;
+
 pub use mimir_tsdb::chunkenc::{CounterResetHint as HistogramCounterResetHint, ValueType};
 
 /// Number of samples per batch, matching Go `chunk.BatchSize`.
@@ -254,6 +256,9 @@ pub trait EncodedChunk: std::fmt::Debug + Send + Sync {
             .map_err(|e| ChunkError::UnsupportedMessage(e.to_string()))
     }
     fn unmarshal_from_buf(&mut self, buf: &[u8]) -> Result<(), ChunkError>;
+    fn unmarshal_from_bytes(&mut self, buf: bytes::Bytes) -> Result<(), ChunkError> {
+        self.unmarshal_from_buf(&buf)
+    }
     fn encoding(&self) -> crate::chunk::Encoding;
     fn len(&self) -> usize;
     fn is_empty(&self) -> bool {
@@ -329,7 +334,7 @@ pub trait Iterator: std::fmt::Debug + Send {
     }
 
     #[doc(hidden)]
-    fn reset_chunk(&mut self, _chunk: &std::sync::Arc<chunkenc::EncodedChunk>) -> bool {
+    fn reset_chunk(&mut self, _chunk: &ChunkData) -> bool {
         false
     }
 }
@@ -566,7 +571,7 @@ impl Iterator for DecodedChunkIterator {
 /// it needs no lifetime and decodes samples only when asked for them.
 #[derive(Clone, Debug)]
 pub struct StreamingXorIterator {
-    chunk: std::sync::Arc<chunkenc::EncodedChunk>,
+    chunk: ChunkData,
     st: XorState,
 }
 
@@ -606,7 +611,7 @@ struct XorStateSnapshot {
 }
 
 #[inline]
-fn xor_data(chunk: &chunkenc::EncodedChunk) -> &[u8] {
+fn xor_data(chunk: &ChunkData) -> &[u8] {
     let b = chunk.as_bytes();
     if b.len() < XOR_HEADER_SIZE {
         &[]
@@ -1141,7 +1146,7 @@ impl XorState {
         }
     }
 
-    fn new(chunk: &chunkenc::EncodedChunk) -> Self {
+    fn new(chunk: &ChunkData) -> Self {
         let mut st = Self {
             byte_pos: 0,
             bit_buf: 0,
@@ -1160,7 +1165,7 @@ impl XorState {
         st
     }
 
-    fn rewind(&mut self, chunk: &chunkenc::EncodedChunk) {
+    fn rewind(&mut self, chunk: &ChunkData) {
         let b = chunk.as_bytes();
         self.num_total = if b.len() < XOR_HEADER_SIZE {
             0
@@ -1245,7 +1250,8 @@ impl XorState {
 }
 
 impl StreamingXorIterator {
-    pub fn new(chunk: std::sync::Arc<chunkenc::EncodedChunk>) -> Self {
+    pub fn new(chunk: impl Into<ChunkData>) -> Self {
+        let chunk = chunk.into();
         let st = XorState::new(&chunk);
         Self { chunk, st }
     }
@@ -1444,11 +1450,11 @@ impl Iterator for StreamingXorIterator {
         self.st.err.clone()
     }
 
-    fn reset_chunk(&mut self, chunk: &std::sync::Arc<chunkenc::EncodedChunk>) -> bool {
-        if !matches!(&**chunk, chunkenc::EncodedChunk::Xor(_)) {
+    fn reset_chunk(&mut self, chunk: &ChunkData) -> bool {
+        if !matches!(chunk.encoding(), chunkenc::Encoding::Xor) {
             return false;
         }
-        self.chunk = std::sync::Arc::clone(chunk);
+        self.chunk = chunk.clone();
         self.st.rewind(&self.chunk);
         true
     }
@@ -2139,12 +2145,13 @@ impl Xor2State {
 
 #[derive(Debug)]
 pub struct StreamingXor2Iterator {
-    chunk: std::sync::Arc<chunkenc::EncodedChunk>,
+    chunk: ChunkData,
     st: Xor2State,
 }
 
 impl StreamingXor2Iterator {
-    pub fn new(chunk: std::sync::Arc<chunkenc::EncodedChunk>) -> Self {
+    pub fn new(chunk: impl Into<ChunkData>) -> Self {
+        let chunk = chunk.into();
         let mut st = Xor2State::default();
         st.rewind(chunk.as_bytes());
         Self { chunk, st }
@@ -2298,11 +2305,11 @@ impl Iterator for StreamingXor2Iterator {
         self.st.err.clone()
     }
 
-    fn reset_chunk(&mut self, chunk: &std::sync::Arc<chunkenc::EncodedChunk>) -> bool {
-        if !matches!(&**chunk, chunkenc::EncodedChunk::Xor2(_)) {
+    fn reset_chunk(&mut self, chunk: &ChunkData) -> bool {
+        if !matches!(chunk.encoding(), chunkenc::Encoding::Xor2) {
             return false;
         }
-        self.chunk = std::sync::Arc::clone(chunk);
+        self.chunk = chunk.clone();
         self.st.rewind(self.chunk.as_bytes());
         true
     }
@@ -2362,7 +2369,7 @@ impl Default for HistogramState {
 }
 
 impl HistogramState {
-    fn rewind(&mut self, chunk: &chunkenc::EncodedChunk) {
+    fn rewind(&mut self, chunk: &ChunkData) {
         let b = chunk.as_bytes();
         self.rd = chunkenc::bstream::BitReaderState::default();
         self.num_read = 0;
@@ -2390,7 +2397,7 @@ impl HistogramState {
         self.reduced_for_num_read = 0;
         self.has_current = false;
         self.err = None;
-        self.has_st = matches!(chunk, chunkenc::EncodedChunk::HistogramSt(_));
+        self.has_st = matches!(chunk.encoding(), chunkenc::Encoding::HistogramSt);
         if b.len() < HISTOGRAM_HEADER_SIZE {
             self.num_total = 0;
             self.counter_reset_header = chunkenc::CounterResetHeader::UnknownCounterReset;
@@ -2582,12 +2589,13 @@ impl HistogramState {
 
 #[derive(Debug)]
 pub struct StreamingHistogramIterator {
-    chunk: std::sync::Arc<chunkenc::EncodedChunk>,
+    chunk: ChunkData,
     st: HistogramState,
 }
 
 impl StreamingHistogramIterator {
-    pub fn new(chunk: std::sync::Arc<chunkenc::EncodedChunk>) -> Self {
+    pub fn new(chunk: impl Into<ChunkData>) -> Self {
+        let chunk = chunk.into();
         let mut st = HistogramState::default();
         st.rewind(&chunk);
         Self { chunk, st }
@@ -2855,14 +2863,14 @@ impl Iterator for StreamingHistogramIterator {
         self.st.err.clone()
     }
 
-    fn reset_chunk(&mut self, chunk: &std::sync::Arc<chunkenc::EncodedChunk>) -> bool {
+    fn reset_chunk(&mut self, chunk: &ChunkData) -> bool {
         if !matches!(
-            &**chunk,
-            chunkenc::EncodedChunk::Histogram(_) | chunkenc::EncodedChunk::HistogramSt(_)
+            chunk.encoding(),
+            chunkenc::Encoding::Histogram | chunkenc::Encoding::HistogramSt
         ) {
             return false;
         }
-        self.chunk = std::sync::Arc::clone(chunk);
+        self.chunk = chunk.clone();
         self.st.rewind(&self.chunk);
         true
     }
@@ -2928,7 +2936,7 @@ impl Default for FloatHistogramState {
 }
 
 impl FloatHistogramState {
-    fn rewind(&mut self, chunk: &chunkenc::EncodedChunk) {
+    fn rewind(&mut self, chunk: &ChunkData) {
         let b = chunk.as_bytes();
         self.rd = chunkenc::bstream::BitReaderState::default();
         self.num_read = 0;
@@ -2960,7 +2968,7 @@ impl FloatHistogramState {
         self.reduced_for_num_read = 0;
         self.has_current = false;
         self.err = None;
-        self.has_st = matches!(chunk, chunkenc::EncodedChunk::FloatHistogramSt(_));
+        self.has_st = matches!(chunk.encoding(), chunkenc::Encoding::FloatHistogramSt);
         if b.len() < HISTOGRAM_HEADER_SIZE {
             self.num_total = 0;
             self.counter_reset_header = chunkenc::CounterResetHeader::UnknownCounterReset;
@@ -3163,12 +3171,13 @@ impl FloatHistogramState {
 
 #[derive(Debug)]
 pub struct StreamingFloatHistogramIterator {
-    chunk: std::sync::Arc<chunkenc::EncodedChunk>,
+    chunk: ChunkData,
     st: FloatHistogramState,
 }
 
 impl StreamingFloatHistogramIterator {
-    pub fn new(chunk: std::sync::Arc<chunkenc::EncodedChunk>) -> Self {
+    pub fn new(chunk: impl Into<ChunkData>) -> Self {
+        let chunk = chunk.into();
         let mut st = FloatHistogramState::default();
         st.rewind(&chunk);
         Self { chunk, st }
@@ -3401,37 +3410,39 @@ impl Iterator for StreamingFloatHistogramIterator {
         self.st.err.clone()
     }
 
-    fn reset_chunk(&mut self, chunk: &std::sync::Arc<chunkenc::EncodedChunk>) -> bool {
+    fn reset_chunk(&mut self, chunk: &ChunkData) -> bool {
         if !matches!(
-            &**chunk,
-            chunkenc::EncodedChunk::FloatHistogram(_) | chunkenc::EncodedChunk::FloatHistogramSt(_)
+            chunk.encoding(),
+            chunkenc::Encoding::FloatHistogram | chunkenc::Encoding::FloatHistogramSt
         ) {
             return false;
         }
-        self.chunk = std::sync::Arc::clone(chunk);
+        self.chunk = chunk.clone();
         self.st.rewind(&self.chunk);
         true
     }
 }
 
 pub(crate) fn new_streaming_iterator(
-    chunk: std::sync::Arc<chunkenc::EncodedChunk>,
+    chunk: impl Into<ChunkData>,
     reuse: Option<Box<dyn Iterator>>,
 ) -> Box<dyn Iterator> {
+    let chunk = chunk.into();
     if let Some(mut it) = reuse {
         if it.reset_chunk(&chunk) {
             return it;
         }
     }
-    match &*chunk {
-        chunkenc::EncodedChunk::Xor(_) => Box::new(StreamingXorIterator::new(chunk)),
-        chunkenc::EncodedChunk::Xor2(_) => Box::new(StreamingXor2Iterator::new(chunk)),
-        chunkenc::EncodedChunk::Histogram(_) | chunkenc::EncodedChunk::HistogramSt(_) => {
+    match chunk.encoding() {
+        chunkenc::Encoding::Xor => Box::new(StreamingXorIterator::new(chunk)),
+        chunkenc::Encoding::Xor2 => Box::new(StreamingXor2Iterator::new(chunk)),
+        chunkenc::Encoding::Histogram | chunkenc::Encoding::HistogramSt => {
             Box::new(StreamingHistogramIterator::new(chunk))
         }
-        chunkenc::EncodedChunk::FloatHistogram(_) | chunkenc::EncodedChunk::FloatHistogramSt(_) => {
+        chunkenc::Encoding::FloatHistogram | chunkenc::Encoding::FloatHistogramSt => {
             Box::new(StreamingFloatHistogramIterator::new(chunk))
         }
+        chunkenc::Encoding::None => Box::new(ErrorIterator::new("unknown chunk encoding")),
     }
 }
 
@@ -3919,7 +3930,8 @@ mod streaming_xor_tests {
             samples.push((t, value));
         }
         let chunk = build(&samples);
-        let data = xor_data(&chunk);
+        let chunk_data = ChunkData::from(Arc::clone(&chunk));
+        let data = xor_data(&chunk_data);
 
         for cap in [1usize, 2, 3, 4, 8, 12, 64, 4096] {
             let mut got = StreamingXorIterator::new(Arc::clone(&chunk));
@@ -4103,7 +4115,8 @@ mod streaming_xor_tests {
             let chunk = Arc::new(chunkenc::EncodedChunk::Xor(chunkenc::XorChunk::from_bytes(
                 bytes,
             )));
-            let data = xor_data(&chunk);
+            let chunk_data = ChunkData::from(Arc::clone(&chunk));
+            let data = xor_data(&chunk_data);
 
             let mut want = StreamingXorIterator::new(Arc::clone(&chunk));
             let mut want_values = Vec::new();
@@ -5396,7 +5409,7 @@ mod streaming_xor_tests {
                 self.inner
                     .fill_float_samples_with_st(dst, st_dst, stop_after_t)
             }
-            fn reset_chunk(&mut self, chunk: &Arc<chunkenc::EncodedChunk>) -> bool {
+            fn reset_chunk(&mut self, chunk: &ChunkData) -> bool {
                 let ok = self.inner.reset_chunk(chunk);
                 if ok {
                     self.accepted.fetch_add(1, Ordering::Relaxed);

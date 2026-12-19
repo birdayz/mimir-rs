@@ -17,7 +17,7 @@ use mimir_proto::client::streaming::{
 };
 use mimir_proto::compat::{PromLabels, ValidStringLabels};
 use mimir_proto::ingesterpb::Chunk;
-use mimir_storage::chunk::prometheus_chunk::new_from_encoding_id_and_bytes;
+use mimir_storage::chunk::prometheus_chunk::new_arc_from_encoding_id_and_bytes;
 use mimir_storage::lazyquery::{
     new_empty_search_result_set, new_err_search_result_set, Annotations, Context, LabelHints,
     MetricMetadataFetcher, Querier, Queryable, SearchHints, SearchParams, SearchQuerier,
@@ -613,7 +613,26 @@ pub fn chunks_from_wire(
 ) -> Result<Vec<ChunkSlice>, StorageError> {
     let mut out = Vec::with_capacity(chunks.len());
     for chunk in chunks {
-        let data = new_from_encoding_id_and_bytes(chunk.encoding as u8, &chunk.data)
+        let data = new_arc_from_encoding_id_and_bytes(chunk.encoding as u8, chunk.data.clone())
+            .map_err(StorageError::new)?;
+        out.push(ChunkSlice::new(
+            chunk.start_timestamp_ms,
+            chunk.end_timestamp_ms,
+            data,
+        ));
+        let _ = labels;
+    }
+    Ok(out)
+}
+
+/// Owned counterpart of [`chunks_from_wire`] that moves the received bytes.
+pub fn chunks_from_wire_owned(
+    labels: &Labels,
+    chunks: Vec<Chunk>,
+) -> Result<Vec<ChunkSlice>, StorageError> {
+    let mut out = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let data = new_arc_from_encoding_id_and_bytes(chunk.encoding as u8, chunk.data)
             .map_err(StorageError::new)?;
         out.push(ChunkSlice::new(
             chunk.start_timestamp_ms,
@@ -729,7 +748,7 @@ impl Series for StreamingChunkSeries {
             .query_stats
             .add_fetched_chunk_bytes(chunk_bytes as u64);
 
-        let chunks = match chunks_from_wire(&self.labels, &unique_chunks) {
+        let chunks = match chunks_from_wire_owned(&self.labels, unique_chunks) {
             Ok(chunks) => chunks,
             Err(err) => return mimir_storage::series::new_err_iterator(err),
         };

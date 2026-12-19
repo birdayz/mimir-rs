@@ -120,6 +120,41 @@ fn push_decoded_values(out: &mut Vec<MergedValue>, mut iter: Box<dyn ChunkIterat
     }
 }
 
+fn adapt_store_chunks_owned(
+    lbls: &Labels,
+    chunks: Vec<storepb::AggrChunk>,
+) -> Result<Vec<crate::batch::ChunkSlice>, BlockChunkError> {
+    let mut adapted = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let Some(encoding) = chunk.get_chunk_encoding() else {
+            return Err(BlockChunkError::UnknownEncoding {
+                labels: lbls.clone(),
+                encoding: chunk.raw.r#type,
+            });
+        };
+        if chunk::Encoding::from_u8(encoding as u8).is_none() {
+            return Err(BlockChunkError::UnknownEncoding {
+                labels: lbls.clone(),
+                encoding: chunk.raw.r#type,
+            });
+        }
+        let encoded = chunk::prometheus_chunk::new_arc_from_encoding_id_and_bytes(
+            encoding as u8,
+            chunk.raw.data,
+        )
+        .map_err(|err| BlockChunkError::UnmarshalChunkTyped {
+            labels: lbls.clone(),
+            source: Arc::new(err),
+        })?;
+        adapted.push(crate::batch::ChunkSlice::new(
+            chunk.min_time,
+            chunk.max_time,
+            encoded,
+        ));
+    }
+    Ok(adapted)
+}
+
 fn adapt_store_chunks(
     lbls: &Labels,
     chunks: &[storepb::AggrChunk],
@@ -138,9 +173,9 @@ fn adapt_store_chunks(
                 encoding: chunk.raw.r#type,
             });
         }
-        let encoded = chunk::prometheus_chunk::new_from_encoding_id_and_bytes(
+        let encoded = chunk::prometheus_chunk::new_arc_from_encoding_id_and_bytes(
             encoding as u8,
-            &chunk.raw.data,
+            chunk.raw.data.clone(),
         )
         .map_err(|err| BlockChunkError::UnmarshalChunkTyped {
             labels: lbls.clone(),
@@ -380,7 +415,12 @@ pub fn new_block_querier_series_iterator(
     chunks: Vec<storepb::AggrChunk>,
 ) -> Box<dyn SeriesIterator> {
     let _ = reuse;
-    new_block_querier_series_iterator_from_aggr_chunks(lbls, &chunks)
+    match adapt_store_chunks_owned(&lbls, chunks) {
+        Ok(adapted) => crate::batch::new_chunk_merge_iterator_owned(lbls, adapted),
+        Err(err) => {
+            mimir_storage::series::new_err_iterator(mimir_storage::series::StorageError::new(err))
+        }
+    }
 }
 
 /// Same as [`new_block_querier_series_iterator`] for callers that keep owning the chunks.
