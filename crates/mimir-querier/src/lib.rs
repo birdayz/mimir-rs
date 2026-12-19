@@ -44,3 +44,7 @@ pub mod stats_renderer;
 pub mod store_gateway_client;
 pub mod time_splitting_queryable;
 pub mod worker;
+
+#[cfg(test)]
+#[path = "w8_chunkctor_tests.rs"]
+mod w8_chunkctor_tests;

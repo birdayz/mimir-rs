@@ -5,6 +5,7 @@
 use mimir_tsdb::chunkenc::{FloatHistogram, Histogram};
 use mimir_tsdb::labels::Labels;
 
+pub use super::chunk_data::ChunkData;
 pub use super::encoding::{new_for_encoding, Encoding};
 pub use super::iterator::{
     BatchSize, ChunkError, EncodedChunk, ErrorIterator, Iterator, SamplePair, SampleValue,
