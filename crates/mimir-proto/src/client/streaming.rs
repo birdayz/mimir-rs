@@ -135,9 +135,15 @@ impl StreamError {
     }
 
     fn wrap(prefix: impl Into<String>, source: StreamError) -> Self {
-        StreamError::Wrapped {
-            prefix: prefix.into(),
-            source: Box::new(source),
+        let prefix = prefix.into();
+        match source {
+            StreamError::Limit(limit) => {
+                StreamError::Limit(LimitError(format!("{prefix}: {limit}")))
+            }
+            source => StreamError::Wrapped {
+                prefix,
+                source: Box::new(source),
+            },
         }
     }
 }
