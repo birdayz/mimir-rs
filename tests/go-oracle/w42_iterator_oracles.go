@@ -351,31 +351,63 @@ func w42BuildChunk(in w42Chunk) (chunk.Chunk, error) {
 	return chunk.NewChunk(labels.EmptyLabels(), wrapped, model.Time(in.From), model.Time(in.Through)), nil
 }
 
+func w42ObserveFh(it chunkenc.Iterator, vt chunkenc.ValueType, reuse *histogram.FloatHistogram) (w42Value, *histogram.FloatHistogram) {
+	out := w42Value{VT: int(vt), ST: it.AtST()}
+	switch vt {
+	case chunkenc.ValFloat:
+		return w42Observe(it, vt), reuse
+	case chunkenc.ValHistogram, chunkenc.ValFloatHistogram:
+		t, fh := it.AtFloatHistogram(reuse)
+		out.T, out.Hist = t, w42HistFromFloat(t, out.ST, fh)
+		return out, fh
+	}
+	return out, reuse
+}
+
 func w42RunOps(it chunkenc.Iterator, ops []w42Op) []w42OpResult {
 	out := make([]w42OpResult, 0, len(ops))
+	var reuse *histogram.FloatHistogram
 	for _, op := range ops {
 		res := w42OpResult{Samples: []w42Value{}}
 		switch op.Op {
-		case "next":
+		case "next", "next_fh":
 			vt := it.Next()
 			res.VT = int(vt)
 			if vt != chunkenc.ValNone {
-				res.Samples = append(res.Samples, w42Observe(it, vt))
+				if op.Op == "next_fh" {
+					var value w42Value
+					value, reuse = w42ObserveFh(it, vt, reuse)
+					res.Samples = append(res.Samples, value)
+				} else {
+					res.Samples = append(res.Samples, w42Observe(it, vt))
+				}
 			}
-		case "seek":
+		case "seek", "seek_fh":
 			vt := it.Seek(op.T)
 			res.VT = int(vt)
 			if vt != chunkenc.ValNone {
-				res.Samples = append(res.Samples, w42Observe(it, vt))
+				if op.Op == "seek_fh" {
+					var value w42Value
+					value, reuse = w42ObserveFh(it, vt, reuse)
+					res.Samples = append(res.Samples, value)
+				} else {
+					res.Samples = append(res.Samples, w42Observe(it, vt))
+				}
 			}
-		case "batch", "batch_st":
+		case "batch", "batch_st", "batch_fh":
 			for i := 0; i < op.Count; i++ {
 				vt := it.Next()
 				res.VT = int(vt)
 				if vt == chunkenc.ValNone {
 					break
 				}
-				res.Samples = append(res.Samples, w42Observe(it, vt))
+				if op.Op == "batch_fh" {
+					var value w42Value
+					value, reuse = w42ObserveFh(it, vt, reuse)
+					res.Samples = append(res.Samples, value)
+				} else {
+					res.Samples = append(res.Samples, w42Observe(it, vt))
+				}
 			}
 		default:
 			res.Err = "unknown op " + op.Op

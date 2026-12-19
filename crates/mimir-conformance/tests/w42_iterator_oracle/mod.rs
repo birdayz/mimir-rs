@@ -34,6 +34,7 @@ pub(crate) mod batch_chain;
 pub(crate) mod selectors;
 pub(crate) mod w8a_hist_oracle;
 pub(crate) mod w8b_mqe_hist;
+pub(crate) mod w8c_chain_hist;
 
 pub(crate) const SOURCE_COUNT: usize = 26;
 

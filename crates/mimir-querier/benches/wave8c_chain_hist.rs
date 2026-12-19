@@ -150,13 +150,7 @@ fn float_hist_chunk(series_idx: usize, chunk_idx: i64) -> ChunkSlice {
             let sample_idx = start + i;
             let t = BASE_MS + sample_idx * STEP_MS;
             let out = app
-                .append_float_histogram(
-                    None,
-                    0,
-                    t,
-                    &float_hist_for(series_idx, sample_idx),
-                    false,
-                )
+                .append_float_histogram(None, 0, t, &float_hist_for(series_idx, sample_idx), false)
                 .expect("append float histogram");
             assert!(
                 matches!(
@@ -199,9 +193,14 @@ fn hist_source(series_idx: usize, chunks: Vec<ChunkSlice>) -> Arc<dyn Series> {
 
 fn chain2_series(series_idx: usize) -> Arc<dyn Series> {
     // Store-gateway older half and ingester recent half, sharing exactly one chunk.
-    let old = hist_source(series_idx, vec![hist_chunk(series_idx, 0), hist_chunk(series_idx, 1)]);
-    let recent =
-        hist_source(series_idx, vec![hist_chunk(series_idx, 1), hist_chunk(series_idx, 2)]);
+    let old = hist_source(
+        series_idx,
+        vec![hist_chunk(series_idx, 0), hist_chunk(series_idx, 1)],
+    );
+    let recent = hist_source(
+        series_idx,
+        vec![hist_chunk(series_idx, 1), hist_chunk(series_idx, 2)],
+    );
     Arc::new(ChainedSeries::new(labels(series_idx), vec![old, recent]))
 }
 
@@ -224,11 +223,7 @@ fn chain3_series(series_idx: usize, float_chunks: bool) -> Arc<dyn Series> {
 }
 
 fn checksum(h: &FloatHistogram) -> u64 {
-    h.positive_buckets
-        .first()
-        .copied()
-        .unwrap_or(0.0)
-        .to_bits()
+    h.positive_buckets.first().copied().unwrap_or(0.0).to_bits()
         ^ h.sum.to_bits()
         ^ h.counter_reset_hint as u64
 }

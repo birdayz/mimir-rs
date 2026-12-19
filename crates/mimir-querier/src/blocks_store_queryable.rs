@@ -1743,6 +1743,9 @@ struct ChainedSampleIterator {
     /// logical cursor after batched reads, so cursor accessors must read this cache instead of
     /// delegating to the source. Only valid when cur_vt == Float.
     cur_sample: Option<(i64, f64, i64)>,
+    /// Reused across advancing seeks; taken out while borrowed so the rest of the iterator can
+    /// still be mutated.
+    seek_scratch: Vec<Option<(i64, ValueType, f64, i64)>>,
     /// Scratch used by the single-source batched path to capture start timestamps even when the
     /// caller only requested (t, v). Reused across calls; resized only when a caller passes a
     /// larger destination.
@@ -1768,6 +1771,7 @@ impl ChainedSampleIterator {
             curr: None,
             cur_vt: ValueType::None,
             cur_sample: None,
+            seek_scratch: Vec::new(),
             single_st: Vec::new(),
             last_t: i64::MIN,
             consecutive: false,
@@ -1829,6 +1833,15 @@ impl ChainedSampleIterator {
     fn downgrade_counter_reset_hint(&self, hint: &mut i32) {
         if !self.consecutive && *hint != mimir_proto::compat::CounterResetHint::GaugeType as i32 {
             *hint = mimir_proto::compat::CounterResetHint::UnknownCounterReset as i32;
+        }
+    }
+
+    /// Go chainSampleIterator.AtFloatHistogram: non-consecutive non-gauge samples lose their hint.
+    #[inline]
+    fn downgrade_tsdb_counter_reset_hint(&self, hint: &mut mimir_tsdb::chunkenc::CounterResetHint) {
+        use mimir_tsdb::chunkenc::CounterResetHint;
+        if !self.consecutive && *hint != CounterResetHint::GaugeType {
+            *hint = CounterResetHint::UnknownCounterReset;
         }
     }
 }
@@ -2446,74 +2459,12 @@ impl ChainedSampleIterator {
     }
 }
 
-impl SeriesIterator for ChainedSampleIterator {
-    fn next(&mut self) -> ValueType {
-        if !self.prefetch.is_empty() {
-            return self.advance_buffered(i64::MAX, CHAIN_PREFETCH_LEN);
-        }
-        self.advance(None)
-    }
-
-    fn next_float_batch_with_st(
+impl ChainedSampleIterator {
+    fn seek_inner(
         &mut self,
-        dst: &mut [(i64, f64)],
-        st_dst: &mut [i64],
-        stop_after_t: i64,
-    ) -> (usize, ValueType) {
-        let cap = dst.len().min(st_dst.len());
-        if cap == 0 {
-            return (0, ValueType::Float);
-        }
-        if self.iterators.len() == 1 {
-            return self.next_float_batch_single(
-                &mut dst[..cap],
-                Some(&mut st_dst[..cap]),
-                stop_after_t,
-            );
-        }
-        if !self.allow_prefetch {
-            return self.next_float_batch_unbuffered(
-                &mut dst[..cap],
-                Some(&mut st_dst[..cap]),
-                stop_after_t,
-            );
-        }
-        if self.prefetch.is_empty() {
-            self.init_prefetch_from_live_position();
-        }
-        self.next_float_batch_impl(&mut dst[..cap], Some(&mut st_dst[..cap]), stop_after_t)
-    }
-
-    /// Lets the active source decode its float run up to the next timestamp held by the heap in
-    /// one go; only the sample that ends the run goes through the heap logic. Equivalent to the
-    /// default `next()` / `at()` loop.
-    fn next_float_batch(
-        &mut self,
-        dst: &mut [(i64, f64)],
-        stop_after_t: i64,
-    ) -> (usize, ValueType) {
-        if dst.is_empty() {
-            return (0, ValueType::Float);
-        }
-        if self.iterators.len() == 1 {
-            return self.next_float_batch_single(dst, None, stop_after_t);
-        }
-        if !self.allow_prefetch {
-            return self.next_float_batch_unbuffered(dst, None, stop_after_t);
-        }
-        if self.prefetch.is_empty() {
-            self.init_prefetch_from_live_position();
-        }
-        self.next_float_batch_impl(dst, None, stop_after_t)
-    }
-
-    fn seek(&mut self, timestamp: i64) -> ValueType {
-        if self.aborted {
-            return ValueType::None;
-        }
-        if self.curr.is_some() && self.last_t >= timestamp {
-            return self.cur_vt;
-        }
+        timestamp: i64,
+        seek_scratch: &mut Vec<Option<(i64, ValueType, f64, i64)>>,
+    ) -> ValueType {
         self.started = true;
         self.consecutive = false;
 
@@ -2521,7 +2472,8 @@ impl SeriesIterator for ChainedSampleIterator {
         // advanced the child iterator past samples that have not been emitted yet, so the
         // buffer is authoritative for the logical position.
         let n = self.iterators.len();
-        let mut seek_scratch: Vec<Option<(i64, ValueType, f64, i64)>> = vec![None; n];
+        seek_scratch.clear();
+        seek_scratch.resize(n, None);
         for entry in &self.heap {
             seek_scratch[entry.idx] = Some((entry.t, entry.vt, entry.v, entry.st));
         }
@@ -2639,6 +2591,81 @@ impl SeriesIterator for ChainedSampleIterator {
         self.cur_sample = (top.vt == ValueType::Float).then_some((top.t, top.v, top.st));
         top.vt
     }
+}
+
+impl SeriesIterator for ChainedSampleIterator {
+    fn next(&mut self) -> ValueType {
+        if !self.prefetch.is_empty() {
+            return self.advance_buffered(i64::MAX, CHAIN_PREFETCH_LEN);
+        }
+        self.advance(None)
+    }
+
+    fn next_float_batch_with_st(
+        &mut self,
+        dst: &mut [(i64, f64)],
+        st_dst: &mut [i64],
+        stop_after_t: i64,
+    ) -> (usize, ValueType) {
+        let cap = dst.len().min(st_dst.len());
+        if cap == 0 {
+            return (0, ValueType::Float);
+        }
+        if self.iterators.len() == 1 {
+            return self.next_float_batch_single(
+                &mut dst[..cap],
+                Some(&mut st_dst[..cap]),
+                stop_after_t,
+            );
+        }
+        if !self.allow_prefetch {
+            return self.next_float_batch_unbuffered(
+                &mut dst[..cap],
+                Some(&mut st_dst[..cap]),
+                stop_after_t,
+            );
+        }
+        if self.prefetch.is_empty() {
+            self.init_prefetch_from_live_position();
+        }
+        self.next_float_batch_impl(&mut dst[..cap], Some(&mut st_dst[..cap]), stop_after_t)
+    }
+
+    /// Lets the active source decode its float run up to the next timestamp held by the heap in
+    /// one go; only the sample that ends the run goes through the heap logic. Equivalent to the
+    /// default `next()` / `at()` loop.
+    fn next_float_batch(
+        &mut self,
+        dst: &mut [(i64, f64)],
+        stop_after_t: i64,
+    ) -> (usize, ValueType) {
+        if dst.is_empty() {
+            return (0, ValueType::Float);
+        }
+        if self.iterators.len() == 1 {
+            return self.next_float_batch_single(dst, None, stop_after_t);
+        }
+        if !self.allow_prefetch {
+            return self.next_float_batch_unbuffered(dst, None, stop_after_t);
+        }
+        if self.prefetch.is_empty() {
+            self.init_prefetch_from_live_position();
+        }
+        self.next_float_batch_impl(dst, None, stop_after_t)
+    }
+
+    fn seek(&mut self, timestamp: i64) -> ValueType {
+        if self.aborted {
+            return ValueType::None;
+        }
+        if self.curr.is_some() && self.last_t >= timestamp {
+            return self.cur_vt;
+        }
+        let mut seek_scratch = std::mem::take(&mut self.seek_scratch);
+        let vt = self.seek_inner(timestamp, &mut seek_scratch);
+        self.seek_scratch = seek_scratch;
+        vt
+    }
 
     fn at(&self) -> (i64, f64) {
         if self.cur_vt == ValueType::Float {
@@ -2670,6 +2697,22 @@ impl SeriesIterator for ChainedSampleIterator {
         };
         self.downgrade_counter_reset_hint(&mut histogram.counter_reset_hint);
         (t, histogram)
+    }
+
+    fn at_tsdb_float_histogram(&self) -> (i64, mimir_tsdb::chunkenc::FloatHistogram) {
+        let mut fh = mimir_tsdb::chunkenc::FloatHistogram::default();
+        let t = self.at_tsdb_float_histogram_into(&mut fh);
+        (t, fh)
+    }
+
+    fn at_tsdb_float_histogram_into(&self, dst: &mut mimir_tsdb::chunkenc::FloatHistogram) -> i64 {
+        let Some(curr) = self.curr else {
+            *dst = mimir_tsdb::chunkenc::FloatHistogram::default();
+            return 0;
+        };
+        let t = self.iterators[curr].at_tsdb_float_histogram_into(dst);
+        self.downgrade_tsdb_counter_reset_hint(&mut dst.counter_reset_hint);
+        t
     }
 
     fn at_t(&self) -> i64 {
@@ -7186,3 +7229,7 @@ mod blocks_store_queryable_chained_prefetch_tests;
 #[cfg(test)]
 #[path = "blocks_store_queryable_chained_regressions_tests.rs"]
 mod blocks_store_queryable_chained_regressions_tests;
+
+#[cfg(test)]
+#[path = "blocks_store_queryable_chained_hist_tests.rs"]
+mod blocks_store_queryable_chained_hist_tests;
