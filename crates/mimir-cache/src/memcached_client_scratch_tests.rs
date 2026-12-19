@@ -697,3 +697,252 @@ async fn pair_api_returns_successful_batches_and_error_together() {
     assert_eq!(client.metrics.requests.get() - requests_before, 4.0);
     assert_eq!(client.metrics.hits.get() - hits_before, 2.0);
 }
+
+// ---------------------------------------------------------------------------
+// W8-SG2: prefixed-id metrics parity with the raw `get_multi_values` path.
+
+#[derive(Clone, Copy, Debug)]
+enum MetricResponse {
+    HitsAndMisses,
+    Foreign,
+    ServerErrorSecondBatch,
+}
+
+async fn spawn_metric_fake(response: MetricResponse) -> String {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let (rd, mut wr) = sock.into_split();
+                let mut rd = BufReader::new(rd);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if rd.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let keys: Vec<&str> = line.trim_end().split(' ').skip(1).collect();
+                    if matches!(response, MetricResponse::ServerErrorSecondBatch)
+                        && keys.contains(&"p:3")
+                    {
+                        if wr.write_all(b"SERVER_ERROR busy\r\n").await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    let mut out = Vec::new();
+                    for (index, key) in keys.iter().enumerate() {
+                        if matches!(response, MetricResponse::HitsAndMisses) && index % 5 == 0 {
+                            continue;
+                        }
+                        let value = format!("value-{key}");
+                        out.extend_from_slice(
+                            format!("VALUE {key} 0 {}\r\n", value.len()).as_bytes(),
+                        );
+                        out.extend_from_slice(value.as_bytes());
+                        out.extend_from_slice(b"\r\n");
+                    }
+                    if matches!(response, MetricResponse::Foreign) {
+                        out.extend_from_slice(b"VALUE foreign 0 1\r\nx\r\n");
+                    }
+                    out.extend_from_slice(b"END\r\n");
+                    if wr.write_all(&out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct MetricSnapshot {
+    requests: f64,
+    hits: f64,
+    operations: f64,
+    failures: Vec<(String, f64)>,
+    data_size_count: u64,
+    data_size_sum: f64,
+    servers_touched_count: u64,
+    servers_touched_sum: f64,
+}
+
+fn metric_snapshot(client: &MemcachedClient) -> MetricSnapshot {
+    let mut failures = Vec::new();
+    for reason in [
+        REASON_CONNECT_TIMEOUT,
+        REASON_TIMEOUT,
+        REASON_MALFORMED_KEY,
+        REASON_INVALID_TTL,
+        REASON_NOT_STORED,
+        REASON_SERVER_ERROR,
+        REASON_NETWORK_ERROR,
+        REASON_CANCELED,
+        REASON_OTHER,
+    ] {
+        failures.push((
+            reason.to_string(),
+            client
+                .metrics
+                .failures
+                .get_metric_with_label_values(&[OP_GET_MULTI, reason])
+                .unwrap()
+                .get(),
+        ));
+    }
+    let data_size = client
+        .metrics
+        .data_size
+        .get_metric_with_label_values(&[OP_GET_MULTI])
+        .unwrap();
+    let servers_touched = client
+        .metrics
+        .servers_touched
+        .get_metric_with_label_values(&[OP_GET_MULTI])
+        .unwrap();
+    MetricSnapshot {
+        requests: client.metrics.requests.get(),
+        hits: client.metrics.hits.get(),
+        operations: client
+            .metrics
+            .operations
+            .get_metric_with_label_values(&[OP_GET_MULTI])
+            .unwrap()
+            .get(),
+        failures,
+        data_size_count: data_size.get_sample_count(),
+        data_size_sum: data_size.get_sample_sum(),
+        servers_touched_count: servers_touched.get_sample_count(),
+        servers_touched_sum: servers_touched.get_sample_sum(),
+    }
+}
+
+fn metric_delta(before: &MetricSnapshot, after: &MetricSnapshot) -> MetricSnapshot {
+    MetricSnapshot {
+        requests: after.requests - before.requests,
+        hits: after.hits - before.hits,
+        operations: after.operations - before.operations,
+        failures: before
+            .failures
+            .iter()
+            .zip(&after.failures)
+            .map(|((reason, before), (_, after))| (reason.clone(), after - before))
+            .collect(),
+        data_size_count: after.data_size_count - before.data_size_count,
+        data_size_sum: after.data_size_sum - before.data_size_sum,
+        servers_touched_count: after.servers_touched_count - before.servers_touched_count,
+        servers_touched_sum: after.servers_touched_sum - before.servers_touched_sum,
+    }
+}
+
+fn prefixed_raw_map(
+    mut values: crate::memcache::PrefixedIdValues,
+    prefix: &str,
+) -> std::collections::HashMap<Vec<u8>, Vec<u8>> {
+    values.dedup_last_wins();
+    let mut raw = values.into_raw(prefix.as_bytes());
+    raw.dedup_last_wins();
+    raw.entries
+        .iter()
+        .map(|entry| (raw.key(entry).to_vec(), raw.value(entry).to_vec()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prefixed_id_values_metrics_match_raw_values() {
+    for max_batch in [0usize, 3, 100] {
+        for servers in [1usize, 2] {
+            for response in [
+                MetricResponse::HitsAndMisses,
+                MetricResponse::Foreign,
+                MetricResponse::ServerErrorSecondBatch,
+            ] {
+                let addr_a = spawn_metric_fake(response).await;
+                let addr_b = spawn_metric_fake(response).await;
+                let addresses = if servers == 1 {
+                    addr_a.clone()
+                } else {
+                    format!("{addr_a},{addr_b}")
+                };
+                let config = MemcachedClientConfig {
+                    addresses,
+                    max_get_multi_batch_size: max_batch,
+                    timeout: Duration::from_secs(5),
+                    connect_timeout: Duration::from_secs(5),
+                    ..Default::default()
+                };
+                let raw_client =
+                    MemcachedClient::new_with_config(None, "sg2-raw-metrics", config.clone())
+                        .unwrap();
+                let prefixed_client =
+                    MemcachedClient::new_with_config(None, "sg2-prefixed-metrics", config).unwrap();
+                let ctx = CacheContext::background();
+                let ids: Vec<u64> = (0..12).collect();
+                let (key_bytes, key_spans) = crate::memcache::prefixed_id_keys(b"p:", &ids);
+                let prefix = "p:";
+
+                let raw_before = metric_snapshot(&raw_client);
+                let (raw, raw_err) = raw_client
+                    .get_multi_raw_values(&ctx, &key_bytes, &key_spans, &[])
+                    .await;
+                let raw_after = metric_snapshot(&raw_client);
+                let raw_delta = metric_delta(&raw_before, &raw_after);
+
+                let prefixed_before = metric_snapshot(&prefixed_client);
+                let (prefixed, prefixed_err) = prefixed_client
+                    .get_multi_prefixed_id_values(&ctx, prefix, &ids, &[])
+                    .await;
+                let prefixed_after = metric_snapshot(&prefixed_client);
+                let prefixed_delta = metric_delta(&prefixed_before, &prefixed_after);
+
+                assert_eq!(
+                    prefixed_err.as_ref().map(ToString::to_string),
+                    raw_err.as_ref().map(ToString::to_string),
+                    "batch={max_batch} servers={servers} response={response:?}"
+                );
+                assert_eq!(
+                    prefixed_delta, raw_delta,
+                    "batch={max_batch} servers={servers} response={response:?}"
+                );
+                assert_eq!(
+                    prefixed_raw_map(prefixed, prefix),
+                    prefixed_raw_map(crate::memcache::PrefixedIdValues::Raw(raw), prefix),
+                    "batch={max_batch} servers={servers} response={response:?}"
+                );
+
+                let unsorted_ids = [5u64, 5, 7];
+                let (unsorted_bytes, unsorted_spans) =
+                    crate::memcache::prefixed_id_keys(b"p:", &unsorted_ids);
+                let raw_before_unsorted = metric_snapshot(&raw_client);
+                let (raw_unsorted, raw_unsorted_err) = raw_client
+                    .get_multi_raw_values(&ctx, &unsorted_bytes, &unsorted_spans, &[])
+                    .await;
+                let raw_unsorted_delta =
+                    metric_delta(&raw_before_unsorted, &metric_snapshot(&raw_client));
+                let prefixed_before_unsorted = metric_snapshot(&prefixed_client);
+                let (prefixed_unsorted, prefixed_unsorted_err) = prefixed_client
+                    .get_multi_prefixed_id_values(&ctx, prefix, &unsorted_ids, &[])
+                    .await;
+                let prefixed_unsorted_delta = metric_delta(
+                    &prefixed_before_unsorted,
+                    &metric_snapshot(&prefixed_client),
+                );
+                assert_eq!(prefixed_unsorted_delta, raw_unsorted_delta);
+                assert_eq!(
+                    prefixed_unsorted_err.as_ref().map(ToString::to_string),
+                    raw_unsorted_err.as_ref().map(ToString::to_string)
+                );
+                assert_eq!(
+                    prefixed_raw_map(prefixed_unsorted, prefix),
+                    prefixed_raw_map(crate::memcache::PrefixedIdValues::Raw(raw_unsorted), prefix)
+                );
+                raw_client.stop_client();
+                prefixed_client.stop_client();
+            }
+        }
+    }
+}

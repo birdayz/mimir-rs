@@ -5,7 +5,10 @@
 //!
 //! 5,000 sorted refs, 68% hits, 46 B values, 100-key gets batches against an
 //! in-process fake memcached. Reports median ms for fetch, decode, and the
-//! combined path over 2 warm runs.
+//! combined path over 2 warm runs. The R6 shape (400 refs, 79 % hits, 470 B,
+//! 100-key batches) also reports fetch median ms and CPU ns/key from
+//! /proc/self/stat; the fake pre-renders each response once so server CPU is
+//! the same before and after.
 //!
 //! Run on the VM:
 //!   CARGO_TARGET_DIR=/workspace/mimir-rs/target cargo bench --locked --profile release \
@@ -14,6 +17,7 @@
 #[path = "../tests/common/mod.rs"]
 mod common;
 
+use std::collections::HashMap;
 use std::hint::black_box;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -34,7 +38,44 @@ const VALUE_LEN: usize = 46;
 const ROUNDS: usize = 10;
 const HIT_PERCENT: usize = 68;
 
-fn spawn_fake_memcached() -> String {
+const R6_REFS: usize = 400;
+const R6_VALUE_LEN: usize = 470;
+const R6_ROUNDS: usize = 200;
+const R6_HIT_PERCENT: usize = 79;
+
+fn process_cpu_ticks() -> u64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let Some((_, rest)) = stat.rsplit_once(')') else {
+        return 0;
+    };
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    fields
+        .get(11)
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0)
+        .saturating_add(
+            fields
+                .get(12)
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0),
+        )
+}
+
+fn render_response(line: &str, value_len: usize, hit_percent: usize) -> Vec<u8> {
+    let keys: Vec<&str> = line.trim_end().split(' ').skip(1).collect();
+    let mut out = Vec::with_capacity(keys.len() * (value_len + 32) + 5);
+    for (i, key) in keys.iter().enumerate() {
+        if i % BATCH < (BATCH * hit_percent / 100) {
+            out.extend_from_slice(format!("VALUE {key} 0 {value_len}\r\n").as_bytes());
+            out.extend(std::iter::repeat_n(b'v', value_len));
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+    out.extend_from_slice(b"END\r\n");
+    out
+}
+
+fn spawn_fake_memcached(value_len: usize, hit_percent: usize) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     std::thread::spawn(move || {
@@ -43,23 +84,21 @@ fn spawn_fake_memcached() -> String {
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(socket);
                 let mut line = String::new();
+                let mut responses: HashMap<Vec<u8>, Arc<Vec<u8>>> = HashMap::new();
                 loop {
                     line.clear();
                     if reader.read_line(&mut line).unwrap_or(0) == 0 {
                         return;
                     }
-                    let keys: Vec<&str> = line.trim_end().split(' ').skip(1).collect();
-                    let mut out = Vec::with_capacity(keys.len() * (VALUE_LEN + 32) + 5);
-                    for (i, key) in keys.iter().enumerate() {
-                        if i % BATCH < (BATCH * HIT_PERCENT / 100) {
-                            out.extend_from_slice(
-                                format!("VALUE {key} 0 {VALUE_LEN}\r\n").as_bytes(),
-                            );
-                            out.extend(std::iter::repeat_n(b'v', VALUE_LEN));
-                            out.extend_from_slice(b"\r\n");
+                    let key = line.as_bytes().to_vec();
+                    let out = match responses.get(&key) {
+                        Some(out) => Arc::clone(out),
+                        None => {
+                            let out = Arc::new(render_response(&line, value_len, hit_percent));
+                            responses.insert(key, Arc::clone(&out));
+                            out
                         }
-                    }
-                    out.extend_from_slice(b"END\r\n");
+                    };
                     if reader.get_mut().write_all(&out).is_err() {
                         return;
                     }
@@ -71,7 +110,7 @@ fn spawn_fake_memcached() -> String {
     addr
 }
 
-fn remote_cache(addr: String) -> Arc<dyn IndexCache> {
+fn remote_cache_with_batch(addr: String, batch: usize) -> Arc<dyn IndexCache> {
     new_index_cache_from_config(
         &mimir_config::IndexCacheConfig {
             backend: "memcached".to_string(),
@@ -79,7 +118,7 @@ fn remote_cache(addr: String) -> Arc<dyn IndexCache> {
                 addresses: addr,
                 timeout: mimir_config::GoDuration::from_secs(5),
                 connect_timeout: mimir_config::GoDuration::from_secs(5),
-                max_get_multi_batch_size: BATCH as i64,
+                max_get_multi_batch_size: batch as i64,
                 ..Default::default()
             },
             ..Default::default()
@@ -87,6 +126,10 @@ fn remote_cache(addr: String) -> Arc<dyn IndexCache> {
         None,
     )
     .unwrap()
+}
+
+fn remote_cache(addr: String) -> Arc<dyn IndexCache> {
+    remote_cache_with_batch(addr, BATCH)
 }
 
 fn one_block(
@@ -98,7 +141,7 @@ fn one_block(
 }
 
 fn main() {
-    let cache = remote_cache(spawn_fake_memcached());
+    let cache = remote_cache(spawn_fake_memcached(VALUE_LEN, HIT_PERCENT));
     let dir = tempfile::tempdir().unwrap();
     let staged = common::stage_block(
         dir.path(),
@@ -184,4 +227,37 @@ fn main() {
         fetch();
         decode();
     });
+
+    let r6_cache =
+        remote_cache_with_batch(spawn_fake_memcached(R6_VALUE_LEN, R6_HIT_PERCENT), BATCH);
+    let r6_refs = &refs[..R6_REFS];
+    let r6_expected_misses = R6_REFS - (R6_REFS / BATCH) * (BATCH * R6_HIT_PERCENT / 100);
+    let r6_fetch = || {
+        let (arena, misses) =
+            r6_cache.FetchMultiSeriesForRefsArena(&(), "user-1", block.meta.ulid, r6_refs);
+        assert_eq!(misses.len(), r6_expected_misses);
+        black_box(arena);
+    };
+    for _ in 0..2 {
+        r6_fetch();
+    }
+    let mut times = [0.0f64; 7];
+    let mut cpu_ns_per_key = [0.0f64; 7];
+    for (time_sample, cpu_sample) in times.iter_mut().zip(cpu_ns_per_key.iter_mut()) {
+        let cpu_start = process_cpu_ticks();
+        let start = Instant::now();
+        for _ in 0..R6_ROUNDS {
+            r6_fetch();
+        }
+        *time_sample = start.elapsed().as_secs_f64() * 1000.0;
+        let cpu_ticks = process_cpu_ticks().saturating_sub(cpu_start);
+        *cpu_sample = cpu_ticks as f64 * 1e9 / 100.0 / (R6_ROUNDS * R6_REFS) as f64;
+    }
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    cpu_ns_per_key.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "BENCH series_for_ref_arena_loopback_r6 fetch_median_ms={:.3} fetch_cpu_ns_per_key={:.1} rounds={R6_ROUNDS}",
+        times[times.len() / 2],
+        cpu_ns_per_key[cpu_ns_per_key.len() / 2]
+    );
 }

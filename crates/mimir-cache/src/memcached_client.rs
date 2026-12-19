@@ -236,6 +236,20 @@ pub trait MemcachedClientBackend: Send + Sync {
         }
         Ok(raw)
     }
+    /// `get_multi_raw` for keys `prefix + decimal(id)`, with the same gating,
+    /// server selection, errors and wire bytes.
+    async fn get_multi_prefixed_ids(
+        &self,
+        ctx: &CacheContext,
+        prefix: &str,
+        ids: &[u64],
+        opts: &[MemcacheOption],
+    ) -> Result<crate::memcache::PrefixedIdValues, MemcacheError> {
+        let (key_bytes, key_spans) = crate::memcache::prefixed_id_keys(prefix.as_bytes(), ids);
+        self.get_multi_raw(ctx, &key_bytes, &key_spans, opts)
+            .await
+            .map(crate::memcache::PrefixedIdValues::Raw)
+    }
     async fn set(&self, item: &Item) -> Result<(), MemcacheError>;
     async fn add(&self, item: &Item) -> Result<(), MemcacheError>;
     async fn delete(&self, key: &str) -> Result<(), MemcacheError>;
@@ -281,6 +295,15 @@ impl MemcachedClientBackend for MemcacheClient {
         opts: &[MemcacheOption],
     ) -> Result<crate::memcache::RawMultiValues, MemcacheError> {
         MemcacheClient::get_multi_raw(self, ctx, key_bytes, key_spans, opts).await
+    }
+    async fn get_multi_prefixed_ids(
+        &self,
+        ctx: &CacheContext,
+        prefix: &str,
+        ids: &[u64],
+        opts: &[MemcacheOption],
+    ) -> Result<crate::memcache::PrefixedIdValues, MemcacheError> {
+        MemcacheClient::get_multi_prefixed_ids(self, ctx, prefix, ids, opts).await
     }
 
     async fn set(&self, item: &Item) -> Result<(), MemcacheError> {
@@ -1329,6 +1352,79 @@ impl MemcachedClient {
         raw
     }
 
+    /// Per-batch prefixed-id fetch with the same gate, metrics and error
+    /// semantics as `get_multi_raw_single`.
+    async fn get_multi_prefixed_single(
+        &self,
+        ctx: &CacheContext,
+        prefix: &str,
+        ids: &[u64],
+        opts: &[MemcacheOption],
+    ) -> Result<crate::memcache::PrefixedIdValues, MemcacheError> {
+        let start = Instant::now();
+        self.metrics.inc_operation(OP_GET_MULTI);
+        let mut values = self
+            .client
+            .get_multi_prefixed_ids(ctx, prefix, ids, opts)
+            .await;
+        match &mut values {
+            Err(err) => self.track_error(
+                OP_GET_MULTI,
+                &CacheError::Memcache(err.clone()),
+                &["msg", "failed to get multiple items from memcached"],
+            ),
+            Ok(items) => {
+                items.dedup_last_wins();
+                self.metrics
+                    .observe_data_size(OP_GET_MULTI, items.value_bytes() as f64);
+                self.metrics
+                    .observe_duration(OP_GET_MULTI, start.elapsed().as_secs_f64());
+            }
+        }
+        values
+    }
+
+    fn sort_ids_by_server(&self, prefix: &str, ids: &[u64]) -> Vec<u64> {
+        let mut groups: Vec<(Arc<dyn NetAddr>, Vec<u64>)> = Vec::new();
+        let mut key = String::with_capacity(prefix.len() + 20);
+        key.push_str(prefix);
+        for &id in ids {
+            key.truncate(prefix.len());
+            std::fmt::Write::write_fmt(&mut key, format_args!("{id}")).expect("write to String");
+            let addr = match self.selector.pick_server(&key) {
+                Ok(addr) => addr,
+                Err(_) => return ids.to_vec(),
+            };
+            let at = match groups
+                .iter()
+                .position(|(known, _)| Arc::ptr_eq(known, &addr))
+            {
+                Some(at) => at,
+                None => {
+                    let name = addr.as_string();
+                    match groups
+                        .iter()
+                        .position(|(known, _)| known.as_string() == name)
+                    {
+                        Some(at) => at,
+                        None => {
+                            groups.push((addr, Vec::new()));
+                            groups.len() - 1
+                        }
+                    }
+                }
+            };
+            groups[at].1.push(id);
+        }
+        self.metrics
+            .observe_servers_touched(OP_GET_MULTI, groups.len() as f64);
+        let mut out = Vec::with_capacity(ids.len());
+        for (_, group_ids) in groups {
+            out.extend(group_ids);
+        }
+        out
+    }
+
     fn sort_key_spans_by_server(
         &self,
         key_bytes: &[u8],
@@ -1457,6 +1553,123 @@ impl MemcachedClient {
             }
         }
         Ok((out, last_err))
+    }
+
+    async fn get_multi_prefixed_batched(
+        &self,
+        ctx: &CacheContext,
+        prefix: &str,
+        ids: &[u64],
+        opts: &[MemcacheOption],
+    ) -> Result<
+        (
+            crate::memcache::PrefixedIdValues,
+            std::option::Option<MemcacheError>,
+        ),
+        CacheError,
+    > {
+        if self.config.max_get_multi_batch_size == 0
+            || ids.len() <= self.config.max_get_multi_batch_size
+        {
+            let _gate_guard = match &self.get_multi_gate {
+                Some(gate) => Some(gate.start(ctx).await.map_err(|err| {
+                    err.wrap(format!("failed to wait for turn. Instance: {}", self.name))
+                })?),
+                None => None,
+            };
+            let result = self.get_multi_prefixed_single(ctx, prefix, ids, opts).await;
+            return match result {
+                Ok(items) => Ok((items, None)),
+                Err(err) => Ok((crate::memcache::PrefixedIdValues::default(), Some(err))),
+            };
+        }
+
+        let batch_size = self.config.max_get_multi_batch_size;
+        let num_results = ids.len().div_ceil(batch_size);
+        let sorted_storage;
+        let sorted_ids: &[u64] = if self.selector.single_server().is_some() {
+            self.metrics.observe_servers_touched(OP_GET_MULTI, 1.0);
+            ids
+        } else {
+            sorted_storage = self.sort_ids_by_server(prefix, ids);
+            &sorted_storage
+        };
+        let mut futures = Vec::with_capacity(num_results);
+        for start in (0..sorted_ids.len()).step_by(batch_size) {
+            let end = (start + batch_size).min(sorted_ids.len());
+            let batch_ids = &sorted_ids[start..end];
+            let ctx = ctx.clone();
+            let opts = opts.to_vec();
+            let gate = self.get_multi_gate.clone();
+            futures.push(async move {
+                let _gate_guard = match gate.as_deref() {
+                    Some(gate) => match gate.start(&ctx).await {
+                        Ok(guard) => Some(guard),
+                        Err(err) => {
+                            return (
+                                crate::memcache::PrefixedIdValues::default(),
+                                Some(MemcacheError::Other(err.to_string())),
+                            );
+                        }
+                    },
+                    None => None,
+                };
+                let result = self
+                    .get_multi_prefixed_single(&ctx, prefix, batch_ids, &opts)
+                    .await;
+                match result {
+                    Ok(items) => (items, None),
+                    Err(err) => (crate::memcache::PrefixedIdValues::default(), Some(err)),
+                }
+            });
+        }
+
+        let mut out = crate::memcache::PrefixedIdValues::default();
+        let mut last_err = None;
+        for (batch, err) in futures::future::join_all(futures).await {
+            match err {
+                None => out.extend(batch, prefix.as_bytes()),
+                Some(err) => last_err = Some(err),
+            }
+        }
+        Ok((out, last_err))
+    }
+
+    /// Prefixed-id variant of `get_multi_raw_values`.
+    pub async fn get_multi_prefixed_id_values(
+        &self,
+        ctx: &CacheContext,
+        prefix: &str,
+        ids: &[u64],
+        opts: &[Option],
+    ) -> (
+        crate::memcache::PrefixedIdValues,
+        std::option::Option<CacheError>,
+    ) {
+        if ids.is_empty() {
+            return (crate::memcache::PrefixedIdValues::default(), None);
+        }
+        if !crate::memcache::strictly_increasing_pub(ids) {
+            let (key_bytes, key_spans) = crate::memcache::prefixed_id_keys(prefix.as_bytes(), ids);
+            let (raw, err) = self
+                .get_multi_raw_values(ctx, &key_bytes, &key_spans, opts)
+                .await;
+            return (crate::memcache::PrefixedIdValues::Raw(raw), err);
+        }
+        self.metrics.requests.inc_by(ids.len() as f64);
+        let options = to_memcache_options(opts);
+        let (mut values, err) = match self
+            .get_multi_prefixed_batched(ctx, prefix, ids, &options)
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                return (crate::memcache::PrefixedIdValues::default(), Some(err));
+            }
+        };
+        values.dedup_last_wins();
+        self.metrics.hits.inc_by(values.len() as f64);
+        (values, err.map(CacheError::Memcache))
     }
 
     /// Allocation-free-key variant of `get_multi_value_pairs`. Request and hit

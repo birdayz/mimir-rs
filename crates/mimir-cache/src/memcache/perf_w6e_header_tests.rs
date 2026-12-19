@@ -30,7 +30,7 @@ fn rejected(line: &[u8]) {
 
 /// The scanner this wave replaced (`str::from_utf8` + `cut` + `str::parse`), kept as a
 /// differential reference. It accepted a leading `+`, which Go `strconv.ParseUint` rejects.
-fn reference_scan(line: &[u8]) -> Option<(String, u32, usize, u64)> {
+pub(super) fn reference_scan(line: &[u8]) -> Option<(String, u32, usize, u64)> {
     fn cut(s: &str) -> (&str, &str, bool) {
         match s.find(' ') {
             Some(i) => (&s[..i], &s[i + 1..], true),
@@ -232,7 +232,7 @@ impl Allocator for RecordingAllocator {
     }
 }
 
-async fn serve_once(resp: Vec<u8>) -> std::net::SocketAddr {
+pub(super) async fn serve_once(resp: Vec<u8>) -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let resp = Arc::new(resp);
@@ -258,7 +258,7 @@ async fn serve_once(resp: Vec<u8>) -> std::net::SocketAddr {
     addr
 }
 
-fn client_for(addr: std::net::SocketAddr) -> Client {
+pub(super) fn client_for(addr: std::net::SocketAddr) -> Client {
     let list = Arc::new(ServerList::new());
     list.set_servers(&[addr.to_string()]).unwrap();
     let mut client = Client::unstarted(list, 1);
