@@ -22,6 +22,7 @@ EXPECTED_BENCH_NAMES=(
     sg_hashcache_filter_single_gen_50k
     sg_chunks_phase_subranges
     sg_series_for_ref_key_format
+    sg_series_overlap_merge
     sg_series_streaming_multi_block
 )
 
