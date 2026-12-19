@@ -283,10 +283,21 @@ impl SeriesOperator for InstantQuery {
             return Ok(Vec::new());
         }
         let mut inner = self.inner.series_metadata(matchers, self.tracker.clone())?;
+        let result = self.series_metadata_for_inner(&inner);
+        put_series_metadata_slice(&mut inner, &self.tracker);
+        result
+    }
+}
+
+impl InstantQuery {
+    fn series_metadata_for_inner(
+        &mut self,
+        inner: &[SeriesMetadata],
+    ) -> Result<Vec<SeriesMetadata>, Error> {
         let group_key = group_labels_bytes_func(&self.grouping, self.without);
         let mut groups: BTreeMap<Vec<u8>, InstantQueryGroup> = BTreeMap::new();
         let mut series_to_groups: Vec<Vec<u8>> = Vec::with_capacity(inner.len());
-        for metadata in &inner {
+        for metadata in inner {
             let key = group_key(&metadata.labels);
             let group = groups
                 .entry(key.clone())
@@ -350,7 +361,6 @@ impl SeriesOperator for InstantQuery {
                 }
             }
         }
-        put_series_metadata_slice(&mut inner, &self.tracker);
         Ok(output)
     }
 }

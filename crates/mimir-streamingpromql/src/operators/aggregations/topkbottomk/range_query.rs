@@ -120,14 +120,23 @@ impl RangeQuery {
     }
 
     fn get_k(&mut self) -> Result<(), Error> {
-        let param = self.param.get_values()?;
-        let mut k = get_int_slice(self.time_range.step_count, &self.tracker)?;
+        let mut param = self.param.get_values()?;
+        let k = match get_int_slice(self.time_range.step_count, &self.tracker) {
+            Ok(k) => k,
+            Err(err) => {
+                put_fpoint_slice(&mut param.samples, &self.tracker);
+                return Err(err.into());
+            }
+        };
+        self.k = k;
         for step in 0..self.time_range.step_count {
             let value = param.samples.get(step).map(|p| p.f).unwrap_or(f64::NAN);
             if value.is_nan() {
+                put_fpoint_slice(&mut param.samples, &self.tracker);
                 return Err(format!("parameter value is NaN for {}", self.function_name()).into());
             }
             if !super::topk_bottomk::convertible_to_int64(value) {
+                put_fpoint_slice(&mut param.samples, &self.tracker);
                 return Err(format!(
                     "scalar parameter {} for {} overflows int64",
                     super::topk_bottomk::format_parameter_value(value),
@@ -135,11 +144,9 @@ impl RangeQuery {
                 )
                 .into());
             }
-            k.push((value as i64).max(0));
+            self.k.push((value as i64).max(0));
         }
-        self.k = k;
-        let mut samples = param.samples;
-        put_fpoint_slice(&mut samples, &self.tracker);
+        put_fpoint_slice(&mut param.samples, &self.tracker);
         Ok(())
     }
 

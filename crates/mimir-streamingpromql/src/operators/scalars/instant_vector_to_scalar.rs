@@ -6,7 +6,7 @@ use mimir_promql::posrange::PositionRange;
 use mimir_proto::client::streaming::MemoryConsumptionTracker;
 
 use crate::types::{
-    pool::{get_bool_slice, get_fpoint_slice},
+    pool::{get_bool_slice, get_fpoint_slice, put_bool_slice, put_series_metadata_slice},
     Annotations, Error, FPoint, InstantVectorOperator, Operator, OperatorEvaluationStats,
     PrepareParams, QueryTimeRange, ScalarData, ScalarOperator, SeriesMetadata,
 };
@@ -36,10 +36,12 @@ impl InstantVectorToScalar {
     }
 
     fn get_inner_series_count(&mut self) -> Result<usize, Error> {
-        let metadata: Vec<SeriesMetadata> = self
+        let mut metadata: Vec<SeriesMetadata> = self
             .inner
             .series_metadata(&Vec::new(), Arc::clone(&self.tracker))?;
-        Ok(metadata.len())
+        let count = metadata.len();
+        put_series_metadata_slice(&mut metadata, &self.tracker);
+        Ok(count)
     }
 }
 
@@ -73,7 +75,13 @@ impl ScalarOperator for InstantVectorToScalar {
         let series_count = self.get_inner_series_count()?;
         let mut seen_point = get_bool_slice(self.time_range.step_count, &self.tracker)?;
         seen_point.resize(self.time_range.step_count, false);
-        let mut output = get_fpoint_slice(self.time_range.step_count, &self.tracker)?;
+        let mut output = match get_fpoint_slice(self.time_range.step_count, &self.tracker) {
+            Ok(output) => output,
+            Err(err) => {
+                put_bool_slice(&mut seen_point, &self.tracker);
+                return Err(err.into());
+            }
+        };
         let mut ts = self.time_range.start_t;
         while ts <= self.time_range.end_t {
             output.push(FPoint::new(ts, f64::NAN));
@@ -81,7 +89,13 @@ impl ScalarOperator for InstantVectorToScalar {
         }
 
         for _ in 0..series_count {
-            let series_data = self.inner.next_series()?;
+            let series_data = match self.inner.next_series() {
+                Ok(series_data) => series_data,
+                Err(err) => {
+                    put_bool_slice(&mut seen_point, &self.tracker);
+                    return Err(err);
+                }
+            };
             for point in &series_data.floats {
                 let sample_idx = ((point.t - self.time_range.start_t)
                     / self.time_range.interval_milliseconds)
@@ -100,6 +114,7 @@ impl ScalarOperator for InstantVectorToScalar {
             put_instant_vector_series_data(series_data, &self.tracker);
         }
 
+        put_bool_slice(&mut seen_point, &self.tracker);
         Ok(ScalarData { samples: output })
     }
 }

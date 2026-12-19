@@ -181,12 +181,21 @@ impl SeriesOperator for HistogramFunction {
         tracker: Arc<MemoryConsumptionTracker>,
     ) -> Result<Vec<SeriesMetadata>, Error> {
         self.func.load_arguments()?;
-        let inner_series = self.grouper.inner.series_metadata(matchers, tracker)?;
+        let mut inner_series = self.grouper.inner.series_metadata(matchers, tracker)?;
         if inner_series.is_empty() {
+            put_series_metadata_slice(&mut inner_series, &self.grouper.memory_consumption_tracker);
             return Ok(Vec::new());
         }
-        let mut groups = self.grouper.build_groups(&inner_series)?;
-        let mut inner_series = inner_series;
+        let mut groups = match self.grouper.build_groups(&inner_series) {
+            Ok(groups) => groups,
+            Err(err) => {
+                put_series_metadata_slice(
+                    &mut inner_series,
+                    &self.grouper.memory_consumption_tracker,
+                );
+                return Err(err);
+            }
+        };
         put_series_metadata_slice(&mut inner_series, &self.grouper.memory_consumption_tracker);
         sort_groups(&mut groups, &self.grouper.groups);
         let mut metadata =
@@ -593,9 +602,19 @@ impl SeriesOperator for HistogramQuantilesFunction {
         }
         let mut inner_series = self.grouper.inner.series_metadata(matchers, tracker)?;
         if inner_series.is_empty() {
+            put_series_metadata_slice(&mut inner_series, &self.grouper.memory_consumption_tracker);
             return Ok(Vec::new());
         }
-        let mut groups = self.grouper.build_groups(&inner_series)?;
+        let mut groups = match self.grouper.build_groups(&inner_series) {
+            Ok(groups) => groups,
+            Err(err) => {
+                put_series_metadata_slice(
+                    &mut inner_series,
+                    &self.grouper.memory_consumption_tracker,
+                );
+                return Err(err);
+            }
+        };
         put_series_metadata_slice(&mut inner_series, &self.grouper.memory_consumption_tracker);
         sort_groups(&mut groups, &self.grouper.groups);
         let quantile_label = self.quantile_label_op.get_value();

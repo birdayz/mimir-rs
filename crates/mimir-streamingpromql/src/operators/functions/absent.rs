@@ -83,6 +83,17 @@ impl crate::types::operator::SeriesOperator for Absent {
         tracker: Arc<MemoryConsumptionTracker>,
     ) -> Result<Vec<SeriesMetadata>, Error> {
         let mut inner_metadata = self.inner.series_metadata(matchers, tracker)?;
+        let result = self.series_metadata_for_inner(&inner_metadata);
+        put_series_metadata_slice(&mut inner_metadata, &self.memory_consumption_tracker);
+        result
+    }
+}
+
+impl Absent {
+    fn series_metadata_for_inner(
+        &mut self,
+        inner_metadata: &[SeriesMetadata],
+    ) -> Result<Vec<SeriesMetadata>, Error> {
         self.presence =
             get_bool_slice(self.time_range.step_count, &self.memory_consumption_tracker)?;
         self.presence.truncate(self.time_range.step_count);
@@ -95,7 +106,7 @@ impl crate::types::operator::SeriesOperator for Absent {
             }],
             &self.memory_consumption_tracker,
         )?;
-        for _ in &inner_metadata {
+        for _ in inner_metadata {
             let series = self.inner.next_series()?;
             for p in &series.floats {
                 let idx = self.time_range.point_index(p.t);
@@ -114,7 +125,6 @@ impl crate::types::operator::SeriesOperator for Absent {
             put_fpoint_slice(&mut floats, &self.memory_consumption_tracker);
             crate::types::pool::put_hpoint_slice(&mut histograms, &self.memory_consumption_tracker);
         }
-        put_series_metadata_slice(&mut inner_metadata, &self.memory_consumption_tracker);
         Ok(metadata)
     }
 }

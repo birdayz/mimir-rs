@@ -85,6 +85,17 @@ impl crate::types::operator::SeriesOperator for AbsentOverTime {
         tracker: Arc<MemoryConsumptionTracker>,
     ) -> Result<Vec<SeriesMetadata>, Error> {
         let mut inner_metadata = self.inner.series_metadata(matchers, tracker)?;
+        let result = self.series_metadata_for_inner(&inner_metadata);
+        put_series_metadata_slice(&mut inner_metadata, &self.memory_consumption_tracker);
+        result
+    }
+}
+
+impl AbsentOverTime {
+    fn series_metadata_for_inner(
+        &mut self,
+        inner_metadata: &[SeriesMetadata],
+    ) -> Result<Vec<SeriesMetadata>, Error> {
         self.presence =
             get_bool_slice(self.time_range.step_count, &self.memory_consumption_tracker)?;
         self.presence.truncate(self.time_range.step_count);
@@ -97,7 +108,7 @@ impl crate::types::operator::SeriesOperator for AbsentOverTime {
             }],
             &self.memory_consumption_tracker,
         )?;
-        for _ in &inner_metadata {
+        for _ in inner_metadata {
             self.inner.next_series()?;
             for step_idx in 0..self.time_range.step_count {
                 let step = self.inner.next_step_samples()?;
@@ -107,7 +118,6 @@ impl crate::types::operator::SeriesOperator for AbsentOverTime {
                 }
             }
         }
-        put_series_metadata_slice(&mut inner_metadata, &self.memory_consumption_tracker);
         Ok(metadata)
     }
 }
