@@ -48,6 +48,27 @@ pub fn go_oracle_bin() -> PathBuf {
     cargo_target_dir().join("go-oracle")
 }
 
+/// One `querier-error-type` oracle result. `retryable` is the frontend
+/// `apierror.IsRetryableAPIErrorType` view; `blocks_store_should_retry` is the
+/// store-gateway replica retry decision (`blocksStoreQuerier.shouldRetry`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct QuerierErrorTypeResult {
+    pub name: String,
+    pub query_error_type: String,
+    pub status: String,
+    pub message: String,
+    pub translated: String,
+    #[serde(default)]
+    pub retryable: bool,
+    #[serde(default)]
+    pub blocks_store_should_retry: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct QuerierErrorTypeResponse {
+    pub results: Vec<QuerierErrorTypeResult>,
+}
+
 /// Returns the path to `target/go-mimir`.
 pub fn go_mimir_bin() -> PathBuf {
     cargo_target_dir().join("go-mimir")

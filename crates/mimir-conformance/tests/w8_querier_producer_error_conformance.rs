@@ -11,7 +11,7 @@ use mimir_common::errors::{
 };
 use mimir_common::propagation::{Context as PropagationContext, MapCarrier, NoopExtractor};
 use mimir_config::CompartmentsConfig;
-use mimir_conformance::oracle::invoke_oracle;
+use mimir_conformance::oracle::{invoke_oracle, QuerierErrorTypeResponse};
 use mimir_frontend::v2::frontendv2pb::{QueryResultStream, QueryResultStreamError};
 use mimir_proto::client::streaming::{
     LimitError as StreamingLimitError, MemoryConsumptionTracker, QueryLimiter, QueryMetrics,
@@ -93,19 +93,7 @@ struct OracleCase {
 struct OracleRequest {
     cases: Vec<OracleCase>,
 }
-#[derive(Debug, Clone, Deserialize)]
-struct OracleResult {
-    name: String,
-    query_error_type: String,
-    status: String,
-    message: String,
-    #[serde(default)]
-    retryable: bool,
-}
-#[derive(Debug, Deserialize)]
-struct OracleResponse {
-    results: Vec<OracleResult>,
-}
+use mimir_conformance::oracle::QuerierErrorTypeResult as OracleResult;
 fn node(kind: &str) -> Node {
     Node {
         kind: kind.to_string(),
@@ -163,7 +151,7 @@ fn httpgrpc(code: i32, message: &str) -> Node {
     }
 }
 fn fetch_oracle(name: &str, fallback_name: &str, err: &Node) -> OracleResult {
-    let response: OracleResponse = invoke_oracle(
+    let response: QuerierErrorTypeResponse = invoke_oracle(
         "querier-error-type",
         &OracleRequest {
             cases: vec![OracleCase {
@@ -214,9 +202,14 @@ fn assert_go_emitted(
 fn assert_go_retry(name: &str, go: &OracleResult, err: &(dyn StdError + 'static)) {
     assert_eq!(
         should_retry(err),
+        go.blocks_store_should_retry,
+        "{name}: blocks_store_queryable::should_retry (Go blocksStoreShouldRetry={})",
+        go.blocks_store_should_retry
+    );
+    assert_eq!(
+        go.query_error_type == QueryErrorType::Internal.go_string(),
         go.retryable,
-        "{name}: should_retry (Go IsRetryableAPIErrorType={})",
-        go.retryable
+        "{name}: frontend apierror.IsRetryableAPIErrorType"
     );
 }
 fn assert_typed_cancellation(cause: &Arc<dyn StdError + Send + Sync>) {
@@ -722,7 +715,6 @@ fn store_gateway_remote_canceled_is_internal_and_retried() {
         "execution",
         &translate(wrap(SG_PREFIX, grpc_status(1, "context canceled"))),
     );
-    assert!(go.retryable, "Go must retry a remote Cancelled status");
     assert_go_retry("store_gateway_remote_canceled", &go, &err);
     let (typ, message) = run_storage_error_emitted(StorageError::new(err));
     assert_eq!(typ.go_string(), go.query_error_type);
@@ -878,7 +870,6 @@ async fn ingester_parent_cancel_is_canceled_and_not_retried() {
         ),
     ));
     let go = fetch_oracle("ingester_parent_cancel", "execution", &node);
-    assert!(!go.retryable, "Go must not retry caller cancellation");
     assert_go_retry("ingester_parent_cancel", &go, storage_err.inner());
     let (typ, message) = run_storage_error_emitted(storage_err);
     assert_eq!(typ.go_string(), go.query_error_type);
@@ -898,7 +889,6 @@ async fn ingester_remote_canceled_is_internal_and_retried() {
     let storage_err = distributor_stream_error(Arc::clone(&reader)).await;
     let node = translate(wrap(INGESTER_PREFIX, grpc_status(1, "context canceled")));
     let go = fetch_oracle("ingester_remote_canceled", "execution", &node);
-    assert!(go.retryable, "Go must retry a remote Cancelled status");
     assert_go_retry("ingester_remote_canceled", &go, storage_err.inner());
     let (typ, message) = run_storage_error_emitted(storage_err);
     assert_eq!(typ.go_string(), go.query_error_type);
@@ -1101,17 +1091,36 @@ async fn final_series_limit_error_preserves_limit_classification() {
     );
 }
 #[test]
-fn should_retry_matches_go_for_internal_canceled_timeout_execution() {
+fn should_retry_matches_go_for_store_retry_and_frontend_retryability() {
+    // gRPC Unavailable and ResourceExhausted: shouldRetry=true but frontend
+    // apierror.IsRetryableAPIErrorType=false (only INTERNAL is retried).
+    let unavailable = BlocksQueryError::from_status(tonic::Status::unavailable("boom"));
+    let go = fetch_oracle("retry_unavailable", "execution", &grpc_status(14, "boom"));
+    assert!(go.blocks_store_should_retry);
+    assert!(!go.retryable);
+    assert_go_retry("retry_unavailable", &go, &unavailable);
+    let exhausted = BlocksQueryError::from_status(tonic::Status::resource_exhausted("boom"));
+    let go = fetch_oracle(
+        "retry_resource_exhausted",
+        "execution",
+        &grpc_status(8, "boom"),
+    );
+    assert!(go.blocks_store_should_retry);
+    assert!(!go.retryable);
+    assert_go_retry("retry_resource_exhausted", &go, &exhausted);
     let internal = BlocksQueryError::from_status(tonic::Status::internal("boom"));
     let go = fetch_oracle("retry_internal", "execution", &grpc_status(13, "boom"));
+    assert!(go.blocks_store_should_retry);
     assert!(go.retryable);
     assert_go_retry("retry_internal", &go, &internal);
     let canceled = BlocksQueryError::canceled("context canceled");
     let go = fetch_oracle("retry_canceled", "execution", &node("context_canceled"));
+    assert!(!go.blocks_store_should_retry);
     assert!(!go.retryable);
     assert_go_retry("retry_canceled", &go, &canceled);
     let timeout = BlocksQueryError::deadline_exceeded("context deadline exceeded");
     let go = fetch_oracle("retry_timeout", "execution", &node("deadline_exceeded"));
+    assert!(!go.blocks_store_should_retry);
     assert!(!go.retryable);
     assert_go_retry("retry_timeout", &go, &timeout);
     let status = mimir_proto::grpcutilpb::status_with_http_response(
@@ -1128,6 +1137,12 @@ fn should_retry_matches_go_for_internal_canceled_timeout_execution() {
         "execution",
         &httpgrpc(422, "err-mimir-max-chunks-per-query"),
     );
+    assert!(!go.blocks_store_should_retry);
     assert!(!go.retryable);
     assert_go_retry("retry_execution", &go, &execution);
+    let plain_err = BlocksQueryError::new("boom");
+    let go = fetch_oracle("retry_plain", "execution", &plain("boom"));
+    assert!(go.blocks_store_should_retry);
+    assert!(!go.retryable);
+    assert_go_retry("retry_plain", &go, &plain_err);
 }

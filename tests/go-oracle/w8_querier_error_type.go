@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/gogo/protobuf/proto"
@@ -47,12 +48,13 @@ type qetCase struct {
 	Err      *qetNode `json:"err"`
 }
 type qetResult struct {
-	Name           string `json:"name"`
-	QueryErrorType string `json:"query_error_type"`
-	Status         string `json:"status"`
-	Message        string `json:"message"`
-	Translated     string `json:"translated"`
-	Retryable      bool   `json:"retryable"`
+	Name                   string `json:"name"`
+	QueryErrorType         string `json:"query_error_type"`
+	Status                 string `json:"status"`
+	Message                string `json:"message"`
+	Translated             string `json:"translated"`
+	Retryable              bool   `json:"retryable"`
+	BlocksStoreShouldRetry bool   `json:"blocks_store_should_retry"`
 }
 
 // qetAsErrStorage / qetAsErrQueryTimeout mirror errors.As for the two concrete
@@ -139,6 +141,20 @@ func qetBuild(n *qetNode, translated *string) error {
 	panic("unknown kind " + n.Kind)
 }
 
+// blocksStoreShouldRetry ports blocksStoreQuerier.shouldRetry
+// (pkg/querier/blocks_store_queryable.go:1318) 1:1.
+func blocksStoreShouldRetry(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+
+	if st, ok := grpcutil.ErrorToStatus(err); ok {
+		return int(st.Code()) != http.StatusUnprocessableEntity
+	}
+
+	return true
+}
+
 func cmdQuerierErrorType(input []byte) (any, error) {
 	var req struct {
 		Cases []qetCase `json:"cases"`
@@ -152,6 +168,7 @@ func cmdQuerierErrorType(input []byte) (any, error) {
 		err := qetBuild(c.Err, &tr)
 		r := qetResult{Name: c.Name, Translated: tr}
 		if err != nil {
+			r.BlocksStoreShouldRetry = blocksStoreShouldRetry(err)
 			apiType := apierror.TypeForError(err, apierror.Type(c.Fallback))
 			typ, convErr := mimirpb.ErrorTypeFromAPIErrorType(apiType)
 			if convErr != nil {
