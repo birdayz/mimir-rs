@@ -23,9 +23,8 @@ use std::hash::{BuildHasher, Hasher};
 use crate::compat::{
     are_label_adapters_sorted_by_name, are_label_pairs_sorted_by_name,
     are_str_pairs_sorted_by_name, from_label_adapters_to_labels_with_copy,
-    from_label_pairs_to_labels, hash_label_adapters, hash_label_pairs, hash_sorted_str_pairs,
-    prom_labels_eq_adapters, prom_labels_eq_pairs, prom_labels_eq_str_pairs, LabelAdapter,
-    PromLabels, SharedPromLabels,
+    from_label_pairs_to_labels, hash_sorted_str_pairs, LabelAdapter, PromLabels, SharedPromLabels,
+    StringLabelsScratch,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -592,6 +591,16 @@ impl MemoryConsumptionTracker {
         )
     }
 
+    pub fn increase_memory_consumption_for_labels_byte_size(
+        &self,
+        byte_size: usize,
+    ) -> Result<(), LimitError> {
+        self.increase_memory_consumption_by_source(
+            byte_size as u64,
+            MemoryConsumptionSource::Labels,
+        )
+    }
+
     pub fn decrease_memory_consumption_for_labels(&self, labels: &PromLabels) {
         self.decrease_memory_consumption_by_source(
             labels.byte_size() as u64,
@@ -901,16 +910,9 @@ impl Default for DeduplicatorState {
 /// Ported from `limiter.SeriesLabelsDeduplicator` in `pkg/util/limiter/series_labels_deduplicator.go`.
 type LabelsHashFunc = Box<dyn Fn(&PromLabels) -> u64 + Send + Sync>;
 
-#[inline]
-fn labels_from_str_pairs(pairs: &[(&str, &str)]) -> PromLabels {
-    let labels: Vec<_> = pairs
-        .iter()
-        .map(|&(name, value)| crate::compat::PromLabel {
-            name: name.to_string(),
-            value: value.to_string(),
-        })
-        .collect();
-    PromLabels { labels }
+enum Candidate<'a> {
+    Encoded(&'a StringLabelsScratch),
+    Oversize(&'a [(&'a str, &'a str)]),
 }
 
 pub struct SeriesLabelsDeduplicator {
@@ -958,43 +960,79 @@ impl SeriesLabelsDeduplicator {
         }
     }
 
-    fn deduplicate_with_lookup<T>(
+    fn build_candidate(
         &self,
-        fingerprint: u64,
-        input: T,
-        equals: impl Fn(&PromLabels, &T) -> bool,
-        build: impl FnOnce(T) -> PromLabels,
+        candidate: &Candidate<'_>,
         tracker: &MemoryConsumptionTracker,
-    ) -> Result<(SharedPromLabels, u64), LimitError> {
-        let mut st = self.state.lock();
-        self.metrics.series_labels_total.inc();
+        count_build: bool,
+    ) -> Result<SharedPromLabels, LimitError> {
+        #[cfg(not(test))]
+        let _ = count_build;
+        let shared = match candidate {
+            Candidate::Encoded(scratch) => {
+                tracker
+                    .increase_memory_consumption_for_labels_byte_size(scratch.as_bytes().len())?;
+                SharedPromLabels::from_valid(scratch.to_valid())
+            }
+            Candidate::Oversize(pairs) => {
+                let labels = PromLabels {
+                    labels: pairs
+                        .iter()
+                        .map(|&(name, value)| crate::compat::PromLabel {
+                            name: name.to_string(),
+                            value: value.to_string(),
+                        })
+                        .collect(),
+                };
+                tracker.increase_memory_consumption_for_labels(&labels)?;
+                SharedPromLabels::new(labels)
+            }
+        };
+        #[cfg(test)]
+        if count_build {
+            self.label_build_count.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(shared)
+    }
+
+    fn dedup_locked(
+        &self,
+        st: &mut DeduplicatorState,
+        fingerprint: u64,
+        candidate: &Candidate<'_>,
+        tracker: &MemoryConsumptionTracker,
+        count_build: bool,
+    ) -> Result<SharedPromLabels, LimitError> {
+        let equals = |existing: &SharedPromLabels| match candidate {
+            Candidate::Encoded(scratch) => existing.eq_encoded(scratch.as_bytes()),
+            Candidate::Oversize(pairs) => existing.eq_oversize_pairs(pairs),
+        };
 
         if let Some(existing) = st.unique_series.get(&fingerprint) {
-            if equals(existing.as_prom_labels(), &input) {
+            if equals(existing) {
                 self.metrics.series_labels_deduplicated.inc();
-                return Ok((existing.clone(), fingerprint));
+                return Ok(existing.clone());
             }
         } else {
-            let labels = build(input);
-            tracker.increase_memory_consumption_for_labels(&labels)?;
-            let shared = SharedPromLabels::new(labels);
+            let shared = self.build_candidate(candidate, tracker, count_build)?;
             st.unique_series.insert(fingerprint, shared.clone());
-            return Ok((shared, fingerprint));
+            return Ok(shared);
         }
 
-        if let Some(conflicts) = st.conflict_series.as_ref() {
-            if let Some(bucket) = conflicts.get(&fingerprint) {
-                for existing in bucket.iter() {
-                    if equals(existing.as_prom_labels(), &input) {
-                        self.metrics.series_labels_deduplicated.inc();
-                        return Ok((existing.clone(), fingerprint));
-                    }
+        if let Some(bucket) = st
+            .conflict_series
+            .as_ref()
+            .and_then(|conflicts| conflicts.get(&fingerprint))
+        {
+            for existing in bucket {
+                if equals(existing) {
+                    self.metrics.series_labels_deduplicated.inc();
+                    return Ok(existing.clone());
                 }
             }
         }
-        let labels = build(input);
-        tracker.increase_memory_consumption_for_labels(&labels)?;
-        let shared = SharedPromLabels::new(labels);
+
+        let shared = self.build_candidate(candidate, tracker, count_build)?;
         let conflicts = st
             .conflict_series
             .get_or_insert_with(|| HashMap::with_hasher(FastU64BuildHasher));
@@ -1002,7 +1040,42 @@ impl SeriesLabelsDeduplicator {
             .entry(fingerprint)
             .or_default()
             .push(shared.clone());
-        Ok((shared, fingerprint))
+        Ok(shared)
+    }
+
+    fn dedup_prom_labels(
+        &self,
+        new_labels: PromLabels,
+        tracker: &MemoryConsumptionTracker,
+        count_build: bool,
+    ) -> Result<(SharedPromLabels, u64), LimitError> {
+        let lookup_key = self.compute_hash(&new_labels);
+        let mut scratch = StringLabelsScratch::default();
+        let encoded = scratch.encode_prom_labels(&new_labels);
+        let pairs: Vec<(&str, &str)> = if encoded {
+            Vec::new()
+        } else {
+            new_labels
+                .labels
+                .iter()
+                .map(|l| (l.name.as_str(), l.value.as_str()))
+                .collect()
+        };
+        let candidate = if encoded {
+            Candidate::Encoded(&scratch)
+        } else {
+            Candidate::Oversize(&pairs)
+        };
+        let mut st = self.state.lock();
+        self.metrics.series_labels_total.inc();
+        let shared = self.dedup_locked(&mut st, lookup_key, &candidate, tracker, count_build)?;
+        drop(st);
+        let canonical = if self.custom_hash_func.is_some() {
+            shared.hash()
+        } else {
+            lookup_key
+        };
+        Ok((shared, canonical))
     }
 
     pub fn deduplicate_shared(
@@ -1010,20 +1083,7 @@ impl SeriesLabelsDeduplicator {
         new_labels: PromLabels,
         tracker: &MemoryConsumptionTracker,
     ) -> Result<(SharedPromLabels, u64), LimitError> {
-        let lookup_key = self.compute_hash(&new_labels);
-        let (shared, _) = self.deduplicate_with_lookup(
-            lookup_key,
-            new_labels,
-            |existing, cand| existing == cand,
-            |cand| cand,
-            tracker,
-        )?;
-        let canonical = if self.custom_hash_func.is_some() {
-            shared.hash()
-        } else {
-            lookup_key
-        };
-        Ok((shared, canonical))
+        self.dedup_prom_labels(new_labels, tracker, false)
     }
 
     pub fn deduplicate_label_pairs_shared(
@@ -1034,20 +1094,43 @@ impl SeriesLabelsDeduplicator {
         if self.custom_hash_func.is_some() || !are_label_pairs_sorted_by_name(pairs) {
             #[cfg(test)]
             self.label_build_count.fetch_add(1, Ordering::Relaxed);
-            return self.deduplicate_shared(from_label_pairs_to_labels(pairs), tracker);
+            return self.dedup_prom_labels(from_label_pairs_to_labels(pairs), tracker, false);
         }
-        let fingerprint = hash_label_pairs(pairs);
-        self.deduplicate_with_lookup(
-            fingerprint,
-            pairs,
-            |existing, cand| prom_labels_eq_pairs(existing, cand),
-            |cand| {
-                #[cfg(test)]
-                self.label_build_count.fetch_add(1, Ordering::Relaxed);
-                from_label_pairs_to_labels(cand)
-            },
-            tracker,
-        )
+        let lossy: Vec<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> = pairs
+            .iter()
+            .map(|l| {
+                (
+                    crate::compat::bytes_as_lossy_str(&l.name),
+                    crate::compat::bytes_as_lossy_str(&l.value),
+                )
+            })
+            .collect();
+        let borrowed_iter = || {
+            lossy
+                .iter()
+                .map(|(name, value)| (name.as_ref(), value.as_ref()))
+        };
+        let mut scratch = StringLabelsScratch::default();
+        let encoded = scratch.encode_str_pairs(borrowed_iter());
+        let fingerprint = if encoded {
+            scratch.hash()
+        } else {
+            hash_sorted_str_pairs(borrowed_iter())
+        };
+        let oversize: Vec<(&str, &str)> = if encoded {
+            Vec::new()
+        } else {
+            borrowed_iter().collect()
+        };
+        let candidate = if encoded {
+            Candidate::Encoded(&scratch)
+        } else {
+            Candidate::Oversize(&oversize)
+        };
+        let mut st = self.state.lock();
+        self.metrics.series_labels_total.inc();
+        let shared = self.dedup_locked(&mut st, fingerprint, &candidate, tracker, true)?;
+        Ok((shared, fingerprint))
     }
 
     pub fn deduplicate_adapters_shared(
@@ -1058,21 +1141,34 @@ impl SeriesLabelsDeduplicator {
         if self.custom_hash_func.is_some() || !are_label_adapters_sorted_by_name(adapters) {
             #[cfg(test)]
             self.label_build_count.fetch_add(1, Ordering::Relaxed);
-            return self
-                .deduplicate_shared(from_label_adapters_to_labels_with_copy(adapters), tracker);
+            return self.dedup_prom_labels(
+                from_label_adapters_to_labels_with_copy(adapters),
+                tracker,
+                false,
+            );
         }
-        let fingerprint = hash_label_adapters(adapters);
-        self.deduplicate_with_lookup(
-            fingerprint,
-            adapters,
-            |existing, cand| prom_labels_eq_adapters(existing, cand),
-            |cand| {
-                #[cfg(test)]
-                self.label_build_count.fetch_add(1, Ordering::Relaxed);
-                from_label_adapters_to_labels_with_copy(cand)
-            },
-            tracker,
-        )
+        let borrowed_iter = || adapters.iter().map(|l| (l.name.as_str(), l.value.as_str()));
+        let mut scratch = StringLabelsScratch::default();
+        let encoded = scratch.encode_str_pairs(borrowed_iter());
+        let fingerprint = if encoded {
+            scratch.hash()
+        } else {
+            hash_sorted_str_pairs(borrowed_iter())
+        };
+        let oversize: Vec<(&str, &str)> = if encoded {
+            Vec::new()
+        } else {
+            borrowed_iter().collect()
+        };
+        let candidate = if encoded {
+            Candidate::Encoded(&scratch)
+        } else {
+            Candidate::Oversize(&oversize)
+        };
+        let mut st = self.state.lock();
+        self.metrics.series_labels_total.inc();
+        let shared = self.dedup_locked(&mut st, fingerprint, &candidate, tracker, true)?;
+        Ok((shared, fingerprint))
     }
 
     /// Deduplicates borrowed string pairs with one lock acquisition for the whole batch.
@@ -1100,40 +1196,45 @@ impl SeriesLabelsDeduplicator {
         E: From<LimitError>,
     {
         out.reserve(batches.len());
+        let mut scratch = StringLabelsScratch::default();
+        let mut sorted: Vec<(&str, &str)> = Vec::new();
         for (index, pairs) in batches.iter().enumerate() {
             self.metrics.series_labels_total.inc();
-            let sorted = are_str_pairs_sorted_by_name(pairs);
-            let prepared = (self.custom_hash_func.is_some() || !sorted).then(|| {
-                let mut labels: Vec<_> = pairs
-                    .iter()
-                    .map(|&(name, value)| crate::compat::PromLabel {
-                        name: name.to_string(),
-                        value: value.to_string(),
-                    })
-                    .collect();
-                if !labels.windows(2).all(|w| w[0].name <= w[1].name) {
-                    labels.sort_by(|a, b| a.name.cmp(&b.name));
-                }
-                PromLabels { labels }
-            });
+            let sorted_input = are_str_pairs_sorted_by_name(pairs);
+            let view: &[(&str, &str)] = if sorted_input {
+                pairs
+            } else {
+                sorted.clear();
+                sorted.extend_from_slice(pairs);
+                sorted.sort_by(|a, b| a.0.cmp(b.0));
+                &sorted
+            };
+            let encoded = scratch.encode_str_pairs(view.iter().copied());
             // Hash before locking: a custom hash function is caller code and may call back
             // into this deduplicator (e.g. series_count()).
-            let fingerprint = if let Some(hash_func) = &self.custom_hash_func {
-                hash_func(prepared.as_ref().unwrap())
-            } else if let Some(labels) = &prepared {
-                labels.hash()
-            } else {
-                hash_sorted_str_pairs(pairs.iter().copied())
+            let fingerprint = match &self.custom_hash_func {
+                Some(hash_func) => {
+                    let labels = PromLabels {
+                        labels: view
+                            .iter()
+                            .map(|&(name, value)| crate::compat::PromLabel {
+                                name: name.to_string(),
+                                value: value.to_string(),
+                            })
+                            .collect(),
+                    };
+                    hash_func(&labels)
+                }
+                None if encoded => scratch.hash(),
+                None => hash_sorted_str_pairs(view.iter().copied()),
             };
-
+            let candidate = if encoded {
+                Candidate::Encoded(&scratch)
+            } else {
+                Candidate::Oversize(view)
+            };
             let mut state = self.state.lock();
-            let shared = self.deduplicate_str_pairs_batch_entry(
-                &mut state,
-                fingerprint,
-                prepared.as_ref(),
-                pairs,
-                tracker,
-            );
+            let shared = self.dedup_locked(&mut state, fingerprint, &candidate, tracker, true);
             drop(state);
             let shared = shared.map_err(E::from)?;
             let canonical = self.canonical_hash(&shared, fingerprint);
@@ -1141,66 +1242,6 @@ impl SeriesLabelsDeduplicator {
             after_each(index, out.last().unwrap())?;
         }
         Ok(())
-    }
-
-    fn deduplicate_str_pairs_batch_entry(
-        &self,
-        state: &mut DeduplicatorState,
-        fingerprint: u64,
-        prepared: Option<&PromLabels>,
-        pairs: &[(&str, &str)],
-        tracker: &MemoryConsumptionTracker,
-    ) -> Result<SharedPromLabels, LimitError> {
-        let equals = |existing: &PromLabels| match prepared {
-            Some(labels) => existing == labels,
-            None => prom_labels_eq_str_pairs(existing, pairs),
-        };
-        let build_labels = || match prepared {
-            Some(labels) => labels.clone(),
-            None => labels_from_str_pairs(pairs),
-        };
-
-        if let Some(existing) = state.unique_series.get(&fingerprint) {
-            if equals(existing.as_prom_labels()) {
-                self.metrics.series_labels_deduplicated.inc();
-                return Ok(existing.clone());
-            }
-        } else {
-            let labels = build_labels();
-            tracker.increase_memory_consumption_for_labels(&labels)?;
-            #[cfg(test)]
-            self.label_build_count.fetch_add(1, Ordering::Relaxed);
-            let shared = SharedPromLabels::new(labels);
-            state.unique_series.insert(fingerprint, shared.clone());
-            return Ok(shared);
-        }
-
-        if let Some(bucket) = state
-            .conflict_series
-            .as_ref()
-            .and_then(|conflicts| conflicts.get(&fingerprint))
-        {
-            for existing in bucket {
-                if equals(existing.as_prom_labels()) {
-                    self.metrics.series_labels_deduplicated.inc();
-                    return Ok(existing.clone());
-                }
-            }
-        }
-
-        let labels = build_labels();
-        tracker.increase_memory_consumption_for_labels(&labels)?;
-        #[cfg(test)]
-        self.label_build_count.fetch_add(1, Ordering::Relaxed);
-        let shared = SharedPromLabels::new(labels);
-        let conflicts = state
-            .conflict_series
-            .get_or_insert_with(|| HashMap::with_hasher(FastU64BuildHasher));
-        conflicts
-            .entry(fingerprint)
-            .or_default()
-            .push(shared.clone());
-        Ok(shared)
     }
 
     fn canonical_hash(&self, shared: &SharedPromLabels, fingerprint: u64) -> u64 {
@@ -1232,7 +1273,7 @@ impl SeriesLabelsDeduplicator {
         tracker: &MemoryConsumptionTracker,
     ) -> Result<PromLabels, LimitError> {
         let (shared, _) = self.deduplicate_shared(new_labels, tracker)?;
-        Ok(shared.as_prom_labels().clone())
+        Ok(shared.to_prom_labels())
     }
 
     pub fn series_count(&self) -> usize {
@@ -2104,6 +2145,27 @@ mod dedup_shared_tests {
             .expect("3-byte budget must accept 3-byte empty-valued label");
         assert_eq!(shared.try_stringlabels_bytes().unwrap().len(), 3);
         assert_eq!(three_bytes.current_estimated_memory_consumption_bytes(), 3);
+    }
+
+    #[test]
+    fn dedup_unsorted_input_builds_once() {
+        let metrics = SeriesDeduplicatorMetrics::new(None);
+        let dedup = SeriesLabelsDeduplicator::new(metrics);
+        let tracker = MemoryConsumptionTracker::unlimited();
+        let unsorted = [("job", "api"), ("__name__", "up"), ("instance", "a")];
+        let batches = [
+            unsorted.as_slice(),
+            unsorted.as_slice(),
+            unsorted.as_slice(),
+        ];
+        let mut out = Vec::new();
+        dedup
+            .deduplicate_str_pairs_batch(&batches, &tracker, &mut out)
+            .unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!(dedup.label_build_count(), 1);
+        assert!(SharedPromLabels::ptr_eq(&out[0].0, &out[1].0));
+        assert!(SharedPromLabels::ptr_eq(&out[0].0, &out[2].0));
     }
 
     #[test]

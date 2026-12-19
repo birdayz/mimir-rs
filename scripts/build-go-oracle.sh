@@ -3,7 +3,11 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REF_DIR="$ROOT_DIR/.ref/mimir"
-TARGET_DIR="$ROOT_DIR/target"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}"
+case "$TARGET_DIR" in
+    /*) ;;
+    *) TARGET_DIR="$ROOT_DIR/$TARGET_DIR" ;;
+esac
 GO_MIMIR_BIN="$TARGET_DIR/go-mimir"
 GO_ORACLE_BIN="$TARGET_DIR/go-oracle"
 ORACLE_SRC_DIR="$ROOT_DIR/tests/go-oracle"

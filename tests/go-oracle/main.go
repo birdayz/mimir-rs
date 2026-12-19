@@ -198,6 +198,8 @@ func main() {
 		out, err = cmdW42InstantVectorSelector(input)
 	case "range-vector-function":
 		out, err = cmdW42RangeVectorFunction(input)
+	case "w7f-labels-new":
+		out, err = cmdW7FLabelsNew(input)
 	default:
 		if fn := extraCommands[cmd]; fn != nil {
 			out, err = fn(input)
