@@ -564,3 +564,324 @@ fn lazy_batch_normalizes_zero_start_timestamps_from_real_xor2_chunk() {
         "every BatchIterator ST is zero and uses T"
     );
 }
+
+// ---------------------------------------------------------------------------
+// W8B end-to-end: the production LazyStorageSeries adapter must produce exactly
+// the same bits through the in-place handoff as through the default allocating
+// path, for non-overlapping and RF=3 overlapping histogram chunks.
+// ---------------------------------------------------------------------------
+
+struct W8bChunkSeries {
+    labels: Labels,
+    chunks: Vec<ChunkSlice>,
+}
+
+impl mimir_storage::series::Series for W8bChunkSeries {
+    fn labels(&self) -> Labels {
+        self.labels.clone()
+    }
+
+    fn iterator(&self) -> Box<dyn SeriesIterator> {
+        crate::batch::new_chunk_merge_iterator_owned(self.labels.clone(), self.chunks.clone())
+    }
+}
+
+struct W8bStorage {
+    series: Vec<Arc<dyn mimir_streamingpromql::operators::selectors::StorageSeries>>,
+}
+
+impl mimir_streamingpromql::operators::selectors::Storage for W8bStorage {
+    fn querier(
+        &self,
+        _mint: i64,
+        _maxt: i64,
+    ) -> Result<
+        Box<dyn mimir_streamingpromql::operators::selectors::StorageQuerier>,
+        mimir_streamingpromql::types::Error,
+    > {
+        Ok(Box::new(W8bQuerier {
+            series: self.series.clone(),
+        }))
+    }
+}
+
+struct W8bQuerier {
+    series: Vec<Arc<dyn mimir_streamingpromql::operators::selectors::StorageSeries>>,
+}
+
+impl mimir_streamingpromql::operators::selectors::StorageQuerier for W8bQuerier {
+    fn select(
+        &mut self,
+        _hints: &mimir_streamingpromql::operators::selectors::SelectHints,
+        matchers: &[mimir_tsdb::matcher::LabelMatcher],
+    ) -> Result<
+        Box<dyn mimir_streamingpromql::operators::selectors::StorageSeriesSet>,
+        mimir_streamingpromql::types::Error,
+    > {
+        let series = self
+            .series
+            .iter()
+            .filter(|series| {
+                matchers
+                    .iter()
+                    .all(|matcher| matcher.matches(series.labels().get(&matcher.name)))
+            })
+            .cloned()
+            .collect();
+        Ok(Box::new(W8bSeriesSet {
+            series,
+            index: None,
+        }))
+    }
+}
+
+struct W8bSeriesSet {
+    series: Vec<Arc<dyn mimir_streamingpromql::operators::selectors::StorageSeries>>,
+    index: Option<usize>,
+}
+
+impl mimir_streamingpromql::operators::selectors::StorageSeriesSet for W8bSeriesSet {
+    fn next(&mut self) -> bool {
+        let next = self.index.map_or(0, |index| index + 1);
+        if next >= self.series.len() {
+            self.index = Some(next);
+            return false;
+        }
+        self.index = Some(next);
+        true
+    }
+
+    fn at(&self) -> Option<Arc<dyn mimir_streamingpromql::operators::selectors::StorageSeries>> {
+        self.index.and_then(|index| self.series.get(index).cloned())
+    }
+}
+
+struct DefaultIntoIterator {
+    inner: Box<dyn mimir_streamingpromql::operators::selectors::StorageSeriesIterator>,
+}
+
+impl mimir_streamingpromql::operators::selectors::StorageSeriesIterator for DefaultIntoIterator {
+    fn next(&mut self) -> SelectorValueType {
+        self.inner.next()
+    }
+
+    fn seek(&mut self, timestamp: i64) -> SelectorValueType {
+        self.inner.seek(timestamp)
+    }
+
+    fn at_t(&self) -> i64 {
+        self.inner.at_t()
+    }
+
+    fn at_st(&self) -> i64 {
+        self.inner.at_st()
+    }
+
+    fn at(&self) -> (i64, f64) {
+        self.inner.at()
+    }
+
+    fn at_float_histogram(&mut self) -> (i64, Option<Arc<mimir_tsdb::chunkenc::FloatHistogram>>) {
+        self.inner.at_float_histogram()
+    }
+
+    fn current_type(&self) -> SelectorValueType {
+        self.inner.current_type()
+    }
+
+    fn err(&self) -> Option<mimir_streamingpromql::types::Error> {
+        self.inner.err()
+    }
+}
+
+struct DefaultIntoSeries {
+    inner: Arc<dyn mimir_streamingpromql::operators::selectors::StorageSeries>,
+}
+
+impl mimir_streamingpromql::operators::selectors::StorageSeries for DefaultIntoSeries {
+    fn labels(&self) -> &Labels {
+        self.inner.labels()
+    }
+
+    fn samples(&self) -> &[mimir_streamingpromql::operators::selectors::StorageSample] {
+        self.inner.samples()
+    }
+
+    fn lazy_iterator(
+        &self,
+    ) -> Option<Box<dyn mimir_streamingpromql::operators::selectors::StorageSeriesIterator>> {
+        Some(Box::new(DefaultIntoIterator {
+            inner: self.inner.lazy_iterator()?,
+        }))
+    }
+}
+
+fn w8b_run_query(
+    storage: Arc<dyn mimir_streamingpromql::operators::selectors::Storage>,
+    expr: &str,
+) -> mimir_streamingpromql::Value {
+    let engine = mimir_streamingpromql::Engine::new(
+        mimir_streamingpromql::EngineOptions::default(),
+        mimir_streamingpromql::QueryLimits::default(),
+    )
+    .expect("engine");
+    let mut query = engine
+        .new_range_query(storage, expr, 300_000, 2_100_000, 30_000)
+        .expect("range query");
+    let result = query.exec();
+    query.close();
+    assert!(result.is_success(), "{expr} failed: {:?}", result.error);
+    result.value
+}
+
+fn w8b_assert_histogram_bits_eq(
+    got: &mimir_tsdb::chunkenc::FloatHistogram,
+    want: &mimir_tsdb::chunkenc::FloatHistogram,
+    context: &str,
+) {
+    assert_eq!(
+        got.counter_reset_hint, want.counter_reset_hint,
+        "{context}: hint"
+    );
+    assert_eq!(got.schema, want.schema, "{context}: schema");
+    assert_eq!(
+        got.zero_threshold.to_bits(),
+        want.zero_threshold.to_bits(),
+        "{context}: zero threshold"
+    );
+    assert_eq!(
+        got.zero_count.to_bits(),
+        want.zero_count.to_bits(),
+        "{context}: zero count"
+    );
+    assert_eq!(
+        got.count.to_bits(),
+        want.count.to_bits(),
+        "{context}: count"
+    );
+    assert_eq!(got.sum.to_bits(), want.sum.to_bits(), "{context}: sum");
+    assert_eq!(
+        got.positive_spans, want.positive_spans,
+        "{context}: pos spans"
+    );
+    assert_eq!(
+        got.negative_spans, want.negative_spans,
+        "{context}: neg spans"
+    );
+    let bits = |values: &[f64]| {
+        values
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        bits(&got.positive_buckets),
+        bits(&want.positive_buckets),
+        "{context}: pos buckets"
+    );
+    assert_eq!(
+        bits(&got.negative_buckets),
+        bits(&want.negative_buckets),
+        "{context}: neg buckets"
+    );
+    assert_eq!(
+        bits(&got.custom_values),
+        bits(&want.custom_values),
+        "{context}: custom values"
+    );
+}
+
+fn w8b_assert_value_bits_eq(
+    got: &mimir_streamingpromql::Value,
+    want: &mimir_streamingpromql::Value,
+    context: &str,
+) {
+    let (mimir_streamingpromql::Value::Matrix(got), mimir_streamingpromql::Value::Matrix(want)) =
+        (got, want)
+    else {
+        assert_eq!(format!("{got:?}"), format!("{want:?}"), "{context}");
+        return;
+    };
+    assert_eq!(got.len(), want.len(), "{context}: series count");
+    for (got, want) in got.iter().zip(want) {
+        assert_eq!(got.metric, want.metric, "{context}: metric");
+        assert_eq!(
+            got.floats.len(),
+            want.floats.len(),
+            "{context}: float count"
+        );
+        for (got, want) in got.floats.iter().zip(&want.floats) {
+            assert_eq!(got.t, want.t, "{context}: float t");
+            assert_eq!(got.f.to_bits(), want.f.to_bits(), "{context}: float value");
+        }
+        assert_eq!(
+            got.histograms.len(),
+            want.histograms.len(),
+            "{context}: histogram count"
+        );
+        for (got, want) in got.histograms.iter().zip(&want.histograms) {
+            assert_eq!(got.t, want.t, "{context}: histogram t");
+            match (&got.h, &want.h) {
+                (Some(got), Some(want)) => w8b_assert_histogram_bits_eq(got, want, context),
+                (None, None) => {}
+                _ => panic!("{context}: histogram presence differs"),
+            }
+        }
+    }
+}
+
+#[test]
+fn w8b_lazy_inplace_matches_forced_default_for_histogram_queries() {
+    let labels = Labels::from_pairs([("__name__", "metric")]);
+    let chunk_a = histogram_chunk(0, 120);
+    let chunk_b = histogram_chunk(1_200_000, 120);
+    let layouts = vec![
+        ("nonoverlap", vec![chunk_a.clone(), chunk_b.clone()]),
+        (
+            "overlap_rf3",
+            vec![
+                chunk_a.clone(),
+                chunk_a.clone(),
+                chunk_a.clone(),
+                chunk_b.clone(),
+                chunk_b.clone(),
+                chunk_b,
+            ],
+        ),
+    ];
+    for (name, chunks) in layouts {
+        let lazy = Arc::new(LazyStorageSeries::new_for_bench(
+            labels.clone(),
+            Arc::new(W8bChunkSeries {
+                labels: labels.clone(),
+                chunks,
+            }),
+        ));
+        let lazy_series =
+            lazy as Arc<dyn mimir_streamingpromql::operators::selectors::StorageSeries>;
+        let default_series = Arc::new(DefaultIntoSeries {
+            inner: Arc::clone(&lazy_series),
+        })
+            as Arc<dyn mimir_streamingpromql::operators::selectors::StorageSeries>;
+        for expr in [
+            "rate(metric[5m])",
+            "sum(rate(metric[5m]))",
+            "histogram_quantile(0.9, sum(rate(metric[5m])))",
+            "metric",
+        ] {
+            let got = w8b_run_query(
+                Arc::new(W8bStorage {
+                    series: vec![Arc::clone(&lazy_series)],
+                }),
+                expr,
+            );
+            let want = w8b_run_query(
+                Arc::new(W8bStorage {
+                    series: vec![Arc::clone(&default_series)],
+                }),
+                expr,
+            );
+            w8b_assert_value_bits_eq(&got, &want, &format!("{name} {expr}"));
+        }
+    }
+}
