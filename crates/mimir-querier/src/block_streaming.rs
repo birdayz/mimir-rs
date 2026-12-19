@@ -338,6 +338,16 @@ pub trait ChunkStreamReader: Send + Sync {
     fn get_chunks(&self, series_index: u64) -> Result<Vec<AggrChunk>, StreamError>;
 }
 
+/// Go `slices.SortFunc(allChunks, func(a, b) { return cmp.Compare(a.MinTime, b.MinTime) })`
+/// from `blockStreamingQuerierSeries.Iterator`. The strict-increasing check is only an
+/// identity fast path; non-strict input must use Go's pdqsort because it may permute ties.
+pub fn sort_aggr_chunks_by_min_time(chunks: &mut [AggrChunk]) {
+    if chunks.windows(2).all(|w| w[0].min_time < w[1].min_time) {
+        return;
+    }
+    mimir_common::gosort::sort_by(chunks, |a, b| a.min_time < b.min_time);
+}
+
 pub struct BlockStreamingQuerierSeries {
     labels: Labels,
     series_idx_start: usize,
@@ -346,21 +356,41 @@ pub struct BlockStreamingQuerierSeries {
 }
 
 impl BlockStreamingQuerierSeries {
+    pub fn new(
+        labels: Labels,
+        series_idx_start: usize,
+        series_idx_end: usize,
+        stream_reader: Arc<dyn ChunkStreamReader>,
+    ) -> Self {
+        Self {
+            labels,
+            series_idx_start,
+            series_idx_end,
+            stream_reader,
+        }
+    }
+
     pub fn labels(&self) -> Labels {
         self.labels.clone()
     }
     fn iterator_inner(&self) -> Box<dyn SeriesIterator> {
-        let mut all_chunks = Vec::new();
-        for idx in self.series_idx_start..=self.series_idx_end {
+        let mut all_chunks = match self.stream_reader.get_chunks(self.series_idx_start as u64) {
+            Ok(chunks) => chunks,
+            Err(err) => return new_err_iterator(err.to_string()),
+        };
+        for idx in self.series_idx_start + 1..=self.series_idx_end {
             match self.stream_reader.get_chunks(idx as u64) {
-                Ok(chunks) => all_chunks.extend(chunks),
+                Ok(chunks) => {
+                    all_chunks.reserve(chunks.len());
+                    all_chunks.extend(chunks);
+                }
                 Err(err) => return new_err_iterator(mimir_storage::series::StorageError::new(err)),
             }
         }
         if all_chunks.is_empty() {
             return new_err_iterator(NO_CHUNKS_ERROR);
         }
-        all_chunks.sort_by_key(|chunk| chunk.min_time);
+        sort_aggr_chunks_by_min_time(&mut all_chunks);
         new_block_querier_series_iterator(None, self.labels.clone(), all_chunks)
     }
 }

@@ -200,6 +200,12 @@ func main() {
 		out, err = cmdW42RangeVectorFunction(input)
 	case "w7f-labels-new":
 		out, err = cmdW7FLabelsNew(input)
+	case "w8d-sortfunc-min-time":
+		out, err = cmdW8DSortFuncMinTime(input)
+	case "w8d-sortfunc-min-time-batch":
+		out, err = cmdW8DSortFuncMinTimeBatch(input)
+	case "w8d-block-streaming-iterator":
+		out, err = cmdW8DBlockStreamingIterator(input)
 	default:
 		if fn := extraCommands[cmd]; fn != nil {
 			out, err = fn(input)
