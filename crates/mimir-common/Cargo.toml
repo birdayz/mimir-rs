@@ -50,3 +50,7 @@ tempfile = { workspace = true }
 tokio-stream = { workspace = true }
 tower = { workspace = true }
 http = "1"
+
+[[bench]]
+name = "wave7a_receive_wire"
+harness = false

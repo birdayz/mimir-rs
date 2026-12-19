@@ -39,3 +39,7 @@ rand = { workspace = true }
 [[bench]]
 name = "wire_codecs"
 harness = false
+
+[[bench]]
+name = "wave7a_wire_cursor"
+harness = false
