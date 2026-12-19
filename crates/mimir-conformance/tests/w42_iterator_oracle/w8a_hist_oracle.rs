@@ -979,9 +979,8 @@ fn decode_chunk_truncation_every_byte_for_all_histogram_encodings() {
                         assert_eq!(scan, go_values, "{}: len={len} scan", encoding.name);
                     } else {
                         // Go's bstreamReader pads short tails with the final byte and
-                        // returns zero-valued samples. Both f83de181 and W8A reject
-                        // these prefixes, so this pre-existing Go/Rust difference is
-                        // checked against the frozen decoder, not silently equated.
+                        // returns zero-valued samples. Both pre-W8A and W8A Rust reject
+                        // these prefixes; count them here rather than equating to Go.
                         go_short_tail_ok += 1;
                     }
                 }

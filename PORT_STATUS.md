@@ -225,6 +225,6 @@ Go's histogram chunk decoder also accepts some short-tail truncations that expos
 zero-valued samples (for example a 6-byte prefix of a valid integer-histogram
 chunk), while both the pre-W8A and W8A Rust decoders report
 `unexpected end of chunk bitstream`. This short-tail behavior predates W8A and
-is kept unchanged; the W8A oracle compares all normal truncation points and the
-Rust-only truncation test requires exact parity with the frozen pre-W8A decoder
-at every byte.
+is kept unchanged; the W8A oracle compares all normal truncation points while
+Rust truncation tests check `batch_into` against `scan()` at every byte and
+golden tests check batch merging against the frozen pre-W8A merge layer.
