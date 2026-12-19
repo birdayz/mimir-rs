@@ -8,6 +8,8 @@ use crate::raw_wire::{
     check_field_wire_type, enter_nested_message, RawDecodeError, RawDecodeResult, WireCursor,
     WireType, RECURSION_LIMIT,
 };
+use std::ops::Range;
+
 use bytes::{Buf, Bytes};
 use prost::Message as _;
 
@@ -39,9 +41,16 @@ pub struct RawQueryStreamSeriesChunks {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RawLabelSpan {
+    pub name: Range<usize>,
+    pub value: Range<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RawQueryStreamResponse {
     pub streaming_series: Vec<RawQueryStreamSeries>,
-    pub label_ranges: Vec<std::ops::Range<usize>>,
+    pub label_ranges: Vec<Range<usize>>,
+    pub label_spans: Vec<RawLabelSpan>,
     pub is_end_of_series_stream: bool,
     pub streaming_series_chunks: Vec<RawQueryStreamSeriesChunks>,
     pub encoded_len: usize,
@@ -71,6 +80,7 @@ impl RawQueryStreamFrame {
                         payload,
                         start,
                         &mut parsed.label_ranges,
+                        &mut parsed.label_spans,
                         nested_depth,
                     )?;
                     parsed.streaming_series.push(series);
@@ -206,14 +216,13 @@ impl RawQueryStreamFrame {
         ranges.reserve(self.parsed.streaming_series.len());
         for series in &self.parsed.streaming_series {
             let start = out.len();
-            for pair in
-                &self.parsed.label_ranges[series.label_ranges_start..series.label_ranges_end]
-            {
-                out.push(decode_label_pair(
-                    &self.frame[pair.clone()],
-                    RECURSION_LIMIT - 2,
-                )?);
-            }
+            let range = series.label_ranges_start..series.label_ranges_end;
+            push_query_series_pairs(
+                &self.frame,
+                &self.parsed.label_ranges[range.clone()],
+                &self.parsed.label_spans[range.clone()],
+                out,
+            )?;
             ranges.push(start..out.len());
         }
         Ok(())
@@ -232,12 +241,13 @@ impl RawQueryStreamFrame {
             .get(index)
             .ok_or_else(|| RawDecodeError::new("series index out of range"))?;
         let start = out.len();
-        for pair in &self.parsed.label_ranges[series.label_ranges_start..series.label_ranges_end] {
-            out.push(decode_label_pair(
-                &self.frame[pair.clone()],
-                RECURSION_LIMIT - 2,
-            )?);
-        }
+        let range = series.label_ranges_start..series.label_ranges_end;
+        push_query_series_pairs(
+            &self.frame,
+            &self.parsed.label_ranges[range.clone()],
+            &self.parsed.label_spans[range.clone()],
+            out,
+        )?;
         Ok(out.len() - start)
     }
 
@@ -268,7 +278,8 @@ impl RawQueryStreamFrameDecoder {
 fn decode_query_stream_series(
     payload: &[u8],
     frame_start: usize,
-    label_ranges: &mut Vec<std::ops::Range<usize>>,
+    label_ranges: &mut Vec<Range<usize>>,
+    label_spans: &mut Vec<RawLabelSpan>,
     remaining_depth: usize,
 ) -> RawDecodeResult<RawQueryStreamSeries> {
     let mut cursor = WireCursor::new(payload);
@@ -283,9 +294,14 @@ fn decode_query_stream_series(
                 let nested_depth = enter_nested_message(remaining_depth)?;
                 let label = cursor.read_len_delimited()?;
                 let start = label.as_ptr() as usize - payload.as_ptr() as usize;
-                let label_len = label_pair_encoded_len(label, nested_depth)?;
+                let (name, value, label_len) = decode_label_pair_spans(label, nested_depth)?;
                 payload_len += 1 + crate::raw_wire::varint_len(label_len as u64) + label_len;
                 label_ranges.push(frame_start + start..frame_start + start + label.len());
+                let label_start = frame_start + start;
+                label_spans.push(RawLabelSpan {
+                    name: absolute_label_span(payload, frame_start, label_start, name),
+                    value: absolute_label_span(payload, frame_start, label_start, value),
+                });
             }
             2 => {
                 check_field_wire_type(tag, wire_type, WireType::Varint)?;
@@ -305,7 +321,23 @@ fn decode_query_stream_series(
     })
 }
 
-fn label_pair_encoded_len(payload: &[u8], remaining_depth: usize) -> RawDecodeResult<usize> {
+fn absolute_label_span(
+    payload: &[u8],
+    frame_start: usize,
+    label_start: usize,
+    bytes: &[u8],
+) -> Range<usize> {
+    if bytes.is_empty() {
+        return label_start..label_start;
+    }
+    let start = frame_start + bytes.as_ptr() as usize - payload.as_ptr() as usize;
+    start..start + bytes.len()
+}
+
+fn decode_label_pair_spans(
+    payload: &[u8],
+    remaining_depth: usize,
+) -> RawDecodeResult<(&[u8], &[u8], usize)> {
     let (name, value) = decode_label_pair_bytes(payload, remaining_depth)?;
     let mut len = 0usize;
     if !name.is_empty() {
@@ -314,7 +346,61 @@ fn label_pair_encoded_len(payload: &[u8], remaining_depth: usize) -> RawDecodeRe
     if !value.is_empty() {
         len += 1 + crate::raw_wire::varint_len(value.len() as u64) + value.len();
     }
-    Ok(len)
+    Ok((name, value, len))
+}
+
+fn push_query_series_pairs<'a>(
+    frame: &'a [u8],
+    ranges: &[Range<usize>],
+    spans: &[RawLabelSpan],
+    out: &mut Vec<(&'a str, &'a str)>,
+) -> RawDecodeResult<()> {
+    debug_assert_eq!(ranges.len(), spans.len());
+    let whole_range = match (ranges.first(), ranges.last()) {
+        (Some(first), Some(last)) => first.start..last.end,
+        _ => 0..0,
+    };
+    let whole = if whole_range.is_empty() {
+        None
+    } else {
+        simdutf8::basic::from_utf8(&frame[whole_range.clone()]).ok()
+    };
+    for span in spans {
+        let name = query_span_str(
+            frame,
+            whole_range.start,
+            whole,
+            &span.name,
+            "invalid UTF-8 in QueryStream label name",
+        )?;
+        let value = query_span_str(
+            frame,
+            whole_range.start,
+            whole,
+            &span.value,
+            "invalid UTF-8 in QueryStream label value",
+        )?;
+        out.push((name, value));
+    }
+    Ok(())
+}
+
+fn query_span_str<'a>(
+    frame: &'a [u8],
+    base: usize,
+    whole: Option<&'a str>,
+    range: &Range<usize>,
+    error: &'static str,
+) -> RawDecodeResult<&'a str> {
+    if range.is_empty() {
+        return Ok("");
+    }
+    if let Some(whole) = whole {
+        if let Some(s) = whole.get(range.start - base..range.end - base) {
+            return Ok(s);
+        }
+    }
+    simdutf8::basic::from_utf8(&frame[range.clone()]).map_err(|_| RawDecodeError::new(error))
 }
 
 fn decode_label_pair_bytes(
@@ -339,16 +425,6 @@ fn decode_label_pair_bytes(
         }
     }
     Ok((name, value))
-}
-
-fn decode_label_pair(payload: &[u8], remaining_depth: usize) -> RawDecodeResult<(&str, &str)> {
-    let (name, value) = decode_label_pair_bytes(payload, remaining_depth)?;
-    Ok((
-        simdutf8::basic::from_utf8(name)
-            .map_err(|_| RawDecodeError::new("invalid UTF-8 in QueryStream label name"))?,
-        simdutf8::basic::from_utf8(value)
-            .map_err(|_| RawDecodeError::new("invalid UTF-8 in QueryStream label value"))?,
-    ))
 }
 
 fn decode_query_stream_chunks(

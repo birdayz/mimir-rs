@@ -554,6 +554,15 @@ impl SharedPromLabels {
     }
 
     #[inline]
+    pub fn has_valid_stringlabels(&self) -> Result<(), &'static str> {
+        self.inner
+            .stringlabels
+            .as_ref()
+            .map(|_| ())
+            .ok_or("string too long to encode as label")
+    }
+
+    #[inline]
     pub fn try_stringlabels_bytes(&self) -> Result<Bytes, &'static str> {
         self.try_valid_stringlabels()
             .map(ValidStringLabels::into_bytes)
