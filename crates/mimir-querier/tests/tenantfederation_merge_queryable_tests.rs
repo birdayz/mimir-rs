@@ -595,7 +595,7 @@ fn test_merge_queryable_select() {
 
     let set = with_error.select(&[]);
     assert_eq!(
-        set.err().as_deref(),
+        set.err().map(|e| e.to_string()).as_deref(),
         Some("error querying tenant_id team-b: failure xyz")
     );
 }
@@ -978,7 +978,11 @@ fn test_federated_merge_querier_label_values_synthetic_and_original_id_label() {
     }
 
     impl LazyQueryable for RecordingLazyQueryable {
-        fn querier(&self, _: i64, _: i64) -> Result<Box<dyn LazyQuerier>, String> {
+        fn querier(
+            &self,
+            _: i64,
+            _: i64,
+        ) -> Result<Box<dyn LazyQuerier>, mimir_storage::series::StorageError> {
             Ok(Box::new(RecordingLazyQuerier {
                 calls: Arc::clone(&self.calls),
                 per_tenant_values: self.per_tenant_values.clone(),
@@ -1026,7 +1030,7 @@ fn test_federated_merge_querier_label_values_synthetic_and_original_id_label() {
             Ok((Vec::new(), Annotations::new()))
         }
 
-        fn close(&self) -> Result<(), String> {
+        fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
             Ok(())
         }
     }
@@ -1233,7 +1237,10 @@ fn test_merge_series_set_chained_series_propagates_iterator_err() {
     assert!(merged.next());
     let mut iter = merged.at().iterator();
     assert_eq!(iter.next(), SampleValueKind::None);
-    assert_eq!(iter.err(), Some("iterator read failed".to_string()));
+    assert_eq!(
+        iter.err().map(|err| err.to_string()),
+        Some("iterator read failed".to_string())
+    );
 }
 
 fn merge_keys(sets: Vec<Box<dyn SeriesSet>>) -> Vec<String> {
@@ -1482,7 +1489,10 @@ fn test_merge_series_set_errors_and_warnings_propagate() {
         ArcSeriesSet::new(vec![std::sync::Arc::new(mk("b"))]).with_error("ignored", &["w2", "w1"]),
     );
     let mut merged = MergeSeriesSet::new(vec![first, second], 0);
-    assert_eq!(merged.err(), Some("boom".to_string()));
+    assert_eq!(
+        merged.err().map(|err| err.to_string()),
+        Some("boom".to_string())
+    );
     assert_eq!(
         merged.warnings(),
         vec!["w1".to_string(), "w2".to_string(), "w1".to_string()]

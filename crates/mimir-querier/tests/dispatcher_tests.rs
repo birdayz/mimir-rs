@@ -323,7 +323,7 @@ impl mimir_storage::lazyquery::Queryable for MemoryStorageQueryable {
         &self,
         mint: i64,
         maxt: i64,
-    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, String> {
+    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError> {
         let storage = self.storage.clone();
         let series = storage
             .series
@@ -442,7 +442,7 @@ impl mimir_storage::lazyquery::Querier for MemoryStorageQuerier {
         Ok((Vec::new(), mimir_storage::series::Annotations::new()))
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         Ok(())
     }
 }
@@ -834,7 +834,7 @@ impl mimir_storage::lazyquery::Queryable for ErrorQueryable {
         &self,
         _mint: i64,
         _maxt: i64,
-    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, String> {
+    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError> {
         Ok(Box::new(ErrorQuerier {
             err: self.err.clone(),
         }))
@@ -853,7 +853,7 @@ impl mimir_storage::lazyquery::Querier for ErrorQuerier {
         _hints: Option<&mimir_storage::lazyquery::SelectHints>,
         _matchers: &[mimir_tsdb::matcher::LabelMatcher],
     ) -> Box<dyn mimir_storage::series::SeriesSet> {
-        struct ErrSeriesSet(String);
+        struct ErrSeriesSet(mimir_storage::series::StorageError);
         impl mimir_storage::series::SeriesSet for ErrSeriesSet {
             fn next(&mut self) -> bool {
                 false
@@ -861,14 +861,14 @@ impl mimir_storage::lazyquery::Querier for ErrorQuerier {
             fn at(&mut self) -> Option<Arc<dyn mimir_storage::series::Series>> {
                 None
             }
-            fn err(&self) -> Option<String> {
-                Some(self.0.clone())
+            fn err(&self) -> Option<mimir_storage::series::StorageError> {
+                Some(self.0.clone().into())
             }
             fn warnings(&self) -> mimir_storage::series::Annotations {
                 mimir_storage::series::Annotations::new()
             }
         }
-        Box::new(ErrSeriesSet(self.err.clone()))
+        Box::new(ErrSeriesSet(self.err.clone().into()))
     }
 
     fn label_values(
@@ -890,7 +890,7 @@ impl mimir_storage::lazyquery::Querier for ErrorQuerier {
         Err(self.err.clone())
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         Ok(())
     }
 }
@@ -958,7 +958,7 @@ impl mimir_storage::lazyquery::Queryable for CountingQueryable {
         &self,
         mint: i64,
         maxt: i64,
-    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, String> {
+    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError> {
         self.queriers
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner.querier(mint, maxt)
@@ -1073,7 +1073,7 @@ fn test_dispatcher_storage_error_type_by_error_id() {
         ),
         (
             "the query exceeded the maximum number of chunks (err-mimir-max-chunks-per-query)",
-            QueryErrorType::Execution,
+            QueryErrorType::Internal,
         ),
     ];
     let (engine, planner, _) = test_engine();
@@ -1125,7 +1125,7 @@ impl mimir_storage::lazyquery::Queryable for StalledQueryable {
         &self,
         _mint: i64,
         _maxt: i64,
-    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, String> {
+    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError> {
         Ok(Box::new(StalledQuerier {
             entered: Arc::clone(&self.entered),
             exited: Arc::clone(&self.exited),
@@ -1151,7 +1151,7 @@ impl mimir_storage::lazyquery::Querier for StalledQuerier {
         _matchers: &[mimir_tsdb::matcher::LabelMatcher],
     ) -> Box<dyn mimir_storage::series::SeriesSet> {
         use std::sync::atomic::Ordering;
-        struct ErrSeriesSet(String);
+        struct ErrSeriesSet(mimir_storage::series::StorageError);
         impl mimir_storage::series::SeriesSet for ErrSeriesSet {
             fn next(&mut self) -> bool {
                 false
@@ -1159,7 +1159,7 @@ impl mimir_storage::lazyquery::Querier for StalledQuerier {
             fn at(&mut self) -> Option<Arc<dyn mimir_storage::series::Series>> {
                 None
             }
-            fn err(&self) -> Option<String> {
+            fn err(&self) -> Option<mimir_storage::series::StorageError> {
                 Some(self.0.clone())
             }
             fn warnings(&self) -> mimir_storage::series::Annotations {
@@ -1175,10 +1175,40 @@ impl mimir_storage::lazyquery::Querier for StalledQuerier {
             std::thread::sleep(Duration::from_millis(2));
         }
         self.exited.fetch_add(1, Ordering::SeqCst);
-        Box::new(ErrSeriesSet(match cancel.cause() {
-            Some(cause) => format!("aborted stream because query was cancelled: {cause}"),
-            None => "stalled stream was never cancelled".to_string(),
-        }))
+        let err = match cancel.err() {
+            Some(mimir_common::errors::ContextError::Canceled) => {
+                let cause = cancel
+                    .cause_error()
+                    .unwrap_or_else(|| Arc::new(mimir_common::errors::ContextError::Canceled));
+                mimir_storage::series::StorageError::new(
+                    mimir_common::errors::ErrorWithStatus::new(
+                        "context canceled",
+                        tonic::Code::Cancelled,
+                        None,
+                    )
+                    .with_underlying_arc(cause)
+                    .with_ctx_err(mimir_common::errors::ContextError::Canceled),
+                )
+            }
+            Some(mimir_common::errors::ContextError::DeadlineExceeded) => {
+                let cause = cancel.cause_error().unwrap_or_else(|| {
+                    Arc::new(mimir_common::errors::ContextError::DeadlineExceeded)
+                });
+                mimir_storage::series::StorageError::new(
+                    mimir_common::errors::ErrorWithStatus::new(
+                        "context deadline exceeded",
+                        tonic::Code::DeadlineExceeded,
+                        None,
+                    )
+                    .with_underlying_arc(cause)
+                    .with_ctx_err(mimir_common::errors::ContextError::DeadlineExceeded),
+                )
+            }
+            None => mimir_storage::series::StorageError::msg(
+                "stalled stream was never cancelled",
+            ),
+        };
+        Box::new(ErrSeriesSet(err))
     }
 
     fn label_values(
@@ -1200,7 +1230,7 @@ impl mimir_storage::lazyquery::Querier for StalledQuerier {
         Err("unsupported".to_string())
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         Ok(())
     }
 }
@@ -1211,9 +1241,14 @@ struct StalledRun {
     exited: usize,
 }
 
+enum WorkerCancelCause {
+    Canceled(&'static str),
+    DeadlineExceeded,
+}
+
 async fn run_stalled_query_with_cause(
     query_timeout: Option<Duration>,
-    cancel_worker: Option<(Duration, &'static str)>,
+    cancel_worker: Option<(Duration, WorkerCancelCause)>,
 ) -> StalledRun {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let (engine, planner, _) = test_engine();
@@ -1260,7 +1295,13 @@ async fn run_stalled_query_with_cause(
             if !after.is_zero() {
                 tokio::time::sleep(after).await;
             }
-            worker_ctx.cancel(cause);
+            match cause {
+                WorkerCancelCause::Canceled(cause) => worker_ctx.cancel(cause),
+                WorkerCancelCause::DeadlineExceeded => worker_ctx.cancel_with_error(
+                    Arc::new(mimir_common::errors::ContextError::DeadlineExceeded),
+                    mimir_querier::worker::context::WorkerEndReason::Deadline,
+                ),
+            }
         });
     }
     let handler_stream = stream.clone();
@@ -1345,7 +1386,7 @@ async fn test_dispatcher_query_timeout_aborts_a_stalled_storage_stream() {
         panic!("expected a timeout error, got {messages:#?}");
     };
     assert_eq!(QueryErrorType::Internal as i32, error.r#type, "{error:?}");
-    assert_eq!(error.message, "context deadline exceeded: query timed out");
+    assert_eq!(error.message, "context deadline exceeded");
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -1376,7 +1417,10 @@ async fn test_dispatcher_already_canceled_parent_beats_ready_local_timer() {
     )
     .with_query_timeout(Duration::from_nanos(1));
     let worker_ctx = tenant_context("tenant-1");
-    worker_ctx.cancel("context deadline exceeded");
+    worker_ctx.cancel_with_error(
+        Arc::new(mimir_common::errors::ContextError::DeadlineExceeded),
+        mimir_querier::worker::context::WorkerEndReason::Deadline,
+    );
     let handler_stream = stream.clone();
     tokio::task::spawn_blocking(move || {
         dispatcher.handle_protobuf(&worker_ctx, Some(&req), None, handler_stream);
@@ -1388,7 +1432,7 @@ async fn test_dispatcher_already_canceled_parent_beats_ready_local_timer() {
     let Some(Data::Error(error)) = &messages[0].data else {
         panic!("expected a timeout error, got {messages:#?}");
     };
-    assert_eq!(QueryErrorType::Timeout as i32, error.r#type, "{error:?}");
+    assert_eq!(QueryErrorType::Internal as i32, error.r#type, "{error:?}");
     assert_eq!(error.message, "context deadline exceeded");
 }
 
@@ -1402,7 +1446,7 @@ async fn test_dispatcher_storage_error_not_overwritten_when_local_timer_fires_du
         returned_notify: Arc<tokio::sync::Notify>,
         allow_finish: Arc<tokio::sync::Notify>,
     }
-    struct RacingErrSeriesSet(String);
+    struct RacingErrSeriesSet(mimir_storage::series::StorageError);
     impl mimir_storage::series::SeriesSet for RacingErrSeriesSet {
         fn next(&mut self) -> bool {
             false
@@ -1410,8 +1454,8 @@ async fn test_dispatcher_storage_error_not_overwritten_when_local_timer_fires_du
         fn at(&mut self) -> Option<Arc<dyn mimir_storage::series::Series>> {
             None
         }
-        fn err(&self) -> Option<String> {
-            Some(self.0.clone())
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
+            Some(self.0.clone().into())
         }
         fn warnings(&self) -> mimir_storage::series::Annotations {
             mimir_storage::series::Annotations::new()
@@ -1422,7 +1466,7 @@ async fn test_dispatcher_storage_error_not_overwritten_when_local_timer_fires_du
             &self,
             _: i64,
             _: i64,
-        ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, String> {
+        ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(RacingErrorQuerier {
                 returned_notify: Arc::clone(&self.returned_notify),
                 allow_finish: Arc::clone(&self.allow_finish),
@@ -1441,7 +1485,11 @@ async fn test_dispatcher_storage_error_not_overwritten_when_local_timer_fires_du
             tokio::runtime::Handle::current().block_on(self.allow_finish.notified());
             // Return an independent storage timeout error AFTER the local timer has fired.
             Box::new(RacingErrSeriesSet(
-                "query timed out in storage select".to_string(),
+                mimir_storage::series::StorageError::new(
+                    mimir_common::errors::promql::ErrQueryTimeout(
+                        "storage select".to_string(),
+                    ),
+                ),
             ))
         }
         fn label_values(
@@ -1461,7 +1509,7 @@ async fn test_dispatcher_storage_error_not_overwritten_when_local_timer_fires_du
         ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
             Ok((Vec::new(), mimir_storage::series::Annotations::new()))
         }
-        fn close(&self) -> Result<(), String> {
+        fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
             Ok(())
         }
     }
@@ -1513,10 +1561,10 @@ async fn test_dispatcher_storage_error_not_overwritten_when_local_timer_fires_du
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_dispatcher_inherited_deadline_returns_timeout_not_local_internal() {
+async fn test_dispatcher_inherited_deadline_returns_storage_internal_not_local_timeout() {
     let run = run_stalled_query_with_cause(
         Some(Duration::from_secs(60)),
-        Some((Duration::ZERO, "context deadline exceeded")),
+        Some((Duration::ZERO, WorkerCancelCause::DeadlineExceeded)),
     )
     .await;
     assert_eq!(1, run.entered);
@@ -1525,11 +1573,8 @@ async fn test_dispatcher_inherited_deadline_returns_timeout_not_local_internal()
     let Some(Data::Error(error)) = &run.messages[0].data else {
         panic!("expected a timeout error, got {:#?}", run.messages);
     };
-    assert_eq!(QueryErrorType::Timeout as i32, error.r#type, "{error:?}");
-    assert!(
-        !error.message.contains("query timed out"),
-        "inherited deadline must not fabricate local timeout cause: {error:?}"
-    );
+    assert_eq!(QueryErrorType::Internal as i32, error.r#type, "{error:?}");
+    assert_eq!(error.message, "context deadline exceeded");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1544,8 +1589,12 @@ async fn test_dispatcher_storage_query_timeout_remains_timeout() {
         fn at(&mut self) -> Option<Arc<dyn mimir_storage::series::Series>> {
             None
         }
-        fn err(&self) -> Option<String> {
-            Some("query timed out in storage select".to_string())
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
+            Some(mimir_storage::series::StorageError::new(
+                mimir_common::errors::promql::ErrQueryTimeout(
+                    "storage select".to_string(),
+                ),
+            ))
         }
         fn warnings(&self) -> mimir_storage::series::Annotations {
             mimir_storage::series::Annotations::new()
@@ -1556,7 +1605,7 @@ async fn test_dispatcher_storage_query_timeout_remains_timeout() {
             &self,
             _: i64,
             _: i64,
-        ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, String> {
+        ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(TimeoutStorageQuerier))
         }
     }
@@ -1587,7 +1636,7 @@ async fn test_dispatcher_storage_query_timeout_remains_timeout() {
         ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
             Ok((Vec::new(), mimir_storage::series::Annotations::new()))
         }
-        fn close(&self) -> Result<(), String> {
+        fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
             Ok(())
         }
     }
@@ -1633,7 +1682,10 @@ async fn test_dispatcher_storage_query_timeout_remains_timeout() {
 async fn test_dispatcher_worker_cancellation_aborts_a_stalled_storage_stream() {
     let run = run_stalled_query_with_cause(
         Some(Duration::from_secs(60)),
-        Some((Duration::ZERO, "query cancelled by the frontend")),
+        Some((
+            Duration::ZERO,
+            WorkerCancelCause::Canceled("query cancelled by the frontend"),
+        )),
     )
     .await;
     assert_eq!(1, run.entered);
@@ -1643,13 +1695,17 @@ async fn test_dispatcher_worker_cancellation_aborts_a_stalled_storage_stream() {
         panic!("expected a canceled error, got {:#?}", run.messages);
     };
     assert_eq!(QueryErrorType::Canceled as i32, error.r#type, "{error:?}");
+    assert_eq!(error.message, "context canceled");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_dispatcher_zero_query_timeout_disables_the_deadline() {
     let run = run_stalled_query_with_cause(
         Some(Duration::ZERO),
-        Some((Duration::from_millis(50), "query cancelled by the frontend")),
+        Some((
+            Duration::from_millis(50),
+            WorkerCancelCause::Canceled("query cancelled by the frontend"),
+        )),
     )
     .await;
     assert_eq!(1, run.entered);
@@ -1658,6 +1714,7 @@ async fn test_dispatcher_zero_query_timeout_disables_the_deadline() {
         panic!("expected a canceled error, got {:#?}", run.messages);
     };
     assert_eq!(QueryErrorType::Canceled as i32, error.r#type, "{error:?}");
+    assert_eq!(error.message, "context canceled");
 }
 
 struct CancelOnIterateSeries {
@@ -1671,7 +1728,10 @@ impl mimir_storage::series::Series for CancelOnIterateSeries {
     }
 
     fn iterator(&self) -> Box<dyn mimir_storage::series::SeriesIterator> {
-        self.cancel.cancel_with("context deadline exceeded");
+        self.cancel.cancel_with_error(
+            std::sync::Arc::new(mimir_common::errors::ContextError::Canceled),
+            mimir_querier::block_streaming::EndReason::Canceled,
+        );
         self.inner.iterator()
     }
 }
@@ -1686,7 +1746,7 @@ impl mimir_storage::lazyquery::Queryable for CancelOnLastSeriesQueryable {
         &self,
         mint: i64,
         maxt: i64,
-    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, String> {
+    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError> {
         Ok(Box::new(CancelOnLastSeriesQuerier {
             inner: self.inner.querier(mint, maxt)?,
             last_idx: self.last_idx,
@@ -1744,7 +1804,7 @@ impl mimir_storage::lazyquery::Querier for CancelOnLastSeriesQuerier {
         self.inner.label_names(ctx, hints, matchers)
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         self.inner.close()
     }
 }
@@ -1796,8 +1856,8 @@ load 10s
     let Some(Data::Error(error)) = &last.data else {
         panic!("expected a terminal timeout error, got {messages:#?}");
     };
-    assert_eq!(QueryErrorType::Timeout as i32, error.r#type, "{error:?}");
-    assert_eq!(error.message, "context deadline exceeded");
+    assert_eq!(QueryErrorType::Canceled as i32, error.r#type, "{error:?}");
+    assert_eq!(error.message, "context canceled");
     assert!(
         !messages.iter().any(|message| matches!(
             message.data,

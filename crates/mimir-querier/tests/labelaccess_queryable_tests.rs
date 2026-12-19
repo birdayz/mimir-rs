@@ -372,8 +372,8 @@ fn test_label_access_storage_series_set_defers_skip_until_iteration() {
         fn at_st(&self) -> i64 {
             0
         }
-        fn err(&self) -> Option<String> {
-            self.err.clone()
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
+            self.err.clone().map(Into::into)
         }
     }
 
@@ -417,7 +417,7 @@ fn test_label_access_storage_series_set_defers_skip_until_iteration() {
         fn at(&mut self) -> Option<Arc<dyn Series>> {
             self.items.get(self.pos as usize).cloned()
         }
-        fn err(&self) -> Option<String> {
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
             None
         }
         fn warnings(&self) -> Annotations {
@@ -532,7 +532,7 @@ fn test_label_access_storage_series_set_propagates_skipped_series_iterator_error
     let mut iter = series.iterator();
     assert_eq!(iter.next(), ValueType::None);
     assert_eq!(
-        iter.err().as_deref(),
+        iter.err().map(|err| err.to_string()).as_deref(),
         Some("chunk limit exceeded while draining skipped series")
     );
     assert!(!set.next());

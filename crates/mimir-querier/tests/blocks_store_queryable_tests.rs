@@ -422,7 +422,7 @@ fn test_blocks_store_querier_select_closed_before_select_finishes() {
         Some(&hints),
         &[support::regex("__name__", ".*")],
     );
-    assert_eq!(set.err().as_deref(), Some(ERR_ALREADY_CLOSED));
+    assert_eq!(set.err().map(|e| e.to_string()).as_deref(), Some(ERR_ALREADY_CLOSED));
     assert!(!set.next());
 }
 
@@ -460,7 +460,89 @@ fn test_blocks_store_querier_select_cancelled_context() {
             Some(&hints),
             &[support::eq("__name__", "test_metric")],
         );
-        let err = set.err().unwrap_or_default();
+        let err = set.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(err.contains("context canceled"), "{err}");
+    }
+}
+
+// W8-E0-D: Go removes the post-query_fn cancellation shortcut; a query_fn that
+// finishes (even with cancellation already latched) goes through the normal
+// consistency check and complete() bookkeeping.
+#[test]
+fn consistency_check_counts_complete_even_if_ctx_cancelled_after_query_fn() {
+    use mimir_querier::blocks_store_queryable::{BlocksStoreQueryContext, QueryError};
+
+    for (queried_blocks, expect_ok) in [(vec![Ulid::from_parts(1, 0)], true), (vec![], false)] {
+        let block = Ulid::from_parts(1, 0);
+        let finder = Arc::new(support::MockFinder::new(Ok((
+            Blocks(vec![support::block(1)]),
+            Some(support::meta()),
+        ))));
+        let stores = Arc::new(support::MockStore::new(vec![support::store_clients(vec![(
+            Arc::new(support::MockClient::default()),
+            vec![vec![block]],
+        )])]));
+        let registry = Registry::new();
+        let q = test_querier(finder, stores, Some(&registry));
+        let mut ctx: BlocksStoreQueryContext = support::ctx();
+        ctx.cancellation = support::ctx().cancellation;
+        let finder: Arc<dyn mimir_querier::blocks_store_queryable::BlocksFinder> =
+            Arc::new(support::MockFinder::new(Ok((
+                Blocks(vec![support::block(1)]),
+                Some(support::meta()),
+            ))));
+        let stores: Arc<dyn mimir_querier::blocks_store_queryable::BlocksStoreSet> =
+            Arc::new(support::MockStore::new(vec![support::store_clients(vec![(
+                Arc::new(support::MockClient::default()),
+                vec![vec![block]],
+            )])]));
+        let result = q.query_with_consistency_check(
+            &ctx,
+            &finder,
+            &stores,
+            10,
+            20,
+            "user-1",
+            None,
+            |ctx, _clients, _, _, _| {
+                ctx.cancellation.cancel();
+                Ok(queried_blocks.clone())
+            },
+        );
+        if expect_ok {
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(
+                support::metric_value(
+                    &registry,
+                    "cortex_querier_blocks_consistency_checks_total"
+                ),
+                1.0
+            );
+            assert_eq!(
+                support::metric_value(
+                    &registry,
+                    "cortex_querier_blocks_consistency_checks_failed_total"
+                ),
+                0.0
+            );
+        } else {
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("store-consistency-check-failed"), "{err}");
+            assert_eq!(
+                support::metric_value(
+                    &registry,
+                    "cortex_querier_blocks_consistency_checks_total"
+                ),
+                1.0
+            );
+            assert_eq!(
+                support::metric_value(
+                    &registry,
+                    "cortex_querier_blocks_consistency_checks_failed_total"
+                ),
+                1.0
+            );
+        }
+        let _ = QueryError::new("");
     }
 }

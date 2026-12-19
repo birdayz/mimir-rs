@@ -27,7 +27,7 @@ pub(super) struct TenantSeriesStream {
     tenant: String,
     id_label_name: String,
     head: Option<Arc<dyn Series>>,
-    err: Option<String>,
+    err: Option<mimir_storage::series::StorageError>,
 }
 
 impl TenantSeriesStream {
@@ -43,8 +43,8 @@ impl TenantSeriesStream {
         stream
     }
 
-    pub(super) fn err(&self) -> Option<String> {
-        self.err.clone()
+    pub(super) fn err(&self) -> Option<mimir_storage::series::StorageError> {
+        self.err.clone().map(Into::into)
     }
 
     fn advance(&mut self) {
@@ -72,6 +72,7 @@ impl TenantSeriesStream {
                 self.tenant,
                 err
             )
+            .into()
         });
     }
 }
@@ -121,7 +122,7 @@ impl SeriesSet for LazyMergeSeriesSet {
         self.current.clone()
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         self.streams.iter().find_map(TenantSeriesStream::err)
     }
 

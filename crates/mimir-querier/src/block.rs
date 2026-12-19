@@ -205,7 +205,7 @@ pub struct BlockQuerierSeriesIterator {
     chunks: Vec<Vec<MergedValue>>,
     positions: Vec<usize>,
     current: Option<MergedValue>,
-    err: Option<String>,
+    err: Option<mimir_storage::series::StorageError>,
 }
 
 impl BlockQuerierSeriesIterator {
@@ -353,7 +353,7 @@ impl SeriesIterator for BlockQuerierSeriesIterator {
         self.current.as_ref().map_or(0, MergedValue::timestamp)
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         self.err.clone()
     }
 }

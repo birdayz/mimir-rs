@@ -579,7 +579,7 @@ fn run_cancel_case(kind: &str) {
     };
     let mut ctx = support::ctx();
     ctx.cancellation = cancellation.as_ref().clone();
-    let result = match kind {
+    let result: Option<String> = match kind {
         "Series" => q
             .select(
                 &ctx,
@@ -587,20 +587,19 @@ fn run_cancel_case(kind: &str) {
                 &[support::eq("__name__", "test_metric")],
             )
             .err()
-            .unwrap_or_default(),
+            .map(|err| err.to_string()),
         "LabelNames" => q
             .label_names(&ctx, 0, &[support::eq("__name__", "test_metric")])
             .err()
-            .map(|err| err.to_string())
-            .unwrap_or_default(),
+            .map(|err| err.to_string()),
         "LabelValues" => q
             .label_values(&ctx, "__name__", 0, &[])
             .err()
-            .map(|err| err.to_string())
-            .unwrap_or_default(),
+            .map(|err| err.to_string()),
         _ => panic!("unknown case"),
     };
     cancel_thread.join().unwrap();
+    let result = result.unwrap_or_default();
     assert!(result.contains("context canceled"), "{kind}: {result}");
     assert_eq!(counter.load(Ordering::SeqCst), 1, "{kind}");
     assert_eq!(

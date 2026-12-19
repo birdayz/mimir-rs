@@ -389,9 +389,9 @@ impl SeriesSet for FailingSeriesSet {
         self.series.get(self.index.max(0) as usize).cloned()
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         if self.fail_after == 0 {
-            Some(self.err.clone())
+            Some(self.err.clone().into())
         } else {
             None
         }

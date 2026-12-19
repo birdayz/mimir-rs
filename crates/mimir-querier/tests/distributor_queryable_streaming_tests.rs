@@ -169,7 +169,7 @@ async fn test_streaming_chunk_series_stream_reader_returns_error() {
     };
     let mut iterator = series.iterator();
     assert_eq!(
-        iterator.err().as_deref(),
+        iterator.err().map(|e| e.to_string()).as_deref(),
         Some("attempted to read series at index 0 from ingester chunks stream, but the stream has already been exhausted (was expecting 0 series)")
     );
     assert_eq!(iterator.next(), ValueType::None);
@@ -196,7 +196,7 @@ async fn test_streaming_chunk_series_create_iterator_twice() {
     assert!(first.err().is_none());
     let second = series.iterator();
     assert_eq!(
-        second.err().as_deref(),
+        second.err().map(|e| e.to_string()).as_deref(),
         Some(
             r#"can't create iterator multiple times for the one streaming series ({"the-name"="the-value"})"#
         )

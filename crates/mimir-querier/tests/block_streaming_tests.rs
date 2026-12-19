@@ -236,7 +236,7 @@ fn test_block_streaming_querier_series_set() {
             assert_eq!(series.labels(), expected[idx].lbls);
             let mut iter = series.iterator();
             if erroring {
-                assert_eq!(iter.err().as_deref(), Some("mocked error"));
+                assert_eq!(iter.err().map(|e| e.to_string()).as_deref(), Some("mocked error"));
             } else {
                 assert_eq!(collect(&mut iter), expected[idx].values);
                 assert!(iter.err().is_none());

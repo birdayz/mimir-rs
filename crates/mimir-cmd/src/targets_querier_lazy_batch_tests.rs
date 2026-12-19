@@ -72,7 +72,7 @@ impl SeriesIterator for SpySeriesIterator {
         0
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         None
     }
 }

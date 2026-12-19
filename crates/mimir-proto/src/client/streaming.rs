@@ -66,6 +66,10 @@ impl BuildHasher for FastU64BuildHasher {
 use crate::cortexpb;
 use crate::ingesterpb;
 
+fn local_cause(_local_cancel: &watch::Receiver<bool>) -> Arc<dyn std::error::Error + Send + Sync> {
+    Arc::new(crate::grpcutil::ContextCanceledError)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LimitError(pub String);
 
@@ -77,20 +81,64 @@ impl fmt::Display for LimitError {
 
 impl std::error::Error for LimitError {}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum StreamError {
     Canceled(String),
     Limit(LimitError),
+    Status(tonic::Status),
+    Aborted {
+        source: Arc<dyn std::error::Error + Send + Sync>,
+    },
+    Wrapped {
+        prefix: String,
+        source: Box<StreamError>,
+    },
     Other(String),
 }
 
 impl StreamError {
+    /// Go `grpcutil.IsCanceled`: context cancellation or a Canceled gRPC status.
     pub fn is_canceled(&self) -> bool {
-        matches!(self, StreamError::Canceled(_))
+        self.is_context_canceled()
+            || matches!(self, StreamError::Status(status) if status.code() == tonic::Code::Cancelled)
+    }
+
+    /// Go `errors.Is(err, context.Canceled)`.
+    pub fn is_context_canceled(&self) -> bool {
+        let mut current: Option<&(dyn std::error::Error + 'static)> = Some(self);
+        while let Some(err) = current {
+            if err.is::<crate::grpcutil::ContextCanceledError>() {
+                return true;
+            }
+            current = err.source();
+        }
+        false
     }
 
     pub fn is_limit(&self) -> bool {
         matches!(self, StreamError::Limit(_))
+    }
+
+    pub fn source_error(&self) -> Option<Arc<dyn std::error::Error + Send + Sync>> {
+        match self {
+            StreamError::Canceled(_) => Some(Arc::new(crate::grpcutil::ContextCanceledError)),
+            StreamError::Limit(l) => Some(Arc::new(l.clone())),
+            StreamError::Status(status) => Some(Arc::new(status.clone())),
+            StreamError::Aborted { source } => Some(Arc::clone(source)),
+            StreamError::Wrapped { source, .. } => source.source_error(),
+            StreamError::Other(_) => None,
+        }
+    }
+
+    fn aborted(source: Arc<dyn std::error::Error + Send + Sync>) -> Self {
+        Self::Aborted { source }
+    }
+
+    fn wrap(prefix: impl Into<String>, source: StreamError) -> Self {
+        StreamError::Wrapped {
+            prefix: prefix.into(),
+            source: Box::new(source),
+        }
     }
 }
 
@@ -99,11 +147,28 @@ impl fmt::Display for StreamError {
         match self {
             StreamError::Canceled(m) | StreamError::Other(m) => f.write_str(m),
             StreamError::Limit(l) => f.write_str(&l.0),
+            StreamError::Status(status) => write!(f, "{}", status),
+            StreamError::Aborted { source } => write!(
+                f,
+                "aborted stream because query was cancelled: {source}"
+            ),
+            StreamError::Wrapped { prefix, source } => write!(f, "{prefix}: {source}"),
         }
     }
 }
 
-impl std::error::Error for StreamError {}
+impl std::error::Error for StreamError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            StreamError::Canceled(_) => Some(&crate::grpcutil::ContextCanceledError),
+            StreamError::Limit(l) => Some(l),
+            StreamError::Status(status) => Some(status),
+            StreamError::Aborted { source } => Some(source.as_ref()),
+            StreamError::Wrapped { source, .. } => Some(source.as_ref()),
+            StreamError::Other(_) => None,
+        }
+    }
+}
 
 const CARDINALITY_STRATEGY: &str = "Consider reducing the time range and/or number of series selected by the query. One way to reduce the number of selected series is to add more label matchers to the query";
 
@@ -1439,7 +1504,7 @@ impl QueryStreamClient for tonic::codec::Streaming<ingesterpb::QueryStreamRespon
             Ok(None) => Ok(None),
             Err(status) => {
                 if status.code() == tonic::Code::Cancelled {
-                    Err(StreamError::Canceled(status.message().to_string()))
+                    Err(StreamError::Status(status.clone()))
                 } else {
                     Err(StreamError::Other(status.to_string()))
                 }
@@ -1458,7 +1523,7 @@ impl QueryStreamClient for tonic::codec::Streaming<crate::query_stream_dec::RawQ
             Ok(None) => Ok(None),
             Err(status) => {
                 if status.code() == tonic::Code::Cancelled {
-                    Err(StreamError::Canceled(status.message().to_string()))
+                    Err(StreamError::Status(status.clone()))
                 } else {
                     Err(StreamError::Other(status.to_string()))
                 }
@@ -1474,7 +1539,7 @@ impl QueryStreamClient for tonic::codec::Streaming<crate::query_stream_dec::RawQ
             Ok(None) => Ok(None),
             Err(status) => {
                 if status.code() == tonic::Code::Cancelled {
-                    Err(StreamError::Canceled(status.message().to_string()))
+                    Err(StreamError::Status(status.clone()))
                 } else {
                     Err(StreamError::Other(status.to_string()))
                 }
@@ -1524,6 +1589,7 @@ impl Drop for CleanupGuard {
 /// Ported from `SeriesChunksStreamReader` in `pkg/ingester/client/streaming.go`.
 pub struct SeriesChunksStreamReader {
     parent_cancel: watch::Receiver<bool>,
+    parent_cause: Arc<dyn Fn() -> Arc<dyn std::error::Error + Send + Sync> + Send + Sync>,
     client: Option<Box<dyn QueryStreamClient>>,
     expected_series_count: usize,
     query_limiter: Arc<QueryLimiter>,
@@ -1554,9 +1620,32 @@ impl SeriesChunksStreamReader {
         memory_tracker: Arc<MemoryConsumptionTracker>,
         cleanup: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
+        Self::new_with_parent_cause(
+            parent_cancel,
+            client,
+            ingester_name,
+            expected_series_count,
+            query_limiter,
+            memory_tracker,
+            cleanup,
+            Arc::new(|| Arc::new(crate::grpcutil::ContextCanceledError)),
+        )
+    }
+
+    pub fn new_with_parent_cause(
+        parent_cancel: watch::Receiver<bool>,
+        client: Box<dyn QueryStreamClient>,
+        ingester_name: impl Into<String>,
+        expected_series_count: usize,
+        query_limiter: Arc<QueryLimiter>,
+        memory_tracker: Arc<MemoryConsumptionTracker>,
+        cleanup: Arc<dyn Fn() + Send + Sync>,
+        parent_cause: Arc<dyn Fn() -> Arc<dyn std::error::Error + Send + Sync> + Send + Sync>,
+    ) -> Self {
         let (local_cancel_tx, local_cancel_rx) = watch::channel(false);
         Self {
             parent_cancel,
+            parent_cause,
             client: Some(client),
             expected_series_count,
             query_limiter,
@@ -1660,6 +1749,7 @@ impl SeriesChunksStreamReader {
             .take()
             .expect("start_buffering called without client");
         let mut parent_cancel = self.parent_cancel.clone();
+        let parent_cause = Arc::clone(&self.parent_cause);
         let mut local_cancel = self
             .local_cancel_rx
             .take()
@@ -1675,6 +1765,7 @@ impl SeriesChunksStreamReader {
             let res = Self::read_stream(
                 &mut *client,
                 &mut parent_cancel,
+                parent_cause,
                 &mut local_cancel,
                 expected_series_count,
                 &query_limiter,
@@ -1693,6 +1784,7 @@ impl SeriesChunksStreamReader {
     async fn read_stream(
         client: &mut dyn QueryStreamClient,
         parent_cancel: &mut watch::Receiver<bool>,
+        parent_cause: Arc<dyn Fn() -> Arc<dyn std::error::Error + Send + Sync> + Send + Sync>,
         local_cancel: &mut watch::Receiver<bool>,
         expected_series_count: usize,
         query_limiter: &QueryLimiter,
@@ -1703,11 +1795,11 @@ impl SeriesChunksStreamReader {
         loop {
             let recv = tokio::select! {
                 biased;
-                _ = Self::wait_cancelled(parent_cancel) => Err(StreamError::Canceled(
-                    "aborted stream because query was cancelled: context canceled".to_string(),
+                _ = Self::wait_cancelled(parent_cancel) => Err(StreamError::aborted(
+                    parent_cause(),
                 )),
-                _ = Self::wait_cancelled(local_cancel) => Err(StreamError::Canceled(
-                    "aborted stream because the stream reader was closed: context canceled".to_string(),
+                _ = Self::wait_cancelled(local_cancel) => Err(StreamError::aborted(
+                    local_cause(local_cancel),
                 )),
                 _ = msg_tx.closed() => return Ok(()),
                 recv = client.recv_raw() => recv,
@@ -1722,11 +1814,8 @@ impl SeriesChunksStreamReader {
                     return Ok(());
                 }
                 Err(err) => {
-                    if matches!(err, StreamError::Canceled(_)) && *parent_cancel.borrow() {
-                        return Err(StreamError::Canceled(
-                            "aborted stream because query was cancelled: context canceled"
-                                .to_string(),
-                        ));
+                    if err.is_context_canceled() && *parent_cancel.borrow() {
+                        return Err(StreamError::aborted(parent_cause()));
                     }
                     return Err(err);
                 }
@@ -1755,23 +1844,16 @@ impl SeriesChunksStreamReader {
                         .map_err(StreamError::Limit)?;
 
                     if *parent_cancel.borrow() {
-                        return Err(StreamError::Canceled(
-                            "aborted stream because query was cancelled: context canceled"
-                                .to_string(),
-                        ));
+                        return Err(StreamError::aborted(parent_cause()));
                     }
 
                     tokio::select! {
                         biased;
                         _ = Self::wait_cancelled(parent_cancel) => {
-                            return Err(StreamError::Canceled(
-                                "aborted stream because query was cancelled: context canceled".to_string(),
-                            ));
+                            return Err(StreamError::aborted(parent_cause()));
                         }
                         _ = Self::wait_cancelled(local_cancel) => {
-                            return Err(StreamError::Canceled(
-                                "aborted stream because the stream reader was closed: context canceled".to_string(),
-                            ));
+                            return Err(StreamError::aborted(local_cause(local_cancel)));
                         }
                         send_res = msg_tx.send(msg) => {
                             if send_res.is_err() {
@@ -1789,18 +1871,10 @@ impl SeriesChunksStreamReader {
         series_index: u64,
     ) -> Result<Vec<ingesterpb::Chunk>, StreamError> {
         if let Some(ref prev_err) = self.err {
-            return Err(match prev_err {
-                StreamError::Canceled(m) => StreamError::Canceled(format!(
-                    "attempted to read series at index {series_index} from ingester chunks stream, but the stream previously failed and returned an error: {m}"
-                )),
-                StreamError::Limit(l) => StreamError::Limit(LimitError(format!(
-                    "attempted to read series at index {series_index} from ingester chunks stream, but the stream previously failed and returned an error: {}",
-                    l.0
-                ))),
-                StreamError::Other(m) => StreamError::Other(format!(
-                    "attempted to read series at index {series_index} from ingester chunks stream, but the stream previously failed and returned an error: {m}"
-                )),
-            });
+            return Err(StreamError::wrap(
+                format!("attempted to read series at index {series_index} from ingester chunks stream, but the stream previously failed and returned an error"),
+                prev_err.clone(),
+            ));
         }
 
         let res = self.get_chunks_inner(series_index).await;
@@ -1848,18 +1922,10 @@ impl SeriesChunksStreamReader {
         if series_index as usize == self.expected_series_count.saturating_sub(1) {
             if let Some(err_rx) = self.error_rx.take() {
                 if let Ok(Some(err)) = err_rx.await {
-                    return Err(match err {
-                        StreamError::Limit(l) => StreamError::Limit(LimitError(format!(
-                            "attempted to read series at index {series_index} from ingester chunks stream, but the stream has failed: {}",
-                            l.0
-                        ))),
-                        StreamError::Canceled(m) => StreamError::Canceled(format!(
-                            "attempted to read series at index {series_index} from ingester chunks stream, but the stream has failed: {m}"
-                        )),
-                        StreamError::Other(m) => StreamError::Other(format!(
-                            "attempted to read series at index {series_index} from ingester chunks stream, but the stream has failed: {m}"
-                        )),
-                    });
+                    return Err(StreamError::wrap(
+                        format!("attempted to read series at index {series_index} from ingester chunks stream, but the stream has failed"),
+                        err,
+                    ));
                 }
             }
         }
@@ -1886,15 +1952,13 @@ impl SeriesChunksStreamReader {
         let Some(msg) = msg else {
             if let Some(err_rx) = self.error_rx.take() {
                 if let Ok(Some(err)) = err_rx.await {
-                    return Err(match err {
-                        StreamError::Limit(l) => StreamError::Limit(l),
-                        StreamError::Canceled(m) => StreamError::Canceled(format!(
-                            "attempted to read series at index {series_index} from ingester chunks stream, but the stream has failed: {m}"
-                        )),
-                        StreamError::Other(m) => StreamError::Other(format!(
-                            "attempted to read series at index {series_index} from ingester chunks stream, but the stream has failed: {m}"
-                        )),
-                    });
+                    if err.is_limit() {
+                        return Err(err);
+                    }
+                    return Err(StreamError::wrap(
+                        format!("attempted to read series at index {series_index} from ingester chunks stream, but the stream has failed"),
+                        err,
+                    ));
                 }
             }
 

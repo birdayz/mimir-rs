@@ -39,7 +39,11 @@ struct FakeQuerier {
 }
 
 impl Queryable for FakeQueryable {
-    fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+    fn querier(
+        &self,
+        _mint: i64,
+        _maxt: i64,
+    ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
         Ok(Box::new(FakeQuerier {
             series: self.series.clone(),
             seen: Arc::clone(&self.seen),
@@ -57,8 +61,8 @@ impl SeriesSet for ErrSet {
     fn at(&mut self) -> Option<Arc<dyn Series>> {
         None
     }
-    fn err(&self) -> Option<String> {
-        Some(self.0.clone())
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
+        Some(self.0.clone().into())
     }
     fn warnings(&self) -> Annotations {
         Annotations::new()
@@ -147,7 +151,7 @@ impl Querier for FakeQuerier {
         Ok((names, Annotations::new()))
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         Ok(())
     }
 }
@@ -1764,7 +1768,7 @@ mod search_handler {
     struct SearchQueryable(Arc<Fixture>);
 
     impl Queryable for SearchQueryable {
-        fn querier(&self, _: i64, _: i64) -> Result<Box<dyn Querier>, String> {
+        fn querier(&self, _: i64, _: i64) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(SearchFake(Arc::clone(&self.0))))
         }
     }
@@ -1818,7 +1822,7 @@ mod search_handler {
         ) -> Result<(Vec<String>, Annotations), String> {
             Ok((Vec::new(), Annotations::new()))
         }
-        fn close(&self) -> Result<(), String> {
+        fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
             Ok(())
         }
     }
@@ -2556,7 +2560,7 @@ async fn remote_read_streamed_chunks_streams_incrementally() {
                 .checked_sub(1)
                 .and_then(|i| self.series.get(i).cloned())
         }
-        fn err(&self) -> Option<String> {
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
             None
         }
         fn warnings(&self) -> Annotations {
@@ -2598,7 +2602,7 @@ async fn remote_read_streamed_chunks_streams_incrementally() {
         ) -> Result<(Vec<String>, Annotations), String> {
             Ok((Vec::new(), Annotations::new()))
         }
-        fn close(&self) -> Result<(), String> {
+        fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
             Ok(())
         }
     }
@@ -2607,7 +2611,7 @@ async fn remote_read_streamed_chunks_streams_incrementally() {
         pulled: Arc<AtomicUsize>,
     }
     impl Queryable for CountingQueryable {
-        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(CountingQuerier {
                 series: self.series.clone(),
                 pulled: Arc::clone(&self.pulled),
@@ -2772,7 +2776,7 @@ mod cancellation {
                 .checked_sub(1)
                 .and_then(|i| self.series.get(i).cloned())
         }
-        fn err(&self) -> Option<String> {
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
             None
         }
         fn warnings(&self) -> Annotations {
@@ -2845,7 +2849,7 @@ mod cancellation {
         ) -> Result<(Vec<String>, Annotations), String> {
             Ok((Vec::new(), Annotations::new()))
         }
-        fn close(&self) -> Result<(), String> {
+        fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
             Ok(())
         }
     }
@@ -2853,7 +2857,7 @@ mod cancellation {
     struct ProbeQueryable(Arc<Probe>);
 
     impl Queryable for ProbeQueryable {
-        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(ProbeQuerier(Arc::clone(&self.0))))
         }
     }
@@ -3295,7 +3299,11 @@ struct InstrumentedQuerier {
 }
 
 impl Queryable for InstrumentedQueryable {
-    fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn Querier>, String> {
+    fn querier(
+        &self,
+        mint: i64,
+        maxt: i64,
+    ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
         Ok(Box::new(InstrumentedQuerier {
             inner: self.inner.querier(mint, maxt)?,
             charge_bytes: self.charge_bytes,
@@ -3351,7 +3359,7 @@ impl Querier for InstrumentedQuerier {
         self.inner.label_names(ctx, hints, matchers)
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         self.inner.close()
     }
 }
@@ -4076,7 +4084,7 @@ async fn worker_deadline_expiry_returns_503_timeout_while_explicit_cancel_return
         fn at_t(&self) -> i64 {
             1000
         }
-        fn err(&self) -> Option<String> {
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
             None
         }
     }
@@ -4104,7 +4112,7 @@ async fn worker_deadline_expiry_returns_503_timeout_while_explicit_cancel_return
             self.emitted_first
                 .then(|| Arc::new(DummySeries) as Arc<dyn Series>)
         }
-        fn err(&self) -> Option<String> {
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
             None
         }
         fn warnings(&self) -> Annotations {
@@ -4112,7 +4120,7 @@ async fn worker_deadline_expiry_returns_503_timeout_while_explicit_cancel_return
         }
     }
     impl Queryable for StallingQueryable {
-        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(StallingQuerier {
                 stall_in_select: self.stall_in_select,
                 stall_in_series_next: self.stall_in_series_next,
@@ -4158,7 +4166,7 @@ async fn worker_deadline_expiry_returns_503_timeout_while_explicit_cancel_return
         ) -> Result<(Vec<String>, Annotations), String> {
             Ok((Vec::new(), Annotations::new()))
         }
-        fn close(&self) -> Result<(), String> {
+        fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
             Ok(())
         }
     }
@@ -4367,15 +4375,19 @@ async fn classic_and_streaming_engines_classify_expired_stream_deadline_directly
         fn at(&mut self) -> Option<Arc<dyn Series>> {
             None
         }
-        fn err(&self) -> Option<String> {
-            Some(self.0.clone())
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
+            Some(self.0.clone().into())
         }
         fn warnings(&self) -> Annotations {
             Annotations::new()
         }
     }
     impl Queryable for ExpireOnSelectQueryable {
-        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+        fn querier(
+            &self,
+            _mint: i64,
+            _maxt: i64,
+        ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(ExpireOnSelectQuerier))
         }
     }
@@ -4419,7 +4431,7 @@ async fn classic_and_streaming_engines_classify_expired_stream_deadline_directly
         ) -> Result<(Vec<String>, Annotations), String> {
             Ok((Vec::new(), Annotations::new()))
         }
-        fn close(&self) -> Result<(), String> {
+        fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
             Ok(())
         }
     }
@@ -4599,13 +4611,13 @@ async fn direct_querier_http_1ns_timeout_matches_go_per_engine() {
         ) -> Result<(Vec<String>, Annotations), String> {
             Ok((Vec::new(), Annotations::new()))
         }
-        fn close(&self) -> Result<(), String> {
+        fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
             Ok(())
         }
     }
     struct SlowQueryable;
     impl Queryable for SlowQueryable {
-        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(SlowQuerier))
         }
     }

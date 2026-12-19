@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mimir_querier::blocks_store_queryable::{should_retry, BlocksStoreClient, QueryError};
-use mimir_querier::error_translate_queryable::classify_error_string;
 use mimir_storage::lazyquery::SelectHints;
 use mimir_storage::series::SeriesSet;
 use mimir_storage::tsdb_blocks::bucketindex::Blocks;
@@ -81,9 +80,17 @@ fn assert_fails_fast_across_replicas(err: QueryError, message: &str) {
         found = set.err();
     }
     let found = found.expect("422 from the store-gateway must fail the query");
-    assert!(found.contains("Code(422)"), "{found}");
-    assert!(found.contains(message), "{found}");
-    assert_eq!(classify_error_string(&found).status_code(), 422, "{found}");
+    let text = found.to_string();
+    assert!(text.contains("Code(422)"), "{text}");
+    assert!(text.contains(message), "{text}");
+    assert_eq!(
+        mimir_querier::apierror_type::error_type_for_error(
+            found.inner(),
+            mimir_frontend::querymiddleware::APIErrorType::Exec,
+        ),
+        mimir_proto::cortexpb::QueryErrorType::Execution,
+        "{text}"
+    );
     assert_eq!(first_calls.load(Ordering::SeqCst), 1);
     assert_eq!(second_calls.load(Ordering::SeqCst), 0, "{message}");
 }

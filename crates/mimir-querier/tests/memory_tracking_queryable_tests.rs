@@ -50,7 +50,7 @@ impl Querier for PassThrough {
     ) -> Result<(Vec<String>, Annotations), String> {
         Ok((Vec::new(), Annotations::new()))
     }
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         Ok(())
     }
 }

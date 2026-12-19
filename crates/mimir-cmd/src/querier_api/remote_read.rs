@@ -54,7 +54,7 @@ impl RemoteReadQuerier for TenantQuerier {
     }
 
     fn close(&self) -> Result<(), String> {
-        self.inner.close()
+        self.inner.close().map_err(|e| e.to_string())
     }
 }
 
@@ -73,14 +73,14 @@ impl RemoteReadChunkQuerier for TenantChunkQuerier {
     }
 
     fn close(&self) -> Result<(), String> {
-        self.0.close()
+        self.0.close().map_err(|e| e.to_string())
     }
 }
 
 impl RemoteReadQueryable for TenantQueryable {
     fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn RemoteReadQuerier>, String> {
         Ok(Box::new(TenantQuerier {
-            inner: self.inner.querier(mint, maxt)?,
+            inner: self.inner.querier(mint, maxt).map_err(|e| e.to_string())?,
             ctx: self.ctx(),
         }))
     }
@@ -91,7 +91,7 @@ impl RemoteReadQueryable for TenantQueryable {
         maxt: i64,
     ) -> Result<Box<dyn RemoteReadChunkQuerier>, String> {
         Ok(Box::new(TenantChunkQuerier(TenantQuerier {
-            inner: self.inner.querier(mint, maxt)?,
+            inner: self.inner.querier(mint, maxt).map_err(|e| e.to_string())?,
             ctx: self.ctx(),
         })))
     }
@@ -114,7 +114,7 @@ impl RemoteChunkSeriesSet for ChunkSeriesSet {
     }
 
     fn err(&self) -> Option<String> {
-        self.inner.err()
+        self.inner.err().map(|err| err.to_string())
     }
 }
 
@@ -152,7 +152,7 @@ impl RemoteChunkSeries for EncodedSeries {
             });
         }
         if let Some(err) = it.err() {
-            return Err(err);
+            return Err(err.to_string());
         }
         let metas = series_to_chunk_encoder_encode(&samples, mimir_tsdb::chunkenc::Encoding::Xor)
             .map_err(|err| err.to_string())?;

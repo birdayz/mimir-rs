@@ -206,8 +206,8 @@ struct NonOverlappingIterator {
     batch_exhausted: bool,
     /// Error visible to the caller. Go only surfaces constructor and Seek errors here;
     /// mid-stream failures stay latent until a Seek.
-    err: Option<String>,
-    latent_err: Option<String>,
+    err: Option<mimir_storage::series::StorageError>,
+    latent_err: Option<mimir_storage::series::StorageError>,
     /// iteratorAdapter batch-size ramp: 1, 2, 4, 8, 12.
     batch_size: usize,
     /// false once a scan fallback observed a non-float/terminal value; do not retry
@@ -241,7 +241,7 @@ impl NonOverlappingIterator {
         }
     }
 
-    fn record_decode_error(&mut self, err: String, initial: bool) {
+    fn record_decode_error(&mut self, err: mimir_storage::series::StorageError, initial: bool) {
         if initial {
             self.err = Some(err);
         } else {
@@ -261,7 +261,7 @@ impl NonOverlappingIterator {
             }
             let iter = chunk.data.new_iterator(self.reuse_iter.take());
             if let Some(err) = iter.err() {
-                self.record_decode_error(err.to_string(), initial);
+                self.record_decode_error(err.to_string().into(), initial);
                 self.reuse_iter = None;
                 self.cur_iter = None;
                 return false;
@@ -311,7 +311,7 @@ impl NonOverlappingIterator {
                 ValueType::None => {
                     self.cur_fill_ok = false;
                     if let Some(err) = iter.err() {
-                        self.record_decode_error(err.to_string(), initial);
+                        self.record_decode_error(err.to_string().into(), initial);
                         break;
                     }
                     if produced > 0 || self.next_chunk_idx >= self.chunks.len() {
@@ -578,7 +578,7 @@ impl NonOverlappingIterator {
             match vt {
                 ValueType::None => {
                     if let Some(err) = iter.err() {
-                        self.err = Some(err.to_string());
+                        self.err = Some(err.to_string().into());
                         return None;
                     }
                     self.reuse_iter = self.cur_iter.take();
@@ -730,7 +730,7 @@ impl NonOverlappingIterator {
         self.emitted.as_ref().map_or(0, |sample| sample.t)
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         self.err.clone()
     }
 }
@@ -978,23 +978,27 @@ impl SeriesIterator for BatchIterator {
         // (pkg/querier/batch/batch.go:175-179).
         0
     }
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         let err = match &self.inner {
             BatchInner::NonOverlapping(it) => it.err(),
             BatchInner::Merged(it) => it.err(),
             BatchInner::MergedFloat(it) => it.err(),
         }?;
+        let err = err.to_string();
         if err.starts_with("error reading chunks for series ") {
-            return Some(err);
+            return Some(err.into());
         }
         let err = match err.as_str() {
-            "unexpected end of chunk bitstream" => "EOF".to_string(),
-            _ => err,
+            "unexpected end of chunk bitstream" => "EOF",
+            _ => err.as_str(),
         };
-        Some(format!(
-            "error reading chunks for series {}: {err}",
-            self.labels
-        ))
+        Some(
+            format!(
+                "error reading chunks for series {}: {err}",
+                self.labels
+            )
+            .into(),
+        )
     }
 }
 

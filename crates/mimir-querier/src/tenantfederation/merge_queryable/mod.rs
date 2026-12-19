@@ -244,7 +244,10 @@ impl mimir_storage::lazyquery::Queryable for FederatedMergeQueryable {
         &self,
         mint: i64,
         maxt: i64,
-    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, String> {
+    ) -> Result<
+        Box<dyn mimir_storage::lazyquery::Querier>,
+        mimir_storage::series::StorageError,
+    > {
         Ok(Box::new(FederatedMergeQuerier {
             upstream: self.upstream.querier(mint, maxt)?,
             id_label_name: self.id_label_name.clone(),
@@ -542,7 +545,7 @@ impl mimir_storage::lazyquery::Querier for FederatedMergeQuerier {
             lazy_merge::TenantSeriesStream::new(set, tenant.clone(), &self.id_label_name)
         });
         if let Some(err) = streams.iter().find_map(|stream| stream.err()) {
-            return Box::new(FederatedErrSeriesSet(err));
+            return Box::new(FederatedErrSeriesSet(err.to_string()));
         }
         Box::new(lazy_merge::LazyMergeSeriesSet::new(streams))
     }
@@ -636,7 +639,7 @@ impl mimir_storage::lazyquery::Querier for FederatedMergeQuerier {
         Ok((names, all_warnings))
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         self.upstream.close()
     }
 }
@@ -652,8 +655,8 @@ impl mimir_storage::series::SeriesSet for FederatedErrSeriesSet {
         None
     }
 
-    fn err(&self) -> Option<String> {
-        Some(self.0.clone())
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
+        Some(self.0.clone().into())
     }
 
     fn warnings(&self) -> mimir_storage::series::Annotations {
@@ -763,7 +766,7 @@ mod run_bounded_tests {
         struct StubQueryable;
         struct StubQuerier;
         impl Queryable for StubQueryable {
-            fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+            fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
                 Ok(Box::new(StubQuerier))
             }
         }
@@ -801,7 +804,7 @@ mod run_bounded_tests {
                 };
                 Ok((names, Annotations::new()))
             }
-            fn close(&self) -> Result<(), String> {
+            fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
                 Ok(())
             }
         }
@@ -880,7 +883,7 @@ mod run_bounded_tests {
             seen: CapturedTenants,
         }
         impl Queryable for CaptureQueryable {
-            fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+            fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
                 Ok(Box::new(CaptureQuerier {
                     rendezvous: Arc::clone(&self.rendezvous),
                     seen: Arc::clone(&self.seen),
@@ -920,7 +923,7 @@ mod run_bounded_tests {
             ) -> Result<(Vec<String>, Annotations), String> {
                 Ok((Vec::new(), Annotations::new()))
             }
-            fn close(&self) -> Result<(), String> {
+            fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
                 Ok(())
             }
         }

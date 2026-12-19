@@ -65,8 +65,8 @@ impl SeriesSet for TestSeriesSet {
         self.series.get(self.index.max(0) as usize).cloned()
     }
 
-    fn err(&self) -> Option<String> {
-        self.err.clone()
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
+        self.err.clone().map(Into::into)
     }
 
     fn warnings(&self) -> Annotations {
@@ -217,7 +217,7 @@ fn error_and_warning_propagation_match_previous_behavior() {
         &["w2", "w1"],
     );
     let mut merged = MergedSeriesSet::new(vec![first, second], Annotations::from("seed"));
-    assert_eq!(merged.err().as_deref(), Some("boom"));
+    assert_eq!(merged.err().map(|e| e.to_string()).as_deref(), Some("boom"));
     assert_eq!(
         merged.warnings().as_strings(),
         vec!["seed".to_string(), "w1".to_string(), "w2".to_string()]

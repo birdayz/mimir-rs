@@ -168,7 +168,11 @@ struct MemoryQueryable {
 }
 
 impl Queryable for MemoryQueryable {
-    fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+    fn querier(
+        &self,
+        _mint: i64,
+        _maxt: i64,
+    ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
         let series = self
             .storage
             .series
@@ -239,7 +243,7 @@ impl Querier for MemoryQuerier {
         Err("not implemented".into())
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         Ok(())
     }
 }
@@ -265,7 +269,7 @@ impl SeriesSet for VecSeriesSet {
         self.current.clone()
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         None
     }
 
@@ -524,7 +528,11 @@ fn dispatcher_releases_tracker_when_worker_cancels_a_stalled_query() {
     }
 
     impl Queryable for BlockingQueryable {
-        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+        fn querier(
+            &self,
+            _mint: i64,
+            _maxt: i64,
+        ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(BlockingQuerier {
                 entered: self.entered.clone(),
             }))
@@ -575,7 +583,7 @@ fn dispatcher_releases_tracker_when_worker_cancels_a_stalled_query() {
             Err("not implemented".into())
         }
 
-        fn close(&self) -> Result<(), String> {
+        fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
             Ok(())
         }
     }

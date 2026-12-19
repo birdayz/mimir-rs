@@ -158,7 +158,7 @@ impl SeriesIterator for SingleHistIter {
         self.st
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         None
     }
 }
@@ -306,8 +306,8 @@ fn p0_13_batch_merge_iterator_propagates_err_and_resets_histogram_hint_across_ch
     assert_eq!(it.next(), ValueType::None);
     assert!(
         it.err()
-            .as_deref()
-            .unwrap_or("")
+            .map(|e| e.to_string())
+            .unwrap_or_default()
             .contains("corrupt chunk payload"),
         "expected iterator error propagation, got {:?}",
         it.err()
@@ -791,7 +791,7 @@ impl Querier for SearchCapableInner {
         Ok((Vec::new(), Annotations::new()))
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         Ok(())
     }
 }
@@ -818,7 +818,11 @@ impl InnerQuerier for SearchCapableInner {
 
 struct SearchCapableQueryable;
 impl InnerQueryable for SearchCapableQueryable {
-    fn inner_querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn InnerQuerier>, String> {
+    fn inner_querier(
+        &self,
+        _mint: i64,
+        _maxt: i64,
+    ) -> Result<Box<dyn InnerQuerier>, mimir_storage::series::StorageError> {
         Ok(Box::new(SearchCapableInner))
     }
 }
@@ -886,7 +890,7 @@ impl SeriesIterator for MemIter {
     fn at_t(&self) -> i64 {
         self.samples[self.idx.unwrap()].0
     }
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         None
     }
 }
@@ -909,7 +913,7 @@ impl SeriesSet for VecSet {
     fn at(&mut self) -> Option<Arc<dyn Series>> {
         self.pos.and_then(|i| self.series.get(i).cloned())
     }
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         None
     }
     fn warnings(&self) -> Annotations {
@@ -979,7 +983,11 @@ impl PromqlSeriesSet for ErrPromqlSet {
 
 struct TenantStubQueryable;
 impl Queryable for TenantStubQueryable {
-    fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+    fn querier(
+        &self,
+        _mint: i64,
+        _maxt: i64,
+    ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
         Ok(Box::new(TenantStubQuerier))
     }
 }
@@ -1036,7 +1044,7 @@ impl Querier for TenantStubQuerier {
     ) -> Result<(Vec<String>, Annotations), String> {
         Ok((vec!["__name__".into(), "env".into()], Annotations::new()))
     }
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         Ok(())
     }
 }
@@ -1074,7 +1082,7 @@ fn p1_23_lbac_and_federation_and_error_propagation() {
     assert!(PromqlSeriesSet::next(&mut wrapped));
     let mut it = PromqlSeriesSet::at(&wrapped).iterator();
     while it.next() != SampleValueKind::None {}
-    assert_eq!(it.err().as_deref(), Some("decode failed"));
+    assert_eq!(it.err().map(|e| e.to_string()).as_deref(), Some("decode failed"));
 
     let err = merge_distinct_string_slice_with_tenants(
         &["tenant-alpha".to_string(), "tenant-beta".to_string()],
@@ -1230,7 +1238,7 @@ fn test_chained_series_overlapping_float_and_nan_conflict_resolution() {
         fn at_st(&self) -> i64 {
             0
         }
-        fn err(&self) -> Option<String> {
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
             None
         }
     }
@@ -1353,7 +1361,7 @@ fn test_chained_series_histogram_conflict_and_counter_reset_hints() {
         fn at_st(&self) -> i64 {
             0
         }
-        fn err(&self) -> Option<String> {
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
             None
         }
     }

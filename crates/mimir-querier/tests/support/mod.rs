@@ -402,6 +402,16 @@ impl BlocksStoreClient for MockClient {
         if let Some(err) = &self.label_names_err {
             return Err(err.clone());
         }
+        if _context.cancellation.as_ref().is_some_and(|ctx| ctx.is_cancelled()) {
+            return Err(QueryError::from_error(Arc::new(
+                mimir_common::errors::ErrorWithStatus::new(
+                    "context canceled",
+                    tonic::Code::Cancelled,
+                    None,
+                )
+                .with_ctx_err(mimir_common::errors::ContextError::Canceled),
+            )));
+        }
         Ok(self.label_names.clone())
     }
 
@@ -415,6 +425,16 @@ impl BlocksStoreClient for MockClient {
         }
         if let Some(err) = &self.label_values_err {
             return Err(err.clone());
+        }
+        if _context.cancellation.as_ref().is_some_and(|ctx| ctx.is_cancelled()) {
+            return Err(QueryError::from_error(Arc::new(
+                mimir_common::errors::ErrorWithStatus::new(
+                    "context canceled",
+                    tonic::Code::Cancelled,
+                    None,
+                )
+                .with_ctx_err(mimir_common::errors::ContextError::Canceled),
+            )));
         }
         Ok(self.label_values.clone())
     }
@@ -1024,7 +1044,7 @@ pub fn storage_series_set_from_series_set(
             }
         }
         if let Some(err) = iter.err() {
-            return Err(err);
+            return Err(err.to_string());
         }
         series.push(Arc::new(StorageSeriesAdapter { labels, samples })
             as Arc<
@@ -1032,7 +1052,7 @@ pub fn storage_series_set_from_series_set(
             >);
     }
     if let Some(err) = set.err() {
-        return Err(err);
+        return Err(err.to_string());
     }
     Ok(Box::new(StorageSeriesSetAdapter::new(series, None)))
 }

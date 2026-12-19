@@ -114,11 +114,11 @@ impl FloatChunkCursor {
         self.it.as_ref().is_some_and(|it| it.err().is_some())
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         self.it
             .as_ref()
             .and_then(|it| it.err())
-            .map(|e| e.to_string())
+            .map(|err| err.to_string().into())
     }
 }
 
@@ -178,7 +178,7 @@ impl FloatGroup {
         self.cursor.at_time()
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         if self.curr < self.chunks.len() {
             self.cursor.err()
         } else {
@@ -268,7 +268,7 @@ pub(super) struct FloatGoMergeIterator {
     its: Vec<FloatGroup>,
     heap: GoTimestampHeap,
     stream: FloatStream,
-    curr_err: Option<String>,
+    curr_err: Option<mimir_storage::series::StorageError>,
 }
 
 impl FloatGoMergeIterator {
@@ -384,7 +384,7 @@ impl FloatGoMergeAdapter {
         }
     }
 
-    pub(super) fn err(&self) -> Option<String> {
+    pub(super) fn err(&self) -> Option<mimir_storage::series::StorageError> {
         self.underlying.curr_err.clone()
     }
 

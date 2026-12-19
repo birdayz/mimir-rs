@@ -91,7 +91,7 @@ impl<I: SeriesIterator> SeriesIterator for ScalarView<I> {
     fn at_st(&self) -> i64 {
         self.0.at_st()
     }
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         self.0.err()
     }
 }
@@ -227,7 +227,7 @@ impl SeriesIterator for StickyFailAfter {
     fn at_st(&self) -> i64 {
         self.inner.at_st()
     }
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         self.inner.err()
     }
 }
@@ -578,7 +578,7 @@ fn deferred_error_seek_within_past_and_stop_resume_are_exact() {
 
     // Seek past the prefetched valid prefix: the sticky error becomes visible, not a fake EOF.
     assert_eq!(chain.seek(9), ValueType::None);
-    assert_eq!(chain.err().as_deref(), Some("boom"));
+    assert_eq!(chain.err().map(|e| e.to_string()).as_deref(), Some("boom"));
     assert_eq!(chain.seek(10), ValueType::None);
 
     // Stop on the final valid float, then resume. The error must appear exactly once.
@@ -604,9 +604,9 @@ fn deferred_error_seek_within_past_and_stop_resume_are_exact() {
     assert!(chain.err().is_none());
     let (n, vt) = chain.next_float_batch(&mut dst, i64::MAX);
     assert_eq!((n, vt), (0, ValueType::None));
-    assert_eq!(chain.err().as_deref(), Some("boom"));
+    assert_eq!(chain.err().map(|e| e.to_string()).as_deref(), Some("boom"));
     assert_eq!(chain.next(), ValueType::None);
-    assert_eq!(chain.err().as_deref(), Some("boom"));
+    assert_eq!(chain.err().map(|e| e.to_string()).as_deref(), Some("boom"));
 }
 
 #[test]

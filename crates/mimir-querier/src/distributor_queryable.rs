@@ -225,8 +225,8 @@ fn empty_series_set() -> Box<dyn SeriesSet> {
     Box::new(mimir_storage::series::ConcreteSeriesSet::from_sorted_series(Vec::new()))
 }
 
-fn err_series_set(err: impl Into<String>) -> Box<dyn SeriesSet> {
-    struct ErrSeriesSet(String);
+fn err_series_set(err: impl Into<mimir_storage::series::StorageError>) -> Box<dyn SeriesSet> {
+    struct ErrSeriesSet(mimir_storage::series::StorageError);
 
     impl SeriesSet for ErrSeriesSet {
         fn next(&mut self) -> bool {
@@ -237,7 +237,7 @@ fn err_series_set(err: impl Into<String>) -> Box<dyn SeriesSet> {
             None
         }
 
-        fn err(&self) -> Option<String> {
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
             Some(self.0.clone())
         }
 
@@ -325,7 +325,11 @@ impl<D> DistributorQuerier<D> {
 }
 
 impl<D: Distributor + Send + Sync + 'static> Queryable for DistributorQueryable<D> {
-    fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn Querier>, String> {
+    fn querier(
+        &self,
+        mint: i64,
+        maxt: i64,
+    ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
         Ok(Box::new(DistributorQuerier {
             distributor: Arc::clone(&self.distributor),
             mint,
@@ -458,7 +462,7 @@ impl<D: Distributor + Send + Sync + 'static> Querier for DistributorQuerier<D> {
         Ok((values, Annotations::new()))
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         self.close_shared();
         Ok(())
     }

@@ -73,11 +73,11 @@ impl ChunkBatchIterator {
         self.batch.timestamps[0]
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         self.it
             .as_ref()
             .and_then(|it| it.err())
-            .map(|err| err.to_string())
+            .map(|err| err.to_string().into())
     }
 }
 
@@ -145,7 +145,7 @@ impl NonOverlappingBatches {
         self.iter.batch.clone()
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         if self.curr < self.chunks.len() {
             self.iter.err()
         } else {
@@ -345,7 +345,7 @@ pub(super) struct GoMergeIterator {
     its: Vec<NonOverlappingBatches>,
     heap: GoTimestampHeap,
     batches: BatchStream,
-    curr_err: Option<String>,
+    curr_err: Option<mimir_storage::series::StorageError>,
 }
 
 impl GoMergeIterator {
@@ -465,7 +465,7 @@ impl GoMergeAdapter {
         }
     }
 
-    pub(super) fn err(&self) -> Option<String> {
+    pub(super) fn err(&self) -> Option<mimir_storage::series::StorageError> {
         self.underlying.curr_err.clone()
     }
 

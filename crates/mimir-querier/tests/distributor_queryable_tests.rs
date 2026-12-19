@@ -316,7 +316,7 @@ fn test_distributor_querier_select_closed_before_select_finishes() {
     let querier = queryable.querier(0, 10).unwrap();
     querier.close().unwrap();
     let mut set = querier.select(&ctx(), true, Some(&hints(0, 10, "")), &[]);
-    assert_eq!(set.err().as_deref(), Some(ERR_ALREADY_CLOSED));
+    assert_eq!(set.err().map(|e| e.to_string()).as_deref(), Some(ERR_ALREADY_CLOSED));
     assert!(!set.next());
 }
 
