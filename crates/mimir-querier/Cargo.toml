@@ -57,3 +57,7 @@ harness = false
 [[bench]]
 name = "wave7e_chunks"
 harness = false
+
+[[bench]]
+name = "wave8a_hist_batch"
+harness = false
