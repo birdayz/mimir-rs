@@ -7,7 +7,9 @@ use mimir_tsdb::chunkenc::histogram::HistogramChunk;
 use mimir_tsdb::chunkenc::histogram_model::{
     CounterResetHint, FloatHistogram, Histogram, HistogramSpan,
 };
-use mimir_tsdb::chunkenc::varbit::{put_varbit_int, put_varbit_uint, read_varbit_int, read_varbit_uint};
+use mimir_tsdb::chunkenc::varbit::{
+    put_varbit_int, put_varbit_uint, read_varbit_int, read_varbit_uint,
+};
 use mimir_tsdb::chunkenc::{
     FloatHistogramChunk, FloatHistogramStChunk, HistogramStChunk, Xor2Chunk, XorChunk,
 };
@@ -407,7 +409,7 @@ fn bench_mem_postings_direct_u32(c: &mut Criterion) {
 
 fn make_bench_histogram(iter: u64) -> Histogram {
     let mut buckets = vec![5 + iter as i64, 3, -2, 1, 2, -1];
-    if iter % 17 == 0 {
+    if iter.is_multiple_of(17) {
         buckets = vec![1 << 25, -(1 << 25), 1 << 40, -3, 7, 2];
     }
     Histogram {
@@ -430,7 +432,7 @@ fn make_bench_histogram(iter: u64) -> Histogram {
         negative_spans: Vec::new(),
         positive_buckets: buckets,
         negative_buckets: Vec::new(),
-        custom_values: Vec::new()
+        custom_values: Vec::new(),
     }
 }
 
@@ -455,7 +457,7 @@ fn make_bench_float_histogram(iter: u64) -> FloatHistogram {
         negative_spans: Vec::new(),
         positive_buckets: vec![5.0 + iter as f64, 3.0, -2.0, 1.0, 2.0, -1.0],
         negative_buckets: Vec::new(),
-        custom_values: Vec::new()
+        custom_values: Vec::new(),
     }
 }
 
@@ -548,8 +550,9 @@ fn bench_chunk_decode(c: &mut Criterion) {
     let samples = 120usize;
     group.throughput(Throughput::Elements(samples as u64));
     let hist_samples: Vec<Histogram> = (0..samples as u64).map(make_bench_histogram).collect();
-    let float_samples: Vec<FloatHistogram> =
-        (0..samples as u64).map(make_bench_float_histogram).collect();
+    let float_samples: Vec<FloatHistogram> = (0..samples as u64)
+        .map(make_bench_float_histogram)
+        .collect();
 
     let mut hist = HistogramChunk::new();
     let mut hist_st = HistogramStChunk::new();
@@ -563,9 +566,7 @@ fn bench_chunk_decode(c: &mut Criterion) {
         for (i, h) in hist_samples.iter().enumerate() {
             let t = 1_700_000_000_000 + (i as i64) * 15_000;
             app.append_histogram(None, 0, t, h, false).unwrap();
-            app_st
-                .append_histogram(None, t - 17, t, h, false)
-                .unwrap();
+            app_st.append_histogram(None, t - 17, t, h, false).unwrap();
         }
     }
     {

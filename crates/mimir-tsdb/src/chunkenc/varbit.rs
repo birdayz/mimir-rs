@@ -77,8 +77,46 @@ pub fn put_varbit_int_fast(b: &mut BitStream, val: i64) {
     }
 }
 
+pub(crate) const VARBIT_PL: [u8; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 8];
+pub(crate) const VARBIT_SZ: [u8; 9] = [0, 3, 6, 9, 12, 18, 25, 56, 64];
+pub(crate) const VARBIT_MASK: [u64; 9] = [
+    0,
+    (1u64 << 3) - 1,
+    (1u64 << 6) - 1,
+    (1u64 << 9) - 1,
+    (1u64 << 12) - 1,
+    (1u64 << 18) - 1,
+    (1u64 << 25) - 1,
+    (1u64 << 56) - 1,
+    u64::MAX,
+];
+
+#[inline]
+fn varbit_sign(sz: u8, bits: u64) -> i64 {
+    if sz == 0 {
+        return 0;
+    }
+    // For sz == 64 the modulus is 2^64, which is zero in u64 arithmetic;
+    // doing the wrap in u128 keeps that case branchless and matches Go.
+    let half = 1u64 << (sz - 1);
+    let wrap = u64::from(bits > half);
+    let modulus = (1u128 << sz) as u64;
+    bits.wrapping_sub(modulus & 0u64.wrapping_sub(wrap)) as i64
+}
+
 /// Reads a signed `i64` encoded with [`put_varbit_int`].
+#[inline]
 pub fn read_varbit_int(b: &mut BitReader<'_>) -> Result<i64, ChunkError> {
+    if let Some((sz, bits)) = b.read_varbit_raw_fast() {
+        return Ok(varbit_sign(sz, bits));
+    }
+    read_varbit_int_slow(b)
+}
+
+/// Reference implementation: the original bit-serial decoder.
+#[cold]
+#[inline(never)]
+pub(crate) fn read_varbit_int_slow(b: &mut BitReader<'_>) -> Result<i64, ChunkError> {
     let mut d: u8 = 0;
     for _ in 0..8 {
         d <<= 1;
@@ -144,7 +182,18 @@ pub fn put_varbit_uint(b: &mut BitStream, val: u64) {
 }
 
 /// Reads an unsigned `u64` encoded with [`put_varbit_uint`].
+#[inline]
 pub fn read_varbit_uint(b: &mut BitReader<'_>) -> Result<u64, ChunkError> {
+    if let Some((_, bits)) = b.read_varbit_raw_fast() {
+        return Ok(bits);
+    }
+    read_varbit_uint_slow(b)
+}
+
+/// Reference implementation: the original bit-serial decoder.
+#[cold]
+#[inline(never)]
+pub(crate) fn read_varbit_uint_slow(b: &mut BitReader<'_>) -> Result<u64, ChunkError> {
     let mut d: u8 = 0;
     for _ in 0..8 {
         d <<= 1;
@@ -174,6 +223,86 @@ pub fn read_varbit_uint(b: &mut BitReader<'_>) -> Result<u64, ChunkError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chunkenc::bstream::BitReaderState;
+
+    #[derive(Clone)]
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    fn assert_int_bare(fast_in: &BitReader<'_>) {
+        let mut fast = fast_in.clone();
+        let mut slow = fast_in.clone();
+        let got = read_varbit_int(&mut fast);
+        let want = read_varbit_int_slow(&mut slow);
+        assert_eq!(
+            got.as_ref().map_err(ToString::to_string),
+            want.as_ref().map_err(ToString::to_string)
+        );
+        assert_eq!(fast.state(), slow.state());
+    }
+
+    fn assert_uint_bare(fast_in: &BitReader<'_>) {
+        let mut fast = fast_in.clone();
+        let mut slow = fast_in.clone();
+        let got = read_varbit_uint(&mut fast);
+        let want = read_varbit_uint_slow(&mut slow);
+        assert_eq!(
+            got.as_ref().map_err(ToString::to_string),
+            want.as_ref().map_err(ToString::to_string)
+        );
+        assert_eq!(fast.state(), slow.state());
+    }
+
+    fn assert_int_same(fast_in: &BitReader<'_>, context: &str) {
+        let mut fast = fast_in.clone();
+        let mut slow = fast_in.clone();
+        let got = read_varbit_int(&mut fast);
+        let want = read_varbit_int_slow(&mut slow);
+        assert_eq!(
+            got.as_ref().map_err(ToString::to_string),
+            want.as_ref().map_err(ToString::to_string),
+            "{context} value"
+        );
+        assert_eq!(fast.state(), slow.state(), "{context} state");
+    }
+
+    fn assert_uint_same(fast_in: &BitReader<'_>, context: &str) {
+        let mut fast = fast_in.clone();
+        let mut slow = fast_in.clone();
+        let got = read_varbit_uint(&mut fast);
+        let want = read_varbit_uint_slow(&mut slow);
+        assert_eq!(
+            got.as_ref().map_err(ToString::to_string),
+            want.as_ref().map_err(ToString::to_string),
+            "{context} value"
+        );
+        assert_eq!(fast.state(), slow.state(), "{context} state");
+    }
+
+    fn put_random_bits(bs: &mut BitStream, rng: &mut Rng, mut nbits: usize) {
+        while nbits > 0 {
+            let n = ((rng.next() as usize % 24) + 1).min(nbits).min(64);
+            bs.write_bits(rng.next(), n);
+            nbits -= n;
+        }
+    }
+
+    fn drain_bits(br: &mut BitReader<'_>, rng: &mut Rng, mut nbits: usize) {
+        while nbits > 0 {
+            let n = ((rng.next() as usize % 65).min(nbits)) as u8;
+            let take = if n == 0 { 1 } else { n };
+            br.read_bits(take).unwrap();
+            nbits -= take as usize;
+        }
+    }
 
     #[test]
     fn varbit_roundtrip_boundaries() {
@@ -200,11 +329,18 @@ mod tests {
             i64::MAX,
             i64::MIN,
         ];
-        for &v in &signed_cases {
-            let mut bs = BitStream::new();
-            put_varbit_int(&mut bs, v);
-            let mut br = BitReader::new(bs.bytes());
-            assert_eq!(read_varbit_int(&mut br).unwrap(), v, "failed for {v}");
+        let mut rng = Rng(0x51f1_5eed_d15c_a11d);
+        for align in 0..64usize {
+            for &v in &signed_cases {
+                let mut bs = BitStream::new();
+                put_random_bits(&mut bs, &mut rng, align);
+                put_varbit_int(&mut bs, v);
+                let mut br = BitReader::new(bs.bytes());
+                if align > 0 {
+                    br.read_bits(align as u8).unwrap();
+                }
+                assert_eq!(read_varbit_int(&mut br).unwrap(), v, "align={align} v={v}");
+            }
         }
 
         let unsigned_cases = [
@@ -219,11 +355,332 @@ mod tests {
             72057594037927935,
             u64::MAX,
         ];
-        for &v in &unsigned_cases {
+        for align in 0..64usize {
+            for &v in &unsigned_cases {
+                let mut bs = BitStream::new();
+                put_random_bits(&mut bs, &mut rng, align);
+                put_varbit_uint(&mut bs, v);
+                let mut br = BitReader::new(bs.bytes());
+                if align > 0 {
+                    br.read_bits(align as u8).unwrap();
+                }
+                assert_eq!(read_varbit_uint(&mut br).unwrap(), v, "align={align} v={v}");
+            }
+        }
+    }
+
+    #[test]
+    fn varbit_fast_bucket_edges_every_alignment() {
+        let mut rng = Rng(0x1234_5678_9abc_def0);
+        for sz in [3u8, 6, 9, 12, 18, 25, 56] {
+            let half = 1i128 << (sz - 1);
+            let signed = [0i128, 1, -1, half, half + 1, -(half - 1), -half];
+            for &value in &signed {
+                let value = value as i64;
+                for pad in 0..=127usize {
+                    let mut bs = BitStream::new();
+                    put_random_bits(&mut bs, &mut rng, pad);
+                    put_varbit_int(&mut bs, value);
+                    let tail = (rng.next() % 81) as usize;
+                    put_random_bits(&mut bs, &mut rng, tail);
+                    let mut br = BitReader::new(bs.bytes());
+                    drain_bits(&mut br, &mut rng, pad);
+                    assert_int_same(&br, &format!("sz={sz} pad={pad} value={value}"));
+                }
+            }
+
+            let unsigned = [0u128, 1, (1u128 << sz) - 1, 1u128 << sz];
+            for &value in &unsigned {
+                let value = value as u64;
+                for pad in 0..=127usize {
+                    let mut bs = BitStream::new();
+                    put_random_bits(&mut bs, &mut rng, pad);
+                    put_varbit_uint(&mut bs, value);
+                    let tail = (rng.next() % 81) as usize;
+                    put_random_bits(&mut bs, &mut rng, tail);
+                    let mut br = BitReader::new(bs.bytes());
+                    drain_bits(&mut br, &mut rng, pad);
+                    assert_uint_same(&br, &format!("sz={sz} pad={pad} value={value}"));
+                }
+            }
+        }
+
+        for &value in &[i64::MIN, i64::MAX, -1] {
+            for pad in 0..=127usize {
+                let mut bs = BitStream::new();
+                put_random_bits(&mut bs, &mut rng, pad);
+                put_varbit_int(&mut bs, value);
+                let tail = (rng.next() % 81) as usize;
+                put_random_bits(&mut bs, &mut rng, tail);
+                let mut br = BitReader::new(bs.bytes());
+                drain_bits(&mut br, &mut rng, pad);
+                assert_int_same(&br, &format!("extreme pad={pad} value={value}"));
+            }
+        }
+        for pad in 0..=127usize {
             let mut bs = BitStream::new();
-            put_varbit_uint(&mut bs, v);
+            put_random_bits(&mut bs, &mut rng, pad);
+            put_varbit_uint(&mut bs, u64::MAX);
+            let tail = (rng.next() % 81) as usize;
+            put_random_bits(&mut bs, &mut rng, tail);
             let mut br = BitReader::new(bs.bytes());
-            assert_eq!(read_varbit_uint(&mut br).unwrap(), v, "failed for {v}");
+            drain_bits(&mut br, &mut rng, pad);
+            assert_uint_same(&br, &format!("u64::MAX pad={pad}"));
+        }
+    }
+
+    fn window_stream(pattern: u16, align: usize, len: usize, fill: &[u8; 17]) -> Vec<u8> {
+        let mut bytes = *fill;
+        for bit in 0..16usize {
+            let set = (pattern >> (15 - bit)) & 1 != 0;
+            let pos = align + bit;
+            if pos / 8 >= len {
+                break;
+            }
+            let mask = 1u8 << (7 - pos % 8);
+            if set {
+                bytes[pos / 8] |= mask;
+            } else {
+                bytes[pos / 8] &= !mask;
+            }
+        }
+        bytes[..len].to_vec()
+    }
+
+    #[test]
+    fn varbit_fast_exhaustive_16bit_windows() {
+        let mut rng = Rng(0xd1b5_4a32_d192_ed03);
+        let mut fill = [0u8; 17];
+        for pattern in 0..=u16::MAX {
+            for align in 0..64usize {
+                for byte in &mut fill {
+                    *byte = rng.next() as u8;
+                }
+                for len in 0..=17usize {
+                    let stream = window_stream(pattern, align, len, &fill);
+                    let br = BitReader::new(&stream);
+                    let _ = (pattern, align, len);
+                    assert_int_bare(&br);
+                    assert_uint_bare(&br);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn varbit_fast_truncation_every_bit() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut bs = BitStream::new();
+        let mut values = Vec::with_capacity(2000);
+        for i in 0..2000usize {
+            let value = match i % 23 {
+                0 => 0,
+                1 => 1,
+                2 => -1,
+                3 => 4,
+                4 => -4,
+                5 => 32,
+                6 => -32,
+                7 => 1i64 << 25,
+                8 => -(1i64 << 25),
+                9 => 1i64 << 55,
+                10 => -(1i64 << 55),
+                11 => i64::MAX,
+                12 => i64::MIN,
+                _ => rng.next() as i64,
+            };
+            values.push(value);
+            put_varbit_int(&mut bs, value);
+        }
+        let full = bs.bytes().to_vec();
+
+        for len in 0..=full.len() {
+            let stream = &full[..len];
+            let mut fast = BitReader::new(stream);
+            let mut slow = BitReader::new(stream);
+            for step in 0..=values.len() {
+                let got = read_varbit_int(&mut fast);
+                let want = read_varbit_int_slow(&mut slow);
+                assert_eq!(
+                    got.as_ref().map_err(ToString::to_string),
+                    want.as_ref().map_err(ToString::to_string),
+                    "len={len} step={step}"
+                );
+                assert_eq!(fast.state(), slow.state(), "len={len} step={step}");
+                if got.is_err() {
+                    // Non-sticky callers must see identical behavior after an error.
+                    let got_after = read_varbit_int(&mut fast);
+                    let want_after = read_varbit_int_slow(&mut slow);
+                    assert_eq!(
+                        got_after.as_ref().map_err(ToString::to_string),
+                        want_after.as_ref().map_err(ToString::to_string),
+                        "len={len} step={step} after error"
+                    );
+                    assert_eq!(
+                        fast.state(),
+                        slow.state(),
+                        "len={len} step={step} after error"
+                    );
+                    break;
+                }
+                if step == values.len() {
+                    assert!(got.is_ok());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn varbit_fast_interleaved_with_read_bits_and_resume() {
+        let mut rng = Rng(0x0ddc_0ffe_e11e_1234);
+        for program in 0..10_000usize {
+            let len = (rng.next() as usize) % 65;
+            let stream: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+            let mut fast = BitReader::new(&stream);
+            let mut slow = BitReader::new(&stream);
+            let mut saved: Option<BitReaderState> = None;
+            for step in 0..64usize {
+                match rng.next() % 10 {
+                    0 => {
+                        let got = fast.read_bit();
+                        let want = slow.read_bit();
+                        assert_eq!(
+                            got.as_ref().map_err(ToString::to_string),
+                            want.as_ref().map_err(ToString::to_string),
+                            "program={program} step={step} read_bit"
+                        );
+                    }
+                    1..=4 => {
+                        let n = (rng.next() % 65) as u8;
+                        let got = fast.read_bits(n);
+                        let want = slow.read_bits(n);
+                        assert_eq!(
+                            got.as_ref().map_err(ToString::to_string),
+                            want.as_ref().map_err(ToString::to_string),
+                            "program={program} step={step} read_bits({n})"
+                        );
+                    }
+                    5..=7 => {
+                        let got = read_varbit_int(&mut fast);
+                        let want = read_varbit_int_slow(&mut slow);
+                        assert_eq!(
+                            got.as_ref().map_err(ToString::to_string),
+                            want.as_ref().map_err(ToString::to_string),
+                            "program={program} step={step} int"
+                        );
+                    }
+                    8 => {
+                        let got = read_varbit_uint(&mut fast);
+                        let want = read_varbit_uint_slow(&mut slow);
+                        assert_eq!(
+                            got.as_ref().map_err(ToString::to_string),
+                            want.as_ref().map_err(ToString::to_string),
+                            "program={program} step={step} uint"
+                        );
+                    }
+                    _ => match saved.take() {
+                        Some(st) => {
+                            fast = BitReader::resume(&stream, st);
+                            slow = BitReader::resume(&stream, st);
+                        }
+                        None => {
+                            let st = fast.state();
+                            assert_eq!(st, slow.state(), "program={program} step={step} save");
+                            saved = Some(st);
+                        }
+                    },
+                }
+                assert_eq!(
+                    fast.state(),
+                    slow.state(),
+                    "program={program} step={step} state"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn varbit_fast_disabled_in_short_tail_mode() {
+        let mut rng = Rng(0x5a17_c0de_f00d_beef);
+        for len in 0..40usize {
+            let stream: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+            let mut fast = BitReader::new(&stream).with_short_tail_reads();
+            let mut slow = fast.clone();
+            assert!(fast.read_varbit_raw_fast().is_none());
+            for _ in 0..16 {
+                let got = read_varbit_int(&mut fast);
+                let want = read_varbit_int_slow(&mut slow);
+                assert_eq!(
+                    got.as_ref().map_err(ToString::to_string),
+                    want.as_ref().map_err(ToString::to_string)
+                );
+                assert_eq!(format!("{fast:?}"), format!("{slow:?}"));
+            }
+            let mut fast = BitReader::new(&stream).with_short_tail_reads();
+            let mut slow = fast.clone();
+            assert!(fast.read_varbit_raw_fast().is_none());
+            for _ in 0..16 {
+                let got = read_varbit_uint(&mut fast);
+                let want = read_varbit_uint_slow(&mut slow);
+                assert_eq!(
+                    got.as_ref().map_err(ToString::to_string),
+                    want.as_ref().map_err(ToString::to_string)
+                );
+                assert_eq!(format!("{fast:?}"), format!("{slow:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn varbit_fast_boundary_matches_serial_at_every_bit_offset_and_tail() {
+        let mut rng = Rng(0x0ddc_0ffe_e11e_1234);
+        let buckets = [
+            0u64,
+            1,
+            2,
+            3,
+            7,
+            8,
+            31,
+            32,
+            63,
+            64,
+            511,
+            512,
+            4095,
+            4096,
+            262_143,
+            262_144,
+            33_554_431,
+            33_554_432,
+            72_057_594_037_927_935,
+            72_057_594_037_927_936,
+            u64::MAX,
+        ];
+        for &value in &buckets {
+            for pad in 0..73usize {
+                for tail in 0..=17usize {
+                    let mut bs = BitStream::new();
+                    put_random_bits(&mut bs, &mut rng, pad);
+                    put_varbit_uint(&mut bs, value);
+                    put_random_bits(&mut bs, &mut rng, tail);
+                    let mut br = BitReader::new(bs.bytes());
+                    drain_bits(&mut br, &mut rng, pad);
+                    let mut slow = br.clone();
+                    let got = read_varbit_uint(&mut br);
+                    let want = read_varbit_uint_slow(&mut slow);
+                    assert_eq!(
+                        got.as_ref().map_err(ToString::to_string),
+                        want.as_ref().map_err(ToString::to_string),
+                        "value={value} pad={pad} tail={tail}"
+                    );
+                    assert_eq!(
+                        br.state(),
+                        slow.state(),
+                        "value={value} pad={pad} tail={tail}"
+                    );
+                }
+            }
         }
     }
 }
