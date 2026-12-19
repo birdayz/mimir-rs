@@ -469,7 +469,26 @@ impl Iterator for DecodedChunkIterator {
             DecodedValues::FloatHistogram(v) => (v[idx].0, (*v[idx].2).clone()),
             // The integer histogram iterator in Prometheus also supports
             // AtFloatHistogram by converting the integer histogram.
-            DecodedValues::Histogram(v) => (v[idx].0, v[idx].2.to_float()),
+            DecodedValues::Histogram(v) => (v[idx].0, v[idx].2.to_float_int_accumulated()),
+            _ => panic!("no float histogram"),
+        }
+    }
+
+    fn at_float_histogram_into(&mut self, dst: &mut FloatHistogram) -> i64 {
+        let Some(idx) = self.current_index() else {
+            panic!("no float histogram");
+        };
+        match &self.values {
+            // Match Go's AtFloatHistogram(fh != nil): convert the integer
+            // histogram into the caller's buffer, summing bucket deltas.
+            DecodedValues::Histogram(v) => {
+                *dst = v[idx].2.to_float();
+                v[idx].0
+            }
+            DecodedValues::FloatHistogram(v) => {
+                super::histogram_pool::copy_float_histogram_into(v[idx].2.as_ref(), dst);
+                v[idx].0
+            }
             _ => panic!("no float histogram"),
         }
     }
@@ -2693,7 +2712,7 @@ impl Iterator for StreamingHistogramIterator {
                 },
             )
         } else {
-            (t, h.to_float())
+            (t, h.to_float_int_accumulated())
         }
     }
 
@@ -3739,6 +3758,60 @@ mod streaming_xor_tests {
         assert_eq!(s.batch(0, ValueType::Float).length, 0);
         assert_eq!(s.batch(4, ValueType::None).length, 0);
         assert_eq!(s.batch(4, ValueType::Float).length, 0);
+    }
+
+    #[test]
+    fn decoded_integer_histogram_at_float_histogram_into_sums_in_f64() {
+        let h = Histogram {
+            schema: 0,
+            count: 3,
+            sum: 6.0,
+            positive_spans: vec![chunkenc::HistogramSpan {
+                offset: 0,
+                length: 3,
+            }],
+            positive_buckets: vec![1i64 << 53, 1, 1],
+            ..Default::default()
+        };
+        let chunk_values = DecodedValues::Histogram(vec![(1_000, 0, Box::new(h))]);
+        let mut it = DecodedChunkIterator::new(chunk_values, ValueType::Histogram, None);
+        assert_eq!(it.scan(), ValueType::Histogram);
+
+        let mut dst = FloatHistogram {
+            positive_buckets: vec![f64::NAN; 4],
+            ..Default::default()
+        };
+        assert_eq!(it.at_float_histogram_into(&mut dst), 1_000);
+        let want = [1i64 << 53, 1i64 << 53, 1i64 << 53];
+        assert_eq!(
+            dst.positive_buckets
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            want.iter()
+                .map(|&v| (v as f64).to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(dst.count.to_bits(), 3.0f64.to_bits());
+        assert_eq!(dst.sum.to_bits(), 6.0f64.to_bits());
+
+        // AtFloatHistogram(nil) on an integer histogram accumulates in int64,
+        // so it differs above 2^53; AtFloatHistogram(fh != nil) must not.
+        let (_, nil) = it.at_float_histogram();
+        assert_eq!(
+            nil.positive_buckets
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            [
+                (1i64 << 53) as f64,
+                (1i64 << 53) as f64,
+                ((1i64 << 53) + 2) as f64
+            ]
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+        );
     }
 
     #[test]

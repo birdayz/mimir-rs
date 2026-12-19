@@ -222,7 +222,7 @@ fn delta_step() -> Arc<RangeVectorStepFunction> {
                     );
                     return Ok(Default::default());
                 }
-                let mut delta_h = last_h.clone();
+                let mut delta_h = last_h.copy();
                 let (_collision, reconciled) = match delta_h.sub(first_h) {
                     Ok(v) => v,
                     Err(err) => {

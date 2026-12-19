@@ -206,6 +206,8 @@ func main() {
 		out, err = cmdW8DSortFuncMinTimeBatch(input)
 	case "w8d-block-streaming-iterator":
 		out, err = cmdW8DBlockStreamingIterator(input)
+	case "w8d-hist-math":
+		out, err = cmdW8DHistMath(input)
 	default:
 		if fn := extraCommands[cmd]; fn != nil {
 			out, err = fn(input)

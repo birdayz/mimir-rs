@@ -2153,21 +2153,53 @@ impl Histogram {
             fh.negative_spans.clear();
             fh.negative_spans.extend_from_slice(&self.negative_spans);
             fh.negative_buckets.clear();
-            let mut cur = 0i64;
+            let mut cur = 0.0f64;
             for &b in &self.negative_buckets {
-                cur = cur.wrapping_add(b);
-                fh.negative_buckets.push(cur as f64);
+                cur += b as f64;
+                fh.negative_buckets.push(cur);
             }
             fh.custom_values.clear();
         }
         fh.positive_spans.clear();
         fh.positive_spans.extend_from_slice(&self.positive_spans);
         fh.positive_buckets.clear();
+        let mut cur = 0.0f64;
+        for &b in &self.positive_buckets {
+            cur += b as f64;
+            fh.positive_buckets.push(cur);
+        }
+    }
+
+    /// Integer-histogram chunk iterator conversion. Matches Go
+    /// histogramIterator.AtFloatHistogram(nil), which accumulates the integer
+    /// bucket deltas in int64 before converting each cumulative count to float64.
+    pub fn to_float_int_accumulated(&self) -> FloatHistogram {
+        let mut fh = FloatHistogram {
+            counter_reset_hint: self.counter_reset_hint,
+            schema: self.schema,
+            count: self.count as f64,
+            sum: self.sum,
+            ..FloatHistogram::default()
+        };
+        if self.uses_custom_buckets() {
+            fh.custom_values = self.custom_values.clone();
+        } else {
+            fh.zero_threshold = self.zero_threshold;
+            fh.zero_count = self.zero_count as f64;
+            let mut cur = 0i64;
+            for &b in &self.negative_buckets {
+                cur = cur.wrapping_add(b);
+                fh.negative_buckets.push(cur as f64);
+            }
+            fh.negative_spans = self.negative_spans.clone();
+        }
+        fh.positive_spans = self.positive_spans.clone();
         let mut cur = 0i64;
         for &b in &self.positive_buckets {
             cur = cur.wrapping_add(b);
             fh.positive_buckets.push(cur as f64);
         }
+        fh
     }
 
     pub fn to_float_into(&self, dst: Option<&mut FloatHistogram>) -> FloatHistogram {
