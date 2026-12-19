@@ -200,6 +200,8 @@ func main() {
 		out, err = cmdW42RangeVectorFunction(input)
 	case "w7f-labels-new":
 		out, err = cmdW7FLabelsNew(input)
+	case "w8d-hist-math":
+		out, err = cmdW8DHistMath(input)
 	default:
 		if fn := extraCommands[cmd]; fn != nil {
 			out, err = fn(input)
