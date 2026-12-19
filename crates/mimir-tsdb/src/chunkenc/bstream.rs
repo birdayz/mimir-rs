@@ -422,6 +422,9 @@ pub struct BitReader<'a> {
     stream_offset: usize,
     buffer: u64,
     pub(crate) valid: u8,
+    /// Enables Prometheus XOR's short-tail read semantics. Other chunk codecs
+    /// keep strict end-of-stream errors.
+    short_reads: bool,
 }
 
 impl<'a> BitReader<'a> {
@@ -432,7 +435,15 @@ impl<'a> BitReader<'a> {
             stream_offset: 0,
             buffer: 0,
             valid: 0,
+            short_reads: false,
         }
+    }
+
+    /// Enables the exact short-tail behavior of Prometheus' XOR bstreamReader.
+    #[inline]
+    pub fn with_short_tail_reads(mut self) -> Self {
+        self.short_reads = true;
+        self
     }
 
     #[inline]
@@ -440,8 +451,8 @@ impl<'a> BitReader<'a> {
         self.valid
     }
 
-    /// Returns `(consumed_bytes, free_bits)` where `consumed_bytes` is the exact byte prefix
-    /// of `stream` containing all bits read so far and `free_bits` is in `0..=7`.
+    /// Returns (consumed_bytes, free_bits) where consumed_bytes is the exact byte prefix
+    /// of stream containing all bits read so far and free_bits is in 0..=7.
     #[inline]
     pub fn consumed_bytes_and_free_bits(&self) -> (usize, u8) {
         let unread_bytes = (self.valid as usize) / 8;
@@ -464,8 +475,11 @@ impl<'a> BitReader<'a> {
             return Err(ChunkError::UnexpectedEof);
         }
         self.valid -= 1;
-        let mask = 1u64 << self.valid;
-        Ok((self.buffer & mask) != 0)
+        Ok(if self.short_reads {
+            self.valid < 64 && (self.buffer & (1u64 << self.valid)) != 0
+        } else {
+            (self.buffer & (1u64 << self.valid)) != 0
+        })
     }
 
     #[inline]
@@ -477,13 +491,25 @@ impl<'a> BitReader<'a> {
             return Err(ChunkError::UnexpectedEof);
         }
         self.valid -= nbits;
-        Ok((self.buffer >> self.valid) & bitmask(nbits))
+        Ok(if self.short_reads {
+            if self.valid >= 64 {
+                0
+            } else {
+                (self.buffer >> self.valid) & bitmask(nbits)
+            }
+        } else {
+            (self.buffer >> self.valid) & bitmask(nbits)
+        })
     }
 
     #[inline]
     pub fn read_bit(&mut self) -> Result<bool, ChunkError> {
         if self.valid == 0 && !self.load_next_buffer(1) {
             return Err(ChunkError::UnexpectedEof);
+        }
+        if self.short_reads {
+            self.valid = self.valid.wrapping_sub(1);
+            return Ok(self.valid < 64 && (self.buffer & (1u64 << self.valid)) != 0);
         }
         self.valid -= 1;
         let mask = 1u64 << self.valid;
@@ -493,7 +519,12 @@ impl<'a> BitReader<'a> {
     #[inline]
     pub fn peek_bit(&self) -> Option<bool> {
         if self.valid >= 1 {
-            Some(((self.buffer >> (self.valid - 1)) & 1) != 0)
+            let shift = self.valid - 1;
+            Some(if self.short_reads && shift >= 64 {
+                false
+            } else {
+                ((self.buffer >> shift) & 1) != 0
+            })
         } else {
             None
         }
@@ -501,13 +532,22 @@ impl<'a> BitReader<'a> {
 
     #[inline]
     pub fn consume_bit_unchecked(&mut self) {
-        self.valid -= 1;
+        self.valid = if self.short_reads {
+            self.valid.wrapping_sub(1)
+        } else {
+            self.valid - 1
+        };
     }
 
     #[inline]
     pub fn peek_bits_fast(&self, nbits: u8) -> Option<u64> {
         if self.valid >= nbits {
-            Some((self.buffer >> (self.valid - nbits)) & bitmask(nbits))
+            let shift = self.valid - nbits;
+            Some(if self.short_reads && shift >= 64 {
+                0
+            } else {
+                (self.buffer >> shift) & bitmask(nbits)
+            })
         } else {
             None
         }
@@ -515,36 +555,70 @@ impl<'a> BitReader<'a> {
 
     #[inline]
     pub fn consume_bits_unchecked(&mut self, nbits: u8) {
-        self.valid -= nbits;
+        self.valid = if self.short_reads {
+            self.valid.wrapping_sub(nbits)
+        } else {
+            self.valid - nbits
+        };
     }
 
-    /// Reads `nbits` bits (`0 <= nbits <= 64`) MSB-first into the lower bits of a `u64`.
+    /// Reads nbits bits (0 <= nbits <= 64) MSB-first into the lower bits of a u64.
+    /// In short-tail mode this is an exact port of Prometheus
+    /// bstreamReader.readBits, including short loads and uint8 underflow.
     #[inline]
     pub fn read_bits(&mut self, nbits: u8) -> Result<u64, ChunkError> {
         if nbits == 0 {
             return Ok(0);
         }
         debug_assert!(nbits <= 64);
+        if !self.short_reads {
+            if self.valid == 0 && !self.load_next_buffer(nbits) {
+                return Err(ChunkError::UnexpectedEof);
+            }
+            if nbits <= self.valid {
+                self.valid -= nbits;
+                return Ok((self.buffer >> self.valid) & bitmask(nbits));
+            }
+            let mask1 = bitmask(self.valid);
+            let rem = nbits - self.valid;
+            let mut v = (self.buffer & mask1) << rem;
+            self.valid = 0;
+            if !self.load_next_buffer(rem) || self.valid < rem {
+                return Err(ChunkError::UnexpectedEof);
+            }
+            v |= (self.buffer >> (self.valid - rem)) & bitmask(rem);
+            self.valid -= rem;
+            return Ok(v);
+        }
+
         if self.valid == 0 && !self.load_next_buffer(nbits) {
             return Err(ChunkError::UnexpectedEof);
         }
-
         if nbits <= self.valid {
             self.valid -= nbits;
-            return Ok((self.buffer >> self.valid) & bitmask(nbits));
+            return Ok(if self.valid >= 64 {
+                0
+            } else {
+                (self.buffer >> self.valid) & bitmask(nbits)
+            });
         }
 
-        let mask1 = bitmask(self.valid);
-        let rem = nbits - self.valid;
-        let mut v = (self.buffer & mask1) << rem;
+        let remaining = nbits - self.valid;
+        let high = if remaining >= 64 {
+            0
+        } else {
+            (self.buffer & bitmask(self.valid)) << remaining
+        };
+        let mut v = high;
         self.valid = 0;
-
-        if !self.load_next_buffer(rem) || self.valid < rem {
+        if !self.load_next_buffer(remaining) {
             return Err(ChunkError::UnexpectedEof);
         }
-
-        v |= (self.buffer >> (self.valid - rem)) & bitmask(rem);
-        self.valid -= rem;
+        let shift = self.valid.wrapping_sub(remaining);
+        if shift < 64 {
+            v |= (self.buffer >> shift) & bitmask(remaining);
+        }
+        self.valid = shift;
         Ok(v)
     }
 
@@ -572,7 +646,7 @@ impl<'a> BitReader<'a> {
         Err(ChunkError::UnexpectedEof)
     }
 
-    /// Reads a Go-compatible ZigZag-encoded signed 64-bit varint.
+    /// Reads a Go-compatible ZigZag-encoded signed varint.
     #[inline]
     pub fn read_varint(&mut self) -> Result<i64, ChunkError> {
         let ux = self.read_uvarint()?;
@@ -588,6 +662,36 @@ impl<'a> BitReader<'a> {
     fn load_next_buffer(&mut self, nbits: u8) -> bool {
         if self.stream_offset >= self.stream.len() {
             return false;
+        }
+        if self.short_reads {
+            if self.stream_offset + 8 < self.stream.len() {
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(&self.stream[self.stream_offset..self.stream_offset + 8]);
+                self.buffer = u64::from_be_bytes(arr);
+                self.stream_offset += 8;
+                self.valid = 64;
+                return true;
+            }
+
+            let mut nbytes = usize::from(nbits / 8) + 1;
+            if self.stream_offset + nbytes > self.stream.len() {
+                nbytes = self.stream.len() - self.stream_offset;
+            }
+            let mut buffer = 0u64;
+            let mut skip = 0usize;
+            if self.stream_offset + nbytes == self.stream.len() {
+                if let Some(&last) = self.stream.last() {
+                    buffer |= u64::from(last);
+                }
+                skip = 1;
+            }
+            for i in 0..nbytes.saturating_sub(skip) {
+                buffer |= u64::from(self.stream[self.stream_offset + i]) << (8 * (nbytes - i - 1));
+            }
+            self.buffer = buffer;
+            self.stream_offset += nbytes;
+            self.valid = (nbytes * 8) as u8;
+            return true;
         }
 
         if self.stream_offset + 8 < self.stream.len() {

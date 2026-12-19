@@ -1,4 +1,4 @@
-//! Regression tests for RangeVectorSelector raw bulk-read scratch accounting.
+//! Go-parity memory accounting tests for RangeVectorSelector's ring buffers.
 //! Upstream Go reference: pkg/streamingpromql/operators/selectors/range_vector_selector.go.
 
 use std::sync::Arc;
@@ -7,8 +7,6 @@ use crate::operators::selectors::selector::Subset;
 use crate::operators::selectors::{
     MemorySeries, MemoryStorage, RangeVectorSelector, Selector, StorageSeries,
 };
-use crate::types::operator::FastFloatRangeFunc;
-use crate::types::pool::put_fpoint_slice;
 use crate::types::{Matcher, Operator, QueryTimeRange, RangeVectorOperator, SeriesOperator};
 use mimir_proto::client::streaming::{MemoryConsumptionSource, MemoryConsumptionTracker};
 use mimir_tsdb::labels::Labels;
@@ -43,121 +41,73 @@ fn make_selector(
     RangeVectorSelector::new(selector, tracker, 0)
 }
 
+fn prepare(op: &mut RangeVectorSelector, tracker: &Arc<MemoryConsumptionTracker>) {
+    op.prepare(&Default::default(), Arc::clone(tracker))
+        .unwrap();
+    op.series_metadata(&Vec::new(), Arc::clone(tracker))
+        .unwrap();
+}
+
 #[test]
-fn raw_float_bulk_scratch_is_charged_once_and_released_only_at_terminal_cleanup() {
+fn ring_buffer_growth_is_charged_and_released_at_terminal_cleanup() {
     let tracker = Arc::new(MemoryConsumptionTracker::unlimited());
-    let time_range = QueryTimeRange::new_instant(40_000);
+    let time_range = QueryTimeRange::new_instant(4_100_000);
     let mut op = make_selector(
-        vec![dense_series("1", 100), dense_series("2", 100)],
+        vec![dense_series("1", 4_000)],
         Arc::clone(&tracker),
         time_range,
-        40_000,
+        4_200_000,
     );
-    op.prepare(&Default::default(), Arc::clone(&tracker))
-        .unwrap();
-    op.series_metadata(&Vec::new(), Arc::clone(&tracker))
-        .unwrap();
+    prepare(&mut op, &tracker);
 
     op.next_series().unwrap();
-    let mut first = op
-        .eval_fast_float_series(FastFloatRangeFunc::CountOverTime, &tracker)
-        .unwrap()
-        .unwrap();
-    assert!(!first.floats.is_empty());
-    put_fpoint_slice(&mut first.floats, &tracker);
-    let raw = op.raw_floats.as_ref().unwrap();
-    let raw_ptr = raw.as_ptr();
-    let raw_capacity = raw.capacity();
-    assert!(raw_capacity >= 256);
-    let raw_bytes = (raw_capacity * std::mem::size_of::<(i64, f64)>()) as u64;
-    assert_eq!(op.raw_floats_charged, raw_bytes);
+    let step = op.next_step_samples().unwrap();
+    assert_eq!(step.floats.as_ref().unwrap().count(), 4_000);
+    assert!(op.floats.count() >= 4_000);
+    assert!(tracker.current_estimated_memory_consumption_bytes() > 0);
+    assert!(
+        tracker.peak_estimated_memory_consumption_bytes()
+            >= 4_000 * std::mem::size_of::<crate::types::FPoint>() as u64
+    );
     assert!(
         tracker.current_estimated_memory_consumption_bytes_by_source(
             MemoryConsumptionSource::FPointSlices
-        ) >= raw_bytes
+        ) >= 4_096 * std::mem::size_of::<crate::types::FPoint>() as u64
     );
-
-    op.next_series().unwrap();
-    let mut second = op
-        .eval_fast_float_series(FastFloatRangeFunc::CountOverTime, &tracker)
-        .unwrap()
-        .unwrap();
-    assert!(!second.floats.is_empty());
-    put_fpoint_slice(&mut second.floats, &tracker);
-    let raw = op.raw_floats.as_ref().unwrap();
-    assert_eq!(raw.as_ptr(), raw_ptr, "raw bulk buffer was reallocated");
-    assert_eq!(
-        raw.capacity(),
-        raw_capacity,
-        "raw bulk buffer capacity changed for the second series"
-    );
-    assert_eq!(op.raw_floats_charged, raw_bytes);
 
     op.finished_reading().unwrap();
-    assert!(op.raw_floats.is_none());
-    assert_eq!(op.raw_floats_charged, 0);
+    assert_eq!(
+        tracker.current_estimated_memory_consumption_bytes_by_source(
+            MemoryConsumptionSource::FPointSlices
+        ),
+        0
+    );
     op.close();
 }
 
 #[test]
-fn raw_float_bulk_scratch_charge_failure_is_fallible_and_leaves_no_buffer() {
-    let tracker = Arc::new(MemoryConsumptionTracker::new(1, None));
-    let time_range = QueryTimeRange::new_instant(40_000);
-    let mut op = make_selector(
-        vec![dense_series("1", 300)],
-        Arc::clone(&tracker),
-        time_range,
-        40_000,
-    );
-    op.iterator = Some(crate::operators::selectors::iterator::SeriesIterator::new(
-        Arc::new(MemorySeries::from_floats(
-            Labels::from_pairs([("__name__", "metric"), ("instance", "1")]),
-            (0..300)
-                .map(|i| (1_000 * (i as i64 + 1), i as f64))
-                .collect(),
-        )),
-        false,
-    ));
-    op.range_milliseconds = 40_000;
-    let err = op
-        .eval_fast_float_series(FastFloatRangeFunc::CountOverTime, &tracker)
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("exceeded the maximum allowed estimated amount of memory"),
-        "{err}"
-    );
-    assert!(op.raw_floats.is_none());
-    assert_eq!(op.raw_floats_charged, 0);
-    op.close();
-}
-
-#[test]
-fn raw_float_bulk_scratch_drop_releases_charge() {
+fn ring_buffer_close_releases_charge() {
     let tracker = Arc::new(MemoryConsumptionTracker::unlimited());
     let time_range = QueryTimeRange::new_instant(40_000);
     let mut op = make_selector(
-        vec![dense_series("1", 300)],
+        vec![dense_series("1", 100)],
         Arc::clone(&tracker),
         time_range,
         40_000,
     );
-    op.prepare(&Default::default(), Arc::clone(&tracker))
-        .unwrap();
-    op.series_metadata(&Vec::new(), Arc::clone(&tracker))
-        .unwrap();
+    prepare(&mut op, &tracker);
     op.next_series().unwrap();
-    let mut result = op
-        .eval_fast_float_series(FastFloatRangeFunc::CountOverTime, &tracker)
-        .unwrap()
-        .unwrap();
-    put_fpoint_slice(&mut result.floats, &tracker);
-    assert!(op.raw_floats.is_some());
-    assert!(op.raw_floats.as_ref().unwrap().capacity() >= 256);
-    assert!(op.raw_floats_charged > 0);
-    drop(op);
-    let after_drop = tracker.current_estimated_memory_consumption_bytes_by_source(
-        MemoryConsumptionSource::FPointSlices,
+    op.next_step_samples().unwrap();
+    assert!(
+        tracker.current_estimated_memory_consumption_bytes_by_source(
+            MemoryConsumptionSource::FPointSlices
+        ) > 0
     );
-    assert_eq!(after_drop, 0);
+    op.close();
+    assert_eq!(
+        tracker.current_estimated_memory_consumption_bytes_by_source(
+            MemoryConsumptionSource::FPointSlices
+        ),
+        0
+    );
 }

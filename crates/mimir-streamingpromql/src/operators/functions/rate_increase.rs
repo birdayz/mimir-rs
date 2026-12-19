@@ -78,15 +78,7 @@ fn rate_step(is_rate: bool) -> Arc<RangeVectorStepFunction> {
                 .as_ref()
                 .map(|f| f.points())
                 .unwrap_or((&[], &[]));
-            let monotonic = step
-                .floats
-                .as_ref()
-                .is_some_and(|f| f.is_monotonic_non_decreasing());
-            let (first, last, delta) = if monotonic {
-                calculate_monotonic_float_delta(head, tail)
-            } else {
-                calculate_float_delta(head, tail)
-            };
+            let (first, last, delta) = calculate_float_delta(head, tail);
             let value = calculate_float_rate(
                 true,
                 is_rate,

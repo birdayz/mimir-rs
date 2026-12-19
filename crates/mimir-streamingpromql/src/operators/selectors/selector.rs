@@ -148,9 +148,10 @@ impl Selector {
 
     fn compute_subset_bitmaps(&mut self, metadata: &[SeriesMetadata]) -> Result<(), Error> {
         for subset in &mut self.subsets {
-            let mut bitmap = Vec::with_capacity(metadata.len());
+            let mut bitmap = crate::types::pool::get_bool_slice(metadata.len(), &self.tracker)?;
+            bitmap.truncate(metadata.len());
             let mut match_count = 0u64;
-            for series in metadata {
+            for (idx, series) in metadata.iter().enumerate() {
                 let matches = subset
                     .filter
                     .iter()
@@ -158,7 +159,7 @@ impl Selector {
                 if matches {
                     match_count += 1;
                 }
-                bitmap.push(matches);
+                bitmap[idx] = matches;
             }
             subset.matching_series = bitmap;
             subset.matching_series_count = match_count;
@@ -207,7 +208,11 @@ impl Selector {
         let mut querier = self.storage.querier(start_timestamp, end_timestamp)?;
         self.series_set = Some(querier.select(&hints, &prom_matchers)?);
         self.querier = Some(querier);
-        self.series_subset_bitmap = vec![false; self.subsets.len()];
+        if !self.subsets.is_empty() {
+            self.series_subset_bitmap =
+                crate::types::pool::get_bool_slice(self.subsets.len(), &self.tracker)?;
+            self.series_subset_bitmap.resize(self.subsets.len(), false);
+        }
         Ok(())
     }
 
@@ -257,10 +262,10 @@ impl Selector {
         }
         self.series_set = None;
         for subset in &mut self.subsets {
-            subset.matching_series.clear();
+            crate::types::pool::put_bool_slice(&mut subset.matching_series, &self.tracker);
         }
         self.subsets.clear();
-        self.series_subset_bitmap.clear();
+        crate::types::pool::put_bool_slice(&mut self.series_subset_bitmap, &self.tracker);
     }
 
     pub fn series_subset_bitmap(&self) -> &[bool] {

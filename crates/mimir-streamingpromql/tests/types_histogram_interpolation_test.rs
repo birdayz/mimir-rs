@@ -155,7 +155,7 @@ fn test_interpolate_histograms() {
         5,
         false,
         None,
-        Some(HistogramErrorKind::InvalidSchema),
+        Some(HistogramErrorKind::IncompatibleSchema),
     );
 }
 

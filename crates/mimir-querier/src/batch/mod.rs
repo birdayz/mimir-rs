@@ -4,6 +4,7 @@
 //! store-gateway chunks.
 
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use mimir_storage::chunk::{
@@ -78,16 +79,46 @@ fn is_non_overlapping(chunks: &[ChunkSlice]) -> bool {
     bounds.windows(2).all(|w| w[0].1 < w[1].0)
 }
 
+#[derive(Clone)]
+enum PendingValue {
+    Float(f64),
+    Histogram(Box<mimir_tsdb::chunkenc::Histogram>),
+    FloatHistogram(Box<mimir_tsdb::chunkenc::FloatHistogram>),
+}
+
+#[derive(Clone)]
+struct PendingSample {
+    vt: ValueType,
+    t: i64,
+    value: PendingValue,
+    chunk_through: i64,
+}
+
+/// Go's nonOverlappingIterator sits under mergeIterator and iteratorAdapter. The adapter fetches
+/// batches of 1, 2, 4, 8, 12 samples and the merge decodes one batch ahead, so a corrupt sample
+/// can already be hit while the caller still consumes the previous batch. This fast path keeps
+/// its historical bulk shape but mirrors that read-ahead schedule into pending, so Seek observes
+/// decode errors at the same operation as Go.
 struct NonOverlappingIterator {
     chunks: Vec<ChunkSlice>,
     next_chunk_idx: usize,
     cur_iter: Option<Box<dyn ChunkIterator>>,
     reuse_iter: Option<Box<dyn ChunkIterator>>,
     cur_chunk_through: i64,
-    cur_type: ValueType,
-    fallback_hist: Option<(i64, Box<mimir_tsdb::chunkenc::Histogram>)>,
-    fallback_fhist: Option<(i64, Box<mimir_tsdb::chunkenc::FloatHistogram>)>,
+    /// iteratorAdapter's current batch. Samples are consumed from the front.
+    curr: VecDeque<PendingSample>,
+    /// nonOverlappingIterator's current batch, decoded one merge call ahead of `curr`.
+    read_ahead: VecDeque<PendingSample>,
+    emitted: Option<PendingSample>,
+    /// True once a Next/Seek advanced the adapter past the batch containing `emitted`.
+    /// iteratorAdapter.Seek only reuses its current batch while Index < Length.
+    batch_exhausted: bool,
+    /// Error visible to the caller. Go only surfaces constructor and Seek errors here;
+    /// mid-stream failures stay latent until a Seek.
     err: Option<String>,
+    latent_err: Option<String>,
+    /// iteratorAdapter batch-size ramp: 1, 2, 4, 8, 12.
+    batch_size: usize,
 }
 
 impl NonOverlappingIterator {
@@ -98,40 +129,32 @@ impl NonOverlappingIterator {
             cur_iter: None,
             reuse_iter: None,
             cur_chunk_through: i64::MIN,
-            cur_type: ValueType::None,
-            fallback_hist: None,
-            fallback_fhist: None,
+            curr: VecDeque::new(),
+            read_ahead: VecDeque::new(),
+            emitted: None,
+            batch_exhausted: false,
             err: None,
+            latent_err: None,
+            batch_size: 1,
         }
     }
 
-    fn cache_fallback_if_needed(&mut self) {
-        if self.fallback_hist.is_some() {
-            self.fallback_hist = None;
-        }
-        if self.fallback_fhist.is_some() {
-            self.fallback_fhist = None;
-        }
-        if self.cur_type == ValueType::Float {
-            return;
-        }
-        let Some(iter) = self.cur_iter.as_mut() else {
-            return;
-        };
-        match self.cur_type {
-            ValueType::Histogram if iter.at_histogram_ref().is_none() => {
-                let (t, h) = iter.at_histogram();
-                self.fallback_hist = Some((t, Box::new(h)));
-            }
-            ValueType::FloatHistogram if iter.at_float_histogram_ref().is_none() => {
-                let (t, h) = iter.at_float_histogram();
-                self.fallback_fhist = Some((t, Box::new(h)));
-            }
-            _ => {}
+    fn prime(&mut self) {
+        // Go's newMergeIterator calls Next(1) on every partition before returning.
+        if self.open_next_chunk(None, true) {
+            self.decode_read_ahead(1, true);
         }
     }
 
-    fn open_next_chunk(&mut self, min_through: Option<i64>) -> bool {
+    fn record_decode_error(&mut self, err: String, initial: bool) {
+        if initial {
+            self.err = Some(err);
+        } else {
+            self.latent_err = Some(err);
+        }
+    }
+
+    fn open_next_chunk(&mut self, min_through: Option<i64>, initial: bool) -> bool {
         while self.next_chunk_idx < self.chunks.len() {
             let idx = self.next_chunk_idx;
             self.next_chunk_idx += 1;
@@ -143,10 +166,9 @@ impl NonOverlappingIterator {
             }
             let iter = chunk.data.new_iterator(self.reuse_iter.take());
             if let Some(err) = iter.err() {
-                self.err = Some(err.to_string());
+                self.record_decode_error(err.to_string(), initial);
                 self.reuse_iter = None;
                 self.cur_iter = None;
-                self.cur_type = ValueType::None;
                 return false;
             }
             self.cur_chunk_through = chunk.through;
@@ -155,65 +177,108 @@ impl NonOverlappingIterator {
         }
         self.reuse_iter = None;
         self.cur_iter = None;
-        self.cur_type = ValueType::None;
         false
     }
 
-    /// Advances only within the current chunk. Returns None when this chunk has no more
-    /// samples (or is not open), without opening the next one. Used after a batch has already
-    /// produced a sample so that a short bulk read cannot pull the next chunk into the same
-    /// call: a forward seek must still be able to skip that chunk by its through bound.
-    fn advance_current_chunk(&mut self) -> ValueType {
-        if self.err.is_some() {
-            self.cur_type = ValueType::None;
-            return ValueType::None;
-        }
-        let Some(iter) = self.cur_iter.as_mut() else {
-            return ValueType::None;
-        };
-        let vt = iter.scan();
-        if vt != ValueType::None {
-            self.cur_type = vt;
-            if vt != ValueType::Float
-                || self.fallback_hist.is_some()
-                || self.fallback_fhist.is_some()
-            {
-                self.cache_fallback_if_needed();
+    /// Decode up to `count` samples from the current chunk into `dst`.
+    ///
+    /// Matches nonOverlappingIterator.Next(size): a batch never spans chunk boundaries; if the
+    /// current chunk has samples, decoding stops when it ends, and the next call advances to the
+    /// following chunk. If the current chunk is already exhausted, advancing happens in this
+    /// same call, as Go's nonOverlappingIterator.next() loop does.
+    fn decode_into(&mut self, dst: &mut VecDeque<PendingSample>, count: usize, initial: bool) {
+        let mut produced = 0;
+        while produced < count {
+            if self.cur_iter.is_none() && !self.open_next_chunk(None, initial) {
+                break;
+            }
+            let chunk_through = self.cur_chunk_through;
+            let iter = self.cur_iter.as_mut().expect("open chunk");
+            let vt = iter.scan();
+            match vt {
+                ValueType::None => {
+                    if let Some(err) = iter.err() {
+                        self.record_decode_error(err.to_string(), initial);
+                        break;
+                    }
+                    if produced > 0 || self.next_chunk_idx >= self.chunks.len() {
+                        break;
+                    }
+                    self.reuse_iter = self.cur_iter.take();
+                }
+                ValueType::Float => {
+                    let sp = iter.value();
+                    dst.push_back(PendingSample {
+                        vt,
+                        t: sp.timestamp,
+                        value: PendingValue::Float(sp.value),
+                        chunk_through,
+                    });
+                    produced += 1;
+                }
+                ValueType::Histogram => {
+                    let (t, h) = iter.at_histogram();
+                    dst.push_back(PendingSample {
+                        vt,
+                        t,
+                        value: PendingValue::Histogram(Box::new(h)),
+                        chunk_through,
+                    });
+                    produced += 1;
+                }
+                ValueType::FloatHistogram => {
+                    let (t, h) = iter.at_float_histogram();
+                    dst.push_back(PendingSample {
+                        vt,
+                        t,
+                        value: PendingValue::FloatHistogram(Box::new(h)),
+                        chunk_through,
+                    });
+                    produced += 1;
+                }
             }
         }
-        vt
+    }
+
+    fn decode_read_ahead(&mut self, count: usize, initial: bool) {
+        let mut dst = std::mem::take(&mut self.read_ahead);
+        self.decode_into(&mut dst, count, initial);
+        self.read_ahead = dst;
+    }
+
+    fn ensure_batch(&mut self) {
+        if !self.curr.is_empty() {
+            return;
+        }
+        // The caller is advancing past the adapter's current batch, so its last sample is no
+        // longer the current sample for Seek's in-batch fast path.
+        self.batch_exhausted = true;
+        // mergeIterator merges the nonOverlappingIterator's current batch into its stream,
+        // then the nonOverlappingIterator reads the next batch with the adapter's size.
+        std::mem::swap(&mut self.curr, &mut self.read_ahead);
+        if self.curr.is_empty() {
+            return;
+        }
+        let read_size = self.batch_size;
+        self.batch_size = (self.batch_size * 2).min(BATCH_SIZE);
+        self.decode_read_ahead(read_size, false);
+    }
+
+    fn next_sample(&mut self) -> ValueType {
+        self.ensure_batch();
+        match self.curr.pop_front() {
+            Some(sample) => {
+                let vt = sample.vt;
+                self.emitted = Some(sample);
+                self.batch_exhausted = false;
+                vt
+            }
+            None => ValueType::None,
+        }
     }
 
     fn advance(&mut self) -> ValueType {
-        if self.err.is_some() {
-            self.cur_type = ValueType::None;
-            return ValueType::None;
-        }
-        loop {
-            if let Some(iter) = self.cur_iter.as_mut() {
-                let vt = iter.scan();
-                if vt != ValueType::None {
-                    self.cur_type = vt;
-                    if vt != ValueType::Float
-                        || self.fallback_hist.is_some()
-                        || self.fallback_fhist.is_some()
-                    {
-                        self.cache_fallback_if_needed();
-                    }
-                    return vt;
-                }
-                if let Some(err) = iter.err() {
-                    self.err = Some(err.to_string());
-                    self.cur_iter = None;
-                    self.cur_type = ValueType::None;
-                    return ValueType::None;
-                }
-                self.reuse_iter = self.cur_iter.take();
-            }
-            if !self.open_next_chunk(None) {
-                return ValueType::None;
-            }
-        }
+        self.next_sample()
     }
 
     fn next_float_batch(
@@ -221,43 +286,42 @@ impl NonOverlappingIterator {
         dst: &mut [(i64, f64)],
         stop_after_t: i64,
     ) -> (usize, ValueType) {
+        if dst.is_empty() {
+            return (0, ValueType::Float);
+        }
         let mut n = 0;
+        let mut boundary = None;
         while n < dst.len() {
-            if self.err.is_none() && self.cur_type == ValueType::Float {
-                if let Some(iter) = self.cur_iter.as_mut() {
-                    let requested = dst.len() - n;
-                    let k = iter.fill_float_samples(&mut dst[n..], stop_after_t);
-                    if k > 0 {
-                        n += k;
-                        self.cache_fallback_if_needed();
-                        if dst[n - 1].0 >= stop_after_t {
-                            return (n, ValueType::Float);
-                        }
-                        // Never open the next chunk in the same call: a forward seek must be
-                        // able to skip this chunk by its `through` time.
-                        if k < requested || dst[n - 1].0 >= self.cur_chunk_through {
-                            return (n, ValueType::Float);
-                        }
-                        continue;
-                    }
-                }
-            }
-            let vt = if n > 0 {
-                let vt = self.advance_current_chunk();
-                if vt == ValueType::None {
+            self.ensure_batch();
+            let Some(front) = self.curr.front() else {
+                return if n == 0 {
+                    (0, ValueType::None)
+                } else {
+                    (n, ValueType::Float)
+                };
+            };
+            if let Some(through) = boundary {
+                if front.chunk_through != through {
                     return (n, ValueType::Float);
                 }
-                vt
-            } else {
-                self.advance()
-            };
-            if vt != ValueType::Float {
+            }
+            if front.vt != ValueType::Float {
+                let sample = self.curr.pop_front().expect("non-float front");
+                let vt = sample.vt;
+                self.emitted = Some(sample);
+                self.batch_exhausted = false;
                 return (n, vt);
             }
-            let sample = self.at();
-            dst[n] = sample;
+            let sample = self.curr.pop_front().expect("float front");
+            let PendingValue::Float(value) = sample.value else {
+                unreachable!("float value type")
+            };
+            boundary = Some(sample.chunk_through);
+            dst[n] = (sample.t, value);
             n += 1;
-            if sample.0 >= stop_after_t {
+            self.emitted = Some(sample);
+            self.batch_exhausted = false;
+            if dst[n - 1].0 >= stop_after_t {
                 return (n, ValueType::Float);
             }
         }
@@ -270,194 +334,188 @@ impl NonOverlappingIterator {
         st_dst: &mut [i64],
         stop_after_t: i64,
     ) -> (usize, ValueType) {
+        // Go's iteratorAdapter.AtST is not implemented and always returns 0
+        // (pkg/querier/batch/batch.go:175-179), so the ST lane must stay zeroed.
         let cap = dst.len().min(st_dst.len());
         if cap == 0 {
             return (0, ValueType::Float);
         }
-        let dst = &mut dst[..cap];
-        let st_dst = &mut st_dst[..cap];
-        let mut n = 0;
-        while n < dst.len() {
-            if self.err.is_none() && self.cur_type == ValueType::Float {
-                if let Some(iter) = self.cur_iter.as_mut() {
-                    let requested = dst.len() - n;
-                    let k = iter.fill_float_samples_with_st(
-                        &mut dst[n..],
-                        &mut st_dst[n..],
-                        stop_after_t,
-                    );
-                    if k > 0 {
-                        n += k;
-                        self.cache_fallback_if_needed();
-                        if dst[n - 1].0 >= stop_after_t {
-                            return (n, ValueType::Float);
-                        }
-                        // Do not open the next chunk in this call, and do not latch a decode
-                        // error that a forward seek must be able to skip. The error stays on
-                        // the child; the next scalar read surfaces it.
-                        if k < requested || dst[n - 1].0 >= self.cur_chunk_through {
-                            return (n, ValueType::Float);
-                        }
-                        continue;
+        let (n, vt) = self.next_float_batch(&mut dst[..cap], stop_after_t);
+        st_dst[..n].fill(0);
+        (n, vt)
+    }
+
+    fn seek_decode(&mut self, timestamp: i64) -> Option<PendingSample> {
+        loop {
+            if self.cur_iter.is_none() || self.cur_chunk_through < timestamp {
+                if self.cur_iter.is_some() {
+                    self.reuse_iter = self.cur_iter.take();
+                }
+                if !self.open_next_chunk(Some(timestamp), false) {
+                    if let Some(err) = self.latent_err.take() {
+                        self.err = Some(err);
                     }
+                    return None;
                 }
             }
-            let vt = if n > 0 {
-                let vt = self.advance_current_chunk();
-                if vt == ValueType::None {
-                    return (n, ValueType::Float);
+            let chunk_through = self.cur_chunk_through;
+            let iter = self.cur_iter.as_mut().expect("open chunk");
+            let vt = iter.find_at_or_after(timestamp);
+            match vt {
+                ValueType::None => {
+                    if let Some(err) = iter.err() {
+                        self.err = Some(err.to_string());
+                        return None;
+                    }
+                    self.reuse_iter = self.cur_iter.take();
                 }
-                vt
-            } else {
-                self.advance()
-            };
-            if vt != ValueType::Float {
-                return (n, vt);
-            }
-            dst[n] = self.at();
-            st_dst[n] = self.at_st();
-            n += 1;
-            if dst[n - 1].0 >= stop_after_t {
-                return (n, ValueType::Float);
+                ValueType::Float => {
+                    let sp = iter.value();
+                    return Some(PendingSample {
+                        vt,
+                        t: sp.timestamp,
+                        value: PendingValue::Float(sp.value),
+                        chunk_through,
+                    });
+                }
+                ValueType::Histogram => {
+                    let (t, h) = iter.at_histogram();
+                    return Some(PendingSample {
+                        vt,
+                        t,
+                        value: PendingValue::Histogram(Box::new(h)),
+                        chunk_through,
+                    });
+                }
+                ValueType::FloatHistogram => {
+                    let (t, h) = iter.at_float_histogram();
+                    return Some(PendingSample {
+                        vt,
+                        t,
+                        value: PendingValue::FloatHistogram(Box::new(h)),
+                        chunk_through,
+                    });
+                }
             }
         }
-        (n, ValueType::Float)
     }
 
     fn seek_to(&mut self, timestamp: i64) -> ValueType {
         if self.err.is_some() {
-            self.cur_type = ValueType::None;
             return ValueType::None;
         }
-        if self.cur_type != ValueType::None {
-            if let Some(iter) = self.cur_iter.as_ref() {
-                if iter.timestamp() >= timestamp {
-                    return self.cur_type;
+        // iteratorAdapter.Seek first tries its current batch without consulting the child.
+        // Once a Next call has advanced past that batch, the last emitted sample is stale.
+        if !self.batch_exhausted {
+            if let Some(current) = &self.emitted {
+                if current.t >= timestamp {
+                    return current.vt;
                 }
             }
         }
-        loop {
-            if let Some(iter) = self.cur_iter.as_mut() {
-                if self.cur_chunk_through >= timestamp {
-                    let vt = iter.find_at_or_after(timestamp);
-                    if vt != ValueType::None {
-                        self.cur_type = vt;
-                        self.cache_fallback_if_needed();
-                        return vt;
-                    }
-                    if let Some(err) = iter.err() {
-                        self.err = Some(err.to_string());
-                        self.cur_iter = None;
-                        self.cur_type = ValueType::None;
-                        return ValueType::None;
-                    }
-                }
-                self.reuse_iter = self.cur_iter.take();
+        if let Some(idx) = self.curr.iter().position(|sample| sample.t >= timestamp) {
+            self.curr.drain(..idx);
+            let sample = self.curr.pop_front().expect("seek target");
+            let vt = sample.vt;
+            self.emitted = Some(sample);
+            return vt;
+        }
+        // chunkIterator.Seek first reuses its read-ahead batch when the target leaves at
+        // least size=1 sample after it. The raw cursor is already past the batch, so the
+        // merge's next read-ahead starts immediately after it, just like Go.
+        if let Some(idx) = self
+            .read_ahead
+            .iter()
+            .position(|sample| sample.t >= timestamp)
+        {
+            if idx + 1 < self.read_ahead.len() {
+                let mut batch = self.read_ahead.split_off(idx);
+                self.read_ahead.clear();
+                let sample = batch.pop_front().expect("read-ahead seek target");
+                let vt = sample.vt;
+                self.curr = batch;
+                self.emitted = Some(sample);
+                self.batch_exhausted = false;
+                self.batch_size = 1;
+                self.decode_read_ahead(1, false);
+                return vt;
             }
-            if !self.open_next_chunk(Some(timestamp)) {
+        }
+
+        // The current batch cannot satisfy the seek: Go's mergeIterator.Seek re-seeks every
+        // partition, and nonOverlappingIterator.Err() reports the failed chunk.
+        self.curr.clear();
+        self.read_ahead.clear();
+        if let Some(err) = self.latent_err.take() {
+            // FindAtOrAfter starts a fresh chunk iterator only when AtT is past the seek
+            // target; otherwise the latched decode error wins.
+            let rewind = self.cur_chunk_through >= timestamp
+                && self
+                    .cur_iter
+                    .as_ref()
+                    .is_some_and(|iter| iter.timestamp() > timestamp);
+            if !rewind {
+                self.err = Some(err);
+                self.emitted = None;
                 return ValueType::None;
             }
+            let chunk_idx = self.next_chunk_idx - 1;
+            let old_iter = self.cur_iter.take();
+            self.cur_iter = Some(self.chunks[chunk_idx].data.new_iterator(old_iter));
         }
+        let Some(sample) = self.seek_decode(timestamp) else {
+            self.emitted = None;
+            return ValueType::None;
+        };
+        let vt = sample.vt;
+        self.emitted = Some(sample);
+        self.batch_exhausted = false;
+        // mergeIterator.Seek builds a one-sample batch and reads one sample ahead; the
+        // adapter's batch-size ramp restarts at 1.
+        self.batch_size = 1;
+        self.decode_read_ahead(1, false);
+        vt
     }
 
     fn at(&self) -> (i64, f64) {
-        if self.cur_type != ValueType::Float {
-            return (0, 0.0);
+        match self.emitted.as_ref().map(|s| (&s.value, s.t)) {
+            Some((PendingValue::Float(v), t)) => (t, *v),
+            _ => (0, 0.0),
         }
-        let Some(iter) = self.cur_iter.as_ref() else {
-            return (0, 0.0);
-        };
-        let sp = iter.value();
-        (sp.timestamp, sp.value)
     }
 
     fn at_histogram(&self) -> (i64, mimir_proto::compat::PromHistogram) {
-        if self.cur_type != ValueType::Histogram {
-            return (0, Default::default());
+        match self.emitted.as_ref().map(|s| (&s.value, s.t)) {
+            Some((PendingValue::Histogram(h), t)) => {
+                (t, super::block::integer_histogram_to_prom_for_batch(h))
+            }
+            _ => (0, Default::default()),
         }
-        if let Some((t, h)) = self.cur_iter.as_ref().and_then(|it| it.at_histogram_ref()) {
-            return (t, super::block::integer_histogram_to_prom_for_batch(h));
-        }
-        if let Some((t, h)) = &self.fallback_hist {
-            return (*t, super::block::integer_histogram_to_prom_for_batch(h));
-        }
-        (0, Default::default())
     }
 
     fn at_float_histogram(&self) -> (i64, mimir_proto::compat::PromFloatHistogram) {
-        match self.cur_type {
-            ValueType::FloatHistogram => {
-                if let Some((t, h)) = self
-                    .cur_iter
-                    .as_ref()
-                    .and_then(|it| it.at_float_histogram_ref())
-                {
-                    return (t, super::block::float_histogram_to_prom_for_batch(h));
-                }
-                if let Some((t, h)) = &self.fallback_fhist {
-                    return (*t, super::block::float_histogram_to_prom_for_batch(h));
-                }
-                (0, Default::default())
+        match self.emitted.as_ref().map(|s| (&s.value, s.t)) {
+            Some((PendingValue::FloatHistogram(h), t)) => {
+                (t, super::block::float_histogram_to_prom_for_batch(h))
             }
-            ValueType::Histogram => {
-                if let Some((t, h)) = self.cur_iter.as_ref().and_then(|it| it.at_histogram_ref()) {
-                    return (
-                        t,
-                        super::block::float_histogram_to_prom_for_batch(&h.to_float()),
-                    );
-                }
-                if let Some((t, h)) = &self.fallback_hist {
-                    return (
-                        *t,
-                        super::block::float_histogram_to_prom_for_batch(&h.to_float()),
-                    );
-                }
-                (0, Default::default())
-            }
+            Some((PendingValue::Histogram(h), t)) => (
+                t,
+                super::block::float_histogram_to_prom_for_batch(&h.to_float()),
+            ),
             _ => (0, Default::default()),
         }
     }
 
     fn at_tsdb_float_histogram(&self) -> (i64, mimir_tsdb::chunkenc::FloatHistogram) {
-        match self.cur_type {
-            ValueType::FloatHistogram => {
-                if let Some((t, h)) = self
-                    .cur_iter
-                    .as_ref()
-                    .and_then(|it| it.at_float_histogram_ref())
-                {
-                    return (t, h.clone());
-                }
-                if let Some((t, h)) = &self.fallback_fhist {
-                    return (*t, (**h).clone());
-                }
-                (0, Default::default())
-            }
-            ValueType::Histogram => {
-                if let Some((t, h)) = self.cur_iter.as_ref().and_then(|it| it.at_histogram_ref()) {
-                    return (t, h.to_float());
-                }
-                if let Some((t, h)) = &self.fallback_hist {
-                    return (*t, h.to_float());
-                }
-                (0, Default::default())
-            }
+        match self.emitted.as_ref().map(|s| (&s.value, s.t)) {
+            Some((PendingValue::FloatHistogram(h), t)) => (t, (**h).clone()),
+            Some((PendingValue::Histogram(h), t)) => (t, h.to_float()),
             _ => (0, Default::default()),
         }
     }
 
     fn at_t(&self) -> i64 {
-        if self.cur_type == ValueType::None {
-            return 0;
-        }
-        self.cur_iter.as_ref().map_or(0, |it| it.timestamp())
-    }
-
-    fn at_st(&self) -> i64 {
-        if self.cur_type == ValueType::None {
-            return 0;
-        }
-        self.cur_iter.as_ref().map_or(0, |it| it.at_st())
+        self.emitted.as_ref().map_or(0, |sample| sample.t)
     }
 
     fn err(&self) -> Option<String> {
@@ -466,7 +524,7 @@ impl NonOverlappingIterator {
 }
 
 enum BatchInner {
-    NonOverlapping(NonOverlappingIterator),
+    NonOverlapping(Box<NonOverlappingIterator>),
     Merged(Box<GoMergeAdapter>),
 }
 
@@ -545,6 +603,7 @@ impl GoTimestampHeap {
 
 pub struct BatchIterator {
     inner: BatchInner,
+    labels: Labels,
 }
 
 impl BatchIterator {
@@ -552,18 +611,22 @@ impl BatchIterator {
         Self::from_chunks(labels, chunks.to_vec())
     }
 
-    pub fn from_chunks(_labels: Labels, mut chunks: Vec<ChunkSlice>) -> Self {
+    pub fn from_chunks(labels: Labels, mut chunks: Vec<ChunkSlice>) -> Self {
         let inner = if is_non_overlapping(&chunks) {
             if chunks.len() > 1 && !chunks.is_sorted_by_key(|chunk| chunk.from) {
                 chunks.sort_by_key(|chunk| chunk.from);
             }
-            BatchInner::NonOverlapping(NonOverlappingIterator::new(chunks))
+            BatchInner::NonOverlapping(Box::new({
+                let mut iter = NonOverlappingIterator::new(chunks);
+                iter.prime();
+                iter
+            }))
         } else {
             BatchInner::Merged(Box::new(GoMergeAdapter::new(partition_chunks_owned(
                 chunks,
             ))))
         };
-        Self { inner }
+        Self { inner, labels }
     }
 }
 
@@ -606,8 +669,8 @@ impl SeriesIterator for BatchIterator {
             }
             BatchInner::Merged(it) => {
                 // Go `iteratorAdapter.AtST` is explicitly unimplemented and returns 0 for
-                // merged chunks (pkg/querier/batch/batch.go:175-179). Keep parity with Go
-                // here; the winning merge already chose the sample.
+                // every path (pkg/querier/batch/batch.go:175-179). The merged batch may still
+                // carry XOR2 start timestamps internally, so force the public ST lane to 0.
                 let (n, vt) = it.next_float_batch(dst, stop_after_t);
                 st_dst[..n].fill(0);
                 (n, vt)
@@ -679,16 +742,26 @@ impl SeriesIterator for BatchIterator {
         }
     }
     fn at_st(&self) -> i64 {
-        match &self.inner {
-            BatchInner::NonOverlapping(it) => it.at_st(),
-            BatchInner::Merged(_) => 0,
-        }
+        // Go iteratorAdapter.AtST is unimplemented and returns 0 for every path
+        // (pkg/querier/batch/batch.go:175-179).
+        0
     }
     fn err(&self) -> Option<String> {
-        match &self.inner {
+        let err = match &self.inner {
             BatchInner::NonOverlapping(it) => it.err(),
             BatchInner::Merged(it) => it.err(),
+        }?;
+        if err.starts_with("error reading chunks for series ") {
+            return Some(err);
         }
+        let err = match err.as_str() {
+            "unexpected end of chunk bitstream" => "EOF".to_string(),
+            _ => err,
+        };
+        Some(format!(
+            "error reading chunks for series {}: {err}",
+            self.labels
+        ))
     }
 }
 
@@ -1467,12 +1540,17 @@ mod go_merge_tests {
         assert_eq!(corrupt().data.len(), 65_535);
         let many: Vec<ChunkSlice> = (0..1_000).map(|_| corrupt()).collect();
         let mut it = BatchIterator::from_chunks(Labels::default(), many);
+        // Go yields one sample from the corrupt chunk, then stops without an error. A seek
+        // that reaches the failed chunk surfaces the deferred decode error.
+        assert_eq!(it.next(), ValueType::Float);
         assert_eq!(it.next(), ValueType::None);
+        assert!(it.err().is_none());
+        assert_eq!(it.seek(i64::MAX), ValueType::None);
         assert!(it.err().is_some());
     }
 
     fn assert_prefix_then_error(chunks: Vec<ChunkSlice>, expected_ts: &[i64]) {
-        let mut it = BatchIterator::from_chunks(Labels::default(), chunks);
+        let mut it = BatchIterator::from_chunks(Labels::default(), chunks.clone());
         let mut got = Vec::new();
         loop {
             let vt = it.next();
@@ -1496,46 +1574,62 @@ mod go_merge_tests {
             got.push(t);
         }
         assert_eq!(got, expected_ts);
+        // Go's merge iterator silently truncates a partition whose chunk fails mid-stream:
+        // the error is not visible from Next(), only from a subsequent Seek() that reaches it.
         assert!(
-            it.err().is_some(),
-            "terminal error must surface on the next advance"
+            it.err().is_none(),
+            "mid-stream decode error must stay latent"
         );
-        assert_eq!(it.seek(i64::MAX), ValueType::None);
+        if chunks.len() == 1 {
+            assert_eq!(it.seek(i64::MAX), ValueType::None);
+            assert!(
+                it.err().is_some(),
+                "seek reaching the failed chunk must surface its error"
+            );
+        }
     }
 
     #[test]
     fn truncated_xor_tail_keeps_valid_prefix_and_noop_seek_on_every_path() {
-        let (cut, valid) = truncated_xor_chunk(0, 40, 1_000, 3);
+        let (cut, valid) = truncated_xor_chunk(0, 40, 1_000, 8);
         assert_prefix_then_error(vec![cut.clone()], &valid);
 
         let healthy: Vec<(i64, f64)> = (0..40).map(|i| (500 + i * 1_000, i as f64)).collect();
         let last_valid = *valid.last().expect("valid prefix");
-        let mut union: Vec<i64> = valid
-            .iter()
-            .copied()
-            .chain(healthy.iter().map(|s| s.0).filter(|&t| t <= last_valid))
-            .collect();
-        union.sort_unstable();
-        union.dedup();
         let overlapping = vec![cut.clone(), xor_chunk(&healthy)];
+        let mut reference = BatchIterator::from_chunks(Labels::default(), overlapping.clone());
+        let mut union = Vec::new();
+        while reference.next() == ValueType::Float {
+            union.push(reference.at_t());
+        }
+        assert!(reference.err().is_none());
         assert_prefix_then_error(overlapping.clone(), &union);
 
         let mut it = BatchIterator::from_chunks(Labels::default(), overlapping);
         let mut buf = [(0_i64, 0.0_f64); 128];
         let (n, vt) = it.next_float_batch(&mut buf, last_valid);
         assert_eq!(vt, ValueType::Float);
-        assert_eq!(buf[..n].iter().map(|s| s.0).collect::<Vec<_>>(), union);
+        assert_eq!(
+            buf[..n].iter().map(|s| s.0).collect::<Vec<_>>(),
+            union
+                .iter()
+                .copied()
+                .filter(|&t| t <= last_valid)
+                .collect::<Vec<_>>()
+        );
         assert!(it.err().is_none());
         assert_eq!(it.seek(last_valid), ValueType::Float);
         assert_eq!(it.at_t(), last_valid);
-        assert_eq!(it.next(), ValueType::None);
-        assert!(it.err().is_some());
+        while it.next() != ValueType::None {}
+        assert!(it.err().is_none(), "silent Next() truncation");
 
         let mut single = BatchIterator::from_chunks(Labels::default(), vec![cut]);
         let (n, vt) = single.next_float_batch(&mut buf, last_valid);
         assert_eq!((n, vt), (valid.len(), ValueType::Float));
         assert!(single.err().is_none());
         assert_eq!(single.next(), ValueType::None);
+        assert!(single.err().is_none(), "silent Next() truncation");
+        assert_eq!(single.seek(i64::MAX), ValueType::None);
         assert!(single.err().is_some());
     }
 }

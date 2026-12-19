@@ -318,7 +318,7 @@ fn merged_batch_adaptive_ramp_matches_scalar_duplicate_tie_breaks() {
 
 #[test]
 fn merged_float_batch_matches_next_at_through_deferred_error_barrier() {
-    let (cut, valid) = truncated_xor_chunk(0, 40, 1_000, 3);
+    let (cut, valid) = truncated_xor_chunk(0, 40, 1_000, 8);
     let healthy = xor_chunk(
         &(0..40)
             .map(|i| (500 + i * 1_000, i as f64))
@@ -370,8 +370,8 @@ fn merged_float_batch_matches_next_at_through_deferred_error_barrier() {
 }
 
 #[test]
-fn histogram_past_corrupt_xor_last_valid_timestamp_is_hidden_by_deferred_error() {
-    let (cut, valid) = truncated_xor_chunk(0, 40, 1_000, 3);
+fn histogram_past_corrupt_xor_last_valid_timestamp_follows_go_truncation_semantics() {
+    let (cut, valid) = truncated_xor_chunk(0, 40, 1_000, 8);
     let last_valid = *valid.last().expect("valid prefix");
     let healthy_histogram = histogram_chunk(&[(last_valid + 1_000, 1), (last_valid + 2_000, 2)]);
     let sample_budget = cut.data.len() + healthy_histogram.data.len() + 1;
@@ -381,25 +381,32 @@ fn histogram_past_corrupt_xor_last_valid_timestamp_is_hidden_by_deferred_error()
         vec![cut.clone(), healthy_histogram.clone()],
     );
     let mut scalar_prefix = Vec::new();
-    let mut scalar_terminal = false;
+    let mut scalar_types = Vec::new();
     for _ in 0..=sample_budget {
         match scalar.next() {
             ValueType::Float => {
                 let (t, v) = scalar.at();
                 scalar_prefix.push((t, v.to_bits()));
+                scalar_types.push(ValueType::Float);
             }
-            ValueType::None => {
-                scalar_terminal = true;
-                break;
+            ValueType::Histogram => {
+                let (t, _) = scalar.at_histogram();
+                scalar_prefix.push((t, 0));
+                scalar_types.push(ValueType::Histogram);
             }
-            other => panic!("histogram leaked past deferred error: {other:?}"),
+            ValueType::None => break,
+            other => panic!("unexpected value type after corrupt chunk: {other:?}"),
         }
     }
-    assert!(scalar_terminal);
-    assert!(scalar.err().is_some());
+    // The failed partition is silently dropped; the healthy later histogram still merges.
+    assert!(scalar.err().is_none());
     assert_eq!(
         scalar_prefix.iter().map(|&(t, _)| t).collect::<Vec<_>>(),
         valid
+            .iter()
+            .copied()
+            .chain([last_valid + 1_000, last_valid + 2_000])
+            .collect::<Vec<_>>()
     );
 
     for cap in [1usize, 3, 12, 64, 256] {
@@ -409,20 +416,32 @@ fn histogram_past_corrupt_xor_last_valid_timestamp_is_hidden_by_deferred_error()
         );
         let mut dst = vec![(0_i64, 0.0); cap];
         let mut prefix = Vec::new();
-        let mut terminal = false;
+        let mut types = Vec::new();
         for _ in 0..=sample_budget {
             let (n, vt) = bulk.next_float_batch(&mut dst, i64::MAX);
             prefix.extend(dst[..n].iter().map(|&(t, v)| (t, v.to_bits())));
-            if vt != ValueType::Float {
-                assert_eq!(vt, ValueType::None, "cap={cap}");
-                terminal = true;
-                break;
+            for _ in 0..n {
+                types.push(ValueType::Float);
             }
-            assert!(n > 0, "non-terminal batch must consume a sample");
+            match vt {
+                ValueType::None => break,
+                ValueType::Float => assert!(n > 0, "non-terminal batch must consume a sample"),
+                ValueType::Histogram | ValueType::FloatHistogram => {
+                    types.push(vt);
+                    let t = if vt == ValueType::Histogram {
+                        bulk.at_histogram().0
+                    } else {
+                        bulk.at_float_histogram().0
+                    };
+                    prefix.push((t, 0));
+                }
+            }
         }
-        assert!(terminal, "cap={cap} never reached the deferred error");
+        assert_eq!(types, scalar_types, "cap={cap}");
         assert_eq!(prefix, scalar_prefix, "cap={cap}");
-        assert!(bulk.err().is_some(), "cap={cap} did not surface the error");
+        assert!(bulk.err().is_none(), "cap={cap} must silently truncate");
+        assert_eq!(bulk.seek(i64::MAX), ValueType::None);
+        assert!(bulk.err().is_some(), "seek must surface the failed chunk");
     }
 }
 
@@ -494,7 +513,7 @@ fn xor2_chunk(samples: &[(i64, i64, f64)]) -> ChunkSlice {
 }
 
 #[test]
-fn overlapping_xor2_chunks_zero_st_for_merged_and_rust_nonzero_for_non_overlapping() {
+fn xor2_chunks_report_zero_start_timestamps_on_every_batch_iterator_path() {
     // One BatchIterator, two time-overlapping Xor2 chunks with distinct nonzero STs.
     // Go's merged iteratorAdapter.AtST is unimplemented and returns zero (batch.go:175-179).
     let chunks = vec![
@@ -537,7 +556,7 @@ fn overlapping_xor2_chunks_zero_st_for_merged_and_rust_nonzero_for_non_overlappi
         vec![(100, 0), (200, 0), (300, 0), (400, 0), (500, 0)]
     );
 
-    // Non-overlapping chunks keep each winning sample's encoded ST.
+    // Go iteratorAdapter.AtST is unimplemented on the non-overlapping path too.
     let chunks = vec![
         xor2_chunk(&[(101, 100, 1.0), (102, 200, 2.0)]),
         xor2_chunk(&[(201, 300, 3.0), (202, 400, 4.0)]),
@@ -559,7 +578,7 @@ fn overlapping_xor2_chunks_zero_st_for_merged_and_rust_nonzero_for_non_overlappi
     }
     assert!(eof);
     assert_eq!(got, vec![(100, 1.0), (200, 2.0), (300, 3.0), (400, 4.0)]);
-    assert_eq!(sts, vec![101, 102, 201, 202]);
+    assert_eq!(sts, vec![0, 0, 0, 0]);
     let mut scalar = BatchIterator::from_chunks(
         Labels::default(),
         vec![
@@ -575,10 +594,7 @@ fn overlapping_xor2_chunks_zero_st_for_merged_and_rust_nonzero_for_non_overlappi
         }
         scalar_sts.push((scalar.at_t(), scalar.at_st()));
     }
-    assert_eq!(
-        scalar_sts,
-        vec![(100, 101), (200, 102), (300, 201), (400, 202)]
-    );
+    assert_eq!(scalar_sts, vec![(100, 0), (200, 0), (300, 0), (400, 0)]);
 }
 
 #[test]
@@ -711,7 +727,7 @@ fn wrapped_xor2_iterator_opts_into_st_batch_and_short_buffers_do_not_advance() {
         dst[..n].iter().map(|&(t, _)| t).collect::<Vec<_>>(),
         vec![1_000, 2_000]
     );
-    assert_eq!(&st[..n], &[700, 800]);
+    assert_eq!(&st[..n], &[0, 0]);
 
     // Public constructor + non-overlapping path: a short ST buffer means zero progress.
     let mut iter = BatchIterator::from_chunks(
@@ -722,7 +738,7 @@ fn wrapped_xor2_iterator_opts_into_st_batch_and_short_buffers_do_not_advance() {
     let (n, vt) = iter.next_float_batch_with_st(&mut dst, &mut short, i64::MAX);
     assert_eq!((n, vt), (1, ValueType::Float));
     assert_eq!(dst[0], (1_000, 1.5));
-    assert_eq!(short, [700]);
+    assert_eq!(short, [0]);
     assert_eq!(iter.at_t(), 1_000);
     let mut empty: [i64; 0] = [];
     assert_eq!(
@@ -752,7 +768,7 @@ fn corrupt_first_decode_xor_chunk(from: i64, through: i64) -> ChunkSlice {
 }
 
 #[test]
-fn batch_read_ahead_one_sample_then_corrupt_chunk_can_seek_to_healthy_chunk() {
+fn batch_read_ahead_one_sample_then_corrupt_chunk_seek_surfaces_error() {
     let chunk_a = xor_chunk(&[(1_000, 1.0)]);
     let chunk_b = corrupt_first_decode_xor_chunk(2_000, 3_000);
     let chunk_c = xor_chunk(&[(10_000, 10.0)]);
@@ -769,13 +785,14 @@ fn batch_read_ahead_one_sample_then_corrupt_chunk_can_seek_to_healthy_chunk() {
     assert_eq!(dst[0], (1_000, 1.0));
     assert!(it.err().is_none());
 
-    assert_eq!(it.seek(10_000), ValueType::Float);
-    assert_eq!(it.at_t(), 10_000);
-    assert!(it.err().is_none());
+    // Go's merge read-ahead reaches chunk B while serving chunk A. Seeking past A therefore
+    // re-seeks the failed partition and returns ValNone with the chunk error.
+    assert_eq!(it.seek(10_000), ValueType::None);
+    assert!(it.err().is_some());
 }
 
 #[test]
-fn batch_read_ahead_stops_at_chunk_boundary_and_seek_skips_corrupt_chunk() {
+fn batch_read_ahead_stops_at_chunk_boundary_and_seek_surfaces_corrupt_chunk() {
     let chunk_a = xor_chunk(&[(1_000, 1.0)]);
     let chunk_b = corrupt_first_decode_xor_chunk(2_000, 3_000);
     let chunk_c = xor_chunk(&[(10_000, 10.0)]);
@@ -801,11 +818,6 @@ fn batch_read_ahead_stops_at_chunk_boundary_and_seek_skips_corrupt_chunk() {
         }
     }
 
-    // Source1 has 63 samples below chunk A plus the healthy t=1_500 / t=12_000 samples.
-    // Together with source0's single chunk-A sample they fill the 64-slot destination
-    // exactly, so the merge never has to advance source0 past chunk A. That is the only
-    // chained shape that can skip corrupt chunk B: once chunk A is exhausted, any further
-    // sequential read has to open B, on correct code too.
     let source1_samples = (1..=63)
         .map(|t| mimir_storage::series::SamplePair::new(t, t as f64))
         .chain([
@@ -822,10 +834,6 @@ fn batch_read_ahead_stops_at_chunk_boundary_and_seek_skips_corrupt_chunk() {
     );
     let mut it = chained.iterator();
 
-    // 64 slots force the multi-source chain's 64-sample prefetch of source0. Pre-fix, that
-    // refill decodes chunk A's one sample, sees it exhausted, and advance() opens corrupt
-    // chunk B in the same call; the chain latches the error and fails. The fix uses
-    // advance_current_chunk() after the produced sample and leaves the error on the child.
     let mut dst = [(0_i64, 0.0_f64); 64];
     let (n, vt) = it.next_float_batch(&mut dst, i64::MAX);
     assert_eq!((n, vt), (64, ValueType::Float));
@@ -836,10 +844,8 @@ fn batch_read_ahead_stops_at_chunk_boundary_and_seek_skips_corrupt_chunk() {
     assert_eq!(dst[63], (1_000, 1.0));
     assert!(it.err().is_none());
 
-    // The forward seek must skip corrupt chunk B by its through bound. Pre-fix, source0's
-    // BatchIterator carries the latched B error and seek_to returns None for it, so the chain
-    // fails instead of reaching chunk C.
-    assert_eq!(it.seek(10_000), ValueType::Float);
-    assert_eq!(it.at_t(), 10_000);
-    assert!(it.err().is_none());
+    // Go's iteratorAdapter.Seek re-seeks the failed source, so the chain stops with the
+    // chunk error instead of reaching chunk C.
+    assert_eq!(it.seek(10_000), ValueType::None);
+    assert!(it.err().is_some());
 }

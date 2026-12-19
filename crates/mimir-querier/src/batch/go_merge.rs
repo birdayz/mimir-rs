@@ -86,7 +86,6 @@ struct NonOverlappingBatches {
     curr: usize,
     chunks: Vec<ChunkSlice>,
     iter: ChunkBatchIterator,
-    last_taken_ts: i64,
 }
 
 impl NonOverlappingBatches {
@@ -99,7 +98,6 @@ impl NonOverlappingBatches {
                 it: None,
                 batch: Batch::default(),
             },
-            last_taken_ts: i64::MIN,
         };
         it.iter.reset(&it.chunks[0]);
         it
@@ -141,13 +139,10 @@ impl NonOverlappingBatches {
         self.iter.at_time()
     }
 
-    /// Hands the pending batch to the merge. The caller advances the iterator right after.
-    fn take_batch(&mut self) -> Batch {
-        let batch = std::mem::take(&mut self.iter.batch);
-        if batch.length > 0 {
-            self.last_taken_ts = batch.timestamps[batch.length - 1];
-        }
-        batch
+    /// Hands the pending batch to the merge. Go's Batch() returns the batch by value, so
+    /// leave the chunk iterator's retained batch in place: a later Seek can rewind inside it.
+    fn batch_snapshot(&self) -> Batch {
+        self.iter.batch.clone()
     }
 
     fn err(&self) -> Option<String> {
@@ -344,15 +339,13 @@ impl BatchStream {
     }
 }
 
-/// Go `mergeIterator`, plus the fail-fast error handling this port keeps on top of Go: a group
-/// whose chunk fails to decode ends the merged stream after the last sample it delivered, instead
-/// of silently dropping its remainder.
+/// Go `mergeIterator`. Next() silently drops a partition whose chunk fails to decode
+/// mid-stream: only the initial Next() in the constructor and Seek() consult child errors.
 pub(super) struct GoMergeIterator {
     its: Vec<NonOverlappingBatches>,
     heap: GoTimestampHeap,
     batches: BatchStream,
     curr_err: Option<String>,
-    deferred: Option<(i64, String)>,
 }
 
 impl GoMergeIterator {
@@ -366,7 +359,6 @@ impl GoMergeIterator {
                 prev_iterator_id: -1,
             },
             curr_err: None,
-            deferred: None,
         };
         for idx in 0..merged.its.len() {
             if merged.its[idx].next(1) != ValueType::None {
@@ -438,18 +430,13 @@ impl GoMergeIterator {
                     break;
                 }
             }
-            let mut batch = self.its[top].take_batch();
+            let mut batch = self.its[top].batch_snapshot();
             self.batches.merge(&mut batch, size, top as i32);
 
             if self.its[top].next(size) != ValueType::None {
                 let its = &self.its;
                 self.heap.fix_top(&|g| its[g].at_time());
             } else {
-                if self.deferred.is_none() {
-                    if let Some(err) = self.its[top].err() {
-                        self.deferred = Some((self.its[top].last_taken_ts, err));
-                    }
-                }
                 let its = &self.its;
                 self.heap.pop_top(&|g| its[g].at_time());
             }
@@ -458,21 +445,7 @@ impl GoMergeIterator {
         if self.batches.len() > 0 {
             return self.batches.curr().value_type;
         }
-        if let Some((_, err)) = self.deferred.take() {
-            self.curr_err = Some(err);
-        }
         ValueType::None
-    }
-
-    fn past_barrier(&mut self, timestamp: i64) -> bool {
-        let reached = self
-            .deferred
-            .as_ref()
-            .is_some_and(|(barrier, _)| timestamp > *barrier);
-        if reached {
-            self.curr_err = self.deferred.take().map(|(_, err)| err);
-        }
-        reached
     }
 }
 
@@ -527,11 +500,7 @@ impl GoMergeAdapter {
     }
 
     fn settle(&mut self) -> ValueType {
-        let Some(idx) = self.position() else {
-            return ValueType::None;
-        };
-        if self.underlying.past_barrier(self.curr.timestamps[idx]) {
-            self.curr.length = 0;
+        if self.position().is_none() {
             return ValueType::None;
         }
         self.curr.value_type
@@ -566,59 +535,40 @@ impl GoMergeAdapter {
                 return (n, ValueType::None);
             };
             if self.curr.value_type != ValueType::Float {
-                if self.underlying.past_barrier(self.curr.timestamps[idx]) {
-                    self.curr.length = 0;
-                    return (n, ValueType::None);
-                }
                 return (n, self.curr.value_type);
             }
             let take = (self.curr.length - idx).min(dst.len() - n);
             let ts = &self.curr.timestamps[idx..idx + take];
             let vs = &self.curr.values[idx..idx + take];
-            if self.underlying.deferred.is_none() {
-                for k in 0..take {
-                    let t = ts[k];
-                    dst[n] = (t, vs[k]);
-                    n += 1;
-                    if t >= stop_after_t {
-                        self.curr.index = (idx + k) as isize;
-                        return (n, ValueType::Float);
-                    }
+            for k in 0..take {
+                let t = ts[k];
+                dst[n] = (t, vs[k]);
+                n += 1;
+                if t >= stop_after_t {
+                    self.curr.index = (idx + k) as isize;
+                    return (n, ValueType::Float);
                 }
-                self.curr.index = (idx + take - 1) as isize;
-            } else {
-                for k in 0..take {
-                    let t = ts[k];
-                    if self.underlying.past_barrier(t) {
-                        self.curr.length = 0;
-                        return (n, ValueType::None);
-                    }
-                    dst[n] = (t, vs[k]);
-                    n += 1;
-                    if t >= stop_after_t {
-                        self.curr.index = (idx + k) as isize;
-                        return (n, ValueType::Float);
-                    }
-                }
-                self.curr.index = (idx + take - 1) as isize;
             }
+            self.curr.index = (idx + take - 1) as isize;
         }
         (n, ValueType::Float)
     }
 
     pub(super) fn seek(&mut self, t: i64) -> ValueType {
-        if self.curr.length > 0 {
-            if let Some(idx) = self.position() {
-                if t <= self.curr.timestamps[idx] {
-                    return self.settle();
-                } else if t <= self.curr.timestamps[self.curr.length - 1] {
-                    let mut idx = idx;
-                    while idx < self.curr.length && t > self.curr.timestamps[idx] {
-                        idx += 1;
-                    }
-                    self.curr.index = idx as isize;
-                    return self.settle();
+        // Go's iteratorAdapter.Seek only uses the current batch while Index < Length.
+        // Once the batch is exhausted the whole optimisation is skipped and the
+        // underlying iterator is seeked afresh.
+        if let Some(idx) = self.position() {
+            if t <= self.curr.timestamps[idx] {
+                return self.settle();
+            }
+            if t <= self.curr.timestamps[self.curr.length - 1] {
+                let mut idx = idx;
+                while idx < self.curr.length && t > self.curr.timestamps[idx] {
+                    idx += 1;
                 }
+                self.curr.index = idx as isize;
+                return self.settle();
             }
         }
 

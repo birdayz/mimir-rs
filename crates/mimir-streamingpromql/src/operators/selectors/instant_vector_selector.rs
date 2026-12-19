@@ -140,6 +140,9 @@ impl InstantVectorSelector {
 
         loop {
             if step_t > end_t {
+                if let Some(err) = iterator.err() {
+                    return Err(err);
+                }
                 return Ok(None);
             }
             let (n, status) = iterator.next_float_batch(&mut raw, max_ts);
@@ -189,6 +192,9 @@ impl InstantVectorSelector {
             }
 
             if step_t > end_t {
+                if let Some(err) = iterator.err() {
+                    return Err(err);
+                }
                 return Ok(None);
             }
 
@@ -212,6 +218,9 @@ impl InstantVectorSelector {
                             return Ok(None);
                         };
                         step_t = next;
+                    }
+                    if let Some(err) = iterator.err() {
+                        return Err(err);
                     }
                     return Ok(None);
                 }
@@ -323,20 +332,9 @@ impl InstantVectorSelector {
                     continue;
                 }
 
-                if f.to_bits() == STALE_NAN_BITS
-                    || histogram
-                        .as_ref()
-                        .is_some_and(|histogram| histogram.sum.to_bits() == STALE_NAN_BITS)
-                {
-                    step_t += self.selector.time_range.interval_milliseconds;
-                    continue;
-                }
-
                 if let Some(left_histogram) = &histogram {
                     if self.selector.smoothed
-                        && right_histogram
-                            .as_ref()
-                            .is_some_and(|rh| rh.sum.to_bits() != STALE_NAN_BITS)
+                        && right_histogram.is_some()
                         && right_t <= ts + lookback_delta
                     {
                         let metric_name = self
@@ -361,7 +359,6 @@ impl InstantVectorSelector {
                     }
                 } else if self.selector.smoothed
                     && value_type == ValueType::Float
-                    && right_f.to_bits() != STALE_NAN_BITS
                     && right_t <= ts + lookback_delta
                 {
                     f += (right_f - f) * (ts - t) as f64 / (right_t - t) as f64;
@@ -430,6 +427,9 @@ impl InstantVectorSelector {
             step_t += self.selector.time_range.interval_milliseconds;
         }
 
+        if let Some(err) = memoized.err() {
+            return Err(err);
+        }
         Ok(())
     }
 }
@@ -521,9 +521,7 @@ impl InstantVectorSelector {
         match interpolate_histograms(h1, t1, h2, t2, t, is_counter, &mut emit) {
             Ok(histogram) => Ok(Some(Arc::new(histogram))),
             Err(error) => {
-                if error.kind == mimir_tsdb::chunkenc::HistogramErrorKind::IncompatibleSchema
-                    || error.kind == mimir_tsdb::chunkenc::HistogramErrorKind::InvalidSchema
-                {
+                if error.kind == mimir_tsdb::chunkenc::HistogramErrorKind::IncompatibleSchema {
                     self.annotations.add(
                         crate::types::annotations::new_mixed_exponential_custom_histograms_warning(
                             metric_name,

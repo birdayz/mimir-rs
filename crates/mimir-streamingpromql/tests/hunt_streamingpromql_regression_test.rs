@@ -498,33 +498,42 @@ fn p1_13_and_p2_1_label_replace_delayed_name_removal_and_re2() {
 }
 
 #[test]
-fn p1_14_smoothed_selector_preserves_stale_nan() {
+fn p1_14_smoothed_selector_interpolates_stale_nan_then_checks_result() {
     let stale = f64::from_bits(STALE_NAN_BITS);
-    // Case 1: left is StaleNaN, right is valid float -> must drop stale series at t=500.
-    let s1 = MemoryStorage::new(vec![float_series("m", &[], &[(0, stale), (1_000, 20.0)])]);
-    let engine = Engine::new(EngineOptions::default(), QueryLimits::default()).unwrap();
-    let r1 = engine
-        .new_instant_query(s1, "m smoothed", 500)
-        .unwrap()
-        .exec();
-    assert!(r1.error.is_none(), "{:?}", r1.error);
-    match r1.value {
-        QueryValue::Vector(v) => assert!(v.is_empty(), "stale left sample leaked: {v:?}"),
-        other => panic!("{other:?}"),
+    // Go interpolates directly and only applies the stale-NaN check to the result
+    // (instant_vector_selector.go:225-233). Arithmetic with a stale NaN produces a
+    // quiet NaN, which is emitted as a regular sample.
+    for points in [
+        vec![(0, stale), (1_000, 20.0)],
+        vec![(0, 10.0), (1_000, stale)],
+        vec![(0, stale), (1_000, stale)],
+    ] {
+        let storage = MemoryStorage::new(vec![float_series("m", &[], &points)]);
+        let engine = Engine::new(EngineOptions::default(), QueryLimits::default()).unwrap();
+        let result = engine
+            .new_instant_query(storage, "m smoothed", 500)
+            .unwrap()
+            .exec();
+        assert!(result.error.is_none(), "{:?}", result.error);
+        match result.value {
+            QueryValue::Vector(v) => {
+                assert_eq!(v.len(), 1, "points={points:?}");
+                assert!(v[0].f.is_nan(), "points={points:?}");
+                assert_ne!(v[0].f.to_bits(), STALE_NAN_BITS, "points={points:?}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
-    // Case 2: left is 10.0, right is StaleNaN -> must NOT turn into quiet NaN.
-    let s2 = MemoryStorage::new(vec![float_series("m", &[], &[(0, 10.0), (1_000, stale)])]);
-    let r2 = engine
-        .new_instant_query(s2, "m smoothed", 500)
+    // An exact stale sample is still suppressed by the result check.
+    let storage = MemoryStorage::new(vec![float_series("m", &[], &[(500, stale)])]);
+    let engine = Engine::new(EngineOptions::default(), QueryLimits::default()).unwrap();
+    let result = engine
+        .new_instant_query(storage, "m smoothed", 500)
         .unwrap()
         .exec();
-    assert!(r2.error.is_none(), "{:?}", r2.error);
-    match r2.value {
-        QueryValue::Vector(v) => {
-            assert_eq!(v.len(), 1);
-            assert_eq!(v[0].f, 10.0);
-        }
+    match result.value {
+        QueryValue::Vector(v) => assert!(v.is_empty(), "exact stale sample must be dropped: {v:?}"),
         other => panic!("{other:?}"),
     }
 }

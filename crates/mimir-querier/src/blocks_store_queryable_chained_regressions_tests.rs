@@ -676,7 +676,7 @@ fn refill_200_samples_checks_full_tuples_and_seek_across_64_sample_boundary() {
 }
 
 #[test]
-fn single_source_batch_keeps_xor2_st_and_handles_empty_destination() {
+fn single_source_batch_zeroes_xor2_st_and_handles_empty_destination() {
     use mimir_storage::chunk::prometheus_chunk::new_from_encoding_id_and_bytes;
     use mimir_storage::chunk::Encoding;
 
@@ -712,7 +712,7 @@ fn single_source_batch_keeps_xor2_st_and_handles_empty_destination() {
         (3, ValueType::Float)
     );
     assert_eq!(dst, [(1_000, 1.0), (2_000, 2.0), (3_000, 3.0)]);
-    assert_eq!(st, [100, 200, 300]);
+    assert_eq!(st, [0, 0, 0]);
     assert_eq!(
         chain.next_float_batch_with_st(&mut dst, &mut st, i64::MAX),
         (0, ValueType::None)
