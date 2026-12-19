@@ -47,7 +47,7 @@ pub fn compress_grpc_payload_into(
 }
 
 #[doc(hidden)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum BoundedDecompressAlgo {
     Identity,
     Gzip,
@@ -108,10 +108,11 @@ pub async fn drive_bounded_grpc_decompress_for_test(
     Ok(collected.to_bytes().to_vec())
 }
 
-/// Upper bound on speculative decompressed-buffer pre-allocation. The framing lengths are
-/// untrusted; larger legitimate frames still grow the buffer, but a tiny malicious payload
-/// cannot make us reserve the whole receive limit up front.
-const MAX_SPECULATIVE_DECOMPRESSED_CAPACITY: usize = 16 * 1024 * 1024;
+/// Speculative decompression hints are untrusted. Cap them relative to the compressed bytes
+/// actually received, while retaining a small floor for tiny inputs; decoding still grows the
+/// buffer for legitimate frames whose real compression ratio exceeds the speculative cap.
+const MIN_SPECULATIVE_DECOMPRESSED_CAPACITY: usize = 4096;
+const MAX_SPECULATIVE_DECOMPRESSED_RATIO: usize = 8;
 
 /// Returns a safe decompressed-size hint from a framing header, or 0 when the framing is
 /// malformed or the claimed size exceeds the configured receive limit.
@@ -196,11 +197,15 @@ fn decompressed_size_hint(
             .unwrap_or(0),
         BoundedDecompressAlgo::Identity => 0,
     };
-    if hint <= max_recv {
-        hint.min(MAX_SPECULATIVE_DECOMPRESSED_CAPACITY)
-    } else {
-        0
+    if hint > max_recv {
+        return 0;
     }
+    let ratio_cap = compressed
+        .len()
+        .saturating_mul(MAX_SPECULATIVE_DECOMPRESSED_RATIO)
+        .max(MIN_SPECULATIVE_DECOMPRESSED_CAPACITY)
+        .min(max_recv);
+    hint.min(ratio_cap)
 }
 
 fn allocate_decompressed_frame(
@@ -393,19 +398,6 @@ impl BoundedGrpcDecompressBody {
         }
     }
 
-    fn reserve_validated_frame(&mut self) {
-        let msg_len = u32::from_be_bytes([
-            self.in_buf[1],
-            self.in_buf[2],
-            self.in_buf[3],
-            self.in_buf[4],
-        ]) as usize;
-        if let Some(frame_end) = 5usize.checked_add(msg_len) {
-            self.in_buf
-                .reserve(frame_end.saturating_sub(self.in_buf.len()));
-        }
-    }
-
     #[allow(clippy::result_large_err)]
     fn check_incoming_header(&mut self) -> Result<(), Status> {
         if self.in_buf.len() >= 5 {
@@ -421,14 +413,13 @@ impl BoundedGrpcDecompressBody {
                     self.max_recv
                 )));
             }
-            // The header passed the configured limit; size the reassembly buffer from it.
-            self.reserve_validated_frame();
         }
         Ok(())
     }
 
     /// Copies incoming bytes into the reassembly buffer after the frame header has been
-    /// validated. Complete frames are handled without entering this buffer at all.
+    /// validated. Reserve only bytes actually received, never the untrusted declared length.
+    /// Complete frames are handled without entering this buffer at all.
     #[allow(clippy::result_large_err)]
     fn append_incoming_data(&mut self, data: &[u8]) -> Result<(), Status> {
         let mut offset = 0usize;
@@ -1663,6 +1654,90 @@ mod compress_grpc_body_tests {
     }
 
     #[tokio::test]
+    async fn bounded_decompress_does_not_reserve_declared_frame_body_from_header() {
+        let max_recv = 100 * 1024 * 1024;
+        let mut header = BytesMut::with_capacity(5);
+        header.put_u8(0);
+        header.put_u32(max_recv as u32);
+        let inner = tonic::body::BoxBody::new(SliceBody(vec![header.freeze()].into()));
+        let mut body =
+            BoundedGrpcDecompressBody::new(inner, BoundedDecompressAlgo::Identity, max_recv);
+        let err = body.frame().await.unwrap().unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+        assert!(
+            body.in_buf_capacity() <= 64 * 1024,
+            "a 5-byte header must not trigger a max_recv-sized reservation: {}",
+            body.in_buf_capacity()
+        );
+    }
+
+    #[test]
+    fn bounded_decompress_hint_amplification_is_capped_for_all_codecs() {
+        let max_recv = 100 * 1024 * 1024;
+        let claimed = 16 * 1024 * 1024u32;
+
+        let mut gzip = vec![0u8; 23];
+        gzip[19..].copy_from_slice(&claimed.to_le_bytes());
+
+        // Single-segment zstd frame with no checksum/dict and an 8-byte little-endian FCS,
+        // followed by a minimal last-raw-block header. The FCS is deliberately huge.
+        let mut zstd = vec![0x28, 0xb5, 0x2f, 0xfd, 0xe0];
+        zstd.extend_from_slice(&(claimed as u64).to_le_bytes());
+        zstd.extend_from_slice(&[0x09, 0, 0]);
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(&zstd).unwrap(),
+            Some(claimed as u64)
+        );
+
+        let mut block = [0u8; 5];
+        let mut n = claimed as u64;
+        let mut used = 0;
+        loop {
+            let mut byte = (n as u8) & 0x7f;
+            n >>= 7;
+            if n != 0 {
+                byte |= 0x80;
+            }
+            block[used] = byte;
+            used += 1;
+            if n == 0 {
+                break;
+            }
+        }
+        let chunk_len = 4 + used;
+        let mut framed = Vec::with_capacity(10 + 4 + chunk_len);
+        framed.extend_from_slice(mimir_proto::s2::MAGIC_STREAM_SNAPPY);
+        framed.extend_from_slice(&[
+            0x00,
+            chunk_len as u8,
+            (chunk_len >> 8) as u8,
+            (chunk_len >> 16) as u8,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        framed.extend_from_slice(&block[..used]);
+        assert_eq!(framed.len(), 18 + used);
+        let mut s2 = framed.clone();
+        s2[..10].copy_from_slice(mimir_proto::s2::MAGIC_STREAM_S2);
+
+        for (algo, compressed) in [
+            (BoundedDecompressAlgo::Gzip, &gzip),
+            (BoundedDecompressAlgo::Zstd, &zstd),
+            (BoundedDecompressAlgo::Snappy, &framed),
+            (BoundedDecompressAlgo::S2, &s2),
+        ] {
+            let allocated = allocate_decompressed_frame(algo, compressed, max_recv);
+            assert!(
+                allocated.capacity() <= 5 + 4096,
+                "{algo:?}: tiny forged frame must not pre-allocate its claimed size, cap={}",
+                allocated.capacity()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn bounded_decompress_rejects_oversized_frames_before_allocating_body() {
         let declared = 256u32 * 1024 * 1024;
         let mut wire = vec![0u8, 0, 0, 0, 0];
@@ -1692,10 +1767,20 @@ mod compress_grpc_body_tests {
         let err = body.frame().await.unwrap().unwrap_err();
         assert_eq!(err.code(), tonic::Code::ResourceExhausted);
         assert!(err.message().contains("after decompression"));
+
+        // A single complete compressed frame bypasses the reassembly buffer; the pre-allocation
+        // bound must be checked on the actual decompressed-frame allocation instead.
+        let mut forged_gzip = vec![0u8; 23];
+        forged_gzip[19..].copy_from_slice(&(16u32 * 1024 * 1024).to_le_bytes());
+        let allocated = allocate_decompressed_frame(
+            BoundedDecompressAlgo::Gzip,
+            &forged_gzip,
+            100 * 1024 * 1024,
+        );
         assert!(
-            body.in_buf_capacity() <= 64 * 1024 + 5,
-            "compressed body must not be staged with a huge speculative allocation: {}",
-            body.in_buf_capacity()
+            allocated.capacity() <= 5 + 4096,
+            "forged gzip ISIZE must not pre-allocate 16 MiB: {}",
+            allocated.capacity()
         );
     }
 
