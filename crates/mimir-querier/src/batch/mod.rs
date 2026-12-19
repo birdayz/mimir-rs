@@ -105,8 +105,6 @@ struct NonOverlappingIterator {
     cur_iter: Option<Box<dyn ChunkIterator>>,
     reuse_iter: Option<Box<dyn ChunkIterator>>,
     cur_chunk_through: i64,
-    /// Last timestamp decoded from `cur_iter`, mirroring Go `p.it.AtT()` even after EOF.
-    cur_chunk_last_t: i64,
     /// iteratorAdapter's current batch. Samples are consumed from the front.
     curr: VecDeque<PendingSample>,
     /// nonOverlappingIterator's current batch, decoded one merge call ahead of `curr`.
@@ -131,7 +129,6 @@ impl NonOverlappingIterator {
             cur_iter: None,
             reuse_iter: None,
             cur_chunk_through: i64::MIN,
-            cur_chunk_last_t: 0,
             curr: VecDeque::new(),
             read_ahead: VecDeque::new(),
             emitted: None,
@@ -175,7 +172,6 @@ impl NonOverlappingIterator {
                 return false;
             }
             self.cur_chunk_through = chunk.through;
-            self.cur_chunk_last_t = 0;
             self.cur_iter = Some(iter);
             return true;
         }
@@ -212,7 +208,6 @@ impl NonOverlappingIterator {
                 }
                 ValueType::Float => {
                     let sp = iter.value();
-                    self.cur_chunk_last_t = sp.timestamp;
                     dst.push_back(PendingSample {
                         vt,
                         t: sp.timestamp,
@@ -223,7 +218,6 @@ impl NonOverlappingIterator {
                 }
                 ValueType::Histogram => {
                     let (t, h) = iter.at_histogram();
-                    self.cur_chunk_last_t = t;
                     dst.push_back(PendingSample {
                         vt,
                         t,
@@ -234,7 +228,6 @@ impl NonOverlappingIterator {
                 }
                 ValueType::FloatHistogram => {
                     let (t, h) = iter.at_float_histogram();
-                    self.cur_chunk_last_t = t;
                     dst.push_back(PendingSample {
                         vt,
                         t,
@@ -378,7 +371,6 @@ impl NonOverlappingIterator {
                 }
                 ValueType::Float => {
                     let sp = iter.value();
-                    self.cur_chunk_last_t = sp.timestamp;
                     return Some(PendingSample {
                         vt,
                         t: sp.timestamp,
@@ -388,7 +380,6 @@ impl NonOverlappingIterator {
                 }
                 ValueType::Histogram => {
                     let (t, h) = iter.at_histogram();
-                    self.cur_chunk_last_t = t;
                     return Some(PendingSample {
                         vt,
                         t,
@@ -398,7 +389,6 @@ impl NonOverlappingIterator {
                 }
                 ValueType::FloatHistogram => {
                     let (t, h) = iter.at_float_histogram();
-                    self.cur_chunk_last_t = t;
                     return Some(PendingSample {
                         vt,
                         t,
@@ -460,8 +450,10 @@ impl NonOverlappingIterator {
             // FindAtOrAfter starts a fresh chunk iterator only when AtT is past the seek
             // target; otherwise the latched decode error wins.
             let rewind = self.cur_chunk_through >= timestamp
-                && self.cur_iter.is_some()
-                && self.cur_chunk_last_t > timestamp;
+                && self
+                    .cur_iter
+                    .as_ref()
+                    .is_some_and(|iter| iter.timestamp() > timestamp);
             if !rewind {
                 self.err = Some(err);
                 self.emitted = None;
@@ -469,7 +461,6 @@ impl NonOverlappingIterator {
             }
             let chunk_idx = self.next_chunk_idx - 1;
             let old_iter = self.cur_iter.take();
-            self.cur_chunk_last_t = 0;
             self.cur_iter = Some(self.chunks[chunk_idx].data.new_iterator(old_iter));
         }
         let Some(sample) = self.seek_decode(timestamp) else {

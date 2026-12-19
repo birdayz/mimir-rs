@@ -315,11 +315,18 @@ fn w42_querier_batch_merge_matches_go_oracle() {
         },
         // Repro 3: the seek lands on the last read-ahead sample, so Go's size=1 batch
         // shortcut misses. FindAtOrAfter then resets the failed chunk iterator because its
-        // AtT (6_000) is past the target, clearing the latched decode error.
+        // AtT (7_000 from the partially decoded 7th sample) is past the target.
+        BatchCase {
+            labels: metric_labels(),
+            chunks: vec![fails_on_seventh.clone()],
+            ops: vec![op("next"), op("next"), op("next"), seek(5_500)],
+        },
+        // Repro 4: seek(6_000) distinguishes Go's live AtT (7_000 > 6_000, resets) from
+        // tracking only the last fully decoded sample (6_000 > 6_000 is false).
         BatchCase {
             labels: metric_labels(),
             chunks: vec![fails_on_seventh],
-            ops: vec![op("next"), op("next"), op("next"), seek(5_500)],
+            ops: vec![op("next"), op("next"), op("next"), seek(6_000)],
         },
     ];
     let expected = oracle_batch_results(&cases);

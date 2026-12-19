@@ -1112,7 +1112,7 @@ impl Iterator for StreamingXorIterator {
     }
 
     fn timestamp(&self) -> i64 {
-        if self.st.has_current {
+        if self.st.t != i64::MIN {
             self.st.t
         } else {
             0
