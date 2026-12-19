@@ -178,6 +178,23 @@ impl RemoteCache for MemcachedBackend {
         .unwrap_or_default()
     }
 
+    async fn get_multi_prefixed_ids(
+        &self,
+        prefix: &str,
+        ids: &[u64],
+    ) -> mimir_cache::memcache::PrefixedIdValues {
+        let prefix = prefix.to_owned();
+        let ids = ids.to_vec();
+        self.on_io(move |client| async move {
+            client
+                .get_multi_prefixed_id_values(&CacheContext::background(), &prefix, &ids, &[])
+                .await
+                .0
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     async fn set_async(&self, key: String, value: Vec<u8>, ttl: Duration) {
         self.client.set_async(key, value, ttl);
     }

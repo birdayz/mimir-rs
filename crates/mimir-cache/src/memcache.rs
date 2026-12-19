@@ -300,6 +300,184 @@ impl RawMultiValues {
     }
 }
 
+/// Per-request-id `gets` hits for keys `prefix + decimal(id)`, in arrival order.
+/// Invariant: every id was requested, ids are pairwise distinct.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdValueArena {
+    pub data: Vec<u8>,
+    pub entries: Vec<(u64, u32, u32)>,
+}
+
+/// Result of a prefixed-id `gets`. `Raw` is exactly what `get_multi_raw` would have returned
+/// for the same response stream; it is produced whenever the response deviates from
+/// "each requested key at most once, in request order".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrefixedIdValues {
+    Ordered(IdValueArena),
+    Raw(RawMultiValues),
+}
+
+impl Default for PrefixedIdValues {
+    fn default() -> Self {
+        Self::Ordered(IdValueArena::default())
+    }
+}
+
+impl IdValueArena {
+    pub fn push(&mut self, id: u64, value: &[u8]) -> bool {
+        let (Ok(off), Ok(len)) = (u32::try_from(self.data.len()), u32::try_from(value.len()))
+        else {
+            return false;
+        };
+        let Some(end) = self.data.len().checked_add(len as usize) else {
+            return false;
+        };
+        if u32::try_from(end).is_err() {
+            return false;
+        }
+        self.data.extend_from_slice(value);
+        self.entries.push((id, off, len));
+        true
+    }
+
+    pub fn value_bytes(&self) -> usize {
+        self.entries.iter().map(|&(_, _, len)| len as usize).sum()
+    }
+
+    pub fn to_raw(&self, prefix: &[u8]) -> RawMultiValues {
+        let mut raw = RawMultiValues::default();
+        let mut key = Vec::with_capacity(prefix.len() + 20);
+        for &(id, off, len) in &self.entries {
+            key.clear();
+            key.extend_from_slice(prefix);
+            push_decimal_u64(&mut key, id);
+            raw.push(&key, &self.data[off as usize..off as usize + len as usize]);
+        }
+        raw
+    }
+
+    fn append(&mut self, other: IdValueArena) -> Result<(), IdValueArena> {
+        let Some(total) = self.data.len().checked_add(other.data.len()) else {
+            return Err(other);
+        };
+        if u32::try_from(total).is_err() {
+            return Err(other);
+        }
+        let base = u32::try_from(self.data.len()).expect("arena length fits u32");
+        let mut rebased = Vec::with_capacity(other.entries.len());
+        for &(id, off, len) in &other.entries {
+            let Some(off) = off.checked_add(base) else {
+                return Err(other);
+            };
+            let Some(end) = off.checked_add(len) else {
+                return Err(other);
+            };
+            if end as usize > total {
+                return Err(other);
+            }
+            rebased.push((id, off, len));
+        }
+        self.data.extend_from_slice(&other.data);
+        self.entries.extend(rebased);
+        Ok(())
+    }
+}
+
+impl PrefixedIdValues {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Ordered(values) => values.entries.len(),
+            Self::Raw(values) => values.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn value_bytes(&self) -> usize {
+        match self {
+            Self::Ordered(values) => values.value_bytes(),
+            Self::Raw(values) => values.value_bytes(),
+        }
+    }
+
+    pub fn dedup_last_wins(&mut self) {
+        if let Self::Raw(values) = self {
+            values.dedup_last_wins();
+        }
+    }
+
+    pub fn into_raw(self, prefix: &[u8]) -> RawMultiValues {
+        match self {
+            Self::Raw(values) => values,
+            Self::Ordered(values) => values.to_raw(prefix),
+        }
+    }
+
+    pub fn extend(&mut self, other: PrefixedIdValues, prefix: &[u8]) {
+        match (std::mem::take(self), other) {
+            (Self::Ordered(mut values), Self::Ordered(other)) => match values.append(other) {
+                Ok(()) => *self = Self::Ordered(values),
+                Err(other) => {
+                    let mut raw = values.to_raw(prefix);
+                    raw.extend(other.to_raw(prefix));
+                    *self = Self::Raw(raw);
+                }
+            },
+            (values, other) => {
+                let mut raw = values.into_raw(prefix);
+                raw.extend(other.into_raw(prefix));
+                *self = Self::Raw(raw);
+            }
+        }
+    }
+}
+
+/// Go `strconv.AppendUint(id, 10)` bytes.
+#[inline]
+pub fn push_decimal_u64(out: &mut Vec<u8>, id: u64) {
+    let mut buf = [0u8; 20];
+    if id == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut value = id;
+    let mut pos = buf.len();
+    while value > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    out.extend_from_slice(&buf[pos..]);
+}
+
+/// Builds exactly the key arena of the old SeriesForRef loop.
+pub fn prefixed_id_keys(prefix: &[u8], ids: &[u64]) -> (Vec<u8>, Vec<(u32, u32)>) {
+    let mut key_bytes = Vec::with_capacity(prefix.len() * ids.len() + ids.len() * 10);
+    let mut key_spans = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let start = u32::try_from(key_bytes.len()).unwrap_or(u32::MAX);
+        key_bytes.extend_from_slice(prefix);
+        let digits_start = key_bytes.len();
+        push_decimal_u64(&mut key_bytes, id);
+        let len = key_bytes.len() - digits_start;
+        let key_len = u32::try_from(prefix.len() + len).unwrap_or(u32::MAX);
+        key_spans.push((start, key_len));
+    }
+    (key_bytes, key_spans)
+}
+
+#[inline]
+fn strictly_increasing(ids: &[u64]) -> bool {
+    ids.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+#[inline]
+pub(crate) fn strictly_increasing_pub(ids: &[u64]) -> bool {
+    strictly_increasing(ids)
+}
+
 /// Equivalent of Go `net.Addr` used by the selector.
 pub trait NetAddr: Send + Sync + fmt::Debug {
     fn network(&self) -> &str;
@@ -752,6 +930,43 @@ pub struct Client {
 pub type DialTimeoutFn = Arc<dyn Fn(&str, &str, Duration) -> io::Result<TcpStream> + Send + Sync>;
 
 pub type MemcacheClient = Client;
+
+struct PrefixedSink<'a> {
+    prefix: &'a [u8],
+    ids: &'a [u64],
+    cursor: usize,
+    fast: IdValueArena,
+    slow: Option<RawMultiValues>,
+}
+
+impl PrefixedSink<'_> {
+    fn record(&mut self, id: Option<u64>, key: &[u8], value: &[u8]) {
+        if self.slow.is_none() {
+            if let Some(id) = id {
+                let mut cursor = self.cursor;
+                while cursor < self.ids.len() && self.ids[cursor] < id {
+                    cursor += 1;
+                }
+                if cursor < self.ids.len() && self.ids[cursor] == id && self.fast.push(id, value) {
+                    self.cursor = cursor + 1;
+                    return;
+                }
+            }
+            self.slow = Some(self.fast.to_raw(self.prefix));
+            self.fast = IdValueArena::default();
+        }
+        if let Some(slow) = self.slow.as_mut() {
+            slow.push(key, value);
+        }
+    }
+
+    fn finish(self) -> PrefixedIdValues {
+        match self.slow {
+            Some(raw) => PrefixedIdValues::Raw(raw),
+            None => PrefixedIdValues::Ordered(self.fast),
+        }
+    }
+}
 
 impl Client {
     pub fn new_from_selector(selector: Arc<dyn ServerSelector>) -> Arc<Self> {
@@ -1315,6 +1530,138 @@ impl Client {
         }
     }
 
+    /// `gets` response parser for `prefix + decimal(id)` keys. Conforming responses are
+    /// filled directly into a per-id arena; the first deviation switches to the raw
+    /// record stream used by `parse_get_response_raw`.
+    async fn parse_get_response_prefixed(
+        &self,
+        ctx: &CacheContext,
+        stream: &mut BufReader<Stream>,
+        line: &mut Vec<u8>,
+        prefix: &[u8],
+        ids: &[u64],
+    ) -> Result<PrefixedIdValues, MemcacheError> {
+        let mut sink = PrefixedSink {
+            prefix,
+            ids,
+            cursor: 0,
+            fast: IdValueArena {
+                data: Vec::new(),
+                entries: Vec::with_capacity(ids.len()),
+            },
+            slow: None,
+        };
+        let mut value_scratch: Vec<u8> = Vec::new();
+        let mut key_scratch: Vec<u8> = Vec::new();
+        loop {
+            if let Some(ctx_err) = ctx.err() {
+                let discard =
+                    match timeout(5 * self.net_timeout(), self.try_discard_lines(stream, line))
+                        .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(MemcacheError::Io(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "i/o timeout",
+                        ))),
+                    };
+                return match discard {
+                    Ok(()) => Ok(sink.finish()),
+                    Err(e) => Err(MemcacheError::Other(format!(
+                        "memcache GetMulti: {ctx_err} {e}"
+                    ))),
+                };
+            }
+
+            if let Some(line_len) = check_buffered_line(stream.buffer())? {
+                let buffered = stream.buffer();
+                if &buffered[..line_len] == b"END\r\n" {
+                    stream.consume(line_len);
+                    return Ok(sink.finish());
+                }
+                let line_slice = &buffered[..line_len];
+                let fast = if sink.slow.is_none() {
+                    scan_expected_prefixed_id(line_slice, prefix)
+                } else {
+                    None
+                };
+                let (id, key_len, size) = match fast {
+                    Some((id, key_len, size)) => (Some(id), key_len, size),
+                    None => match scan_get_response_header_raw(line_slice) {
+                        Ok((key, _, size, _)) => (None, key.len(), size),
+                        Err(err) => {
+                            let server_err = server_error_from_line(line_slice);
+                            stream.consume(line_len);
+                            if let Some(server_err) = server_err {
+                                return Err(server_err);
+                            }
+                            return Err(err);
+                        }
+                    },
+                };
+                let key_range = 6..6 + key_len;
+                let read_size = size.checked_add(2).ok_or_else(|| {
+                    MemcacheError::Other(
+                        "memcache: corrupt get result: value size overflow".to_string(),
+                    )
+                })?;
+                if buffered.len() >= line_len + read_size {
+                    let value_end = line_len + size;
+                    if &buffered[value_end..value_end + 2] != b"\r\n" {
+                        stream.consume(line_len + read_size);
+                        return Err(MemcacheError::Other(
+                            "memcache: corrupt get result: line is not followed by CRLF"
+                                .to_string(),
+                        ));
+                    }
+                    sink.record(id, &buffered[key_range], &buffered[line_len..value_end]);
+                    stream.consume(line_len + read_size);
+                    continue;
+                }
+
+                key_scratch.clear();
+                key_scratch.extend_from_slice(&buffered[key_range]);
+                stream.consume(line_len);
+                self.read_raw_value(stream, size, &mut value_scratch)
+                    .await?;
+                sink.record(id, &key_scratch, &value_scratch);
+                continue;
+            }
+
+            let read = self
+                .run_with_timeout(read_bounded_line_into(stream, line))
+                .await?;
+            if read == 0 {
+                return Err(MemcacheError::Other(
+                    "memcache: corrupt get result: failed to read line: EOF".to_string(),
+                ));
+            }
+            if line.as_slice() == b"END\r\n" {
+                return Ok(sink.finish());
+            }
+            let fast = if sink.slow.is_none() {
+                scan_expected_prefixed_id(line, prefix)
+            } else {
+                None
+            };
+            let (id, key_len, size) = match fast {
+                Some((id, key_len, size)) => (Some(id), key_len, size),
+                None => match scan_get_response_header_raw(line) {
+                    Ok((key, _, size, _)) => (None, key.len(), size),
+                    Err(err) => {
+                        if let Some(server_err) = server_error_from_line(line) {
+                            return Err(server_err);
+                        }
+                        return Err(err);
+                    }
+                },
+            };
+            self.read_raw_value(stream, size, &mut value_scratch)
+                .await?;
+            sink.record(id, &line[6..6 + key_len], &value_scratch[..size]);
+        }
+    }
+
     /// Reads exactly `size` value bytes plus the trailing CRLF into the
     /// reusable scratch buffer, returning the bytes without the CRLF.
     async fn read_raw_value(
@@ -1726,6 +2073,53 @@ impl Client {
         result
     }
 
+    /// One prefixed-id `gets` for an address. Request bytes are identical to the
+    /// raw path; only response processing differs.
+    async fn get_prefixed_ids_from_addr(
+        &self,
+        ctx: &CacheContext,
+        addr: &Arc<dyn NetAddr>,
+        prefix: &str,
+        ids: &[u64],
+        _opts: &MemcacheOptions,
+    ) -> Result<PrefixedIdValues, MemcacheError> {
+        let mut guard = self.get_conn(addr).await?;
+        let result = async {
+            let conn = guard.conn.as_mut().ok_or_else(|| {
+                MemcacheError::Other("memcache: connection already released".to_string())
+            })?;
+            conn.write_buf.clear();
+            conn.write_buf
+                .reserve(6 + ids.len() * (1 + prefix.len() + 20));
+            conn.write_buf.extend_from_slice(b"gets");
+            for &id in ids {
+                conn.write_buf.push(b' ');
+                conn.write_buf.extend_from_slice(prefix.as_bytes());
+                push_decimal_u64(&mut conn.write_buf, id);
+            }
+            conn.write_buf.extend_from_slice(b"\r\n");
+            let stream = &mut conn.stream;
+            let cmd = conn.write_buf.as_slice();
+            self.run_with_timeout(async {
+                stream.write_all(cmd).await?;
+                stream.flush().await?;
+                Ok(())
+            })
+            .await?;
+            self.parse_get_response_prefixed(
+                ctx,
+                &mut conn.stream,
+                &mut conn.line_buf,
+                prefix.as_bytes(),
+                ids,
+            )
+            .await
+        }
+        .await;
+        guard.release = result.as_ref().err().is_none_or(MemcacheError::resumable);
+        result
+    }
+
     /// Allocation-free-key `gets` fan-out. This mirrors `get_multi_value_pairs`
     /// batching, gating and server selection, but keys are reconstructed only
     /// as borrowed byte spans.
@@ -1818,6 +2212,123 @@ impl Client {
         for result in futures::future::join_all(futures).await {
             match result {
                 Ok(raw) => out.extend(raw),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if let Some(err) = ctx.err() {
+            return Err(MemcacheError::Other(format!("memcache GetMulti: {err}")));
+        }
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+        Ok(out)
+    }
+
+    /// `get_multi_raw` for keys `prefix + decimal(id)`, with the same gating, server
+    /// selection, errors and wire bytes. Anything unexpected falls back to the raw path.
+    pub async fn get_multi_prefixed_ids(
+        &self,
+        ctx: &CacheContext,
+        prefix: &str,
+        ids: &[u64],
+        opts: &[MemcacheOption],
+    ) -> Result<PrefixedIdValues, MemcacheError> {
+        if let Some(err) = ctx.err() {
+            return Err(MemcacheError::Other(format!("memcache GetMulti: {err}")));
+        }
+        let options = new_options(opts);
+        if ids.is_empty() {
+            if let Some(err) = ctx.err() {
+                return Err(MemcacheError::Other(format!("memcache GetMulti: {err}")));
+            }
+            return Ok(PrefixedIdValues::default());
+        }
+        if !legal_key_bytes(prefix.as_bytes()) || prefix.len() + 20 > 250 {
+            let (key_bytes, key_spans) = prefixed_id_keys(prefix.as_bytes(), ids);
+            return self
+                .get_multi_raw(ctx, &key_bytes, &key_spans, opts)
+                .await
+                .map(PrefixedIdValues::Raw);
+        }
+        if let Some(addr) = self.selector.single_server() {
+            if !strictly_increasing(ids) {
+                let (key_bytes, key_spans) = prefixed_id_keys(prefix.as_bytes(), ids);
+                return self
+                    .get_multi_raw(ctx, &key_bytes, &key_spans, opts)
+                    .await
+                    .map(PrefixedIdValues::Raw);
+            }
+            let result = self
+                .get_prefixed_ids_from_addr(ctx, &addr, prefix, ids, &options)
+                .await;
+            if let Some(err) = ctx.err() {
+                return Err(MemcacheError::Other(format!("memcache GetMulti: {err}")));
+            }
+            return result;
+        }
+
+        let mut groups: Vec<(Arc<dyn NetAddr>, Vec<u64>)> = Vec::new();
+        let mut key = String::with_capacity(prefix.len() + 20);
+        key.push_str(prefix);
+        for &id in ids {
+            key.truncate(prefix.len());
+            std::fmt::Write::write_fmt(&mut key, format_args!("{id}")).expect("write to String");
+            let addr = self.selector.pick_server(&key)?;
+            let at = match groups
+                .iter()
+                .position(|(known, _)| Arc::ptr_eq(known, &addr))
+            {
+                Some(at) => at,
+                None => {
+                    let name = addr.as_string();
+                    match groups
+                        .iter()
+                        .position(|(known, _)| known.as_string() == name)
+                    {
+                        Some(at) => at,
+                        None => {
+                            groups.push((addr, Vec::new()));
+                            groups.len() - 1
+                        }
+                    }
+                }
+            };
+            groups[at].1.push(id);
+        }
+        if groups
+            .iter()
+            .any(|(_, group_ids)| !strictly_increasing(group_ids))
+        {
+            let (key_bytes, key_spans) = prefixed_id_keys(prefix.as_bytes(), ids);
+            return self
+                .get_multi_raw(ctx, &key_bytes, &key_spans, opts)
+                .await
+                .map(PrefixedIdValues::Raw);
+        }
+        if groups.len() == 1 {
+            let (addr, group_ids) = groups.pop().unwrap();
+            return self
+                .get_prefixed_ids_from_addr(ctx, &addr, prefix, &group_ids, &options)
+                .await;
+        }
+
+        let mut futures = Vec::with_capacity(groups.len());
+        for (addr, group_ids) in groups {
+            let options = MemcacheOptions {
+                alloc: options.alloc.clone(),
+                explicit_allocator: options.explicit_allocator,
+            };
+            let ctx = ctx.clone();
+            futures.push(async move {
+                self.get_prefixed_ids_from_addr(&ctx, &addr, prefix, &group_ids, &options)
+                    .await
+            });
+        }
+        let mut last_err = None;
+        let mut out = PrefixedIdValues::default();
+        for result in futures::future::join_all(futures).await {
+            match result {
+                Ok(values) => out.extend(values, prefix.as_bytes()),
                 Err(err) => last_err = Some(err),
             }
         }
@@ -2347,13 +2858,7 @@ fn scan_get_response_fields(line: &[u8]) -> Option<(&str, u32, usize, u64)> {
 /// arbitrary-byte Go string and simply fails to match a non-UTF-8 key, while
 /// the whole batch must not fail.
 #[inline]
-fn scan_get_response_fields_raw(line: &[u8]) -> Option<(&[u8], u32, usize, u64)> {
-    if line.len() < 8 || !line.starts_with(b"VALUE ") || !line.ends_with(b"\r\n") {
-        return None;
-    }
-    let body = &line[6..line.len() - 2];
-    let key_end = body.iter().position(|&b| b == b' ')?;
-    let rest = &body[key_end + 1..];
+fn scan_get_response_after_key(rest: &[u8]) -> Option<(u32, usize, u64)> {
     let flags_end = rest.iter().position(|&b| b == b' ')?;
     let flags = parse_ascii_u64(&rest[..flags_end], u64::from(u32::MAX))? as u32;
     let rest = &rest[flags_end + 1..];
@@ -2366,7 +2871,44 @@ fn scan_get_response_fields_raw(line: &[u8]) -> Option<(&[u8], u32, usize, u64)>
         Some(cas) => parse_ascii_u64(cas, u64::MAX)?,
         None => 0,
     };
+    Some((flags, size, cas_id))
+}
+
+#[inline]
+fn scan_get_response_fields_raw(line: &[u8]) -> Option<(&[u8], u32, usize, u64)> {
+    if line.len() < 8 || !line.starts_with(b"VALUE ") || !line.ends_with(b"\r\n") {
+        return None;
+    }
+    let body = &line[6..line.len() - 2];
+    let key_end = body.iter().position(|&b| b == b' ')?;
+    let (flags, size, cas_id) = scan_get_response_after_key(&body[key_end + 1..])?;
     Some((&body[..key_end], flags, size, cas_id))
+}
+
+/// Fast header scan for an expected `prefix + canonical decimal` key. `Some` implies
+/// `scan_get_response_fields_raw(line) == Some((prefix ++ digits, flags, size, cas))`.
+#[inline]
+fn scan_expected_prefixed_id(line: &[u8], prefix: &[u8]) -> Option<(u64, usize, usize)> {
+    if line.len() < 8 || !line.starts_with(b"VALUE ") || !line.ends_with(b"\r\n") {
+        return None;
+    }
+    let body = &line[6..line.len() - 2];
+    let rest = body.strip_prefix(prefix)?;
+    let mut id = 0u64;
+    let mut digits = 0usize;
+    while let Some(&byte) = rest.get(digits) {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            break;
+        }
+        id = id.checked_mul(10)?.checked_add(u64::from(digit))?;
+        digits += 1;
+    }
+    if digits == 0 || (digits > 1 && rest[0] == b'0') || rest.get(digits) != Some(&b' ') {
+        return None;
+    }
+    let (_, size, _) = scan_get_response_after_key(&rest[digits + 1..])?;
+    Some((id, prefix.len() + digits, size))
 }
 
 #[inline]
@@ -3521,3 +4063,6 @@ mod perf_w5a_bench;
 
 #[cfg(test)]
 mod perf_w6e_header_tests;
+
+#[cfg(test)]
+mod perf_w8_sg2_prefixed_tests;
