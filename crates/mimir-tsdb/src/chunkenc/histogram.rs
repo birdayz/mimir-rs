@@ -1165,7 +1165,7 @@ impl<'a> HistogramIterator<'a> {
                 },
             );
         }
-        (t, h.to_float())
+        (t, h.to_float_int_accumulated())
     }
 
     pub fn next_sample(&mut self) -> Result<Option<i64>, ChunkError> {
