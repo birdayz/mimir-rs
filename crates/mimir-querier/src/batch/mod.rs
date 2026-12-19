@@ -94,6 +94,95 @@ struct PendingSample {
     chunk_through: i64,
 }
 
+#[derive(Clone, Default)]
+struct PendingBatch {
+    floats: [(i64, f64); BATCH_SIZE],
+    start: usize,
+    len: usize,
+    chunk_through: i64,
+    other: VecDeque<PendingSample>,
+}
+
+impl PendingBatch {
+    fn new() -> Self {
+        Self {
+            floats: [(0, 0.0); BATCH_SIZE],
+            start: 0,
+            len: 0,
+            chunk_through: i64::MIN,
+            other: VecDeque::new(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0 && self.other.is_empty()
+    }
+
+    #[inline]
+    fn total_len(&self) -> usize {
+        self.len + self.other.len()
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.start = 0;
+        self.len = 0;
+        self.chunk_through = i64::MIN;
+        self.other.clear();
+    }
+
+    fn push(&mut self, sample: PendingSample) {
+        debug_assert_eq!(self.len, 0, "flat and boxed lanes must stay disjoint");
+        self.other.push_back(sample);
+    }
+
+    fn position(&self, timestamp: i64) -> Option<usize> {
+        if !self.other.is_empty() {
+            return self.other.iter().position(|sample| sample.t >= timestamp);
+        }
+        (0..self.len).find(|&idx| self.floats[self.start + idx].0 >= timestamp)
+    }
+
+    fn take_at(&mut self, idx: usize) -> PendingSample {
+        if !self.other.is_empty() {
+            return self.other.remove(idx).expect("pending index");
+        }
+        let at = self.start + idx;
+        let (t, value) = self.floats[at];
+        self.floats.copy_within(at + 1..self.start + self.len, at);
+        self.len -= 1;
+        if self.len == 0 {
+            self.start = 0;
+        }
+        PendingSample {
+            vt: ValueType::Float,
+            t,
+            value: PendingValue::Float(value),
+            chunk_through: self.chunk_through,
+        }
+    }
+
+    fn split_off(&mut self, idx: usize) -> Self {
+        let mut tail = Self::new();
+        if !self.other.is_empty() {
+            tail.other = self.other.split_off(idx);
+            tail.chunk_through = self.chunk_through;
+            return tail;
+        }
+        tail.floats[..self.len - idx]
+            .copy_from_slice(&self.floats[self.start + idx..self.start + self.len]);
+        tail.start = 0;
+        tail.len = self.len - idx;
+        tail.chunk_through = self.chunk_through;
+        self.len = idx;
+        if self.len == 0 {
+            self.start = 0;
+        }
+        tail
+    }
+}
+
 /// Go's nonOverlappingIterator sits under mergeIterator and iteratorAdapter. The adapter fetches
 /// batches of 1, 2, 4, 8, 12 samples and the merge decodes one batch ahead, so a corrupt sample
 /// can already be hit while the caller still consumes the previous batch. This fast path keeps
@@ -106,9 +195,9 @@ struct NonOverlappingIterator {
     reuse_iter: Option<Box<dyn ChunkIterator>>,
     cur_chunk_through: i64,
     /// iteratorAdapter's current batch. Samples are consumed from the front.
-    curr: VecDeque<PendingSample>,
+    curr: PendingBatch,
     /// nonOverlappingIterator's current batch, decoded one merge call ahead of `curr`.
-    read_ahead: VecDeque<PendingSample>,
+    read_ahead: PendingBatch,
     emitted: Option<PendingSample>,
     /// True once a Next/Seek advanced the adapter past the batch containing `emitted`.
     /// iteratorAdapter.Seek only reuses its current batch while Index < Length.
@@ -119,6 +208,9 @@ struct NonOverlappingIterator {
     latent_err: Option<String>,
     /// iteratorAdapter batch-size ramp: 1, 2, 4, 8, 12.
     batch_size: usize,
+    /// false once a scan fallback observed a non-float/terminal value; do not retry
+    /// the optional bulk fill on this chunk.
+    cur_fill_ok: bool,
 }
 
 impl NonOverlappingIterator {
@@ -129,13 +221,14 @@ impl NonOverlappingIterator {
             cur_iter: None,
             reuse_iter: None,
             cur_chunk_through: i64::MIN,
-            curr: VecDeque::new(),
-            read_ahead: VecDeque::new(),
+            curr: PendingBatch::new(),
+            read_ahead: PendingBatch::new(),
             emitted: None,
             batch_exhausted: false,
             err: None,
             latent_err: None,
             batch_size: 1,
+            cur_fill_ok: true,
         }
     }
 
@@ -173,6 +266,7 @@ impl NonOverlappingIterator {
             }
             self.cur_chunk_through = chunk.through;
             self.cur_iter = Some(iter);
+            self.cur_fill_ok = true;
             return true;
         }
         self.reuse_iter = None;
@@ -180,13 +274,13 @@ impl NonOverlappingIterator {
         false
     }
 
-    /// Decode up to `count` samples from the current chunk into `dst`.
+    /// Decode up to `count` samples from the current chunk into `read_ahead`.
     ///
     /// Matches nonOverlappingIterator.Next(size): a batch never spans chunk boundaries; if the
     /// current chunk has samples, decoding stops when it ends, and the next call advances to the
     /// following chunk. If the current chunk is already exhausted, advancing happens in this
     /// same call, as Go's nonOverlappingIterator.next() loop does.
-    fn decode_into(&mut self, dst: &mut VecDeque<PendingSample>, count: usize, initial: bool) {
+    fn decode_read_ahead(&mut self, count: usize, initial: bool) {
         let mut produced = 0;
         while produced < count {
             if self.cur_iter.is_none() && !self.open_next_chunk(None, initial) {
@@ -194,9 +288,26 @@ impl NonOverlappingIterator {
             }
             let chunk_through = self.cur_chunk_through;
             let iter = self.cur_iter.as_mut().expect("open chunk");
+
+            // Preserve PendingBatch's one-lane invariant: once a non-float sample is
+            // present, all remaining samples use the boxed lane.
+            if self.cur_fill_ok && self.read_ahead.other.is_empty() && self.read_ahead.len == 0 {
+                let ra = &mut self.read_ahead;
+                let from = ra.start + ra.len;
+                let n = iter
+                    .fill_float_samples(&mut ra.floats[from..from + (count - produced)], i64::MAX);
+                if n > 0 {
+                    ra.len += n;
+                    ra.chunk_through = chunk_through;
+                    produced += n;
+                    continue;
+                }
+            }
+
             let vt = iter.scan();
             match vt {
                 ValueType::None => {
+                    self.cur_fill_ok = false;
                     if let Some(err) = iter.err() {
                         self.record_decode_error(err.to_string(), initial);
                         break;
@@ -207,18 +318,71 @@ impl NonOverlappingIterator {
                     self.reuse_iter = self.cur_iter.take();
                 }
                 ValueType::Float => {
+                    self.cur_fill_ok = false;
                     let sp = iter.value();
-                    dst.push_back(PendingSample {
-                        vt,
-                        t: sp.timestamp,
-                        value: PendingValue::Float(sp.value),
-                        chunk_through,
-                    });
+                    let ra = &mut self.read_ahead;
+                    if ra.other.is_empty() && ra.len == 0 {
+                        ra.other.push_back(PendingSample {
+                            vt,
+                            t: sp.timestamp,
+                            value: PendingValue::Float(sp.value),
+                            chunk_through,
+                        });
+                        ra.chunk_through = chunk_through;
+                    } else if !ra.other.is_empty() {
+                        ra.push(PendingSample {
+                            vt,
+                            t: sp.timestamp,
+                            value: PendingValue::Float(sp.value),
+                            chunk_through,
+                        });
+                    } else {
+                        // Keep the existing flat lane contiguous; never append
+                        // into a full BATCH_SIZE array across read-aheads.
+                        let mut other = VecDeque::new();
+                        for i in 0..ra.len {
+                            let (t, v) = ra.floats[ra.start + i];
+                            other.push_back(PendingSample {
+                                vt: ValueType::Float,
+                                t,
+                                value: PendingValue::Float(v),
+                                chunk_through: ra.chunk_through,
+                            });
+                        }
+                        other.push_back(PendingSample {
+                            vt,
+                            t: sp.timestamp,
+                            value: PendingValue::Float(sp.value),
+                            chunk_through,
+                        });
+                        ra.start = 0;
+                        ra.len = 0;
+                        ra.chunk_through = chunk_through;
+                        ra.other = other;
+                    }
                     produced += 1;
                 }
                 ValueType::Histogram => {
+                    self.cur_fill_ok = false;
                     let (t, h) = iter.at_histogram();
-                    dst.push_back(PendingSample {
+                    let ra = &mut self.read_ahead;
+                    if ra.other.is_empty() {
+                        let mut other = VecDeque::new();
+                        for i in 0..ra.len {
+                            let (t, v) = ra.floats[ra.start + i];
+                            other.push_back(PendingSample {
+                                vt: ValueType::Float,
+                                t,
+                                value: PendingValue::Float(v),
+                                chunk_through: ra.chunk_through,
+                            });
+                        }
+                        ra.start = 0;
+                        ra.len = 0;
+                        ra.other = other;
+                    }
+                    ra.chunk_through = chunk_through;
+                    ra.other.push_back(PendingSample {
                         vt,
                         t,
                         value: PendingValue::Histogram(Box::new(h)),
@@ -227,8 +391,26 @@ impl NonOverlappingIterator {
                     produced += 1;
                 }
                 ValueType::FloatHistogram => {
+                    self.cur_fill_ok = false;
                     let (t, h) = iter.at_float_histogram();
-                    dst.push_back(PendingSample {
+                    let ra = &mut self.read_ahead;
+                    if ra.other.is_empty() {
+                        let mut other = VecDeque::new();
+                        for i in 0..ra.len {
+                            let (t, v) = ra.floats[ra.start + i];
+                            other.push_back(PendingSample {
+                                vt: ValueType::Float,
+                                t,
+                                value: PendingValue::Float(v),
+                                chunk_through: ra.chunk_through,
+                            });
+                        }
+                        ra.start = 0;
+                        ra.len = 0;
+                        ra.other = other;
+                    }
+                    ra.chunk_through = chunk_through;
+                    ra.other.push_back(PendingSample {
                         vt,
                         t,
                         value: PendingValue::FloatHistogram(Box::new(h)),
@@ -238,12 +420,6 @@ impl NonOverlappingIterator {
                 }
             }
         }
-    }
-
-    fn decode_read_ahead(&mut self, count: usize, initial: bool) {
-        let mut dst = std::mem::take(&mut self.read_ahead);
-        self.decode_into(&mut dst, count, initial);
-        self.read_ahead = dst;
     }
 
     fn ensure_batch(&mut self) {
@@ -266,15 +442,14 @@ impl NonOverlappingIterator {
 
     fn next_sample(&mut self) -> ValueType {
         self.ensure_batch();
-        match self.curr.pop_front() {
-            Some(sample) => {
-                let vt = sample.vt;
-                self.emitted = Some(sample);
-                self.batch_exhausted = false;
-                vt
-            }
-            None => ValueType::None,
+        if self.curr.is_empty() {
+            return ValueType::None;
         }
+        let sample = self.curr.take_at(0);
+        let vt = sample.vt;
+        self.emitted = Some(sample);
+        self.batch_exhausted = false;
+        vt
     }
 
     fn advance(&mut self) -> ValueType {
@@ -293,35 +468,72 @@ impl NonOverlappingIterator {
         let mut boundary = None;
         while n < dst.len() {
             self.ensure_batch();
-            let Some(front) = self.curr.front() else {
+            if self.curr.is_empty() {
                 return if n == 0 {
                     (0, ValueType::None)
                 } else {
                     (n, ValueType::Float)
                 };
-            };
+            }
             if let Some(through) = boundary {
-                if front.chunk_through != through {
+                let curr_through = if self.curr.other.is_empty() {
+                    self.curr.chunk_through
+                } else {
+                    self.curr.other.front().expect("other front").chunk_through
+                };
+                if curr_through != through {
                     return (n, ValueType::Float);
                 }
             }
-            if front.vt != ValueType::Float {
-                let sample = self.curr.pop_front().expect("non-float front");
-                let vt = sample.vt;
+            if !self.curr.other.is_empty() {
+                if self.curr.other.front().expect("other front").vt != ValueType::Float {
+                    let sample = self.curr.take_at(0);
+                    let vt = sample.vt;
+                    self.emitted = Some(sample);
+                    self.batch_exhausted = false;
+                    return (n, vt);
+                }
+                let sample = self.curr.take_at(0);
+                let PendingValue::Float(value) = sample.value else {
+                    unreachable!("float value type")
+                };
+                boundary = Some(sample.chunk_through);
+                dst[n] = (sample.t, value);
+                n += 1;
                 self.emitted = Some(sample);
                 self.batch_exhausted = false;
-                return (n, vt);
+                if dst[n - 1].0 >= stop_after_t {
+                    return (n, ValueType::Float);
+                }
+                continue;
             }
-            let sample = self.curr.pop_front().expect("float front");
-            let PendingValue::Float(value) = sample.value else {
-                unreachable!("float value type")
+
+            let available = self.curr.len;
+            let limit = available.min(dst.len() - n);
+            let stop_at = if stop_after_t == i64::MAX {
+                None
+            } else {
+                (0..limit).find(|&idx| self.curr.floats[self.curr.start + idx].0 >= stop_after_t)
             };
-            boundary = Some(sample.chunk_through);
-            dst[n] = (sample.t, value);
-            n += 1;
-            self.emitted = Some(sample);
+            let take = stop_at.map_or(limit, |idx| idx + 1);
+            let base = self.curr.start;
+            dst[n..n + take].copy_from_slice(&self.curr.floats[base..base + take]);
+            let last_t = dst[n + take - 1].0;
+            boundary = Some(self.curr.chunk_through);
+            n += take;
+            self.emitted = Some(PendingSample {
+                vt: ValueType::Float,
+                t: last_t,
+                value: PendingValue::Float(dst[n - 1].1),
+                chunk_through: self.curr.chunk_through,
+            });
+            self.curr.start += take;
+            self.curr.len -= take;
+            if self.curr.len == 0 {
+                self.curr.start = 0;
+            }
             self.batch_exhausted = false;
-            if dst[n - 1].0 >= stop_after_t {
+            if stop_at.is_some() || last_t >= stop_after_t {
                 return (n, ValueType::Float);
             }
         }
@@ -413,9 +625,11 @@ impl NonOverlappingIterator {
                 }
             }
         }
-        if let Some(idx) = self.curr.iter().position(|sample| sample.t >= timestamp) {
-            self.curr.drain(..idx);
-            let sample = self.curr.pop_front().expect("seek target");
+        if let Some(idx) = self.curr.position(timestamp) {
+            for _ in 0..idx {
+                self.curr.take_at(0);
+            }
+            let sample = self.curr.take_at(0);
             let vt = sample.vt;
             self.emitted = Some(sample);
             return vt;
@@ -423,15 +637,11 @@ impl NonOverlappingIterator {
         // chunkIterator.Seek first reuses its read-ahead batch when the target leaves at
         // least size=1 sample after it. The raw cursor is already past the batch, so the
         // merge's next read-ahead starts immediately after it, just like Go.
-        if let Some(idx) = self
-            .read_ahead
-            .iter()
-            .position(|sample| sample.t >= timestamp)
-        {
-            if idx + 1 < self.read_ahead.len() {
+        if let Some(idx) = self.read_ahead.position(timestamp) {
+            if idx + 1 < self.read_ahead.total_len() {
                 let mut batch = self.read_ahead.split_off(idx);
                 self.read_ahead.clear();
-                let sample = batch.pop_front().expect("read-ahead seek target");
+                let sample = batch.take_at(0);
                 let vt = sample.vt;
                 self.curr = batch;
                 self.emitted = Some(sample);

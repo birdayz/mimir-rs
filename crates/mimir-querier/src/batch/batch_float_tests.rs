@@ -849,3 +849,280 @@ fn batch_read_ahead_stops_at_chunk_boundary_and_seek_surfaces_corrupt_chunk() {
     assert_eq!(it.seek(10_000), ValueType::None);
     assert!(it.err().is_some());
 }
+
+#[derive(Debug)]
+struct NoFillIterator {
+    inner: Box<dyn ChunkIterator>,
+}
+
+impl ChunkIterator for NoFillIterator {
+    fn scan(&mut self) -> ValueType {
+        self.inner.scan()
+    }
+    fn find_at_or_after(&mut self, time: i64) -> ValueType {
+        self.inner.find_at_or_after(time)
+    }
+    fn value(&self) -> SamplePair {
+        self.inner.value()
+    }
+    fn at_histogram(&mut self) -> (i64, mimir_tsdb::chunkenc::Histogram) {
+        self.inner.at_histogram()
+    }
+    fn at_float_histogram(&mut self) -> (i64, mimir_tsdb::chunkenc::FloatHistogram) {
+        self.inner.at_float_histogram()
+    }
+    fn at_histogram_ref(&self) -> Option<(i64, &mimir_tsdb::chunkenc::Histogram)> {
+        self.inner.at_histogram_ref()
+    }
+    fn at_float_histogram_ref(&self) -> Option<(i64, &mimir_tsdb::chunkenc::FloatHistogram)> {
+        self.inner.at_float_histogram_ref()
+    }
+    fn timestamp(&self) -> i64 {
+        self.inner.timestamp()
+    }
+    fn at_st(&self) -> i64 {
+        self.inner.at_st()
+    }
+    fn batch(&mut self, size: usize, value_type: ValueType) -> Batch {
+        self.inner.batch(size, value_type)
+    }
+    fn err(&self) -> Option<ChunkError> {
+        self.inner.err()
+    }
+}
+
+#[derive(Debug)]
+struct NoFillChunk {
+    inner: Box<dyn EncodedChunk>,
+}
+
+impl EncodedChunk for NoFillChunk {
+    fn add(&mut self, sample: SamplePair) -> Result<Option<Box<dyn EncodedChunk>>, ChunkError> {
+        self.inner.add(sample)
+    }
+    fn add_histogram(
+        &mut self,
+        timestamp: i64,
+        histogram: &mimir_tsdb::chunkenc::Histogram,
+    ) -> Result<Option<Box<dyn EncodedChunk>>, ChunkError> {
+        self.inner.add_histogram(timestamp, histogram)
+    }
+    fn add_float_histogram(
+        &mut self,
+        timestamp: i64,
+        histogram: &mimir_tsdb::chunkenc::FloatHistogram,
+    ) -> Result<Option<Box<dyn EncodedChunk>>, ChunkError> {
+        self.inner.add_float_histogram(timestamp, histogram)
+    }
+    fn new_iterator(&self, _reuse: Option<Box<dyn ChunkIterator>>) -> Box<dyn ChunkIterator> {
+        Box::new(NoFillIterator {
+            inner: self.inner.new_iterator(None),
+        })
+    }
+    fn marshal(&self) -> Result<Vec<u8>, ChunkError> {
+        self.inner.marshal()
+    }
+    fn unmarshal_from_buf(&mut self, buf: &[u8]) -> Result<(), ChunkError> {
+        self.inner.unmarshal_from_buf(buf)
+    }
+    fn encoding(&self) -> Encoding {
+        self.inner.encoding()
+    }
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+    fn as_bytes(&self) -> &[u8] {
+        self.inner.as_bytes()
+    }
+    fn clone_box(&self) -> Box<dyn EncodedChunk> {
+        Box::new(Self {
+            inner: self.inner.clone_box(),
+        })
+    }
+}
+
+fn without_float_fill(chunk: &ChunkSlice) -> ChunkSlice {
+    ChunkSlice {
+        from: chunk.from,
+        through: chunk.through,
+        data: Arc::new(NoFillChunk {
+            inner: chunk.data.clone_box(),
+        }),
+    }
+}
+
+#[test]
+fn float_lane_matches_scan_for_fill_less_iterator() {
+    let samples = (0..120)
+        .map(|i| {
+            (
+                1_000 + i * 1_000 + if i % 9 == 0 { 10_000 } else { 0 },
+                match i % 11 {
+                    0 => f64::NAN,
+                    1 => stale_nan(),
+                    2 => -0.0,
+                    3 => f64::INFINITY,
+                    _ => (i as f64 * 0.75).sin(),
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    let full = xor_chunk(&samples);
+    let (truncated, _) = truncated_xor_chunk(1_000, 120, 1_000, 8);
+    let layouts = [
+        vec![full.clone()],
+        vec![full.clone(), truncated.clone()],
+        vec![truncated, full],
+        vec![xor_chunk(&samples[..30]), xor_chunk(&samples[30..])],
+    ];
+
+    for (layout_idx, chunks) in layouts.iter().enumerate() {
+        let wrapped = chunks.iter().map(without_float_fill).collect::<Vec<_>>();
+
+        // Scalar next/at and seek trace. The wrapper declines fill_float_samples,
+        // so this exercises the scan fallback lane for every sample.
+        let mut want = BatchIterator::from_chunks(Labels::default(), chunks.clone());
+        let mut got = BatchIterator::from_chunks(Labels::default(), wrapped.clone());
+        for step in 0..400 {
+            let (want_vt, got_vt) = if step % 13 == 6 {
+                let target = match step % 39 {
+                    6 => 0,
+                    19 => 30_000,
+                    _ => 90_000,
+                };
+                (want.seek(target), got.seek(target))
+            } else {
+                (want.next(), got.next())
+            };
+            assert_eq!(got_vt, want_vt, "layout={layout_idx} step={step}");
+            assert_eq!(got.err(), want.err(), "layout={layout_idx} step={step}");
+            if want_vt == ValueType::None {
+                break;
+            }
+            if want_vt == ValueType::Float {
+                let (wt, wv) = want.at();
+                let (gt, gv) = got.at();
+                assert_eq!(
+                    (gt, gv.to_bits()),
+                    (wt, wv.to_bits()),
+                    "layout={layout_idx} step={step}"
+                );
+            }
+            assert_eq!(got.at_t(), want.at_t(), "layout={layout_idx} step={step}");
+            assert_eq!(got.at_st(), want.at_st(), "layout={layout_idx} step={step}");
+        }
+
+        for cap in [1usize, 3, 12, 64] {
+            for stop in [i64::MIN, 15_000, 60_000, i64::MAX] {
+                let mut want = BatchIterator::from_chunks(Labels::default(), chunks.clone());
+                let mut got = BatchIterator::from_chunks(Labels::default(), wrapped.clone());
+                for call in 0..400 {
+                    let mut want_dst = vec![(0i64, 0f64); cap];
+                    let mut got_dst = vec![(0i64, 0f64); cap];
+                    let (want_n, want_vt) = want.next_float_batch(&mut want_dst, stop);
+                    let (got_n, got_vt) = got.next_float_batch(&mut got_dst, stop);
+                    assert_eq!(
+                        (got_n, got_vt),
+                        (want_n, want_vt),
+                        "layout={layout_idx} cap={cap} stop={stop} call={call}"
+                    );
+                    for idx in 0..want_n {
+                        assert_eq!(
+                            (got_dst[idx].0, got_dst[idx].1.to_bits()),
+                            (want_dst[idx].0, want_dst[idx].1.to_bits()),
+                            "layout={layout_idx} cap={cap} stop={stop} call={call} idx={idx}"
+                        );
+                    }
+                    assert_eq!(got.err(), want.err(), "layout={layout_idx} call={call}");
+                    if want_n == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_xor_histogram_xor_matches_next_and_at_accessors() {
+    let chunks = vec![
+        xor_chunk(&[(1_000, 1.5), (2_000, 2.5)]),
+        histogram_chunk(&[(3_000, 3), (4_000, 7)]),
+        xor_chunk(&[(5_000, 5.5), (6_000, 6.5)]),
+    ];
+    let mut it = BatchIterator::from_chunks(Labels::default(), chunks);
+    let expected = [
+        (ValueType::Float, 1_000),
+        (ValueType::Float, 2_000),
+        (ValueType::Histogram, 3_000),
+        (ValueType::Histogram, 4_000),
+        (ValueType::Float, 5_000),
+        (ValueType::Float, 6_000),
+    ];
+    for (vt, timestamp) in expected {
+        assert_eq!(it.next(), vt);
+        assert_eq!(it.at_t(), timestamp);
+        match vt {
+            ValueType::Float => {
+                let (at_t, value) = it.at();
+                assert_eq!(at_t, timestamp);
+                assert_eq!(it.at_st(), 0);
+                let expected_value: f64 = if timestamp == 1_000 {
+                    1.5
+                } else if timestamp == 2_000 {
+                    2.5
+                } else if timestamp == 5_000 {
+                    5.5
+                } else {
+                    6.5
+                };
+                assert_eq!(value.to_bits(), expected_value.to_bits());
+            }
+            ValueType::Histogram => {
+                let (at_t, histogram) = it.at_histogram();
+                assert_eq!(at_t, timestamp);
+                assert_eq!(histogram.count, if timestamp == 3_000 { 3 } else { 7 });
+                let (float_t, float_histogram) = it.at_float_histogram();
+                assert_eq!(float_t, timestamp);
+                assert_eq!(
+                    float_histogram.count,
+                    if timestamp == 3_000 { 3.0 } else { 7.0 }
+                );
+            }
+            other => panic!("unexpected mixed value type {other:?}"),
+        }
+    }
+    assert_eq!(it.next(), ValueType::None);
+    assert!(it.err().is_none());
+}
+
+#[test]
+fn pending_batch_split_preserves_chunk_through_for_boxed_samples() {
+    let mut batch = PendingBatch::new();
+    batch.other.push_back(PendingSample {
+        vt: ValueType::Histogram,
+        t: 1_000,
+        value: PendingValue::Histogram(Box::default()),
+        chunk_through: 9_000,
+    });
+    batch.other.push_back(PendingSample {
+        vt: ValueType::Float,
+        t: 2_000,
+        value: PendingValue::Float(2.5),
+        chunk_through: 9_000,
+    });
+    batch.other.push_back(PendingSample {
+        vt: ValueType::Float,
+        t: 3_000,
+        value: PendingValue::Float(3.5),
+        chunk_through: 9_000,
+    });
+    batch.chunk_through = 9_000;
+
+    let tail = batch.split_off(1);
+    assert_eq!(tail.chunk_through, 9_000);
+    assert_eq!(tail.other.len(), 2);
+    assert_eq!(tail.other[0].t, 2_000);
+    assert_eq!(tail.other[1].t, 3_000);
+    assert_eq!(batch.other.len(), 1);
+}
