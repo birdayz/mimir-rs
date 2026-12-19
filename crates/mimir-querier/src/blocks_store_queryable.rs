@@ -4657,9 +4657,11 @@ fn fetch_series_task(
             }
             result.chunks_received += chunks_received;
             if !series.is_empty() {
-                result
-                    .sets
-                    .push(Box::new(BufferedSeriesSet { series, index: -1 }));
+                result.sets.push(Box::new(BufferedSeriesSet {
+                    series: series.into_iter().map(Some).collect(),
+                    index: -1,
+                    current: None,
+                }));
             }
             Ok(())
         }
@@ -4786,7 +4788,7 @@ fn receive_series(
                     &mut deduped,
                     |_, (shared, fingerprint)| {
                         ctx.query_limiter.add_series_hash(*fingerprint)?;
-                        shared.try_valid_stringlabels().map_err(QueryError::new)?;
+                        shared.has_valid_stringlabels().map_err(QueryError::new)?;
                         Ok::<(), QueryError>(())
                     },
                 )?;
@@ -4891,8 +4893,9 @@ fn convert_block_hints_to_ulids_from_ids(ids: &[&str]) -> Result<Vec<Ulid>, Quer
 }
 
 struct BufferedSeriesSet {
-    series: Vec<BufferedSeries>,
+    series: Vec<Option<BufferedSeries>>,
     index: isize,
+    current: Option<(usize, Arc<dyn Series>)>,
 }
 
 impl SeriesSet for BufferedSeriesSet {
@@ -4902,10 +4905,15 @@ impl SeriesSet for BufferedSeriesSet {
     }
 
     fn at(&mut self) -> Option<Arc<dyn Series>> {
-        self.series
-            .get(self.index.max(0) as usize)
-            .cloned()
-            .map(|series| Arc::new(series) as Arc<dyn Series>)
+        let i = self.index.max(0) as usize;
+        if let Some((current_index, series)) = &self.current {
+            if *current_index == i {
+                return Some(Arc::clone(series));
+            }
+        }
+        let series: Arc<dyn Series> = Arc::new(self.series.get_mut(i)?.take()?);
+        self.current = Some((i, Arc::clone(&series)));
+        Some(series)
     }
 
     fn err(&self) -> Option<String> {
@@ -6910,6 +6918,103 @@ mod chained_sample_iterator_tests {
         assert_eq!((n, vt), (3, ValueType::None));
         assert_eq!(it.err().as_deref(), Some("boom"));
         assert_eq!(it.seek(0), ValueType::None);
+    }
+}
+
+#[cfg(test)]
+mod buffered_series_set_tests {
+    use super::*;
+
+    fn buffered(
+        labels: &[(&str, &str)],
+        limiter: Option<Arc<mimir_proto::client::streaming::QueryLimiter>>,
+        index: usize,
+    ) -> BufferedSeries {
+        BufferedSeries {
+            labels: Labels::from_pairs(labels.iter().copied()),
+            chunks: Vec::new(),
+            stream_reader: None,
+            query_limiter: limiter,
+            stats: None,
+            series_index: index,
+            accounted: Arc::from([]),
+        }
+    }
+
+    #[test]
+    fn buffered_series_set_moves_series() {
+        let limiter = Arc::new(mimir_proto::client::streaming::QueryLimiter::new(
+            0, 0, 0, 0,
+        ));
+        let series = vec![
+            buffered(
+                &[("__name__", "a"), ("job", "one")],
+                Some(Arc::clone(&limiter)),
+                0,
+            ),
+            buffered(
+                &[("__name__", "b"), ("job", "two")],
+                Some(Arc::clone(&limiter)),
+                1,
+            ),
+            buffered(
+                &[("__name__", "c"), ("job", "three")],
+                Some(Arc::clone(&limiter)),
+                2,
+            ),
+        ];
+        let mut set = BufferedSeriesSet {
+            series: series.into_iter().map(Some).collect(),
+            index: -1,
+            current: None,
+        };
+        assert!(set.series.iter().all(Option::is_some));
+        let limiter_count = Arc::strong_count(&limiter);
+
+        let first = set.at().expect("at before next");
+        assert_eq!(
+            first.labels().iter().map(|(n, _)| n).collect::<Vec<_>>(),
+            ["__name__", "job"]
+        );
+        assert!(Arc::ptr_eq(&first, &set.at().expect("same at")));
+        assert!(set.series[0].is_none());
+        assert_eq!(Arc::strong_count(&limiter), limiter_count);
+
+        assert!(set.next());
+        assert!(Arc::ptr_eq(&first, &set.at().expect("same after next")));
+        assert_eq!(Arc::strong_count(&limiter), limiter_count);
+
+        assert!(set.next());
+        let second = set.at().expect("second");
+        assert_eq!(second.labels().get("__name__"), "b");
+        assert!(set.series[1].is_none());
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(Arc::strong_count(&limiter), limiter_count);
+
+        assert!(set.next());
+        assert_eq!(set.at().expect("third").labels().get("__name__"), "c");
+        assert!(!set.next());
+        assert!(set.at().is_none());
+
+        let mut merged = MergedSeriesSet::new(
+            vec![Box::new(BufferedSeriesSet {
+                series: vec![
+                    Some(buffered(&[("__name__", "a")], None, 0)),
+                    Some(buffered(&[("__name__", "b")], None, 1)),
+                ],
+                index: -1,
+                current: None,
+            })],
+            Annotations::new(),
+        );
+        let mut labels = Vec::new();
+        for _ in 0..2 {
+            assert!(merged.next());
+            labels.push(merged.at().unwrap().labels());
+        }
+        assert!(!merged.next());
+        assert_eq!(labels[0].get("__name__"), "a");
+        assert_eq!(labels[1].get("__name__"), "b");
     }
 }
 

@@ -8,6 +8,8 @@ use crate::raw_wire::{
     check_field_wire_type, enter_nested_message, RawDecodeError, RawDecodeResult, WireCursor,
     WireType, RECURSION_LIMIT,
 };
+use std::ops::Range;
+
 use bytes::{Buf, Bytes};
 use prost::Message as _;
 
@@ -39,6 +41,18 @@ pub struct RawStreamingChunksEstimate {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct LabelSpan {
+    name: Range<usize>,
+    value: Range<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SeriesLabels {
+    spans: Range<usize>,
+    whole_utf8: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawAggrChunk {
     pub min_time: i64,
     pub max_time: i64,
@@ -67,7 +81,9 @@ pub enum RawSeriesResult {
 pub struct RawSeriesResponse {
     frame: Bytes,
     result: Option<RawSeriesResult>,
-    series: Vec<std::ops::Range<usize>>,
+    series: Vec<Range<usize>>,
+    label_spans: Vec<LabelSpan>,
+    series_labels: Vec<SeriesLabels>,
     encoded_len: usize,
     compat: Option<Box<crate::storepb::SeriesResponse>>,
 }
@@ -80,6 +96,8 @@ impl RawSeriesResponse {
         let mut result = None;
         let mut series = Vec::new();
         let mut series_encoded_len = Vec::new();
+        let mut label_spans = Vec::new();
+        let mut series_labels = Vec::new();
         while !cursor.is_empty() {
             let (tag, wire_type) = cursor.read_key()?;
             match tag {
@@ -94,6 +112,8 @@ impl RawSeriesResponse {
                     result = Some(RawSeriesResult::Warning(warning));
                     series.clear();
                     series_encoded_len.clear();
+                    label_spans.clear();
+                    series_labels.clear();
                 }
                 TAG_STATS => {
                     check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
@@ -113,26 +133,37 @@ impl RawSeriesResponse {
                     result = Some(stats);
                     series.clear();
                     series_encoded_len.clear();
+                    label_spans.clear();
+                    series_labels.clear();
                 }
                 TAG_STREAMING_SERIES => {
                     check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
                     let nested_depth = enter_nested_message(remaining_depth)?;
                     let payload = cursor.read_len_delimited()?;
-                    let (decoded, decoded_lens, end) =
-                        decode_streaming_series_batch(payload, &frame, nested_depth)?;
+                    if !matches!(result, Some(RawSeriesResult::StreamingSeries { .. })) {
+                        series.clear();
+                        series_encoded_len.clear();
+                        label_spans.clear();
+                        series_labels.clear();
+                    }
+                    let end = decode_streaming_series_batch(
+                        payload,
+                        &frame,
+                        nested_depth,
+                        &mut series,
+                        &mut series_encoded_len,
+                        &mut label_spans,
+                        &mut series_labels,
+                    )?;
                     match &mut result {
                         Some(RawSeriesResult::StreamingSeries {
                             is_end_of_series_stream,
                         }) => {
-                            series.extend(decoded);
-                            series_encoded_len.extend(decoded_lens);
                             if let Some(end) = end {
                                 *is_end_of_series_stream = end;
                             }
                         }
                         _ => {
-                            series = decoded;
-                            series_encoded_len = decoded_lens;
                             result = Some(RawSeriesResult::StreamingSeries {
                                 is_end_of_series_stream: end.unwrap_or(false),
                             });
@@ -154,6 +185,8 @@ impl RawSeriesResponse {
                     }
                     series.clear();
                     series_encoded_len.clear();
+                    label_spans.clear();
+                    series_labels.clear();
                 }
                 TAG_STREAMING_CHUNKS_ESTIMATE => {
                     check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
@@ -175,6 +208,8 @@ impl RawSeriesResponse {
                     result = Some(RawSeriesResult::StreamingChunksEstimate(estimate));
                     series.clear();
                     series_encoded_len.clear();
+                    label_spans.clear();
+                    series_labels.clear();
                 }
                 TAG_RESPONSE_HINTS => {
                     check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
@@ -188,6 +223,8 @@ impl RawSeriesResponse {
                     result = Some(RawSeriesResult::ResponseHints(hints));
                     series.clear();
                     series_encoded_len.clear();
+                    label_spans.clear();
+                    series_labels.clear();
                 }
                 _ => cursor.skip_field(wire_type, tag, remaining_depth)?,
             }
@@ -197,6 +234,8 @@ impl RawSeriesResponse {
             frame,
             result,
             series,
+            label_spans,
+            series_labels,
             encoded_len,
             compat: None,
         })
@@ -232,10 +271,10 @@ impl RawSeriesResponse {
         ranges.clear();
         ranges.reserve(self.series.len());
         pairs.reserve(self.series.len().min(4096).saturating_mul(4));
-        let series_depth = enter_nested_message(enter_nested_message(RECURSION_LIMIT)?)?;
-        for range in &self.series {
+        debug_assert_eq!(self.series.len(), self.series_labels.len());
+        for (range, labels) in self.series.iter().zip(&self.series_labels) {
             let start = pairs.len();
-            decode_store_label_pairs(&self.frame[range.clone()], pairs, series_depth)?;
+            push_series_pairs(&self.frame, range, labels, &self.label_spans, pairs)?;
             ranges.push(start..pairs.len());
         }
         Ok(())
@@ -283,23 +322,12 @@ impl RawSeriesResponse {
             .series
             .get(index)
             .ok_or_else(|| RawDecodeError::new("series index out of range"))?;
-        let bytes = &self.frame[range.clone()];
-        let mut cursor = WireCursor::new(bytes);
+        let labels = self
+            .series_labels
+            .get(index)
+            .ok_or_else(|| RawDecodeError::new("series index out of range"))?;
         let start = out.len();
-        let series_depth = enter_nested_message(enter_nested_message(RECURSION_LIMIT)?)?;
-        while !cursor.is_empty() {
-            let (tag, wire_type) = cursor.read_key()?;
-            match tag {
-                1 => {
-                    check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
-                    let label_depth = enter_nested_message(series_depth)?;
-                    let label = cursor.read_len_delimited()?;
-                    let (name, value) = decode_label(label, label_depth)?;
-                    out.push((name, value));
-                }
-                _ => cursor.skip_field(wire_type, tag, series_depth)?,
-            }
-        }
+        push_series_pairs(&self.frame, range, labels, &self.label_spans, out)?;
         Ok(out.len() - start)
     }
 
@@ -329,6 +357,8 @@ impl RawSeriesResponse {
             frame: Bytes::new(),
             result: None,
             series: Vec::new(),
+            label_spans: Vec::new(),
+            series_labels: Vec::new(),
             encoded_len: 0,
             compat: None,
         }
@@ -404,43 +434,160 @@ fn decode_store_label_pairs<'a>(
     Ok(())
 }
 
-fn streaming_series_encoded_len(payload: &[u8], remaining_depth: usize) -> RawDecodeResult<usize> {
+fn check_str(whole: Option<&str>, entry: &[u8], s: &[u8]) -> RawDecodeResult<()> {
+    if s.is_empty() {
+        return Ok(());
+    }
+    let a = s.as_ptr() as usize - entry.as_ptr() as usize;
+    let ok = match whole {
+        Some(w) => w.is_char_boundary(a) && w.is_char_boundary(a + s.len()),
+        None => simdutf8::basic::from_utf8(s).is_ok(),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(RawDecodeError::new(
+            "invalid string value: data is not UTF-8 encoded",
+        ))
+    }
+}
+
+fn push_series_pairs<'a>(
+    frame: &'a [u8],
+    range: &Range<usize>,
+    labels: &SeriesLabels,
+    spans: &[LabelSpan],
+    out: &mut Vec<(&'a str, &'a str)>,
+) -> RawDecodeResult<()> {
+    let entry = &frame[range.clone()];
+    let whole = if labels.whole_utf8 {
+        simdutf8::basic::from_utf8(entry).ok()
+    } else {
+        None
+    };
+    for span in &spans[labels.spans.clone()] {
+        out.push((
+            span_str(frame, range.start, whole, &span.name)?,
+            span_str(frame, range.start, whole, &span.value)?,
+        ));
+    }
+    Ok(())
+}
+
+fn span_str<'a>(
+    frame: &'a [u8],
+    base: usize,
+    whole: Option<&'a str>,
+    range: &Range<usize>,
+) -> RawDecodeResult<&'a str> {
+    if range.is_empty() {
+        return Ok("");
+    }
+    if let Some(whole) = whole {
+        if let Some(s) = whole.get(range.start - base..range.end - base) {
+            return Ok(s);
+        }
+    }
+    simdutf8::basic::from_utf8(&frame[range.clone()])
+        .map_err(|_| RawDecodeError::new("invalid string value: data is not UTF-8 encoded"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_streaming_series_batch(
+    payload: &[u8],
+    frame: &Bytes,
+    remaining_depth: usize,
+    series: &mut Vec<Range<usize>>,
+    encoded_lens: &mut Vec<usize>,
+    label_spans: &mut Vec<LabelSpan>,
+    series_labels: &mut Vec<SeriesLabels>,
+) -> RawDecodeResult<Option<bool>> {
     let mut cursor = WireCursor::new(payload);
-    let mut len = 0usize;
+    let mut end = None;
     while !cursor.is_empty() {
         let (tag, wire_type) = cursor.read_key()?;
         match tag {
             1 => {
                 check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
                 let nested_depth = enter_nested_message(remaining_depth)?;
-                let label = cursor.read_len_delimited()?;
-                let label_len = label_adapter_encoded_len(label, nested_depth)?;
-                len += 1 + crate::raw_wire::varint_len(label_len as u64) + label_len;
+                let entry = cursor.read_len_delimited()?;
+                let whole = simdutf8::basic::from_utf8(entry).ok();
+                let base = entry.as_ptr() as usize - frame.as_ptr() as usize;
+                let mut label_cursor = WireCursor::new(entry);
+                let mut entry_len = 0usize;
+                let spans_start = label_spans.len();
+                while !label_cursor.is_empty() {
+                    let (label_tag, label_wire_type) = label_cursor.read_key()?;
+                    match label_tag {
+                        1 => {
+                            check_field_wire_type(
+                                label_tag,
+                                label_wire_type,
+                                WireType::LengthDelimited,
+                            )?;
+                            let label_depth = enter_nested_message(nested_depth)?;
+                            let label = label_cursor.read_len_delimited()?;
+                            let (name, value, label_len) =
+                                decode_label_spans(label, entry, whole, label_depth)?;
+                            let name_range = absolute_range(entry, name, base);
+                            let value_range = absolute_range(entry, value, base);
+                            entry_len +=
+                                1 + crate::raw_wire::varint_len(label_len as u64) + label_len;
+                            label_spans.push(LabelSpan {
+                                name: name_range,
+                                value: value_range,
+                            });
+                        }
+                        _ => label_cursor.skip_field(label_wire_type, label_tag, nested_depth)?,
+                    }
+                }
+                encoded_lens.push(entry_len);
+                series.push(base..base + entry.len());
+                series_labels.push(SeriesLabels {
+                    spans: spans_start..label_spans.len(),
+                    whole_utf8: whole.is_some(),
+                });
+                debug_assert_eq!(series.len(), series_labels.len());
+            }
+            2 => {
+                check_field_wire_type(tag, wire_type, WireType::Varint)?;
+                end = Some(cursor.read_varint()? != 0);
             }
             _ => cursor.skip_field(wire_type, tag, remaining_depth)?,
         }
     }
-    Ok(len)
+    Ok(end)
 }
 
-fn label_adapter_encoded_len(payload: &[u8], remaining_depth: usize) -> RawDecodeResult<usize> {
+fn absolute_range(entry: &[u8], bytes: &[u8], base: usize) -> Range<usize> {
+    if bytes.is_empty() {
+        return 0..0;
+    }
+    let start = bytes.as_ptr() as usize - entry.as_ptr() as usize;
+    base + start..base + start + bytes.len()
+}
+
+fn decode_label_spans<'a>(
+    payload: &'a [u8],
+    entry: &'a [u8],
+    whole: Option<&str>,
+    remaining_depth: usize,
+) -> RawDecodeResult<(&'a [u8], &'a [u8], usize)> {
     let mut cursor = WireCursor::new(payload);
-    let mut name = "";
-    let mut value = "";
+    let mut name: &[u8] = b"";
+    let mut value: &[u8] = b"";
     while !cursor.is_empty() {
         let (tag, wire_type) = cursor.read_key()?;
         match tag {
             1 => {
                 check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
-                name = simdutf8::basic::from_utf8(cursor.read_len_delimited()?).map_err(|_| {
-                    RawDecodeError::new("invalid string value: data is not UTF-8 encoded")
-                })?;
+                name = cursor.read_len_delimited()?;
+                check_str(whole, entry, name)?;
             }
             2 => {
                 check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
-                value = simdutf8::basic::from_utf8(cursor.read_len_delimited()?).map_err(|_| {
-                    RawDecodeError::new("invalid string value: data is not UTF-8 encoded")
-                })?;
+                value = cursor.read_len_delimited()?;
+                check_str(whole, entry, value)?;
             }
             _ => cursor.skip_field(wire_type, tag, remaining_depth)?,
         }
@@ -452,39 +599,7 @@ fn label_adapter_encoded_len(payload: &[u8], remaining_depth: usize) -> RawDecod
     if !value.is_empty() {
         len += 1 + crate::raw_wire::varint_len(value.len() as u64) + value.len();
     }
-    Ok(len)
-}
-
-type DecodedSeriesBatch = (Vec<std::ops::Range<usize>>, Vec<usize>, Option<bool>);
-
-fn decode_streaming_series_batch(
-    payload: &[u8],
-    frame: &Bytes,
-    remaining_depth: usize,
-) -> RawDecodeResult<DecodedSeriesBatch> {
-    let mut cursor = WireCursor::new(payload);
-    let mut series = Vec::new();
-    let mut encoded_lens = Vec::new();
-    let mut end = None;
-    while !cursor.is_empty() {
-        let (tag, wire_type) = cursor.read_key()?;
-        match tag {
-            1 => {
-                check_field_wire_type(tag, wire_type, WireType::LengthDelimited)?;
-                let nested_depth = enter_nested_message(remaining_depth)?;
-                let entry = cursor.read_len_delimited()?;
-                encoded_lens.push(streaming_series_encoded_len(entry, nested_depth)?);
-                let start = entry.as_ptr() as usize - frame.as_ptr() as usize;
-                series.push(start..start + entry.len());
-            }
-            2 => {
-                check_field_wire_type(tag, wire_type, WireType::Varint)?;
-                end = Some(cursor.read_varint()? != 0);
-            }
-            _ => cursor.skip_field(wire_type, tag, remaining_depth)?,
-        }
-    }
-    Ok((series, encoded_lens, end))
+    Ok((name, value, len))
 }
 
 fn decode_label(payload: &[u8], remaining_depth: usize) -> RawDecodeResult<(&str, &str)> {
