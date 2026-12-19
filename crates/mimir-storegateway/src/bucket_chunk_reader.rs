@@ -34,6 +34,86 @@ pub struct SeriesChunks {
     pub chunks: Vec<AggrChunk>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChunkView {
+    pub(crate) off: u32,
+    pub(crate) len: u32,
+    pub(crate) r#type: i32,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ChunkArena {
+    pub(crate) data: Vec<u8>,
+    pub(crate) views: Vec<ChunkView>,
+}
+
+impl ChunkArena {
+    pub(crate) fn payload(&self, v: &ChunkView) -> &[u8] {
+        &self.data[v.off as usize..v.off as usize + v.len as usize]
+    }
+}
+
+pub(crate) enum ChunkOut<'a> {
+    Aggr(&'a mut [SeriesChunks]),
+    Arena(&'a mut ChunkArena),
+}
+
+impl<'a> ChunkOut<'a> {
+    fn reborrow(&mut self) -> ChunkOut<'_> {
+        match self {
+            ChunkOut::Aggr(result) => ChunkOut::Aggr(result),
+            ChunkOut::Arena(arena) => ChunkOut::Arena(arena),
+        }
+    }
+
+    fn put(&mut self, load: &LoadIdx, encoding_and_data: &[u8]) -> Result<(), String> {
+        match self {
+            ChunkOut::Aggr(result) => populate_chunk(
+                &mut result[load.series_entry].chunks[load.chunk_entry],
+                encoding_and_data,
+            ),
+            ChunkOut::Arena(arena) => {
+                if encoding_and_data.is_empty() {
+                    return Err("empty chunk".to_string());
+                }
+                let r#type = chunk_encoding(encoding_and_data[0])? as i32;
+                let payload = &encoding_and_data[1..];
+                let off = u32::try_from(arena.data.len())
+                    .map_err(|_| "chunk arena exceeds u32::MAX bytes".to_string())?;
+                let len = u32::try_from(payload.len())
+                    .map_err(|_| "chunk arena exceeds u32::MAX bytes".to_string())?;
+                off.checked_add(len)
+                    .ok_or_else(|| "chunk arena exceeds u32::MAX bytes".to_string())?;
+                if load.chunk_entry >= arena.views.len() {
+                    return Err("chunk view index out of range".to_string());
+                }
+                arena.data.extend_from_slice(payload);
+                arena.views[load.chunk_entry] = ChunkView { off, len, r#type };
+                Ok(())
+            }
+        }
+    }
+
+    fn put_checksummed(&mut self, load: &LoadIdx, full: &[u8]) -> Result<(), String> {
+        if full.len() < CRC32_SIZE {
+            return Err(format!(
+                "buffer too small to contain checksum: {} bytes",
+                full.len()
+            ));
+        }
+        let split = full.len() - CRC32_SIZE;
+        self.put(load, &full[..split])?;
+        let expected = u32::from_be_bytes(full[split..].try_into().unwrap_or([0; 4]));
+        let actual = crc32c::crc32c(&full[..split]);
+        if actual != expected {
+            return Err(format!(
+                "chunk crc32 mismatch expected {expected:x}, got {actual:x}"
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub type ChunkRangeReader = dyn Fn(&str, u64, u64) -> io::Result<Vec<u8>> + Send + Sync;
 
 /// Go: bucketChunkReader. Reads persisted chunk segments from object storage.
@@ -108,7 +188,7 @@ impl BucketChunkReader {
         result: &mut [SeriesChunks],
         stats: &SafeQueryStats,
     ) -> Result<(), String> {
-        self.load_inner(result, stats, None)
+        self.load_inner(&mut ChunkOut::Aggr(result), stats, None)
     }
 
     pub fn load_with_cancel(
@@ -117,12 +197,21 @@ impl BucketChunkReader {
         stats: &SafeQueryStats,
         is_canceled: &CancelFn,
     ) -> Result<(), String> {
-        self.load_inner(result, stats, Some(is_canceled))
+        self.load_inner(&mut ChunkOut::Aggr(result), stats, Some(is_canceled))
+    }
+
+    pub(crate) fn load_arena_with_cancel(
+        &mut self,
+        arena: &mut ChunkArena,
+        stats: &SafeQueryStats,
+        is_canceled: &CancelFn,
+    ) -> Result<(), String> {
+        self.load_inner(&mut ChunkOut::Arena(arena), stats, Some(is_canceled))
     }
 
     fn load_inner(
         &mut self,
-        result: &mut [SeriesChunks],
+        out: &mut ChunkOut<'_>,
         stats: &SafeQueryStats,
         is_canceled: Option<&CancelFn>,
     ) -> Result<(), String> {
@@ -154,7 +243,7 @@ impl BucketChunkReader {
                     seq,
                     &part,
                     &loads[part.elem_rng[0]..part.elem_rng[1]],
-                    result,
+                    out,
                     &mut local,
                     is_canceled,
                 )?;
@@ -173,7 +262,7 @@ impl BucketChunkReader {
         seq: usize,
         part: &crate::partitioner::Part,
         loads: &[LoadIdx],
-        result: &mut [SeriesChunks],
+        out: &mut ChunkOut<'_>,
         stats: &mut QueryStats,
         is_canceled: Option<&CancelFn>,
     ) -> Result<(), String> {
@@ -193,7 +282,7 @@ impl BucketChunkReader {
         .map_err(|e| format!("get range reader: {e}"))?;
         match &data {
             BucketRangeData::Contiguous(bytes) => {
-                self.decode_contiguous(seq, name, part, loads, bytes, result, stats, is_canceled)
+                self.decode_contiguous(seq, name, part, loads, bytes, out, stats, is_canceled)
             }
             BucketRangeData::Subranges {
                 start_offset,
@@ -213,7 +302,7 @@ impl BucketChunkReader {
                     subrange_size: *subrange_size,
                     slices,
                 },
-                result,
+                out,
                 stats,
                 is_canceled,
             ),
@@ -228,7 +317,7 @@ impl BucketChunkReader {
         part: &crate::partitioner::Part,
         loads: &[LoadIdx],
         bytes: &Bytes,
-        result: &mut [SeriesChunks],
+        out: &mut ChunkOut<'_>,
         stats: &mut QueryStats,
         is_canceled: Option<&CancelFn>,
     ) -> Result<(), String> {
@@ -246,10 +335,10 @@ impl BucketChunkReader {
             let available = bytes.len().saturating_sub(cursor);
             if available >= full_len {
                 let verify = self.chunk_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                let out = &mut result[load.series_entry].chunks[load.chunk_entry];
+                let mut out = out.reborrow();
                 if verify % 128 == 0 {
-                    populate_checksummed_chunk(out, &bytes[cursor..cursor + full_len])?;
-                } else {
+                    out.put_checksummed(load, &bytes[cursor..cursor + full_len])?;
+                } else if let ChunkOut::Aggr(result) = &mut out {
                     let data_start = cursor + CHUNK_ENCODING_SIZE;
                     let data_end = data_start + data_len as usize;
                     let r#type = chunk_encoding(bytes[cursor])? as i32;
@@ -258,7 +347,13 @@ impl BucketChunkReader {
                     } else {
                         Bytes::copy_from_slice(&bytes[data_start..data_end])
                     };
-                    out.raw = Chunk { r#type, data };
+                    result[load.series_entry].chunks[load.chunk_entry].raw = Chunk { r#type, data };
+                } else {
+                    chunk_encoding(bytes[cursor])?;
+                    out.put(
+                        load,
+                        &bytes[cursor..cursor + CHUNK_ENCODING_SIZE + data_len as usize],
+                    )?;
                 }
                 stats.chunks_touched += 1;
                 stats.chunks_touched_size_sum +=
@@ -294,15 +389,9 @@ impl BucketChunkReader {
             stats.chunks_refetched_size_sum += full_len - copied;
             let verify = self.chunk_counter.fetch_add(1, Ordering::SeqCst) + 1;
             if verify % 128 == 0 {
-                populate_checksummed_chunk(
-                    &mut result[load.series_entry].chunks[load.chunk_entry],
-                    &chunk,
-                )?;
+                out.put_checksummed(load, &chunk)?;
             } else {
-                populate_chunk(
-                    &mut result[load.series_entry].chunks[load.chunk_entry],
-                    &chunk[..CHUNK_ENCODING_SIZE + data_len as usize],
-                )?;
+                out.put(load, &chunk[..CHUNK_ENCODING_SIZE + data_len as usize])?;
             }
             stats.chunks_touched += 1;
             stats.chunks_touched_size_sum +=
@@ -319,7 +408,7 @@ impl BucketChunkReader {
         part: &crate::partitioner::Part,
         loads: &[LoadIdx],
         view: SubrangeView<'_>,
-        result: &mut [SeriesChunks],
+        out: &mut ChunkOut<'_>,
         stats: &mut QueryStats,
         is_canceled: Option<&CancelFn>,
     ) -> Result<(), String> {
@@ -354,12 +443,12 @@ impl BucketChunkReader {
                         && abs_off + (n + full_len) as u64 <= range_end
                     {
                         let verify = self.chunk_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                        let out = &mut result[load.series_entry].chunks[load.chunk_entry];
+                        let mut out = out.reborrow();
                         if verify % 128 == 0 {
-                            populate_checksummed_chunk(out, &slice[cursor..cursor + full_len])?;
+                            out.put_checksummed(load, &slice[cursor..cursor + full_len])?;
                         } else {
-                            populate_chunk(
-                                out,
+                            out.put(
+                                load,
                                 &slice[cursor..cursor + CHUNK_ENCODING_SIZE + data_len as usize],
                             )?;
                         }
@@ -424,11 +513,10 @@ impl BucketChunkReader {
                 stats.chunks_refetched_size_sum += full_len - copied;
             }
             let verify = self.chunk_counter.fetch_add(1, Ordering::SeqCst) + 1;
-            let out = &mut result[load.series_entry].chunks[load.chunk_entry];
             if verify % 128 == 0 {
-                populate_checksummed_chunk(out, &scratch)?;
+                out.put_checksummed(load, &scratch)?;
             } else {
-                populate_chunk(out, &scratch[..CHUNK_ENCODING_SIZE + data_len as usize])?;
+                out.put(load, &scratch[..CHUNK_ENCODING_SIZE + data_len as usize])?;
             }
             stats.chunks_touched += 1;
             stats.chunks_touched_size_sum += n + full_len;
@@ -807,6 +895,10 @@ impl BucketReader for InMemoryBucketReader {
         Ok(data[start..end].to_vec())
     }
 }
+
+#[cfg(test)]
+#[path = "bucket_chunk_reader_arena_tests.rs"]
+mod arena_tests;
 
 #[cfg(test)]
 mod tests {

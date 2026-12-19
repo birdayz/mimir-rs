@@ -573,7 +573,10 @@ fn bench_chunks_phase_subranges() {
             labels: Labels::from_pairs([
                 ("__name__", "http_requests_total"),
                 ("job", "kubernetes-pods"),
-                ("instance", format!("10.0.{}.{}:9100", id / 250, id % 250).as_str()),
+                (
+                    "instance",
+                    format!("10.0.{}.{}:9100", id / 250, id % 250).as_str(),
+                ),
                 ("pod", format!("app-{id:05}-abcde").as_str()),
                 ("node", format!("node-{}", id % 97).as_str()),
             ]),
