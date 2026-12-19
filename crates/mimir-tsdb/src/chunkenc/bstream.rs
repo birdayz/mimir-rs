@@ -692,6 +692,10 @@ impl<'a> BitReader<'a> {
         }
         let v = self.valid;
         if v != 0 {
+            if self.buffer & (1u64 << (v - 1)) == 0 {
+                self.valid = v - 1;
+                return Some((&super::varbit::VARBIT_TABLE[0], 0));
+            }
             let aligned = self.buffer << (64 - v);
             let ones = (!aligned).leading_zeros().min(8) as usize;
             let entry = &super::varbit::VARBIT_TABLE[ones];
