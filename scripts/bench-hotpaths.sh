@@ -15,6 +15,7 @@ EXPECTED_BENCH_NAMES=(
     querier_eval_sum_rate_by_region_job
     querier_eval_topk_increase
     querier_iter_1src_xor_batch
+    querier_iter_2src_chained_xor
     querier_iter_3src_chained_xor
     sg_hashcache_filter_multi_gen_50k
     sg_hashcache_filter_single_gen_50k
@@ -91,8 +92,8 @@ parse_logs() {
             count++
         }
         END {
-            if (count != 10) {
-                printf "expected 10 BENCH results, parsed %d\n", count > "/dev/stderr"
+            if (count != expected_count) {
+                printf "expected %d BENCH results, parsed %d\n", expected_count, count > "/dev/stderr"
                 failed = 1
             }
             for (i = 1; i <= expected_count; i++) {
