@@ -782,7 +782,10 @@ pub fn go_is_context(err: &(dyn StdError + 'static), target: ContextError) -> bo
             return true;
         }
     }
-    if target == ContextError::Canceled && err.downcast_ref::<CancellationError>().is_some() {
+    if target == ContextError::Canceled
+        && (err.downcast_ref::<CancellationError>().is_some()
+            || err.is::<mimir_proto::grpcutil::ContextCanceledError>())
+    {
         return true;
     }
     let [a, b] = go_children(err);

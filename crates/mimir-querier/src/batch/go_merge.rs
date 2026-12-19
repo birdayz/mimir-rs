@@ -77,7 +77,7 @@ impl ChunkBatchIterator {
         self.it
             .as_ref()
             .and_then(|it| it.err())
-            .map(|err| err.to_string().into())
+            .map(mimir_storage::series::StorageError::new)
     }
 }
 

@@ -43,6 +43,54 @@ impl fmt::Display for Plain {
 
 impl StdError for Plain {}
 
+#[derive(Debug)]
+struct GoStatusError {
+    status: tonic::Status,
+    text: String,
+}
+
+impl GoStatusError {
+    fn new(status: tonic::Status) -> Self {
+        let code = grpcutilpb::decode_status_details(&status)
+            .map(|decoded| decoded.code)
+            .unwrap_or(status.code() as i32);
+        let code = match code {
+            0 => "OK".to_string(),
+            1 => "Canceled".to_string(),
+            2 => "Unknown".to_string(),
+            3 => "InvalidArgument".to_string(),
+            4 => "DeadlineExceeded".to_string(),
+            5 => "NotFound".to_string(),
+            6 => "AlreadyExists".to_string(),
+            7 => "PermissionDenied".to_string(),
+            8 => "ResourceExhausted".to_string(),
+            9 => "FailedPrecondition".to_string(),
+            10 => "Aborted".to_string(),
+            11 => "OutOfRange".to_string(),
+            12 => "Unimplemented".to_string(),
+            13 => "Internal".to_string(),
+            14 => "Unavailable".to_string(),
+            15 => "DataLoss".to_string(),
+            16 => "Unauthenticated".to_string(),
+            other => format!("Code({other})"),
+        };
+        let text = format!("rpc error: code = {code} desc = {}", status.message());
+        Self { status, text }
+    }
+}
+
+impl fmt::Display for GoStatusError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl StdError for GoStatusError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&self.status)
+    }
+}
+
 fn httpgrpc_status(code: i32, message: &str) -> tonic::Status {
     grpcutilpb::status_with_http_response(
         &mimir_proto::httpgrpcpb::HttpResponse {
@@ -414,17 +462,17 @@ fn test_typed_storage_boundary_api_status_codes() {
             "query timed out",
         ),
         (
-            StorageError::new(http_status(400, "test string")),
+            StorageError::new(GoStatusError::new(http_status(400, "test string"))),
             "execution",
             "rpc error: code = Code(400) desc = test string",
         ),
         (
-            StorageError::new(http_status(404, "not found")),
+            StorageError::new(GoStatusError::new(http_status(404, "not found"))),
             "execution",
             "rpc error: code = Code(404) desc = not found",
         ),
         (
-            StorageError::new(http_status(505, "test")),
+            StorageError::new(GoStatusError::new(http_status(505, "test"))),
             "internal",
             "rpc error: code = Code(505) desc = test",
         ),
@@ -439,7 +487,7 @@ fn test_typed_storage_boundary_api_status_codes() {
             "context canceled",
         ),
         (
-            StorageError::new(http_status(503, "test")),
+            StorageError::new(GoStatusError::new(http_status(503, "test"))),
             "timeout",
             "query timed out in test",
         ),

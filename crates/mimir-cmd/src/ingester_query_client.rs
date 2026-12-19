@@ -361,11 +361,7 @@ impl QueryStreamClient for TracedQueryStreamClient {
                 if let Some(span) = self.span.take() {
                     span.finish(tonic_status_grpc_code(&status));
                 }
-                if status.code() == tonic::Code::Cancelled {
-                    Err(StreamError::Canceled(status.message().to_string()))
-                } else {
-                    Err(StreamError::Other(status.to_string()))
-                }
+                Err(StreamError::Status(status))
             }
         }
     }

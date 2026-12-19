@@ -227,11 +227,130 @@ pub fn translate_to_promql_api_error_typed(err: StorageError) -> StorageError {
 
 /// Compatibility helper retained for label paths until W8-E0-D-labels.
 pub fn classify_error_string(err: &str) -> PromqlApiError {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("context canceled") || lower.contains("query was canceled") {
+        return PromqlApiError::QueryCanceled(err.to_string());
+    }
+    if lower.contains("context deadline exceeded")
+        || lower.contains("query timed out")
+        || lower.contains("too busy")
+        || lower.contains("error_cause_too_busy")
+        || lower.contains("status code 503")
+        || lower.contains("code = code(503)")
+    {
+        return PromqlApiError::QueryTimeout(err.to_string());
+    }
+    if lower.contains("too many samples") {
+        return PromqlApiError::TooManySamples(err.to_string());
+    }
+    if lower.contains("(err-mimir-max-")
+        || lower.contains("exceeded the maximum")
+        || lower.contains("the query hit the max")
+        || lower.contains("the query time range exceeds the limit")
+        || lower.contains("limit exceeded")
+        || lower.contains("max_fetched_")
+        || lower.contains("max_estimated_")
+        || lower.contains("max_query_")
+    {
+        return PromqlApiError::LimitExceeded(err.to_string());
+    }
+    if lower.contains("status code 422")
+        || lower.contains("code = code(422)")
+        || lower.contains("status code 400")
+        || lower.contains("code = code(400)")
+        || lower.contains("unprocessable entity")
+    {
+        return PromqlApiError::Client(err.to_string());
+    }
     PromqlApiError::Storage(err.to_string())
 }
 
 /// `ErrTranslateFn` from the upstream implementation.
 pub type ErrTranslateFn = dyn Fn(&(dyn StdError + 'static)) -> PromqlApiError + Send + Sync;
+
+/// Reconstructs typed errors for the still-string label/ruler paths. The select and
+/// evaluator path does not use this: it carries `StorageError` end-to-end.
+fn translate_to_typed_from_string(translate: &ErrTranslateFn, err: &str) -> PromqlApiError {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("context canceled") || lower.contains("query was canceled") {
+        return translate(&ContextError::Canceled);
+    }
+    if lower.contains("too many samples") {
+        return translate(&mimir_promql::engine::EngineError::TooManySamples);
+    }
+    if lower.contains("query timed out") {
+        return translate(&mimir_promql::engine::EngineError::QueryTimeout);
+    }
+    if lower.contains("too busy") || lower.contains("error_cause_too_busy") {
+        let status = grpcutilpb::status_with_cortex_error_details(
+            tonic::Code::Unavailable,
+            err,
+            &cortexpb::ErrorDetails {
+                cause: ErrorCause::TooBusy as i32,
+                ..Default::default()
+            },
+        );
+        return translate(&status);
+    }
+    if lower.contains("(err-mimir-max-")
+        || lower.contains("exceeded the maximum")
+        || lower.contains("the query hit the max")
+        || lower.contains("the query time range exceeds the limit")
+        || lower.contains("limit exceeded")
+        || lower.contains("max_fetched_")
+        || lower.contains("max_estimated_")
+        || lower.contains("max_query_")
+    {
+        return translate(&mimir_config::limits::LimitError(err.to_string()));
+    }
+    if lower.contains("status code 503") || lower.contains("code = code(503)") {
+        let status = grpcutilpb::status_with_http_response(
+            &mimir_proto::httpgrpcpb::HttpResponse {
+                code: 503,
+                ..Default::default()
+            },
+            err,
+        );
+        return translate(&status);
+    }
+    if lower.contains("status code 422")
+        || lower.contains("code = code(422)")
+        || lower.contains("unprocessable entity")
+    {
+        let status = grpcutilpb::status_with_http_response(
+            &mimir_proto::httpgrpcpb::HttpResponse {
+                code: 422,
+                ..Default::default()
+            },
+            err,
+        );
+        return translate(&status);
+    }
+    if lower.contains("status code 400") || lower.contains("code = code(400)") {
+        let status = grpcutilpb::status_with_http_response(
+            &mimir_proto::httpgrpcpb::HttpResponse {
+                code: 400,
+                ..Default::default()
+            },
+            err,
+        );
+        return translate(&status);
+    }
+    translate(&StringLeaf(err.to_string()))
+}
+
+fn classify(err: &PromqlApiError) -> ErrorClassification {
+    ErrorClassification {
+        status: err.status_code(),
+        error_type: err.error_type(),
+    }
+}
+
+fn translate_string(translate: &ErrTranslateFn, err: &str) -> String {
+    let translated = translate_to_typed_from_string(translate, err);
+    LAST_CLASSIFICATION_SLOT.with(|slot| slot.set(Some(classify(&translated))));
+    translated.to_string()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ErrorClassification {
@@ -258,14 +377,17 @@ pub fn restore_last_error_classification(classification: Option<ErrorClassificat
     }
 }
 
-fn record_classification(err: &StorageError) {
-    let typed = PromqlApiError::from_typed(err);
+fn record_classification_from_api(typed: PromqlApiError) {
     LAST_CLASSIFICATION_SLOT.with(|slot| {
         slot.set(Some(ErrorClassification {
             status: typed.status_code(),
             error_type: typed.error_type(),
         }))
     });
+}
+
+fn record_classification(err: &StorageError) {
+    record_classification_from_api(PromqlApiError::from_typed(err));
 }
 
 fn translated_storage_error(err: StorageError) -> StorageError {
@@ -363,9 +485,7 @@ impl ErrorTranslateQueryable {
     pub fn new(inner: Arc<dyn Queryable>) -> Self {
         Self {
             inner,
-            translate: Arc::new(|err| {
-                PromqlApiError::from_typed(&StorageError::new(StringLeaf(err.to_string())))
-            }),
+            translate: Arc::new(translate_to_promql_api_error),
         }
     }
 
@@ -430,7 +550,9 @@ impl Querier for ErrorTranslateQuerier {
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
     ) -> Result<(Vec<String>, Annotations), String> {
-        self.inner.label_values(ctx, name, hints, matchers)
+        self.inner
+            .label_values(ctx, name, hints, matchers)
+            .map_err(|err| translate_string(self.translate.as_ref(), &err))
     }
 
     fn label_names(
@@ -439,7 +561,9 @@ impl Querier for ErrorTranslateQuerier {
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
     ) -> Result<(Vec<String>, Annotations), String> {
-        self.inner.label_names(ctx, hints, matchers)
+        self.inner
+            .label_names(ctx, hints, matchers)
+            .map_err(|err| translate_string(self.translate.as_ref(), &err))
     }
 
     fn close(&self) -> Result<(), StorageError> {
@@ -541,8 +665,12 @@ impl SeriesIterator for ErrorTranslateSeriesIterator {
         st_dst: &mut [i64],
         stop_after_t: i64,
     ) -> (usize, ValueType) {
+        let cap = dst.len().min(st_dst.len());
+        if cap == 0 {
+            return (0, ValueType::Float);
+        }
         self.inner
-            .next_float_batch_with_st(dst, st_dst, stop_after_t)
+            .next_float_batch_with_st(&mut dst[..cap], &mut st_dst[..cap], stop_after_t)
     }
 
     fn at_histogram(&self) -> (i64, mimir_proto::compat::PromHistogram) {

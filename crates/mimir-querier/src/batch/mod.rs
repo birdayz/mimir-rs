@@ -10,7 +10,32 @@ use std::sync::Arc;
 use mimir_storage::chunk::{
     Batch, EncodedChunk, Encoding, Iterator as ChunkIterator, SamplePair, ValueType, BATCH_SIZE,
 };
-use mimir_storage::series::{Labels, SeriesIterator};
+use mimir_storage::series::{Labels, SeriesIterator, StorageError};
+
+/// Go `iteratorAdapter.Err`: wraps a chunk iterator error while retaining the
+/// original typed error as the cause.
+#[derive(Debug)]
+struct ChunkReadError {
+    labels: Labels,
+    source: StorageError,
+}
+
+impl std::fmt::Display for ChunkReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = self.source.to_string();
+        let text = match text.as_str() {
+            "unexpected end of chunk bitstream" => "EOF",
+            other => other,
+        };
+        write!(f, "error reading chunks for series {}: {text}", self.labels)
+    }
+}
+
+impl std::error::Error for ChunkReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ChunkSlice {
@@ -261,7 +286,7 @@ impl NonOverlappingIterator {
             }
             let iter = chunk.data.new_iterator(self.reuse_iter.take());
             if let Some(err) = iter.err() {
-                self.record_decode_error(err.to_string().into(), initial);
+                self.record_decode_error(StorageError::new(err), initial);
                 self.reuse_iter = None;
                 self.cur_iter = None;
                 return false;
@@ -311,7 +336,7 @@ impl NonOverlappingIterator {
                 ValueType::None => {
                     self.cur_fill_ok = false;
                     if let Some(err) = iter.err() {
-                        self.record_decode_error(err.to_string().into(), initial);
+                        self.record_decode_error(StorageError::new(err), initial);
                         break;
                     }
                     if produced > 0 || self.next_chunk_idx >= self.chunks.len() {
@@ -578,7 +603,7 @@ impl NonOverlappingIterator {
             match vt {
                 ValueType::None => {
                     if let Some(err) = iter.err() {
-                        self.err = Some(err.to_string().into());
+                        self.err = Some(StorageError::new(err));
                         return None;
                     }
                     self.reuse_iter = self.cur_iter.take();
@@ -984,21 +1009,13 @@ impl SeriesIterator for BatchIterator {
             BatchInner::Merged(it) => it.err(),
             BatchInner::MergedFloat(it) => it.err(),
         }?;
-        let err = err.to_string();
-        if err.starts_with("error reading chunks for series ") {
-            return Some(err.into());
+        if err.to_string().starts_with("error reading chunks for series ") {
+            return Some(err);
         }
-        let err = match err.as_str() {
-            "unexpected end of chunk bitstream" => "EOF",
-            _ => err.as_str(),
-        };
-        Some(
-            format!(
-                "error reading chunks for series {}: {err}",
-                self.labels
-            )
-            .into(),
-        )
+        Some(StorageError::new(ChunkReadError {
+            labels: self.labels.clone(),
+            source: err,
+        }))
     }
 }
 

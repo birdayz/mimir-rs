@@ -23,7 +23,7 @@ use mimir_storage::lazyquery::{
     MetricMetadataFetcher, Querier, Queryable, SearchHints, SearchParams, SearchQuerier,
     SearchResultSet, SelectHints,
 };
-use mimir_storage::series::{Labels, Series, SeriesSet};
+use mimir_storage::series::{Labels, Series, SeriesSet, StorageError};
 use mimir_tsdb::matcher::{LabelMatcher, MatchType};
 use prost::Message;
 use tokio::sync::Mutex as AsyncMutex;
@@ -249,12 +249,12 @@ fn err_series_set(err: impl Into<mimir_storage::series::StorageError>) -> Box<dy
     Box::new(ErrSeriesSet(err.into()))
 }
 
-fn labels_from_prom(labels: &PromLabels) -> Result<Labels, String> {
-    let valid = ValidStringLabels::try_from_prom_labels(labels).map_err(str::to_string)?;
+fn labels_from_prom(labels: &PromLabels) -> Result<Labels, StorageError> {
+    let valid = ValidStringLabels::try_from_prom_labels(labels).map_err(StorageError::msg)?;
     Ok(Labels::from_valid_stringlabels(valid))
 }
 
-fn label_matcher_to_prom(matcher: &LabelMatcher) -> Result<PromLabelMatcher, String> {
+fn label_matcher_to_prom(matcher: &LabelMatcher) -> Result<PromLabelMatcher, StorageError> {
     let match_type = match matcher.match_type {
         MatchType::Equal => PromMatchType::MatchEqual,
         MatchType::NotEqual => PromMatchType::MatchNotEqual,
@@ -265,7 +265,7 @@ fn label_matcher_to_prom(matcher: &LabelMatcher) -> Result<PromLabelMatcher, Str
         matcher.match_type,
         MatchType::RegexMatch | MatchType::RegexNotMatch
     ) {
-        mimir_tsdb::go_regexp_syntax::check(&matcher.value).map_err(|err| err.to_string())?;
+        mimir_tsdb::go_regexp_syntax::check(&matcher.value).map_err(StorageError::new)?;
     }
     Ok(PromLabelMatcher {
         match_type,
@@ -274,7 +274,7 @@ fn label_matcher_to_prom(matcher: &LabelMatcher) -> Result<PromLabelMatcher, Str
     })
 }
 
-fn convert_matchers_to_prom(matchers: &[LabelMatcher]) -> Result<Vec<PromLabelMatcher>, String> {
+fn convert_matchers_to_prom(matchers: &[LabelMatcher]) -> Result<Vec<PromLabelMatcher>, StorageError> {
     matchers.iter().map(label_matcher_to_prom).collect()
 }
 
@@ -396,7 +396,7 @@ impl<D: Distributor + Send + Sync + 'static> Querier for DistributorQuerier<D> {
                 &prom_matchers,
             ) {
                 Ok(labels) => labels_to_concrete(&labels),
-                Err(err) => err_series_set(err.to_string()),
+                Err(err) => err_series_set(StorageError::new(err)),
             };
         }
         let result = match self.distributor.query_stream_shared(
@@ -407,7 +407,7 @@ impl<D: Distributor + Send + Sync + 'static> Querier for DistributorQuerier<D> {
             &prom_matchers,
         ) {
             Ok(result) => result,
-            Err(err) => return err_series_set(err.to_string()),
+            Err(err) => return err_series_set(StorageError::new(err)),
         };
         self.streaming_select(ctx, result)
     }
@@ -427,7 +427,7 @@ impl<D: Distributor + Send + Sync + 'static> Querier for DistributorQuerier<D> {
             return Ok((Vec::new(), Annotations::new()));
         }
         let (min_t, max_t) = self.resolved_time_range(query_ingesters_within, None);
-        let prom_matchers = convert_matchers_to_prom(matchers)?;
+        let prom_matchers = convert_matchers_to_prom(matchers).map_err(|err| err.to_string())?;
         let values = self
             .distributor
             .label_values(ctx, min_t, max_t, name, hints, &prom_matchers)
@@ -449,7 +449,7 @@ impl<D: Distributor + Send + Sync + 'static> Querier for DistributorQuerier<D> {
             return Ok((Vec::new(), Annotations::new()));
         }
         let (min_t, max_t) = self.resolved_time_range(query_ingesters_within, None);
-        let prom_matchers = convert_matchers_to_prom(matchers)?;
+        let prom_matchers = convert_matchers_to_prom(matchers).map_err(|err| err.to_string())?;
         let mut values = self
             .distributor
             .label_names(ctx, min_t, max_t, hints, &prom_matchers)
@@ -524,11 +524,11 @@ impl<D: Distributor + Send + Sync + 'static> SearchQuerier for DistributorQuerie
         let mint = match self.search_min_time(ctx) {
             Ok(Some(mint)) => mint,
             Ok(None) => return new_empty_search_result_set(),
-            Err(err) => return new_err_search_result_set(err),
+            Err(err) => return new_err_search_result_set(err.to_string()),
         };
         let prom_matchers = match convert_matchers_to_prom(matchers) {
             Ok(matchers) => matchers,
-            Err(err) => return new_err_search_result_set(err),
+            Err(err) => return new_err_search_result_set(err.to_string()),
         };
         self.distributor
             .search_label_names(ctx, mint, self.maxt, params, hints, &prom_matchers)
@@ -545,11 +545,11 @@ impl<D: Distributor + Send + Sync + 'static> SearchQuerier for DistributorQuerie
         let mint = match self.search_min_time(ctx) {
             Ok(Some(mint)) => mint,
             Ok(None) => return new_empty_search_result_set(),
-            Err(err) => return new_err_search_result_set(err),
+            Err(err) => return new_err_search_result_set(err.to_string()),
         };
         let prom_matchers = match convert_matchers_to_prom(matchers) {
             Ok(matchers) => matchers,
-            Err(err) => return new_err_search_result_set(err),
+            Err(err) => return new_err_search_result_set(err.to_string()),
         };
         self.distributor.search_label_values(
             ctx,
@@ -605,11 +605,11 @@ impl<D: Distributor + Send + Sync + 'static> MetricMetadataFetcher for Distribut
 
 /// Converts an ingester wire chunk into a storage chunk, matching
 /// `client.FromChunks`.
-pub fn chunks_from_wire(labels: &Labels, chunks: &[Chunk]) -> Result<Vec<ChunkSlice>, String> {
+pub fn chunks_from_wire(labels: &Labels, chunks: &[Chunk]) -> Result<Vec<ChunkSlice>, StorageError> {
     let mut out = Vec::with_capacity(chunks.len());
     for chunk in chunks {
         let data = new_from_encoding_id_and_bytes(chunk.encoding as u8, &chunk.data)
-            .map_err(|err| err.to_string())?;
+            .map_err(StorageError::new)?;
         out.push(ChunkSlice::new(
             chunk.start_timestamp_ms,
             chunk.end_timestamp_ms,
@@ -622,10 +622,10 @@ pub fn chunks_from_wire(labels: &Labels, chunks: &[Chunk]) -> Result<Vec<ChunkSl
 
 /// Converts storage chunks into ingester wire chunks, matching
 /// `client.ToChunks`.
-pub fn chunks_to_wire(chunks: &[ChunkSlice]) -> Result<Vec<Chunk>, String> {
+pub fn chunks_to_wire(chunks: &[ChunkSlice]) -> Result<Vec<Chunk>, StorageError> {
     let mut out = Vec::with_capacity(chunks.len());
     for chunk in chunks {
-        let data = chunk.data.marshal().map_err(|err| err.to_string())?;
+        let data = chunk.data.marshal().map_err(StorageError::new)?;
         out.push(Chunk {
             start_timestamp_ms: chunk.from,
             end_timestamp_ms: chunk.through,
@@ -735,27 +735,27 @@ impl Series for StreamingChunkSeries {
 fn block_on_get_chunks(
     reader: &Arc<AsyncMutex<SeriesChunksStreamReader>>,
     series_index: u64,
-) -> Result<Vec<Chunk>, String> {
+) -> Result<Vec<Chunk>, mimir_storage::series::StorageError> {
     if let Ok(mut guard) = reader.try_lock() {
         let mut fut = std::pin::pin!(guard.get_chunks(series_index));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         if let std::task::Poll::Ready(res) = std::future::Future::poll(fut.as_mut(), &mut cx) {
-            return res.map_err(|err| err.to_string());
+            return res.map_err(StorageError::new);
         }
         // Not buffered yet: keep driving the same future so nothing is lost.
         return match tokio::runtime::Handle::try_current() {
             Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(|| futures::executor::block_on(fut))
-                    .map_err(|err| err.to_string())
+                    .map_err(StorageError::new)
             }
             Ok(_) => std::thread::scope(|scope| {
                 scope
                     .spawn(|| futures::executor::block_on(fut))
                     .join()
                     .map_err(|_| "stream reader thread panicked".to_string())?
-                    .map_err(|err| err.to_string())
+                    .map_err(StorageError::new)
             }),
-            Err(_) => futures::executor::block_on(fut).map_err(|err| err.to_string()),
+            Err(_) => futures::executor::block_on(fut).map_err(StorageError::new),
         };
     }
     let reader = Arc::clone(reader);
@@ -766,7 +766,7 @@ fn block_on_get_chunks(
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             // A multi-thread runtime can hand this worker to the blocking pool.
-            tokio::task::block_in_place(run).map_err(|err| err.to_string())
+            tokio::task::block_in_place(run).map_err(StorageError::new)
         }
         Ok(_) => {
             // `block_in_place` panics on a current-thread runtime, and driving
@@ -775,9 +775,9 @@ fn block_on_get_chunks(
             std::thread::spawn(run)
                 .join()
                 .map_err(|_| "stream reader thread panicked".to_string())?
-                .map_err(|err| err.to_string())
+                .map_err(StorageError::new)
         }
-        Err(_) => run().map_err(|err| err.to_string()),
+        Err(_) => run().map_err(StorageError::new),
     }
 }
 
@@ -862,15 +862,15 @@ impl<D: Distributor> DistributorExemplarQuerier<D> {
         start_ms: i64,
         end_ms: i64,
         matchers: &[Vec<LabelMatcher>],
-    ) -> Result<Vec<crate::labelaccess::QueryResult>, String> {
-        let converted: Result<Vec<Vec<PromLabelMatcher>>, String> = matchers
+    ) -> Result<Vec<crate::labelaccess::QueryResult>, StorageError> {
+        let converted: Result<Vec<Vec<PromLabelMatcher>>, StorageError> = matchers
             .iter()
             .map(|set| convert_matchers_to_prom(set))
             .collect();
         let converted = converted?;
         self.distributor
             .query_exemplars(&self.ctx, start_ms, end_ms, &converted)
-            .map_err(|err| err.to_string())
+            .map_err(StorageError::new)
     }
 }
 
@@ -885,6 +885,7 @@ impl<D: Distributor + Send + Sync>
         matchers: &[Vec<LabelMatcher>],
     ) -> Result<Vec<crate::labelaccess::QueryResult>, String> {
         DistributorExemplarQuerier::select(self, start_ms, end_ms, matchers)
+            .map_err(|err| err.to_string())
     }
 }
 
@@ -898,6 +899,7 @@ impl<D: Distributor> crate::labelaccess::exemplar::ExemplarQuerier
         matchers: &[Vec<LabelMatcher>],
     ) -> Result<Vec<crate::labelaccess::QueryResult>, String> {
         DistributorExemplarQuerier::select(self, start_ms, end_ms, matchers)
+            .map_err(|err| err.to_string())
     }
 }
 

@@ -59,20 +59,27 @@ impl CancelState {
         cause: Arc<dyn std::error::Error + Send + Sync>,
         reason: WorkerEndReason,
     ) {
-        if !self.canceled.swap(true, Ordering::AcqRel) {
+        {
+            let mut state = self.cause.lock();
+            if self.canceled.load(Ordering::Acquire) {
+                drop(state);
+                self.notify.notify_waiters();
+                return;
+            }
             *self.reason.lock() = reason;
-            *self.cause.lock() = Some(Arc::clone(&cause));
-            {
-                let _guard = self.lock.lock();
-                self.condvar.notify_all();
-            }
-            self.notify.notify_waiters();
-            let children = std::mem::take(&mut *self.children.lock());
-            for child in children.iter().filter_map(std::sync::Weak::upgrade) {
-                child.cancel(Arc::clone(&cause), reason);
-            }
-        } else {
-            self.notify.notify_waiters();
+            *state = Some(Arc::clone(&cause));
+            // Publish the cause before the flag so observers never see a
+            // default-reason cancellation with no cause.
+            self.canceled.store(true, Ordering::Release);
+        }
+        {
+            let _guard = self.lock.lock();
+            self.condvar.notify_all();
+        }
+        self.notify.notify_waiters();
+        let children = std::mem::take(&mut *self.children.lock());
+        for child in children.iter().filter_map(std::sync::Weak::upgrade) {
+            child.cancel(Arc::clone(&cause), reason);
         }
     }
 

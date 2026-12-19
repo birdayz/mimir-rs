@@ -361,8 +361,6 @@ struct QueryCancelGuard {
     watcher: Option<tokio::task::JoinHandle<()>>,
 }
 
-#[cfg(test)]
-const LOCAL_QUERY_TIMEOUT: &str = "context deadline exceeded: query timed out";
 
 impl QueryCancelGuard {
     /// A zero `timeout` disables the local deadline.

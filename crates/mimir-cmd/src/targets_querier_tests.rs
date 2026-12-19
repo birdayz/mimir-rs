@@ -95,7 +95,7 @@ impl Querier for FakeQuerier {
         let limiter = mimir_proto::client::streaming::query_limiter_from_context_with_fallback();
         for fingerprint in 0..self.series_to_add {
             if let Err(err) = limiter.add_series_hash(fingerprint) {
-                return Box::new(ErrSeriesSet(err.to_string()));
+                return Box::new(ErrSeriesSet(mimir_storage::series::StorageError::new(err)));
             }
         }
         Box::new(ConcreteSeriesSet::from_sorted_series(Vec::new()))
@@ -2372,18 +2372,39 @@ fn status_query_error_keeps_http_in_grpc_code_and_never_retries_422() {
             },
             message,
         );
-        let err = status_query_error(&status);
+        let err = status_query_error(None, &status);
         assert_eq!(
             err.message(),
             format!("rpc error: code = Code(422) desc = {message}")
         );
         assert!(!mimir_querier::blocks_store_queryable::should_retry(&err));
     }
-    let canceled = status_query_error(&tonic::Status::new(tonic::Code::Cancelled, "stop"));
-    assert!(canceled.is_canceled());
-    let unavailable = status_query_error(&tonic::Status::new(tonic::Code::Unavailable, "down"));
+    // Go: a raw gRPC Canceled status with a live local stream context is
+    // not context.Canceled, so shouldRetry treats it as a retryable error.
+    let canceled = status_query_error(None, &tonic::Status::new(tonic::Code::Cancelled, "stop"));
+    assert!(!canceled.is_canceled());
+    assert_eq!(
+        canceled.message(),
+        "rpc error: code = Canceled desc = stop"
+    );
+    assert!(mimir_querier::blocks_store_queryable::should_retry(
+        &canceled
+    ));
+
+    let unavailable =
+        status_query_error(None, &tonic::Status::new(tonic::Code::Unavailable, "down"));
     assert!(mimir_querier::blocks_store_queryable::should_retry(
         &unavailable
+    ));
+
+    let ctx = mimir_querier::block_streaming::StreamContext::background();
+    ctx.cancel_with("query cancelled");
+    let wrapped =
+        status_query_error(Some(&ctx), &tonic::Status::new(tonic::Code::Cancelled, "stop"));
+    assert!(wrapped.is_canceled());
+    assert_eq!(wrapped.message(), "stop");
+    assert!(!mimir_querier::blocks_store_queryable::should_retry(
+        &wrapped
     ));
 }
 

@@ -26,7 +26,6 @@ use crate::block::new_block_querier_series_iterator;
 use crate::stats::SafeStats;
 
 pub const NO_CHUNKS_ERROR: &str = "no chunks";
-const CANCELLED: &str = "context canceled";
 pub const DEADLINE_EXCEEDED: &str = "context deadline exceeded";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +57,12 @@ impl StreamError {
     pub fn from_error(err: Arc<dyn std::error::Error + Send + Sync>) -> Self {
         let kind = if go_is_context(err.as_ref(), ContextError::Canceled) {
             StreamErrorKind::Canceled
-        } else if mimir_common::errors::go_find::<LimitError>(err.as_ref()).is_some() {
+        } else if mimir_common::errors::go_find::<LimitError>(err.as_ref()).is_some()
+            || mimir_common::errors::go_find::<mimir_proto::client::streaming::LimitError>(
+                err.as_ref(),
+            )
+            .is_some()
+        {
             StreamErrorKind::Limit
         } else {
             StreamErrorKind::Other
@@ -218,7 +222,7 @@ impl ContextShared {
                     Arc::new(mimir_common::errors::ContextError::DeadlineExceeded)
                 });
                 let origin = state.deadline_origin;
-                state.cause = Some(cause_err.to_string());
+                state.cause = Some(cause.clone());
                 state.cause_err = Some(Arc::clone(&cause_err));
                 state.cancel_origin = origin;
                 state.end = Some(EndReason::Deadline);
@@ -243,11 +247,21 @@ impl ContextShared {
         reason: EndReason,
         origin: u8,
     ) {
+        self.cancel_inner_with_display(cause_err.to_string(), cause_err, reason, origin);
+    }
+
+    fn cancel_inner_with_display(
+        &self,
+        cause: String,
+        cause_err: Arc<dyn std::error::Error + Send + Sync>,
+        reason: EndReason,
+        origin: u8,
+    ) {
         let (first, timer) = {
             let mut state = self.lock_state();
             let first = !state.is_done();
             if first {
-                state.cause = Some(cause_err.to_string());
+                state.cause = Some(cause.clone());
                 state.cause_err = Some(Arc::clone(&cause_err));
                 state.cancel_origin = origin;
                 state.end = Some(reason);
@@ -255,7 +269,7 @@ impl ContextShared {
             }
             (first, state.deadline_timer.take())
         };
-        self.finish_cancel(first, cause_err.to_string(), cause_err, reason, origin, timer);
+        self.finish_cancel(first, cause, cause_err, reason, origin, timer);
     }
 
     fn finish_cancel(
@@ -342,7 +356,9 @@ impl BlockStreamingQuerierSeries {
         for idx in self.series_idx_start..=self.series_idx_end {
             match self.stream_reader.get_chunks(idx as u64) {
                 Ok(chunks) => all_chunks.extend(chunks),
-                Err(err) => return new_err_iterator(err.to_string()),
+                Err(err) => {
+                    return new_err_iterator(mimir_storage::series::StorageError::new(err))
+                }
             }
         }
         if all_chunks.is_empty() {
@@ -394,10 +410,7 @@ pub trait StoreGatewayStreamClient: Send {
         ctx: &StreamContext,
     ) -> Result<Option<SeriesResponse>, StreamError> {
         if ctx.is_cancelled() {
-            return Err(StreamError::canceled(format!(
-                "aborted stream because query was cancelled: {}",
-                ctx.cause().unwrap_or_else(|| CANCELLED.to_string())
-            )));
+            return Err(stream_cancelled_error(ctx));
         }
         self.recv()
     }
@@ -415,10 +428,7 @@ pub trait StoreGatewayStreamClient: Send {
         ctx: &StreamContext,
     ) -> Result<Option<RawSeriesResponse>, StreamError> {
         if ctx.is_cancelled() {
-            return Err(StreamError::canceled(format!(
-                "aborted stream because query was cancelled: {}",
-                ctx.cause().unwrap_or_else(|| CANCELLED.to_string())
-            )));
+            return Err(stream_cancelled_error(ctx));
         }
         match self.recv_with_cancel(ctx)? {
             Some(msg) => Ok(Some(RawSeriesResponse::from_decoded(msg))),
@@ -630,20 +640,15 @@ impl StoreGatewayStreamReader {
     }
 
     fn cancelled_error(&self) -> StreamError {
-        let source = self.ctx.cause_error().unwrap_or_else(|| Arc::new(ContextError::Canceled));
-        StreamError::from_error(Arc::new(WrappedError::from_arc(
-            "aborted stream because query was cancelled",
-            source,
-        )))
+        stream_cancelled_error(&self.ctx)
     }
 
     pub fn get_chunks(&self, series_index: u64) -> Result<Vec<AggrChunk>, StreamError> {
         if let Some(err) = self.err.lock().ok().and_then(|err| err.clone()) {
-            return Err(StreamError {
-                message: format!("attempted to read series at index {series_index} from store-gateway chunks stream, but the stream previously failed and returned an error: {err}"),
-                kind: err.kind,
-                source: err.source.clone(),
-            });
+            return Err(wrap_stream_error(
+                format!("attempted to read series at index {series_index} from store-gateway chunks stream, but the stream previously failed and returned an error"),
+                err,
+            ));
         }
         let result = self.get_chunks_inner(series_index);
         if let Ok(mut stored) = self.err.lock() {
@@ -692,11 +697,10 @@ impl StoreGatewayStreamReader {
                 Err(_) => None,
             };
             if let Some(err) = result {
-                return Err(StreamError {
-                    message: format!("attempted to read series at index {series_index} from store-gateway chunks stream, but the stream has failed: {err}"),
-                    kind: err.kind,
-                    source: err.source.clone(),
-                });
+                return Err(wrap_stream_error(
+                    format!("attempted to read series at index {series_index} from store-gateway chunks stream, but the stream has failed"),
+                    err,
+                ));
             }
         }
         match chunks {
@@ -727,11 +731,10 @@ impl StoreGatewayStreamReader {
                 if err.is_limit() {
                     return Err(err);
                 }
-                return Err(StreamError {
-                    message: format!("attempted to read series at index {series_index} from store-gateway chunks stream, but the stream has failed: {err}"),
-                    kind: err.kind,
-                    source: err.source.clone(),
-                });
+                return Err(wrap_stream_error(
+                    format!("attempted to read series at index {series_index} from store-gateway chunks stream, but the stream has failed"),
+                    err,
+                ));
             }
             return Err(StreamError::new(format!(
                 "attempted to read series at index {series_index} from store-gateway chunks stream, but the stream has already been exhausted (was expecting {} series)",
@@ -914,14 +917,9 @@ impl StreamWorker {
                     Ok(None)
                 }
             }
-            Err(err) if err.is_canceled() => Err(StreamError {
-                message: format!(
-                    "aborted stream because query was cancelled: {}",
-                    self.ctx.cause().unwrap_or_else(|| CANCELLED.to_string())
-                ),
-                kind: StreamErrorKind::Canceled,
-                source: Some(Arc::new(ContextError::Canceled)),
-            }),
+            Err(err) if go_is_context(err.source_error().as_deref().unwrap_or(&err), ContextError::Canceled) => {
+                Err(self.cancelled_error())
+            }
             Err(err) => Err(err),
         }
     }
@@ -930,12 +928,7 @@ impl StreamWorker {
         let Some(tx) = self.estimate_tx.take() else {
             return Err(StreamError::new("estimate channel closed"));
         };
-        tx.send(estimate).map_err(|_| {
-            StreamError::canceled(format!(
-                "aborted stream because query was cancelled: {}",
-                self.ctx.cause().unwrap_or_else(|| CANCELLED.to_string())
-            ))
-        })
+        tx.send(estimate).map_err(|_| self.cancelled_error())
     }
 
     fn send_batch(&self, message: RawSeriesResponse) -> Result<(), StreamError> {
@@ -950,12 +943,24 @@ impl StreamWorker {
     }
 
     fn cancelled_error(&self) -> StreamError {
-        StreamError::canceled(format!(
-            "aborted stream because query was cancelled: {}",
-            self.ctx.cause().unwrap_or_else(|| CANCELLED.to_string())
-        ))
+        stream_cancelled_error(&self.ctx)
     }
 }
+fn stream_cancelled_error(ctx: &StreamContext) -> StreamError {
+    let source = ctx
+        .cause_error()
+        .unwrap_or_else(|| Arc::new(ContextError::Canceled));
+    StreamError::from_error(Arc::new(WrappedError::from_arc(
+        "aborted stream because query was cancelled",
+        source,
+    )))
+}
+
+fn wrap_stream_error(prefix: String, err: StreamError) -> StreamError {
+    let source: Arc<dyn std::error::Error + Send + Sync> = Arc::new(err);
+    StreamError::from_error(Arc::new(WrappedError::from_arc(prefix, source)))
+}
+
 fn raw_message_type(message: Option<&RawSeriesResult>) -> &'static str {
     match message {
         Some(RawSeriesResult::Warning(_)) => "*storepb.SeriesResponse_Warning",
@@ -1228,7 +1233,13 @@ impl StreamContext {
     }
 
     pub fn set_deadline_with_cause(&self, deadline: std::time::Instant, cause: impl Into<String>) {
-        self.set_deadline_inner(deadline, Some(cause.into()), None, 0);
+        let cause = cause.into();
+        self.set_deadline_inner(
+            deadline,
+            Some(cause.clone()),
+            Some(Arc::new(mimir_common::errors::PlainError::new(cause))),
+            0,
+        );
     }
 
     pub fn set_deadline_with_cause_and_origin(
@@ -1237,7 +1248,13 @@ impl StreamContext {
         cause: impl Into<String>,
         origin: u8,
     ) {
-        self.set_deadline_inner(deadline, Some(cause.into()), None, origin);
+        let cause = cause.into();
+        self.set_deadline_inner(
+            deadline,
+            Some(cause.clone()),
+            Some(Arc::new(mimir_common::errors::PlainError::new(cause))),
+            origin,
+        );
     }
 
     pub fn set_deadline_error(
@@ -1296,8 +1313,8 @@ impl StreamContext {
             }
         }
         if let Some((cause, cause_err, origin)) = expired_now {
-            let _ = cause;
-            self.inner.cancel_inner(cause_err, EndReason::Deadline, origin);
+            self.inner
+                .cancel_inner_with_display(cause, cause_err, EndReason::Deadline, origin);
             return;
         }
         if let Some(dl) = arm_dl {
@@ -1364,6 +1381,16 @@ impl StreamContext {
     pub fn deadline_with_cause(&self) -> Option<(std::time::Instant, Option<String>)> {
         let state = self.inner.lock_state();
         state.deadline.map(|dl| (dl, state.deadline_cause.clone()))
+    }
+
+    /// Typed form of `deadline_with_cause` (Go `context.Cause` for the deadline).
+    pub fn deadline_cause_error(
+        &self,
+    ) -> Option<(std::time::Instant, Option<Arc<dyn std::error::Error + Send + Sync>>)> {
+        let state = self.inner.lock_state();
+        state
+            .deadline
+            .map(|dl| (dl, state.deadline_cause_err.clone()))
     }
 
     pub fn remaining_timeout(&self) -> Option<Duration> {
@@ -1444,7 +1471,10 @@ impl StreamContext {
     }
 
     pub fn cancel(&self) {
-        self.cancel_with(CANCELLED);
+        self.inner.cancel(
+            Arc::new(mimir_common::errors::ContextError::Canceled),
+            EndReason::Canceled,
+        );
     }
 
     /// Go `context.WithCancelCause` cancellation with `cancellation.NewErrorf(msg)`.

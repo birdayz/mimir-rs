@@ -337,9 +337,28 @@ impl QueryError {
             mimir_proto::grpcutilpb::decode_status_details(&status)
                 .map_or(status.code() as i32, |decoded| decoded.code)
         };
+        let code_name = match code {
+            0 => "OK".to_string(),
+            1 => "Canceled".to_string(),
+            2 => "Unknown".to_string(),
+            3 => "InvalidArgument".to_string(),
+            4 => "DeadlineExceeded".to_string(),
+            5 => "NotFound".to_string(),
+            6 => "AlreadyExists".to_string(),
+            7 => "PermissionDenied".to_string(),
+            8 => "ResourceExhausted".to_string(),
+            9 => "FailedPrecondition".to_string(),
+            10 => "Aborted".to_string(),
+            11 => "OutOfRange".to_string(),
+            12 => "Unimplemented".to_string(),
+            13 => "Internal".to_string(),
+            14 => "Unavailable".to_string(),
+            15 => "DataLoss".to_string(),
+            16 => "Unauthenticated".to_string(),
+            other => format!("Code({other})"),
+        };
         let message = format!(
-            "rpc error: code = Code({}) desc = {}",
-            code,
+            "rpc error: code = {code_name} desc = {}",
             status.message()
         );
         Self {
@@ -422,7 +441,13 @@ impl From<ContextError> for QueryError {
 
 impl From<mimir_proto::client::streaming::LimitError> for QueryError {
     fn from(value: mimir_proto::client::streaming::LimitError) -> Self {
-        Self::limit(value.to_string())
+        let message = value.to_string();
+        Self {
+            message,
+            kind: QueryErrorKind::Limit,
+            status: None,
+            source: Some(Arc::new(value)),
+        }
     }
 }
 
@@ -1470,7 +1495,11 @@ impl BufferedSeries {
         if let Some(reader) = &self.stream_reader {
             let chunks = match reader.get_chunks(self.series_index as u64) {
                 Ok(chunks) => chunks,
-                Err(err) => return mimir_storage::series::new_err_iterator(err.to_string()),
+                Err(err) => {
+                    return mimir_storage::series::new_err_iterator(
+                        mimir_storage::series::StorageError::new(err),
+                    )
+                }
             };
             return new_block_querier_series_iterator_from_aggr_chunks(
                 self.labels.clone(),
@@ -1487,10 +1516,10 @@ impl BufferedSeries {
                 let chunk_bytes: usize = self.chunks.iter().map(|chunk| chunk.raw.data.len()).sum();
                 if let Some(limiter) = &self.query_limiter {
                     if let Err(err) = limiter.add_chunks(self.chunks.len()) {
-                        return mimir_storage::series::new_err_iterator(err.to_string());
+                        return mimir_storage::series::new_err_iterator(mimir_storage::series::StorageError::new(err));
                     }
                     if let Err(err) = limiter.add_chunk_bytes(chunk_bytes) {
-                        return mimir_storage::series::new_err_iterator(err.to_string());
+                        return mimir_storage::series::new_err_iterator(mimir_storage::series::StorageError::new(err));
                     }
                 }
                 if let Some(stats) = &self.stats {
@@ -2666,7 +2695,7 @@ impl SeriesIterator for ChainedSampleIterator {
     }
 
     fn err(&self) -> Option<mimir_storage::series::StorageError> {
-        let mut errs: Vec<String> = Vec::new();
+        let mut errs = Vec::new();
         for (idx, iter) in self.iterators.iter().enumerate() {
             // Read-ahead can observe a source error before the logical cursor reaches it;
             // Go's chain reports an error once the iteration reached that child.
@@ -2677,11 +2706,13 @@ impl SeriesIterator for ChainedSampleIterator {
                 continue;
             }
             if let Some(err) = iter.err() {
-                errs.push(err.to_string());
+                errs.push(err);
             }
         }
         if errs.is_empty() {
             None
+        } else if errs.len() == 1 {
+            errs.pop()
         } else {
             Some(mimir_storage::series::StorageError::msg(
                 errs.iter()
@@ -2828,7 +2859,7 @@ fn merge_chained_samples(sources: &[Vec<BufferedSample>]) -> Vec<BufferedSample>
 pub struct MergedSeriesSet {
     series: Vec<Arc<dyn Series>>,
     index: isize,
-    err: Option<String>,
+    err: Option<mimir_storage::series::StorageError>,
     warnings: Annotations,
 }
 
@@ -2853,7 +2884,7 @@ impl MergedSeriesSet {
                 }
             }
             if err.is_none() {
-                err = set.err().map(|err| err.to_string());
+                err = set.err();
             }
             merged_warnings.merge(&set.warnings());
             per_set.push(entries);
@@ -3079,7 +3110,7 @@ impl SeriesSet for MergedSeriesSet {
     }
 
     fn err(&self) -> Option<mimir_storage::series::StorageError> {
-        self.err.clone().map(Into::into)
+        self.err.clone()
     }
     fn warnings(&self) -> Annotations {
         self.warnings.clone()
@@ -3328,11 +3359,11 @@ impl BlocksStoreQuerier {
     ) -> Box<dyn SeriesSet> {
         let tenant_id = match ctx.tenant_id() {
             Ok(tenant_id) => tenant_id.to_string(),
-            Err(err) => return Box::new(ErrorSeriesSet::new(err.to_string())),
+            Err(err) => return Box::new(ErrorSeriesSet::new(mimir_storage::series::StorageError::new(err))),
         };
         let shard = match shard_from_matchers(matchers) {
             Ok(shard) => shard.map(|(shard, _)| shard),
-            Err(err) => return Box::new(ErrorSeriesSet::new(err.to_string())),
+            Err(err) => return Box::new(ErrorSeriesSet::new(mimir_storage::series::StorageError::new(err))),
         };
         let converted = convert_matchers_to_label_matcher(matchers);
         let min_t = hints.map_or(self.min_t, |hints| hints.start);
@@ -3377,22 +3408,22 @@ impl BlocksStoreQuerier {
             for reader in &result.stream_readers {
                 reader.abort();
             }
-            return Box::new(ErrorSeriesSet::new(err.to_string()));
+            return Box::new(ErrorSeriesSet::new(mimir_storage::series::StorageError::new(err)));
         }
         if let Err(err) = self.start_buffering_readers(&result.stream_readers) {
-            return Box::new(ErrorSeriesSet::new(err.to_string()));
+            return Box::new(ErrorSeriesSet::new(mimir_storage::series::StorageError::new(err)));
         }
         for reader in &result.stream_readers {
             let est = reader.estimate_chunk_count();
             if let Err(err) = ctx.query_limiter.add_estimated_chunks(est) {
                 self.close_shared();
-                return Box::new(ErrorSeriesSet::new(err.to_string()));
+                return Box::new(ErrorSeriesSet::new(mimir_storage::series::StorageError::new(err)));
             }
         }
         for estimate in &result.chunk_estimates {
             if let Err(err) = ctx.query_limiter.add_estimated_chunks(*estimate) {
                 self.close_shared();
-                return Box::new(ErrorSeriesSet::new(err.to_string()));
+                return Box::new(ErrorSeriesSet::new(mimir_storage::series::StorageError::new(err)));
             }
         }
         if result.chunks_received > 0 {
@@ -4646,6 +4677,11 @@ fn fetch_series_task(
         Err(err) if should_retry(&err) => return Ok(()),
         Err(err) => return Err(err),
     };
+    // Go fetchSeriesFromStores checks gCtx.Err() after a successful Series() call
+    // (blocks_store_queryable.go:1100) and returns it non-retryably.
+    if let Some(err) = ctx.cancellation.err() {
+        return Err(QueryError::from_error(Arc::new(err)));
+    }
     let mut chunks_received = 0;
     match receive_series(
         ctx,
@@ -4672,7 +4708,9 @@ fn fetch_series_task(
             }
             Ok(())
         }
-        Err(err) if should_retry(&err) => {
+        // Go's receiveMessage returns limiter/dedup errors with shouldRetry=false;
+        // only RPC/Recv errors go through shouldRetry.
+        Err(err) if !err.is_limit() && should_retry(&err) => {
             result.chunks_received_at_error += chunks_received;
             Ok(())
         }
@@ -4719,7 +4757,7 @@ impl crate::block_streaming::StoreGatewayStreamClient for SeriesStreamClientAdap
     fn close_send(&mut self) -> Result<(), crate::block_streaming::StreamError> {
         self.0
             .close()
-            .map_err(|err| crate::block_streaming::StreamError::new(err.to_string()))
+            .map_err(|err| crate::block_streaming::StreamError::from_error(Arc::new(err)))
     }
 }
 
@@ -4921,10 +4959,10 @@ impl SeriesSet for BufferedSeriesSet {
     }
 }
 
-pub struct ErrorSeriesSet(pub String);
+pub struct ErrorSeriesSet(pub mimir_storage::series::StorageError);
 
 impl ErrorSeriesSet {
-    pub fn new(err: impl Into<String>) -> Self {
+    pub fn new(err: impl Into<mimir_storage::series::StorageError>) -> Self {
         Self(err.into())
     }
 }
@@ -4937,7 +4975,7 @@ impl SeriesSet for ErrorSeriesSet {
         None
     }
     fn err(&self) -> Option<mimir_storage::series::StorageError> {
-        Some(self.0.clone().into())
+        Some(self.0.clone())
     }
     fn warnings(&self) -> Annotations {
         Annotations::new()

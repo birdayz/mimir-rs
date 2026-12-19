@@ -2618,19 +2618,20 @@ fn ring_context_cancelled_by(
     base: &mimir_ring::ring::replication_set_tracker::RingContext,
     cancellation: mimir_querier::block_streaming::StreamContext,
 ) -> mimir_ring::ring::replication_set_tracker::RingContext {
-    let (ring_ctx, ring_cancel) = match cancellation.deadline_with_cause() {
+    let (ring_ctx, ring_cancel) = match cancellation.deadline_cause_error() {
         Some((deadline, Some(cause))) => base.with_deadline_cause(
             tokio::time::Instant::from_std(deadline),
-            Arc::new(std::io::Error::other(cause)),
+            cause,
         ),
         Some((deadline, None)) => base.with_deadline(tokio::time::Instant::from_std(deadline)),
         None => base.with_cancel_cause(),
     };
     let cancel_with_cause = move |cancellation: &mimir_querier::block_streaming::StreamContext| {
-        let cause = cancellation
-            .cause()
-            .unwrap_or_else(|| "context canceled".to_string());
-        ring_cancel.cancel(Some(Arc::new(std::io::Error::other(cause))));
+        let cause = cancellation.cause_error().unwrap_or_else(|| {
+            Arc::new(mimir_common::errors::ContextError::Canceled)
+                as Arc<dyn std::error::Error + Send + Sync>
+        });
+        ring_cancel.cancel(Some(cause));
     };
     if cancellation.is_cancelled() {
         cancel_with_cause(&cancellation);
@@ -3580,7 +3581,7 @@ where
     (outs, restored_queriers)
 }
 
-struct ErrSeriesSet(String);
+struct ErrSeriesSet(mimir_storage::series::StorageError);
 
 impl SeriesSet for ErrSeriesSet {
     fn next(&mut self) -> bool {
@@ -3590,7 +3591,7 @@ impl SeriesSet for ErrSeriesSet {
         None
     }
     fn err(&self) -> Option<mimir_storage::series::StorageError> {
-        Some(self.0.clone().into())
+        Some(self.0.clone())
     }
     fn warnings(&self) -> Annotations {
         Annotations::new()
@@ -3656,9 +3657,9 @@ fn duration_ms(d: mimir_config::ModelDuration) -> i64 {
 
 impl MultiQuerier {
     /// Port of `multiQuerier.getQueriers`; `Ok(None)` is `errEmptyTimeRange`.
-    fn get_queriers(&self, ctx: &LazyContext) -> Result<Option<ResolvedQueriers>, String> {
+    fn get_queriers(&self, ctx: &LazyContext) -> Result<Option<ResolvedQueriers>, mimir_storage::series::StorageError> {
         let now_ms = now_ms();
-        let tenant = query_tenant_id(ctx)?;
+        let tenant = query_tenant_id(ctx).map_err(mimir_storage::series::StorageError::msg)?;
         let limits = self.overrides.for_tenant(&tenant);
         let max_chunks = limits.max_fetched_chunks_per_query;
         let limiter = Arc::new(mimir_proto::client::streaming::QueryLimiter::with_metrics(
@@ -3684,7 +3685,7 @@ impl MultiQuerier {
                 .as_std()
                 .unwrap_or(Duration::ZERO);
             if mimir_querier::querier::should_query_ingesters(within, now_ms, max_t) {
-                queriers.push(distributor.querier(min_t, max_t).map_err(|e| e.to_string())?);
+                queriers.push(distributor.querier(min_t, max_t)?);
                 self.query_metrics
                     .queries_executed_total
                     .with_label_values(&["ingester"])
@@ -3692,7 +3693,7 @@ impl MultiQuerier {
             }
         }
         if mimir_querier::querier::should_query_block_store(self.query_store_after, now_ms, min_t) {
-            queriers.push(self.store.querier(min_t, max_t).map_err(|e| e.to_string())?);
+            queriers.push(self.store.querier(min_t, max_t)?);
             self.query_metrics
                 .queries_executed_total
                 .with_label_values(&["store-gateway"])
@@ -3763,12 +3764,12 @@ impl MultiQuerier {
         let max_query_length = duration_ms(limits.max_partial_query_length);
         if max_query_length > 0 && end_ms.saturating_sub(start_ms) > max_query_length {
             self.cleanup_later(resolved.queriers);
-            return Box::new(ErrSeriesSet(
+            return Box::new(ErrSeriesSet(mimir_storage::series::StorageError::new(
                 mimir_querier::querier::new_max_query_length_error(
                     end_ms.saturating_sub(start_ms),
                     max_query_length,
                 ),
-            ));
+            )));
         }
         sp.limit = new_limit;
         let ResolvedQueriers {
@@ -3818,7 +3819,10 @@ impl MultiQuerier {
             + Sync
             + 'static,
     ) -> Result<(Vec<String>, Annotations), String> {
-        let Some(resolved) = self.get_queriers(ctx)? else {
+        let Some(resolved) = self
+            .get_queriers(ctx)
+            .map_err(|err| err.to_string())?
+        else {
             return Ok((Vec::new(), Annotations::new()));
         };
         let mut hints = hints.cloned().unwrap_or_default();
@@ -3873,7 +3877,9 @@ impl MultiQuerier {
         let resolved = match self.get_queriers(ctx) {
             Ok(Some(resolved)) => resolved,
             Ok(None) => return mimir_storage::lazyquery::new_empty_search_result_set(),
-            Err(err) => return mimir_storage::lazyquery::new_err_search_result_set(err),
+            Err(err) => {
+                return mimir_storage::lazyquery::new_err_search_result_set(err.to_string())
+            }
         };
         let limits = self.overrides.for_tenant(&resolved.tenant);
         let (hints, clamp_warn) = mimir_querier::multi_searcher::clamp_search_hints_limit(
@@ -6357,10 +6363,15 @@ fn canceled_query_error(ctx: &mimir_querier::block_streaming::StreamContext) -> 
     ))
 }
 
-fn status_query_error(status: &tonic::Status) -> QueryError {
-    // The store-gateway custom client wraps Recv errors with the stream context error.
-    // A remote Canceled with a live local context stays a raw status (Go INTERNAL).
-    QueryError::from_status(status.clone())
+fn status_query_error(
+    stream_ctx: Option<&mimir_querier::block_streaming::StreamContext>,
+    status: &tonic::Status,
+) -> QueryError {
+    let ctx_err = stream_ctx.and_then(|ctx| ctx.err());
+    match mimir_common::errors::wrap_grpc_error_with_context_error(ctx_err, status.clone()) {
+        Ok(status) => QueryError::from_status(status),
+        Err(err) => QueryError::from_error(Arc::new(err)),
+    }
 }
 
 /// Resolves with the typed cause once either context is cancelled; pends forever when neither is set.
@@ -6446,10 +6457,11 @@ fn recv_remote_raw<T: Send + 'static>(
         }
         Err(Err(status)) => {
             *stream = None;
+            let ctx = own_cancel.or(ctx);
             if let Some(guard) = metrics.as_ref() {
                 guard.finish_err(&status);
             }
-            Err(status_query_error(&status))
+            Err(status_query_error(ctx, &status))
         }
     }
 }
@@ -6467,7 +6479,7 @@ fn open_remote<T: Send>(
                 Some(ctx) => canceled_query_error(ctx),
                 None => QueryError::canceled("context canceled"),
             }),
-            res = open => res.map_err(|status| status_query_error(&status)),
+            res = open => res.map_err(|status| status_query_error(cancel, &status)),
         }
     })
 }

@@ -3,6 +3,7 @@
 //! Ported from github.com/grafana/mimir/pkg/querier/block.go
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use mimir_proto::storepb::{self, LabelMatcher};
 use mimir_storage::chunk::{self, Chunk, EncodedChunk, Iterator as ChunkIterator, ValueType};
@@ -10,7 +11,7 @@ use mimir_storage::series::{Labels, SeriesIterator};
 use mimir_tsdb::matcher::{LabelMatcher as TsdbMatcher, MatchType};
 use thiserror::Error;
 
-#[derive(Debug, Clone, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Error)]
 pub enum BlockChunkError {
     #[error(
         "cannot create new chunk for series {labels}: unknown encoded raw data type {encoding}"
@@ -20,7 +21,21 @@ pub enum BlockChunkError {
     NewChunk { labels: Labels, reason: String },
     #[error("cannot unmarshal chunk for series {labels}: {reason}")]
     UnmarshalChunk { labels: Labels, reason: String },
+    #[error("cannot unmarshal chunk for series {labels}: {source}")]
+    UnmarshalChunkTyped {
+        labels: Labels,
+        #[source]
+        source: Arc<dyn std::error::Error + Send + Sync>,
+    },
 }
+
+impl PartialEq for BlockChunkError {
+    fn eq(&self, other: &Self) -> bool {
+        self.to_string() == other.to_string()
+    }
+}
+
+impl Eq for BlockChunkError {}
 
 pub fn convert_matchers_to_label_matcher(matchers: &[TsdbMatcher]) -> Vec<LabelMatcher> {
     matchers
@@ -127,9 +142,9 @@ fn adapt_store_chunks(
             encoding as u8,
             &chunk.raw.data,
         )
-        .map_err(|err| BlockChunkError::UnmarshalChunk {
+        .map_err(|err| BlockChunkError::UnmarshalChunkTyped {
             labels: lbls.clone(),
-            reason: err.to_string(),
+            source: Arc::new(err),
         })?;
         adapted.push(crate::batch::ChunkSlice::new(
             chunk.min_time,
@@ -375,7 +390,9 @@ pub fn new_block_querier_series_iterator_from_aggr_chunks(
 ) -> Box<dyn SeriesIterator> {
     match adapt_store_chunks(&lbls, chunks) {
         Ok(adapted) => crate::batch::new_chunk_merge_iterator_owned(lbls, adapted),
-        Err(err) => mimir_storage::series::new_err_iterator(err.to_string()),
+        Err(err) => mimir_storage::series::new_err_iterator(
+            mimir_storage::series::StorageError::new(err),
+        ),
     }
 }
 

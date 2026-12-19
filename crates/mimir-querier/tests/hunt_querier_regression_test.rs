@@ -422,10 +422,10 @@ fn p0_15_p1_18_active_series_json_objects_and_q_weights() {
     ));
 }
 
-// --- P0-16: should_retry decodes grpcutilpb status details & rejects LimitError ---
+// --- P0-16: should_retry decodes grpcutilpb status details and rejects 422 ---
 
 #[test]
-fn p0_16_should_retry_decodes_httpgrpc_status_and_skips_limits() {
+fn p0_16_should_retry_decodes_httpgrpc_status_and_uses_go_fallthrough() {
     let err_422 = grpcutilpb::status_with_http_response(
         &HttpResponse {
             code: 422,
@@ -444,11 +444,14 @@ fn p0_16_should_retry_decodes_httpgrpc_status_and_skips_limits() {
     );
     assert!(should_retry(&err_500));
 
+    // Go has no special LimitError branch: an opaque error without a status retries.
     let limit_err = StreamingLimitError("max chunks per query".into());
-    assert!(!should_retry(&limit_err));
+    assert!(should_retry(&limit_err));
 
+    // Go's shouldRetry has no LimitError branch: only context errors and status 422
+    // are non-retryable. Receive paths return limiter errors directly instead.
     let q_limit = QueryError::limit("limit hit");
-    assert!(!should_retry(&q_limit));
+    assert!(should_retry(&q_limit));
 
     let q_canceled = QueryError::canceled("canceled");
     assert!(!should_retry(&q_canceled));

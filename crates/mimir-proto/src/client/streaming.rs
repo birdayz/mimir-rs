@@ -147,7 +147,35 @@ impl fmt::Display for StreamError {
         match self {
             StreamError::Canceled(m) | StreamError::Other(m) => f.write_str(m),
             StreamError::Limit(l) => f.write_str(&l.0),
-            StreamError::Status(status) => write!(f, "{}", status),
+            StreamError::Status(status) => {
+                let code = if status.details().is_empty() {
+                    status.code() as i32
+                } else {
+                    crate::grpcutilpb::decode_status_details(status)
+                        .map_or(status.code() as i32, |decoded| decoded.code)
+                };
+                let name = match code {
+                    0 => "OK".to_string(),
+                    1 => "Canceled".to_string(),
+                    2 => "Unknown".to_string(),
+                    3 => "InvalidArgument".to_string(),
+                    4 => "DeadlineExceeded".to_string(),
+                    5 => "NotFound".to_string(),
+                    6 => "AlreadyExists".to_string(),
+                    7 => "PermissionDenied".to_string(),
+                    8 => "ResourceExhausted".to_string(),
+                    9 => "FailedPrecondition".to_string(),
+                    10 => "Aborted".to_string(),
+                    11 => "OutOfRange".to_string(),
+                    12 => "Unimplemented".to_string(),
+                    13 => "Internal".to_string(),
+                    14 => "Unavailable".to_string(),
+                    15 => "DataLoss".to_string(),
+                    16 => "Unauthenticated".to_string(),
+                    other => format!("Code({other})"),
+                };
+                write!(f, "rpc error: code = {name} desc = {}", status.message())
+            }
             StreamError::Aborted { source } => write!(
                 f,
                 "aborted stream because query was cancelled: {source}"
@@ -1502,13 +1530,7 @@ impl QueryStreamClient for tonic::codec::Streaming<ingesterpb::QueryStreamRespon
         match self.message().await {
             Ok(Some(msg)) => Ok(Some(msg)),
             Ok(None) => Ok(None),
-            Err(status) => {
-                if status.code() == tonic::Code::Cancelled {
-                    Err(StreamError::Status(status.clone()))
-                } else {
-                    Err(StreamError::Other(status.to_string()))
-                }
-            }
+            Err(status) => Err(StreamError::Status(status)),
         }
     }
 
@@ -1521,13 +1543,7 @@ impl QueryStreamClient for tonic::codec::Streaming<crate::query_stream_dec::RawQ
         match self.message().await {
             Ok(Some(msg)) => Ok(Some(msg.into_owned())),
             Ok(None) => Ok(None),
-            Err(status) => {
-                if status.code() == tonic::Code::Cancelled {
-                    Err(StreamError::Status(status.clone()))
-                } else {
-                    Err(StreamError::Other(status.to_string()))
-                }
-            }
+            Err(status) => Err(StreamError::Status(status)),
         }
     }
 
@@ -1537,13 +1553,7 @@ impl QueryStreamClient for tonic::codec::Streaming<crate::query_stream_dec::RawQ
         match self.message().await {
             Ok(Some(msg)) => Ok(Some(msg)),
             Ok(None) => Ok(None),
-            Err(status) => {
-                if status.code() == tonic::Code::Cancelled {
-                    Err(StreamError::Status(status.clone()))
-                } else {
-                    Err(StreamError::Other(status.to_string()))
-                }
-            }
+            Err(status) => Err(StreamError::Status(status)),
         }
     }
 
