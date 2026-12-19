@@ -20,6 +20,7 @@ EXPECTED_BENCH_NAMES=(
     querier_iter_3src_chained_xor
     sg_hashcache_filter_multi_gen_50k
     sg_hashcache_filter_single_gen_50k
+    sg_chunks_phase_subranges
     sg_series_for_ref_key_format
     sg_series_streaming_multi_block
 )
