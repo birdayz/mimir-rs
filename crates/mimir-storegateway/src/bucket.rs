@@ -113,6 +113,106 @@ impl CompactChunkRef {
     }
 }
 
+const MAX_MERGE_PARTS: usize = 32;
+
+/// Appends the stable sort by `time_order` of `parts` concatenated (Go `nextUniqueEntry` order
+/// when `parts` is laid out later-block-first) to `out`. Returns false, leaving `out` untouched,
+/// when there are more than MAX_MERGE_PARTS parts or a part is not sorted.
+fn merge_time_ordered_parts(parts: &[&[CompactChunkRef]], out: &mut Vec<CompactChunkRef>) -> bool {
+    if parts.len() > MAX_MERGE_PARTS {
+        return false;
+    }
+    if !parts.iter().all(|p| {
+        p.windows(2)
+            .all(|w| w[0].time_order(&w[1]) != std::cmp::Ordering::Greater)
+    }) {
+        return false;
+    }
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    out.reserve(total);
+
+    let mut nonempty = [0usize; MAX_MERGE_PARTS];
+    let mut nonempty_len = 0usize;
+    for (i, part) in parts.iter().enumerate() {
+        if !part.is_empty() {
+            nonempty[nonempty_len] = i;
+            nonempty_len += 1;
+        }
+    }
+    let pairs = &nonempty[..nonempty_len];
+    let pair_at = |w: &[usize]| {
+        parts[w[0]]
+            .last()
+            .unwrap()
+            .time_order(parts[w[1]].first().unwrap())
+    };
+    if pairs
+        .windows(2)
+        .all(|w| pair_at(w) != std::cmp::Ordering::Greater)
+    {
+        for p in parts {
+            out.extend_from_slice(p);
+        }
+        return true;
+    }
+    if pairs.windows(2).all(|w| {
+        parts[w[1]]
+            .last()
+            .unwrap()
+            .time_order(parts[w[0]].first().unwrap())
+            == std::cmp::Ordering::Less
+    }) {
+        for p in parts.iter().rev() {
+            out.extend_from_slice(p);
+        }
+        return true;
+    }
+
+    if nonempty_len == 2 {
+        let a = parts[nonempty[0]];
+        let b = parts[nonempty[1]];
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < a.len() && j < b.len() {
+            if b[j].time_order(&a[i]) == std::cmp::Ordering::Less {
+                out.push(b[j]);
+                j += 1;
+            } else {
+                out.push(a[i]);
+                i += 1;
+            }
+        }
+        out.extend_from_slice(&a[i..]);
+        out.extend_from_slice(&b[j..]);
+        return true;
+    }
+
+    let mut active: [&[CompactChunkRef]; MAX_MERGE_PARTS] = [&[]; MAX_MERGE_PARTS];
+    for (slot, &idx) in active.iter_mut().zip(pairs.iter()) {
+        *slot = parts[idx];
+    }
+    let mut active_len = nonempty_len;
+    while active_len > 1 {
+        let mut best = 0usize;
+        for i in 1..active_len {
+            if active[i][0].time_order(&active[best][0]) == std::cmp::Ordering::Less {
+                best = i;
+            }
+        }
+        out.push(active[best][0]);
+        active[best] = &active[best][1..];
+        if active[best].is_empty() {
+            for i in best..active_len - 1 {
+                active[i] = active[i + 1];
+            }
+            active_len -= 1;
+        }
+    }
+    if active_len == 1 {
+        out.extend_from_slice(active[0]);
+    }
+    true
+}
+
 /// A chunk-ref arena position. Ranges stay `u32` for a compact 8-byte representation;
 /// every conversion from a `usize` length is checked so truncation is impossible.
 pub(crate) fn checked_arena_offset(len: usize) -> Result<u32, String> {
@@ -288,7 +388,7 @@ fn load_series_batch(
         let entries = index
             .preload_series_entries_arena_with_cancel(&batch_postings, stop)
             .map_err(|err| format!("fetch series for block {}: {err}", block.meta.ulid))?;
-        let mut series = index
+        let series = index
             .decode_series_batch_streaming(
                 &batch_postings,
                 &entries,
@@ -313,12 +413,13 @@ fn load_series_batch(
         if series.is_empty() {
             continue;
         }
-        if !series
-            .windows(2)
-            .all(|w| cmp_labels_fast(&w[0].0, &w[1].0) != std::cmp::Ordering::Greater)
-        {
-            series.sort_by(|a, b| cmp_labels_fast(&a.0, &b.0));
-        }
+        debug_assert!(
+            series
+                .windows(2)
+                .all(|w| cmp_labels_fast(&w[0].0, &w[1].0) != std::cmp::Ordering::Greater),
+            "series batch of block {} is not label-sorted",
+            block.meta.ulid
+        );
         return Ok(LoadedBatch {
             next_offset: offset,
             series,
@@ -2114,6 +2215,8 @@ impl BucketStore {
             })?;
         let mut max_expand = Duration::ZERO;
         let mut max_load = Duration::ZERO;
+        let mut initial_refs = 0usize;
+        let mut initial_series = 0usize;
         let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<HeapEntry>> =
             std::collections::BinaryHeap::with_capacity(cursors.len());
         for (cursor, (postings, pending, from_cache, expand_duration, first)) in
@@ -2121,6 +2224,12 @@ impl BucketStore {
         {
             max_expand = max_expand.max(expand_duration + first.filter_duration);
             max_load = max_load.max(first.load_duration);
+            initial_refs += first
+                .series
+                .iter()
+                .map(|(_, (_, len))| *len as usize)
+                .sum::<usize>();
+            initial_series += first.series.len();
             cursor.postings_len = postings.len();
             cursor.postings = postings;
             cursor.pending = pending;
@@ -2145,6 +2254,10 @@ impl BucketStore {
         let mut series_batch: Vec<Labels> = Vec::with_capacity(batch_size.min(1024));
         let mut spool_refs: Vec<CompactChunkRef> = Vec::new();
         let mut spool_ends: Vec<u32> = Vec::new();
+        if !req.skip_chunks && req.limit <= 0 {
+            spool_refs.reserve(initial_refs);
+            spool_ends.reserve(initial_series);
+        }
         let mut window_labels: Vec<Labels> = Vec::new();
         let mut held_tmp: Vec<CompactChunkRef> = Vec::new();
         let mut merged_tmp: Vec<CompactChunkRef> = Vec::new();
@@ -2255,17 +2368,30 @@ impl BucketStore {
                         // (minTime, maxTime), so the parts are laid out in reverse block order
                         // before the stable sort. Snapshot any remaining cursor-owned ranges
                         // first: refills above already replaced their batch arenas.
-                        merged_tmp.clear();
-                        merged_tmp.reserve(merged_len);
-                        for &(idx, held) in extra.iter().rev() {
-                            merged_tmp
-                                .extend_from_slice(held_refs(&cursors, &held_tmp, idx, held)?);
+                        let k = extra.len() + 1;
+                        let mut merged = false;
+                        if k <= MAX_MERGE_PARTS {
+                            let mut parts: [&[CompactChunkRef]; MAX_MERGE_PARTS] =
+                                [&[]; MAX_MERGE_PARTS];
+                            for (slot, &(idx, held)) in parts.iter_mut().zip(extra.iter().rev()) {
+                                *slot = held_refs(&cursors, &held_tmp, idx, held)?;
+                            }
+                            parts[k - 1] = held_refs(&cursors, &held_tmp, block_idx, first_refs)?;
+                            merged = merge_time_ordered_parts(&parts[..k], &mut spool_refs);
                         }
-                        merged_tmp.extend_from_slice(held_refs(
-                            &cursors, &held_tmp, block_idx, first_refs,
-                        )?);
-                        merged_tmp.sort_by(|a, b| a.time_order(b));
-                        spool_refs.extend_from_slice(&merged_tmp);
+                        if !merged {
+                            merged_tmp.clear();
+                            merged_tmp.reserve(merged_len);
+                            for &(idx, held) in extra.iter().rev() {
+                                merged_tmp
+                                    .extend_from_slice(held_refs(&cursors, &held_tmp, idx, held)?);
+                            }
+                            merged_tmp.extend_from_slice(held_refs(
+                                &cursors, &held_tmp, block_idx, first_refs,
+                            )?);
+                            merged_tmp.sort_by(|a, b| a.time_order(b));
+                            spool_refs.extend_from_slice(&merged_tmp);
+                        }
                     }
                 }
                 if !req.skip_chunks {
@@ -4246,6 +4372,10 @@ mod perf_w5c_load_series_bench {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "bucket_merge_w8_sg3_tests.rs"]
+mod bucket_merge_w8_sg3_tests;
 
 #[cfg(test)]
 #[path = "bucket_version_diff_tests.rs"]

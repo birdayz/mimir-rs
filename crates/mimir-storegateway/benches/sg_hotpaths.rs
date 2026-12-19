@@ -795,9 +795,11 @@ fn bench_series_overlap_merge() {
     let (checksum, series_count) = order_checksum(&store);
     assert!(series_count > 0);
     measure("sg_series_overlap_merge", series_count, || {
-        order_checksum(&store).0
+        let (got, count) = order_checksum(&store);
+        assert_eq!(count, series_count);
+        assert_eq!(got, checksum);
+        got
     });
-    println!("BENCH sg_series_overlap_merge order_checksum={checksum} series={series_count}");
 }
 
 const ENTRIES_PER_BLOCK: usize = 2_000_000;
