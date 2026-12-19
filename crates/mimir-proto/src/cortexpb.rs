@@ -202,6 +202,14 @@ pub struct LabelPair {
     pub value: Bytes,
 }
 
+#[inline]
+fn from_utf8_compat(bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
+    match simdutf8::basic::from_utf8(bytes) {
+        Ok(s) => Ok(s),
+        Err(_) => std::str::from_utf8(bytes),
+    }
+}
+
 impl LabelPair {
     pub fn from_strs(name: impl AsRef<str>, value: impl AsRef<str>) -> Self {
         Self {
@@ -218,11 +226,11 @@ impl LabelPair {
     }
 
     pub fn name_str(&self) -> Result<&str, std::str::Utf8Error> {
-        std::str::from_utf8(&self.name)
+        from_utf8_compat(&self.name)
     }
 
     pub fn value_str(&self) -> Result<&str, std::str::Utf8Error> {
-        std::str::from_utf8(&self.value)
+        from_utf8_compat(&self.value)
     }
 }
 
@@ -1072,5 +1080,42 @@ mod sample_neg_zero_tests {
             prealloc.ts().samples[0].value.to_bits(),
             (-0.0_f64).to_bits()
         );
+    }
+}
+
+#[cfg(test)]
+mod utf8_fast_path_tests {
+    use super::LabelPair;
+    use bytes::Bytes;
+
+    #[test]
+    fn label_pair_accessors_match_std_on_valid_and_invalid_utf8() {
+        let cases: &[(&[u8], bool)] = &[
+            (b"", true),
+            (b"ascii", true),
+            ("héllo 🦀".as_bytes(), true),
+            (&[0xc3], false),
+            (&[0xc3, 0x28], false),
+            (&[0xe2, 0x82], false),
+            (&[0xf0, 0x28, 0x8c, 0xbc], false),
+            (&[0xed, 0xa0, 0x80], false),
+            (&[0xf4, 0x90, 0x80, 0x80], false),
+            (&[0xff], false),
+        ];
+        for &(bytes, _) in cases {
+            let pair = LabelPair {
+                name: Bytes::copy_from_slice(bytes),
+                value: Bytes::copy_from_slice(bytes),
+            };
+            let expected = std::str::from_utf8(bytes);
+            for actual in [pair.name_str(), pair.value_str()] {
+                assert_eq!(actual.map(str::as_bytes), expected.map(str::as_bytes));
+                if let (Err(a), Err(e)) = (actual, expected) {
+                    assert_eq!(a.valid_up_to(), e.valid_up_to(), "{bytes:?}");
+                    assert_eq!(a.error_len(), e.error_len(), "{bytes:?}");
+                    assert_eq!(a.to_string(), e.to_string(), "{bytes:?}");
+                }
+            }
+        }
     }
 }

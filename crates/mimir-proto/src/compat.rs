@@ -104,8 +104,8 @@ impl LabelAdapter {
 
     pub fn unmarshal(&mut self, data: &[u8]) -> Result<(), prost::DecodeError> {
         let pair = cortexpb::LabelPair::decode(data)?;
-        self.name = String::from_utf8_lossy(&pair.name).into_owned();
-        self.value = String::from_utf8_lossy(&pair.value).into_owned();
+        self.name = bytes_as_lossy_str(&pair.name).into_owned();
+        self.value = bytes_as_lossy_str(&pair.value).into_owned();
         Ok(())
     }
 
@@ -119,8 +119,8 @@ impl LabelAdapter {
 impl From<&cortexpb::LabelPair> for LabelAdapter {
     fn from(lp: &cortexpb::LabelPair) -> Self {
         Self {
-            name: String::from_utf8_lossy(&lp.name).into_owned(),
-            value: String::from_utf8_lossy(&lp.value).into_owned(),
+            name: bytes_as_lossy_str(&lp.name).into_owned(),
+            value: bytes_as_lossy_str(&lp.value).into_owned(),
         }
     }
 }
@@ -377,7 +377,7 @@ fn hash_stringlabels_iter<'a>(iter: impl Iterator<Item = (&'a [u8], &'a [u8])>) 
 
 #[inline]
 fn bytes_as_lossy_str(b: &[u8]) -> Cow<'_, str> {
-    match std::str::from_utf8(b) {
+    match simdutf8::basic::from_utf8(b) {
         Ok(s) => Cow::Borrowed(s),
         Err(_) => String::from_utf8_lossy(b),
     }
@@ -494,8 +494,8 @@ pub fn from_label_pairs_to_labels(ls: &[cortexpb::LabelPair]) -> PromLabels {
     let mut labels: Vec<PromLabel> = ls
         .iter()
         .map(|l| PromLabel {
-            name: String::from_utf8_lossy(&l.name).into_owned(),
-            value: String::from_utf8_lossy(&l.value).into_owned(),
+            name: bytes_as_lossy_str(&l.name).into_owned(),
+            value: bytes_as_lossy_str(&l.value).into_owned(),
         })
         .collect();
     if !labels.windows(2).all(|w| w[0].name <= w[1].name) {
@@ -1949,6 +1949,30 @@ mod shared_labels_tests {
             let shared = SharedPromLabels::new(labels.clone());
             let encoded = shared.try_stringlabels_bytes().unwrap();
             assert_eq!(labels.byte_size(), encoded.len());
+        }
+    }
+    #[test]
+    fn lossy_utf8_conversion_matches_std_for_valid_and_invalid_bytes() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"ascii",
+            "héllo 🦀".as_bytes(),
+            &[0xc3, 0x28],
+            &[0xe2, 0x82],
+            &[0xf0, 0x28, 0x8c, 0xbc],
+            &[0xed, 0xa0, 0x80],
+            &[0xf4, 0x90, 0x80, 0x80],
+            &[0xff, 0xfe, b'a'],
+        ];
+        for bytes in cases {
+            let expected = String::from_utf8_lossy(bytes);
+            let actual = bytes_as_lossy_str(bytes);
+            assert_eq!(actual.as_bytes(), expected.as_bytes(), "{bytes:?}");
+            assert_eq!(
+                matches!(actual, Cow::Owned(_)),
+                matches!(expected, Cow::Owned(_)),
+                "{bytes:?}"
+            );
         }
     }
 }

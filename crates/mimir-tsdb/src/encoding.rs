@@ -278,7 +278,7 @@ impl<'a> Decbuf<'a> {
     #[inline]
     pub fn uvarint_str(&mut self) -> Result<&'a str, EncodingError> {
         let b = self.uvarint_bytes()?;
-        std::str::from_utf8(b).map_err(|_| EncodingError::InvalidUtf8)
+        simdutf8::basic::from_utf8(b).map_err(|_| EncodingError::InvalidUtf8)
     }
 }
 

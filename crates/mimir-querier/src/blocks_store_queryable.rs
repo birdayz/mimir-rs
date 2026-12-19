@@ -1517,6 +1517,9 @@ impl Series for BufferedSeries {
     fn labels(&self) -> Labels {
         self.labels.clone()
     }
+    fn labels_byte_size(&self) -> u64 {
+        self.labels.byte_size()
+    }
     fn labels_ref(&self) -> Option<&Labels> {
         Some(&self.labels)
     }
@@ -1628,6 +1631,9 @@ impl ChainedSeries {
 impl Series for ChainedSeries {
     fn labels(&self) -> Labels {
         self.labels.clone()
+    }
+    fn labels_byte_size(&self) -> u64 {
+        self.labels.byte_size()
     }
     fn iterator(&self) -> Box<dyn SeriesIterator> {
         match self.sources.len() {
@@ -4611,6 +4617,7 @@ fn receive_series(
                 is_end_of_series_stream,
             }) => {
                 let batch_len = message.series_len();
+                series.reserve(batch_len);
                 let mut flat_pairs = Vec::new();
                 let mut ranges = Vec::new();
                 message
@@ -4668,7 +4675,8 @@ fn receive_series(
                     *chunks_received += item.chunks.len();
                     let entry = chunks
                         .entry(item.series_index as usize)
-                        .or_insert_with(Vec::new);
+                        .or_insert_with(|| Vec::with_capacity(item.chunks.len()));
+                    entry.reserve(item.chunks.len());
                     entry.extend(item.chunks.iter().cloned().map(raw_aggr_chunk_into_owned));
                 }
             }
