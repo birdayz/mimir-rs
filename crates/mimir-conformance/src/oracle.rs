@@ -18,7 +18,8 @@ pub fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn cargo_target_dir() -> PathBuf {
+/// Returns the effective Cargo target directory, matching Cargo’s CARGO_TARGET_DIR semantics.
+pub fn cargo_target_dir() -> PathBuf {
     match std::env::var_os("CARGO_TARGET_DIR") {
         Some(dir) => {
             let path = PathBuf::from(dir);
@@ -30,6 +31,16 @@ fn cargo_target_dir() -> PathBuf {
         }
         None => workspace_root().join("target"),
     }
+}
+
+/// Returns the path to a Rust binary in the debug profile.
+pub fn rust_debug_bin(name: &str) -> PathBuf {
+    cargo_target_dir().join("debug").join(name)
+}
+
+/// Returns the path to a Go helper binary.
+pub fn go_helper_bin(name: &str) -> PathBuf {
+    cargo_target_dir().join(format!("go-{name}"))
 }
 
 /// Returns the path to `target/go-oracle`.

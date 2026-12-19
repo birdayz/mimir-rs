@@ -24,7 +24,7 @@ fn go_binary() -> PathBuf {
     static BUILT: OnceLock<std::result::Result<PathBuf, String>> = OnceLock::new();
     match BUILT.get_or_init(|| {
         let root = repo_root();
-        let binary = root.join("target/go-mimirtool");
+        let binary = mimir_conformance::oracle::go_helper_bin("mimirtool");
         if binary.exists() {
             return Ok(binary);
         }
@@ -57,10 +57,7 @@ fn rust_binary() -> PathBuf {
         if !status.success() {
             return Err("cargo build -p mimirtool failed".to_string());
         }
-        let target = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| root.join("target"));
-        Ok(target.join("debug").join("mimirtool"))
+        Ok(mimir_conformance::oracle::rust_debug_bin("mimirtool"))
     }) {
         Ok(binary) => binary.clone(),
         Err(err) => panic!("{err}"),

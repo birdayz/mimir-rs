@@ -73,7 +73,7 @@ fn ensure_go_query_tee() -> PathBuf {
     static BUILT: OnceLock<std::result::Result<PathBuf, String>> = OnceLock::new();
     match BUILT.get_or_init(|| {
         let root = repo_root();
-        let binary = root.join("target/go-query-tee");
+        let binary = mimir_conformance::oracle::go_helper_bin("query-tee");
         if binary.exists() {
             return Ok(binary);
         }
@@ -101,7 +101,7 @@ fn ensure_go_query_tee() -> PathBuf {
 }
 
 fn rust_query_tee() -> PathBuf {
-    repo_root().join("target/debug/query-tee")
+    mimir_conformance::oracle::rust_debug_bin("query-tee")
 }
 
 struct Process {
