@@ -130,24 +130,38 @@ fn chunk(series_idx: usize, source_idx: usize, offset: i64) -> ChunkSlice {
     ChunkSlice::new(from, through, data)
 }
 
+struct XorSource {
+    labels: Labels,
+    chunks: Vec<ChunkSlice>,
+}
+
+impl Series for XorSource {
+    fn labels(&self) -> Labels {
+        self.labels.clone()
+    }
+    fn iterator(&self) -> Box<dyn SeriesIterator> {
+        new_chunk_merge_iterator_owned(self.labels.clone(), self.chunks.clone())
+    }
+}
+
 fn source(series_idx: usize, source_idx: usize) -> Arc<dyn Series> {
-    struct XorSource {
-        labels: Labels,
-        chunks: Vec<ChunkSlice>,
-    }
-    impl Series for XorSource {
-        fn labels(&self) -> Labels {
-            self.labels.clone()
-        }
-        fn iterator(&self) -> Box<dyn SeriesIterator> {
-            new_chunk_merge_iterator_owned(self.labels.clone(), self.chunks.clone())
-        }
-    }
     // Distinct offsets preserve heavy overlap while giving every source
     // exclusive timestamps: source 0 has steps 115..=119, source 1 has
     // -10..=-6, and source 2 has the mid-step sample at 55.5.
     let offset_steps = [0, -10, -5][source_idx];
     let chunks = vec![chunk(series_idx, source_idx, offset_steps * STEP_MS)];
+    Arc::new(XorSource {
+        labels: labels_for(series_idx),
+        chunks,
+    })
+}
+
+/// One series carrying all three replicas' chunks, as distributor_queryable passes them:
+/// overlapping chunks merged by pkg/querier/batch, not by ChainedSeries.
+fn replica_overlap_source(series_idx: usize) -> Arc<dyn Series> {
+    let chunks = (0..3)
+        .map(|s| chunk(series_idx, s, [0, -10, -5][s] * STEP_MS))
+        .collect();
     Arc::new(XorSource {
         labels: labels_for(series_idx),
         chunks,
@@ -582,6 +596,22 @@ fn validate_raw_iterators() {
         .1;
     assert_eq!(got_s2.to_bits(), s2_v.to_bits());
 
+    let overlap = replica_overlap_source(7);
+    let mut overlap_iter = LazyStorageSeriesIterator::new_for_bench(overlap.iterator());
+    let overlap_samples = drain_samples(&mut overlap_iter);
+    assert_eq!(
+        overlap_samples.len(),
+        EXPECTED_3SRC_SAMPLES,
+        "replica-overlap sample count"
+    );
+    assert!(overlap_samples.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    let chained: Vec<(i64, u64)> = samples.iter().map(|&(t, v)| (t, v.to_bits())).collect();
+    let overlap: Vec<(i64, u64)> = overlap_samples
+        .iter()
+        .map(|&(t, v)| (t, v.to_bits()))
+        .collect();
+    assert_eq!(overlap, chained, "replica-overlap merge must match ChainedSeries");
+
     // Prove omitting any single source drops its exclusive sample.
     let omit_cases = [
         ([1usize, 2], timestamp(119)),
@@ -718,6 +748,26 @@ fn main() {
             sample_count,
             (SERIES / 2) * EXPECTED_2SRC_SAMPLES,
             "timed 2-source samples"
+        );
+        checksum
+    });
+
+    let raw_replica_overlap: Vec<Arc<dyn Series>> = (0..SERIES / 2)
+        .map(replica_overlap_source)
+        .collect();
+    measure("querier_iter_3replica_overlap_xor", SERIES / 2, || {
+        let mut checksum = 0u64;
+        let mut sample_count = 0usize;
+        for series in &raw_replica_overlap {
+            let mut iter = LazyStorageSeriesIterator::new_for_bench(series.iterator());
+            let (series_checksum, series_samples) = raw_batch_sum(&mut iter);
+            checksum = checksum.wrapping_add(series_checksum);
+            sample_count += series_samples;
+        }
+        assert_eq!(
+            sample_count,
+            (SERIES / 2) * EXPECTED_3SRC_SAMPLES,
+            "timed replica-overlap samples"
         );
         checksum
     });

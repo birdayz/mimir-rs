@@ -16,6 +16,7 @@ EXPECTED_BENCH_NAMES=(
     querier_eval_topk_increase
     querier_iter_1src_xor_batch
     querier_iter_2src_chained_xor
+    querier_iter_3replica_overlap_xor
     querier_iter_3src_chained_xor
     sg_hashcache_filter_multi_gen_50k
     sg_hashcache_filter_single_gen_50k
