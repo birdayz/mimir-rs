@@ -77,38 +77,83 @@ pub fn put_varbit_int_fast(b: &mut BitStream, val: i64) {
     }
 }
 
-pub(crate) const VARBIT_PL: [u8; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 8];
-pub(crate) const VARBIT_SZ: [u8; 9] = [0, 3, 6, 9, 12, 18, 25, 56, 64];
-pub(crate) const VARBIT_MASK: [u64; 9] = [
-    0,
-    (1u64 << 3) - 1,
-    (1u64 << 6) - 1,
-    (1u64 << 9) - 1,
-    (1u64 << 12) - 1,
-    (1u64 << 18) - 1,
-    (1u64 << 25) - 1,
-    (1u64 << 56) - 1,
-    u64::MAX,
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct VarbitEntry {
+    pub mask: u64,
+    pub half: u64,
+    pub modulus: u64,
+    pub need: u8,
+}
+
+pub(crate) const VARBIT_TABLE: [VarbitEntry; 9] = [
+    VarbitEntry {
+        mask: 0,
+        half: u64::MAX,
+        modulus: 0,
+        need: 1,
+    },
+    VarbitEntry {
+        mask: (1u64 << 3) - 1,
+        half: 1u64 << 2,
+        modulus: 1u64 << 3,
+        need: 5,
+    },
+    VarbitEntry {
+        mask: (1u64 << 6) - 1,
+        half: 1u64 << 5,
+        modulus: 1u64 << 6,
+        need: 9,
+    },
+    VarbitEntry {
+        mask: (1u64 << 9) - 1,
+        half: 1u64 << 8,
+        modulus: 1u64 << 9,
+        need: 13,
+    },
+    VarbitEntry {
+        mask: (1u64 << 12) - 1,
+        half: 1u64 << 11,
+        modulus: 1u64 << 12,
+        need: 17,
+    },
+    VarbitEntry {
+        mask: (1u64 << 18) - 1,
+        half: 1u64 << 17,
+        modulus: 1u64 << 18,
+        need: 24,
+    },
+    VarbitEntry {
+        mask: (1u64 << 25) - 1,
+        half: 1u64 << 24,
+        modulus: 1u64 << 25,
+        need: 32,
+    },
+    VarbitEntry {
+        mask: (1u64 << 56) - 1,
+        half: 1u64 << 55,
+        modulus: 1u64 << 56,
+        need: 64,
+    },
+    VarbitEntry {
+        mask: u64::MAX,
+        half: u64::MAX,
+        modulus: 0,
+        need: 72,
+    },
 ];
 
-#[inline]
-fn varbit_sign(sz: u8, bits: u64) -> i64 {
-    if sz == 0 {
-        return 0;
-    }
-    // For sz == 64 the modulus is 2^64, which is zero in u64 arithmetic;
-    // doing the wrap in u128 keeps that case branchless and matches Go.
-    let half = 1u64 << (sz - 1);
-    let wrap = u64::from(bits > half);
-    let modulus = (1u128 << sz) as u64;
-    bits.wrapping_sub(modulus & 0u64.wrapping_sub(wrap)) as i64
+#[inline(always)]
+pub(crate) fn varbit_sign_entry(entry: &VarbitEntry, bits: u64) -> i64 {
+    let wrapped = bits.wrapping_sub(entry.modulus);
+    (if bits > entry.half { wrapped } else { bits }) as i64
 }
 
 /// Reads a signed `i64` encoded with [`put_varbit_int`].
 #[inline]
 pub fn read_varbit_int(b: &mut BitReader<'_>) -> Result<i64, ChunkError> {
-    if let Some((sz, bits)) = b.read_varbit_raw_fast() {
-        return Ok(varbit_sign(sz, bits));
+    if let Some((entry, bits)) = b.read_varbit_ones_bits_fast() {
+        return Ok(varbit_sign_entry(entry, bits));
     }
     read_varbit_int_slow(b)
 }
@@ -184,7 +229,7 @@ pub fn put_varbit_uint(b: &mut BitStream, val: u64) {
 /// Reads an unsigned `u64` encoded with [`put_varbit_uint`].
 #[inline]
 pub fn read_varbit_uint(b: &mut BitReader<'_>) -> Result<u64, ChunkError> {
-    if let Some((_, bits)) = b.read_varbit_raw_fast() {
+    if let Some((_, bits)) = b.read_varbit_ones_bits_fast() {
         return Ok(bits);
     }
     read_varbit_uint_slow(b)
@@ -606,7 +651,7 @@ mod tests {
             let stream: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
             let mut fast = BitReader::new(&stream).with_short_tail_reads();
             let mut slow = fast.clone();
-            assert!(fast.read_varbit_raw_fast().is_none());
+            assert!(fast.read_varbit_ones_bits_fast().is_none());
             for _ in 0..16 {
                 let got = read_varbit_int(&mut fast);
                 let want = read_varbit_int_slow(&mut slow);
@@ -618,7 +663,7 @@ mod tests {
             }
             let mut fast = BitReader::new(&stream).with_short_tail_reads();
             let mut slow = fast.clone();
-            assert!(fast.read_varbit_raw_fast().is_none());
+            assert!(fast.read_varbit_ones_bits_fast().is_none());
             for _ in 0..16 {
                 let got = read_varbit_uint(&mut fast);
                 let want = read_varbit_uint_slow(&mut slow);

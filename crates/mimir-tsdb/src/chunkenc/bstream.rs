@@ -677,34 +677,38 @@ impl<'a> BitReader<'a> {
         Ok(v)
     }
 
-    /// Reads one varbit item as (value width, raw value bits) without changing
-    /// the state the bit-serial reader would leave behind.
+    /// Reads one varbit item as its decode-table entry plus raw value bits
+    /// without changing the state the bit-serial reader would leave behind.
     ///
     /// Short-tail readers and layouts that would need a tail load or more than
     /// one full-word load return None with the reader unchanged; the caller then
     /// uses the slow path.
     #[inline(always)]
-    pub(crate) fn read_varbit_raw_fast(&mut self) -> Option<(u8, u64)> {
+    pub(crate) fn read_varbit_ones_bits_fast(
+        &mut self,
+    ) -> Option<(&'static super::varbit::VarbitEntry, u64)> {
         if self.short_reads {
             return None;
         }
         let v = self.valid;
-        if v >= 8 {
-            let top = (self.buffer >> (v - 8)) as u8;
-            let ones = top.leading_ones() as usize;
-            let need = u32::from(super::varbit::VARBIT_PL[ones])
-                + u32::from(super::varbit::VARBIT_SZ[ones]);
-            if need <= u32::from(v) {
-                self.valid = v - need as u8;
-                let bits = (self.buffer >> self.valid) & super::varbit::VARBIT_MASK[ones];
-                return Some((super::varbit::VARBIT_SZ[ones], bits));
+        if v != 0 {
+            let aligned = self.buffer << (64 - v);
+            let ones = (!aligned).leading_zeros().min(8) as usize;
+            let entry = &super::varbit::VARBIT_TABLE[ones];
+            if entry.need <= v {
+                let new_v = v - entry.need;
+                self.valid = new_v;
+                let bits = (self.buffer >> new_v) & entry.mask;
+                return Some((entry, bits));
             }
         }
-        self.read_varbit_raw_boundary()
+        self.read_varbit_ones_bits_boundary()
     }
 
     #[inline(never)]
-    fn read_varbit_raw_boundary(&mut self) -> Option<(u8, u64)> {
+    fn read_varbit_ones_bits_boundary(
+        &mut self,
+    ) -> Option<(&'static super::varbit::VarbitEntry, u64)> {
         let off = self.stream_offset;
         if off + 8 >= self.stream.len() {
             return None;
@@ -716,23 +720,18 @@ impl<'a> BitReader<'a> {
         let total = v + 64;
         let top = (combined >> (total - 8)) as u8;
         let ones = top.leading_ones() as usize;
-        let sz = super::varbit::VARBIT_SZ[ones];
-        let need = u32::from(super::varbit::VARBIT_PL[ones]) + u32::from(sz);
-
-        if need <= v {
-            self.valid = (v - need) as u8;
-            let bits = (self.buffer >> self.valid) & super::varbit::VARBIT_MASK[ones];
-            return Some((sz, bits));
-        }
+        let entry = &super::varbit::VARBIT_TABLE[ones];
+        let need = u32::from(entry.need);
+        debug_assert!(need > v);
         if need > total {
             return None;
         }
         let rem = total - need;
-        let bits = ((combined >> rem) as u64) & super::varbit::VARBIT_MASK[ones];
+        let bits = ((combined >> rem) as u64) & entry.mask;
         self.buffer = w;
         self.stream_offset = off + 8;
         self.valid = rem as u8;
-        Some((sz, bits))
+        Some((entry, bits))
     }
 
     #[inline]
