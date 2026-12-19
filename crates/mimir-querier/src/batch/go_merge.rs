@@ -7,8 +7,11 @@
 
 use std::collections::VecDeque;
 
+use mimir_storage::chunk::histogram_pool::{
+    copy_float_histogram_into, copy_histogram_into, HistogramPool,
+};
 use mimir_storage::chunk::{Batch, Iterator as ChunkIterator, ValueType, BATCH_SIZE};
-use mimir_tsdb::chunkenc::CounterResetHint;
+use mimir_tsdb::chunkenc::{CounterResetHint, FloatHistogram, Histogram};
 
 use super::{decide_timestamp_conflict, ChunkSlice, GoTimestampHeap};
 
@@ -27,7 +30,7 @@ impl ChunkBatchIterator {
         self.batch.index = 0;
     }
 
-    fn seek(&mut self, t: i64, size: usize) -> ValueType {
+    fn seek(&mut self, t: i64, size: usize, pool: &mut HistogramPool) -> ValueType {
         if self.through < t {
             return ValueType::None;
         }
@@ -47,7 +50,7 @@ impl ChunkBatchIterator {
         };
         let typ = it.find_at_or_after(t);
         if typ != ValueType::None {
-            self.batch = it.batch(size, typ);
+            it.batch_into(size, typ, &mut self.batch, pool);
             if self.batch.length > 0 {
                 return typ;
             }
@@ -55,13 +58,13 @@ impl ChunkBatchIterator {
         ValueType::None
     }
 
-    fn next(&mut self, size: usize) -> ValueType {
+    fn next(&mut self, size: usize, pool: &mut HistogramPool) -> ValueType {
         let Some(it) = self.it.as_mut() else {
             return ValueType::None;
         };
         let typ = it.scan();
         if typ != ValueType::None {
-            self.batch = it.batch(size, typ);
+            it.batch_into(size, typ, &mut self.batch, pool);
             if self.batch.length > 0 {
                 return typ;
             }
@@ -103,9 +106,9 @@ impl NonOverlappingBatches {
         it
     }
 
-    fn seek(&mut self, t: i64, size: usize) -> ValueType {
+    fn seek(&mut self, t: i64, size: usize, pool: &mut HistogramPool) -> ValueType {
         loop {
-            let typ = self.iter.seek(t, size);
+            let typ = self.iter.seek(t, size, pool);
             if typ != ValueType::None {
                 return typ;
             }
@@ -115,9 +118,9 @@ impl NonOverlappingBatches {
         }
     }
 
-    fn next(&mut self, size: usize) -> ValueType {
+    fn next(&mut self, size: usize, pool: &mut HistogramPool) -> ValueType {
         loop {
-            let typ = self.iter.next(size);
+            let typ = self.iter.next(size, pool);
             if typ != ValueType::None {
                 return typ;
             }
@@ -139,10 +142,36 @@ impl NonOverlappingBatches {
         self.iter.at_time()
     }
 
-    /// Hands the pending batch to the merge. Go's Batch() returns the batch by value, so
-    /// leave the chunk iterator's retained batch in place: a later Seek can rewind inside it.
-    fn batch_snapshot(&self) -> Batch {
-        self.iter.batch.clone()
+    /// Hands the pending batch to the merge through pooled histogram objects. Go's Batch()
+    /// returns the batch by value, so leave the chunk iterator's retained batch in place:
+    /// a later Seek can rewind inside it.
+    fn batch_snapshot_into(&self, out: &mut Batch, pool: &mut HistogramPool) {
+        let src = &self.iter.batch;
+        out.copy_fixed_from(src);
+        match src.value_type {
+            ValueType::Histogram => {
+                out.histogram_values.clear();
+                out.float_histogram_values.clear();
+                for h in &src.histogram_values[..src.length] {
+                    let mut dst = pool.get_h();
+                    copy_histogram_into(h, &mut dst);
+                    out.histogram_values.push(dst);
+                }
+            }
+            ValueType::FloatHistogram => {
+                out.histogram_values.clear();
+                out.float_histogram_values.clear();
+                for h in &src.float_histogram_values[..src.length] {
+                    let mut dst = pool.get_fh();
+                    copy_float_histogram_into(h, &mut dst);
+                    out.float_histogram_values.push(dst);
+                }
+            }
+            ValueType::Float | ValueType::None => {
+                out.histogram_values.clear();
+                out.float_histogram_values.clear();
+            }
+        }
     }
 
     fn err(&self) -> Option<mimir_storage::series::StorageError> {
@@ -169,18 +198,25 @@ struct StreamBuilder {
 }
 
 impl StreamBuilder {
-    fn next_batch(&mut self, value_type: ValueType) {
+    fn next_batch(&mut self, value_type: ValueType, spare: &mut Vec<Batch>) {
         self.b.length = self.b.index as usize;
         let finished = std::mem::take(&mut self.b);
         self.done.push_back(finished);
-        self.b.value_type = value_type;
+        self.b = spare.pop().unwrap_or_default();
+        self.b.reset_header(value_type);
     }
 
-    fn populate(&mut self, src: &mut Batch, value_type: ValueType, iterator_id: i32) {
+    fn populate(
+        &mut self,
+        src: &mut Batch,
+        value_type: ValueType,
+        iterator_id: i32,
+        spare: &mut Vec<Batch>,
+    ) {
         if self.b.index == 0 {
             self.b.value_type = value_type;
         } else if self.b.index as usize == self.size || self.b.value_type != value_type {
-            self.next_batch(value_type);
+            self.next_batch(value_type, spare);
         }
         let at = self.b.index as usize;
         let from = src.index as usize;
@@ -235,8 +271,13 @@ impl BatchStream {
         self.batches.len()
     }
 
-    fn remove_first(&mut self) {
-        self.batches.pop_front();
+    fn remove_first(&mut self, pool: &mut HistogramPool, spare: &mut Vec<Batch>) {
+        if let Some(mut b) = self.batches.pop_front() {
+            pool.recycle_lanes(&mut b);
+            if spare.len() < 8 {
+                spare.push(b);
+            }
+        }
     }
 
     fn has_next(&self) -> ValueType {
@@ -253,18 +294,29 @@ impl BatchStream {
         &mut self.batches[0]
     }
 
-    fn next(&mut self) {
+    fn next(&mut self, pool: &mut HistogramPool, spare: &mut Vec<Batch>) {
         let Some(b) = self.batches.front_mut() else {
             return;
         };
         b.index += 1;
         if b.index as usize >= b.length {
-            self.batches.pop_front();
+            let mut b = self.batches.pop_front().expect("front batch");
+            pool.recycle_lanes(&mut b);
+            if spare.len() < 8 {
+                spare.push(b);
+            }
         }
     }
 
     /// Go `batchStream.merge`.
-    fn merge(&mut self, batch: &mut Batch, size: usize, iterator_id: i32) {
+    fn merge(
+        &mut self,
+        batch: &mut Batch,
+        size: usize,
+        iterator_id: i32,
+        pool: &mut HistogramPool,
+        spare: &mut Vec<Batch>,
+    ) {
         if self.batches.is_empty()
             && batch.value_type == ValueType::Float
             && batch.index == 0
@@ -279,10 +331,11 @@ impl BatchStream {
 
         let mut builder = StreamBuilder {
             done: std::mem::take(&mut self.scratch),
-            b: Batch::default(),
+            b: spare.pop().unwrap_or_default(),
             size,
             prev_iterator_id: self.prev_iterator_id,
         };
+        builder.b.reset_header(ValueType::None);
 
         loop {
             let lt = self.has_next();
@@ -293,18 +346,18 @@ impl BatchStream {
             let t1 = self.curr().at_time();
             let t2 = batch.at_time();
             if t1 < t2 {
-                builder.populate(self.curr_mut(), lt, -1);
-                self.next();
+                builder.populate(self.curr_mut(), lt, -1, spare);
+                self.next(pool, spare);
             } else if t1 > t2 {
-                builder.populate(batch, rt, iterator_id);
+                builder.populate(batch, rt, iterator_id, spare);
                 batch.next();
             } else {
                 if decide_timestamp_conflict(self.curr(), batch) {
-                    builder.populate(self.curr_mut(), lt, -1);
+                    builder.populate(self.curr_mut(), lt, -1, spare);
                 } else {
-                    builder.populate(batch, rt, iterator_id);
+                    builder.populate(batch, rt, iterator_id, spare);
                 }
-                self.next();
+                self.next(pool, spare);
                 batch.next();
             }
         }
@@ -314,8 +367,8 @@ impl BatchStream {
             if t == ValueType::None {
                 break;
             }
-            builder.populate(self.curr_mut(), t, -1);
-            self.next();
+            builder.populate(self.curr_mut(), t, -1, spare);
+            self.next(pool, spare);
         }
 
         loop {
@@ -323,7 +376,7 @@ impl BatchStream {
             if t == ValueType::None {
                 break;
             }
-            builder.populate(batch, t, iterator_id);
+            builder.populate(batch, t, iterator_id, spare);
             batch.next();
         }
 
@@ -335,7 +388,15 @@ impl BatchStream {
             b.index = 0;
         }
         self.scratch = std::mem::replace(&mut self.batches, builder.done);
-        self.scratch.clear();
+        for mut b in self.scratch.drain(..) {
+            // populate() moved the histogram objects into builder.done; only Default holes
+            // remain here. Keep their lane capacity, but do not pollute the object pool.
+            b.histogram_values.clear();
+            b.float_histogram_values.clear();
+            if spare.len() < 8 {
+                spare.push(b);
+            }
+        }
     }
 }
 
@@ -346,6 +407,8 @@ pub(super) struct GoMergeIterator {
     heap: GoTimestampHeap,
     batches: BatchStream,
     curr_err: Option<mimir_storage::series::StorageError>,
+    pool: HistogramPool,
+    spare: Vec<Batch>,
 }
 
 impl GoMergeIterator {
@@ -359,9 +422,11 @@ impl GoMergeIterator {
                 prev_iterator_id: -1,
             },
             curr_err: None,
+            pool: HistogramPool::default(),
+            spare: Vec::new(),
         };
         for idx in 0..merged.its.len() {
-            if merged.its[idx].next(1) != ValueType::None {
+            if merged.its[idx].next(1, &mut merged.pool) != ValueType::None {
                 merged.heap.push_unordered(idx);
                 continue;
             }
@@ -390,13 +455,13 @@ impl GoMergeIterator {
                 }
                 break;
             }
-            self.batches.remove_first();
+            self.batches.remove_first(&mut self.pool, &mut self.spare);
         }
 
         if self.batches.len() == 0 {
             self.heap.clear();
             for idx in 0..self.its.len() {
-                if self.its[idx].seek(t, size) != ValueType::None {
+                if self.its[idx].seek(t, size, &mut self.pool) != ValueType::None {
                     self.heap.push_unordered(idx);
                     continue;
                 }
@@ -417,7 +482,7 @@ impl GoMergeIterator {
             return ValueType::None;
         }
         if self.batches.len() > 0 {
-            self.batches.remove_first();
+            self.batches.remove_first(&mut self.pool, &mut self.spare);
         }
         self.build_next_batch(size)
     }
@@ -430,10 +495,23 @@ impl GoMergeIterator {
                     break;
                 }
             }
-            let mut batch = self.its[top].batch_snapshot();
-            self.batches.merge(&mut batch, size, top as i32);
+            let mut batch = self.spare.pop().unwrap_or_default();
+            self.its[top].batch_snapshot_into(&mut batch, &mut self.pool);
+            self.batches.merge(
+                &mut batch,
+                size,
+                top as i32,
+                &mut self.pool,
+                &mut self.spare,
+            );
+            // The merge moved this snapshot's histogram objects into the stream.
+            batch.histogram_values.clear();
+            batch.float_histogram_values.clear();
+            if self.spare.len() < 8 {
+                self.spare.push(batch);
+            }
 
-            if self.its[top].next(size) != ValueType::None {
+            if self.its[top].next(size, &mut self.pool) != ValueType::None {
                 let its = &self.its;
                 self.heap.fix_top(&|g| its[g].at_time());
             } else {
@@ -475,25 +553,26 @@ impl GoMergeAdapter {
     }
 
     fn copy_curr_from_underlying(&mut self) {
+        self.underlying.pool.recycle_lanes(&mut self.curr);
         let src = self.underlying.batches.curr();
         let len = src.length;
-        self.curr.timestamps[..len].copy_from_slice(&src.timestamps[..len]);
-        self.curr.values[..len].copy_from_slice(&src.values[..len]);
-        self.curr.value_type = src.value_type;
-        self.curr.index = src.index;
-        self.curr.length = len;
+        self.curr.copy_fixed_from(src);
         self.curr.histogram_values.clear();
         self.curr.float_histogram_values.clear();
         match src.value_type {
             ValueType::Histogram => {
-                self.curr
-                    .histogram_values
-                    .extend(src.histogram_values.iter().take(len).cloned());
+                for h in &src.histogram_values[..len] {
+                    let mut dst = self.underlying.pool.get_h();
+                    copy_histogram_into(h, &mut dst);
+                    self.curr.histogram_values.push(dst);
+                }
             }
             ValueType::FloatHistogram => {
-                self.curr
-                    .float_histogram_values
-                    .extend(src.float_histogram_values.iter().take(len).cloned());
+                for h in &src.float_histogram_values[..len] {
+                    let mut dst = self.underlying.pool.get_fh();
+                    copy_float_histogram_into(h, &mut dst);
+                    self.curr.float_histogram_values.push(dst);
+                }
             }
             ValueType::Float | ValueType::None => {}
         }
@@ -628,6 +707,44 @@ impl GoMergeAdapter {
             _ => None,
         }
     }
+
+    pub(super) fn histogram_into(&self, dst: &mut Histogram) -> i64 {
+        match self.histogram() {
+            Some((t, h)) => {
+                copy_histogram_into(h, dst);
+                t
+            }
+            None => {
+                *dst = Histogram::default();
+                0
+            }
+        }
+    }
+
+    pub(super) fn float_histogram_into(&self, dst: &mut FloatHistogram) -> i64 {
+        match self.position() {
+            Some(idx) if self.curr.value_type == ValueType::Histogram => {
+                if let Some(h) = self.curr.histogram_values.get(idx) {
+                    h.to_float_in_place(dst);
+                    return self.curr.timestamps[idx];
+                }
+                *dst = FloatHistogram::default();
+                0
+            }
+            Some(idx) if self.curr.value_type == ValueType::FloatHistogram => {
+                if let Some(h) = self.curr.float_histogram_values.get(idx) {
+                    copy_float_histogram_into(h, dst);
+                    return self.curr.timestamps[idx];
+                }
+                *dst = FloatHistogram::default();
+                0
+            }
+            _ => {
+                *dst = FloatHistogram::default();
+                0
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -694,6 +811,7 @@ mod tests {
     #[test]
     fn batch_stream_moves_empty_float_batch_and_reuses_scratch_deque() {
         use super::{Batch, BatchStream};
+        use mimir_storage::chunk::HistogramPool;
         use std::collections::VecDeque;
 
         let mut stream = BatchStream {
@@ -711,7 +829,13 @@ mod tests {
             b
         };
         let mut b1 = make_float_batch(&[10, 20, 30], &[1.0, 2.0, 3.0]);
-        stream.merge(&mut b1, 4, 0);
+        stream.merge(
+            &mut b1,
+            4,
+            0,
+            &mut HistogramPool::default(),
+            &mut Vec::new(),
+        );
         // Empty-stream fast path moved b1 directly without populating scratch.
         assert_eq!(b1.length, 0);
         assert_eq!(stream.batches.len(), 1);
@@ -719,7 +843,13 @@ mod tests {
 
         // Warm overlapping merges populate scratch once and reuse both deque capacities.
         let mut b2 = make_float_batch(&[15, 25, 35], &[1.5, 2.5, 3.5]);
-        stream.merge(&mut b2, 4, 1);
+        stream.merge(
+            &mut b2,
+            4,
+            1,
+            &mut HistogramPool::default(),
+            &mut Vec::new(),
+        );
         let cap_batches = stream.batches.capacity();
         let cap_scratch = stream.scratch.capacity();
         assert!(cap_batches > 0 && cap_scratch > 0);
@@ -727,14 +857,56 @@ mod tests {
         for round in 0..10 {
             stream.batches.clear();
             let mut left = make_float_batch(&[100 + round, 102 + round], &[1.0, 2.0]);
-            stream.merge(&mut left, 4, 0);
+            stream.merge(
+                &mut left,
+                4,
+                0,
+                &mut HistogramPool::default(),
+                &mut Vec::new(),
+            );
 
             let mut right = make_float_batch(&[101 + round, 103 + round], &[1.5, 2.5]);
-            stream.merge(&mut right, 4, 1);
+            stream.merge(
+                &mut right,
+                4,
+                1,
+                &mut HistogramPool::default(),
+                &mut Vec::new(),
+            );
             assert_eq!(
                 stream.batches.capacity().max(stream.scratch.capacity()),
                 cap_batches.max(cap_scratch)
             );
         }
     }
+}
+#[test]
+fn spare_batch_shell_capacity_never_exceeds_eight() {
+    let mut pool = HistogramPool::default();
+    let mut spare = Vec::new();
+    let mut stream = BatchStream {
+        batches: std::collections::VecDeque::new(),
+        scratch: std::collections::VecDeque::new(),
+        prev_iterator_id: -1,
+    };
+    for i in 0..64 {
+        let mut b = Batch::default();
+        b.value_type = ValueType::Histogram;
+        b.length = 1;
+        b.histogram_values.push(mimir_tsdb::chunkenc::Histogram {
+            count: i,
+            positive_spans: vec![mimir_tsdb::chunkenc::HistogramSpan {
+                offset: 0,
+                length: 1,
+            }],
+            positive_buckets: vec![1],
+            ..Default::default()
+        });
+        stream.merge(&mut b, 4, 0, &mut pool, &mut spare);
+        while stream.batches.len() > 1 {
+            stream.remove_first(&mut pool, &mut spare);
+        }
+        assert!(spare.len() <= 8, "spare shells: {}", spare.len());
+    }
+    assert!(spare.len() <= 8);
 }

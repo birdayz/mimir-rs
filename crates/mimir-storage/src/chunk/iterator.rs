@@ -152,6 +152,26 @@ impl Default for Batch {
 }
 
 impl Batch {
+    /// Resets the batch header while retaining lane capacity.
+    #[inline]
+    pub fn reset_header(&mut self, vt: ValueType) {
+        self.value_type = vt;
+        self.index = 0;
+        self.length = 0;
+        self.iterator_ids.fill(0);
+    }
+
+    /// Copies all fixed-width lanes and header state, leaving histogram lanes untouched.
+    #[inline]
+    pub fn copy_fixed_from(&mut self, src: &Batch) {
+        self.timestamps = src.timestamps;
+        self.values = src.values;
+        self.value_type = src.value_type;
+        self.index = src.index;
+        self.length = src.length;
+        self.iterator_ids = src.iterator_ids;
+    }
+
     /// Go `Batch.HasNext`.
     #[inline]
     pub fn has_next(&self) -> ValueType {
@@ -262,6 +282,30 @@ pub trait Iterator: std::fmt::Debug + Send {
     fn at_float_histogram_ref(&self) -> Option<(i64, &FloatHistogram)> {
         None
     }
+
+    fn batch_into(
+        &mut self,
+        size: usize,
+        vt: ValueType,
+        out: &mut Batch,
+        pool: &mut super::histogram_pool::HistogramPool,
+    ) {
+        pool.recycle_lanes(out);
+        *out = self.batch(size, vt);
+    }
+
+    fn at_histogram_into(&mut self, dst: &mut Histogram) -> i64 {
+        let (t, h) = self.at_histogram();
+        *dst = h;
+        t
+    }
+
+    fn at_float_histogram_into(&mut self, dst: &mut FloatHistogram) -> i64 {
+        let (t, h) = self.at_float_histogram();
+        *dst = h;
+        t
+    }
+
     fn timestamp(&self) -> i64;
     fn at_st(&self) -> i64;
     fn batch(&mut self, size: usize, value_type: ValueType) -> Batch;
@@ -1410,41 +1454,6 @@ impl Iterator for StreamingXorIterator {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct BitCursor {
-    byte_pos: usize,
-    bit_skip: u8,
-}
-
-impl BitCursor {
-    #[inline]
-    fn reset(&mut self) {
-        self.byte_pos = 0;
-        self.bit_skip = 0;
-    }
-
-    #[inline]
-    fn reader<'a>(
-        &self,
-        payload: &'a [u8],
-    ) -> Result<chunkenc::bstream::BitReader<'a>, TsdbChunkError> {
-        let slice = payload.get(self.byte_pos..).unwrap_or(&[]);
-        let mut br = chunkenc::bstream::BitReader::new(slice);
-        if self.bit_skip != 0 {
-            br.read_bits(self.bit_skip)?;
-        }
-        Ok(br)
-    }
-
-    #[inline]
-    fn save(&mut self, br: &chunkenc::bstream::BitReader<'_>) {
-        let (consumed_bytes, free_bits) = br.consumed_bytes_and_free_bits();
-        let total_bits = self.byte_pos * 8 + consumed_bytes * 8 - usize::from(free_bits);
-        self.byte_pos = total_bits / 8;
-        self.bit_skip = (total_bits % 8) as u8;
-    }
-}
-
 #[inline]
 fn xor_read_bits(
     br: &mut chunkenc::bstream::BitReader<'_>,
@@ -2303,7 +2312,7 @@ const HISTOGRAM_HEADER_SIZE: usize = 3;
 
 #[derive(Debug)]
 struct HistogramState {
-    cursor: BitCursor,
+    rd: chunkenc::bstream::BitReaderState,
     num_total: u16,
     num_read: u16,
     counter_reset_header: chunkenc::CounterResetHeader,
@@ -2328,7 +2337,7 @@ struct HistogramState {
 impl Default for HistogramState {
     fn default() -> Self {
         Self {
-            cursor: BitCursor::default(),
+            rd: chunkenc::bstream::BitReaderState::default(),
             num_total: 0,
             num_read: 0,
             counter_reset_header: chunkenc::CounterResetHeader::UnknownCounterReset,
@@ -2355,7 +2364,7 @@ impl Default for HistogramState {
 impl HistogramState {
     fn rewind(&mut self, chunk: &chunkenc::EncodedChunk) {
         let b = chunk.as_bytes();
-        self.cursor.reset();
+        self.rd = chunkenc::bstream::BitReaderState::default();
         self.num_read = 0;
         self.t = i64::MIN;
         self.t_delta = 0;
@@ -2541,15 +2550,9 @@ impl HistogramState {
         if self.err.is_some() || self.num_read == self.num_total {
             return false;
         }
-        let mut br = match self.cursor.reader(payload) {
-            Ok(br) => br,
-            Err(e) => {
-                self.err = Some(ChunkError::from(e));
-                return false;
-            }
-        };
+        let mut br = chunkenc::bstream::BitReader::resume(payload, self.rd);
         let res = self.decode_next_br(&mut br);
-        self.cursor.save(&br);
+        self.rd = br.state();
         match res {
             Ok(true) => {
                 self.materialize_reduced_if_needed();
@@ -2626,13 +2629,7 @@ impl Iterator for StreamingHistogramIterator {
             .as_bytes()
             .get(HISTOGRAM_HEADER_SIZE..)
             .unwrap_or(&[]);
-        let mut br = match self.st.cursor.reader(payload) {
-            Ok(br) => br,
-            Err(e) => {
-                self.st.err = Some(ChunkError::from(e));
-                return ValueType::None;
-            }
-        };
+        let mut br = chunkenc::bstream::BitReader::resume(payload, self.st.rd);
         let mut found = false;
         loop {
             match self.st.decode_next_br(&mut br) {
@@ -2649,7 +2646,7 @@ impl Iterator for StreamingHistogramIterator {
                 }
             }
         }
-        self.st.cursor.save(&br);
+        self.st.rd = br.state();
         if found {
             self.st.materialize_reduced_if_needed();
             ValueType::Histogram
@@ -2690,6 +2687,36 @@ impl Iterator for StreamingHistogramIterator {
         } else {
             (t, h.to_float())
         }
+    }
+
+    fn at_histogram_into(&mut self, dst: &mut Histogram) -> i64 {
+        let Some((t, h)) = self.st.at_histogram_ref() else {
+            panic!("cannot call xorIterator.AtHistogram");
+        };
+        super::histogram_pool::copy_histogram_into(h, dst);
+        t
+    }
+
+    fn at_float_histogram_into(&mut self, dst: &mut FloatHistogram) -> i64 {
+        let Some((t, h)) = self.st.at_histogram_ref() else {
+            panic!("no float histogram");
+        };
+        if chunkenc::is_stale_nan(h.sum) {
+            dst.counter_reset_hint = chunkenc::CounterResetHint::UnknownCounterReset;
+            dst.schema = 0;
+            dst.zero_threshold = 0.0;
+            dst.zero_count = 0.0;
+            dst.count = 0.0;
+            dst.sum = chunkenc::stale_nan();
+            dst.positive_spans.clear();
+            dst.negative_spans.clear();
+            dst.positive_buckets.clear();
+            dst.negative_buckets.clear();
+            dst.custom_values.clear();
+        } else {
+            h.to_float_in_place(dst);
+        }
+        t
     }
 
     fn at_histogram_ref(&self) -> Option<(i64, &Histogram)> {
@@ -2742,13 +2769,7 @@ impl Iterator for StreamingHistogramIterator {
             .as_bytes()
             .get(HISTOGRAM_HEADER_SIZE..)
             .unwrap_or(&[]);
-        let mut br = match self.st.cursor.reader(payload) {
-            Ok(br) => br,
-            Err(e) => {
-                self.st.err = Some(ChunkError::from(e));
-                return batch;
-            }
-        };
+        let mut br = chunkenc::bstream::BitReader::resume(payload, self.st.rd);
         loop {
             self.st.materialize_reduced_if_needed();
             if let Some((t, h)) = self.st.at_histogram_ref() {
@@ -2768,8 +2789,66 @@ impl Iterator for StreamingHistogramIterator {
                 }
             }
         }
-        self.st.cursor.save(&br);
+        self.st.rd = br.state();
         batch
+    }
+
+    fn batch_into(
+        &mut self,
+        size: usize,
+        value_type: ValueType,
+        batch: &mut Batch,
+        pool: &mut super::histogram_pool::HistogramPool,
+    ) {
+        pool.recycle_lanes(batch);
+        batch.reset_header(value_type);
+        if size == 0 || value_type == ValueType::None || self.st.err.is_some() {
+            return;
+        }
+        assert!(
+            matches!(
+                value_type,
+                ValueType::Float | ValueType::Histogram | ValueType::FloatHistogram
+            ),
+            "invalid chunk encoding {value_type:?}"
+        );
+        if !self.st.has_current {
+            return;
+        }
+        assert!(
+            value_type == ValueType::Histogram,
+            "chunk encoding expected to be consistent in chunk start {:?} now {:?}",
+            value_type,
+            ValueType::Histogram
+        );
+        let payload = self
+            .chunk
+            .as_bytes()
+            .get(HISTOGRAM_HEADER_SIZE..)
+            .unwrap_or(&[]);
+        let mut br = chunkenc::bstream::BitReader::resume(payload, self.st.rd);
+        loop {
+            self.st.materialize_reduced_if_needed();
+            if let Some((t, h)) = self.st.at_histogram_ref() {
+                batch.timestamps[batch.length] = t;
+                let mut dst = pool.get_h();
+                super::histogram_pool::copy_histogram_into(h, &mut dst);
+                batch.histogram_values.push(dst);
+                batch.length += 1;
+            }
+            if batch.length >= size {
+                break;
+            }
+            match self.st.decode_next_br(&mut br) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    self.st.err = Some(ChunkError::from(e));
+                    break;
+                }
+            }
+        }
+        self.st.rd = br.state();
     }
 
     fn err(&self) -> Option<ChunkError> {
@@ -2791,7 +2870,7 @@ impl Iterator for StreamingHistogramIterator {
 
 #[derive(Debug)]
 struct FloatHistogramState {
-    cursor: BitCursor,
+    rd: chunkenc::bstream::BitReaderState,
     num_total: u16,
     num_read: u16,
     counter_reset_header: chunkenc::CounterResetHeader,
@@ -2820,7 +2899,7 @@ struct FloatHistogramState {
 impl Default for FloatHistogramState {
     fn default() -> Self {
         Self {
-            cursor: BitCursor::default(),
+            rd: chunkenc::bstream::BitReaderState::default(),
             num_total: 0,
             num_read: 0,
             counter_reset_header: chunkenc::CounterResetHeader::UnknownCounterReset,
@@ -2851,7 +2930,7 @@ impl Default for FloatHistogramState {
 impl FloatHistogramState {
     fn rewind(&mut self, chunk: &chunkenc::EncodedChunk) {
         let b = chunk.as_bytes();
-        self.cursor.reset();
+        self.rd = chunkenc::bstream::BitReaderState::default();
         self.num_read = 0;
         self.t = i64::MIN;
         self.t_delta = 0;
@@ -3052,15 +3131,9 @@ impl FloatHistogramState {
         if self.err.is_some() || self.num_read == self.num_total {
             return false;
         }
-        let mut br = match self.cursor.reader(payload) {
-            Ok(br) => br,
-            Err(e) => {
-                self.err = Some(ChunkError::from(e));
-                return false;
-            }
-        };
+        let mut br = chunkenc::bstream::BitReader::resume(payload, self.rd);
         let res = self.decode_next_br(&mut br);
-        self.cursor.save(&br);
+        self.rd = br.state();
         match res {
             Ok(true) => {
                 self.materialize_reduced_if_needed();
@@ -3137,13 +3210,7 @@ impl Iterator for StreamingFloatHistogramIterator {
             .as_bytes()
             .get(HISTOGRAM_HEADER_SIZE..)
             .unwrap_or(&[]);
-        let mut br = match self.st.cursor.reader(payload) {
-            Ok(br) => br,
-            Err(e) => {
-                self.st.err = Some(ChunkError::from(e));
-                return ValueType::None;
-            }
-        };
+        let mut br = chunkenc::bstream::BitReader::resume(payload, self.st.rd);
         let mut found = false;
         loop {
             match self.st.decode_next_br(&mut br) {
@@ -3160,7 +3227,7 @@ impl Iterator for StreamingFloatHistogramIterator {
                 }
             }
         }
-        self.st.cursor.save(&br);
+        self.st.rd = br.state();
         if found {
             self.st.materialize_reduced_if_needed();
             ValueType::FloatHistogram
@@ -3188,6 +3255,14 @@ impl Iterator for StreamingFloatHistogramIterator {
             panic!("no float histogram");
         };
         (t, h.clone())
+    }
+
+    fn at_float_histogram_into(&mut self, dst: &mut FloatHistogram) -> i64 {
+        let Some((t, h)) = self.st.at_float_histogram_ref() else {
+            panic!("no float histogram");
+        };
+        super::histogram_pool::copy_float_histogram_into(h, dst);
+        t
     }
 
     fn at_float_histogram_ref(&self) -> Option<(i64, &FloatHistogram)> {
@@ -3240,13 +3315,7 @@ impl Iterator for StreamingFloatHistogramIterator {
             .as_bytes()
             .get(HISTOGRAM_HEADER_SIZE..)
             .unwrap_or(&[]);
-        let mut br = match self.st.cursor.reader(payload) {
-            Ok(br) => br,
-            Err(e) => {
-                self.st.err = Some(ChunkError::from(e));
-                return batch;
-            }
-        };
+        let mut br = chunkenc::bstream::BitReader::resume(payload, self.st.rd);
         loop {
             self.st.materialize_reduced_if_needed();
             if let Some((t, h)) = self.st.at_float_histogram_ref() {
@@ -3266,8 +3335,66 @@ impl Iterator for StreamingFloatHistogramIterator {
                 }
             }
         }
-        self.st.cursor.save(&br);
+        self.st.rd = br.state();
         batch
+    }
+
+    fn batch_into(
+        &mut self,
+        size: usize,
+        value_type: ValueType,
+        batch: &mut Batch,
+        pool: &mut super::histogram_pool::HistogramPool,
+    ) {
+        pool.recycle_lanes(batch);
+        batch.reset_header(value_type);
+        if size == 0 || value_type == ValueType::None || self.st.err.is_some() {
+            return;
+        }
+        assert!(
+            matches!(
+                value_type,
+                ValueType::Float | ValueType::Histogram | ValueType::FloatHistogram
+            ),
+            "invalid chunk encoding {value_type:?}"
+        );
+        if !self.st.has_current {
+            return;
+        }
+        assert!(
+            value_type == ValueType::FloatHistogram,
+            "chunk encoding expected to be consistent in chunk start {:?} now {:?}",
+            value_type,
+            ValueType::FloatHistogram
+        );
+        let payload = self
+            .chunk
+            .as_bytes()
+            .get(HISTOGRAM_HEADER_SIZE..)
+            .unwrap_or(&[]);
+        let mut br = chunkenc::bstream::BitReader::resume(payload, self.st.rd);
+        loop {
+            self.st.materialize_reduced_if_needed();
+            if let Some((t, h)) = self.st.at_float_histogram_ref() {
+                batch.timestamps[batch.length] = t;
+                let mut dst = pool.get_fh();
+                super::histogram_pool::copy_float_histogram_into(h, &mut dst);
+                batch.float_histogram_values.push(dst);
+                batch.length += 1;
+            }
+            if batch.length >= size {
+                break;
+            }
+            match self.st.decode_next_br(&mut br) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    self.st.err = Some(ChunkError::from(e));
+                    break;
+                }
+            }
+        }
+        self.st.rd = br.state();
     }
 
     fn err(&self) -> Option<ChunkError> {
@@ -3434,6 +3561,10 @@ pub(crate) fn new_decoded_iterator(chunk: &chunkenc::EncodedChunk) -> Box<dyn It
 #[cfg(test)]
 #[path = "iterator_batch_tests.rs"]
 mod iterator_batch_tests;
+
+#[cfg(test)]
+#[path = "w8a_histogram_tests.rs"]
+mod w8a_histogram_tests;
 
 #[cfg(test)]
 mod streaming_xor_tests {

@@ -146,6 +146,7 @@ fn matrix_series() -> Vec<PromSeriesJson> {
             .collect::<Vec<_>>()
     };
     let native = |t: i64, count: f64, sum: f64, pb: Vec<f64>| HistogramJson {
+        st: 0,
         timestamp_ms: t,
         schema: 0,
         zero_threshold: 0.001,

@@ -105,6 +105,7 @@ fn to_rust_float_hist(h: &HistogramJson) -> FloatHistogram {
 
 fn from_rust_hist(t: i64, h: &Histogram) -> HistogramJson {
     HistogramJson {
+        st: 0,
         timestamp_ms: t,
         schema: h.schema,
         zero_threshold: h.zero_threshold,
@@ -141,6 +142,7 @@ fn from_rust_hist(t: i64, h: &Histogram) -> HistogramJson {
 
 fn from_rust_float_hist(t: i64, fh: &FloatHistogram) -> HistogramJson {
     HistogramJson {
+        st: 0,
         timestamp_ms: t,
         schema: fh.schema,
         zero_threshold: fh.zero_threshold,

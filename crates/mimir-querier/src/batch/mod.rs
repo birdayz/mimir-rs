@@ -7,6 +7,7 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use mimir_storage::chunk::histogram_pool::HISTOGRAM_POOL_MAX;
 use mimir_storage::chunk::{
     Batch, EncodedChunk, Encoding, Iterator as ChunkIterator, SamplePair, ValueType, BATCH_SIZE,
 };
@@ -151,14 +152,6 @@ impl PendingBatch {
         self.len + self.other.len()
     }
 
-    #[inline]
-    fn clear(&mut self) {
-        self.start = 0;
-        self.len = 0;
-        self.chunk_through = i64::MIN;
-        self.other.clear();
-    }
-
     fn push(&mut self, sample: PendingSample) {
         debug_assert_eq!(self.len, 0, "flat and boxed lanes must stay disjoint");
         self.other.push_back(sample);
@@ -238,6 +231,10 @@ struct NonOverlappingIterator {
     /// false once a scan fallback observed a non-float/terminal value; do not retry
     /// the optional bulk fill on this chunk.
     cur_fill_ok: bool,
+    #[allow(clippy::vec_box)]
+    hbox: Vec<Box<mimir_tsdb::chunkenc::Histogram>>,
+    #[allow(clippy::vec_box)]
+    fhbox: Vec<Box<mimir_tsdb::chunkenc::FloatHistogram>>,
 }
 
 impl NonOverlappingIterator {
@@ -256,6 +253,64 @@ impl NonOverlappingIterator {
             latent_err: None,
             batch_size: 1,
             cur_fill_ok: true,
+            hbox: Vec::new(),
+            fhbox: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn recycle_value(&mut self, value: PendingValue) {
+        match value {
+            PendingValue::Histogram(b) => {
+                if self.hbox.len() < HISTOGRAM_POOL_MAX {
+                    self.hbox.push(b);
+                }
+            }
+            PendingValue::FloatHistogram(b) => {
+                if self.fhbox.len() < HISTOGRAM_POOL_MAX {
+                    self.fhbox.push(b);
+                }
+            }
+            PendingValue::Float(_) => {}
+        }
+    }
+
+    #[allow(clippy::vec_box)]
+    fn recycle_batch_values(
+        batch: &mut PendingBatch,
+        hbox: &mut Vec<Box<mimir_tsdb::chunkenc::Histogram>>,
+        fhbox: &mut Vec<Box<mimir_tsdb::chunkenc::FloatHistogram>>,
+    ) {
+        batch.start = 0;
+        batch.len = 0;
+        for sample in batch.other.drain(..) {
+            match sample.value {
+                PendingValue::Histogram(b) => {
+                    if hbox.len() < HISTOGRAM_POOL_MAX {
+                        hbox.push(b);
+                    }
+                }
+                PendingValue::FloatHistogram(b) => {
+                    if fhbox.len() < HISTOGRAM_POOL_MAX {
+                        fhbox.push(b);
+                    }
+                }
+                PendingValue::Float(_) => {}
+            }
+        }
+    }
+
+    #[inline]
+    fn set_emitted(&mut self, sample: PendingSample) {
+        if let Some(old) = self.emitted.replace(sample) {
+            self.recycle_value(old.value);
+        }
+    }
+
+    #[inline]
+    fn clear_emitted(&mut self) {
+        if let Some(old) = self.emitted.take() {
+            self.recycle_value(old.value);
         }
     }
 
@@ -391,7 +446,8 @@ impl NonOverlappingIterator {
                 }
                 ValueType::Histogram => {
                     self.cur_fill_ok = false;
-                    let (t, h) = iter.at_histogram();
+                    let mut h = self.hbox.pop().unwrap_or_default();
+                    let t = iter.at_histogram_into(&mut h);
                     let ra = &mut self.read_ahead;
                     if ra.other.is_empty() {
                         let mut other = VecDeque::new();
@@ -412,14 +468,15 @@ impl NonOverlappingIterator {
                     ra.other.push_back(PendingSample {
                         vt,
                         t,
-                        value: PendingValue::Histogram(Box::new(h)),
+                        value: PendingValue::Histogram(h),
                         chunk_through,
                     });
                     produced += 1;
                 }
                 ValueType::FloatHistogram => {
                     self.cur_fill_ok = false;
-                    let (t, h) = iter.at_float_histogram();
+                    let mut h = self.fhbox.pop().unwrap_or_default();
+                    let t = iter.at_float_histogram_into(&mut h);
                     let ra = &mut self.read_ahead;
                     if ra.other.is_empty() {
                         let mut other = VecDeque::new();
@@ -440,7 +497,7 @@ impl NonOverlappingIterator {
                     ra.other.push_back(PendingSample {
                         vt,
                         t,
-                        value: PendingValue::FloatHistogram(Box::new(h)),
+                        value: PendingValue::FloatHistogram(h),
                         chunk_through,
                     });
                     produced += 1;
@@ -474,7 +531,7 @@ impl NonOverlappingIterator {
         }
         let sample = self.curr.take_at(0);
         let vt = sample.vt;
-        self.emitted = Some(sample);
+        self.set_emitted(sample);
         self.batch_exhausted = false;
         vt
     }
@@ -516,7 +573,7 @@ impl NonOverlappingIterator {
                 if self.curr.other.front().expect("other front").vt != ValueType::Float {
                     let sample = self.curr.take_at(0);
                     let vt = sample.vt;
-                    self.emitted = Some(sample);
+                    self.set_emitted(sample);
                     self.batch_exhausted = false;
                     return (n, vt);
                 }
@@ -527,7 +584,7 @@ impl NonOverlappingIterator {
                 boundary = Some(sample.chunk_through);
                 dst[n] = (sample.t, value);
                 n += 1;
-                self.emitted = Some(sample);
+                self.set_emitted(sample);
                 self.batch_exhausted = false;
                 if dst[n - 1].0 >= stop_after_t {
                     return (n, ValueType::Float);
@@ -548,7 +605,7 @@ impl NonOverlappingIterator {
             let last_t = dst[n + take - 1].0;
             boundary = Some(self.curr.chunk_through);
             n += take;
-            self.emitted = Some(PendingSample {
+            self.set_emitted(PendingSample {
                 vt: ValueType::Float,
                 t: last_t,
                 value: PendingValue::Float(dst[n - 1].1),
@@ -618,20 +675,22 @@ impl NonOverlappingIterator {
                     });
                 }
                 ValueType::Histogram => {
-                    let (t, h) = iter.at_histogram();
+                    let mut h = self.hbox.pop().unwrap_or_default();
+                    let t = iter.at_histogram_into(&mut h);
                     return Some(PendingSample {
                         vt,
                         t,
-                        value: PendingValue::Histogram(Box::new(h)),
+                        value: PendingValue::Histogram(h),
                         chunk_through,
                     });
                 }
                 ValueType::FloatHistogram => {
-                    let (t, h) = iter.at_float_histogram();
+                    let mut h = self.fhbox.pop().unwrap_or_default();
+                    let t = iter.at_float_histogram_into(&mut h);
                     return Some(PendingSample {
                         vt,
                         t,
-                        value: PendingValue::FloatHistogram(Box::new(h)),
+                        value: PendingValue::FloatHistogram(h),
                         chunk_through,
                     });
                 }
@@ -654,11 +713,12 @@ impl NonOverlappingIterator {
         }
         if let Some(idx) = self.curr.position(timestamp) {
             for _ in 0..idx {
-                self.curr.take_at(0);
+                let discarded = self.curr.take_at(0);
+                self.recycle_value(discarded.value);
             }
             let sample = self.curr.take_at(0);
             let vt = sample.vt;
-            self.emitted = Some(sample);
+            self.set_emitted(sample);
             return vt;
         }
         // chunkIterator.Seek first reuses its read-ahead batch when the target leaves at
@@ -667,11 +727,12 @@ impl NonOverlappingIterator {
         if let Some(idx) = self.read_ahead.position(timestamp) {
             if idx + 1 < self.read_ahead.total_len() {
                 let mut batch = self.read_ahead.split_off(idx);
-                self.read_ahead.clear();
+                Self::recycle_batch_values(&mut self.read_ahead, &mut self.hbox, &mut self.fhbox);
+                Self::recycle_batch_values(&mut self.curr, &mut self.hbox, &mut self.fhbox);
                 let sample = batch.take_at(0);
                 let vt = sample.vt;
                 self.curr = batch;
-                self.emitted = Some(sample);
+                self.set_emitted(sample);
                 self.batch_exhausted = false;
                 self.batch_size = 1;
                 self.decode_read_ahead(1, false);
@@ -681,8 +742,8 @@ impl NonOverlappingIterator {
 
         // The current batch cannot satisfy the seek: Go's mergeIterator.Seek re-seeks every
         // partition, and nonOverlappingIterator.Err() reports the failed chunk.
-        self.curr.clear();
-        self.read_ahead.clear();
+        Self::recycle_batch_values(&mut self.curr, &mut self.hbox, &mut self.fhbox);
+        Self::recycle_batch_values(&mut self.read_ahead, &mut self.hbox, &mut self.fhbox);
         if let Some(err) = self.latent_err.take() {
             // FindAtOrAfter starts a fresh chunk iterator only when AtT is past the seek
             // target; otherwise the latched decode error wins.
@@ -693,7 +754,7 @@ impl NonOverlappingIterator {
                     .is_some_and(|iter| iter.timestamp() > timestamp);
             if !rewind {
                 self.err = Some(err);
-                self.emitted = None;
+                self.clear_emitted();
                 return ValueType::None;
             }
             let chunk_idx = self.next_chunk_idx - 1;
@@ -701,11 +762,11 @@ impl NonOverlappingIterator {
             self.cur_iter = Some(self.chunks[chunk_idx].data.new_iterator(old_iter));
         }
         let Some(sample) = self.seek_decode(timestamp) else {
-            self.emitted = None;
+            self.clear_emitted();
             return ValueType::None;
         };
         let vt = sample.vt;
-        self.emitted = Some(sample);
+        self.set_emitted(sample);
         self.batch_exhausted = false;
         // mergeIterator.Seek builds a one-sample batch and reads one sample ahead; the
         // adapter's batch-size ramp restarts at 1.
@@ -748,6 +809,23 @@ impl NonOverlappingIterator {
             Some((PendingValue::FloatHistogram(h), t)) => (t, (**h).clone()),
             Some((PendingValue::Histogram(h), t)) => (t, h.to_float()),
             _ => (0, Default::default()),
+        }
+    }
+
+    fn at_tsdb_float_histogram_into(&self, dst: &mut mimir_tsdb::chunkenc::FloatHistogram) -> i64 {
+        match self.emitted.as_ref().map(|s| (&s.value, s.t)) {
+            Some((PendingValue::FloatHistogram(h), t)) => {
+                mimir_storage::chunk::histogram_pool::copy_float_histogram_into(h, dst);
+                t
+            }
+            Some((PendingValue::Histogram(h), t)) => {
+                h.to_float_in_place(dst);
+                t
+            }
+            _ => {
+                *dst = Default::default();
+                0
+            }
         }
     }
 
@@ -945,13 +1023,18 @@ impl SeriesIterator for BatchIterator {
     fn at_histogram(&self) -> (i64, mimir_proto::compat::PromHistogram) {
         match &self.inner {
             BatchInner::NonOverlapping(it) => it.at_histogram(),
-            BatchInner::Merged(it) => match it.histogram() {
-                Some((timestamp, histogram)) => (
-                    timestamp,
-                    super::block::integer_histogram_to_prom_for_batch(histogram),
-                ),
-                None => (0, Default::default()),
-            },
+            BatchInner::Merged(it) => {
+                let mut histogram = mimir_tsdb::chunkenc::Histogram::default();
+                let t = it.histogram_into(&mut histogram);
+                if t == 0 && histogram == Default::default() {
+                    (0, Default::default())
+                } else {
+                    (
+                        t,
+                        super::block::integer_histogram_to_prom_for_batch(&histogram),
+                    )
+                }
+            }
             BatchInner::MergedFloat(_) => (0, Default::default()),
         }
     }
@@ -989,6 +1072,17 @@ impl SeriesIterator for BatchIterator {
                 }
             }
             BatchInner::MergedFloat(_) => (0, Default::default()),
+        }
+    }
+
+    fn at_tsdb_float_histogram_into(&self, dst: &mut mimir_tsdb::chunkenc::FloatHistogram) -> i64 {
+        match &self.inner {
+            BatchInner::NonOverlapping(it) => it.at_tsdb_float_histogram_into(dst),
+            BatchInner::Merged(it) => it.float_histogram_into(dst),
+            BatchInner::MergedFloat(_) => {
+                *dst = Default::default();
+                0
+            }
         }
     }
     fn at_t(&self) -> i64 {
@@ -1623,6 +1717,13 @@ mod next_float_batch_tests {
 #[cfg(test)]
 #[path = "batch_float_tests.rs"]
 mod batch_float_tests;
+
+#[cfg(test)]
+mod legacy_batch;
+
+#[cfg(test)]
+#[path = "w8a_golden_tests.rs"]
+mod w8a_golden_tests;
 
 #[cfg(test)]
 #[path = "go_merge_float_tests.rs"]

@@ -121,6 +121,12 @@ pub trait SeriesIterator: Send {
 
     fn at_histogram(&self) -> (i64, PromHistogram);
     fn at_float_histogram(&self) -> (i64, PromFloatHistogram);
+    /// Go AtFloatHistogram(fh): fills dst, reusing its capacity. Default keeps current behaviour.
+    fn at_tsdb_float_histogram_into(&self, dst: &mut mimir_tsdb::chunkenc::FloatHistogram) -> i64 {
+        let (t, h) = self.at_tsdb_float_histogram();
+        *dst = h;
+        t
+    }
     fn at_tsdb_float_histogram(&self) -> (i64, mimir_tsdb::chunkenc::FloatHistogram) {
         let (t, h) = self.at_float_histogram();
         (

@@ -336,7 +336,9 @@ impl Histogram {
 
     /// Converts this integer histogram into a [`FloatHistogram`] matching Go `Histogram.ToFloat`.
     pub fn to_float(&self) -> FloatHistogram {
-        self.to_float_into(None)
+        let mut fh = FloatHistogram::default();
+        self.to_float_in_place(&mut fh);
+        fh
     }
 }
 
@@ -2134,15 +2136,7 @@ impl Histogram {
         self
     }
 
-    pub fn to_float_into(&self, dst: Option<&mut FloatHistogram>) -> FloatHistogram {
-        let mut owned;
-        let fh = match dst {
-            Some(d) => d,
-            None => {
-                owned = FloatHistogram::default();
-                &mut owned
-            }
-        };
+    pub fn to_float_in_place(&self, fh: &mut FloatHistogram) {
         fh.counter_reset_hint = self.counter_reset_hint;
         fh.schema = self.schema;
         fh.count = self.count as f64;
@@ -2152,7 +2146,7 @@ impl Histogram {
             fh.zero_count = 0.0;
             fh.negative_spans.clear();
             fh.negative_buckets.clear();
-            fh.custom_values = self.custom_values.clone();
+            fh.custom_values.clone_from(&self.custom_values);
         } else {
             fh.zero_threshold = self.zero_threshold;
             fh.zero_count = self.zero_count as f64;
@@ -2174,7 +2168,20 @@ impl Histogram {
             cur = cur.wrapping_add(b);
             fh.positive_buckets.push(cur as f64);
         }
-        fh.clone()
+    }
+
+    pub fn to_float_into(&self, dst: Option<&mut FloatHistogram>) -> FloatHistogram {
+        let mut owned = FloatHistogram::default();
+        match dst {
+            Some(d) => {
+                self.to_float_in_place(d);
+                d.clone()
+            }
+            None => {
+                self.to_float_in_place(&mut owned);
+                owned
+            }
+        }
     }
 
     pub fn reduce_resolution(&mut self, target_schema: i32) -> Result<(), ReduceResolutionError> {
