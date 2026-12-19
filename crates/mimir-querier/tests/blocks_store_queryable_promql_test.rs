@@ -132,7 +132,7 @@ impl EngineSeriesSet for SetAdapter {
     }
 
     fn err(&self) -> Option<String> {
-        self.inner.lock().ok()?.err()
+        self.inner.lock().ok()?.err().map(|err| err.to_string())
     }
 
     fn warnings(&self) -> Vec<String> {

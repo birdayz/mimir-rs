@@ -26,7 +26,7 @@ fn go_metaconvert() -> PathBuf {
     static BUILT: OnceLock<std::result::Result<PathBuf, String>> = OnceLock::new();
     match BUILT.get_or_init(|| {
         let root = workspace_root();
-        let bin = root.join("target/go-metaconvert");
+        let bin = mimir_conformance::oracle::go_helper_bin("metaconvert");
         if bin.exists() {
             return Ok(bin);
         }
@@ -49,7 +49,7 @@ fn go_metaconvert() -> PathBuf {
 }
 
 fn rust_metaconvert() -> PathBuf {
-    let path = workspace_root().join("target/debug/metaconvert");
+    let path = mimir_conformance::oracle::rust_debug_bin("metaconvert");
     assert!(
         path.exists(),
         "missing {}; build it with cargo build -p mimir-metaconvert",

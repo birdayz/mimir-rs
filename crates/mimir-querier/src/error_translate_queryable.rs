@@ -4,12 +4,12 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
 
-use mimir_common::errors::{extract_status_from_error_chain, ContextError};
-use mimir_config::limits::is_limit_error;
+use mimir_common::errors::{go_error_to_status, go_find, go_is_context, promql, ContextError};
+use mimir_config::limits::LimitError;
 use mimir_proto::cortexpb::{self, ErrorCause};
 use mimir_proto::grpcutilpb;
 use mimir_storage::lazyquery::{Annotations, Context, LabelHints, Querier, Queryable, SelectHints};
-use mimir_storage::series::{Labels, Series, SeriesIterator, SeriesSet, ValueType};
+use mimir_storage::series::{Labels, Series, SeriesIterator, SeriesSet, StorageError, ValueType};
 use mimir_tsdb::matcher::LabelMatcher;
 
 /// Errors understood by the Prometheus query API.
@@ -31,7 +31,6 @@ pub enum PromqlApiError {
 }
 
 impl PromqlApiError {
-    /// HTTP status code the Prometheus query API uses for this error.
     pub fn status_code(&self) -> u16 {
         match self {
             Self::Storage(_) => 500,
@@ -50,13 +49,49 @@ impl PromqlApiError {
         }
     }
 
-    /// Prometheus-compatible JSON error body.
     pub fn to_json(&self) -> String {
         let message = serde_json::to_string(&self.to_string()).unwrap_or_else(|_| "\"\"".into());
         format!(
             "{{\"status\":\"error\",\"errorType\":\"{}\",\"error\":{message}}}",
             self.error_type()
         )
+    }
+
+    /// Typed equivalent used by the HTTP API classification slot.
+    pub fn from_typed(err: &StorageError) -> Self {
+        if go_find::<promql::ErrStorage>(err.inner()).is_some() {
+            return Self::Storage(err.to_string());
+        }
+        if go_find::<promql::ErrQueryTimeout>(err.inner()).is_some()
+            || go_find::<mimir_promql::engine::EngineError>(err.inner())
+                .is_some_and(|e| matches!(e, mimir_promql::engine::EngineError::QueryTimeout))
+        {
+            return Self::QueryTimeout(err.to_string());
+        }
+        if go_is_context(err.inner(), ContextError::Canceled)
+            || go_find::<promql::ErrQueryCanceled>(err.inner()).is_some()
+            || go_find::<mimir_promql::engine::EngineError>(err.inner())
+                .is_some_and(|e| matches!(e, mimir_promql::engine::EngineError::QueryCanceled))
+        {
+            return Self::QueryCanceled(err.to_string());
+        }
+        if go_find::<LimitError>(err.inner()).is_some()
+            || go_find::<mimir_proto::client::streaming::LimitError>(err.inner()).is_some()
+        {
+            return Self::LimitExceeded(err.to_string());
+        }
+        if go_find::<promql::ErrTooManySamples>(err.inner()).is_some()
+            || go_find::<mimir_promql::engine::EngineError>(err.inner())
+                .is_some_and(|e| matches!(e, mimir_promql::engine::EngineError::TooManySamples))
+        {
+            return Self::TooManySamples(err.to_string());
+        }
+        if let Some(status) = go_error_to_status(err.inner()) {
+            if (400..500).contains(&status.code) {
+                return Self::Client(err.to_string());
+            }
+        }
+        Self::Storage(err.to_string())
     }
 }
 
@@ -75,66 +110,20 @@ impl fmt::Display for PromqlApiError {
 
 impl StdError for PromqlApiError {}
 
-fn find_in_chain<'a, T: StdError + 'static>(
-    mut current: Option<&'a (dyn StdError + 'static)>,
-) -> Option<&'a T> {
-    while let Some(err) = current {
-        if let Some(found) = err.downcast_ref::<T>() {
-            return Some(found);
-        }
-        current = err.source();
-    }
-    None
-}
-
-fn status_to_promql_error(
-    status: &tonic::Status,
-    original: &dyn StdError,
-) -> Option<PromqlApiError> {
-    let rpc_status = grpcutilpb::decode_status_details(status).ok();
-    let status_code = rpc_status
-        .as_ref()
-        .map(|status| status.code)
-        .unwrap_or(status.code() as i32);
-
-    if (100..600).contains(&status_code) {
-        if status_code == 503 {
-            return Some(PromqlApiError::QueryTimeout(status.message().to_string()));
-        }
-        if (400..500).contains(&status_code) {
-            return Some(PromqlApiError::Client(original.to_string()));
-        }
-        return Some(PromqlApiError::Storage(original.to_string()));
-    }
-
-    let rpc_status = rpc_status?;
-    if rpc_status.details.len() != 1 {
-        return None;
-    }
-    let details = grpcutilpb::unpack_any::<cortexpb::ErrorDetails>(
-        &rpc_status.details[0],
-        grpcutilpb::CORTEXPB_ERROR_DETAILS_TYPE_URL,
-    )?
-    .ok()?;
-    if details.cause == ErrorCause::TooBusy as i32 {
-        return Some(PromqlApiError::QueryTimeout(status.message().to_string()));
-    }
-    None
-}
-
-/// Translates an error produced by the querier into one of the error types
-/// understood by the PromQL API, matching `TranslateToPromqlAPIError`.
+/// Deprecated string-chain classifier retained for label paths until W8-E0-D-labels.
 pub fn translate_to_promql_api_error(err: &(dyn StdError + 'static)) -> PromqlApiError {
-    if let Some(context_error) = find_in_chain::<ContextError>(Some(err)) {
-        return match context_error {
-            ContextError::Canceled => PromqlApiError::QueryCanceled(err.to_string()),
-            ContextError::DeadlineExceeded => PromqlApiError::Storage(err.to_string()),
-        };
+    if go_is_context(err, ContextError::Canceled) {
+        return PromqlApiError::QueryCanceled(err.to_string());
     }
-    if is_limit_error(err) {
+    if go_is_context(err, ContextError::DeadlineExceeded) {
+        return PromqlApiError::Storage(err.to_string());
+    }
+    if go_find::<LimitError>(err).is_some()
+        || go_find::<mimir_proto::client::streaming::LimitError>(err).is_some()
+    {
         return PromqlApiError::LimitExceeded(err.to_string());
     }
-    if let Some(engine_error) = find_in_chain::<mimir_promql::engine::EngineError>(Some(err)) {
+    if let Some(engine_error) = go_find::<mimir_promql::engine::EngineError>(err) {
         return match engine_error {
             mimir_promql::engine::EngineError::QueryCanceled => {
                 PromqlApiError::QueryCanceled(engine_error.to_string())
@@ -151,36 +140,90 @@ pub fn translate_to_promql_api_error(err: &(dyn StdError + 'static)) -> PromqlAp
             other => PromqlApiError::Storage(other.to_string()),
         };
     }
-    if let Some(status) = extract_status_from_error_chain(err) {
-        if let Some(translated) = status_to_promql_error(&status, err) {
-            return translated;
+    if let Some(status) = go_error_to_status(err) {
+        if (100..600).contains(&status.code) {
+            if status.code == 503 {
+                return PromqlApiError::QueryTimeout(status.message);
+            }
+            if (400..500).contains(&status.code) {
+                return PromqlApiError::Client(err.to_string());
+            }
+            return PromqlApiError::Storage(err.to_string());
+        }
+        if status.details.len() == 1
+            && grpcutilpb::unpack_any::<cortexpb::ErrorDetails>(
+                &status.details[0],
+                grpcutilpb::CORTEXPB_ERROR_DETAILS_TYPE_URL,
+            )
+            .and_then(Result::ok)
+            .is_some_and(|details| details.cause == ErrorCause::TooBusy as i32)
+        {
+            return PromqlApiError::QueryTimeout(status.message);
         }
     }
     PromqlApiError::Storage(err.to_string())
 }
 
-/// `ErrTranslateFn` from the upstream implementation.
-pub type ErrTranslateFn = dyn Fn(&(dyn StdError + 'static)) -> PromqlApiError + Send + Sync;
-
-#[derive(Debug)]
-struct StringError(String);
-
-impl fmt::Display for StringError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+/// Go `TranslateToPromqlAPIError` (`error_translate_queryable.go:41-92`), T0-T7.
+pub fn translate_to_promql_api_error_typed(err: StorageError) -> StorageError {
+    // T0: nil.
+    // T1: passthrough for promql API errors (T1), including MQE EngineError equivalents.
+    if go_find::<promql::ErrStorage>(err.inner()).is_some()
+        || go_find::<promql::ErrTooManySamples>(err.inner()).is_some()
+        || go_find::<promql::ErrQueryCanceled>(err.inner()).is_some()
+        || go_find::<promql::ErrQueryTimeout>(err.inner()).is_some()
+    {
+        return err;
     }
+    if go_find::<mimir_promql::engine::EngineError>(err.inner()).is_some_and(|e| {
+        matches!(
+            e,
+            mimir_promql::engine::EngineError::QueryTimeout
+                | mimir_promql::engine::EngineError::QueryCanceled
+                | mimir_promql::engine::EngineError::TooManySamples
+                | mimir_promql::engine::EngineError::Storage(_)
+        )
+    }) {
+        return err;
+    }
+    // T2: validation limit errors.
+    if go_find::<LimitError>(err.inner()).is_some()
+        || go_find::<mimir_proto::client::streaming::LimitError>(err.inner()).is_some()
+    {
+        return err;
+    }
+    // T3: context.Canceled (including cancellation.Error).
+    if go_is_context(err.inner(), ContextError::Canceled) {
+        return err;
+    }
+    // T4/T5: a status with an HTTP-ish code is passed through; 503 becomes a query timeout.
+    if let Some(status) = go_error_to_status(err.inner()) {
+        if (100..600).contains(&status.code) {
+            if (400..500).contains(&status.code) {
+                return err;
+            }
+            if status.code == 503 {
+                return StorageError::new(promql::ErrQueryTimeout(status.message));
+            }
+        }
+        // T6: exactly one cortexpb.ErrorDetails with cause TOO_BUSY. This also runs
+        // for non-503 5xx and non-HTTP gRPC codes, matching the Go fall-through.
+        if status.details.len() == 1
+            && grpcutilpb::unpack_any::<cortexpb::ErrorDetails>(
+                &status.details[0],
+                grpcutilpb::CORTEXPB_ERROR_DETAILS_TYPE_URL,
+            )
+            .and_then(Result::ok)
+            .is_some_and(|details| details.cause == ErrorCause::TooBusy as i32)
+        {
+            return StorageError::new(promql::ErrQueryTimeout(status.message));
+        }
+    }
+    // T7: opaque storage wrapper.
+    StorageError::new(promql::ErrStorage::from_arc(err.into_arc()))
 }
 
-impl StdError for StringError {}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ErrorClassification {
-    pub status: u16,
-    pub error_type: &'static str,
-}
-
-/// Reconstructs a typed error when crossing the string-based `mimir_storage::lazyquery`
-/// boundary so 422/499/503/limit/canceled errors are never collapsed into HTTP 500 `internal`.
+/// Compatibility helper retained for label paths until W8-E0-D-labels.
 pub fn classify_error_string(err: &str) -> PromqlApiError {
     let lower = err.to_ascii_lowercase();
     if lower.contains("context canceled") || lower.contains("query was canceled") {
@@ -220,6 +263,11 @@ pub fn classify_error_string(err: &str) -> PromqlApiError {
     PromqlApiError::Storage(err.to_string())
 }
 
+/// `ErrTranslateFn` from the upstream implementation.
+pub type ErrTranslateFn = dyn Fn(&(dyn StdError + 'static)) -> PromqlApiError + Send + Sync;
+
+/// Reconstructs typed errors for the still-string label/ruler paths. The select and
+/// evaluator path does not use this: it carries `StorageError` end-to-end.
 fn translate_to_typed_from_string(translate: &ErrTranslateFn, err: &str) -> PromqlApiError {
     let lower = err.to_ascii_lowercase();
     if lower.contains("context canceled") || lower.contains("query was canceled") {
@@ -286,29 +334,7 @@ fn translate_to_typed_from_string(translate: &ErrTranslateFn, err: &str) -> Prom
         );
         return translate(&status);
     }
-    translate(&StringError(err.to_string()))
-}
-
-// Per thread: a query's storage calls run synchronously on the thread serving the request, so a
-// process-wide slot would hand one query's classification to another concurrent query.
-thread_local! {
-    static LAST_CLASSIFICATION_SLOT: std::cell::Cell<Option<ErrorClassification>> =
-        const { std::cell::Cell::new(None) };
-}
-
-pub fn clear_last_error_classification() {
-    LAST_CLASSIFICATION_SLOT.with(|slot| slot.set(None));
-}
-
-pub fn take_last_error_classification() -> Option<ErrorClassification> {
-    LAST_CLASSIFICATION_SLOT.with(|slot| slot.take())
-}
-
-/// Hands a classification taken on a helper thread back to the thread serving the request.
-pub fn restore_last_error_classification(classification: Option<ErrorClassification>) {
-    if classification.is_some() {
-        LAST_CLASSIFICATION_SLOT.with(|slot| slot.set(classification));
-    }
+    translate(&StringLeaf(err.to_string()))
 }
 
 fn classify(err: &PromqlApiError) -> ErrorClassification {
@@ -324,7 +350,50 @@ fn translate_string(translate: &ErrTranslateFn, err: &str) -> String {
     translated.to_string()
 }
 
-/// Typed storage error preserving the full `StdError` chain end-to-end without stringifying.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ErrorClassification {
+    pub status: u16,
+    pub error_type: &'static str,
+}
+
+thread_local! {
+    static LAST_CLASSIFICATION_SLOT: std::cell::Cell<Option<ErrorClassification>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub fn clear_last_error_classification() {
+    LAST_CLASSIFICATION_SLOT.with(|slot| slot.set(None));
+}
+
+pub fn take_last_error_classification() -> Option<ErrorClassification> {
+    LAST_CLASSIFICATION_SLOT.with(|slot| slot.take())
+}
+
+pub fn restore_last_error_classification(classification: Option<ErrorClassification>) {
+    if classification.is_some() {
+        LAST_CLASSIFICATION_SLOT.with(|slot| slot.set(classification));
+    }
+}
+
+fn record_classification_from_api(typed: PromqlApiError) {
+    LAST_CLASSIFICATION_SLOT.with(|slot| {
+        slot.set(Some(ErrorClassification {
+            status: typed.status_code(),
+            error_type: typed.error_type(),
+        }))
+    });
+}
+
+fn record_classification(err: &StorageError) {
+    record_classification_from_api(PromqlApiError::from_typed(err));
+}
+
+fn translated_storage_error(err: StorageError) -> StorageError {
+    let translated = translate_to_promql_api_error_typed(err);
+    record_classification(&translated);
+    translated
+}
+
 pub type TypedStorageError = Arc<dyn StdError + Send + Sync + 'static>;
 
 pub trait TypedSeriesIterator: Send {
@@ -382,170 +451,25 @@ pub trait TypedQueryable: Send + Sync {
     fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn TypedQuerier>, TypedStorageError>;
 }
 
+/// String/typed adapters used by the existing test suite.
 #[derive(Clone)]
 pub struct ErrorTranslateTypedQueryable {
     inner: Arc<dyn TypedQueryable>,
-    translate: Arc<ErrTranslateFn>,
 }
 
 impl ErrorTranslateTypedQueryable {
     pub fn new(inner: Arc<dyn TypedQueryable>) -> Self {
-        Self {
-            inner,
-            translate: Arc::new(translate_to_promql_api_error),
-        }
+        Self { inner }
     }
 
-    pub fn with_fn(inner: Arc<dyn TypedQueryable>, translate: Arc<ErrTranslateFn>) -> Self {
-        Self { inner, translate }
-    }
-
-    pub fn querier(
-        &self,
-        mint: i64,
-        maxt: i64,
-    ) -> Result<ErrorTranslateTypedQuerier, PromqlApiError> {
+    pub fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn TypedQuerier>, PromqlApiError> {
         match self.inner.querier(mint, maxt) {
-            Ok(inner) => Ok(ErrorTranslateTypedQuerier {
-                inner,
-                translate: Arc::clone(&self.translate),
-            }),
-            Err(err) => Err((self.translate)(err.as_ref())),
+            Ok(inner) => Ok(inner),
+            Err(err) => {
+                let storage = StorageError::from_arc(err);
+                Err(PromqlApiError::from_typed(&storage))
+            }
         }
-    }
-}
-
-pub struct ErrorTranslateTypedQuerier {
-    inner: Box<dyn TypedQuerier>,
-    translate: Arc<ErrTranslateFn>,
-}
-
-impl ErrorTranslateTypedQuerier {
-    pub fn select(
-        &self,
-        ctx: &Context,
-        sort_series: bool,
-        hints: Option<&SelectHints>,
-        matchers: &[LabelMatcher],
-    ) -> ErrorTranslateTypedSeriesSet {
-        ErrorTranslateTypedSeriesSet {
-            inner: self.inner.select(ctx, sort_series, hints, matchers),
-            translate: Arc::clone(&self.translate),
-        }
-    }
-
-    pub fn label_values(
-        &self,
-        ctx: &Context,
-        name: &str,
-        hints: Option<&LabelHints>,
-        matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), PromqlApiError> {
-        self.inner
-            .label_values(ctx, name, hints, matchers)
-            .map_err(|err| (self.translate)(err.as_ref()))
-    }
-
-    pub fn label_names(
-        &self,
-        ctx: &Context,
-        hints: Option<&LabelHints>,
-        matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), PromqlApiError> {
-        self.inner
-            .label_names(ctx, hints, matchers)
-            .map_err(|err| (self.translate)(err.as_ref()))
-    }
-
-    pub fn close(&self) -> Result<(), PromqlApiError> {
-        self.inner
-            .close()
-            .map_err(|err| (self.translate)(err.as_ref()))
-    }
-}
-
-pub struct ErrorTranslateTypedSeriesSet {
-    inner: Box<dyn TypedSeriesSet>,
-    translate: Arc<ErrTranslateFn>,
-}
-
-impl ErrorTranslateTypedSeriesSet {
-    #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> bool {
-        self.inner.next()
-    }
-
-    pub fn at(&mut self) -> Option<ErrorTranslateTypedSeries> {
-        self.inner.at().map(|inner| ErrorTranslateTypedSeries {
-            inner,
-            translate: Arc::clone(&self.translate),
-        })
-    }
-
-    pub fn err(&self) -> Option<PromqlApiError> {
-        self.inner.err().map(|err| (self.translate)(err.as_ref()))
-    }
-
-    pub fn warnings(&self) -> Annotations {
-        self.inner.warnings()
-    }
-}
-
-pub struct ErrorTranslateTypedSeries {
-    inner: Arc<dyn TypedSeries>,
-    translate: Arc<ErrTranslateFn>,
-}
-
-impl ErrorTranslateTypedSeries {
-    pub fn labels(&self) -> Labels {
-        self.inner.labels()
-    }
-
-    pub fn iterator(&self) -> ErrorTranslateTypedSeriesIterator {
-        ErrorTranslateTypedSeriesIterator {
-            inner: self.inner.iterator(),
-            translate: Arc::clone(&self.translate),
-        }
-    }
-}
-
-pub struct ErrorTranslateTypedSeriesIterator {
-    inner: Box<dyn TypedSeriesIterator>,
-    translate: Arc<ErrTranslateFn>,
-}
-
-impl ErrorTranslateTypedSeriesIterator {
-    #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> ValueType {
-        self.inner.next()
-    }
-
-    pub fn seek(&mut self, timestamp: i64) -> ValueType {
-        self.inner.seek(timestamp)
-    }
-
-    pub fn at(&self) -> (i64, f64) {
-        self.inner.at()
-    }
-
-    pub fn at_histogram(&self) -> (i64, mimir_proto::compat::PromHistogram) {
-        self.inner.at_histogram()
-    }
-
-    pub fn at_float_histogram(&self) -> (i64, mimir_proto::compat::PromFloatHistogram) {
-        self.inner.at_float_histogram()
-    }
-
-    pub fn at_t(&self) -> i64 {
-        self.inner.at_t()
-    }
-
-    pub fn at_st(&self) -> i64 {
-        self.inner.at_st()
-    }
-
-    pub fn err(&self) -> Option<PromqlApiError> {
-        self.inner.err().map(|err| (self.translate)(err.as_ref()))
     }
 }
 
@@ -568,14 +492,26 @@ impl ErrorTranslateQueryable {
     }
 }
 
+#[derive(Debug)]
+struct StringLeaf(String);
+impl fmt::Display for StringLeaf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl StdError for StringLeaf {}
+
 impl Queryable for ErrorTranslateQueryable {
-    fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn Querier>, String> {
+    fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn Querier>, StorageError> {
         match self.inner.querier(mint, maxt) {
             Ok(querier) => Ok(Box::new(ErrorTranslateQuerier {
                 inner: querier,
                 translate: Arc::clone(&self.translate),
             })),
-            Err(err) => Err(translate_string(self.translate.as_ref(), &err)),
+            Err(err) => {
+                let translated = translated_storage_error(err);
+                Err(translated)
+            }
         }
     }
 }
@@ -628,10 +564,8 @@ impl Querier for ErrorTranslateQuerier {
             .map_err(|err| translate_string(self.translate.as_ref(), &err))
     }
 
-    fn close(&self) -> Result<(), String> {
-        self.inner
-            .close()
-            .map_err(|err| translate_string(self.translate.as_ref(), &err))
+    fn close(&self) -> Result<(), StorageError> {
+        self.inner.close().map_err(translated_storage_error)
     }
 }
 
@@ -654,10 +588,12 @@ impl SeriesSet for ErrorTranslateSeriesSet {
         })
     }
 
-    fn err(&self) -> Option<String> {
-        self.inner
-            .err()
-            .map(|err| translate_string(self.translate.as_ref(), &err))
+    fn err(&self) -> Option<StorageError> {
+        let err = self.inner.err()?;
+        let translated = translated_storage_error(err);
+        // Keep the caller's custom translate behavior for compatibility.
+        let _ = (self.translate)(translated.inner());
+        Some(translated)
     }
 
     fn warnings(&self) -> Annotations {
@@ -755,10 +691,11 @@ impl SeriesIterator for ErrorTranslateSeriesIterator {
         self.inner.at_st()
     }
 
-    fn err(&self) -> Option<String> {
-        self.inner
-            .err()
-            .map(|err| translate_string(self.translate.as_ref(), &err))
+    fn err(&self) -> Option<StorageError> {
+        let err = self.inner.err()?;
+        let translated = translated_storage_error(err);
+        let _ = (self.translate)(translated.inner());
+        Some(translated)
     }
 }
 

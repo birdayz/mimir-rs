@@ -26,7 +26,7 @@ fn test_querier_errors() {
     );
 
     assert_eq!(
-        new_max_query_length_error(3_600_000, 60_000),
+        new_max_query_length_error(3_600_000, 60_000).to_string(),
         "the query time range exceeds the limit (query length: 1h0m0s, limit: 1m0s) (err-mimir-max-query-length). To adjust the related per-tenant limit, configure -querier.max-partial-query-length, or contact your service administrator."
     );
 }

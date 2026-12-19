@@ -280,6 +280,7 @@ fn run_select_case(case: SelectCase) {
         }
         Err(expected_err) => {
             if let Some(err) = set.err() {
+                let err = err.to_string();
                 assert!(err.contains(expected_err.as_str()), "{}: {err}", case.name);
                 if let Some(expected) = &case.expected_err_contains {
                     assert!(err.contains(expected.as_str()), "{}: {err}", case.name);
@@ -295,14 +296,22 @@ fn run_select_case(case: SelectCase) {
                         let mut iter = series.iterator();
                         while iter.next() != mimir_storage::series::ValueType::None {}
                         if let Some(iter_err) = iter.err() {
-                            err = iter_err;
+                            err = iter_err.to_string();
                             break;
                         }
                     }
                 }
-                assert!(err.contains(expected_err.as_str()), "{}: {err}", case.name);
+                assert!(
+                    err.to_string().contains(expected_err.as_str()),
+                    "{}: {err}",
+                    case.name
+                );
                 if let Some(expected) = &case.expected_err_contains {
-                    assert!(err.contains(expected.as_str()), "{}: {err}", case.name);
+                    assert!(
+                        err.to_string().contains(expected.as_str()),
+                        "{}: {err}",
+                        case.name
+                    );
                 }
             }
         }
@@ -1359,7 +1368,7 @@ fn test_blocks_store_querier_limit_rejection_exits_reader_thread_promptly() {
     let set = querier.select(&ctx, Some(&hints), &matchers);
     let err = set.err().expect("expected estimated chunks limit error");
     assert!(
-        err.contains("the estimated number of chunks"),
+        err.to_string().contains("the estimated number of chunks"),
         "unexpected error: {err}"
     );
     drop(set);

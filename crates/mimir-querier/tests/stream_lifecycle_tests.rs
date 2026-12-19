@@ -153,7 +153,10 @@ fn child_and_linked_contexts_follow_their_parents() {
     assert!(!child.is_cancelled());
     parent.cancel_with("query gone");
     assert!(child.is_cancelled());
-    assert_eq!(child.cause().as_deref(), Some("query gone"));
+    assert_eq!(
+        child.cause().as_deref(),
+        Some("context canceled: query gone")
+    );
     assert!(parent.child().is_cancelled());
 
     let a = StreamContext::background();

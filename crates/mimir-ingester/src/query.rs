@@ -1036,7 +1036,7 @@ pub trait SearchResultSet {
     fn next(&mut self) -> bool;
     fn at(&self) -> SearchResult;
     fn warnings(&self) -> &[String];
-    fn err(&self) -> Option<String>;
+    fn err(&self) -> Option<mimir_storage::series::StorageError>;
 }
 
 pub struct VecSearchResultSet {
@@ -1074,8 +1074,8 @@ impl SearchResultSet for VecSearchResultSet {
         &self.warnings
     }
 
-    fn err(&self) -> Option<String> {
-        self.err.clone()
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
+        self.err.clone().map(Into::into)
     }
 }
 
@@ -1113,7 +1113,7 @@ pub fn stream_search_results(
         }
     }
     if let Some(err) = rs.err() {
-        return Err(err);
+        return Err(err.to_string());
     }
     batch.warnings = rs.warnings().to_vec();
     if !batch.results.is_empty() || !batch.warnings.is_empty() {
@@ -5822,7 +5822,7 @@ impl ChunkQuerier for HeadAndOOOChunkQuerier {
 pub trait SeriesPostings {
     fn next(&mut self) -> bool;
     fn at(&self) -> u64;
-    fn err(&self) -> Option<String>;
+    fn err(&self) -> Option<mimir_storage::series::StorageError>;
 }
 
 pub trait SeriesIndexReader {
@@ -5853,7 +5853,7 @@ impl SeriesPostings for ListPostings {
         self.refs[self.pos - 1]
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         None
     }
 }
@@ -5888,12 +5888,12 @@ impl<P: SeriesPostings, I: SeriesIndexReader> Series<P, I> {
         }
     }
 
-    pub fn err(&self) -> Option<String> {
+    pub fn err(&self) -> Option<mimir_storage::series::StorageError> {
         if let Some(ref e) = self.err {
             if let Some(pe) = self.postings.err() {
-                return Some(format!("error listing series: {e}; {pe}"));
+                return Some(format!("error listing series: {e}; {pe}").into());
             }
-            return Some(format!("error listing series: {e}"));
+            return Some(format!("error listing series: {e}").into());
         }
         self.postings.err()
     }

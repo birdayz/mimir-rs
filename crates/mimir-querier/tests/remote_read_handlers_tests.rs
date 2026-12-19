@@ -276,7 +276,7 @@ impl SeriesSet for MockChunkAsSeries {
     fn at(&mut self) -> Option<Arc<dyn Series>> {
         self.series.first().cloned()
     }
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         None
     }
     fn warnings(&self) -> Annotations {

@@ -36,7 +36,11 @@ impl Source {
 struct SearchableQueryable(Arc<Source>);
 
 impl Queryable for SearchableQueryable {
-    fn querier(&self, _: i64, _: i64) -> Result<Box<dyn Querier>, String> {
+    fn querier(
+        &self,
+        _: i64,
+        _: i64,
+    ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
         Ok(Box::new(SearchableQuerier(Arc::clone(&self.0))))
     }
 }
@@ -80,7 +84,7 @@ impl Querier for SearchableQuerier {
     ) -> Result<(Vec<String>, Annotations), String> {
         Ok((Vec::new(), Annotations::new()))
     }
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         Ok(())
     }
 }

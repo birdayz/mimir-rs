@@ -82,14 +82,14 @@ pub(crate) fn handle_label_names(
         clear_error_classification();
         let querier = queryable
             .querier(params.start, params.end)
-            .map_err(translated_api_error)?;
+            .map_err(|e| translated_api_error(e.to_string()))?;
         let mut warnings = Vec::new();
         let names = if matcher_sets.len() > 1 {
             let mut set = BTreeSet::new();
             for matchers in &matcher_sets {
                 let (values, w) = querier
                     .label_names(&ctx, Some(&hints), matchers)
-                    .map_err(translated_api_error)?;
+                    .map_err(|e| translated_api_error(e.to_string()))?;
                 warnings.extend(w.as_strings());
                 set.extend(values);
             }
@@ -98,7 +98,7 @@ pub(crate) fn handle_label_names(
             let matchers = matcher_sets.first().map(Vec::as_slice).unwrap_or(&[]);
             let (values, w) = querier
                 .label_names(&ctx, Some(&hints), matchers)
-                .map_err(exec)?;
+                .map_err(|e| exec(e.to_string()))?;
             warnings.extend(w.as_strings());
             values
         };
@@ -141,14 +141,16 @@ pub(crate) fn handle_label_values(
     let ctx = lazy_ctx(tenant, request);
     let result = block_on(with_query_context(async move {
         clear_error_classification();
-        let querier = queryable.querier(params.start, params.end).map_err(exec)?;
+        let querier = queryable
+            .querier(params.start, params.end)
+            .map_err(|e| exec(e.to_string()))?;
         let mut warnings = Vec::new();
         let mut values: Vec<String> = if matcher_sets.len() > 1 {
             let mut set = BTreeSet::new();
             for matchers in &matcher_sets {
                 let (values, w) = querier
                     .label_values(&ctx, &name, Some(&hints), matchers)
-                    .map_err(exec)?;
+                    .map_err(|e| exec(e.to_string()))?;
                 warnings.extend(w.as_strings());
                 set.extend(values);
             }
@@ -157,7 +159,7 @@ pub(crate) fn handle_label_values(
             let matchers = matcher_sets.first().map(Vec::as_slice).unwrap_or(&[]);
             let (values, w) = querier
                 .label_values(&ctx, &name, Some(&hints), matchers)
-                .map_err(exec)?;
+                .map_err(|e| exec(e.to_string()))?;
             warnings.extend(w.as_strings());
             values
         };
@@ -207,7 +209,7 @@ pub(crate) fn handle_series(
         clear_error_classification();
         let querier = queryable
             .querier(params.start, params.end)
-            .map_err(translated_api_error)?;
+            .map_err(|e| translated_api_error(e.to_string()))?;
         let hints = SelectHints {
             start: params.start,
             end: params.end,
@@ -228,7 +230,7 @@ pub(crate) fn handle_series(
             warnings.extend(set.warnings().as_strings());
             if let Some(err) = set.err() {
                 let _ = querier.close();
-                return Err(translated_api_error(err));
+                return Err(translated_api_error(err.to_string()));
             }
         }
         if multiple {

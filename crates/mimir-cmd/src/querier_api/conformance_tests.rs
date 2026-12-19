@@ -241,7 +241,7 @@ async fn mimir_remote_read_route_does_not_observe_prometheus_vendor_gate_metrics
         fn at(&mut self) -> Option<Arc<dyn Series>> {
             None
         }
-        fn err(&self) -> Option<String> {
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
             None
         }
         fn warnings(&self) -> Annotations {
@@ -257,7 +257,11 @@ async fn mimir_remote_read_route_does_not_observe_prometheus_vendor_gate_metrics
         release: Arc<tokio::sync::Notify>,
     }
     impl Queryable for BlockingQueryable {
-        fn querier(&self, _: i64, _: i64) -> Result<Box<dyn Querier>, String> {
+        fn querier(
+            &self,
+            _: i64,
+            _: i64,
+        ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(BlockingQuerier {
                 entered: Arc::clone(&self.entered),
                 release: Arc::clone(&self.release),
@@ -293,7 +297,7 @@ async fn mimir_remote_read_route_does_not_observe_prometheus_vendor_gate_metrics
         ) -> Result<(Vec<String>, Annotations), String> {
             Ok((Vec::new(), Annotations::new()))
         }
-        fn close(&self) -> Result<(), String> {
+        fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
             Ok(())
         }
     }

@@ -74,7 +74,7 @@ fn test_querier_validate_query_time_range_max_query_length() {
     let max = 30 * 24 * 3600 * 1000;
     let start = 1_000_000_000_000;
     let end = start + max + 60 * 1000;
-    let err = new_max_query_length_error(end - start, max);
+    let err = new_max_query_length_error(end - start, max).to_string();
     assert!(err.contains("the query time range exceeds the limit"));
     assert!(err.contains("err-mimir-max-query-length"));
 }

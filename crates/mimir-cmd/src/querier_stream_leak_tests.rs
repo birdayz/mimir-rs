@@ -699,8 +699,14 @@ impl BlocksStoreSet for FixedStores {
 struct UnexpectedStore;
 
 impl Queryable for UnexpectedStore {
-    fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
-        Err("the block store must not be queried".to_string())
+    fn querier(
+        &self,
+        _mint: i64,
+        _maxt: i64,
+    ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
+        Err(mimir_storage::series::StorageError::msg(
+            "the block store must not be queried",
+        ))
     }
 }
 

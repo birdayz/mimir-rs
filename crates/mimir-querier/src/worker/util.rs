@@ -28,7 +28,7 @@ pub fn new_execution_context(
     let exec_ctx = WorkerContext::background();
     let exec_cancel = {
         let ctx = exec_ctx.clone();
-        Arc::new(move |cause: String| ctx.cancel(cause)) as Arc<dyn Fn(String) + Send + Sync>
+        Arc::new(move |cause: String| ctx.cancel_with(cause)) as Arc<dyn Fn(String) + Send + Sync>
     };
     let inflight = Arc::new(AtomicBool::new(false));
     let monitor_ctx = exec_ctx.clone();
@@ -54,7 +54,7 @@ pub fn new_execution_context(
                 let cause = worker_ctx
                     .cause()
                     .unwrap_or_else(|| "context canceled".to_string());
-                monitor_ctx.cancel(format!("querier worker context cancelled: {cause}"));
+                monitor_ctx.cancel_with(format!("querier worker context cancelled: {cause}"));
                 return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;

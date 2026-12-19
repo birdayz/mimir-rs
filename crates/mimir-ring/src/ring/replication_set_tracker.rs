@@ -54,26 +54,7 @@ impl fmt::Display for ContextError {
 
 impl std::error::Error for ContextError {}
 
-/// Cancellation error matching `dskit/cancellation.NewErrorf`, whose `Display` formats as
-/// `"context canceled: <cause>"` and `source()` exposes `ContextError::Canceled` (or wraps cause).
-#[derive(Debug, Clone)]
-pub struct CancellationError {
-    pub msg: String,
-}
-
-impl CancellationError {
-    pub fn new(msg: impl Into<String>) -> Self {
-        Self { msg: msg.into() }
-    }
-}
-
-impl fmt::Display for CancellationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "context canceled: {}", self.msg)
-    }
-}
-
-impl std::error::Error for CancellationError {}
+pub use mimir_common::errors::CancellationError;
 
 /// Error returned by `await_start` when an instance's request is no longer needed because quorum
 /// has already been reached.
@@ -1075,7 +1056,7 @@ mod cancel_publish_order_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn ring_context_publishes_cause_before_done_is_observable() {
         for _ in 0..100 {
-            let custom: BoxDynError = Arc::new(CancellationError::new(
+            let custom: BoxDynError = Arc::new(mimir_common::errors::PlainError::new(
                 "context deadline exceeded: query timed out",
             ));
             let (ctx, _cancel) = RingContext::background()

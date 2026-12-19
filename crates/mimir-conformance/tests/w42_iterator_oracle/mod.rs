@@ -579,7 +579,7 @@ pub(crate) fn run_ops(iterator: &mut dyn SeriesIterator, ops: &[OpJson]) -> Vec<
                 other => panic!("unknown op {other}"),
             }
             if let Some(err) = iterator.err() {
-                result.err = err;
+                result.err = err.to_string();
             }
             result
         })

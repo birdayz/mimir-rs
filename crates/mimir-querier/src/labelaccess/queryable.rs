@@ -200,7 +200,8 @@ impl mimir_storage::lazyquery::Queryable for LabelAccessQueryable {
         &self,
         mint: i64,
         maxt: i64,
-    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, String> {
+    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError>
+    {
         Ok(Box::new(LabelAccessStorageQuerier {
             upstream: self.upstream.querier(mint, maxt)?,
         }))
@@ -324,7 +325,7 @@ impl mimir_storage::lazyquery::Querier for LabelAccessStorageQuerier {
         Ok((names.into_iter().collect(), warnings))
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         self.upstream.close()
     }
 }
@@ -411,8 +412,11 @@ impl mimir_storage::series::SeriesSet for LabelAccessStorageSeriesSet {
         self.current.clone()
     }
 
-    fn err(&self) -> Option<String> {
-        self.err.clone().or_else(|| self.upstream.err())
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
+        self.err
+            .clone()
+            .map(Into::into)
+            .or_else(|| self.upstream.err())
     }
 
     fn warnings(&self) -> mimir_storage::series::Annotations {

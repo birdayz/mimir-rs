@@ -18,7 +18,7 @@ use crate::blocks_store_search::{
 };
 use mimir_common::compartments::{CompartmentMatcher, Router};
 use mimir_common::errors::{
-    error_has_context_error, extract_status_from_error_chain, ContextError,
+    go_error_to_status, go_is_context, ContextError, ErrorWithStatus, WrappedError,
     STORE_CONSISTENCY_CHECK_FAILED,
 };
 use mimir_common::slice_ops::merge_slices;
@@ -100,45 +100,17 @@ pub fn new_store_consistency_check_failed_error(
 }
 
 /// Returns whether a failed store-gateway request should be retried.
+///
+/// Go `shouldRetry` (blocks_store_queryable.go:1318-1328): context errors are never
+/// retried; otherwise retry unless the status code is 422. Limit errors are returned
+/// directly by the receive paths and never reach this function.
 pub fn should_retry(err: &(dyn StdError + 'static)) -> bool {
-    if error_has_context_error(err, ContextError::Canceled)
-        || error_has_context_error(err, ContextError::DeadlineExceeded)
+    if go_is_context(err, ContextError::Canceled)
+        || go_is_context(err, ContextError::DeadlineExceeded)
     {
         return false;
     }
-
-    let status_is_retryable = |status: &tonic::Status| -> bool {
-        if !status.details().is_empty() {
-            if let Ok(rpc_status) = mimir_proto::grpcutilpb::decode_status_details(status) {
-                return rpc_status.code != 422;
-            }
-        }
-        true
-    };
-
-    if let Some(status) = extract_status_from_error_chain(err) {
-        return status_is_retryable(&status);
-    }
-
-    if err
-        .downcast_ref::<mimir_proto::client::streaming::LimitError>()
-        .is_some()
-        || mimir_config::limits::is_limit_error(err)
-    {
-        return false;
-    }
-
-    if let Some(query_error) = err.downcast_ref::<QueryError>() {
-        if query_error.kind == QueryErrorKind::Limit || query_error.is_canceled() {
-            return false;
-        }
-        if let Some(status) = &query_error.status {
-            return status_is_retryable(status);
-        }
-        return true;
-    }
-
-    true
+    go_error_to_status(err).is_none_or(|status| status.code != 422)
 }
 
 /// Returns whether the block with the given compactor shard can contain the query shard.
@@ -278,12 +250,14 @@ pub enum QueryErrorKind {
     Limit,
 }
 
+/// Store-gateway/ingester query error. The typed source chain is authoritative;
+/// `kind` is only a compatibility hint and never inferred from a status code.
 #[derive(Debug, Clone)]
 pub struct QueryError {
     message: String,
     kind: QueryErrorKind,
     status: Option<Box<Status>>,
-    context_cause: bool,
+    source: Option<Arc<dyn StdError + Send + Sync>>,
 }
 
 impl QueryError {
@@ -292,7 +266,7 @@ impl QueryError {
             message: message.into(),
             kind: QueryErrorKind::Other,
             status: None,
-            context_cause: false,
+            source: None,
         }
     }
 
@@ -301,7 +275,7 @@ impl QueryError {
             message: message.into(),
             kind: QueryErrorKind::Canceled,
             status: None,
-            context_cause: false,
+            source: Some(Arc::new(ContextError::Canceled)),
         }
     }
 
@@ -310,55 +284,87 @@ impl QueryError {
             message: message.into(),
             kind: QueryErrorKind::DeadlineExceeded,
             status: None,
-            context_cause: false,
+            source: Some(Arc::new(ContextError::DeadlineExceeded)),
         }
     }
 
     pub fn limit(message: impl Into<String>) -> Self {
+        let message = message.into();
         Self {
-            message: message.into(),
+            message: message.clone(),
             kind: QueryErrorKind::Limit,
             status: None,
-            context_cause: false,
+            source: Some(Arc::new(mimir_config::limits::LimitError(message))),
+        }
+    }
+
+    pub fn from_error(err: Arc<dyn StdError + Send + Sync>) -> Self {
+        let message = err.to_string();
+        let status = err
+            .downcast_ref::<Status>()
+            .cloned()
+            .or_else(|| {
+                err.downcast_ref::<ErrorWithStatus>()
+                    .map(|e| e.to_tonic_status())
+            })
+            .map(Box::new);
+        let kind = if go_is_context(err.as_ref(), ContextError::Canceled) {
+            QueryErrorKind::Canceled
+        } else if go_is_context(err.as_ref(), ContextError::DeadlineExceeded) {
+            QueryErrorKind::DeadlineExceeded
+        } else if mimir_common::errors::go_find::<mimir_config::limits::LimitError>(err.as_ref())
+            .is_some()
+            || mimir_common::errors::go_find::<mimir_proto::client::streaming::LimitError>(
+                err.as_ref(),
+            )
+            .is_some()
+        {
+            QueryErrorKind::Limit
+        } else {
+            QueryErrorKind::Other
+        };
+        Self {
+            message,
+            kind,
+            status,
+            source: Some(err),
         }
     }
 
     pub fn from_status(status: Status) -> Self {
-        let kind = match status.code() {
-            Code::Cancelled => QueryErrorKind::Canceled,
-            Code::DeadlineExceeded => QueryErrorKind::DeadlineExceeded,
-            _ => QueryErrorKind::Other,
-        };
         let code = if status.details().is_empty() {
             status.code() as i32
         } else {
             mimir_proto::grpcutilpb::decode_status_details(&status)
                 .map_or(status.code() as i32, |decoded| decoded.code)
         };
-        let message = format!(
-            "rpc error: code = Code({}) desc = {}",
-            code,
-            status.message()
-        );
+        let code_name = match code {
+            0 => "OK".to_string(),
+            1 => "Canceled".to_string(),
+            2 => "Unknown".to_string(),
+            3 => "InvalidArgument".to_string(),
+            4 => "DeadlineExceeded".to_string(),
+            5 => "NotFound".to_string(),
+            6 => "AlreadyExists".to_string(),
+            7 => "PermissionDenied".to_string(),
+            8 => "ResourceExhausted".to_string(),
+            9 => "FailedPrecondition".to_string(),
+            10 => "Aborted".to_string(),
+            11 => "OutOfRange".to_string(),
+            12 => "Unimplemented".to_string(),
+            13 => "Internal".to_string(),
+            14 => "Unavailable".to_string(),
+            15 => "DataLoss".to_string(),
+            16 => "Unauthenticated".to_string(),
+            other => format!("Code({other})"),
+        };
+        let message = format!("rpc error: code = {code_name} desc = {}", status.message());
         Self {
             message,
-            kind,
+            kind: QueryErrorKind::Other,
             status: Some(Box::new(status)),
-            context_cause: false,
+            source: None,
         }
-    }
-
-    pub fn from_context_cause(message: impl Into<String>, kind: QueryErrorKind) -> Self {
-        Self {
-            message: message.into(),
-            kind,
-            status: None,
-            context_cause: true,
-        }
-    }
-
-    pub fn is_context_cause(&self) -> bool {
-        self.context_cause
     }
 
     pub fn message(&self) -> &str {
@@ -374,10 +380,16 @@ impl QueryError {
         self.status.map(|status| *status)
     }
     pub fn is_canceled(&self) -> bool {
-        self.kind == QueryErrorKind::Canceled
+        go_is_context(self, ContextError::Canceled)
     }
     pub fn is_limit(&self) -> bool {
         self.kind == QueryErrorKind::Limit
+            || mimir_common::errors::go_find::<mimir_config::limits::LimitError>(self).is_some()
+            || mimir_common::errors::go_find::<mimir_proto::client::streaming::LimitError>(self)
+                .is_some()
+    }
+    pub fn source_error(&self) -> Option<Arc<dyn StdError + Send + Sync>> {
+        self.source.clone()
     }
 }
 
@@ -389,14 +401,12 @@ impl fmt::Display for QueryError {
 
 impl StdError for QueryError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        if let Some(status) = &self.status {
-            return Some(status.as_ref());
+        if let Some(source) = &self.source {
+            return Some(source.as_ref());
         }
-        match self.kind {
-            QueryErrorKind::Canceled => Some(&ContextError::Canceled),
-            QueryErrorKind::DeadlineExceeded => Some(&ContextError::DeadlineExceeded),
-            _ => None,
-        }
+        self.status
+            .as_deref()
+            .map(|status| status as &(dyn StdError + 'static))
     }
 }
 
@@ -429,12 +439,20 @@ impl From<ContextError> for QueryError {
 
 impl From<mimir_proto::client::streaming::LimitError> for QueryError {
     fn from(value: mimir_proto::client::streaming::LimitError) -> Self {
-        Self::limit(value.to_string())
+        let message = value.to_string();
+        Self {
+            message,
+            kind: QueryErrorKind::Limit,
+            status: None,
+            source: Some(Arc::new(value)),
+        }
     }
 }
 
 impl From<crate::block_streaming::StreamError> for QueryError {
     fn from(value: crate::block_streaming::StreamError) -> Self {
+        let source = value.source_error();
+        let message = value.to_string();
         let kind = if value.is_canceled() {
             QueryErrorKind::Canceled
         } else if value.is_limit() {
@@ -443,10 +461,10 @@ impl From<crate::block_streaming::StreamError> for QueryError {
             QueryErrorKind::Other
         };
         Self {
-            message: value.to_string(),
+            message,
             kind,
             status: None,
-            context_cause: false,
+            source,
         }
     }
 }
@@ -624,11 +642,22 @@ pub trait BlocksFinder: Send + Sync {
 }
 
 fn cancelled_query_error(ctx: &crate::block_streaming::StreamContext) -> QueryError {
-    QueryError::from_context_cause(
-        ctx.cause()
-            .unwrap_or_else(|| "context canceled".to_string()),
-        QueryErrorKind::Canceled,
-    )
+    let err = ctx.err();
+    let ctx_err = err.unwrap_or(ContextError::Canceled);
+    let message = match ctx_err {
+        ContextError::Canceled => "context canceled",
+        ContextError::DeadlineExceeded => "context deadline exceeded",
+    };
+    let code = match ctx_err {
+        ContextError::Canceled => Code::Cancelled,
+        ContextError::DeadlineExceeded => Code::DeadlineExceeded,
+    };
+    let cause = ctx.cause_error().unwrap_or_else(|| Arc::new(ctx_err));
+    QueryError::from_error(Arc::new(
+        ErrorWithStatus::new(message, code, None)
+            .with_underlying_arc(cause)
+            .with_ctx_err(ctx_err),
+    ))
 }
 
 pub trait SeriesStream: Send {
@@ -1084,7 +1113,7 @@ impl mimir_storage::lazyquery::Querier for BlocksStoreQuerier {
             .map_err(|err| err.to_string())
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         self.close_shared();
         Ok(())
     }
@@ -1095,8 +1124,11 @@ impl mimir_storage::lazyquery::Queryable for BlocksStoreQueryable {
         &self,
         mint: i64,
         maxt: i64,
-    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, String> {
-        let querier = self.querier(mint, maxt).map_err(|err| err.to_string())?;
+    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError>
+    {
+        let querier = self
+            .querier(mint, maxt)
+            .map_err(mimir_storage::series::StorageError::new)?;
         Ok(Box::new(querier))
     }
 }
@@ -1169,14 +1201,6 @@ impl BlocksStoreQuerier {
                 };
 
             let queried_blocks = query_fn(ctx, &clients, min_t, max_t, index_meta.as_ref())?;
-            if ctx.cancellation.is_cancelled() {
-                return Err(QueryError::from_context_cause(
-                    ctx.cancellation
-                        .cause()
-                        .unwrap_or_else(|| "context canceled".to_string()),
-                    QueryErrorKind::Canceled,
-                ));
-            }
             for (client, partitions) in &clients {
                 touched_stores.insert(client.remote_address(), ());
                 queried_stores += partitions.len();
@@ -1204,7 +1228,7 @@ impl BlocksStoreQuerier {
         }
 
         let ids = remaining_blocks.get_ulids();
-        let err = QueryError::new(new_store_consistency_check_failed_error(&ids).to_string());
+        let err = QueryError::from_error(Arc::new(new_store_consistency_check_failed_error(&ids)));
         consistency.complete();
         Err(err)
     }
@@ -1229,11 +1253,6 @@ impl BlocksStoreQuerier {
         let mut first_error: Option<QueryError> = None;
 
         for &target in targets {
-            if let Some(err) = &first_error {
-                if err.is_context_cause() {
-                    break;
-                }
-            }
             let Some(compartment) = self.compartments.get(target) else {
                 return Err(QueryError::new(format!(
                     "invalid read compartment {target}"
@@ -1264,9 +1283,6 @@ impl BlocksStoreQuerier {
         }
 
         if let Some(err) = first_error {
-            if !err.is_canceled() && !err.is_context_cause() {
-                return Err(err);
-            }
             return Err(err);
         }
         self.metrics.observe(&aggregate, targets.len());
@@ -1275,10 +1291,13 @@ impl BlocksStoreQuerier {
 
     fn wrap_compartment_error(&self, compartment: usize, err: QueryError) -> QueryError {
         if self.router.is_some() {
-            let mut wrapped = QueryError::new(format!("read compartment {compartment}: {err}"));
-            wrapped.kind = err.kind;
-            wrapped.context_cause = err.context_cause;
-            wrapped
+            let source = err.source_error().unwrap_or_else(|| {
+                Arc::new(mimir_common::errors::PlainError::new(err.to_string()))
+            });
+            QueryError::from_error(Arc::new(WrappedError::from_arc(
+                format!("read compartment {compartment}"),
+                source,
+            )))
         } else {
             err
         }
@@ -1468,7 +1487,11 @@ impl BufferedSeries {
         if let Some(reader) = &self.stream_reader {
             let chunks = match reader.get_chunks(self.series_index as u64) {
                 Ok(chunks) => chunks,
-                Err(err) => return mimir_storage::series::new_err_iterator(err.to_string()),
+                Err(err) => {
+                    return mimir_storage::series::new_err_iterator(
+                        mimir_storage::series::StorageError::new(err),
+                    )
+                }
             };
             return new_block_querier_series_iterator_from_aggr_chunks(
                 self.labels.clone(),
@@ -1485,10 +1508,14 @@ impl BufferedSeries {
                 let chunk_bytes: usize = self.chunks.iter().map(|chunk| chunk.raw.data.len()).sum();
                 if let Some(limiter) = &self.query_limiter {
                     if let Err(err) = limiter.add_chunks(self.chunks.len()) {
-                        return mimir_storage::series::new_err_iterator(err.to_string());
+                        return mimir_storage::series::new_err_iterator(
+                            mimir_storage::series::StorageError::new(err),
+                        );
                     }
                     if let Err(err) = limiter.add_chunk_bytes(chunk_bytes) {
-                        return mimir_storage::series::new_err_iterator(err.to_string());
+                        return mimir_storage::series::new_err_iterator(
+                            mimir_storage::series::StorageError::new(err),
+                        );
                     }
                 }
                 if let Some(stats) = &self.stats {
@@ -1612,8 +1639,8 @@ impl SeriesIterator for BufferedSeriesIterator {
             .map_or(0, BufferedSample::st)
     }
 
-    fn err(&self) -> Option<String> {
-        self.err.clone()
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
+        self.err.clone().map(Into::into)
     }
 }
 
@@ -2663,8 +2690,8 @@ impl SeriesIterator for ChainedSampleIterator {
         self.curr.map_or(0, |curr| self.iterators[curr].at_st())
     }
 
-    fn err(&self) -> Option<String> {
-        let mut errs: Vec<String> = Vec::new();
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
+        let mut errs = Vec::new();
         for (idx, iter) in self.iterators.iter().enumerate() {
             // Read-ahead can observe a source error before the logical cursor reaches it;
             // Go's chain reports an error once the iteration reached that child.
@@ -2680,8 +2707,15 @@ impl SeriesIterator for ChainedSampleIterator {
         }
         if errs.is_empty() {
             None
+        } else if errs.len() == 1 {
+            errs.pop()
         } else {
-            Some(errs.join("\n"))
+            Some(mimir_storage::series::StorageError::msg(
+                errs.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ))
         }
     }
 }
@@ -2821,7 +2855,7 @@ fn merge_chained_samples(sources: &[Vec<BufferedSample>]) -> Vec<BufferedSample>
 pub struct MergedSeriesSet {
     series: Vec<Arc<dyn Series>>,
     index: isize,
-    err: Option<String>,
+    err: Option<mimir_storage::series::StorageError>,
     warnings: Annotations,
 }
 
@@ -3071,7 +3105,7 @@ impl SeriesSet for MergedSeriesSet {
         self.series.get(self.index.max(0) as usize).cloned()
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         self.err.clone()
     }
     fn warnings(&self) -> Annotations {
@@ -3321,11 +3355,19 @@ impl BlocksStoreQuerier {
     ) -> Box<dyn SeriesSet> {
         let tenant_id = match ctx.tenant_id() {
             Ok(tenant_id) => tenant_id.to_string(),
-            Err(err) => return Box::new(ErrorSeriesSet::new(err.to_string())),
+            Err(err) => {
+                return Box::new(ErrorSeriesSet::new(
+                    mimir_storage::series::StorageError::new(err),
+                ))
+            }
         };
         let shard = match shard_from_matchers(matchers) {
             Ok(shard) => shard.map(|(shard, _)| shard),
-            Err(err) => return Box::new(ErrorSeriesSet::new(err.to_string())),
+            Err(err) => {
+                return Box::new(ErrorSeriesSet::new(
+                    mimir_storage::series::StorageError::new(err),
+                ))
+            }
         };
         let converted = convert_matchers_to_label_matcher(matchers);
         let min_t = hints.map_or(self.min_t, |hints| hints.start);
@@ -3370,22 +3412,30 @@ impl BlocksStoreQuerier {
             for reader in &result.stream_readers {
                 reader.abort();
             }
-            return Box::new(ErrorSeriesSet::new(err.to_string()));
+            return Box::new(ErrorSeriesSet::new(
+                mimir_storage::series::StorageError::new(err),
+            ));
         }
         if let Err(err) = self.start_buffering_readers(&result.stream_readers) {
-            return Box::new(ErrorSeriesSet::new(err.to_string()));
+            return Box::new(ErrorSeriesSet::new(
+                mimir_storage::series::StorageError::new(err),
+            ));
         }
         for reader in &result.stream_readers {
             let est = reader.estimate_chunk_count();
             if let Err(err) = ctx.query_limiter.add_estimated_chunks(est) {
                 self.close_shared();
-                return Box::new(ErrorSeriesSet::new(err.to_string()));
+                return Box::new(ErrorSeriesSet::new(
+                    mimir_storage::series::StorageError::new(err),
+                ));
             }
         }
         for estimate in &result.chunk_estimates {
             if let Err(err) = ctx.query_limiter.add_estimated_chunks(*estimate) {
                 self.close_shared();
-                return Box::new(ErrorSeriesSet::new(err.to_string()));
+                return Box::new(ErrorSeriesSet::new(
+                    mimir_storage::series::StorageError::new(err),
+                ));
             }
         }
         if result.chunks_received > 0 {
@@ -4639,6 +4689,11 @@ fn fetch_series_task(
         Err(err) if should_retry(&err) => return Ok(()),
         Err(err) => return Err(err),
     };
+    // Go fetchSeriesFromStores checks gCtx.Err() after a successful Series() call
+    // (blocks_store_queryable.go:1100) and returns it non-retryably.
+    if let Some(err) = ctx.cancellation.err() {
+        return Err(QueryError::from_error(Arc::new(err)));
+    }
     let mut chunks_received = 0;
     match receive_series(
         ctx,
@@ -4665,7 +4720,9 @@ fn fetch_series_task(
             }
             Ok(())
         }
-        Err(err) if should_retry(&err) => {
+        // Go's receiveMessage returns limiter/dedup errors with shouldRetry=false;
+        // only RPC/Recv errors go through shouldRetry.
+        Err(err) if !err.is_limit() && should_retry(&err) => {
             result.chunks_received_at_error += chunks_received;
             Ok(())
         }
@@ -4712,7 +4769,7 @@ impl crate::block_streaming::StoreGatewayStreamClient for SeriesStreamClientAdap
     fn close_send(&mut self) -> Result<(), crate::block_streaming::StreamError> {
         self.0
             .close()
-            .map_err(|err| crate::block_streaming::StreamError::new(err.to_string()))
+            .map_err(|err| crate::block_streaming::StreamError::from_error(Arc::new(err)))
     }
 }
 
@@ -4742,12 +4799,7 @@ fn receive_series(
     let mut accounted_len = 0usize;
     loop {
         if ctx.cancellation.is_cancelled() {
-            return Err(QueryError::from_context_cause(
-                ctx.cancellation
-                    .cause()
-                    .unwrap_or_else(|| "context canceled".to_string()),
-                QueryErrorKind::Canceled,
-            ));
+            return Err(cancelled_query_error(&ctx.cancellation));
         }
         let Some(message) = stream.recv_raw_with_cancel(&ctx.cancellation)? else {
             break;
@@ -4840,12 +4892,7 @@ fn receive_series(
         }
     }
     if ctx.cancellation.is_cancelled() {
-        return Err(QueryError::from_context_cause(
-            ctx.cancellation
-                .cause()
-                .unwrap_or_else(|| "context canceled".to_string()),
-            QueryErrorKind::Canceled,
-        ));
+        return Err(cancelled_query_error(&ctx.cancellation));
     }
     ctx.stats.add_fetched_series(series.len() as u64);
     if eos && !skip_chunks && !series.is_empty() {
@@ -4916,7 +4963,7 @@ impl SeriesSet for BufferedSeriesSet {
         Some(series)
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         None
     }
     fn warnings(&self) -> Annotations {
@@ -4924,10 +4971,10 @@ impl SeriesSet for BufferedSeriesSet {
     }
 }
 
-pub struct ErrorSeriesSet(pub String);
+pub struct ErrorSeriesSet(pub mimir_storage::series::StorageError);
 
 impl ErrorSeriesSet {
-    pub fn new(err: impl Into<String>) -> Self {
+    pub fn new(err: impl Into<mimir_storage::series::StorageError>) -> Self {
         Self(err.into())
     }
 }
@@ -4939,7 +4986,7 @@ impl SeriesSet for ErrorSeriesSet {
     fn at(&mut self) -> Option<Arc<dyn Series>> {
         None
     }
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         Some(self.0.clone())
     }
     fn warnings(&self) -> Annotations {
@@ -4955,7 +5002,7 @@ impl SeriesSet for EmptySeriesSet {
     fn at(&mut self) -> Option<Arc<dyn Series>> {
         None
     }
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         None
     }
     fn warnings(&self) -> Annotations {
@@ -6409,7 +6456,7 @@ mod chained_sample_iterator_tests {
             self.its[self.curr.expect("curr")].at_st()
         }
 
-        fn err(&self) -> Option<String> {
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
             None
         }
     }
@@ -6622,7 +6669,7 @@ mod chained_sample_iterator_tests {
             assert_eq!(it.next(), ValueType::None);
             assert_eq!(it.next(), ValueType::None);
             assert_eq!(it.seek(0), ValueType::None);
-            assert_eq!(it.err().as_deref(), Some("boom"));
+            assert_eq!(it.err().map(|e| e.to_string()).as_deref(), Some("boom"));
         }
     }
 
@@ -6790,7 +6837,7 @@ mod chained_sample_iterator_tests {
         fn at_st(&self) -> i64 {
             self.inner.at_st()
         }
-        fn err(&self) -> Option<String> {
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
             self.inner.err()
         }
     }
@@ -6883,7 +6930,7 @@ mod chained_sample_iterator_tests {
         fn at_st(&self) -> i64 {
             self.inner.at_st()
         }
-        fn err(&self) -> Option<String> {
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
             self.inner.err()
         }
     }
@@ -6909,14 +6956,14 @@ mod chained_sample_iterator_tests {
             got.push(it.at_t());
         }
         assert_eq!(got, vec![1, 2, 3]);
-        assert_eq!(it.err().as_deref(), Some("boom"));
+        assert_eq!(it.err().map(|e| e.to_string()).as_deref(), Some("boom"));
         assert_eq!(it.next(), ValueType::None);
 
         let mut it = ChainedSampleIterator::new(vec![failing(), healthy()]);
         let mut buf = [(0_i64, 0.0_f64); 16];
         let (n, vt) = it.next_float_batch(&mut buf, i64::MAX);
         assert_eq!((n, vt), (3, ValueType::None));
-        assert_eq!(it.err().as_deref(), Some("boom"));
+        assert_eq!(it.err().map(|e| e.to_string()).as_deref(), Some("boom"));
         assert_eq!(it.seek(0), ValueType::None);
     }
 }

@@ -33,7 +33,11 @@ struct ProbeQueryable {
 }
 
 impl Queryable for ProbeQueryable {
-    fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+    fn querier(
+        &self,
+        _mint: i64,
+        _maxt: i64,
+    ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
         Ok(Box::new(ProbeQuerier {
             counters: Arc::clone(&self.counters),
         }))
@@ -78,8 +82,8 @@ impl SeriesSet for ChannelSet {
         self.current.clone()
     }
 
-    fn err(&self) -> Option<String> {
-        self.err.clone()
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
+        self.err.clone().map(Into::into)
     }
 
     fn warnings(&self) -> Annotations {
@@ -156,7 +160,7 @@ impl Querier for ProbeQuerier {
         Ok((Vec::new(), Annotations::new()))
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         Ok(())
     }
 }
@@ -296,7 +300,7 @@ impl SeriesSet for CountingSet {
         self.current.clone()
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         None
     }
 
@@ -306,7 +310,11 @@ impl SeriesSet for CountingSet {
 }
 
 impl Queryable for CountingQueryable {
-    fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+    fn querier(
+        &self,
+        _mint: i64,
+        _maxt: i64,
+    ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
         Ok(Box::new(CountingQuerier {
             series_per_tenant: self.series_per_tenant,
             pulled: Arc::clone(&self.pulled),
@@ -348,7 +356,7 @@ impl Querier for CountingQuerier {
         Ok((Vec::new(), Annotations::new()))
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         Ok(())
     }
 }

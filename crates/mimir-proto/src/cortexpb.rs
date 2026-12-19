@@ -996,6 +996,24 @@ impl QueryErrorType {
     }
 
     /// Ported from `ErrorTypeFromAPIErrorType` in `pkg/mimirpb/query_response_extra.go`.
+    /// Go `QueryErrorType.String()` (e.g. `QUERY_ERROR_TYPE_CANCELED`).
+    pub fn go_string(self) -> String {
+        match self {
+            QueryErrorType::None => "QUERY_ERROR_TYPE_NONE".to_string(),
+            QueryErrorType::Timeout => "QUERY_ERROR_TYPE_TIMEOUT".to_string(),
+            QueryErrorType::Canceled => "QUERY_ERROR_TYPE_CANCELED".to_string(),
+            QueryErrorType::Execution => "QUERY_ERROR_TYPE_EXECUTION".to_string(),
+            QueryErrorType::BadData => "QUERY_ERROR_TYPE_BAD_DATA".to_string(),
+            QueryErrorType::Internal => "QUERY_ERROR_TYPE_INTERNAL".to_string(),
+            QueryErrorType::Unavailable => "QUERY_ERROR_TYPE_UNAVAILABLE".to_string(),
+            QueryErrorType::NotFound => "QUERY_ERROR_TYPE_NOT_FOUND".to_string(),
+            QueryErrorType::NotAcceptable => "QUERY_ERROR_TYPE_NOT_ACCEPTABLE".to_string(),
+            QueryErrorType::TooLargeEntry => "QUERY_ERROR_TYPE_TOO_LARGE_ENTRY".to_string(),
+            QueryErrorType::TooManyRequests => "QUERY_ERROR_TYPE_TOO_MANY_REQUESTS".to_string(),
+            QueryErrorType::CostLimit => "QUERY_ERROR_TYPE_COST_LIMIT".to_string(),
+        }
+    }
+
     pub fn from_api_error_type(t: &str) -> Result<Self, String> {
         match t {
             "" => Ok(QueryErrorType::None),

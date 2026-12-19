@@ -18,7 +18,8 @@ pub fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn cargo_target_dir() -> PathBuf {
+/// Returns the effective Cargo target directory, matching Cargo’s CARGO_TARGET_DIR semantics.
+pub fn cargo_target_dir() -> PathBuf {
     match std::env::var_os("CARGO_TARGET_DIR") {
         Some(dir) => {
             let path = PathBuf::from(dir);
@@ -32,9 +33,40 @@ fn cargo_target_dir() -> PathBuf {
     }
 }
 
+/// Returns the path to a Rust binary in the debug profile.
+pub fn rust_debug_bin(name: &str) -> PathBuf {
+    cargo_target_dir().join("debug").join(name)
+}
+
+/// Returns the path to a Go helper binary.
+pub fn go_helper_bin(name: &str) -> PathBuf {
+    cargo_target_dir().join(format!("go-{name}"))
+}
+
 /// Returns the path to `target/go-oracle`.
 pub fn go_oracle_bin() -> PathBuf {
     cargo_target_dir().join("go-oracle")
+}
+
+/// One `querier-error-type` oracle result. `retryable` is the frontend
+/// `apierror.IsRetryableAPIErrorType` view; `blocks_store_should_retry` is the
+/// store-gateway replica retry decision (`blocksStoreQuerier.shouldRetry`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct QuerierErrorTypeResult {
+    pub name: String,
+    pub query_error_type: String,
+    pub status: String,
+    pub message: String,
+    pub translated: String,
+    #[serde(default)]
+    pub retryable: bool,
+    #[serde(default)]
+    pub blocks_store_should_retry: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct QuerierErrorTypeResponse {
+    pub results: Vec<QuerierErrorTypeResult>,
 }
 
 /// Returns the path to `target/go-mimir`.

@@ -201,7 +201,10 @@ impl Evaluator {
                 .as_operator()
                 .prepare(&params, tracker)
                 .map_err(|err| match err {
-                    Error::Limit(_) => Error::Message(format!("failed to prepare query: {err}")),
+                    Error::Limit(_) => Error::Wrapped {
+                        prefix: "failed to prepare query".to_string(),
+                        source: Box::new(err),
+                    },
                     other => other,
                 })?;
         }

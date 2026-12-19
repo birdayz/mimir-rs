@@ -27,9 +27,10 @@ fn rust_bin_path(name: &str) -> PathBuf {
     {
         return PathBuf::from(dir).join(name);
     }
-    let root = repo_root();
     for profile in ["release", "debug"] {
-        let candidate = root.join("target").join(profile).join(name);
+        let candidate = mimir_conformance::oracle::cargo_target_dir()
+            .join(profile)
+            .join(name);
         if candidate.exists() {
             return candidate;
         }
@@ -55,7 +56,7 @@ struct Twin {
 
 impl Twin {
     fn new(name: &str) -> Self {
-        let go_src = repo_root().join(format!("target/go-{name}"));
+        let go_src = mimir_conformance::oracle::go_helper_bin(name);
         assert!(
             go_src.exists(),
             "missing Go reference binary {}",

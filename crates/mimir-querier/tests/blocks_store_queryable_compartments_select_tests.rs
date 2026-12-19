@@ -273,7 +273,10 @@ fn test_blocks_store_querier_compartments_select() {
                 Some(&support::select_hints()),
                 std::slice::from_ref(&matcher),
             );
-            assert_eq!(set.err().as_deref(), Some(expected.as_str()));
+            assert_eq!(
+                set.err().map(|e| e.to_string()).as_deref(),
+                Some(expected.as_str())
+            );
             assert_store_gateway_instances_hit(&registry, 0, 0.0);
         }
     }

@@ -178,7 +178,7 @@ pub fn new_querier_worker_with_processor(
                 state.instances.lock().clear();
                 managers.drain().map(|(_, manager)| manager).collect()
             };
-            state.worker_ctx.cancel("querier shutting down");
+            state.worker_ctx.cancel_with("querier shutting down");
             for manager in managers {
                 manager.stop("querier shutting down").await;
             }

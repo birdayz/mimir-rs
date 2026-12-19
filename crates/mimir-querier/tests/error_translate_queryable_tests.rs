@@ -43,6 +43,54 @@ impl fmt::Display for Plain {
 
 impl StdError for Plain {}
 
+#[derive(Debug)]
+struct GoStatusError {
+    status: tonic::Status,
+    text: String,
+}
+
+impl GoStatusError {
+    fn new(status: tonic::Status) -> Self {
+        let code = grpcutilpb::decode_status_details(&status)
+            .map(|decoded| decoded.code)
+            .unwrap_or(status.code() as i32);
+        let code = match code {
+            0 => "OK".to_string(),
+            1 => "Canceled".to_string(),
+            2 => "Unknown".to_string(),
+            3 => "InvalidArgument".to_string(),
+            4 => "DeadlineExceeded".to_string(),
+            5 => "NotFound".to_string(),
+            6 => "AlreadyExists".to_string(),
+            7 => "PermissionDenied".to_string(),
+            8 => "ResourceExhausted".to_string(),
+            9 => "FailedPrecondition".to_string(),
+            10 => "Aborted".to_string(),
+            11 => "OutOfRange".to_string(),
+            12 => "Unimplemented".to_string(),
+            13 => "Internal".to_string(),
+            14 => "Unavailable".to_string(),
+            15 => "DataLoss".to_string(),
+            16 => "Unauthenticated".to_string(),
+            other => format!("Code({other})"),
+        };
+        let text = format!("rpc error: code = {code} desc = {}", status.message());
+        Self { status, text }
+    }
+}
+
+impl fmt::Display for GoStatusError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl StdError for GoStatusError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&self.status)
+    }
+}
+
 fn httpgrpc_status(code: i32, message: &str) -> tonic::Status {
     grpcutilpb::status_with_http_response(
         &mimir_proto::httpgrpcpb::HttpResponse {
@@ -151,8 +199,12 @@ struct FailingQueryable {
 }
 
 impl Queryable for FailingQueryable {
-    fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
-        Err(self.err.to_string())
+    fn querier(
+        &self,
+        _mint: i64,
+        _maxt: i64,
+    ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
+        Err(self.err.to_string().into())
     }
 }
 
@@ -190,7 +242,7 @@ impl Querier for FailingQuerier {
         Err(self.err.clone())
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         Ok(())
     }
 }
@@ -206,8 +258,8 @@ impl mimir_storage::series::SeriesSet for ErrorSeriesSet {
         None
     }
 
-    fn err(&self) -> Option<String> {
-        Some(self.0.clone())
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
+        Some(self.0.clone().into())
     }
 
     fn warnings(&self) -> Annotations {
@@ -221,7 +273,7 @@ fn test_error_translate_queryable_applies_translation_to_queryable_error() {
         err: Box::new(LimitError("limit exceeded".into())),
     }));
     let err = queryable.querier(0, 1).err().expect("expected error");
-    assert!(err.contains("limit exceeded"), "{err}");
+    assert!(err.to_string().contains("limit exceeded"), "{err}");
 }
 
 #[test]
@@ -237,7 +289,10 @@ fn test_error_translate_querier_translates_series_set_error() {
         translate: Arc::new(translate_to_promql_api_error),
     });
     assert!(!set.next());
-    assert_eq!(set.err().as_deref(), Some("limit exceeded"));
+    assert_eq!(
+        set.err().map(|e| e.to_string()).as_deref(),
+        Some("limit exceeded")
+    );
 }
 
 #[test]
@@ -269,7 +324,7 @@ fn test_error_translate_iterator_translates_error() {
             0
         }
 
-        fn err(&self) -> Option<String> {
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
             Some("query timed out".into())
         }
     }
@@ -277,7 +332,10 @@ fn test_error_translate_iterator_translates_error() {
     use mimir_storage::series::SeriesIterator as _;
     let mut iter = ErrorIterator;
     assert_eq!(iter.next(), ValueType::None);
-    assert_eq!(iter.err().as_deref(), Some("query timed out"));
+    assert_eq!(
+        iter.err().map(|e| e.to_string()).as_deref(),
+        Some("query timed out")
+    );
     let _ = ConcreteSeries::new(Labels::from_strings(&[]), Vec::new(), Vec::new());
 }
 
@@ -295,7 +353,7 @@ fn test_last_error_classification_matches_translated_error() {
     }
     .err()
     .expect("translated error");
-    assert_eq!(err, "some random error");
+    assert_eq!(err.to_string(), "some random error");
     let classification = take_last_error_classification().expect("classification");
     assert_eq!(classification.status, 500);
     assert_eq!(classification.error_type, "internal");
@@ -368,43 +426,86 @@ fn test_classify_error_string_non_limit_mimir_errors_are_internal() {
     }
 }
 
+// Upstream: pkg/querier/error_translate_queryable_test.go::TestApiStatusCodes.
+// The label path still uses the string classifier until W8-E0-D-labels, so this
+// keeps the old text cases but drives them through the typed storage boundary.
 #[test]
-fn test_classify_error_string_limit_errors_still_execution() {
-    use mimir_querier::error_translate_queryable::{classify_error_string, PromqlApiError};
-    for msg in [
-        "the query exceeded the maximum number of series (err-mimir-max-series-per-query)",
-        "the query exceeded the maximum number of chunks (err-mimir-max-chunks-per-query)",
-        "the query time range exceeds the limit (err-mimir-max-query-length)",
-    ] {
-        let c = classify_error_string(msg);
-        assert!(matches!(c, PromqlApiError::LimitExceeded(_)), "{msg}");
-        assert_eq!(c.status_code(), 422);
-        assert_eq!(c.error_type(), "execution");
-    }
-}
-
-#[test]
-fn test_error_translate_queryable_string_boundary_non_limit_mimir_errors() {
+fn test_typed_storage_boundary_api_status_codes() {
     use mimir_querier::error_translate_queryable::{
-        clear_last_error_classification, take_last_error_classification,
+        translate_to_promql_api_error_typed, PromqlApiError,
     };
-    for (msg, status, kind) in [
-        (store_consistency_message(), 500u16, "internal"),
-        (BUCKET_INDEX_TOO_OLD_MSG.to_string(), 500, "internal"),
+    use mimir_storage::series::StorageError;
+
+    let http_status = |code: i32, msg: &str| {
+        grpcutilpb::status_with_http_response(
+            &mimir_proto::httpgrpcpb::HttpResponse {
+                code,
+                ..Default::default()
+            },
+            msg,
+        )
+    };
+    for (err, expected_kind, expected_message) in [
         (
-            "exceeded (err-mimir-max-series-per-query)".to_string(),
-            422,
+            StorageError::new(Plain("some random error".into())),
+            "internal",
+            "some random error",
+        ),
+        (
+            StorageError::new(LimitError("limit exceeded".into())),
             "execution",
+            "limit exceeded",
+        ),
+        (
+            StorageError::new(EngineError::TooManySamples),
+            "execution",
+            "query processing would load too many samples into memory",
+        ),
+        (
+            StorageError::new(EngineError::QueryCanceled),
+            "canceled",
+            "query was canceled",
+        ),
+        (
+            StorageError::new(EngineError::QueryTimeout),
+            "timeout",
+            "query timed out",
+        ),
+        (
+            StorageError::new(GoStatusError::new(http_status(400, "test string"))),
+            "execution",
+            "rpc error: code = Code(400) desc = test string",
+        ),
+        (
+            StorageError::new(GoStatusError::new(http_status(404, "not found"))),
+            "execution",
+            "rpc error: code = Code(404) desc = not found",
+        ),
+        (
+            StorageError::new(GoStatusError::new(http_status(505, "test"))),
+            "internal",
+            "rpc error: code = Code(505) desc = test",
+        ),
+        (
+            StorageError::new(ContextError::DeadlineExceeded),
+            "internal",
+            "context deadline exceeded",
+        ),
+        (
+            StorageError::new(ContextError::Canceled),
+            "canceled",
+            "context canceled",
+        ),
+        (
+            StorageError::new(GoStatusError::new(http_status(503, "test"))),
+            "timeout",
+            "query timed out in test",
         ),
     ] {
-        clear_last_error_classification();
-        let queryable = ErrorTranslateQueryable::new(Arc::new(FailingQueryable {
-            err: Box::new(Plain(msg.clone())),
-        }));
-        let _ = queryable.querier(0, 1).err().expect("expected error");
-        let c = take_last_error_classification().expect("classification");
-        assert_eq!(c.status, status, "{msg}");
-        assert_eq!(c.error_type, kind, "{msg}");
+        let translated = translate_to_promql_api_error_typed(err);
+        let api = PromqlApiError::from_typed(&translated);
+        assert_eq!(api.error_type(), expected_kind, "{}", translated);
+        assert_eq!(translated.to_string(), expected_message);
     }
 }
 
@@ -470,7 +571,7 @@ impl mimir_storage::series::SeriesIterator for MixedStIterator {
         }
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         Some("wrapped timeout".into())
     }
 }

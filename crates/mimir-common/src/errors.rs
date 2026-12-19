@@ -557,6 +557,304 @@ pub fn error_has_context_error(err: &(dyn StdError + 'static), target: ContextEr
     false
 }
 
+/// Go `errors.New`: a leaf error with no source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlainError(pub String);
+
+impl PlainError {
+    pub fn new(msg: impl Into<String>) -> Self {
+        Self(msg.into())
+    }
+}
+
+impl fmt::Display for PlainError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl StdError for PlainError {}
+
+/// Go `fmt.Errorf("%s: %w", prefix, err)` / `pkg/errors.Wrap(err, prefix)`.
+#[derive(Clone)]
+pub struct WrappedError {
+    pub prefix: String,
+    pub source: Arc<dyn StdError + Send + Sync>,
+}
+
+impl WrappedError {
+    pub fn new<E: StdError + Send + Sync + 'static>(prefix: impl Into<String>, source: E) -> Self {
+        Self {
+            prefix: prefix.into(),
+            source: Arc::new(source),
+        }
+    }
+
+    pub fn from_arc(prefix: impl Into<String>, source: Arc<dyn StdError + Send + Sync>) -> Self {
+        Self {
+            prefix: prefix.into(),
+            source,
+        }
+    }
+}
+
+impl fmt::Debug for WrappedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WrappedError")
+            .field("prefix", &self.prefix)
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+impl fmt::Display for WrappedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.prefix, self.source)
+    }
+}
+
+impl StdError for WrappedError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+/// `dskit/cancellation.NewError` (`cancellation.NewErrorf("query cancelled: %w", err)`).
+///
+/// Ported from github.com/grafana/dskit/cancellation/cancellation.go.
+#[derive(Clone)]
+pub struct CancellationError {
+    pub inner: Arc<dyn StdError + Send + Sync>,
+}
+
+impl CancellationError {
+    pub fn new<E: StdError + Send + Sync + 'static>(inner: E) -> Self {
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
+    pub fn from_arc(inner: Arc<dyn StdError + Send + Sync>) -> Self {
+        Self { inner }
+    }
+
+    /// Go `cancellation.NewErrorf(msg)` with a plain message.
+    pub fn msg(msg: impl Into<String>) -> Self {
+        Self::new(PlainError::new(msg))
+    }
+}
+
+impl fmt::Debug for CancellationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancellationError")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+impl fmt::Display for CancellationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "context canceled: {}", self.inner)
+    }
+}
+
+impl StdError for CancellationError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(self.inner.as_ref())
+    }
+}
+
+/// Go `fmt.Errorf("%w: "+suffix, context.DeadlineExceeded)` (MQE engine timeout).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeadlineCauseError {
+    pub suffix: &'static str,
+}
+
+impl fmt::Display for DeadlineCauseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "context deadline exceeded: {}", self.suffix)
+    }
+}
+
+impl StdError for DeadlineCauseError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        static DEADLINE: ContextError = ContextError::DeadlineExceeded;
+        Some(&DEADLINE)
+    }
+}
+
+/// Prometheus API error payloads. Ported from
+/// github.com/prometheus/prometheus/promql/engine.go.
+pub mod promql {
+    use super::*;
+
+    /// Opaque: Go's `ErrStorage` has no `Unwrap()`.
+    #[derive(Debug, Clone)]
+    pub struct ErrStorage(pub Arc<dyn StdError + Send + Sync>);
+
+    impl ErrStorage {
+        pub fn new<E: StdError + Send + Sync + 'static>(err: E) -> Self {
+            Self(Arc::new(err))
+        }
+
+        pub fn from_arc(err: Arc<dyn StdError + Send + Sync>) -> Self {
+            Self(err)
+        }
+    }
+
+    impl fmt::Display for ErrStorage {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.fmt(f)
+        }
+    }
+
+    impl StdError for ErrStorage {}
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ErrQueryTimeout(pub String);
+
+    impl fmt::Display for ErrQueryTimeout {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "query timed out in {}", self.0)
+        }
+    }
+
+    impl StdError for ErrQueryTimeout {}
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ErrQueryCanceled(pub String);
+
+    impl fmt::Display for ErrQueryCanceled {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "query was canceled in {}", self.0)
+        }
+    }
+
+    impl StdError for ErrQueryCanceled {}
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ErrTooManySamples(pub String);
+
+    impl fmt::Display for ErrTooManySamples {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                f,
+                "query processing would load too many samples into memory in {}",
+                self.0
+            )
+        }
+    }
+
+    impl StdError for ErrTooManySamples {}
+}
+
+/// A Go `google.rpc.Status` extracted from the error chain.
+#[derive(Debug, Clone)]
+pub struct GoStatus {
+    pub code: i32,
+    pub message: String,
+    pub details: Vec<mimir_proto::grpcutilpb::google_rpc::StatusDetail>,
+}
+
+/// Go `errors.Is/As` child order. `ErrorWithStatus` has Go's multi-Unwrap
+/// `[UnderlyingErr, ctxErr]` (globalerror/grpc.go:110-115).
+pub fn go_children<'a>(
+    err: &'a (dyn StdError + 'static),
+) -> [Option<&'a (dyn StdError + 'static)>; 2] {
+    if let Some(ews) = err.downcast_ref::<ErrorWithStatus>() {
+        let underlying = ews
+            .underlying_err
+            .as_deref()
+            .map(|e| e as &(dyn StdError + 'static));
+        let ctx = ews.ctx_err.as_ref().map(|e| e as &(dyn StdError + 'static));
+        return [underlying, ctx];
+    }
+    [err.source(), None]
+}
+
+/// Go `errors.Is(err, context.Canceled)` / `errors.Is(err, context.DeadlineExceeded)`.
+pub fn go_is_context(err: &(dyn StdError + 'static), target: ContextError) -> bool {
+    if let Some(ce) = err.downcast_ref::<ContextError>() {
+        if *ce == target {
+            return true;
+        }
+    }
+    if target == ContextError::Canceled
+        && (err.downcast_ref::<CancellationError>().is_some()
+            || err.is::<mimir_proto::grpcutil::ContextCanceledError>())
+    {
+        return true;
+    }
+    let [a, b] = go_children(err);
+    a.is_some_and(|child| go_is_context(child, target))
+        || b.is_some_and(|child| go_is_context(child, target))
+}
+
+/// Go `errors.As` depth-first, pre-order.
+pub fn go_find<'a, T: StdError + 'static>(err: &'a (dyn StdError + 'static)) -> Option<&'a T> {
+    if let Some(found) = err.downcast_ref::<T>() {
+        return Some(found);
+    }
+    let [a, b] = go_children(err);
+    if let Some(found) = a.and_then(go_find::<T>) {
+        return Some(found);
+    }
+    b.and_then(go_find::<T>)
+}
+
+fn go_status_from_tonic(status: &Status) -> GoStatus {
+    // An empty `grpc-status-details-bin` decodes to a default google.rpc.Status;
+    // Go's ErrorToStatus uses the transport status code/message in that case.
+    if status.details().is_empty() {
+        return GoStatus {
+            code: status.code() as i32,
+            message: status.message().to_string(),
+            details: Vec::new(),
+        };
+    }
+    match grpcutilpb::decode_status_details(status) {
+        Ok(decoded) => GoStatus {
+            code: decoded.code,
+            message: decoded.message,
+            details: decoded.details,
+        },
+        Err(_) => GoStatus {
+            code: status.code() as i32,
+            message: status.message().to_string(),
+            details: Vec::new(),
+        },
+    }
+}
+
+/// Go `grpcutil.ErrorToStatus` for the error types Mimir produces. The first chain node
+/// carrying a gRPC status wins, including HTTP status codes stored in google.rpc.Status.
+pub fn go_error_to_status(err: &(dyn StdError + 'static)) -> Option<GoStatus> {
+    if let Some(status) = err.downcast_ref::<Status>() {
+        return Some(go_status_from_tonic(status));
+    }
+    if let Some(ews) = err.downcast_ref::<ErrorWithStatus>() {
+        let status = ews.to_tonic_status();
+        if !status.details().is_empty() {
+            return Some(go_status_from_tonic(&status));
+        }
+        return Some(GoStatus {
+            code: ews.grpc_code as i32,
+            message: ews.message.clone(),
+            details: Vec::new(),
+        });
+    }
+    if let Some(ce) = err.downcast_ref::<CancellationError>() {
+        return Some(GoStatus {
+            code: Code::Cancelled as i32,
+            message: ce.to_string(),
+            details: Vec::new(),
+        });
+    }
+    let [a, b] = go_children(err);
+    a.and_then(go_error_to_status)
+        .or_else(|| b.and_then(go_error_to_status))
+}
+
 fn error_cause_from_i32(v: i32) -> ErrorCause {
     match v {
         1 => ErrorCause::ReplicasDidNotMatch,

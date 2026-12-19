@@ -375,11 +375,14 @@ impl SchedulerProcessor {
                     have_scheduler_stream_error.store(true, Ordering::Release);
                     have_scheduler_stream_error_notify.notify_waiters();
                     if canceled {
-                        loop_ctx.cancel("query cancelled");
+                        loop_ctx.cancel_with(format!(
+                            "query cancelled: {}",
+                            format_grpc_error(err.as_ref())
+                        ));
                     } else {
                         tokio::select! {
                             _ = query_complete.wait() => {}
-                            _ = exec_ctx.canceled() => loop_ctx.cancel("query cancelled"),
+                            _ = exec_ctx.canceled() => loop_ctx.cancel_with("query cancelled"),
                         }
                     }
                     return Err(err);

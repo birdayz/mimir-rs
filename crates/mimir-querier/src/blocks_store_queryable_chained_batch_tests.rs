@@ -138,7 +138,7 @@ impl SeriesIterator for SpyBufferedIterator {
         self.inner.at_st()
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         self.inner.err()
     }
 }

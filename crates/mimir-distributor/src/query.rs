@@ -86,6 +86,7 @@ enum QueryErrorInner {
         source: LimitError,
     },
     Stream(StreamError),
+    Boxed(Arc<dyn std::error::Error + Send + Sync>),
     MissingContext(&'static str),
     Canceled,
 }
@@ -139,14 +140,21 @@ impl QueryError {
     }
 
     pub fn is_limit(&self) -> bool {
-        matches!(
-            self.inner.as_ref(),
-            QueryErrorInner::Limit(_) | QueryErrorInner::LimitMessage { .. }
-        )
+        match self.inner.as_ref() {
+            QueryErrorInner::Limit(_) | QueryErrorInner::LimitMessage { .. } => true,
+            QueryErrorInner::Boxed(e) => {
+                mimir_common::errors::go_find::<LimitError>(e.as_ref()).is_some()
+                    || mimir_common::errors::go_find::<mimir_proto::client::streaming::LimitError>(
+                        e.as_ref(),
+                    )
+                    .is_some()
+            }
+            _ => false,
+        }
     }
 
     pub fn is_canceled(&self) -> bool {
-        matches!(self.inner.as_ref(), QueryErrorInner::Canceled)
+        mimir_common::errors::go_is_context(self, mimir_common::errors::ContextError::Canceled)
             || matches!(
                 self.inner.as_ref(),
                 QueryErrorInner::Stream(s) if s.is_canceled()
@@ -172,7 +180,16 @@ impl QueryError {
         {
             return q.clone();
         }
-        Self::message(err.to_string())
+        Self {
+            inner: Arc::new(QueryErrorInner::Boxed(err)),
+        }
+    }
+
+    /// Keeps a typed source error (Go returns the original error from the goroutine).
+    pub fn from_error(err: Arc<dyn std::error::Error + Send + Sync>) -> Self {
+        Self {
+            inner: Arc::new(QueryErrorInner::Boxed(err)),
+        }
     }
 }
 
@@ -191,6 +208,7 @@ impl fmt::Display for QueryError {
             QueryErrorInner::Limit(e) => write!(f, "{e}"),
             QueryErrorInner::LimitMessage { message, .. } => f.write_str(message),
             QueryErrorInner::Stream(e) => write!(f, "{e}"),
+            QueryErrorInner::Boxed(e) => write!(f, "{e}"),
             QueryErrorInner::MissingContext(m) => f.write_str(m),
             QueryErrorInner::Canceled => f.write_str("context canceled"),
         }
@@ -246,6 +264,8 @@ impl std::error::Error for QueryError {
             QueryErrorInner::Limit(e) => Some(e),
             QueryErrorInner::LimitMessage { source, .. } => Some(source),
             QueryErrorInner::Stream(e) => Some(e),
+            QueryErrorInner::Boxed(e) => Some(e.as_ref()),
+            QueryErrorInner::Canceled => Some(&mimir_common::errors::ContextError::Canceled),
             _ => None,
         }
     }

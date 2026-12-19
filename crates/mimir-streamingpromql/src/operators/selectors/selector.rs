@@ -229,11 +229,17 @@ impl Selector {
     }
 
     pub fn next_series(&mut self) -> Result<(Arc<dyn StorageSeries>, Vec<bool>), Error> {
+        // Match Go selector.go:313-323: EOS is returned before the periodic
+        // cancellation check, so a completed selector never reports a cancel
+        // observed on the empty final call.
         let Some(series) = &mut self.series else {
             return Err(crate::types::EOS);
         };
         if series.is_empty() {
             return Err(crate::types::EOS);
+        }
+        if self.series_idx.is_multiple_of(128) {
+            crate::evaluator::cancellation::check()?;
         }
         for (subset_idx, subset) in self.subsets.iter().enumerate() {
             self.series_subset_bitmap[subset_idx] = subset

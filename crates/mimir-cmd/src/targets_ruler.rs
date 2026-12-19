@@ -3504,7 +3504,8 @@ rules:
             &self,
             _mint: i64,
             _maxt: i64,
-        ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, String> {
+        ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError>
+        {
             Ok(Box::new(EmptyTestQuerier))
         }
     }
@@ -3535,7 +3536,7 @@ rules:
         ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
             Ok((Vec::new(), mimir_storage::series::Annotations::new()))
         }
-        fn close(&self) -> Result<(), String> {
+        fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
             Ok(())
         }
     }

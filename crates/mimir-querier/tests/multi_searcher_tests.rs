@@ -258,7 +258,10 @@ fn test_metadata_enriching_propagates_inner_warnings_and_error() {
         got[0].metadata.is_some(),
         "partial results before the error are still enriched"
     );
-    assert_eq!(rs.err().as_deref(), Some("source failed"));
+    assert_eq!(
+        rs.err().map(|e| e.to_string()).as_deref(),
+        Some("source failed")
+    );
     assert!(rs.close().is_ok());
 }
 
@@ -340,7 +343,7 @@ impl Querier for Plain {
     ) -> Result<(Vec<String>, Annotations), String> {
         Ok((Vec::new(), Annotations::new()))
     }
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         Ok(())
     }
 }
@@ -377,7 +380,7 @@ impl Querier for Searching {
     ) -> Result<(Vec<String>, Annotations), String> {
         self.0.label_names(c, h, m)
     }
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         Ok(())
     }
 }
@@ -417,7 +420,7 @@ fn test_fan_out_search_wraps_non_searchers_and_appends_the_clamp_warning() {
     assert_eq!(sets[0].at().value, "a");
     assert!(!sets[1].next());
     assert_eq!(
-        sets[1].err().as_deref(),
+        sets[1].err().map(|e| e.to_string()).as_deref(),
         Some("querier does not implement search")
     );
     assert!(!sets[2].next());

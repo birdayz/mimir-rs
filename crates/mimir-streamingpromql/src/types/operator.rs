@@ -105,6 +105,9 @@ pub enum Error {
     Limit(String),
     Timeout(String),
     Canceled(String),
+    Storage(Arc<dyn std::error::Error + Send + Sync>),
+    Context(Arc<dyn std::error::Error + Send + Sync>),
+    Wrapped { prefix: String, source: Box<Error> },
 }
 
 impl std::fmt::Display for Error {
@@ -126,11 +129,23 @@ impl std::fmt::Display for Error {
             Error::Message(s) | Error::Limit(s) | Error::Timeout(s) | Error::Canceled(s) => {
                 f.write_str(s)
             }
+            Error::Storage(err) | Error::Context(err) => err.fmt(f),
+            Error::Wrapped { prefix, source } => write!(f, "{prefix}: {source}"),
         }
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Storage(err) | Error::Context(err) => Some(err.as_ref()),
+            Error::Canceled(_) => Some(&mimir_common::errors::ContextError::Canceled),
+            Error::Timeout(_) => Some(&mimir_common::errors::ContextError::DeadlineExceeded),
+            Error::Wrapped { source, .. } => Some(source.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 impl From<mimir_tsdb::chunkenc::HistogramValidationError> for Error {
     fn from(value: mimir_tsdb::chunkenc::HistogramValidationError) -> Self {

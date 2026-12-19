@@ -13,6 +13,7 @@ pub mod stats;
 pub mod streaminglabelvalues;
 pub mod tenantfederation;
 
+pub mod apierror_type;
 pub mod block;
 pub mod block_streaming;
 pub mod blocks_consistency_checker;

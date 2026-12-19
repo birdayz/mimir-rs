@@ -343,7 +343,7 @@ pub fn series_set_to_query_result(
             }
         }
         if let Some(err) = iter.err() {
-            return (result, physical, equivalent, Some(err));
+            return (result, physical, equivalent, Some(err.to_string()));
         }
         result.timeseries.push(TimeSeries {
             labels: labels_to_prompb(&series.labels()),
@@ -352,7 +352,12 @@ pub fn series_set_to_query_result(
             ..Default::default()
         });
     }
-    (result, physical, equivalent, set.err())
+    (
+        result,
+        physical,
+        equivalent,
+        set.err().map(|err| err.to_string()),
+    )
 }
 
 fn decode_chunk(chunk: &EncodedChunk, min_t_ms: i64, max_t_ms: i64) -> (u64, u64, Option<String>) {

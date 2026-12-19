@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mimir_common::errors::{CancellationError, ContextError, PlainError};
+
 use mimir_common::logging::{LogLevel, Logger};
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::Notify;
@@ -21,9 +23,16 @@ struct ContextValues {
     deadline: Option<Instant>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerEndReason {
+    Canceled,
+    Deadline,
+}
+
 struct CancelState {
     canceled: AtomicBool,
-    cause: Mutex<Option<String>>,
+    cause: Mutex<Option<Arc<dyn std::error::Error + Send + Sync>>>,
+    reason: Mutex<WorkerEndReason>,
     condvar: Condvar,
     lock: Mutex<()>,
     notify: Arc<Notify>,
@@ -35,6 +44,7 @@ impl CancelState {
         Self {
             canceled: AtomicBool::new(false),
             cause: Mutex::new(None),
+            reason: Mutex::new(WorkerEndReason::Canceled),
             condvar: Condvar::new(),
             lock: Mutex::new(()),
             notify: Arc::new(Notify::new()),
@@ -44,21 +54,55 @@ impl CancelState {
 
     /// context.WithCancelCause + propagateCancel: canceling a context cancels its children
     /// with the same cause, so their waiters wake up too.
-    fn cancel(&self, cause: String) {
-        if !self.canceled.swap(true, Ordering::AcqRel) {
-            *self.cause.lock() = Some(cause.clone());
-            {
-                let _guard = self.lock.lock();
-                self.condvar.notify_all();
+    fn cancel(&self, cause: Arc<dyn std::error::Error + Send + Sync>, reason: WorkerEndReason) {
+        {
+            let mut state = self.cause.lock();
+            if self.canceled.load(Ordering::Acquire) {
+                drop(state);
+                self.notify.notify_waiters();
+                return;
             }
-            self.notify.notify_waiters();
-            let children = std::mem::take(&mut *self.children.lock());
-            for child in children.iter().filter_map(std::sync::Weak::upgrade) {
-                child.cancel(cause.clone());
-            }
-        } else {
-            self.notify.notify_waiters();
+            *self.reason.lock() = reason;
+            *state = Some(Arc::clone(&cause));
+            // Publish the cause before the flag so observers never see a
+            // default-reason cancellation with no cause.
+            self.canceled.store(true, Ordering::Release);
         }
+        {
+            let _guard = self.lock.lock();
+            self.condvar.notify_all();
+        }
+        self.notify.notify_waiters();
+        let children = std::mem::take(&mut *self.children.lock());
+        for child in children.iter().filter_map(std::sync::Weak::upgrade) {
+            child.cancel(Arc::clone(&cause), reason);
+        }
+    }
+
+    fn snapshot(&self) -> Option<(Arc<dyn std::error::Error + Send + Sync>, WorkerEndReason)> {
+        let cause = self.cause.lock().clone()?;
+        Some((cause, *self.reason.lock()))
+    }
+
+    fn err(&self) -> Option<ContextError> {
+        match *self.reason.lock() {
+            WorkerEndReason::Canceled => Some(ContextError::Canceled),
+            WorkerEndReason::Deadline => Some(ContextError::DeadlineExceeded),
+        }
+        .filter(|_| self.canceled.load(Ordering::Acquire))
+    }
+
+    fn cause_error(&self) -> Option<Arc<dyn std::error::Error + Send + Sync>> {
+        if !self.canceled.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(cause) = self.cause.lock().clone() {
+            return Some(cause);
+        }
+        Some(Arc::new(match *self.reason.lock() {
+            WorkerEndReason::Canceled => ContextError::Canceled,
+            WorkerEndReason::Deadline => ContextError::DeadlineExceeded,
+        }))
     }
 }
 
@@ -92,11 +136,10 @@ impl WorkerContext {
             children.retain(|child| child.strong_count() > 0);
             children.push(Arc::downgrade(&state));
         }
-        if self.is_canceled() {
-            state.cancel(
-                self.cause()
-                    .unwrap_or_else(|| "context canceled".to_string()),
-            );
+        if let Some((cause, reason)) = self.state.snapshot() {
+            state.cancel(cause, reason);
+        } else if self.is_canceled() {
+            state.cancel(Arc::new(ContextError::Canceled), WorkerEndReason::Canceled);
         }
         Self {
             state,
@@ -192,44 +235,64 @@ impl WorkerContext {
         if self.state.canceled.load(Ordering::Acquire) {
             return;
         }
-        if let Some(parent_cause) = self
+        if let Some(parent) = self
             .parents
             .iter()
             .find(|p| p.canceled.load(Ordering::Acquire))
-            .map(|p| {
-                p.cause
-                    .lock()
-                    .clone()
-                    .unwrap_or_else(|| "context canceled".to_string())
-            })
         {
-            self.state.cancel(parent_cause);
+            let (cause, reason) = parent
+                .snapshot()
+                .unwrap_or_else(|| (Arc::new(ContextError::Canceled), WorkerEndReason::Canceled));
+            self.state.cancel(cause, reason);
             return;
         }
         if self.deadline_expired() {
-            self.state.cancel("context deadline exceeded".to_string());
+            self.state.cancel(
+                Arc::new(ContextError::DeadlineExceeded),
+                WorkerEndReason::Deadline,
+            );
         }
     }
 
+    /// Go `cancel(cause)` for a caller-provided cause error.
     pub fn cancel(&self, cause: impl Into<String>) {
-        self.state.cancel(cause.into());
+        self.state
+            .cancel(Arc::new(PlainError::new(cause)), WorkerEndReason::Canceled);
+    }
+
+    /// Go `cancel(cancellation.NewErrorf(msg))`.
+    pub fn cancel_with(&self, msg: impl Into<String>) {
+        self.state.cancel(
+            Arc::new(CancellationError::msg(msg)),
+            WorkerEndReason::Canceled,
+        );
+    }
+
+    /// Go `cancel(err)` with an explicit typed cause.
+    pub fn cancel_with_error(
+        &self,
+        cause: Arc<dyn std::error::Error + Send + Sync>,
+        reason: WorkerEndReason,
+    ) {
+        self.state.cancel(cause, reason);
     }
     pub fn is_canceled(&self) -> bool {
         self.check_deadline();
         self.state.canceled.load(Ordering::Acquire)
     }
-    pub fn cause(&self) -> Option<String> {
+    pub fn cause_error(&self) -> Option<Arc<dyn std::error::Error + Send + Sync>> {
         self.check_deadline();
-        self.state.cause.lock().clone()
+        self.state.cause_error()
+    }
+    pub fn cause(&self) -> Option<String> {
+        self.cause_error().map(|cause| cause.to_string())
     }
     pub fn is_deadline_exceeded(&self) -> bool {
-        self.cause().as_deref() == Some("context deadline exceeded")
+        self.err() == Some(ContextError::DeadlineExceeded)
     }
-    pub fn err(&self) -> Option<String> {
-        self.is_canceled().then(|| {
-            self.cause()
-                .unwrap_or_else(|| "context canceled".to_string())
-        })
+    pub fn err(&self) -> Option<ContextError> {
+        self.check_deadline();
+        self.state.err()
     }
     fn is_canceled_raw(&self) -> bool {
         self.state.canceled.load(Ordering::Acquire)
@@ -418,19 +481,19 @@ mod tests {
             .await
             .expect("child deadline must wake async canceled()");
         assert!(child.is_canceled());
-        assert_eq!(child.err().as_deref(), Some("context deadline exceeded"));
+        assert_eq!(child.err(), Some(ContextError::DeadlineExceeded));
         assert!(ctx.canceled_within(Duration::ZERO));
 
         // First terminal cause is latched: canceling after expiry must NOT overwrite deadline cause.
         ctx.cancel("done");
         assert_eq!(
-            ctx.err().as_deref(),
-            Some("context deadline exceeded"),
+            ctx.err(),
+            Some(ContextError::DeadlineExceeded),
             "later cancel must not overwrite observed deadline cause"
         );
         assert_eq!(
-            child.err().as_deref(),
-            Some("context deadline exceeded"),
+            child.err(),
+            Some(ContextError::DeadlineExceeded),
             "child must retain latched deadline cause"
         );
         assert!(!detached.is_canceled());
@@ -453,7 +516,7 @@ mod tests {
         parent2.cancel("query cancelled");
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(
-            child2.err().as_deref(),
+            child2.cause().as_deref(),
             Some("query cancelled"),
             "parent cancel before expiry must stay latched after deadline passes"
         );
@@ -474,7 +537,10 @@ mod tests {
         match done_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(err) => {
                 t.join().unwrap();
-                assert_eq!(err.as_deref(), Some("context deadline exceeded"));
+                assert_eq!(
+                    err.map(|e| e.to_string()).as_deref(),
+                    Some("context deadline exceeded")
+                );
             }
             Err(_) => {
                 blocking_ctx.cancel("test watchdog");

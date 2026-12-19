@@ -2618,19 +2618,19 @@ fn ring_context_cancelled_by(
     base: &mimir_ring::ring::replication_set_tracker::RingContext,
     cancellation: mimir_querier::block_streaming::StreamContext,
 ) -> mimir_ring::ring::replication_set_tracker::RingContext {
-    let (ring_ctx, ring_cancel) = match cancellation.deadline_with_cause() {
-        Some((deadline, Some(cause))) => base.with_deadline_cause(
-            tokio::time::Instant::from_std(deadline),
-            Arc::new(std::io::Error::other(cause)),
-        ),
+    let (ring_ctx, ring_cancel) = match cancellation.deadline_cause_error() {
+        Some((deadline, Some(cause))) => {
+            base.with_deadline_cause(tokio::time::Instant::from_std(deadline), cause)
+        }
         Some((deadline, None)) => base.with_deadline(tokio::time::Instant::from_std(deadline)),
         None => base.with_cancel_cause(),
     };
     let cancel_with_cause = move |cancellation: &mimir_querier::block_streaming::StreamContext| {
-        let cause = cancellation
-            .cause()
-            .unwrap_or_else(|| "context canceled".to_string());
-        ring_cancel.cancel(Some(Arc::new(std::io::Error::other(cause))));
+        let cause = cancellation.cause_error().unwrap_or_else(|| {
+            Arc::new(mimir_common::errors::ContextError::Canceled)
+                as Arc<dyn std::error::Error + Send + Sync>
+        });
+        ring_cancel.cancel(Some(cause));
     };
     if cancellation.is_cancelled() {
         cancel_with_cause(&cancellation);
@@ -3580,7 +3580,7 @@ where
     (outs, restored_queriers)
 }
 
-struct ErrSeriesSet(String);
+struct ErrSeriesSet(mimir_storage::series::StorageError);
 
 impl SeriesSet for ErrSeriesSet {
     fn next(&mut self) -> bool {
@@ -3589,7 +3589,7 @@ impl SeriesSet for ErrSeriesSet {
     fn at(&mut self) -> Option<Arc<dyn mimir_storage::series::Series>> {
         None
     }
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         Some(self.0.clone())
     }
     fn warnings(&self) -> Annotations {
@@ -3610,7 +3610,11 @@ struct MultiQueryable {
 }
 
 impl Queryable for MultiQueryable {
-    fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn Querier>, String> {
+    fn querier(
+        &self,
+        mint: i64,
+        maxt: i64,
+    ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
         Ok(Box::new(MultiQuerier {
             distributor: self.distributor.clone(),
             store: Arc::clone(&self.store),
@@ -3652,9 +3656,12 @@ fn duration_ms(d: mimir_config::ModelDuration) -> i64 {
 
 impl MultiQuerier {
     /// Port of `multiQuerier.getQueriers`; `Ok(None)` is `errEmptyTimeRange`.
-    fn get_queriers(&self, ctx: &LazyContext) -> Result<Option<ResolvedQueriers>, String> {
+    fn get_queriers(
+        &self,
+        ctx: &LazyContext,
+    ) -> Result<Option<ResolvedQueriers>, mimir_storage::series::StorageError> {
         let now_ms = now_ms();
-        let tenant = query_tenant_id(ctx)?;
+        let tenant = query_tenant_id(ctx).map_err(mimir_storage::series::StorageError::msg)?;
         let limits = self.overrides.for_tenant(&tenant);
         let max_chunks = limits.max_fetched_chunks_per_query;
         let limiter = Arc::new(mimir_proto::client::streaming::QueryLimiter::with_metrics(
@@ -3759,12 +3766,12 @@ impl MultiQuerier {
         let max_query_length = duration_ms(limits.max_partial_query_length);
         if max_query_length > 0 && end_ms.saturating_sub(start_ms) > max_query_length {
             self.cleanup_later(resolved.queriers);
-            return Box::new(ErrSeriesSet(
+            return Box::new(ErrSeriesSet(mimir_storage::series::StorageError::new(
                 mimir_querier::querier::new_max_query_length_error(
                     end_ms.saturating_sub(start_ms),
                     max_query_length,
                 ),
-            ));
+            )));
         }
         sp.limit = new_limit;
         let ResolvedQueriers {
@@ -3814,7 +3821,7 @@ impl MultiQuerier {
             + Sync
             + 'static,
     ) -> Result<(Vec<String>, Annotations), String> {
-        let Some(resolved) = self.get_queriers(ctx)? else {
+        let Some(resolved) = self.get_queriers(ctx).map_err(|err| err.to_string())? else {
             return Ok((Vec::new(), Annotations::new()));
         };
         let mut hints = hints.cloned().unwrap_or_default();
@@ -3869,7 +3876,9 @@ impl MultiQuerier {
         let resolved = match self.get_queriers(ctx) {
             Ok(Some(resolved)) => resolved,
             Ok(None) => return mimir_storage::lazyquery::new_empty_search_result_set(),
-            Err(err) => return mimir_storage::lazyquery::new_err_search_result_set(err),
+            Err(err) => {
+                return mimir_storage::lazyquery::new_err_search_result_set(err.to_string())
+            }
         };
         let limits = self.overrides.for_tenant(&resolved.tenant);
         let (hints, clamp_warn) = mimir_querier::multi_searcher::clamp_search_hints_limit(
@@ -3947,7 +3956,9 @@ impl MetricMetadataFetcher for MultiQuerier {
                 return fetcher.fetch_metric_metadata(ctx, names, matcher_sets);
             }
         }
-        let querier = distributor.querier(self.min_t, self.max_t)?;
+        let querier = distributor
+            .querier(self.min_t, self.max_t)
+            .map_err(|e| e.to_string())?;
         let result = match querier.as_metadata_fetcher() {
             Some(fetcher) => fetcher.fetch_metric_metadata(ctx, names, matcher_sets),
             None => Ok(std::collections::BTreeMap::new()),
@@ -4010,7 +4021,7 @@ impl Querier for MultiQuerier {
         )
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         let queriers = match self.queriers.lock() {
             Ok(mut held) => std::mem::take(&mut *held),
             Err(_) => return Ok(()),
@@ -4333,7 +4344,10 @@ impl classic::storage::Queryable for ClassicQueryable {
         mint: i64,
         maxt: i64,
     ) -> std::result::Result<Box<dyn classic::storage::Querier>, String> {
-        let inner = self.inner.querier(mint, maxt)?;
+        let inner = self
+            .inner
+            .querier(mint, maxt)
+            .map_err(|err| err.to_string())?;
         Ok(Box::new(ClassicQuerier {
             inner,
             tenant_id: self.tenant_id.clone(),
@@ -4479,7 +4493,7 @@ impl classic::storage::SeriesSet for ClassicSetAdapter {
         }
         if let Some(err) = iterator.err() {
             if let Ok(mut slot) = self.error.lock() {
-                slot.get_or_insert(err);
+                slot.get_or_insert(err.to_string());
             }
             return None;
         }
@@ -4494,7 +4508,12 @@ impl classic::storage::SeriesSet for ClassicSetAdapter {
             .lock()
             .ok()
             .and_then(|err| err.clone())
-            .or_else(|| self.inner.lock().ok().and_then(|set| set.err()))
+            .or_else(|| {
+                self.inner
+                    .lock()
+                    .ok()
+                    .and_then(|set| set.err().map(|err| err.to_string()))
+            })
     }
 
     fn warnings(&self) -> Vec<String> {
@@ -4579,7 +4598,7 @@ impl Storage for StreamingStorage {
         let inner = self
             .inner
             .querier(mint, maxt)
-            .map_err(mimir_streamingpromql::types::Error::Message)?;
+            .map_err(|err| mimir_streamingpromql::types::Error::Message(err.to_string()))?;
         Ok(Box::new(StreamingQuerier {
             inner,
             tenant_id: self.tenant_id.clone(),
@@ -4621,7 +4640,7 @@ impl StorageQuerier for StreamingQuerier {
     fn close(&mut self) -> std::result::Result<(), mimir_streamingpromql::types::Error> {
         self.inner
             .close()
-            .map_err(mimir_streamingpromql::types::Error::Message)
+            .map_err(|err| mimir_streamingpromql::types::Error::Message(err.to_string()))
     }
 }
 
@@ -4781,7 +4800,7 @@ impl StorageSeriesIterator for LazyStorageSeriesIterator {
     fn err(&self) -> Option<mimir_streamingpromql::types::Error> {
         self.inner
             .err()
-            .map(mimir_streamingpromql::types::Error::Message)
+            .map(|err| mimir_streamingpromql::types::Error::Message(err.to_string()))
     }
 }
 
@@ -4818,7 +4837,7 @@ impl StorageSeriesSet for LazyStorageSeriesSet {
     fn err(&self) -> Option<mimir_streamingpromql::types::Error> {
         self.inner
             .err()
-            .map(mimir_streamingpromql::types::Error::Message)
+            .map(|err| mimir_streamingpromql::types::Error::Message(err.to_string()))
     }
 }
 struct WorkerHttpHandler {
@@ -6321,32 +6340,59 @@ impl SearchStream for RemoteSearchStream {
     }
 }
 
-fn canceled_query_error(cause: String) -> QueryError {
-    QueryError::from_context_cause(
-        cause,
-        mimir_querier::blocks_store_queryable::QueryErrorKind::Canceled,
-    )
+fn canceled_query_error(ctx: &mimir_querier::block_streaming::StreamContext) -> QueryError {
+    let ctx_err = ctx
+        .err()
+        .unwrap_or(mimir_common::errors::ContextError::Canceled);
+    let message = match ctx_err {
+        mimir_common::errors::ContextError::Canceled => "context canceled",
+        mimir_common::errors::ContextError::DeadlineExceeded => "context deadline exceeded",
+    };
+    let code = match ctx_err {
+        mimir_common::errors::ContextError::Canceled => tonic::Code::Cancelled,
+        mimir_common::errors::ContextError::DeadlineExceeded => tonic::Code::DeadlineExceeded,
+    };
+    let cause = ctx.cause_error().unwrap_or_else(|| Arc::new(ctx_err));
+    QueryError::from_error(Arc::new(
+        mimir_common::errors::ErrorWithStatus::new(message, code, None)
+            .with_underlying_arc(cause)
+            .with_ctx_err(ctx_err),
+    ))
 }
 
-fn status_query_error(status: &tonic::Status) -> QueryError {
-    if status.code() == tonic::Code::Cancelled {
-        canceled_query_error(status.to_string())
-    } else {
-        QueryError::from_status(status.clone())
+fn status_query_error(
+    stream_ctx: Option<&mimir_querier::block_streaming::StreamContext>,
+    status: &tonic::Status,
+) -> QueryError {
+    let ctx_err = stream_ctx.and_then(|ctx| ctx.err());
+    match mimir_common::errors::wrap_grpc_error_with_context_error(ctx_err, status.clone()) {
+        Ok(status) => QueryError::from_status(status),
+        Err(err) => QueryError::from_error(Arc::new(err)),
     }
 }
 
-/// Resolves with the cause once either context is cancelled; pends forever when neither is set.
+/// Resolves with the typed cause once either context is cancelled; pends forever when neither is set.
 async fn either_cancelled(
     a: Option<&mimir_querier::block_streaming::StreamContext>,
     b: Option<&mimir_querier::block_streaming::StreamContext>,
-) -> String {
-    async fn one(ctx: Option<&mimir_querier::block_streaming::StreamContext>) -> String {
+) -> (
+    mimir_common::errors::ContextError,
+    Option<Arc<dyn std::error::Error + Send + Sync>>,
+) {
+    async fn one(
+        ctx: Option<&mimir_querier::block_streaming::StreamContext>,
+    ) -> (
+        mimir_common::errors::ContextError,
+        Option<Arc<dyn std::error::Error + Send + Sync>>,
+    ) {
         match ctx {
             Some(ctx) => {
                 ctx.cancelled().await;
-                ctx.cause()
-                    .unwrap_or_else(|| "context canceled".to_string())
+                (
+                    ctx.err()
+                        .unwrap_or(mimir_common::errors::ContextError::Canceled),
+                    ctx.cause_error(),
+                )
             }
             None => std::future::pending().await,
         }
@@ -6395,19 +6441,24 @@ fn recv_remote_raw<T: Send + 'static>(
             }
             Ok(None)
         }
-        Err(Ok(cause)) => {
+        Err(Ok(_cause)) => {
             *stream = None;
             if let Some(guard) = metrics.as_ref() {
                 guard.finish_canceled();
             }
-            Err(canceled_query_error(cause))
+            let ctx = own_cancel.or(ctx);
+            Err(match ctx {
+                Some(ctx) => canceled_query_error(ctx),
+                None => QueryError::canceled("context canceled"),
+            })
         }
         Err(Err(status)) => {
             *stream = None;
+            let ctx = own_cancel.or(ctx);
             if let Some(guard) = metrics.as_ref() {
                 guard.finish_err(&status);
             }
-            Err(status_query_error(&status))
+            Err(status_query_error(ctx, &status))
         }
     }
 }
@@ -6421,8 +6472,11 @@ fn open_remote<T: Send>(
     block_on(async {
         tokio::select! {
             biased;
-            cause = either_cancelled(cancel, None) => Err(canceled_query_error(cause)),
-            res = open => res.map_err(|status| status_query_error(&status)),
+            _cause = either_cancelled(cancel, None) => Err(match cancel {
+                Some(ctx) => canceled_query_error(ctx),
+                None => QueryError::canceled("context canceled"),
+            }),
+            res = open => res.map_err(|status| status_query_error(cancel, &status)),
         }
     })
 }
@@ -6954,7 +7008,11 @@ mod fan_out_tests {
     }
 
     impl Queryable for RvQueryable {
-        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+        fn querier(
+            &self,
+            _mint: i64,
+            _maxt: i64,
+        ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(RvQuerier {
                 rendezvous: Arc::clone(&self.rendezvous),
                 observed: Arc::clone(&self.observed),
@@ -7017,7 +7075,7 @@ mod fan_out_tests {
             Ok((Vec::new(), Annotations::new()))
         }
 
-        fn close(&self) -> Result<(), String> {
+        fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
             Ok(())
         }
     }
@@ -7126,7 +7184,7 @@ mod fan_out_tests {
             ) -> Result<(Vec<String>, Annotations), String> {
                 Ok((vec![self.0.to_string()], Annotations::new()))
             }
-            fn close(&self) -> Result<(), String> {
+            fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
                 Ok(())
             }
         }
@@ -7392,7 +7450,7 @@ mod fan_out_tests {
             ) -> Result<(Vec<String>, Annotations), String> {
                 Ok((Vec::new(), Annotations::new()))
             }
-            fn close(&self) -> Result<(), String> {
+            fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
                 Ok(())
             }
         }
@@ -7451,7 +7509,12 @@ mod fan_out_tests {
         struct TestEmptyQueryable;
         struct TestEmptyQuerier;
         impl Queryable for TestEmptyQueryable {
-            fn querier(&self, _: i64, _: i64) -> std::result::Result<Box<dyn Querier>, String> {
+            fn querier(
+                &self,
+                _: i64,
+                _: i64,
+            ) -> std::result::Result<Box<dyn Querier>, mimir_storage::series::StorageError>
+            {
                 Ok(Box::new(TestEmptyQuerier))
             }
         }
@@ -7482,7 +7545,7 @@ mod fan_out_tests {
             ) -> std::result::Result<(Vec<String>, Annotations), String> {
                 Ok((Vec::new(), Annotations::new()))
             }
-            fn close(&self) -> std::result::Result<(), String> {
+            fn close(&self) -> std::result::Result<(), mimir_storage::series::StorageError> {
                 Ok(())
             }
         }
@@ -8167,7 +8230,7 @@ tenant",
             fn at(&mut self) -> Option<Arc<dyn mimir_storage::series::Series>> {
                 None
             }
-            fn err(&self) -> Option<String> {
+            fn err(&self) -> Option<mimir_storage::series::StorageError> {
                 None
             }
             fn warnings(&self) -> mimir_storage::series::Annotations {
@@ -8203,7 +8266,7 @@ tenant",
             {
                 Ok((Vec::new(), mimir_storage::series::Annotations::new()))
             }
-            fn close(&self) -> std::result::Result<(), String> {
+            fn close(&self) -> std::result::Result<(), mimir_storage::series::StorageError> {
                 Ok(())
             }
         }
@@ -8212,8 +8275,10 @@ tenant",
                 &self,
                 _: i64,
                 _: i64,
-            ) -> std::result::Result<Box<dyn mimir_storage::lazyquery::Querier>, String>
-            {
+            ) -> std::result::Result<
+                Box<dyn mimir_storage::lazyquery::Querier>,
+                mimir_storage::series::StorageError,
+            > {
                 Ok(Box::new(TestNoopQuerier))
             }
         }
@@ -8619,7 +8684,7 @@ tenant",
             fn at(&mut self) -> Option<Arc<dyn mimir_storage::series::Series>> {
                 None
             }
-            fn err(&self) -> Option<String> {
+            fn err(&self) -> Option<mimir_storage::series::StorageError> {
                 None
             }
             fn warnings(&self) -> mimir_storage::series::Annotations {
@@ -8631,8 +8696,10 @@ tenant",
                 &self,
                 _: i64,
                 _: i64,
-            ) -> std::result::Result<Box<dyn mimir_storage::lazyquery::Querier>, String>
-            {
+            ) -> std::result::Result<
+                Box<dyn mimir_storage::lazyquery::Querier>,
+                mimir_storage::series::StorageError,
+            > {
                 Ok(Box::new(CaptureDelayQuerier(Arc::clone(&self.0))))
             }
         }
@@ -8666,7 +8733,7 @@ tenant",
             {
                 Ok((Vec::new(), mimir_storage::series::Annotations::new()))
             }
-            fn close(&self) -> std::result::Result<(), String> {
+            fn close(&self) -> std::result::Result<(), mimir_storage::series::StorageError> {
                 Ok(())
             }
         }

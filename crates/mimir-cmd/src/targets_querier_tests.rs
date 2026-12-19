@@ -48,7 +48,11 @@ struct FakeQuerier {
 }
 
 impl Queryable for FakeQueryable {
-    fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn Querier>, String> {
+    fn querier(
+        &self,
+        mint: i64,
+        maxt: i64,
+    ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
         Ok(Box::new(FakeQuerier {
             backend: self.backend,
             recorder: Arc::clone(&self.recorder),
@@ -91,7 +95,7 @@ impl Querier for FakeQuerier {
         let limiter = mimir_proto::client::streaming::query_limiter_from_context_with_fallback();
         for fingerprint in 0..self.series_to_add {
             if let Err(err) = limiter.add_series_hash(fingerprint) {
-                return Box::new(ErrSeriesSet(err.to_string()));
+                return Box::new(ErrSeriesSet(mimir_storage::series::StorageError::new(err)));
             }
         }
         Box::new(ConcreteSeriesSet::from_sorted_series(Vec::new()))
@@ -118,7 +122,7 @@ impl Querier for FakeQuerier {
         Ok((vec![self.backend.to_string()], Annotations::new()))
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         Ok(())
     }
 }
@@ -177,7 +181,7 @@ fn select_err(h: &Harness, tenant: &str, start: i64, end: i64) -> Option<String>
     };
     let mut set = querier.select(&ctx(tenant), true, Some(&hints), &[]);
     while set.next() {}
-    let err = set.err();
+    let err = set.err().map(|e| e.to_string());
     querier.close().unwrap();
     err
 }
@@ -617,7 +621,11 @@ mod multi_searcher {
     struct MockSearchQueryable(MockSearch);
 
     impl Queryable for MockSearchQueryable {
-        fn querier(&self, _: i64, _: i64) -> Result<Box<dyn Querier>, String> {
+        fn querier(
+            &self,
+            _: i64,
+            _: i64,
+        ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(MockSearchQuerier(self.0.clone())))
         }
     }
@@ -660,7 +668,7 @@ mod multi_searcher {
         ) -> Result<(Vec<String>, Annotations), String> {
             Ok((Vec::new(), Annotations::new()))
         }
-        fn close(&self) -> Result<(), String> {
+        fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
             Ok(())
         }
     }
@@ -1437,7 +1445,7 @@ fn streaming_querier_select_is_lazy_and_streams_samples() {
         fn at_t(&self) -> i64 {
             self.samples[self.pos as usize].0
         }
-        fn err(&self) -> Option<String> {
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
             None
         }
     }
@@ -1477,7 +1485,7 @@ fn streaming_querier_select_is_lazy_and_streams_samples() {
                 .checked_sub(1)
                 .and_then(|i| self.series.get(i).cloned())
         }
-        fn err(&self) -> Option<String> {
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
             None
         }
         fn warnings(&self) -> Annotations {
@@ -1493,7 +1501,11 @@ fn streaming_querier_select_is_lazy_and_streams_samples() {
         pulled_series: Arc<AtomicUsize>,
     }
     impl Queryable for LazyQueryable {
-        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+        fn querier(
+            &self,
+            _mint: i64,
+            _maxt: i64,
+        ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(LazyQuerier {
                 series: self.series.clone(),
                 pulled_series: Arc::clone(&self.pulled_series),
@@ -1531,7 +1543,7 @@ fn streaming_querier_select_is_lazy_and_streams_samples() {
         ) -> Result<(Vec<String>, Annotations), String> {
             Ok((Vec::new(), Annotations::new()))
         }
-        fn close(&self) -> Result<(), String> {
+        fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
             Ok(())
         }
     }
@@ -1734,7 +1746,11 @@ struct FixedTenantQuerier {
 }
 
 impl Queryable for FixedTenantQueryable {
-    fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+    fn querier(
+        &self,
+        _mint: i64,
+        _maxt: i64,
+    ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
         Ok(Box::new(FixedTenantQuerier {
             tenant: self.tenant,
             value: self.value,
@@ -1784,7 +1800,7 @@ impl Querier for FixedTenantQuerier {
     ) -> Result<(Vec<String>, Annotations), String> {
         Ok((Vec::new(), Annotations::new()))
     }
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         Ok(())
     }
 }
@@ -1828,7 +1844,11 @@ struct SlowProbeQuerier {
 }
 
 impl Queryable for SlowProbeQueryable {
-    fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+    fn querier(
+        &self,
+        _mint: i64,
+        _maxt: i64,
+    ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
         Ok(Box::new(SlowProbeQuerier {
             running: Arc::clone(&self.running),
             peak: Arc::clone(&self.peak),
@@ -1868,7 +1888,7 @@ impl Querier for SlowProbeQuerier {
     ) -> Result<(Vec<String>, Annotations), String> {
         Ok((Vec::new(), Annotations::new()))
     }
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         Ok(())
     }
 }
@@ -2002,7 +2022,11 @@ async fn local_ruler_federated_source_tenants_and_alerts_for_state_restore() {
         data: std::collections::HashMap<String, Vec<(Labels, Vec<SamplePair>)>>,
     }
     impl Queryable for TenantMapQueryable {
-        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+        fn querier(
+            &self,
+            _mint: i64,
+            _maxt: i64,
+        ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(TenantMapQuerier {
                 data: self.data.clone(),
             }))
@@ -2048,7 +2072,7 @@ async fn local_ruler_federated_source_tenants_and_alerts_for_state_restore() {
         ) -> Result<(Vec<String>, Annotations), String> {
             Ok((Vec::new(), Annotations::new()))
         }
-        fn close(&self) -> Result<(), String> {
+        fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
             Ok(())
         }
     }
@@ -2364,18 +2388,38 @@ fn status_query_error_keeps_http_in_grpc_code_and_never_retries_422() {
             },
             message,
         );
-        let err = status_query_error(&status);
+        let err = status_query_error(None, &status);
         assert_eq!(
             err.message(),
             format!("rpc error: code = Code(422) desc = {message}")
         );
         assert!(!mimir_querier::blocks_store_queryable::should_retry(&err));
     }
-    let canceled = status_query_error(&tonic::Status::new(tonic::Code::Cancelled, "stop"));
-    assert!(canceled.is_canceled());
-    let unavailable = status_query_error(&tonic::Status::new(tonic::Code::Unavailable, "down"));
+    // Go: a raw gRPC Canceled status with a live local stream context is
+    // not context.Canceled, so shouldRetry treats it as a retryable error.
+    let canceled = status_query_error(None, &tonic::Status::new(tonic::Code::Cancelled, "stop"));
+    assert!(!canceled.is_canceled());
+    assert_eq!(canceled.message(), "rpc error: code = Canceled desc = stop");
+    assert!(mimir_querier::blocks_store_queryable::should_retry(
+        &canceled
+    ));
+
+    let unavailable =
+        status_query_error(None, &tonic::Status::new(tonic::Code::Unavailable, "down"));
     assert!(mimir_querier::blocks_store_queryable::should_retry(
         &unavailable
+    ));
+
+    let ctx = mimir_querier::block_streaming::StreamContext::background();
+    ctx.cancel_with("query cancelled");
+    let wrapped = status_query_error(
+        Some(&ctx),
+        &tonic::Status::new(tonic::Code::Cancelled, "stop"),
+    );
+    assert!(wrapped.is_canceled());
+    assert_eq!(wrapped.message(), "stop");
+    assert!(!mimir_querier::blocks_store_queryable::should_retry(
+        &wrapped
     ));
 }
 
@@ -2393,7 +2437,11 @@ struct ConsistencyProbeQuerier {
 }
 
 impl Queryable for ConsistencyProbe {
-    fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+    fn querier(
+        &self,
+        _mint: i64,
+        _maxt: i64,
+    ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
         Ok(Box::new(ConsistencyProbeQuerier {
             seen: Arc::clone(&self.seen),
         }))
@@ -2431,7 +2479,7 @@ impl Querier for ConsistencyProbeQuerier {
     ) -> Result<(Vec<String>, Annotations), String> {
         Ok((Vec::new(), Annotations::new()))
     }
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         Ok(())
     }
 }

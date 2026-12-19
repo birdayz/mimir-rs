@@ -1334,14 +1334,17 @@ impl OtlpMimirConverter {
         self.err.len()
     }
 
-    pub fn err(&self) -> Option<String> {
+    pub fn err(&self) -> Option<mimir_storage::series::StorageError> {
         if self.err.is_empty() {
             None
         } else {
-            Some(format!(
-                "otlp parse error: {}",
-                truncate_str(&self.err.join("\n"), MAX_ERR_MSG_LEN)
-            ))
+            Some(
+                format!(
+                    "otlp parse error: {}",
+                    truncate_str(&self.err.join("\n"), MAX_ERR_MSG_LEN)
+                )
+                .into(),
+            )
         }
     }
 
@@ -2967,7 +2970,7 @@ pub fn otel_metrics_to_series_and_metadata(
             timeseries: Vec::new(),
             metadata: Vec::new(),
             dropped,
-            error,
+            error: error.map(|err| err.to_string()),
         }
     } else {
         ConversionOutput {
@@ -3892,7 +3895,12 @@ where
             return response;
         }
         if let Some(otlp_err) = converter.err() {
-            return write_error_response(response_content_type.as_deref(), 400, 400, &otlp_err);
+            return write_error_response(
+                response_content_type.as_deref(),
+                400,
+                400,
+                &otlp_err.to_string(),
+            );
         }
         let mut response =
             write_success_response(response_content_type.as_deref(), 0, String::new());

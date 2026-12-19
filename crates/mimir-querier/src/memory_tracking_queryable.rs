@@ -83,7 +83,7 @@ impl Querier for PlainQuerier {
     ) -> Result<(Vec<String>, Annotations), String> {
         self.0.label_names(ctx, hints, matchers)
     }
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         self.0.close()
     }
 }
@@ -129,13 +129,21 @@ impl InnerQuerier for PlainQuerier {
 }
 
 pub trait InnerQueryable: Send + Sync {
-    fn inner_querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn InnerQuerier>, String>;
+    fn inner_querier(
+        &self,
+        mint: i64,
+        maxt: i64,
+    ) -> Result<Box<dyn InnerQuerier>, mimir_storage::series::StorageError>;
 }
 
 struct PlainQueryable(Arc<dyn Queryable>);
 
 impl InnerQueryable for PlainQueryable {
-    fn inner_querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn InnerQuerier>, String> {
+    fn inner_querier(
+        &self,
+        mint: i64,
+        maxt: i64,
+    ) -> Result<Box<dyn InnerQuerier>, mimir_storage::series::StorageError> {
         Ok(Box::new(PlainQuerier(self.0.querier(mint, maxt)?)))
     }
 }
@@ -163,7 +171,11 @@ impl MemoryTrackingQueryable {
         }
     }
 
-    pub fn inner_querier(&self, mint: i64, maxt: i64) -> Result<MemoryTrackingQuerier, String> {
+    pub fn inner_querier(
+        &self,
+        mint: i64,
+        maxt: i64,
+    ) -> Result<MemoryTrackingQuerier, mimir_storage::series::StorageError> {
         Ok(MemoryTrackingQuerier {
             inner: self.inner.inner_querier(mint, maxt)?,
             metrics: self.metrics.clone(),
@@ -176,7 +188,11 @@ impl MemoryTrackingQueryable {
 }
 
 impl Queryable for MemoryTrackingQueryable {
-    fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn Querier>, String> {
+    fn querier(
+        &self,
+        mint: i64,
+        maxt: i64,
+    ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
         Ok(Box::new(self.inner_querier(mint, maxt)?))
     }
 }
@@ -256,7 +272,7 @@ impl Querier for MemoryTrackingQuerier {
         self.inner.label_names(ctx, hints, matchers)
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         self.inner.close()
     }
 }
@@ -296,8 +312,8 @@ impl MetricMetadataFetcher for MemoryTrackingQuerier {
     }
 }
 
-fn error_series_set(err: impl Into<String>) -> Box<dyn SeriesSet> {
-    struct Err(String);
+fn error_series_set(err: impl Into<mimir_storage::series::StorageError>) -> Box<dyn SeriesSet> {
+    struct Err(mimir_storage::series::StorageError);
     impl SeriesSet for Err {
         fn next(&mut self) -> bool {
             false
@@ -305,7 +321,7 @@ fn error_series_set(err: impl Into<String>) -> Box<dyn SeriesSet> {
         fn at(&mut self) -> Option<Arc<dyn Series>> {
             None
         }
-        fn err(&self) -> Option<String> {
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
             Some(self.0.clone())
         }
         fn warnings(&self) -> Annotations {
@@ -331,7 +347,7 @@ impl SeriesSet for ScopedDeduplicatorSeriesSet {
         snapshot.sync_scope(|| inner.at())
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         self.inner.err()
     }
 

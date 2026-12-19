@@ -105,7 +105,7 @@ impl<I: SeriesIterator> SeriesIterator for ScalarView<I> {
     fn at_st(&self) -> i64 {
         self.0.at_st()
     }
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         self.0.err()
     }
 }
@@ -416,7 +416,7 @@ impl SeriesIterator for FailAfter {
     fn at_st(&self) -> i64 {
         self.inner.at_st()
     }
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         self.inner.err()
     }
 }
@@ -468,7 +468,7 @@ fn deferred_source_errors_surface_only_when_logical_cursor_reaches_them() {
     }
     assert_eq!(terminal, Some(mimir_storage::series::ValueType::None));
     assert_eq!(got, vec![(1, 1.0), (2, 2.0), (3, 3.0)]);
-    assert_eq!(it.err().as_deref(), Some("boom"));
+    assert_eq!(it.err().map(|e| e.to_string()).as_deref(), Some("boom"));
 }
 
 #[test]
@@ -714,7 +714,7 @@ impl SeriesIterator for CountingIterator {
     fn at_st(&self) -> i64 {
         self.inner.at_st()
     }
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         self.inner.err()
     }
 }
@@ -1011,7 +1011,7 @@ impl SeriesIterator for PrefetchErrAfter {
     fn at_st(&self) -> i64 {
         self.0.at_st()
     }
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         self.0.err()
     }
 }

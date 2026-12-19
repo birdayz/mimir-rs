@@ -36,7 +36,11 @@ async fn worker_http_and_protobuf_handlers_enforce_trace_precedence_and_deadline
     struct ProbeQueryable(Arc<parking_lot::Mutex<Seen>>);
     struct ProbeQuerier(Arc<parking_lot::Mutex<Seen>>);
     impl Queryable for ProbeQueryable {
-        fn querier(&self, _: i64, _: i64) -> std::result::Result<Box<dyn Querier>, String> {
+        fn querier(
+            &self,
+            _: i64,
+            _: i64,
+        ) -> std::result::Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(ProbeQuerier(Arc::clone(&self.0))))
         }
     }
@@ -75,7 +79,7 @@ async fn worker_http_and_protobuf_handlers_enforce_trace_precedence_and_deadline
         ) -> std::result::Result<(Vec<String>, Annotations), String> {
             Ok((Vec::new(), Annotations::new()))
         }
-        fn close(&self) -> std::result::Result<(), String> {
+        fn close(&self) -> std::result::Result<(), mimir_storage::series::StorageError> {
             Ok(())
         }
     }
@@ -302,7 +306,7 @@ async fn remote_read_xor_and_samples_propagate_worker_deadline_and_never_adopt_p
         fn at_t(&self) -> i64 {
             1000
         }
-        fn err(&self) -> Option<String> {
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
             None
         }
     }
@@ -335,7 +339,7 @@ async fn remote_read_xor_and_samples_propagate_worker_deadline_and_never_adopt_p
         fn at(&mut self) -> Option<Arc<dyn Series>> {
             self.emitted.then(|| Arc::new(OneSeries) as Arc<dyn Series>)
         }
-        fn err(&self) -> Option<String> {
+        fn err(&self) -> Option<mimir_storage::series::StorageError> {
             None
         }
         fn warnings(&self) -> Annotations {
@@ -345,7 +349,11 @@ async fn remote_read_xor_and_samples_propagate_worker_deadline_and_never_adopt_p
     struct RrQueryable(Arc<parking_lot::Mutex<RrProbe>>);
     struct RrQuerier(Arc<parking_lot::Mutex<RrProbe>>);
     impl Queryable for RrQueryable {
-        fn querier(&self, _: i64, _: i64) -> std::result::Result<Box<dyn Querier>, String> {
+        fn querier(
+            &self,
+            _: i64,
+            _: i64,
+        ) -> std::result::Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(RrQuerier(Arc::clone(&self.0))))
         }
     }
@@ -383,7 +391,7 @@ async fn remote_read_xor_and_samples_propagate_worker_deadline_and_never_adopt_p
         ) -> std::result::Result<(Vec<String>, Annotations), String> {
             Ok((Vec::new(), Annotations::new()))
         }
-        fn close(&self) -> std::result::Result<(), String> {
+        fn close(&self) -> std::result::Result<(), mimir_storage::series::StorageError> {
             Ok(())
         }
     }
@@ -707,7 +715,7 @@ fn querier_fan_out_pool_propagates_trace_and_baggage_to_reused_helper_without_le
             }
             Ok((Vec::new(), Annotations::new()))
         }
-        fn close(&self) -> std::result::Result<(), String> {
+        fn close(&self) -> std::result::Result<(), mimir_storage::series::StorageError> {
             Ok(())
         }
     }

@@ -42,6 +42,8 @@ pub struct ErrorDetails {
 
 /// Wire-compatible representation of `google.rpc.Status`.
 pub mod google_rpc {
+    pub type StatusDetail = prost_types::Any;
+
     #[derive(Clone, PartialEq, prost::Message)]
     pub struct Status {
         #[prost(int32, tag = "1")]

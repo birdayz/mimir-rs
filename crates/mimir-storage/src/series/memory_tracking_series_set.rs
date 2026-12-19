@@ -54,7 +54,7 @@ impl SeriesSet for MemoryTrackingSeriesSet {
         Some(series)
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<crate::series::StorageError> {
         self.inner.err()
     }
 

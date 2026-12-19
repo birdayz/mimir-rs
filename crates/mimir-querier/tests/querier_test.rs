@@ -501,6 +501,7 @@ impl LazyEngineQuerier {
             }));
         }
         if let Some(err) = set.err() {
+            let err = err.to_string();
             return Box::new(ErrorEngineSeriesSet { err });
         }
         Box::new(EngineSeriesSetAdapter { series, index: -1 })
@@ -567,7 +568,7 @@ struct LazyEngineQueryable {
 impl EngineQueryable for LazyEngineQueryable {
     fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn EngineQuerier>, String> {
         Ok(Box::new(LazyEngineQuerier {
-            inner: self.inner.querier(mint, maxt)?,
+            inner: self.inner.querier(mint, maxt).map_err(|e| e.to_string())?,
             tenant_id: self.tenant_id.clone(),
         }))
     }
@@ -600,6 +601,7 @@ impl EngineQuerier for CombinedEngineQuerier {
                 series.push(item);
             }
             if let Some(err) = set.err() {
+                let err = err.to_string();
                 return Box::new(ErrorEngineSeriesSet { err });
             }
         }
@@ -619,6 +621,7 @@ impl EngineQuerier for CombinedEngineQuerier {
                 series.push(item);
             }
             if let Some(err) = set.err() {
+                let err = err.to_string();
                 return Box::new(ErrorEngineSeriesSet { err });
             }
         }

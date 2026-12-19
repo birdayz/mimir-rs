@@ -98,7 +98,7 @@ fn collect_scalar_events(
             });
         }
         match vt {
-            StorageValueType::None => return (events, it.err()),
+            StorageValueType::None => return (events, it.err().map(|e| e.to_string())),
             StorageValueType::Float => {
                 assert!(n > 0, "non-terminal scalar batch made no progress");
             }
@@ -366,7 +366,7 @@ impl SeriesIterator for SpySeriesIterator {
         0
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         None
     }
 }
