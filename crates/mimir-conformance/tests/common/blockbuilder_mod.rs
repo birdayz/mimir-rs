@@ -609,25 +609,8 @@ pub struct KfakeBrokerReady {
     pub offsets: Vec<KfakePartitionOffset>,
 }
 
-fn workspace_root() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .unwrap()
-        .to_path_buf()
-}
-
 fn ensure_go_oracle_built() -> std::path::PathBuf {
-    let bin = workspace_root().join("target/go-oracle");
-    if bin.exists() {
-        return bin;
-    }
-    let status = Command::new(workspace_root().join("scripts/build-go-oracle.sh"))
-        .current_dir(workspace_root())
-        .status()
-        .unwrap();
-    assert!(status.success(), "build go-oracle failed");
-    bin
+    mimir_conformance::oracle::ensure_go_oracle_built().unwrap()
 }
 
 pub struct SpawnedKfakeBroker {
