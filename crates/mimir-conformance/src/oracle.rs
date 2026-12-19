@@ -18,22 +18,33 @@ pub fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn cargo_target_dir() -> PathBuf {
+    match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) => {
+            let path = PathBuf::from(dir);
+            if path.is_absolute() {
+                path
+            } else {
+                workspace_root().join(path)
+            }
+        }
+        None => workspace_root().join("target"),
+    }
+}
+
 /// Returns the path to `target/go-oracle`.
 pub fn go_oracle_bin() -> PathBuf {
-    workspace_root().join("target").join("go-oracle")
+    cargo_target_dir().join("go-oracle")
 }
 
 /// Returns the path to `target/go-mimir`.
 pub fn go_mimir_bin() -> PathBuf {
-    workspace_root().join("target").join("go-mimir")
+    cargo_target_dir().join("go-mimir")
 }
 
 /// Returns the path to `target/release/mimir`.
 pub fn rust_mimir_release_bin() -> PathBuf {
-    workspace_root()
-        .join("target")
-        .join("release")
-        .join("mimir")
+    cargo_target_dir().join("release").join("mimir")
 }
 
 /// Ensures `target/release/mimir` exists, building it if missing.
@@ -265,6 +276,48 @@ pub struct HashSeriesResponse {
     pub shard_by_metric_name: u32,
     pub shard_by_all_labels: u32,
     pub prom_labels_hash: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct W7fLabelsRequest {
+    pub sets: Vec<Vec<LabelJson>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct W7fLabelsResponse {
+    pub hash: Vec<u64>,
+    pub byte_size: Vec<usize>,
+    #[serde(with = "base64_bytes_vec")]
+    pub bytes: Vec<Vec<u8>>,
+    pub compare: Vec<Vec<i32>>,
+}
+
+mod base64_bytes_vec {
+    use base64::Engine as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &[Vec<u8>], serializer: S) -> Result<S::Ok, S::Error> {
+        let encoded: Vec<String> = value
+            .iter()
+            .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+            .collect();
+        encoded.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<Vec<u8>>, D::Error> {
+        let encoded = Vec::<Option<String>>::deserialize(deserializer)?;
+        encoded
+            .iter()
+            .map(|value| match value {
+                Some(value) => base64::engine::general_purpose::STANDARD
+                    .decode(value)
+                    .map_err(serde::de::Error::custom),
+                None => Ok(Vec::new()),
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

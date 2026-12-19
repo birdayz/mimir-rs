@@ -3,7 +3,6 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -376,7 +375,7 @@ fn hash_stringlabels_iter<'a>(iter: impl Iterator<Item = (&'a [u8], &'a [u8])>) 
 }
 
 #[inline]
-fn bytes_as_lossy_str(b: &[u8]) -> Cow<'_, str> {
+pub(crate) fn bytes_as_lossy_str(b: &[u8]) -> Cow<'_, str> {
     match simdutf8::basic::from_utf8(b) {
         Ok(s) => Cow::Borrowed(s),
         Err(_) => String::from_utf8_lossy(b),
@@ -504,62 +503,120 @@ pub fn from_label_pairs_to_labels(ls: &[cortexpb::LabelPair]) -> PromLabels {
     PromLabels { labels }
 }
 
-#[derive(Debug)]
-struct SharedPromLabelsInner {
-    labels: PromLabels,
-    stringlabels: Option<ValidStringLabels>,
+const ERR_STRING_TOO_LONG: &str = "string too long to encode as label";
+
+/// Reusable, call-local scratch buffer for Prometheus `stringlabels` framing.
+#[derive(Debug, Default)]
+pub(crate) struct StringLabelsScratch {
+    buf: Vec<u8>,
 }
 
-/// Reference-counted `PromLabels` with pre-encoded `stringlabels` bytes for zero-copy sharing
-/// across deduplicators, loser trees, and TSDB `Labels` wrappers.
+impl StringLabelsScratch {
+    /// Encodes pairs in the given order. Returns false, leaving buf empty, if any name or
+    /// value is longer than MAX_STRINGLABEL_LEN.
+    pub(crate) fn encode_str_pairs<'a, I>(&mut self, pairs: I) -> bool
+    where
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+        I::IntoIter: Clone,
+    {
+        self.buf.clear();
+        let iter = pairs.into_iter();
+        let mut total = 0usize;
+        for (name, value) in iter.clone() {
+            if name.len() > MAX_STRINGLABEL_LEN || value.len() > MAX_STRINGLABEL_LEN {
+                return false;
+            }
+            let Some(next) = total
+                .checked_add(stringlabel_size_len(name.len()))
+                .and_then(|n| n.checked_add(name.len()))
+                .and_then(|n| n.checked_add(stringlabel_size_len(value.len())))
+                .and_then(|n| n.checked_add(value.len()))
+            else {
+                return false;
+            };
+            total = next;
+        }
+        self.buf.reserve(total);
+        for (name, value) in iter {
+            push_stringlabel_bytes(&mut self.buf, name.as_bytes());
+            push_stringlabel_bytes(&mut self.buf, value.as_bytes());
+        }
+        true
+    }
+
+    pub(crate) fn encode_prom_labels(&mut self, labels: &PromLabels) -> bool {
+        self.encode_str_pairs(
+            labels
+                .labels
+                .iter()
+                .map(|l| (l.name.as_str(), l.value.as_str())),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.buf
+    }
+
+    #[inline]
+    pub(crate) fn hash(&self) -> u64 {
+        xxh64(&self.buf, 0)
+    }
+
+    pub(crate) fn to_valid(&self) -> ValidStringLabels {
+        if self.buf.is_empty() {
+            return ValidStringLabels::empty();
+        }
+        ValidStringLabels(Bytes::copy_from_slice(&self.buf))
+    }
+}
+
+#[derive(Debug)]
+enum SharedRepr {
+    Valid(ValidStringLabels),
+    Oversize(PromLabels),
+}
+
+/// Reference-counted label set. The common case stores only a contiguous
+/// `stringlabels` buffer; oversized sets retain their `PromLabels`.
 #[derive(Clone, Debug)]
 pub struct SharedPromLabels {
-    inner: Arc<SharedPromLabelsInner>,
+    inner: Arc<SharedRepr>,
 }
 
 impl SharedPromLabels {
     pub fn new(labels: PromLabels) -> Self {
-        let stringlabels = ValidStringLabels::try_from_prom_labels(&labels).ok();
+        match ValidStringLabels::try_from_prom_labels(&labels) {
+            Ok(valid) => Self {
+                inner: Arc::new(SharedRepr::Valid(valid)),
+            },
+            Err(_) => Self {
+                inner: Arc::new(SharedRepr::Oversize(labels)),
+            },
+        }
+    }
+
+    pub(crate) fn from_valid(valid: ValidStringLabels) -> Self {
         Self {
-            inner: Arc::new(SharedPromLabelsInner {
-                labels,
-                stringlabels,
-            }),
+            inner: Arc::new(SharedRepr::Valid(valid)),
         }
     }
 
     pub fn empty() -> Self {
-        static EMPTY: OnceLock<Arc<SharedPromLabelsInner>> = OnceLock::new();
+        static EMPTY: OnceLock<Arc<SharedRepr>> = OnceLock::new();
         Self {
-            inner: Arc::clone(EMPTY.get_or_init(|| {
-                Arc::new(SharedPromLabelsInner {
-                    labels: PromLabels::default(),
-                    stringlabels: Some(ValidStringLabels::empty()),
-                })
-            })),
+            inner: Arc::clone(
+                EMPTY.get_or_init(|| Arc::new(SharedRepr::Valid(ValidStringLabels::empty()))),
+            ),
         }
     }
 
     #[inline]
-    pub fn as_prom_labels(&self) -> &PromLabels {
-        &self.inner.labels
-    }
-
-    #[inline]
     pub fn try_valid_stringlabels(&self) -> Result<ValidStringLabels, &'static str> {
-        self.inner
-            .stringlabels
-            .clone()
-            .ok_or("string too long to encode as label")
-    }
-
-    #[inline]
-    pub fn has_valid_stringlabels(&self) -> Result<(), &'static str> {
-        self.inner
-            .stringlabels
-            .as_ref()
-            .map(|_| ())
-            .ok_or("string too long to encode as label")
+        match self.inner.as_ref() {
+            SharedRepr::Valid(valid) => Ok(valid.clone()),
+            SharedRepr::Oversize(_) => Err(ERR_STRING_TOO_LONG),
+        }
     }
 
     #[inline]
@@ -570,28 +627,209 @@ impl SharedPromLabels {
 
     #[inline]
     pub fn stringlabels_bytes(&self) -> Bytes {
-        self.try_stringlabels_bytes()
-            .expect("string too long to encode as label")
+        self.try_stringlabels_bytes().expect(ERR_STRING_TOO_LONG)
+    }
+
+    #[inline]
+    pub fn has_valid_stringlabels(&self) -> Result<(), &'static str> {
+        match self.inner.as_ref() {
+            SharedRepr::Valid(_) => Ok(()),
+            SharedRepr::Oversize(_) => Err(ERR_STRING_TOO_LONG),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self.inner.as_ref() {
+            SharedRepr::Valid(valid) => ValidPairIter {
+                data: valid.as_bytes(),
+                pos: 0,
+            }
+            .count(),
+            SharedRepr::Oversize(labels) => labels.labels.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        match self.inner.as_ref() {
+            SharedRepr::Valid(valid) => valid.as_bytes().is_empty(),
+            SharedRepr::Oversize(labels) => labels.labels.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub fn byte_size(&self) -> usize {
+        match self.inner.as_ref() {
+            SharedRepr::Valid(valid) => valid.as_bytes().len(),
+            SharedRepr::Oversize(labels) => labels.byte_size(),
+        }
+    }
+
+    #[inline]
+    pub fn hash(&self) -> u64 {
+        match self.inner.as_ref() {
+            SharedRepr::Valid(valid) => xxh64(valid.as_bytes(), 0),
+            SharedRepr::Oversize(labels) => labels.hash(),
+        }
+    }
+
+    pub fn to_prom_labels(&self) -> PromLabels {
+        match self.inner.as_ref() {
+            SharedRepr::Valid(valid) => {
+                let data = valid.as_bytes();
+                let mut labels = Vec::with_capacity(self.len());
+                let mut pos = 0usize;
+                while pos < data.len() {
+                    let (name, next) = next_stringlabel(data, pos);
+                    let (value, next) = next_stringlabel(data, next);
+                    labels.push(PromLabel {
+                        name: std::str::from_utf8(name)
+                            .expect("ValidStringLabels holds UTF-8")
+                            .to_owned(),
+                        value: std::str::from_utf8(value)
+                            .expect("ValidStringLabels holds UTF-8")
+                            .to_owned(),
+                    });
+                    pos = next;
+                }
+                PromLabels { labels }
+            }
+            SharedRepr::Oversize(labels) => labels.clone(),
+        }
+    }
+
+    pub fn compare(&self, other: &Self) -> i32 {
+        if Self::ptr_eq(self, other) {
+            return 0;
+        }
+        if let (SharedRepr::Valid(a), SharedRepr::Valid(b)) =
+            (self.inner.as_ref(), other.inner.as_ref())
+        {
+            if a.as_bytes() == b.as_bytes() {
+                return 0;
+            }
+        }
+        let mut a = self.pairs();
+        let mut b = other.pairs();
+        loop {
+            match (a.next(), b.next()) {
+                (Some((an, av)), Some((bn, bv))) => {
+                    match an.cmp(bn) {
+                        std::cmp::Ordering::Less => return -1,
+                        std::cmp::Ordering::Greater => return 1,
+                        std::cmp::Ordering::Equal => {}
+                    }
+                    match av.cmp(bv) {
+                        std::cmp::Ordering::Less => return -1,
+                        std::cmp::Ordering::Greater => return 1,
+                        std::cmp::Ordering::Equal => {}
+                    }
+                }
+                (None, None) => return 0,
+                (None, Some(_)) => return -1,
+                (Some(_), None) => return 1,
+            }
+        }
+    }
+
+    pub(crate) fn eq_encoded(&self, encoded: &[u8]) -> bool {
+        match self.inner.as_ref() {
+            SharedRepr::Valid(valid) => valid.as_bytes() == encoded,
+            SharedRepr::Oversize(_) => false,
+        }
+    }
+
+    pub(crate) fn eq_oversize_pairs(&self, pairs: &[(&str, &str)]) -> bool {
+        match self.inner.as_ref() {
+            SharedRepr::Valid(_) => false,
+            SharedRepr::Oversize(labels) => prom_labels_eq_str_pairs(labels, pairs),
+        }
     }
 
     #[inline]
     pub fn ptr_eq(a: &Self, b: &Self) -> bool {
         Arc::ptr_eq(&a.inner, &b.inner)
     }
+
+    fn pairs(&self) -> PairIter<'_> {
+        match self.inner.as_ref() {
+            SharedRepr::Valid(valid) => PairIter::Valid(ValidPairIter {
+                data: valid.as_bytes(),
+                pos: 0,
+            }),
+            SharedRepr::Oversize(labels) => PairIter::Prom(labels.labels.iter()),
+        }
+    }
+}
+
+#[inline]
+fn next_stringlabel(data: &[u8], pos: usize) -> (&[u8], usize) {
+    let len = if data[pos] < 255 {
+        data[pos] as usize
+    } else {
+        data[pos + 1] as usize | (data[pos + 2] as usize) << 8 | (data[pos + 3] as usize) << 16
+    };
+    let start = if data[pos] < 255 { pos + 1 } else { pos + 4 };
+    (&data[start..start + len], start + len)
+}
+
+struct ValidPairIter<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Iterator for ValidPairIter<'a> {
+    type Item = (&'a [u8], &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.data.len() {
+            return None;
+        }
+        let (name, next) = next_stringlabel(self.data, self.pos);
+        let (value, next) = next_stringlabel(self.data, next);
+        self.pos = next;
+        Some((name, value))
+    }
+}
+
+enum PairIter<'a> {
+    Valid(ValidPairIter<'a>),
+    Prom(std::slice::Iter<'a, PromLabel>),
+}
+
+impl<'a> Iterator for PairIter<'a> {
+    type Item = (&'a [u8], &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            PairIter::Valid(iter) => iter.next(),
+            PairIter::Prom(iter) => iter.next().map(|l| (l.name.as_bytes(), l.value.as_bytes())),
+        }
+    }
+}
+
+fn label_pairs_eq<'a>(
+    a: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+    b: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+) -> bool {
+    let mut a = a.peekable();
+    let mut b = b.peekable();
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return true,
+            (Some((an, av)), Some((bn, bv))) => {
+                if an != bn || av != bv {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
 }
 
 impl Default for SharedPromLabels {
     fn default() -> Self {
         Self::empty()
-    }
-}
-
-impl Deref for SharedPromLabels {
-    type Target = PromLabels;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.inner.labels
     }
 }
 
@@ -602,13 +840,6 @@ impl AsRef<PromLabels> for PromLabels {
     }
 }
 
-impl AsRef<PromLabels> for SharedPromLabels {
-    #[inline]
-    fn as_ref(&self) -> &PromLabels {
-        &self.inner.labels
-    }
-}
-
 impl From<PromLabels> for SharedPromLabels {
     fn from(labels: PromLabels) -> Self {
         Self::new(labels)
@@ -616,25 +847,27 @@ impl From<PromLabels> for SharedPromLabels {
 }
 
 impl PartialEq for SharedPromLabels {
-    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner) || self.inner.labels == other.inner.labels
+        Self::ptr_eq(self, other) || label_pairs_eq(self.pairs(), other.pairs())
     }
 }
 
 impl Eq for SharedPromLabels {}
 
 impl PartialEq<PromLabels> for SharedPromLabels {
-    #[inline]
     fn eq(&self, other: &PromLabels) -> bool {
-        &self.inner.labels == other
+        self.len() == other.labels.len()
+            && self
+                .pairs()
+                .zip(other.labels.iter())
+                .all(|((n, v), l)| n == l.name.as_bytes() && v == l.value.as_bytes())
     }
 }
 
 impl PartialEq<SharedPromLabels> for PromLabels {
     #[inline]
     fn eq(&self, other: &SharedPromLabels) -> bool {
-        self == &other.inner.labels
+        other == self
     }
 }
 
@@ -1960,6 +2193,217 @@ mod shared_labels_tests {
             assert_eq!(labels.byte_size(), encoded.len());
         }
     }
+    fn random_pairs(rng: &mut impl rand::Rng, n: usize, max_len: usize) -> Vec<(String, String)> {
+        const NAMES: &[&str] = &["a", "b", "ab", "__name__", "job", "é", "🦀", "label_name"];
+        const VALUES: &[&str] = &["", "v", "x", "value", "héllo", "🦀🦀", "0123456789"];
+        const LENS: &[usize] = &[0, 1, 254, 255, 256, 511, 1024, 65_535, 70_000];
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut name = if rng.gen_ratio(1, 4) {
+                let len = LENS[rng.gen_range(0..LENS.len())];
+                "n".repeat(len)
+            } else {
+                NAMES[rng.gen_range(0..NAMES.len())].to_string()
+            };
+            let mut value = if rng.gen_ratio(1, 3) {
+                let len = LENS[rng.gen_range(0..LENS.len())];
+                "v".repeat(len)
+            } else {
+                VALUES[rng.gen_range(0..VALUES.len())].to_string()
+            };
+            name.truncate(max_len);
+            value.truncate(max_len);
+            out.push((name, value));
+        }
+        out
+    }
+
+    #[test]
+    fn scratch_encoding_matches_prom_labels_oracle() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(0x7f_dec0);
+        for case in 0..5000 {
+            let n = rng.gen_range(0..=40);
+            let pairs = random_pairs(&mut rng, n, 70_000);
+            let mut scratch = StringLabelsScratch::default();
+            let encoded =
+                scratch.encode_str_pairs(pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())));
+            let prom = PromLabels {
+                labels: pairs
+                    .iter()
+                    .map(|(name, value)| PromLabel {
+                        name: name.clone(),
+                        value: value.clone(),
+                    })
+                    .collect(),
+            };
+            assert!(encoded, "{case}");
+            assert_eq!(
+                scratch.as_bytes(),
+                prom.try_encode_stringlabels_bytes().unwrap().as_ref(),
+                "{case}"
+            );
+            assert_eq!(scratch.hash(), prom.hash(), "{case}");
+            assert_eq!(scratch.as_bytes().len(), prom.byte_size(), "{case}");
+            if are_str_pairs_sorted_by_name(
+                &pairs
+                    .iter()
+                    .map(|(n, v)| (n.as_str(), v.as_str()))
+                    .collect::<Vec<_>>(),
+            ) {
+                assert_eq!(
+                    scratch.hash(),
+                    hash_sorted_str_pairs(pairs.iter().map(|(n, v)| (n.as_str(), v.as_str()))),
+                    "{case}"
+                );
+            }
+        }
+
+        for len in [65_535usize, 70_000] {
+            let pairs = [("n".repeat(len), "v".repeat(len))];
+            let mut scratch = StringLabelsScratch::default();
+            assert!(scratch.encode_str_pairs(pairs.iter().map(|(n, v)| (n.as_str(), v.as_str()))));
+            let prom = PromLabels {
+                labels: vec![PromLabel {
+                    name: pairs[0].0.clone(),
+                    value: pairs[0].1.clone(),
+                }],
+            };
+            assert_eq!(
+                scratch.as_bytes(),
+                prom.try_encode_stringlabels_bytes().unwrap().as_ref()
+            );
+            assert_eq!(scratch.hash(), prom.hash());
+            assert_eq!(scratch.as_bytes().len(), prom.byte_size());
+        }
+    }
+
+    #[test]
+    fn shared_prom_labels_accessors_match_prom_labels() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(0x7f_acce55);
+        let mut sets = Vec::new();
+        for _ in 0..300 {
+            let n = rng.gen_range(0..=12);
+            let pairs = random_pairs(&mut rng, n, 256);
+            sets.push(PromLabels {
+                labels: pairs
+                    .iter()
+                    .map(|(name, value)| PromLabel {
+                        name: name.clone(),
+                        value: value.clone(),
+                    })
+                    .collect(),
+            });
+        }
+        for (i, labels) in sets.iter().enumerate() {
+            let shared = SharedPromLabels::new(labels.clone());
+            assert_eq!(&shared.to_prom_labels(), labels, "{i}");
+            assert_eq!(shared.len(), labels.labels.len(), "{i}");
+            assert_eq!(shared.is_empty(), labels.labels.is_empty(), "{i}");
+            assert_eq!(shared.hash(), labels.hash(), "{i}");
+            assert_eq!(shared.byte_size(), labels.byte_size(), "{i}");
+            assert_eq!(
+                shared.try_stringlabels_bytes().unwrap().as_ref(),
+                labels.try_encode_stringlabels_bytes().unwrap().as_ref(),
+                "{i}"
+            );
+            assert!(shared.has_valid_stringlabels().is_ok(), "{i}");
+            assert!(shared == *labels, "{i}");
+            assert!(*labels == shared, "{i}");
+            assert!(SharedPromLabels::ptr_eq(&shared, &shared.clone()), "{i}");
+            for (j, other) in sets.iter().enumerate() {
+                let other_shared = SharedPromLabels::new(other.clone());
+                let expected = compare_prom_labels_test(labels, other);
+                assert_eq!(
+                    shared.compare(&other_shared).signum(),
+                    expected.signum(),
+                    "{i} vs {j}"
+                );
+            }
+        }
+
+        let b = SharedPromLabels::new(PromLabels::from_strings(&["b", "1"]));
+        let ab = SharedPromLabels::new(PromLabels::from_strings(&["ab", "1"]));
+        assert_eq!(
+            b.compare(&ab).signum(),
+            compare_prom_labels_test(
+                &PromLabels::from_strings(&["b", "1"]),
+                &PromLabels::from_strings(&["ab", "1"]),
+            )
+            .signum()
+        );
+        let prefix = SharedPromLabels::new(PromLabels::from_strings(&["a", "1"]));
+        let longer = SharedPromLabels::new(PromLabels::from_strings(&["a", "1", "b", "2"]));
+        assert_eq!(prefix.compare(&longer), -1);
+    }
+
+    fn compare_prom_labels_test(a: &PromLabels, b: &PromLabels) -> i32 {
+        let min = a.labels.len().min(b.labels.len());
+        for i in 0..min {
+            match a.labels[i].name.cmp(&b.labels[i].name) {
+                std::cmp::Ordering::Less => return -1,
+                std::cmp::Ordering::Greater => return 1,
+                std::cmp::Ordering::Equal => {}
+            }
+            match a.labels[i].value.cmp(&b.labels[i].value) {
+                std::cmp::Ordering::Less => return -1,
+                std::cmp::Ordering::Greater => return 1,
+                std::cmp::Ordering::Equal => {}
+            }
+        }
+        a.labels.len().cmp(&b.labels.len()) as i32
+    }
+
+    #[test]
+    fn shared_prom_labels_oversize_variant() {
+        let labels = PromLabels {
+            labels: vec![PromLabel {
+                name: "k".to_string(),
+                value: "z".repeat(MAX_STRINGLABEL_LEN + 1),
+            }],
+        };
+        let shared = SharedPromLabels::new(labels.clone());
+        assert_eq!(
+            shared.try_valid_stringlabels().unwrap_err(),
+            "string too long to encode as label"
+        );
+        assert_eq!(
+            shared.has_valid_stringlabels().unwrap_err(),
+            "string too long to encode as label"
+        );
+        assert_eq!(shared.hash(), labels.hash());
+        assert_eq!(shared.byte_size(), labels.byte_size());
+        assert_eq!(shared.to_prom_labels(), labels);
+        let mut scratch = StringLabelsScratch::default();
+        assert!(scratch.encode_prom_labels(&PromLabels::from_strings(&["k", "short"])));
+        assert!(!shared.eq_encoded(scratch.as_bytes()));
+
+        let valid = SharedPromLabels::new(PromLabels::from_strings(&["a", "1"]));
+        assert_eq!(
+            shared.compare(&valid).signum(),
+            compare_prom_labels_test(&labels, &PromLabels::from_strings(&["a", "1"]),).signum()
+        );
+        assert_eq!(
+            valid.compare(&shared).signum(),
+            compare_prom_labels_test(&PromLabels::from_strings(&["a", "1"]), &labels,).signum()
+        );
+    }
+
+    #[test]
+    fn empty_is_shared_static() {
+        for shared in [
+            SharedPromLabels::empty(),
+            SharedPromLabels::new(PromLabels::default()),
+        ] {
+            assert!(shared.is_empty());
+            assert_eq!(shared.len(), 0);
+            assert_eq!(shared.byte_size(), 0);
+            assert_eq!(shared.hash(), xxh64(&[], 0));
+            assert!(shared.try_stringlabels_bytes().unwrap().is_empty());
+        }
+    }
+
     #[test]
     fn lossy_utf8_conversion_matches_std_for_valid_and_invalid_bytes() {
         let cases: &[&[u8]] = &[

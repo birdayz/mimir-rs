@@ -47,3 +47,7 @@ harness = false
 [[bench]]
 name = "wave7e_label_utf8"
 harness = false
+
+[[bench]]
+name = "wave7f_dedup"
+harness = false

@@ -1793,7 +1793,7 @@ impl DistributorQuery {
                 .streaming_series
                 .into_iter()
                 .map(|s| StreamingSeries {
-                    labels: s.labels.as_prom_labels().clone(),
+                    labels: s.labels.to_prom_labels(),
                     sources: s.sources,
                 })
                 .collect(),
@@ -2958,6 +2958,31 @@ pub fn compare_prom_labels(a: &PromLabels, b: &PromLabels) -> i32 {
     a.labels.len().cmp(&b.labels.len()) as i32
 }
 
+trait StreamSeriesLabels {
+    fn is_empty_set(&self) -> bool;
+    fn compare_set(&self, other: &Self) -> i32;
+}
+
+impl StreamSeriesLabels for PromLabels {
+    fn is_empty_set(&self) -> bool {
+        self.labels.is_empty()
+    }
+
+    fn compare_set(&self, other: &Self) -> i32 {
+        compare_prom_labels(self, other)
+    }
+}
+
+impl StreamSeriesLabels for SharedPromLabels {
+    fn is_empty_set(&self) -> bool {
+        self.is_empty()
+    }
+
+    fn compare_set(&self, other: &Self) -> i32 {
+        self.compare(other)
+    }
+}
+
 pub fn merge_series_chunk_streams(
     results: &[IngesterQueryResult],
     estimated_ingesters_per_series: usize,
@@ -3002,8 +3027,7 @@ fn merge_shared_series_chunk_streams(
         &leaves,
         estimated_ingesters_per_series,
         |existing: &SharedStreamingSeries, cand: &SharedPromLabels| {
-            SharedPromLabels::ptr_eq(&existing.labels, cand)
-                || compare_prom_labels(existing.labels.as_prom_labels(), cand.as_prom_labels()) == 0
+            SharedPromLabels::ptr_eq(&existing.labels, cand) || existing.labels.compare(cand) == 0
         },
         |cand, sources| SharedStreamingSeries {
             labels: cand.clone(),
@@ -3013,7 +3037,7 @@ fn merge_shared_series_chunk_streams(
     )
 }
 
-fn merge_series_chunk_stream_leaves<'a, L: AsRef<PromLabels>, Out>(
+fn merge_series_chunk_stream_leaves<'a, L: StreamSeriesLabels, Out>(
     leaves: &[(&'a Arc<Mutex<SeriesChunksStreamReader>>, &'a [L])],
     estimated_ingesters_per_series: usize,
     same_labels: impl Fn(&Out, &L) -> bool,
@@ -3063,7 +3087,7 @@ struct SeriesChunksStreamLeaf<'a, L> {
     exhausted: bool,
 }
 
-impl<'a, L: AsRef<PromLabels>> SeriesChunkStreamsTree<'a, L> {
+impl<'a, L: StreamSeriesLabels> SeriesChunkStreamsTree<'a, L> {
     fn new(input: &[(&'a Arc<Mutex<SeriesChunksStreamReader>>, &'a [L])]) -> Option<Self> {
         let n_ingesters = input.len();
         if n_ingesters == 0 {
@@ -3101,13 +3125,13 @@ impl<'a, L: AsRef<PromLabels>> SeriesChunkStreamsTree<'a, L> {
     }
 
     #[inline]
-    fn leaf_value(&self, node_idx: usize) -> Option<&'a PromLabels> {
+    fn leaf_value(&self, node_idx: usize) -> Option<&'a L> {
         let leaf = self.leaves.get(node_idx.checked_sub(self.n_ingesters)?)?;
         if leaf.exhausted || leaf.next_series_index == 0 {
             return None;
         }
-        let v = leaf.series.get(leaf.next_series_index - 1)?.as_ref();
-        if v.labels.is_empty() {
+        let v = leaf.series.get(leaf.next_series_index - 1)?;
+        if v.is_empty_set() {
             None
         } else {
             Some(v)
@@ -3115,11 +3139,11 @@ impl<'a, L: AsRef<PromLabels>> SeriesChunkStreamsTree<'a, L> {
     }
 
     #[inline]
-    fn less_opt(a: Option<&PromLabels>, b: Option<&PromLabels>) -> bool {
+    fn less_opt(a: Option<&L>, b: Option<&L>) -> bool {
         match (a, b) {
             (None, _) => false,
             (Some(_), None) => true,
-            (Some(a), Some(b)) => compare_prom_labels(a, b) < 0,
+            (Some(a), Some(b)) => a.compare_set(b) < 0,
         }
     }
 
@@ -3734,5 +3758,116 @@ mod stream_lifecycle_tests {
         exact
             .add(&empty_val_resp)
             .expect("exact budget for empty-valued label must fit");
+    }
+}
+
+#[cfg(test)]
+mod shared_merge_tests {
+    use super::*;
+    use mimir_proto::client::streaming::{
+        MemoryConsumptionTracker, QueryLimiter, QueryStreamClient, SeriesChunksStreamReader,
+        StreamError,
+    };
+    use mimir_proto::ingesterpb::QueryStreamResponse;
+    use tokio::sync::{watch, Mutex as AsyncMutex};
+
+    fn test_reader() -> Arc<AsyncMutex<SeriesChunksStreamReader>> {
+        let (_tx, rx) = watch::channel(false);
+        struct Empty;
+        #[mimir_proto::tonic::async_trait]
+        impl QueryStreamClient for Empty {
+            async fn recv(&mut self) -> Result<Option<QueryStreamResponse>, StreamError> {
+                Ok(None)
+            }
+            fn close_send(&mut self) {}
+        }
+        Arc::new(AsyncMutex::new(SeriesChunksStreamReader::new(
+            rx,
+            Box::new(Empty),
+            "test",
+            0,
+            Arc::new(QueryLimiter::new(0, 0, 0, 0)),
+            Arc::new(MemoryConsumptionTracker::unlimited()),
+            Arc::new(|| {}),
+        )))
+    }
+
+    #[test]
+    fn shared_merge_matches_prom_merge() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(0x7f_3e46);
+        for case in 0..200 {
+            let n_ingesters = rng.gen_range(1..=5);
+            let pool: Vec<PromLabels> = (0..20)
+                .map(|i| {
+                    let mut labels = Vec::new();
+                    for j in 0..rng.gen_range(0..=6) {
+                        labels.push(mimir_proto::compat::PromLabel {
+                            name: format!("n{}", rng.gen_range(0..8)),
+                            value: format!("v{}_{}", i, j),
+                        });
+                    }
+                    labels.sort_by(|a, b| a.name.cmp(&b.name));
+                    PromLabels { labels }
+                })
+                .collect();
+            let mut prom_results = Vec::new();
+            let mut shared_results = Vec::new();
+            let mut shared_pool: Vec<SharedPromLabels> = Vec::new();
+            for _ in 0..n_ingesters {
+                let reader = test_reader();
+                let mut pairs = Vec::new();
+                for _ in 0..rng.gen_range(0..=50) {
+                    let mut labels = pool[rng.gen_range(0..pool.len())].clone();
+                    if rng.gen_ratio(1, 12) {
+                        labels = PromLabels::default();
+                    }
+                    pairs.push(labels);
+                }
+                pairs.sort_by(|a, b| a.labels.cmp(&b.labels));
+                let mut series = Vec::with_capacity(pairs.len());
+                let mut shared_series = Vec::with_capacity(pairs.len());
+                for labels in pairs {
+                    let shared = shared_pool
+                        .iter()
+                        .find(|s| s.to_prom_labels() == labels)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            let s = SharedPromLabels::new(labels.clone());
+                            shared_pool.push(s.clone());
+                            s
+                        });
+                    series.push(labels);
+                    shared_series.push(shared);
+                }
+                prom_results.push(IngesterQueryResult {
+                    streaming_series: SeriesChunksStream {
+                        stream_reader: Some(reader.clone()),
+                        series,
+                    },
+                });
+                shared_results.push(SharedIngesterQueryResult {
+                    streaming_series: SharedSeriesChunksStream {
+                        stream_reader: Some(reader),
+                        series: shared_series,
+                    },
+                });
+            }
+            let prom = merge_series_chunk_streams(&prom_results, 2);
+            let shared = merge_shared_series_chunk_streams(&shared_results, 2);
+            assert_eq!(prom.len(), shared.len(), "{case}");
+            for (i, (p, s)) in prom.iter().zip(shared.iter()).enumerate() {
+                assert_eq!(p.labels, s.labels.to_prom_labels(), "{case}/{i}");
+                assert_eq!(p.sources.len(), s.sources.len(), "{case}/{i}");
+                for (ps, ss) in p.sources.iter().zip(s.sources.iter()) {
+                    assert!(
+                        Arc::ptr_eq(&ps.stream_reader, &ss.stream_reader),
+                        "{case}/{i}"
+                    );
+                    assert_eq!(ps.series_index, ss.series_index, "{case}/{i}");
+                }
+            }
+        }
     }
 }

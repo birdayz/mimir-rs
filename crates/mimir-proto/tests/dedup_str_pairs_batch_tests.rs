@@ -58,7 +58,7 @@ fn finish(
     RunResult {
         labels: labels
             .into_iter()
-            .map(|shared| shared.as_prom_labels().clone())
+            .map(|shared| shared.to_prom_labels())
             .collect(),
         fingerprints,
         error: result.err().map(|err| err.0),
@@ -379,7 +379,7 @@ fn same_instance_cross_api_calls_share_arcs_and_metrics() {
         .deduplicate_str_pairs_batch(&[sorted.as_slice()], &tracker, &mut first)
         .unwrap();
     let (from_str, str_hash) = first.pop().unwrap();
-    assert_eq!(str_hash, from_str.as_prom_labels().hash());
+    assert_eq!(str_hash, from_str.hash());
 
     let (from_adapters, adapters_hash) = dedup
         .deduplicate_adapters_shared(&adapters, &tracker)
@@ -431,7 +431,7 @@ fn batch_output_is_appended_in_input_order_and_deterministic() {
         .zip(first.fingerprints.iter().copied())
         .enumerate()
     {
-        assert_eq!(out[i + 1].0.as_prom_labels(), labels);
+        assert_eq!(&out[i + 1].0.to_prom_labels(), labels);
         assert_eq!(out[i + 1].1, fingerprint);
     }
     assert!(SharedPromLabels::ptr_eq(&out[1].0, &out[3].0));
@@ -558,4 +558,334 @@ fn callbacks_and_custom_hashers_may_reenter_series_count_without_deadlock() {
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     });
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct LegacyOutcome {
+    labels: PromLabels,
+    fingerprint: u64,
+    stored_id: usize,
+}
+
+struct LegacyDedup {
+    custom_hash: bool,
+    unique: std::collections::HashMap<u64, (usize, PromLabels)>,
+    conflicts: std::collections::HashMap<u64, Vec<(usize, PromLabels)>>,
+    next_id: usize,
+    processed: u64,
+    deduplicated: u64,
+    charged_bytes: u64,
+    limit: Option<u64>,
+}
+
+impl LegacyDedup {
+    fn new(custom_hash: bool, limit: Option<u64>) -> Self {
+        Self {
+            custom_hash,
+            unique: Default::default(),
+            conflicts: Default::default(),
+            next_id: 0,
+            processed: 0,
+            deduplicated: 0,
+            charged_bytes: 0,
+            limit,
+        }
+    }
+
+    fn run(&mut self, pairs: &[(&str, &str)]) -> Result<LegacyOutcome, String> {
+        self.processed += 1;
+        let mut labels: Vec<_> = pairs
+            .iter()
+            .map(|&(name, value)| mimir_proto::compat::PromLabel {
+                name: name.to_string(),
+                value: value.to_string(),
+            })
+            .collect();
+        labels.sort_by(|a, b| a.name.cmp(&b.name));
+        let labels = PromLabels { labels };
+        let fingerprint = if self.custom_hash { 42 } else { labels.hash() };
+
+        let found = if let Some((uid, existing)) = self.unique.get(&fingerprint) {
+            if existing == &labels {
+                Some((*uid, existing))
+            } else {
+                self.conflicts
+                    .get(&fingerprint)
+                    .and_then(|bucket| bucket.iter().find(|(_, l)| l == &labels))
+                    .map(|(id, l)| (*id, l))
+            }
+        } else {
+            None
+        };
+        if let Some((id, existing)) = found {
+            self.deduplicated += 1;
+            let canonical = if self.custom_hash {
+                existing.hash()
+            } else {
+                fingerprint
+            };
+            return Ok(LegacyOutcome {
+                labels: existing.clone(),
+                fingerprint: canonical,
+                stored_id: id,
+            });
+        }
+
+        let cost = labels.byte_size() as u64;
+        if let Some(limit) = self.limit {
+            if self.charged_bytes.saturating_add(cost) > limit {
+                return Err(format!(
+                    "the query exceeded the maximum allowed estimated amount of memory consumed by a single query (limit: {limit} bytes) (err-mimir-max-estimated-memory-consumption-per-query). Consider reducing the time range and/or number of series selected by the query. One way to reduce the number of selected series is to add more label matchers to the query. Otherwise, to adjust the related per-tenant limit, configure -querier.max-estimated-memory-consumption-per-query, or contact your service administrator."
+                ));
+            }
+        }
+        self.charged_bytes += cost;
+        let id = self.next_id;
+        self.next_id += 1;
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.unique.entry(fingerprint) {
+            entry.insert((id, labels.clone()));
+        } else {
+            self.conflicts
+                .entry(fingerprint)
+                .or_default()
+                .push((id, labels.clone()));
+        }
+        let canonical = if self.custom_hash {
+            labels.hash()
+        } else {
+            fingerprint
+        };
+        Ok(LegacyOutcome {
+            labels,
+            fingerprint: canonical,
+            stored_id: id,
+        })
+    }
+}
+
+fn make_pool(seed: u64) -> Vec<Vec<(String, String)>> {
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut pool = Vec::new();
+    for i in 0..50 {
+        let n = rng.gen_range(0..=8);
+        let mut set = Vec::new();
+        for j in 0..n {
+            set.push((
+                format!("name_{}_{}", j, rng.gen_range(0..4)),
+                if rng.gen_ratio(1, 5) {
+                    String::new()
+                } else {
+                    format!("value_{i}_{j}_{}", rng.gen_range(0..7))
+                },
+            ));
+        }
+        pool.push(set);
+    }
+    pool
+}
+
+#[test]
+fn dedup_matches_legacy_oracle_randomized() {
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(0x7f_1e6ac7);
+
+    for scenario in 0..500 {
+        let pool = make_pool(scenario as u64);
+        let series_count = rng.gen_range(1..=200);
+        let mut batches: Vec<Vec<(&str, &str)>> = Vec::with_capacity(series_count);
+        for _ in 0..series_count {
+            let mut set = pool[rng.gen_range(0..pool.len())].clone();
+            if rng.gen_ratio(1, 3) {
+                set.reverse();
+            }
+            if rng.gen_ratio(1, 10) {
+                set.push(("dup".to_string(), format!("{}", rng.gen_range(0..3))));
+            }
+            let leaked: Vec<(&'static str, &'static str)> = set
+                .iter()
+                .map(|(n, v)| {
+                    let n: &'static str = Box::leak(n.clone().into_boxed_str());
+                    let v: &'static str = Box::leak(v.clone().into_boxed_str());
+                    (n, v)
+                })
+                .collect();
+            batches.push(leaked);
+        }
+
+        let custom_hash = rng.gen_ratio(1, 4);
+        let limit = if rng.gen_ratio(1, 4) {
+            Some(rng.gen_range(0..3000))
+        } else {
+            None
+        };
+        let mut legacy = LegacyDedup::new(custom_hash, limit);
+        let mut legacy_results = Vec::new();
+        let mut legacy_err = None;
+        let mut legacy_err_idx = usize::MAX;
+        for (i, batch) in batches.iter().enumerate() {
+            match legacy.run(batch) {
+                Ok(out) => legacy_results.push(out),
+                Err(err) => {
+                    legacy_err = Some(err);
+                    legacy_err_idx = i;
+                    break;
+                }
+            }
+        }
+
+        let (dedup, metrics) = make_dedup(custom_hash);
+        let tracker = make_tracker(limit);
+        let refs: Vec<&[(&str, &str)]> = batches.iter().map(Vec::as_slice).collect();
+        let mut out = Vec::new();
+        let result = dedup.deduplicate_str_pairs_batch(&refs, &tracker, &mut out);
+        let rust_err = result.as_ref().err().map(|err| err.0.clone());
+        let rust_err_idx = if rust_err.is_some() {
+            out.len()
+        } else {
+            usize::MAX
+        };
+
+        assert_eq!(rust_err, legacy_err, "{scenario}");
+        assert_eq!(rust_err_idx, legacy_err_idx, "{scenario}");
+        assert_eq!(out.len(), legacy_results.len(), "{scenario}");
+        for (i, (rust, expected)) in out.iter().zip(legacy_results.iter()).enumerate() {
+            assert_eq!(&rust.0.to_prom_labels(), &expected.labels, "{scenario}/{i}");
+            assert_eq!(rust.1, expected.fingerprint, "{scenario}/{i}");
+            for (j, other) in out.iter().enumerate() {
+                assert_eq!(
+                    SharedPromLabels::ptr_eq(&rust.0, &other.0),
+                    expected.stored_id == legacy_results[j].stored_id,
+                    "{scenario}/{i}/{j}"
+                );
+            }
+        }
+        assert_eq!(
+            metrics.series_labels_total.get() as u64,
+            legacy.processed,
+            "{scenario}"
+        );
+        assert_eq!(
+            metrics.series_labels_deduplicated.get() as u64,
+            legacy.deduplicated,
+            "{scenario}"
+        );
+        assert_eq!(
+            tracker.current_estimated_memory_consumption_bytes(),
+            legacy.charged_bytes,
+            "{scenario}"
+        );
+        assert_eq!(
+            dedup.series_count(),
+            legacy.unique.len() + legacy.conflicts.values().map(Vec::len).sum::<usize>(),
+            "{scenario}"
+        );
+        assert_eq!(dedup.unique_series_len(), legacy.unique.len(), "{scenario}");
+        assert_eq!(
+            dedup.has_conflicts(),
+            !legacy.conflicts.is_empty(),
+            "{scenario}"
+        );
+        assert_eq!(
+            dedup.conflict_bucket_len(42),
+            if custom_hash {
+                legacy.conflicts.get(&42).map_or(0, Vec::len)
+            } else {
+                0
+            },
+            "{scenario}"
+        );
+
+        if scenario < 80 {
+            let adapter_dedup = make_dedup(custom_hash).0;
+            let adapter_tracker = make_tracker(limit);
+            let pair_dedup = make_dedup(custom_hash).0;
+            let pair_tracker = make_tracker(limit);
+            let mut adapter_err = None;
+            let mut pair_err = None;
+            let mut adapter_out = Vec::new();
+            let mut pair_out = Vec::new();
+            for (i, set) in batches.iter().enumerate() {
+                let adapters: Vec<LabelAdapter> =
+                    set.iter().map(|&(n, v)| LabelAdapter::new(n, v)).collect();
+                if adapter_err.is_none() {
+                    match adapter_dedup.deduplicate_adapters_shared(&adapters, &adapter_tracker) {
+                        Ok(value) => adapter_out.push(value),
+                        Err(err) => adapter_err = Some((i, err.0)),
+                    }
+                }
+                let pairs: Vec<cortexpb::LabelPair> = set
+                    .iter()
+                    .map(|&(n, v)| cortexpb::LabelPair::from_strs(n, v))
+                    .collect();
+                if pair_err.is_none() {
+                    match pair_dedup.deduplicate_label_pairs_shared(&pairs, &pair_tracker) {
+                        Ok(value) => pair_out.push(value),
+                        Err(err) => pair_err = Some((i, err.0)),
+                    }
+                }
+            }
+            assert_eq!(
+                adapter_err.as_ref().map(|(i, _)| *i),
+                legacy_err.as_ref().map(|_| legacy_err_idx),
+                "{scenario}"
+            );
+            assert_eq!(
+                pair_err.as_ref().map(|(i, _)| *i),
+                legacy_err.as_ref().map(|_| legacy_err_idx),
+                "{scenario}"
+            );
+            assert_eq!(adapter_out.len(), legacy_results.len(), "{scenario}");
+            assert_eq!(pair_out.len(), legacy_results.len(), "{scenario}");
+            for (i, expected) in legacy_results.iter().enumerate() {
+                assert_eq!(
+                    &adapter_out[i].0.to_prom_labels(),
+                    &expected.labels,
+                    "{scenario}/{i}"
+                );
+                assert_eq!(adapter_out[i].1, expected.fingerprint, "{scenario}/{i}");
+                assert_eq!(
+                    &pair_out[i].0.to_prom_labels(),
+                    &expected.labels,
+                    "{scenario}/{i}"
+                );
+                assert_eq!(pair_out[i].1, expected.fingerprint, "{scenario}/{i}");
+            }
+        }
+    }
+}
+
+#[test]
+fn dedup_oversize_series_charged_and_deduped() {
+    let huge = "z".repeat((1 << 24) + 1);
+    let shorter = "z".repeat(1 << 24);
+    let dedup = SeriesLabelsDeduplicator::new(SeriesDeduplicatorMetrics::new(None));
+    let tracker = MemoryConsumptionTracker::unlimited();
+    let huge_pairs = [("k", huge.as_str())];
+    let shorter_pairs = [("k", shorter.as_str())];
+    let (first, first_fp) = dedup
+        .deduplicate_str_pairs_shared(&huge_pairs, &tracker)
+        .unwrap();
+    let charged = tracker.current_estimated_memory_consumption_bytes();
+    assert_eq!(charged, first.byte_size() as u64);
+    let (second, _) = dedup
+        .deduplicate_str_pairs_shared(&huge_pairs, &tracker)
+        .unwrap();
+    assert!(SharedPromLabels::ptr_eq(&first, &second));
+    assert_eq!(
+        tracker.current_estimated_memory_consumption_bytes(),
+        charged
+    );
+    assert_eq!(
+        first.try_valid_stringlabels().unwrap_err(),
+        "string too long to encode as label"
+    );
+    let (distinct, distinct_fp) = dedup
+        .deduplicate_str_pairs_shared(&shorter_pairs, &tracker)
+        .unwrap();
+    assert!(!SharedPromLabels::ptr_eq(&first, &distinct));
+    assert_ne!(first_fp, distinct_fp);
+    assert_eq!(dedup.series_count(), 2);
 }
