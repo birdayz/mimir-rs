@@ -544,6 +544,23 @@ struct XorState {
 
 const XOR_HEADER_SIZE: usize = 2;
 
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+struct XorStateSnapshot {
+    byte_pos: usize,
+    bit_buf: u64,
+    valid_bits: u8,
+    num_total: u16,
+    num_read: u16,
+    leading: u8,
+    trailing: u8,
+    t: i64,
+    val_bits: u64,
+    t_delta: u64,
+    has_current: bool,
+    err: Option<ChunkError>,
+}
+
 #[inline]
 fn xor_data(chunk: &chunkenc::EncodedChunk) -> &[u8] {
     let b = chunk.as_bytes();
@@ -728,6 +745,58 @@ fn read_bits_inline(
     Ok(v)
 }
 
+/// Loads the exact full big-endian word used by the interior decode loop.
+/// The loop only calls this with at least eight bytes available, matching
+/// bstreamReader's non-EOF loadNextBuffer branch.
+#[inline(always)]
+fn load_be_u64(data: &[u8], byte_pos: &mut usize, bit_buf: &mut u64) {
+    debug_assert!(*byte_pos + 8 <= data.len());
+    let mut w = [0u8; 8];
+    w.copy_from_slice(&data[*byte_pos..*byte_pos + 8]);
+    *bit_buf = u64::from_be_bytes(w);
+    *byte_pos += 8;
+}
+
+/// Register-local readBit for positions where an 8-byte load cannot hit EOF.
+#[inline(always)]
+fn interior_bit(data: &[u8], byte_pos: &mut usize, bit_buf: &mut u64, valid: &mut u8) -> bool {
+    if *valid == 0 {
+        load_be_u64(data, byte_pos, bit_buf);
+        *valid = 64;
+    }
+    *valid -= 1;
+    (*bit_buf >> *valid) & 1 != 0
+}
+
+/// Register-local readBits for positions where an 8-byte load cannot hit EOF.
+#[inline(always)]
+fn interior_bits(
+    data: &[u8],
+    byte_pos: &mut usize,
+    bit_buf: &mut u64,
+    valid: &mut u8,
+    n: u8,
+) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    if n <= *valid {
+        *valid -= n;
+        return (*bit_buf >> *valid) & bitmask(n);
+    }
+
+    let rem = n - *valid;
+    let high = if rem >= 64 {
+        0
+    } else {
+        (*bit_buf & bitmask(*valid)) << rem
+    };
+    *valid = 0;
+    load_be_u64(data, byte_pos, bit_buf);
+    *valid = 64 - rem;
+    high | ((*bit_buf >> *valid) & bitmask(rem))
+}
+
 impl XorState {
     /// Go xorIterator.readValue for the scalar and register-local decode paths.
     #[inline(always)]
@@ -849,29 +918,158 @@ impl XorState {
         Ok(true)
     }
 
-    /// Register-local batch loop. It calls the same exact sample decoder as
-    /// scan so both paths observe identical state transitions.
+    /// Register-local batch loop. The interior keeps the bit cursor and sample
+    /// state in locals; the short tail falls back to the exact scalar decoder.
     #[inline(always)]
     fn decode_run(&mut self, data: &[u8], mut emit: impl FnMut(i64, u64) -> bool) -> bool {
         debug_assert!(self.num_read >= 2);
+        if self.err.is_some() {
+            return false;
+        }
+
+        let mut byte_pos = self.byte_pos;
+        let mut bit_buf = self.bit_buf;
+        let mut valid_bits = self.valid_bits;
+        let mut num_read = self.num_read;
+        let mut t = self.t;
+        let mut val_bits = self.val.to_bits();
+        let mut t_delta = self.t_delta;
+        let mut leading = self.leading;
+        let mut trailing = self.trailing;
+        let num_total = self.num_total;
         let mut stopped = false;
         let mut advanced = false;
-        while self.num_read < self.num_total {
-            if self.err.is_some() {
-                break;
-            }
-            match self.decode_next_sample(data) {
-                Ok(true) => {
-                    advanced = true;
-                    if emit(self.t, self.val.to_bits()) {
-                        stopped = true;
+
+        // A sample is at most 145 bits, so three 8-byte loads cover it. With
+        // 24 bytes of lookahead every load takes bstreamReader's exact full
+        // word branch and cannot observe EOF.
+        while num_read < num_total && byte_pos + 24 < data.len() {
+            if valid_bits >= 1 && !bit_from_top(bit_buf, valid_bits, 1) {
+                valid_bits -= 1;
+                t = t.wrapping_add(t_delta as i64);
+            } else {
+                let mut d: u8 = 0;
+                for _ in 0..4 {
+                    d <<= 1;
+                    if !interior_bit(data, &mut byte_pos, &mut bit_buf, &mut valid_bits) {
                         break;
                     }
+                    d |= 1;
                 }
-                Ok(false) => break,
-                Err(e) => {
-                    self.err = Some(ChunkError::from(e));
+                let mut sz: u8 = 0;
+                let mut dod: i64 = 0;
+                match d {
+                    0b0 => {}
+                    0b10 => sz = 14,
+                    0b110 => sz = 17,
+                    0b1110 => sz = 20,
+                    _ => {
+                        dod = interior_bits(data, &mut byte_pos, &mut bit_buf, &mut valid_bits, 64)
+                            as i64
+                    }
+                }
+                if sz != 0 {
+                    let mut bits =
+                        interior_bits(data, &mut byte_pos, &mut bit_buf, &mut valid_bits, sz);
+                    if bits > (1u64 << (sz - 1)) {
+                        bits = bits.wrapping_sub(1u64 << sz);
+                    }
+                    dod = bits as i64;
+                }
+                t_delta = (t_delta as i64).wrapping_add(dod) as u64;
+                t = t.wrapping_add(t_delta as i64);
+            }
+
+            // xorIterator.readValue: unchanged/reuse fast paths, then the
+            // two-bit control and new leading/trailing slow path.
+            let mut value_done = false;
+            if valid_bits >= 1 {
+                if !bit_from_top(bit_buf, valid_bits, 1) {
+                    valid_bits -= 1;
+                    value_done = true;
+                } else if leading != 0xff {
+                    let mbits = 64u8.wrapping_sub(leading).wrapping_sub(trailing);
+                    let needed = 2u8.wrapping_add(mbits);
+                    if valid_bits >= needed {
+                        let reuse = !bit_from_top(bit_buf, valid_bits, 2);
+                        if reuse {
+                            valid_bits -= 2;
+                            let shift = valid_bits.wrapping_sub(mbits);
+                            let bits = if shift >= 64 {
+                                0
+                            } else {
+                                (bit_buf >> shift) & bitmask(mbits)
+                            };
+                            valid_bits = valid_bits.wrapping_sub(mbits);
+                            if trailing < 64 {
+                                val_bits ^= bits << trailing;
+                            }
+                            value_done = true;
+                        }
+                    }
+                }
+            }
+            if !value_done && interior_bit(data, &mut byte_pos, &mut bit_buf, &mut valid_bits) {
+                let (new_trailing, mbits) =
+                    if !interior_bit(data, &mut byte_pos, &mut bit_buf, &mut valid_bits) {
+                        (trailing, 64u8.wrapping_sub(leading).wrapping_sub(trailing))
+                    } else {
+                        let new_leading =
+                            interior_bits(data, &mut byte_pos, &mut bit_buf, &mut valid_bits, 5)
+                                as u8;
+                        let mut mbits =
+                            interior_bits(data, &mut byte_pos, &mut bit_buf, &mut valid_bits, 6)
+                                as u8;
+                        if mbits == 0 {
+                            mbits = 64;
+                        }
+                        let new_trailing = 64u8.wrapping_sub(new_leading).wrapping_sub(mbits);
+                        leading = new_leading;
+                        trailing = new_trailing;
+                        (new_trailing, mbits)
+                    };
+                let bits = interior_bits(data, &mut byte_pos, &mut bit_buf, &mut valid_bits, mbits);
+                if new_trailing < 64 {
+                    val_bits ^= bits << new_trailing;
+                }
+            }
+
+            num_read += 1;
+            advanced = true;
+            if emit(t, val_bits) {
+                stopped = true;
+                break;
+            }
+        }
+
+        self.byte_pos = byte_pos;
+        self.bit_buf = bit_buf;
+        self.valid_bits = valid_bits;
+        self.num_read = num_read;
+        self.t = t;
+        self.val = f64::from_bits(val_bits);
+        self.t_delta = t_delta;
+        self.leading = leading;
+        self.trailing = trailing;
+
+        if !stopped {
+            while self.num_read < self.num_total {
+                if self.err.is_some() {
                     break;
+                }
+                match self.decode_next_sample(data) {
+                    Ok(true) => {
+                        advanced = true;
+                        if emit(self.t, self.val.to_bits()) {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    Ok(false) => break,
+                    Err(e) => {
+                        self.err = Some(ChunkError::from(e));
+                        break;
+                    }
                 }
             }
         }
@@ -879,6 +1077,24 @@ impl XorState {
             self.has_current = true;
         }
         stopped
+    }
+
+    #[cfg(test)]
+    fn state(&self) -> XorStateSnapshot {
+        XorStateSnapshot {
+            byte_pos: self.byte_pos,
+            bit_buf: self.bit_buf,
+            valid_bits: self.valid_bits,
+            num_total: self.num_total,
+            num_read: self.num_read,
+            leading: self.leading,
+            trailing: self.trailing,
+            t: self.t,
+            val_bits: self.val.to_bits(),
+            t_delta: self.t_delta,
+            has_current: self.has_current,
+            err: self.err.clone(),
+        }
     }
 
     fn new(chunk: &chunkenc::EncodedChunk) -> Self {
@@ -1015,7 +1231,7 @@ impl Iterator for StreamingXorIterator {
             return ValueType::Float;
         }
         let data = xor_data(&self.chunk);
-        loop {
+        while self.st.num_read < 2 {
             match self.st.decode_next_sample(data) {
                 Ok(true) => {
                     self.st.has_current = true;
@@ -1029,6 +1245,11 @@ impl Iterator for StreamingXorIterator {
                     return ValueType::None;
                 }
             }
+        }
+        if self.st.decode_run(data, |t, _| t >= time) {
+            ValueType::Float
+        } else {
+            ValueType::None
         }
     }
 
@@ -3520,6 +3741,267 @@ mod streaming_xor_tests {
         let n = it.fill_float_samples(&mut dst, i64::MAX);
         assert_eq!(n, 1);
         assert!(it.err().is_some());
+    }
+
+    #[test]
+    fn decode_run_long_chunks_match_scan_state() {
+        fn xorshift(state: &mut u64) -> u64 {
+            let mut x = *state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *state = x;
+            x
+        }
+
+        let mut seed = 0x4d59_5df4_d0f3_3173u64;
+        let mut samples: Vec<(i64, f64)> = Vec::with_capacity(2_000);
+        let mut t = 1_700_000_000_000i64;
+        let mut delta = 1_000i64;
+        let dods = [
+            0,
+            1_000,
+            -1_000,
+            100_000,
+            -100_000,
+            1_000_000,
+            -1_000_000,
+            1i64 << 30,
+            -(1i64 << 30),
+        ];
+        for i in 0..2_000 {
+            if i == 1 {
+                t = t.wrapping_add(delta);
+            } else if i >= 2 {
+                delta = delta.wrapping_add(dods[(i / 2) % dods.len()]);
+                t = t.wrapping_add(delta);
+            }
+            let value = match i % 29 {
+                0 => f64::NAN,
+                1 => f64::from_bits(STALE_NAN),
+                2 => f64::INFINITY,
+                3 => f64::NEG_INFINITY,
+                4 => -0.0,
+                5 if i > 0 => samples[i - 1].1,
+                _ => f64::from_bits(xorshift(&mut seed)),
+            };
+            samples.push((t, value));
+        }
+        let chunk = build(&samples);
+        let data = xor_data(&chunk);
+
+        for cap in [1usize, 2, 3, 4, 8, 12, 64, 4096] {
+            let mut got = StreamingXorIterator::new(Arc::clone(&chunk));
+            let mut want = StreamingXorIterator::new(Arc::clone(&chunk));
+            assert_eq!(got.st.state(), want.st.state(), "cap={cap}");
+
+            // decode_run is the interior path after the first two samples.
+            for _ in 0..2 {
+                let (g, w) = (got.scan(), want.scan());
+                assert_eq!(g, w, "cap={cap}");
+                assert_eq!(got.st.state(), want.st.state(), "cap={cap}");
+            }
+
+            loop {
+                let mut got_values = Vec::new();
+                let mut want_values = Vec::new();
+                let before = got.st.num_read;
+                let got_stop = got.st.decode_run(data, |t, v| {
+                    got_values.push((t, v));
+                    got_values.len() == cap
+                });
+                for _ in 0..cap {
+                    if want.scan() != ValueType::Float {
+                        break;
+                    }
+                    let sp = want.value();
+                    want_values.push((sp.timestamp, sp.value.to_bits()));
+                }
+                assert_eq!(got_values, want_values, "cap={cap}");
+                assert_eq!(got.st.state(), want.st.state(), "cap={cap}");
+                let done = want.st.num_read == want.st.num_total;
+                if got_stop || done || got.st.num_read == before {
+                    break;
+                }
+            }
+            assert_eq!(got.st.state(), want.st.state(), "final cap={cap}");
+            assert!(got.err().is_none(), "cap={cap}: {:?}", got.err());
+        }
+    }
+
+    #[test]
+    fn decode_run_truncated_cuts_match_tsdb_reference() {
+        let long = (0..2_000)
+            .map(|i| {
+                (
+                    1_700_000_000_000 + i * 1_000 + (i * i) % 11,
+                    if i % 17 == 0 {
+                        f64::from_bits(STALE_NAN)
+                    } else {
+                        (i as f64 * 0.25).sin()
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut sets = datasets();
+        sets.push(long);
+        for (set_idx, samples) in sets.iter().enumerate() {
+            let full = build(samples);
+            for cut in 0..full.as_bytes().len() {
+                let chunk = truncated(&full, cut);
+                let chunkenc::EncodedChunk::Xor(x) = &*chunk else {
+                    unreachable!()
+                };
+
+                for cap in [1usize, 3, 12, 500] {
+                    let mut reference = x.iter();
+                    let mut want_values = Vec::new();
+                    let mut want_err = None;
+                    loop {
+                        match reference.next_sample() {
+                            Ok(Some((t, v))) => want_values.push((t, v.to_bits())),
+                            Ok(None) => break,
+                            Err(e) => {
+                                want_err = Some(ChunkError::from(e));
+                                break;
+                            }
+                        }
+                    }
+
+                    let mut scan_it = StreamingXorIterator::new(Arc::clone(&chunk));
+                    let mut scan_values = Vec::new();
+                    while scan_it.scan() == ValueType::Float {
+                        let sp = scan_it.value();
+                        scan_values.push((sp.timestamp, sp.value.to_bits()));
+                    }
+                    assert_eq!(scan_values, want_values, "scan set={set_idx} cut={cut}");
+                    assert_eq!(scan_it.err(), want_err, "scan set={set_idx} cut={cut}");
+
+                    let mut got_it = StreamingXorIterator::new(Arc::clone(&chunk));
+                    let mut got_values = Vec::new();
+                    let mut dst = vec![(0i64, 0f64); cap];
+                    loop {
+                        let before = got_it.st.num_read;
+                        let n = got_it.fill_float_samples(&mut dst, i64::MAX);
+                        got_values.extend(dst[..n].iter().map(|&(t, v)| (t, v.to_bits())));
+                        if n == 0 || got_it.st.num_read == before {
+                            break;
+                        }
+                    }
+                    assert_eq!(
+                        got_values, want_values,
+                        "fill set={set_idx} cut={cut} cap={cap}"
+                    );
+                    assert_eq!(
+                        got_it.err(),
+                        want_err,
+                        "fill set={set_idx} cut={cut} cap={cap}"
+                    );
+                    assert_eq!(
+                        got_it.timestamp(),
+                        scan_it.timestamp(),
+                        "fill set={set_idx} cut={cut} cap={cap}"
+                    );
+
+                    let mut got_it = StreamingXorIterator::new(Arc::clone(&chunk));
+                    let mut got_values = Vec::new();
+                    let mut first = true;
+                    let mut skip = 0;
+                    loop {
+                        if first {
+                            if got_it.scan() != ValueType::Float {
+                                break;
+                            }
+                            first = false;
+                        }
+                        let b = got_it.batch(BATCH_SIZE, ValueType::Float);
+                        for i in skip..b.length {
+                            got_values.push((b.timestamps[i], b.values[i].to_bits()));
+                        }
+                        if b.length < BATCH_SIZE {
+                            break;
+                        }
+                        // batch() returns the current sample first; skip it after
+                        // the first full batch because it is already recorded.
+                        skip = 1;
+                    }
+                    assert_eq!(
+                        got_values, want_values,
+                        "batch set={set_idx} cut={cut} cap={cap}"
+                    );
+                    assert_eq!(
+                        got_it.err(),
+                        want_err,
+                        "batch set={set_idx} cut={cut} cap={cap}"
+                    );
+                    assert_eq!(
+                        got_it.timestamp(),
+                        scan_it.timestamp(),
+                        "batch set={set_idx} cut={cut} cap={cap}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_run_random_payloads_match_scan() {
+        let mut seed = 0x243f_6a88_85a3_08d3u64;
+        let mut xorshift = || {
+            let mut x = seed;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            seed = x;
+            x
+        };
+        for case_idx in 0..2_000 {
+            let len = (xorshift() % 513) as usize;
+            let mut bytes = vec![0u8; len];
+            for byte in &mut bytes {
+                *byte = xorshift() as u8;
+            }
+            if len >= 2 {
+                let count = if case_idx % 2 == 0 {
+                    xorshift() as u16
+                } else {
+                    u16::MAX
+                };
+                bytes[..2].copy_from_slice(&count.to_be_bytes());
+            }
+            let chunk = Arc::new(chunkenc::EncodedChunk::Xor(chunkenc::XorChunk::from_bytes(
+                bytes,
+            )));
+            let data = xor_data(&chunk);
+
+            let mut want = StreamingXorIterator::new(Arc::clone(&chunk));
+            let mut want_values = Vec::new();
+            while want.scan() == ValueType::Float {
+                let sp = want.value();
+                want_values.push((sp.timestamp, sp.value.to_bits()));
+            }
+
+            let mut got = StreamingXorIterator::new(Arc::clone(&chunk));
+            let mut got_values = Vec::new();
+            while got.st.num_read < 2 && got.st.err.is_none() {
+                if !got.st.advance_with_data(data) {
+                    break;
+                }
+                got_values.push((got.st.t, got.st.val.to_bits()));
+            }
+            while got.st.err.is_none() && got.st.num_read < got.st.num_total {
+                let before = got.st.num_read;
+                got.st.decode_run(data, |t, v| {
+                    got_values.push((t, v));
+                    false
+                });
+                if got.st.num_read == before {
+                    break;
+                }
+            }
+            assert_eq!(got_values, want_values, "case={case_idx} len={len}");
+            assert_eq!(got.st.state(), want.st.state(), "case={case_idx} len={len}");
+        }
     }
 
     #[test]
