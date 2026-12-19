@@ -137,9 +137,11 @@ fn test_bucket_index_loader() {
         .unwrap();
     let loader = BucketIndexLoader::new("user-1", bucket.clone());
     assert!(loader.index().is_none());
+    assert_eq!(0, loader.bucket_index_updated_at());
     let got = runtime.block_on(loader.fetch_index()).unwrap();
     assert_eq!(now, got.updated_at);
     assert_eq!(Some(got.clone()), loader.index());
+    assert_eq!(now, loader.bucket_index_updated_at());
 
     let idx2 = Index {
         version: INDEX_VERSION_1,
@@ -152,4 +154,5 @@ fn test_bucket_index_loader() {
     let got2 = runtime.block_on(loader.fetch_index()).unwrap();
     assert_eq!(now + 3600, got2.updated_at);
     assert_eq!(Some(got2), loader.index());
+    assert_eq!(now + 3600, loader.bucket_index_updated_at());
 }

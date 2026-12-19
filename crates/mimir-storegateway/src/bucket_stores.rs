@@ -1012,7 +1012,7 @@ impl BucketStores {
         ];
         let fetcher = Arc::new(BucketIndexBlockMetadataFetcher::new(
             user_id,
-            loader,
+            Arc::clone(&loader),
             fetcher_metrics,
             filters,
         ));
@@ -1056,6 +1056,7 @@ impl BucketStores {
             }));
         bucket_store.block_sync_concurrency =
             self.bucket_store_config.block_sync_concurrency.max(1) as usize;
+        bucket_store.sync_shutdown = Arc::clone(&self.shutdown);
         bucket_store.max_series_per_batch =
             self.bucket_store_config.streaming_series_batch_size.max(1) as usize;
         bucket_store.postings_strategy =
@@ -1081,7 +1082,12 @@ impl BucketStores {
         bucket_store.query_gate = Arc::clone(&self.query_gate);
         bucket_store.lazy_loading_gate = Arc::clone(&self.lazy_loading_gate);
         bucket_store.caching_bucket = user_caching_bucket;
-        bucket_store.attach_sync_machinery(user_bucket, fetcher, index_reader_pool);
+        bucket_store.attach_sync_machinery(
+            user_bucket,
+            fetcher,
+            index_reader_pool,
+            Arc::clone(&loader),
+        );
         let store = Arc::new(bucket_store);
         stores.insert(user_id.to_string(), store.clone());
         self.metrics
@@ -1250,6 +1256,15 @@ impl BucketStores {
         user_id: &str,
         req: &LabelNamesRequest,
     ) -> Result<LabelNamesResponse, String> {
+        self.label_names_with_metadata(user_id, req, &[])
+    }
+
+    pub fn label_names_with_metadata(
+        &self,
+        user_id: &str,
+        req: &LabelNamesRequest,
+        request_updated_at_values: &[String],
+    ) -> Result<LabelNamesResponse, String> {
         let Some(store) = self.get_store(user_id) else {
             return Ok(LabelNamesResponse {
                 names: Vec::new(),
@@ -1257,13 +1272,22 @@ impl BucketStores {
                 response_hints: None,
             });
         };
-        store.label_names(req)
+        store.label_names_with_metadata(req, request_updated_at_values)
     }
 
     pub fn label_values(
         &self,
         user_id: &str,
         req: &LabelValuesRequest,
+    ) -> Result<LabelValuesResponse, String> {
+        self.label_values_with_metadata(user_id, req, &[])
+    }
+
+    pub fn label_values_with_metadata(
+        &self,
+        user_id: &str,
+        req: &LabelValuesRequest,
+        request_updated_at_values: &[String],
     ) -> Result<LabelValuesResponse, String> {
         let Some(store) = self.get_store(user_id) else {
             return Ok(LabelValuesResponse {
@@ -1272,7 +1296,7 @@ impl BucketStores {
                 response_hints: None,
             });
         };
-        store.label_values(req)
+        store.label_values_with_metadata(req, request_updated_at_values)
     }
 
     pub fn series(
@@ -1294,9 +1318,23 @@ impl BucketStores {
         user_id: &str,
         req: mimir_proto::storepb::SeriesRequest,
     ) -> SeriesResponseStream {
-        self.series_stream_with(user_id, req, |store, req, send, is_canceled| {
-            store.series_with_sink_cancelable(req, send, is_canceled)
-        })
+        self.series_stream_with_metadata(user_id, req, &[])
+    }
+
+    pub fn series_stream_with_metadata(
+        &self,
+        user_id: &str,
+        req: mimir_proto::storepb::SeriesRequest,
+        request_updated_at_values: &[String],
+    ) -> SeriesResponseStream {
+        self.series_stream_with(
+            user_id,
+            req,
+            request_updated_at_values,
+            |store, req, send, is_canceled, updated_at| {
+                store.series_with_sink_cancelable_and_metadata(req, send, is_canceled, updated_at)
+            },
+        )
     }
 
     /// `series_stream` yielding pre-encoded `SeriesResponse` frames, byte-identical to the
@@ -1306,24 +1344,52 @@ impl BucketStores {
         user_id: &str,
         req: mimir_proto::storepb::SeriesRequest,
     ) -> RawSeriesResponseStream {
-        self.series_stream_with(user_id, req, |store, req, send, is_canceled| {
-            store.series_with_raw_sink_cancelable(req, send, is_canceled)
-        })
+        self.series_stream_raw_with_metadata(user_id, req, &[])
     }
 
-    fn series_stream_with<T: Send + 'static>(
+    pub fn series_stream_raw_with_metadata(
         &self,
         user_id: &str,
         req: mimir_proto::storepb::SeriesRequest,
-        run_store: fn(
-            &BucketStore,
-            &mimir_proto::storepb::SeriesRequest,
-            &mut dyn FnMut(T) -> Result<(), String>,
-            &crate::bucket::CancelFn,
-        ) -> Result<(), String>,
+        request_updated_at_values: &[String],
+    ) -> RawSeriesResponseStream {
+        self.series_stream_with(
+            user_id,
+            req,
+            request_updated_at_values,
+            |store, req, send, is_canceled, updated_at| {
+                store.series_with_raw_sink_cancelable_and_metadata(
+                    req,
+                    send,
+                    is_canceled,
+                    updated_at,
+                )
+            },
+        )
+    }
+
+    fn series_stream_with<T, F>(
+        &self,
+        user_id: &str,
+        req: mimir_proto::storepb::SeriesRequest,
+        request_updated_at_values: &[String],
+        run_store: F,
     ) -> std::pin::Pin<
         Box<dyn tokio_stream::Stream<Item = Result<T, tonic::Status>> + Send + 'static>,
-    > {
+    >
+    where
+        T: Send + 'static,
+        F: Fn(
+                &BucketStore,
+                &mimir_proto::storepb::SeriesRequest,
+                &mut dyn FnMut(T) -> Result<(), String>,
+                &crate::bucket::CancelFn,
+                &[String],
+            ) -> Result<(), String>
+            + Send
+            + Sync
+            + 'static,
+    {
         let (tx, rx) = tokio::sync::mpsc::channel(SERIES_STREAM_BUFFER);
         let terminal = TerminalSlot::default();
         let stream = TerminatingReceiverStream::new(rx, Arc::clone(&terminal));
@@ -1343,6 +1409,7 @@ impl BucketStores {
         }
         let shutdown = Arc::clone(&self.shutdown);
         let shutdown_notify = Arc::clone(&self.shutdown_notify);
+        let request_updated_at_values = request_updated_at_values.to_vec();
         let run = move || {
             let result = run_store(
                 &store,
@@ -1352,6 +1419,7 @@ impl BucketStores {
                         .map_err(|_| ERR_CONTEXT_CANCELED.to_string())
                 },
                 &|| tx.is_closed() || shutdown.load(std::sync::atomic::Ordering::Acquire),
+                &request_updated_at_values,
             );
             if let Err(err) = result {
                 // The channel can be full, so the terminal error goes through the slot the
@@ -1461,9 +1529,52 @@ pub fn get_bucket_index_updated_at_from_grpc_context(values: &[String]) -> Resul
     if values.len() != 1 {
         return Err("no bucket index updated at".to_string());
     }
-    values[0]
-        .parse::<i64>()
-        .map_err(|e| format!("parse bucket index updated at value {:?}: {e}", values[0]))
+    values[0].parse::<i64>().map_err(|err| {
+        use std::num::IntErrorKind;
+
+        let quoted = go_quote(&values[0]);
+        let reason = match err.kind() {
+            IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => "value out of range",
+            _ => "invalid syntax",
+        };
+        format!(
+            "parse bucket index updated at value {quoted}: strconv.ParseInt: parsing {quoted}: {reason}"
+        )
+    })
+}
+
+/// Go `strconv.Quote` for the metadata value echo in parse errors.
+fn go_quote(value: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{07}' => out.push_str("\\a"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0b}' => out.push_str("\\v"),
+            c if c.is_ascii_graphic() || c == ' ' => out.push(c),
+            c if !c.is_control() && !c.is_whitespace() && c != '\u{ad}' => out.push(c),
+            c if (c as u32) < 0x100 => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c if (c as u32) < 0x10000 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => {
+                let _ = write!(out, "\\U{:08x}", c as u32);
+            }
+        }
+    }
+    out.push('"');
+    out
 }
 
 pub fn value_from_metadata(values: &[String], key: &str) -> Vec<String> {

@@ -34,7 +34,7 @@ use mimir_ring::ring::model::ring_desc_codec;
 use mimir_storage::BucketClient;
 use mimir_storegateway::bucket_stores::{
     get_user_id_from_grpc_context, map_label_error, SeriesResponseStream,
-    GRPC_CONTEXT_METADATA_TENANT_ID,
+    GRPC_CONTEXT_METADATA_BUCKET_INDEX_UPDATED_AT, GRPC_CONTEXT_METADATA_TENANT_ID,
 };
 use mimir_storegateway::gateway::{new_store_gateway, Config, StoreGateway};
 use prometheus::Registry;
@@ -481,6 +481,15 @@ pub(crate) fn store_gateway_server(module: &StoreGatewayModule) -> StoreGatewayG
     }
 }
 
+fn bucket_index_updated_at_from_metadata<T>(request: &tonic::Request<T>) -> Vec<String> {
+    request
+        .metadata()
+        .get_all(GRPC_CONTEXT_METADATA_BUCKET_INDEX_UPDATED_AT)
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(str::to_string))
+        .collect()
+}
+
 fn tenant_from_metadata<T>(request: &tonic::Request<T>) -> Result<String, tonic::Status> {
     let values: Vec<String> = request
         .metadata()
@@ -539,11 +548,12 @@ impl mimir_proto::storegatewaypb::store_gateway_server::StoreGateway for StoreGa
         request: tonic::Request<LabelNamesRequest>,
     ) -> Result<tonic::Response<LabelNamesResponse>, tonic::Status> {
         let tenant = tenant_from_metadata(&request)?;
+        let bucket_index_updated_at = bucket_index_updated_at_from_metadata(&request);
         let stores = Arc::clone(&self.gateway.stores);
         let req = request.into_inner();
         blocking_unless_canceled(move || {
             stores
-                .label_names(&tenant, &req)
+                .label_names_with_metadata(&tenant, &req, &bucket_index_updated_at)
                 .map_err(|err| map_label_error(&err))
         })
         .await
@@ -555,11 +565,12 @@ impl mimir_proto::storegatewaypb::store_gateway_server::StoreGateway for StoreGa
         request: tonic::Request<LabelValuesRequest>,
     ) -> Result<tonic::Response<LabelValuesResponse>, tonic::Status> {
         let tenant = tenant_from_metadata(&request)?;
+        let bucket_index_updated_at = bucket_index_updated_at_from_metadata(&request);
         let stores = Arc::clone(&self.gateway.stores);
         let req = request.into_inner();
         blocking_unless_canceled(move || {
             stores
-                .label_values(&tenant, &req)
+                .label_values_with_metadata(&tenant, &req, &bucket_index_updated_at)
                 .map_err(|err| map_label_error(&err))
         })
         .await
@@ -573,10 +584,13 @@ impl mimir_proto::storegatewaypb::store_gateway_server::StoreGateway for StoreGa
         request: tonic::Request<SeriesRequest>,
     ) -> Result<tonic::Response<Self::SeriesStream>, tonic::Status> {
         let tenant = tenant_from_metadata(&request)?;
+        let bucket_index_updated_at = bucket_index_updated_at_from_metadata(&request);
         Ok(tonic::Response::new(
-            self.gateway
-                .stores
-                .series_stream(&tenant, request.into_inner()),
+            self.gateway.stores.series_stream_with_metadata(
+                &tenant,
+                request.into_inner(),
+                &bucket_index_updated_at,
+            ),
         ))
     }
 
@@ -683,10 +697,15 @@ impl tonic::server::ServerStreamingService<SeriesRequest> for RawSeriesSvc {
         let stores = Arc::clone(&self.0);
         Box::pin(async move {
             let tenant = tenant_from_metadata(&request)?;
+            let bucket_index_updated_at = bucket_index_updated_at_from_metadata(&request);
             #[cfg(test)]
             RAW_SERIES_TENANTS.lock().push(tenant.clone());
             Ok(tonic::Response::new(
-                stores.series_stream_raw(&tenant, request.into_inner()),
+                stores.series_stream_raw_with_metadata(
+                    &tenant,
+                    request.into_inner(),
+                    &bucket_index_updated_at,
+                ),
             ))
         })
     }

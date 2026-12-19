@@ -265,12 +265,20 @@ fn test_bucket_stores_sync_blocks() {
     );
     let bucket = bucket_with_tenants(&[(TENANT, &[&first])]);
     let sync = tempfile::tempdir().unwrap();
-    let stores = stores_for(bucket.clone(), sync.path(), true);
+    let mut cfg = lazy_cfg(true);
+    cfg.block_sync_concurrency = 2;
+    let stores = BucketStores::new(bucket.clone())
+        .try_with_bucket_store_config(cfg)
+        .unwrap()
+        .with_sync_dir(sync.path().to_string_lossy().into_owned());
 
     stores.initial_sync().unwrap();
     assert_eq!(1, stores.stats().blocks_loaded_total);
+    assert_eq!(1.0, stores.bucket_store_metrics.block_loads.get());
+    assert_eq!(0.0, stores.bucket_store_metrics.block_load_failures.get());
     assert!(stores.get_store("missing").is_none());
     assert!(stores.get_store(TENANT).is_some());
+    assert_eq!(2, stores.get_store(TENANT).unwrap().block_sync_concurrency);
     let responses = stores
         .series(TENANT, &series_request("metric", 0, 200, false, 0))
         .unwrap();
@@ -280,6 +288,8 @@ fn test_bucket_stores_sync_blocks() {
     stores.sync_blocks().unwrap();
 
     assert_eq!(2, stores.stats().blocks_loaded_total);
+    assert_eq!(2.0, stores.bucket_store_metrics.block_loads.get());
+    assert_eq!(0.0, stores.bucket_store_metrics.block_load_failures.get());
     let responses = stores
         .series(TENANT, &series_request("metric", 0, 200, false, 0))
         .unwrap();

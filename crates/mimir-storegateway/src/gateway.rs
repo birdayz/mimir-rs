@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use tokio::time::MissedTickBehavior;
 
 use mimir_common::services::{
     self, BoxFuture, FailureWatcher, ManagedBasicService, Service, ServiceContext, ServiceError,
@@ -598,10 +599,12 @@ impl StoreGateway {
             tokio::time::Instant::now() + jitter(sync_interval, 0.2),
             jitter(sync_interval, 0.2),
         );
+        sync_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut ring_state = self.ring.get_all_healthy(BlocksOwnerSync).ok();
         let ring_check = jitter(self.gateway_cfg.sharding_ring.ring_check_period, 0.2);
         let mut ring_ticker =
             tokio::time::interval_at(tokio::time::Instant::now() + ring_check, ring_check);
+        ring_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = ctx.canceled() => return Ok(()),
