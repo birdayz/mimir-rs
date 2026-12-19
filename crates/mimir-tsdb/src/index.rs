@@ -135,7 +135,7 @@ fn symbol_bytes<'a>(arena: &'a [u8], offsets: &[usize], idx: u32) -> &'a [u8] {
 #[inline]
 fn symbol_str<'a>(arena: &'a [u8], offsets: &[usize], idx: u32) -> &'a str {
     let raw = symbol_bytes(arena, offsets, idx);
-    std::str::from_utf8(raw).unwrap_or("")
+    simdutf8::basic::from_utf8(raw).unwrap_or("")
 }
 
 fn write_main_slice(

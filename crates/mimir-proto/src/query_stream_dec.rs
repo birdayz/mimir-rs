@@ -375,11 +375,7 @@ fn decode_query_stream_chunks(
             _ => cursor.skip_field(wire_type, tag, remaining_depth)?,
         }
     }
-    let encoded_len = query_series_chunks_encoded_len(&RawQueryStreamSeriesChunks {
-        series_index,
-        chunks: chunks.clone(),
-        encoded_len: 0,
-    });
+    let encoded_len = query_series_chunks_encoded_len_parts(series_index, &chunks);
     Ok(RawQueryStreamSeriesChunks {
         series_index,
         chunks,
@@ -430,11 +426,16 @@ fn decode_query_chunk(
 }
 
 pub fn query_series_chunks_encoded_len(chunks: &RawQueryStreamSeriesChunks) -> usize {
+    query_series_chunks_encoded_len_parts(chunks.series_index, &chunks.chunks)
+}
+
+#[inline]
+fn query_series_chunks_encoded_len_parts(series_index: u64, chunks: &[RawQueryChunk]) -> usize {
     let mut payload = 0usize;
-    if chunks.series_index != 0 {
-        payload += 1 + crate::raw_wire::varint_len(chunks.series_index);
+    if series_index != 0 {
+        payload += 1 + crate::raw_wire::varint_len(series_index);
     }
-    for chunk in &chunks.chunks {
+    for chunk in chunks {
         let chunk_len = query_chunk_encoded_len(chunk);
         payload += 1 + crate::raw_wire::varint_len(chunk_len as u64) + chunk_len;
     }

@@ -27,6 +27,14 @@ pub enum StringLabelsError {
 use crate::matcher::LabelMatcher;
 use crate::symbols::{SymbolId, SymbolTable};
 
+#[inline]
+fn from_utf8_compat(bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
+    match simdutf8::basic::from_utf8(bytes) {
+        Ok(s) => Ok(s),
+        Err(_) => std::str::from_utf8(bytes),
+    }
+}
+
 /// Special label name representing a metric name.
 pub const METRIC_NAME: &str = "__name__";
 
@@ -79,7 +87,7 @@ impl ValidationScheme {
 
     #[inline]
     pub fn is_valid_label_name_bytes(self, name: &[u8]) -> bool {
-        match std::str::from_utf8(name) {
+        match simdutf8::basic::from_utf8(name) {
             Ok(s) => self.is_valid_label_name(s),
             Err(_) => false,
         }
@@ -87,7 +95,7 @@ impl ValidationScheme {
 
     #[inline]
     pub fn is_valid_metric_name_bytes(self, name: &[u8]) -> bool {
-        match std::str::from_utf8(name) {
+        match simdutf8::basic::from_utf8(name) {
             Ok(s) => self.is_valid_metric_name(s),
             Err(_) => false,
         }
@@ -376,7 +384,7 @@ impl Labels {
             if nend > slice.len() {
                 return Err(StringLabelsError::Truncated);
             }
-            std::str::from_utf8(&slice[nstart..nend])?;
+            from_utf8_compat(&slice[nstart..nend])?;
 
             let (vlen, vstart) = try_decode_stringlabel_size(slice, nend)?;
             let vend = vstart
@@ -385,7 +393,7 @@ impl Labels {
             if vend > slice.len() {
                 return Err(StringLabelsError::Truncated);
             }
-            std::str::from_utf8(&slice[vstart..vend])?;
+            from_utf8_compat(&slice[vstart..vend])?;
             pos = vend;
         }
         Ok(Self { data })
@@ -484,6 +492,18 @@ impl Labels {
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         &self.data
+    }
+
+    /// True when both label sets share the exact same backing allocation.
+    #[inline]
+    pub fn same_storage(&self, other: &Self) -> bool {
+        if !self.data.is_empty() && self.data.len() == other.data.len() {
+            let ptr = self.data.as_ptr();
+            let start = other.data.as_ptr();
+            ptr == start
+        } else {
+            self.data == other.data
+        }
     }
 
     /// Clones the underlying `Bytes` buffer with an atomic refcount increment (zero-copy).
@@ -979,6 +999,9 @@ impl Labels {
 
 impl Ord for Labels {
     fn cmp(&self, other: &Self) -> Ordering {
+        if self.same_storage(other) {
+            return Ordering::Equal;
+        }
         let mut a = self.iter();
         let mut b = other.iter();
         loop {
@@ -1141,7 +1164,7 @@ impl<'a> Iterator for StringLabelsIter<'a> {
             // SAFETY: ASCII is valid UTF-8.
             unsafe { std::str::from_utf8_unchecked(name_bytes) }
         } else {
-            std::str::from_utf8(name_bytes).ok()?
+            simdutf8::basic::from_utf8(name_bytes).ok()?
         };
 
         let b1 = *data.get(nend)?;
@@ -1156,7 +1179,7 @@ impl<'a> Iterator for StringLabelsIter<'a> {
             // SAFETY: ASCII is valid UTF-8.
             unsafe { std::str::from_utf8_unchecked(val_bytes) }
         } else {
-            std::str::from_utf8(val_bytes).ok()?
+            simdutf8::basic::from_utf8(val_bytes).ok()?
         };
 
         self.pos = vend;
@@ -4891,6 +4914,91 @@ mod tests {
         // Truncated length
         let trunc = Bytes::from_static(&[5, b'a', b'b']);
         assert!(Labels::try_from_raw_stringlabels_bytes(trunc).is_err());
+    }
+
+    #[test]
+    fn simdutf8_fast_paths_match_std_accept_reject_and_error_details() {
+        let cases: &[(&[u8], bool)] = &[
+            (b"", true),
+            (b"plain ASCII", true),
+            ("héllo 🦀".as_bytes(), true),
+            (&[0xc3], false),
+            (&[0xc3, 0x28], false),
+            (&[0xa0, 0xa1], false),
+            (&[0xe2, 0x82], false),
+            (&[0xe2, 0x28, 0xa1], false),
+            (&[0xf0, 0x9f, 0x92], false),
+            (&[0xf0, 0x28, 0x8c, 0xbc], false),
+            (&[0xed, 0xa0, 0x80], false),
+            (&[0xf4, 0x90, 0x80, 0x80], false),
+            (&[0xff], false),
+        ];
+        for &(bytes, valid) in cases {
+            let std_result = std::str::from_utf8(bytes);
+            let basic = simdutf8::basic::from_utf8(bytes);
+            assert_eq!(basic.is_ok(), valid, "{bytes:?}");
+            assert_eq!(basic.ok(), std_result.ok(), "{bytes:?}");
+            let compat = from_utf8_compat(bytes);
+            assert_eq!(compat.is_ok(), std_result.is_ok(), "{bytes:?}");
+            match (&compat, &std_result) {
+                (Ok(a), Ok(b)) => assert_eq!(a.as_bytes(), b.as_bytes()),
+                (Err(a), Err(b)) => {
+                    assert_eq!(a.valid_up_to(), b.valid_up_to(), "{bytes:?}");
+                    assert_eq!(a.error_len(), b.error_len(), "{bytes:?}");
+                    assert_eq!(a.to_string(), b.to_string(), "{bytes:?}");
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_errors_match_std_for_labels_and_iterators() {
+        let valid_long = format!("{}é", "a".repeat(128));
+        let invalid: Vec<u8> = vec![0xf0, 0x28, 0x8c, 0xbc];
+        for bytes in [valid_long.as_bytes(), &invalid[..]] {
+            let std = std::str::from_utf8(bytes);
+            let basic = simdutf8::basic::from_utf8(bytes);
+            assert_eq!(basic.is_ok(), std.is_ok());
+            assert_eq!(
+                from_utf8_compat(bytes).map(str::as_bytes),
+                std.map(str::as_bytes)
+            );
+            if let (Err(a), Err(b)) = (from_utf8_compat(bytes), std) {
+                assert_eq!(
+                    (a.valid_up_to(), a.error_len()),
+                    (b.valid_up_to(), b.error_len())
+                );
+            }
+        }
+
+        let mut framed = Vec::new();
+        encode_stringlabel_size(&mut framed, 1);
+        framed.push(b'k');
+        encode_stringlabel_size(&mut framed, invalid.len());
+        framed.extend_from_slice(&invalid);
+        let err = Labels::try_from_raw_stringlabels_bytes(Bytes::from(framed.clone())).unwrap_err();
+        let expected = std::str::from_utf8(&invalid).unwrap_err();
+        assert_eq!(err, StringLabelsError::InvalidUtf8(expected));
+        assert_eq!(iter_stringlabels(&framed).next(), None);
+    }
+
+    #[test]
+    fn labels_cmp_same_storage_shortcut_preserves_ordering_and_equality() {
+        let base = Labels::from_pairs([("__name__", "metric"), ("job", "api")]);
+        let shared = base.clone();
+        assert!(base.same_storage(&shared));
+        assert_eq!(base.cmp(&shared), Ordering::Equal);
+        assert_eq!(base, shared);
+
+        let equal_copy = Labels::from_pairs([("__name__", "metric"), ("job", "api")]);
+        assert!(!base.same_storage(&equal_copy));
+        assert_eq!(base.cmp(&equal_copy), Ordering::Equal);
+        assert_eq!(base, equal_copy);
+
+        let greater = Labels::from_pairs([("__name__", "metric"), ("job", "worker")]);
+        assert_eq!(base.cmp(&greater), Ordering::Less);
+        assert_ne!(base, greater);
     }
 
     #[test]

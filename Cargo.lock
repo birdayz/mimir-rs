@@ -2752,6 +2752,7 @@ dependencies = [
  "regex-syntax",
  "serde",
  "serde_json",
+ "simdutf8",
  "smallvec",
  "snap",
  "tempfile",

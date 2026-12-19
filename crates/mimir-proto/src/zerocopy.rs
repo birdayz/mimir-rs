@@ -186,7 +186,7 @@ impl SliceRef {
             SliceRef::Input { start, len } => {
                 let s = start as usize;
                 let e = s + len as usize;
-                std::str::from_utf8(&input[s..e]).unwrap_or("")
+                simdutf8::basic::from_utf8(&input[s..e]).unwrap_or("")
             }
             SliceRef::Common { idx, len } => common_symbols
                 .get(idx as usize)
@@ -194,7 +194,7 @@ impl SliceRef {
             SliceRef::Scratch { start, len } => {
                 let s = start as usize;
                 let e = s + len as usize;
-                std::str::from_utf8(&utf8_arena[s..e]).unwrap_or("")
+                simdutf8::basic::from_utf8(&utf8_arena[s..e]).unwrap_or("")
             }
         }
     }
@@ -234,7 +234,7 @@ fn push_utf8_or_lossy(bytes: &[u8], base_offset: usize, utf8_arena: &mut Vec<u8>
     if bytes.is_empty() {
         return SliceRef::Empty;
     }
-    if std::str::from_utf8(bytes).is_ok() {
+    if simdutf8::basic::from_utf8(bytes).is_ok() {
         return SliceRef::Input {
             start: base_offset as u32,
             len: bytes.len() as u32,
@@ -256,13 +256,21 @@ pub struct BorrowedLabel<'a> {
     pub value: &'a [u8],
 }
 
+#[inline]
+fn from_utf8_compat(bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
+    match simdutf8::basic::from_utf8(bytes) {
+        Ok(s) => Ok(s),
+        Err(_) => std::str::from_utf8(bytes),
+    }
+}
+
 impl<'a> BorrowedLabel<'a> {
     pub fn name_str(&self) -> Result<&'a str, std::str::Utf8Error> {
-        std::str::from_utf8(self.name)
+        from_utf8_compat(self.name)
     }
 
     pub fn value_str(&self) -> Result<&'a str, std::str::Utf8Error> {
-        std::str::from_utf8(self.value)
+        from_utf8_compat(self.value)
     }
 }
 
@@ -345,7 +353,7 @@ impl MetaStrRef {
             MetaStrRef::Input { start, len } => {
                 let s = start as usize;
                 let e = s + len as usize;
-                std::str::from_utf8(&input[s..e]).unwrap_or("")
+                simdutf8::basic::from_utf8(&input[s..e]).unwrap_or("")
             }
             MetaStrRef::Common { idx, len } => common_symbols
                 .get(idx as usize)
@@ -353,7 +361,7 @@ impl MetaStrRef {
             MetaStrRef::Lossy { start, len } => {
                 let s = start as usize;
                 let e = s + len as usize;
-                std::str::from_utf8(&lossy_utf8_arena[s..e]).unwrap_or("")
+                simdutf8::basic::from_utf8(&lossy_utf8_arena[s..e]).unwrap_or("")
             }
         }
     }
@@ -1255,7 +1263,7 @@ pub fn decode_write_request_with_limit<'a, 's>(
 
 #[inline(always)]
 fn is_valid_utf8_fast(b: &[u8]) -> bool {
-    b.is_ascii() || std::str::from_utf8(b).is_ok()
+    b.is_ascii() || simdutf8::basic::from_utf8(b).is_ok()
 }
 
 #[inline(always)]
@@ -4588,8 +4596,10 @@ pub fn from_write_request_to_rw2(
         let mut metric_name = "";
         let mut refs = Vec::with_capacity(ts.labels.len() * 2);
         for l in &ts.labels {
-            let name = std::str::from_utf8(&l.name).map_err(|_| EncodeRw2Error::InvalidUtf8)?;
-            let value = std::str::from_utf8(&l.value).map_err(|_| EncodeRw2Error::InvalidUtf8)?;
+            let name =
+                simdutf8::basic::from_utf8(&l.name).map_err(|_| EncodeRw2Error::InvalidUtf8)?;
+            let value =
+                simdutf8::basic::from_utf8(&l.value).map_err(|_| EncodeRw2Error::InvalidUtf8)?;
             if name == "__name__" {
                 metric_name = value;
             }
@@ -4612,9 +4622,10 @@ pub fn from_write_request_to_rw2(
         for ex in &ts.exemplars {
             let mut ex_refs = Vec::with_capacity(ex.labels.len() * 2);
             for l in &ex.labels {
-                let name = std::str::from_utf8(&l.name).map_err(|_| EncodeRw2Error::InvalidUtf8)?;
-                let value =
-                    std::str::from_utf8(&l.value).map_err(|_| EncodeRw2Error::InvalidUtf8)?;
+                let name =
+                    simdutf8::basic::from_utf8(&l.name).map_err(|_| EncodeRw2Error::InvalidUtf8)?;
+                let value = simdutf8::basic::from_utf8(&l.value)
+                    .map_err(|_| EncodeRw2Error::InvalidUtf8)?;
                 ex_refs.push(symbols.symbolize(name));
                 ex_refs.push(symbols.symbolize(value));
             }
@@ -4712,7 +4723,7 @@ fn symbolize_raw_bytes<'a>(
         return 0;
     }
     if let Some(cs) = common_symbols {
-        if let Ok(s) = std::str::from_utf8(b) {
+        if let Ok(s) = simdutf8::basic::from_utf8(b) {
             if let Some(r) = cs.get_ref(s) {
                 return r;
             }
@@ -7404,6 +7415,48 @@ mod tests {
                 .err(),
                 Some(DecodeError::UnexpectedEof)
             );
+        }
+    }
+    #[test]
+    fn utf8_fast_paths_match_std_accept_reject_and_error_details() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"ascii",
+            "héllo 🦀".as_bytes(),
+            &[0x80],
+            &[0xc3],
+            &[0xc3, 0x28],
+            &[0xe2, 0x82],
+            &[0xf0, 0x28, 0x8c, 0xbc],
+            &[0xed, 0xa0, 0x80],
+            &[0xf4, 0x90, 0x80, 0x80],
+            &[0xff],
+        ];
+        for bytes in cases {
+            let expected = std::str::from_utf8(bytes);
+            let compat = from_utf8_compat(bytes);
+            assert_eq!(compat.map(str::as_bytes), expected.map(str::as_bytes));
+            assert_eq!(
+                simdutf8::basic::from_utf8(bytes).is_ok(),
+                expected.is_ok(),
+                "{bytes:?}"
+            );
+            let label = BorrowedLabel {
+                name: bytes,
+                value: bytes,
+            };
+            assert_eq!(
+                label.name_str().map(str::as_bytes),
+                expected.map(str::as_bytes)
+            );
+            assert_eq!(
+                label.value_str().map(str::as_bytes),
+                expected.map(str::as_bytes)
+            );
+            if let (Err(a), Err(b)) = (compat, expected) {
+                assert_eq!(a.valid_up_to(), b.valid_up_to(), "{bytes:?}");
+                assert_eq!(a.error_len(), b.error_len(), "{bytes:?}");
+            }
         }
     }
 }
