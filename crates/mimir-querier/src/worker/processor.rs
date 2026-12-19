@@ -107,7 +107,7 @@ impl ProcessorManager {
         }
         while active.len() > n {
             if let Some(ctx) = active.first() {
-                ctx.cancel(format!("stopping worker: {cause}"));
+                ctx.cancel_with(format!("stopping worker: {cause}"));
             }
             active.remove(0);
         }

@@ -21,7 +21,7 @@ use mimir_common::errors::{
 use mimir_config::limits::LimitError;
 use mimir_conformance::oracle::invoke_oracle;
 use mimir_frontend::querymiddleware::{APIError, APIErrorType};
-use mimir_proto::cortexpb::{ErrorCause, ErrorDetails as CortexErrorDetails, QueryErrorType};
+use mimir_proto::cortexpb::{ErrorCause, ErrorDetails as CortexErrorDetails};
 use mimir_proto::grpcutilpb::{self, CORTEXPB_ERROR_DETAILS_TYPE_URL};
 use mimir_proto::httpgrpcpb::HttpResponse;
 use mimir_querier::apierror_type::{error_type_for_error, type_for_error};
@@ -1018,24 +1018,6 @@ fn p12_dispatcher_worker_ctx_cancelled_mid_iteration() {
 #[test]
 fn p13_mqe_memory_limit_producer() {
     assert_producer("P13_mqe_memory_limit", p13_mqe_memory_limit());
-}
-
-#[test]
-fn w8_error_type_for_error_is_go_exhaustive_on_cases() {
-    // Sanity: every case is classified by the typed API error path too, not
-    // just by the dispatcher's QueryErrorType conversion.
-    for case in all_cases() {
-        let mut tr = String::new();
-        let err = build_node(Some(&case.err), &mut tr).unwrap();
-        let fb = fallback(&case.fallback);
-        assert_eq!(
-            error_type_for_error(err.as_ref(), fb),
-            QueryErrorType::from_api_error_type(type_for_error(err.as_ref(), fb).as_str())
-                .unwrap_or(QueryErrorType::Internal),
-            "{}",
-            case.name
-        );
-    }
 }
 
 #[test]

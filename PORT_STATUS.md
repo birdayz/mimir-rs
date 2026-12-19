@@ -105,6 +105,8 @@ Upstream reference: `grafana/mimir` `main` @ `06de3ebd` (pinned in [`UPSTREAM_MI
 - W8-E0-D2: remove the non-Go aggregation `check_every` calls.
 - Compartments: Rust runs compartment queries serially; Go runs them concurrently with first-error cancellation (`forEachCompartment`).
 - `scheduler_processor.rs`: the non-canceled branch cancels; Go waits (`waitForQuery`).
+- `dispatcher.rs:2034`: per-step range-vector cancellation is still checked directly; port Go's per-step `context.Cause(ctx)` semantics.
+- `StreamingStorage` HTTP API path in `mimir-cmd/src/targets_querier.rs`: preserve typed storage errors through `StreamingStorage`/`StreamingQuerier` instead of stringifying them to `Error::Message`.
 - `mimir-cmd/src/api_error.rs`: the duplicate `type_for_error` should delegate to the D4 port.
 
 ### Known lifecycle gaps (explicit, tracked)

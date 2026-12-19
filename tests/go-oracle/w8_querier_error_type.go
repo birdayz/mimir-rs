@@ -52,6 +52,7 @@ type qetResult struct {
 	Status         string `json:"status"`
 	Message        string `json:"message"`
 	Translated     string `json:"translated"`
+	Retryable      bool   `json:"retryable"`
 }
 
 // qetAsErrStorage / qetAsErrQueryTimeout mirror errors.As for the two concrete
@@ -151,13 +152,15 @@ func cmdQuerierErrorType(input []byte) (any, error) {
 		err := qetBuild(c.Err, &tr)
 		r := qetResult{Name: c.Name, Translated: tr}
 		if err != nil {
-			typ, convErr := mimirpb.ErrorTypeFromAPIErrorType(apierror.TypeForError(err, apierror.Type(c.Fallback)))
+			apiType := apierror.TypeForError(err, apierror.Type(c.Fallback))
+			typ, convErr := mimirpb.ErrorTypeFromAPIErrorType(apiType)
 			if convErr != nil {
 				typ = mimirpb.QUERY_ERROR_TYPE_INTERNAL
 			}
 			r.QueryErrorType = typ.String()
 			r.Status = "ERROR_" + typ.String()[len("QUERY_ERROR_TYPE_"):]
 			r.Message = err.Error()
+			r.Retryable = apierror.IsRetryableAPIErrorType(apiType)
 		}
 		out = append(out, r)
 	}

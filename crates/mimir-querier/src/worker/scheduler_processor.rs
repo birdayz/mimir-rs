@@ -382,7 +382,7 @@ impl SchedulerProcessor {
                     } else {
                         tokio::select! {
                             _ = query_complete.wait() => {}
-                            _ = exec_ctx.canceled() => loop_ctx.cancel("query cancelled"),
+                            _ = exec_ctx.canceled() => loop_ctx.cancel_with("query cancelled"),
                         }
                     }
                     return Err(err);
