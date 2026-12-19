@@ -373,6 +373,8 @@ pub struct SpanJson {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct HistogramJson {
+    #[serde(default)]
+    pub st: i64,
     pub timestamp_ms: i64,
     pub schema: i32,
     pub zero_threshold: f64,

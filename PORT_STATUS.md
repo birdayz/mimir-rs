@@ -208,3 +208,23 @@ Bugs found by the fuzzer and fixed:
 | `mimir-storegateway` | Block sync runs on plain worker threads; the lazy index-header control loop was spawned on a throw-away current-thread runtime and died with it, so every query on a synced block failed with "lazy reader is closed; this shouldn't happen". | `crate::runtime::shared_runtime()` (long-lived multi-thread runtime) for every blocking entry point without an ambient multi-thread runtime. |
 | `mimir-compactor` | Blocks hit by Prometheus issue 347 (chunk starting at the block max time) made every compaction run of the tenant fail ("repair ... not supported"); Go repairs them (`repairIssue347` + `block.Repair`). | `repair_issue_347`: rewrite without the near-outsider chunks, verify, upload with source `compactor-repair`, mark the broken block for deletion. |
 | `mimir-storegateway` / `mimir-storage` | The bucket index was read through the raw bucket, so the metadata cache never saw it (`bucket_index_content_ttl` had no effect); the caching bucket predicate also needs the tenant prefix outside the cache layer (otherwise keys would collide across tenants). | `BucketIndexStore` for `CachingBucket` with a tenant-prefixing view; `BucketIndexLoader::with_store`; `BucketStores` reads the bucket index through the caching bucket. |
+
+## W8A native-histogram batching — upstream Go backwards-seek pool aliasing
+
+Go Mimir v3.2.5's batch merge can return recycled pooled native-histogram data after an
+illegal backwards seek into an already-consumed sample (for example
+`batch(10) -> seek(300000) -> seek(301000) -> batch(2)`; at `t=303000` the returned
+histogram can contain the prior source's `t=301000` buckets). This is upstream
+use-after-pool-free corruption, not externally useful behavior. W8A intentionally keeps
+its pooled path non-corrupting: Rust returns the actual sample. Go-oracle differential
+cases therefore use monotonic forward operations only; the backwards-seek regression is
+covered as the Rust-only test `w8a_backwards_seek_histogram_pool_regression` (asserts the
+uncorrupted `t=303000` sample: `count=451`, `sum=200`, `positive=[100,101,102]`). W8A's
+public batch APIs are not required to reproduce the Go v3.2.5 corruption.
+Go's histogram chunk decoder also accepts some short-tail truncations that expose
+zero-valued samples (for example a 6-byte prefix of a valid integer-histogram
+chunk), while both the pre-W8A and W8A Rust decoders report
+`unexpected end of chunk bitstream`. This short-tail behavior predates W8A and
+is kept unchanged; the W8A oracle compares all normal truncation points while
+Rust truncation tests check `batch_into` against `scan()` at every byte and
+golden tests check batch merging against the frozen pre-W8A merge layer.

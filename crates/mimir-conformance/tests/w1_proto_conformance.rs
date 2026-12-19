@@ -453,6 +453,8 @@ fn rust_write_request_to_json(req: &cortexpb::WriteRequest, mode: &str) -> Write
                 .map(|h| {
                     let is_float = h.is_float_histogram();
                     HistogramJson {
+                        // cortexpb.Histogram carries no start-timestamp field.
+                        st: 0,
                         timestamp_ms: h.timestamp,
                         schema: h.schema,
                         zero_threshold: h.zero_threshold,

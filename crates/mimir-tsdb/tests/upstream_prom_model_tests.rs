@@ -17,7 +17,7 @@ use mimir_tsdb::chunkenc::histogram_model::{
     FloatHistogram, Histogram, HistogramErrorKind, HistogramSpan, NhcbRef, ReduceResolutionError,
     CLASSIC_SUFFIX_BUCKET, CLASSIC_SUFFIX_COUNT, CLASSIC_SUFFIX_SUM, CUSTOM_BUCKETS_SCHEMA,
 };
-use mimir_tsdb::chunkenc::STALE_NAN_BITS;
+use mimir_tsdb::chunkenc::{stale_nan, STALE_NAN_BITS};
 use mimir_tsdb::labels::cost::PromMatcher;
 use mimir_tsdb::labels::prom_regexp::{
     contains_in_order, find_equal_or_prefix_string_matchers, find_set_matches,
@@ -4304,6 +4304,95 @@ fn test_histogram_to_float() {
         h.to_string(),
         h.to_float_into(Some(&mut prior_fewer)).to_string()
     );
+}
+
+#[test]
+fn to_float_in_place_reuses_capacity_and_to_float_does_not_clone_twice() {
+    let h = Histogram {
+        schema: 2,
+        zero_threshold: 0.25,
+        zero_count: 3,
+        count: 42,
+        sum: 12.5,
+        positive_spans: vec![sp(1, 3)],
+        negative_spans: vec![sp(-2, 2)],
+        positive_buckets: vec![1, 2, 3],
+        negative_buckets: vec![4, -1],
+        custom_values: vec![9.0, 9.0],
+        ..Default::default()
+    };
+    let mut dst = FloatHistogram {
+        schema: 7,
+        zero_threshold: 9.0,
+        zero_count: 9.0,
+        count: 9.0,
+        sum: 9.0,
+        positive_spans: vec![sp(9, 9); 8],
+        negative_spans: vec![sp(9, 9); 8],
+        positive_buckets: vec![9.0; 8],
+        negative_buckets: vec![9.0; 8],
+        custom_values: vec![9.0; 8],
+        ..Default::default()
+    };
+    let positive_spans_ptr = dst.positive_spans.as_ptr();
+    let negative_spans_ptr = dst.negative_spans.as_ptr();
+    let positive_buckets_ptr = dst.positive_buckets.as_ptr();
+    let negative_buckets_ptr = dst.negative_buckets.as_ptr();
+    h.to_float_in_place(&mut dst);
+    assert_eq!(dst.schema, 2);
+    assert_eq!(dst.zero_threshold.to_bits(), 0.25f64.to_bits());
+    assert_eq!(dst.zero_count.to_bits(), 3.0f64.to_bits());
+    assert_eq!(dst.count.to_bits(), 42.0f64.to_bits());
+    assert_eq!(dst.sum.to_bits(), 12.5f64.to_bits());
+    assert!(dst.custom_values.is_empty());
+    assert_eq!(dst.positive_spans, h.positive_spans);
+    assert_eq!(dst.negative_spans, h.negative_spans);
+    assert_eq!(dst.positive_buckets, vec![1.0, 3.0, 6.0]);
+    assert_eq!(dst.negative_buckets, vec![4.0, 3.0]);
+    assert_eq!(dst.positive_spans.as_ptr(), positive_spans_ptr);
+    assert_eq!(dst.negative_spans.as_ptr(), negative_spans_ptr);
+    assert_eq!(dst.positive_buckets.as_ptr(), positive_buckets_ptr);
+    assert_eq!(dst.negative_buckets.as_ptr(), negative_buckets_ptr);
+
+    let mut custom_dst = FloatHistogram {
+        zero_threshold: 1.0,
+        zero_count: 1.0,
+        negative_spans: vec![sp(1, 1)],
+        negative_buckets: vec![1.0],
+        ..Default::default()
+    };
+    let custom = Histogram {
+        schema: CUSTOM_BUCKETS_SCHEMA,
+        count: 10,
+        sum: 2.5,
+        positive_spans: vec![sp(0, 2)],
+        positive_buckets: vec![1, 2],
+        custom_values: vec![0.1, 1.0],
+        ..Default::default()
+    };
+    assert_eq!(custom.to_float_in_place(&mut custom_dst), ());
+    assert_eq!(custom_dst.zero_threshold, 0.0);
+    assert_eq!(custom_dst.zero_count, 0.0);
+    assert!(custom_dst.negative_spans.is_empty());
+    assert!(custom_dst.negative_buckets.is_empty());
+    assert_eq!(custom_dst.custom_values, custom.custom_values);
+
+    let stale = Histogram {
+        sum: stale_nan(),
+        ..Default::default()
+    };
+    let mut stale_dst = FloatHistogram {
+        schema: 8,
+        count: 1.0,
+        positive_spans: vec![sp(0, 1)],
+        positive_buckets: vec![1.0],
+        ..Default::default()
+    };
+    stale.to_float_in_place(&mut stale_dst);
+    assert_eq!(stale_dst.sum.to_bits(), STALE_NAN_BITS);
+    assert_eq!(stale_dst.schema, 0);
+    assert!(stale_dst.positive_spans.is_empty());
+    assert!(stale_dst.positive_buckets.is_empty());
 }
 
 // Upstream: github.com/prometheus/prometheus/model/histogram/histogram_test.go::TestCustomBucketsHistogramToFloat

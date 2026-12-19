@@ -6,12 +6,14 @@
 #[allow(clippy::module_inception)]
 pub mod chunk;
 pub mod encoding;
+pub mod histogram_pool;
 pub mod iterator;
 pub mod json_helpers;
 pub mod prometheus_chunk;
 
 pub use chunk::{new_chunk, Chunk, ChunkLen, FloatHistogramSample, HistogramSample, CHUNK_LEN};
 pub use encoding::{new_for_encoding, new_for_encoding_id, Encoding};
+pub use histogram_pool::HistogramPool;
 pub use iterator::{
     Batch, BatchSize, ChunkError, ErrorIterator, Iterator, SamplePair, SampleValue, BATCH_SIZE,
 };

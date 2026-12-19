@@ -415,6 +415,14 @@ const fn bitmask(nbits: u8) -> u64 {
     }
 }
 
+/// Saved state of a strict [BitReader], resumable over the same stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BitReaderState {
+    pub stream_offset: usize,
+    pub buffer: u64,
+    pub valid: u8,
+}
+
 /// Bit-level reader matching `chunkenc.bstreamReader` in Prometheus TSDB.
 #[derive(Clone, Debug)]
 pub struct BitReader<'a> {
@@ -444,6 +452,35 @@ impl<'a> BitReader<'a> {
     pub fn with_short_tail_reads(mut self) -> Self {
         self.short_reads = true;
         self
+    }
+
+    /// Snapshot of the strict-mode reader, resumable over the same stream.
+    #[inline]
+    pub fn state(&self) -> BitReaderState {
+        debug_assert!(self.is_strict(), "BitReaderState is for strict readers");
+        BitReaderState {
+            stream_offset: self.stream_offset,
+            buffer: self.buffer,
+            valid: self.valid,
+        }
+    }
+
+    /// Resumes a strict (non short-tail) reader. st must come from state() on the same stream.
+    #[inline]
+    pub fn resume(stream: &'a [u8], st: BitReaderState) -> Self {
+        debug_assert!(st.stream_offset <= stream.len());
+        Self {
+            stream,
+            stream_offset: st.stream_offset,
+            buffer: st.buffer,
+            valid: st.valid,
+            short_reads: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_strict(&self) -> bool {
+        !self.short_reads
     }
 
     #[inline]
@@ -773,6 +810,64 @@ mod tests {
             u32::MAX as usize
         );
         assert!(next_bitstream_capacity(2_000_000_000) <= u32::MAX as usize);
+    }
+
+    #[test]
+    fn resume_continues_random_read_sequences_at_every_tail_length() {
+        let mut seed = 0x4d59_5df4_d0f3_3173u64;
+        let mut rand = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for len in 0..40usize {
+            let stream: Vec<u8> = (0..len).map(|_| rand() as u8).collect();
+            for _ in 0..64 {
+                let mut reference = BitReader::new(&stream);
+                let mut resumed = BitReader::new(&stream);
+                for step in 0..64 {
+                    if step % 7 == 0 {
+                        let st = resumed.state();
+                        assert!(resumed.is_strict());
+                        resumed = BitReader::resume(&stream, st);
+                    }
+                    let nbits = (rand() % 65) as u8;
+                    let want = reference.read_bits(nbits);
+                    let got = resumed.read_bits(nbits);
+                    assert_eq!(
+                        got.as_ref().map_err(ToString::to_string),
+                        want.as_ref().map_err(ToString::to_string),
+                        "len={len} step={step} nbits={nbits}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resume_preserves_remaining_bits_at_every_tail_length() {
+        for len in 0..48usize {
+            let stream: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(37)).collect();
+            for consumed in 0..=len.saturating_mul(8) {
+                let mut direct = BitReader::new(&stream);
+                let mut prefix = consumed;
+                while prefix >= 7 {
+                    direct.read_bits(7).unwrap();
+                    prefix -= 7;
+                }
+                if prefix > 0 {
+                    direct.read_bits(prefix as u8).unwrap();
+                }
+                let state = direct.state();
+                let resumed = BitReader::resume(&stream, state);
+                assert_eq!(
+                    resumed.remaining_bits(),
+                    direct.remaining_bits(),
+                    "len={len} consumed={consumed}"
+                );
+            }
+        }
     }
 
     #[test]

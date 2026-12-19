@@ -32,6 +32,7 @@ use serde_json::json;
 
 pub(crate) mod batch_chain;
 pub(crate) mod selectors;
+pub(crate) mod w8a_hist_oracle;
 
 pub(crate) const SOURCE_COUNT: usize = 26;
 
