@@ -610,7 +610,10 @@ fn validate_raw_iterators() {
         .iter()
         .map(|&(t, v)| (t, v.to_bits()))
         .collect();
-    assert_eq!(overlap, chained, "replica-overlap merge must match ChainedSeries");
+    assert_eq!(
+        overlap, chained,
+        "replica-overlap merge must match ChainedSeries"
+    );
 
     // Prove omitting any single source drops its exclusive sample.
     let omit_cases = [
@@ -752,9 +755,8 @@ fn main() {
         checksum
     });
 
-    let raw_replica_overlap: Vec<Arc<dyn Series>> = (0..SERIES / 2)
-        .map(replica_overlap_source)
-        .collect();
+    let raw_replica_overlap: Vec<Arc<dyn Series>> =
+        (0..SERIES / 2).map(replica_overlap_source).collect();
     measure("querier_iter_3replica_overlap_xor", SERIES / 2, || {
         let mut checksum = 0u64;
         let mut sample_count = 0usize;

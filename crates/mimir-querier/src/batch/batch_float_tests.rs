@@ -941,7 +941,7 @@ impl EncodedChunk for NoFillChunk {
     }
 }
 
-fn without_float_fill(chunk: &ChunkSlice) -> ChunkSlice {
+pub(super) fn without_float_fill(chunk: &ChunkSlice) -> ChunkSlice {
     ChunkSlice {
         from: chunk.from,
         through: chunk.through,
