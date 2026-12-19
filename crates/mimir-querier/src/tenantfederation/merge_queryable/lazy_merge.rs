@@ -44,7 +44,7 @@ impl TenantSeriesStream {
     }
 
     pub(super) fn err(&self) -> Option<mimir_storage::series::StorageError> {
-        self.err.clone().map(Into::into)
+        self.err.clone()
     }
 
     fn advance(&mut self) {

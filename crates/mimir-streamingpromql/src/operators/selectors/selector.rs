@@ -230,7 +230,7 @@ impl Selector {
 
     pub fn next_series(&mut self) -> Result<(Arc<dyn StorageSeries>, Vec<bool>), Error> {
         // Go selector.go:322: every 128 series, observe the query context cause.
-        if self.series_idx % 128 == 0 {
+        if self.series_idx.is_multiple_of(128) {
             crate::evaluator::cancellation::check()?;
         }
         let Some(series) = &mut self.series else {

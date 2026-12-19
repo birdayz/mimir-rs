@@ -5895,7 +5895,7 @@ impl<P: SeriesPostings, I: SeriesIndexReader> Series<P, I> {
             }
             return Some(format!("error listing series: {e}").into());
         }
-        self.postings.err().map(Into::into)
+        self.postings.err()
     }
 }
 

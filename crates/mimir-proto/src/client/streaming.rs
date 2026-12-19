@@ -85,7 +85,7 @@ impl std::error::Error for LimitError {}
 pub enum StreamError {
     Canceled(String),
     Limit(LimitError),
-    Status(tonic::Status),
+    Status(Box<tonic::Status>),
     Aborted {
         source: Arc<dyn std::error::Error + Send + Sync>,
     },
@@ -123,7 +123,7 @@ impl StreamError {
         match self {
             StreamError::Canceled(_) => Some(Arc::new(crate::grpcutil::ContextCanceledError)),
             StreamError::Limit(l) => Some(Arc::new(l.clone())),
-            StreamError::Status(status) => Some(Arc::new(status.clone())),
+            StreamError::Status(status) => Some(Arc::new(status.as_ref().clone())),
             StreamError::Aborted { source } => Some(Arc::clone(source)),
             StreamError::Wrapped { source, .. } => source.source_error(),
             StreamError::Other(_) => None,
@@ -189,7 +189,7 @@ impl std::error::Error for StreamError {
         match self {
             StreamError::Canceled(_) => Some(&crate::grpcutil::ContextCanceledError),
             StreamError::Limit(l) => Some(l),
-            StreamError::Status(status) => Some(status),
+            StreamError::Status(status) => Some(status.as_ref()),
             StreamError::Aborted { source } => Some(source.as_ref()),
             StreamError::Wrapped { source, .. } => Some(source.as_ref()),
             StreamError::Other(_) => None,
@@ -1529,7 +1529,7 @@ impl QueryStreamClient for tonic::codec::Streaming<ingesterpb::QueryStreamRespon
         match self.message().await {
             Ok(Some(msg)) => Ok(Some(msg)),
             Ok(None) => Ok(None),
-            Err(status) => Err(StreamError::Status(status)),
+            Err(status) => Err(StreamError::Status(Box::new(status))),
         }
     }
 
@@ -1542,7 +1542,7 @@ impl QueryStreamClient for tonic::codec::Streaming<crate::query_stream_dec::RawQ
         match self.message().await {
             Ok(Some(msg)) => Ok(Some(msg.into_owned())),
             Ok(None) => Ok(None),
-            Err(status) => Err(StreamError::Status(status)),
+            Err(status) => Err(StreamError::Status(Box::new(status))),
         }
     }
 
@@ -1552,7 +1552,7 @@ impl QueryStreamClient for tonic::codec::Streaming<crate::query_stream_dec::RawQ
         match self.message().await {
             Ok(Some(msg)) => Ok(Some(msg)),
             Ok(None) => Ok(None),
-            Err(status) => Err(StreamError::Status(status)),
+            Err(status) => Err(StreamError::Status(Box::new(status))),
         }
     }
 
@@ -1641,6 +1641,7 @@ impl SeriesChunksStreamReader {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_parent_cause(
         parent_cancel: watch::Receiver<bool>,
         client: Box<dyn QueryStreamClient>,

@@ -1544,7 +1544,7 @@ async fn test_do_until_quorum_instance_context_handling() {
 
         let first_inst = &results[0];
         let cancel = tracker.cancels.lock().get(first_inst).unwrap().clone();
-        cancel.cancel(Some(Arc::new(CancellationError::new(
+        cancel.cancel(Some(Arc::new(CancellationError::msg(
             "cancelling first instance",
         ))));
 
@@ -2741,7 +2741,7 @@ fn test_default_context_tracker() {
 
     t.cancel_context_for(
         0,
-        Some(Arc::new(CancellationError::new(
+        Some(Arc::new(CancellationError::msg(
             "instance 1 cancellation cause",
         ))),
     );
@@ -2754,7 +2754,7 @@ fn test_default_context_tracker() {
         assert_eq!(c.err(), None);
     }
 
-    cancel2.cancel(Some(Arc::new(CancellationError::new(
+    cancel2.cancel(Some(Arc::new(CancellationError::msg(
         "instance 2 cancellation cause",
     ))));
     assert_eq!(c2.err(), Some(ContextError::Canceled));
@@ -2766,7 +2766,7 @@ fn test_default_context_tracker() {
         assert_eq!(c.err(), None);
     }
 
-    t.cancel_all_contexts(Some(Arc::new(CancellationError::new(
+    t.cancel_all_contexts(Some(Arc::new(CancellationError::msg(
         "remaining instances cancellation cause",
     ))));
     for c in [&c3, &c4] {
@@ -3370,7 +3370,7 @@ fn test_zone_aware_context_tracker() {
 
     t.cancel_context_for(
         0,
-        Some(Arc::new(CancellationError::new(
+        Some(Arc::new(CancellationError::msg(
             "instance 1 cancellation cause",
         ))),
     );
@@ -3388,7 +3388,7 @@ fn test_zone_aware_context_tracker() {
         assert_eq!(c.err(), None);
     }
 
-    cancel2.cancel(Some(Arc::new(CancellationError::new(
+    cancel2.cancel(Some(Arc::new(CancellationError::msg(
         "instance 3 cancellation cause",
     ))));
     assert_eq!(c2.err(), Some(ContextError::Canceled));
@@ -3396,7 +3396,7 @@ fn test_zone_aware_context_tracker() {
         assert_eq!(c.err(), None);
     }
 
-    t.cancel_all_contexts(Some(Arc::new(CancellationError::new(
+    t.cancel_all_contexts(Some(Arc::new(CancellationError::msg(
         "remaining instances cancellation cause",
     ))));
     for c in [&c3, &c4, &c5] {

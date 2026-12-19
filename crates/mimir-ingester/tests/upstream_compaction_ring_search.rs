@@ -55,7 +55,7 @@ impl SearchResultSet for FakeSearchResultSet {
     }
 
     fn err(&self) -> Option<mimir_storage::series::StorageError> {
-        self.err.clone()
+        self.err.clone().map(Into::into)
     }
 }
 
