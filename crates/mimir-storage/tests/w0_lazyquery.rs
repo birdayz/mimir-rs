@@ -380,7 +380,11 @@ fn lazy_series_set_implements_series_set_trait() {
 fn lazy_queryable_wraps_querier() {
     struct Q;
     impl mimir_storage::lazyquery::Queryable for Q {
-        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
+        fn querier(
+            &self,
+            _mint: i64,
+            _maxt: i64,
+        ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(PassThroughSearchQuerier {
                 search_values_results: vec![SearchResult {
                     value: "prod".into(),

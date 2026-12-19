@@ -258,7 +258,10 @@ fn test_metadata_enriching_propagates_inner_warnings_and_error() {
         got[0].metadata.is_some(),
         "partial results before the error are still enriched"
     );
-    assert_eq!(rs.err().map(|e| e.to_string()).as_deref(), Some("source failed"));
+    assert_eq!(
+        rs.err().map(|e| e.to_string()).as_deref(),
+        Some("source failed")
+    );
     assert!(rs.close().is_ok());
 }
 

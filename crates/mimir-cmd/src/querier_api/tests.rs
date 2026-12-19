@@ -1768,7 +1768,11 @@ mod search_handler {
     struct SearchQueryable(Arc<Fixture>);
 
     impl Queryable for SearchQueryable {
-        fn querier(&self, _: i64, _: i64) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
+        fn querier(
+            &self,
+            _: i64,
+            _: i64,
+        ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(SearchFake(Arc::clone(&self.0))))
         }
     }
@@ -2611,7 +2615,11 @@ async fn remote_read_streamed_chunks_streams_incrementally() {
         pulled: Arc<AtomicUsize>,
     }
     impl Queryable for CountingQueryable {
-        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
+        fn querier(
+            &self,
+            _mint: i64,
+            _maxt: i64,
+        ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(CountingQuerier {
                 series: self.series.clone(),
                 pulled: Arc::clone(&self.pulled),
@@ -2857,7 +2865,11 @@ mod cancellation {
     struct ProbeQueryable(Arc<Probe>);
 
     impl Queryable for ProbeQueryable {
-        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
+        fn querier(
+            &self,
+            _mint: i64,
+            _maxt: i64,
+        ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(ProbeQuerier(Arc::clone(&self.0))))
         }
     }
@@ -4120,7 +4132,11 @@ async fn worker_deadline_expiry_returns_503_timeout_while_explicit_cancel_return
         }
     }
     impl Queryable for StallingQueryable {
-        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
+        fn querier(
+            &self,
+            _mint: i64,
+            _maxt: i64,
+        ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(StallingQuerier {
                 stall_in_select: self.stall_in_select,
                 stall_in_series_next: self.stall_in_series_next,
@@ -4617,7 +4633,11 @@ async fn direct_querier_http_1ns_timeout_matches_go_per_engine() {
     }
     struct SlowQueryable;
     impl Queryable for SlowQueryable {
-        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
+        fn querier(
+            &self,
+            _mint: i64,
+            _maxt: i64,
+        ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
             Ok(Box::new(SlowQuerier))
         }
     }

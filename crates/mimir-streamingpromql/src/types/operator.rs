@@ -107,10 +107,7 @@ pub enum Error {
     Canceled(String),
     Storage(Arc<dyn std::error::Error + Send + Sync>),
     Context(Arc<dyn std::error::Error + Send + Sync>),
-    Wrapped {
-        prefix: String,
-        source: Box<Error>,
-    },
+    Wrapped { prefix: String, source: Box<Error> },
 }
 
 impl std::fmt::Display for Error {

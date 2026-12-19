@@ -141,7 +141,9 @@ pub(crate) fn handle_label_values(
     let ctx = lazy_ctx(tenant, request);
     let result = block_on(with_query_context(async move {
         clear_error_classification();
-        let querier = queryable.querier(params.start, params.end).map_err(|e| exec(e.to_string()))?;
+        let querier = queryable
+            .querier(params.start, params.end)
+            .map_err(|e| exec(e.to_string()))?;
         let mut warnings = Vec::new();
         let mut values: Vec<String> = if matcher_sets.len() > 1 {
             let mut set = BTreeSet::new();

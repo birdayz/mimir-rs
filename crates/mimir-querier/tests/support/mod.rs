@@ -402,7 +402,11 @@ impl BlocksStoreClient for MockClient {
         if let Some(err) = &self.label_names_err {
             return Err(err.clone());
         }
-        if _context.cancellation.as_ref().is_some_and(|ctx| ctx.is_cancelled()) {
+        if _context
+            .cancellation
+            .as_ref()
+            .is_some_and(|ctx| ctx.is_cancelled())
+        {
             return Err(QueryError::from_error(Arc::new(
                 mimir_common::errors::ErrorWithStatus::new(
                     "context canceled",
@@ -426,7 +430,11 @@ impl BlocksStoreClient for MockClient {
         if let Some(err) = &self.label_values_err {
             return Err(err.clone());
         }
-        if _context.cancellation.as_ref().is_some_and(|ctx| ctx.is_cancelled()) {
+        if _context
+            .cancellation
+            .as_ref()
+            .is_some_and(|ctx| ctx.is_cancelled())
+        {
             return Err(QueryError::from_error(Arc::new(
                 mimir_common::errors::ErrorWithStatus::new(
                     "context canceled",

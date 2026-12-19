@@ -301,9 +301,17 @@ fn run_select_case(case: SelectCase) {
                         }
                     }
                 }
-                assert!(err.to_string().contains(expected_err.as_str()), "{}: {err}", case.name);
+                assert!(
+                    err.to_string().contains(expected_err.as_str()),
+                    "{}: {err}",
+                    case.name
+                );
                 if let Some(expected) = &case.expected_err_contains {
-                    assert!(err.to_string().contains(expected.as_str()), "{}: {err}", case.name);
+                    assert!(
+                        err.to_string().contains(expected.as_str()),
+                        "{}: {err}",
+                        case.name
+                    );
                 }
             }
         }

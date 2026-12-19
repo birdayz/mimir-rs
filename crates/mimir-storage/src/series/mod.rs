@@ -9,7 +9,6 @@ pub mod storage_error;
 
 pub use annotations::Annotations;
 pub use memory_tracking_series_set::{new_memory_tracking_series_set, MemoryTrackingSeriesSet};
-pub use storage_error::StorageError;
 pub use series_set::{
     concrete_series_labels_to_series_set, labels_to_series_set, matrix_to_series_set,
     metric_to_labels, new_concrete_series, new_concrete_series_iterator,
@@ -18,3 +17,4 @@ pub use series_set::{
     ConcreteSeriesSet, ErrSeriesIterator, FloatHistogram, Histogram, Labels, Matrix, MatrixSample,
     SamplePair, Series, SeriesIterator, SeriesSet, SeriesSetWithWarnings, ValueType,
 };
+pub use storage_error::StorageError;

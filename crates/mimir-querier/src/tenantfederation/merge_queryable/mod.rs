@@ -244,10 +244,8 @@ impl mimir_storage::lazyquery::Queryable for FederatedMergeQueryable {
         &self,
         mint: i64,
         maxt: i64,
-    ) -> Result<
-        Box<dyn mimir_storage::lazyquery::Querier>,
-        mimir_storage::series::StorageError,
-    > {
+    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError>
+    {
         Ok(Box::new(FederatedMergeQuerier {
             upstream: self.upstream.querier(mint, maxt)?,
             id_label_name: self.id_label_name.clone(),
@@ -766,7 +764,11 @@ mod run_bounded_tests {
         struct StubQueryable;
         struct StubQuerier;
         impl Queryable for StubQueryable {
-            fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
+            fn querier(
+                &self,
+                _mint: i64,
+                _maxt: i64,
+            ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
                 Ok(Box::new(StubQuerier))
             }
         }
@@ -883,7 +885,11 @@ mod run_bounded_tests {
             seen: CapturedTenants,
         }
         impl Queryable for CaptureQueryable {
-            fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
+            fn querier(
+                &self,
+                _mint: i64,
+                _maxt: i64,
+            ) -> Result<Box<dyn Querier>, mimir_storage::series::StorageError> {
                 Ok(Box::new(CaptureQuerier {
                     rendezvous: Arc::clone(&self.rendezvous),
                     seen: Arc::clone(&self.seen),

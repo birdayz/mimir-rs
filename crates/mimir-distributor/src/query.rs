@@ -154,13 +154,11 @@ impl QueryError {
     }
 
     pub fn is_canceled(&self) -> bool {
-        mimir_common::errors::go_is_context(
-            self,
-            mimir_common::errors::ContextError::Canceled,
-        ) || matches!(
-            self.inner.as_ref(),
-            QueryErrorInner::Stream(s) if s.is_canceled()
-        )
+        mimir_common::errors::go_is_context(self, mimir_common::errors::ContextError::Canceled)
+            || matches!(
+                self.inner.as_ref(),
+                QueryErrorInner::Stream(s) if s.is_canceled()
+            )
     }
 
     pub fn is_too_many_unhealthy(&self) -> bool {

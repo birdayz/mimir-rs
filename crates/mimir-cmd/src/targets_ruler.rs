@@ -3504,7 +3504,8 @@ rules:
             &self,
             _mint: i64,
             _maxt: i64,
-        ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError> {
+        ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError>
+        {
             Ok(Box::new(EmptyTestQuerier))
         }
     }

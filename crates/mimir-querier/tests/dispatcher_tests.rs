@@ -323,7 +323,8 @@ impl mimir_storage::lazyquery::Queryable for MemoryStorageQueryable {
         &self,
         mint: i64,
         maxt: i64,
-    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError> {
+    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError>
+    {
         let storage = self.storage.clone();
         let series = storage
             .series
@@ -834,7 +835,8 @@ impl mimir_storage::lazyquery::Queryable for ErrorQueryable {
         &self,
         _mint: i64,
         _maxt: i64,
-    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError> {
+    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError>
+    {
         Ok(Box::new(ErrorQuerier {
             err: self.err.clone(),
         }))
@@ -958,7 +960,8 @@ impl mimir_storage::lazyquery::Queryable for CountingQueryable {
         &self,
         mint: i64,
         maxt: i64,
-    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError> {
+    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError>
+    {
         self.queriers
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner.querier(mint, maxt)
@@ -1125,7 +1128,8 @@ impl mimir_storage::lazyquery::Queryable for StalledQueryable {
         &self,
         _mint: i64,
         _maxt: i64,
-    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError> {
+    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError>
+    {
         Ok(Box::new(StalledQuerier {
             entered: Arc::clone(&self.entered),
             exited: Arc::clone(&self.exited),
@@ -1204,9 +1208,7 @@ impl mimir_storage::lazyquery::Querier for StalledQuerier {
                     .with_ctx_err(mimir_common::errors::ContextError::DeadlineExceeded),
                 )
             }
-            None => mimir_storage::series::StorageError::msg(
-                "stalled stream was never cancelled",
-            ),
+            None => mimir_storage::series::StorageError::msg("stalled stream was never cancelled"),
         };
         Box::new(ErrSeriesSet(err))
     }
@@ -1466,7 +1468,8 @@ async fn test_dispatcher_storage_error_not_overwritten_when_local_timer_fires_du
             &self,
             _: i64,
             _: i64,
-        ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError> {
+        ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError>
+        {
             Ok(Box::new(RacingErrorQuerier {
                 returned_notify: Arc::clone(&self.returned_notify),
                 allow_finish: Arc::clone(&self.allow_finish),
@@ -1486,9 +1489,7 @@ async fn test_dispatcher_storage_error_not_overwritten_when_local_timer_fires_du
             // Return an independent storage timeout error AFTER the local timer has fired.
             Box::new(RacingErrSeriesSet(
                 mimir_storage::series::StorageError::new(
-                    mimir_common::errors::promql::ErrQueryTimeout(
-                        "storage select".to_string(),
-                    ),
+                    mimir_common::errors::promql::ErrQueryTimeout("storage select".to_string()),
                 ),
             ))
         }
@@ -1591,9 +1592,7 @@ async fn test_dispatcher_storage_query_timeout_remains_timeout() {
         }
         fn err(&self) -> Option<mimir_storage::series::StorageError> {
             Some(mimir_storage::series::StorageError::new(
-                mimir_common::errors::promql::ErrQueryTimeout(
-                    "storage select".to_string(),
-                ),
+                mimir_common::errors::promql::ErrQueryTimeout("storage select".to_string()),
             ))
         }
         fn warnings(&self) -> mimir_storage::series::Annotations {
@@ -1605,7 +1604,8 @@ async fn test_dispatcher_storage_query_timeout_remains_timeout() {
             &self,
             _: i64,
             _: i64,
-        ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError> {
+        ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError>
+        {
             Ok(Box::new(TimeoutStorageQuerier))
         }
     }
@@ -1746,7 +1746,8 @@ impl mimir_storage::lazyquery::Queryable for CancelOnLastSeriesQueryable {
         &self,
         mint: i64,
         maxt: i64,
-    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError> {
+    ) -> Result<Box<dyn mimir_storage::lazyquery::Querier>, mimir_storage::series::StorageError>
+    {
         Ok(Box::new(CancelOnLastSeriesQuerier {
             inner: self.inner.querier(mint, maxt)?,
             last_idx: self.last_idx,
