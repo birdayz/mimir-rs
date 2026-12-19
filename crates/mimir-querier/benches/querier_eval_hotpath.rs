@@ -35,6 +35,7 @@ use mimir_tsdb::matcher::LabelMatcher;
 const SERIES: usize = 5_000;
 const LABEL_COUNT: usize = 10;
 const SAMPLES: usize = 120;
+const EXPECTED_2SRC_SAMPLES: usize = 130;
 const EXPECTED_3SRC_SAMPLES: usize = 131;
 const SOURCE2_EXCLUSIVE_SAMPLE: usize = 60;
 const SOURCE2_EXCLUSIVE_STEP: i64 = 55;
@@ -700,6 +701,24 @@ fn main() {
             sample_count += series_samples;
         }
         assert_eq!(sample_count, SERIES * SAMPLES, "timed 1-source samples");
+        checksum
+    });
+
+    let raw_two: Vec<Arc<dyn Series>> = (0..SERIES / 2).map(|i| merged_source(i, 2)).collect();
+    measure("querier_iter_2src_chained_xor", SERIES / 2, || {
+        let mut checksum = 0u64;
+        let mut sample_count = 0usize;
+        for series in &raw_two {
+            let mut iter = LazyStorageSeriesIterator::new_for_bench(series.iterator());
+            let (series_checksum, series_samples) = raw_batch_sum(&mut iter);
+            checksum = checksum.wrapping_add(series_checksum);
+            sample_count += series_samples;
+        }
+        assert_eq!(
+            sample_count,
+            (SERIES / 2) * EXPECTED_2SRC_SAMPLES,
+            "timed 2-source samples"
+        );
         checksum
     });
 
