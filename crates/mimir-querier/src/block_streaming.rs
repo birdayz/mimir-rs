@@ -376,7 +376,9 @@ impl BlockStreamingQuerierSeries {
     fn iterator_inner(&self) -> Box<dyn SeriesIterator> {
         let mut all_chunks = match self.stream_reader.get_chunks(self.series_idx_start as u64) {
             Ok(chunks) => chunks,
-            Err(err) => return new_err_iterator(err.to_string()),
+            Err(err) => {
+                return new_err_iterator(mimir_storage::series::StorageError::new(err));
+            }
         };
         for idx in self.series_idx_start + 1..=self.series_idx_end {
             match self.stream_reader.get_chunks(idx as u64) {

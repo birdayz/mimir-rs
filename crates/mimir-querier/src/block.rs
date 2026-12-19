@@ -142,9 +142,9 @@ fn adapt_store_chunks_owned(
             encoding as u8,
             chunk.raw.data,
         )
-        .map_err(|err| BlockChunkError::UnmarshalChunk {
+        .map_err(|err| BlockChunkError::UnmarshalChunkTyped {
             labels: lbls.clone(),
-            reason: err.to_string(),
+            source: Arc::new(err),
         })?;
         adapted.push(crate::batch::ChunkSlice::new(
             chunk.min_time,

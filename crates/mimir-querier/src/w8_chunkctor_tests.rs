@@ -1,6 +1,6 @@
 //! W8-ChunkCtor unit tests: owned/borrowed receive paths and the Go sort parity fix.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::batch::{new_chunk_merge_iterator_owned, ChunkSlice};
 use crate::block::{
@@ -9,6 +9,8 @@ use crate::block::{
 use crate::block_streaming::{sort_aggr_chunks_by_min_time, ChunkStreamReader, StreamError};
 use crate::distributor_queryable::{chunks_from_wire, chunks_from_wire_owned};
 use bytes::Bytes;
+use mimir_common::errors::{go_find, go_is_context, CancellationError, ContextError, PlainError};
+use mimir_proto::client::streaming::LimitError;
 use mimir_proto::ingesterpb::Chunk as IngesterChunk;
 use mimir_proto::storepb::{AggrChunk, Chunk as StoreChunk};
 use mimir_storage::chunk::{new_for_encoding, Encoding, SamplePair, ValueType};
@@ -478,6 +480,62 @@ impl ChunkStreamReader for FakeReader {
     fn get_chunks(&self, series_index: u64) -> Result<Vec<AggrChunk>, StreamError> {
         Ok(self.chunks[series_index as usize].clone())
     }
+}
+
+struct FailingReader {
+    err: StreamError,
+    calls: Mutex<Vec<u64>>,
+}
+
+impl ChunkStreamReader for FailingReader {
+    fn get_chunks(&self, series_index: u64) -> Result<Vec<AggrChunk>, StreamError> {
+        self.calls.lock().unwrap().push(series_index);
+        Err(self.err.clone())
+    }
+}
+
+fn first_index_error(err: StreamError) -> (mimir_storage::series::StorageError, Vec<u64>) {
+    let reader = Arc::new(FailingReader {
+        err,
+        calls: Mutex::new(Vec::new()),
+    });
+    let series =
+        crate::block_streaming::BlockStreamingQuerierSeries::new(labels(), 0, 0, reader.clone());
+    let mut iterator = series.iterator();
+    assert_eq!(iterator.next(), ValueType::None);
+    let storage_err = iterator.err().expect("first get_chunks error");
+    let calls = reader.calls.lock().unwrap().clone();
+    (storage_err, calls)
+}
+
+#[test]
+fn block_streaming_first_index_error_preserves_typed_chain() {
+    let (canceled, calls) = first_index_error(StreamError::from_error(Arc::new(
+        CancellationError::new(ContextError::Canceled),
+    )));
+    assert_eq!(calls, vec![0], "only the first index may be fetched");
+    assert!(
+        go_is_context(&canceled, ContextError::Canceled),
+        "typed cancellation lost: {canceled:?}"
+    );
+    assert!(go_find::<CancellationError>(&canceled).is_some());
+    assert!(
+        go_find::<PlainError>(&canceled).is_none(),
+        "typed error was flattened to PlainError"
+    );
+
+    let (limited, calls) = first_index_error(StreamError::from_error(Arc::new(LimitError(
+        "too many chunks".to_string(),
+    ))));
+    assert_eq!(calls, vec![0], "only the first index may be fetched");
+    assert!(
+        go_find::<LimitError>(&limited).is_some(),
+        "typed limit error lost: {limited:?}"
+    );
+    assert!(
+        go_find::<PlainError>(&limited).is_none(),
+        "typed error was flattened to PlainError"
+    );
 }
 
 #[test]
