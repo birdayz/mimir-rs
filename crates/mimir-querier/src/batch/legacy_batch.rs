@@ -934,7 +934,7 @@ impl SeriesIterator for FrozenBatchIterator {
         let err = match &self.inner {
             FrozenBatchInner::NonOverlapping(it) => it.err(),
             FrozenBatchInner::Merged(it) => it.err(),
-            FrozenBatchInner::MergedFloat(it) => it.err(),
+            FrozenBatchInner::MergedFloat(it) => it.err().map(|err| err.to_string()),
         }?;
         if err.starts_with("error reading chunks for series ") {
             return Some(mimir_storage::series::StorageError::msg(err));
