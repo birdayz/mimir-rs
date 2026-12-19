@@ -14,6 +14,19 @@ use mimir_storage::series::SeriesIterator;
 
 use super::{BufferedSample, BufferedSeriesIterator, ChainedSampleIterator};
 
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
 fn float_samples(points: &[(i64, i64, f64)]) -> Vec<BufferedSample> {
     points
         .iter()
@@ -172,6 +185,20 @@ fn boxed(sources: &[Vec<BufferedSample>]) -> Vec<Box<dyn SeriesIterator>> {
                 current: None,
                 err: None,
             }) as Box<dyn SeriesIterator>
+        })
+        .collect()
+}
+
+fn unbuffered_boxed(sources: &[Vec<BufferedSample>]) -> Vec<Box<dyn SeriesIterator>> {
+    sources
+        .iter()
+        .map(|samples| {
+            Box::new(ScalarView(BufferedSeriesIterator {
+                samples: samples.clone(),
+                pos: 0,
+                current: None,
+                err: None,
+            })) as Box<dyn SeriesIterator>
         })
         .collect()
 }
@@ -750,5 +777,310 @@ fn pure_float_multi_source_chain_uses_one_batch_per_64_samples_and_no_scalar_nex
             "source {idx} used {} batch calls for 200 samples",
             stats.batch
         );
+    }
+}
+
+#[test]
+fn two_way_ties_pin_go_winner_for_next_seek_and_lockstep_runs() {
+    // Go's heap breaks equal-timestamp ties by keeping the waiting source. A fresh Next
+    // picks source 1, and that winner persists through the lockstep run.
+    let sources = vec![
+        float_samples(&[(1, 10, 1.0), (2, 20, 2.0), (3, 30, 3.0)]),
+        float_samples(&[(1, 11, 11.0), (2, 21, 12.0), (3, 31, 13.0)]),
+    ];
+    let next_want = [(1, 11.0), (2, 12.0), (3, 13.0)];
+    let seek_scalar_want = [(1, 1.0), (2, 2.0), (3, 3.0)];
+    let seek_batch_want = [(2, 2.0), (3, 3.0)];
+
+    let mut next = ChainedSampleIterator::new(boxed(&sources));
+    let mut got = Vec::new();
+    while next.next() == mimir_storage::series::ValueType::Float {
+        got.push(next.at());
+    }
+    assert_eq!(got, next_want);
+
+    // Seek copies every source at its own cursor before popping, so the equal-timestamp
+    // winner is source 0 here; that winner also persists through the lockstep run.
+    let mut seek = ChainedSampleIterator::new(boxed(&sources));
+    assert_eq!(seek.seek(1), mimir_storage::series::ValueType::Float);
+    assert_eq!(seek.at(), (1, 1.0));
+    let mut got = vec![seek.at()];
+    while seek.next() == mimir_storage::series::ValueType::Float {
+        got.push(seek.at());
+    }
+    assert_eq!(got, seek_scalar_want);
+
+    // The buffered fast path must preserve both winner sequences.
+    let mut batch = ChainedSampleIterator::new(boxed(&sources));
+    let mut dst = [(0, 0.0); 8];
+    let mut st = [0; 8];
+    let (n, vt) = batch.next_float_batch_with_st(&mut dst, &mut st, i64::MAX);
+    assert_eq!(vt, mimir_storage::series::ValueType::None);
+    assert_eq!(&dst[..n], &next_want);
+    assert_eq!(&st[..n], &[11, 21, 31]);
+
+    let mut batch = ChainedSampleIterator::new(boxed(&sources));
+    assert_eq!(batch.seek(1), mimir_storage::series::ValueType::Float);
+    assert_eq!(batch.at(), (1, 1.0));
+    let (n, vt) = batch.next_float_batch_with_st(&mut dst, &mut st, i64::MAX);
+    assert_eq!(vt, mimir_storage::series::ValueType::None);
+    assert_eq!(&dst[..n], &seek_batch_want);
+    assert_eq!(&st[..n], &[20, 30]);
+}
+
+#[test]
+fn two_way_switch_then_histogram_keeps_counter_reset_downgrade() {
+    use mimir_storage::series::ValueType;
+    use CounterResetHint::*;
+
+    let sources = vec![
+        float_samples(&[(2, 20, 2.0), (10, 100, 10.0)]),
+        vec![
+            BufferedSample::Float {
+                t: 2,
+                st: 12,
+                value: 12.0,
+            },
+            float_hist(5, 51, 5.0, NotCounterReset),
+        ],
+    ];
+
+    // Literal scalar Go-shaped merge: the histogram is reached after the active iterator
+    // changed, so its non-gauge hint is downgraded.
+    let mut scalar = ChainedSampleIterator::new(boxed(&sources));
+    assert_eq!(scalar.next(), ValueType::Float);
+    assert_eq!(scalar.at(), (2, 12.0));
+    assert_eq!(scalar.next(), ValueType::FloatHistogram);
+    let (t, h) = scalar.at_float_histogram();
+    assert_eq!(t, 5);
+    assert_eq!(h.counter_reset_hint, UnknownCounterReset as i32);
+
+    // Force the exact fast-path handoff: fast_run swaps with the single heap entry, the
+    // parked sample is a duplicate, and the new current source's next sample is a histogram
+    // tail below the new heap top. The switch must reach advance_buffered_from.
+    let mut chain = ChainedSampleIterator::new(boxed(&sources));
+    assert_eq!(chain.iterators[1].seek(5), ValueType::FloatHistogram);
+    chain.prefetch = vec![
+        super::FloatPrefetchSlot::new(),
+        super::FloatPrefetchSlot::new(),
+    ];
+    chain.started = true;
+    chain.curr = Some(0);
+    chain.last_t = 2;
+    chain.consecutive = true;
+    chain.heap = vec![super::ChainHeapEntry {
+        t: 2,
+        idx: 1,
+        vt: ValueType::Float,
+        v: 12.0,
+        st: 12,
+    }];
+    chain.prefetch[0].buf[0] = (10, 10.0);
+    chain.prefetch[0].st_buf[0] = 100;
+    chain.prefetch[0].len = 1;
+    chain.prefetch[0].pos = 0;
+    chain.prefetch[1].tail_vt = ValueType::FloatHistogram;
+    chain.prefetch[1].tail_live = true;
+    chain.prefetch[1].tail_t = 5;
+
+    let mut dst = [(0, 0.0); 2];
+    let (n, vt) = chain.next_float_batch(&mut dst, i64::MAX);
+    assert_eq!((n, vt), (0, ValueType::FloatHistogram));
+    let (t, h) = chain.at_float_histogram();
+    assert_eq!(t, 5);
+    assert_eq!(h.counter_reset_hint, UnknownCounterReset as i32);
+    assert!(!chain.consecutive);
+}
+
+#[test]
+fn fast_run_matches_unbuffered_merge_on_random_two_and_three_source_streams() {
+    let mut rng = Rng(0xF6C1_2A9E_9D37_4B55);
+    let stale = f64::from_bits(0x7ff0_0000_0000_0002);
+    let floats = [0.0, -0.0, 1.5, f64::NAN, stale, 7.0];
+    for round in 0..2500 {
+        let n_sources = 2 + (rng.below(2) as usize);
+        let sources: Vec<Vec<BufferedSample>> = (0..n_sources)
+            .map(|_| {
+                let mut t = rng.below(6) as i64 - 2;
+                let len = rng.below(40) as usize;
+                let mut out = Vec::with_capacity(len);
+                for _ in 0..len {
+                    t += rng.below(4) as i64;
+                    let st = rng.below(4) as i64;
+                    out.push(match rng.below(8) {
+                        0 => int_hist(t, st, rng.below(9), CounterResetHint::CounterReset),
+                        1 => float_hist(
+                            t,
+                            st,
+                            rng.below(9) as f64,
+                            CounterResetHint::NotCounterReset,
+                        ),
+                        _ => BufferedSample::Float {
+                            t,
+                            st,
+                            value: floats[rng.below(floats.len() as u64) as usize],
+                        },
+                    });
+                    if rng.below(11) == 0 {
+                        // Force exact timestamp duplicates inside a source.
+                        out.push(out.last().expect("just pushed").clone());
+                    }
+                }
+                out
+            })
+            .collect();
+        let mut fast = ChainedSampleIterator::new(boxed(&sources));
+        // Force the oracle through the literal unbuffered merge, including after seek().
+        let mut slow = ChainedSampleIterator::new(unbuffered_boxed(&sources));
+        for step in 0..50 {
+            let seek = rng.below(4) == 0;
+            let cap = 1 + rng.below(20) as usize;
+            let stop = if rng.below(3) == 0 {
+                rng.below(60) as i64 - 5
+            } else {
+                i64::MAX
+            };
+            if seek {
+                let target = rng.below(60) as i64 - 5;
+                let a = fast.seek(target);
+                let b = slow.seek(target);
+                assert_eq!(a, b, "round {round} step {step} seek type");
+                if a != mimir_storage::series::ValueType::None {
+                    assert_eq!(
+                        observe(&fast, a),
+                        observe(&slow, b),
+                        "round {round} step {step} seek"
+                    );
+                }
+                continue;
+            }
+            let mut fdst = vec![(0, 0.0); cap];
+            let mut fsdst = vec![0; cap];
+            let mut sdst = vec![(0, 0.0); cap];
+            let mut ssdst = vec![0; cap];
+            let (fn_, fvt) = fast.next_float_batch_with_st(&mut fdst, &mut fsdst, stop);
+            let (sn, svt) = slow.next_float_batch_with_st(&mut sdst, &mut ssdst, stop);
+            assert_eq!((fn_, fvt), (sn, svt), "round {round} step {step} shape");
+            let fbits: Vec<(i64, u64)> =
+                fdst[..fn_].iter().map(|(t, v)| (*t, v.to_bits())).collect();
+            let sbits: Vec<(i64, u64)> =
+                sdst[..sn].iter().map(|(t, v)| (*t, v.to_bits())).collect();
+            assert_eq!(fbits, sbits, "round {round} step {step} floats");
+            assert_eq!(fsdst[..fn_], ssdst[..sn], "round {round} step {step} sts");
+            if fvt != mimir_storage::series::ValueType::Float
+                && fvt != mimir_storage::series::ValueType::None
+            {
+                assert_eq!(
+                    observe(&fast, fvt),
+                    observe(&slow, svt),
+                    "round {round} step {step} cursor"
+                );
+            }
+            assert_eq!(fast.err(), slow.err(), "round {round} step {step} err");
+            if fvt == mimir_storage::series::ValueType::None {
+                break;
+            }
+        }
+    }
+}
+
+struct PrefetchErrAfter(FailAfter);
+
+impl SeriesIterator for PrefetchErrAfter {
+    fn supports_float_prefetch(&self) -> bool {
+        true
+    }
+    fn next(&mut self) -> mimir_storage::series::ValueType {
+        self.0.next()
+    }
+    fn seek(&mut self, timestamp: i64) -> mimir_storage::series::ValueType {
+        self.0.seek(timestamp)
+    }
+    fn at(&self) -> (i64, f64) {
+        self.0.at()
+    }
+    fn at_histogram(&self) -> (i64, PromHistogram) {
+        self.0.at_histogram()
+    }
+    fn at_float_histogram(&self) -> (i64, PromFloatHistogram) {
+        self.0.at_float_histogram()
+    }
+    fn at_t(&self) -> i64 {
+        self.0.at_t()
+    }
+    fn at_st(&self) -> i64 {
+        self.0.at_st()
+    }
+    fn err(&self) -> Option<String> {
+        self.0.err()
+    }
+}
+
+#[test]
+fn fast_run_matches_unbuffered_merge_with_errors() {
+    let mut rng = Rng(0xBAD5_EED5_1234_9876);
+    for round in 0..500 {
+        let base = [
+            float_samples(&[(1, 1, 1.0), (3, 3, 3.0), (7, 7, 7.0)]),
+            float_samples(&[(2, 2, 2.0), (3, 3, 30.0), (8, 8, 8.0)]),
+        ];
+        let failing = rng.below(2) as usize;
+        let remaining = rng.below(4) as usize;
+        let mut fast_sources = Vec::new();
+        let mut slow_sources = Vec::new();
+        for (idx, samples) in base.iter().enumerate() {
+            let inner = BufferedSeriesIterator {
+                samples: samples.clone(),
+                pos: 0,
+                current: None,
+                err: None,
+            };
+            let fail_after = || FailAfter {
+                inner: BufferedSeriesIterator {
+                    samples: samples.clone(),
+                    pos: 0,
+                    current: None,
+                    err: None,
+                },
+                remaining,
+            };
+            if idx == failing {
+                fast_sources
+                    .push(Box::new(PrefetchErrAfter(fail_after())) as Box<dyn SeriesIterator>);
+                slow_sources.push(Box::new(ScalarView(fail_after())) as Box<dyn SeriesIterator>);
+            } else {
+                fast_sources.push(Box::new(inner) as Box<dyn SeriesIterator>);
+                slow_sources.push(Box::new(ScalarView(BufferedSeriesIterator {
+                    samples: samples.clone(),
+                    pos: 0,
+                    current: None,
+                    err: None,
+                })) as Box<dyn SeriesIterator>);
+            }
+        }
+        let mut fast = ChainedSampleIterator::new(fast_sources);
+        let mut slow = ChainedSampleIterator::new(slow_sources);
+        for step in 0..8 {
+            let mut fdst = [(0, 0.0); 3];
+            let mut sdst = [(0, 0.0); 3];
+            let (fn_, fvt) = fast.next_float_batch(&mut fdst, i64::MAX);
+            let (sn, svt) = slow.next_float_batch(&mut sdst, i64::MAX);
+            assert_eq!((fn_, fvt), (sn, svt), "round {round} step {step} shape");
+            assert_eq!(
+                fdst[..fn_]
+                    .iter()
+                    .map(|(t, v)| (*t, v.to_bits()))
+                    .collect::<Vec<_>>(),
+                sdst[..sn]
+                    .iter()
+                    .map(|(t, v)| (*t, v.to_bits()))
+                    .collect::<Vec<_>>(),
+                "round {round} step {step} floats"
+            );
+            assert_eq!(fast.err(), slow.err(), "round {round} step {step} err");
+            if fvt == mimir_storage::series::ValueType::None {
+                break;
+            }
+        }
     }
 }

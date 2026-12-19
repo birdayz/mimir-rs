@@ -1876,6 +1876,11 @@ impl ChainedSampleIterator {
             slot.tail_live = false;
             slot.len = 0;
             slot.pos = 0;
+            if slot.tail_vt == ValueType::None {
+                // The buffered float prefix was returned first; only now has the logical
+                // cursor reached this source's terminal error.
+                slot.err_reached = self.iterators[idx].err().is_some();
+            }
             return (slot.tail_vt, slot.tail_t, 0.0, 0);
         }
         if slot.len > 0 && slot.pos == slot.len {
@@ -1919,9 +1924,8 @@ impl ChainedSampleIterator {
             } else {
                 0
             };
-            if vt == ValueType::None {
-                slot.err_reached = self.iterators[idx].err().is_some();
-            }
+            // Keep the terminal error hidden while the returned float prefix is still
+            // buffered; it is exposed when the tail is consumed above.
             return (
                 ValueType::Float,
                 slot.buf[0].0,
@@ -1957,10 +1961,18 @@ impl ChainedSampleIterator {
     /// duplicate suppression and counter-reset bookkeeping intentionally mirror the scalar loop;
     /// only the sample reads differ.
     fn advance_buffered(&mut self, stop_after_t: i64, max_len: usize) -> ValueType {
+        self.advance_buffered_from(stop_after_t, max_len, false)
+    }
+
+    fn advance_buffered_from(
+        &mut self,
+        stop_after_t: i64,
+        max_len: usize,
+        mut iterator_changed: bool,
+    ) -> ValueType {
         if self.aborted {
             return ValueType::None;
         }
-        let mut iterator_changed = false;
         if !self.started {
             self.started = true;
             iterator_changed = true;
@@ -2006,13 +2018,34 @@ impl ChainedSampleIterator {
                 if self.heap.is_empty() || curr_t < self.heap[0].t {
                     break;
                 }
-                self.heap_push(ChainHeapEntry {
+                let entry = ChainHeapEntry {
                     t: curr_t,
                     idx: curr,
                     vt: curr_vt,
                     v: curr_v,
                     st: curr_st,
-                });
+                };
+                if self.heap.len() == 1 {
+                    // Go pushes this sample and immediately pops the heap minimum. With one
+                    // resident entry that is exactly a root replacement.
+                    let top = std::mem::replace(&mut self.heap[0], entry);
+                    curr = top.idx;
+                    iterator_changed = true;
+                    curr_t = top.t;
+                    curr_vt = top.vt;
+                    curr_v = top.v;
+                    curr_st = top.st;
+                    if curr_vt != ValueType::Float {
+                        // This heap entry is yielded directly by the caller below; it must not
+                        // be replayed from the slot on the next prefetch.
+                        self.prefetch[curr].tail_live = false;
+                    }
+                    if curr_t != self.last_t {
+                        break;
+                    }
+                    continue;
+                }
+                self.heap_push(entry);
             }
             let top = self.heap_pop();
             curr = top.idx;
@@ -2127,6 +2160,91 @@ impl ChainedSampleIterator {
         (kept, vt)
     }
 
+    /// Consumes only float samples that are already in the per-source prefetch buffers.
+    /// Contiguous runs need no heap operation at all; with exactly one competing heap entry
+    /// the next source switch is a single root replacement instead of push+pop. The caller
+    /// continues through `advance_buffered_from` for refills, non-float tails, EOF and any
+    /// timestamp ordering that requires the exact Go heap loop.
+    #[inline]
+    fn fast_run(
+        &mut self,
+        dst: &mut [(i64, f64)],
+        mut st_dst: Option<&mut [i64]>,
+        stop_after_t: i64,
+        changed: &mut bool,
+    ) -> (usize, bool) {
+        let mut n = 0;
+        let mut c = self.curr.expect("fast_run requires a current source");
+        while n < dst.len() {
+            let s = &mut self.prefetch[c];
+            if s.pos >= s.len {
+                break;
+            }
+            let (t, v) = s.buf[s.pos];
+            let st = s.st_buf[s.pos];
+            if t == self.last_t {
+                s.pos += 1;
+                continue;
+            }
+            if let Some(top) = self.heap.first().copied() {
+                if t >= top.t {
+                    if self.heap.len() != 1 || top.vt != ValueType::Float {
+                        break;
+                    }
+                    s.pos += 1;
+                    // Go pushes this sample and immediately pops the old heap minimum.
+                    // With one resident entry that is exactly this root replacement.
+                    let parked = std::mem::replace(
+                        &mut self.heap[0],
+                        ChainHeapEntry {
+                            t,
+                            idx: c,
+                            vt: ValueType::Float,
+                            v,
+                            st,
+                        },
+                    );
+                    c = parked.idx;
+                    *changed = true;
+                    if parked.t != self.last_t {
+                        self.consecutive = false;
+                        *changed = false;
+                        self.curr = Some(c);
+                        self.cur_vt = ValueType::Float;
+                        self.cur_sample = Some((parked.t, parked.v, parked.st));
+                        self.last_t = parked.t;
+                        dst[n] = (parked.t, parked.v);
+                        if let Some(st_dst) = st_dst.as_deref_mut() {
+                            st_dst[n] = parked.st;
+                        }
+                        n += 1;
+                        if parked.t >= stop_after_t {
+                            return (n, true);
+                        }
+                    }
+                    continue;
+                }
+            }
+            s.pos += 1;
+            self.consecutive = !*changed;
+            *changed = false;
+            self.curr = Some(c);
+            self.cur_vt = ValueType::Float;
+            self.cur_sample = Some((t, v, st));
+            self.last_t = t;
+            dst[n] = (t, v);
+            if let Some(st_dst) = st_dst.as_deref_mut() {
+                st_dst[n] = st;
+            }
+            n += 1;
+            if t >= stop_after_t {
+                return (n, true);
+            }
+        }
+        self.curr = Some(c);
+        (n, false)
+    }
+
     fn next_float_batch_impl(
         &mut self,
         dst: &mut [(i64, f64)],
@@ -2134,8 +2252,33 @@ impl ChainedSampleIterator {
         stop_after_t: i64,
     ) -> (usize, ValueType) {
         let mut n = 0;
+        let mut changed = false;
         while n < dst.len() {
-            let vt = self.advance_buffered(stop_after_t, dst.len() - n);
+            if !self.aborted && self.started && self.curr.is_some() {
+                // Skip the fast-path call when its first step is guaranteed to fall through
+                // to the exact heap loop (e.g. a three-way lockstep). The precheck is read-only.
+                let c = self.curr.expect("curr");
+                let slot = &self.prefetch[c];
+                let fast_possible = slot.pos < slot.len
+                    && match self.heap.first() {
+                        None => true,
+                        Some(top) => {
+                            let t = slot.buf[slot.pos].0;
+                            t < top.t || (self.heap.len() == 1 && top.vt == ValueType::Float)
+                        }
+                    };
+                if fast_possible {
+                    let fast_st = st_dst.as_deref_mut().map(|st| &mut st[n..]);
+                    let (fast_n, stopped) =
+                        self.fast_run(&mut dst[n..], fast_st, stop_after_t, &mut changed);
+                    n += fast_n;
+                    if stopped || n == dst.len() {
+                        return (n, ValueType::Float);
+                    }
+                }
+            }
+            let vt = self.advance_buffered_from(stop_after_t, dst.len() - n, changed);
+            changed = false;
             if vt != ValueType::Float {
                 return (n, vt);
             }
