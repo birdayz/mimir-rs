@@ -120,6 +120,13 @@ fn chunk_objects(
 }
 
 impl BucketStore {
+    fn block_bucket(&self, bucket: &BucketClient) -> Arc<dyn BucketRead> {
+        match &self.caching_bucket {
+            Some(caching) => Arc::new(caching.clone()),
+            None => Arc::new(bucket.clone()),
+        }
+    }
+
     /// Go addBlock: on failure the block's local directory is removed (and its on-disk
     /// index-header removal recorded) so a broken load leaves nothing behind.
     fn load_block(
@@ -152,16 +159,10 @@ impl BucketStore {
         #[cfg(test)]
         let bkt: Arc<dyn BucketRead> = match &self.index_bucket_override {
             Some(bkt) => Arc::clone(bkt),
-            None => match &self.caching_bucket {
-                Some(caching) => Arc::new(caching.clone()),
-                None => Arc::new(bucket.clone()),
-            },
+            None => self.block_bucket(bucket),
         };
         #[cfg(not(test))]
-        let bkt: Arc<dyn BucketRead> = match &self.caching_bucket {
-            Some(caching) => Arc::new(caching.clone()),
-            None => Arc::new(bucket.clone()),
-        };
+        let bkt: Arc<dyn BucketRead> = self.block_bucket(bucket);
         let dir = std::path::PathBuf::from(&self.dir);
         let mut reader = PendingIndexHeaderReader::new(
             block_on_bucket(async move {
@@ -215,13 +216,25 @@ impl BucketStore {
         let close_result = block.close_and_wait();
         self.series_hash_cache
             .evict_block(&block.user_id, &block.meta.ulid.to_string());
-        if let Err(err) = close_result {
+        if let Err(err) = &close_result {
             tracing::warn!(block = %id, %err, "closing the index-header reader failed");
         }
         if let Some(pool) = &self.index_reader_pool {
             pool.record_on_disk_index_header_removal(&block.dir);
         }
-        std::fs::remove_dir_all(&block.dir).map_err(|e| e.to_string())
+        let remove_result = std::fs::remove_dir_all(&block.dir).map_err(|e| e.to_string());
+        let result = match (close_result, remove_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(err), Ok(())) => Err(format!("close block: {err}")),
+            (Ok(()), Err(err)) => Err(format!("delete block: {err}")),
+            (Err(close_err), Err(remove_err)) => Err(format!(
+                "close block: {close_err}; delete block: {remove_err}"
+            )),
+        };
+        if result.is_err() {
+            self.metrics.block_drop_failures.inc();
+        }
+        result
     }
 
     pub fn sync_blocks(&self) -> Result<(), String> {
@@ -771,6 +784,32 @@ mod tests {
             events[first_drop],
             crate::bucket::SyncTestEvent::DropFinished(id) if id == old_drop
         ));
+    }
+
+    #[test]
+    fn remove_block_and_close_counts_failed_directory_removal() {
+        let sync_dir = tempfile::tempdir().unwrap();
+        let bucket = BucketClient::new_in_memory("test").for_user("user-1");
+        let index = test_index_bytes();
+        let block_id = Ulid::new();
+        upload_test_block(&bucket, block_id, &index);
+        let mut metas = HashMap::new();
+        metas.insert(block_id, test_meta(block_id, vec!["000001".to_string()]));
+        let (store, _pool) = sync_store(sync_dir.path(), bucket, 1);
+        store.sync_metas(&metas).unwrap();
+        assert_eq!(0.0, store.metrics.block_drop_failures.get());
+
+        // Replacing the block directory with a regular file makes remove_dir_all fail.
+        let block_dir = sync_dir.path().join(block_id.to_string());
+        std::fs::remove_dir_all(&block_dir).unwrap();
+        std::fs::write(&block_dir, b"not a directory").unwrap();
+
+        let err = store
+            .remove_block_and_close(block_id)
+            .expect_err("removing a file as a directory must fail");
+        assert!(err.contains("delete block"), "{err}");
+        assert_eq!(1.0, store.metrics.block_drops.get());
+        assert_eq!(1.0, store.metrics.block_drop_failures.get());
     }
 
     #[test]

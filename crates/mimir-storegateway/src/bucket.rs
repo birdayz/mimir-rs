@@ -1482,6 +1482,20 @@ impl mimir_common::logging::Logger for TracingLogger {
     }
 }
 
+/// Go `defer s.recordBucketIndexDiscoveryDiff(ctx)`: observes the store-gateway's
+/// live bucket-index `updated_at` when the request finishes, not when it starts.
+pub(crate) struct BucketIndexVersionDiffGuard<'a> {
+    store: &'a BucketStore,
+    request_updated_at_values: &'a [String],
+}
+
+impl Drop for BucketIndexVersionDiffGuard<'_> {
+    fn drop(&mut self) {
+        self.store
+            .record_bucket_index_version_diff(self.request_updated_at_values);
+    }
+}
+
 impl BucketStore {
     pub fn new(
         user_id: impl Into<String>,
@@ -1618,6 +1632,18 @@ impl BucketStore {
             })
     }
 
+    /// Go `defer s.recordBucketIndexDiscoveryDiff(ctx)`: observes the store-gateway's
+    /// live bucket-index `updated_at` when the request finishes, not when it starts.
+    pub(crate) fn bucket_index_version_diff_guard<'a>(
+        &'a self,
+        request_updated_at_values: &'a [String],
+    ) -> BucketIndexVersionDiffGuard<'a> {
+        BucketIndexVersionDiffGuard {
+            store: self,
+            request_updated_at_values,
+        }
+    }
+
     /// Go `recordBucketIndexDiscoveryDiff`.
     pub fn record_bucket_index_version_diff(&self, request_updated_at_values: &[String]) {
         let request_updated_at =
@@ -1654,11 +1680,16 @@ impl BucketStore {
     }
     /// Go removeBlock: drops the block from the set and closes its index-header reader.
     pub fn remove_block(&self, id: Ulid) -> Result<(), String> {
-        if let Some(block) = self.block_set.remove(id) {
-            let close_result = block.close_and_wait();
-            self.series_hash_cache
-                .evict_block(&block.user_id, &block.meta.ulid.to_string());
-            close_result?;
+        let Some(block) = self.block_set.remove(id) else {
+            return Ok(());
+        };
+        self.metrics.block_drops.inc();
+        let close_result = block.close_and_wait();
+        self.series_hash_cache
+            .evict_block(&block.user_id, &block.meta.ulid.to_string());
+        if let Err(err) = close_result {
+            self.metrics.block_drop_failures.inc();
+            return Err(err);
         }
         Ok(())
     }
@@ -1687,6 +1718,22 @@ impl BucketStore {
         &self,
         req: &mimir_proto::storepb::LabelNamesRequest,
     ) -> Result<mimir_proto::storepb::LabelNamesResponse, String> {
+        self.label_names_inner(req, None)
+    }
+
+    pub fn label_names_with_metadata(
+        &self,
+        req: &mimir_proto::storepb::LabelNamesRequest,
+        request_updated_at_values: &[String],
+    ) -> Result<mimir_proto::storepb::LabelNamesResponse, String> {
+        self.label_names_inner(req, Some(request_updated_at_values))
+    }
+
+    fn label_names_inner(
+        &self,
+        req: &mimir_proto::storepb::LabelNamesRequest,
+        request_updated_at_values: Option<&[String]>,
+    ) -> Result<mimir_proto::storepb::LabelNamesResponse, String> {
         let start = std::time::Instant::now();
         let mut stats = QueryStats::default();
         let shared_stats = Arc::new(crate::stats::SafeQueryStats::new());
@@ -1697,6 +1744,8 @@ impl BucketStore {
                 .map_err(|err| format!("translate request hints labels matchers: {err}"))?,
             None => Vec::new(),
         };
+        let _bucket_index_version_diff =
+            request_updated_at_values.map(|values| self.bucket_index_version_diff_guard(values));
 
         let pins = self
             .block_set
@@ -1859,9 +1908,8 @@ impl BucketStore {
                 .map_err(|err| format!("translate request hints labels matchers: {err}"))?,
             None => Vec::new(),
         };
-        if let Some(values) = request_updated_at_values {
-            self.record_bucket_index_version_diff(values);
-        }
+        let _bucket_index_version_diff =
+            request_updated_at_values.map(|values| self.bucket_index_version_diff_guard(values));
         check_canceled(is_canceled)?;
 
         let request_stats = Arc::new(crate::stats::SafeQueryStats::new());
@@ -2452,6 +2500,22 @@ impl BucketStore {
         &self,
         req: &mimir_proto::storepb::LabelValuesRequest,
     ) -> Result<mimir_proto::storepb::LabelValuesResponse, String> {
+        self.label_values_inner(req, None)
+    }
+
+    pub fn label_values_with_metadata(
+        &self,
+        req: &mimir_proto::storepb::LabelValuesRequest,
+        request_updated_at_values: &[String],
+    ) -> Result<mimir_proto::storepb::LabelValuesResponse, String> {
+        self.label_values_inner(req, Some(request_updated_at_values))
+    }
+
+    fn label_values_inner(
+        &self,
+        req: &mimir_proto::storepb::LabelValuesRequest,
+        request_updated_at_values: Option<&[String]>,
+    ) -> Result<mimir_proto::storepb::LabelValuesResponse, String> {
         let start = std::time::Instant::now();
         let mut stats = QueryStats::default();
         let shared_stats = Arc::new(crate::stats::SafeQueryStats::new());
@@ -2462,6 +2526,8 @@ impl BucketStore {
                 .map_err(|err| format!("translate request hints labels matchers: {err}"))?,
             None => Vec::new(),
         };
+        let _bucket_index_version_diff =
+            request_updated_at_values.map(|values| self.bucket_index_version_diff_guard(values));
 
         let pins = self
             .block_set
@@ -4139,116 +4205,5 @@ mod perf_w5c_load_series_bench {
 }
 
 #[cfg(test)]
-mod bucket_index_version_diff_tests {
-    use super::*;
-    use crate::bucket_index_metadata::BucketIndexLoader;
-    use mimir_storage::tsdb_blocks::bucketindex::{write_index, Index, INDEX_VERSION_1};
-    use prometheus::core::Collector;
-
-    fn histogram_sample(store: &BucketStore) -> (u64, f64) {
-        let families = store.metrics.bucket_index_version_diff_seconds.collect();
-        let family = families
-            .iter()
-            .find(|family| {
-                family.get_name() == "cortex_bucket_store_bucket_index_version_diff_seconds"
-            })
-            .expect("bucket index version diff metric family");
-        let histogram = family.get_metric()[0].get_histogram();
-        (histogram.get_sample_count(), histogram.get_sample_sum())
-    }
-
-    #[derive(Clone, Default)]
-    struct Capture(Arc<std::sync::Mutex<Vec<String>>>);
-
-    impl tracing::Subscriber for Capture {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            self.0.lock().unwrap().push(format!("{event:?}"));
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-
-    fn store_with_index_updated_at(updated_at: i64) -> BucketStore {
-        let bucket = BucketClient::new_in_memory("test");
-        let index = Index {
-            version: INDEX_VERSION_1,
-            updated_at,
-            ..Default::default()
-        };
-        let index_for_write = index.clone();
-        let bucket_for_write = bucket.clone();
-        crate::bucket::block_on_bucket(async move {
-            write_index(&bucket_for_write, "user-1", &index_for_write)
-                .await
-                .map_err(|err| err.to_string())
-        })
-        .unwrap();
-        let loader = Arc::new(BucketIndexLoader::new("user-1", bucket));
-        let mut store = BucketStore::new(
-            "user-1",
-            Arc::new(ObjectBucketReader::new(Default::default())),
-            "/tmp/unused-w8-e0",
-            Arc::new(BucketStoreMetrics::new(None)),
-            Default::default(),
-        );
-        let loader_for_fetch = Arc::clone(&loader);
-        crate::bucket::block_on_bucket(async move { loader_for_fetch.fetch_index().await })
-            .unwrap();
-        store.bucket_index_loader = Some(loader);
-        store
-    }
-
-    fn series_request() -> mimir_proto::storepb::SeriesRequest {
-        mimir_proto::storepb::SeriesRequest {
-            min_time: 0,
-            max_time: 1,
-            matchers: vec![mimir_proto::storepb::LabelMatcher {
-                r#type: mimir_proto::storepb::label_matcher::Type::LabelMatcher_EQ as i32,
-                name: "__name__".to_string(),
-                value: "metric".to_string(),
-            }],
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn series_records_bucket_index_version_diff() {
-        let store = store_with_index_updated_at(130);
-        let request = series_request();
-        store
-            .series_with_sink_cancelable_and_metadata(
-                &request,
-                &mut |_| Ok(()),
-                &|| false,
-                &["100".to_string()],
-            )
-            .unwrap();
-        assert_eq!((1, 30.0), histogram_sample(&store));
-    }
-
-    #[test]
-    fn series_missing_bucket_index_updated_at_warns_and_does_not_observe() {
-        let store = store_with_index_updated_at(130);
-        let capture = Capture::default();
-        let request = series_request();
-        tracing::subscriber::with_default(capture.clone(), || {
-            store
-                .series_with_sink_cancelable_and_metadata(&request, &mut |_| Ok(()), &|| false, &[])
-                .unwrap();
-        });
-        assert_eq!((0, 0.0), histogram_sample(&store));
-        let logs = capture.0.lock().unwrap().join("\n");
-        assert!(
-            logs.contains("can't get bucket index versions (updated_at) from request"),
-            "{logs}"
-        );
-    }
-}
+#[path = "bucket_version_diff_tests.rs"]
+mod bucket_version_diff_tests;

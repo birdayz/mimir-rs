@@ -548,11 +548,12 @@ impl mimir_proto::storegatewaypb::store_gateway_server::StoreGateway for StoreGa
         request: tonic::Request<LabelNamesRequest>,
     ) -> Result<tonic::Response<LabelNamesResponse>, tonic::Status> {
         let tenant = tenant_from_metadata(&request)?;
+        let bucket_index_updated_at = bucket_index_updated_at_from_metadata(&request);
         let stores = Arc::clone(&self.gateway.stores);
         let req = request.into_inner();
         blocking_unless_canceled(move || {
             stores
-                .label_names(&tenant, &req)
+                .label_names_with_metadata(&tenant, &req, &bucket_index_updated_at)
                 .map_err(|err| map_label_error(&err))
         })
         .await
@@ -564,11 +565,12 @@ impl mimir_proto::storegatewaypb::store_gateway_server::StoreGateway for StoreGa
         request: tonic::Request<LabelValuesRequest>,
     ) -> Result<tonic::Response<LabelValuesResponse>, tonic::Status> {
         let tenant = tenant_from_metadata(&request)?;
+        let bucket_index_updated_at = bucket_index_updated_at_from_metadata(&request);
         let stores = Arc::clone(&self.gateway.stores);
         let req = request.into_inner();
         blocking_unless_canceled(move || {
             stores
-                .label_values(&tenant, &req)
+                .label_values_with_metadata(&tenant, &req, &bucket_index_updated_at)
                 .map_err(|err| map_label_error(&err))
         })
         .await

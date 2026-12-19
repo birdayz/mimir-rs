@@ -1256,6 +1256,15 @@ impl BucketStores {
         user_id: &str,
         req: &LabelNamesRequest,
     ) -> Result<LabelNamesResponse, String> {
+        self.label_names_with_metadata(user_id, req, &[])
+    }
+
+    pub fn label_names_with_metadata(
+        &self,
+        user_id: &str,
+        req: &LabelNamesRequest,
+        request_updated_at_values: &[String],
+    ) -> Result<LabelNamesResponse, String> {
         let Some(store) = self.get_store(user_id) else {
             return Ok(LabelNamesResponse {
                 names: Vec::new(),
@@ -1263,13 +1272,22 @@ impl BucketStores {
                 response_hints: None,
             });
         };
-        store.label_names(req)
+        store.label_names_with_metadata(req, request_updated_at_values)
     }
 
     pub fn label_values(
         &self,
         user_id: &str,
         req: &LabelValuesRequest,
+    ) -> Result<LabelValuesResponse, String> {
+        self.label_values_with_metadata(user_id, req, &[])
+    }
+
+    pub fn label_values_with_metadata(
+        &self,
+        user_id: &str,
+        req: &LabelValuesRequest,
+        request_updated_at_values: &[String],
     ) -> Result<LabelValuesResponse, String> {
         let Some(store) = self.get_store(user_id) else {
             return Ok(LabelValuesResponse {
@@ -1278,7 +1296,7 @@ impl BucketStores {
                 response_hints: None,
             });
         };
-        store.label_values(req)
+        store.label_values_with_metadata(req, request_updated_at_values)
     }
 
     pub fn series(
@@ -1511,9 +1529,52 @@ pub fn get_bucket_index_updated_at_from_grpc_context(values: &[String]) -> Resul
     if values.len() != 1 {
         return Err("no bucket index updated at".to_string());
     }
-    values[0]
-        .parse::<i64>()
-        .map_err(|e| format!("parse bucket index updated at value {:?}: {e}", values[0]))
+    values[0].parse::<i64>().map_err(|err| {
+        use std::num::IntErrorKind;
+
+        let quoted = go_quote(&values[0]);
+        let reason = match err.kind() {
+            IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => "value out of range",
+            _ => "invalid syntax",
+        };
+        format!(
+            "parse bucket index updated at value {quoted}: strconv.ParseInt: parsing {quoted}: {reason}"
+        )
+    })
+}
+
+/// Go `strconv.Quote` for the metadata value echo in parse errors.
+fn go_quote(value: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{07}' => out.push_str("\\a"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0b}' => out.push_str("\\v"),
+            c if c.is_ascii_graphic() || c == ' ' => out.push(c),
+            c if !c.is_control() && !c.is_whitespace() && c != '\u{ad}' => out.push(c),
+            c if (c as u32) < 0x100 => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c if (c as u32) < 0x10000 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => {
+                let _ = write!(out, "\\U{:08x}", c as u32);
+            }
+        }
+    }
+    out.push('"');
+    out
 }
 
 pub fn value_from_metadata(values: &[String], key: &str) -> Vec<String> {
