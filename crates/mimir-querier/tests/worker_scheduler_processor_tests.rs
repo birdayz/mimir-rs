@@ -870,11 +870,14 @@ struct GatedHttpHandler {
 impl RequestHandler for GatedHttpHandler {
     async fn handle(
         &self,
-        _ctx: &WorkerContext,
+        ctx: &WorkerContext,
         _request: &HttpRequest,
     ) -> Result<HttpResponse, BoxError> {
         self.entered.store(true, Ordering::Release);
-        self.release.notified().await;
+        tokio::select! {
+            _ = self.release.notified() => {}
+            _ = ctx.canceled() => {}
+        }
         Ok(HttpResponse::default())
     }
 }
@@ -912,8 +915,8 @@ impl mimir_querier::worker::scheduler_processor::QuerierLoopClient for FailingSt
     }
 }
 
-// A failed scheduler stream must not pin the loop behind a query that ignores cancellation, and
-// the query's own completion log must still carry the stream error.
+// Canceling exec_ctx propagates through loop_ctx to request_ctx so an in-flight query finishes
+// and unblocks waitForQuery while still logging the scheduler stream error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_querier_loop_unblocks_on_cancellation_after_a_scheduler_stream_failure() {
     let handler = Arc::new(GatedHttpHandler {

@@ -568,6 +568,22 @@ async fn http_streaming_and_classic_and_label_search_paths_preserve_typed_errors
                 "execution",
             ),
             (
+                Mode::Select(StorageError::new(mimir_common::errors::JoinedError(vec![
+                    Arc::new(LimitError("max series".into())),
+                    Arc::new(tonic::Status::invalid_argument("bad matcher")),
+                ]))),
+                422,
+                "execution",
+            ),
+            (
+                Mode::Select(StorageError::new(mimir_common::errors::JoinedError(vec![
+                    Arc::new(LimitError("max series".into())),
+                    Arc::new(ContextError::DeadlineExceeded),
+                ]))),
+                422,
+                "execution",
+            ),
+            (
                 Mode::Select(StorageError::new(PlainError::new("boom"))),
                 500,
                 "internal",

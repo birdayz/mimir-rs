@@ -936,16 +936,6 @@ impl ErrorType {
             Self::Internal => 500,
         }
     }
-
-    fn from_classification(error_type: &str) -> Self {
-        match error_type {
-            "timeout" => Self::Timeout,
-            "canceled" => Self::Canceled,
-            "internal" => Self::Internal,
-            "bad_data" => Self::BadData,
-            _ => Self::Execution,
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -982,16 +972,45 @@ impl ApiError {
     }
 }
 
-/// returnAPIError for typed errors that crossed the error-translating queryable.
+/// returnAPIError (Prometheus web/api/v1/api.go:1371-1399) for typed errors that crossed
+/// ErrorTranslateQueryable.
 pub(crate) fn typed_api_error(
     err: &(dyn std::error::Error + 'static),
     message: String,
 ) -> ApiError {
-    let api_type = mimir_querier::apierror_type::type_for_error(
-        err,
-        mimir_frontend::querymiddleware::APIErrorType::Exec,
-    );
-    ApiError::new(ErrorType::from_classification(api_type.as_str()), message)
+    use mimir_common::errors::{go_find, go_is_context, promql, ContextError};
+
+    if go_find::<promql::ErrQueryCanceled>(err).is_some()
+        || go_find::<mimir_promql::engine::EngineError>(err)
+            .is_some_and(|e| matches!(e, mimir_promql::engine::EngineError::QueryCanceled))
+    {
+        return ApiError::new(ErrorType::Canceled, message);
+    }
+    if go_find::<promql::ErrQueryTimeout>(err).is_some()
+        || go_find::<mimir_promql::engine::EngineError>(err)
+            .is_some_and(|e| matches!(e, mimir_promql::engine::EngineError::QueryTimeout))
+    {
+        return ApiError::new(ErrorType::Timeout, message);
+    }
+    if go_find::<mimir_promql::engine::EngineError>(err).is_some_and(|e| {
+        matches!(
+            e,
+            mimir_promql::engine::EngineError::TooManySeries
+                | mimir_promql::engine::EngineError::TooManySamplesRead
+        )
+    }) {
+        return ApiError::new(ErrorType::CostLimit, message);
+    }
+    if go_find::<promql::ErrStorage>(err).is_some()
+        || go_find::<mimir_promql::engine::EngineError>(err)
+            .is_some_and(|e| matches!(e, mimir_promql::engine::EngineError::Storage(_)))
+    {
+        return ApiError::new(ErrorType::Internal, message);
+    }
+    if go_is_context(err, ContextError::Canceled) {
+        return ApiError::new(ErrorType::Canceled, message);
+    }
+    ApiError::new(ErrorType::Execution, message)
 }
 
 /// returnAPIError for a `StorageError`.

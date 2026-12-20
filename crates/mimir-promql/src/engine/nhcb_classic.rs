@@ -169,6 +169,7 @@ impl NativeHistogramsAsClassicQuerier {
                 series: Vec::new(),
                 idx: 0,
                 err: None,
+                err_source: None,
             }),
         ]))
     }
@@ -201,6 +202,11 @@ impl Querier for NativeHistogramsAsClassicQuerier {
     }
 }
 
+type ConvertSeriesError = (
+    String,
+    Option<std::sync::Arc<dyn std::error::Error + Send + Sync>>,
+);
+
 struct NhcbToClassicSeriesSet {
     nhcb_set: Box<dyn SeriesSet>,
     le_matchers: Vec<LabelMatcher>,
@@ -208,6 +214,7 @@ struct NhcbToClassicSeriesSet {
     series: Vec<std::sync::Arc<dyn Series>>,
     idx: usize,
     err: Option<String>,
+    err_source: Option<std::sync::Arc<dyn std::error::Error + Send + Sync>>,
 }
 
 impl NhcbToClassicSeriesSet {
@@ -215,7 +222,7 @@ impl NhcbToClassicSeriesSet {
         nhcb_series: &dyn Series,
         le_matchers: &[LabelMatcher],
         suffix: &'static str,
-    ) -> Result<Vec<std::sync::Arc<dyn Series>>, String> {
+    ) -> Result<Vec<std::sync::Arc<dyn Series>>, ConvertSeriesError> {
         let mut converted: Vec<(Labels, Vec<Sample>)> = Vec::new();
         let mut builder = LabelsBuilder::new(Labels::empty());
         let mut cache = ClassicSeriesCache::default();
@@ -223,7 +230,14 @@ impl NhcbToClassicSeriesSet {
         let labels = nhcb_series.labels();
         let mut decoded = 0usize;
         loop {
-            super::cancel_scope::check_every(decoded).map_err(|err| err.to_string())?;
+            super::cancel_scope::check_every(decoded).map_err(|err| {
+                let msg = err.to_string();
+                (
+                    msg,
+                    Some(std::sync::Arc::new(err)
+                        as std::sync::Arc<dyn std::error::Error + Send + Sync>),
+                )
+            })?;
             decoded += 1;
             let kind = iter.next();
             if kind == SampleValueKind::None {
@@ -273,10 +287,11 @@ impl NhcbToClassicSeriesSet {
                     });
                     Ok(())
                 },
-            )?;
+            )
+            .map_err(|err| (err, None))?;
         }
         if let Some(err) = iter.err() {
-            return Err(err);
+            return Err((err, iter.err_source()));
         }
         let mut series = Vec::new();
         for (series_labels, samples) in converted {
@@ -306,8 +321,9 @@ impl SeriesSet for NhcbToClassicSeriesSet {
             let converted = Self::convert_series(nhcb_series, &self.le_matchers, self.suffix);
             match converted {
                 Ok(series) => self.series = series,
-                Err(err) => {
+                Err((err, err_source)) => {
                     self.err = Some(err);
+                    self.err_source = err_source;
                     return false;
                 }
             }
@@ -317,6 +333,7 @@ impl SeriesSet for NhcbToClassicSeriesSet {
             }
         }
         self.err = self.nhcb_set.err();
+        self.err_source = self.nhcb_set.err_source();
         false
     }
 
@@ -333,10 +350,114 @@ impl SeriesSet for NhcbToClassicSeriesSet {
     }
 
     fn err_source(&self) -> Option<std::sync::Arc<dyn std::error::Error + Send + Sync>> {
-        self.nhcb_set.err_source()
+        self.err_source
+            .clone()
+            .or_else(|| self.nhcb_set.err_source())
     }
 
     fn warnings(&self) -> Vec<String> {
         self.nhcb_set.warnings()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use mimir_common::errors::{go_find, promql, PlainError};
+    use mimir_tsdb::labels::{Labels, METRIC_NAME};
+    use mimir_tsdb::matcher::{LabelMatcher, MatchType};
+
+    use super::*;
+    use crate::engine::storage::{
+        ChunkIterator, Querier, Queryable, Series, SeriesSet, VecSeriesSet,
+    };
+
+    struct ErrIterSeries {
+        labels: Labels,
+        msg: String,
+        src: Arc<dyn std::error::Error + Send + Sync>,
+    }
+
+    struct ErrIter {
+        msg: String,
+        src: Arc<dyn std::error::Error + Send + Sync>,
+    }
+
+    impl ChunkIterator for ErrIter {
+        fn next(&mut self) -> SampleValueKind {
+            SampleValueKind::None
+        }
+
+        fn seek(&mut self, _t: i64) -> SampleValueKind {
+            SampleValueKind::None
+        }
+
+        fn at(&self) -> Sample {
+            unreachable!()
+        }
+
+        fn err(&self) -> Option<String> {
+            Some(self.msg.clone())
+        }
+
+        fn err_source(&self) -> Option<Arc<dyn std::error::Error + Send + Sync>> {
+            Some(Arc::clone(&self.src))
+        }
+    }
+
+    impl Series for ErrIterSeries {
+        fn labels(&self) -> &Labels {
+            &self.labels
+        }
+
+        fn iterator(&self) -> Box<dyn ChunkIterator + '_> {
+            Box::new(ErrIter {
+                msg: self.msg.clone(),
+                src: Arc::clone(&self.src),
+            })
+        }
+    }
+
+    struct NhcbIterErrQueryable;
+    struct NhcbIterErrQuerier;
+
+    impl Queryable for NhcbIterErrQueryable {
+        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+            Ok(Box::new(NhcbIterErrQuerier))
+        }
+    }
+
+    impl Querier for NhcbIterErrQuerier {
+        fn select(&self, _sort: bool, matchers: &[LabelMatcher]) -> Box<dyn SeriesSet> {
+            let is_base = matchers
+                .iter()
+                .any(|m| m.name == METRIC_NAME && m.value == "req_dur");
+            if !is_base {
+                return Box::new(VecSeriesSet::new(Vec::new()));
+            }
+            let src: Arc<dyn std::error::Error + Send + Sync> =
+                Arc::new(promql::ErrStorage::new(PlainError::new("nhcb iter failed")));
+            let s: Box<dyn Series> = Box::new(ErrIterSeries {
+                labels: Labels::from_pairs([(METRIC_NAME, "req_dur"), ("le", "")]),
+                msg: src.to_string(),
+                src,
+            });
+            Box::new(VecSeriesSet::new(vec![s]))
+        }
+    }
+
+    #[test]
+    fn nhcb_to_classic_preserves_iterator_err_source() {
+        let q = NativeHistogramsAsClassicQueryable::new(Arc::new(NhcbIterErrQueryable));
+        let querier = q.querier(0, 1000).unwrap();
+        let matcher = LabelMatcher::new(MatchType::Equal, METRIC_NAME, "req_dur_bucket").unwrap();
+        let mut set = querier.select(false, &[matcher]);
+        assert!(!set.next());
+        assert!(set.err().is_some());
+        let src = set
+            .err_source()
+            .expect("NhcbToClassicSeriesSet must preserve iterator err_source");
+        assert!(go_find::<promql::ErrStorage>(src.as_ref()).is_some());
     }
 }
