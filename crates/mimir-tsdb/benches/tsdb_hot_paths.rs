@@ -2,9 +2,17 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughput};
+use mimir_tsdb::chunkenc::bstream::{BitReader, BitStream};
 use mimir_tsdb::chunkenc::histogram::HistogramChunk;
-use mimir_tsdb::chunkenc::histogram_model::{CounterResetHint, Histogram, HistogramSpan};
-use mimir_tsdb::chunkenc::xor::XorChunk;
+use mimir_tsdb::chunkenc::histogram_model::{
+    CounterResetHint, FloatHistogram, Histogram, HistogramSpan,
+};
+use mimir_tsdb::chunkenc::varbit::{
+    put_varbit_int, put_varbit_uint, read_varbit_int, read_varbit_uint,
+};
+use mimir_tsdb::chunkenc::{
+    FloatHistogramChunk, FloatHistogramStChunk, HistogramStChunk, Xor2Chunk, XorChunk,
+};
 use mimir_tsdb::head::{hash_sorted_pairs, Head, HeadOptions, SeriesEntry};
 use mimir_tsdb::labels::{append_stringlabel_pair, SymbolLabels};
 use mimir_tsdb::matcher::{LabelMatcher, MatchType};
@@ -399,12 +407,277 @@ fn bench_mem_postings_direct_u32(c: &mut Criterion) {
     group.finish();
 }
 
+fn make_bench_histogram(iter: u64) -> Histogram {
+    let mut buckets = vec![5 + iter as i64, 3, -2, 1, 2, -1];
+    if iter.is_multiple_of(17) {
+        buckets = vec![1 << 25, -(1 << 25), 1 << 40, -3, 7, 2];
+    }
+    Histogram {
+        counter_reset_hint: CounterResetHint::NotCounterReset,
+        schema: 0,
+        zero_threshold: 0.001,
+        zero_count: 5 + iter,
+        count: 31 + iter * 5,
+        sum: 12.5 + (iter as f64) * 1.5,
+        positive_spans: vec![
+            HistogramSpan {
+                offset: 0,
+                length: 4,
+            },
+            HistogramSpan {
+                offset: 2,
+                length: 2,
+            },
+        ],
+        negative_spans: Vec::new(),
+        positive_buckets: buckets,
+        negative_buckets: Vec::new(),
+        custom_values: Vec::new(),
+    }
+}
+
+fn make_bench_float_histogram(iter: u64) -> FloatHistogram {
+    FloatHistogram {
+        counter_reset_hint: CounterResetHint::NotCounterReset,
+        schema: 0,
+        zero_threshold: 0.001,
+        zero_count: 5.0 + iter as f64,
+        count: 31.0 + iter as f64 * 5.0,
+        sum: 12.5 + (iter as f64) * 1.5,
+        positive_spans: vec![
+            HistogramSpan {
+                offset: 0,
+                length: 4,
+            },
+            HistogramSpan {
+                offset: 2,
+                length: 2,
+            },
+        ],
+        negative_spans: Vec::new(),
+        positive_buckets: vec![5.0 + iter as f64, 3.0, -2.0, 1.0, 2.0, -1.0],
+        negative_buckets: Vec::new(),
+        custom_values: Vec::new(),
+    }
+}
+
+fn bench_varbit_decode(c: &mut Criterion) {
+    let mut group = c.benchmark_group("varbit_decode");
+    let count = 100_000u64;
+    group.throughput(Throughput::Elements(count));
+
+    let mut mixed = BitStream::new();
+    let mut uniform = BitStream::new();
+    let mut unsigned = BitStream::new();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rand = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for i in 0..count {
+        let pick = rand() % 100;
+        let value = match pick {
+            0..=69 => 0,
+            70..=87 => ((rand() % 7) as i64) - 3,
+            88..=95 => ((rand() % 63) as i64) - 31,
+            96..=98 => match rand() % 2 {
+                0 => ((rand() & 0x1ff) as i64) - 255,
+                _ => ((rand() & 0xfff) as i64) - 2047,
+            },
+            _ => match rand() % 4 {
+                0 => ((rand() & 0x3ffff) as i64) - 131071,
+                1 => ((rand() & 0x1ff_ffff) as i64) - 16777215,
+                2 => ((rand() & 0x00ff_ffff_ffff_ffff) as i64) - 36028797018963967,
+                _ => rand() as i64,
+            },
+        };
+        put_varbit_int(&mut mixed, value);
+        put_varbit_uint(&mut unsigned, value as u64);
+        let u = match (i % 9) as u8 {
+            0 => 0,
+            1 => rand() & 0x7,
+            2 => rand() & 0x3f,
+            3 => rand() & 0x1ff,
+            4 => rand() & 0xfff,
+            5 => rand() & 0x3ffff,
+            6 => rand() & 0x1ff_ffff,
+            7 => rand() & 0x00ff_ffff_ffff_ffff,
+            _ => rand(),
+        };
+        put_varbit_int(&mut uniform, u as i64);
+    }
+    let mixed_bytes = mixed.into_bytes();
+    let uniform_bytes = uniform.into_bytes();
+    let unsigned_bytes = unsigned.into_bytes();
+
+    group.bench_function("varbit_decode_mixed_100k", |b| {
+        b.iter(|| {
+            let mut br = BitReader::new(&mixed_bytes);
+            let mut sum = 0i64;
+            for _ in 0..count {
+                sum = sum.wrapping_add(read_varbit_int(&mut br).unwrap());
+            }
+            black_box(sum);
+        });
+    });
+    group.bench_function("varbit_decode_uniform_buckets_100k", |b| {
+        b.iter(|| {
+            let mut br = BitReader::new(&uniform_bytes);
+            let mut sum = 0i64;
+            for _ in 0..count {
+                sum = sum.wrapping_add(read_varbit_int(&mut br).unwrap());
+            }
+            black_box(sum);
+        });
+    });
+    group.bench_function("varbit_decode_uint_100k", |b| {
+        b.iter(|| {
+            let mut br = BitReader::new(&unsigned_bytes);
+            let mut sum = 0u64;
+            for _ in 0..count {
+                sum = sum.wrapping_add(read_varbit_uint(&mut br).unwrap());
+            }
+            black_box(sum);
+        });
+    });
+    group.finish();
+}
+
+fn bench_chunk_decode(c: &mut Criterion) {
+    let mut group = c.benchmark_group("varbit_decode");
+    let samples = 120usize;
+    group.throughput(Throughput::Elements(samples as u64));
+    let hist_samples: Vec<Histogram> = (0..samples as u64).map(make_bench_histogram).collect();
+    let float_samples: Vec<FloatHistogram> = (0..samples as u64)
+        .map(make_bench_float_histogram)
+        .collect();
+
+    let mut hist = HistogramChunk::new();
+    let mut hist_st = HistogramStChunk::new();
+    let mut float_hist = FloatHistogramChunk::new();
+    let mut float_hist_st = FloatHistogramStChunk::new();
+    let mut xor = XorChunk::new();
+    let mut xor2 = Xor2Chunk::new();
+    {
+        let mut app = hist.appender().unwrap();
+        let mut app_st = hist_st.appender().unwrap();
+        for (i, h) in hist_samples.iter().enumerate() {
+            let t = 1_700_000_000_000 + (i as i64) * 15_000;
+            app.append_histogram(None, 0, t, h, false).unwrap();
+            app_st.append_histogram(None, t - 17, t, h, false).unwrap();
+        }
+    }
+    {
+        let mut app = float_hist.appender().unwrap();
+        let mut app_st = float_hist_st.appender().unwrap();
+        for (i, h) in float_samples.iter().enumerate() {
+            let t = 1_700_000_000_000 + (i as i64) * 15_000;
+            app.append_float_histogram(None, 0, t, h, false).unwrap();
+            app_st
+                .append_float_histogram(None, t - 19, t, h, false)
+                .unwrap();
+        }
+    }
+    {
+        let mut app = xor.appender().unwrap();
+        let mut app2 = xor2.appender().unwrap();
+        for i in 0..samples {
+            let t = 1_700_000_000_000 + (i as i64) * 15_000;
+            let v = if i % 23 == 0 {
+                f64::from_bits(mimir_tsdb::chunkenc::STALE_NAN_BITS)
+            } else {
+                (i as f64) * 1.25
+            };
+            app.append(0, t, v).unwrap();
+            app2.append(t - 23, t, v).unwrap();
+        }
+    }
+    let hist_bytes = hist.as_bytes().to_vec();
+    let hist_st_bytes = hist_st.as_bytes().to_vec();
+    let float_bytes = float_hist.as_bytes().to_vec();
+    let float_st_bytes = float_hist_st.as_bytes().to_vec();
+    let xor_bytes = xor.as_bytes().to_vec();
+    let xor2_bytes = xor2.as_bytes().to_vec();
+
+    group.bench_function("histogram_chunk_decode_120x6", |b| {
+        b.iter(|| {
+            let chunk = HistogramChunk::from_bytes(hist_bytes.clone());
+            let mut it = chunk.iter();
+            let mut sum = 0i64;
+            while let Some(t) = it.next_sample().unwrap() {
+                sum = sum.wrapping_add(t);
+            }
+            black_box(sum);
+        });
+    });
+    group.bench_function("histogram_st_chunk_decode_120x6", |b| {
+        b.iter(|| {
+            let chunk = HistogramStChunk::from_bytes(hist_st_bytes.clone());
+            let mut it = chunk.iter();
+            let mut sum = 0i64;
+            while let Some(t) = it.next_sample().unwrap() {
+                sum = sum.wrapping_add(t).wrapping_add(it.at_st());
+            }
+            black_box(sum);
+        });
+    });
+    group.bench_function("float_histogram_chunk_decode_120x6", |b| {
+        b.iter(|| {
+            let chunk = FloatHistogramChunk::from_bytes(float_bytes.clone());
+            let mut it = chunk.iter();
+            let mut sum = 0i64;
+            while let Some(t) = it.next_sample().unwrap() {
+                sum = sum.wrapping_add(t);
+            }
+            black_box(sum);
+        });
+    });
+    group.bench_function("float_histogram_st_chunk_decode_120x6", |b| {
+        b.iter(|| {
+            let chunk = FloatHistogramStChunk::from_bytes(float_st_bytes.clone());
+            let mut it = chunk.iter();
+            let mut sum = 0i64;
+            while let Some(t) = it.next_sample().unwrap() {
+                sum = sum.wrapping_add(t).wrapping_add(it.at_st());
+            }
+            black_box(sum);
+        });
+    });
+    group.bench_function("xor_chunk_decode_120", |b| {
+        b.iter(|| {
+            let chunk = XorChunk::from_bytes(xor_bytes.clone());
+            let mut it = chunk.iter();
+            let mut sum = 0i64;
+            while let Some((t, _)) = it.next_sample().unwrap() {
+                sum = sum.wrapping_add(t);
+            }
+            black_box(sum);
+        });
+    });
+    group.bench_function("xor2_chunk_decode_120", |b| {
+        b.iter(|| {
+            let chunk = Xor2Chunk::from_bytes(xor2_bytes.clone());
+            let mut it = chunk.iter();
+            let mut sum = 0i64;
+            while let Some((t, _)) = it.next_sample().unwrap() {
+                sum = sum.wrapping_add(t);
+            }
+            black_box(sum);
+        });
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_head_appender,
     bench_chunk_encoding,
     bench_parallel_wal_precompressed_log,
     bench_sort_lazy_entries_28k,
-    bench_mem_postings_direct_u32
+    bench_mem_postings_direct_u32,
+    bench_varbit_decode,
+    bench_chunk_decode
 );
 criterion_main!(benches);

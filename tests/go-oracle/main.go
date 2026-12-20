@@ -64,6 +64,12 @@ func main() {
 		out, err = cmdEncodeChunk(input)
 	case "decode-chunk":
 		out, err = cmdDecodeChunk(input)
+	case "encode-chunks-batch":
+		out, err = cmdEncodeChunksBatch(input)
+	case "decode-chunks-batch":
+		out, err = cmdDecodeChunksBatch(input)
+	case "decode-chunk-prefixes-batch":
+		out, err = cmdDecodeChunkPrefixesBatch(input)
 	case "verify-tsdb-dir":
 		out, err = cmdVerifyTSDBDir(input)
 	case "write-tsdb-fixture":
