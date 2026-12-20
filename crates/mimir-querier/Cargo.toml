@@ -74,3 +74,7 @@ harness = false
 [[bench]]
 name = "wave8b_mqe_hist"
 harness = false
+
+[[bench]]
+name = "wave8c_chain_hist"
+harness = false

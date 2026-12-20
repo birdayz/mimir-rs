@@ -1,6 +1,7 @@
 //! Ported from github.com/prometheus/prometheus/util/zeropool (as used by
 //! github.com/grafana/mimir/pkg/querier/batch/{merge,stream,chunk}.go) and
-//! github.com/prometheus/prometheus/model/histogram {Histogram,FloatHistogram}.CopyTo.
+//! github.com/prometheus/prometheus/model/histogram {Histogram,FloatHistogram}.CopyTo and
+//! github.com/prometheus/prometheus/tsdb/chunkenc iterator At*Histogram(dst) methods.
 
 use mimir_tsdb::chunkenc::{FloatHistogram, Histogram};
 
@@ -84,6 +85,24 @@ pub fn copy_histogram_into(src: &Histogram, dst: &mut Histogram) {
     }
     dst.positive_spans.clone_from(&src.positive_spans);
     dst.positive_buckets.clone_from(&src.positive_buckets);
+}
+
+/// Go chunkenc.Iterator.AtFloatHistogram(dst) copy semantics.
+///
+/// Unlike FloatHistogram.CopyTo, this preserves the stored zero bucket fields and all
+/// slices. Native histogram iterators copy every field into the caller-provided object.
+pub fn copy_float_histogram_at_into(src: &FloatHistogram, dst: &mut FloatHistogram) {
+    dst.counter_reset_hint = src.counter_reset_hint;
+    dst.schema = src.schema;
+    dst.zero_threshold = src.zero_threshold;
+    dst.zero_count = src.zero_count;
+    dst.count = src.count;
+    dst.sum = src.sum;
+    dst.positive_spans.clone_from(&src.positive_spans);
+    dst.positive_buckets.clone_from(&src.positive_buckets);
+    dst.negative_spans.clone_from(&src.negative_spans);
+    dst.negative_buckets.clone_from(&src.negative_buckets);
+    dst.custom_values.clone_from(&src.custom_values);
 }
 
 /// Go FloatHistogram.CopyTo.
