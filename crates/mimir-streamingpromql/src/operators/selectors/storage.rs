@@ -36,6 +36,14 @@ pub trait StorageSeriesIterator: Send {
     }
     fn at(&self) -> (i64, f64);
     fn at_float_histogram(&mut self) -> (i64, Option<Arc<FloatHistogram>>);
+    /// Go `AtFloatHistogram(fh)`: writes the current histogram into `slot`. Implementations may
+    /// fill the pointee in place when `Arc::get_mut` succeeds; otherwise they must replace `*slot`.
+    /// Returns the sample timestamp, with the same value `at_float_histogram().0` would return.
+    fn at_float_histogram_into(&mut self, slot: &mut Option<Arc<FloatHistogram>>) -> i64 {
+        let (t, h) = self.at_float_histogram();
+        *slot = h;
+        t
+    }
     fn current_type(&self) -> super::iterator::ValueType;
     fn err(&self) -> Option<Error> {
         None

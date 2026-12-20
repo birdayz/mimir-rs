@@ -70,3 +70,7 @@ harness = false
 [[bench]]
 name = "wave8d_chunkctor"
 harness = false
+
+[[bench]]
+name = "wave8b_mqe_hist"
+harness = false

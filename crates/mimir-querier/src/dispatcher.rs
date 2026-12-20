@@ -777,8 +777,25 @@ impl mimir_streamingpromql::operators::selectors::StorageSeriesIterator
         {
             return (self.at_t(), None);
         }
-        let (t, h) = self.inner.at_tsdb_float_histogram();
+        let mut h = FloatHistogram::default();
+        let t = self.inner.at_tsdb_float_histogram_into(&mut h);
         (t, Some(Arc::new(h)))
+    }
+
+    fn at_float_histogram_into(&mut self, slot: &mut Option<Arc<FloatHistogram>>) -> i64 {
+        if self.current_type
+            != mimir_streamingpromql::operators::selectors::ValueType::FloatHistogram
+        {
+            *slot = None;
+            return self.at_t();
+        }
+        if let Some(dst) = slot.as_mut().and_then(Arc::get_mut) {
+            return self.inner.at_tsdb_float_histogram_into(dst);
+        }
+        let mut fresh = FloatHistogram::default();
+        let t = self.inner.at_tsdb_float_histogram_into(&mut fresh);
+        *slot = Some(Arc::new(fresh));
+        t
     }
 
     fn current_type(&self) -> mimir_streamingpromql::operators::selectors::ValueType {

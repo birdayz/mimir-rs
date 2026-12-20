@@ -6,8 +6,8 @@ use mimir_promql::posrange::PositionRange;
 use mimir_proto::client::streaming::MemoryConsumptionTracker;
 
 use crate::types::{
-    Annotations, Error, FPoint, FPointRingBuffer, FSlices, HPoint, HPointRingBuffer, HSlices,
-    Operator, OperatorEvaluationStats, PrepareParams, RangeVectorOperator, RangeVectorStepData,
+    Annotations, Error, FPoint, FPointRingBuffer, FSlices, HPointRingBuffer, HSlices, Operator,
+    OperatorEvaluationStats, PrepareParams, RangeVectorOperator, RangeVectorStepData,
     RangeVectorStepView, SeriesMetadata, SeriesOperator, EOS,
 };
 
@@ -108,14 +108,14 @@ impl RangeVectorSelector {
                     if t <= range_start {
                         continue;
                     }
-                    let (_, histogram) = iterator.at_float_histogram();
-                    if histogram.as_ref().is_some_and(|histogram| {
+                    let slot = self.histograms.next_point_slot(&self.selector.tracker)?;
+                    slot.t = iterator.at_float_histogram_into(&mut slot.h);
+                    if slot.h.as_ref().is_some_and(|histogram| {
                         histogram.sum.to_bits() == mimir_tsdb::chunkenc::STALE_NAN_BITS
                     }) {
+                        self.histograms.remove_last_point();
                         continue;
                     }
-                    self.histograms
-                        .append(HPoint::new(t, histogram), &self.selector.tracker)?;
                     if t >= range_end {
                         return Ok(());
                     }
@@ -414,3 +414,7 @@ impl RangeVectorSelector {
 #[cfg(test)]
 #[path = "range_vector_selector_raw_scratch_tests.rs"]
 mod range_vector_selector_raw_scratch_tests;
+
+#[cfg(test)]
+#[path = "w8b_hist_slot_tests.rs"]
+mod w8b_hist_slot_tests;

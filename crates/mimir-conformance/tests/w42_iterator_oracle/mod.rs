@@ -18,7 +18,7 @@ use mimir_streamingpromql::operators::functions::{
     range_vectors, rate_increase, FunctionOverRangeVector,
 };
 use mimir_streamingpromql::operators::selectors::{
-    InstantVectorSelector, MemorySeries, MemoryStorage, RangeVectorSelector, Selector,
+    InstantVectorSelector, MemorySeries, MemoryStorage, RangeVectorSelector, Selector, Storage,
     StorageSample, StorageSeries,
 };
 use mimir_streamingpromql::types::{
@@ -33,6 +33,7 @@ use serde_json::json;
 pub(crate) mod batch_chain;
 pub(crate) mod selectors;
 pub(crate) mod w8a_hist_oracle;
+pub(crate) mod w8b_mqe_hist;
 
 pub(crate) const SOURCE_COUNT: usize = 26;
 
@@ -662,8 +663,15 @@ pub(crate) fn annotation_strings(annotations: &Annotations) -> (Vec<String>, Vec
 }
 
 pub(crate) fn instant_rust(case: &InstantCase, limit: u64) -> InstantResult {
+    instant_rust_with_storage(case, limit, storage_for(&case.series))
+}
+
+pub(crate) fn instant_rust_with_storage(
+    case: &InstantCase,
+    limit: u64,
+    storage: Arc<dyn Storage>,
+) -> InstantResult {
     let tracker = Arc::new(MemoryConsumptionTracker::new(limit, None));
-    let storage = storage_for(&case.series);
     let range = time_range(case.start_t, case.end_t, case.interval, case.instant);
     let mut selector = Selector::new(
         storage,
@@ -793,6 +801,15 @@ fn range_definition(
 }
 
 pub(crate) fn range_rust(case: &RangeCase, limit: u64, keep_data: bool) -> RangeResult {
+    range_rust_with_storage(case, limit, keep_data, storage_for(&case.series))
+}
+
+pub(crate) fn range_rust_with_storage(
+    case: &RangeCase,
+    limit: u64,
+    keep_data: bool,
+    storage: Arc<dyn Storage>,
+) -> RangeResult {
     let rejections =
         prometheus::Counter::new("w42_oracle_rejections_total", "w42 oracle rejected queries")
             .expect("static counter");
@@ -800,7 +817,6 @@ pub(crate) fn range_rust(case: &RangeCase, limit: u64, keep_data: bool) -> Range
         limit,
         Some(rejections.clone()),
     ));
-    let storage = storage_for(&case.series);
     let range = time_range(case.start_t, case.end_t, case.interval, case.instant);
     let mut selector = Selector::new(
         storage,

@@ -907,6 +907,17 @@ impl HPointRingBuffer {
         }
     }
 
+    /// Go `HPointRingBuffer.NextPoint()`: reserves the next slot and returns it. The slot still
+    /// holds the point it last held (a discarded or removed point), so callers can reuse `h`.
+    pub fn next_point_slot(
+        &mut self,
+        tracker: &MemoryConsumptionTracker,
+    ) -> Result<&mut HPoint, crate::types::operator::Error> {
+        let index = self.next_point(tracker)?;
+        self.bump_generation();
+        Ok(&mut self.points_mut()[index])
+    }
+
     pub fn count_until(&self, max_t: i64) -> usize {
         let mut count = self.size;
         while count > 0 && self.point_ref_internal(count - 1).t > max_t {

@@ -283,6 +283,27 @@ impl SeriesIterator {
         (t, Some(Arc::new(stats)))
     }
 
+    /// See [`StorageSeriesIterator::at_float_histogram_into`].
+    pub fn at_float_histogram_into(&mut self, slot: &mut Option<Arc<FloatHistogram>>) -> i64 {
+        if self.skip_histogram_buckets {
+            // The stats-only path keeps its last_stats/current_stats state machine; no reuse.
+            let (t, h) = self.at_float_histogram();
+            *slot = h;
+            return t;
+        }
+        match &mut self.source {
+            SeriesIteratorSource::Slice { series, index } => {
+                if let Some(StorageSample::Histogram(point)) = Self::slice_sample(series, *index) {
+                    *slot = point.h.clone();
+                    return point.t;
+                }
+                *slot = None;
+                self.at_t()
+            }
+            SeriesIteratorSource::Lazy(iter) => iter.at_float_histogram_into(slot),
+        }
+    }
+
     fn reset_hint(&self, hint: CounterResetHint, current: &FloatHistogram) -> CounterResetHint {
         if hint != CounterResetHint::UnknownCounterReset {
             return hint;
@@ -422,10 +443,11 @@ impl MemoizedSeriesIterator {
                 self.prev_histogram = None;
             }
             ValueType::FloatHistogram => {
-                let (t, histogram) = self.iterator.at_float_histogram();
+                let t = self
+                    .iterator
+                    .at_float_histogram_into(&mut self.prev_histogram);
                 self.prev_time = t;
                 self.prev_value = 0.0;
-                self.prev_histogram = histogram;
             }
         }
 
