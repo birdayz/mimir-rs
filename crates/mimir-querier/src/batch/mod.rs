@@ -5,11 +5,15 @@
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;
+#[cfg(test)]
 use std::sync::Arc;
 
 use mimir_storage::chunk::histogram_pool::HISTOGRAM_POOL_MAX;
+#[cfg(test)]
+use mimir_storage::chunk::EncodedChunk;
 use mimir_storage::chunk::{
-    Batch, EncodedChunk, Encoding, Iterator as ChunkIterator, SamplePair, ValueType, BATCH_SIZE,
+    Batch, ChunkError, ChunkRef, Encoding, Iterator as ChunkIterator, SamplePair, ValueType,
+    BATCH_SIZE,
 };
 use mimir_storage::series::{Labels, SeriesIterator, StorageError};
 
@@ -42,16 +46,29 @@ impl std::error::Error for ChunkReadError {
 pub struct ChunkSlice {
     pub from: i64,
     pub through: i64,
-    pub data: Arc<dyn EncodedChunk>,
+    pub data: ChunkRef,
 }
 
 impl ChunkSlice {
-    pub fn new(from: i64, through: i64, data: impl Into<Arc<dyn EncodedChunk>>) -> Self {
+    pub fn new(from: i64, through: i64, data: impl Into<ChunkRef>) -> Self {
         Self {
             from,
             through,
             data: data.into(),
         }
+    }
+
+    pub fn from_encoding_id_and_bytes(
+        from: i64,
+        through: i64,
+        id: u8,
+        bytes: bytes::Bytes,
+    ) -> Result<Self, ChunkError> {
+        Ok(Self {
+            from,
+            through,
+            data: ChunkRef::from_encoding_id_and_bytes(id, bytes)?,
+        })
     }
 }
 
@@ -155,6 +172,24 @@ impl PendingBatch {
     fn push(&mut self, sample: PendingSample) {
         debug_assert_eq!(self.len, 0, "flat and boxed lanes must stay disjoint");
         self.other.push_back(sample);
+    }
+
+    #[inline]
+    fn migrate_floats_to_other(&mut self) {
+        if self.len > 0 {
+            self.other.reserve(self.len);
+            for i in 0..self.len {
+                let (t, v) = self.floats[self.start + i];
+                self.other.push_back(PendingSample {
+                    vt: ValueType::Float,
+                    t,
+                    value: PendingValue::Float(v),
+                    chunk_through: self.chunk_through,
+                });
+            }
+            self.start = 0;
+            self.len = 0;
+        }
     }
 
     fn position(&self, timestamp: i64) -> Option<usize> {
@@ -403,44 +438,22 @@ impl NonOverlappingIterator {
                     self.cur_fill_ok = false;
                     let sp = iter.value();
                     let ra = &mut self.read_ahead;
-                    if ra.other.is_empty() && ra.len == 0 {
+                    if ra.other.is_empty() {
+                        ra.migrate_floats_to_other();
+                        ra.chunk_through = chunk_through;
                         ra.other.push_back(PendingSample {
                             vt,
                             t: sp.timestamp,
                             value: PendingValue::Float(sp.value),
                             chunk_through,
                         });
-                        ra.chunk_through = chunk_through;
-                    } else if !ra.other.is_empty() {
+                    } else {
                         ra.push(PendingSample {
                             vt,
                             t: sp.timestamp,
                             value: PendingValue::Float(sp.value),
                             chunk_through,
                         });
-                    } else {
-                        // Keep the existing flat lane contiguous; never append
-                        // into a full BATCH_SIZE array across read-aheads.
-                        let mut other = VecDeque::new();
-                        for i in 0..ra.len {
-                            let (t, v) = ra.floats[ra.start + i];
-                            other.push_back(PendingSample {
-                                vt: ValueType::Float,
-                                t,
-                                value: PendingValue::Float(v),
-                                chunk_through: ra.chunk_through,
-                            });
-                        }
-                        other.push_back(PendingSample {
-                            vt,
-                            t: sp.timestamp,
-                            value: PendingValue::Float(sp.value),
-                            chunk_through,
-                        });
-                        ra.start = 0;
-                        ra.len = 0;
-                        ra.chunk_through = chunk_through;
-                        ra.other = other;
                     }
                     produced += 1;
                 }
@@ -450,19 +463,7 @@ impl NonOverlappingIterator {
                     let t = iter.at_histogram_into(&mut h);
                     let ra = &mut self.read_ahead;
                     if ra.other.is_empty() {
-                        let mut other = VecDeque::new();
-                        for i in 0..ra.len {
-                            let (t, v) = ra.floats[ra.start + i];
-                            other.push_back(PendingSample {
-                                vt: ValueType::Float,
-                                t,
-                                value: PendingValue::Float(v),
-                                chunk_through: ra.chunk_through,
-                            });
-                        }
-                        ra.start = 0;
-                        ra.len = 0;
-                        ra.other = other;
+                        ra.migrate_floats_to_other();
                     }
                     ra.chunk_through = chunk_through;
                     ra.other.push_back(PendingSample {
@@ -479,19 +480,7 @@ impl NonOverlappingIterator {
                     let t = iter.at_float_histogram_into(&mut h);
                     let ra = &mut self.read_ahead;
                     if ra.other.is_empty() {
-                        let mut other = VecDeque::new();
-                        for i in 0..ra.len {
-                            let (t, v) = ra.floats[ra.start + i];
-                            other.push_back(PendingSample {
-                                vt: ValueType::Float,
-                                t,
-                                value: PendingValue::Float(v),
-                                chunk_through: ra.chunk_through,
-                            });
-                        }
-                        ra.start = 0;
-                        ra.len = 0;
-                        ra.other = other;
+                        ra.migrate_floats_to_other();
                     }
                     ra.chunk_through = chunk_through;
                     ra.other.push_back(PendingSample {
@@ -515,7 +504,17 @@ impl NonOverlappingIterator {
         self.batch_exhausted = true;
         // mergeIterator merges the nonOverlappingIterator's current batch into its stream,
         // then the nonOverlappingIterator reads the next batch with the adapter's size.
-        std::mem::swap(&mut self.curr, &mut self.read_ahead);
+        if self.curr.len == 0 && self.read_ahead.len == 0 {
+            std::mem::swap(&mut self.curr.other, &mut self.read_ahead.other);
+            std::mem::swap(
+                &mut self.curr.chunk_through,
+                &mut self.read_ahead.chunk_through,
+            );
+            std::mem::swap(&mut self.curr.start, &mut self.read_ahead.start);
+            std::mem::swap(&mut self.curr.len, &mut self.read_ahead.len);
+        } else {
+            std::mem::swap(&mut self.curr, &mut self.read_ahead);
+        }
         if self.curr.is_empty() {
             return;
         }
@@ -1502,7 +1501,7 @@ mod next_float_batch_tests {
                 slice.from,
                 slice.through,
                 Arc::new(RecordingEncodedChunk {
-                    inner: slice.data,
+                    inner: slice.data.into_arc(),
                     counters: Arc::clone(counters),
                 }) as Arc<dyn EncodedChunk>,
             )
@@ -1993,5 +1992,80 @@ mod go_merge_tests {
         assert!(single.err().is_none(), "silent Next() truncation");
         assert_eq!(single.seek(i64::MAX), ValueType::None);
         assert!(single.err().is_some());
+    }
+
+    #[test]
+    fn non_overlapping_histogram_scan_reuses_other_capacity_and_preserves_rewind() {
+        use mimir_storage::chunk::{new_for_encoding, Encoding};
+        use mimir_tsdb::chunkenc::{Histogram, HistogramSpan};
+
+        let make_hist_chunk = |base_t: i64, count: usize| -> ChunkSlice {
+            let mut data = new_for_encoding(Encoding::PrometheusHistogramChunk).unwrap();
+            for i in 0..count {
+                let ts = base_t + i as i64 * 1_000;
+                let h = Histogram {
+                    schema: 1,
+                    zero_threshold: 0.001,
+                    zero_count: (i as u64 + 1) * 2,
+                    count: (i as u64 + 1) * 4,
+                    sum: (i as f64 + 1.0) * 10.0,
+                    positive_spans: vec![HistogramSpan {
+                        offset: 0,
+                        length: 2,
+                    }],
+                    positive_buckets: vec![1, 1],
+                    ..Default::default()
+                };
+                data.add_histogram(ts, &h).unwrap();
+            }
+            ChunkSlice::new(base_t, base_t + (count as i64 - 1) * 1_000, data)
+        };
+
+        let chunks = vec![
+            make_hist_chunk(0, 30),
+            make_hist_chunk(100_000, 30),
+            make_hist_chunk(200_000, 30),
+        ];
+        let mut it = NonOverlappingIterator::new(chunks);
+        it.prime();
+        let mut seen = Vec::new();
+        let mut cap_after_first_full_batch = 0usize;
+        while it.advance() == ValueType::Histogram {
+            seen.push(it.at_t());
+            if seen.len() == 45 {
+                cap_after_first_full_batch = it.read_ahead.other.capacity();
+                assert!(cap_after_first_full_batch >= BATCH_SIZE);
+            }
+            if seen.len() > 45 {
+                assert_eq!(
+                    it.read_ahead.other.capacity(),
+                    cap_after_first_full_batch,
+                    "read_ahead.other capacity must be reused across histogram batches"
+                );
+            }
+        }
+        assert_eq!(seen.len(), 90);
+        assert!(it.err().is_none());
+
+        // Verify latent-error rewind path on NonOverlappingIterator when a corrupt chunk follows a valid one.
+        let (cut, valid_ts) = truncated_xor_chunk(100_000, 20, 1_000, 6);
+        let first = make_hist_chunk(0, 2);
+        let mut err_it = NonOverlappingIterator::new(vec![first, cut]);
+        err_it.prime();
+        let mut got = Vec::new();
+        while err_it.advance() != ValueType::None {
+            got.push(err_it.at_t());
+        }
+        assert!(
+            err_it.err().is_none(),
+            "decode error stays latent during Next"
+        );
+        let expected_len = 2 + valid_ts.len();
+        assert_eq!(got.len(), expected_len);
+        assert_eq!(err_it.seek_to(i64::MAX), ValueType::None);
+        assert!(
+            err_it.err().is_some(),
+            "Seek must surface latent decode error"
+        );
     }
 }

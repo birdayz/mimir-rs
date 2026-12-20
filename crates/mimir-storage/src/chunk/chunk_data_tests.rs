@@ -9,7 +9,7 @@ mod tests {
         self, CounterResetHeader, FloatHistogram, Histogram, Xor2Chunk, XorChunk,
     };
 
-    use super::super::{decode_tsdb_chunk, ChunkData};
+    use super::super::{decode_tsdb_chunk, ChunkData, ChunkRef};
     use crate::chunk::iterator::{
         new_streaming_iterator, ChunkError, EncodedChunk, Iterator, ValueType, BATCH_SIZE,
     };
@@ -913,5 +913,65 @@ mod tests {
         let owned = ChunkData::from(tsdb);
         assert!(matches!(owned, ChunkData::Owned(_)));
         assert!(ChunkData::shared(chunkenc::Encoding::None, Bytes::new()).is_err());
+    }
+
+    #[test]
+    fn chunk_ref_shared_parity_and_take_iterator() {
+        assert_eq!(std::mem::size_of::<ChunkRef>(), 40);
+
+        for (tsdb_enc, raw) in corpus() {
+            let mimir_enc = Encoding::from_tsdb(tsdb_enc).unwrap();
+            let id = mimir_enc as u8;
+            let bytes = Bytes::from(raw);
+            let ptr = bytes.as_ptr();
+
+            let shared = ChunkRef::from_encoding_id_and_bytes(id, bytes.clone()).unwrap();
+            let dynamic =
+                ChunkRef::from(new_arc_from_encoding_id_and_bytes(id, bytes.clone()).unwrap());
+
+            assert_eq!(shared.encoding(), mimir_enc);
+            assert_eq!(shared.encoding(), dynamic.encoding());
+            assert_eq!(shared.len(), dynamic.len());
+            assert_eq!(shared.is_empty(), dynamic.is_empty());
+            assert_eq!(shared.as_bytes(), dynamic.as_bytes());
+            assert_eq!(
+                shared.as_bytes().as_ptr(),
+                ptr,
+                "zero-copy alias violated for {id}"
+            );
+            assert_eq!(shared.marshal().unwrap(), dynamic.marshal().unwrap());
+
+            let boxed = shared.clone_box();
+            assert_eq!(boxed.encoding(), mimir_enc);
+            assert_eq!(boxed.as_bytes(), bytes.as_ref());
+
+            let mut it_shared = shared.new_iterator(None);
+            let mut it_dyn = dynamic.new_iterator(None);
+            assert_eq!(scan_obs(it_shared.as_mut()), scan_obs(it_dyn.as_mut()));
+
+            let mut owned = shared.clone();
+            let mut it_taken = owned.take_iterator(None);
+            assert!(
+                owned.as_bytes().is_empty(),
+                "take_iterator must leave empty Bytes::new() behind"
+            );
+            let mut it_ref = dynamic.new_iterator(None);
+            assert_eq!(scan_obs(it_taken.as_mut()), scan_obs(it_ref.as_mut()));
+
+            let as_arc = shared.into_arc();
+            assert_eq!(as_arc.encoding(), mimir_enc);
+            assert_eq!(as_arc.as_bytes(), bytes.as_ref());
+        }
+
+        for id in 0..=u8::MAX {
+            let expected =
+                new_arc_from_encoding_id_and_bytes(id, Bytes::from_static(&[0, 1, 2, 3]));
+            let actual =
+                ChunkRef::from_encoding_id_and_bytes(id, Bytes::from_static(&[0, 1, 2, 3]));
+            assert_eq!(expected.is_err(), actual.is_err(), "id={id}");
+            if let (Err(a), Err(b)) = (expected, actual) {
+                assert_eq!(a.to_string(), b.to_string(), "id={id}");
+            }
+        }
     }
 }

@@ -108,6 +108,23 @@ pub fn accumulate_chunks(
     a
 }
 
+/// Owned counterpart of [`accumulate_chunks`] that moves `b` directly when `a`
+/// is empty and moves unique chunks otherwise.
+pub fn accumulate_chunks_owned(
+    mut a: Vec<ingesterpb::Chunk>,
+    b: Vec<ingesterpb::Chunk>,
+) -> Vec<ingesterpb::Chunk> {
+    if a.is_empty() {
+        return b;
+    }
+    for ch in b {
+        if !a.iter().any(|existing| existing == &ch) {
+            a.push(ch);
+        }
+    }
+    a
+}
+
 /// Ported from `util.SerializeProtoResponse` in `pkg/util/http.go` (used by `client_test.go::TestMarshall`).
 pub fn serialize_proto_response<M: prost::Message>(
     msg: &M,
