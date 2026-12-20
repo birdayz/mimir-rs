@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use mimir_querier::batch::{new_chunk_merge_iterator_owned, ChunkSlice};
 use mimir_querier::blocks_store_queryable::ChainedSeries;
-use mimir_storage::chunk::{Encoding, FloatHistogram, Histogram, HistogramSpan};
+use mimir_storage::chunk::{
+    new_for_encoding, Encoding, FloatHistogram, Histogram, HistogramSpan, SamplePair,
+};
 use mimir_storage::series::{Labels, Series, SeriesIterator};
 use mimir_tsdb::chunkenc::CounterResetHint;
 
@@ -107,6 +109,56 @@ fn float_hist_for(series_idx: usize, sample_idx: i64) -> FloatHistogram {
     let mut fh = FloatHistogram::default();
     h.to_float_in_place(&mut fh);
     fh
+}
+
+fn hist_chunk_offset(series_idx: usize, chunk_idx: i64, offset_ms: i64) -> ChunkSlice {
+    let mut raw = mimir_tsdb::chunkenc::HistogramChunk::new();
+    let start = chunk_idx * CHUNK_SAMPLES;
+    let from = BASE_MS + start * STEP_MS + offset_ms;
+    let through = from + (CHUNK_SAMPLES - 1) * STEP_MS;
+    {
+        let mut app = raw.appender().expect("histogram appender");
+        for i in 0..CHUNK_SAMPLES {
+            let sample_idx = start + i;
+            let t = BASE_MS + sample_idx * STEP_MS + offset_ms;
+            let out = app
+                .append_histogram(None, 0, t, &hist_for(series_idx, sample_idx), false)
+                .expect("append histogram");
+            assert!(
+                matches!(
+                    out,
+                    mimir_tsdb::chunkenc::histogram::AppendHistogramOutcome::Appended { .. }
+                ),
+                "histogram chunk unexpectedly split"
+            );
+        }
+    }
+    let data = mimir_storage::chunk::prometheus_chunk::new_from_encoding_id_and_bytes(
+        Encoding::PrometheusHistogramChunk as u8,
+        raw.as_bytes(),
+    )
+    .expect("histogram chunk bytes");
+    ChunkSlice::new(from, through, Arc::from(data))
+}
+
+fn xor_chunk_offset(series_idx: usize, chunk_idx: i64, offset_ms: i64) -> ChunkSlice {
+    let mut data = new_for_encoding(Encoding::PrometheusXorChunk).expect("xor chunk");
+    let start = chunk_idx * CHUNK_SAMPLES;
+    let from = BASE_MS + start * STEP_MS + offset_ms;
+    let through = from + (CHUNK_SAMPLES - 1) * STEP_MS;
+    for i in 0..CHUNK_SAMPLES {
+        let sample_idx = start + i;
+        let t = BASE_MS + sample_idx * STEP_MS + offset_ms;
+        let v = (series_idx as f64) * 0.5 + (sample_idx as f64) * 1.25;
+        let overflow = data
+            .add(SamplePair {
+                timestamp: t,
+                value: v,
+            })
+            .expect("append xor");
+        assert!(overflow.is_none(), "xor chunk unexpectedly split");
+    }
+    ChunkSlice::new(from, through, Arc::from(data))
 }
 
 fn hist_chunk(series_idx: usize, chunk_idx: i64) -> ChunkSlice {
@@ -312,4 +364,91 @@ fn main() {
     measure("chain2_owned", SERIES * SAMPLES_PER_SERIES, || {
         black_box(run_owned(black_box(&chain2)))
     });
+
+    // Nested ChainedSeries over float Xor sources (SG blocks [0,1,2] + ingester [2,3], outer chain sets allow_prefetch=false).
+    let nested_float_series = 500usize;
+    let nested_float: Vec<Arc<dyn Series>> = (0..nested_float_series)
+        .map(|i| {
+            let mk_leaf = |chunks: &[i64], offset_ms: i64| {
+                hist_source(
+                    i,
+                    chunks
+                        .iter()
+                        .map(|&c_idx| xor_chunk_offset(i, c_idx, offset_ms))
+                        .collect(),
+                )
+            };
+            let inner1: Arc<dyn Series> = Arc::new(ChainedSeries::new(
+                labels(i),
+                vec![mk_leaf(&[0, 1, 2], 0), mk_leaf(&[0, 1, 2], 2_500)],
+            ));
+            let inner2: Arc<dyn Series> = Arc::new(ChainedSeries::new(
+                labels(i),
+                vec![mk_leaf(&[2, 3], 5_000), mk_leaf(&[2, 3], 7_500)],
+            ));
+            Arc::new(ChainedSeries::new(labels(i), vec![inner1, inner2])) as Arc<dyn Series>
+        })
+        .collect();
+    let nested_samples_per_series = 10 * CHUNK_SAMPLES as usize;
+    measure(
+        "nested_chain_float_batch",
+        nested_float_series * nested_samples_per_series,
+        || {
+            let mut buf = [(0i64, 0.0f64); 64];
+            let mut total = 0usize;
+            let mut sum = 0u64;
+            for source in black_box(&nested_float) {
+                let mut it = source.iterator();
+                loop {
+                    let (n, vt) = it.next_float_batch(&mut buf, i64::MAX);
+                    for &(t, v) in &buf[..n] {
+                        sum = sum.wrapping_add(t as u64 ^ v.to_bits());
+                    }
+                    total += n;
+                    if vt != mimir_storage::series::ValueType::Float {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(total, nested_float_series * nested_samples_per_series);
+            sum
+        },
+    );
+
+    // 2-source overlapping native histograms exercising heap.len()==1 swap in advance().
+    let chain2_overlap_series = 1_000usize;
+    let chain2_overlap: Vec<Arc<dyn Series>> = (0..chain2_overlap_series)
+        .map(|i| {
+            let s0 = hist_source(
+                i,
+                (0..3).map(|c_idx| hist_chunk_offset(i, c_idx, 0)).collect(),
+            );
+            let s1 = hist_source(
+                i,
+                (0..3)
+                    .map(|c_idx| hist_chunk_offset(i, c_idx, 5_000))
+                    .collect(),
+            );
+            Arc::new(ChainedSeries::new(labels(i), vec![s0, s1])) as Arc<dyn Series>
+        })
+        .collect();
+    measure(
+        "chain_2src_hist_advance",
+        chain2_overlap_series * 2 * SAMPLES_PER_SERIES,
+        || {
+            let mut dst = FloatHistogram::default();
+            let mut total = 0usize;
+            let mut sum = 0u64;
+            for source in black_box(&chain2_overlap) {
+                let mut it = source.iterator();
+                while it.next() != mimir_storage::series::ValueType::None {
+                    let t = it.at_tsdb_float_histogram_into(&mut dst);
+                    sum = sum.wrapping_add(t as u64 ^ checksum(&dst));
+                    total += 1;
+                }
+            }
+            assert_eq!(total, chain2_overlap_series * 2 * SAMPLES_PER_SERIES);
+            sum
+        },
+    );
 }

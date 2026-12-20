@@ -232,6 +232,12 @@ impl Batch {
     pub fn set_iterator_id(&mut self, id: i32) {
         self.iterator_ids[self.index as usize] = id;
     }
+
+    /// Fills `iterator_ids[..self.length]` with `id`.
+    #[inline]
+    pub fn fill_iterator_ids(&mut self, id: i32) {
+        self.iterator_ids[..self.length].fill(id);
+    }
 }
 
 /// Shared interface for encoded chunks (Go `chunk.EncodedChunk`).
@@ -336,6 +342,11 @@ pub trait Iterator: std::fmt::Debug + Send {
     #[doc(hidden)]
     fn reset_chunk(&mut self, _chunk: &ChunkData) -> bool {
         false
+    }
+
+    #[doc(hidden)]
+    fn reset_chunk_owned(&mut self, chunk: &mut Option<ChunkData>) -> bool {
+        chunk.as_ref().is_some_and(|c| self.reset_chunk(c))
     }
 }
 
@@ -1477,6 +1488,18 @@ impl Iterator for StreamingXorIterator {
         self.st.rewind(&self.chunk);
         true
     }
+
+    fn reset_chunk_owned(&mut self, chunk: &mut Option<ChunkData>) -> bool {
+        let Some(c) = chunk.as_ref() else {
+            return false;
+        };
+        if !matches!(c.encoding(), chunkenc::Encoding::Xor) {
+            return false;
+        }
+        self.chunk = chunk.take().expect("checked Some");
+        self.st.rewind(&self.chunk);
+        true
+    }
 }
 
 #[inline]
@@ -1501,8 +1524,9 @@ fn xor_read_bits(
         }
         (*trailing, mb)
     } else {
-        let nl = br.read_bits(5)? as u8;
-        let mut mb = br.read_bits(6)? as u8;
+        let bits = br.read_bits(11)?;
+        let nl = (bits >> 6) as u8;
+        let mut mb = (bits & 0x3f) as u8;
         if mb == 0 {
             mb = 64;
         }
@@ -2330,6 +2354,18 @@ impl Iterator for StreamingXor2Iterator {
         self.st.rewind(self.chunk.as_bytes());
         true
     }
+
+    fn reset_chunk_owned(&mut self, chunk: &mut Option<ChunkData>) -> bool {
+        let Some(c) = chunk.as_ref() else {
+            return false;
+        };
+        if !matches!(c.encoding(), chunkenc::Encoding::Xor2) {
+            return false;
+        }
+        self.chunk = chunk.take().expect("checked Some");
+        self.st.rewind(self.chunk.as_bytes());
+        true
+    }
 }
 
 const HISTOGRAM_HEADER_SIZE: usize = 3;
@@ -2450,6 +2486,81 @@ impl HistogramState {
         self.reduced_for_num_read = self.num_read;
     }
 
+    #[cold]
+    #[inline(never)]
+    fn decode_first_br(
+        &mut self,
+        br: &mut chunkenc::bstream::BitReader<'_>,
+    ) -> Result<bool, TsdbChunkError> {
+        let prev_t = self.t;
+        let (schema, zero_threshold) = chunkenc::histogram_meta::read_histogram_chunk_layout_into(
+            br,
+            &mut self.current.positive_spans,
+            &mut self.current.negative_spans,
+            &mut self.current.custom_values,
+        )?;
+        if !chunkenc::histogram_model::is_known_schema(schema) {
+            return Err(TsdbChunkError::UnknownSchema(schema));
+        }
+        let (Some(num_p), Some(num_n)) = (
+            checked_count_spans(&self.current.positive_spans),
+            checked_count_spans(&self.current.negative_spans),
+        ) else {
+            return Err(TsdbChunkError::InvalidChunk);
+        };
+        let Some(total_buckets) = num_p.checked_add(num_n) else {
+            return Err(TsdbChunkError::InvalidChunk);
+        };
+        if total_buckets > br.remaining_bits() || total_buckets > 1_000_000 {
+            return Err(TsdbChunkError::InvalidChunk);
+        }
+
+        self.current.schema = schema;
+        self.current.zero_threshold = zero_threshold;
+        self.needs_reduce = schema > chunkenc::EXPONENTIAL_SCHEMA_MAX
+            && schema <= chunkenc::EXPONENTIAL_SCHEMA_MAX_RESERVED;
+
+        self.current.positive_buckets.clear();
+        self.current.positive_buckets.resize(num_p, 0);
+        self.p_buckets_delta.clear();
+        self.p_buckets_delta.resize(num_p, 0);
+        self.current.negative_buckets.clear();
+        self.current.negative_buckets.resize(num_n, 0);
+        self.n_buckets_delta.clear();
+        self.n_buckets_delta.resize(num_n, 0);
+
+        self.t = chunkenc::varbit::read_varbit_int_strict(br)?;
+        self.current.count = chunkenc::varbit::read_varbit_uint(br)?;
+        self.current.zero_count = chunkenc::varbit::read_varbit_uint(br)?;
+        self.current.sum = f64::from_bits(br.read_bits(64)?);
+
+        for slot in &mut self.current.positive_buckets {
+            *slot = chunkenc::varbit::read_varbit_int_strict(br)?;
+        }
+        for slot in &mut self.current.negative_buckets {
+            *slot = chunkenc::varbit::read_varbit_int_strict(br)?;
+        }
+        if self.needs_reduce {
+            validate_spans_for_reduce(
+                &self.current.positive_spans,
+                self.current.positive_buckets.len(),
+            )?;
+            validate_spans_for_reduce(
+                &self.current.negative_spans,
+                self.current.negative_buckets.len(),
+            )?;
+        }
+
+        self.num_read += 1;
+        self.current.counter_reset_hint =
+            counter_reset_hint_from_header(self.counter_reset_header, self.num_read);
+        if self.has_st {
+            self.st_dec.decode(br, self.num_read, self.t, prev_t)?;
+        }
+        self.has_current = true;
+        Ok(true)
+    }
+
     fn decode_next_br(
         &mut self,
         br: &mut chunkenc::bstream::BitReader<'_>,
@@ -2457,83 +2568,20 @@ impl HistogramState {
         if self.num_read == self.num_total {
             return Ok(false);
         }
-        let prev_t = self.t;
         if self.num_read == 0 {
-            let layout = chunkenc::histogram_meta::read_histogram_chunk_layout(br)?;
-            if !chunkenc::histogram_model::is_known_schema(layout.schema) {
-                return Err(TsdbChunkError::UnknownSchema(layout.schema));
-            }
-            let (Some(num_p), Some(num_n)) = (
-                checked_count_spans(&layout.positive_spans),
-                checked_count_spans(&layout.negative_spans),
-            ) else {
-                return Err(TsdbChunkError::InvalidChunk);
-            };
-            let Some(total_buckets) = num_p.checked_add(num_n) else {
-                return Err(TsdbChunkError::InvalidChunk);
-            };
-            if total_buckets > br.remaining_bits() || total_buckets > 1_000_000 {
-                return Err(TsdbChunkError::InvalidChunk);
-            }
-
-            self.current.schema = layout.schema;
-            self.current.zero_threshold = layout.zero_threshold;
-            self.current.positive_spans = layout.positive_spans;
-            self.current.negative_spans = layout.negative_spans;
-            self.current.custom_values = layout.custom_values;
-            self.needs_reduce = layout.schema > chunkenc::EXPONENTIAL_SCHEMA_MAX
-                && layout.schema <= chunkenc::EXPONENTIAL_SCHEMA_MAX_RESERVED;
-
-            self.current.positive_buckets.clear();
-            self.current.positive_buckets.resize(num_p, 0);
-            self.p_buckets_delta.clear();
-            self.p_buckets_delta.resize(num_p, 0);
-            self.current.negative_buckets.clear();
-            self.current.negative_buckets.resize(num_n, 0);
-            self.n_buckets_delta.clear();
-            self.n_buckets_delta.resize(num_n, 0);
-
-            self.t = chunkenc::varbit::read_varbit_int(br)?;
-            self.current.count = chunkenc::varbit::read_varbit_uint(br)?;
-            self.current.zero_count = chunkenc::varbit::read_varbit_uint(br)?;
-            self.current.sum = f64::from_bits(br.read_bits(64)?);
-
-            for slot in &mut self.current.positive_buckets {
-                *slot = chunkenc::varbit::read_varbit_int(br)?;
-            }
-            for slot in &mut self.current.negative_buckets {
-                *slot = chunkenc::varbit::read_varbit_int(br)?;
-            }
-            if self.needs_reduce {
-                validate_spans_for_reduce(
-                    &self.current.positive_spans,
-                    self.current.positive_buckets.len(),
-                )?;
-                validate_spans_for_reduce(
-                    &self.current.negative_spans,
-                    self.current.negative_buckets.len(),
-                )?;
-            }
-
-            self.num_read += 1;
-            self.current.counter_reset_hint =
-                counter_reset_hint_from_header(self.counter_reset_header, self.num_read);
-            if self.has_st {
-                self.st_dec.decode(br, self.num_read, self.t, prev_t)?;
-            }
-            self.has_current = true;
-            return Ok(true);
+            return self.decode_first_br(br);
         }
+        let prev_t = self.t;
 
-        let t_dod = chunkenc::varbit::read_varbit_int(br)?;
+        let t_dod = chunkenc::varbit::read_varbit_int_strict(br)?;
         self.t_delta = self.t_delta.wrapping_add(t_dod);
         self.t = self.t.wrapping_add(self.t_delta);
 
-        let cnt_dod = chunkenc::varbit::read_varbit_int(br)?;
+        let cnt_dod = chunkenc::varbit::read_varbit_int_strict(br)?;
         self.cnt_delta = self.cnt_delta.wrapping_add(cnt_dod);
         self.current.count = (self.current.count as i64).wrapping_add(self.cnt_delta) as u64;
 
-        let z_cnt_dod = chunkenc::varbit::read_varbit_int(br)?;
+        let z_cnt_dod = chunkenc::varbit::read_varbit_int_strict(br)?;
         self.z_cnt_delta = self.z_cnt_delta.wrapping_add(z_cnt_dod);
         self.current.zero_count =
             (self.current.zero_count as i64).wrapping_add(self.z_cnt_delta) as u64;
@@ -2546,17 +2594,17 @@ impl HistogramState {
         )?;
 
         if !chunkenc::is_stale_nan(self.current.sum) {
-            for i in 0..self.current.positive_buckets.len() {
-                let dod = chunkenc::varbit::read_varbit_int(br)?;
-                self.p_buckets_delta[i] = self.p_buckets_delta[i].wrapping_add(dod);
-                self.current.positive_buckets[i] =
-                    self.current.positive_buckets[i].wrapping_add(self.p_buckets_delta[i]);
+            if !self.current.positive_buckets.is_empty() {
+                br.decode_varbit_int_deltas_strict(
+                    &mut self.current.positive_buckets,
+                    &mut self.p_buckets_delta,
+                )?;
             }
-            for i in 0..self.current.negative_buckets.len() {
-                let dod = chunkenc::varbit::read_varbit_int(br)?;
-                self.n_buckets_delta[i] = self.n_buckets_delta[i].wrapping_add(dod);
-                self.current.negative_buckets[i] =
-                    self.current.negative_buckets[i].wrapping_add(self.n_buckets_delta[i]);
+            if !self.current.negative_buckets.is_empty() {
+                br.decode_varbit_int_deltas_strict(
+                    &mut self.current.negative_buckets,
+                    &mut self.n_buckets_delta,
+                )?;
             }
         }
 
@@ -2889,6 +2937,21 @@ impl Iterator for StreamingHistogramIterator {
         self.st.rewind(&self.chunk);
         true
     }
+
+    fn reset_chunk_owned(&mut self, chunk: &mut Option<ChunkData>) -> bool {
+        let Some(c) = chunk.as_ref() else {
+            return false;
+        };
+        if !matches!(
+            c.encoding(),
+            chunkenc::Encoding::Histogram | chunkenc::Encoding::HistogramSt
+        ) {
+            return false;
+        }
+        self.chunk = chunk.take().expect("checked Some");
+        self.st.rewind(&self.chunk);
+        true
+    }
 }
 
 #[derive(Debug)]
@@ -3019,6 +3082,85 @@ impl FloatHistogramState {
         self.reduced_for_num_read = self.num_read;
     }
 
+    #[cold]
+    #[inline(never)]
+    fn decode_first_br(
+        &mut self,
+        br: &mut chunkenc::bstream::BitReader<'_>,
+    ) -> Result<bool, TsdbChunkError> {
+        let prev_t = self.t;
+        let (schema, zero_threshold) = chunkenc::histogram_meta::read_histogram_chunk_layout_into(
+            br,
+            &mut self.current.positive_spans,
+            &mut self.current.negative_spans,
+            &mut self.current.custom_values,
+        )?;
+        if !chunkenc::histogram_model::is_known_schema(schema) {
+            return Err(TsdbChunkError::UnknownSchema(schema));
+        }
+        let (Some(num_p), Some(num_n)) = (
+            checked_count_spans(&self.current.positive_spans),
+            checked_count_spans(&self.current.negative_spans),
+        ) else {
+            return Err(TsdbChunkError::InvalidChunk);
+        };
+        let Some(total_buckets) = num_p.checked_add(num_n) else {
+            return Err(TsdbChunkError::InvalidChunk);
+        };
+        if total_buckets > br.remaining_bits() / 64 || total_buckets > 1_000_000 {
+            return Err(TsdbChunkError::InvalidChunk);
+        }
+
+        self.current.schema = schema;
+        self.current.zero_threshold = zero_threshold;
+        self.needs_reduce = schema > chunkenc::EXPONENTIAL_SCHEMA_MAX
+            && schema <= chunkenc::EXPONENTIAL_SCHEMA_MAX_RESERVED;
+
+        self.current.positive_buckets.clear();
+        self.current.positive_buckets.resize(num_p, 0.0);
+        self.p_buckets_leading.clear();
+        self.p_buckets_leading.resize(num_p, 0);
+        self.p_buckets_trailing.clear();
+        self.p_buckets_trailing.resize(num_p, 0);
+        self.current.negative_buckets.clear();
+        self.current.negative_buckets.resize(num_n, 0.0);
+        self.n_buckets_leading.clear();
+        self.n_buckets_leading.resize(num_n, 0);
+        self.n_buckets_trailing.clear();
+        self.n_buckets_trailing.resize(num_n, 0);
+
+        self.t = chunkenc::varbit::read_varbit_int_strict(br)?;
+        self.current.count = f64::from_bits(br.read_bits(64)?);
+        self.current.zero_count = f64::from_bits(br.read_bits(64)?);
+        self.current.sum = f64::from_bits(br.read_bits(64)?);
+
+        for slot in &mut self.current.positive_buckets {
+            *slot = f64::from_bits(br.read_bits(64)?);
+        }
+        for slot in &mut self.current.negative_buckets {
+            *slot = f64::from_bits(br.read_bits(64)?);
+        }
+        if self.needs_reduce {
+            validate_spans_for_reduce(
+                &self.current.positive_spans,
+                self.current.positive_buckets.len(),
+            )?;
+            validate_spans_for_reduce(
+                &self.current.negative_spans,
+                self.current.negative_buckets.len(),
+            )?;
+        }
+
+        self.num_read += 1;
+        self.current.counter_reset_hint =
+            counter_reset_hint_from_header(self.counter_reset_header, self.num_read);
+        if self.has_st {
+            self.st_dec.decode(br, self.num_read, self.t, prev_t)?;
+        }
+        self.has_current = true;
+        Ok(true)
+    }
+
     fn decode_next_br(
         &mut self,
         br: &mut chunkenc::bstream::BitReader<'_>,
@@ -3026,79 +3168,12 @@ impl FloatHistogramState {
         if self.num_read == self.num_total {
             return Ok(false);
         }
-        let prev_t = self.t;
         if self.num_read == 0 {
-            let layout = chunkenc::histogram_meta::read_histogram_chunk_layout(br)?;
-            if !chunkenc::histogram_model::is_known_schema(layout.schema) {
-                return Err(TsdbChunkError::UnknownSchema(layout.schema));
-            }
-            let (Some(num_p), Some(num_n)) = (
-                checked_count_spans(&layout.positive_spans),
-                checked_count_spans(&layout.negative_spans),
-            ) else {
-                return Err(TsdbChunkError::InvalidChunk);
-            };
-            let Some(total_buckets) = num_p.checked_add(num_n) else {
-                return Err(TsdbChunkError::InvalidChunk);
-            };
-            if total_buckets > br.remaining_bits() / 64 || total_buckets > 1_000_000 {
-                return Err(TsdbChunkError::InvalidChunk);
-            }
-
-            self.current.schema = layout.schema;
-            self.current.zero_threshold = layout.zero_threshold;
-            self.current.positive_spans = layout.positive_spans;
-            self.current.negative_spans = layout.negative_spans;
-            self.current.custom_values = layout.custom_values;
-            self.needs_reduce = layout.schema > chunkenc::EXPONENTIAL_SCHEMA_MAX
-                && layout.schema <= chunkenc::EXPONENTIAL_SCHEMA_MAX_RESERVED;
-
-            self.current.positive_buckets.clear();
-            self.current.positive_buckets.resize(num_p, 0.0);
-            self.p_buckets_leading.clear();
-            self.p_buckets_leading.resize(num_p, 0);
-            self.p_buckets_trailing.clear();
-            self.p_buckets_trailing.resize(num_p, 0);
-            self.current.negative_buckets.clear();
-            self.current.negative_buckets.resize(num_n, 0.0);
-            self.n_buckets_leading.clear();
-            self.n_buckets_leading.resize(num_n, 0);
-            self.n_buckets_trailing.clear();
-            self.n_buckets_trailing.resize(num_n, 0);
-
-            self.t = chunkenc::varbit::read_varbit_int(br)?;
-            self.current.count = f64::from_bits(br.read_bits(64)?);
-            self.current.zero_count = f64::from_bits(br.read_bits(64)?);
-            self.current.sum = f64::from_bits(br.read_bits(64)?);
-
-            for slot in &mut self.current.positive_buckets {
-                *slot = f64::from_bits(br.read_bits(64)?);
-            }
-            for slot in &mut self.current.negative_buckets {
-                *slot = f64::from_bits(br.read_bits(64)?);
-            }
-            if self.needs_reduce {
-                validate_spans_for_reduce(
-                    &self.current.positive_spans,
-                    self.current.positive_buckets.len(),
-                )?;
-                validate_spans_for_reduce(
-                    &self.current.negative_spans,
-                    self.current.negative_buckets.len(),
-                )?;
-            }
-
-            self.num_read += 1;
-            self.current.counter_reset_hint =
-                counter_reset_hint_from_header(self.counter_reset_header, self.num_read);
-            if self.has_st {
-                self.st_dec.decode(br, self.num_read, self.t, prev_t)?;
-            }
-            self.has_current = true;
-            return Ok(true);
+            return self.decode_first_br(br);
         }
+        let prev_t = self.t;
 
-        let t_dod = chunkenc::varbit::read_varbit_int(br)?;
+        let t_dod = chunkenc::varbit::read_varbit_int_strict(br)?;
         self.t_delta = self.t_delta.wrapping_add(t_dod);
         self.t = self.t.wrapping_add(self.t_delta);
 
@@ -3434,18 +3509,34 @@ impl Iterator for StreamingFloatHistogramIterator {
         self.st.rewind(&self.chunk);
         true
     }
+
+    fn reset_chunk_owned(&mut self, chunk: &mut Option<ChunkData>) -> bool {
+        let Some(c) = chunk.as_ref() else {
+            return false;
+        };
+        if !matches!(
+            c.encoding(),
+            chunkenc::Encoding::FloatHistogram | chunkenc::Encoding::FloatHistogramSt
+        ) {
+            return false;
+        }
+        self.chunk = chunk.take().expect("checked Some");
+        self.st.rewind(&self.chunk);
+        true
+    }
 }
 
 pub(crate) fn new_streaming_iterator(
     chunk: impl Into<ChunkData>,
     reuse: Option<Box<dyn Iterator>>,
 ) -> Box<dyn Iterator> {
-    let chunk = chunk.into();
+    let mut chunk = Some(chunk.into());
     if let Some(mut it) = reuse {
-        if it.reset_chunk(&chunk) {
+        if it.reset_chunk_owned(&mut chunk) {
             return it;
         }
     }
+    let chunk = chunk.expect("chunk unconsumed when reset_chunk_owned returned false");
     match chunk.encoding() {
         chunkenc::Encoding::Xor => Box::new(StreamingXorIterator::new(chunk)),
         chunkenc::Encoding::Xor2 => Box::new(StreamingXor2Iterator::new(chunk)),
@@ -5629,5 +5720,103 @@ mod streaming_xor_tests {
                 assert_eq!(fallback.at_st(), dec.at_st());
             }
         }
+    }
+
+    #[test]
+    fn reset_chunk_owned_moves_without_cloning_and_reuses_histogram_layout_across_mixed_schemas() {
+        use std::sync::Arc;
+
+        let make_hist_chunk = |h: Histogram| -> Arc<chunkenc::EncodedChunk> {
+            let mut c = chunkenc::HistogramChunk::new();
+            {
+                let mut app = c.appender().unwrap();
+                app.append_histogram(None, 0, 1_000, &h, false).unwrap();
+                app.append_histogram(None, 0, 2_000, &h, false).unwrap();
+            }
+            Arc::new(chunkenc::EncodedChunk::Histogram(c))
+        };
+
+        let exp_hist = Histogram {
+            schema: 0,
+            zero_threshold: 0.001,
+            zero_count: 2,
+            count: 10,
+            sum: 12.5,
+            positive_spans: vec![chunkenc::HistogramSpan {
+                offset: 0,
+                length: 3,
+            }],
+            positive_buckets: vec![2, 1, 2],
+            negative_spans: vec![chunkenc::HistogramSpan {
+                offset: -1,
+                length: 2,
+            }],
+            negative_buckets: vec![1, 1],
+            ..Default::default()
+        };
+        let custom_hist = Histogram {
+            schema: chunkenc::CUSTOM_BUCKETS_SCHEMA,
+            count: 6,
+            sum: 4.5,
+            positive_spans: vec![chunkenc::HistogramSpan {
+                offset: 0,
+                length: 2,
+            }],
+            positive_buckets: vec![3, 0],
+            custom_values: vec![0.1, 1.0, 10.0],
+            ..Default::default()
+        };
+        let stale_hist = Histogram {
+            schema: 0,
+            sum: chunkenc::stale_nan(),
+            ..Default::default()
+        };
+
+        let c_exp = make_hist_chunk(exp_hist.clone());
+        let c_custom = make_hist_chunk(custom_hist.clone());
+        let c_stale = make_hist_chunk(stale_hist);
+        let c_xor = {
+            let mut xc = chunkenc::XorChunk::new();
+            {
+                let mut app = xc.appender().unwrap();
+                app.append(0, 1_000, 1.0).unwrap();
+            }
+            Arc::new(chunkenc::EncodedChunk::Xor(xc))
+        };
+
+        let mut it = new_streaming_iterator(Arc::clone(&c_exp), None);
+        assert_eq!(it.scan(), ValueType::Histogram);
+        assert_eq!(it.at_histogram().1.positive_buckets.len(), 3);
+
+        // Compatible owned reset takes the Option without incrementing Arc strong_count.
+        let mut opt_custom = Some(ChunkData::Owned(Arc::clone(&c_custom)));
+        assert_eq!(Arc::strong_count(&c_custom), 2);
+        assert!(it.reset_chunk_owned(&mut opt_custom));
+        assert!(opt_custom.is_none());
+        assert_eq!(Arc::strong_count(&c_custom), 2);
+        assert_eq!(it.scan(), ValueType::Histogram);
+        let (_, h) = it.at_histogram();
+        assert_eq!(h.schema, chunkenc::CUSTOM_BUCKETS_SCHEMA);
+        assert_eq!(h.custom_values, vec![0.1, 1.0, 10.0]);
+        assert!(h.negative_spans.is_empty());
+
+        // Incompatible owned reset leaves Option untouched.
+        let mut opt_xor = Some(ChunkData::Owned(Arc::clone(&c_xor)));
+        assert!(!it.reset_chunk_owned(&mut opt_xor));
+        assert!(opt_xor.is_some());
+
+        // Reuse back onto stale NaN and then back to exp schema.
+        let mut opt_stale = Some(ChunkData::Owned(Arc::clone(&c_stale)));
+        assert!(it.reset_chunk_owned(&mut opt_stale));
+        assert_eq!(it.scan(), ValueType::Histogram);
+        assert!(chunkenc::is_stale_nan(it.at_histogram().1.sum));
+
+        let mut opt_exp = Some(ChunkData::Owned(Arc::clone(&c_exp)));
+        assert!(it.reset_chunk_owned(&mut opt_exp));
+        assert_eq!(it.scan(), ValueType::Histogram);
+        let (_, h2) = it.at_histogram();
+        assert_eq!(h2.schema, 0);
+        assert_eq!(h2.negative_spans.len(), 1);
+        assert!(h2.custom_values.is_empty());
     }
 }

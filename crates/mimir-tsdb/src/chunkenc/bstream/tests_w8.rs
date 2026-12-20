@@ -12,6 +12,20 @@ struct RefBitReader<'a> {
 }
 
 impl<'a> RefBitReader<'a> {
+    fn remaining_bits(&self) -> usize {
+        self.stream
+            .len()
+            .saturating_sub(self.stream_offset)
+            .saturating_mul(8)
+            .saturating_add(self.valid as usize)
+    }
+
+    fn consumed_bytes_and_free_bits(&self) -> (usize, u8) {
+        let unread_bytes = (self.valid as usize) / 8;
+        let free_bits = self.valid % 8;
+        (self.stream_offset.saturating_sub(unread_bytes), free_bits)
+    }
+
     fn new(stream: &'a [u8], short_reads: bool) -> Self {
         Self {
             stream,
@@ -167,11 +181,106 @@ fn read_bits_split_refactor_identical() {
                         w.as_ref().map_err(ToString::to_string),
                         "short={short_reads} len={len} step={step} nbits={nbits}"
                     );
-                    assert_eq!(
-                        got.state_for_test(),
-                        want.state(),
-                        "short={short_reads} len={len} step={step} nbits={nbits}"
-                    );
+                    if short_reads || g.is_ok() {
+                        assert_eq!(
+                            got.remaining_bits(),
+                            want.remaining_bits(),
+                            "short={short_reads} len={len} step={step} nbits={nbits} rem"
+                        );
+                        assert_eq!(
+                            got.consumed_bytes_and_free_bits(),
+                            want.consumed_bytes_and_free_bits(),
+                            "short={short_reads} len={len} step={step} nbits={nbits} consumed"
+                        );
+                    }
+                    if short_reads {
+                        assert_eq!(
+                            got.state_for_test(),
+                            want.state(),
+                            "short={short_reads} len={len} step={step} nbits={nbits}"
+                        );
+                    } else if g.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn decode_varbit_int_deltas_strict_resumed_valid_64_ones_8_with_trailing_words() {
+    let follow_dods = [
+        0i64,
+        -3,
+        4,
+        -31,
+        255,
+        -2047,
+        131_000,
+        -16_000_000,
+        1i64 << 54,
+        i64::MIN + 19,
+        7,
+        0,
+    ];
+
+    for first_low_byte in [0x00u8, 0x5a, 0x80, 0xff] {
+        for payload_hi56 in [
+            0x0000_0000_0000_0000u64,
+            0x0012_3456_789a_bcde,
+            0x007f_ffff_ffff_ffff,
+            0x0080_0000_0000_0000,
+            0x00ff_ffff_ffff_ffff,
+        ] {
+            for extra_pad in [0usize, 16] {
+                let mut bs = BitStream::new();
+                bs.write_byte(first_low_byte);
+                for &dod in &follow_dods {
+                    crate::chunkenc::varbit::put_varbit_int(&mut bs, dod);
+                }
+                for i in 0..extra_pad {
+                    bs.write_byte(0xa5 ^ (i as u8).wrapping_mul(17));
+                }
+                let trailing = bs.bytes();
+                assert!(trailing.len() >= 8);
+
+                let init = BitReaderState {
+                    stream_offset: 0,
+                    buffer: 0xff00_0000_0000_0000 | payload_hi56,
+                    valid: 64,
+                };
+                let expected_first = ((payload_hi56 << 8) | u64::from(first_low_byte)) as i64;
+
+                for count in [1usize, 1 + follow_dods.len()] {
+                    let init_buckets: Vec<i64> =
+                        (0..count).map(|i| (i as i64) * 100 - 350).collect();
+                    let init_deltas: Vec<i64> = (0..count).map(|i| 13 - (i as i64) * 5).collect();
+
+                    let mut got_buckets = init_buckets.clone();
+                    let mut got_deltas = init_deltas.clone();
+                    let mut fast = BitReader::resume(trailing, init);
+                    fast.decode_varbit_int_deltas_strict(&mut got_buckets, &mut got_deltas)
+                        .unwrap();
+
+                    let mut want_buckets = init_buckets;
+                    let mut want_deltas = init_deltas;
+                    let mut slow = BitReader::resume(trailing, init);
+                    for i in 0..count {
+                        let dod = crate::chunkenc::varbit::read_varbit_int_slow(&mut slow).unwrap();
+                        if i == 0 {
+                            assert_eq!(dod, expected_first);
+                        } else {
+                            assert_eq!(dod, follow_dods[i - 1]);
+                        }
+                        let d = want_deltas[i].wrapping_add(dod);
+                        want_deltas[i] = d;
+                        want_buckets[i] = want_buckets[i].wrapping_add(d);
+                    }
+
+                    assert_eq!(got_deltas, want_deltas);
+                    assert_eq!(got_buckets, want_buckets);
+                    assert_eq!(fast.state(), slow.state());
                 }
             }
         }

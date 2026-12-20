@@ -623,6 +623,7 @@ impl<'a> BitReader<'a> {
         self.read_bits_short_tail(nbits)
     }
 
+    #[cold]
     #[inline(never)]
     fn read_bits_strict_split(&mut self, nbits: u8) -> Result<u64, ChunkError> {
         if self.valid == 0 && !self.load_next_buffer(nbits) {
@@ -680,9 +681,9 @@ impl<'a> BitReader<'a> {
     /// Reads one varbit item as its decode-table entry plus raw value bits
     /// without changing the state the bit-serial reader would leave behind.
     ///
-    /// Short-tail readers and layouts that would need a tail load or more than
-    /// one full-word load return None with the reader unchanged; the caller then
-    /// uses the slow path.
+    /// Short-tail readers, truncated items at EOF, and items spanning more than
+    /// one additional load return `None` with the reader unchanged; the caller
+    /// then uses the slow path.
     #[inline(always)]
     pub(crate) fn read_varbit_ones_bits_fast(
         &mut self,
@@ -690,6 +691,14 @@ impl<'a> BitReader<'a> {
         if self.short_reads {
             return None;
         }
+        self.read_varbit_ones_bits_fast_strict()
+    }
+
+    #[inline(always)]
+    pub(crate) fn read_varbit_ones_bits_fast_strict(
+        &mut self,
+    ) -> Option<(&'static super::varbit::VarbitEntry, u64)> {
+        debug_assert!(self.is_strict());
         let v = self.valid;
         if v != 0 {
             if self.buffer & (1u64 << (v - 1)) == 0 {
@@ -714,15 +723,56 @@ impl<'a> BitReader<'a> {
         &mut self,
     ) -> Option<(&'static super::varbit::VarbitEntry, u64)> {
         let off = self.stream_offset;
-        if off + 8 >= self.stream.len() {
+        if let Some(bytes) = self.stream.get(off..off + 8) {
+            let w = u64::from_be_bytes(<[u8; 8]>::try_from(bytes).ok()?);
+            let v = u32::from(self.valid);
+            let hi = self.buffer & bitmask(self.valid);
+            let combined = (u128::from(hi) << 64) | u128::from(w);
+            let total = v + 64;
+            let top = (combined >> (total - 8)) as u8;
+            let ones = top.leading_ones() as usize;
+            let entry = &super::varbit::VARBIT_TABLE[ones];
+            let need = u32::from(entry.need);
+            debug_assert!(need > v);
+            if need > total {
+                return None;
+            }
+            let rem = total - need;
+            let bits = ((combined >> rem) as u64) & entry.mask;
+            self.buffer = w;
+            self.stream_offset = off + 8;
+            self.valid = rem as u8;
+            return Some((entry, bits));
+        }
+        self.read_varbit_ones_bits_tail()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_varbit_ones_bits_tail(&mut self) -> Option<(&'static super::varbit::VarbitEntry, u64)> {
+        let off = self.stream_offset;
+        let len = self.stream.len();
+        if off >= len {
             return None;
         }
-        let w = u64::from_be_bytes(<[u8; 8]>::try_from(self.stream.get(off..off + 8)?).ok()?);
+        let rem_bytes = len - off;
+        let mut w = 0u64;
+        for &b in &self.stream[off..len] {
+            w = (w << 8) | u64::from(b);
+        }
+        let loaded_bits = (rem_bytes * 8) as u32;
         let v = u32::from(self.valid);
         let hi = self.buffer & bitmask(self.valid);
-        let combined = (u128::from(hi) << 64) | u128::from(w);
-        let total = v + 64;
-        let top = (combined >> (total - 8)) as u8;
+        let combined = (u128::from(hi) << loaded_bits) | u128::from(w);
+        let total = v + loaded_bits;
+        if total == 0 {
+            return None;
+        }
+        let top = if total >= 8 {
+            (combined >> (total - 8)) as u8
+        } else {
+            (combined << (8 - total)) as u8
+        };
         let ones = top.leading_ones() as usize;
         let entry = &super::varbit::VARBIT_TABLE[ones];
         let need = u32::from(entry.need);
@@ -733,9 +783,128 @@ impl<'a> BitReader<'a> {
         let rem = total - need;
         let bits = ((combined >> rem) as u64) & entry.mask;
         self.buffer = w;
-        self.stream_offset = off + 8;
+        self.stream_offset = off + rem_bytes;
         self.valid = rem as u8;
         Some((entry, bits))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_varbit_int_boundary_or_slow(
+        &mut self,
+        buf: &mut u64,
+        v: &mut u8,
+        off: &mut usize,
+    ) -> Result<i64, ChunkError> {
+        self.buffer = *buf;
+        self.valid = *v;
+        self.stream_offset = *off;
+        let dod = if let Some((entry, bits)) = self.read_varbit_ones_bits_boundary() {
+            super::varbit::varbit_sign_entry(entry, bits)
+        } else {
+            super::varbit::read_varbit_int_slow(self)?
+        };
+        *buf = self.buffer;
+        *v = self.valid;
+        *off = self.stream_offset;
+        Ok(dod)
+    }
+
+    /// Decodes `buckets.len()` varbit delta-of-deltas into `buckets` and `deltas`
+    /// while keeping reader state in local registers.
+    #[inline]
+    pub fn decode_varbit_int_deltas_strict(
+        &mut self,
+        buckets: &mut [i64],
+        deltas: &mut [i64],
+    ) -> Result<(), ChunkError> {
+        debug_assert!(self.is_strict());
+        assert_eq!(buckets.len(), deltas.len());
+        let mut buf = self.buffer;
+        let mut v = self.valid;
+        let mut off = self.stream_offset;
+        let stream = self.stream;
+
+        for (bucket, delta) in buckets.iter_mut().zip(deltas.iter_mut()) {
+            if v >= 5 {
+                let top2 = (buf >> (v - 2)) & 0b11;
+                if top2 < 2 {
+                    v -= 1;
+                    *bucket = bucket.wrapping_add(*delta);
+                    continue;
+                }
+                if top2 == 2 {
+                    v -= 5;
+                    let raw = ((buf >> v) & 0x7) as i64;
+                    let dod = ((raw + 3) & 7) - 3;
+                    let d = delta.wrapping_add(dod);
+                    *delta = d;
+                    *bucket = bucket.wrapping_add(d);
+                    continue;
+                }
+            } else if v != 0 && (buf & (1u64 << (v - 1))) == 0 {
+                v -= 1;
+                *bucket = bucket.wrapping_add(*delta);
+                continue;
+            }
+            let dod = if v != 0 {
+                let aligned = buf << (64 - v);
+                let ones = (!aligned).leading_zeros().min(8) as usize;
+                let entry = &super::varbit::VARBIT_TABLE[ones];
+                if entry.need <= v {
+                    v -= entry.need;
+                    let bits = (buf >> v) & entry.mask;
+                    super::varbit::varbit_sign_entry(entry, bits)
+                } else if let Some(bytes) = (ones < 8).then(|| stream.get(off..off + 8)).flatten() {
+                    let w = u64::from_be_bytes(<[u8; 8]>::try_from(bytes).unwrap());
+                    let hi64 = (buf << (64 - v)) | (w >> v);
+                    let true_ones = (!hi64).leading_zeros().min(8) as usize;
+                    if true_ones < 8 {
+                        let true_entry = &super::varbit::VARBIT_TABLE[true_ones];
+                        let bits = (hi64 >> (64 - true_entry.need)) & true_entry.mask;
+                        buf = w;
+                        off += 8;
+                        v = (64 + v) - true_entry.need;
+                        super::varbit::varbit_sign_entry(true_entry, bits)
+                    } else {
+                        self.decode_varbit_int_boundary_or_slow(&mut buf, &mut v, &mut off)?
+                    }
+                } else {
+                    self.decode_varbit_int_boundary_or_slow(&mut buf, &mut v, &mut off)?
+                }
+            } else if let Some(bytes) = stream.get(off..off + 8) {
+                let w = u64::from_be_bytes(<[u8; 8]>::try_from(bytes).unwrap());
+                if (w >> 63) == 0 {
+                    buf = w;
+                    off += 8;
+                    v = 63;
+                    *bucket = bucket.wrapping_add(*delta);
+                    continue;
+                }
+                let ones = (!w).leading_zeros().min(8) as usize;
+                let entry = &super::varbit::VARBIT_TABLE[ones];
+                if entry.need <= 64 {
+                    buf = w;
+                    off += 8;
+                    v = 64 - entry.need;
+                    let bits = (w >> v) & entry.mask;
+                    super::varbit::varbit_sign_entry(entry, bits)
+                } else {
+                    self.decode_varbit_int_boundary_or_slow(&mut buf, &mut v, &mut off)?
+                }
+            } else {
+                self.decode_varbit_int_boundary_or_slow(&mut buf, &mut v, &mut off)?
+            };
+
+            let d = delta.wrapping_add(dod);
+            *delta = d;
+            *bucket = bucket.wrapping_add(d);
+        }
+
+        self.buffer = buf;
+        self.valid = v;
+        self.stream_offset = off;
+        Ok(())
     }
 
     #[inline]
@@ -779,15 +948,16 @@ impl<'a> BitReader<'a> {
         if self.stream_offset >= self.stream.len() {
             return false;
         }
-        if self.stream_offset + 8 < self.stream.len() {
-            let Some(bytes) = self.stream.get(self.stream_offset..self.stream_offset + 8) else {
+        let limit = self.stream_offset + 8;
+        if (!self.short_reads && limit <= self.stream.len()) || limit < self.stream.len() {
+            let Some(bytes) = self.stream.get(self.stream_offset..limit) else {
                 return false;
             };
             let Ok(bytes) = <[u8; 8]>::try_from(bytes) else {
                 return false;
             };
             self.buffer = u64::from_be_bytes(bytes);
-            self.stream_offset += 8;
+            self.stream_offset = limit;
             self.valid = 64;
             return true;
         }
@@ -820,14 +990,13 @@ impl<'a> BitReader<'a> {
         }
 
         let avail = self.stream.len() - self.stream_offset;
-        let nbytes = ((nbits as usize / 8) + 1).min(avail);
         let mut buffer = 0u64;
-        for i in 0..nbytes {
-            buffer |= u64::from(self.stream[self.stream_offset + i]) << (8 * (nbytes - i - 1));
+        for &b in &self.stream[self.stream_offset..self.stream.len()] {
+            buffer = (buffer << 8) | u64::from(b);
         }
         self.buffer = buffer;
-        self.stream_offset += nbytes;
-        self.valid = (nbytes * 8) as u8;
+        self.stream_offset += avail;
+        self.valid = (avail * 8) as u8;
         true
     }
 }

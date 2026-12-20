@@ -145,14 +145,24 @@ pub(crate) const VARBIT_TABLE: [VarbitEntry; 9] = [
 
 #[inline(always)]
 pub(crate) fn varbit_sign_entry(entry: &VarbitEntry, bits: u64) -> i64 {
-    let wrapped = bits.wrapping_sub(entry.modulus);
-    (if bits > entry.half { wrapped } else { bits }) as i64
+    let neg_mask = ((entry.half < bits) as u64).wrapping_neg();
+    bits.wrapping_sub(entry.modulus & neg_mask) as i64
 }
 
 /// Reads a signed `i64` encoded with [`put_varbit_int`].
 #[inline]
 pub fn read_varbit_int(b: &mut BitReader<'_>) -> Result<i64, ChunkError> {
     if let Some((entry, bits)) = b.read_varbit_ones_bits_fast() {
+        return Ok(varbit_sign_entry(entry, bits));
+    }
+    read_varbit_int_slow(b)
+}
+
+/// Strict-mode variant of [`read_varbit_int`] (omits the `short_reads` branch).
+#[inline]
+pub fn read_varbit_int_strict(b: &mut BitReader<'_>) -> Result<i64, ChunkError> {
+    debug_assert!(b.is_strict());
+    if let Some((entry, bits)) = b.read_varbit_ones_bits_fast_strict() {
         return Ok(varbit_sign_entry(entry, bits));
     }
     read_varbit_int_slow(b)
@@ -741,6 +751,131 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn decode_varbit_int_deltas_strict_matches_slow_across_offsets_tails_and_truncations() {
+        let mut rng = Rng(0xa5a5_5a5a_f00d_1337);
+        let sample_vals = [
+            0i64,
+            0,
+            0,
+            1,
+            -1,
+            4,
+            -3,
+            32,
+            -31,
+            256,
+            -255,
+            2048,
+            -2047,
+            131_072,
+            -131_071,
+            16_777_216,
+            -16_777_215,
+            (1i64 << 55),
+            -(1i64 << 55),
+            i64::MAX,
+            i64::MIN,
+        ];
+        let pads: Vec<usize> = if cfg!(miri) {
+            vec![0, 1, 7, 8, 57, 63, 64]
+        } else {
+            (0..=64).collect()
+        };
+        let tails: Vec<usize> = if cfg!(miri) {
+            vec![0, 1, 7, 8, 9, 16]
+        } else {
+            (0..=16).collect()
+        };
+
+        for &pad in &pads {
+            for &tail_bytes in &tails {
+                let mut bs = BitStream::new();
+                put_random_bits(&mut bs, &mut rng, pad);
+                for &v in &sample_vals {
+                    put_varbit_int(&mut bs, v);
+                }
+                for _ in 0..tail_bytes {
+                    bs.write_byte(rng.next() as u8);
+                }
+                let bytes = bs.into_bytes();
+
+                let mut fast = BitReader::new(&bytes);
+                let mut slow = BitReader::new(&bytes);
+                if pad > 0 {
+                    fast.read_bits(pad as u8).unwrap();
+                    slow.read_bits(pad as u8).unwrap();
+                }
+
+                let mut f_buckets: Vec<i64> =
+                    (0..sample_vals.len()).map(|i| i as i64 * 11).collect();
+                let mut f_deltas: Vec<i64> = (0..sample_vals.len()).map(|i| i as i64 - 5).collect();
+                let mut s_buckets = f_buckets.clone();
+                let mut s_deltas = f_deltas.clone();
+
+                fast.decode_varbit_int_deltas_strict(&mut f_buckets, &mut f_deltas)
+                    .unwrap();
+                for i in 0..sample_vals.len() {
+                    let dod = read_varbit_int_slow(&mut slow).unwrap();
+                    s_deltas[i] = s_deltas[i].wrapping_add(dod);
+                    s_buckets[i] = s_buckets[i].wrapping_add(s_deltas[i]);
+                }
+                assert_eq!(f_buckets, s_buckets, "pad={pad} tail={tail_bytes}");
+                assert_eq!(f_deltas, s_deltas, "pad={pad} tail={tail_bytes}");
+                assert_eq!(fast.state(), slow.state(), "pad={pad} tail={tail_bytes}");
+
+                let mut strict = BitReader::new(&bytes);
+                let mut slow2 = BitReader::new(&bytes);
+                if pad > 0 {
+                    strict.read_bits(pad as u8).unwrap();
+                    slow2.read_bits(pad as u8).unwrap();
+                }
+                for _ in 0..sample_vals.len() {
+                    assert_eq!(
+                        read_varbit_int_strict(&mut strict).unwrap(),
+                        read_varbit_int_slow(&mut slow2).unwrap()
+                    );
+                    assert_eq!(strict.state(), slow2.state());
+                }
+            }
+        }
+
+        let mut bs = BitStream::new();
+        for &v in &sample_vals {
+            put_varbit_int(&mut bs, v);
+        }
+        let full = bs.into_bytes();
+        let step = if cfg!(miri) { 5 } else { 1 };
+        for len in (0..=full.len()).step_by(step) {
+            let mut fast = BitReader::new(&full[..len]);
+            let mut slow = BitReader::new(&full[..len]);
+            let mut fb = vec![0i64; sample_vals.len()];
+            let mut fd = vec![0i64; sample_vals.len()];
+            let mut sb = vec![0i64; sample_vals.len()];
+            let mut sd = vec![0i64; sample_vals.len()];
+            let f_res = fast.decode_varbit_int_deltas_strict(&mut fb, &mut fd);
+            let mut s_res = Ok(());
+            for i in 0..sample_vals.len() {
+                match read_varbit_int_slow(&mut slow) {
+                    Ok(dod) => {
+                        sd[i] = sd[i].wrapping_add(dod);
+                        sb[i] = sb[i].wrapping_add(sd[i]);
+                    }
+                    Err(e) => {
+                        s_res = Err(e);
+                        break;
+                    }
+                }
+            }
+            assert_eq!(
+                f_res.as_ref().map_err(ToString::to_string),
+                s_res.as_ref().map_err(ToString::to_string),
+                "trunc len={len}"
+            );
+            assert_eq!(fast.state(), slow.state(), "trunc len={len}");
         }
     }
 }

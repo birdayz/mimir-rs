@@ -43,7 +43,8 @@ use tonic::{Code, Status};
 use ulid::Ulid;
 
 use crate::block::{
-    convert_matchers_to_label_matcher, new_block_querier_series_iterator_from_aggr_chunks,
+    convert_matchers_to_label_matcher, new_block_querier_series_iterator,
+    new_block_querier_series_iterator_from_aggr_chunks,
 };
 use crate::block_streaming::{
     BlocksStoreQueryableMetrics as StreamingMetrics, StoreGatewayStreamReader,
@@ -1493,10 +1494,7 @@ impl BufferedSeries {
                     )
                 }
             };
-            return new_block_querier_series_iterator_from_aggr_chunks(
-                self.labels.clone(),
-                &chunks,
-            );
+            return new_block_querier_series_iterator(None, self.labels.clone(), chunks);
         }
         if !self.chunks.is_empty() {
             if !self
@@ -2120,6 +2118,9 @@ impl ChainedSampleIterator {
         if dst.is_empty() {
             return (0, ValueType::Float);
         }
+        if self.aborted || (self.started && self.curr.is_none()) {
+            return (0, ValueType::None);
+        }
         if !self.started {
             self.started = true;
             self.curr = Some(0);
@@ -2149,8 +2150,13 @@ impl ChainedSampleIterator {
                     }
                 }
                 ValueType::None => {
-                    self.cur_vt = ValueType::None;
-                    self.cur_sample = None;
+                    if self.iterators[0].err().is_some() {
+                        self.fail();
+                    } else {
+                        self.curr = None;
+                        self.cur_vt = ValueType::None;
+                        self.cur_sample = None;
+                    }
                     return (n, ValueType::None);
                 }
                 _ => {
@@ -2338,27 +2344,302 @@ impl ChainedSampleIterator {
         (n, ValueType::Float)
     }
 
-    /// Exact scalar merge used when a child is a composite iterator whose seek result cannot be
-    /// reproduced by sequential reads. This is the original, unbuffered behavior.
+    /// Zero-lookahead bounded-ceiling batching for composite/nested chains (`!allow_prefetch`).
+    /// Never buffers ahead of the active child's cursor, preserving exact Go `Seek` and
+    /// tie-break semantics while batching contiguous float runs up to `heap[0].t - 1`.
     fn next_float_batch_unbuffered(
         &mut self,
         dst: &mut [(i64, f64)],
         mut st_dst: Option<&mut [i64]>,
         stop_after_t: i64,
     ) -> (usize, ValueType) {
+        if dst.is_empty() {
+            return (0, ValueType::Float);
+        }
+        if self.aborted {
+            return (0, ValueType::None);
+        }
         let mut n = 0;
-        while n < dst.len() {
+        if !self.started {
             let vt = self.advance(None);
             if vt != ValueType::Float {
-                return (n, vt);
+                return (0, vt);
             }
-            dst[n] = self.at();
+            let (t, v, st) = self
+                .cur_sample
+                .expect("float current sample must be cached");
+            dst[0] = (t, v);
             if let Some(st_dst) = st_dst.as_deref_mut() {
-                st_dst[n] = self.at_st();
+                st_dst[0] = st;
             }
-            n += 1;
-            if dst[n - 1].0 >= stop_after_t {
+            n = 1;
+            if t >= stop_after_t || n == dst.len() {
                 return (n, ValueType::Float);
+            }
+        } else if self.curr.is_none() {
+            return (0, ValueType::None);
+        }
+
+        if st_dst.is_some() {
+            return self.next_float_batch_unbuffered_loop(dst, st_dst, None, n, stop_after_t);
+        }
+        let mut buf = std::mem::take(&mut self.single_st);
+        if buf.len() < dst.len() {
+            buf.resize(dst.len(), 0);
+        }
+        let res = self.next_float_batch_unbuffered_loop(
+            dst,
+            None,
+            Some(&mut buf[..dst.len()]),
+            n,
+            stop_after_t,
+        );
+        self.single_st = buf;
+        res
+    }
+
+    fn next_float_batch_unbuffered_loop(
+        &mut self,
+        dst: &mut [(i64, f64)],
+        mut st_dst: Option<&mut [i64]>,
+        mut st_scratch: Option<&mut [i64]>,
+        mut n: usize,
+        stop_after_t: i64,
+    ) -> (usize, ValueType) {
+        while n < dst.len() {
+            let Some(curr) = self.curr else {
+                return (n, ValueType::None);
+            };
+            let top_t = self.heap.first().map(|e| e.t);
+            let ceiling = match top_t {
+                Some(t) => t.saturating_sub(1).min(stop_after_t),
+                None => stop_after_t,
+            };
+
+            let (k, vt, kept, last_emitted, overflow) = {
+                let has_caller_st = st_dst.is_some();
+                let st_slice: &mut [i64] = match st_dst.as_deref_mut() {
+                    Some(s) => &mut s[n..],
+                    None => &mut st_scratch.as_deref_mut().expect("allocated")[..dst.len() - n],
+                };
+                let (k, vt) =
+                    self.iterators[curr].next_float_batch_with_st(&mut dst[n..], st_slice, ceiling);
+                let mut kept = 0usize;
+                let mut prev = self.last_t;
+                let mut last_emitted: Option<(i64, f64, i64)> = None;
+                let mut overflow: Option<(i64, f64, i64)> = None;
+                for i in 0..k {
+                    let (t, v) = dst[n + i];
+                    let st = st_slice[i];
+                    if let Some(ht) = top_t {
+                        if t >= ht {
+                            debug_assert_eq!(i + 1, k);
+                            overflow = Some((t, v, st));
+                            break;
+                        }
+                    }
+                    if t != prev {
+                        dst[n + kept] = (t, v);
+                        if has_caller_st {
+                            st_slice[kept] = st;
+                        }
+                        kept += 1;
+                        prev = t;
+                        last_emitted = Some((t, v, st));
+                    }
+                }
+                (k, vt, kept, last_emitted, overflow)
+            };
+
+            if kept > 0 {
+                let last = last_emitted.expect("kept > 0");
+                n += kept;
+                self.consecutive = true;
+                self.last_t = last.0;
+                self.cur_vt = ValueType::Float;
+                self.cur_sample = Some(last);
+                if overflow.is_none()
+                    && (n == dst.len() || (vt == ValueType::Float && last.0 >= stop_after_t))
+                {
+                    return (n, ValueType::Float);
+                }
+            }
+
+            if let Some((ot, ov, ost)) = overflow {
+                if ot == self.last_t {
+                    continue;
+                }
+                let entry = ChainHeapEntry {
+                    t: ot,
+                    idx: curr,
+                    vt: ValueType::Float,
+                    v: ov,
+                    st: ost,
+                };
+                let top = if self.heap.len() == 1 {
+                    std::mem::replace(&mut self.heap[0], entry)
+                } else {
+                    self.heap_push(entry);
+                    self.heap_pop()
+                };
+                self.curr = Some(top.idx);
+                if top.t == self.last_t {
+                    let next_vt = self.advance_from(None, true);
+                    if next_vt != ValueType::Float {
+                        return (n, next_vt);
+                    }
+                    let (t, v, st) = self.cur_sample.expect("float current sample");
+                    dst[n] = (t, v);
+                    if let Some(st_dst) = st_dst.as_deref_mut() {
+                        st_dst[n] = st;
+                    }
+                    n += 1;
+                    if t >= stop_after_t {
+                        return (n, ValueType::Float);
+                    }
+                    continue;
+                }
+                self.cur_vt = top.vt;
+                self.consecutive = false;
+                self.last_t = top.t;
+                self.cur_sample = (top.vt == ValueType::Float).then_some((top.t, top.v, top.st));
+                if top.vt != ValueType::Float {
+                    return (n, top.vt);
+                }
+                dst[n] = (top.t, top.v);
+                if let Some(st_dst) = st_dst.as_deref_mut() {
+                    st_dst[n] = top.st;
+                }
+                n += 1;
+                if top.t >= stop_after_t {
+                    return (n, ValueType::Float);
+                }
+                continue;
+            }
+
+            match vt {
+                ValueType::Float => {
+                    if k == 0 {
+                        let next_vt = self.advance_from(None, false);
+                        if next_vt != ValueType::Float {
+                            return (n, next_vt);
+                        }
+                        let (t, v, st) = self.cur_sample.expect("float current sample");
+                        dst[n] = (t, v);
+                        if let Some(st_dst) = st_dst.as_deref_mut() {
+                            st_dst[n] = st;
+                        }
+                        n += 1;
+                        if t >= stop_after_t {
+                            return (n, ValueType::Float);
+                        }
+                    }
+                }
+                ValueType::None => {
+                    if self.iterators[curr].err().is_some() {
+                        self.fail();
+                        return (n, ValueType::None);
+                    }
+                    if self.heap.is_empty() {
+                        self.curr = None;
+                        self.cur_vt = ValueType::None;
+                        self.cur_sample = None;
+                        return (n, ValueType::None);
+                    }
+                    let top = self.heap_pop();
+                    self.curr = Some(top.idx);
+                    if top.t == self.last_t {
+                        let next_vt = self.advance_from(None, true);
+                        if next_vt != ValueType::Float {
+                            return (n, next_vt);
+                        }
+                        let (t, v, st) = self.cur_sample.expect("float current sample");
+                        dst[n] = (t, v);
+                        if let Some(st_dst) = st_dst.as_deref_mut() {
+                            st_dst[n] = st;
+                        }
+                        n += 1;
+                        if t >= stop_after_t {
+                            return (n, ValueType::Float);
+                        }
+                        continue;
+                    }
+                    self.cur_vt = top.vt;
+                    self.consecutive = false;
+                    self.last_t = top.t;
+                    self.cur_sample =
+                        (top.vt == ValueType::Float).then_some((top.t, top.v, top.st));
+                    if top.vt != ValueType::Float {
+                        return (n, top.vt);
+                    }
+                    dst[n] = (top.t, top.v);
+                    if let Some(st_dst) = st_dst.as_deref_mut() {
+                        st_dst[n] = top.st;
+                    }
+                    n += 1;
+                    if top.t >= stop_after_t {
+                        return (n, ValueType::Float);
+                    }
+                }
+                _ => {
+                    let child_t = self.iterators[curr].at_t();
+                    if child_t == self.last_t {
+                        continue;
+                    }
+                    if top_t.is_none_or(|ht| child_t < ht) {
+                        self.consecutive = true;
+                        self.last_t = child_t;
+                        self.cur_vt = vt;
+                        self.cur_sample = None;
+                        return (n, vt);
+                    }
+                    let entry = ChainHeapEntry {
+                        t: child_t,
+                        idx: curr,
+                        vt,
+                        v: 0.0,
+                        st: 0,
+                    };
+                    let top = if self.heap.len() == 1 {
+                        std::mem::replace(&mut self.heap[0], entry)
+                    } else {
+                        self.heap_push(entry);
+                        self.heap_pop()
+                    };
+                    self.curr = Some(top.idx);
+                    if top.t == self.last_t {
+                        let next_vt = self.advance_from(None, true);
+                        if next_vt != ValueType::Float {
+                            return (n, next_vt);
+                        }
+                        let (t, v, st) = self.cur_sample.expect("float current sample");
+                        dst[n] = (t, v);
+                        if let Some(st_dst) = st_dst.as_deref_mut() {
+                            st_dst[n] = st;
+                        }
+                        n += 1;
+                        if t >= stop_after_t {
+                            return (n, ValueType::Float);
+                        }
+                        continue;
+                    }
+                    self.cur_vt = top.vt;
+                    self.consecutive = false;
+                    self.last_t = top.t;
+                    self.cur_sample =
+                        (top.vt == ValueType::Float).then_some((top.t, top.v, top.st));
+                    if top.vt != ValueType::Float {
+                        return (n, top.vt);
+                    }
+                    dst[n] = (top.t, top.v);
+                    if let Some(st_dst) = st_dst.as_deref_mut() {
+                        st_dst[n] = top.st;
+                    }
+                    n += 1;
+                    if top.t >= stop_after_t {
+                        return (n, ValueType::Float);
+                    }
+                }
             }
         }
         (n, ValueType::Float)
@@ -2368,11 +2649,19 @@ impl ChainedSampleIterator {
     /// `next()` on the active source (its position is the freshly produced sample), which lets
     /// `next_float_batch` hand the sample that ended a batched run to the heap logic.
     #[inline]
-    fn advance(&mut self, mut pending: Option<ValueType>) -> ValueType {
+    fn advance(&mut self, pending: Option<ValueType>) -> ValueType {
+        self.advance_from(pending, false)
+    }
+
+    #[inline]
+    fn advance_from(
+        &mut self,
+        mut pending: Option<ValueType>,
+        mut iterator_changed: bool,
+    ) -> ValueType {
         if self.aborted {
             return ValueType::None;
         }
-        let mut iterator_changed = false;
         if !self.started {
             self.started = true;
             iterator_changed = true;
@@ -2384,11 +2673,11 @@ impl ChainedSampleIterator {
                         return self.fail();
                     }
                 } else {
-                    let t = self.iterators[idx].at_t();
-                    let (v, st) = if vt == ValueType::Float {
-                        (self.iterators[idx].at().1, self.iterators[idx].at_st())
+                    let (t, v, st) = if vt == ValueType::Float {
+                        let (t, v) = self.iterators[idx].at();
+                        (t, v, self.iterators[idx].at_st())
                     } else {
-                        (0.0, 0)
+                        (self.iterators[idx].at_t(), 0.0, 0)
                     };
                     self.heap_push(ChainHeapEntry { t, idx, vt, v, st });
                 }
@@ -2406,13 +2695,6 @@ impl ChainedSampleIterator {
                 Some(vt) => vt,
                 None => self.iterators[curr].next(),
             };
-            if curr_vt == ValueType::Float {
-                curr_v = self.iterators[curr].at().1;
-                curr_st = self.iterators[curr].at_st();
-            } else {
-                curr_v = 0.0;
-                curr_st = 0;
-            }
             if curr_vt == ValueType::None {
                 if self.iterators[curr].err().is_some() {
                     return self.fail();
@@ -2424,20 +2706,46 @@ impl ChainedSampleIterator {
                     return ValueType::None;
                 }
             } else {
-                curr_t = self.iterators[curr].at_t();
-                if curr_t == self.last_t {
-                    continue;
+                if curr_vt == ValueType::Float {
+                    let (t, v) = self.iterators[curr].at();
+                    if t == self.last_t {
+                        continue;
+                    }
+                    curr_t = t;
+                    curr_v = v;
+                    curr_st = self.iterators[curr].at_st();
+                } else {
+                    curr_t = self.iterators[curr].at_t();
+                    if curr_t == self.last_t {
+                        continue;
+                    }
+                    curr_v = 0.0;
+                    curr_st = 0;
                 }
                 if self.heap.is_empty() || curr_t < self.heap[0].t {
                     break;
                 }
-                self.heap_push(ChainHeapEntry {
+                let entry = ChainHeapEntry {
                     t: curr_t,
                     idx: curr,
                     vt: curr_vt,
                     v: curr_v,
                     st: curr_st,
-                });
+                };
+                if self.heap.len() == 1 {
+                    let top = std::mem::replace(&mut self.heap[0], entry);
+                    curr = top.idx;
+                    iterator_changed = true;
+                    curr_t = top.t;
+                    curr_vt = top.vt;
+                    curr_v = top.v;
+                    curr_st = top.st;
+                    if curr_t != self.last_t {
+                        break;
+                    }
+                    continue;
+                }
+                self.heap_push(entry);
             }
             let top = self.heap_pop();
             curr = top.idx;
@@ -2570,11 +2878,11 @@ impl ChainedSampleIterator {
                 }
                 continue;
             }
-            let t = self.iterators[idx].at_t();
-            let (v, st) = if vt == ValueType::Float {
-                (self.iterators[idx].at().1, self.iterators[idx].at_st())
+            let (t, v, st) = if vt == ValueType::Float {
+                let (t, v) = self.iterators[idx].at();
+                (t, v, self.iterators[idx].at_st())
             } else {
-                (0.0, 0)
+                (self.iterators[idx].at_t(), 0.0, 0)
             };
             self.heap_push(ChainHeapEntry { t, idx, vt, v, st });
         }
