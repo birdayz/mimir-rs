@@ -1090,4 +1090,47 @@ mod tests {
         }
         factory.close().unwrap();
     }
+
+    #[test]
+    fn test_sorted_slice_batch_cache_resets_on_non_monotonic_offsets() {
+        let sorted = vec![
+            (1u32, "one".to_string()),
+            (5, "five".to_string()),
+            (10, "ten".to_string()),
+            (20, "twenty".to_string()),
+        ];
+        let mut cache = SortedSliceBatchCache {
+            sorted: &sorted,
+            idx: 0,
+            prev: 0,
+        };
+        assert_eq!(cache.lookup(10), Some("ten"));
+        assert_eq!(cache.lookup(20), Some("twenty"));
+        // Non-monotonic jump backwards resets cursor and still finds earlier entries.
+        assert_eq!(cache.lookup(5), Some("five"));
+        assert_eq!(cache.lookup(1), Some("one"));
+        // Miss advances past 5, then jumping backwards to 2 resets cursor cleanly.
+        assert_eq!(cache.lookup(7), None);
+        assert_eq!(cache.lookup(2), None);
+        assert_eq!(cache.lookup(1), Some("one"));
+        assert_eq!(cache.lookup(20), Some("twenty"));
+
+        // Also exercise through read_batch_into_sorted_cache with non-monotonic cached hits.
+        let (table, symbols) = table();
+        let cached: Vec<(u32, String)> = [0u32, 7, 25, 64, 97]
+            .into_iter()
+            .map(|o| (o, symbols[o as usize].clone()))
+            .collect();
+        let mut r = table.reader();
+        let mut data = String::new();
+        let mut bounds = Vec::new();
+        let batch = [97u32, 7, 64, 0, 25, 7];
+        r.read_batch_into_sorted_cache(&batch, &cached, &mut data, &mut bounds)
+            .unwrap();
+        assert_eq!(bounds.len(), batch.len() + 1);
+        for (i, &o) in batch.iter().enumerate() {
+            assert_eq!(&data[bounds[i]..bounds[i + 1]], symbols[o as usize]);
+        }
+        r.close().unwrap();
+    }
 }

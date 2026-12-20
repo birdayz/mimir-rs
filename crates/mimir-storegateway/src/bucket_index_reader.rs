@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use mimir_storage::indexheader::index::{PostingListOffset, Range};
 use mimir_storage::indexheader::{
     IndexHeaderError, LabelFilter, Reader as IndexHeaderReader, SymbolsReader,
@@ -18,7 +18,7 @@ use mimir_storage::tsdb_blocks::indexcache::{
 use mimir_tsdb::chunks_block::ChunkMeta;
 use mimir_tsdb::encoding::Decbuf;
 use mimir_tsdb::index::IndexReader;
-use mimir_tsdb::labels::{EncodedLabelStrings, Label, Labels};
+use mimir_tsdb::labels::{BatchLabelsBuilder, EncodedLabelStrings, Label, Labels};
 use mimir_tsdb::matcher::{LabelMatcher, MatchType};
 use mimir_tsdb::postings::{ListPostings, PostingsSource};
 
@@ -666,25 +666,26 @@ impl BucketIndexReader {
         let strs = resolved.strs();
         let symbols_lex_sorted = strs.windows(2).all(|w| w[0] <= w[1]);
         let mut scratch: Vec<(&str, u32, u32)> = Vec::new();
-        let mut labels_buf = if sym_pairs.is_empty() {
-            BytesMut::new()
+        let mut labels_builder = if sym_pairs.is_empty() {
+            BatchLabelsBuilder::new()
         } else {
-            BytesMut::with_capacity(sym_pairs.len().saturating_mul(24).max(resolved.data.len()))
+            BatchLabelsBuilder::with_capacity(
+                sym_pairs.len().saturating_mul(24).max(resolved.data.len()),
+                ranges.len(),
+            )
         };
-        let mut label_ranges = Vec::with_capacity(ranges.len());
         for &(start, end) in &ranges {
-            let range = Self::labels_from_symbols_into(
+            Self::labels_from_symbols_into(
                 &sym_pairs[start..end],
                 &table.tmp_to_rank,
                 &strs,
                 &resolved.encoded,
                 symbols_lex_sorted,
                 &mut scratch,
-                &mut labels_buf,
+                &mut labels_builder,
             )?;
-            label_ranges.push(range);
         }
-        let batch_labels = EncodedLabelStrings::finish_batch_labels(labels_buf, &label_ranges);
+        let batch_labels = labels_builder.finish();
         let out: Vec<(Labels, Vec<ChunkMeta>)> = batch_labels.into_iter().zip(all_metas).collect();
         self.stats.update(|s| {
             s.series_processed += ids.len();
@@ -832,14 +833,17 @@ impl BucketIndexReader {
         let symbols_lex_sorted = strs.windows(2).all(|w| w[0] <= w[1]);
         let mut scratch: Vec<(&str, u32, u32)> = Vec::new();
         let known_owned = known_owned.filter(|known| known.len() == ids.len());
-        let mut labels_buf = if sym_pairs.is_empty() {
-            BytesMut::new()
+        let mut labels_builder = if sym_pairs.is_empty() {
+            BatchLabelsBuilder::new()
         } else {
-            BytesMut::with_capacity(sym_pairs.len().saturating_mul(24).max(resolved.data.len()))
+            BatchLabelsBuilder::with_capacity(
+                sym_pairs.len().saturating_mul(24).max(resolved.data.len()),
+                slots.len(),
+            )
         };
         let mut kept_slots: Vec<(SeriesRef, (u32, u32), Option<Labels>, usize)> =
             Vec::with_capacity(slots.len());
-        let mut label_ranges: Vec<(usize, usize)> = Vec::with_capacity(slots.len());
+        let mut builder_count = 0usize;
         let mut kept_known = known_owned.map(|_| Vec::with_capacity(slots.len()));
         for (idx, slot) in slots.into_iter().enumerate() {
             if !slot.keep {
@@ -850,17 +854,17 @@ impl BucketIndexReader {
                     kept_slots.push((slot.id, slot.refs, Some(labels), usize::MAX));
                 }
                 None => {
-                    let range = Self::labels_from_symbols_into(
+                    Self::labels_from_symbols_into(
                         &sym_pairs[slot.sym_start..slot.sym_end],
                         &table.tmp_to_rank,
                         &strs,
                         &resolved.encoded,
                         symbols_lex_sorted,
                         &mut scratch,
-                        &mut labels_buf,
+                        &mut labels_builder,
                     )?;
-                    let ridx = label_ranges.len();
-                    label_ranges.push(range);
+                    let ridx = builder_count;
+                    builder_count += 1;
                     kept_slots.push((slot.id, slot.refs, None, ridx));
                 }
             }
@@ -868,7 +872,8 @@ impl BucketIndexReader {
                 kept_known.push(known[idx]);
             }
         }
-        let mut batch_labels = EncodedLabelStrings::finish_batch_labels(labels_buf, &label_ranges);
+        let arena_cap = labels_builder.arena_capacity();
+        let mut batch_labels = labels_builder.finish();
         let mut kept: Vec<(SeriesRef, (u32, u32), Labels)> = Vec::with_capacity(kept_slots.len());
         for (id, refs, pre_labels, ridx) in kept_slots {
             let labels = match pre_labels {
@@ -933,6 +938,12 @@ impl BucketIndexReader {
             }
             out.push((labels, refs));
         }
+        if !out.is_empty() {
+            let surviving_bytes: usize = out.iter().map(|(l, _)| l.as_bytes().len()).sum();
+            if surviving_bytes.saturating_mul(2) < arena_cap {
+                Labels::repack_batch_tight(out.iter_mut().map(|(l, _)| l));
+            }
+        }
         Ok(out)
     }
 
@@ -959,36 +970,39 @@ impl BucketIndexReader {
         encoded: &EncodedLabelStrings,
         symbols_lex_sorted: bool,
         scratch: &mut Vec<(&'a str, u32, u32)>,
-        dst: &mut BytesMut,
-    ) -> Result<(usize, usize), String> {
-        let start = dst.len();
+        builder: &mut BatchLabelsBuilder,
+    ) -> Result<(), String> {
+        builder.begin_series();
         if symbols_lex_sorted {
             let mut prev_ni = 0u32;
             let mut sorted = true;
             for &(name_tmp, val_tmp) in remapped_pairs {
-                let ni = *tmp_to_rank
-                    .get(name_tmp as usize)
-                    .ok_or_else(|| format!("symbol {name_tmp} was not resolved"))?;
-                let vi = *tmp_to_rank
-                    .get(val_tmp as usize)
-                    .ok_or_else(|| format!("symbol {val_tmp} was not resolved"))?;
+                let Some(&ni) = tmp_to_rank.get(name_tmp as usize) else {
+                    builder.rollback();
+                    return Err(format!("symbol {name_tmp} was not resolved"));
+                };
+                let Some(&vi) = tmp_to_rank.get(val_tmp as usize) else {
+                    builder.rollback();
+                    return Err(format!("symbol {val_tmp} was not resolved"));
+                };
                 if (ni as usize) >= encoded.len() || (vi as usize) >= encoded.len() {
                     let bad = if (ni as usize) >= encoded.len() {
                         name_tmp
                     } else {
                         val_tmp
                     };
+                    builder.rollback();
                     return Err(format!("symbol {bad} was not resolved"));
                 }
                 sorted &= prev_ni <= ni;
                 prev_ni = ni;
-                dst.extend_from_slice(encoded.encoded(ni as usize));
-                dst.extend_from_slice(encoded.encoded(vi as usize));
+                builder.push_encoded_pair(encoded, ni as usize, vi as usize);
             }
             if sorted {
-                return Ok((start, dst.len()));
+                builder.finish_series();
+                return Ok(());
             }
-            dst.truncate(start);
+            builder.rollback();
         }
 
         scratch.clear();
@@ -1018,12 +1032,11 @@ impl BucketIndexReader {
         if !sorted {
             scratch.sort_by(|a, b| a.0.cmp(b.0));
         }
-        Ok(encoded.append_sorted_indices_to(
-            scratch
-                .iter()
-                .map(|&(_, ni, vi)| (ni as usize, vi as usize)),
-            dst,
-        ))
+        for &(_, ni, vi) in scratch.iter() {
+            builder.push_encoded_pair(encoded, ni as usize, vi as usize);
+        }
+        builder.finish_series();
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1045,20 +1058,17 @@ impl BucketIndexReader {
             remapped.push((n_tmp, v_tmp));
         }
         let symbols_lex_sorted = strs.windows(2).all(|w| w[0] <= w[1]);
-        let mut buf = BytesMut::new();
-        let range = Self::labels_from_symbols_into(
+        let mut builder = BatchLabelsBuilder::new();
+        Self::labels_from_symbols_into(
             &remapped,
             &table.tmp_to_rank,
             strs,
             encoded,
             symbols_lex_sorted,
             scratch,
-            &mut buf,
+            &mut builder,
         )?;
-        Ok(EncodedLabelStrings::finish_batch_labels(buf, &[range])
-            .into_iter()
-            .next()
-            .unwrap())
+        Ok(builder.finish().into_iter().next().unwrap())
     }
 
     fn decode_symbol_pairs(dec: &mut Decbuf<'_>, out: &mut Vec<(u32, u32)>) -> Result<(), String> {
@@ -2498,21 +2508,18 @@ mod perf_w3_symbol_table_tests {
         let table = SymbolTable::build_and_remap(&mut sym_pairs).unwrap();
         assert_eq!(table.offsets(), &[10, 20, 30]);
         let mut scratch = Vec::new();
-        let mut buf = BytesMut::new();
-        let range = BucketIndexReader::labels_from_symbols_into(
+        let mut builder = BatchLabelsBuilder::new();
+        BucketIndexReader::labels_from_symbols_into(
             &sym_pairs,
             &table.tmp_to_rank,
             &strs,
             &resolved.encoded,
             false,
             &mut scratch,
-            &mut buf,
+            &mut builder,
         )
         .unwrap();
-        let labels = EncodedLabelStrings::finish_batch_labels(buf, &[range])
-            .into_iter()
-            .next()
-            .unwrap();
+        let labels = builder.finish().into_iter().next().unwrap();
         assert_eq!(
             labels,
             Labels::from_sorted_slice(&[("a_lbl", "val"), ("z_lbl", "val")])
@@ -2523,21 +2530,18 @@ mod perf_w3_symbol_table_tests {
         let sorted_strs = sorted_res.strs();
         let mut unsorted_pairs = [(30u32, 20u32), (10, 20)];
         let table2 = SymbolTable::build_and_remap(&mut unsorted_pairs).unwrap();
-        let mut buf2 = BytesMut::new();
-        let range2 = BucketIndexReader::labels_from_symbols_into(
+        let mut builder2 = BatchLabelsBuilder::new();
+        BucketIndexReader::labels_from_symbols_into(
             &unsorted_pairs,
             &table2.tmp_to_rank,
             &sorted_strs,
             &sorted_res.encoded,
             true,
             &mut scratch,
-            &mut buf2,
+            &mut builder2,
         )
         .unwrap();
-        let labels2 = EncodedLabelStrings::finish_batch_labels(buf2, &[range2])
-            .into_iter()
-            .next()
-            .unwrap();
+        let labels2 = builder2.finish().into_iter().next().unwrap();
         assert_eq!(
             labels2,
             Labels::from_sorted_slice(&[("a_lbl", "val"), ("z_lbl", "val")])
@@ -2552,6 +2556,221 @@ mod perf_w3_symbol_table_tests {
         assert_eq!(reused.offsets(), &[99, 100]);
         assert_eq!(reused.index_of(10), None);
         assert_eq!(reused.index_of(99), Some(0));
+    }
+
+    #[test]
+    fn labels_from_symbols_handles_duplicate_symbols_duplicate_names_and_empty_strings() {
+        // Duplicate symbol strings at distinct offsets:
+        // off 10 -> "", off 20 -> "dup", off 30 -> "dup", off 40 -> "val_a", off 50 -> "val_b", off 60 -> "z"
+        let resolved = PackedSymbols::new(
+            "dupdupval_aval_bz".to_string(),
+            vec![0, 0, 3, 6, 11, 16, 17],
+        );
+        let strs = resolved.strs();
+        assert_eq!(strs, vec!["", "dup", "dup", "val_a", "val_b", "z"]);
+        let symbols_lex_sorted = strs.windows(2).all(|w| w[0] <= w[1]);
+        assert!(symbols_lex_sorted);
+
+        let mut scratch = Vec::new();
+        let mut builder = BatchLabelsBuilder::new();
+
+        // Series 0: empty name + empty value, empty name + value, duplicate label name "dup", non-empty + empty value (fast path).
+        let mut s0 = [(10u32, 10u32), (10, 40), (20, 40), (30, 50), (60, 10)];
+        let t0 = SymbolTable::build_and_remap(&mut s0).unwrap();
+        BucketIndexReader::labels_from_symbols_into(
+            &s0,
+            &t0.tmp_to_rank,
+            &strs,
+            &resolved.encoded,
+            symbols_lex_sorted,
+            &mut scratch,
+            &mut builder,
+        )
+        .unwrap();
+
+        // Series 1: duplicate symbol string in reverse rank order (30 before 20) + empty name at end -> triggers rollback & sort.
+        let mut s1 = [(60u32, 10u32), (30, 50), (20, 40), (10, 10)];
+        let t1 = SymbolTable::build_and_remap(&mut s1).unwrap();
+        BucketIndexReader::labels_from_symbols_into(
+            &s1,
+            &t1.tmp_to_rank,
+            &strs,
+            &resolved.encoded,
+            symbols_lex_sorted,
+            &mut scratch,
+            &mut builder,
+        )
+        .unwrap();
+
+        let out = builder.finish();
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            out[0].as_bytes(),
+            Labels::from_sorted_slice(&[
+                ("", ""),
+                ("", "val_a"),
+                ("dup", "val_a"),
+                ("dup", "val_b"),
+                ("z", ""),
+            ])
+            .as_bytes()
+        );
+        assert_eq!(
+            out[1].as_bytes(),
+            Labels::from_sorted_slice(&[("", ""), ("dup", "val_b"), ("dup", "val_a"), ("z", ""),])
+                .as_bytes()
+        );
+    }
+
+    #[test]
+    fn decode_series_batch_streaming_compacts_sparse_filtered_arena_and_keeps_dense_zero_copy() {
+        use mimir_storage::shipper::{BlockMeta, BlockStats, SourceType, ThanosMeta};
+        use mimir_tsdb::index::{IndexWriter, INDEX_FILENAME};
+
+        const N: usize = 100;
+        let mut all_labels: Vec<Labels> = (0..N)
+            .map(|i| {
+                let keep = if i == 0 || i == N - 1 { "yes" } else { "no" };
+                let dense_keep = if i % 5 != 0 { "yes" } else { "no" };
+                let pod = format!("pod-{i:04}-0123");
+                Labels::from_pairs([
+                    ("__name__", "http_requests_total"),
+                    ("pod", pod.as_str()),
+                    ("z_dense", dense_keep),
+                    ("z_keep", keep),
+                ])
+            })
+            .collect();
+        all_labels.sort();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILENAME);
+        let mut writer = IndexWriter::new(&path).unwrap();
+        let mut symbols: Vec<String> = all_labels
+            .iter()
+            .flat_map(|l| l.iter().flat_map(|(n, v)| [n.to_string(), v.to_string()]))
+            .collect();
+        symbols.sort();
+        symbols.dedup();
+        for sym in &symbols {
+            writer.add_symbol(sym).unwrap();
+        }
+        for (i, l) in all_labels.iter().enumerate() {
+            writer
+                .add_series(
+                    i as u64,
+                    l,
+                    &[ChunkMeta {
+                        ref_id: 8,
+                        min_time: 0,
+                        max_time: 100,
+                        chunk: None,
+                    }],
+                )
+                .unwrap();
+        }
+        writer.close().unwrap();
+        let index_bytes = std::fs::read(&path).unwrap();
+
+        let ulid = ulid::Ulid::from_parts(1, 99);
+        let meta = BlockMeta {
+            ulid,
+            min_time: 0,
+            max_time: 100,
+            stats: BlockStats::default(),
+            compaction: Default::default(),
+            version: 1,
+            out_of_order: false,
+            thanos: ThanosMeta {
+                version: 1,
+                labels: BTreeMap::new(),
+                source: SourceType::Test,
+                segment_files: vec!["000001".to_string()],
+                ..Default::default()
+            },
+        };
+        let mut objects = HashMap::new();
+        objects.insert(format!("{ulid}/{INDEX_FILENAME}"), index_bytes.clone());
+        objects.insert(format!("{ulid}/chunks/000001"), Vec::new());
+        let bucket = Arc::new(crate::bucket::ObjectBucketReader::new(objects));
+        let block = test_bucket_block(meta, index_bytes, bucket).unwrap();
+        let reader = block.index_reader(Arc::new(
+            crate::bucket_index_postings::WorstCaseFetchedDataStrategy {
+                posting_list_actual_size_factor: 1.0,
+            },
+        ));
+        let all_matcher =
+            LabelMatcher::new(MatchType::Equal, "__name__", "http_requests_total").unwrap();
+        let ids = reader
+            .expanded_postings(std::slice::from_ref(&all_matcher))
+            .unwrap();
+        assert_eq!(ids.len(), N);
+        let entries = reader
+            .preload_series_entries_arena_with_cancel(&ids, &|| false)
+            .unwrap();
+
+        // Sparse filter (>50% dropped): only 2 of 100 survive -> repacked tightly back-to-back.
+        let sparse_pending = LabelMatcher::new(MatchType::Equal, "z_keep", "yes").unwrap();
+        let mut stats = QueryStats::default();
+        let mut refs_arena = Vec::new();
+        let sparse_out = reader
+            .decode_series_batch_streaming(
+                &ids,
+                &entries,
+                0,
+                0,
+                100,
+                None,
+                None,
+                None,
+                true,
+                std::slice::from_ref(&all_matcher),
+                std::slice::from_ref(&sparse_pending),
+                false,
+                &mut stats,
+                &mut refs_arena,
+            )
+            .unwrap();
+        assert_eq!(sparse_out.len(), 2);
+        let tight_end0 =
+            sparse_out[0].0.as_bytes().as_ptr() as usize + sparse_out[0].0.as_bytes().len();
+        assert_eq!(
+            sparse_out[1].0.as_bytes().as_ptr() as usize,
+            tight_end0,
+            "sparse filtered batch must repack into a tight contiguous BytesMut"
+        );
+
+        // Dense filter (80 of 100 survive, surviving_bytes * 2 >= arena_cap): stays zero-copy
+        // with arena gaps from the 20 dropped series preserved.
+        let dense_pending = LabelMatcher::new(MatchType::Equal, "z_dense", "yes").unwrap();
+        refs_arena.clear();
+        let dense_out = reader
+            .decode_series_batch_streaming(
+                &ids,
+                &entries,
+                0,
+                0,
+                100,
+                None,
+                None,
+                None,
+                true,
+                std::slice::from_ref(&all_matcher),
+                std::slice::from_ref(&dense_pending),
+                false,
+                &mut stats,
+                &mut refs_arena,
+            )
+            .unwrap();
+        assert_eq!(dense_out.len(), 80);
+        let span = dense_out.last().unwrap().0.as_bytes().as_ptr() as usize
+            + dense_out.last().unwrap().0.as_bytes().len()
+            - dense_out[0].0.as_bytes().as_ptr() as usize;
+        let sum_bytes: usize = dense_out.iter().map(|(l, _)| l.as_bytes().len()).sum();
+        assert!(
+            span > sum_bytes,
+            "dense batch should stay zero-copy in initial arena (span={span}, sum_bytes={sum_bytes})"
+        );
     }
 }
 

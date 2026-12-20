@@ -117,7 +117,6 @@ pub struct StreamBinaryReader {
     postings_offset_table: Arc<dyn PostingsOffsetsTable>,
     sparse_sample_factor: usize,
     postings_offsets_remote: bool,
-    name_symbols: Arc<HashMap<u32, String>>,
     sorted_name_symbols: Arc<[(u32, String)]>,
     value_symbols: Mutex<[CachedSymbol; VALUE_SYMBOLS_CACHE_SIZE]>,
     closed: AtomicBool,
@@ -321,18 +320,15 @@ impl StreamBinaryReader {
         )
         .map_err(index_error)?;
 
-        let mut name_symbols = HashMap::with_capacity(label_names.len());
         let mut sorted_name_symbols = Vec::with_capacity(label_names.len());
         symbols_table
             .for_each_symbol(&label_names, |sym, offset| {
-                let s = sym.to_string();
-                if name_symbols.insert(offset, s.clone()).is_none() {
-                    sorted_name_symbols.push((offset, s));
-                }
+                sorted_name_symbols.push((offset, sym.to_string()));
                 Ok(())
             })
             .map_err(index_error)?;
         sorted_name_symbols.sort_unstable_by_key(|&(offset, _)| offset);
+        sorted_name_symbols.dedup_by_key(|(offset, _)| *offset);
 
         Ok(Self {
             index_header_version,
@@ -344,7 +340,6 @@ impl StreamBinaryReader {
             postings_offset_table,
             sparse_sample_factor,
             postings_offsets_remote,
-            name_symbols: Arc::new(name_symbols),
             sorted_name_symbols: Arc::from(sorted_name_symbols),
             value_symbols: Mutex::new(std::array::from_fn(|_| CachedSymbol::default())),
             closed: AtomicBool::new(false),
@@ -412,8 +407,11 @@ impl StreamBinaryReader {
 
     pub fn lookup_symbol_sync(&self, offset: u32) -> Result<String> {
         check_not_closed(&self.closed)?;
-        if let Some(symbol) = self.name_symbols.get(&offset) {
-            return Ok(symbol.clone());
+        if let Ok(idx) = self
+            .sorted_name_symbols
+            .binary_search_by_key(&offset, |&(o, _)| o)
+        {
+            return Ok(self.sorted_name_symbols[idx].1.clone());
         }
         let cache_index = (offset as usize) % VALUE_SYMBOLS_CACHE_SIZE;
         {

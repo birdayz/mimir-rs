@@ -337,7 +337,7 @@ fn decode_uvarint_slow(buf: &[u8]) -> Option<(u64, usize)> {
     uvarint_slow(buf).ok()
 }
 
-/// Keeps the existing `Decbuf::uvarint64` / `decode_uvarint` semantics for the 1-/2-byte
+/// Keeps the existing `Decbuf::uvarint64` / `decode_uvarint` semantics for the 1-/2-/3-/4-byte
 /// fast path's fallback: `InvalidVarint` on overflow (an 11th byte, or a 10th byte > 1),
 /// `InvalidSize` when the buffer ends inside the varint. Upstream Prometheus
 /// `Decbuf.Uvarint64` uses `dennwc/varint`, which maps overflow to `ErrInvalidSize` too.
