@@ -900,9 +900,10 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
+        let iters = if cfg!(miri) { 2 } else { 64 };
         for len in 0..40usize {
             let stream: Vec<u8> = (0..len).map(|_| rand() as u8).collect();
-            for _ in 0..64 {
+            for _ in 0..iters {
                 let mut reference = BitReader::new(&stream);
                 let mut resumed = BitReader::new(&stream);
                 for step in 0..64 {

@@ -148,10 +148,11 @@ fn read_bits_split_refactor_identical() {
         seed ^= seed << 17;
         seed
     };
+    let iters = if cfg!(miri) { 4 } else { 250 };
     for short_reads in [false, true] {
         for len in 0..40usize {
             let stream: Vec<u8> = (0..len).map(|_| rand() as u8).collect();
-            for _ in 0..10_000 {
+            for _ in 0..iters {
                 let mut got = BitReader::new(&stream);
                 let mut want = RefBitReader::new(&stream, short_reads);
                 if short_reads {

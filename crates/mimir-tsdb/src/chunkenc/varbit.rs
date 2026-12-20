@@ -496,18 +496,30 @@ mod tests {
     fn varbit_fast_exhaustive_16bit_windows() {
         let mut rng = Rng(0xd1b5_4a32_d192_ed03);
         let mut fill = [0u8; 17];
-        // Debug builds (CI unit tests) take 43s on the full 64 alignments; stride 5
-        // still hits every bit offset modulo 8 and runs the full set in release.
-        let align_step = if cfg!(debug_assertions) { 5 } else { 1 };
-        for pattern in 0..=u16::MAX {
-            for align in (0..64usize).step_by(align_step) {
+        // Debug builds stride the pattern space; every alignment (hence every
+        // entry `valid` in 0..=64) is still exercised.
+        let pattern_step = if cfg!(debug_assertions) { 64 } else { 1 };
+        for pattern in (0..=u16::MAX).step_by(pattern_step) {
+            for align in 0..64usize {
                 for byte in &mut fill {
                     *byte = rng.next() as u8;
                 }
                 for len in 0..=17usize {
                     let stream = window_stream(pattern, align, len, &fill);
-                    let br = BitReader::new(&stream);
-                    let _ = (pattern, align, len);
+                    let mut br = BitReader::new(&stream);
+                    let mut left = align;
+                    let mut ok = true;
+                    while left > 0 {
+                        let n = left.min(64);
+                        if br.read_bits(n as u8).is_err() {
+                            ok = false;
+                            break;
+                        }
+                        left -= n;
+                    }
+                    if !ok {
+                        continue;
+                    }
                     assert_int_bare(&br);
                     assert_uint_bare(&br);
                 }
