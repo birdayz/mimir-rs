@@ -1,6 +1,56 @@
 # `mimir-rs` Port Status
 
-Upstream reference: `grafana/mimir` `main` @ `06de3ebd` (pinned in [`UPSTREAM_MIMIR`](UPSTREAM_MIMIR), checked out at `.ref/mimir`)
+Upstream reference: `grafana/mimir` `main` @ `06de3ebd` (`v3.2.5`, pinned in [`UPSTREAM_MIMIR`](UPSTREAM_MIMIR), checked out at `.ref/mimir`)
+
+## Known Gaps & Production Scope
+
+This section summarizes the main scope boundaries, explicit startup rejections, Go-runtime differences, and remaining conformance follow-ups across `mimir-rs` (see the wave table below for per-wave details).
+
+### Production Scope (Validated vs Partial)
+- **Object storage:** S3 (and S3-compatible MinIO/Silo) is the end-to-end cluster-tested backend (SigV4, region auto-detection, virtual-hosted/path addressing, `force_attempt_http2`, caching bucket). GCS and Azure Blob backends are ported with unit and conformance tests, but are **not** soak-tested against live cloud endpoints and have explicit auth/HTTP exclusions:
+  - **S3 (`native_aws_auth_enabled`):** AWS shared-config profiles with unsupported keys or `role_arn` without web identity fail explicitly.
+  - **GCS:** unsupported credential types (e.g. `gdch_service_account`, `external_account_authorized_user`, OAuth client JSON) and unsupported `externalaccount` AWS versions fail explicitly; when ADC is absent, Go fails at startup whereas Rust fails on the first request.
+  - **Azure:** cert/username env creds, App Service / Service Fabric / Cloud Shell / Azure ML / Arc identity, azd/PowerShell, and runtime fallback from unreachable IMDS to CLI fail explicitly.
+  - **Azure & GCS `http.*`:** `tls_cert_path`, `tls_key_path`, `tls_server_name`, and `max_connections_per_host != 0` are rejected; `response_header_timeout` is not enforced; `tls_ca_path` appends to system roots on the data path where Go replaces them.
+- **Targets, k3d & soak coverage:** All 17 `-target` values (`all` plus all 16 module targets: `ingester`, `distributor`, `querier`, `query-frontend`, `query-scheduler`, `store-gateway`, `compactor`, `compactor-scheduler`, `ruler`, `alertmanager`, `overrides-exporter`, `usage-tracker`, `block-builder`, `block-builder-scheduler`, `continuous-test`, `memberlist-kv`) are wired and covered by unit and twin-process conformance tests.
+  - **k3d Helm e2e (`scripts/k3d-helm-e2e/values.yaml`):** deploys the 7 core microservices (`distributor`, `ingester`, `store-gateway`, `compactor`, `query-frontend`, `query-scheduler`, `querier`) and disables `alertmanager`, `ruler`, and `overrides-exporter` (and does not deploy `usage-tracker`, `block-builder`, `block-builder-scheduler`, `compactor-scheduler`, or `continuous-test`). The W7 k8s/Helm conformance suite remains marked `Partial` due to K8S-7 (Go runtime `/debug/pprof/*` 404s) and unasserted `go_*` metrics.
+  - **In-repo soak harness:** `examples/soak_vs_go.rs` / `scripts/run-soak-24h.sh` soaks Go vs Rust `ingester` over Kafka. Long-running multi-component cluster soaks covering the other targets (`distributor`, `store-gateway`, `compactor`, `query-frontend`, `query-scheduler`, `querier`, `ruler`, `alertmanager`, `overrides-exporter`, `usage-tracker`, `block-builder`, `block-builder-scheduler`, `compactor-scheduler`, `continuous-test`, `memberlist-kv`) are not checked into this repo.
+- **Container images:** GHCR (`ghcr.io/birdayz/mimir-rs`) publishes multi-arch (`amd64`/`arm64`) images for `/bin/mimir`. Auxiliary binaries (`mimirtool`, `query-tee`, `metaconvert`) build from this workspace and pass twin-process CLI conformance, but do not yet have dedicated GHCR images.
+
+### Explicitly Rejected Features (Fail Fast at Startup / Config Validation)
+- `blocks_storage.backend: "swift"` (when ingester is enabled; `B19`)
+- `vault.enabled: true` / `-vault.enabled` (`CFG-16`, rejected for every target)
+- `ingest_storage.kafka.backend: "warpstream"`
+- `-memberlist.propagation-delay-tracker.enabled=true`
+- gRPC keepalive enforcement overrides: `-server.grpc.keepalive.min-time-between-pings != 10s` and `-server.grpc.keepalive.ping-without-stream-allowed=false` (hyper/h2 cannot enforce grpc-go's `too_many_pings` GOAWAY; the default 10s enforcement is also inactive)
+- Legacy TLS: TLS 1.0/1.1, non-ECDHE-AEAD cipher suites (CBC/RC4/3DES/RSA-kx), and P-521 / ML-KEM groups (rustls)
+- Unsupported gRPC compressions beyond `identity`/`gzip`/`snappy`/`s2` (e.g. `zstd`) — rejected before auth with grpc-go's `Unimplemented` status
+
+### Go-Runtime & Observability Differences (Inherent to Rust)
+- **Profiling:** `/debug/pprof/profile` (100 Hz CPU protobuf) and `/debug/pprof` index/symbol work; the 10 Go-runtime and Pyroscope `godeltaprof` profiles (`heap`, `allocs`, `goroutine`, `mutex`, `block`, `threadcreate`, `trace`, `delta_heap`, `delta_block`, `delta_mutex`) return `404 Unknown profile` (`X-Go-Pprof: 1`).
+- **Runtime metrics & usage stats:** No Go GC / `go_*` runtime metrics; usage-stats `memstats`/`num_goroutine` report RSS/VSZ, zero GC fields, and live Tokio task count.
+- **Utilization limiter:** Read-path memory utilization reads `RssAnon` instead of Go's `/memory/classes/heap/objects:bytes`.
+- **Panic isolation:** Panics in gRPC/HTTP handlers are isolated to the failing request (Tokio/hyper) rather than crashing the process (Go gRPC handlers crash the process); panics in background loops fail the service cleanly (exit 1).
+- **Summaries:** `go-metrics` and `cortex_ingester_inflight_push_requests_summary` compute exact quantiles over their sliding window instead of Go's CKMS estimates; per-tenant TSDB summaries expose `NaN` quantiles.
+
+### Query Engine, Federation & Error-Classification Follow-Ups
+- **No MQE -> Prometheus engine fallback:** unsupported PromQL expressions return the MQE error; `cortex_mimir_query_engine_unsupported_queries_total` stays 0.
+- **Typed error classification (post-W8-E0-D):**
+  - `label_names`, `label_values`, and `SearchResultSet` still use `LAST_CLASSIFICATION_SLOT` / string translation rather than typed `StorageError`.
+  - `StreamingStorage` HTTP API path (`mimir-cmd/src/targets_querier.rs`) still stringifies storage errors to `Error::Message`, and `mimir-cmd/src/api_error.rs` keeps a duplicate `type_for_error`.
+  - Compartments execute serially instead of concurrently with first-error cancellation (`forEachCompartment`); `scheduler_processor.rs` cancels on the non-canceled branch rather than waiting (`waitForQuery`); `dispatcher.rs` per-step range-vector cancellation checks directly instead of Go's `context.Cause(ctx)`; non-Go aggregation `check_every` calls remain.
+- **Tenant federation:** merge queryables query tenants sequentially (`-tenant-federation.max-concurrent` has no effect); `cortex_querier_federation_upstream_query_wait_duration_seconds` is not ported; ruler tenant federation (bypass disabled) is not wired.
+- **`count_values` order:** instant query results are sorted by labels rather than Go's per-evaluation randomized map order.
+- **Storage iterator `find_at_or_after` latched error before rewind:** `StreamingHistogramIterator`, `StreamingFloatHistogramIterator`, and `StreamingXor2Iterator` return `None` on a latched error before checking `self.st.t > time` to rewind (Go rewinds and clears the error so samples before a corrupt tail stay readable; `StreamingXorIterator` already matches Go).
+
+### Intentional Non-Emulation & Minor Protocol/Metric Deviations
+- **Upstream Go `v3.2.5` backwards-seek histogram pool-aliasing bug:** Go's `batch.Iterator` can return corrupted pooled histogram buckets after an illegal backwards seek. Rust intentionally returns the uncorrupted sample (covered by `w8a_backwards_seek_histogram_pool_regression`).
+- **Truncated histogram chunk short tails:** Go's decoder pads some truncated short tails into zero-valued samples; Rust's strict `BitReader` returns `unexpected end of chunk bitstream` (tracked by `w8a_hist_oracle` and `w8_varbit_oracle`; well-formed chunks are bit-identical).
+- **Kafka client:** KIP-227 fetch sessions (every `Fetch` is full) and KIP-320 post-leader-change epoch validation are not ported (wire request count only); writer-side `KafkaClientExtendedMetrics` is not a kprom port; broker-outage startup timeout under SYN-drop/silent brokers is ~36–40s vs Go's ~50–60s.
+- **TSDB internals & metrics:** `wal/wbl_replay_unknown_refs_total` is counted per replay pass rather than per segment (`found_series_for_prior_segments` unemitted); `chunk_write_queue_operations_total` is emulated for synchronous writes (`get`/`shrink` stay 0); WAL-replayed head chunks mmap on the next mmap pass rather than eagerly; `postings_for_matchers_cache` `canceled-cached-entry` skip reason is unemitted.
+- **Config rendering & misc wire/regex details:** `S26` `/config` YAML rendering is marked `Done (with gaps)` (see the `S26` row below); `s2` compression output differs by a few bytes from Go's amd64 assembly block encoder (valid interoperable S2); non-querier HTTP handlers do not inspect out-of-band `HttpGrpcRawQuery` >64 KiB; Go RE2 `ErrLarge`/`ErrNestingDepth` `checkLimits` gate is approximate on complex parse trees; dskit default memberlist status template omits Go's monotonic `m=+...` suffix; dskit `TestFinalAdvertiseAddr` (port 0 advertise) is not ported.
+
+---
 
 | Wave | Task | Crate / Scope | Status | Notes |
 |------|------|---------------|--------|-------|
