@@ -1016,6 +1016,289 @@ fn bench_hashcache_large_if_requested() {
     bench_warm_small_writes();
 }
 
+fn bench_decode_series_batch_10k() {
+    use mimir_storage::indexheader::{
+        Config as IndexHeaderConfig, StreamBinaryReader, StreamBinaryReaderMetrics,
+        BINARY_FORMAT_V2,
+    };
+    use mimir_storage::shipper::{upload_block, BlockMeta as ShipperBlockMeta, SourceType};
+    use mimir_storage::BucketClient;
+    use mimir_storegateway::bucket::{BucketBlock, BucketStore, ObjectBucketReader};
+    use mimir_storegateway::bucket_index_postings::WorstCaseFetchedDataStrategy;
+    use mimir_tsdb::matcher::{LabelMatcher, MatchType};
+
+    const SERIES_COUNT: usize = 10_000;
+    let specs: Vec<SeriesSpec> = (0..SERIES_COUNT)
+        .map(|i| {
+            let instance = format!(
+                "10.{}.{}.{}:9100",
+                (i / 250) / 250,
+                (i / 250) % 250,
+                i % 250
+            );
+            let pod = format!("app-{i:05}-abcde");
+            let node = format!("node-{:04}", i % 500);
+            let zone = ["a", "b", "c"][i % 3];
+            let labels = Labels::from_pairs([
+                ("__name__", "http_requests_total"),
+                ("app", "web"),
+                ("cluster", "prod-eu-west-1"),
+                ("container", "app"),
+                ("env", "prod"),
+                ("instance", instance.as_str()),
+                ("job", "kubernetes-pods"),
+                ("namespace", "mimir-prod"),
+                ("node", node.as_str()),
+                ("pod", pod.as_str()),
+                ("region", "eu-west-1"),
+                ("team", "observability"),
+                ("version", "v1.2.3"),
+                ("zone", zone),
+            ]);
+            SeriesSpec {
+                labels,
+                samples: common::float_samples(0..165_000, 15_000, i as f64),
+            }
+        })
+        .collect();
+
+    let stage_dir = tempfile::tempdir().unwrap();
+    let hdr_dir = tempfile::tempdir().unwrap();
+    let staged = stage_block(stage_dir.path(), 0, 165_000, specs, SAMPLES_PER_CHUNK, 0);
+
+    let bucket_client = BucketClient::new_in_memory("bench").for_user(TENANT);
+    let mut shipped = ShipperBlockMeta::read_from_dir(&staged.dir).unwrap();
+    shipped.compaction.sources = vec![staged.id];
+    shipped.thanos.source = SourceType::Receive;
+
+    let mut objects = HashMap::new();
+    let index_bytes = std::fs::read(staged.dir.join("index")).unwrap();
+    objects.insert(format!("{}/index", staged.id), index_bytes);
+    let mut segments = Vec::new();
+    for entry in std::fs::read_dir(staged.dir.join("chunks")).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        objects.insert(
+            format!("{}/chunks/{name}", staged.id),
+            std::fs::read(entry.path()).unwrap(),
+        );
+        segments.push(name);
+    }
+    segments.sort();
+    shipped.thanos.segment_files = segments;
+
+    let sbr = common::run(async {
+        upload_block(&bucket_client, &staged.dir, Some(shipped.clone()))
+            .await
+            .unwrap();
+        StreamBinaryReader::new(
+            staged.id,
+            Arc::new(bucket_client.clone()),
+            hdr_dir.path(),
+            IndexHeaderConfig {
+                version: BINARY_FORMAT_V2,
+                max_idle_file_handles: 4,
+                ..Default::default()
+            },
+            16,
+            Arc::new(StreamBinaryReaderMetrics::new(None)),
+        )
+        .await
+        .unwrap()
+    });
+    let sbr = Arc::new(sbr);
+
+    let obj_bucket = Arc::new(ObjectBucketReader::new(objects));
+    let block = BucketBlock::new(
+        TENANT.to_string(),
+        shipped,
+        obj_bucket.clone(),
+        "unused".to_string(),
+        mimir_storegateway::bucket::new_noop_index_cache(),
+        sbr.clone(),
+        mimir_storegateway::partitioner::new_gap_based_partitioners(1, 1, 1, None),
+    );
+    let index_reader = block.index_reader(Arc::new(WorstCaseFetchedDataStrategy {
+        posting_list_actual_size_factor: 1.0,
+    }));
+    let matcher = LabelMatcher::new(MatchType::Equal, "__name__", "http_requests_total").unwrap();
+    let ids = index_reader.expanded_postings(&[matcher]).unwrap();
+    assert_eq!(ids.len(), SERIES_COUNT);
+    let entries = index_reader
+        .preload_series_entries_arena_with_cancel(&ids, &|| false)
+        .unwrap();
+
+    // Verify skip_chunks=true path via BucketStore on the same StreamBinaryReader-backed block.
+    {
+        let store = BucketStore::new(
+            TENANT,
+            obj_bucket,
+            "unused",
+            Arc::new(mimir_storegateway::bucket_store_metrics::BucketStoreMetrics::new(None)),
+            Default::default(),
+        );
+        store.block_set.add(Arc::new(block)).unwrap();
+        let req = series_request("http_requests_total", 0, 165_000, true, 0);
+        let resp = store.series(&req).expect("skip_chunks series");
+        let decoded = common::decode_series(&resp);
+        assert_eq!(decoded.len(), SERIES_COUNT);
+        assert_eq!(decoded[0].labels.len(), 14);
+    }
+
+    measure("sg_decode_series_batch_10k", ids.len(), || {
+        let count = index_reader
+            .decode_series_batch_for_bench(black_box(&ids), black_box(&entries), 0, 165_000)
+            .unwrap();
+        assert_eq!(count, SERIES_COUNT);
+        count as u64
+    });
+
+    let _ = sbr.close_sync();
+}
+
+fn bench_symbols_read_batch_v2() {
+    use mimir_storage::indexheader::{
+        Config as IndexHeaderConfig, StreamBinaryReader, StreamBinaryReaderMetrics,
+        BINARY_FORMAT_V2,
+    };
+    use mimir_storage::shipper::{upload_block, BlockMeta as ShipperBlockMeta, SourceType};
+    use mimir_storage::BucketClient;
+
+    const SERIES_COUNT: usize = 5_000;
+    const OFFSET_COUNT: usize = 5_000;
+    let label_names: Vec<String> = (0..30)
+        .map(|i| {
+            if i == 0 {
+                "__name__".to_string()
+            } else {
+                format!("label_{i:02}")
+            }
+        })
+        .collect();
+
+    let specs: Vec<SeriesSpec> = (0..SERIES_COUNT)
+        .map(|i| {
+            let v28 = format!("pod_{i:05}_abcde");
+            let v29 = format!("instance_10_0_{}_{}_9100", i / 250, i % 250);
+            let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(30);
+            for (li, name) in label_names.iter().enumerate() {
+                let val = match li {
+                    0 => "http_requests_total",
+                    28 => v28.as_str(),
+                    29 => v29.as_str(),
+                    _ => "constant_val",
+                };
+                pairs.push((name.as_str(), val));
+            }
+            SeriesSpec {
+                labels: Labels::from_pairs(pairs),
+                samples: common::float_samples(0..30_000, 15_000, i as f64),
+            }
+        })
+        .collect();
+
+    let stage_dir = tempfile::tempdir().unwrap();
+    let hdr_dir = tempfile::tempdir().unwrap();
+    let staged = stage_block(stage_dir.path(), 0, 30_000, specs, SAMPLES_PER_CHUNK, 0);
+    let bucket_client = BucketClient::new_in_memory("bench").for_user(TENANT);
+    let mut shipped = ShipperBlockMeta::read_from_dir(&staged.dir).unwrap();
+    shipped.compaction.sources = vec![staged.id];
+    shipped.thanos.source = SourceType::Receive;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let sbr = rt.block_on(async {
+        upload_block(&bucket_client, &staged.dir, Some(shipped))
+            .await
+            .unwrap();
+        StreamBinaryReader::new(
+            staged.id,
+            Arc::new(bucket_client),
+            hdr_dir.path(),
+            IndexHeaderConfig {
+                version: BINARY_FORMAT_V2,
+                max_idle_file_handles: 4,
+                ..Default::default()
+            },
+            16,
+            Arc::new(StreamBinaryReaderMetrics::new(None)),
+        )
+        .await
+        .unwrap()
+    });
+    assert_eq!(sbr.label_names_sync().unwrap().len(), 30);
+
+    let offsets: Vec<u32> = (0..OFFSET_COUNT as u32).map(|i| i * 2).collect();
+    let mut out_data = String::with_capacity(OFFSET_COUNT * 24);
+    let mut out_bounds = Vec::with_capacity(OFFSET_COUNT + 1);
+    {
+        let r_batch = rt.block_on(sbr.symbols_reader()).unwrap();
+        r_batch
+            .read_batch(&offsets, &mut out_data, &mut out_bounds)
+            .unwrap();
+        r_batch.close().unwrap();
+        let r_scalar = rt.block_on(sbr.symbols_reader()).unwrap();
+        for (idx, &off) in offsets.iter().enumerate() {
+            assert_eq!(
+                &out_data[out_bounds[idx]..out_bounds[idx + 1]],
+                r_scalar.read(off).unwrap()
+            );
+        }
+        r_scalar.close().unwrap();
+    }
+
+    measure("sg_symbols_read_batch_v2", offsets.len(), || {
+        let reader = rt.block_on(sbr.symbols_reader()).unwrap();
+        reader
+            .read_batch(black_box(&offsets), &mut out_data, &mut out_bounds)
+            .unwrap();
+        reader.close().unwrap();
+        out_data.len() as u64
+    });
+
+    let _ = sbr.close_sync();
+}
+
+fn bench_decbuf_uvarint_3_4b() {
+    use mimir_tsdb::encoding::{Decbuf, Encbuf};
+
+    const COUNT: usize = 100_000;
+    let mut enc = Encbuf::with_capacity(COUNT * 4);
+    let mut expected_sum = 0u64;
+    for i in 0..COUNT as u64 {
+        let v = match i % 20 {
+            0..=1 => i % 128,                                           // 10% 1-byte
+            2..=6 => 128 + (i * 131) % (16_384 - 128),                  // 25% 2-byte
+            7..=15 => 16_384 + (i * 4_099) % (2_097_152 - 16_384),      // 45% 3-byte
+            _ => 2_097_152 + (i * 131_071) % (268_435_456 - 2_097_152), // 20% 4-byte
+        };
+        enc.put_uvarint64(v);
+        expected_sum = expected_sum.wrapping_add(v);
+    }
+    let raw = enc.into_vec();
+    {
+        let mut dec = Decbuf::new(&raw);
+        let mut sum = 0u64;
+        for _ in 0..COUNT {
+            sum = sum.wrapping_add(dec.uvarint64().unwrap());
+        }
+        assert!(dec.is_empty());
+        assert_eq!(sum, expected_sum);
+    }
+
+    measure("tsdb_decbuf_uvarint_3_4b", COUNT, || {
+        let mut dec = Decbuf::new(black_box(raw.as_slice()));
+        let mut sum = 0u64;
+        for _ in 0..COUNT {
+            sum = sum.wrapping_add(dec.uvarint64().unwrap());
+        }
+        assert_eq!(sum, expected_sum);
+        sum
+    });
+}
+
 fn main() {
     bench_series_for_ref_keys();
     let single_fixture = single_generation_fixture();
@@ -1035,5 +1318,8 @@ fn main() {
     bench_multi_block_stream();
     bench_chunks_phase_subranges();
     bench_series_overlap_merge();
+    bench_decode_series_batch_10k();
+    bench_symbols_read_batch_v2();
+    bench_decbuf_uvarint_3_4b();
     bench_hashcache_large_if_requested();
 }
