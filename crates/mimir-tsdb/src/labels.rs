@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use mimir_proto::compat::ValidStringLabels;
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -263,6 +263,128 @@ impl EncodedLabelStrings {
     }
 }
 
+#[inline]
+fn encode_stringlabel_size_bytes_mut(buf: &mut BytesMut, len: usize) {
+    if len < 255 {
+        buf.put_u8(len as u8);
+    } else {
+        assert!(len < (1 << 24), "string too long to encode as label");
+        buf.put_u8(255);
+        buf.put_u8((len & 0xff) as u8);
+        buf.put_u8(((len >> 8) & 0xff) as u8);
+        buf.put_u8(((len >> 16) & 0xff) as u8);
+    }
+}
+
+/// Builds a batch of [`Labels`] backed by a single shared `BytesMut` arena.
+///
+/// Every byte written to the internal buffer comes exclusively from validated `&str` pairs
+/// (directly via [`Self::push_pair`] or via [`EncodedLabelStrings`] in [`Self::push_encoded_pair`]),
+/// and committed series boundaries are tracked internally, so [`Self::finish`] constructs
+/// [`Labels`] without per-series allocations or re-validation.
+#[derive(Debug, Default)]
+pub struct BatchLabelsBuilder {
+    buf: BytesMut,
+    ranges: Vec<(usize, usize)>,
+    series_start: usize,
+}
+
+impl BatchLabelsBuilder {
+    /// Creates an empty builder with no pre-allocated capacity.
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a builder pre-sized for `byte_cap` arena bytes and `series_cap` series.
+    #[inline]
+    pub fn with_capacity(byte_cap: usize, series_cap: usize) -> Self {
+        Self {
+            buf: BytesMut::with_capacity(byte_cap),
+            ranges: Vec::with_capacity(series_cap),
+            series_start: 0,
+        }
+    }
+
+    /// Marks the start of a new series in the arena.
+    #[inline]
+    pub fn begin_series(&mut self) {
+        self.series_start = self.buf.len();
+    }
+
+    /// Discards any pairs pushed since the last [`Self::begin_series`] (or [`Self::finish_series`]).
+    #[inline]
+    pub fn rollback(&mut self) {
+        self.buf.truncate(self.series_start);
+    }
+
+    /// Commits the current series into the batch.
+    #[inline]
+    pub fn finish_series(&mut self) {
+        let end = self.buf.len();
+        self.ranges.push((self.series_start, end));
+        self.series_start = end;
+    }
+
+    /// Appends a single validated `(name, value)` pair to the current series.
+    #[inline(always)]
+    pub fn push_pair(&mut self, name: &str, value: &str) {
+        let klen = name.len();
+        let vlen = value.len();
+        if klen < 255 && vlen < 255 {
+            self.buf.reserve(2 + klen + vlen);
+            self.buf.put_u8(klen as u8);
+            self.buf.extend_from_slice(name.as_bytes());
+            self.buf.put_u8(vlen as u8);
+            self.buf.extend_from_slice(value.as_bytes());
+        } else {
+            self.push_pair_slow(name, value);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_pair_slow(&mut self, name: &str, value: &str) {
+        encode_stringlabel_size_bytes_mut(&mut self.buf, name.len());
+        self.buf.extend_from_slice(name.as_bytes());
+        encode_stringlabel_size_bytes_mut(&mut self.buf, value.len());
+        self.buf.extend_from_slice(value.as_bytes());
+    }
+
+    /// Appends a pre-encoded `(name, value)` pair from [`EncodedLabelStrings`] to the current series.
+    #[inline(always)]
+    pub fn push_encoded_pair(
+        &mut self,
+        encoded: &EncodedLabelStrings,
+        name_idx: usize,
+        value_idx: usize,
+    ) {
+        self.buf.extend_from_slice(encoded.encoded(name_idx));
+        self.buf.extend_from_slice(encoded.encoded(value_idx));
+    }
+
+    /// Current capacity in bytes of the backing arena.
+    #[inline]
+    pub fn arena_capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    /// Freezes the arena once and slices out one [`Labels`] per committed series.
+    pub fn finish(self) -> Vec<Labels> {
+        let frozen = self.buf.freeze();
+        let mut out = Vec::with_capacity(self.ranges.len());
+        for (start, end) in self.ranges {
+            let data = if start == end {
+                Bytes::new()
+            } else {
+                frozen.slice(start..end)
+            };
+            out.push(Labels { data });
+        }
+        out
+    }
+}
+
 /// Safely iterates over `(name, value)` pairs inside a raw Prometheus `stringlabels` byte slice.
 ///
 /// Validates framing bounds and UTF-8 on each pair, returning `None` on malformed or non-UTF-8 bytes.
@@ -467,6 +589,39 @@ impl Labels {
     pub fn from_labels(mut labels: Vec<Label>) -> Self {
         labels.sort_by(|a, b| a.name.cmp(&b.name));
         Self::from_sorted_pairs(labels.iter().map(|l| (l.name.as_str(), l.value.as_str())))
+    }
+
+    /// Copies surviving `labels` into a single tight `BytesMut` of exact total byte size,
+    /// releasing any larger shared batch arena pinned by sparse filtered results.
+    pub fn repack_batch_tight<'a, I>(labels: I)
+    where
+        I: IntoIterator<Item = &'a mut Self>,
+    {
+        let items: Vec<&'a mut Self> = labels.into_iter().collect();
+        let total: usize = items.iter().map(|l| l.data.len()).sum();
+        if total == 0 {
+            for l in items {
+                l.data = Bytes::new();
+            }
+            return;
+        }
+        let mut buf = BytesMut::with_capacity(total);
+        for l in &items {
+            buf.extend_from_slice(&l.data);
+        }
+        let frozen = buf.freeze();
+        let mut offset = 0usize;
+        for l in items {
+            let len = l.data.len();
+            l.data = if len == 0 {
+                Bytes::new()
+            } else {
+                let end = offset + len;
+                let slice = frozen.slice(offset..end);
+                offset = end;
+                slice
+            };
+        }
     }
 
     /// Returns `true` if there are no labels.
@@ -5017,6 +5172,115 @@ mod tests {
         // Valid pair followed by malformed pair yields only the valid pair.
         let got: Vec<(&str, &str)> = iter_stringlabels(&[1, b'a', 1, b'b', 5, b'x']).collect();
         assert_eq!(got, vec![("a", "b")]);
+    }
+
+    #[test]
+    fn encoded_label_strings_batch_arena_matches_from_sorted_slice() {
+        let mut strings: Vec<String> = vec![
+            String::new(),
+            "__name__".to_string(),
+            "job".to_string(),
+            "instance".to_string(),
+            "a".repeat(254),
+            "b".repeat(255),
+            "c".repeat(256),
+            "d".repeat(512),
+            "metric_αβγ".to_string(),
+        ];
+        for i in 0..1000usize {
+            strings.push(format!("pod_{i:04}"));
+        }
+        let mut enc = EncodedLabelStrings::with_capacity(strings.len(), 0);
+        for s in &strings {
+            enc.push(s);
+        }
+
+        let mut expected = Vec::with_capacity(1004);
+        let mut builder = BatchLabelsBuilder::with_capacity(4096, 1004);
+        assert!(builder.arena_capacity() >= 4096);
+
+        let edge_cases: &[&[(usize, usize)]] = &[
+            &[],
+            &[(0, 0)],
+            &[(1, 4), (4, 5), (5, 6), (6, 7)],
+            &[(1, 8), (2, 0)],
+        ];
+        for pairs in edge_cases {
+            let slice: Vec<(&str, &str)> = pairs
+                .iter()
+                .map(|&(n, v)| (strings[n].as_str(), strings[v].as_str()))
+                .collect();
+            expected.push(Labels::from_sorted_slice(&slice));
+            builder.begin_series();
+            for &(n, v) in *pairs {
+                builder.push_encoded_pair(&enc, n, v);
+            }
+            builder.finish_series();
+        }
+        // Verify rollback drops tentative pairs without disturbing prior committed series.
+        builder.begin_series();
+        builder.push_pair("stale_name", "stale_value");
+        builder.rollback();
+        builder.push_pair("a", "1");
+        builder.finish_series();
+        expected.push(Labels::from_sorted_slice(&[("a", "1")]));
+
+        for i in 0..1000usize {
+            let pod_idx = 9 + i;
+            let pairs = [(1usize, 8usize), (3usize, pod_idx), (2usize, 2usize)];
+            let slice = [
+                (strings[1].as_str(), strings[8].as_str()),
+                (strings[3].as_str(), strings[pod_idx].as_str()),
+                (strings[2].as_str(), strings[2].as_str()),
+            ];
+            expected.push(Labels::from_sorted_slice(&slice));
+            builder.begin_series();
+            if i % 2 == 0 {
+                for (n, v) in pairs {
+                    builder.push_encoded_pair(&enc, n, v);
+                }
+            } else {
+                for (n, v) in slice {
+                    builder.push_pair(n, v);
+                }
+            }
+            builder.finish_series();
+        }
+
+        let actual = builder.finish();
+        assert_eq!(actual.len(), expected.len());
+        assert!(actual[0].is_empty());
+        assert_eq!(actual[0], Labels::empty());
+        for (idx, (got, want)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(got.as_bytes(), want.as_bytes(), "series {idx}");
+            assert_eq!(got.hash(), want.hash(), "hash {idx}");
+        }
+    }
+
+    #[test]
+    fn repack_batch_tight_packs_surviving_labels_contiguously() {
+        let mut builder = BatchLabelsBuilder::with_capacity(64 * 1024, 100);
+        for i in 0..100usize {
+            builder.begin_series();
+            builder.push_pair("__name__", "metric");
+            builder.push_pair("pod", &format!("pod-{i:04}-padding-0123456789"));
+            builder.finish_series();
+        }
+        let all = builder.finish();
+        let mut surviving = [all[0].clone(), all[99].clone()];
+        drop(all);
+
+        let old_end0 = surviving[0].as_bytes().as_ptr() as usize + surviving[0].as_bytes().len();
+        assert!(surviving[1].as_bytes().as_ptr() as usize > old_end0);
+
+        let want0 = surviving[0].clone();
+        let want1 = surviving[1].clone();
+        Labels::repack_batch_tight(surviving.iter_mut());
+
+        assert_eq!(surviving[0].as_bytes(), want0.as_bytes());
+        assert_eq!(surviving[1].as_bytes(), want1.as_bytes());
+        let new_end0 = surviving[0].as_bytes().as_ptr() as usize + surviving[0].as_bytes().len();
+        assert_eq!(surviving[1].as_bytes().as_ptr() as usize, new_end0);
     }
 }
 
