@@ -2187,16 +2187,14 @@ impl Iterator for StreamingXor2Iterator {
     }
 
     fn find_at_or_after(&mut self, time: i64) -> ValueType {
+        if self.st.t > time {
+            self.st.rewind(self.chunk.as_bytes());
+        }
         if self.st.err.is_some() {
             return ValueType::None;
         }
-        if self.st.has_current {
-            if self.st.t == time {
-                return ValueType::Float;
-            }
-            if self.st.t > time {
-                self.st.rewind(self.chunk.as_bytes());
-            }
+        if self.st.has_current && self.st.t == time {
+            return ValueType::Float;
         }
         let data = self.chunk.as_bytes();
         while self.st.advance_one(data) {
@@ -2636,17 +2634,15 @@ impl Iterator for StreamingHistogramIterator {
     }
 
     fn find_at_or_after(&mut self, time: i64) -> ValueType {
+        if self.st.t > time {
+            self.st.rewind(&self.chunk);
+        }
         if self.st.err.is_some() {
             return ValueType::None;
         }
-        if self.st.has_current {
-            if self.st.t == time {
-                self.st.materialize_reduced_if_needed();
-                return ValueType::Histogram;
-            }
-            if self.st.t > time {
-                self.st.rewind(&self.chunk);
-            }
+        if self.st.has_current && self.st.t == time {
+            self.st.materialize_reduced_if_needed();
+            return ValueType::Histogram;
         }
         if self.st.num_read == self.st.num_total {
             return ValueType::None;
@@ -3218,17 +3214,15 @@ impl Iterator for StreamingFloatHistogramIterator {
     }
 
     fn find_at_or_after(&mut self, time: i64) -> ValueType {
+        if self.st.t > time {
+            self.st.rewind(&self.chunk);
+        }
         if self.st.err.is_some() {
             return ValueType::None;
         }
-        if self.st.has_current {
-            if self.st.t == time {
-                self.st.materialize_reduced_if_needed();
-                return ValueType::FloatHistogram;
-            }
-            if self.st.t > time {
-                self.st.rewind(&self.chunk);
-            }
+        if self.st.has_current && self.st.t == time {
+            self.st.materialize_reduced_if_needed();
+            return ValueType::FloatHistogram;
         }
         if self.st.num_read == self.st.num_total {
             return ValueType::None;
@@ -3595,6 +3589,10 @@ mod iterator_batch_tests;
 #[cfg(test)]
 #[path = "w8a_histogram_tests.rs"]
 mod w8a_histogram_tests;
+
+#[cfg(test)]
+#[path = "w9_rewind_tests.rs"]
+mod w9_rewind_tests;
 
 #[cfg(test)]
 mod streaming_xor_tests {

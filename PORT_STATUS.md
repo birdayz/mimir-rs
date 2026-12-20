@@ -41,7 +41,6 @@ This section summarizes the main scope boundaries, explicit startup rejections, 
   - Compartments execute serially instead of concurrently with first-error cancellation (`forEachCompartment`); `scheduler_processor.rs` cancels on the non-canceled branch rather than waiting (`waitForQuery`); `dispatcher.rs` per-step range-vector cancellation checks directly instead of Go's `context.Cause(ctx)`; non-Go aggregation `check_every` calls remain.
 - **Tenant federation:** merge queryables query tenants sequentially (`-tenant-federation.max-concurrent` has no effect); `cortex_querier_federation_upstream_query_wait_duration_seconds` is not ported; ruler tenant federation (bypass disabled) is not wired.
 - **`count_values` order:** instant query results are sorted by labels rather than Go's per-evaluation randomized map order.
-- **Storage iterator `find_at_or_after` latched error before rewind:** `StreamingHistogramIterator`, `StreamingFloatHistogramIterator`, and `StreamingXor2Iterator` return `None` on a latched error before checking `self.st.t > time` to rewind (Go rewinds and clears the error so samples before a corrupt tail stay readable; `StreamingXorIterator` already matches Go).
 
 ### Intentional Non-Emulation & Minor Protocol/Metric Deviations
 - **Upstream Go `v3.2.5` backwards-seek histogram pool-aliasing bug:** Go's `batch.Iterator` can return corrupted pooled histogram buckets after an illegal backwards seek. Rust intentionally returns the uncorrupted sample (covered by `w8a_backwards_seek_histogram_pool_regression`).
