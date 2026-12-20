@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use mimir_querier::batch::{BatchIterator, ChunkSlice};
 use mimir_storage::chunk::iterator::StreamingHistogramIterator;
-use mimir_storage::chunk::{new_for_encoding, Encoding, Iterator as _};
+use mimir_storage::chunk::{new_for_encoding, ChunkRef, Encoding, Iterator as _};
 use mimir_storage::series::{Labels, SeriesIterator};
 use mimir_tsdb::chunkenc::{CounterResetHint, Histogram, HistogramChunk, HistogramSpan, ValueType};
 
@@ -82,6 +82,29 @@ fn hist_for(sample: usize, prev_counts: &mut [i64; 16]) -> Histogram {
         negative_buckets: Vec::new(),
         custom_values: Vec::new(),
     }
+}
+
+fn histogram_chunk_with_offset(
+    chunk_idx: usize,
+    samples_in_chunk: usize,
+    offset_ms: i64,
+) -> ChunkSlice {
+    let mut data = new_for_encoding(Encoding::PrometheusHistogramChunk).expect("histogram chunk");
+    let first = chunk_idx * SAMPLES_PER_CHUNK;
+    let mut counts = [0i64; 16];
+    for sample in first..first + samples_in_chunk {
+        let t = BASE_T + sample as i64 * INTERVAL_MS + offset_ms;
+        let overflow = data
+            .add_histogram(t, &hist_for(sample, &mut counts))
+            .expect("append histogram");
+        assert!(
+            overflow.is_none(),
+            "monotonic histogram must stay within one 120-sample chunk (sample={sample})"
+        );
+    }
+    let from = BASE_T + first as i64 * INTERVAL_MS + offset_ms;
+    let through = BASE_T + (first + samples_in_chunk - 1) as i64 * INTERVAL_MS + offset_ms;
+    ChunkSlice::new(from, through, data)
 }
 
 fn histogram_chunk(chunk_idx: usize) -> ChunkSlice {
@@ -201,4 +224,59 @@ fn main() {
         }
         n
     });
+
+    // Tail-heavy small chunks (3, 4, 5, 7 samples) + 120-sample chunks via new_iterator(reuse).
+    let streaming_chunks: Vec<ChunkRef> = [3usize, 4, 5, 7, SAMPLES_PER_CHUNK]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, len)| histogram_chunk_with_offset(idx, len, 0).data)
+        .collect();
+    let streaming_samples_per_pass: usize = 3 + 4 + 5 + 7 + SAMPLES_PER_CHUNK;
+    measure(
+        "decode_hist_streaming",
+        DECODE_SERIES * streaming_samples_per_pass,
+        || {
+            let mut h = mimir_tsdb::chunkenc::FloatHistogram::default();
+            let mut reuse: Option<Box<dyn mimir_storage::chunk::Iterator>> = None;
+            let mut n = 0;
+            for _ in 0..DECODE_SERIES {
+                for chunk in &streaming_chunks {
+                    let mut it = chunk.new_iterator(reuse.take());
+                    while it.scan() != ValueType::None {
+                        it.at_float_histogram_into(&mut h);
+                        black_box(&h);
+                        n += 1;
+                    }
+                    assert!(it.err().is_none());
+                    reuse = Some(it);
+                }
+            }
+            n
+        },
+    );
+
+    // 3 overlapping partitions with staggered timestamps so all 3 partitions actively merge.
+    let mut overlapping_3p: Vec<ChunkSlice> = Vec::with_capacity(CHUNKS_PER_SERIES * 3);
+    for p in 0..3 {
+        let offset_ms = (p as i64) * 3_000;
+        for c_idx in 0..CHUNKS_PER_SERIES {
+            overlapping_3p.push(histogram_chunk_with_offset(
+                c_idx,
+                SAMPLES_PER_CHUNK,
+                offset_ms,
+            ));
+        }
+    }
+    let overlap_series = 100usize;
+    measure(
+        "go_merge_overlapping_hist",
+        overlap_series * 3 * CHUNKS_PER_SERIES * SAMPLES_PER_CHUNK,
+        || {
+            let mut n = 0;
+            for _ in 0..overlap_series {
+                n += drive_next(black_box(overlapping_3p.clone()));
+            }
+            n
+        },
+    );
 }
