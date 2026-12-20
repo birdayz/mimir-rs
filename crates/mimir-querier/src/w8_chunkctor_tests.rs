@@ -600,3 +600,30 @@ fn chunk_slice_accepts_arc_without_reboxing() {
     let slice = ChunkSlice::new(1, 2, data);
     assert_eq!(slice.data.as_bytes(), bytes.as_ref());
 }
+
+#[test]
+fn accumulate_chunks_owned_matches_accumulate_chunks() {
+    use mimir_proto::client::mimir_util::{accumulate_chunks, accumulate_chunks_owned};
+
+    let all = wire_chunks();
+    assert!(all.len() >= 18);
+
+    let expected_empty = accumulate_chunks(Vec::new(), &all[..6]);
+    let got_empty = accumulate_chunks_owned(Vec::new(), all[..6].to_vec());
+    assert_eq!(got_empty, expected_empty);
+
+    let r1 = all[..8].to_vec();
+    let r2 = [all[2..10].to_vec(), all[..2].to_vec()].concat();
+    let r3 = [all[5..14].to_vec(), all[1..4].to_vec()].concat();
+    let mut expected = accumulate_chunks(Vec::new(), &r1);
+    expected = accumulate_chunks(expected, &r2);
+    expected = accumulate_chunks(expected, &r3);
+
+    let mut got = accumulate_chunks_owned(Vec::new(), r1);
+    got = accumulate_chunks_owned(got, r2);
+    got = accumulate_chunks_owned(got, r3);
+    assert_eq!(got, expected);
+
+    let got_tail = accumulate_chunks_owned(got.clone(), Vec::new());
+    assert_eq!(got_tail, got);
+}

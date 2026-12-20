@@ -942,13 +942,13 @@ impl EncodedChunk for NoFillChunk {
 }
 
 pub(super) fn without_float_fill(chunk: &ChunkSlice) -> ChunkSlice {
-    ChunkSlice {
-        from: chunk.from,
-        through: chunk.through,
-        data: Arc::new(NoFillChunk {
+    ChunkSlice::new(
+        chunk.from,
+        chunk.through,
+        Arc::new(NoFillChunk {
             inner: chunk.data.clone_box(),
-        }),
-    }
+        }) as Arc<dyn EncodedChunk>,
+    )
 }
 
 #[test]

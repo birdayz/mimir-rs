@@ -334,14 +334,30 @@ impl Logger for NopLogger {
     fn log(&self, _level: LogLevel, _kvs: &[(&str, &str)]) {}
 }
 
+pub enum StreamedChunks {
+    Raw(Vec<mimir_proto::storepb_dec::RawAggrChunk>),
+    Owned(Vec<AggrChunk>),
+}
+
 pub trait ChunkStreamReader: Send + Sync {
     fn get_chunks(&self, series_index: u64) -> Result<Vec<AggrChunk>, StreamError>;
+
+    fn get_streamed_chunks(&self, series_index: u64) -> Result<StreamedChunks, StreamError> {
+        self.get_chunks(series_index).map(StreamedChunks::Owned)
+    }
 }
 
 /// Go `slices.SortFunc(allChunks, func(a, b) { return cmp.Compare(a.MinTime, b.MinTime) })`
 /// from `blockStreamingQuerierSeries.Iterator`. The strict-increasing check is only an
 /// identity fast path; non-strict input must use Go's pdqsort because it may permute ties.
 pub fn sort_aggr_chunks_by_min_time(chunks: &mut [AggrChunk]) {
+    if chunks.windows(2).all(|w| w[0].min_time < w[1].min_time) {
+        return;
+    }
+    mimir_common::gosort::sort_by(chunks, |a, b| a.min_time < b.min_time);
+}
+
+fn sort_raw_aggr_chunks_by_min_time(chunks: &mut [mimir_proto::storepb_dec::RawAggrChunk]) {
     if chunks.windows(2).all(|w| w[0].min_time < w[1].min_time) {
         return;
     }
@@ -374,26 +390,94 @@ impl BlockStreamingQuerierSeries {
         self.labels.clone()
     }
     fn iterator_inner(&self) -> Box<dyn SeriesIterator> {
-        let mut all_chunks = match self.stream_reader.get_chunks(self.series_idx_start as u64) {
+        let first = match self
+            .stream_reader
+            .get_streamed_chunks(self.series_idx_start as u64)
+        {
             Ok(chunks) => chunks,
             Err(err) => {
                 return new_err_iterator(mimir_storage::series::StorageError::new(err));
             }
         };
-        for idx in self.series_idx_start + 1..=self.series_idx_end {
-            match self.stream_reader.get_chunks(idx as u64) {
-                Ok(chunks) => {
-                    all_chunks.reserve(chunks.len());
-                    all_chunks.extend(chunks);
+        match first {
+            StreamedChunks::Raw(mut all_raw) if self.series_idx_start == self.series_idx_end => {
+                if all_raw.is_empty() {
+                    return new_err_iterator(NO_CHUNKS_ERROR);
                 }
-                Err(err) => return new_err_iterator(mimir_storage::series::StorageError::new(err)),
+                sort_raw_aggr_chunks_by_min_time(&mut all_raw);
+                crate::block::new_block_querier_series_iterator_from_raw(
+                    self.labels.clone(),
+                    all_raw,
+                )
+            }
+            StreamedChunks::Raw(mut all_raw) => {
+                let mut mixed_owned: Option<Vec<AggrChunk>> = None;
+                for idx in self.series_idx_start + 1..=self.series_idx_end {
+                    match self.stream_reader.get_streamed_chunks(idx as u64) {
+                        Ok(StreamedChunks::Raw(chunks)) => {
+                            if let Some(owned) = mixed_owned.as_mut() {
+                                owned.reserve(chunks.len());
+                                owned.extend(chunks.into_iter().map(raw_into_aggr_chunk));
+                            } else {
+                                all_raw.reserve(chunks.len());
+                                all_raw.extend(chunks);
+                            }
+                        }
+                        Ok(StreamedChunks::Owned(chunks)) => {
+                            let owned = mixed_owned.get_or_insert_with(|| {
+                                std::mem::take(&mut all_raw)
+                                    .into_iter()
+                                    .map(raw_into_aggr_chunk)
+                                    .collect()
+                            });
+                            owned.reserve(chunks.len());
+                            owned.extend(chunks);
+                        }
+                        Err(err) => {
+                            return new_err_iterator(mimir_storage::series::StorageError::new(err))
+                        }
+                    }
+                }
+                if let Some(mut all_chunks) = mixed_owned {
+                    if all_chunks.is_empty() {
+                        return new_err_iterator(NO_CHUNKS_ERROR);
+                    }
+                    sort_aggr_chunks_by_min_time(&mut all_chunks);
+                    new_block_querier_series_iterator(None, self.labels.clone(), all_chunks)
+                } else {
+                    if all_raw.is_empty() {
+                        return new_err_iterator(NO_CHUNKS_ERROR);
+                    }
+                    sort_raw_aggr_chunks_by_min_time(&mut all_raw);
+                    crate::block::new_block_querier_series_iterator_from_raw(
+                        self.labels.clone(),
+                        all_raw,
+                    )
+                }
+            }
+            StreamedChunks::Owned(mut all_chunks) => {
+                for idx in self.series_idx_start + 1..=self.series_idx_end {
+                    match self.stream_reader.get_streamed_chunks(idx as u64) {
+                        Ok(StreamedChunks::Owned(chunks)) => {
+                            all_chunks.reserve(chunks.len());
+                            all_chunks.extend(chunks);
+                        }
+                        Ok(StreamedChunks::Raw(chunks)) => {
+                            all_chunks.reserve(chunks.len());
+                            all_chunks.extend(chunks.into_iter().map(raw_into_aggr_chunk));
+                        }
+                        Err(err) => {
+                            return new_err_iterator(mimir_storage::series::StorageError::new(err))
+                        }
+                    }
+                }
+                if all_chunks.is_empty() {
+                    return new_err_iterator(NO_CHUNKS_ERROR);
+                }
+                sort_aggr_chunks_by_min_time(&mut all_chunks);
+                new_block_querier_series_iterator(None, self.labels.clone(), all_chunks)
             }
         }
-        if all_chunks.is_empty() {
-            return new_err_iterator(NO_CHUNKS_ERROR);
-        }
-        sort_aggr_chunks_by_min_time(&mut all_chunks);
-        new_block_querier_series_iterator(None, self.labels.clone(), all_chunks)
     }
 }
 
@@ -672,20 +756,39 @@ impl StoreGatewayStreamReader {
     }
 
     pub fn get_chunks(&self, series_index: u64) -> Result<Vec<AggrChunk>, StreamError> {
+        match self.get_pending_chunks(series_index)? {
+            PendingSeriesChunks::Raw(chunks) => {
+                Ok(chunks.chunks.into_iter().map(raw_into_aggr_chunk).collect())
+            }
+            PendingSeriesChunks::Owned(chunks) => Ok(chunks.chunks),
+        }
+    }
+
+    pub fn get_streamed_chunks(&self, series_index: u64) -> Result<StreamedChunks, StreamError> {
+        match self.get_pending_chunks(series_index)? {
+            PendingSeriesChunks::Raw(chunks) => Ok(StreamedChunks::Raw(chunks.chunks)),
+            PendingSeriesChunks::Owned(chunks) => Ok(StreamedChunks::Owned(chunks.chunks)),
+        }
+    }
+
+    fn get_pending_chunks(&self, series_index: u64) -> Result<PendingSeriesChunks, StreamError> {
         if let Some(err) = self.err.lock().ok().and_then(|err| err.clone()) {
             return Err(wrap_stream_error(
                 format!("attempted to read series at index {series_index} from store-gateway chunks stream, but the stream previously failed and returned an error"),
                 err,
             ));
         }
-        let result = self.get_chunks_inner(series_index);
+        let result = self.get_pending_chunks_inner(series_index);
         if let Ok(mut stored) = self.err.lock() {
             *stored = result.as_ref().err().cloned();
         }
         result
     }
 
-    fn get_chunks_inner(&self, series_index: u64) -> Result<Vec<AggrChunk>, StreamError> {
+    fn get_pending_chunks_inner(
+        &self,
+        series_index: u64,
+    ) -> Result<PendingSeriesChunks, StreamError> {
         let chunks = loop {
             let mut state = self.lock_batch()?;
             if state.aborted {
@@ -731,12 +834,7 @@ impl StoreGatewayStreamReader {
                 ));
             }
         }
-        match chunks {
-            PendingSeriesChunks::Raw(chunks) => {
-                Ok(chunks.chunks.into_iter().map(raw_into_aggr_chunk).collect())
-            }
-            PendingSeriesChunks::Owned(chunks) => Ok(chunks.chunks),
-        }
+        Ok(chunks)
     }
 
     fn read_next_batch(&self, series_index: u64) -> Result<(), StreamError> {
@@ -798,6 +896,16 @@ impl StoreGatewayStreamReader {
             state.chunks_batch = batch.into_iter().map(PendingSeriesChunks::Raw).collect();
         }
         Ok(())
+    }
+}
+
+impl ChunkStreamReader for StoreGatewayStreamReader {
+    fn get_chunks(&self, series_index: u64) -> Result<Vec<AggrChunk>, StreamError> {
+        StoreGatewayStreamReader::get_chunks(self, series_index)
+    }
+
+    fn get_streamed_chunks(&self, series_index: u64) -> Result<StreamedChunks, StreamError> {
+        StoreGatewayStreamReader::get_streamed_chunks(self, series_index)
     }
 }
 

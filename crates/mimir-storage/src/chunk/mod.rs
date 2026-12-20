@@ -13,7 +13,7 @@ pub mod json_helpers;
 pub mod prometheus_chunk;
 
 pub use chunk::{new_chunk, Chunk, ChunkLen, FloatHistogramSample, HistogramSample, CHUNK_LEN};
-pub use chunk_data::ChunkData;
+pub use chunk_data::{ChunkData, ChunkRef};
 pub use encoding::{new_for_encoding, new_for_encoding_id, Encoding};
 pub use histogram_pool::HistogramPool;
 pub use iterator::{

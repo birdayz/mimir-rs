@@ -120,6 +120,50 @@ fn push_decoded_values(out: &mut Vec<MergedValue>, mut iter: Box<dyn ChunkIterat
     }
 }
 
+fn raw_type_to_chunk_encoding(raw_type: i32) -> Option<chunk::Encoding> {
+    match storepb::chunk::Encoding::try_from(raw_type) {
+        Ok(storepb::chunk::Encoding::Chunk_XOR) => Some(chunk::Encoding::PrometheusXorChunk),
+        Ok(storepb::chunk::Encoding::Chunk_Histogram) => {
+            Some(chunk::Encoding::PrometheusHistogramChunk)
+        }
+        Ok(storepb::chunk::Encoding::Chunk_FloatHistogram) => {
+            Some(chunk::Encoding::PrometheusFloatHistogramChunk)
+        }
+        Ok(storepb::chunk::Encoding::Chunk_XOR2) => Some(chunk::Encoding::PrometheusXor2Chunk),
+        Ok(storepb::chunk::Encoding::Chunk_HistogramST) => {
+            Some(chunk::Encoding::PrometheusHistogramSTChunk)
+        }
+        Ok(storepb::chunk::Encoding::Chunk_FloatHistogramST) => {
+            Some(chunk::Encoding::PrometheusFloatHistogramSTChunk)
+        }
+        Err(_) => None,
+    }
+}
+
+fn adapt_raw_store_chunks_owned(
+    lbls: &Labels,
+    chunks: Vec<mimir_proto::storepb_dec::RawAggrChunk>,
+) -> Result<Vec<crate::batch::ChunkSlice>, BlockChunkError> {
+    let mut adapted = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let Some(encoding) = raw_type_to_chunk_encoding(chunk.raw_type) else {
+            return Err(BlockChunkError::UnknownEncoding {
+                labels: lbls.clone(),
+                encoding: chunk.raw_type,
+            });
+        };
+        adapted.push(crate::batch::ChunkSlice::new(
+            chunk.min_time,
+            chunk.max_time,
+            chunk::ChunkRef::Shared {
+                encoding: encoding.tsdb_encoding(),
+                bytes: chunk.data,
+            },
+        ));
+    }
+    Ok(adapted)
+}
+
 fn adapt_store_chunks_owned(
     lbls: &Labels,
     chunks: Vec<storepb::AggrChunk>,
@@ -138,19 +182,18 @@ fn adapt_store_chunks_owned(
                 encoding: chunk.raw.r#type,
             });
         }
-        let encoded = chunk::prometheus_chunk::new_arc_from_encoding_id_and_bytes(
-            encoding as u8,
-            chunk.raw.data,
-        )
-        .map_err(|err| BlockChunkError::UnmarshalChunkTyped {
-            labels: lbls.clone(),
-            source: Arc::new(err),
-        })?;
-        adapted.push(crate::batch::ChunkSlice::new(
-            chunk.min_time,
-            chunk.max_time,
-            encoded,
-        ));
+        adapted.push(
+            crate::batch::ChunkSlice::from_encoding_id_and_bytes(
+                chunk.min_time,
+                chunk.max_time,
+                encoding as u8,
+                chunk.raw.data,
+            )
+            .map_err(|err| BlockChunkError::UnmarshalChunkTyped {
+                labels: lbls.clone(),
+                source: Arc::new(err),
+            })?,
+        );
     }
     Ok(adapted)
 }
@@ -173,19 +216,18 @@ fn adapt_store_chunks(
                 encoding: chunk.raw.r#type,
             });
         }
-        let encoded = chunk::prometheus_chunk::new_arc_from_encoding_id_and_bytes(
-            encoding as u8,
-            chunk.raw.data.clone(),
-        )
-        .map_err(|err| BlockChunkError::UnmarshalChunkTyped {
-            labels: lbls.clone(),
-            source: Arc::new(err),
-        })?;
-        adapted.push(crate::batch::ChunkSlice::new(
-            chunk.min_time,
-            chunk.max_time,
-            encoded,
-        ));
+        adapted.push(
+            crate::batch::ChunkSlice::from_encoding_id_and_bytes(
+                chunk.min_time,
+                chunk.max_time,
+                encoding as u8,
+                chunk.raw.data.clone(),
+            )
+            .map_err(|err| BlockChunkError::UnmarshalChunkTyped {
+                labels: lbls.clone(),
+                source: Arc::new(err),
+            })?,
+        );
     }
     Ok(adapted)
 }
@@ -405,6 +447,20 @@ impl SeriesIterator for BlockQuerierSeriesIterator {
 
     fn err(&self) -> Option<mimir_storage::series::StorageError> {
         self.err.clone()
+    }
+}
+
+/// Direct raw-chunk counterpart of [`new_block_querier_series_iterator`] that skips
+/// building intermediate `storepb::AggrChunk` values.
+pub(crate) fn new_block_querier_series_iterator_from_raw(
+    lbls: Labels,
+    chunks: Vec<mimir_proto::storepb_dec::RawAggrChunk>,
+) -> Box<dyn SeriesIterator> {
+    match adapt_raw_store_chunks_owned(&lbls, chunks) {
+        Ok(adapted) => crate::batch::new_chunk_merge_iterator_owned(lbls, adapted),
+        Err(err) => {
+            mimir_storage::series::new_err_iterator(mimir_storage::series::StorageError::new(err))
+        }
     }
 }
 

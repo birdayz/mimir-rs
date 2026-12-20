@@ -29,9 +29,9 @@ struct FloatChunkCursor {
 }
 
 impl FloatChunkCursor {
-    fn reset(&mut self, chunk: &ChunkSlice) {
+    fn reset(&mut self, chunk: &mut ChunkSlice) {
         self.through = chunk.through;
-        self.it = Some(chunk.data.new_iterator(self.it.take()));
+        self.it = Some(chunk.data.take_iterator(self.it.take()));
         self.batch.length = 0;
         self.batch.index = 0;
     }
@@ -140,7 +140,7 @@ impl FloatGroup {
                 batch: EMPTY_FLOAT_BATCH,
             },
         };
-        group.cursor.reset(&group.chunks[0]);
+        group.cursor.reset(&mut group.chunks[0]);
         group
     }
 
@@ -169,7 +169,7 @@ impl FloatGroup {
     fn advance_chunk(&mut self) -> bool {
         self.curr += 1;
         if self.curr < self.chunks.len() {
-            self.cursor.reset(&self.chunks[self.curr]);
+            self.cursor.reset(&mut self.chunks[self.curr]);
         }
         self.curr < self.chunks.len()
     }

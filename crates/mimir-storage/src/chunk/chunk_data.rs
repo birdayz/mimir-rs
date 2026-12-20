@@ -9,7 +9,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use mimir_tsdb::chunkenc::{self, Encoding};
 
-use super::iterator::ChunkError;
+use super::iterator::{new_streaming_iterator, ChunkError, EncodedChunk, Iterator};
 
 /// The payload of a query-side Prometheus chunk wrapper.
 #[derive(Clone, Debug)]
@@ -80,6 +80,133 @@ impl From<Arc<chunkenc::EncodedChunk>> for ChunkData {
 impl From<chunkenc::EncodedChunk> for ChunkData {
     fn from(chunk: chunkenc::EncodedChunk) -> Self {
         Self::Owned(Arc::new(chunk))
+    }
+}
+
+/// Inline query-side reference to an encoded chunk: either a raw `(Encoding, Bytes)`
+/// pair with zero heap allocation, or a boxed/Arc `EncodedChunk` trait object.
+#[derive(Clone, Debug)]
+pub enum ChunkRef {
+    /// Hot path (store-gateway & ingester wire chunks): inline encoding + Bytes, zero heap alloc.
+    Shared { encoding: Encoding, bytes: Bytes },
+    /// Fallback for locally built/mutated or test EncodedChunk implementations.
+    Dynamic(Arc<dyn EncodedChunk>),
+}
+
+impl ChunkRef {
+    pub fn from_encoding_id_and_bytes(id: u8, bytes: Bytes) -> Result<Self, ChunkError> {
+        let Some(encoding) = super::encoding::Encoding::from_u8(id) else {
+            return Err(ChunkError::UnsupportedMessage(format!(
+                "unknown chunk encoding: {id}"
+            )));
+        };
+        Ok(Self::Shared {
+            encoding: encoding.tsdb_encoding(),
+            bytes,
+        })
+    }
+
+    #[inline]
+    pub fn encoding(&self) -> super::encoding::Encoding {
+        match self {
+            Self::Shared { encoding, .. } => super::encoding::Encoding::from_tsdb(*encoding)
+                .expect("ChunkRef::Shared always has a concrete encoding"),
+            Self::Dynamic(arc) => arc.encoding(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Shared { encoding, bytes } => chunkenc::header_num_samples(*encoding, bytes),
+            Self::Dynamic(arc) => arc.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Shared { bytes, .. } => bytes,
+            Self::Dynamic(arc) => arc.as_bytes(),
+        }
+    }
+
+    pub fn marshal(&self) -> Result<Vec<u8>, ChunkError> {
+        match self {
+            Self::Shared { bytes, .. } => Ok(bytes.to_vec()),
+            Self::Dynamic(arc) => arc.marshal(),
+        }
+    }
+
+    pub fn new_iterator(&self, reuse: Option<Box<dyn Iterator>>) -> Box<dyn Iterator> {
+        match self {
+            Self::Shared { encoding, bytes } => new_streaming_iterator(
+                ChunkData::Shared {
+                    encoding: *encoding,
+                    bytes: bytes.clone(),
+                },
+                reuse,
+            ),
+            Self::Dynamic(arc) => arc.new_iterator(reuse),
+        }
+    }
+
+    pub fn take_iterator(&mut self, reuse: Option<Box<dyn Iterator>>) -> Box<dyn Iterator> {
+        match self {
+            Self::Shared { encoding, bytes } => {
+                let moved = std::mem::take(bytes);
+                new_streaming_iterator(
+                    ChunkData::Shared {
+                        encoding: *encoding,
+                        bytes: moved,
+                    },
+                    reuse,
+                )
+            }
+            Self::Dynamic(arc) => arc.new_iterator(reuse),
+        }
+    }
+
+    pub fn clone_box(&self) -> Box<dyn EncodedChunk> {
+        match self {
+            Self::Shared { encoding, bytes } => {
+                let enc = super::encoding::Encoding::from_tsdb(*encoding)
+                    .expect("ChunkRef::Shared always has a concrete encoding");
+                super::prometheus_chunk::new_box_from_encoding_and_bytes(enc, bytes.clone())
+            }
+            Self::Dynamic(arc) => arc.clone_box(),
+        }
+    }
+
+    pub fn into_arc(self) -> Arc<dyn EncodedChunk> {
+        match self {
+            Self::Shared { encoding, bytes } => {
+                let enc = super::encoding::Encoding::from_tsdb(encoding)
+                    .expect("ChunkRef::Shared always has a concrete encoding");
+                super::prometheus_chunk::new_arc_from_encoding_id_and_bytes(enc as u8, bytes)
+                    .expect("ChunkRef::Shared always has a concrete encoding")
+            }
+            Self::Dynamic(arc) => arc,
+        }
+    }
+}
+
+impl From<Arc<dyn EncodedChunk>> for ChunkRef {
+    #[inline]
+    fn from(arc: Arc<dyn EncodedChunk>) -> Self {
+        Self::Dynamic(arc)
+    }
+}
+
+impl From<Box<dyn EncodedChunk>> for ChunkRef {
+    #[inline]
+    fn from(boxed: Box<dyn EncodedChunk>) -> Self {
+        Self::Dynamic(Arc::from(boxed))
     }
 }
 

@@ -52,6 +52,36 @@ pub fn new_arc_from_encoding_id_and_bytes(
     })
 }
 
+/// Builds a Box-backed chunk from a Mimir encoding and shared Bytes,
+/// aliasing the bytes without a copy.
+pub(super) fn new_box_from_encoding_and_bytes(
+    encoding: Encoding,
+    buf: Bytes,
+) -> Box<dyn EncodedChunk> {
+    macro_rules! build {
+        ($ty:ident, $variant:ident) => {
+            Box::new($ty {
+                chunk: Some(ChunkData::Shared {
+                    encoding: TsdbEncoding::$variant,
+                    bytes: buf,
+                }),
+            }) as Box<dyn EncodedChunk>
+        };
+    }
+    match encoding {
+        Encoding::PrometheusXorChunk => build!(PrometheusXorChunk, Xor),
+        Encoding::PrometheusHistogramChunk => build!(PrometheusHistogramChunk, Histogram),
+        Encoding::PrometheusFloatHistogramChunk => {
+            build!(PrometheusFloatHistogramChunk, FloatHistogram)
+        }
+        Encoding::PrometheusXor2Chunk => build!(PrometheusXor2Chunk, Xor2),
+        Encoding::PrometheusHistogramSTChunk => build!(PrometheusHistogramSTChunk, HistogramSt),
+        Encoding::PrometheusFloatHistogramSTChunk => {
+            build!(PrometheusFloatHistogramSTChunk, FloatHistogramSt)
+        }
+    }
+}
+
 /// Builds a chunk for a raw Mimir encoding byte directly from its bytes,
 /// without allocating a throwaway empty chunk first.
 pub fn new_from_encoding_id_and_bytes(
