@@ -110,14 +110,14 @@ pub trait SearchResultSet: Send + Sync {
     fn next(&self) -> bool;
     fn at(&self) -> SearchResult;
     fn warnings(&self) -> Annotations;
-    fn err(&self) -> Option<String>;
-    fn close(&self) -> Result<(), String> {
+    fn err(&self) -> Option<StorageError>;
+    fn close(&self) -> Result<(), StorageError> {
         Ok(())
     }
 
     /// Closes the child from another thread while the producer may be blocked
     /// in the next method. Mirrors Go where Close is safe to call concurrently.
-    fn close_shared(&self) -> Result<(), String> {
+    fn close_shared(&self) -> Result<(), StorageError> {
         self.close()
     }
 }
@@ -127,11 +127,15 @@ pub struct VecSearchResultSet {
     results: Vec<SearchResult>,
     index: std::sync::Mutex<usize>,
     warnings: Annotations,
-    err: Option<String>,
+    err: Option<StorageError>,
 }
 
 impl VecSearchResultSet {
-    pub fn new(results: Vec<SearchResult>, warnings: Annotations, err: Option<String>) -> Self {
+    pub fn new(
+        results: Vec<SearchResult>,
+        warnings: Annotations,
+        err: Option<StorageError>,
+    ) -> Self {
         Self {
             results,
             index: std::sync::Mutex::new(0),
@@ -167,13 +171,13 @@ impl SearchResultSet for VecSearchResultSet {
         self.warnings.clone()
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<StorageError> {
         self.err.clone()
     }
 }
 
 struct ErrSearchResultSet {
-    err: String,
+    err: StorageError,
     warnings: Annotations,
 }
 
@@ -190,7 +194,7 @@ impl SearchResultSet for ErrSearchResultSet {
         self.warnings.clone()
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<StorageError> {
         Some(self.err.clone())
     }
 }
@@ -202,7 +206,7 @@ pub fn new_search_result_set_from_slice(
     Box::new(VecSearchResultSet::from_slice(results, warnings))
 }
 
-pub fn new_err_search_result_set(err: impl Into<String>) -> Box<dyn SearchResultSet> {
+pub fn new_err_search_result_set(err: impl Into<StorageError>) -> Box<dyn SearchResultSet> {
     Box::new(ErrSearchResultSet {
         err: err.into(),
         warnings: Annotations::new(),
@@ -242,14 +246,14 @@ pub trait Querier: Send + Sync {
         name: &str,
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String>;
+    ) -> Result<(Vec<String>, Annotations), StorageError>;
 
     fn label_names(
         &self,
         ctx: &Context,
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String>;
+    ) -> Result<(Vec<String>, Annotations), StorageError>;
 
     fn close(&self) -> Result<(), StorageError>;
 }
@@ -392,7 +396,7 @@ impl LazyQuerier {
         name: &str,
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), StorageError> {
         self.next.label_values(ctx, name, hints, matchers)
     }
 
@@ -401,7 +405,7 @@ impl LazyQuerier {
         ctx: &Context,
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), StorageError> {
         self.next.label_names(ctx, hints, matchers)
     }
 
@@ -477,7 +481,7 @@ impl Querier for LazyQuerier {
         name: &str,
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), StorageError> {
         self.label_values(ctx, name, hints, matchers)
     }
 
@@ -486,7 +490,7 @@ impl Querier for LazyQuerier {
         ctx: &Context,
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), StorageError> {
         self.label_names(ctx, hints, matchers)
     }
 

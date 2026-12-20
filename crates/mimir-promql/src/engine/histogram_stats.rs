@@ -186,6 +186,10 @@ impl<'a> HistogramStatsIterator<'a> {
     pub fn err(&self) -> Option<String> {
         self.inner.borrow().err()
     }
+
+    pub fn err_source(&self) -> Option<std::sync::Arc<dyn std::error::Error + Send + Sync>> {
+        self.inner.borrow().err_source()
+    }
 }
 
 impl ChunkIterator for HistogramStatsIterator<'_> {
@@ -212,6 +216,10 @@ impl ChunkIterator for HistogramStatsIterator<'_> {
 
     fn err(&self) -> Option<String> {
         HistogramStatsIterator::err(self)
+    }
+
+    fn err_source(&self) -> Option<std::sync::Arc<dyn std::error::Error + Send + Sync>> {
+        HistogramStatsIterator::err_source(self)
     }
 }
 

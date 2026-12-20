@@ -36,9 +36,7 @@ This section summarizes the main scope boundaries, explicit startup rejections, 
 ### Query Engine, Federation & Error-Classification Follow-Ups
 - **No MQE -> Prometheus engine fallback:** unsupported PromQL expressions return the MQE error; `cortex_mimir_query_engine_unsupported_queries_total` stays 0.
 - **Typed error classification (post-W8-E0-D):**
-  - `label_names`, `label_values`, and `SearchResultSet` still use `LAST_CLASSIFICATION_SLOT` / string translation rather than typed `StorageError`.
-  - `StreamingStorage` HTTP API path (`mimir-cmd/src/targets_querier.rs`) still stringifies storage errors to `Error::Message`, and `mimir-cmd/src/api_error.rs` keeps a duplicate `type_for_error`.
-  - Compartments execute serially instead of concurrently with first-error cancellation (`forEachCompartment`); `scheduler_processor.rs` cancels on the non-canceled branch rather than waiting (`waitForQuery`); `dispatcher.rs` per-step range-vector cancellation checks directly instead of Go's `context.Cause(ctx)`; non-Go aggregation `check_every` calls remain.
+  - Compartments execute serially instead of concurrently with first-error cancellation (`forEachCompartment`); `dispatcher.rs` per-step range-vector cancellation checks directly instead of Go's `context.Cause(ctx)`; non-Go aggregation `check_every` calls remain.
 - **Tenant federation:** merge queryables query tenants sequentially (`-tenant-federation.max-concurrent` has no effect); `cortex_querier_federation_upstream_query_wait_duration_seconds` is not ported; ruler tenant federation (bypass disabled) is not wired.
 - **`count_values` order:** instant query results are sorted by labels rather than Go's per-evaluation randomized map order.
 
@@ -150,13 +148,9 @@ This section summarizes the main scope boundaries, explicit startup rejections, 
 | WIRE-GRPC-COMPRESSION | gRPC compression and message size limits on every internal client and server | `crates/mimir-common/src/grpc_compression.rs`, `crates/mimir-cmd/src/{server/grpc_server.rs,targets_*.rs}`, `crates/mimir-querier/src/{worker/*,store_gateway_client.rs}`, `crates/mimir-frontend/src/v2/frontend_scheduler_worker.rs`, `crates/mimir-scheduler/src/scheduler_part2.rs` | Done | One `GrpcCompressionChannel` (grpc-go `UseCompressor` + `MaxCallSend/RecvMsgSize`) under every internal client: `gzip`/`snappy`/`s2` requests, responses decoded by their `grpc-encoding`, compressed-size send check failing locally, grpc-go limit errors, unregistered compressors fail the call (`Compressor is not installed for requested grpc-encoding`). One server-wide `GrpcCompressionEchoService` for every service with `-server.grpc-max-{recv,send}-msg-size-bytes`; inner tonic servers no longer apply 4 MiB defaults. `QuerierLoop` no longer waits for response headers (Rust queriers never connected to Go schedulers). s2 requests use the ported `s2.Writer` with Go Mimir's options (snappy output is byte-identical with Go; s2 differs by a few bytes on compressible blocks because Go's amd64 build uses the assembly block encoder; gzip uses flate2). httpgrpc and querier-worker requests keep URLs longer than `http::Uri` allows (`HttpGrpcRawQuery`). Verified live against Go v3.2.5 in mixed clusters for none/`gzip`/`snappy`/`s2` with >4 MiB push, query, store-gateway and scheduler messages. Any `grpc-encoding` other than `gzip`/`snappy`/`s2`/`identity` (e.g. `zstd`) is rejected before auth with grpc-go's trailers-only `Unimplemented` `grpc: Decompressor is not installed for grpc-encoding "zstd"`. Known divergence: handlers other than the querier API that read `RawQuery` do not see an out-of-band query above 64 KiB. |
 
 ### W8-E0-D follow-ups (typed error classification, spec §9)
-- W8-E0-D-labels: port `label_names` / `label_values` / `SearchResultSet` to the typed error path, then remove `LAST_CLASSIFICATION_SLOT` and the remaining string translator.
 - W8-E0-D2: remove the non-Go aggregation `check_every` calls.
 - Compartments: Rust runs compartment queries serially; Go runs them concurrently with first-error cancellation (`forEachCompartment`).
-- `scheduler_processor.rs`: the non-canceled branch cancels; Go waits (`waitForQuery`).
 - `dispatcher.rs:2034`: per-step range-vector cancellation is still checked directly; port Go's per-step `context.Cause(ctx)` semantics.
-- `StreamingStorage` HTTP API path in `mimir-cmd/src/targets_querier.rs`: preserve typed storage errors through `StreamingStorage`/`StreamingQuerier` instead of stringifying them to `Error::Message`.
-- `mimir-cmd/src/api_error.rs`: the duplicate `type_for_error` should delegate to the D4 port.
 
 ### Known lifecycle gaps (explicit, tracked)
 - `ingest_storage.kafka.backend: "warpstream"` is not implemented and is explicitly rejected at config validation (`KafkaConfig::validate_mimir_rs_support`).

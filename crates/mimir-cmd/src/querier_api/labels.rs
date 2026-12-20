@@ -10,9 +10,7 @@ use mimir_storage::series::Labels;
 
 use super::form::{self, parse_limit, parse_matchers_param, parse_time_param, to_hint_limit};
 use super::json::{self, Escape};
-use super::{
-    api_success, clear_error_classification, translated_api_error, ApiError, ApiRequest, ErrorType,
-};
+use super::{api_success, storage_api_error, ApiError, ApiRequest, ErrorType};
 use crate::targets_querier::{block_on, with_query_context, QuerierModule};
 
 const TRUNCATED: &str = "results truncated due to limit";
@@ -42,7 +40,6 @@ fn range_params(request: &ApiRequest) -> Result<RangeParams, ApiError> {
 }
 
 fn exec(message: String) -> ApiError {
-    let _ = mimir_querier::error_translate_queryable::take_last_error_classification();
     ApiError::new(ErrorType::Execution, message)
 }
 
@@ -79,17 +76,16 @@ pub(crate) fn handle_label_names(
     let queryable = Arc::clone(&module.queryable);
     let ctx = lazy_ctx(tenant, request);
     let result = block_on(with_query_context(async move {
-        clear_error_classification();
         let querier = queryable
             .querier(params.start, params.end)
-            .map_err(|e| translated_api_error(e.to_string()))?;
+            .map_err(storage_api_error)?;
         let mut warnings = Vec::new();
         let names = if matcher_sets.len() > 1 {
             let mut set = BTreeSet::new();
             for matchers in &matcher_sets {
                 let (values, w) = querier
                     .label_names(&ctx, Some(&hints), matchers)
-                    .map_err(|e| translated_api_error(e.to_string()))?;
+                    .map_err(storage_api_error)?;
                 warnings.extend(w.as_strings());
                 set.extend(values);
             }
@@ -140,7 +136,6 @@ pub(crate) fn handle_label_values(
     let queryable = Arc::clone(&module.queryable);
     let ctx = lazy_ctx(tenant, request);
     let result = block_on(with_query_context(async move {
-        clear_error_classification();
         let querier = queryable
             .querier(params.start, params.end)
             .map_err(|e| exec(e.to_string()))?;
@@ -206,10 +201,9 @@ pub(crate) fn handle_series(
     let ctx = lazy_ctx(tenant, request);
     let limit = params.limit;
     let result = block_on(with_query_context(async move {
-        clear_error_classification();
         let querier = queryable
             .querier(params.start, params.end)
-            .map_err(|e| translated_api_error(e.to_string()))?;
+            .map_err(storage_api_error)?;
         let hints = SelectHints {
             start: params.start,
             end: params.end,
@@ -230,7 +224,7 @@ pub(crate) fn handle_series(
             warnings.extend(set.warnings().as_strings());
             if let Some(err) = set.err() {
                 let _ = querier.close();
-                return Err(translated_api_error(err.to_string()));
+                return Err(storage_api_error(err));
             }
         }
         if multiple {

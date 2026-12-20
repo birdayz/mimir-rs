@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use mimir_proto::compat::LabelAdapter;
 use mimir_storage::concurrent_searchresult::ConcurrentSearchResultSet;
-use mimir_storage::lazyquery::{Annotations, SearchResult, SearchResultSet};
+use mimir_storage::lazyquery::{Annotations, SearchResult, SearchResultSet, StorageError};
 use mimir_storage::soft_append_error_processor::{AppendError, SoftAppendErrorProcessor};
 use mimir_tsdb::chunkenc::{HistogramErrorKind, HistogramValidationError};
 
@@ -14,7 +14,7 @@ struct StaticResultSet {
     idx: Mutex<usize>,
     closed: Arc<Mutex<bool>>,
     warnings: Annotations,
-    err: Option<String>,
+    err: Option<StorageError>,
 }
 
 impl StaticResultSet {
@@ -48,11 +48,11 @@ impl SearchResultSet for StaticResultSet {
         self.warnings.clone()
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<StorageError> {
         self.err.clone()
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), StorageError> {
         *self.closed.lock().unwrap() = true;
         Ok(())
     }
@@ -121,10 +121,10 @@ fn test_concurrent_search_result_set_cancellation_unblocks() {
 #[test]
 fn test_concurrent_search_result_set_propagates_error() {
     let mut src = StaticResultSet::new(vec![]);
-    src.err = Some("boom".to_string());
+    src.err = Some(StorageError::msg("boom"));
     let set = ConcurrentSearchResultSet::new(Box::new(src), 4);
     while set.next() {}
-    assert_eq!(set.err().as_deref(), Some("boom"));
+    assert_eq!(set.err().map(|e| e.to_string()).as_deref(), Some("boom"));
     assert!(set.close().is_ok());
 }
 
@@ -184,11 +184,11 @@ impl SearchResultSet for BlockingResultSet {
         Annotations::new()
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<StorageError> {
         None
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), StorageError> {
         *self.closed.lock().unwrap() = true;
         let mut closed = self.state.lock().unwrap();
         *closed = true;

@@ -2457,25 +2457,20 @@ where
             tokio::task::block_in_place(|| handle.block_on(future))
         }
         Ok(_) => std::thread::scope(|scope| {
-            use mimir_querier::error_translate_queryable as translate;
             let trace_ctx = mimir_common::tracing::current_propagation_context();
             let task = scope.spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .map(|runtime| {
-                        let value = mimir_common::tracing::with_sync_trace_context(
+                        mimir_common::tracing::with_sync_trace_context(
                             trace_ctx.unwrap_or_default(),
                             || runtime.block_on(future),
-                        );
-                        (value, translate::take_last_error_classification())
+                        )
                     })
             });
             match task.join() {
-                Ok(Ok((value, classification))) => {
-                    translate::restore_last_error_classification(classification);
-                    value
-                }
+                Ok(Ok(value)) => value,
                 Ok(Err(err)) => panic!("querier runtime failed: {err}"),
                 Err(_) => panic!("querier runtime thread panicked"),
             }
@@ -3023,7 +3018,11 @@ async fn drain_distributor_search(
     use mimir_distributor::distributor_search::SearchResultSet as _;
     let mut set = match set {
         Ok(set) => set,
-        Err(err) => return mimir_storage::lazyquery::new_err_search_result_set(err.to_string()),
+        Err(err) => {
+            return mimir_storage::lazyquery::new_err_search_result_set(
+                mimir_storage::series::StorageError::new(err),
+            );
+        }
     };
     let mut results = Vec::new();
     while set.next().await {
@@ -3035,7 +3034,7 @@ async fn drain_distributor_search(
         });
     }
     let warnings: Annotations = set.warnings().into_iter().collect();
-    let err = set.err().map(|e| e.to_string());
+    let err = set.err().map(mimir_storage::series::StorageError::new);
     let _ = set.close();
     Box::new(mimir_storage::lazyquery::VecSearchResultSet::new(
         results, warnings, err,
@@ -3045,11 +3044,15 @@ async fn drain_distributor_search(
 /// Resolves the single tenant a querier read runs for, like dskit `tenant.TenantID`
 /// (TrimMetadata + ValidTenantID, rejecting differing tenants). Multi-tenant org IDs are split
 /// by the tenant federation merge queryable before they reach this querier.
-pub(crate) fn query_tenant_id(ctx: &LazyContext) -> Result<String, String> {
+pub(crate) fn query_tenant_id(
+    ctx: &LazyContext,
+) -> Result<String, mimir_storage::series::StorageError> {
     let Some(org_id) = ctx.tenant_id.as_deref() else {
-        return Err(tenant::TenantError::NoOrgID.to_string());
+        return Err(mimir_storage::series::StorageError::new(
+            tenant::TenantError::NoOrgID,
+        ));
     };
-    tenant::parse_single_tenant_id(org_id).map_err(|err| err.to_string())
+    tenant::parse_single_tenant_id(org_id).map_err(mimir_storage::series::StorageError::new)
 }
 
 /// The querier queryable chain: initTenantFederation (`tenantfederation.NewQueryable` with
@@ -3171,14 +3174,6 @@ where
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             b.run_worker();
         }
-    }
-}
-
-struct ClearClassificationOnDrop;
-
-impl Drop for ClearClassificationOnDrop {
-    fn drop(&mut self) {
-        mimir_querier::error_translate_queryable::clear_last_error_classification();
     }
 }
 
@@ -3333,11 +3328,7 @@ impl QuerierFanOutPool {
     }
 }
 
-type FanOutOutputItem<T> = (
-    Box<dyn Querier>,
-    T,
-    Option<mimir_querier::error_translate_queryable::ErrorClassification>,
-);
+type FanOutOutputItem<T> = (Box<dyn Querier>, T);
 
 struct FanOutBatch<T, F> {
     inputs: Vec<parking_lot::Mutex<Option<Box<dyn Querier>>>>,
@@ -3397,11 +3388,8 @@ where
         let Some(q) = self.inputs[idx].lock().take() else {
             return;
         };
-        mimir_querier::error_translate_queryable::clear_last_error_classification();
-        let _clear_guard = ClearClassificationOnDrop;
         let out = (self.call)(q.as_ref());
-        let cls = mimir_querier::error_translate_queryable::take_last_error_classification();
-        *self.outputs[idx].lock() = Some((q, out, cls));
+        *self.outputs[idx].lock() = Some((q, out));
     }
 
     fn run_worker(&self) {
@@ -3534,17 +3522,12 @@ where
         }
     }
 
-    let (first_out, mut classification) = {
+    let first_out = {
         let _guard = FanOutWaitGuard {
             pool,
             batch: &batch,
         };
-        let (first_out, first_cls) = {
-            let _clear_first = ClearClassificationOnDrop;
-            let out = (batch.call)(first_q.as_ref());
-            let cls = mimir_querier::error_translate_queryable::take_last_error_classification();
-            (out, cls)
-        };
+        let out = (batch.call)(first_q.as_ref());
         while let Some(idx) = batch.try_claim() {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 batch.run_one(idx);
@@ -3554,7 +3537,7 @@ where
                 std::panic::resume_unwind(panic);
             }
         }
-        (first_out, first_cls)
+        out
     };
 
     if let Some(panic) = batch.first_panic.lock().take() {
@@ -3566,17 +3549,13 @@ where
     outs.push(first_out);
     restored_queriers.push(first_q);
     for slot in &batch.outputs {
-        let (q, val, cls) = slot
+        let (q, val) = slot
             .lock()
             .take()
             .expect("every querier task must complete");
-        if classification.is_none() {
-            classification = cls;
-        }
         outs.push(val);
         restored_queriers.push(q);
     }
-    mimir_querier::error_translate_queryable::restore_last_error_classification(classification);
     (outs, restored_queriers)
 }
 
@@ -3661,7 +3640,7 @@ impl MultiQuerier {
         ctx: &LazyContext,
     ) -> Result<Option<ResolvedQueriers>, mimir_storage::series::StorageError> {
         let now_ms = now_ms();
-        let tenant = query_tenant_id(ctx).map_err(mimir_storage::series::StorageError::msg)?;
+        let tenant = query_tenant_id(ctx)?;
         let limits = self.overrides.for_tenant(&tenant);
         let max_chunks = limits.max_fetched_chunks_per_query;
         let limiter = Arc::new(mimir_proto::client::streaming::QueryLimiter::with_metrics(
@@ -3816,12 +3795,13 @@ impl MultiQuerier {
                 &dyn Querier,
                 &LazyContext,
                 &LabelHints,
-            ) -> Result<(Vec<String>, Annotations), String>
+            )
+                -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError>
             + Send
             + Sync
             + 'static,
-    ) -> Result<(Vec<String>, Annotations), String> {
-        let Some(resolved) = self.get_queriers(ctx).map_err(|err| err.to_string())? else {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
+        let Some(resolved) = self.get_queriers(ctx)? else {
             return Ok((Vec::new(), Annotations::new()));
         };
         let mut hints = hints.cloned().unwrap_or_default();
@@ -3876,9 +3856,7 @@ impl MultiQuerier {
         let resolved = match self.get_queriers(ctx) {
             Ok(Some(resolved)) => resolved,
             Ok(None) => return mimir_storage::lazyquery::new_empty_search_result_set(),
-            Err(err) => {
-                return mimir_storage::lazyquery::new_err_search_result_set(err.to_string())
-            }
+            Err(err) => return mimir_storage::lazyquery::new_err_search_result_set(err),
         };
         let limits = self.overrides.for_tenant(&resolved.tenant);
         let (hints, clamp_warn) = mimir_querier::multi_searcher::clamp_search_hints_limit(
@@ -3993,7 +3971,7 @@ impl Querier for MultiQuerier {
         name: &str,
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         let name = name.to_string();
         let matchers = matchers.to_vec();
         self.label_query(
@@ -4010,7 +3988,7 @@ impl Querier for MultiQuerier {
         ctx: &LazyContext,
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         let matchers = matchers.to_vec();
         self.label_query(
             ctx,
@@ -4344,10 +4322,21 @@ impl classic::storage::Queryable for ClassicQueryable {
         mint: i64,
         maxt: i64,
     ) -> std::result::Result<Box<dyn classic::storage::Querier>, String> {
-        let inner = self
-            .inner
-            .querier(mint, maxt)
-            .map_err(|err| err.to_string())?;
+        self.querier_typed(mint, maxt).map_err(|(err, _)| err)
+    }
+
+    fn querier_typed(
+        &self,
+        mint: i64,
+        maxt: i64,
+    ) -> std::result::Result<Box<dyn classic::storage::Querier>, classic::storage::QuerierTypedError>
+    {
+        let inner = self.inner.querier(mint, maxt).map_err(|err| {
+            (
+                err.to_string(),
+                Some(Arc::new(err) as Arc<dyn std::error::Error + Send + Sync>),
+            )
+        })?;
         Ok(Box::new(ClassicQuerier {
             inner,
             tenant_id: self.tenant_id.clone(),
@@ -4416,6 +4405,7 @@ impl classic::storage::Querier for ClassicQuerier {
         self.inner
             .label_values(&ctx, name, None, matchers)
             .map(|(values, _)| values)
+            .map_err(|err| err.to_string())
     }
 
     fn label_names(&self, matchers: &[LabelMatcher]) -> std::result::Result<Vec<String>, String> {
@@ -4426,6 +4416,7 @@ impl classic::storage::Querier for ClassicQuerier {
         self.inner
             .label_names(&ctx, None, matchers)
             .map(|(values, _)| values)
+            .map_err(|err| err.to_string())
     }
 
     fn close(&self) {
@@ -4441,7 +4432,7 @@ impl Drop for ClassicQuerier {
 
 struct ClassicSetAdapter {
     inner: std::sync::Mutex<Box<dyn SeriesSet>>,
-    error: std::sync::Mutex<Option<String>>,
+    error: std::sync::Mutex<Option<mimir_storage::series::StorageError>>,
 }
 
 impl classic::storage::SeriesSet for ClassicSetAdapter {
@@ -4493,7 +4484,7 @@ impl classic::storage::SeriesSet for ClassicSetAdapter {
         }
         if let Some(err) = iterator.err() {
             if let Ok(mut slot) = self.error.lock() {
-                slot.get_or_insert(err.to_string());
+                slot.get_or_insert(err);
             }
             return None;
         }
@@ -4507,13 +4498,22 @@ impl classic::storage::SeriesSet for ClassicSetAdapter {
         self.error
             .lock()
             .ok()
-            .and_then(|err| err.clone())
+            .and_then(|err| err.as_ref().map(ToString::to_string))
             .or_else(|| {
                 self.inner
                     .lock()
                     .ok()
                     .and_then(|set| set.err().map(|err| err.to_string()))
             })
+    }
+
+    fn err_source(&self) -> Option<Arc<dyn std::error::Error + Send + Sync>> {
+        self.error
+            .lock()
+            .ok()
+            .and_then(|err| err.clone())
+            .or_else(|| self.inner.lock().ok().and_then(|set| set.err()))
+            .map(|err| Arc::new(err) as Arc<dyn std::error::Error + Send + Sync>)
     }
 
     fn warnings(&self) -> Vec<String> {
@@ -4598,7 +4598,7 @@ impl Storage for StreamingStorage {
         let inner = self
             .inner
             .querier(mint, maxt)
-            .map_err(|err| mimir_streamingpromql::types::Error::Message(err.to_string()))?;
+            .map_err(|err| mimir_streamingpromql::types::Error::Storage(Arc::new(err)))?;
         Ok(Box::new(StreamingQuerier {
             inner,
             tenant_id: self.tenant_id.clone(),
@@ -4631,6 +4631,9 @@ impl StorageQuerier for StreamingQuerier {
             propagation: self.propagation.clone(),
         };
         let set = self.inner.select(&ctx, false, Some(&lazy_hints), matchers);
+        if let Some(err) = set.err() {
+            return Err(mimir_streamingpromql::types::Error::Storage(Arc::new(err)));
+        }
         Ok(Box::new(LazyStorageSeriesSet {
             inner: set,
             current: None,
@@ -4640,7 +4643,7 @@ impl StorageQuerier for StreamingQuerier {
     fn close(&mut self) -> std::result::Result<(), mimir_streamingpromql::types::Error> {
         self.inner
             .close()
-            .map_err(|err| mimir_streamingpromql::types::Error::Message(err.to_string()))
+            .map_err(|err| mimir_streamingpromql::types::Error::Storage(Arc::new(err)))
     }
 }
 
@@ -4820,7 +4823,7 @@ impl StorageSeriesIterator for LazyStorageSeriesIterator {
     fn err(&self) -> Option<mimir_streamingpromql::types::Error> {
         self.inner
             .err()
-            .map(|err| mimir_streamingpromql::types::Error::Message(err.to_string()))
+            .map(|err| mimir_streamingpromql::types::Error::Storage(Arc::new(err)))
     }
 }
 
@@ -4857,7 +4860,7 @@ impl StorageSeriesSet for LazyStorageSeriesSet {
     fn err(&self) -> Option<mimir_streamingpromql::types::Error> {
         self.inner
             .err()
-            .map(|err| mimir_streamingpromql::types::Error::Message(err.to_string()))
+            .map(|err| mimir_streamingpromql::types::Error::Storage(Arc::new(err)))
     }
 }
 struct WorkerHttpHandler {
@@ -6773,6 +6776,32 @@ impl TenantRuleQueryable {
     }
 }
 
+fn is_ruler_storage_error_message(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    !(lower.contains("context canceled")
+        || lower.contains("query was canceled")
+        || lower.contains("context deadline exceeded")
+        || lower.contains("query timed out")
+        || lower.contains("too busy")
+        || lower.contains("error_cause_too_busy")
+        || lower.contains("status code 503")
+        || lower.contains("code = code(503)")
+        || lower.contains("too many samples")
+        || lower.contains("(err-mimir-max-")
+        || lower.contains("exceeded the maximum")
+        || lower.contains("the query hit the max")
+        || lower.contains("the query time range exceeds the limit")
+        || lower.contains("limit exceeded")
+        || lower.contains("max_fetched_")
+        || lower.contains("max_estimated_")
+        || lower.contains("max_query_")
+        || lower.contains("status code 422")
+        || lower.contains("code = code(422)")
+        || lower.contains("status code 400")
+        || lower.contains("code = code(400)")
+        || lower.contains("unprocessable entity"))
+}
+
 #[async_trait::async_trait]
 impl mimir_ruler::query::RuleQueryable for TenantRuleQueryable {
     async fn instant_query(
@@ -6853,11 +6882,8 @@ impl mimir_ruler::query::RuleQueryable for TenantRuleQueryable {
     }
 
     fn failed_query_reason(&self, err: &str) -> Option<&'static str> {
-        matches!(
-            mimir_querier::error_translate_queryable::classify_error_string(err),
-            mimir_querier::error_translate_queryable::PromqlApiError::Storage(_)
-        )
-        .then_some(mimir_ruler::query::FAILURE_REASON_SERVER_ERROR)
+        is_ruler_storage_error_message(err)
+            .then_some(mimir_ruler::query::FAILURE_REASON_SERVER_ERROR)
     }
 
     async fn select_series(
@@ -7080,7 +7106,7 @@ mod fan_out_tests {
             _name: &str,
             _hints: Option<&LabelHints>,
             _matchers: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             self.visit();
             Ok((Vec::new(), Annotations::new()))
         }
@@ -7090,7 +7116,7 @@ mod fan_out_tests {
             _ctx: &LazyContext,
             _hints: Option<&LabelHints>,
             _matchers: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             self.visit();
             Ok((Vec::new(), Annotations::new()))
         }
@@ -7193,7 +7219,8 @@ mod fan_out_tests {
                 _name: &str,
                 _hints: Option<&LabelHints>,
                 _matchers: &[LabelMatcher],
-            ) -> Result<(Vec<String>, Annotations), String> {
+            ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError>
+            {
                 Ok((vec![self.0.to_string()], Annotations::new()))
             }
             fn label_names(
@@ -7201,7 +7228,8 @@ mod fan_out_tests {
                 _ctx: &LazyContext,
                 _hints: Option<&LabelHints>,
                 _matchers: &[LabelMatcher],
-            ) -> Result<(Vec<String>, Annotations), String> {
+            ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError>
+            {
                 Ok((vec![self.0.to_string()], Annotations::new()))
             }
             fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -7281,15 +7309,6 @@ mod fan_out_tests {
                     } else {
                         let wt = std::thread::current().id();
                         assert_ne!(wt, caller_tid, "task 1 must execute on pooled helper");
-                        // Record a thread-local classification before unwinding (F11/F12).
-                        mimir_querier::error_translate_queryable::restore_last_error_classification(
-                            Some(
-                                mimir_querier::error_translate_queryable::ErrorClassification {
-                                    status: 504,
-                                    error_type: "timeout",
-                                },
-                            ),
-                        );
                         tx.send(wt).unwrap();
                         panic!("simulated helper fanout panic payload");
                     }
@@ -7303,8 +7322,7 @@ mod fan_out_tests {
                 .unwrap_or("<non-string panic>");
             assert_eq!(msg, "simulated helper fanout panic payload");
 
-            // Follow-up batch must be serviced by the reused helper thread with clean TLS classification.
-            mimir_querier::error_translate_queryable::clear_last_error_classification();
+            // Follow-up batch must be serviced by the reused helper thread cleanly.
             let (helper_tx, helper_rx) = std::sync::mpsc::sync_channel::<std::thread::ThreadId>(1);
             let helper_rx = std::sync::Mutex::new(helper_rx);
             let (after, _) = fan_out_queriers_on_pool(&pool, make_qs(2), move |q| {
@@ -7319,21 +7337,11 @@ mod fan_out_tests {
                 } else {
                     let wt = std::thread::current().id();
                     assert_ne!(wt, caller_tid);
-                    assert!(
-                        mimir_querier::error_translate_queryable::take_last_error_classification()
-                            .is_none(),
-                        "panicking helper must not leak error classification to next query"
-                    );
                     helper_tx.send(wt).unwrap();
                 }
                 id
             });
             assert_eq!(after, vec!["0", "1"]);
-            assert!(
-                mimir_querier::error_translate_queryable::take_last_error_classification()
-                    .is_none(),
-                "caller must not inherit leaked classification from prior panicking query"
-            );
             assert_eq!(pool.spawned_workers(), 1);
         }
 
@@ -7459,7 +7467,8 @@ mod fan_out_tests {
                 _: &str,
                 _: Option<&LabelHints>,
                 _: &[LabelMatcher],
-            ) -> Result<(Vec<String>, Annotations), String> {
+            ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError>
+            {
                 Ok((Vec::new(), Annotations::new()))
             }
             fn label_names(
@@ -7467,7 +7476,8 @@ mod fan_out_tests {
                 _: &LazyContext,
                 _: Option<&LabelHints>,
                 _: &[LabelMatcher],
-            ) -> Result<(Vec<String>, Annotations), String> {
+            ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError>
+            {
                 Ok((Vec::new(), Annotations::new()))
             }
             fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -7554,7 +7564,8 @@ mod fan_out_tests {
                 _: &str,
                 _: Option<&LabelHints>,
                 _: &[mimir_tsdb::matcher::LabelMatcher],
-            ) -> std::result::Result<(Vec<String>, Annotations), String> {
+            ) -> std::result::Result<(Vec<String>, Annotations), mimir_storage::series::StorageError>
+            {
                 Ok((Vec::new(), Annotations::new()))
             }
             fn label_names(
@@ -7562,7 +7573,8 @@ mod fan_out_tests {
                 _: &LazyContext,
                 _: Option<&LabelHints>,
                 _: &[mimir_tsdb::matcher::LabelMatcher],
-            ) -> std::result::Result<(Vec<String>, Annotations), String> {
+            ) -> std::result::Result<(Vec<String>, Annotations), mimir_storage::series::StorageError>
+            {
                 Ok((Vec::new(), Annotations::new()))
             }
             fn close(&self) -> std::result::Result<(), mimir_storage::series::StorageError> {
@@ -8273,8 +8285,10 @@ tenant",
                 _: &str,
                 _: Option<&LabelHints>,
                 _: &[mimir_tsdb::matcher::LabelMatcher],
-            ) -> std::result::Result<(Vec<String>, mimir_storage::series::Annotations), String>
-            {
+            ) -> std::result::Result<
+                (Vec<String>, mimir_storage::series::Annotations),
+                mimir_storage::series::StorageError,
+            > {
                 Ok((Vec::new(), mimir_storage::series::Annotations::new()))
             }
             fn label_names(
@@ -8282,8 +8296,10 @@ tenant",
                 _: &LazyContext,
                 _: Option<&LabelHints>,
                 _: &[mimir_tsdb::matcher::LabelMatcher],
-            ) -> std::result::Result<(Vec<String>, mimir_storage::series::Annotations), String>
-            {
+            ) -> std::result::Result<
+                (Vec<String>, mimir_storage::series::Annotations),
+                mimir_storage::series::StorageError,
+            > {
                 Ok((Vec::new(), mimir_storage::series::Annotations::new()))
             }
             fn close(&self) -> std::result::Result<(), mimir_storage::series::StorageError> {
@@ -8740,8 +8756,10 @@ tenant",
                 _: &str,
                 _: Option<&LabelHints>,
                 _: &[mimir_tsdb::matcher::LabelMatcher],
-            ) -> std::result::Result<(Vec<String>, mimir_storage::series::Annotations), String>
-            {
+            ) -> std::result::Result<
+                (Vec<String>, mimir_storage::series::Annotations),
+                mimir_storage::series::StorageError,
+            > {
                 Ok((Vec::new(), mimir_storage::series::Annotations::new()))
             }
             fn label_names(
@@ -8749,8 +8767,10 @@ tenant",
                 _: &LazyContext,
                 _: Option<&LabelHints>,
                 _: &[mimir_tsdb::matcher::LabelMatcher],
-            ) -> std::result::Result<(Vec<String>, mimir_storage::series::Annotations), String>
-            {
+            ) -> std::result::Result<
+                (Vec<String>, mimir_storage::series::Annotations),
+                mimir_storage::series::StorageError,
+            > {
                 Ok((Vec::new(), mimir_storage::series::Annotations::new()))
             }
             fn close(&self) -> std::result::Result<(), mimir_storage::series::StorageError> {

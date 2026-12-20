@@ -752,6 +752,7 @@ impl Engine {
             started_at: Mutex::new(None),
             test_fn: Some(f),
             metrics: self.metrics.clone(),
+            last_error_source: Mutex::new(None),
         }
     }
 
@@ -886,6 +887,7 @@ impl Engine {
             started_at: Mutex::new(None),
             test_fn: None,
             metrics: self.metrics.clone(),
+            last_error_source: Mutex::new(None),
         })
     }
 
@@ -976,6 +978,7 @@ pub struct Query {
     started_at: Mutex<Option<std::time::Instant>>,
     test_fn: Option<TestQueryFn>,
     metrics: Arc<super::metrics::EngineMetrics>,
+    last_error_source: Mutex<Option<Arc<dyn std::error::Error + Send + Sync>>>,
 }
 
 pub struct TestQueryContext {
@@ -1010,11 +1013,15 @@ impl Query {
                 *started_at = Some(start);
             }
         }
+        if let Ok(mut slot) = self.last_error_source.lock() {
+            *slot = None;
+        }
         if self.closed.load(AtomicOrdering::Acquire) {
             return QueryResult {
                 value: None,
                 warnings: Annotations::new(),
                 error: Some(EngineError::Other("query is closed".to_string())),
+                error_source: None,
             };
         }
         if self.engine_closed.load(AtomicOrdering::Acquire)
@@ -1026,6 +1033,7 @@ impl Query {
                 value: None,
                 warnings: Annotations::new(),
                 error: Some(EngineError::QueryCanceled),
+                error_source: None,
             };
         }
         if self.test_fn.is_some() {
@@ -1035,6 +1043,7 @@ impl Query {
                 value: None,
                 warnings: Annotations::new(),
                 error: Some(EngineError::Other("query already executed".to_string())),
+                error_source: None,
             };
         }
         self.metrics.current_queries.inc();
@@ -1076,16 +1085,23 @@ impl Query {
             .inc_by(stats.samples_read.max(0) as f64);
         drop(stats);
         self.finish_tracker();
+        let error_source = self
+            .last_error_source
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
         match result {
             Ok(value) => QueryResult {
                 value: Some(value),
                 warnings,
                 error: None,
+                error_source: None,
             },
             Err(err) => QueryResult {
                 value: None,
                 warnings,
                 error: Some(err),
+                error_source,
             },
         }
     }
@@ -1189,9 +1205,12 @@ impl Query {
         let _cancel_scope = super::cancel_scope::enter(self.cancel_check());
         let prepare_start = std::time::Instant::now();
         let (mint, maxt) = find_min_max_time(&self.statement);
-        let querier = match self.queryable.querier(mint, maxt) {
+        let querier = match self.queryable.querier_typed(mint, maxt) {
             Ok(querier) => querier,
-            Err(err) => {
+            Err((err, src)) => {
+                if let Ok(mut slot) = self.last_error_source.lock() {
+                    *slot = src;
+                }
                 self.metrics
                     .query_prepare_time
                     .observe(prepare_start.elapsed());
@@ -1612,14 +1631,29 @@ fn populate_expr_series(
                 query.check_deadline()?;
                 let labels = s.labels().clone();
                 let samples = if vs.skip_histogram_buckets {
-                    read_all_samples(Box::new(HistogramStatsIterator::new(s.iterator())))?
+                    read_all_samples(Box::new(HistogramStatsIterator::new(s.iterator()))).map_err(
+                        |(err, src)| {
+                            if let Ok(mut slot) = query.last_error_source.lock() {
+                                *slot = src;
+                            }
+                            err
+                        },
+                    )?
                 } else {
-                    read_all_samples(s.iterator())?
+                    read_all_samples(s.iterator()).map_err(|(err, src)| {
+                        if let Ok(mut slot) = query.last_error_source.lock() {
+                            *slot = src;
+                        }
+                        err
+                    })?
                 };
                 series.push(Box::new(StorageSeries::new(labels, samples)));
             }
             if let Some(err) = set.err() {
                 query.check_deadline()?;
+                if let Ok(mut slot) = query.last_error_source.lock() {
+                    *slot = set.err_source();
+                }
                 return Err(EngineError::Storage(err));
             }
             let series: Vec<Arc<dyn StorageSeriesTrait>> =
@@ -1704,12 +1738,17 @@ fn extract_groups_from_path(path: &[Expr]) -> (bool, Vec<String>) {
     }
 }
 
+type ReadSamplesError = (
+    EngineError,
+    Option<Arc<dyn std::error::Error + Send + Sync>>,
+);
+
 fn read_all_samples(
     mut it: Box<dyn ChunkIterator + '_>,
-) -> Result<Vec<StorageSample>, EngineError> {
+) -> Result<Vec<StorageSample>, ReadSamplesError> {
     let mut out = Vec::new();
     loop {
-        super::cancel_scope::check_every(out.len())?;
+        super::cancel_scope::check_every(out.len()).map_err(|err| (err, None))?;
         let kind = it.next();
         match kind {
             super::storage::SampleValueKind::None => break,
@@ -1733,7 +1772,7 @@ fn read_all_samples(
         }
     }
     if let Some(err) = it.err() {
-        return Err(EngineError::Storage(err));
+        return Err((EngineError::Storage(err), it.err_source()));
     }
     Ok(out)
 }
@@ -4040,7 +4079,7 @@ impl Evaluator {
                 }
                 while let Some(series) = set.next_arc() {
                     let labels = series.labels().clone();
-                    let samples = read_all_samples(series.iterator())?;
+                    let samples = read_all_samples(series.iterator()).map_err(|(err, _)| err)?;
                     if samples.is_empty() {
                         continue;
                     }

@@ -3,9 +3,11 @@
 use std::cmp::Ordering;
 use std::sync::Mutex;
 
+use mimir_common::errors::JoinedError;
+
 use super::lazyquery::{
     new_empty_search_result_set, Annotations, SearchHints, SearchOrdering, SearchResult,
-    SearchResultSet,
+    SearchResultSet, StorageError,
 };
 
 /// storage.MergeSearchResultSets: a balanced pairwise merge of pre-sorted sets that respects the
@@ -74,11 +76,11 @@ impl SearchResultSet for LimitSearchResultSet {
         self.rs.warnings()
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<StorageError> {
         self.rs.err()
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), StorageError> {
         self.rs.close()
     }
 }
@@ -152,9 +154,15 @@ fn advance(set: &dyn SearchResultSet, ok: &mut bool, val: &mut SearchResult) {
 }
 
 /// errors.Join.
-fn join_errors(errs: [Option<String>; 2]) -> Option<String> {
-    let errs: Vec<String> = errs.into_iter().flatten().collect();
-    (!errs.is_empty()).then(|| errs.join("\n"))
+fn join_errors(errs: [Option<StorageError>; 2]) -> Option<StorageError> {
+    let mut errs: Vec<StorageError> = errs.into_iter().flatten().collect();
+    match errs.len() {
+        0 => None,
+        1 => errs.pop(),
+        _ => Some(StorageError::new(JoinedError(
+            errs.into_iter().map(StorageError::into_arc).collect(),
+        ))),
+    }
 }
 
 impl SearchResultSet for MergingSearchResultSet {
@@ -228,11 +236,11 @@ impl SearchResultSet for MergingSearchResultSet {
         ws
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<StorageError> {
         join_errors([self.a.err(), self.b.err()])
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), StorageError> {
         join_errors([self.a.close().err(), self.b.close().err()]).map_or(Ok(()), Err)
     }
 }

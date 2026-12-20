@@ -419,20 +419,22 @@ impl<D: Distributor + Send + Sync + 'static> Querier for DistributorQuerier<D> {
         name: &str,
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), StorageError> {
         let Some(user_id) = ctx.tenant_id.as_deref() else {
-            return Err("no org id".into());
+            return Err(StorageError::new(
+                mimir_common::tenant::TenantError::NoOrgID,
+            ));
         };
         let query_ingesters_within = self.query_ingesters_within(user_id);
         if !self.should_query_ingesters(query_ingesters_within) {
             return Ok((Vec::new(), Annotations::new()));
         }
         let (min_t, max_t) = self.resolved_time_range(query_ingesters_within, None);
-        let prom_matchers = convert_matchers_to_prom(matchers).map_err(|err| err.to_string())?;
+        let prom_matchers = convert_matchers_to_prom(matchers)?;
         let values = self
             .distributor
             .label_values(ctx, min_t, max_t, name, hints, &prom_matchers)
-            .map_err(|err| err.to_string())?;
+            .map_err(StorageError::new)?;
         Ok((values, Annotations::new()))
     }
 
@@ -441,20 +443,22 @@ impl<D: Distributor + Send + Sync + 'static> Querier for DistributorQuerier<D> {
         ctx: &Context,
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), StorageError> {
         let Some(user_id) = ctx.tenant_id.as_deref() else {
-            return Err("no org id".into());
+            return Err(StorageError::new(
+                mimir_common::tenant::TenantError::NoOrgID,
+            ));
         };
         let query_ingesters_within = self.query_ingesters_within(user_id);
         if !self.should_query_ingesters(query_ingesters_within) {
             return Ok((Vec::new(), Annotations::new()));
         }
         let (min_t, max_t) = self.resolved_time_range(query_ingesters_within, None);
-        let prom_matchers = convert_matchers_to_prom(matchers).map_err(|err| err.to_string())?;
+        let prom_matchers = convert_matchers_to_prom(matchers)?;
         let mut values = self
             .distributor
             .label_names(ctx, min_t, max_t, hints, &prom_matchers)
-            .map_err(|err| err.to_string())?;
+            .map_err(StorageError::new)?;
         if let Some(hints) = hints {
             if hints.limit > 0 && values.len() > hints.limit {
                 values.truncate(hints.limit);
@@ -499,7 +503,7 @@ impl<D> Drop for DistributorQuerier<D> {
 impl<D> DistributorQuerier<D> {
     /// The QueryIngestersWithin gate of distributorQuerier.SearchLabelNames/SearchLabelValues:
     /// `Ok(None)` short-circuits to an empty set, otherwise the clamped mint.
-    fn search_min_time(&self, ctx: &Context) -> Result<Option<i64>, String> {
+    fn search_min_time(&self, ctx: &Context) -> Result<Option<i64>, StorageError> {
         let user_id = crate::querier::tenant_id(ctx)?;
         let query_ingesters_within = self.query_ingesters_within(&user_id);
         if !self.should_query_ingesters(query_ingesters_within) {
@@ -525,11 +529,11 @@ impl<D: Distributor + Send + Sync + 'static> SearchQuerier for DistributorQuerie
         let mint = match self.search_min_time(ctx) {
             Ok(Some(mint)) => mint,
             Ok(None) => return new_empty_search_result_set(),
-            Err(err) => return new_err_search_result_set(err.to_string()),
+            Err(err) => return new_err_search_result_set(err),
         };
         let prom_matchers = match convert_matchers_to_prom(matchers) {
             Ok(matchers) => matchers,
-            Err(err) => return new_err_search_result_set(err.to_string()),
+            Err(err) => return new_err_search_result_set(err),
         };
         self.distributor
             .search_label_names(ctx, mint, self.maxt, params, hints, &prom_matchers)
@@ -546,11 +550,11 @@ impl<D: Distributor + Send + Sync + 'static> SearchQuerier for DistributorQuerie
         let mint = match self.search_min_time(ctx) {
             Ok(Some(mint)) => mint,
             Ok(None) => return new_empty_search_result_set(),
-            Err(err) => return new_err_search_result_set(err.to_string()),
+            Err(err) => return new_err_search_result_set(err),
         };
         let prom_matchers = match convert_matchers_to_prom(matchers) {
             Ok(matchers) => matchers,
-            Err(err) => return new_err_search_result_set(err.to_string()),
+            Err(err) => return new_err_search_result_set(err),
         };
         self.distributor.search_label_values(
             ctx,

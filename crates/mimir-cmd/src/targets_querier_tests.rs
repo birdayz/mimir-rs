@@ -107,7 +107,7 @@ impl Querier for FakeQuerier {
         _name: &str,
         hints: Option<&LabelHints>,
         _matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         self.record("label_values", ctx, None, hints.map(|h| h.limit));
         Ok((vec![self.backend.to_string()], Annotations::new()))
     }
@@ -117,7 +117,7 @@ impl Querier for FakeQuerier {
         ctx: &LazyContext,
         hints: Option<&LabelHints>,
         _matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         self.record("label_names", ctx, None, hints.map(|h| h.limit));
         Ok((vec![self.backend.to_string()], Annotations::new()))
     }
@@ -208,7 +208,7 @@ fn multi_querier_rejects_invalid_and_multiple_tenant_ids() {
     let err = querier
         .label_names(&LazyContext::default(), None, &[])
         .unwrap_err();
-    assert_eq!(err, "no org id");
+    assert_eq!(err.to_string(), "no org id");
     assert!(
         h.recorder.calls().is_empty(),
         "no backend may see an invalid tenant"
@@ -657,7 +657,7 @@ mod multi_searcher {
             _: &str,
             _: Option<&LabelHints>,
             _: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Ok((Vec::new(), Annotations::new()))
         }
         fn label_names(
@@ -665,7 +665,7 @@ mod multi_searcher {
             _: &LazyContext,
             _: Option<&LabelHints>,
             _: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Ok((Vec::new(), Annotations::new()))
         }
         fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -794,7 +794,7 @@ mod multi_searcher {
             d.values.push(at.value);
             d.scores.push(at.score);
         }
-        d.err = rs.err();
+        d.err = rs.err().map(|e| e.to_string());
         d.warnings = rs.warnings().as_strings();
         let _ = rs.close();
         d
@@ -1532,7 +1532,7 @@ fn streaming_querier_select_is_lazy_and_streams_samples() {
             _name: &str,
             _hints: Option<&LabelHints>,
             _matchers: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Ok((Vec::new(), Annotations::new()))
         }
         fn label_names(
@@ -1540,7 +1540,7 @@ fn streaming_querier_select_is_lazy_and_streams_samples() {
             _ctx: &LazyContext,
             _hints: Option<&LabelHints>,
             _matchers: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Ok((Vec::new(), Annotations::new()))
         }
         fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -1789,7 +1789,7 @@ impl Querier for FixedTenantQuerier {
         _name: &str,
         _hints: Option<&LabelHints>,
         _matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
     fn label_names(
@@ -1797,7 +1797,7 @@ impl Querier for FixedTenantQuerier {
         _ctx: &LazyContext,
         _hints: Option<&LabelHints>,
         _matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
     fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -1877,7 +1877,7 @@ impl Querier for SlowProbeQuerier {
         _name: &str,
         _hints: Option<&LabelHints>,
         _matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
     fn label_names(
@@ -1885,7 +1885,7 @@ impl Querier for SlowProbeQuerier {
         _ctx: &LazyContext,
         _hints: Option<&LabelHints>,
         _matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
     fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -2061,7 +2061,7 @@ async fn local_ruler_federated_source_tenants_and_alerts_for_state_restore() {
             _name: &str,
             _hints: Option<&LabelHints>,
             _matchers: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Ok((Vec::new(), Annotations::new()))
         }
         fn label_names(
@@ -2069,7 +2069,7 @@ async fn local_ruler_federated_source_tenants_and_alerts_for_state_restore() {
             _ctx: &LazyContext,
             _hints: Option<&LabelHints>,
             _matchers: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Ok((Vec::new(), Annotations::new()))
         }
         fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -2468,7 +2468,7 @@ impl Querier for ConsistencyProbeQuerier {
         _name: &str,
         _hints: Option<&LabelHints>,
         _matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
     fn label_names(
@@ -2476,7 +2476,7 @@ impl Querier for ConsistencyProbeQuerier {
         _ctx: &LazyContext,
         _hints: Option<&LabelHints>,
         _matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
     fn close(&self) -> Result<(), mimir_storage::series::StorageError> {

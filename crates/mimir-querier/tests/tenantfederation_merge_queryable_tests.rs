@@ -1007,7 +1007,7 @@ fn test_federated_merge_querier_label_values_synthetic_and_original_id_label() {
             name: &str,
             _: Option<&LazyLabelHints>,
             _: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             let tenant = ctx.tenant_id.clone().unwrap_or_default();
             self.calls
                 .lock()
@@ -1026,7 +1026,7 @@ fn test_federated_merge_querier_label_values_synthetic_and_original_id_label() {
             _: &LazyContext,
             _: Option<&LazyLabelHints>,
             _: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Ok((Vec::new(), Annotations::new()))
         }
 

@@ -34,7 +34,7 @@ use parking_lot::Mutex;
 use prost::Message;
 
 use super::config::Config;
-use super::context::{log_debug, log_error, log_warn, WorkerContext};
+use super::context::{log_debug, log_error, log_info, log_warn, WorkerContext};
 use super::processor::{BoxError, Connection, Processor, ProtobufRequestHandler, RequestHandler};
 use super::stream_writer::{
     FrontendClient, FrontendClientPool, GrpcStreamWriter, QueryResultWriter, TonicFrontendClient,
@@ -190,6 +190,10 @@ impl QueryCompletion {
     pub fn complete(&self) {
         self.done.store(true, Ordering::Release);
         self.notify.notify_waiters();
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
     }
 
     pub async fn wait(&self) {
@@ -374,17 +378,47 @@ impl SchedulerProcessor {
                     });
                     have_scheduler_stream_error.store(true, Ordering::Release);
                     have_scheduler_stream_error_notify.notify_waiters();
+                    let cause = format!(
+                        "query-scheduler loop in querier for query-scheduler {address} terminated with error: {err}"
+                    );
                     if canceled {
                         loop_ctx.cancel_with(format!(
                             "query cancelled: {}",
                             format_grpc_error(err.as_ref())
                         ));
-                    } else {
+                    } else if !query_complete.is_done() {
+                        let err_text = err.to_string();
+                        log_info(
+                            &self.log,
+                            &[
+                                (
+                                    "msg",
+                                    "query-scheduler loop in querier received non-cancellation error, waiting for inflight query to complete...",
+                                ),
+                                ("err", &err_text),
+                                ("addr", address),
+                            ],
+                        );
                         tokio::select! {
-                            _ = query_complete.wait() => {}
-                            _ = exec_ctx.canceled() => loop_ctx.cancel_with("query cancelled"),
+                            _ = query_complete.wait() => {
+                                log_info(
+                                    &self.log,
+                                    &[
+                                        (
+                                            "msg",
+                                            "query-scheduler loop in querier received non-cancellation error and inflight query is complete, continuing",
+                                        ),
+                                        ("err", &err_text),
+                                        ("addr", address),
+                                    ],
+                                );
+                            }
+                            _ = exec_ctx.canceled() => {
+                                loop_ctx.cancel_with("query cancelled");
+                            }
                         }
                     }
+                    loop_ctx.cancel_with(cause);
                     return Err(err);
                 }
             };
@@ -2057,5 +2091,153 @@ mod tracing_and_deadline_tests {
             "expected ~1s shorter parent deadline, got {d_short:?}"
         );
         srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_canceled_recv_error_waits_for_inflight_query_before_exiting_loop() {
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::{mpsc, oneshot};
+
+        struct WaitForQueryHttp {
+            started: Mutex<Option<oneshot::Sender<()>>>,
+            release: Mutex<Option<oneshot::Receiver<()>>>,
+            saw_canceled: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl RequestHandler for WaitForQueryHttp {
+            async fn handle(
+                &self,
+                ctx: &WorkerContext,
+                _request: &HttpRequest,
+            ) -> Result<HttpResponse, BoxError> {
+                if let Some(tx) = self.started.lock().take() {
+                    let _ = tx.send(());
+                }
+                let rx = self.release.lock().take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+                self.saw_canceled
+                    .store(ctx.is_canceled(), Ordering::Release);
+                Ok(HttpResponse {
+                    code: 200,
+                    headers: Vec::new(),
+                    body: b"ok".to_vec().into(),
+                })
+            }
+        }
+        struct NopProto;
+        #[async_trait]
+        impl ProtobufRequestHandler for NopProto {
+            async fn handle_protobuf(
+                &self,
+                _ctx: &WorkerContext,
+                _payload: Option<&Any>,
+                _metadata: MapCarrier,
+                _stream: Arc<dyn QueryResultWriter>,
+            ) {
+            }
+        }
+        struct FakeLoopClient {
+            recv_rx: tokio::sync::Mutex<mpsc::Receiver<Result<SchedulerToQuerier, BoxError>>>,
+            send_tx: mpsc::UnboundedSender<QuerierToScheduler>,
+            ctx: WorkerContext,
+        }
+        #[async_trait]
+        impl QuerierLoopClient for FakeLoopClient {
+            async fn send(&self, message: QuerierToScheduler) -> Result<(), BoxError> {
+                let _ = self.send_tx.send(message);
+                Ok(())
+            }
+            async fn recv(&self) -> Result<SchedulerToQuerier, BoxError> {
+                self.recv_rx
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .unwrap_or_else(|| Err(Box::new(std::io::Error::other("closed"))))
+            }
+            fn context(&self) -> WorkerContext {
+                self.ctx.clone()
+            }
+        }
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let saw_canceled = Arc::new(AtomicBool::new(false));
+        let cfg = Config::default();
+        let proc = SchedulerProcessor::new_with_frontend_pool_for_test(
+            &cfg,
+            Arc::new(WaitForQueryHttp {
+                started: Mutex::new(Some(started_tx)),
+                release: Mutex::new(Some(release_rx)),
+                saw_canceled: Arc::clone(&saw_canceled),
+            }),
+            Arc::new(NopProto),
+            super::super::context::nop_logger(),
+            Arc::new(RealFrontendPool::default()),
+        );
+        let (recv_tx, recv_rx) = mpsc::channel(4);
+        let (send_tx, mut send_rx) = mpsc::unbounded_channel();
+        let exec_ctx = WorkerContext::background();
+        let client: Arc<dyn QuerierLoopClient> = Arc::new(FakeLoopClient {
+            recv_rx: tokio::sync::Mutex::new(recv_rx),
+            send_tx,
+            ctx: exec_ctx.clone(),
+        });
+        let inflight = Arc::new(AtomicBool::new(false));
+
+        let loop_task = {
+            let proc = Arc::clone(&proc);
+            let exec_ctx = exec_ctx.clone();
+            let inflight = Arc::clone(&inflight);
+            tokio::spawn(async move {
+                proc.querier_loop(&exec_ctx, client, "127.0.0.1:9095", &inflight)
+                    .await
+            })
+        };
+
+        recv_tx
+            .send(Ok(SchedulerToQuerier {
+                query_id: 1,
+                user_id: "t1".into(),
+                frontend_address: "127.0.0.1:9096".into(),
+                payload: Some(
+                    mimir_proto::schedulerpb::scheduler_to_querier::Payload::HttpRequest(
+                        HttpRequest::default(),
+                    ),
+                ),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        started_rx.await.unwrap();
+
+        // Inject a non-cancellation error (e.g. scheduler crashed / Unavailable).
+        recv_tx
+            .send(Err(Box::new(tonic::Status::unavailable(
+                "scheduler crashed",
+            ))))
+            .await
+            .unwrap();
+
+        // The loop MUST wait for the inflight query rather than returning or canceling it.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !loop_task.is_finished(),
+            "querier_loop returned before inflight query finished"
+        );
+
+        release_tx.send(()).unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(5), loop_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(res.is_err());
+        assert!(
+            !saw_canceled.load(Ordering::Acquire),
+            "inflight query must not be canceled on non-cancellation scheduler stream error"
+        );
+        let _ = send_rx.try_recv();
     }
 }

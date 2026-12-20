@@ -5,14 +5,14 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
-use crate::lazyquery::{Annotations, SearchResult, SearchResultSet};
+use crate::lazyquery::{Annotations, SearchResult, SearchResultSet, StorageError};
 
 type SharedChild = Arc<dyn SearchResultSet>;
 
 struct Inner {
     cur: Mutex<SearchResult>,
     warnings: Mutex<Annotations>,
-    err: Mutex<Option<String>>,
+    err: Mutex<Option<StorageError>>,
 }
 
 /// A SearchResultSet that pulls a child on a background thread into a bounded
@@ -22,7 +22,7 @@ pub struct ConcurrentSearchResultSet {
     inner: Arc<Inner>,
     child: SharedChild,
     done: Mutex<Option<std::thread::JoinHandle<()>>>,
-    close_result: Mutex<Option<Result<(), String>>>,
+    close_result: Mutex<Option<Result<(), StorageError>>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -107,7 +107,7 @@ impl SearchResultSet for ConcurrentSearchResultSet {
             .clone()
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<StorageError> {
         self.inner
             .err
             .lock()
@@ -115,11 +115,11 @@ impl SearchResultSet for ConcurrentSearchResultSet {
             .clone()
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), StorageError> {
         self.close_shared()
     }
 
-    fn close_shared(&self) -> Result<(), String> {
+    fn close_shared(&self) -> Result<(), StorageError> {
         let mut result = self.close_result.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = result.as_ref() {
             return existing.clone();

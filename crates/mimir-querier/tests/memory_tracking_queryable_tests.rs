@@ -39,7 +39,7 @@ impl Querier for PassThrough {
         _: &str,
         _: Option<&LabelHints>,
         _: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
     fn label_names(
@@ -47,7 +47,7 @@ impl Querier for PassThrough {
         _: &Context,
         _: Option<&LabelHints>,
         _: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
     fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -110,7 +110,7 @@ fn collect(rs: Box<dyn SearchResultSet>) -> (Vec<String>, Option<String>) {
         out.push(rs.at().value);
     }
     let _ = rs.close();
-    (out, rs.err())
+    (out, rs.err().map(|e| e.to_string()))
 }
 
 // Upstream: pkg/querier/memory_tracking_queryable_test.go::TestMemoryTrackingQuerier_SearchLabelNames_PassesThrough

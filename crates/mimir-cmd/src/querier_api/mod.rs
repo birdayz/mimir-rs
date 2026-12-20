@@ -982,20 +982,21 @@ impl ApiError {
     }
 }
 
-fn is_limit_message(message: &str) -> bool {
-    message.contains("(err-mimir-max-")
+/// returnAPIError for typed errors that crossed the error-translating queryable.
+pub(crate) fn typed_api_error(
+    err: &(dyn std::error::Error + 'static),
+    message: String,
+) -> ApiError {
+    let api_type = mimir_querier::apierror_type::type_for_error(
+        err,
+        mimir_frontend::querymiddleware::APIErrorType::Exec,
+    );
+    ApiError::new(ErrorType::from_classification(api_type.as_str()), message)
 }
 
-/// returnAPIError for errors that crossed the error-translating queryable.
-pub(crate) fn translated_api_error(message: String) -> ApiError {
-    let classification = mimir_querier::error_translate_queryable::take_last_error_classification();
-    if is_limit_message(&message) {
-        return ApiError::new(ErrorType::Execution, message);
-    }
-    match classification {
-        Some(c) => ApiError::new(ErrorType::from_classification(c.error_type), message),
-        None => message_api_error(message),
-    }
+/// returnAPIError for a `StorageError`.
+pub(crate) fn storage_api_error(err: mimir_storage::series::StorageError) -> ApiError {
+    typed_api_error(err.inner(), err.to_string())
 }
 
 /// returnAPIError for errors only known by their message.
@@ -1007,10 +1008,6 @@ pub(crate) fn message_api_error(message: String) -> ApiError {
     } else {
         ApiError::new(ErrorType::Execution, message)
     }
-}
-
-pub(crate) fn clear_error_classification() {
-    mimir_querier::error_translate_queryable::clear_last_error_classification();
 }
 
 /// respond: success envelope with warnings and infos.

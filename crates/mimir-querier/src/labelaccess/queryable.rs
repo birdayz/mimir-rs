@@ -183,11 +183,13 @@ pub fn wrap_queryable(
 pub fn selectors_from_context(
     ctx: &mimir_common::propagation::Context,
     tenant_id: Option<&str>,
-) -> Result<Vec<PromSelector>, String> {
+) -> Result<Vec<PromSelector>, mimir_storage::series::StorageError> {
     let policies = super::propagation::extract_label_matchers_propagation(ctx)
-        .map_err(|err| err.to_string())?;
+        .map_err(mimir_storage::series::StorageError::new)?;
     let Some(instance_name) = tenant_id else {
-        return Err(mimir_common::tenant::TenantError::NoOrgID.to_string());
+        return Err(mimir_storage::series::StorageError::new(
+            mimir_common::tenant::TenantError::NoOrgID,
+        ));
     };
     Ok(policies
         .get(instance_name)
@@ -226,7 +228,7 @@ impl LabelAccessStorageQuerier {
     fn selectors_for(
         &self,
         ctx: &mimir_storage::lazyquery::Context,
-    ) -> Result<Vec<PromSelector>, String> {
+    ) -> Result<Vec<PromSelector>, mimir_storage::series::StorageError> {
         selectors_from_context(&ctx.propagation, ctx.tenant_id.as_deref())
     }
 }
@@ -270,7 +272,10 @@ impl mimir_storage::lazyquery::Querier for LabelAccessStorageQuerier {
         name: &str,
         hints: Option<&mimir_storage::lazyquery::LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
+    ) -> Result<
+        (Vec<String>, mimir_storage::series::Annotations),
+        mimir_storage::series::StorageError,
+    > {
         let selectors = self.selectors_for(ctx)?;
         if selectors.is_empty() {
             return self.upstream.label_values(ctx, name, hints, matchers);
@@ -287,7 +292,14 @@ impl mimir_storage::lazyquery::Querier for LabelAccessStorageQuerier {
                 .upstream
                 .label_values(ctx, name, hints, &merged)
                 .map_err(|err| {
-                    format!("unable to get label values for {name} with selector {selector}: {err}")
+                    mimir_storage::series::StorageError::new(
+                        mimir_common::errors::WrappedError::from_arc(
+                            format!(
+                                "unable to get label values for {name} with selector {selector}"
+                            ),
+                            err.into_arc(),
+                        ),
+                    )
                 })?;
             values.extend(batch);
             warnings.merge(&w);
@@ -300,7 +312,10 @@ impl mimir_storage::lazyquery::Querier for LabelAccessStorageQuerier {
         ctx: &mimir_storage::lazyquery::Context,
         hints: Option<&mimir_storage::lazyquery::LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
+    ) -> Result<
+        (Vec<String>, mimir_storage::series::Annotations),
+        mimir_storage::series::StorageError,
+    > {
         let selectors = self.selectors_for(ctx)?;
         if selectors.is_empty() {
             return self.upstream.label_names(ctx, hints, matchers);
@@ -317,7 +332,12 @@ impl mimir_storage::lazyquery::Querier for LabelAccessStorageQuerier {
                 .upstream
                 .label_names(ctx, hints, &merged)
                 .map_err(|err| {
-                    format!("unable to get label names with selector {selector}: {err}")
+                    mimir_storage::series::StorageError::new(
+                        mimir_common::errors::WrappedError::from_arc(
+                            format!("unable to get label names with selector {selector}"),
+                            err.into_arc(),
+                        ),
+                    )
                 })?;
             names.extend(batch);
             warnings.merge(&w);
@@ -336,7 +356,7 @@ pub struct LabelAccessStorageSeriesSet {
     upstream: Box<dyn mimir_storage::series::SeriesSet>,
     selectors: Vec<PromSelector>,
     current: Option<std::sync::Arc<dyn mimir_storage::series::Series>>,
-    err: Option<String>,
+    err: Option<mimir_storage::series::StorageError>,
 }
 
 impl LabelAccessStorageSeriesSet {
@@ -413,10 +433,7 @@ impl mimir_storage::series::SeriesSet for LabelAccessStorageSeriesSet {
     }
 
     fn err(&self) -> Option<mimir_storage::series::StorageError> {
-        self.err
-            .clone()
-            .map(Into::into)
-            .or_else(|| self.upstream.err())
+        self.err.clone().or_else(|| self.upstream.err())
     }
 
     fn warnings(&self) -> mimir_storage::series::Annotations {

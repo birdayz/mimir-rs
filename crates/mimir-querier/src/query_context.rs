@@ -28,8 +28,7 @@ pub fn query_cancellation(ctx: &mimir_common::propagation::Context) -> Option<St
 
 /// Runs synchronous query work on a blocking-pool thread while the awaiting runtime thread keeps
 /// polling, so tasks the work spawns and then waits on (series producers, streams) can make
-/// progress even on a current-thread runtime. The query's task-local context and the last error
-/// classification travel with the work.
+/// progress even on a current-thread runtime. The query's task-local context travels with the work.
 pub async fn run_blocking<R, F>(work: F) -> R
 where
     R: Send + 'static,
@@ -37,24 +36,13 @@ where
 {
     let context = mimir_proto::client::streaming::QueryContextSnapshot::capture();
     let trace_ctx = mimir_common::tracing::current_propagation_context();
-    let joined = tokio::task::spawn_blocking(move || {
-        let result = match trace_ctx {
-            Some(tc) => {
-                mimir_common::tracing::with_sync_trace_context(tc, || context.sync_scope(work))
-            }
-            None => context.sync_scope(work),
-        };
-        (
-            result,
-            crate::error_translate_queryable::take_last_error_classification(),
-        )
+    let joined = tokio::task::spawn_blocking(move || match trace_ctx {
+        Some(tc) => mimir_common::tracing::with_sync_trace_context(tc, || context.sync_scope(work)),
+        None => context.sync_scope(work),
     })
     .await;
     match joined {
-        Ok((result, classification)) => {
-            crate::error_translate_queryable::restore_last_error_classification(classification);
-            result
-        }
+        Ok(result) => result,
         Err(err) => match err.try_into_panic() {
             Ok(panic) => std::panic::resume_unwind(panic),
             Err(err) => panic!("query worker was cancelled: {err}"),

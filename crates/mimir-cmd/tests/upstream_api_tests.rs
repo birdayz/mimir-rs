@@ -1210,7 +1210,7 @@ fn test_type_for_error() {
         ),
         (
             "storage error",
-            Box::new(PromqlErrStorage(Box::new(PlainErr("could not load data")))),
+            Box::new(PromqlErrStorage::new(PlainErr("could not load data"))),
             ErrorType::Internal,
         ),
         (

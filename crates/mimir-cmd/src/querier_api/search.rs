@@ -251,10 +251,11 @@ fn search_envelope(error_type: &str, error: &str) -> String {
     out
 }
 
-fn search_error_kind(err: &str) -> (&'static str, u16) {
-    if err.contains("context canceled") {
+fn search_error_kind(err: &(dyn std::error::Error + 'static)) -> (&'static str, u16) {
+    use mimir_common::errors::{go_is_context, ContextError};
+    if go_is_context(err, ContextError::Canceled) {
         ("canceled", 499)
-    } else if err.contains("context deadline exceeded") {
+    } else if go_is_context(err, ContextError::DeadlineExceeded) {
         ("timeout", 503)
     } else {
         ("internal", 500)
@@ -262,12 +263,20 @@ fn search_error_kind(err: &str) -> (&'static str, u16) {
 }
 
 /// writePreFlushSearchError.
-fn pre_flush_error(err: &str) -> Response {
+fn pre_flush_error(err: &(dyn std::error::Error + 'static), message: &str) -> Response {
     let (error_type, status) = search_error_kind(err);
     response(
         status,
         Some("application/json"),
-        search_envelope(error_type, err),
+        search_envelope(error_type, message),
+    )
+}
+
+fn pre_flush_internal_error(message: &str) -> Response {
+    response(
+        500,
+        Some("application/json"),
+        search_envelope("internal", message),
     )
 }
 
@@ -387,11 +396,11 @@ pub(crate) fn handle_search(
     };
     let querier = match module.search_queryable.querier(req.start_ms, req.end_ms) {
         Ok(querier) => querier,
-        Err(err) => return pre_flush_error(&format!("open querier: {err}")),
+        Err(err) => return pre_flush_error(err.inner(), &format!("open querier: {err}")),
     };
     let Some(searcher) = querier.as_search_querier() else {
         let _ = querier.close();
-        return pre_flush_error(&format!(
+        return pre_flush_internal_error(&format!(
             "queryable does not support search (type {})",
             unsupported_search_type(module)
         ));
@@ -470,7 +479,7 @@ fn stream_search_ndjson(rs: &dyn SearchResultSet, req: &SearchRequest, kind: Kin
         emitted += 1;
         match record(kind, req.include_score, &rs.at()) {
             Ok(rec) => batch.push(rec),
-            Err(err) => return pre_flush_error(&err),
+            Err(err) => return pre_flush_internal_error(&err),
         }
         if batch.len() >= req.batch_size {
             flush(&mut batch, &mut body, &mut flushed_any);
@@ -478,12 +487,13 @@ fn stream_search_ndjson(rs: &dyn SearchResultSet, req: &SearchRequest, kind: Kin
     }
     flush(&mut batch, &mut body, &mut flushed_any);
     if let Some(err) = rs.err() {
+        let msg = err.to_string();
         if flushed_any {
-            let (error_type, _) = search_error_kind(&err);
-            body.push_str(&search_envelope(error_type, &err));
+            let (error_type, _) = search_error_kind(err.inner());
+            body.push_str(&search_envelope(error_type, &msg));
             return ndjson(body);
         }
-        return pre_flush_error(&err);
+        return pre_flush_error(err.inner(), &msg);
     }
     let warnings = rs.warnings().as_strings();
     let clamp_enforced_min = warnings

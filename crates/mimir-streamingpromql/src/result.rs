@@ -95,6 +95,7 @@ pub enum QueryErrorKind {
 pub struct QueryResult {
     pub error: Option<String>,
     pub error_kind: QueryErrorKind,
+    pub source_error: Option<crate::types::Error>,
     pub not_supported_reason: Option<String>,
     pub value: Value,
     pub warnings: Vec<String>,

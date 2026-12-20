@@ -80,6 +80,16 @@ impl Queryable for NativeHistogramsAsClassicQueryable {
             inner: self.inner.querier(mint, maxt)?,
         }))
     }
+
+    fn querier_typed(
+        &self,
+        mint: i64,
+        maxt: i64,
+    ) -> Result<Box<dyn Querier>, super::storage::QuerierTypedError> {
+        Ok(Box::new(NativeHistogramsAsClassicQuerier {
+            inner: self.inner.querier_typed(mint, maxt)?,
+        }))
+    }
 }
 
 struct NativeHistogramsAsClassicQuerier {
@@ -320,6 +330,10 @@ impl SeriesSet for NhcbToClassicSeriesSet {
 
     fn err(&self) -> Option<String> {
         self.err.clone().or_else(|| self.nhcb_set.err())
+    }
+
+    fn err_source(&self) -> Option<std::sync::Arc<dyn std::error::Error + Send + Sync>> {
+        self.nhcb_set.err_source()
     }
 
     fn warnings(&self) -> Vec<String> {

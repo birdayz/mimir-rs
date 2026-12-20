@@ -430,7 +430,10 @@ impl mimir_storage::lazyquery::Querier for MemoryStorageQuerier {
         _name: &str,
         _hints: Option<&mimir_storage::lazyquery::LabelHints>,
         _matchers: &[mimir_tsdb::matcher::LabelMatcher],
-    ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
+    ) -> Result<
+        (Vec<String>, mimir_storage::series::Annotations),
+        mimir_storage::series::StorageError,
+    > {
         Ok((Vec::new(), mimir_storage::series::Annotations::new()))
     }
 
@@ -439,7 +442,10 @@ impl mimir_storage::lazyquery::Querier for MemoryStorageQuerier {
         _ctx: &mimir_storage::lazyquery::Context,
         _hints: Option<&mimir_storage::lazyquery::LabelHints>,
         _matchers: &[mimir_tsdb::matcher::LabelMatcher],
-    ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
+    ) -> Result<
+        (Vec<String>, mimir_storage::series::Annotations),
+        mimir_storage::series::StorageError,
+    > {
         Ok((Vec::new(), mimir_storage::series::Annotations::new()))
     }
 
@@ -879,8 +885,11 @@ impl mimir_storage::lazyquery::Querier for ErrorQuerier {
         _name: &str,
         _hints: Option<&mimir_storage::lazyquery::LabelHints>,
         _matchers: &[mimir_tsdb::matcher::LabelMatcher],
-    ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
-        Err(self.err.clone())
+    ) -> Result<
+        (Vec<String>, mimir_storage::series::Annotations),
+        mimir_storage::series::StorageError,
+    > {
+        Err(self.err.clone().into())
     }
 
     fn label_names(
@@ -888,8 +897,11 @@ impl mimir_storage::lazyquery::Querier for ErrorQuerier {
         _ctx: &mimir_storage::lazyquery::Context,
         _hints: Option<&mimir_storage::lazyquery::LabelHints>,
         _matchers: &[mimir_tsdb::matcher::LabelMatcher],
-    ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
-        Err(self.err.clone())
+    ) -> Result<
+        (Vec<String>, mimir_storage::series::Annotations),
+        mimir_storage::series::StorageError,
+    > {
+        Err(self.err.clone().into())
     }
 
     fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -1219,8 +1231,11 @@ impl mimir_storage::lazyquery::Querier for StalledQuerier {
         _name: &str,
         _hints: Option<&mimir_storage::lazyquery::LabelHints>,
         _matchers: &[mimir_tsdb::matcher::LabelMatcher],
-    ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
-        Err("unsupported".to_string())
+    ) -> Result<
+        (Vec<String>, mimir_storage::series::Annotations),
+        mimir_storage::series::StorageError,
+    > {
+        Err("unsupported".into())
     }
 
     fn label_names(
@@ -1228,8 +1243,11 @@ impl mimir_storage::lazyquery::Querier for StalledQuerier {
         _ctx: &mimir_storage::lazyquery::Context,
         _hints: Option<&mimir_storage::lazyquery::LabelHints>,
         _matchers: &[mimir_tsdb::matcher::LabelMatcher],
-    ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
-        Err("unsupported".to_string())
+    ) -> Result<
+        (Vec<String>, mimir_storage::series::Annotations),
+        mimir_storage::series::StorageError,
+    > {
+        Err("unsupported".into())
     }
 
     fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -1499,7 +1517,10 @@ async fn test_dispatcher_storage_error_not_overwritten_when_local_timer_fires_du
             _: &str,
             _: Option<&mimir_storage::lazyquery::LabelHints>,
             _: &[mimir_tsdb::matcher::LabelMatcher],
-        ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
+        ) -> Result<
+            (Vec<String>, mimir_storage::series::Annotations),
+            mimir_storage::series::StorageError,
+        > {
             Ok((Vec::new(), mimir_storage::series::Annotations::new()))
         }
         fn label_names(
@@ -1507,7 +1528,10 @@ async fn test_dispatcher_storage_error_not_overwritten_when_local_timer_fires_du
             _: &mimir_storage::lazyquery::Context,
             _: Option<&mimir_storage::lazyquery::LabelHints>,
             _: &[mimir_tsdb::matcher::LabelMatcher],
-        ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
+        ) -> Result<
+            (Vec<String>, mimir_storage::series::Annotations),
+            mimir_storage::series::StorageError,
+        > {
             Ok((Vec::new(), mimir_storage::series::Annotations::new()))
         }
         fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -1625,7 +1649,10 @@ async fn test_dispatcher_storage_query_timeout_remains_timeout() {
             _: &str,
             _: Option<&mimir_storage::lazyquery::LabelHints>,
             _: &[mimir_tsdb::matcher::LabelMatcher],
-        ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
+        ) -> Result<
+            (Vec<String>, mimir_storage::series::Annotations),
+            mimir_storage::series::StorageError,
+        > {
             Ok((Vec::new(), mimir_storage::series::Annotations::new()))
         }
         fn label_names(
@@ -1633,7 +1660,10 @@ async fn test_dispatcher_storage_query_timeout_remains_timeout() {
             _: &mimir_storage::lazyquery::Context,
             _: Option<&mimir_storage::lazyquery::LabelHints>,
             _: &[mimir_tsdb::matcher::LabelMatcher],
-        ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
+        ) -> Result<
+            (Vec<String>, mimir_storage::series::Annotations),
+            mimir_storage::series::StorageError,
+        > {
             Ok((Vec::new(), mimir_storage::series::Annotations::new()))
         }
         fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -1792,7 +1822,10 @@ impl mimir_storage::lazyquery::Querier for CancelOnLastSeriesQuerier {
         name: &str,
         hints: Option<&mimir_storage::lazyquery::LabelHints>,
         matchers: &[mimir_tsdb::matcher::LabelMatcher],
-    ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
+    ) -> Result<
+        (Vec<String>, mimir_storage::series::Annotations),
+        mimir_storage::series::StorageError,
+    > {
         self.inner.label_values(ctx, name, hints, matchers)
     }
 
@@ -1801,7 +1834,10 @@ impl mimir_storage::lazyquery::Querier for CancelOnLastSeriesQuerier {
         ctx: &mimir_storage::lazyquery::Context,
         hints: Option<&mimir_storage::lazyquery::LabelHints>,
         matchers: &[mimir_tsdb::matcher::LabelMatcher],
-    ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
+    ) -> Result<
+        (Vec<String>, mimir_storage::series::Annotations),
+        mimir_storage::series::StorageError,
+    > {
         self.inner.label_names(ctx, hints, matchers)
     }
 

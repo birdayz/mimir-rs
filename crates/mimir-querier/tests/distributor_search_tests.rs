@@ -288,7 +288,10 @@ fn test_distributor_querier_search_requires_a_tenant() {
             .unwrap()
             .search_label_names(&Context::default(), None, None, &[]);
     assert!(!rs.next());
-    assert_eq!(rs.err().as_deref(), Some("no org id"));
+    assert_eq!(
+        rs.err().map(|e| e.to_string()).as_deref(),
+        Some("no org id")
+    );
 }
 
 // Upstream: pkg/querier/distributor_queryable_search_test.go::TestDistributorQuerier_FetchMetricMetadata

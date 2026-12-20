@@ -248,7 +248,7 @@ fn test_metadata_enriching_propagates_inner_warnings_and_error() {
     let failing: Box<dyn SearchResultSet> = Box::new(VecSearchResultSet::new(
         vec![result("a", 1.0)],
         Annotations::new(),
-        Some("source failed".into()),
+        Some(mimir_storage::series::StorageError::msg("source failed")),
     ));
     let rs =
         MetadataEnrichingSearchResultSet::new(failing, recording_fetch(&calls, all_help), 10, 0);
@@ -332,7 +332,7 @@ impl Querier for Plain {
         _: &str,
         _: Option<&LabelHints>,
         _: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
     fn label_names(
@@ -340,7 +340,7 @@ impl Querier for Plain {
         _: &Context,
         _: Option<&LabelHints>,
         _: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
     fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -369,7 +369,7 @@ impl Querier for Searching {
         n: &str,
         h: Option<&LabelHints>,
         m: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         self.0.label_values(c, n, h, m)
     }
     fn label_names(
@@ -377,7 +377,7 @@ impl Querier for Searching {
         c: &Context,
         h: Option<&LabelHints>,
         m: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         self.0.label_names(c, h, m)
     }
     fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
