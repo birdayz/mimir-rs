@@ -68,7 +68,8 @@ async fn worker_http_and_protobuf_handlers_enforce_trace_precedence_and_deadline
             _: &str,
             _: Option<&LabelHints>,
             _: &[LabelMatcher],
-        ) -> std::result::Result<(Vec<String>, Annotations), String> {
+        ) -> std::result::Result<(Vec<String>, Annotations), mimir_storage::series::StorageError>
+        {
             Ok((Vec::new(), Annotations::new()))
         }
         fn label_names(
@@ -76,7 +77,8 @@ async fn worker_http_and_protobuf_handlers_enforce_trace_precedence_and_deadline
             _: &LazyContext,
             _: Option<&LabelHints>,
             _: &[LabelMatcher],
-        ) -> std::result::Result<(Vec<String>, Annotations), String> {
+        ) -> std::result::Result<(Vec<String>, Annotations), mimir_storage::series::StorageError>
+        {
             Ok((Vec::new(), Annotations::new()))
         }
         fn close(&self) -> std::result::Result<(), mimir_storage::series::StorageError> {
@@ -380,7 +382,8 @@ async fn remote_read_xor_and_samples_propagate_worker_deadline_and_never_adopt_p
             _: &str,
             _: Option<&LabelHints>,
             _: &[LabelMatcher],
-        ) -> std::result::Result<(Vec<String>, Annotations), String> {
+        ) -> std::result::Result<(Vec<String>, Annotations), mimir_storage::series::StorageError>
+        {
             Ok((Vec::new(), Annotations::new()))
         }
         fn label_names(
@@ -388,7 +391,8 @@ async fn remote_read_xor_and_samples_propagate_worker_deadline_and_never_adopt_p
             _: &LazyContext,
             _: Option<&LabelHints>,
             _: &[LabelMatcher],
-        ) -> std::result::Result<(Vec<String>, Annotations), String> {
+        ) -> std::result::Result<(Vec<String>, Annotations), mimir_storage::series::StorageError>
+        {
             Ok((Vec::new(), Annotations::new()))
         }
         fn close(&self) -> std::result::Result<(), mimir_storage::series::StorageError> {
@@ -695,7 +699,8 @@ fn querier_fan_out_pool_propagates_trace_and_baggage_to_reused_helper_without_le
             _: &str,
             _: Option<&LabelHints>,
             _: &[LabelMatcher],
-        ) -> std::result::Result<(Vec<String>, Annotations), String> {
+        ) -> std::result::Result<(Vec<String>, Annotations), mimir_storage::series::StorageError>
+        {
             Ok((Vec::new(), Annotations::new()))
         }
         fn label_names(
@@ -703,7 +708,8 @@ fn querier_fan_out_pool_propagates_trace_and_baggage_to_reused_helper_without_le
             _: &LazyContext,
             _: Option<&LabelHints>,
             _: &[LabelMatcher],
-        ) -> std::result::Result<(Vec<String>, Annotations), String> {
+        ) -> std::result::Result<(Vec<String>, Annotations), mimir_storage::series::StorageError>
+        {
             self.rv.meet();
             if self.id == 1 {
                 let tid = std::thread::current().id();

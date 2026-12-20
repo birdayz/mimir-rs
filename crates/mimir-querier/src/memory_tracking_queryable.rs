@@ -72,7 +72,7 @@ impl Querier for PlainQuerier {
         name: &str,
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         self.0.label_values(ctx, name, hints, matchers)
     }
     fn label_names(
@@ -80,7 +80,7 @@ impl Querier for PlainQuerier {
         ctx: &Context,
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         self.0.label_names(ctx, hints, matchers)
     }
     fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -259,7 +259,7 @@ impl Querier for MemoryTrackingQuerier {
         name: &str,
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         self.inner.label_values(ctx, name, hints, matchers)
     }
 
@@ -268,7 +268,7 @@ impl Querier for MemoryTrackingQuerier {
         ctx: &Context,
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         self.inner.label_names(ctx, hints, matchers)
     }
 

@@ -230,7 +230,7 @@ impl Querier for MemoryQuerier {
         _name: &str,
         _hints: Option<&mimir_storage::lazyquery::LabelHints>,
         _matchers: &[mimir_tsdb::matcher::LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Err("not implemented".into())
     }
 
@@ -239,7 +239,7 @@ impl Querier for MemoryQuerier {
         _ctx: &QueryableContext,
         _hints: Option<&mimir_storage::lazyquery::LabelHints>,
         _matchers: &[mimir_tsdb::matcher::LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Err("not implemented".into())
     }
 
@@ -570,7 +570,7 @@ fn dispatcher_releases_tracker_when_worker_cancels_a_stalled_query() {
             _name: &str,
             _hints: Option<&mimir_storage::lazyquery::LabelHints>,
             _matchers: &[mimir_tsdb::matcher::LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Err("not implemented".into())
         }
 
@@ -579,7 +579,7 @@ fn dispatcher_releases_tracker_when_worker_cancels_a_stalled_query() {
             _ctx: &QueryableContext,
             _hints: Option<&mimir_storage::lazyquery::LabelHints>,
             _matchers: &[mimir_tsdb::matcher::LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Err("not implemented".into())
         }
 

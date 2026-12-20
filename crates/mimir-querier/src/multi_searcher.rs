@@ -163,15 +163,15 @@ impl SearchResultSet for MetadataEnrichingSearchResultSet<'_> {
         self.inner.warnings()
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         self.inner.err()
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         self.inner.close()
     }
 
-    fn close_shared(&self) -> Result<(), String> {
+    fn close_shared(&self) -> Result<(), mimir_storage::series::StorageError> {
         self.inner.close_shared()
     }
 }

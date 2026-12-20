@@ -752,6 +752,7 @@ impl Engine {
             started_at: Mutex::new(None),
             test_fn: Some(f),
             metrics: self.metrics.clone(),
+            last_error_source: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -886,6 +887,7 @@ impl Engine {
             started_at: Mutex::new(None),
             test_fn: None,
             metrics: self.metrics.clone(),
+            last_error_source: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -976,6 +978,7 @@ pub struct Query {
     started_at: Mutex<Option<std::time::Instant>>,
     test_fn: Option<TestQueryFn>,
     metrics: Arc<super::metrics::EngineMetrics>,
+    last_error_source: Arc<Mutex<Option<Arc<dyn std::error::Error + Send + Sync>>>>,
 }
 
 pub struct TestQueryContext {
@@ -1010,11 +1013,15 @@ impl Query {
                 *started_at = Some(start);
             }
         }
+        if let Ok(mut slot) = self.last_error_source.lock() {
+            *slot = None;
+        }
         if self.closed.load(AtomicOrdering::Acquire) {
             return QueryResult {
                 value: None,
                 warnings: Annotations::new(),
                 error: Some(EngineError::Other("query is closed".to_string())),
+                error_source: None,
             };
         }
         if self.engine_closed.load(AtomicOrdering::Acquire)
@@ -1026,6 +1033,7 @@ impl Query {
                 value: None,
                 warnings: Annotations::new(),
                 error: Some(EngineError::QueryCanceled),
+                error_source: None,
             };
         }
         if self.test_fn.is_some() {
@@ -1035,6 +1043,7 @@ impl Query {
                 value: None,
                 warnings: Annotations::new(),
                 error: Some(EngineError::Other("query already executed".to_string())),
+                error_source: None,
             };
         }
         self.metrics.current_queries.inc();
@@ -1076,16 +1085,23 @@ impl Query {
             .inc_by(stats.samples_read.max(0) as f64);
         drop(stats);
         self.finish_tracker();
+        let error_source = self
+            .last_error_source
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
         match result {
             Ok(value) => QueryResult {
                 value: Some(value),
                 warnings,
                 error: None,
+                error_source: None,
             },
             Err(err) => QueryResult {
                 value: None,
                 warnings,
                 error: Some(err),
+                error_source,
             },
         }
     }
@@ -1189,9 +1205,12 @@ impl Query {
         let _cancel_scope = super::cancel_scope::enter(self.cancel_check());
         let prepare_start = std::time::Instant::now();
         let (mint, maxt) = find_min_max_time(&self.statement);
-        let querier = match self.queryable.querier(mint, maxt) {
+        let querier = match self.queryable.querier_typed(mint, maxt) {
             Ok(querier) => querier,
-            Err(err) => {
+            Err((err, src)) => {
+                if let Ok(mut slot) = self.last_error_source.lock() {
+                    *slot = src;
+                }
                 self.metrics
                     .query_prepare_time
                     .observe(prepare_start.elapsed());
@@ -1226,6 +1245,7 @@ impl Query {
             cancel: self.cancel.clone(),
             deadline: self.deadline(),
             stats: self.stats.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            last_error_source: Arc::clone(&self.last_error_source),
         };
         if is_instant {
             eval.stats
@@ -1612,14 +1632,29 @@ fn populate_expr_series(
                 query.check_deadline()?;
                 let labels = s.labels().clone();
                 let samples = if vs.skip_histogram_buckets {
-                    read_all_samples(Box::new(HistogramStatsIterator::new(s.iterator())))?
+                    read_all_samples(Box::new(HistogramStatsIterator::new(s.iterator()))).map_err(
+                        |(err, src)| {
+                            if let Ok(mut slot) = query.last_error_source.lock() {
+                                *slot = src;
+                            }
+                            err
+                        },
+                    )?
                 } else {
-                    read_all_samples(s.iterator())?
+                    read_all_samples(s.iterator()).map_err(|(err, src)| {
+                        if let Ok(mut slot) = query.last_error_source.lock() {
+                            *slot = src;
+                        }
+                        err
+                    })?
                 };
                 series.push(Box::new(StorageSeries::new(labels, samples)));
             }
             if let Some(err) = set.err() {
                 query.check_deadline()?;
+                if let Ok(mut slot) = query.last_error_source.lock() {
+                    *slot = set.err_source();
+                }
                 return Err(EngineError::Storage(err));
             }
             let series: Vec<Arc<dyn StorageSeriesTrait>> =
@@ -1704,12 +1739,17 @@ fn extract_groups_from_path(path: &[Expr]) -> (bool, Vec<String>) {
     }
 }
 
+type ReadSamplesError = (
+    EngineError,
+    Option<Arc<dyn std::error::Error + Send + Sync>>,
+);
+
 fn read_all_samples(
     mut it: Box<dyn ChunkIterator + '_>,
-) -> Result<Vec<StorageSample>, EngineError> {
+) -> Result<Vec<StorageSample>, ReadSamplesError> {
     let mut out = Vec::new();
     loop {
-        super::cancel_scope::check_every(out.len())?;
+        super::cancel_scope::check_every(out.len()).map_err(|err| (err, None))?;
         let kind = it.next();
         match kind {
             super::storage::SampleValueKind::None => break,
@@ -1733,7 +1773,7 @@ fn read_all_samples(
         }
     }
     if let Some(err) = it.err() {
-        return Err(EngineError::Storage(err));
+        return Err((EngineError::Storage(err), it.err_source()));
     }
     Ok(out)
 }
@@ -1757,6 +1797,7 @@ struct Evaluator {
     cancel: Arc<AtomicBool>,
     deadline: Option<std::time::Instant>,
     stats: QueryStats,
+    last_error_source: Arc<Mutex<Option<Arc<dyn std::error::Error + Send + Sync>>>>,
 }
 
 impl Evaluator {
@@ -1942,6 +1983,7 @@ impl Evaluator {
                     cancel: self.cancel.clone(),
                     deadline: self.deadline,
                     stats: QueryStats::default(),
+                    last_error_source: Arc::clone(&self.last_error_source),
                 };
                 let eval_res = child.eval(&mut s.expr);
                 self.querier = child.querier.take();
@@ -4036,11 +4078,19 @@ impl Evaluator {
                         &matchers,
                     );
                 if let Some(err) = set.err() {
+                    if let Ok(mut slot) = self.last_error_source.lock() {
+                        *slot = set.err_source();
+                    }
                     return Err(EngineError::Storage(err));
                 }
                 while let Some(series) = set.next_arc() {
                     let labels = series.labels().clone();
-                    let samples = read_all_samples(series.iterator())?;
+                    let samples = read_all_samples(series.iterator()).map_err(|(err, src)| {
+                        if let Ok(mut slot) = self.last_error_source.lock() {
+                            *slot = src;
+                        }
+                        err
+                    })?;
                     if samples.is_empty() {
                         continue;
                     }
@@ -4068,6 +4118,12 @@ impl Evaluator {
                         histograms,
                         drop_name: false,
                     });
+                }
+                if let Some(err) = set.err() {
+                    if let Ok(mut slot) = self.last_error_source.lock() {
+                        *slot = set.err_source();
+                    }
+                    return Err(EngineError::Storage(err));
                 }
             }
         }
@@ -4640,6 +4696,7 @@ impl Evaluator {
             cancel: self.cancel.clone(),
             deadline: self.deadline,
             stats: QueryStats::new_child_with_step_tracking(subq_start, subq_end, interval),
+            last_error_source: Arc::clone(&self.last_error_source),
         };
         if subq_start != self.start_timestamp {
             set_offset_for_at_modifier(subq_start, e.expr.as_mut());
@@ -6533,4 +6590,180 @@ pub fn subquery_time_range(
         start += interval;
     }
     (start, end - offset_ms)
+}
+
+#[cfg(test)]
+mod info_error_source_tests {
+    use std::sync::Arc;
+
+    use mimir_common::errors::{go_find, promql, PlainError};
+    use mimir_tsdb::labels::{Labels, METRIC_NAME};
+    use mimir_tsdb::matcher::LabelMatcher;
+
+    use super::*;
+    use crate::engine::storage::{
+        ChunkIterator, Querier, Queryable, Sample, SampleValueKind, SelectHints, Series, SeriesSet,
+        VecSeriesSet,
+    };
+
+    #[derive(Clone)]
+    enum InfoFailMode {
+        SetErr,
+        IterErr,
+    }
+
+    struct InfoFailQueryable(InfoFailMode);
+    struct InfoFailQuerier(InfoFailMode);
+
+    struct StaticSeries {
+        labels: Labels,
+        samples: Vec<Sample>,
+        iter_err: Option<(String, Arc<dyn std::error::Error + Send + Sync>)>,
+    }
+
+    struct StaticIter {
+        samples: Vec<Sample>,
+        idx: isize,
+        iter_err: Option<(String, Arc<dyn std::error::Error + Send + Sync>)>,
+    }
+
+    impl ChunkIterator for StaticIter {
+        fn next(&mut self) -> SampleValueKind {
+            let next = self.idx + 1;
+            if (next as usize) >= self.samples.len() {
+                return SampleValueKind::None;
+            }
+            self.idx = next;
+            self.samples[next as usize].kind()
+        }
+
+        fn seek(&mut self, t: i64) -> SampleValueKind {
+            loop {
+                let kind = self.next();
+                if kind == SampleValueKind::None || self.at().t >= t {
+                    return kind;
+                }
+            }
+        }
+
+        fn at(&self) -> Sample {
+            self.samples[self.idx as usize].clone()
+        }
+
+        fn err(&self) -> Option<String> {
+            self.iter_err.as_ref().map(|(msg, _)| msg.clone())
+        }
+
+        fn err_source(&self) -> Option<Arc<dyn std::error::Error + Send + Sync>> {
+            self.iter_err.as_ref().map(|(_, src)| Arc::clone(src))
+        }
+    }
+
+    impl Series for StaticSeries {
+        fn labels(&self) -> &Labels {
+            &self.labels
+        }
+
+        fn iterator(&self) -> Box<dyn ChunkIterator + '_> {
+            Box::new(StaticIter {
+                samples: self.samples.clone(),
+                idx: -1,
+                iter_err: self.iter_err.clone(),
+            })
+        }
+    }
+
+    struct ErrSourceSet {
+        msg: String,
+        src: Arc<dyn std::error::Error + Send + Sync>,
+    }
+
+    impl SeriesSet for ErrSourceSet {
+        fn next(&mut self) -> bool {
+            false
+        }
+        fn at(&self) -> &dyn Series {
+            unreachable!()
+        }
+        fn err(&self) -> Option<String> {
+            Some(self.msg.clone())
+        }
+        fn err_source(&self) -> Option<Arc<dyn std::error::Error + Send + Sync>> {
+            Some(Arc::clone(&self.src))
+        }
+    }
+
+    impl Queryable for InfoFailQueryable {
+        fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+            Ok(Box::new(InfoFailQuerier(self.0.clone())))
+        }
+    }
+
+    impl Querier for InfoFailQuerier {
+        fn select(&self, sort: bool, matchers: &[LabelMatcher]) -> Box<dyn SeriesSet> {
+            self.select_with_hints(sort, &SelectHints::default(), matchers)
+        }
+
+        fn select_with_hints(
+            &self,
+            _sort: bool,
+            hints: &SelectHints,
+            _matchers: &[LabelMatcher],
+        ) -> Box<dyn SeriesSet> {
+            if hints.func != "info" {
+                let s: Box<dyn Series> = Box::new(StaticSeries {
+                    labels: Labels::from_pairs([(METRIC_NAME, "metric"), ("job", "api")]),
+                    samples: vec![Sample {
+                        t: 1_000,
+                        st: 0,
+                        f: 1.0,
+                        h: None,
+                        fh: None,
+                    }],
+                    iter_err: None,
+                });
+                return Box::new(VecSeriesSet::new(vec![s]));
+            }
+            let typed: Arc<dyn std::error::Error + Send + Sync> = Arc::new(
+                promql::ErrStorage::new(PlainError::new("info store failed")),
+            );
+            match self.0 {
+                InfoFailMode::SetErr => Box::new(ErrSourceSet {
+                    msg: typed.to_string(),
+                    src: typed,
+                }),
+                InfoFailMode::IterErr => {
+                    let s: Box<dyn Series> = Box::new(StaticSeries {
+                        labels: Labels::from_pairs([(METRIC_NAME, "target_info"), ("job", "api")]),
+                        samples: Vec::new(),
+                        iter_err: Some((typed.to_string(), typed)),
+                    });
+                    Box::new(VecSeriesSet::new(vec![s]))
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn info_preserves_storage_error_source_on_set_and_iterator_errors() {
+        let engine = Engine::new(EngineOpts {
+            enable_experimental_functions: true,
+            ..EngineOpts::default()
+        });
+        for mode in [InfoFailMode::SetErr, InfoFailMode::IterErr] {
+            let queryable: Arc<dyn Queryable> = Arc::new(InfoFailQueryable(mode));
+            let query = engine
+                .new_instant_query(queryable, None, "info(metric)", 1_000)
+                .unwrap();
+            let res = query.exec();
+            assert!(matches!(res.error, Some(EngineError::Storage(_))));
+            let src = res
+                .error_source
+                .expect("info() must preserve error_source for storage errors");
+            assert!(
+                go_find::<promql::ErrStorage>(src.as_ref()).is_some(),
+                "expected ErrStorage in error_source, got {src}"
+            );
+        }
+    }
 }

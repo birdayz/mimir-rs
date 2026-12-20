@@ -3525,7 +3525,10 @@ rules:
             _name: &str,
             _hints: Option<&mimir_storage::lazyquery::LabelHints>,
             _matchers: &[mimir_tsdb::matcher::LabelMatcher],
-        ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
+        ) -> Result<
+            (Vec<String>, mimir_storage::series::Annotations),
+            mimir_storage::series::StorageError,
+        > {
             Ok((Vec::new(), mimir_storage::series::Annotations::new()))
         }
         fn label_names(
@@ -3533,7 +3536,10 @@ rules:
             _ctx: &mimir_storage::lazyquery::Context,
             _hints: Option<&mimir_storage::lazyquery::LabelHints>,
             _matchers: &[mimir_tsdb::matcher::LabelMatcher],
-        ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
+        ) -> Result<
+            (Vec<String>, mimir_storage::series::Annotations),
+            mimir_storage::series::StorageError,
+        > {
             Ok((Vec::new(), mimir_storage::series::Annotations::new()))
         }
         fn close(&self) -> Result<(), mimir_storage::series::StorageError> {

@@ -14,6 +14,6 @@ pub use lazyquery::{
     new_lazy_queryable, new_search_result_set_from_slice, Annotations, Context, LabelHints,
     LabelMatcher, Labels, LazyQuerier, LazyQueryable, LazySeriesSet, MetricMetadataFetcher,
     Querier, Queryable, SearchFuzzAlg, SearchHints, SearchOrdering, SearchParams, SearchQuerier,
-    SearchResult, SearchResultSet, SelectHints, VecSearchResultSet,
+    SearchResult, SearchResultSet, SelectHints, StorageError, VecSearchResultSet,
 };
 pub use search_merge::merge_search_result_sets;

@@ -344,7 +344,7 @@ impl Querier for StaticSeriesQuerier {
         _name: &str,
         _hints: Option<&mimir_storage::lazyquery::LabelHints>,
         _matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
     fn label_names(
@@ -352,7 +352,7 @@ impl Querier for StaticSeriesQuerier {
         _ctx: &LazyContext,
         _hints: Option<&mimir_storage::lazyquery::LabelHints>,
         _matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
     fn close(&self) -> Result<(), StorageError> {
@@ -388,16 +388,16 @@ impl Querier for StaticErrorQuerier {
         _name: &str,
         _hints: Option<&mimir_storage::lazyquery::LabelHints>,
         _matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
-        Err("unsupported".to_string())
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
+        Err("unsupported".into())
     }
     fn label_names(
         &self,
         _ctx: &LazyContext,
         _hints: Option<&mimir_storage::lazyquery::LabelHints>,
         _matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
-        Err("unsupported".to_string())
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
+        Err("unsupported".into())
     }
     fn close(&self) -> Result<(), StorageError> {
         Ok(())
@@ -977,16 +977,16 @@ impl Querier for SlowSelectQuerier {
         _name: &str,
         _hints: Option<&mimir_storage::lazyquery::LabelHints>,
         _matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
-        Err("unsupported".to_string())
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
+        Err("unsupported".into())
     }
     fn label_names(
         &self,
         _ctx: &LazyContext,
         _hints: Option<&mimir_storage::lazyquery::LabelHints>,
         _matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
-        Err("unsupported".to_string())
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
+        Err("unsupported".into())
     }
     fn close(&self) -> Result<(), StorageError> {
         Ok(())

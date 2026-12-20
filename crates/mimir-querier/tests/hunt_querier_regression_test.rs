@@ -43,8 +43,8 @@ use mimir_querier::distributor_queryable::{
 };
 use mimir_querier::engine::{Config as EngineConfig, MimirQueryEngineConfig, QueryTracker};
 use mimir_querier::error_translate_queryable::{
-    classify_error_string, ErrorTranslateTypedQueryable, PromqlApiError, TypedQuerier,
-    TypedQueryable,
+    translate_to_promql_api_error_typed, ErrorTranslateTypedQueryable, PromqlApiError,
+    TypedQuerier, TypedQueryable,
 };
 use mimir_querier::labelaccess::queryable::LabelAccessQueryable;
 use mimir_querier::labelaccess::{LabelPolicy, LabelPolicySet};
@@ -348,7 +348,7 @@ fn p0_13_batch_merge_iterator_propagates_err_and_resets_histogram_hint_across_ch
     assert_eq!(it.next(), ValueType::None);
 }
 
-// --- P0-14: ErrorTranslateTypedQueryable + classify_error_string ---
+// --- P0-14: ErrorTranslateTypedQueryable + typed error classification ---
 
 #[test]
 fn p0_14_error_translate_typed_queryable_classifies_without_thread_local() {
@@ -370,20 +370,39 @@ fn p0_14_error_translate_typed_queryable_classifies_without_thread_local() {
     assert_eq!(err.error_type(), "execution");
     assert_eq!(err.status_code(), 422);
 
+    let http_422 = mimir_proto::grpcutilpb::status_with_http_response(
+        &mimir_proto::httpgrpcpb::HttpResponse {
+            code: 422,
+            ..Default::default()
+        },
+        "bad query",
+    );
     assert_eq!(
-        classify_error_string("rpc error: code = Code(422) desc = bad query").error_type(),
+        PromqlApiError::from_typed(&translate_to_promql_api_error_typed(
+            mimir_storage::series::StorageError::new(http_422)
+        ))
+        .error_type(),
         "execution"
     );
     assert!(matches!(
-        classify_error_string("context canceled"),
+        PromqlApiError::from_typed(&translate_to_promql_api_error_typed(
+            mimir_storage::series::StorageError::new(mimir_common::errors::ContextError::Canceled)
+        )),
         PromqlApiError::QueryCanceled(_)
     ));
     assert_eq!(
-        classify_error_string("the query exceeded the maximum number of chunks").error_type(),
+        PromqlApiError::from_typed(&translate_to_promql_api_error_typed(
+            mimir_storage::series::StorageError::new(ConfigLimitError(
+                "the query exceeded the maximum number of chunks".into()
+            ))
+        ))
+        .error_type(),
         "execution"
     );
     assert!(matches!(
-        classify_error_string("internal store-gateway unavailable"),
+        PromqlApiError::from_typed(&translate_to_promql_api_error_typed(
+            mimir_storage::series::StorageError::msg("internal store-gateway unavailable")
+        )),
         PromqlApiError::Storage(_)
     ));
 }
@@ -781,7 +800,7 @@ impl Querier for SearchCapableInner {
         _name: &str,
         _hints: Option<&LabelHints>,
         _matchers: &[TsdbMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
 
@@ -790,7 +809,7 @@ impl Querier for SearchCapableInner {
         _ctx: &Context,
         _hints: Option<&LabelHints>,
         _matchers: &[TsdbMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
 
@@ -1036,7 +1055,7 @@ impl Querier for TenantStubQuerier {
         _name: &str,
         _hints: Option<&LabelHints>,
         _matchers: &[TsdbMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((vec!["prod".into()], Annotations::new()))
     }
     fn label_names(
@@ -1044,7 +1063,7 @@ impl Querier for TenantStubQuerier {
         _ctx: &Context,
         _hints: Option<&LabelHints>,
         _matchers: &[TsdbMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((vec!["__name__".into(), "env".into()], Annotations::new()))
     }
     fn close(&self) -> Result<(), mimir_storage::series::StorageError> {

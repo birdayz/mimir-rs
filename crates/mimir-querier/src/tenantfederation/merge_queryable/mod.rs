@@ -41,11 +41,7 @@ where
         return jobs.iter().map(f).collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
-    type Slot<T> = Option<(
-        T,
-        Option<crate::error_translate_queryable::ErrorClassification>,
-    )>;
-    let slots: Vec<parking_lot::Mutex<Slot<T>>> =
+    let slots: Vec<parking_lot::Mutex<Option<T>>> =
         jobs.iter().map(|_| parking_lot::Mutex::new(None)).collect();
     let query_ctx = mimir_proto::client::streaming::QueryContextSnapshot::capture();
     let trace_ctx = mimir_common::tracing::current_propagation_context();
@@ -70,9 +66,7 @@ where
                                     break;
                                 }
                                 let result = f(&jobs[i]);
-                                let classification =
-                                crate::error_translate_queryable::take_last_error_classification();
-                                *slots[i].lock() = Some((result, classification));
+                                *slots[i].lock() = Some(result);
                             })
                         },
                     )
@@ -86,21 +80,10 @@ where
         }
         _ => fan_out(),
     }
-    let mut first_classification = None;
-    let results = slots
+    slots
         .into_iter()
-        .map(|slot| {
-            let (result, classification) = slot.into_inner().expect("every job ran");
-            if first_classification.is_none() {
-                first_classification = classification;
-            }
-            result
-        })
-        .collect();
-    if let Some(class) = first_classification {
-        crate::error_translate_queryable::restore_last_error_classification(Some(class));
-    }
-    results
+        .map(|slot| slot.into_inner().expect("every job ran"))
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -282,7 +265,7 @@ impl FederatedMergeQuerier {
     fn resolve_tenants(
         &self,
         ctx: &mimir_storage::lazyquery::Context,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<String>, mimir_storage::series::StorageError> {
         use super::TenantResolver;
         let tenant_ctx = match ctx.tenant_id.as_deref() {
             Some(id) => TenantContext::new(id),
@@ -291,15 +274,15 @@ impl FederatedMergeQuerier {
         let tenants = self
             .resolver
             .tenant_ids(&tenant_ctx)
-            .map_err(|err| err.to_string())?;
+            .map_err(mimir_storage::series::StorageError::new)?;
         if let Some(histogram) = &self.tenants_queried {
             histogram.observe(tenants.len() as f64);
         }
         if self.max_tenants > 0 && tenants.len() > self.max_tenants {
-            return Err(format!(
+            return Err(mimir_storage::series::StorageError::msg(format!(
                 "too many tenants, cross-tenant query not allowed for more than {} tenants",
                 self.max_tenants
-            ));
+            )));
         }
         Ok(tenants)
     }
@@ -393,7 +376,7 @@ fn search_synthetic_ids_set(
             metadata: None,
         });
     }
-    let err = set.err();
+    let err = set.err().map(mimir_storage::series::StorageError::msg);
     let _ = set.close();
     Box::new(mimir_storage::lazyquery::VecSearchResultSet::new(
         results,
@@ -543,7 +526,7 @@ impl mimir_storage::lazyquery::Querier for FederatedMergeQuerier {
             lazy_merge::TenantSeriesStream::new(set, tenant.clone(), &self.id_label_name)
         });
         if let Some(err) = streams.iter().find_map(|stream| stream.err()) {
-            return Box::new(FederatedErrSeriesSet(err.to_string()));
+            return Box::new(FederatedErrSeriesSet(err));
         }
         Box::new(lazy_merge::LazyMergeSeriesSet::new(streams))
     }
@@ -554,7 +537,10 @@ impl mimir_storage::lazyquery::Querier for FederatedMergeQuerier {
         name: &str,
         hints: Option<&mimir_storage::lazyquery::LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
+    ) -> Result<
+        (Vec<String>, mimir_storage::series::Annotations),
+        mimir_storage::series::StorageError,
+    > {
         let tenants = self.resolve_tenants(ctx)?;
         if self.bypasses(&tenants) {
             return self.upstream.label_values(ctx, name, hints, matchers);
@@ -578,20 +564,31 @@ impl mimir_storage::lazyquery::Querier for FederatedMergeQuerier {
             .into_iter()
             .filter(|id| matched.contains(id))
             .collect();
-        let mut all_warnings = mimir_storage::series::Annotations::new();
-        let mut fetched = run_bounded(&active, self.max_concurrency, |tenant| {
+        let fetched = run_bounded(&active, self.max_concurrency, |tenant| {
             let mut sub_ctx = ctx.clone();
             sub_ctx.tenant_id = Some(tenant.to_string());
             self.upstream
                 .label_values(&sub_ctx, query_name, hints, &rewritten)
-        })
-        .into_iter();
-        let (values, _) = merge_distinct_string_slice_with_tenants(&active, |_| {
-            let (vals, w) = fetched.next().expect("one result per tenant")?;
+        });
+        let mut results = std::collections::BTreeSet::new();
+        let mut all_warnings = mimir_storage::series::Annotations::new();
+        for (id, res) in active.iter().zip(fetched) {
+            let (vals, w) = res.map_err(|err| {
+                mimir_storage::series::StorageError::new(
+                    mimir_common::errors::WrappedError::from_arc(
+                        format!(
+                            "error querying {} {}",
+                            super::labels::rewrite_label_name(&self.id_label_name),
+                            id
+                        ),
+                        err.into_arc(),
+                    ),
+                )
+            })?;
+            results.extend(vals);
             all_warnings.merge(&w);
-            Ok((vals, Vec::new()))
-        })?;
-        Ok((values, all_warnings))
+        }
+        Ok((results.into_iter().collect(), all_warnings))
     }
 
     fn label_names(
@@ -599,7 +596,10 @@ impl mimir_storage::lazyquery::Querier for FederatedMergeQuerier {
         ctx: &mimir_storage::lazyquery::Context,
         hints: Option<&mimir_storage::lazyquery::LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, mimir_storage::series::Annotations), String> {
+    ) -> Result<
+        (Vec<String>, mimir_storage::series::Annotations),
+        mimir_storage::series::StorageError,
+    > {
         let tenants = self.resolve_tenants(ctx)?;
         if self.bypasses(&tenants) {
             return self.upstream.label_names(ctx, hints, matchers);
@@ -610,18 +610,30 @@ impl mimir_storage::lazyquery::Querier for FederatedMergeQuerier {
             .into_iter()
             .filter(|id| matched.contains(id))
             .collect();
-        let mut all_warnings = mimir_storage::series::Annotations::new();
-        let mut fetched = run_bounded(&active, self.max_concurrency, |tenant| {
+        let fetched = run_bounded(&active, self.max_concurrency, |tenant| {
             let mut sub_ctx = ctx.clone();
             sub_ctx.tenant_id = Some(tenant.to_string());
             self.upstream.label_names(&sub_ctx, hints, &rewritten)
-        })
-        .into_iter();
-        let (mut names, _) = merge_distinct_string_slice_with_tenants(&active, |_| {
-            let (vals, w) = fetched.next().expect("one result per tenant")?;
+        });
+        let mut results = std::collections::BTreeSet::new();
+        let mut all_warnings = mimir_storage::series::Annotations::new();
+        for (id, res) in active.iter().zip(fetched) {
+            let (vals, w) = res.map_err(|err| {
+                mimir_storage::series::StorageError::new(
+                    mimir_common::errors::WrappedError::from_arc(
+                        format!(
+                            "error querying {} {}",
+                            super::labels::rewrite_label_name(&self.id_label_name),
+                            id
+                        ),
+                        err.into_arc(),
+                    ),
+                )
+            })?;
+            results.extend(vals);
             all_warnings.merge(&w);
-            Ok((vals, Vec::new()))
-        })?;
+        }
+        let mut names: Vec<String> = results.into_iter().collect();
         if !names.is_empty() {
             let mut label_pos = names.partition_point(|n| n < &self.id_label_name);
             let id_label_exists = label_pos < names.len() && names[label_pos] == self.id_label_name;
@@ -642,7 +654,7 @@ impl mimir_storage::lazyquery::Querier for FederatedMergeQuerier {
     }
 }
 
-struct FederatedErrSeriesSet(String);
+struct FederatedErrSeriesSet(mimir_storage::series::StorageError);
 
 impl mimir_storage::series::SeriesSet for FederatedErrSeriesSet {
     fn next(&mut self) -> bool {
@@ -654,7 +666,7 @@ impl mimir_storage::series::SeriesSet for FederatedErrSeriesSet {
     }
 
     fn err(&self) -> Option<mimir_storage::series::StorageError> {
-        Some(self.0.clone().into())
+        Some(self.0.clone())
     }
 
     fn warnings(&self) -> mimir_storage::series::Annotations {
@@ -788,7 +800,8 @@ mod run_bounded_tests {
                 _: &str,
                 _: Option<&LabelHints>,
                 _: &[LabelMatcher],
-            ) -> Result<(Vec<String>, Annotations), String> {
+            ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError>
+            {
                 Ok((Vec::new(), Annotations::new()))
             }
             fn label_names(
@@ -796,7 +809,8 @@ mod run_bounded_tests {
                 ctx: &LazyContext,
                 _: Option<&LabelHints>,
                 _: &[LabelMatcher],
-            ) -> Result<(Vec<String>, Annotations), String> {
+            ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError>
+            {
                 let names = match ctx.tenant_id.as_deref() {
                     Some("tenant-a") => {
                         vec!["__name__".into(), "__tenant_id__".into(), "env".into()]
@@ -918,7 +932,8 @@ mod run_bounded_tests {
                 _: &str,
                 _: Option<&LabelHints>,
                 _: &[LabelMatcher],
-            ) -> Result<(Vec<String>, Annotations), String> {
+            ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError>
+            {
                 Ok((Vec::new(), Annotations::new()))
             }
             fn label_names(
@@ -926,7 +941,8 @@ mod run_bounded_tests {
                 _: &LazyContext,
                 _: Option<&LabelHints>,
                 _: &[LabelMatcher],
-            ) -> Result<(Vec<String>, Annotations), String> {
+            ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError>
+            {
                 Ok((Vec::new(), Annotations::new()))
             }
             fn close(&self) -> Result<(), mimir_storage::series::StorageError> {

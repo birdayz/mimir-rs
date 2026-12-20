@@ -17,10 +17,7 @@ use mimir_tsdb::matcher::LabelMatcher;
 
 use super::form::{self, go_parse_bool, parse_duration, parse_limit, parse_time, parse_time_param};
 use super::json::{self, Escape};
-use super::{
-    api_success, clear_error_classification, message_api_error, translated_api_error, ApiError,
-    ApiRequest, ErrorType,
-};
+use super::{api_success, message_api_error, typed_api_error, ApiError, ApiRequest, ErrorType};
 use crate::protobuf_codec;
 use crate::targets_querier::{
     block_on, with_query_context, ClassicQueryable, QuerierModule, StreamingStorage,
@@ -177,18 +174,21 @@ fn construction_error(message: String, timeout: bool, canceled: bool) -> ApiErro
 }
 
 /// returnAPIError for classic engine errors.
-fn classic_exec_error(err: &classic::engine::EngineError) -> ApiError {
+fn classic_exec_error(
+    err: &classic::engine::EngineError,
+    error_source: Option<&(dyn std::error::Error + 'static)>,
+) -> ApiError {
     use classic::engine::EngineError as E;
     let message = err.to_string();
     match err {
         E::QueryCanceled => ApiError::new(ErrorType::Canceled, message),
         E::QueryTimeout => ApiError::new(ErrorType::Timeout, message),
         E::TooManySeries | E::TooManySamplesRead => ApiError::new(ErrorType::CostLimit, message),
-        E::Storage(_) => translated_api_error(message),
-        _ => {
-            let _ = mimir_querier::error_translate_queryable::take_last_error_classification();
-            message_api_error(message)
-        }
+        E::Storage(_) => match error_source {
+            Some(src) => typed_api_error(src, message),
+            None => message_api_error(message),
+        },
+        _ => message_api_error(message),
     }
 }
 
@@ -758,11 +758,15 @@ fn evaluate_classic(
         if let Some(cancel) = mimir_querier::query_context::query_cancellation(&request.propagation)
         {
             if cancel.is_cancelled() {
-                clear_error_classification();
                 return Err(cancelled_error(&cancel));
             }
         }
-        return Err(classic_exec_error(err));
+        return Err(classic_exec_error(
+            err,
+            res.error_source
+                .as_deref()
+                .map(|e| e as &(dyn std::error::Error + 'static)),
+        ));
     }
     let (warnings, infos) = res.warnings.as_strings(query, 0, 0);
     let value = res
@@ -861,7 +865,6 @@ fn evaluate_streaming_with_fallback(
         Err(mimir_streamingpromql::compat::EngineError::NotSupported(reason)) => {
             if module.fallback {
                 record_fallback(module, &reason);
-                clear_error_classification();
                 return evaluate_classic(
                     module,
                     tenant,
@@ -887,12 +890,10 @@ fn evaluate_streaming_with_fallback(
                 mimir_querier::query_context::query_cancellation(&request.propagation)
             {
                 if cancel.is_cancelled() {
-                    clear_error_classification();
                     return Err(cancelled_error_for_engine(&cancel, "mimir"));
                 }
             }
             if err.starts_with("failed to prepare query: ") {
-                clear_error_classification();
                 return Err(ApiError::new(ErrorType::Execution, err));
             }
             return Err(construction_error(err, false, false));
@@ -912,7 +913,6 @@ fn evaluate_streaming_with_fallback(
     if module.fallback {
         if let Some(reason) = res.not_supported_reason() {
             record_fallback(module, reason);
-            clear_error_classification();
             return evaluate_classic(
                 module,
                 tenant,
@@ -941,17 +941,14 @@ fn evaluate_streaming_with_fallback(
         if let Some(cancel) = mimir_querier::query_context::query_cancellation(&request.propagation)
         {
             if cancel.is_cancelled() {
-                clear_error_classification();
                 return Err(cancelled_error_for_engine(&cancel, "mimir"));
             }
         }
         match res.error_kind {
             mimir_streamingpromql::QueryErrorKind::Timeout => {
-                clear_error_classification();
                 return Err(timeout_error_for_engine("mimir"));
             }
             mimir_streamingpromql::QueryErrorKind::Canceled => {
-                clear_error_classification();
                 return Err(ApiError::new(
                     ErrorType::Canceled,
                     "query was canceled in query execution",
@@ -960,10 +957,12 @@ fn evaluate_streaming_with_fallback(
             mimir_streamingpromql::QueryErrorKind::Other => {}
         }
         if err.starts_with("failed to prepare query: ") {
-            clear_error_classification();
             return Err(ApiError::new(ErrorType::Execution, err));
         }
-        return Err(translated_api_error(err));
+        return Err(match res.source_error.as_ref() {
+            Some(src) => typed_api_error(src, err),
+            None => message_api_error(err),
+        });
     }
     if protobuf {
         let result_type = res.value.value_type().as_str();
@@ -1026,7 +1025,6 @@ fn evaluate(
     let opts = extract_query_opts(request)?;
     let query = form.get("query");
 
-    clear_error_classification();
     let (result_type, result, mut pb, mut warnings, infos) = if module.engine == "prometheus" {
         evaluate_classic(
             module,

@@ -73,7 +73,7 @@ impl Querier for SearchableQuerier {
         _: &str,
         _: Option<&LabelHints>,
         _: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
     fn label_names(
@@ -81,7 +81,7 @@ impl Querier for SearchableQuerier {
         _: &Context,
         _: Option<&LabelHints>,
         _: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
     fn close(&self) -> Result<(), mimir_storage::series::StorageError> {

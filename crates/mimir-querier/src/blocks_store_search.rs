@@ -239,7 +239,7 @@ pub fn search_result_set_from_batches(
     Box::new(mimir_storage::lazyquery::VecSearchResultSet::new(
         results,
         warnings,
-        stream.err().map(str::to_string),
+        stream.err().map(mimir_storage::series::StorageError::msg),
     ))
 }
 

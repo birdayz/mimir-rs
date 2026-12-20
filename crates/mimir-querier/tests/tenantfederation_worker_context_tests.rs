@@ -10,9 +10,7 @@ use mimir_proto::client::streaming::{
     with_new_series_labels_deduplicator, MemoryConsumptionSource, MemoryConsumptionTracker,
     SeriesDeduplicatorMetrics,
 };
-use mimir_querier::error_translate_queryable::{
-    clear_last_error_classification, take_last_error_classification, ErrorTranslateQueryable,
-};
+use mimir_querier::error_translate_queryable::{ErrorTranslateQueryable, PromqlApiError};
 use mimir_querier::memory_tracking_queryable::MemoryTrackingQueryable;
 use mimir_querier::tenantfederation::merge_queryable::FederatedMergeQueryable;
 use mimir_storage::lazyquery::{Context, LabelHints, Querier, Queryable, SelectHints};
@@ -142,11 +140,13 @@ impl Querier for ProbeQuerier {
         _name: &str,
         _hints: Option<&LabelHints>,
         _matchers: &[TsdbMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         if ctx.tenant_id.as_deref() == Some("t3") {
-            return Err(
-                "the query hit the max chunks limit (err-mimir-max-chunks-per-query)".into(),
-            );
+            return Err(mimir_storage::series::StorageError::new(
+                mimir_config::limits::new_limit_error(
+                    "the query hit the max chunks limit (err-mimir-max-chunks-per-query)",
+                ),
+            ));
         }
         Ok((vec!["v".to_string()], Annotations::new()))
     }
@@ -156,7 +156,7 @@ impl Querier for ProbeQuerier {
         _ctx: &Context,
         _hints: Option<&LabelHints>,
         _matchers: &[TsdbMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
 
@@ -218,11 +218,11 @@ fn federation_workers_propagate_error_classification_to_caller() {
         FederatedMergeQueryable::new(upstream, "__tenant_id__", 0).with_max_concurrency(16);
     let querier = federated.querier(0, 10_000).unwrap();
 
-    clear_last_error_classification();
-    let _ = querier.label_values(&ctx_with_tenant("t1|t2|t3|t4"), "job", None, &[]);
-    let classification = take_last_error_classification()
-        .expect("classification from a worker thread must reach the calling thread");
-    assert_eq!(classification.status, 422);
+    let err = querier
+        .label_values(&ctx_with_tenant("t1|t2|t3|t4"), "job", None, &[])
+        .unwrap_err();
+    let classified = PromqlApiError::from_typed(&err);
+    assert_eq!(classified.status_code(), 422);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -343,7 +343,7 @@ impl Querier for CountingQuerier {
         _name: &str,
         _hints: Option<&LabelHints>,
         _matchers: &[TsdbMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
 
@@ -352,7 +352,7 @@ impl Querier for CountingQuerier {
         _ctx: &Context,
         _hints: Option<&LabelHints>,
         _matchers: &[TsdbMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
 

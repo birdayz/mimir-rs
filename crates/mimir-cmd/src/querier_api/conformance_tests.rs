@@ -286,7 +286,7 @@ async fn mimir_remote_read_route_does_not_observe_prometheus_vendor_gate_metrics
             _: &str,
             _: Option<&LabelHints>,
             _: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Ok((Vec::new(), Annotations::new()))
         }
         fn label_names(
@@ -294,7 +294,7 @@ async fn mimir_remote_read_route_does_not_observe_prometheus_vendor_gate_metrics
             _: &LazyContext,
             _: Option<&LabelHints>,
             _: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Ok((Vec::new(), Annotations::new()))
         }
         fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -396,4 +396,318 @@ async fn mimir_remote_read_route_does_not_observe_prometheus_vendor_gate_metrics
 
     // Scrape again AFTER completion.
     assert_native_gate_and_zero_inflight("post-completion");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_streaming_and_classic_and_label_search_paths_preserve_typed_errors() {
+    use mimir_common::errors::{CancellationError, ContextError, PlainError};
+    use mimir_config::limits::LimitError;
+    use mimir_storage::lazyquery::{
+        new_err_search_result_set, SearchHints, SearchParams, SearchQuerier, SearchResultSet,
+    };
+    use mimir_storage::series::StorageError;
+
+    #[derive(Clone)]
+    enum Mode {
+        Querier(StorageError),
+        Select(StorageError),
+        Labels(StorageError),
+        Search(StorageError),
+    }
+
+    struct ModeQueryable(Mode);
+    struct ModeQuerier(Mode);
+
+    impl Queryable for ModeQueryable {
+        fn querier(&self, _: i64, _: i64) -> Result<Box<dyn Querier>, StorageError> {
+            match &self.0 {
+                Mode::Querier(err) => Err(err.clone()),
+                other => Ok(Box::new(ModeQuerier(other.clone()))),
+            }
+        }
+    }
+
+    impl SearchQuerier for ModeQuerier {
+        fn search_label_names(
+            &self,
+            _: &LazyContext,
+            _: Option<&SearchParams>,
+            _: Option<&SearchHints>,
+            _: &[LabelMatcher],
+        ) -> Box<dyn SearchResultSet> {
+            match &self.0 {
+                Mode::Search(err) => new_err_search_result_set(err.clone()),
+                _ => mimir_storage::lazyquery::new_empty_search_result_set(),
+            }
+        }
+
+        fn search_label_values(
+            &self,
+            _: &LazyContext,
+            _: &str,
+            _: Option<&SearchParams>,
+            _: Option<&SearchHints>,
+            _: &[LabelMatcher],
+        ) -> Box<dyn SearchResultSet> {
+            match &self.0 {
+                Mode::Search(err) => new_err_search_result_set(err.clone()),
+                _ => mimir_storage::lazyquery::new_empty_search_result_set(),
+            }
+        }
+    }
+
+    impl Querier for ModeQuerier {
+        fn as_search_querier(&self) -> Option<&dyn SearchQuerier> {
+            Some(self)
+        }
+
+        fn select(
+            &self,
+            _: &LazyContext,
+            _: bool,
+            _: Option<&SelectHints>,
+            _: &[LabelMatcher],
+        ) -> Box<dyn SeriesSet> {
+            struct ErrSet(StorageError);
+            impl SeriesSet for ErrSet {
+                fn next(&mut self) -> bool {
+                    false
+                }
+                fn at(&mut self) -> Option<Arc<dyn Series>> {
+                    None
+                }
+                fn err(&self) -> Option<StorageError> {
+                    Some(self.0.clone())
+                }
+                fn warnings(&self) -> Annotations {
+                    Annotations::new()
+                }
+            }
+            match &self.0 {
+                Mode::Select(err) => Box::new(ErrSet(err.clone())),
+                _ => Box::new(
+                    mimir_storage::series::ConcreteSeriesSet::from_sorted_series(Vec::new()),
+                ),
+            }
+        }
+
+        fn label_values(
+            &self,
+            _: &LazyContext,
+            _: &str,
+            _: Option<&LabelHints>,
+            _: &[LabelMatcher],
+        ) -> Result<(Vec<String>, Annotations), StorageError> {
+            match &self.0 {
+                Mode::Labels(err) => Err(err.clone()),
+                _ => Ok((Vec::new(), Annotations::new())),
+            }
+        }
+
+        fn label_names(
+            &self,
+            _: &LazyContext,
+            _: Option<&LabelHints>,
+            _: &[LabelMatcher],
+        ) -> Result<(Vec<String>, Annotations), StorageError> {
+            match &self.0 {
+                Mode::Labels(err) => Err(err.clone()),
+                _ => Ok((Vec::new(), Annotations::new())),
+            }
+        }
+
+        fn close(&self) -> Result<(), StorageError> {
+            Ok(())
+        }
+    }
+
+    let http_503 = mimir_proto::grpcutilpb::status_with_http_response(
+        &HttpResponse {
+            code: 503,
+            ..Default::default()
+        },
+        "overloaded",
+    );
+    let http_422 = mimir_proto::grpcutilpb::status_with_http_response(
+        &HttpResponse {
+            code: 422,
+            ..Default::default()
+        },
+        "rejected",
+    );
+
+    // 1. StreamingStorage (/api/v1/query) and Classic (/api/v1/query) both classify typed
+    //    errors without relying on magic message substrings.
+    for engine in ["mimir", "prometheus"] {
+        for (mode, expected_status, expected_type) in [
+            (
+                Mode::Select(StorageError::new(CancellationError::msg(
+                    "aborted upstream",
+                ))),
+                499,
+                "canceled",
+            ),
+            (
+                Mode::Querier(StorageError::new(ContextError::Canceled)),
+                499,
+                "canceled",
+            ),
+            (
+                Mode::Select(StorageError::new(http_503.clone())),
+                503,
+                "timeout",
+            ),
+            (
+                Mode::Select(StorageError::new(LimitError("custom cap".into()))),
+                422,
+                "execution",
+            ),
+            (
+                Mode::Select(StorageError::new(http_422.clone())),
+                422,
+                "execution",
+            ),
+            (
+                Mode::Select(StorageError::new(mimir_common::errors::JoinedError(vec![
+                    Arc::new(LimitError("max series".into())),
+                    Arc::new(tonic::Status::invalid_argument("bad matcher")),
+                ]))),
+                422,
+                "execution",
+            ),
+            (
+                Mode::Select(StorageError::new(mimir_common::errors::JoinedError(vec![
+                    Arc::new(LimitError("max series".into())),
+                    Arc::new(ContextError::DeadlineExceeded),
+                ]))),
+                422,
+                "execution",
+            ),
+            (
+                Mode::Select(StorageError::new(PlainError::new("boom"))),
+                500,
+                "internal",
+            ),
+        ] {
+            let mut h = harness_with_queryable(
+                MimirConfig::default(),
+                LimitsConfig::default(),
+                Arc::new(ModeQueryable(mode)),
+            );
+            let mut module = (*h.module).clone();
+            module.engine = engine.to_string();
+            h.module = Arc::new(module);
+            let resp = worker(
+                &h,
+                "GET",
+                "/prometheus/api/v1/query?query=up&time=21",
+                Some("t"),
+            )
+            .await;
+            assert_eq!(resp.status, expected_status, "{engine}: {}", resp.text());
+            assert!(
+                resp.text()
+                    .contains(&format!(r#""errorType":"{expected_type}""#)),
+                "{engine}: {}",
+                resp.text()
+            );
+        }
+    }
+
+    // 2. Multi-matcher /api/v1/labels and /api/v1/series classify typed errors identically to Go.
+    for (err, expected_status, expected_type) in [
+        (
+            StorageError::new(CancellationError::msg("aborted upstream")),
+            499,
+            "canceled",
+        ),
+        (StorageError::new(http_503.clone()), 503, "timeout"),
+        (
+            StorageError::new(LimitError("custom cap".into())),
+            422,
+            "execution",
+        ),
+        (StorageError::new(PlainError::new("boom")), 500, "internal"),
+    ] {
+        let h_labels = harness_with_queryable(
+            MimirConfig::default(),
+            LimitsConfig::default(),
+            Arc::new(ModeQueryable(Mode::Labels(err.clone()))),
+        );
+        let resp = worker(
+            &h_labels,
+            "GET",
+            "/prometheus/api/v1/labels?match[]=a&match[]=b",
+            Some("t"),
+        )
+        .await;
+        assert_eq!(resp.status, expected_status, "{}", resp.text());
+        assert!(
+            resp.text()
+                .contains(&format!(r#""errorType":"{expected_type}""#)),
+            "{}",
+            resp.text()
+        );
+
+        let h_series = harness_with_queryable(
+            MimirConfig::default(),
+            LimitsConfig::default(),
+            Arc::new(ModeQueryable(Mode::Select(err))),
+        );
+        let resp = worker(
+            &h_series,
+            "GET",
+            "/prometheus/api/v1/series?match[]=up",
+            Some("t"),
+        )
+        .await;
+        assert_eq!(resp.status, expected_status, "{}", resp.text());
+        assert!(
+            resp.text()
+                .contains(&format!(r#""errorType":"{expected_type}""#)),
+            "{}",
+            resp.text()
+        );
+    }
+
+    // 3. /api/v1/search/label_names classifies typed context errors without substring heuristics.
+    let search_cfg: MimirConfig =
+        serde_yaml::from_str("querier:\n  experimental_search_api_enabled: true\n").unwrap();
+    for (err, expected_status, expected_type) in [
+        (
+            StorageError::new(CancellationError::msg("aborted upstream")),
+            499,
+            "canceled",
+        ),
+        (
+            StorageError::new(ContextError::DeadlineExceeded),
+            503,
+            "timeout",
+        ),
+        (
+            StorageError::new(PlainError::new("context canceled only in text? nope")),
+            500,
+            "internal",
+        ),
+    ] {
+        let h = harness_with_queryable(
+            search_cfg.clone(),
+            LimitsConfig::default(),
+            Arc::new(ModeQueryable(Mode::Search(err))),
+        );
+        let resp = worker(
+            &h,
+            "GET",
+            "/prometheus/api/v1/search/label_names",
+            Some("t"),
+        )
+        .await;
+        assert_eq!(resp.status, expected_status, "{}", resp.text());
+        assert!(
+            resp.text()
+                .contains(&format!(r#""errorType":"{expected_type}""#)),
+            "{}",
+            resp.text()
+        );
+    }
 }

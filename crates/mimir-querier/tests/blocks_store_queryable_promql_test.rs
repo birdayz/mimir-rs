@@ -191,6 +191,7 @@ impl EngineQuerier for LazyQuerierAdapter {
         self.inner
             .label_values(&ctx, name, None, matchers)
             .map(|(values, _)| values)
+            .map_err(|err| err.to_string())
     }
 
     fn label_names(&self, matchers: &[LabelMatcher]) -> Result<Vec<String>, String> {
@@ -201,6 +202,7 @@ impl EngineQuerier for LazyQuerierAdapter {
         self.inner
             .label_names(&ctx, None, matchers)
             .map(|(values, _)| values)
+            .map_err(|err| err.to_string())
     }
 }
 

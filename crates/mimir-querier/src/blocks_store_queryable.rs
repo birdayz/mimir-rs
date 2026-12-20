@@ -18,7 +18,7 @@ use crate::blocks_store_search::{
 };
 use mimir_common::compartments::{CompartmentMatcher, Router};
 use mimir_common::errors::{
-    go_error_to_status, go_is_context, ContextError, ErrorWithStatus, WrappedError,
+    go_error_to_status, go_is_context, ContextError, ErrorWithStatus, JoinedError, WrappedError,
     STORE_CONSISTENCY_CHECK_FAILED,
 };
 use mimir_common::slice_ops::merge_slices;
@@ -1064,7 +1064,7 @@ impl mimir_storage::lazyquery::Querier for BlocksStoreQuerier {
         name: &str,
         hints: Option<&mimir_storage::lazyquery::LabelHints>,
         matchers: &[TsdbMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         let mut query_ctx = BlocksStoreQueryContext {
             tenant_id: ctx.tenant_id.clone(),
             cancellation: self.query_cancellation(ctx),
@@ -1086,7 +1086,7 @@ impl mimir_storage::lazyquery::Querier for BlocksStoreQuerier {
             hints.map_or(0, |hints| hints.limit),
             matchers,
         )
-        .map_err(|err| err.to_string())
+        .map_err(mimir_storage::series::StorageError::new)
     }
 
     fn label_names(
@@ -1094,7 +1094,7 @@ impl mimir_storage::lazyquery::Querier for BlocksStoreQuerier {
         ctx: &mimir_storage::lazyquery::Context,
         hints: Option<&mimir_storage::lazyquery::LabelHints>,
         matchers: &[TsdbMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         let mut query_ctx = BlocksStoreQueryContext {
             tenant_id: ctx.tenant_id.clone(),
             cancellation: self.query_cancellation(ctx),
@@ -1111,7 +1111,7 @@ impl mimir_storage::lazyquery::Querier for BlocksStoreQuerier {
             query_ctx.deduplicator = deduplicator;
         }
         self.label_names(&query_ctx, hints.map_or(0, |hints| hints.limit), matchers)
-            .map_err(|err| err.to_string())
+            .map_err(mimir_storage::series::StorageError::new)
     }
 
     fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -3511,7 +3511,7 @@ struct SearchStreamState {
     current: Option<mimir_storage::lazyquery::SearchResult>,
     pending: std::collections::VecDeque<mimir_storage::lazyquery::SearchResult>,
     warnings: Vec<String>,
-    err: Option<String>,
+    err: Option<mimir_storage::series::StorageError>,
     done: bool,
 }
 
@@ -3550,7 +3550,7 @@ impl SearchResultSet for SearchStreamResult {
                         return false;
                     }
                     Err(err) => {
-                        state.err = Some(err.to_string());
+                        state.err = Some(mimir_storage::series::StorageError::new(err));
                         state.done = true;
                         return false;
                     }
@@ -3592,13 +3592,15 @@ impl SearchResultSet for SearchStreamResult {
         warnings
     }
 
-    fn err(&self) -> Option<String> {
+    fn err(&self) -> Option<mimir_storage::series::StorageError> {
         self.state.lock().ok().and_then(|state| state.err.clone())
     }
 
-    fn close(&self) -> Result<(), String> {
+    fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
         let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
-        stream.close().map_err(|err| err.to_string())
+        stream
+            .close()
+            .map_err(mimir_storage::series::StorageError::new)
     }
 }
 
@@ -3636,7 +3638,7 @@ fn merge_search_sources(
     }
     let mut merged: BTreeMap<String, mimir_storage::lazyquery::SearchResult> = BTreeMap::new();
     let mut warnings = Annotations::new();
-    let mut errors = Vec::new();
+    let mut errors: Vec<mimir_storage::series::StorageError> = Vec::new();
     for source in &sources {
         while source.next() {
             let result = source.at();
@@ -3675,7 +3677,16 @@ fn merge_search_sources(
     if limit > 0 {
         values.truncate(limit);
     }
-    let err = (!errors.is_empty()).then(|| errors.join("; "));
+    let err = match errors.len() {
+        0 => None,
+        1 => errors.pop(),
+        _ => Some(mimir_storage::series::StorageError::new(JoinedError(
+            errors
+                .into_iter()
+                .map(mimir_storage::series::StorageError::into_arc)
+                .collect(),
+        ))),
+    };
     Box::new(mimir_storage::lazyquery::VecSearchResultSet::new(
         values, warnings, err,
     ))
@@ -3917,7 +3928,9 @@ impl BlocksStoreQuerier {
         matchers: &[TsdbMatcher],
     ) -> Box<dyn SearchResultSet> {
         let Some(tenant_id) = ctx.tenant_id.clone() else {
-            return new_err_search_result_set("no org id");
+            return new_err_search_result_set(mimir_storage::series::StorageError::new(
+                mimir_common::tenant::TenantError::NoOrgID,
+            ));
         };
         let min_t = search_min_time(self.min_t, self.max_t, &self.limits, &tenant_id);
         let targets = self.target_compartments(&tenant_id, matchers);
@@ -3946,7 +3959,7 @@ impl BlocksStoreQuerier {
             for source in &sources {
                 let _ = source.close();
             }
-            return new_err_search_result_set(err.to_string());
+            return new_err_search_result_set(mimir_storage::series::StorageError::new(err));
         }
         merge_search_sources(sources, hints)
     }
@@ -3960,7 +3973,9 @@ impl BlocksStoreQuerier {
         matchers: &[TsdbMatcher],
     ) -> Box<dyn SearchResultSet> {
         let Some(tenant_id) = ctx.tenant_id.clone() else {
-            return new_err_search_result_set("no org id");
+            return new_err_search_result_set(mimir_storage::series::StorageError::new(
+                mimir_common::tenant::TenantError::NoOrgID,
+            ));
         };
         let min_t = search_min_time(self.min_t, self.max_t, &self.limits, &tenant_id);
         let targets = self.target_compartments(&tenant_id, matchers);
@@ -3989,7 +4004,7 @@ impl BlocksStoreQuerier {
             for source in &sources {
                 let _ = source.close();
             }
-            return new_err_search_result_set(err.to_string());
+            return new_err_search_result_set(mimir_storage::series::StorageError::new(err));
         }
         merge_search_sources(sources, hints)
     }

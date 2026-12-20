@@ -936,16 +936,6 @@ impl ErrorType {
             Self::Internal => 500,
         }
     }
-
-    fn from_classification(error_type: &str) -> Self {
-        match error_type {
-            "timeout" => Self::Timeout,
-            "canceled" => Self::Canceled,
-            "internal" => Self::Internal,
-            "bad_data" => Self::BadData,
-            _ => Self::Execution,
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -982,20 +972,50 @@ impl ApiError {
     }
 }
 
-fn is_limit_message(message: &str) -> bool {
-    message.contains("(err-mimir-max-")
+/// returnAPIError (Prometheus web/api/v1/api.go:1371-1399) for typed errors that crossed
+/// ErrorTranslateQueryable.
+pub(crate) fn typed_api_error(
+    err: &(dyn std::error::Error + 'static),
+    message: String,
+) -> ApiError {
+    use mimir_common::errors::{go_find, go_is_context, promql, ContextError};
+
+    if go_find::<promql::ErrQueryCanceled>(err).is_some()
+        || go_find::<mimir_promql::engine::EngineError>(err)
+            .is_some_and(|e| matches!(e, mimir_promql::engine::EngineError::QueryCanceled))
+    {
+        return ApiError::new(ErrorType::Canceled, message);
+    }
+    if go_find::<promql::ErrQueryTimeout>(err).is_some()
+        || go_find::<mimir_promql::engine::EngineError>(err)
+            .is_some_and(|e| matches!(e, mimir_promql::engine::EngineError::QueryTimeout))
+    {
+        return ApiError::new(ErrorType::Timeout, message);
+    }
+    if go_find::<mimir_promql::engine::EngineError>(err).is_some_and(|e| {
+        matches!(
+            e,
+            mimir_promql::engine::EngineError::TooManySeries
+                | mimir_promql::engine::EngineError::TooManySamplesRead
+        )
+    }) {
+        return ApiError::new(ErrorType::CostLimit, message);
+    }
+    if go_find::<promql::ErrStorage>(err).is_some()
+        || go_find::<mimir_promql::engine::EngineError>(err)
+            .is_some_and(|e| matches!(e, mimir_promql::engine::EngineError::Storage(_)))
+    {
+        return ApiError::new(ErrorType::Internal, message);
+    }
+    if go_is_context(err, ContextError::Canceled) {
+        return ApiError::new(ErrorType::Canceled, message);
+    }
+    ApiError::new(ErrorType::Execution, message)
 }
 
-/// returnAPIError for errors that crossed the error-translating queryable.
-pub(crate) fn translated_api_error(message: String) -> ApiError {
-    let classification = mimir_querier::error_translate_queryable::take_last_error_classification();
-    if is_limit_message(&message) {
-        return ApiError::new(ErrorType::Execution, message);
-    }
-    match classification {
-        Some(c) => ApiError::new(ErrorType::from_classification(c.error_type), message),
-        None => message_api_error(message),
-    }
+/// returnAPIError for a `StorageError`.
+pub(crate) fn storage_api_error(err: mimir_storage::series::StorageError) -> ApiError {
+    typed_api_error(err.inner(), err.to_string())
 }
 
 /// returnAPIError for errors only known by their message.
@@ -1007,10 +1027,6 @@ pub(crate) fn message_api_error(message: String) -> ApiError {
     } else {
         ApiError::new(ErrorType::Execution, message)
     }
-}
-
-pub(crate) fn clear_error_classification() {
-    mimir_querier::error_translate_queryable::clear_last_error_classification();
 }
 
 /// respond: success envelope with warnings and infos.

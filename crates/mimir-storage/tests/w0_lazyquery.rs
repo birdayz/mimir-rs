@@ -58,7 +58,7 @@ impl Querier for PassThroughSearchQuerier {
         _name: &str,
         _hints: Option<&LabelHints>,
         _matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
 
@@ -67,7 +67,7 @@ impl Querier for PassThroughSearchQuerier {
         _ctx: &Context,
         _hints: Option<&LabelHints>,
         _matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
 
@@ -148,7 +148,7 @@ impl Querier for NonSearcherQuerier {
         _name: &str,
         _hints: Option<&LabelHints>,
         _matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
 
@@ -157,7 +157,7 @@ impl Querier for NonSearcherQuerier {
         _ctx: &Context,
         _hints: Option<&LabelHints>,
         _matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         Ok((Vec::new(), Annotations::new()))
     }
 
@@ -342,7 +342,7 @@ impl Querier for SharedPlain {
         name: &str,
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         self.0.label_values(ctx, name, hints, matchers)
     }
 
@@ -351,7 +351,7 @@ impl Querier for SharedPlain {
         ctx: &Context,
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         self.0.label_names(ctx, hints, matchers)
     }
 

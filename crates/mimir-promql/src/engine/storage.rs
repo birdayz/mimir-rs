@@ -89,6 +89,9 @@ pub trait ChunkIterator {
     fn err(&self) -> Option<String> {
         None
     }
+    fn err_source(&self) -> Option<Arc<dyn std::error::Error + Send + Sync>> {
+        None
+    }
 }
 
 pub trait SeriesIterator: ChunkIterator {}
@@ -117,6 +120,9 @@ pub trait SeriesSet: Send {
         }
     }
     fn err(&self) -> Option<String>;
+    fn err_source(&self) -> Option<Arc<dyn std::error::Error + Send + Sync>> {
+        None
+    }
     fn warnings(&self) -> Vec<String> {
         Vec::new()
     }
@@ -180,6 +186,10 @@ impl SeriesSet for ChainedSeriesSet {
         self.sets.iter().find_map(|set| set.err())
     }
 
+    fn err_source(&self) -> Option<Arc<dyn std::error::Error + Send + Sync>> {
+        self.sets.iter().find_map(|set| set.err_source())
+    }
+
     fn warnings(&self) -> Vec<String> {
         self.sets.iter().flat_map(|set| set.warnings()).collect()
     }
@@ -206,13 +216,22 @@ pub trait Querier: Send {
     fn close(&self) {}
 }
 
+pub type QuerierTypedError = (String, Option<Arc<dyn std::error::Error + Send + Sync>>);
+
 pub trait Queryable: Send + Sync {
     fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn Querier>, String>;
+    fn querier_typed(&self, mint: i64, maxt: i64) -> Result<Box<dyn Querier>, QuerierTypedError> {
+        self.querier(mint, maxt).map_err(|err| (err, None))
+    }
 }
 
 impl<T: Queryable + ?Sized> Queryable for Arc<T> {
     fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn Querier>, String> {
         (**self).querier(mint, maxt)
+    }
+
+    fn querier_typed(&self, mint: i64, maxt: i64) -> Result<Box<dyn Querier>, QuerierTypedError> {
+        (**self).querier_typed(mint, maxt)
     }
 }
 

@@ -229,8 +229,8 @@ impl Querier for FailingQuerier {
         _name: &str,
         _hints: Option<&LabelHints>,
         _matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
-        Err(self.err.clone())
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
+        Err(self.err.clone().into())
     }
 
     fn label_names(
@@ -238,8 +238,8 @@ impl Querier for FailingQuerier {
         _ctx: &Context,
         _hints: Option<&LabelHints>,
         _matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
-        Err(self.err.clone())
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
+        Err(self.err.clone().into())
     }
 
     fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -340,11 +340,8 @@ fn test_error_translate_iterator_translates_error() {
 }
 
 #[test]
-fn test_last_error_classification_matches_translated_error() {
-    use mimir_querier::error_translate_queryable::{
-        clear_last_error_classification, take_last_error_classification,
-    };
-    clear_last_error_classification();
+fn test_typed_error_classification_matches_translated_error() {
+    use mimir_querier::error_translate_queryable::PromqlApiError;
     let translate: Arc<mimir_querier::error_translate_queryable::ErrTranslateFn> =
         Arc::new(translate_to_promql_api_error);
     let err = mimir_querier::error_translate_queryable::ErrorTranslateSeriesSet {
@@ -354,34 +351,9 @@ fn test_last_error_classification_matches_translated_error() {
     .err()
     .expect("translated error");
     assert_eq!(err.to_string(), "some random error");
-    let classification = take_last_error_classification().expect("classification");
-    assert_eq!(classification.status, 500);
-    assert_eq!(classification.error_type, "internal");
-    assert!(take_last_error_classification().is_none());
-}
-
-#[test]
-fn test_last_error_classification_is_not_shared_between_concurrent_queries() {
-    use mimir_querier::error_translate_queryable::{
-        clear_last_error_classification, take_last_error_classification,
-    };
-    let translate: Arc<mimir_querier::error_translate_queryable::ErrTranslateFn> =
-        Arc::new(translate_to_promql_api_error);
-    clear_last_error_classification();
-    let _ = mimir_querier::error_translate_queryable::ErrorTranslateSeriesSet {
-        inner: Box::new(ErrorSeriesSet("store-gateway unavailable".into())),
-        translate,
-    }
-    .err();
-    std::thread::spawn(|| {
-        clear_last_error_classification();
-        assert!(take_last_error_classification().is_none());
-    })
-    .join()
-    .unwrap();
-    let classification =
-        take_last_error_classification().expect("classification survives other queries");
-    assert_eq!(classification.error_type, "internal");
+    let classified = PromqlApiError::from_typed(&err);
+    assert_eq!(classified.status_code(), 500);
+    assert_eq!(classified.error_type(), "internal");
 }
 
 const BUCKET_INDEX_TOO_OLD_MSG: &str =
@@ -414,13 +386,17 @@ fn test_store_consistency_check_failed_is_internal_500() {
 }
 
 #[test]
-fn test_classify_error_string_non_limit_mimir_errors_are_internal() {
-    use mimir_querier::error_translate_queryable::classify_error_string;
+fn test_non_limit_mimir_errors_are_internal() {
+    use mimir_querier::error_translate_queryable::{
+        translate_to_promql_api_error_typed, PromqlApiError,
+    };
+    use mimir_storage::series::StorageError;
     for msg in [
         store_consistency_message(),
         BUCKET_INDEX_TOO_OLD_MSG.to_string(),
     ] {
-        let c = classify_error_string(&msg);
+        let translated = translate_to_promql_api_error_typed(StorageError::msg(msg.clone()));
+        let c = PromqlApiError::from_typed(&translated);
         assert_eq!(c.status_code(), 500, "{msg}");
         assert_eq!(c.error_type(), "internal", "{msg}");
     }
@@ -633,4 +609,146 @@ fn test_error_translate_batch_st_preserves_raw_values_and_short_buffers() {
     );
     assert_eq!(iter.at_st(), 0);
     assert!(iter.err().is_some());
+}
+
+#[test]
+fn test_label_names_and_label_values_preserve_typed_errors_across_wrappers() {
+    use mimir_common::errors::{go_find, go_is_context, CancellationError};
+    use mimir_frontend::querymiddleware::APIErrorType;
+    use mimir_querier::apierror_type::type_for_error;
+    use mimir_querier::error_translate_queryable::PromqlApiError;
+    use mimir_querier::labelaccess::propagation::{
+        inject_label_matchers_propagation, LabelPolicy, LabelPolicySet,
+    };
+    use mimir_querier::labelaccess::queryable::LabelAccessQueryable;
+    use mimir_querier::memory_tracking_queryable::MemoryTrackingQueryable;
+    use mimir_querier::tenantfederation::merge_queryable::FederatedMergeQueryable;
+    use mimir_storage::series::StorageError;
+
+    struct TypedErrQueryable(StorageError);
+    struct TypedErrQuerier(StorageError);
+    impl Queryable for TypedErrQueryable {
+        fn querier(&self, _: i64, _: i64) -> Result<Box<dyn Querier>, StorageError> {
+            Ok(Box::new(TypedErrQuerier(self.0.clone())))
+        }
+    }
+    impl Querier for TypedErrQuerier {
+        fn select(
+            &self,
+            _: &Context,
+            _: bool,
+            _: Option<&SelectHints>,
+            _: &[LabelMatcher],
+        ) -> Box<dyn SeriesSet> {
+            Box::new(mimir_storage::series::ConcreteSeriesSet::from_sorted_series(Vec::new()))
+        }
+        fn label_values(
+            &self,
+            _: &Context,
+            _: &str,
+            _: Option<&LabelHints>,
+            _: &[LabelMatcher],
+        ) -> Result<(Vec<String>, Annotations), StorageError> {
+            Err(self.0.clone())
+        }
+        fn label_names(
+            &self,
+            _: &Context,
+            _: Option<&LabelHints>,
+            _: &[LabelMatcher],
+        ) -> Result<(Vec<String>, Annotations), StorageError> {
+            Err(self.0.clone())
+        }
+        fn close(&self) -> Result<(), StorageError> {
+            Ok(())
+        }
+    }
+
+    let cases: Vec<(StorageError, APIErrorType, &str)> = vec![
+        (
+            StorageError::new(CancellationError::msg("aborted upstream")),
+            APIErrorType::Canceled,
+            "canceled",
+        ),
+        (
+            StorageError::new(httpgrpc_status(503, "busy")),
+            APIErrorType::Timeout,
+            "timeout",
+        ),
+        (
+            StorageError::new(LimitError("too many labels".into())),
+            APIErrorType::Exec,
+            "execution",
+        ),
+        (
+            StorageError::new(httpgrpc_status(400, "invalid matcher")),
+            APIErrorType::Exec,
+            "execution",
+        ),
+        (
+            StorageError::new(Plain("backend exploded".into())),
+            APIErrorType::Internal,
+            "internal",
+        ),
+    ];
+
+    for (raw_err, expected_api, expected_promql) in cases {
+        let leaf: Arc<dyn Queryable> = Arc::new(TypedErrQueryable(raw_err));
+        let mem: Arc<dyn Queryable> = Arc::new(MemoryTrackingQueryable::new(leaf, None));
+        let lbac: Arc<dyn Queryable> = Arc::new(LabelAccessQueryable::new(mem));
+        let fed: Arc<dyn Queryable> =
+            Arc::new(FederatedMergeQueryable::new(lbac, "__tenant_id__", 0));
+        let translated: Arc<dyn Queryable> = Arc::new(ErrorTranslateQueryable::new(fed));
+
+        let mut policies = LabelPolicySet::new();
+        policies.insert(
+            "t1".to_string(),
+            vec![
+                LabelPolicy {
+                    selector: vec![LabelMatcher::new(
+                        mimir_tsdb::matcher::MatchType::Equal,
+                        "env",
+                        "a",
+                    )
+                    .unwrap()],
+                },
+                LabelPolicy {
+                    selector: vec![LabelMatcher::new(
+                        mimir_tsdb::matcher::MatchType::Equal,
+                        "env",
+                        "b",
+                    )
+                    .unwrap()],
+                },
+            ],
+        );
+        let ctx = Context {
+            tenant_id: Some("t1|t2".to_string()),
+            propagation: inject_label_matchers_propagation(
+                &mimir_common::propagation::Context::background(),
+                policies,
+            ),
+        };
+
+        let q = translated.querier(0, 10).unwrap();
+        let ln_err = q.label_names(&ctx, None, &[]).unwrap_err();
+        let lv_err = q.label_values(&ctx, "job", None, &[]).unwrap_err();
+        assert_eq!(type_for_error(&ln_err, APIErrorType::Exec), expected_api);
+        assert_eq!(type_for_error(&lv_err, APIErrorType::Exec), expected_api);
+        assert_eq!(
+            PromqlApiError::from_typed(&ln_err).error_type(),
+            expected_promql
+        );
+        assert_eq!(
+            PromqlApiError::from_typed(&lv_err).error_type(),
+            expected_promql
+        );
+        if expected_api == APIErrorType::Canceled {
+            assert!(go_is_context(&ln_err, ContextError::Canceled));
+            assert!(go_is_context(&lv_err, ContextError::Canceled));
+        }
+        if expected_api == APIErrorType::Exec && ln_err.to_string().contains("too many labels") {
+            assert!(go_find::<LimitError>(&ln_err).is_some());
+        }
+    }
 }

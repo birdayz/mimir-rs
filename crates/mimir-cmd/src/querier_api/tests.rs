@@ -29,13 +29,13 @@ struct Seen {
 struct FakeQueryable {
     series: Vec<(Labels, Vec<SamplePair>)>,
     seen: Arc<Seen>,
-    select_err: Option<String>,
+    select_err: Option<mimir_storage::series::StorageError>,
 }
 
 struct FakeQuerier {
     series: Vec<(Labels, Vec<SamplePair>)>,
     seen: Arc<Seen>,
-    select_err: Option<String>,
+    select_err: Option<mimir_storage::series::StorageError>,
 }
 
 impl Queryable for FakeQueryable {
@@ -52,7 +52,7 @@ impl Queryable for FakeQueryable {
     }
 }
 
-struct ErrSet(String);
+struct ErrSet(mimir_storage::series::StorageError);
 
 impl SeriesSet for ErrSet {
     fn next(&mut self) -> bool {
@@ -62,7 +62,7 @@ impl SeriesSet for ErrSet {
         None
     }
     fn err(&self) -> Option<mimir_storage::series::StorageError> {
-        Some(self.0.clone().into())
+        Some(self.0.clone())
     }
     fn warnings(&self) -> Annotations {
         Annotations::new()
@@ -116,7 +116,7 @@ impl Querier for FakeQuerier {
         name: &str,
         _hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         self.record(ctx);
         let mut values: Vec<String> = self
             .matching(matchers)
@@ -134,7 +134,7 @@ impl Querier for FakeQuerier {
         ctx: &LazyContext,
         _hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         self.record(ctx);
         let mut names: Vec<String> = self
             .matching(matchers)
@@ -189,6 +189,22 @@ pub(super) fn harness_with(
     select_err: Option<&str>,
     federation: bool,
 ) -> Harness {
+    harness_with_error(
+        cfg,
+        limits,
+        engine,
+        select_err.map(mimir_storage::series::StorageError::msg),
+        federation,
+    )
+}
+
+fn harness_with_error(
+    cfg: MimirConfig,
+    limits: LimitsConfig,
+    engine: &str,
+    select_err: Option<mimir_storage::series::StorageError>,
+    federation: bool,
+) -> Harness {
     harness_full(cfg, limits, engine, select_err, federation, false)
 }
 
@@ -196,7 +212,7 @@ fn harness_full(
     cfg: MimirConfig,
     limits: LimitsConfig,
     engine: &str,
-    select_err: Option<&str>,
+    select_err: Option<mimir_storage::series::StorageError>,
     federation: bool,
     lbac: bool,
 ) -> Harness {
@@ -213,7 +229,7 @@ fn harness_full(
             ),
         ],
         seen: Arc::clone(&seen),
-        select_err: select_err.map(str::to_string),
+        select_err,
     });
     harness_from(cfg, limits, engine, fake, seen, federation, lbac)
 }
@@ -1205,11 +1221,15 @@ async fn query_errors_map_like_return_api_error() {
         resp.text()
     );
 
-    let limit = harness_with(
+    let limit = harness_with_error(
         MimirConfig::default(),
         LimitsConfig::default(),
         "mimir",
-        Some("the query exceeded the maximum number of series (limit: 1 series) (err-mimir-max-series-per-query)"),
+        Some(mimir_storage::series::StorageError::new(
+            mimir_config::limits::new_limit_error(
+                "the query exceeded the maximum number of series (limit: 1 series) (err-mimir-max-series-per-query)",
+            ),
+        )),
         false,
     );
     let resp = worker(
@@ -1758,7 +1778,7 @@ mod search_handler {
     struct Fixture {
         results: Vec<SearchResult>,
         warnings: Vec<String>,
-        err: Option<String>,
+        err: Option<mimir_storage::series::StorageError>,
         metadata: Option<BTreeMap<String, MetricMetadata>>,
         last_name: Mutex<Option<String>>,
         last_hints: Mutex<Option<SearchHints>>,
@@ -1815,7 +1835,7 @@ mod search_handler {
             _: &str,
             _: Option<&LabelHints>,
             _: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Ok((Vec::new(), Annotations::new()))
         }
         fn label_names(
@@ -1823,7 +1843,7 @@ mod search_handler {
             _: &LazyContext,
             _: Option<&LabelHints>,
             _: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Ok((Vec::new(), Annotations::new()))
         }
         fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -2086,7 +2106,9 @@ mod search_handler {
         );
 
         let fixture = Arc::new(Fixture {
-            err: Some("context canceled".into()),
+            err: Some(mimir_storage::series::StorageError::new(
+                mimir_common::errors::ContextError::Canceled,
+            )),
             ..Fixture::default()
         });
         let c = get(&fixture, "label_names").await;
@@ -2455,16 +2477,33 @@ async fn consistency_check_errors_are_500_on_both_engines_and_limits_stay_422() 
     let too_old = "the bucket index is too old (err-mimir-bucket-index-too-old)";
     let limit = "the query exceeded the maximum number of series (limit: 1 series) (err-mimir-max-series-per-query)";
     for engine in ["mimir", "prometheus"] {
-        for (err, status, kind) in [
-            (blocks, 500, "internal"),
-            (too_old, 500, "internal"),
-            (limit, 422, "execution"),
+        for (err, typed_err, status, kind) in [
+            (
+                blocks,
+                mimir_storage::series::StorageError::msg(blocks),
+                500,
+                "internal",
+            ),
+            (
+                too_old,
+                mimir_storage::series::StorageError::msg(too_old),
+                500,
+                "internal",
+            ),
+            (
+                limit,
+                mimir_storage::series::StorageError::new(mimir_config::limits::new_limit_error(
+                    limit,
+                )),
+                422,
+                "execution",
+            ),
         ] {
-            let h = harness_with(
+            let h = harness_with_error(
                 MimirConfig::default(),
                 LimitsConfig::default(),
                 engine,
-                Some(err),
+                Some(typed_err),
                 false,
             );
             for uri in [
@@ -2595,7 +2634,7 @@ async fn remote_read_streamed_chunks_streams_incrementally() {
             _name: &str,
             _hints: Option<&LabelHints>,
             _matchers: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Ok((Vec::new(), Annotations::new()))
         }
         fn label_names(
@@ -2603,7 +2642,7 @@ async fn remote_read_streamed_chunks_streams_incrementally() {
             _ctx: &LazyContext,
             _hints: Option<&LabelHints>,
             _matchers: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Ok((Vec::new(), Annotations::new()))
         }
         fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -2812,7 +2851,9 @@ mod cancellation {
                 probe
                     .released
                     .store(cancel.is_cancelled(), Ordering::SeqCst);
-                return Box::new(ErrSet("context canceled".to_string()));
+                return Box::new(ErrSet(mimir_storage::series::StorageError::new(
+                    mimir_common::errors::ContextError::Canceled,
+                )));
             }
             std::thread::sleep(probe.select_delay);
             let series = (0..probe.series.max(1))
@@ -2846,7 +2887,7 @@ mod cancellation {
             _name: &str,
             _hints: Option<&LabelHints>,
             _matchers: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Ok((Vec::new(), Annotations::new()))
         }
         fn label_names(
@@ -2854,7 +2895,7 @@ mod cancellation {
             _ctx: &LazyContext,
             _hints: Option<&LabelHints>,
             _matchers: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Ok((Vec::new(), Annotations::new()))
         }
         fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -3343,10 +3384,14 @@ impl Querier for InstrumentedQuerier {
                         self.charge_bytes,
                         mimir_proto::client::streaming::MemoryConsumptionSource::Labels,
                     ) {
-                        return Box::new(ErrSet(err.to_string()));
+                        return Box::new(ErrSet(mimir_storage::series::StorageError::new(err)));
                     }
                 }
-                Err(err) => return Box::new(ErrSet(err.to_string())),
+                Err(err) => {
+                    return Box::new(ErrSet(mimir_storage::series::StorageError::msg(
+                        err.to_string(),
+                    )))
+                }
             }
         }
         self.inner.select(ctx, sort, hints, matchers)
@@ -3358,7 +3403,7 @@ impl Querier for InstrumentedQuerier {
         name: &str,
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         self.inner.label_values(ctx, name, hints, matchers)
     }
 
@@ -3367,7 +3412,7 @@ impl Querier for InstrumentedQuerier {
         ctx: &LazyContext,
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
         self.inner.label_names(ctx, hints, matchers)
     }
 
@@ -4171,7 +4216,7 @@ async fn worker_deadline_expiry_returns_503_timeout_while_explicit_cancel_return
             _: &str,
             _: Option<&LabelHints>,
             _: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Ok((Vec::new(), Annotations::new()))
         }
         fn label_names(
@@ -4179,7 +4224,7 @@ async fn worker_deadline_expiry_returns_503_timeout_while_explicit_cancel_return
             _: &LazyContext,
             _: Option<&LabelHints>,
             _: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Ok((Vec::new(), Annotations::new()))
         }
         fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -4372,9 +4417,7 @@ async fn worker_deadline_expiry_returns_503_timeout_while_explicit_cancel_return
 #[tokio::test(flavor = "multi_thread")]
 async fn classic_and_streaming_engines_classify_expired_stream_deadline_directly_and_clear_slot() {
     use mimir_querier::block_streaming::StreamContext;
-    use mimir_querier::error_translate_queryable::{
-        restore_last_error_classification, take_last_error_classification, ErrorClassification,
-    };
+
     use mimir_storage::lazyquery::{
         Context as LazyContext, LabelHints, Querier, Queryable, SelectHints,
     };
@@ -4422,10 +4465,7 @@ async fn classic_and_streaming_engines_classify_expired_stream_deadline_directly
                 cancel.set_deadline(std::time::Instant::now() - Duration::from_millis(5));
                 assert!(cancel.is_cancelled());
             }
-            restore_last_error_classification(Some(ErrorClassification {
-                status: 400,
-                error_type: "bad_data",
-            }));
+
             Box::new(ErrSeriesSet(
                 "backend read failed after deadline".to_string(),
             ))
@@ -4436,7 +4476,7 @@ async fn classic_and_streaming_engines_classify_expired_stream_deadline_directly
             _: &str,
             _: Option<&LabelHints>,
             _: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Ok((Vec::new(), Annotations::new()))
         }
         fn label_names(
@@ -4444,7 +4484,7 @@ async fn classic_and_streaming_engines_classify_expired_stream_deadline_directly
             _: &LazyContext,
             _: Option<&LabelHints>,
             _: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Ok((Vec::new(), Annotations::new()))
         }
         fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -4487,19 +4527,11 @@ async fn classic_and_streaming_engines_classify_expired_stream_deadline_directly
             propagation,
         });
 
-        let (resp, remaining_cls) = tokio::task::spawn_blocking(move || {
-            let resp =
-                super::query::handle_query_blocking_for_test(&module, "tenant-a", &api_req, false);
-            let cls = take_last_error_classification();
-            (resp, cls)
+        let resp = tokio::task::spawn_blocking(move || {
+            super::query::handle_query_blocking_for_test(&module, "tenant-a", &api_req, false)
         })
         .await
         .unwrap();
-
-        assert!(
-            remaining_cls.is_none(),
-            "{engine}: cancelled engine path must clear thread-local error classification slot"
-        );
         let captured = capture(resp).await;
         if engine == "prometheus" {
             assert_eq!(captured.status, 503, "{engine}: {}", captured.text());
@@ -4603,7 +4635,9 @@ async fn direct_querier_http_1ns_timeout_matches_go_per_engine() {
                     mimir_querier::query_context::query_cancellation(&ctx.propagation)
                 {
                     if cancel.is_cancelled() {
-                        return Box::new(ErrSet("context deadline exceeded".to_string()));
+                        return Box::new(ErrSet(mimir_storage::series::StorageError::new(
+                            mimir_common::errors::ContextError::DeadlineExceeded,
+                        )));
                     }
                 }
                 std::thread::sleep(Duration::from_millis(5));
@@ -4616,7 +4650,7 @@ async fn direct_querier_http_1ns_timeout_matches_go_per_engine() {
             _name: &str,
             _hints: Option<&LabelHints>,
             _matchers: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Ok((Vec::new(), Annotations::new()))
         }
         fn label_names(
@@ -4624,7 +4658,7 @@ async fn direct_querier_http_1ns_timeout_matches_go_per_engine() {
             _ctx: &LazyContext,
             _hints: Option<&LabelHints>,
             _matchers: &[LabelMatcher],
-        ) -> Result<(Vec<String>, Annotations), String> {
+        ) -> Result<(Vec<String>, Annotations), mimir_storage::series::StorageError> {
             Ok((Vec::new(), Annotations::new()))
         }
         fn close(&self) -> Result<(), mimir_storage::series::StorageError> {
@@ -4720,7 +4754,7 @@ async fn direct_querier_http_1ns_timeout_matches_go_per_engine() {
             Arc::new(FakeQueryable {
                 seen: Arc::clone(&seen_exec),
                 series: Vec::new(),
-                select_err: Some(storage_err_msg.to_string()),
+                select_err: Some(mimir_storage::series::StorageError::msg(storage_err_msg)),
             }),
             seen_exec,
             false,

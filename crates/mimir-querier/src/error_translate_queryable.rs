@@ -110,7 +110,7 @@ impl fmt::Display for PromqlApiError {
 
 impl StdError for PromqlApiError {}
 
-/// Deprecated string-chain classifier retained for label paths until W8-E0-D-labels.
+/// Typed error classifier matching `TranslateToPromqlAPIError` + `PromqlApiError::from_typed`.
 pub fn translate_to_promql_api_error(err: &(dyn StdError + 'static)) -> PromqlApiError {
     if go_is_context(err, ContextError::Canceled) {
         return PromqlApiError::QueryCanceled(err.to_string());
@@ -223,176 +223,8 @@ pub fn translate_to_promql_api_error_typed(err: StorageError) -> StorageError {
     StorageError::new(promql::ErrStorage::from_arc(err.into_arc()))
 }
 
-/// Compatibility helper retained for label paths until W8-E0-D-labels.
-pub fn classify_error_string(err: &str) -> PromqlApiError {
-    let lower = err.to_ascii_lowercase();
-    if lower.contains("context canceled") || lower.contains("query was canceled") {
-        return PromqlApiError::QueryCanceled(err.to_string());
-    }
-    if lower.contains("context deadline exceeded")
-        || lower.contains("query timed out")
-        || lower.contains("too busy")
-        || lower.contains("error_cause_too_busy")
-        || lower.contains("status code 503")
-        || lower.contains("code = code(503)")
-    {
-        return PromqlApiError::QueryTimeout(err.to_string());
-    }
-    if lower.contains("too many samples") {
-        return PromqlApiError::TooManySamples(err.to_string());
-    }
-    if lower.contains("(err-mimir-max-")
-        || lower.contains("exceeded the maximum")
-        || lower.contains("the query hit the max")
-        || lower.contains("the query time range exceeds the limit")
-        || lower.contains("limit exceeded")
-        || lower.contains("max_fetched_")
-        || lower.contains("max_estimated_")
-        || lower.contains("max_query_")
-    {
-        return PromqlApiError::LimitExceeded(err.to_string());
-    }
-    if lower.contains("status code 422")
-        || lower.contains("code = code(422)")
-        || lower.contains("status code 400")
-        || lower.contains("code = code(400)")
-        || lower.contains("unprocessable entity")
-    {
-        return PromqlApiError::Client(err.to_string());
-    }
-    PromqlApiError::Storage(err.to_string())
-}
-
 /// `ErrTranslateFn` from the upstream implementation.
 pub type ErrTranslateFn = dyn Fn(&(dyn StdError + 'static)) -> PromqlApiError + Send + Sync;
-
-/// Reconstructs typed errors for the still-string label/ruler paths. The select and
-/// evaluator path does not use this: it carries `StorageError` end-to-end.
-fn translate_to_typed_from_string(translate: &ErrTranslateFn, err: &str) -> PromqlApiError {
-    let lower = err.to_ascii_lowercase();
-    if lower.contains("context canceled") || lower.contains("query was canceled") {
-        return translate(&ContextError::Canceled);
-    }
-    if lower.contains("too many samples") {
-        return translate(&mimir_promql::engine::EngineError::TooManySamples);
-    }
-    if lower.contains("query timed out") {
-        return translate(&mimir_promql::engine::EngineError::QueryTimeout);
-    }
-    if lower.contains("too busy") || lower.contains("error_cause_too_busy") {
-        let status = grpcutilpb::status_with_cortex_error_details(
-            tonic::Code::Unavailable,
-            err,
-            &cortexpb::ErrorDetails {
-                cause: ErrorCause::TooBusy as i32,
-                ..Default::default()
-            },
-        );
-        return translate(&status);
-    }
-    if lower.contains("(err-mimir-max-")
-        || lower.contains("exceeded the maximum")
-        || lower.contains("the query hit the max")
-        || lower.contains("the query time range exceeds the limit")
-        || lower.contains("limit exceeded")
-        || lower.contains("max_fetched_")
-        || lower.contains("max_estimated_")
-        || lower.contains("max_query_")
-    {
-        return translate(&mimir_config::limits::LimitError(err.to_string()));
-    }
-    if lower.contains("status code 503") || lower.contains("code = code(503)") {
-        let status = grpcutilpb::status_with_http_response(
-            &mimir_proto::httpgrpcpb::HttpResponse {
-                code: 503,
-                ..Default::default()
-            },
-            err,
-        );
-        return translate(&status);
-    }
-    if lower.contains("status code 422")
-        || lower.contains("code = code(422)")
-        || lower.contains("unprocessable entity")
-    {
-        let status = grpcutilpb::status_with_http_response(
-            &mimir_proto::httpgrpcpb::HttpResponse {
-                code: 422,
-                ..Default::default()
-            },
-            err,
-        );
-        return translate(&status);
-    }
-    if lower.contains("status code 400") || lower.contains("code = code(400)") {
-        let status = grpcutilpb::status_with_http_response(
-            &mimir_proto::httpgrpcpb::HttpResponse {
-                code: 400,
-                ..Default::default()
-            },
-            err,
-        );
-        return translate(&status);
-    }
-    translate(&StringLeaf(err.to_string()))
-}
-
-fn classify(err: &PromqlApiError) -> ErrorClassification {
-    ErrorClassification {
-        status: err.status_code(),
-        error_type: err.error_type(),
-    }
-}
-
-fn translate_string(translate: &ErrTranslateFn, err: &str) -> String {
-    let translated = translate_to_typed_from_string(translate, err);
-    LAST_CLASSIFICATION_SLOT.with(|slot| slot.set(Some(classify(&translated))));
-    translated.to_string()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ErrorClassification {
-    pub status: u16,
-    pub error_type: &'static str,
-}
-
-thread_local! {
-    static LAST_CLASSIFICATION_SLOT: std::cell::Cell<Option<ErrorClassification>> =
-        const { std::cell::Cell::new(None) };
-}
-
-pub fn clear_last_error_classification() {
-    LAST_CLASSIFICATION_SLOT.with(|slot| slot.set(None));
-}
-
-pub fn take_last_error_classification() -> Option<ErrorClassification> {
-    LAST_CLASSIFICATION_SLOT.with(|slot| slot.take())
-}
-
-pub fn restore_last_error_classification(classification: Option<ErrorClassification>) {
-    if classification.is_some() {
-        LAST_CLASSIFICATION_SLOT.with(|slot| slot.set(classification));
-    }
-}
-
-fn record_classification_from_api(typed: PromqlApiError) {
-    LAST_CLASSIFICATION_SLOT.with(|slot| {
-        slot.set(Some(ErrorClassification {
-            status: typed.status_code(),
-            error_type: typed.error_type(),
-        }))
-    });
-}
-
-fn record_classification(err: &StorageError) {
-    record_classification_from_api(PromqlApiError::from_typed(err));
-}
-
-fn translated_storage_error(err: StorageError) -> StorageError {
-    let translated = translate_to_promql_api_error_typed(err);
-    record_classification(&translated);
-    translated
-}
 
 pub type TypedStorageError = Arc<dyn StdError + Send + Sync + 'static>;
 
@@ -492,15 +324,6 @@ impl ErrorTranslateQueryable {
     }
 }
 
-#[derive(Debug)]
-struct StringLeaf(String);
-impl fmt::Display for StringLeaf {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl StdError for StringLeaf {}
-
 impl Queryable for ErrorTranslateQueryable {
     fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn Querier>, StorageError> {
         match self.inner.querier(mint, maxt) {
@@ -508,10 +331,7 @@ impl Queryable for ErrorTranslateQueryable {
                 inner: querier,
                 translate: Arc::clone(&self.translate),
             })),
-            Err(err) => {
-                let translated = translated_storage_error(err);
-                Err(translated)
-            }
+            Err(err) => Err(translate_to_promql_api_error_typed(err)),
         }
     }
 }
@@ -547,10 +367,14 @@ impl Querier for ErrorTranslateQuerier {
         name: &str,
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
+    ) -> Result<(Vec<String>, Annotations), StorageError> {
         self.inner
             .label_values(ctx, name, hints, matchers)
-            .map_err(|err| translate_string(self.translate.as_ref(), &err))
+            .map_err(|err| {
+                let translated = translate_to_promql_api_error_typed(err);
+                let _ = (self.translate)(translated.inner());
+                translated
+            })
     }
 
     fn label_names(
@@ -558,14 +382,18 @@ impl Querier for ErrorTranslateQuerier {
         ctx: &Context,
         hints: Option<&LabelHints>,
         matchers: &[LabelMatcher],
-    ) -> Result<(Vec<String>, Annotations), String> {
-        self.inner
-            .label_names(ctx, hints, matchers)
-            .map_err(|err| translate_string(self.translate.as_ref(), &err))
+    ) -> Result<(Vec<String>, Annotations), StorageError> {
+        self.inner.label_names(ctx, hints, matchers).map_err(|err| {
+            let translated = translate_to_promql_api_error_typed(err);
+            let _ = (self.translate)(translated.inner());
+            translated
+        })
     }
 
     fn close(&self) -> Result<(), StorageError> {
-        self.inner.close().map_err(translated_storage_error)
+        self.inner
+            .close()
+            .map_err(translate_to_promql_api_error_typed)
     }
 }
 
@@ -590,7 +418,7 @@ impl SeriesSet for ErrorTranslateSeriesSet {
 
     fn err(&self) -> Option<StorageError> {
         let err = self.inner.err()?;
-        let translated = translated_storage_error(err);
+        let translated = translate_to_promql_api_error_typed(err);
         // Keep the caller's custom translate behavior for compatibility.
         let _ = (self.translate)(translated.inner());
         Some(translated)
@@ -697,7 +525,7 @@ impl SeriesIterator for ErrorTranslateSeriesIterator {
 
     fn err(&self) -> Option<StorageError> {
         let err = self.inner.err()?;
-        let translated = translated_storage_error(err);
+        let translated = translate_to_promql_api_error_typed(err);
         let _ = (self.translate)(translated.inner());
         Some(translated)
     }

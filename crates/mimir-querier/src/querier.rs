@@ -142,11 +142,16 @@ fn duration_to_millis(duration: Duration) -> i64 {
 }
 
 /// dskit `tenant.TenantID` over the lazyquery context.
-pub fn tenant_id(ctx: &mimir_storage::lazyquery::Context) -> Result<String, String> {
+pub fn tenant_id(
+    ctx: &mimir_storage::lazyquery::Context,
+) -> Result<String, mimir_storage::series::StorageError> {
     let Some(org_id) = ctx.tenant_id.as_deref() else {
-        return Err(mimir_common::tenant::TenantError::NoOrgID.to_string());
+        return Err(mimir_storage::series::StorageError::new(
+            mimir_common::tenant::TenantError::NoOrgID,
+        ));
     };
-    mimir_common::tenant::parse_single_tenant_id(org_id).map_err(|err| err.to_string())
+    mimir_common::tenant::parse_single_tenant_id(org_id)
+        .map_err(mimir_storage::series::StorageError::new)
 }
 
 pub fn clamp_to_max_limit(limit: i64, max_limit: i64) -> i64 {

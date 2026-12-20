@@ -85,7 +85,8 @@ pub fn wrap_exemplar_querier<Q>(
     tenant_id: Option<&str>,
     next: impl FnOnce() -> Result<Q, String>,
 ) -> Result<LabelAccessExemplarQuerier<Q>, String> {
-    let selectors = super::queryable::selectors_from_context(ctx, tenant_id)?;
+    let selectors =
+        super::queryable::selectors_from_context(ctx, tenant_id).map_err(|err| err.to_string())?;
     Ok(LabelAccessExemplarQuerier::new(selectors, next()?))
 }
 

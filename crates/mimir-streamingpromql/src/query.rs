@@ -216,6 +216,7 @@ impl Query {
 
     fn set_execution_error(&mut self, error: &crate::types::Error) {
         self.result.error = Some(error.to_string());
+        self.result.source_error = Some(error.clone());
         self.result.error_kind = match error {
             crate::types::Error::Timeout(_) => QueryErrorKind::Timeout,
             crate::types::Error::Canceled(_) => QueryErrorKind::Canceled,

@@ -5,10 +5,14 @@
 use std::error::Error as StdError;
 use std::fmt;
 
-use mimir_common::errors::{extract_status_from_error_chain, ContextError};
+use mimir_common::errors::go_find;
+pub use mimir_common::errors::promql::{
+    ErrQueryCanceled as PromqlErrQueryCanceled, ErrQueryTimeout as PromqlErrQueryTimeout,
+    ErrStorage as PromqlErrStorage,
+};
+use mimir_frontend::querymiddleware::APIErrorType;
 use mimir_proto::httpgrpcpb::{Header as HttpGrpcHeader, HttpResponse};
 use serde::Serialize;
-use tonic::Code;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorType {
@@ -68,47 +72,6 @@ impl fmt::Display for ErrorType {
         f.write_str(self.as_str())
     }
 }
-
-#[derive(Debug)]
-pub struct PromqlErrStorage(pub Box<dyn StdError + Send + Sync>);
-
-impl fmt::Display for PromqlErrStorage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl StdError for PromqlErrStorage {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        Some(self.0.as_ref())
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct PromqlErrQueryCanceled(pub String);
-
-impl fmt::Display for PromqlErrQueryCanceled {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "query processing would load too many samples or was canceled: {}",
-            self.0
-        )
-    }
-}
-
-impl StdError for PromqlErrQueryCanceled {}
-
-#[derive(Debug, Clone)]
-pub struct PromqlErrQueryTimeout(pub String);
-
-impl fmt::Display for PromqlErrQueryTimeout {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "query timed out: {}", self.0)
-    }
-}
-
-impl StdError for PromqlErrQueryTimeout {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiError {
@@ -171,11 +134,11 @@ impl fmt::Display for ApiError {
 impl StdError for ApiError {}
 
 pub fn is_api_error(err: &(dyn StdError + 'static)) -> bool {
-    find_in_chain::<ApiError>(err).is_some()
+    go_find::<ApiError>(err).is_some()
 }
 
 pub fn http_response_from_error(err: &(dyn StdError + 'static)) -> Option<HttpResponse> {
-    let api_err = find_in_chain::<ApiError>(err)?;
+    let api_err = go_find::<ApiError>(err)?;
     let body = api_err.encode_json().ok()?;
     Some(HttpResponse {
         code: i32::from(api_err.status_code()),
@@ -188,7 +151,7 @@ pub fn http_response_from_error(err: &(dyn StdError + 'static)) -> Option<HttpRe
 }
 
 pub fn is_retryable_api_error(err: &(dyn StdError + 'static)) -> bool {
-    let Some(api_err) = find_in_chain::<ApiError>(err) else {
+    let Some(api_err) = go_find::<ApiError>(err) else {
         return true;
     };
     is_retryable_api_error_type(api_err.typ)
@@ -198,57 +161,46 @@ pub fn is_retryable_api_error_type(typ: ErrorType) -> bool {
     typ == ErrorType::Internal
 }
 
+fn to_api_error_type(typ: ErrorType) -> APIErrorType {
+    match typ {
+        ErrorType::None => APIErrorType::None,
+        ErrorType::Timeout => APIErrorType::Timeout,
+        ErrorType::Canceled => APIErrorType::Canceled,
+        ErrorType::Exec => APIErrorType::Exec,
+        ErrorType::BadData => APIErrorType::BadData,
+        ErrorType::Internal => APIErrorType::Internal,
+        ErrorType::Unavailable => APIErrorType::Unavailable,
+        ErrorType::NotFound => APIErrorType::NotFound,
+        ErrorType::TooManyRequests => APIErrorType::TooManyRequests,
+        ErrorType::TooLargeEntry => APIErrorType::TooLargeEntry,
+        ErrorType::NotAcceptable => APIErrorType::NotAcceptable,
+        ErrorType::CostLimit => APIErrorType::CostLimit,
+    }
+}
+
+fn from_api_error_type(typ: APIErrorType) -> ErrorType {
+    match typ {
+        APIErrorType::None => ErrorType::None,
+        APIErrorType::Timeout => ErrorType::Timeout,
+        APIErrorType::Canceled => ErrorType::Canceled,
+        APIErrorType::Exec => ErrorType::Exec,
+        APIErrorType::BadData => ErrorType::BadData,
+        APIErrorType::Internal => ErrorType::Internal,
+        APIErrorType::Unavailable => ErrorType::Unavailable,
+        APIErrorType::NotFound => ErrorType::NotFound,
+        APIErrorType::TooManyRequests => ErrorType::TooManyRequests,
+        APIErrorType::TooLargeEntry => ErrorType::TooLargeEntry,
+        APIErrorType::NotAcceptable => ErrorType::NotAcceptable,
+        APIErrorType::CostLimit => ErrorType::CostLimit,
+    }
+}
+
 pub fn type_for_error(err: &(dyn StdError + 'static), fallback: ErrorType) -> ErrorType {
-    if let Some(api_err) = find_in_chain::<ApiError>(err) {
+    if let Some(api_err) = go_find::<ApiError>(err) {
         return api_err.typ;
     }
-    if let Some(ctx_err) = find_in_chain::<ContextError>(err) {
-        return match ctx_err {
-            ContextError::Canceled => ErrorType::Canceled,
-            ContextError::DeadlineExceeded => ErrorType::Timeout,
-        };
-    }
-    if find_in_chain::<PromqlErrQueryCanceled>(err).is_some() {
-        return ErrorType::Canceled;
-    }
-    if find_in_chain::<PromqlErrQueryTimeout>(err).is_some() {
-        return ErrorType::Timeout;
-    }
-    if find_in_chain::<PromqlErrStorage>(err).is_some() {
-        return ErrorType::Internal;
-    }
-    if let Some(status) = extract_status_from_error_chain(err) {
-        return type_for_code(status.code(), &err.to_string(), fallback);
-    }
-    fallback
-}
-
-fn type_for_code(code: Code, err_msg: &str, fallback: ErrorType) -> ErrorType {
-    match code {
-        Code::Cancelled => ErrorType::Canceled,
-        Code::Internal => ErrorType::Internal,
-        Code::DeadlineExceeded => ErrorType::Timeout,
-        Code::Unavailable => ErrorType::Unavailable,
-        Code::NotFound => ErrorType::NotFound,
-        Code::InvalidArgument => ErrorType::BadData,
-        Code::ResourceExhausted => {
-            if err_msg.contains("message larger than max") {
-                ErrorType::TooLargeEntry
-            } else {
-                fallback
-            }
-        }
-        _ => fallback,
-    }
-}
-
-fn find_in_chain<'a, T: StdError + 'static>(
-    mut cur: &'a (dyn StdError + 'static),
-) -> Option<&'a T> {
-    loop {
-        if let Some(found) = cur.downcast_ref::<T>() {
-            return Some(found);
-        }
-        cur = cur.source()?;
-    }
+    from_api_error_type(mimir_querier::apierror_type::type_for_error(
+        err,
+        to_api_error_type(fallback),
+    ))
 }

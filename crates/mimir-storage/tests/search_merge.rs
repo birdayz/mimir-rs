@@ -114,7 +114,7 @@ fn merge_drains_the_surviving_side_and_joins_errors() {
         Some(&hints(SearchOrdering::ValueAsc, 0)),
     );
     assert_eq!(drain(rs.as_ref()), vec![("b".into(), 1.0)]);
-    assert_eq!(rs.err().as_deref(), Some("boom a"));
+    assert_eq!(rs.err().map(|e| e.to_string()).as_deref(), Some("boom a"));
 
     let rs = merge_search_result_sets(
         vec![
@@ -124,7 +124,10 @@ fn merge_drains_the_surviving_side_and_joins_errors() {
         None,
     );
     assert!(!rs.next());
-    assert_eq!(rs.err().as_deref(), Some("boom a\nboom b"));
+    assert_eq!(
+        rs.err().map(|e| e.to_string()).as_deref(),
+        Some("boom a\nboom b")
+    );
 }
 
 #[test]

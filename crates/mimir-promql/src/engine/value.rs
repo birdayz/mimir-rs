@@ -139,6 +139,7 @@ pub struct QueryResult {
     pub value: Option<Value>,
     pub warnings: Annotations,
     pub error: Option<super::engine::EngineError>,
+    pub error_source: Option<std::sync::Arc<dyn std::error::Error + Send + Sync>>,
 }
 
 pub fn format_float(v: f64) -> String {

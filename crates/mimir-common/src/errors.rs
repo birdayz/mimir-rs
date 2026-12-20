@@ -772,6 +772,36 @@ pub fn go_children<'a>(
     [err.source(), None]
 }
 
+/// Go `errors.Join`: joins multiple errors with `\n` while preserving all typed sources.
+#[derive(Clone)]
+pub struct JoinedError(pub Vec<Arc<dyn StdError + Send + Sync>>);
+
+impl fmt::Debug for JoinedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("JoinedError").field(&self.0).finish()
+    }
+}
+
+impl fmt::Display for JoinedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (idx, err) in self.0.iter().enumerate() {
+            if idx > 0 {
+                f.write_str("\n")?;
+            }
+            fmt::Display::fmt(err, f)?;
+        }
+        Ok(())
+    }
+}
+
+impl StdError for JoinedError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.0
+            .first()
+            .map(|err| err.as_ref() as &(dyn StdError + 'static))
+    }
+}
+
 /// Go `errors.Is(err, context.Canceled)` / `errors.Is(err, context.DeadlineExceeded)`.
 pub fn go_is_context(err: &(dyn StdError + 'static), target: ContextError) -> bool {
     if let Some(ce) = err.downcast_ref::<ContextError>() {
@@ -785,6 +815,12 @@ pub fn go_is_context(err: &(dyn StdError + 'static), target: ContextError) -> bo
     {
         return true;
     }
+    if let Some(joined) = err.downcast_ref::<JoinedError>() {
+        return joined
+            .0
+            .iter()
+            .any(|child| go_is_context(child.as_ref(), target));
+    }
     let [a, b] = go_children(err);
     a.is_some_and(|child| go_is_context(child, target))
         || b.is_some_and(|child| go_is_context(child, target))
@@ -794,6 +830,12 @@ pub fn go_is_context(err: &(dyn StdError + 'static), target: ContextError) -> bo
 pub fn go_find<'a, T: StdError + 'static>(err: &'a (dyn StdError + 'static)) -> Option<&'a T> {
     if let Some(found) = err.downcast_ref::<T>() {
         return Some(found);
+    }
+    if let Some(joined) = err.downcast_ref::<JoinedError>() {
+        return joined
+            .0
+            .iter()
+            .find_map(|child| go_find::<T>(child.as_ref()));
     }
     let [a, b] = go_children(err);
     if let Some(found) = a.and_then(go_find::<T>) {
@@ -849,6 +891,12 @@ pub fn go_error_to_status(err: &(dyn StdError + 'static)) -> Option<GoStatus> {
             message: ce.to_string(),
             details: Vec::new(),
         });
+    }
+    if let Some(joined) = err.downcast_ref::<JoinedError>() {
+        return joined
+            .0
+            .iter()
+            .find_map(|child| go_error_to_status(child.as_ref()));
     }
     let [a, b] = go_children(err);
     a.and_then(go_error_to_status)
