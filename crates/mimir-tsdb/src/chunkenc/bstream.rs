@@ -681,9 +681,9 @@ impl<'a> BitReader<'a> {
     /// Reads one varbit item as its decode-table entry plus raw value bits
     /// without changing the state the bit-serial reader would leave behind.
     ///
-    /// Short-tail readers and layouts that would need a tail load or more than
-    /// one full-word load return None with the reader unchanged; the caller then
-    /// uses the slow path.
+    /// Short-tail readers, truncated items at EOF, and items spanning more than
+    /// one additional load return `None` with the reader unchanged; the caller
+    /// then uses the slow path.
     #[inline(always)]
     pub(crate) fn read_varbit_ones_bits_fast(
         &mut self,
@@ -855,7 +855,7 @@ impl<'a> BitReader<'a> {
                     v -= entry.need;
                     let bits = (buf >> v) & entry.mask;
                     super::varbit::varbit_sign_entry(entry, bits)
-                } else if let Some(bytes) = stream.get(off..off + 8) {
+                } else if let Some(bytes) = (ones < 8).then(|| stream.get(off..off + 8)).flatten() {
                     let w = u64::from_be_bytes(<[u8; 8]>::try_from(bytes).unwrap());
                     let hi64 = (buf << (64 - v)) | (w >> v);
                     let true_ones = (!hi64).leading_zeros().min(8) as usize;
