@@ -229,6 +229,9 @@ is kept unchanged; the W8A oracle compares all normal truncation points while
 Rust truncation tests check `batch_into` against `scan()` at every byte and
 golden tests check batch merging against the frozen pre-W8A merge layer.
 
+### W8-Varbit
+- W8-Varbit: state-identical Tier A/Tier B varbit decode with 1-bit zero fast check in strict `BitReader`; short-tail XOR reader untouched; pre-existing strict-vs-Go short-tail truncation difference unchanged (tracked by `w8a_hist_oracle` and `w8_varbit_oracle`).
+
 ### W8-CHUNKCTOR
 - Query-side chunk wrappers alias received `Bytes` (Go `chunkenc.FromData` semantics) through `ChunkData::{Owned,Shared}` (1 allocation, no chunk-byte copy) on store-gateway and ingester receive paths; TSDB chunk types stay Vec-backed.
 - `blockStreamingQuerierSeries` chunk sort matches Go `slices.SortFunc` via `sort_aggr_chunks_by_min_time` (Go-pdqsort, strict-increasing fast path); parity fix for >12 chunks with equal MinTime. `header_num_samples`, COW adds, owned/borrowed adapters.

@@ -5,7 +5,7 @@
 
 use base64::Engine as _;
 use mimir_conformance::oracle::{
-    ensure_go_oracle_built, invoke_oracle, ChunkResponse, DecodeChunkRequest, EncodeChunkRequest,
+    ensure_go_oracle_built, invoke_oracle, ChunkSampleJson, DecodeChunkRequest, EncodeChunkRequest,
     HistogramJson, SpanJson,
 };
 use mimir_storage::chunk::prometheus_chunk::new_from_encoding_id_and_bytes;
@@ -13,6 +13,7 @@ use mimir_storage::chunk::{
     Batch, Encoding as StorageEncoding, HistogramPool, ValueType as ChunkValueType,
 };
 use mimir_tsdb::chunkenc::{FloatHistogram, Histogram, CUSTOM_BUCKETS_SCHEMA};
+use serde::{Deserialize, Serialize};
 
 const B64: base64::engine::general_purpose::GeneralPurpose =
     base64::engine::general_purpose::STANDARD;
@@ -352,53 +353,71 @@ fn float_hist_json(
     }
 }
 
-fn encode_json(encoding: Enc, histograms: &[HistogramJson]) -> Result<Vec<u8>, String> {
-    let response: ChunkResponse = invoke_oracle(
-        "encode-chunk",
-        &EncodeChunkRequest {
-            encoding: encoding.oracle_id(),
-            samples: Vec::new(),
-            histograms: histograms.to_vec(),
-        },
-    )
-    .map_err(|err| err.to_string())?;
-    B64.decode(response.bytes_b64)
-        .map_err(|err| err.to_string())
+#[derive(Deserialize)]
+struct BatchEncodeOut {
+    #[serde(default)]
+    chunk_b64: String,
+    #[serde(default)]
+    err: String,
 }
 
-fn encode_xor2(samples: &[(i64, f64)]) -> Result<Vec<u8>, String> {
-    let response: ChunkResponse = invoke_oracle(
-        "encode-chunk",
-        &EncodeChunkRequest {
+#[derive(Deserialize)]
+struct BatchDecodeOut {
+    #[serde(default)]
+    err: String,
+    #[serde(default)]
+    samples: Vec<ChunkSampleJson>,
+    #[serde(default)]
+    histograms: Vec<HistogramJson>,
+}
+
+#[derive(Serialize)]
+struct PrefixChunkIn {
+    encoding: u8,
+    chunk_b64: String,
+}
+
+const ORACLE_BATCH: usize = 500;
+const PREFIX_ORACLE_BATCH: usize = 250;
+
+fn encode_request(chunk: &GenChunk) -> EncodeChunkRequest {
+    if chunk.encoding == Enc::Xor2 {
+        return EncodeChunkRequest {
             encoding: Enc::Xor2.oracle_id(),
-            samples: samples
+            samples: chunk
+                .xor2_samples
                 .iter()
-                .map(|&(t, v)| mimir_conformance::oracle::ChunkSampleJson {
+                .map(|&(t, v)| ChunkSampleJson {
                     st: t.saturating_sub(101),
                     t,
                     v,
                 })
                 .collect(),
             histograms: Vec::new(),
-        },
-    )
-    .map_err(|err| err.to_string())?;
-    B64.decode(response.bytes_b64)
-        .map_err(|err| err.to_string())
+        };
+    }
+    EncodeChunkRequest {
+        encoding: chunk.encoding.oracle_id(),
+        samples: Vec::new(),
+        histograms: chunk.histograms.clone(),
+    }
 }
 
-fn decode_go(encoding: Enc, raw: &[u8]) -> Result<ChunkResponse, String> {
-    if raw.len() < 3 {
-        return Err("short chunk header".into());
-    }
-    invoke_oracle(
-        "decode-chunk",
-        &DecodeChunkRequest {
-            encoding: encoding.oracle_id(),
-            bytes_b64: B64.encode(raw),
-        },
-    )
-    .map_err(|err| err.to_string())
+fn encode_batch(chunks: &[GenChunk]) -> Vec<Result<Vec<u8>, String>> {
+    let requests: Vec<EncodeChunkRequest> = chunks.iter().map(encode_request).collect();
+    let responses: Vec<BatchEncodeOut> =
+        invoke_oracle("encode-chunks-batch", &requests).expect("encode-chunks-batch");
+    assert_eq!(responses.len(), chunks.len());
+    responses
+        .into_iter()
+        .map(|r| {
+            if r.err.is_empty() {
+                B64.decode(r.chunk_b64).map_err(|err| err.to_string())
+            } else {
+                Err(r.err)
+            }
+        })
+        .collect()
 }
 
 fn out_from_go(h: &HistogramJson) -> Out {
@@ -588,8 +607,10 @@ fn rust_storage_scan(encoding: Enc, raw: &[u8]) -> Result<Vec<Out>, String> {
     rust_scan(encoding, raw)
 }
 
-fn go_decode_values(encoding: Enc, raw: &[u8]) -> Result<Vec<Out>, String> {
-    let response = decode_go(encoding, raw)?;
+fn go_values(encoding: Enc, response: &BatchDecodeOut) -> Result<Vec<Out>, String> {
+    if !response.err.is_empty() {
+        return Err(response.err.clone());
+    }
     Ok(match encoding {
         Enc::Xor2 => response
             .samples
@@ -805,21 +826,35 @@ fn generate_chunk(rng: &mut Rng, encoding: Enc, case_idx: usize, samples: usize)
     }
 }
 
-fn encode_generated(chunk: &GenChunk) -> Result<Vec<u8>, String> {
-    if chunk.encoding == Enc::Xor2 {
-        return encode_xor2(&chunk.xor2_samples);
+fn flush_decode_batch(pending: &mut Vec<(GenChunk, String)>) {
+    if pending.is_empty() {
+        return;
     }
-    encode_json(chunk.encoding, &chunk.histograms)
-}
-
-fn assert_go_rust_equal(chunk: &GenChunk, context: &str) {
-    let raw = encode_generated(chunk).unwrap_or_else(|err| panic!("{context} encode: {err}"));
-    let go = go_decode_values(chunk.encoding, &raw)
-        .unwrap_or_else(|err| panic!("{context} go decode: {err}"));
-    let rust = rust_storage_scan(chunk.encoding, &raw)
-        .unwrap_or_else(|err| panic!("{context} rust decode: {err}"));
-    assert_eq!(rust, go, "{context} values");
-    verify_storage_seek_batch(chunk.encoding, &raw, &go, context);
+    let chunks: Vec<GenChunk> = pending.iter().map(|(c, _)| c.clone()).collect();
+    let raws = encode_batch(&chunks);
+    let mut requests = Vec::with_capacity(pending.len());
+    let mut raw_bytes = Vec::with_capacity(pending.len());
+    for ((chunk, context), raw) in pending.iter().zip(raws) {
+        let raw = raw.unwrap_or_else(|err| panic!("{context} encode: {err}"));
+        assert!(raw.len() >= 3, "{context} go decode: short chunk header");
+        requests.push(DecodeChunkRequest {
+            encoding: chunk.encoding.oracle_id(),
+            bytes_b64: B64.encode(&raw),
+        });
+        raw_bytes.push(raw);
+    }
+    let responses: Vec<BatchDecodeOut> =
+        invoke_oracle("decode-chunks-batch", &requests).expect("decode-chunks-batch");
+    assert_eq!(responses.len(), pending.len());
+    for (((chunk, context), raw), response) in pending.iter().zip(&raw_bytes).zip(&responses) {
+        let go = go_values(chunk.encoding, response)
+            .unwrap_or_else(|err| panic!("{context} go decode: {err}"));
+        let rust = rust_storage_scan(chunk.encoding, raw)
+            .unwrap_or_else(|err| panic!("{context} rust decode: {err}"));
+        assert_eq!(rust, go, "{context} values");
+        verify_storage_seek_batch(chunk.encoding, raw, &go, context);
+    }
+    pending.clear();
 }
 
 #[test]
@@ -828,6 +863,7 @@ fn w8_varbit_go_decode_10k() {
     let mut rng = Rng(0x77a8_b17e_5eed_1234);
     let mut per_encoding = [0usize; 5];
     let mut case_idx = 0usize;
+    let mut pending: Vec<(GenChunk, String)> = Vec::new();
     for encoding in [
         Enc::Histogram,
         Enc::FloatHistogram,
@@ -841,14 +877,15 @@ fn w8_varbit_go_decode_10k() {
                 8 + per % 17
             };
             let chunk = generate_chunk(&mut rng, encoding, case_idx, samples);
-            assert_go_rust_equal(
-                &chunk,
-                &format!(
-                    "{} case={case_idx} samples={samples} schema={}",
-                    encoding.name(),
-                    chunk.schema
-                ),
+            let context = format!(
+                "{} case={case_idx} samples={samples} schema={}",
+                encoding.name(),
+                chunk.schema
             );
+            pending.push((chunk, context));
+            if pending.len() >= ORACLE_BATCH {
+                flush_decode_batch(&mut pending);
+            }
             per_encoding[Enc::ALL.iter().position(|e| *e == encoding).unwrap()] += 1;
             case_idx += 1;
         }
@@ -856,17 +893,19 @@ fn w8_varbit_go_decode_10k() {
     for per in 0..1_000usize {
         let samples = if per < 100 { 1 + per % 3 } else { 8 + per % 17 };
         let chunk = generate_chunk(&mut rng, Enc::Xor2, case_idx, samples);
-        assert_go_rust_equal(
-            &chunk,
-            &format!(
-                "{} case={case_idx} samples={samples} schema={}",
-                Enc::Xor2.name(),
-                chunk.schema
-            ),
+        let context = format!(
+            "{} case={case_idx} samples={samples} schema={}",
+            Enc::Xor2.name(),
+            chunk.schema
         );
+        pending.push((chunk, context));
+        if pending.len() >= ORACLE_BATCH {
+            flush_decode_batch(&mut pending);
+        }
         per_encoding[4] += 1;
         case_idx += 1;
     }
+    flush_decode_batch(&mut pending);
     assert_eq!(per_encoding, [2_500, 2_500, 2_500, 2_500, 1_000]);
 }
 
@@ -877,14 +916,86 @@ fn rust_prefix_result(encoding: Enc, raw: &[u8]) -> Result<Vec<Out>, String> {
     rust_storage_scan(encoding, raw)
 }
 
+#[derive(Default)]
+struct TruncationStats {
+    both_ok: usize,
+    go_err_rust_err: usize,
+    go_ok_rust_err: usize,
+    cases: usize,
+}
+
+fn check_prefix_batch(pending: &mut Vec<(GenChunk, usize)>, stats: &mut TruncationStats) {
+    if pending.is_empty() {
+        return;
+    }
+    let chunks: Vec<GenChunk> = pending.iter().map(|(c, _)| c.clone()).collect();
+    let raws = encode_batch(&chunks);
+    let mut raw_bytes = Vec::with_capacity(raws.len());
+    let mut requests = Vec::with_capacity(raws.len());
+    for ((chunk, _), raw) in pending.iter().zip(raws) {
+        let raw = raw.unwrap_or_else(|err| panic!("{} encode: {err}", chunk.encoding.name()));
+        requests.push(PrefixChunkIn {
+            encoding: chunk.encoding.oracle_id(),
+            chunk_b64: B64.encode(&raw),
+        });
+        raw_bytes.push(raw);
+    }
+    let responses: Vec<Vec<BatchDecodeOut>> =
+        invoke_oracle("decode-chunk-prefixes-batch", &requests)
+            .expect("decode-chunk-prefixes-batch");
+    assert_eq!(responses.len(), raw_bytes.len());
+    for (((chunk, case_idx), raw), per_len) in pending.iter().zip(&raw_bytes).zip(&responses) {
+        let encoding = chunk.encoding;
+        assert_eq!(per_len.len(), raw.len() + 1);
+        for len in 0..=raw.len() {
+            let prefix = &raw[..len];
+            let go = if len < 3 {
+                Err("short chunk header".to_string())
+            } else {
+                go_values(encoding, &per_len[len])
+            };
+            let rust = rust_prefix_result(encoding, prefix);
+            let context = format!(
+                "{} case={case_idx} len={len}/{}",
+                encoding.name(),
+                raw.len()
+            );
+            match (go, rust) {
+                (Ok(want), Ok(got)) => {
+                    assert_eq!(got, want, "{context} prefix values");
+                    stats.both_ok += 1;
+                }
+                (Err(_), Err(_)) => stats.go_err_rust_err += 1,
+                (Ok(_), Err(err)) => {
+                    stats.go_ok_rust_err += 1;
+                    // This is the documented strict-vs-Go short-tail class.
+                    // The Rust prefix must be an UnexpectedEof and the output
+                    // already produced must match the frozen bit-serial decoder
+                    // asserted in w8_varbit_chunk_tests.
+                    assert!(
+                        err.contains("unexpected end") || err.contains("UnexpectedEof"),
+                        "{context} unexpected Go-Ok/Rust-Err class: {err}"
+                    );
+                }
+                (Err(go_err), Ok(got)) => {
+                    panic!(
+                        "{context} Go err but Rust ok ({} samples): {go_err}",
+                        got.len()
+                    );
+                }
+            }
+        }
+        stats.cases += 1;
+    }
+    pending.clear();
+}
+
 #[test]
 fn w8_varbit_go_truncation_1k() {
     ensure_go_oracle_built().expect("go-oracle");
     let mut rng = Rng(0x1234_9876_abcd_ef01);
-    let mut both_ok = 0usize;
-    let mut go_err_rust_err = 0usize;
-    let mut go_ok_rust_err = 0usize;
-    let mut cases = 0usize;
+    let mut stats = TruncationStats::default();
+    let mut pending: Vec<(GenChunk, usize)> = Vec::new();
     for encoding in [
         Enc::Histogram,
         Enc::FloatHistogram,
@@ -893,52 +1004,25 @@ fn w8_varbit_go_truncation_1k() {
     ] {
         for case_idx in 0..250usize {
             let samples = 1 + case_idx % 3;
-            let chunk = generate_chunk(&mut rng, encoding, case_idx, samples);
-            let raw = encode_generated(&chunk)
-                .unwrap_or_else(|err| panic!("{} encode: {err}", encoding.name()));
-            for len in 0..=raw.len() {
-                let prefix = &raw[..len];
-                let go = go_decode_values(encoding, prefix);
-                let rust = rust_prefix_result(encoding, prefix);
-                let context = format!(
-                    "{} case={case_idx} len={len}/{}",
-                    encoding.name(),
-                    raw.len()
-                );
-                match (go, rust) {
-                    (Ok(want), Ok(got)) => {
-                        assert_eq!(got, want, "{context} prefix values");
-                        both_ok += 1;
-                    }
-                    (Err(_), Err(_)) => go_err_rust_err += 1,
-                    (Ok(want), Err(err)) => {
-                        go_ok_rust_err += 1;
-                        // This is the documented strict-vs-Go short-tail class.
-                        // The Rust prefix must be an UnexpectedEof and the output
-                        // already produced must match the frozen bit-serial decoder
-                        // asserted in w8_varbit_chunk_tests.
-                        assert!(
-                            err.contains("unexpected end") || err.contains("UnexpectedEof"),
-                            "{context} unexpected Go-Ok/Rust-Err class: {err}"
-                        );
-                        let _ = want;
-                    }
-                    (Err(go_err), Ok(got)) => {
-                        panic!(
-                            "{context} Go err but Rust ok ({} samples): {go_err}",
-                            got.len()
-                        );
-                    }
-                }
+            pending.push((
+                generate_chunk(&mut rng, encoding, case_idx, samples),
+                case_idx,
+            ));
+            if pending.len() >= PREFIX_ORACLE_BATCH {
+                check_prefix_batch(&mut pending, &mut stats);
             }
-            cases += 1;
         }
     }
-    assert_eq!(cases, 1_000);
-    assert!(both_ok > 0, "no Go-Ok/Rust-Ok prefixes");
-    assert!(go_err_rust_err > 0, "no Go-Err/Rust-Err prefixes");
-    assert!(go_ok_rust_err > 0, "no short-tail Go-Ok/Rust-Err prefixes");
+    check_prefix_batch(&mut pending, &mut stats);
+    assert_eq!(stats.cases, 1_000);
+    assert!(stats.both_ok > 0, "no Go-Ok/Rust-Ok prefixes");
+    assert!(stats.go_err_rust_err > 0, "no Go-Err/Rust-Err prefixes");
+    assert!(
+        stats.go_ok_rust_err > 0,
+        "no short-tail Go-Ok/Rust-Err prefixes"
+    );
     eprintln!(
-        "truncation classes: both_ok={both_ok} go_err_rust_err={go_err_rust_err} go_ok_rust_err={go_ok_rust_err}"
+        "truncation classes: both_ok={} go_err_rust_err={} go_ok_rust_err={}",
+        stats.both_ok, stats.go_err_rust_err, stats.go_ok_rust_err
     );
 }

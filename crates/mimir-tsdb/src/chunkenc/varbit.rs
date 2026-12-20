@@ -496,8 +496,11 @@ mod tests {
     fn varbit_fast_exhaustive_16bit_windows() {
         let mut rng = Rng(0xd1b5_4a32_d192_ed03);
         let mut fill = [0u8; 17];
+        // Debug builds (CI unit tests) take 43s on the full 64 alignments; stride 5
+        // still hits every bit offset modulo 8 and runs the full set in release.
+        let align_step = if cfg!(debug_assertions) { 5 } else { 1 };
         for pattern in 0..=u16::MAX {
-            for align in 0..64usize {
+            for align in (0..64usize).step_by(align_step) {
                 for byte in &mut fill {
                     *byte = rng.next() as u8;
                 }
