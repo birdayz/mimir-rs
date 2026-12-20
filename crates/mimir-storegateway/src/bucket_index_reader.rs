@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use mimir_storage::indexheader::index::{PostingListOffset, Range};
 use mimir_storage::indexheader::{
     IndexHeaderError, LabelFilter, Reader as IndexHeaderReader, SymbolsReader,
@@ -66,11 +66,14 @@ thread_local! {
 /// table of `[offset, index]` slots (O(1) probes instead of a binary search per label). The
 /// table doubles at 50% load; on drop it clears only the slots it used and becomes the
 /// thread's spare.
+#[derive(Debug)]
 struct SymbolTable {
     slots: Vec<[u32; 2]>,
     mask: usize,
     shift: u32,
     offsets: Vec<u32>,
+    slot_indices: Vec<u32>,
+    tmp_to_rank: Vec<u32>,
 }
 
 impl SymbolTable {
@@ -80,6 +83,8 @@ impl SymbolTable {
             mask: 0,
             shift: 32,
             offsets: Vec::new(),
+            slot_indices: Vec::new(),
+            tmp_to_rank: Vec::new(),
         }
     }
 
@@ -90,6 +95,8 @@ impl SymbolTable {
             mask: cap - 1,
             shift: 32 - cap.trailing_zeros(),
             offsets: Vec::new(),
+            slot_indices: Vec::new(),
+            tmp_to_rank: Vec::new(),
         }
     }
 
@@ -109,15 +116,6 @@ impl SymbolTable {
         (offset.wrapping_mul(0x9E37_79B1) >> self.shift) as usize
     }
 
-    #[inline(always)]
-    fn slot_of(&self, offset: u32) -> usize {
-        let mut at = self.home(offset);
-        while self.slots[at][0] != offset {
-            at = (at + 1) & self.mask;
-        }
-        at
-    }
-
     #[cold]
     #[inline(never)]
     fn grow(&mut self) {
@@ -125,18 +123,20 @@ impl SymbolTable {
         self.slots = vec![[EMPTY_SLOT, 0]; cap];
         self.mask = cap - 1;
         self.shift = 32 - cap.trailing_zeros();
-        for i in 0..self.offsets.len() {
-            let mut at = self.home(self.offsets[i]);
+        self.slot_indices.clear();
+        for (tmp_id, &off) in self.offsets.iter().enumerate() {
+            let mut at = self.home(off);
             while self.slots[at][0] != EMPTY_SLOT {
                 at = (at + 1) & self.mask;
             }
-            self.slots[at][0] = self.offsets[i];
+            self.slots[at] = [off, tmp_id as u32];
+            self.slot_indices.push(at as u32);
         }
     }
 
-    /// Dedupes the offsets of `sym_pairs` through the table, sorts only the unique ones and
-    /// records each one's rank. `offsets()` returns the unique offsets in ascending order.
-    fn build(sym_pairs: &[(u32, u32)]) -> Result<Self, String> {
+    /// Single-pass dedup + in-place remapping of `sym_pairs` to dense `tmp_id`s (`0..U`),
+    /// then sorts the `U` unique offsets and populates `tmp_to_rank[tmp_id] = rank`.
+    fn build_and_remap(sym_pairs: &mut [(u32, u32)]) -> Result<Self, String> {
         if sym_pairs.is_empty() {
             return Ok(Self::empty());
         }
@@ -146,20 +146,25 @@ impl SymbolTable {
             .next_power_of_two()
             .clamp(16, SYMBOL_TABLE_INITIAL_SLOTS);
         let mut table = Self::with_capacity(cap);
-        for &(name, value) in sym_pairs {
-            for offset in [name, value] {
+        for (name_ref, value_ref) in sym_pairs.iter_mut() {
+            for off_ref in [name_ref, value_ref] {
+                let offset = *off_ref;
                 if offset == EMPTY_SLOT {
                     return Err(format!("symbol {offset} was not resolved"));
                 }
                 let mut at = table.home(offset);
                 loop {
-                    let key = table.slots[at][0];
+                    let [key, existing_tmp] = table.slots[at];
                     if key == offset {
+                        *off_ref = existing_tmp;
                         break;
                     }
                     if key == EMPTY_SLOT {
-                        table.slots[at][0] = offset;
+                        let tmp_id = table.offsets.len() as u32;
+                        table.slots[at] = [offset, tmp_id];
                         table.offsets.push(offset);
+                        table.slot_indices.push(at as u32);
+                        *off_ref = tmp_id;
                         if table.offsets.len() * 2 >= table.slots.len() {
                             table.grow();
                         }
@@ -169,12 +174,27 @@ impl SymbolTable {
                 }
             }
         }
-        table.offsets.sort_unstable();
-        for rank in 0..table.offsets.len() {
-            let at = table.slot_of(table.offsets[rank]);
-            table.slots[at][1] = rank as u32;
+        let u = table.offsets.len();
+        let mut order: Vec<(u32, u32)> = table
+            .offsets
+            .iter()
+            .enumerate()
+            .map(|(tmp_id, &off)| (off, tmp_id as u32))
+            .collect();
+        order.sort_unstable_by_key(|&(off, _)| off);
+        table.offsets.clear();
+        table.tmp_to_rank.resize(u, 0);
+        for (rank, &(off, tmp_id)) in order.iter().enumerate() {
+            table.offsets.push(off);
+            table.tmp_to_rank[tmp_id as usize] = rank as u32;
         }
         Ok(table)
+    }
+
+    #[cfg(test)]
+    fn build(sym_pairs: &[(u32, u32)]) -> Result<Self, String> {
+        let mut copy = sym_pairs.to_vec();
+        Self::build_and_remap(&mut copy)
     }
 
     /// The unique offsets in ascending order; an offset's rank is its index here.
@@ -183,22 +203,30 @@ impl SymbolTable {
         &self.offsets
     }
 
+    #[cfg(test)]
     #[inline(always)]
-    fn index_of(&self, offset: u32) -> Option<usize> {
+    fn tmp_id_of(&self, offset: u32) -> Option<u32> {
         if self.slots.is_empty() || offset == EMPTY_SLOT {
             return None;
         }
         let mut at = self.home(offset);
         loop {
-            let [key, rank] = self.slots[at];
+            let [key, tmp_id] = self.slots[at];
             if key == offset {
-                return Some(rank as usize);
+                return Some(tmp_id);
             }
             if key == EMPTY_SLOT {
                 return None;
             }
             at = (at + 1) & self.mask;
         }
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    fn index_of(&self, offset: u32) -> Option<usize> {
+        self.tmp_id_of(offset)
+            .map(|tmp_id| self.tmp_to_rank[tmp_id as usize] as usize)
     }
 }
 
@@ -207,9 +235,8 @@ impl Drop for SymbolTable {
         if self.slots.is_empty() || self.slots.len() > SYMBOL_TABLE_MAX_SPARE_SLOTS {
             return;
         }
-        for i in 0..self.offsets.len() {
-            let at = self.slot_of(self.offsets[i]);
-            self.slots[at] = [EMPTY_SLOT, 0];
+        for &at in &self.slot_indices {
+            self.slots[at as usize] = [EMPTY_SLOT, 0];
         }
         let slots = std::mem::take(&mut self.slots);
         let _ = SPARE_SYMBOL_SLOTS.try_with(|spare| {
@@ -632,23 +659,33 @@ impl BucketIndexReader {
             ranges.push((start, sym_pairs.len()));
             all_metas.push(metas);
         }
-        let table = SymbolTable::build(&sym_pairs)?;
+        let table = SymbolTable::build_and_remap(&mut sym_pairs)?;
         let Some(resolved) = self.resolve_symbols_packed(table.offsets())? else {
             return ids.iter().map(|id| per_series(*id)).collect();
         };
         let strs = resolved.strs();
+        let symbols_lex_sorted = strs.windows(2).all(|w| w[0] <= w[1]);
         let mut scratch: Vec<(&str, u32, u32)> = Vec::new();
-        let mut out = Vec::with_capacity(ids.len());
-        for ((start, end), metas) in ranges.into_iter().zip(all_metas) {
-            let labels = Self::labels_from_symbols(
+        let mut labels_buf = if sym_pairs.is_empty() {
+            BytesMut::new()
+        } else {
+            BytesMut::with_capacity(sym_pairs.len().saturating_mul(24).max(resolved.data.len()))
+        };
+        let mut label_ranges = Vec::with_capacity(ranges.len());
+        for &(start, end) in &ranges {
+            let range = Self::labels_from_symbols_into(
                 &sym_pairs[start..end],
-                &table,
+                &table.tmp_to_rank,
                 &strs,
                 &resolved.encoded,
+                symbols_lex_sorted,
                 &mut scratch,
+                &mut labels_buf,
             )?;
-            out.push((labels, metas));
+            label_ranges.push(range);
         }
+        let batch_labels = EncodedLabelStrings::finish_batch_labels(labels_buf, &label_ranges);
+        let out: Vec<(Labels, Vec<ChunkMeta>)> = batch_labels.into_iter().zip(all_metas).collect();
         self.stats.update(|s| {
             s.series_processed += ids.len();
             s.series_processed_size_sum += size_sum;
@@ -784,7 +821,7 @@ impl BucketIndexReader {
             });
         }
 
-        let table = SymbolTable::build(&sym_pairs)?;
+        let table = SymbolTable::build_and_remap(&mut sym_pairs)?;
         let resolved = if table.offsets().is_empty() {
             PackedSymbols::empty()
         } else {
@@ -792,28 +829,53 @@ impl BucketIndexReader {
                 .ok_or_else(|| "symbols reader unavailable".to_string())?
         };
         let strs = resolved.strs();
+        let symbols_lex_sorted = strs.windows(2).all(|w| w[0] <= w[1]);
         let mut scratch: Vec<(&str, u32, u32)> = Vec::new();
         let known_owned = known_owned.filter(|known| known.len() == ids.len());
-        let mut kept: Vec<(SeriesRef, (u32, u32), Labels)> = Vec::with_capacity(slots.len());
+        let mut labels_buf = if sym_pairs.is_empty() {
+            BytesMut::new()
+        } else {
+            BytesMut::with_capacity(sym_pairs.len().saturating_mul(24).max(resolved.data.len()))
+        };
+        let mut kept_slots: Vec<(SeriesRef, (u32, u32), Option<Labels>, usize)> =
+            Vec::with_capacity(slots.len());
+        let mut label_ranges: Vec<(usize, usize)> = Vec::with_capacity(slots.len());
         let mut kept_known = known_owned.map(|_| Vec::with_capacity(slots.len()));
         for (idx, slot) in slots.into_iter().enumerate() {
             if !slot.keep {
                 continue;
             }
-            let labels = match slot.labels {
-                Some(labels) => labels,
-                None => Self::labels_from_symbols(
-                    &sym_pairs[slot.sym_start..slot.sym_end],
-                    &table,
-                    &strs,
-                    &resolved.encoded,
-                    &mut scratch,
-                )?,
-            };
+            match slot.labels {
+                Some(labels) => {
+                    kept_slots.push((slot.id, slot.refs, Some(labels), usize::MAX));
+                }
+                None => {
+                    let range = Self::labels_from_symbols_into(
+                        &sym_pairs[slot.sym_start..slot.sym_end],
+                        &table.tmp_to_rank,
+                        &strs,
+                        &resolved.encoded,
+                        symbols_lex_sorted,
+                        &mut scratch,
+                        &mut labels_buf,
+                    )?;
+                    let ridx = label_ranges.len();
+                    label_ranges.push(range);
+                    kept_slots.push((slot.id, slot.refs, None, ridx));
+                }
+            }
             if let (Some(kept_known), Some(known)) = (&mut kept_known, known_owned) {
                 kept_known.push(known[idx]);
             }
-            kept.push((slot.id, slot.refs, labels));
+        }
+        let mut batch_labels = EncodedLabelStrings::finish_batch_labels(labels_buf, &label_ranges);
+        let mut kept: Vec<(SeriesRef, (u32, u32), Labels)> = Vec::with_capacity(kept_slots.len());
+        for (id, refs, pre_labels, ridx) in kept_slots {
+            let labels = match pre_labels {
+                Some(labels) => labels,
+                None => std::mem::replace(&mut batch_labels[ridx], Labels::empty()),
+            };
+            kept.push((id, refs, labels));
         }
         let mut shard_hashes: Vec<u64> = Vec::new();
         let sharded = match (shard, hasher) {
@@ -890,6 +952,81 @@ impl BucketIndexReader {
         Ok(Some(PackedSymbols::new(data, bounds)))
     }
 
+    fn labels_from_symbols_into<'a>(
+        remapped_pairs: &[(u32, u32)],
+        tmp_to_rank: &[u32],
+        strs: &[&'a str],
+        encoded: &EncodedLabelStrings,
+        symbols_lex_sorted: bool,
+        scratch: &mut Vec<(&'a str, u32, u32)>,
+        dst: &mut BytesMut,
+    ) -> Result<(usize, usize), String> {
+        let start = dst.len();
+        if symbols_lex_sorted {
+            let mut prev_ni = 0u32;
+            let mut sorted = true;
+            for &(name_tmp, val_tmp) in remapped_pairs {
+                let ni = *tmp_to_rank
+                    .get(name_tmp as usize)
+                    .ok_or_else(|| format!("symbol {name_tmp} was not resolved"))?;
+                let vi = *tmp_to_rank
+                    .get(val_tmp as usize)
+                    .ok_or_else(|| format!("symbol {val_tmp} was not resolved"))?;
+                if (ni as usize) >= encoded.len() || (vi as usize) >= encoded.len() {
+                    let bad = if (ni as usize) >= encoded.len() {
+                        name_tmp
+                    } else {
+                        val_tmp
+                    };
+                    return Err(format!("symbol {bad} was not resolved"));
+                }
+                sorted &= prev_ni <= ni;
+                prev_ni = ni;
+                dst.extend_from_slice(encoded.encoded(ni as usize));
+                dst.extend_from_slice(encoded.encoded(vi as usize));
+            }
+            if sorted {
+                return Ok((start, dst.len()));
+            }
+            dst.truncate(start);
+        }
+
+        scratch.clear();
+        scratch.reserve(remapped_pairs.len());
+        let mut sorted = true;
+        let mut prev: &str = "";
+        for &(name_tmp, val_tmp) in remapped_pairs {
+            let ni = *tmp_to_rank
+                .get(name_tmp as usize)
+                .ok_or_else(|| format!("symbol {name_tmp} was not resolved"))?;
+            let vi = *tmp_to_rank
+                .get(val_tmp as usize)
+                .ok_or_else(|| format!("symbol {val_tmp} was not resolved"))?;
+            if (ni as usize) >= strs.len() || (vi as usize) >= strs.len() {
+                let bad = if (ni as usize) >= strs.len() {
+                    name_tmp
+                } else {
+                    val_tmp
+                };
+                return Err(format!("symbol {bad} was not resolved"));
+            }
+            let name = strs[ni as usize];
+            sorted &= prev <= name;
+            prev = name;
+            scratch.push((name, ni, vi));
+        }
+        if !sorted {
+            scratch.sort_by(|a, b| a.0.cmp(b.0));
+        }
+        Ok(encoded.append_sorted_indices_to(
+            scratch
+                .iter()
+                .map(|&(_, ni, vi)| (ni as usize, vi as usize)),
+            dst,
+        ))
+    }
+
+    #[cfg(test)]
     fn labels_from_symbols<'a>(
         sym_pairs: &[(u32, u32)],
         table: &SymbolTable,
@@ -897,30 +1034,31 @@ impl BucketIndexReader {
         encoded: &EncodedLabelStrings,
         scratch: &mut Vec<(&'a str, u32, u32)>,
     ) -> Result<Labels, String> {
-        scratch.clear();
-        scratch.reserve(sym_pairs.len());
-        let mut sorted = true;
-        let mut prev: &str = "";
+        let mut remapped = Vec::with_capacity(sym_pairs.len());
         for &(name_offset, value_offset) in sym_pairs {
-            let ni = table
-                .index_of(name_offset)
+            let n_tmp = table
+                .tmp_id_of(name_offset)
                 .ok_or_else(|| format!("symbol {name_offset} was not resolved"))?;
-            let vi = table
-                .index_of(value_offset)
+            let v_tmp = table
+                .tmp_id_of(value_offset)
                 .ok_or_else(|| format!("symbol {value_offset} was not resolved"))?;
-            let name = strs[ni];
-            sorted &= prev <= name;
-            prev = name;
-            scratch.push((name, ni as u32, vi as u32));
+            remapped.push((n_tmp, v_tmp));
         }
-        if !sorted {
-            scratch.sort_by(|a, b| a.0.cmp(b.0));
-        }
-        Ok(encoded.labels_from_sorted_indices(
-            scratch
-                .iter()
-                .map(|&(_, ni, vi)| (ni as usize, vi as usize)),
-        ))
+        let symbols_lex_sorted = strs.windows(2).all(|w| w[0] <= w[1]);
+        let mut buf = BytesMut::new();
+        let range = Self::labels_from_symbols_into(
+            &remapped,
+            &table.tmp_to_rank,
+            strs,
+            encoded,
+            symbols_lex_sorted,
+            scratch,
+            &mut buf,
+        )?;
+        Ok(EncodedLabelStrings::finish_batch_labels(buf, &[range])
+            .into_iter()
+            .next()
+            .unwrap())
     }
 
     fn decode_symbol_pairs(dec: &mut Decbuf<'_>, out: &mut Vec<(u32, u32)>) -> Result<(), String> {
@@ -2347,6 +2485,73 @@ mod perf_w3_symbol_table_tests {
         )
         .unwrap_err();
         assert!(err.contains("was not resolved"), "{err}");
+    }
+
+    #[test]
+    fn build_and_remap_unsorted_symbols_and_drop_reuse() {
+        // Unsorted symbol table (symbols_lex_sorted == false): ["z_lbl", "a_lbl", "val"]
+        let resolved = PackedSymbols::new("z_lbla_lblval".to_string(), vec![0, 5, 10, 13]);
+        let strs = resolved.strs();
+        assert!(!strs.windows(2).all(|w| w[0] <= w[1]));
+
+        let mut sym_pairs = [(10u32, 30u32), (20, 30)];
+        let table = SymbolTable::build_and_remap(&mut sym_pairs).unwrap();
+        assert_eq!(table.offsets(), &[10, 20, 30]);
+        let mut scratch = Vec::new();
+        let mut buf = BytesMut::new();
+        let range = BucketIndexReader::labels_from_symbols_into(
+            &sym_pairs,
+            &table.tmp_to_rank,
+            &strs,
+            &resolved.encoded,
+            false,
+            &mut scratch,
+            &mut buf,
+        )
+        .unwrap();
+        let labels = EncodedLabelStrings::finish_batch_labels(buf, &[range])
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(
+            labels,
+            Labels::from_sorted_slice(&[("a_lbl", "val"), ("z_lbl", "val")])
+        );
+
+        // Sorted symbol table + unsorted pairs triggers rollback and scratch sort.
+        let sorted_res = PackedSymbols::new("a_lblvalz_lbl".to_string(), vec![0, 5, 8, 13]);
+        let sorted_strs = sorted_res.strs();
+        let mut unsorted_pairs = [(30u32, 20u32), (10, 20)];
+        let table2 = SymbolTable::build_and_remap(&mut unsorted_pairs).unwrap();
+        let mut buf2 = BytesMut::new();
+        let range2 = BucketIndexReader::labels_from_symbols_into(
+            &unsorted_pairs,
+            &table2.tmp_to_rank,
+            &sorted_strs,
+            &sorted_res.encoded,
+            true,
+            &mut scratch,
+            &mut buf2,
+        )
+        .unwrap();
+        let labels2 = EncodedLabelStrings::finish_batch_labels(buf2, &[range2])
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(
+            labels2,
+            Labels::from_sorted_slice(&[("a_lbl", "val"), ("z_lbl", "val")])
+        );
+
+        // u32::MAX returns exact error and Drop clears slots before TLS reuse.
+        let err = SymbolTable::build_and_remap(&mut [(1, u32::MAX)]).unwrap_err();
+        assert_eq!(err, format!("symbol {} was not resolved", u32::MAX));
+        drop(table);
+        drop(table2);
+        let reused = SymbolTable::build_and_remap(&mut [(99, 100)]).unwrap();
+        assert_eq!(reused.offsets(), &[99, 100]);
+        assert_eq!(reused.index_of(10), None);
+        assert_eq!(reused.index_of(99), Some(0));
     }
 }
 

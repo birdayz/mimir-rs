@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use mimir_proto::compat::ValidStringLabels;
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -260,6 +260,40 @@ impl EncodedLabelStrings {
         Labels {
             data: Bytes::from(data),
         }
+    }
+
+    /// Appends the `stringlabels`-encoded bytes for sorted `(name, value)` index pairs
+    /// directly into `dst`, returning the `[start, end)` byte range within `dst`.
+    ///
+    /// Pair with [`Self::finish_batch_labels`] to materialize `Vec<Labels>` from a single
+    /// shared `BytesMut` allocation.
+    #[inline]
+    pub fn append_sorted_indices_to<I>(&self, pairs: I, dst: &mut BytesMut) -> (usize, usize)
+    where
+        I: IntoIterator<Item = (usize, usize)>,
+    {
+        let start = dst.len();
+        for (n, v) in pairs {
+            dst.extend_from_slice(self.encoded(n));
+            dst.extend_from_slice(self.encoded(v));
+        }
+        (start, dst.len())
+    }
+
+    /// Freezes `buf` once and slices out one [`Labels`] per `(start, end)` range produced by
+    /// [`Self::append_sorted_indices_to`]. Empty ranges produce [`Labels::empty()`].
+    pub fn finish_batch_labels(buf: BytesMut, ranges: &[(usize, usize)]) -> Vec<Labels> {
+        let frozen = buf.freeze();
+        let mut out = Vec::with_capacity(ranges.len());
+        for &(start, end) in ranges {
+            let data = if start == end {
+                Bytes::new()
+            } else {
+                frozen.slice(start..end)
+            };
+            out.push(Labels { data });
+        }
+        out
     }
 }
 
@@ -5017,6 +5051,67 @@ mod tests {
         // Valid pair followed by malformed pair yields only the valid pair.
         let got: Vec<(&str, &str)> = iter_stringlabels(&[1, b'a', 1, b'b', 5, b'x']).collect();
         assert_eq!(got, vec![("a", "b")]);
+    }
+
+    #[test]
+    fn encoded_label_strings_batch_arena_matches_from_sorted_slice() {
+        let mut strings: Vec<String> = vec![
+            String::new(),
+            "__name__".to_string(),
+            "job".to_string(),
+            "instance".to_string(),
+            "a".repeat(254),
+            "b".repeat(255),
+            "c".repeat(256),
+            "d".repeat(512),
+            "metric_αβγ".to_string(),
+        ];
+        for i in 0..1000usize {
+            strings.push(format!("pod_{i:04}"));
+        }
+        let mut enc = EncodedLabelStrings::with_capacity(strings.len(), 0);
+        for s in &strings {
+            enc.push(s);
+        }
+
+        let mut expected = Vec::with_capacity(1004);
+        let mut buf = BytesMut::new();
+        let mut ranges = Vec::with_capacity(1004);
+
+        let edge_cases: &[&[(usize, usize)]] = &[
+            &[],
+            &[(0, 0)],
+            &[(1, 4), (4, 5), (5, 6), (6, 7)],
+            &[(1, 8), (2, 0)],
+        ];
+        for pairs in edge_cases {
+            let slice: Vec<(&str, &str)> = pairs
+                .iter()
+                .map(|&(n, v)| (strings[n].as_str(), strings[v].as_str()))
+                .collect();
+            expected.push(Labels::from_sorted_slice(&slice));
+            ranges.push(enc.append_sorted_indices_to(pairs.iter().copied(), &mut buf));
+        }
+        for i in 0..1000usize {
+            let pod_idx = 9 + i;
+            let pairs = [(1usize, 8usize), (3usize, pod_idx), (2usize, 2usize)];
+            let slice = [
+                (strings[1].as_str(), strings[8].as_str()),
+                (strings[3].as_str(), strings[pod_idx].as_str()),
+                (strings[2].as_str(), strings[2].as_str()),
+            ];
+            expected.push(Labels::from_sorted_slice(&slice));
+            ranges.push(enc.append_sorted_indices_to(pairs, &mut buf));
+        }
+
+        let actual = EncodedLabelStrings::finish_batch_labels(buf, &ranges);
+        assert_eq!(actual.len(), expected.len());
+        assert!(actual[0].is_empty());
+        assert_eq!(actual[0], Labels::empty());
+        for (idx, (got, want)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(got.as_bytes(), want.as_bytes(), "series {idx}");
+            assert_eq!(got.hash(), want.hash(), "hash {idx}");
+        }
     }
 }
 

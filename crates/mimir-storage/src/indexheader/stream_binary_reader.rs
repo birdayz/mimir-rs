@@ -118,6 +118,7 @@ pub struct StreamBinaryReader {
     sparse_sample_factor: usize,
     postings_offsets_remote: bool,
     name_symbols: Arc<HashMap<u32, String>>,
+    sorted_name_symbols: Arc<[(u32, String)]>,
     value_symbols: Mutex<[CachedSymbol; VALUE_SYMBOLS_CACHE_SIZE]>,
     closed: AtomicBool,
 }
@@ -321,12 +322,17 @@ impl StreamBinaryReader {
         .map_err(index_error)?;
 
         let mut name_symbols = HashMap::with_capacity(label_names.len());
+        let mut sorted_name_symbols = Vec::with_capacity(label_names.len());
         symbols_table
             .for_each_symbol(&label_names, |sym, offset| {
-                name_symbols.insert(offset, sym.to_string());
+                let s = sym.to_string();
+                if name_symbols.insert(offset, s.clone()).is_none() {
+                    sorted_name_symbols.push((offset, s));
+                }
                 Ok(())
             })
             .map_err(index_error)?;
+        sorted_name_symbols.sort_unstable_by_key(|&(offset, _)| offset);
 
         Ok(Self {
             index_header_version,
@@ -339,6 +345,7 @@ impl StreamBinaryReader {
             sparse_sample_factor,
             postings_offsets_remote,
             name_symbols: Arc::new(name_symbols),
+            sorted_name_symbols: Arc::from(sorted_name_symbols),
             value_symbols: Mutex::new(std::array::from_fn(|_| CachedSymbol::default())),
             closed: AtomicBool::new(false),
         })
@@ -426,7 +433,7 @@ impl StreamBinaryReader {
     pub async fn symbols_reader(&self) -> Result<Arc<dyn SymbolsReader>> {
         check_not_closed(&self.closed)?;
         Ok(Arc::new(CachedLabelNamesSymbolsReader {
-            label_names: Arc::clone(&self.name_symbols),
+            sorted_label_names: Arc::clone(&self.sorted_name_symbols),
             inner: Mutex::new(self.symbols_table.reader()),
         }))
     }
@@ -559,14 +566,17 @@ impl super::header::Reader for StreamBinaryReader {
 
 /// Go: cachedLabelNamesSymbolsReader.
 pub struct CachedLabelNamesSymbolsReader {
-    label_names: Arc<HashMap<u32, String>>,
+    sorted_label_names: Arc<[(u32, String)]>,
     inner: Mutex<SymbolsTableReaderV2>,
 }
 
 impl SymbolsReader for CachedLabelNamesSymbolsReader {
     fn read(&self, offset: u32) -> Result<String> {
-        if let Some(symbol) = self.label_names.get(&offset) {
-            return Ok(symbol.clone());
+        if let Ok(idx) = self
+            .sorted_label_names
+            .binary_search_by_key(&offset, |&(o, _)| o)
+        {
+            return Ok(self.sorted_label_names[idx].1.clone());
         }
         let mut inner = self.inner.lock();
         super::index::SymbolsReader::read(&mut *inner, offset).map_err(index_error)
@@ -580,7 +590,7 @@ impl SymbolsReader for CachedLabelNamesSymbolsReader {
     ) -> Result<()> {
         let mut inner = self.inner.lock();
         inner
-            .read_batch_into(offsets, Some(&self.label_names), out_data, out_bounds)
+            .read_batch_into_sorted_cache(offsets, &self.sorted_label_names, out_data, out_bounds)
             .map_err(index_error)
     }
 

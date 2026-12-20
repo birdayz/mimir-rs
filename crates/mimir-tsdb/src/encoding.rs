@@ -232,6 +232,17 @@ impl<'a> Decbuf<'a> {
                 self.buf = rest;
                 Ok(u64::from(b0 & 0x7f) | (u64::from(b1) << 7))
             }
+            [b0, b1, b2, ref rest @ ..] if b2 < 0x80 => {
+                self.buf = rest;
+                Ok(u64::from(b0 & 0x7f) | (u64::from(b1 & 0x7f) << 7) | (u64::from(b2) << 14))
+            }
+            [b0, b1, b2, b3, ref rest @ ..] if b3 < 0x80 => {
+                self.buf = rest;
+                Ok(u64::from(b0 & 0x7f)
+                    | (u64::from(b1 & 0x7f) << 7)
+                    | (u64::from(b2 & 0x7f) << 14)
+                    | (u64::from(b3) << 21))
+            }
             _ => self.uvarint64_slow(),
         }
     }
@@ -278,8 +289,13 @@ impl<'a> Decbuf<'a> {
     #[inline]
     pub fn uvarint_str(&mut self) -> Result<&'a str, EncodingError> {
         let b = self.uvarint_bytes()?;
-        simdutf8::basic::from_utf8(b).map_err(|_| EncodingError::InvalidUtf8)
+        from_utf8_simd(b).map_err(|_| EncodingError::InvalidUtf8)
     }
+}
+
+#[inline]
+pub fn from_utf8_simd(bytes: &[u8]) -> Result<&str, simdutf8::basic::Utf8Error> {
+    simdutf8::basic::from_utf8(bytes)
 }
 
 /// Encodes `v` as unsigned LEB128 into `out` and returns bytes written.
@@ -301,6 +317,17 @@ pub fn decode_uvarint(buf: &[u8]) -> Option<(u64, usize)> {
     match *buf {
         [b0, ..] if b0 < 0x80 => Some((u64::from(b0), 1)),
         [b0, b1, ..] if b1 < 0x80 => Some((u64::from(b0 & 0x7f) | (u64::from(b1) << 7), 2)),
+        [b0, b1, b2, ..] if b2 < 0x80 => Some((
+            u64::from(b0 & 0x7f) | (u64::from(b1 & 0x7f) << 7) | (u64::from(b2) << 14),
+            3,
+        )),
+        [b0, b1, b2, b3, ..] if b3 < 0x80 => Some((
+            u64::from(b0 & 0x7f)
+                | (u64::from(b1 & 0x7f) << 7)
+                | (u64::from(b2 & 0x7f) << 14)
+                | (u64::from(b3) << 21),
+            4,
+        )),
         _ => decode_uvarint_slow(buf),
     }
 }
@@ -955,3 +982,97 @@ pub mod fileutil {
 
 #[cfg(test)]
 mod perf_w6e_uvarint_tests;
+
+#[cfg(test)]
+mod w9_p3_uvarint_tests {
+    use super::*;
+
+    fn encode(v: u64) -> Vec<u8> {
+        let mut out = [0u8; 10];
+        let n = put_uvarint(&mut out, v);
+        out[..n].to_vec()
+    }
+
+    #[test]
+    fn exhaustive_1_to_10_byte_uvarint_boundaries_and_errors() {
+        let cases: &[(u64, usize)] = &[
+            (0, 1),
+            (127, 1),
+            (128, 2),
+            (16_383, 2),
+            (16_384, 3),
+            ((1 << 21) - 1, 3),
+            (1 << 21, 4),
+            ((1 << 28) - 1, 4),
+            (1 << 28, 5),
+            ((1 << 35) - 1, 5),
+            (1 << 35, 6),
+            ((1 << 42) - 1, 6),
+            (1 << 42, 7),
+            ((1 << 49) - 1, 7),
+            (1 << 49, 8),
+            ((1 << 56) - 1, 8),
+            (1 << 56, 9),
+            ((1 << 63) - 1, 9),
+            (1 << 63, 10),
+            (u64::MAX, 10),
+        ];
+        for &(val, expected_len) in cases {
+            let mut bytes = encode(val);
+            assert_eq!(bytes.len(), expected_len, "val={val}");
+            bytes.extend_from_slice(&[0x5A, 0x01]);
+            let mut dec = Decbuf::new(&bytes);
+            assert_eq!(dec.uvarint64(), Ok(val), "val={val}");
+            assert_eq!(dec.remaining(), &[0x5A, 0x01]);
+            assert_eq!(decode_uvarint(&bytes), Some((val, expected_len)));
+        }
+
+        // Non-minimal 3-byte and 4-byte encodings match Go binary.Uvarint.
+        for raw in [&[0x80u8, 0x80, 0x00][..], &[0x80u8, 0x80, 0x80, 0x00][..]] {
+            let mut dec = Decbuf::new(raw);
+            assert_eq!(dec.uvarint64(), Ok(0));
+            assert!(dec.is_empty());
+            assert_eq!(decode_uvarint(raw), Some((0, raw.len())));
+        }
+
+        // Truncated 1..4 byte inputs return InvalidSize without advancing.
+        for truncated in [
+            &[0x80u8][..],
+            &[0x80, 0x80][..],
+            &[0x80, 0x80, 0x80][..],
+            &[0x80, 0x80, 0x80, 0x80][..],
+        ] {
+            let mut dec = Decbuf::new(truncated);
+            assert_eq!(dec.uvarint64(), Err(EncodingError::InvalidSize));
+            assert_eq!(dec.remaining(), truncated);
+            assert_eq!(decode_uvarint(truncated), None);
+        }
+
+        // Overflow: 10th byte > 1 and 11th byte return InvalidVarint.
+        let overflow_10th = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        assert_eq!(
+            Decbuf::new(&overflow_10th).uvarint64(),
+            Err(EncodingError::InvalidVarint)
+        );
+        assert_eq!(decode_uvarint(&overflow_10th), None);
+
+        let overflow_11th = [
+            0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00,
+        ];
+        assert_eq!(
+            Decbuf::new(&overflow_11th).uvarint64(),
+            Err(EncodingError::InvalidVarint)
+        );
+        assert_eq!(decode_uvarint(&overflow_11th), None);
+    }
+
+    #[test]
+    fn from_utf8_simd_matches_std() {
+        assert_eq!(from_utf8_simd(b"").unwrap(), "");
+        assert_eq!(
+            from_utf8_simd(b"hello_world_\xcf\x80").unwrap(),
+            "hello_world_π"
+        );
+        assert!(from_utf8_simd(b"bad\xff\xfeutf8").is_err());
+    }
+}

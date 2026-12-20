@@ -346,6 +346,42 @@ impl SymbolsTableReaderV2 {
         out_data: &mut String,
         out_bounds: &mut Vec<usize>,
     ) -> Result<(), IndexError> {
+        match cached {
+            Some(map) => {
+                let mut cache = HashMapBatchCache(map);
+                self.read_batch_into_with_cache(offsets, &mut cache, out_data, out_bounds)
+            }
+            None => {
+                let mut cache = NoBatchCache;
+                self.read_batch_into_with_cache(offsets, &mut cache, out_data, out_bounds)
+            }
+        }
+    }
+
+    /// Reads a monotonically increasing batch of symbol offsets using a pre-sorted
+    /// `(offset, symbol)` cache slice via a monotonic cursor (zero SipHash probes).
+    pub fn read_batch_into_sorted_cache(
+        &mut self,
+        offsets: &[u32],
+        sorted_cached: &[(u32, String)],
+        out_data: &mut String,
+        out_bounds: &mut Vec<usize>,
+    ) -> Result<(), IndexError> {
+        let mut cache = SortedSliceBatchCache {
+            sorted: sorted_cached,
+            idx: 0,
+            prev: 0,
+        };
+        self.read_batch_into_with_cache(offsets, &mut cache, out_data, out_bounds)
+    }
+
+    fn read_batch_into_with_cache<C: SymbolBatchCache>(
+        &mut self,
+        offsets: &[u32],
+        cache: &mut C,
+        out_data: &mut String,
+        out_bounds: &mut Vec<usize>,
+    ) -> Result<(), IndexError> {
         use crate::indexheader::encoding::decode_uvarint;
 
         out_data.clear();
@@ -357,7 +393,7 @@ impl SymbolsTableReaderV2 {
         let num_sampled = self.sparse_symbols.num_offsets();
         let mut idx = 0usize;
         while idx < offsets.len() {
-            if let Some(sym) = cached.and_then(|c| c.get(&offsets[idx])) {
+            if let Some(sym) = cache.lookup(offsets[idx]) {
                 out_data.push_str(sym);
                 out_bounds.push(out_data.len());
                 idx += 1;
@@ -370,14 +406,8 @@ impl SymbolsTableReaderV2 {
                     if !buf.is_empty() {
                         let mut pos = 0usize;
                         let mut at_sym = self.at_symbol;
-                        while idx < offsets.len() {
+                        loop {
                             let o = offsets[idx];
-                            if let Some(sym) = cached.and_then(|c| c.get(&o)) {
-                                out_data.push_str(sym);
-                                out_bounds.push(out_data.len());
-                                idx += 1;
-                                continue;
-                            }
                             if o < at_sym || (o as usize) >= total_count {
                                 break;
                             }
@@ -454,7 +484,7 @@ impl SymbolsTableReaderV2 {
                                 break;
                             }
                             let bytes = &buf[next_pos + n..end];
-                            match std::str::from_utf8(bytes) {
+                            match mimir_tsdb::encoding::from_utf8_simd(bytes) {
                                 Ok(s) => out_data.push_str(s),
                                 Err(_) => out_data.push_str(&String::from_utf8_lossy(bytes)),
                             }
@@ -462,6 +492,18 @@ impl SymbolsTableReaderV2 {
                             pos = end;
                             at_sym = o + 1;
                             idx += 1;
+                            while idx < offsets.len() {
+                                if let Some(sym) = cache.lookup(offsets[idx]) {
+                                    out_data.push_str(sym);
+                                    out_bounds.push(out_data.len());
+                                    idx += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if idx >= offsets.len() {
+                                break;
+                            }
                         }
                         if pos > 0 {
                             r.consume_buffered(pos);
@@ -469,12 +511,6 @@ impl SymbolsTableReaderV2 {
                         }
                         if idx >= offsets.len() {
                             break;
-                        }
-                        if let Some(sym) = cached.and_then(|c| c.get(&offsets[idx])) {
-                            out_data.push_str(sym);
-                            out_bounds.push(out_data.len());
-                            idx += 1;
-                            continue;
                         }
                     }
                 }
@@ -484,6 +520,52 @@ impl SymbolsTableReaderV2 {
             idx += 1;
         }
         Ok(())
+    }
+}
+
+trait SymbolBatchCache {
+    fn lookup(&mut self, offset: u32) -> Option<&str>;
+}
+
+struct NoBatchCache;
+
+impl SymbolBatchCache for NoBatchCache {
+    #[inline(always)]
+    fn lookup(&mut self, _offset: u32) -> Option<&str> {
+        None
+    }
+}
+
+struct HashMapBatchCache<'a>(&'a std::collections::HashMap<u32, String>);
+
+impl SymbolBatchCache for HashMapBatchCache<'_> {
+    #[inline(always)]
+    fn lookup(&mut self, offset: u32) -> Option<&str> {
+        self.0.get(&offset).map(String::as_str)
+    }
+}
+
+struct SortedSliceBatchCache<'a> {
+    sorted: &'a [(u32, String)],
+    idx: usize,
+    prev: u32,
+}
+
+impl SymbolBatchCache for SortedSliceBatchCache<'_> {
+    #[inline(always)]
+    fn lookup(&mut self, offset: u32) -> Option<&str> {
+        if offset < self.prev {
+            self.idx = 0;
+        }
+        self.prev = offset;
+        while self.idx < self.sorted.len() && self.sorted[self.idx].0 < offset {
+            self.idx += 1;
+        }
+        if self.idx < self.sorted.len() && self.sorted[self.idx].0 == offset {
+            Some(self.sorted[self.idx].1.as_str())
+        } else {
+            None
+        }
     }
 }
 
@@ -888,6 +970,124 @@ mod tests {
             all_expected[follow_scalar as usize]
         );
         r.close().unwrap();
+        factory.close().unwrap();
+    }
+
+    #[test]
+    fn test_symbols_v2_read_batch_sorted_cache_equivalence() {
+        use crate::indexheader::encoding::FilePoolDecbufFactory;
+        use std::collections::HashMap;
+
+        fn push_uvarint(mut v: u64, out: &mut Vec<u8>) {
+            while v >= 0x80 {
+                out.push(((v as u8) & 0x7f) | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+
+        let num_symbols = (SYMBOL_FACTOR as usize) * 4 + 23;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&(num_symbols as u32).to_be_bytes());
+        for i in 0..num_symbols {
+            let raw: Vec<u8> = match i {
+                0 => Vec::new(),
+                7 => b"bad\xff\xfe_utf8".to_vec(),
+                29 => "long_".repeat(50).into_bytes(),
+                _ => format!("sym_{i:04}_val").into_bytes(),
+            };
+            push_uvarint(raw.len() as u64, &mut buf);
+            buf.extend_from_slice(&raw);
+        }
+        let body_len = (buf.len() - 4) as u32;
+        buf[0..4].copy_from_slice(&body_len.to_be_bytes());
+        let checksum = crc32c::crc32c(&buf[4..]);
+        buf.extend_from_slice(&checksum.to_be_bytes());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("symbols_sorted_cache.bin");
+        std::fs::write(&path, &buf).unwrap();
+        let factory = Arc::new(FilePoolDecbufFactory::from_path(&path, 4));
+        let sparse = sparse_values_from_symbols_table(factory.as_ref(), 0, true).unwrap();
+        let table = new_symbols_table_reader(INDEX_FORMAT_V2, factory.clone(), 0, sparse).unwrap();
+
+        let mut all_expected = Vec::with_capacity(num_symbols);
+        let mut ref_r = table.reader();
+        for i in 0..num_symbols as u32 {
+            all_expected.push(ref_r.read(i).unwrap());
+        }
+        ref_r.close().unwrap();
+
+        let sparse_keys = vec![
+            0u32,
+            7,
+            15,
+            SYMBOL_FACTOR,
+            SYMBOL_FACTOR + 3,
+            (num_symbols - 1) as u32,
+        ];
+        let dense_keys: Vec<u32> = (0..num_symbols as u32).step_by(2).collect();
+        let all_keys: Vec<u32> = (0..num_symbols as u32).collect();
+        let batch1: Vec<u32> = vec![
+            0,
+            1,
+            7,
+            8,
+            15,
+            29,
+            SYMBOL_FACTOR - 1,
+            SYMBOL_FACTOR,
+            SYMBOL_FACTOR + 3,
+        ];
+        let batch2: Vec<u32> = vec![
+            SYMBOL_FACTOR + 4,
+            SYMBOL_FACTOR * 2,
+            SYMBOL_FACTOR * 3 + 2,
+            (num_symbols - 2) as u32,
+        ];
+
+        for (label, keys, dup_adj) in [
+            ("all_miss", vec![], false),
+            ("sparse", sparse_keys, false),
+            ("dense", dense_keys, false),
+            ("all_hit", all_keys, false),
+            (
+                "duplicate_adjacent",
+                vec![0, 7, 7, SYMBOL_FACTOR, SYMBOL_FACTOR],
+                true,
+            ),
+        ] {
+            let mut map = HashMap::new();
+            let mut sorted: Vec<(u32, String)> = Vec::new();
+            for &k in &keys {
+                map.insert(k, all_expected[k as usize].clone());
+                sorted.push((k, all_expected[k as usize].clone()));
+            }
+            if !dup_adj {
+                sorted.sort_unstable_by_key(|&(k, _)| k);
+            }
+
+            let mut r_hash = table.reader();
+            let mut r_sorted = table.reader();
+            let (mut d_h, mut b_h) = (String::new(), Vec::new());
+            let (mut d_s, mut b_s) = (String::new(), Vec::new());
+
+            for batch in [&batch1, &batch2] {
+                r_hash
+                    .read_batch_into(batch, Some(&map), &mut d_h, &mut b_h)
+                    .unwrap();
+                r_sorted
+                    .read_batch_into_sorted_cache(batch, &sorted, &mut d_s, &mut b_s)
+                    .unwrap();
+                assert_eq!(d_s, d_h, "case={label}");
+                assert_eq!(b_s, b_h, "case={label}");
+            }
+            let tail = (num_symbols - 1) as u32;
+            assert_eq!(r_sorted.read(tail).unwrap(), r_hash.read(tail).unwrap());
+            r_hash.close().unwrap();
+            r_sorted.close().unwrap();
+        }
         factory.close().unwrap();
     }
 }
