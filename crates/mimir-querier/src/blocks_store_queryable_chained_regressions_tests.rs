@@ -894,3 +894,168 @@ fn short_st_buffers_are_bounded_and_leave_cursor_unchanged() {
     assert_eq!((dst[0], long[0]), ((2, 2.0), 22));
     assert_eq!(long[1..], [777, 777, 777, 777]);
 }
+
+#[test]
+fn nested_chain_randomized_fuzz_matches_scalar_view_across_batches_seeks_hists_and_errors() {
+    use CounterResetHint::*;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            (self.next() >> 16) % n
+        }
+    }
+
+    fn gen_leaf(rng: &mut Lcg, with_err: bool) -> Box<dyn SeriesIterator> {
+        let len = rng.below(18) as usize;
+        let mut t = rng.below(6) as i64;
+        let mut samples = Vec::with_capacity(len);
+        for i in 0..len {
+            t += rng.below(4) as i64; // allows duplicate timestamps for dedup/tie-break testing
+            let st = t - rng.below(5) as i64;
+            let sample = match rng.below(10) {
+                0 => int_hist(t, st, (i as u64) + 1, NotCounterReset),
+                1 => float_hist(t, st, (i as f64) + 1.5, CounterReset),
+                _ => BufferedSample::Float {
+                    t,
+                    st,
+                    value: (i as f64) + rng.below(5) as f64,
+                },
+            };
+            samples.push(sample);
+        }
+        if with_err {
+            let valid_n = if samples.is_empty() {
+                0
+            } else {
+                rng.below(samples.len() as u64) as usize
+            };
+            let last_t = valid_n
+                .checked_sub(1)
+                .map_or(i64::MIN, |idx| match &samples[idx] {
+                    BufferedSample::Float { t, .. }
+                    | BufferedSample::Histogram { t, .. }
+                    | BufferedSample::FloatHistogram { t, .. } => *t,
+                });
+            return Box::new(StickyFailAfter {
+                inner: BufferedSeriesIterator {
+                    samples,
+                    pos: 0,
+                    current: None,
+                    err: None,
+                },
+                remaining: valid_n,
+                last_valid_t: last_t,
+                fail_on_seek: true,
+            });
+        }
+        histogram_source(samples)
+    }
+
+    let mut rng = Lcg(0x5eed_c0de_2026_0902);
+    let rounds = if cfg!(miri) { 12 } else { 400 };
+
+    for round in 0..rounds {
+        let seed = rng.next();
+        let make_outer = |s: u64| {
+            let mut r = Lcg(s);
+            let inner_cnt = 1 + r.below(3) as usize;
+            let mut outer_its: Vec<Box<dyn SeriesIterator>> = Vec::with_capacity(inner_cnt + 1);
+            for _ in 0..inner_cnt {
+                let leaf_cnt = 1 + r.below(3) as usize;
+                let leaves: Vec<Box<dyn SeriesIterator>> = (0..leaf_cnt)
+                    .map(|l_idx| gen_leaf(&mut r, round % 7 == 0 && l_idx == 0))
+                    .collect();
+                outer_its.push(Box::new(ChainedSampleIterator::new(leaves)));
+            }
+            if r.below(2) == 0 {
+                outer_its.push(gen_leaf(&mut r, false));
+            }
+            ChainedSampleIterator::new(outer_its)
+        };
+
+        let mut fast = make_outer(seed);
+        let mut scalar = ScalarView(make_outer(seed));
+
+        for step in 0..32 {
+            let op = rng.below(5);
+            match op {
+                0 => {
+                    let target = rng.below(45) as i64 - 2;
+                    let fvt = fast.seek(target);
+                    let svt = scalar.seek(target);
+                    assert_eq!(fvt, svt, "round {round} step {step} seek({target}) vt");
+                    if fvt != ValueType::None {
+                        assert_eq!(
+                            observe(&fast, fvt),
+                            observe(&scalar, svt),
+                            "round {round} step {step} seek({target}) obs"
+                        );
+                    }
+                }
+                1 | 2 => {
+                    let len = 1 + rng.below(10) as usize;
+                    let stop = rng.below(50) as i64 - 2;
+                    let with_st = op == 1;
+                    let mut f_buf = vec![(0, 0.0); len];
+                    let mut s_buf = vec![(0, 0.0); len];
+                    let mut f_st = vec![0i64; len];
+                    let mut s_st = vec![0i64; len];
+                    let (fn_, fvt) = if with_st {
+                        fast.next_float_batch_with_st(&mut f_buf, &mut f_st, stop)
+                    } else {
+                        fast.next_float_batch(&mut f_buf, stop)
+                    };
+                    let (sn, svt) = if with_st {
+                        scalar.next_float_batch_with_st(&mut s_buf, &mut s_st, stop)
+                    } else {
+                        scalar.next_float_batch(&mut s_buf, stop)
+                    };
+                    assert_eq!(
+                        (fn_, fvt),
+                        (sn, svt),
+                        "round {round} step {step} batch shape (with_st={with_st})"
+                    );
+                    for i in 0..fn_ {
+                        assert_eq!(
+                            (f_buf[i].0, f_buf[i].1.to_bits()),
+                            (s_buf[i].0, s_buf[i].1.to_bits()),
+                            "round {round} step {step} batch[{i}]"
+                        );
+                        if with_st {
+                            assert_eq!(f_st[i], s_st[i], "round {round} step {step} batch_st[{i}]");
+                        }
+                    }
+                    if fvt != ValueType::None {
+                        assert_eq!(
+                            observe(&fast, fvt),
+                            observe(&scalar, svt),
+                            "round {round} step {step} batch tail"
+                        );
+                    }
+                }
+                _ => {
+                    let fvt = fast.next();
+                    let svt = scalar.next();
+                    assert_eq!(fvt, svt, "round {round} step {step} next vt");
+                    if fvt != ValueType::None {
+                        assert_eq!(
+                            observe(&fast, fvt),
+                            observe(&scalar, svt),
+                            "round {round} step {step} next obs"
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                fast.err().map(|e| e.to_string()),
+                scalar.err().map(|e| e.to_string()),
+                "round {round} step {step} err"
+            );
+        }
+    }
+}

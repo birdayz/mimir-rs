@@ -59,18 +59,37 @@ pub struct HistogramChunkLayout {
 }
 
 #[doc(hidden)]
+pub fn read_histogram_chunk_layout_into(
+    b: &mut BitReader<'_>,
+    positive_spans: &mut Vec<HistogramSpan>,
+    negative_spans: &mut Vec<HistogramSpan>,
+    custom_values: &mut Vec<f64>,
+) -> Result<(i32, f64), ChunkError> {
+    let zero_threshold = read_zero_threshold(b)?;
+    let schema = read_varbit_int(b)? as i32;
+    read_histogram_chunk_layout_spans_into(b, positive_spans)?;
+    read_histogram_chunk_layout_spans_into(b, negative_spans)?;
+    if is_custom_buckets_schema(schema) {
+        read_histogram_chunk_layout_custom_bounds_into(b, custom_values)?;
+    } else {
+        custom_values.clear();
+    }
+    Ok((schema, zero_threshold))
+}
+
+#[doc(hidden)]
 pub fn read_histogram_chunk_layout(
     b: &mut BitReader<'_>,
 ) -> Result<HistogramChunkLayout, ChunkError> {
-    let zero_threshold = read_zero_threshold(b)?;
-    let schema = read_varbit_int(b)? as i32;
-    let positive_spans = read_histogram_chunk_layout_spans(b)?;
-    let negative_spans = read_histogram_chunk_layout_spans(b)?;
-    let custom_values = if is_custom_buckets_schema(schema) {
-        read_histogram_chunk_layout_custom_bounds(b)?
-    } else {
-        Vec::new()
-    };
+    let mut positive_spans = Vec::new();
+    let mut negative_spans = Vec::new();
+    let mut custom_values = Vec::new();
+    let (schema, zero_threshold) = read_histogram_chunk_layout_into(
+        b,
+        &mut positive_spans,
+        &mut negative_spans,
+        &mut custom_values,
+    )?;
     Ok(HistogramChunkLayout {
         schema,
         zero_threshold,
@@ -88,21 +107,23 @@ fn put_histogram_chunk_layout_spans(b: &mut BitStream, spans: &[HistogramSpan]) 
     }
 }
 
-fn read_histogram_chunk_layout_spans(
+fn read_histogram_chunk_layout_spans_into(
     b: &mut BitReader<'_>,
-) -> Result<Vec<HistogramSpan>, ChunkError> {
+    spans: &mut Vec<HistogramSpan>,
+) -> Result<(), ChunkError> {
+    spans.clear();
     let num_u64 = read_varbit_uint(b)?;
     if num_u64 > (b.remaining_bits() / 2) as u64 {
         return Err(ChunkError::UnexpectedEof);
     }
     let num = usize::try_from(num_u64).map_err(|_| ChunkError::InvalidChunk)?;
-    let mut spans = Vec::with_capacity(num.min(4096));
+    spans.reserve(num.min(4096));
     for _ in 0..num {
         let length = read_varbit_uint(b)? as u32;
         let offset = read_varbit_int(b)? as i32;
         spans.push(HistogramSpan { offset, length });
     }
-    Ok(spans)
+    Ok(())
 }
 
 fn put_histogram_chunk_layout_custom_bounds(b: &mut BitStream, custom_values: &[f64]) {
@@ -112,19 +133,21 @@ fn put_histogram_chunk_layout_custom_bounds(b: &mut BitStream, custom_values: &[
     }
 }
 
-fn read_histogram_chunk_layout_custom_bounds(
+fn read_histogram_chunk_layout_custom_bounds_into(
     b: &mut BitReader<'_>,
-) -> Result<Vec<f64>, ChunkError> {
+    custom_values: &mut Vec<f64>,
+) -> Result<(), ChunkError> {
+    custom_values.clear();
     let num_u64 = read_varbit_uint(b)?;
     if num_u64 > (b.remaining_bits() / 2) as u64 {
         return Err(ChunkError::UnexpectedEof);
     }
     let num = usize::try_from(num_u64).map_err(|_| ChunkError::InvalidChunk)?;
-    let mut custom_values = Vec::with_capacity(num.min(4096));
+    custom_values.reserve(num.min(4096));
     for _ in 0..num {
         custom_values.push(read_custom_bound(b)?);
     }
-    Ok(custom_values)
+    Ok(())
 }
 
 /// Encodes `zero_threshold` matching Go `putZeroThreshold` (`math.Frexp` exact power-of-2 check).

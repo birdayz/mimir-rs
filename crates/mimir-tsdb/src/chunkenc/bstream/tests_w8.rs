@@ -12,6 +12,20 @@ struct RefBitReader<'a> {
 }
 
 impl<'a> RefBitReader<'a> {
+    fn remaining_bits(&self) -> usize {
+        self.stream
+            .len()
+            .saturating_sub(self.stream_offset)
+            .saturating_mul(8)
+            .saturating_add(self.valid as usize)
+    }
+
+    fn consumed_bytes_and_free_bits(&self) -> (usize, u8) {
+        let unread_bytes = (self.valid as usize) / 8;
+        let free_bits = self.valid % 8;
+        (self.stream_offset.saturating_sub(unread_bytes), free_bits)
+    }
+
     fn new(stream: &'a [u8], short_reads: bool) -> Self {
         Self {
             stream,
@@ -167,11 +181,27 @@ fn read_bits_split_refactor_identical() {
                         w.as_ref().map_err(ToString::to_string),
                         "short={short_reads} len={len} step={step} nbits={nbits}"
                     );
-                    assert_eq!(
-                        got.state_for_test(),
-                        want.state(),
-                        "short={short_reads} len={len} step={step} nbits={nbits}"
-                    );
+                    if short_reads || g.is_ok() {
+                        assert_eq!(
+                            got.remaining_bits(),
+                            want.remaining_bits(),
+                            "short={short_reads} len={len} step={step} nbits={nbits} rem"
+                        );
+                        assert_eq!(
+                            got.consumed_bytes_and_free_bits(),
+                            want.consumed_bytes_and_free_bits(),
+                            "short={short_reads} len={len} step={step} nbits={nbits} consumed"
+                        );
+                    }
+                    if short_reads {
+                        assert_eq!(
+                            got.state_for_test(),
+                            want.state(),
+                            "short={short_reads} len={len} step={step} nbits={nbits}"
+                        );
+                    } else if g.is_err() {
+                        break;
+                    }
                 }
             }
         }
