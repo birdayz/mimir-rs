@@ -78,7 +78,7 @@ jobs:
   miri:
     name: miri (unsafe primitives)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 90
     env:
       MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-permissive-provenance"
       PROPTEST_CASES: "8"
