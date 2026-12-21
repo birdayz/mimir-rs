@@ -352,7 +352,8 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Atomically writes `<dir>/meta.json` with `version = 1` and tab indentation (matching Prometheus).
+/// Atomically writes `<dir>/meta.json` with `version = 1` and tab indentation (matching Prometheus
+/// `writeMetaFile`: `json.MarshalIndent(meta, "", "\t")`, so no trailing newline).
 pub fn write_meta_file(dir: &Path, meta: &mut BlockMeta) -> Result<usize, BlockError> {
     meta.version = META_VERSION_1;
     let path = dir.join(META_FILENAME);
@@ -361,7 +362,6 @@ pub fn write_meta_file(dir: &Path, meta: &mut BlockMeta) -> Result<usize, BlockE
     let mut buf = Vec::new();
     let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
     meta.serialize(&mut ser)?;
-    buf.push(b'\n');
     let write_res = (|| -> io::Result<()> {
         let mut f = File::create(&tmp)?;
         f.write_all(&buf)?;
@@ -1088,10 +1088,14 @@ mod tests {
             thanos: None,
         };
 
-        write_meta_file(dir.path(), &mut meta).unwrap();
+        let n = write_meta_file(dir.path(), &mut meta).unwrap();
         let text = fs::read_to_string(dir.path().join(META_FILENAME)).unwrap();
         assert!(!text.contains("\"thanos\""));
         assert!(text.contains(&ulid.to_string()));
+        // Go writeMetaFile writes json.MarshalIndent output as-is: no trailing newline, and the
+        // returned size (counted in prometheus_tsdb_storage_blocks_bytes) is the file length.
+        assert!(text.ends_with("\n}"), "{text:?}");
+        assert_eq!(n, text.len());
 
         let read_back = read_meta_file(dir.path()).unwrap();
         assert_eq!(read_back, meta);

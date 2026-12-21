@@ -389,9 +389,10 @@ impl Ingester {
 
         if self.state() == State::Starting {
             let standard = starting_interval.min(interval);
+            // Go: util.DurationWithNegativeJitter(standardInterval, 1), i.e. in (0, standard].
             let first = if self.head_compaction_interval_jitter_enabled() && !standard.is_zero() {
                 let ns = standard.as_nanos().max(1) as u64;
-                Duration::from_nanos(rand::random::<u64>() % ns)
+                standard - Duration::from_nanos(rand::random::<u64>() % ns)
             } else {
                 standard
             };
