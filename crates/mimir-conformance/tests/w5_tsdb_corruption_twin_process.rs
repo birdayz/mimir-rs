@@ -261,12 +261,11 @@ fn corrupted_tenant_tsdbs_are_repaired_at_startup_like_go() {
             wait_ready(proc, *http).await;
         }
         // Both compaction services started before /ready, so their first tick is due by now.
+        // Scrape both at once and well before the 60s TSDB block-reload tick, which bumps
+        // cortex_ingester_tsdb_reloads_total.
         tokio::time::sleep(Duration::from_secs(35)).await;
-        let mut texts = Vec::new();
-        for (_, _, http, _) in running.iter() {
-            texts.push(settled_scrape(*http).await);
-        }
-        texts
+        let (go, rust) = tokio::join!(settled_scrape(running[0].2), settled_scrape(running[1].2));
+        vec![go, rust]
     });
 
     let mut results = Vec::new();
