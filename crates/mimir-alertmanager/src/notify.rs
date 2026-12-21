@@ -36,8 +36,10 @@ pub enum ReceiverClient {
 }
 
 impl Default for ReceiverClient {
+    /// Like Go's default `http_config`: no proxy unless `proxy_from_environment`. A plain
+    /// `reqwest::Client::new()` would pick up HTTP(S)_PROXY from the environment.
     fn default() -> Self {
-        Self::Direct(Client::new())
+        Self::Direct(Client::builder().no_proxy().build().unwrap_or_default())
     }
 }
 
