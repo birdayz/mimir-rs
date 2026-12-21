@@ -203,6 +203,7 @@ checked against the real Go code.
 - [`docs/k3d-helm-e2e.md`](docs/k3d-helm-e2e.md): k3d and Helm end-to-end test
 - [`docs/allocator-benchmark.md`](docs/allocator-benchmark.md): jemalloc vs glibc
 - [`HETZNER_STRESS_REPORT.md`](HETZNER_STRESS_REPORT.md): multi-node ingester stress test
+- [`scripts/hetzner-soak/`](scripts/hetzner-soak/README.md): mixed Go + Rust cluster soak on one Hetzner server
 - [`docs/`](docs): per-component port notes
 
 ---
