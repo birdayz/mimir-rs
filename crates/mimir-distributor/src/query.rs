@@ -75,8 +75,11 @@ pub fn to_ingester_count_method(
 enum QueryErrorInner {
     Message(String),
     Ring(RingError),
+    /// A partition ring error. `compartment` is set only on the read-compartments path, where
+    /// Go wraps the error with `errors.Wrapf(err, "read compartment %d", c)`; with compartments
+    /// disabled Go returns the ring error unwrapped (pkg/distributor/query.go).
     Partition {
-        compartment: usize,
+        compartment: Option<usize>,
         source: mimir_ring::partition_ring::PartitionRingError,
     },
     Status(tonic::Status),
@@ -199,11 +202,15 @@ impl fmt::Display for QueryError {
             QueryErrorInner::Message(m) => f.write_str(m),
             QueryErrorInner::Ring(e) => write!(f, "{e}"),
             QueryErrorInner::Partition {
-                compartment,
+                compartment: Some(compartment),
                 source,
             } => {
                 write!(f, "read compartment {compartment}: {source}")
             }
+            QueryErrorInner::Partition {
+                compartment: None,
+                source,
+            } => write!(f, "{source}"),
             QueryErrorInner::Status(s) => format_grpc_status(s, f),
             QueryErrorInner::Limit(e) => write!(f, "{e}"),
             QueryErrorInner::LimitMessage { message, .. } => f.write_str(message),
@@ -843,7 +850,7 @@ impl QueryPartitionRing for MimirPartitionRing {
             .get_replication_sets_for_operation(op)
             .map_err(|e| QueryError {
                 inner: Arc::new(QueryErrorInner::Partition {
-                    compartment: 0,
+                    compartment: None,
                     source: e,
                 }),
             })
@@ -1652,13 +1659,13 @@ impl DistributorQuery {
                         .map_err(|e| match e.inner.as_ref() {
                             QueryErrorInner::Partition { source, .. } => QueryError {
                                 inner: Arc::new(QueryErrorInner::Partition {
-                                    compartment: *c,
+                                    compartment: Some(*c),
                                     source: clone_partition_error(source),
                                 }),
                             },
                             _ => QueryError {
                                 inner: Arc::new(QueryErrorInner::Partition {
-                                    compartment: *c,
+                                    compartment: Some(*c),
                                     source: mimir_ring::partition_ring::PartitionRingError::Other(
                                         e.to_string(),
                                     ),
