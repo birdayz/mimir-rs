@@ -3,7 +3,7 @@
 Runs a mixed Go and Rust Mimir cluster on one Hetzner Cloud server (default `ccx43`: 16 dedicated vCPU, 64 GiB) for a fixed time, then flushes the ingesters and checks every written sample.
 
 ```sh
-scripts/hetzner-soak/soak.sh up --duration-s 43200      # 12h; defaults to the image of the current commit
+scripts/hetzner-soak/soak.sh up --duration-s 43200      # 12h; defaults to the image of the current commit (published for main only)
 scripts/hetzner-soak/soak.sh status
 scripts/hetzner-soak/soak.sh fetch                      # target/hetzner-soak-mimir-soak/report.md
 scripts/hetzner-soak/soak.sh down

@@ -52,6 +52,15 @@ remote() { ssh "${SSH_OPTS[@]}" "root@$(ip_of)" "$@"; }
 case "$CMD" in
   up)
     [[ -n "$RUST_IMAGE" ]] || RUST_IMAGE="ghcr.io/birdayz/mimir-rs:$("$ROOT/scripts/build-version.sh")"
+    # Only commits on main are published; fail before creating anything if the tag is missing.
+    if [[ "$RUST_IMAGE" == ghcr.io/* ]]; then
+      repo="${RUST_IMAGE#ghcr.io/}"; tag="${repo##*:}"; repo="${repo%:*}"
+      token="$(curl -fsS "https://ghcr.io/token?scope=repository:$repo:pull" | sed 's/.*"token":"\([^"]*\)".*/\1/')"
+      code="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" \
+        -H 'Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json' \
+        "https://ghcr.io/v2/$repo/manifests/$tag")"
+      [[ "$code" == 200 ]] || { echo "image $RUST_IMAGE not found (HTTP $code); pass --rust-image" >&2; exit 1; }
+    fi
     if [[ -z "$SSH_KEY" ]]; then
       # The Hetzner key whose fingerprint matches a local public key.
       for pub in "$HOME"/.ssh/id_ed25519.pub "$HOME"/.ssh/id_ecdsa.pub "$HOME"/.ssh/id_rsa.pub; do
