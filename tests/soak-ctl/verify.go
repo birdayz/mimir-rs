@@ -100,7 +100,9 @@ func runVerify(args []string) {
 		}
 		f.Close()
 	}
-	const win = int64(2 * 3600 * 1000)
+	// 1h windows, so in any run longer than query_ingesters_within (3h) + 1h some windows are
+	// served by the store-gateways alone.
+	const win = int64(3600 * 1000)
 	t0 := st.NStart * tickMs
 	tEnd := (st.NEnd - 1) * tickMs
 	var ends []int64
@@ -178,7 +180,7 @@ func verifyOne(client *http.Client, base string, st runState, uncertain map[[2]i
 		m := uncertain[[2]int{j.t, seriesPos(j.kind, k) / batchSize}]
 		return m != nil && m[n]
 	}
-	q := fmt.Sprintf("%s{group=%q}[2h]", j.metric, groupOf(j.g))
+	q := fmt.Sprintf("%s{group=%q}[1h]", j.metric, groupOf(j.g))
 	params := url.Values{"query": {q}, "time": {strconv.FormatFloat(float64(j.endMs)/1000, 'f', 3, 64)}}
 	var pm promMatrix
 	var lastErr string

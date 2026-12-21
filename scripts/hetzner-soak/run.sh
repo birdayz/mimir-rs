@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 12h mixed Go v3.2.5 + Rust mimir soak orchestrator. Env: DUR_S (default 43200), QPS (default 2.0).
+# Mixed Go + Rust Mimir soak orchestrator. Env: DUR_S (default 43200), QPS (default 2.0).
 set -uo pipefail
 cd /opt/soak
 DUR_S=${DUR_S:-43200}

@@ -53,9 +53,34 @@ ts, te = int(T("t_start") or 0), int(T("t_write_end") or 0)
 out = [f"# Mixed Go + Rust Mimir soak report\n\nWrite window: {ts} to {te} ({(te - ts) / 3600:.2f}h)\n"]
 
 w = J("write/summary.json") or {}
+q = J("query/summary.json") or {}
+vdir = os.path.join(D, "verify")
+verifies = [J("verify/" + fn) for fn in sorted(os.listdir(vdir))] if os.path.isdir(vdir) else []
+
+# Verdict: any lost or unexpected sample, Go/Rust difference, query-tee mismatch or failed write fails the run.
+problems = []
+if len(verifies) < 4:
+    problems.append(f"{len(verifies)}/4 readback passes")
+for v in verifies:
+    t = v["total"]
+    for key in ("wrong_value", "missing", "unexpected", "series_missing", "series_bad_labels"):
+        if t[key]:
+            problems.append(f"{v['name']}: {key}={t[key]}")
+for k, n in (q.get("counters") or {}).items():
+    if k.startswith("soak_direct_compare_total") and n and 'verdict="match"' not in k and 'verdict="both_error_match"' not in k:
+        problems.append(f"{k}={n:g}")
+for r in prom("tee_compared"):
+    if r["metric"].get("result") != "success" and float(r["value"][1]) > 0:
+        problems.append(f"query-tee {r['metric'].get('route')} {r['metric'].get('result')}={r['value'][1]}")
+failed_writes = (w.get("counters") or {}).get('soak_write_requests_total{result="failed"}', 0)
+if failed_writes:
+    problems.append(f"failed writes={failed_writes:g}")
+out.append("**Verdict: " + ("PASS" if not problems else "FAIL") + "**" + "".join("\n- " + p for p in problems) + "\n")
+if te - ts <= 3 * 3600:
+    out.append("Note: the write window is not longer than query_ingesters_within (3h), so no readback was served by the store-gateways alone.\n")
+
 out.append("## Writes\n\n" + block(json.dumps(w.get("counters"), indent=1, sort_keys=True) + "\nlatency " + json.dumps(w.get("latency"))))
 
-q = J("query/summary.json") or {}
 out.append("## Queries (driver)\n\n" + block("\n".join(f"{k} {v:g}" for k, v in sorted((q.get("counters") or {}).items())) + f"\ndiffs_logged {q.get('diffs_logged')}"))
 out.append("| key | n | p50 | p95 | p99 | max |\n|---|---:|---:|---:|---:|---:|")
 for k, v in sorted((q.get("latency") or {}).items()):
@@ -66,9 +91,7 @@ for r in prom("tee_compared"):
     out.append(f"| {r['metric'].get('route')} | {r['metric'].get('result')} | {r['value'][1]} |")
 
 out.append("\n## Readback verification\n\n| pass | expected | ok | wrong | missing | unexpected | uncertain | series missing | query errors | lost |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
-vdir = os.path.join(D, "verify")
-for fn in sorted(os.listdir(vdir)) if os.path.isdir(vdir) else []:
-    v = J("verify/" + fn)
+for v in verifies:
     t = v["total"]
     out.append(f"| {v['name']} | {t['expected_samples']} | {t['ok']} | {t['wrong_value']} | {t['missing']} | {t['unexpected']} | {t['uncertain_present']} | {t['series_missing']} | {t['query_errors']} | {v['lost']} |")
 

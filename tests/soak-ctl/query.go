@@ -344,9 +344,15 @@ func compareResponses(kind, q string, r, g qresult) (string, string) {
 				verdict, detail = v, d
 			}
 		}
-	} else {
+	} else if kind == "series" || kind == "metadata" {
+		// Neither endpoint guarantees an order.
 		if !eqJSON(canonSort(rd), canonSort(gd), false) {
 			return "hard_diff", "data differs"
+		}
+	} else {
+		// labels and label values are sorted, cardinality is ranked by count then name.
+		if !eqJSON(rd, gd, false) {
+			return "hard_diff", "data differs (order kept)"
 		}
 	}
 	if verdict == "match" {

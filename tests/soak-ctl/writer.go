@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -124,9 +125,13 @@ func runWrite(args []string) {
 		var status int
 		var lastErr string
 		start := time.Now()
+		// Every attempt for tick n must finish before tick n+1 (ts+15s) is sent for the same
+		// series, or a late retry could land after it and be rejected as out of order.
+		ctx, cancel := context.WithDeadline(context.Background(), deadline)
+		defer cancel()
 		for attempt := 0; ; attempt++ {
 			u := urls[rr.Add(1)%uint64(len(urls))]
-			req, _ := http.NewRequest("POST", u+"/api/v1/push", bytes.NewReader(body))
+			req, _ := http.NewRequestWithContext(ctx, "POST", u+"/api/v1/push", bytes.NewReader(body))
 			req.Header.Set("Content-Encoding", "snappy")
 			req.Header.Set("Content-Type", "application/x-protobuf")
 			req.Header.Set("X-Prometheus-Remote-Write-Version", "0.1.0")

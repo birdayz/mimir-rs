@@ -5,8 +5,9 @@ Prometheus scrape config, process list) into an output directory.
 Topology (one host, docker bridge 172.31.0.0/24):
 - Write path: Kafka ingest storage with 2 partitions; each partition is owned by one Rust and one
   Go ingester (zone-a = Rust, zone-b = Go). One Rust and one Go distributor.
-- Two cross-wired read paths, each with its own memcached caches:
-  qf-rust -> sched-go -> querier-rust and qf-go -> sched-rust -> querier-go.
+- Two cross-wired read paths: qf-rust -> sched-go -> querier-rust and
+  qf-go -> sched-rust -> querier-go. Each frontend has its own results cache; each querier and
+  store-gateway uses the index/chunks/metadata caches of its own implementation.
 - One Rust and one Go store-gateway (RF=2, zone-aware) and compactor.
 - Go query-tee in front of both frontends (preferred backend: qf-go).
 """
@@ -153,6 +154,9 @@ compactor:
     wait_stability_max_duration: 0s
 
 limits:
+  # Ingesters answer only the last 3h, so readback of older data is served by the
+  # store-gateways alone (query_store_after must stay below this).
+  query_ingesters_within: 3h
   native_histograms_ingestion_enabled: true
   max_global_series_per_user: 0
   ingestion_rate: 1000000
@@ -170,8 +174,8 @@ blocks_storage:
     bucket_lookup_type: path
   bucket_store:
     sync_dir: /data/sg
-    # The default (10h) would leave the store-gateways empty while queries older than
-    # query_store_after (2h) must be served from blocks.
+    # The default (10h) would keep the store-gateways from loading the blocks that serve
+    # queries older than query_store_after (2h).
     ignore_blocks_within: 0s
     index_cache:
       backend: memcached
@@ -302,8 +306,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True)
     ap.add_argument("--rust-image", required=True)
-    ap.add_argument("--go-image", default="grafana/mimir:3.2.5")
-    ap.add_argument("--tee-image", default="grafana/query-tee:3.2.5")
+    ap.add_argument("--go-image", required=True)
+    ap.add_argument("--tee-image", required=True)
     a = ap.parse_args()
     os.makedirs(os.path.join(a.out, "configs"), exist_ok=True)
     for p in PROCS:

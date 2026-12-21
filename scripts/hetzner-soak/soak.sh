@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Mixed Go + Rust Mimir soak on one Hetzner Cloud server. See README.md.
 #
-#   soak.sh up      [--name N] [--rust-image IMG] [--go-image IMG] [--duration-s S] [--qps Q] [--type T] [--location L] [--ssh-key K]
+#   soak.sh up      [--name N] [--rust-image IMG] [--go-image IMG] [--tee-image IMG] [--duration-s S] [--qps Q] [--type T] [--location L] [--ssh-key K]
 #   soak.sh status  [--name N]
 #   soak.sh fetch   [--name N] [--dest DIR]     # copies out.tgz and renders report.md
 #   soak.sh down    [--name N]                  # deletes the server and its firewall
@@ -14,8 +14,10 @@ shift || true
 
 NAME=mimir-soak
 RUST_IMAGE=""
-GO_IMAGE=grafana/mimir:3.2.5
-TEE_IMAGE=grafana/query-tee:3.2.5
+# shellcheck source=../../UPSTREAM_MIMIR
+source "$ROOT/UPSTREAM_MIMIR"
+GO_IMAGE="grafana/mimir:$UPSTREAM_MIMIR_VERSION"
+TEE_IMAGE="grafana/query-tee:$UPSTREAM_MIMIR_VERSION"
 DUR_S=43200
 QPS=2.0
 TYPE=ccx43
@@ -27,6 +29,7 @@ while [[ $# -gt 0 ]]; do
     --name) NAME="$2"; shift 2 ;;
     --rust-image) RUST_IMAGE="$2"; shift 2 ;;
     --go-image) GO_IMAGE="$2"; shift 2 ;;
+    --tee-image) TEE_IMAGE="$2"; shift 2 ;;
     --duration-s) DUR_S="$2"; shift 2 ;;
     --qps) QPS="$2"; shift 2 ;;
     --type) TYPE="$2"; shift 2 ;;
@@ -59,7 +62,7 @@ case "$CMD" in
       done
       [[ -n "$SSH_KEY" ]] || { echo "no Hetzner SSH key matches ~/.ssh/id_*.pub; pass --ssh-key" >&2; exit 1; }
     fi
-    echo "soak $NAME: rust=$RUST_IMAGE go=$GO_IMAGE duration=${DUR_S}s qps=$QPS type=$TYPE"
+    echo "soak $NAME: rust=$RUST_IMAGE go=$GO_IMAGE tee=$TEE_IMAGE duration=${DUR_S}s qps=$QPS type=$TYPE"
     INIT="$(mktemp)"
     cat > "$INIT" <<'EOF'
 #cloud-config
