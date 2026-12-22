@@ -51,6 +51,7 @@ remote() { ssh "${SSH_OPTS[@]}" "root@$(ip_of)" "$@"; }
 
 case "$CMD" in
   up)
+    [[ "$DUR_S" -ge 900 ]] || { echo "--duration-s must be at least 900" >&2; exit 1; }
     [[ -n "$RUST_IMAGE" ]] || RUST_IMAGE="ghcr.io/birdayz/mimir-rs:$("$ROOT/scripts/build-version.sh")"
     # Only commits on main are published; fail before creating anything if the tag is missing.
     if [[ "$RUST_IMAGE" == ghcr.io/* ]]; then

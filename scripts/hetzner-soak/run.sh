@@ -12,6 +12,8 @@ P=172.31.0.
 INGS="${P}31 ${P}32 ${P}33 ${P}34"
 
 log "start DUR_S=$DUR_S QPS=$QPS SKIP_TO_VERIFY=${SKIP_TO_VERIFY:-0}"
+# The query driver starts 6 minutes in and stops 30s before the writer.
+[[ "$DUR_S" -ge 900 ]] || { log "ABORT: DUR_S must be at least 900"; exit 1; }
 if [[ "${SKIP_TO_VERIFY:-0}" != 1 ]]; then
 mkdir -p data && for n in $(awk '{print $1}' procs.txt) redpanda minio prometheus; do mkdir -p "data/$n"; done
 chmod -R 777 data

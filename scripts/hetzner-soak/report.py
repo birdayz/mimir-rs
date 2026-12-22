@@ -87,6 +87,12 @@ for r in prom("tee_compared"):
         problems.append(f"query-tee {r['metric'].get('route')} {r['metric'].get('result')}={r['value'][1]}")
 if not tee_success:
     problems.append("no successful query-tee comparison")
+if q.get("diffs_logged"):
+    problems.append(f"diffs logged={q['diffs_logged']}")
+# A restart also resets counters (query-tee's comparison counts, a Mimir process's metrics).
+for line in T("containers.txt").splitlines():
+    if " restarts=0 " not in line or "oom=true" in line:
+        problems.append("container: " + line.split(" started=")[0])
 failed_writes = (w.get("counters") or {}).get('soak_write_requests_total{result="failed"}', 0)
 if failed_writes:
     problems.append(f"failed writes={failed_writes:g}")
