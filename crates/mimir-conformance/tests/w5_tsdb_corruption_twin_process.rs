@@ -163,7 +163,7 @@ fn scrape(text: &str, family: &str) -> BTreeMap<String, f64> {
     out
 }
 
-async fn wait_ready_and_scrape(proc: &mut Proc, http: u16) -> String {
+async fn wait_ready(proc: &mut Proc, http: u16) {
     let client = reqwest::Client::new();
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -177,7 +177,7 @@ async fn wait_ready_and_scrape(proc: &mut Proc, http: u16) -> String {
             .await
         {
             if r.status().as_u16() == 200 {
-                break;
+                return;
             }
         }
         assert!(
@@ -187,7 +187,10 @@ async fn wait_ready_and_scrape(proc: &mut Proc, http: u16) -> String {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    client
+}
+
+async fn scrape_metrics(http: u16) -> String {
+    reqwest::Client::new()
         .get(format!("http://127.0.0.1:{http}/metrics"))
         .send()
         .await
@@ -197,6 +200,37 @@ async fn wait_ready_and_scrape(proc: &mut Proc, http: u16) -> String {
         .unwrap()
 }
 
+const COMPARED_FAMILIES: [&str; 5] = [
+    "cortex_ingester_tsdb_mmap_chunk_corruptions_total",
+    "cortex_ingester_tsdb_wal_corruptions_total",
+    "cortex_ingester_tsdb_storage_blocks_bytes",
+    "cortex_ingester_tsdb_reloads_total",
+    "cortex_ingester_tsdb_blocks_loaded",
+];
+
+fn compared(text: &str) -> Vec<BTreeMap<String, f64>> {
+    COMPARED_FAMILIES.iter().map(|f| scrape(text, f)).collect()
+}
+
+/// Scrapes until two consecutive scrapes agree on every compared family.
+async fn settled_scrape(http: u16) -> String {
+    let mut prev = scrape_metrics(http).await;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let next = scrape_metrics(http).await;
+        if compared(&next) == compared(&prev) {
+            return next;
+        }
+        prev = next;
+    }
+    panic!("metrics did not settle within 30s");
+}
+
+// The ingester's first head compaction while Starting fires at a random point in (0s, 30s]
+// (`HeadCompactionIntervalWhileStarting` with negative jitter, not configurable). user2's
+// last update is its WAL sample at t=1s, so that tick force-compacts it as idle into a block.
+// Scraping right after /ready raced that tick in both engines; instead both processes run
+// side by side and are scraped once the tick has fired, after which the next one is 10m away.
 #[test]
 fn corrupted_tenant_tsdbs_are_repaired_at_startup_like_go() {
     if std::env::var("MIMIR_CONFORMANCE_SKIP_TWIN_PROCESS").is_ok() {
@@ -208,8 +242,8 @@ fn corrupted_tenant_tsdbs_are_repaired_at_startup_like_go() {
         Err(_) => ensure_rust_mimir_release_built().expect("rust mimir release build"),
     };
 
-    let mut results = Vec::new();
-    for (name, bin) in [("go", go_mimir_bin()), ("rust", rust_bin)] {
+    let mut running = Vec::new();
+    for (name, bin) in [("go-mimir", go_mimir_bin()), ("rust-mimir", rust_bin)] {
         let root = tempfile::tempdir().unwrap();
         let tsdb_dir = root.path().join("tsdb");
         let bucket_dir = root.path().join("bucket");
@@ -218,35 +252,44 @@ fn corrupted_tenant_tsdbs_are_repaired_at_startup_like_go() {
         let (http, grpc) = (free_port(), free_port());
         let cfg = root.path().join("mimir.yaml");
         write_yaml(&cfg, http, grpc, &tsdb_dir, &bucket_dir);
-        let proc_name = if name == "go" {
-            "go-mimir"
-        } else {
-            "rust-mimir"
-        };
-        let mut proc = Proc::spawn(proc_name, &bin, &cfg, root.path());
-        let text = mimir_common::block_on_for_tests(wait_ready_and_scrape(&mut proc, http));
+        let proc = Proc::spawn(name, &bin, &cfg, root.path());
+        running.push((root, tsdb_dir, http, proc));
+    }
+
+    let texts: Vec<String> = mimir_common::block_on_for_tests(async {
+        for (_, _, http, proc) in running.iter_mut() {
+            wait_ready(proc, *http).await;
+        }
+        // Both compaction services started before /ready, so their first tick is due by now.
+        // Scrape both at once and well before the 60s TSDB block-reload tick, which bumps
+        // cortex_ingester_tsdb_reloads_total.
+        tokio::time::sleep(Duration::from_secs(35)).await;
+        let (go, rust) = tokio::join!(settled_scrape(running[0].2), settled_scrape(running[1].2));
+        vec![go, rust]
+    });
+
+    let mut results = Vec::new();
+    for ((_root, tsdb_dir, _, proc), text) in running.into_iter().zip(texts) {
         drop(proc);
         let chunk_files: Vec<String> = fs::read_dir(tsdb_dir.join("user1/chunks_head"))
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
-        results.push((name, text, chunk_files));
+        results.push((text, chunk_files));
     }
 
-    let (_, go_text, go_files) = &results[0];
-    let (_, rust_text, rust_files) = &results[1];
-    for family in [
-        "cortex_ingester_tsdb_mmap_chunk_corruptions_total",
-        "cortex_ingester_tsdb_wal_corruptions_total",
-        "cortex_ingester_tsdb_storage_blocks_bytes",
-        "cortex_ingester_tsdb_reloads_total",
-        "cortex_ingester_tsdb_blocks_loaded",
-    ] {
+    let (go_text, go_files) = &results[0];
+    let (rust_text, rust_files) = &results[1];
+    for family in COMPARED_FAMILIES {
         let go = scrape(go_text, family);
         let rust = scrape(rust_text, family);
         assert!(!go.is_empty(), "Go does not export {family}");
         assert_eq!(go, rust, "{family} differs");
     }
+    assert!(
+        scrape(go_text, "cortex_ingester_tsdb_storage_blocks_bytes")["user=\"user2\""] > 0.0,
+        "Go did not compact the idle user2 head at its first startup tick"
+    );
     assert_eq!(
         scrape(go_text, "cortex_ingester_tsdb_mmap_chunk_corruptions_total")[""],
         1.0
