@@ -66,18 +66,36 @@ for v in verifies:
     for key in ("wrong_value", "missing", "unexpected", "series_missing", "series_bad_labels"):
         if t[key]:
             problems.append(f"{v['name']}: {key}={t[key]}")
-for k, n in (q.get("counters") or {}).items():
-    if k.startswith("soak_direct_compare_total") and n and 'verdict="match"' not in k and 'verdict="both_error_match"' not in k:
+counters = q.get("counters") or {}
+if not q.get("final"):
+    problems.append("query driver did not finish (no final summary)")
+matches = 0
+for k, n in counters.items():
+    if k.startswith("soak_direct_compare_total") and 'verdict="match"' in k:
+        matches += n
+    elif k.startswith("soak_direct_compare_total") and n:
         problems.append(f"{k}={n:g}")
+    elif k.startswith("soak_query_total") and 'result="error"' in k and n:
+        problems.append(f"{k}={n:g}")
+if not matches:
+    problems.append("no direct Go/Rust comparison matched")
+tee_success = 0
 for r in prom("tee_compared"):
-    if r["metric"].get("result") != "success" and float(r["value"][1]) > 0:
+    if r["metric"].get("result") == "success":
+        tee_success += float(r["value"][1])
+    elif float(r["value"][1]) > 0:
         problems.append(f"query-tee {r['metric'].get('route')} {r['metric'].get('result')}={r['value'][1]}")
+if not tee_success:
+    problems.append("no successful query-tee comparison")
 failed_writes = (w.get("counters") or {}).get('soak_write_requests_total{result="failed"}', 0)
 if failed_writes:
     problems.append(f"failed writes={failed_writes:g}")
 out.append("**Verdict: " + ("PASS" if not problems else "FAIL") + "**" + "".join("\n- " + p for p in problems) + "\n")
-if te - ts <= 3 * 3600:
-    out.append("Note: the write window is not longer than query_ingesters_within (3h), so no readback was served by the store-gateways alone.\n")
+# A 1h readback window is served by the store-gateways alone only if it ended more than
+# query_ingesters_within (3h) before the readback started; the first one ends at ts + 1h.
+tv = int(T("t_verify_start") or 0)
+if not tv or tv - 3 * 3600 <= ts + 3600:
+    out.append("Note: no readback window ended more than query_ingesters_within (3h) before the readback, so none was served by the store-gateways alone.\n")
 
 out.append("## Writes\n\n" + block(json.dumps(w.get("counters"), indent=1, sort_keys=True) + "\nlatency " + json.dumps(w.get("latency"))))
 
